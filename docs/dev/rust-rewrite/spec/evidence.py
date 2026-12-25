@@ -91,7 +91,8 @@ def is_in(name, path):
                for file in (CRATES / path.split("/")[2] / "src").glob("**/*.rs")):
         return True
     # Another module of the program is not this one, although its name begins in the same way.
-    return bool(re.search(rf"#\[cfg\([^\n]*\b(?:test|kani)\b[^\n]*\n(?:#\[[^\n]*\n)*mod {inner};",
+    return bool(re.search(rf"#\[cfg\([^\n]*\b(?:test|kani)\b[^\n]*\n(?:#\[[^\n]*\n)*(?:pub(?:\([^)\n]*\))? )?"
+                          rf"mod {inner};",
                           (ROOT / path).read_text()))
 
 
@@ -102,16 +103,26 @@ def starts_web(text):
             and bool(re.fullmatch(r'exec node (?:--\S+ )*scripts/drive\.mjs "\$@"', code[-1])))
 
 
+def entry_of(spec, test):
+    """The script that a driver of a spec starts: its own, or that of the test that it begins with (`..test`)."""
+    block = re.search(rf"^test {re.escape(test)} \{{\n(.*?)^\}}", (SPEC / f"{spec}.spock").read_text(), re.M | re.S)
+    if not block:
+        return None
+    if own := re.search(r'^ *entry = "([^"]+)"', block[1], re.M):
+        return own[1]
+    other = re.search(r"^ *\.\.(\w+);", block[1], re.M)
+    return entry_of(spec, other[1]) if other else None
+
+
 @cache
-def driven(spec):
-    """The crates that all drivers of a spec are built from."""
-    entries = re.findall(r'^ *entry = "([^"]+)"', (SPEC / f"{spec}.spock").read_text(), re.M)
-    of_each = []
-    for entry in entries:
-        packages = re.findall(r"-p (\S+)", " ".join(campaigns.cargo_builds(ROOT / entry)))
-        web = [WEB] if starts_web((ROOT / entry).read_text()) else []
-        of_each.append(set().union(*map(built_from, packages + web)))
-    return set.intersection(*of_each) if of_each else set()
+def driven(driver):
+    """The crates that a driver, SPEC::TEST, is built from."""
+    spec, _, test = driver.partition("::")
+    if not (entry := entry_of(spec, test)):
+        return set()
+    packages = re.findall(r"-p (\S+)", " ".join(campaigns.cargo_builds(ROOT / entry)))
+    web = [WEB] if starts_web((ROOT / entry).read_text()) else []
+    return set().union(*map(built_from, packages + web))
 
 
 @cache
@@ -207,8 +218,8 @@ def source(campaign, guarantee):
     if kind in ("model", "inductive", "trace", "driver"):
         if top not in {Path(path).stem for path in specs if path.endswith(".spock")}:
             return None, f"{top}.spock is not in its `spec`"
-        if kind == "driver" and not crates & driven(top):
-            return None, f"none of its owner's crates is in what the drivers of {top}.spock start"
+        if kind == "driver" and not crates & driven(name):
+            return None, f"none of its owner's crates is in what {name} starts"
         return top, None
     if kind == "theorem":
         found = [path for path in specs if path.endswith(".lean") and name in theorems(path)]
@@ -234,7 +245,7 @@ def crates_run(campaign):
     """The crates that the line says something about, if it ran real code."""
     kind, _, name = campaign.partition(" ")
     if kind == "driver":
-        return driven(name.partition("::")[0])
+        return driven(name)
     return built_from(behind(campaign)[1] or "") if kind in ("generated", "test") else set()
 
 

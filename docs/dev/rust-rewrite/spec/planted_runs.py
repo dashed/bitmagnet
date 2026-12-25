@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """When each list of planted bugs last ran on the main line, from what GitHub knows of planted-bugs.yml.
 
-    planted_runs.py next     the lists whose turn it is tonight, at most two
+    planted_runs.py next     the lists whose turn it is tonight, at most a sixth of all
     planted_runs.py late     says which lists have had no good run in the last 14 days
     planted_runs.py fail     the same, and fails if there is one, or if GitHub gives no answer
 
@@ -21,8 +21,8 @@ import planted_bugs
 
 REPOSITORY = os.environ.get("GITHUB_REPOSITORY", "dashed/bitmagnet")
 MAIN, WORKFLOW, TITLE = "alberto/my-fork", "planted-bugs.yml", "Planted bugs, "
-# Two lists take six machines each, one after the other.
-IN_A_NIGHT = 2
+# So each list has its turn within a week, however many there are. All of them share six machines.
+NIGHTS = 6
 # No list runs again before a week is over, and each has two chances before it is late.
 AGAIN, LATE = timedelta(days=6, hours=12), timedelta(days=14)
 
@@ -62,7 +62,7 @@ def tonight(names, found, now):
             for name in names}
     due = [name for name in names if last[name] is None or now - last[name] > AGAIN]
     never = datetime.min.replace(tzinfo=timezone.utc)
-    return sorted(due, key=lambda name: (last[name] or never, name))[:IN_A_NIGHT]
+    return sorted(due, key=lambda name: (last[name] or never, name))[:-(-len(names) // NIGHTS)]
 
 
 def is_new(name, now):

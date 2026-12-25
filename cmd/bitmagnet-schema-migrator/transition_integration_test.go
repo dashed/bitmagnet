@@ -280,7 +280,8 @@ func (m *transition) schema() []string {
 		) AS objects ORDER BY object COLLATE "C"`)
 }
 
-// rows sums up the rows of each table but goose's own.
+// rows sums up the rows of each table that has any, but not goose's own. A migration may add an empty
+// table, and schema notices one that comes or goes.
 func (m *transition) rows() []string {
 	m.t.Helper()
 
@@ -289,9 +290,12 @@ func (m *transition) rows() []string {
 	sums := make([]string, 0, len(tables))
 
 	for _, table := range tables {
-		sums = append(sums, table+m.strings(
+		sum := m.strings(
 			`SELECT ' ' || count(*) || ' ' || coalesce(md5(string_agg(r::text, E'\n' ORDER BY r::text)), '')
-			FROM public."` + table + `" AS r`)[0])
+			FROM public."` + table + `" AS r`)[0]
+		if sum != " 0 " {
+			sums = append(sums, table+sum)
+		}
 	}
 
 	return sums

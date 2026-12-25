@@ -1,34 +1,32 @@
 pub(crate) mod enums;
+mod health;
 mod inputs;
 pub mod metrics;
 pub(crate) mod objects;
-pub mod queue_jobs;
+mod queue_jobs;
 pub mod queue_mutations;
 mod roots;
 pub(crate) mod scalars;
 mod search_resolvers;
 mod search_runtime;
 pub mod torrent_delete_mutations;
-pub mod torrent_files;
+mod torrent_files;
 pub mod torrent_reprocess_mutations;
 pub mod torrent_sources;
 pub mod torrent_tag_mutations;
-pub mod torrent_tags;
+mod torrent_tags;
+
+use std::time::Duration;
 
 use async_graphql::EmptySubscription;
+use bitmagnet_service::catalog::Catalog;
 use bitmagnet_service::files::SearchRuntime;
 
-use crate::health::{HealthRuntime, RuntimeConfig};
+use bitmagnet_service::health::{Health, HealthConfig};
 
 pub use metrics::{
     MetricsBucket, MetricsError, MetricsRuntime, MetricsRuntimeData, PgMetricsRuntime,
     QueueMetricsRecord, QueueMetricsRequest, TorrentMetricsRecord, TorrentMetricsRequest,
-};
-pub use queue_jobs::{
-    PgQueueJobsRuntime, QueueJobRecord, QueueJobsAggRecord, QueueJobsError, QueueJobsFacetRequest,
-    QueueJobsOrder, QueueJobsOrderField, QueueJobsRecord, QueueJobsRequest, QueueJobsRuntime,
-    QueueJobsRuntimeData, MAX_QUEUE_JOBS_FILTER_VALUES, MAX_QUEUE_JOBS_LIMIT,
-    MAX_QUEUE_JOBS_OFFSET, MAX_QUEUE_NAME_CHARS,
 };
 pub use queue_mutations::{
     EnqueueReprocessTorrentsBatchRequest, PgQueueMutationsRuntime, PurgeJobsRequest,
@@ -40,10 +38,6 @@ pub use torrent_delete_mutations::{
     admit_torrent_delete_writer_authority, PgTorrentDeleteMutationsRuntime,
     TorrentDeleteMutationsError, TorrentDeleteMutationsRuntime, TorrentDeleteMutationsRuntimeData,
     TorrentDeleteRequest, TorrentDeleteWriterAdmission, MAX_TORRENT_DELETE_INFO_HASHES,
-};
-pub use torrent_files::{
-    PgTorrentFilesRuntime, TorrentFilesBlob, TorrentFilesError, TorrentFilesLimits,
-    TorrentFilesRuntime, TorrentFilesRuntimeData, TORRENT_FILES_SQL,
 };
 pub use torrent_reprocess_mutations::{
     admit_torrent_reprocess_writer_authority, PgTorrentReprocessMutationsRuntime,
@@ -59,10 +53,6 @@ pub use torrent_tag_mutations::{
     TorrentTagMutationsError, TorrentTagMutationsRuntime, TorrentTagMutationsRuntimeData,
     MAX_TAG_MUTATION_INFO_HASHES, MAX_TAG_MUTATION_ROWS, MAX_TAG_MUTATION_TAG_NAMES,
 };
-pub use torrent_tags::{
-    PgTorrentTagsRuntime, SuggestTagsRequest, SuggestedTagRecord, TorrentTagsError,
-    TorrentTagsRuntime, TorrentTagsRuntimeData,
-};
 
 /// Runtime version data available to GraphQL resolvers.
 pub struct Version(pub String);
@@ -70,20 +60,22 @@ pub struct Version(pub String);
 /// The complete bitmagnet GraphQL schema.
 pub type Schema = async_graphql::Schema<Query, Mutation, EmptySubscription>;
 
+/// One read may take as long as a search does by default.
+fn catalog(pool: bitmagnet_db::PgPool) -> Catalog {
+    Catalog::new(pool, Duration::from_secs(20))
+}
+
 /// Build the code-first GraphQL schema.
 #[must_use]
 pub fn schema() -> Schema {
     async_graphql::Schema::build(Query, Mutation, EmptySubscription)
         .data(SearchRuntimeData::disabled())
         .data(MetricsRuntimeData::disabled())
-        .data(QueueJobsRuntimeData::disabled())
         .data(QueueMutationsRuntimeData::disabled())
-        .data(TorrentFilesRuntimeData::disabled())
         .data(TorrentDeleteMutationsRuntimeData::disabled())
         .data(TorrentReprocessMutationsRuntimeData::disabled())
         .data(TorrentSourcesRuntimeData::disabled())
         .data(TorrentTagMutationsRuntimeData::disabled())
-        .data(TorrentTagsRuntimeData::disabled())
         .finish()
 }
 
@@ -94,14 +86,11 @@ pub fn build_schema(version: String) -> Schema {
         .data(Version(version))
         .data(SearchRuntimeData::disabled())
         .data(MetricsRuntimeData::disabled())
-        .data(QueueJobsRuntimeData::disabled())
         .data(QueueMutationsRuntimeData::disabled())
-        .data(TorrentFilesRuntimeData::disabled())
         .data(TorrentDeleteMutationsRuntimeData::disabled())
         .data(TorrentReprocessMutationsRuntimeData::disabled())
         .data(TorrentSourcesRuntimeData::disabled())
         .data(TorrentTagMutationsRuntimeData::disabled())
-        .data(TorrentTagsRuntimeData::disabled())
         .finish()
 }
 
@@ -112,14 +101,11 @@ pub fn build_search_schema(version: String, search: std::sync::Arc<dyn SearchRun
         .data(Version(version))
         .data(SearchRuntimeData::new(search))
         .data(MetricsRuntimeData::disabled())
-        .data(QueueJobsRuntimeData::disabled())
         .data(QueueMutationsRuntimeData::disabled())
-        .data(TorrentFilesRuntimeData::disabled())
         .data(TorrentDeleteMutationsRuntimeData::disabled())
         .data(TorrentReprocessMutationsRuntimeData::disabled())
         .data(TorrentSourcesRuntimeData::disabled())
         .data(TorrentTagMutationsRuntimeData::disabled())
-        .data(TorrentTagsRuntimeData::disabled())
         .finish()
 }
 
@@ -129,21 +115,19 @@ pub fn build_search_schema(version: String, search: std::sync::Arc<dyn SearchRun
 pub fn build_runtime_schema(
     version: String,
     pool: bitmagnet_db::PgPool,
-    config: RuntimeConfig,
+    config: HealthConfig,
 ) -> Schema {
     async_graphql::Schema::build(Query, Mutation, EmptySubscription)
         .data(Version(version))
-        .data(HealthRuntime::new(pool.clone(), config))
+        .data(Health::start(pool.clone(), config))
         .data(SearchRuntimeData::disabled())
         .data(MetricsRuntimeData::pg(pool.clone()))
-        .data(QueueJobsRuntimeData::pg(pool.clone()))
         .data(QueueMutationsRuntimeData::disabled())
-        .data(TorrentFilesRuntimeData::pg(pool.clone()))
         .data(TorrentDeleteMutationsRuntimeData::disabled())
         .data(TorrentReprocessMutationsRuntimeData::disabled())
         .data(TorrentSourcesRuntimeData::pg(pool.clone()))
         .data(TorrentTagMutationsRuntimeData::disabled())
-        .data(TorrentTagsRuntimeData::pg(pool))
+        .data(catalog(pool))
         .finish()
 }
 
@@ -153,7 +137,7 @@ pub fn build_runtime_schema(
 pub fn build_runtime_search_schema(
     version: String,
     pool: bitmagnet_db::PgPool,
-    config: RuntimeConfig,
+    config: HealthConfig,
     search: std::sync::Arc<dyn SearchRuntime>,
 ) -> Schema {
     build_runtime_search_schema_with_tag_mutations(
@@ -173,7 +157,7 @@ pub fn build_runtime_search_schema(
 pub fn build_runtime_search_schema_with_tag_mutations(
     version: String,
     pool: bitmagnet_db::PgPool,
-    config: RuntimeConfig,
+    config: HealthConfig,
     search: std::sync::Arc<dyn SearchRuntime>,
     tag_mutations: TorrentTagMutationsRuntimeData,
 ) -> Schema {
@@ -198,7 +182,7 @@ pub fn build_runtime_search_schema_with_tag_mutations(
 pub fn build_runtime_search_schema_with_mutations(
     version: String,
     pool: bitmagnet_db::PgPool,
-    config: RuntimeConfig,
+    config: HealthConfig,
     search: std::sync::Arc<dyn SearchRuntime>,
     tag_mutations: TorrentTagMutationsRuntimeData,
     queue_mutations: QueueMutationsRuntimeData,
@@ -207,17 +191,15 @@ pub fn build_runtime_search_schema_with_mutations(
 ) -> Schema {
     async_graphql::Schema::build(Query, Mutation, EmptySubscription)
         .data(Version(version))
-        .data(HealthRuntime::new(pool.clone(), config))
+        .data(Health::start(pool.clone(), config))
         .data(SearchRuntimeData::new(search))
         .data(MetricsRuntimeData::pg(pool.clone()))
-        .data(QueueJobsRuntimeData::pg(pool.clone()))
         .data(queue_mutations)
-        .data(TorrentFilesRuntimeData::pg(pool.clone()))
         .data(torrent_delete_mutations)
         .data(torrent_reprocess_mutations)
         .data(TorrentSourcesRuntimeData::pg(pool.clone()))
         .data(tag_mutations)
-        .data(TorrentTagsRuntimeData::pg(pool))
+        .data(catalog(pool))
         .finish()
 }
 
@@ -230,8 +212,8 @@ mod tests {
     use async_trait::async_trait;
 
     use super::{build_runtime_schema, build_runtime_search_schema, build_schema};
-    use crate::health::RuntimeConfig;
     use bitmagnet_service::files::SearchRuntime;
+    use bitmagnet_service::health::HealthConfig;
     use bitmagnet_service::query::SearchResult;
     use bitmagnet_service::{Result, Source, TorrentAnswer, TorrentQuery, TorrentSearch};
 
@@ -290,7 +272,7 @@ mod tests {
         let pool = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://localhost/bitmagnet")
             .expect("lazy postgres pool");
-        let response = build_runtime_schema("test".into(), pool, RuntimeConfig::default())
+        let response = build_runtime_schema("test".into(), pool, HealthConfig::default())
             .execute("{ workers { listAll { workers { key started } } } }")
             .await;
 
@@ -321,7 +303,7 @@ mod tests {
             called: Arc::clone(&called),
         });
         let response =
-            build_runtime_search_schema("test".into(), pool, RuntimeConfig::default(), search)
+            build_runtime_search_schema("test".into(), pool, HealthConfig::default(), search)
                 .execute(
                     "{ workers { listAll { workers { key started } } } \
              torrentContent { search(input: {}) { totalCount } } }",

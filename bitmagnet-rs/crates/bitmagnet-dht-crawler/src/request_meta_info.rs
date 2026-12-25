@@ -5,6 +5,7 @@ use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -13,7 +14,9 @@ use bitmagnet_metainfo::{check_default_banning, Info, ParsedInfo};
 use bitmagnet_stage_ledger::HandedOn;
 
 use crate::search::Search;
-use crate::stage::{self, as_usize, handed_on, Books, Counter, Ended, Held, Singles, Stage};
+use crate::stage::{
+    self, as_usize, handed_on, Books, Counter, DhtCrawlerStagePlaces, Ended, Held, Singles, Stage,
+};
 use crate::{
     DhtMetaInfoRequest, DhtPersistTorrentInput, DhtPersistTorrentRequest,
     DhtRequestMetaInfoReceiver,
@@ -24,9 +27,19 @@ const DEFAULT_MAX_INFLIGHT: NonZeroUsize = NonZeroUsize::new(400).unwrap();
 /// Error returned by an injected metainfo-request collaborator.
 pub(crate) type RequestMetaInfoCollaboratorError = Box<dyn Error + Send + Sync + 'static>;
 
+/// What a peer answers, once it may be asked.
+pub(crate) type DhtMetaInfoAnswer<'a> =
+    Pin<Box<dyn Future<Output = Result<ParsedInfo, RequestMetaInfoCollaboratorError>> + Send + 'a>>;
+
 /// Peer-wire metainfo requester used by the owned worker.
 #[async_trait]
 pub trait DhtMetaInfoRequester: Send + Sync {
+    /// Waits until this peer may be asked, and gives the request that goes out then. Whoever
+    /// has a limit waits for it here, so that the worker can tell this from the answer.
+    async fn its_turn<'a>(&'a self, info_hash: Id20, peer: SocketAddr) -> DhtMetaInfoAnswer<'a> {
+        self.request(info_hash, peer)
+    }
+
     /// Request and verify the info dictionary supplied by one peer.
     async fn request(
         &self,
@@ -230,6 +243,11 @@ pub struct DhtRequestMetaInfoWorkerStats {
 }
 
 impl DhtRequestMetaInfoWorkerStatsHandle {
+    #[must_use]
+    pub(crate) fn places(&self) -> DhtCrawlerStagePlaces {
+        self.items.places()
+    }
+
     /// The counts of requests and results are of one moment, so their sums are right
     /// then. The others are read one by one, and theirs are right once the worker has
     /// ended.
@@ -406,20 +424,24 @@ impl Stage for MetaInfoStage {
             self.peers.empty.one();
             return Some(());
         }
-        let mut attempts = Attempts {
-            left: request.peers.len(),
-            is_running: false,
-            counts: &self.peers,
-        };
-        let question = request_first_meta_info(
-            self.requester.as_ref(),
-            request.info_hash,
-            &request.peers,
-            &mut attempts,
-        );
-        let Some(answer) = self.search.ask(question).await else {
-            attempts.stopped();
-            return None;
+        let answer = {
+            let mut attempts = Attempts {
+                left: request.peers.len(),
+                is_running: false,
+                counts: &self.peers,
+                held,
+            };
+            let question = request_first_meta_info(
+                self.requester.as_ref(),
+                request.info_hash,
+                &request.peers,
+                &mut attempts,
+            );
+            let Some(answer) = self.search.ask(question).await else {
+                attempts.stopped();
+                return None;
+            };
+            answer
         };
         let Ok(meta_info) = answer else {
             self.peers.all_failed.one();
@@ -448,8 +470,15 @@ impl Stage for MetaInfoStage {
     }
 }
 
+/// The wait until a peer may be asked. It gives the request.
+pub(super) type Turn<'a, 'r> = Pin<Box<dyn Future<Output = DhtMetaInfoAnswer<'r>> + Send + 'a>>;
+
 pub(super) trait RequestMetaInfoAttemptObserver: Send {
     fn request_started(&mut self);
+
+    fn waits_its_turn<'a, 'r: 'a>(&'a mut self, turn: Turn<'r, 'r>) -> Turn<'a, 'r> {
+        turn
+    }
 
     fn request_failed(&mut self);
 
@@ -462,12 +491,17 @@ struct Attempts<'a> {
     left: usize,
     is_running: bool,
     counts: &'a PeerCounts,
+    held: &'a mut Held<DhtPersistTorrentRequest>,
 }
 
 impl RequestMetaInfoAttemptObserver for Attempts<'_> {
     fn request_started(&mut self) {
         self.is_running = true;
         self.counts.attempts.one();
+    }
+
+    fn waits_its_turn<'a, 'r: 'a>(&'a mut self, turn: Turn<'r, 'r>) -> Turn<'a, 'r> {
+        Box::pin(self.held.wait_its_turn(turn))
     }
 
     fn request_failed(&mut self) {
@@ -510,7 +544,8 @@ pub(super) async fn request_first_meta_info(
     let mut failures = Vec::with_capacity(peers.len());
     for peer in peers.iter().copied() {
         observer.request_started();
-        match requester.request(info_hash, peer).await {
+        let request = (observer.waits_its_turn(requester.its_turn(info_hash, peer))).await;
+        match request.await {
             Ok(meta_info) => {
                 observer.request_succeeded();
                 return Ok(meta_info);
@@ -528,13 +563,16 @@ pub(super) async fn request_first_meta_info(
 mod tests {
     use std::future::{pending, ready};
     use std::net::{IpAddr, Ipv4Addr};
-    use std::pin::Pin;
     use std::sync::atomic::{
         AtomicBool, AtomicUsize as TestAtomicUsize, Ordering, Ordering as TestOrdering,
     };
     use std::sync::Mutex;
     use std::time::Duration;
 
+    use bitmagnet_dht::{
+        ByteString, CompactAddr, CryptoTransactionIdIssuer, DatagramSender, DeliveryOutcome,
+        DhtClient, KrpcMessage, MessageReturn, TransactionRegistry,
+    };
     use tokio::sync::{oneshot, Semaphore};
 
     use super::*;
@@ -1247,6 +1285,12 @@ mod tests {
             calls.load(TestOrdering::Relaxed) == 4 && stats.snapshot().request_attempts_started == 5
         })
         .await;
+        let places = stats.places();
+        assert_eq!(
+            (places.free, places.held_back),
+            (4, 1),
+            "it waits for its turn"
+        );
         shutdown_tx.send(()).unwrap();
 
         assert_eq!(
@@ -1266,6 +1310,7 @@ mod tests {
         assert_eq!(snapshot.all_peers_failed, 4);
         assert_eq!(snapshot.request_attempts_failed, 4);
         assert_shutdown_conservation(snapshot);
+        assert_eq!(stats.places().free, 5);
 
         let replacement_peer = SocketAddr::new(same_ip.into(), 20_000);
         let replacement =
@@ -1519,5 +1564,82 @@ mod tests {
                 ..DhtRequestMetaInfoWorkerStats::default()
             }
         );
+    }
+
+    /// A node that names the same peers in every answer.
+    struct NodeWithPeers {
+        registry: TransactionRegistry<CryptoTransactionIdIssuer>,
+        peers: Vec<CompactAddr>,
+    }
+
+    impl DatagramSender for NodeWithPeers {
+        type Error = std::convert::Infallible;
+
+        fn send<'a>(
+            &'a mut self,
+            node: SocketAddr,
+            query: &'a [u8],
+        ) -> Pin<Box<dyn Future<Output = Result<(), Self::Error>> + Send + 'a>> {
+            let query = KrpcMessage::decode_inbound(query).expect("a query");
+            let answer = KrpcMessage {
+                message_type: ByteString::new(b"r"),
+                query: ByteString::default(),
+                args: None,
+                response: Some(MessageReturn {
+                    id: id(1),
+                    nodes: None,
+                    nodes6: None,
+                    token: None,
+                    values: Some(self.peers.clone()),
+                    interval: None,
+                    num: None,
+                    samples: None,
+                    seeders_bloom: None,
+                    peers_bloom: None,
+                }),
+                ..query
+            };
+            let delivered = self.registry.deliver(node, answer);
+            assert_eq!(delivered, DeliveryOutcome::Delivered);
+            Box::pin(ready(Ok(())))
+        }
+    }
+
+    #[tokio::test]
+    async fn of_300_peers_that_a_node_names_200_are_asked() {
+        let named: Vec<_> = (0..300).map(addr).collect();
+        let peers = named.iter().map(|peer| CompactAddr {
+            ip: peer.ip(),
+            port: peer.port(),
+        });
+        let registry = TransactionRegistry::default();
+        let client = DhtClient::new(id(2), &registry, Duration::from_secs(4));
+        let mut node = NodeWithPeers {
+            registry,
+            peers: peers.collect(),
+        };
+        let answer = client.get_peers(&mut node, addr(1_000), id(7)).await;
+        let answer = answer.expect("the node answers");
+
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let asks = Arc::clone(&asked);
+        let requester = requester(move |_, peer| {
+            asks.lock().unwrap().push(peer);
+            Box::pin(ready(Err(boxed_error("no metadata"))))
+        });
+        let (input, worker, stats, ..) =
+            worker(1, requester, allowing_checker(), successful_blocker());
+        input.send(request(7, answer.values)).await.unwrap();
+        drop(input);
+        let exit = worker.run(pending()).await;
+        assert_eq!(exit, DhtRequestMetaInfoWorkerExit::InputClosed);
+
+        let mut asked = asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), 200);
+        assert_eq!(stats.snapshot().request_attempts_failed, 200);
+        assert!(asked.iter().all(|peer| named.contains(peer)));
+        asked.sort_unstable();
+        asked.dedup();
+        assert_eq!(asked.len(), 200, "a peer was asked twice");
     }
 }

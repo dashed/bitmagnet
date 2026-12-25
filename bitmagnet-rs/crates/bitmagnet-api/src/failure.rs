@@ -99,7 +99,10 @@ impl From<bitmagnet_service::Error> for Failure {
 
         let temporary = error.is_temporary();
         let failure = match error {
-            Error::Busy => Self::new(Code::Busy, "Too many searches at once."),
+            Error::Busy => {
+                let message = "Too many large requests at once. Try again in a moment.";
+                Self::new(Code::Busy, message)
+            }
             Error::TimedOut => Self::timed_out(),
             Error::Refused(why) => Self::invalid(why, None),
             // The log has the row.

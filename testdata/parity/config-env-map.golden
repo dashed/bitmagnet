@@ -127,3 +127,4 @@ TMDB_RATE_LIMIT	tmdb.rate_limit
 TMDB_RATE_LIMIT_BURST	tmdb.rate_limit_burst
 TORZNAB_PROFILES	torznab.profiles
 WEBUI_DEFAULT_FRONTEND	webui.default_frontend
+WEBUI_JSON_OPERATIONS	webui.json_operations

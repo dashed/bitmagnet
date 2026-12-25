@@ -282,6 +282,11 @@ class Verdict(unittest.TestCase):
             with self.assertRaises(campaigns.NoVerdict):
                 campaigns.undone(recorded, "a")
 
+    def test_a_comment_begins_after_a_space(self):
+        part = "refused State::end preserves State::the_limit_holds#2"
+        text = f"# models\n[job]\nmodel s::a  ok # in a minute\n\ninductive s::a~Bad  {part}\n"
+        self.assertEqual(campaigns.sections(text), {"job": {"model s::a": "ok", "inductive s::a~Bad": part}})
+
     def test_a_flaw_goes_into_its_own_model_only(self):
         spec = "model a {\n    x;\n    const FLAWS = {};\n}\n\nmodel b {\n    const FLAWS = {};\n}\n"
         self.assertEqual(campaigns.flawed(spec, "b", "Bad"),
@@ -1388,6 +1393,79 @@ caught_by = [{ program = "p", test = "a::b", message = "it is 2" }, { program = 
                 self.assertTrue(planted_bugs.read(file.stem)[1])
 
 
+class Evidence(unittest.TestCase):
+    """What a line of campaigns.txt is about. `assurance.py controls` plants faults in the matrix itself."""
+
+    def repository(self, **files):
+        """The checker looks at these files, for the length of a test."""
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        root = Path(scratch.name)
+        for name, text in files.items():
+            file = root / name.replace("__", "/").replace("_rs", ".rs").replace("_sh", ".sh").replace("_spock", ".spock")
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(text)
+        patched = mock.patch.multiple(evidence, ROOT=root, CRATES=root / "bitmagnet-rs/crates", SPEC=root / "spec")
+        cached = evidence.is_in, evidence.module_of, evidence.driven, evidence.built_from
+        for one in cached:
+            one.cache_clear()
+            self.addCleanup(one.cache_clear)
+        patched.start()
+        self.addCleanup(patched.stop)
+
+    def test_proofs_in_a_file_of_their_own_belong_to_the_file_that_has_them_for_tests_only(self):
+        for says, belongs in {
+                "#[cfg(kani)]\nmod proofs;\n": True,
+                "#[cfg(kani)]\npub(super) mod proofs;\n": True,
+                "#[cfg(any(test, kani))]\n#[allow(dead_code)]\npub(crate) mod proofs;\n": True,
+                "mod proofs;\n": False,
+                "pub(super) mod proofs;\n": False,
+                "#[cfg(unix)]\npub(super) mod proofs;\n": False}.items():
+            self.repository(**{"bitmagnet-rs__crates__one__src__lib_rs": says,
+                               "bitmagnet-rs__crates__one__src__proofs_rs": "fn holds() {}\n"})
+            self.assertEqual(evidence.is_in("one::proofs::holds", "bitmagnet-rs/crates/one/src/lib.rs"), belongs, says)
+
+    def test_each_driver_says_something_about_the_crates_that_it_starts_itself(self):
+        manifest = "[dependencies]\n"
+        self.repository(**{
+            "bitmagnet-rs__crates__one__Cargo.toml": manifest, "bitmagnet-rs__crates__two__Cargo.toml": manifest,
+            "drive-one_sh": "cargo test -p one --no-run\n", "drive-two_sh": "cargo test -p two --no-run\n",
+            "drive-go_sh": "go test -c ./internal\n",
+            "spec__some_spock": """
+test real {
+    entry = "drive-one.sh";
+    seeds = 3;
+}
+
+test bug_real {
+    ..real;
+    expect = diverges;
+}
+
+test bug_real_again {
+    ..bug_real;
+    // As in Go: entry = "drive-go.sh";
+}
+
+test other {
+    ..real;
+    entry = "drive-two.sh";
+}
+
+test go {
+    entry = "drive-go.sh";
+}
+
+model lonely {
+    seeds = 3;
+}
+"""})
+        self.assertEqual({name: evidence.driven(f"some::{name}") for name in
+                          ("real", "bug_real", "bug_real_again", "other", "go", "lonely", "gone")},
+                         {"real": {"one"}, "bug_real": {"one"}, "bug_real_again": {"one"}, "other": {"two"},
+                          "go": set(), "lonely": set(), "gone": set()})
+
+
 class ProofControls(unittest.TestCase):
     """With stand-ins for Lean and for the translator, whose translation is the code itself. A line `-- says WHAT`
     in the code makes Lean say that."""
@@ -1424,8 +1502,9 @@ for line in lines:
     }
     BREAKS = ("add_spec says unsolved goals", "it_adds says propext, sorryAx")
 
-    def plant(self, bugs, code="def add := 1", catch='proof = "add_spec", loses = ["it_adds"]', arguments=()):
-        """The exit code and what was printed. `bugs` are {name: what Lean says then}."""
+    def plant(self, bugs, code="def add := 1", catch='proof = "add_spec", loses = ["it_adds"]', arguments=(),
+              beside=None):
+        """The exit code and what was printed. `bugs` are {name: what Lean says then}. `beside` is another list."""
         with tempfile.TemporaryDirectory() as scratch:
             scratch = Path(scratch)
             source, proofs = scratch / "bitmagnet-rs/crates/one/src/lib.rs", scratch / "bitmagnet-proofs"
@@ -1435,6 +1514,8 @@ for line in lines:
                 listed += (f'[[bugs]]\nname = "{name}"\nfile = "crates/one/src/lib.rs"\nedits = [{{ old = "{code}", '
                            f'new = "{planted}" }}]\ncaught_by = [{{ {catch} }}, '
                            '{ program = "p", test = "a", message = "b" }]\n')
+            if beside:
+                (scratch / "other.toml").write_text(beside)
             for file, text in {source: code, scratch / "some.toml": listed, scratch / "lake": self.LAKE,
                                proofs / "translate.sh": self.TRANSLATE, proofs / "crates.txt": "# A\none  One\n",
                                proofs / "One/Translated.lean":
@@ -1518,6 +1599,17 @@ for line in lines:
         self.assertIn("crates.txt has no Two", self.plant({"a bug": self.BREAKS}, arguments=["Two"])[0])
         self.assertEqual(self.plant({"a bug": self.BREAKS}, arguments=["One"])[0], 0)
 
+    def test_only_the_bugs_for_the_proofs_have_to_fit(self):
+        test = '{ program = "p", test = "a", message = "b" }'
+        gone = ('[programs.p]\ncargo = "-p one"\n[[bugs]]\nname = "an old one"\nfile = "crates/one/src/lib.rs"\n'
+                'edits = [{ old = "is gone", new = "" }]\ncaught_by = [%s]\n')
+        ended, printed = self.plant({"a bug": self.BREAKS}, beside=gone % test)
+        self.assertEqual(ended, 0, printed)
+        self.assertNotIn("an old one", printed)
+        ended, _ = self.plant({"a bug": self.BREAKS},
+                              beside=gone % ('{ proof = "add_spec", loses = ["it_adds"] }, ' + test))
+        self.assertIn("is gone", ended)
+
     def test_what_depends_on_the_translation_is_in_one_file(self):
         text, where = proof_controls.joined("BatchPlan", "module\npublic import Aeneas\ndef it := 1\n\n@[simp]\ndef "
                                                          "other := 2\n")
@@ -1541,7 +1633,8 @@ class PlantedRuns(unittest.TestCase):
     def test_the_lists_that_waited_longest_run_tonight(self):
         def tonight(found):
             found = {name: [(self.at(days), ended) for days, ended in each] for name, each in found.items()}
-            return planted_runs.tonight(["a", "b", "c", "d"], found, self.NOW)
+            with mock.patch.object(planted_runs, "NIGHTS", 2):
+                return planted_runs.tonight(["a", "b", "c", "d"], found, self.NOW)
 
         good, bad = "success", "failure"
         self.assertEqual(tonight({}), ["a", "b"])
@@ -1555,10 +1648,12 @@ class PlantedRuns(unittest.TestCase):
         self.assertEqual(tonight({name: [(6.9, good)] for name in "abcd"}), ["a", "b"])
         self.assertEqual(tonight({name: [(6, good)] for name in "abcd"}), [])
 
-    def test_two_a_night_are_enough_for_each_list(self):
-        """If this fails, there are more lists than nights in two weeks have places. Put two small ones together,
-        or change `IN_A_NIGHT`."""
-        names = planted_runs.lists()
+    def test_each_list_has_its_turn_before_it_is_late(self):
+        for names in (planted_runs.lists(), ["a"], [f"{number}" for number in range(100)]):
+            with self.subTest(len(names)):
+                self.each_has_its_turn(names)
+
+    def each_has_its_turn(self, names):
         found, started = {}, []
         for day in range(60):
             now = self.NOW + timedelta(days=day)
@@ -1570,7 +1665,8 @@ class PlantedRuns(unittest.TestCase):
                 found.setdefault(name, []).insert(0, (now, None))
             with mock.patch.object(planted_runs, "is_new", lambda name, now: day < 14):
                 self.assertEqual(planted_runs.standing(names, found, now)[1], [])
-        self.assertLessEqual(max(started), 2)
+        self.assertLessEqual(max(started), len(names) / 6 + 1)
+        self.assertEqual({len(each) for each in found.values()} - {8, 9, 10}, set())
 
     def ends(self, command, pages, commits=()):
         def gh(arguments, **_):
