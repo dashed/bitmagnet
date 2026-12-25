@@ -11,15 +11,17 @@ use std::ops::ControlFlow;
 use std::process::Command;
 use std::time::Duration;
 
+use bitmagnet_campaign::prelude::gens;
+use bitmagnet_campaign::prelude::*;
+use bitmagnet_campaign::{assert_seen, Refusal, Seen};
 use bitmagnet_db::DeletionsAfter;
+use bitmagnet_model::InfoHash;
 use bitmagnet_search::follow::FollowConfig;
 use bitmagnet_search::pathsearch::PathSearchServer;
 use bitmagnet_search::SearchServer;
-use ephyra::prelude::*;
-use ephyra::{gens, TestResult};
 use sqlx::PgPool;
 
-use super::disk::Disk;
+use super::disk::{self, Disk};
 use super::fixture::*;
 use super::lane::*;
 
@@ -127,82 +129,82 @@ async fn check_promise<I: Subject>(
     lane: &Lane<I>,
     changed: &BTreeMap<u32, i64>,
     torrents: &Truth,
-) -> Result<(), String> {
+) -> Result<(), Refusal> {
     let saved = lane.watermark();
     let (finds, wants) = (lane.index().finds(torrents).await, I::wants(torrents));
     for (number, at) in changed {
         let hash = hash(*number);
         if *at <= saved && finds.get(&hash) != wants.get(&hash) {
-            return Err(format!(
-                "{}: torrent {number} changed at {}, the watermark is {}, a search finds {:?}, \
+            let shown = format!(
+                "torrent {number} changed at {}, the watermark is {}, a search finds {:?}, \
                  and PostgreSQL has {:?}",
-                I::NAME,
                 at - BEGIN,
                 saved - BEGIN,
                 finds.get(&hash),
                 wants.get(&hash)
-            ));
+            );
+            let reason = format!("{}: a change before the watermark is missing", I::NAME);
+            return Err(Refusal::new(reason, shown));
         }
     }
     Ok(())
 }
 
+fn wrong<I: Subject, T>(what: &str, shown: String) -> Result<T, Refusal> {
+    Err(Refusal::new(format!("{}: {what}", I::NAME), shown))
+}
+
 /// Without more errors, the backlog ends, and the index is what a backfill builds.
 ///
 /// If a deletion after the watermark was `pruned`, the follower stays there and says why, and
-/// the backfill is what helps. Returns whether that was so.
+/// the backfill is what helps. Returns whether that was so, and what each tick did.
 async fn check_end<I: Subject>(
     lane: &mut Lane<I>,
     now: i64,
     torrents: &Truth,
     pruned: Option<i64>,
-) -> Result<bool, String> {
+) -> Result<(bool, Vec<Vec<Event>>), Refusal> {
     let before = lane.watermark();
     if pruned.is_some_and(|newest| newest > before) {
-        lane.tick(now, Trouble::None).await;
+        let events = lane.tick(now, Trouble::None).await;
         let said = lane.deletions();
         if lane.watermark() != before || !matches!(said, Some(DeletionsAfter::Pruned { .. })) {
-            return Err(format!("{}: goes on, and says {said:?}", I::NAME));
+            return wrong::<I, _>("goes on without a deletion", format!("it says {said:?}"));
         }
         let rebuilt = rebuild::<I>(lane, torrents).await?;
         let wants = I::wants(torrents);
-        return if rebuilt == wants {
-            Ok(true)
-        } else {
-            Err(format!(
-                "{}: a new one finds {rebuilt:?}, wants {wants:?}",
-                I::NAME
-            ))
-        };
+        if rebuilt != wants {
+            let shown = format!("finds {rebuilt:?}, wants {wants:?}");
+            return wrong::<I, _>("a new index is not as PostgreSQL", shown);
+        }
+        return Ok((true, vec![events]));
     }
 
-    let mut ticks = 0;
+    let mut ticks = Vec::new();
     while lane.watermark() != now - LAG {
-        ticks += 1;
-        if ticks > 200 {
-            return Err(format!("{}: the backlog does not end", I::NAME));
+        if ticks.len() >= 200 {
+            return wrong::<I, _>("the backlog does not end", format!("{} ticks", ticks.len()));
         }
-        lane.tick(now, Trouble::None).await;
+        ticks.push(lane.tick(now, Trouble::None).await);
     }
     let (finds, wants) = (lane.index().finds(torrents).await, I::wants(torrents));
     if finds != wants {
-        return Err(format!("{}: finds {finds:?}, wants {wants:?}", I::NAME));
+        let shown = format!("finds {finds:?}, wants {wants:?}");
+        return wrong::<I, _>("the index is not as PostgreSQL in the end", shown);
     }
     let rebuilt = rebuild::<I>(lane, torrents).await?;
     if finds != rebuilt {
-        return Err(format!(
-            "{}: finds {finds:?}, a clean one {rebuilt:?}",
-            I::NAME
-        ));
+        let shown = format!("finds {finds:?}, a clean one {rebuilt:?}");
+        return wrong::<I, _>("the index is not a clean one in the end", shown);
     }
-    Ok(false)
+    Ok((false, ticks))
 }
 
 /// What a search finds in an index that the real backfill builds from nothing.
 async fn rebuild<I: Subject>(
     lane: &Lane<I>,
     torrents: &Truth,
-) -> Result<BTreeMap<Vec<u8>, String>, String> {
+) -> Result<BTreeMap<Vec<u8>, String>, Refusal> {
     let clean = lane.dir.path().join("clean");
     let index = clean.join("index");
     let output = Command::new(I::BACKFILL)
@@ -213,7 +215,7 @@ async fn rebuild<I: Subject>(
         .output()
         .expect("run the backfill");
     if !output.status.success() {
-        return Err(format!("{}: the backfill failed: {output:?}", I::NAME));
+        return wrong::<I, _>("the backfill fails", format!("{output:?}"));
     }
     let clean = Disk::open(&clean).expect("the clean index");
     Ok(I::open(clean).finds(torrents).await)
@@ -226,16 +228,30 @@ struct Lanes {
 }
 
 impl Lanes {
-    async fn check(&self, pool: &PgPool, changed: &BTreeMap<u32, i64>) -> Result<(), String> {
+    async fn check(&self, pool: &PgPool, changed: &BTreeMap<u32, i64>) -> Result<(), Refusal> {
         let torrents = truth(pool).await;
         check_promise(&self.main, changed, &torrents).await?;
         check_promise(&self.path, changed, &torrents).await
     }
 }
 
-/// Run a history, and return what the indexes saw of its ticks, and whether one of them
-/// needs to be built again.
-async fn run(history: &History) -> Result<(Vec<Event>, bool), String> {
+fn pages(events: &[Event]) -> impl Iterator<Item = &Vec<InfoHash>> {
+    events.iter().filter_map(|event| match event {
+        Event::Page(page) | Event::PageUnanswered(page) => Some(page),
+        _ => None,
+    })
+}
+
+/// Whether one follower took several pages in one tick for a deletion that does not fit in one.
+fn takes_several_pages(deletions: &[Vec<InfoHash>], tick: &[Event], batch_size: usize) -> bool {
+    deletions.iter().any(|gone| {
+        let has_some = |page: &&Vec<InfoHash>| gone.iter().any(|hash| page.contains(hash));
+        gone.len() > batch_size && pages(tick).filter(has_some).count() > 1
+    })
+}
+
+/// Runs a history, and returns what the followers did.
+async fn run(history: &History) -> Result<Seen, Refusal> {
     let pool = empty_database().await;
     let config = FollowConfig {
         max_window_secs: history.max_window_secs,
@@ -248,6 +264,9 @@ async fn run(history: &History) -> Result<(Vec<Event>, bool), String> {
         path: Lane::new(&pool, BEGIN, config),
     };
     let mut events = Vec::new();
+    // What each deletion took away and nobody has put back.
+    let mut deletions: Vec<Vec<InfoHash>> = Vec::new();
+    let mut seen = Seen::nothing();
     let mut now = BEGIN + 1;
     let mut version = 0;
     // When each torrent last changed, and which exist.
@@ -264,6 +283,9 @@ async fn run(history: &History) -> Result<(Vec<Event>, bool), String> {
                 put_torrent(&pool, *number, &format!("ver{version}x"), now).await;
                 live.insert(*number);
                 changed.insert(*number, now);
+                for gone in &mut deletions {
+                    gone.retain(|back| back.as_slice() != hash(*number));
+                }
             }
             Op::Classify(number, kind) => {
                 if live.contains(number) {
@@ -274,6 +296,10 @@ async fn run(history: &History) -> Result<(Vec<Event>, bool), String> {
             Op::Delete(numbers) => {
                 let gone: Vec<u32> = numbers.intersection(&live).copied().collect();
                 delete(&pool, &gone, now).await;
+                let hashes = gone
+                    .iter()
+                    .map(|number| InfoHash::from_slice(&hash(*number)));
+                deletions.push(hashes.collect::<Result<Vec<_>, _>>().expect("20 bytes"));
                 for number in gone {
                     live.remove(&number);
                     changed.insert(number, now);
@@ -284,18 +310,23 @@ async fn run(history: &History) -> Result<(Vec<Event>, bool), String> {
             Op::Prune(age) => {
                 let upto = now - age;
                 let done = bitmagnet_db::prune_deleted_torrents(&pool, upto).await;
-                done.map_err(|error| error.to_string())?;
+                let gone = done.expect("prune the deletions");
+                seen.mark(gone > 0, "deletions are pruned");
                 let newest = deleted.values().copied().filter(|at| *at <= upto).max();
                 pruned = pruned.max(newest);
                 deleted.retain(|_, at| *at > upto);
             }
             Op::Tick(later, trouble) => {
                 now += later;
-                for mut seen in [
+                for mut events_of_tick in [
                     lanes.main.tick(now, *trouble).await,
                     lanes.path.tick(now, *trouble).await,
                 ] {
-                    events.append(&mut seen);
+                    seen.mark(
+                        takes_several_pages(&deletions, &events_of_tick, history.batch_size),
+                        "a deletion takes several pages",
+                    );
+                    events.append(&mut events_of_tick);
                 }
                 lanes.main.start_if_down();
                 lanes.path.start_if_down();
@@ -307,6 +338,11 @@ async fn run(history: &History) -> Result<(Vec<Event>, bool), String> {
                 lanes.check(&pool, &changed).await?;
             }
             Op::CutPower(forgets) => {
+                let dirs = [lanes.main.dir.path(), lanes.path.dir.path()];
+                seen.mark(
+                    dirs.into_iter().any(disk::has_an_unsynced_commit),
+                    "a power cut takes back a commit",
+                );
                 lanes.main.cut_power(*forgets);
                 lanes.path.cut_power(*forgets);
                 lanes.check(&pool, &changed).await?;
@@ -316,26 +352,27 @@ async fn run(history: &History) -> Result<(Vec<Event>, bool), String> {
 
     now += LAG + 1;
     let torrents = truth(&pool).await;
-    let main = check_end(&mut lanes.main, now, &torrents, pruned).await?;
-    let path = check_end(&mut lanes.path, now, &torrents, pruned).await?;
-    Ok((events, main || path))
-}
+    let (main, ticks_of_main) = check_end(&mut lanes.main, now, &torrents, pruned).await?;
+    let (path, ticks_of_path) = check_end(&mut lanes.path, now, &torrents, pruned).await?;
+    seen.mark(main || path, "an index that missed a deletion");
+    for mut events_of_tick in ticks_of_main.into_iter().chain(ticks_of_path) {
+        seen.mark(
+            takes_several_pages(&deletions, &events_of_tick, history.batch_size),
+            "a deletion takes several pages",
+        );
+        events.append(&mut events_of_tick);
+    }
 
-/// Whether one deletion names more torrents than fit in a page.
-fn has_a_large_deletion(history: &History) -> bool {
-    let mut live = BTreeSet::new();
-    history.ops.iter().any(|op| match op {
-        Op::Put(number) => {
-            live.insert(*number);
-            false
-        }
-        Op::Delete(numbers) => {
-            let gone: Vec<u32> = numbers.intersection(&live).copied().collect();
-            live.retain(|number| !gone.contains(number));
-            gone.len() as i64 > history.batch_size as i64
-        }
-        _ => false,
-    })
+    // Memory is bounded by a page, whatever the window holds.
+    assert!(pages(&events).all(|page| page.len() <= history.batch_size));
+    let saw = |wanted: fn(&Event) -> bool| events.iter().any(wanted);
+    seen.mark(saw(|event| *event == Event::Killed), "killed in a tick");
+    seen.mark(saw(|event| *event == Event::PageFailed), "a failed page");
+    seen.mark(
+        saw(|event| matches!(event, Event::PageUnanswered(_))),
+        "a lost answer",
+    );
+    Ok(seen)
 }
 
 #[test]
@@ -349,46 +386,18 @@ fn every_history_ends_in_a_clean_rebuild() {
         .tests(histories)
         .timeout(Duration::from_secs(300))
         .no_regressions();
-    let report = check(&config, history.with_shrink(shrink), |history: History| {
-        classify(has_a_large_deletion(&history), "a deletion of many batches");
-        let has = |wanted: fn(&Op) -> bool| history.ops.iter().any(wanted);
-        classify(has(|op| matches!(op, Op::CutPower(_))), "a power cut");
-        classify(has(|op| matches!(op, Op::Prune(_))), "a prune");
-        match block_on(run(&history)) {
-            Ok((events, needs_a_new_index)) => {
-                classify(needs_a_new_index, "an index that missed a deletion");
-                // Memory is bounded by a page, whatever the window holds.
-                let largest = events.iter().map(|event| match event {
-                    Event::Page(page) | Event::PageUnanswered(page) => page.len(),
-                    _ => 0,
-                });
-                assert!(largest.max().unwrap_or(0) <= history.batch_size);
-                let saw = |wanted: fn(&Event) -> bool| events.iter().any(wanted);
-                classify(saw(|event| *event == Event::Killed), "killed in a tick");
-                classify(saw(|event| *event == Event::PageFailed), "a failed page");
-                classify(
-                    saw(|event| matches!(event, Event::PageUnanswered(_))),
-                    "a lost answer",
-                );
-                TestResult::Pass
-            }
-            Err(why) => TestResult::fail(why),
-        }
-    });
-    println!("{report}");
-    report.assert_passed();
-    for common in [
-        "a deletion of many batches",
-        "a power cut",
-        "a prune",
+    let report =
+        bitmagnet_campaign::run(&config, history.with_shrink(shrink), |history: History| {
+            block_on(run(&history))
+        });
+    let labels = [
+        "a deletion takes several pages",
+        "a power cut takes back a commit",
+        "deletions are pruned",
         "an index that missed a deletion",
         "killed in a tick",
         "a failed page",
         "a lost answer",
-    ] {
-        assert!(
-            report.labels.contains_key(common),
-            "no history had {common}"
-        );
-    }
+    ];
+    assert_seen(&report, labels.map(|label| (label, 1)));
 }

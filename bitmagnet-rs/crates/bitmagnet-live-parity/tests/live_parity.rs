@@ -10,17 +10,18 @@
 //!
 //! `EPHYRA_TESTS` changes the number of inputs, `EPHYRA_SEED` the inputs.
 
+use bitmagnet_campaign::prelude::gens;
+use bitmagnet_campaign::prelude::*;
+use bitmagnet_campaign::{assert_seen, run, Refusal, Seen};
 use bitmagnet_classifier::{Classifier, ClassifierInput};
 use bitmagnet_live_parity::names::{self, free_text, release_name, Pieces};
 use bitmagnet_live_parity::oracle::{go, Request};
 use bitmagnet_live_parity::torrents::{flags, torrent, Torrent, CONTENT_TYPES};
 use bitmagnet_release::{parse_video_content, ContentType};
-use ephyra::prelude::*;
-use ephyra::{gens, TestResult};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 struct VideoContent {
     ok: bool,
     content_type: Option<String>,
@@ -62,11 +63,26 @@ fn rust_video_content(name: &str, hint: &str, date_valid: bool) -> VideoContent 
     }
 }
 
-fn agree<T: PartialEq + std::fmt::Debug>(text: &str, go: &T, rust: &T) -> TestResult {
-    TestResult::check(
-        go == rust,
-        format!("{text:?}\n  go:   {go:?}\n  rust: {rust:?}"),
-    )
+/// An error names the first part of the answer that differs.
+fn agree<T: PartialEq + std::fmt::Debug + Serialize>(
+    text: &str,
+    go: &T,
+    rust: &T,
+) -> Result<(), Refusal> {
+    if go == rust {
+        return Ok(());
+    }
+    let parts = |answer: &T| serde_json::to_value(answer).expect("an answer");
+    let reason = match (parts(go), parts(rust)) {
+        (Value::Object(go), Value::Object(rust)) => {
+            let mut parts = go.keys().chain(rust.keys());
+            let part = parts.find(|part| go.get(*part) != rust.get(*part));
+            format!("Go and Rust differ in {}", part.expect("a part"))
+        }
+        _ => "Go and Rust differ".to_owned(),
+    };
+    let shown = format!("{text:?}\n  go:   {go:?}\n  rust: {rust:?}");
+    Err(Refusal::new(reason, shown))
 }
 
 /// Fixed inputs, so a run repeats exactly. A disagreement becomes a unit test
@@ -81,17 +97,9 @@ fn config(name: &str) -> Config {
 
 /// Agreement on inputs that never reach the interesting answers shows nothing:
 /// each `label` must have come up in at least one test in a hundred.
-fn assert_agreed(report: &ephyra::Report, labels: &[&str]) {
-    println!("{report}");
-    report.assert_passed();
-    for label in labels {
-        let seen = report.labels.get(*label).copied().unwrap_or_default();
-        assert!(
-            seen * 100 >= report.tests,
-            "{label}: {seen} of {} tests",
-            report.tests
-        );
-    }
+fn assert_agreed(report: &bitmagnet_campaign::prelude::Report, labels: &[&str]) {
+    let one_percent = report.tests.div_ceil(100);
+    assert_seen(report, labels.iter().map(|label| (label, one_percent)));
 }
 
 #[test]
@@ -99,7 +107,7 @@ fn assert_agreed(report: &ephyra::Report, labels: &[&str]) {
 fn video_content() {
     let hints = gens::pick_from(HINTS.iter().map(|h| (*h).to_string()).collect());
     let input = (release_name(), hints, gens::bool());
-    let report = check(
+    let report = run(
         &config("video_content"),
         input,
         |(name, hint, date_valid): (Pieces, String, bool)| {
@@ -111,17 +119,16 @@ fn video_content() {
                 date_valid,
                 ..Request::default()
             });
-            classify(expected.ok, "matched");
-            classify(!expected.episodes.is_empty(), "episodes");
-            classify(expected.year != 0, "year");
-            classify(!expected.languages.is_empty(), "languages");
-            classify(expected.video_codec.is_some(), "codec");
-            classify(expected.release_group.is_some(), "release group");
-            agree(
-                &name,
-                &expected,
-                &rust_video_content(&name, &hint, date_valid),
-            )
+            let rust = rust_video_content(&name, &hint, date_valid);
+            agree(&name, &expected, &rust)?;
+            let mut seen = Seen::nothing();
+            seen.mark(rust.ok, "matched");
+            seen.mark(!rust.episodes.is_empty(), "episodes");
+            seen.mark(rust.year != 0, "year");
+            seen.mark(!rust.languages.is_empty(), "languages");
+            seen.mark(rust.video_codec.is_some(), "codec");
+            seen.mark(rust.release_group.is_some(), "release group");
+            Ok(seen)
         },
     );
     assert_agreed(
@@ -137,23 +144,26 @@ fn video_content() {
     );
 }
 
-fn text_property<T>(name: &str, op: &'static str, rust: impl Fn(&str) -> T + Send + Sync)
+fn text_property<T>(name: &str, op: &'static str, rust: impl Fn(&str) -> T)
 where
-    T: Default + PartialEq + std::fmt::Debug + Sync + serde::de::DeserializeOwned,
+    T: Default + PartialEq + std::fmt::Debug + serde::de::DeserializeOwned + Serialize,
 {
     let empty = T::default();
     let input = gens::one_of(vec![release_name(), free_text(), names::search_query()]);
-    let report = check(&config(name), input, |pieces: Pieces| {
+    let report = run(&config(name), input, |pieces: Pieces| {
         let text = pieces.concat();
         let expected: T = go(&Request {
             op,
             text: &text,
             ..Request::default()
         });
-        classify(expected != empty, "answered");
-        agree(&text, &expected, &rust(&text))
+        let rust = rust(&text);
+        agree(&text, &expected, &rust)?;
+        let mut seen = Seen::nothing();
+        seen.mark(rust != empty, "an answer that is not empty");
+        Ok(seen)
     });
-    assert_agreed(&report, &["answered"]);
+    assert_agreed(&report, &["an answer that is not empty"]);
 }
 
 #[test]
@@ -193,7 +203,7 @@ fn file_extension() {
 #[test]
 #[ignore = "needs BITMAGNET_LIVE_ORACLE"]
 fn title_distance() {
-    let report = check(
+    let report = run(
         &config("title_distance"),
         (free_text(), free_text()),
         |(a, b): (Pieces, Pieces)| {
@@ -204,21 +214,22 @@ fn title_distance() {
                 other: std::slice::from_ref(&b),
                 ..Request::default()
             });
-            agree(
-                &format!("{a} | {b}"),
-                &expected,
-                &bitmagnet_textmatch::compute_distance(&a, &b),
-            )
+            let rust = bitmagnet_textmatch::compute_distance(&a, &b);
+            agree(&format!("{a} | {b}"), &expected, &rust)?;
+            let mut seen = Seen::nothing();
+            seen.mark(rust == 0, "no distance");
+            seen.mark(rust > 0, "some distance");
+            Ok(seen)
         },
     );
-    assert_agreed(&report, &[]);
+    assert_seen(&report, [("no distance", 1), ("some distance", 200)]);
 }
 
 #[test]
 #[ignore = "needs BITMAGNET_LIVE_ORACLE"]
 fn best_title_match() {
     let input = (free_text(), gens::vec(free_text()).len(0..=5), gens::bool());
-    let report = check(
+    let report = run(
         &config("best_title_match"),
         input,
         |(target, items, similar): (Pieces, Vec<Pieces>, bool)| {
@@ -235,10 +246,13 @@ fn best_title_match() {
                 other: &items,
                 ..Request::default()
             });
-            classify(!expected.is_empty(), "matched");
             let rust =
                 bitmagnet_textmatch::find_best_match(&target, &items, |item| vec![item.clone()]);
-            agree(&target, &expected, &rust.into_iter().cloned().collect())
+            let rust: Vec<String> = rust.into_iter().cloned().collect();
+            agree(&target, &expected, &rust)?;
+            let mut seen = Seen::nothing();
+            seen.mark(!rust.is_empty(), "matched");
+            Ok(seen)
         },
     );
     assert_agreed(&report, &["matched"]);
@@ -251,7 +265,7 @@ fn classification() {
     let deleted = CONTENT_TYPES.iter().map(|t| (*t).to_string()).collect();
     let deleted = gens::vec(gens::pick_from(deleted)).len(0..=2);
     let input = (torrent(), gens::bool_with(0.2), deleted);
-    let report = check(
+    let report = run(
         &config("classification"),
         input,
         |(torrent, delete_xxx, deleted): (Torrent, bool, Vec<String>)| {
@@ -263,15 +277,20 @@ fn classification() {
                 torrent: Some(&torrent),
                 ..Request::default()
             });
-            label(expected["outcome"].as_str().unwrap_or_default().to_string());
-            label(format!(
-                "type {}",
-                expected["contentType"].as_str().unwrap_or_default()
-            ));
-            classify(!expected["date"].is_null(), "date");
             let input: ClassifierInput = serde_json::from_value(torrent.clone()).expect("an input");
             let rust = futures::executor::block_on(classifier.run("default", &flags, &input));
-            agree(&torrent.to_string(), &expected, &rust)
+            agree(&torrent.to_string(), &expected, &rust)?;
+            let mut seen = Seen::nothing();
+            seen.mark(true, rust["outcome"].as_str().unwrap_or("no outcome"));
+            let content_type = rust["contentType"].as_str();
+            let content_type = content_type.filter(|name| !name.is_empty());
+            let no_type = || "no type".to_owned();
+            seen.mark(
+                true,
+                content_type.map_or_else(no_type, |name| format!("type {name}")),
+            );
+            seen.mark(!rust["date"].is_null(), "date");
+            Ok(seen)
         },
     );
     let types = CONTENT_TYPES.iter().map(|t| format!("type {t}"));
