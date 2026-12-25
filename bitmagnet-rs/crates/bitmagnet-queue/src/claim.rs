@@ -94,7 +94,10 @@ mod held {
                 Settlement::Unchanged => return Ok(self.claim.rollback().await?),
             };
             statement.execute(&mut *self.claim).await?;
-            ensure_jobs_after_commit(&mut self.claim, children).await?;
+            // Not every worker may call the function for it.
+            if !children.is_empty() {
+                ensure_jobs_after_commit(&mut self.claim, children).await?;
+            }
             Ok(self.claim.commit().await?)
         }
     }

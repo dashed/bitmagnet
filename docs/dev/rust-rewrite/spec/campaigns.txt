@@ -1362,6 +1362,10 @@ harness bitmagnet_queue::backoff::proofs::every_draw_is_below_its_limit         
 harness bitmagnet_queue::backoff::proofs::every_wait_lies_within_its_envelope             2 covers
 harness bitmagnet_queue::backoff::proofs::the_wait_is_the_formula_up_to_the_longest_wait  4 covers
 
+harness bitmagnet_queue::settlement::proofs::a_job_runs_unless_it_is_late_or_miscounted  5 covers
+harness bitmagnet_queue::settlement::proofs::every_retry_leaves_one_run_less             3 covers
+harness bitmagnet_queue::settlement::proofs::the_answer_of_the_handler_settles_the_job   4 covers
+
 # In webui-react.yml.
 [drive-webui]
 
