@@ -355,7 +355,8 @@ def answered(line):
         print(f"{Path(report['spec']).stem}::{report['model']}: no answer for {report['unknown']} "
               f"of {report['obligations']} steps in 10 seconds each, so again with a minute",
               file=sys.stderr)
-        return prove(SPEC / Path(report["spec"]).name, report["model"])
+        # One line, as before. The reports on the other models come after it.
+        return prove(SPEC / Path(report["spec"]).name, report["model"]).strip()
     return line
 
 
