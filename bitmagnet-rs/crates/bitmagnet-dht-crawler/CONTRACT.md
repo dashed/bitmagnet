@@ -507,9 +507,13 @@ is how one sees it.
 
 **`can_save` saves nothing.** It has PostgreSQL write a message to its log that
 nobody reads, `pg_logical_emit_message(true, 'bitmagnet', '')`. That needs no right
-and no table, and its commit waits for the disk like any other. On PostgreSQL 16
-with a slow WAL writer it was on the disk each time, where `pg_current_xact_id()`
-never was.
+and no table. Its commit waits for the disk, also where `synchronous_commit` is off
+for all others. On PostgreSQL 16 with a slow WAL writer it was on the disk each time,
+where `pg_current_xact_id()` never was.
+
+**`Saved` says that PostgreSQL has answered the `COMMIT`.** Whether that is on the
+disk by then is for `synchronous_commit` to say. The crawler leaves that as it is, and
+so does Go's.
 
 **Saving again changes nothing if the plan was saved:** the inserts meet their own
 rows. Go's crawler does the same.
@@ -640,9 +644,8 @@ Within each raw batch, the first occurrence of an info hash wins and unique
 hashes retain first-occurrence order. Deduplication resets at the next batch.
 The worker projects `seeders_bloom.approximated_size()` directly to `seeders`
 and `peers_bloom.approximated_size()` directly to `leechers`. It discards the
-source address and raw filters at this boundary. A completed rejection or
-unknown outcome classifies only the current unique projected batch, is never
-retried, and does not stop later batches.
+source address and raw filters at this boundary. What becomes of one batch makes
+no difference to the batches after it.
 
 Biased shutdown closes and drains the input. Still-queued raw occurrences were
 never dequeued and become `shutdown_queued_dropped`; a locally collected raw
@@ -657,10 +660,10 @@ future cannot establish what a remote backend did.
 batch committed. `OutcomeUnknown` preserves atomic no-proper-subset
 semantics but means none or all eligible effects may have committed, for
 example when a remote `COMMIT` succeeds before its acknowledgement is lost.
-`Ok(())` confirms completion of the whole-batch decision or transaction. A
-writer-owned predicate may still turn an input into a logical no-op, so
-`sources_persisted` counts logical records in confirmed-success calls and never
-claims affected rows. Neither error class is retried.
+`Ok` confirms the transaction, and names the torrents whose sources were left out
+because the database doesn't have them. They count as `sources_without_torrent`, and
+the others as `sources_persisted`. Go counts all of them as persisted. What the stage
+does after an error is said at the torrents above.
 
 At a terminal snapshot, the exact conservation equations are below. Every
 displayed sum uses saturating `u64` addition, matching the counters; equivalently,
@@ -671,20 +674,25 @@ clamped to `u64::MAX`.
 dequeued
   = input_duplicates_dropped
   + sources_persisted
+  + sources_without_torrent
   + writer_rejected_sources
+  + writer_too_slow_sources
   + writer_outcome_unknown_sources
   + shutdown_batch_dropped
   + shutdown_write_abandoned
 
 writer_sources_submitted
   = sources_persisted
+  + sources_without_torrent
   + writer_rejected_sources
+  + writer_too_slow_sources
   + writer_outcome_unknown_sources
   + shutdown_write_abandoned
 
-writer_calls
+writer_calls + writer_halvings
   = writer_successes
   + writer_rejections
+  + writer_too_slow
   + writer_outcomes_unknown
   + shutdown_writer_calls_abandoned
 
@@ -725,36 +733,42 @@ Before `BEGIN`, the adapter rejects duplicate hashes defensively and checks
 both unsigned counts fit PostgreSQL `integer`. It neither creates nor closes
 the pool, retries a call, nor owns an application task.
 
-Every nonempty valid call uses one SQLx transaction. It writes ordered chunks
-of at most `PG_DHT_SOURCE_WRITE_CHUNK_LIMIT = 100` with one dynamic,
-non-persistent statement per chunk and four binds per row: text `dht`, the
-direct 20-byte `bytea` info hash, signed `integer` seeders, and signed `integer`
+Every nonempty valid call is one transaction with one statement, however many
+sources there are. It binds three lists: the info hashes, the seeders and the
 leechers. `published_at` is literal `NULL`, initial `seen_count` is literal
-one, and both timestamps use PostgreSQL `CURRENT_TIMESTAMP`. That clock is
-transaction-stable across every chunk, rather than Go binding one application
-`time.Now()` value; this intentionally changes the clock authority and capture
-instant. Direct `bytea` binding and four binds per row replace Go's hex/decode
-and eight-bind SQL construction while intending the same stored 20 hash bytes
-and bounded model projection.
+one, and both timestamps are PostgreSQL's `CURRENT_TIMESTAMP`, where Go sends its
+own time. Go writes 100 rows with each statement.
 
-The statement inserts only where the parent torrent exists. Conflict target
-`(info_hash, source)` updates `seeders`, `leechers`, `published_at`, and
-`updated_at`, increments the existing `seen_count` by one, and leaves
-`created_at` and `import_id` unchanged. A parent-missing input is an intentional
-logical no-op. The adapter ignores `rows_affected`, so a successful call
-confirms the atomic transaction rather than one affected row per input.
+Conflict target `(info_hash, source)` updates `seeders`, `leechers`,
+`published_at`, and `updated_at`, increments the existing `seen_count` by one, and
+leaves `created_at` and `import_id` unchanged.
 
-The transaction is the same `BoundedTransaction` as for torrents, with the same limit
-and the same two errors: `OutcomeUnknown` if a `COMMIT` was sent and not answered, and
-otherwise `Rejected`. The rows are written in the order of their info hashes, so two
-writers don't deadlock. The adapter doesn't try again, since each time counts
-`seen_count` up, and the next scrape brings the numbers anyway. One transaction prevents a later
-chunk failure from committing Go's earlier proper prefix.
+**A torrent that isn't in the database costs only its own source.** The statement
+locks each torrent (`FOR KEY SHARE`), and returns those whose sources it has
+written. The others are the adapter's answer, and count as `sources_without_torrent`.
+Go looks whether the torrent is there and doesn't lock it. If it's deleted right
+after that, the foreign key fails, and Go loses all sources of the batch.
 
-The adapter tests freeze exact SQL, placeholders, four-bind layout and
-PostgreSQL type selection, the order of the rows, non-persistent dynamic
-statements, 100/100/1 chunking with bind-number reset, duplicate and
-integer-bound validation, public traits, empty closed-pool
+**A scrape and a deletion don't wait for each other.** A deletion locks its torrents,
+and then removes their sources. So a scrape takes all of its torrents before it
+writes the first source, and while it waits for one, it has nothing that a deletion
+could wait for. `ORDER BY` makes PostgreSQL do it in this order: it has to look for
+every torrent before it can sort. Without it, and with a join instead of the lock,
+PostgreSQL may also write the rows in the order of `torrents`, where two scrapes can
+deadlock. The torrents are locked in the order in which the adapter sends them, which
+is that of the info hashes too.
+
+The transaction and its limits are the same as for torrents. After `OutcomeUnknown`
+the sources are not saved again, since each time counts `seen_count` up, and the next
+scrape brings the numbers anyway.
+
+`tests/save_pg/sources.rs` runs the adapter on PostgreSQL, against the deletion of
+the Rust worker (`UnchangedTorrents`) too. Go's worker deletes without `SKIP LOCKED`,
+and in no fixed order, so a deadlock with it stays possible. PostgreSQL ends it, and
+the scrape is tried again.
+
+The adapter's own tests freeze the exact SQL, its three lists, the order of the
+rows, duplicate and integer-bound validation, public traits, empty closed-pool
 short circuit, validation-before-acquire, and typed begin error.
 They use a closed lazy pool and do not execute PostgreSQL.
 They therefore do not prove live codecs, schema or migration compatibility,

@@ -21,6 +21,11 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+# tests/import_parity compares what a line of an import becomes.
+bitmagnet-import-lines = { path = "../bitmagnet-import-lines" }
+bitmagnet-importer = { path = "../bitmagnet-importer" }
+chrono = { version = "0.4", default-features = false, features = ["serde"] }
+hex = { workspace = true }
 # tests/job_parity runs whole jobs: the real worker, over the scenario's TMDB.
 axum = "0.8"
 bitmagnet-blocking = { path = "../bitmagnet-blocking" }

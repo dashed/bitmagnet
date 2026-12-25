@@ -599,12 +599,12 @@ mod tests {
         async fn write_batch(
             &self,
             plan: &DhtTorrentTransactionPlan,
-        ) -> Result<(), DhtBatchWriteError> {
+        ) -> Result<Vec<Id20>, DhtBatchWriteError> {
             let torrents = plan.torrents.iter().map(|torrent| torrent.info_hash);
             self.written.lock().unwrap().push(torrents.collect());
             let source = "no".into();
             Err(match self.writes.next().await {
-                Gives(()) => return Ok(()),
+                Gives(()) => return Ok(vec![]),
                 Fails(why) => DhtBatchWriteError::rejected(why),
                 Busy => DhtBatchWriteError::Busy { source },
                 TooMuch => DhtBatchWriteError::TooMuch { source },

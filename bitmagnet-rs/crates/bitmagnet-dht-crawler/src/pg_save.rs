@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use bitmagnet_db::{save_nothing, BoundedError, BoundedTransaction, CommitError};
 use bitmagnet_queue::{ensure_jobs_statement, QueueJob, QueuePgError};
+use sqlx::postgres::PgRow;
 use sqlx::{PgPool, Postgres, QueryBuilder};
 use tokio::time::{timeout_at, Instant};
 
@@ -133,9 +134,9 @@ impl From<PgSaveError> for DhtBatchWriteError {
 
 /// Inserts some rows of a batch.
 pub(crate) struct Insert {
-    table: &'static str,
-    rows: Range<usize>,
-    query: QueryBuilder<Postgres>,
+    pub(crate) table: &'static str,
+    pub(crate) rows: Range<usize>,
+    pub(crate) query: QueryBuilder<Postgres>,
 }
 
 /// Inserts `rows`, at most so many with one statement.
@@ -180,6 +181,14 @@ impl PgSaver {
         Ok(self.attempt(inserts, jobs).await?)
     }
 
+    /// Saves with one statement, and gives out the rows that it returns once they are saved.
+    pub(crate) async fn save_at_once(
+        &self,
+        insert: Insert,
+    ) -> Result<Vec<PgRow>, DhtBatchWriteError> {
+        Ok(self.attempt_at_once(insert).await?)
+    }
+
     /// Whether PostgreSQL can save anything at the moment.
     pub(crate) async fn can_save(&self) -> bool {
         let saved = save_nothing(&self.pool, Instant::now() + self.limits.answer).await;
@@ -189,12 +198,10 @@ impl PgSaver {
         saved.is_ok()
     }
 
+    /// The transaction, and until when its statements may take.
+    ///
     /// Until the `COMMIT`, an error says that nothing is saved, whether PostgreSQL hears of it or not.
-    async fn attempt(
-        &self,
-        inserts: impl Iterator<Item = Insert> + Send,
-        jobs: &[QueueJob],
-    ) -> Result<(), PgSaveError> {
+    async fn begin(&self) -> Result<(BoundedTransaction, Instant), PgSaveError> {
         let PgSaveLimits { work, lock, answer } = self.limits;
         // One `answer` is for the connection, and one for the last statement.
         let begun_until = Instant::now() + answer;
@@ -206,11 +213,20 @@ impl PgSaver {
                 .await
         };
         let begun = timeout_at(begun_until, begun).await;
-        let mut transaction = begun
+        let transaction = begun
             .unwrap_or(Err(BoundedError::TimedOut))
             .map_err(PgSaveError::Begin)?;
+        Ok((transaction, (Instant::now() + work).min(until - answer)))
+    }
+
+    async fn attempt(
+        &self,
+        inserts: impl Iterator<Item = Insert> + Send,
+        jobs: &[QueueJob],
+    ) -> Result<(), PgSaveError> {
         // PostgreSQL has a limit for each statement, and none for all of them.
-        let work_until = (Instant::now() + work).min(until - answer);
+        let (mut transaction, work_until) = self.begin().await?;
+        let work = self.limits.work;
         let in_time = || match Instant::now() < work_until {
             true => Ok(()),
             false => Err(PgSaveError::TooLong(work)),
@@ -231,6 +247,24 @@ impl PgSaver {
         in_time()?;
         let jobs = ensure_jobs_statement(jobs).map_err(PgSaveError::InvalidJob)?;
         transaction = transaction.execute(jobs).await.map_err(PgSaveError::Jobs)?;
+        Ok(transaction.commit().await?)
+    }
+
+    async fn attempt_at_once(&self, insert: Insert) -> Result<Vec<PgRow>, PgSaveError> {
+        let Insert {
+            table,
+            rows,
+            mut query,
+        } = insert;
+        let (transaction, _) = self.begin().await?;
+        let transaction = transaction
+            .fetch_all(query.build().persistent(false))
+            .await
+            .map_err(|source| PgSaveError::Insert {
+                table,
+                rows,
+                source,
+            })?;
         Ok(transaction.commit().await?)
     }
 }

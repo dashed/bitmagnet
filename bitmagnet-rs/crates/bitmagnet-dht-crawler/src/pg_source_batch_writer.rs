@@ -1,35 +1,37 @@
 //! PostgreSQL adapter for atomic DHT source-batch persistence.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use async_trait::async_trait;
 use bitmagnet_db::PgPool;
 use bitmagnet_dht::Id20;
-use sqlx::{Postgres, QueryBuilder};
+use sqlx::{Postgres, QueryBuilder, Row as _};
 
 use crate::batch_write::{DhtBatchWriteError, DhtBatchWriter};
-use crate::pg_save::{inserts, PgSaveLimits, PgSaver};
+use crate::pg_save::{Insert, PgSaveLimits, PgSaver};
 use crate::DhtSourceWrite;
 
-/// Maximum number of source rows emitted by one dynamic SQL statement.
-pub(crate) const PG_DHT_SOURCE_WRITE_CHUNK_LIMIT: usize = 100;
-
-const DHT_SOURCE: &str = "dht";
+const TABLE: &str = "torrents_torrent_sources";
+// The three lists follow: the info hashes, the seeders and the leechers.
 const UPSERT_PREFIX: &str = "\
 INSERT INTO torrents_torrent_sources \
 (source, info_hash, seeders, leechers, published_at, seen_count, created_at, updated_at) \
-SELECT incoming.source, incoming.info_hash, incoming.seeders, incoming.leechers, \
+SELECT 'dht', incoming.info_hash, incoming.seeders, incoming.leechers, \
 NULL, 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP \
-FROM (";
+FROM unnest(";
+// `FOR KEY SHARE` locks each torrent against a deletion, and waits for one that has begun. `ORDER BY` has
+// PostgreSQL look for all of them before it writes the first row, and then write in this order.
 const UPSERT_SUFFIX: &str = "\
-) AS incoming(source, info_hash, seeders, leechers) \
-WHERE EXISTS (SELECT 1 FROM torrents WHERE torrents.info_hash = incoming.info_hash) \
+) AS incoming(info_hash, seeders, leechers) \
+WHERE EXISTS (SELECT FROM torrents WHERE torrents.info_hash = incoming.info_hash FOR KEY SHARE) \
+ORDER BY incoming.info_hash \
 ON CONFLICT (info_hash, source) DO UPDATE SET \
 seeders = EXCLUDED.seeders, \
 leechers = EXCLUDED.leechers, \
 published_at = EXCLUDED.published_at, \
 updated_at = EXCLUDED.updated_at, \
-seen_count = torrents_torrent_sources.seen_count + 1";
+seen_count = torrents_torrent_sources.seen_count + 1 \
+RETURNING info_hash";
 
 /// Why a batch is refused before PostgreSQL is asked.
 #[derive(Debug, thiserror::Error)]
@@ -55,11 +57,14 @@ pub(crate) enum PgDhtSourceBatchWriterError {
 /// Saves each batch in one transaction of PostgreSQL.
 ///
 /// - What PostgreSQL would refuse in the batch itself is an error before the transaction begins.
-/// - A torrent that is not in the database is left out, and that is no error.
+/// - A torrent that is not in the database is left out, also one that is deleted meanwhile. The answer
+///   names it, and the others are saved.
+/// - All torrents are locked before the first row is written. So a save that waits for a deletion has
+///   nothing yet that the deletion could wait for, and what is saved belongs to a torrent.
 /// - Each call is one try, with the limits of [`PgSaveLimits`]. A batch that is saved twice counts each of
 ///   its torrents as seen twice.
-/// - The rows are written in the order of their info hashes. So two writers with the same torrents wait
-///   for each other and don't deadlock.
+/// - The torrents are locked and the rows are written in the order of the info hashes. So two writers with
+///   the same torrents wait for each other and don't deadlock.
 /// - They get the time of PostgreSQL, where Go sends its own.
 ///
 /// Go: `runPersistSources` in `internal/dhtcrawler/persist.go`.
@@ -86,18 +91,25 @@ impl PgDhtSourceBatchWriter {
 
 #[async_trait]
 impl DhtBatchWriter<Vec<DhtSourceWrite>> for PgDhtSourceBatchWriter {
-    async fn write_batch(&self, sources: &Vec<DhtSourceWrite>) -> Result<(), DhtBatchWriteError> {
+    async fn write_batch(
+        &self,
+        sources: &Vec<DhtSourceWrite>,
+    ) -> Result<Vec<Id20>, DhtBatchWriteError> {
         if sources.is_empty() {
-            return Ok(());
+            return Ok(vec![]);
         }
         let prepared = prepare_sources(sources).map_err(DhtBatchWriteError::rejected)?;
-        let inserts = inserts(
-            "torrents_torrent_sources",
-            &prepared,
-            PG_DHT_SOURCE_WRITE_CHUNK_LIMIT,
-            build_upsert_query,
-        );
-        self.saver.save(inserts, &[]).await
+        let insert = Insert {
+            table: TABLE,
+            rows: 0..prepared.len(),
+            query: build_upsert_query(&prepared),
+        };
+        let saved = self.saver.save_at_once(insert).await?;
+        let saved: HashSet<&[u8]> = saved.iter().map(|row| row.get("info_hash")).collect();
+        let torrents = prepared.iter().map(|source| source.info_hash);
+        Ok(torrents
+            .filter(|torrent| !saved.contains(torrent.as_bytes().as_slice()))
+            .collect())
     }
 
     async fn can_save(&self) -> bool {
@@ -150,15 +162,15 @@ fn prepare_sources(
 }
 
 fn build_upsert_query(sources: &[PreparedSource]) -> QueryBuilder<Postgres> {
-    debug_assert!(!sources.is_empty());
-    debug_assert!(sources.len() <= PG_DHT_SOURCE_WRITE_CHUNK_LIMIT);
+    let of = |number: fn(&PreparedSource) -> i32| sources.iter().map(number).collect::<Vec<_>>();
+    let torrents: Vec<_> = sources
+        .iter()
+        .map(|one| one.info_hash.as_bytes().to_vec())
+        .collect();
     let mut query = QueryBuilder::<Postgres>::new(UPSERT_PREFIX);
-    query.push_values(sources, |mut row, source| {
-        row.push_bind(DHT_SOURCE)
-            .push_bind(source.info_hash.as_bytes().as_slice())
-            .push_bind(source.seeders)
-            .push_bind(source.leechers);
-    });
+    query.push_bind(torrents).push("::bytea[], ");
+    query.push_bind(of(|one| one.seeders)).push("::integer[], ");
+    query.push_bind(of(|one| one.leechers)).push("::integer[]");
     query.push(UPSERT_SUFFIX);
     query
 }
@@ -220,7 +232,7 @@ mod tests {
     }
 
     #[test]
-    fn prepared_order_sql_shape_argument_count_and_dynamic_statement_policy_are_exact() {
+    fn the_statement_is_exact_and_gets_its_rows_in_order() {
         let prepared = prepare_sources(&[source(2), source(1)]).unwrap();
         assert_eq!(
             prepared,
@@ -238,46 +250,21 @@ mod tests {
             ]
         );
         let (sql, arguments, persistent) = inspect_query(&prepared);
-        assert_eq!(arguments, 8);
+        // However many rows there are.
+        assert_eq!(arguments, 3);
         assert!(!persistent);
-        assert_eq!(<&str as Type<Postgres>>::type_info().name(), "TEXT");
-        assert_eq!(<&[u8] as Type<Postgres>>::type_info().name(), "BYTEA");
-        assert_eq!(<i32 as Type<Postgres>>::type_info().name(), "INT4");
+        assert_eq!(
+            <Vec<Vec<u8>> as Type<Postgres>>::type_info().name(),
+            "BYTEA[]"
+        );
+        assert_eq!(<Vec<i32> as Type<Postgres>>::type_info().name(), "INT4[]");
         assert_eq!(
             sql,
-            "INSERT INTO torrents_torrent_sources (source, info_hash, seeders, leechers, published_at, seen_count, created_at, updated_at) SELECT incoming.source, incoming.info_hash, incoming.seeders, incoming.leechers, NULL, 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP FROM (VALUES ($1, $2, $3, $4), ($5, $6, $7, $8)) AS incoming(source, info_hash, seeders, leechers) WHERE EXISTS (SELECT 1 FROM torrents WHERE torrents.info_hash = incoming.info_hash) ON CONFLICT (info_hash, source) DO UPDATE SET seeders = EXCLUDED.seeders, leechers = EXCLUDED.leechers, published_at = EXCLUDED.published_at, updated_at = EXCLUDED.updated_at, seen_count = torrents_torrent_sources.seen_count + 1"
+            "INSERT INTO torrents_torrent_sources (source, info_hash, seeders, leechers, published_at, seen_count, created_at, updated_at) SELECT 'dht', incoming.info_hash, incoming.seeders, incoming.leechers, NULL, 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP FROM unnest($1::bytea[], $2::integer[], $3::integer[]) AS incoming(info_hash, seeders, leechers) WHERE EXISTS (SELECT FROM torrents WHERE torrents.info_hash = incoming.info_hash FOR KEY SHARE) ORDER BY incoming.info_hash ON CONFLICT (info_hash, source) DO UPDATE SET seeders = EXCLUDED.seeders, leechers = EXCLUDED.leechers, published_at = EXCLUDED.published_at, updated_at = EXCLUDED.updated_at, seen_count = torrents_torrent_sources.seen_count + 1 RETURNING info_hash"
         );
-        assert_eq!(DHT_SOURCE, "dht");
-        assert!(!sql.contains("RETURNING"));
         let updates = sql.split_once("DO UPDATE SET").unwrap().1;
         assert!(!updates.contains("created_at ="));
         assert!(!updates.contains("import_id"));
-    }
-
-    #[test]
-    fn chunk_boundaries_never_exceed_one_hundred_and_reset_bind_numbers() {
-        assert_eq!(PG_DHT_SOURCE_WRITE_CHUNK_LIMIT, 100);
-        let prepared = prepare_sources(&(0..201).map(source).collect::<Vec<_>>()).unwrap();
-        assert_eq!(
-            prepared
-                .chunks(PG_DHT_SOURCE_WRITE_CHUNK_LIMIT)
-                .map(<[PreparedSource]>::len)
-                .collect::<Vec<_>>(),
-            [100, 100, 1]
-        );
-        for (chunk, expected_arguments) in prepared
-            .chunks(PG_DHT_SOURCE_WRITE_CHUNK_LIMIT)
-            .zip([400, 400, 4])
-        {
-            let (sql, arguments, persistent) = inspect_query(chunk);
-            assert_eq!(arguments, expected_arguments);
-            assert!(sql.contains(&format!("${expected_arguments}")));
-            assert!(!sql.contains(&format!("${}", expected_arguments + 1)));
-            assert!(!persistent);
-        }
-        assert_eq!(prepared[99].info_hash, id(99));
-        assert_eq!(prepared[100].info_hash, id(100));
-        assert_eq!(prepared[200].info_hash, id(200));
     }
 
     #[test]

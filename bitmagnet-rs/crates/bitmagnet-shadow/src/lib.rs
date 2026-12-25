@@ -109,7 +109,7 @@ impl PairSpec {
 /// The sort the SERVER will actually apply (mirrors
 /// `bitmagnet-filesearch::query::{Sort::from_proto, Sort::default}`): no sort
 /// → size DESC; unknown field names fall back to size keeping the flag.
-pub fn resolved_sort(spec: &PairSpec) -> (SortField, bool) {
+pub(crate) fn resolved_sort(spec: &PairSpec) -> (SortField, bool) {
     match spec.sort_field.as_deref() {
         None => (SortField::Size, true),
         Some("path") => (SortField::Path, spec.sort_desc),
@@ -119,7 +119,7 @@ pub fn resolved_sort(spec: &PairSpec) -> (SortField, bool) {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SortField {
+pub(crate) enum SortField {
     Size,
     Path,
     InfoHash,

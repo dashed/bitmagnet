@@ -73,7 +73,12 @@ caught_by = [
 name = "the torrents of a batch that is not saved are scraped"
 file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
 edits = [
-  { old = "            if end == End::Saved {\n", new = "            if end != End::Halved {\n" },
+  { old = "                End::Rejected => &mut counts.rejected,\n", new = """
+                End::Rejected => {
+                    on_saved(held, &Saved(torrents.iter().copied().collect()));
+                    &mut counts.rejected
+                }
+""" },
 ]
 caught_by = [
   { program = "crate", test = "persist_torrent_worker::tests::whatever_becomes_of_a_batch_each_request_is_counted_once", message = "failed: refused" },
@@ -96,11 +101,7 @@ edits = [
   { old = "            let end = self.save(", new = """
             self.lock().saved.add(torrents.len());
             let end = self.save(""" },
-  { old = "                tally.add(torrents.len());\n", new = """
-                if end != End::Saved {
-                    tally.add(torrents.len());
-                }
-""" },
+  { old = "                    counts.saved.add(saved.len());\n", new = "" },
 ]
 caught_by = [
   { program = "crate", test = "persist_torrent_worker::tests::whatever_becomes_of_a_batch_each_request_is_counted_once", message = "failed: refused" },
@@ -161,9 +162,9 @@ caught_by = [
 name = "the database is asked before the try, and not after it"
 file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
 edits = [
-  { old = "            let Err(error) = held.act(", new = """
+  { old = "            let error = match held.act(", new = """
             let can_save = Self::wait(held, maybe_saved, writer.can_save()).await;
-            let Err(error) = held.act(""" },
+            let error = match held.act(""" },
   { old = "_ if !Self::wait(held, maybe_saved, writer.can_save()).await => true,", new = "_ if !can_save => true," },
 ]
 caught_by = [
@@ -315,7 +316,7 @@ caught_by = [
 name = "a batch is said to wait after it is saved"
 file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
 edits = [
-  { old = "                counts.not_saving_since = None;\n", new = "" },
+  { old = "            counts.not_saving_since = None;\n", new = "" },
 ]
 caught_by = [
   { program = "crate", test = "persist_torrent_worker::tests::what_follows_from_an_error_depends_on_what_it_says_about_the_batch", message = "failed: a busy database gets the same batch again" },
@@ -387,7 +388,11 @@ caught_by = [
 name = "the answer to the COMMIT is thrown away"
 file = "crates/bitmagnet-dht-crawler/src/pg_save.rs"
 edits = [
-  { old = "        Ok(transaction.commit().await?)\n", new = """
+  { old = """
+.map_err(PgSaveError::Jobs)?;
+        Ok(transaction.commit().await?)
+""", new = """
+.map_err(PgSaveError::Jobs)?;
         let _ = transaction.commit().await;
         Ok(())
 """ },
@@ -400,7 +405,11 @@ caught_by = [
 name = "a batch is rolled back and counts as saved"
 file = "crates/bitmagnet-dht-crawler/src/pg_save.rs"
 edits = [
-  { old = "        Ok(transaction.commit().await?)\n", new = """
+  { old = """
+.map_err(PgSaveError::Jobs)?;
+        Ok(transaction.commit().await?)
+""", new = """
+.map_err(PgSaveError::Jobs)?;
         drop(transaction);
         Ok(())
 """ },
@@ -519,7 +528,17 @@ edits = [
   { old = "SELECT pg_logical_emit_message(true, 'bitmagnet', '')", new = "SELECT pg_current_xact_id()" },
 ]
 caught_by = [
-  { program = "bounded_pg", test = "nothing_is_saved_only_if_something_could_be", message = 'assertion failed: on_disk.expect("a position") >= written.expect("a position")' },
+  { program = "bounded_pg", test = "nothing_is_saved_only_if_something_could_be", message = "is on the disk, and" },
+]
+
+[[bugs]]
+name = "the question waits for the disk only if the server is told to"
+file = "crates/bitmagnet-db/src/bounded.rs"
+edits = [
+  { old = "SET LOCAL synchronous_commit = on; ", new = "" },
+]
+caught_by = [
+  { program = "bounded_pg", test = "nothing_is_saved_only_if_something_could_be", message = "is on the disk, and" },
 ]
 
 # The jobs that read the torrents of a batch.

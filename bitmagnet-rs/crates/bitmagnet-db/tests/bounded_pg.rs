@@ -33,7 +33,9 @@ impl Table {
     async fn new(name: &'static str) -> Self {
         let dsn = std::env::var("BITMAGNET_POSTGRES_DSN").expect("set BITMAGNET_POSTGRES_DSN");
         let options: PgConnectOptions = dsn.parse().expect("a DSN");
-        let (proxy, proxied) = Proxy::start(options.clone().application_name(name)).await;
+        // Whoever needs the disk has to ask for it, whatever the server of the tests is told.
+        let without_disk = options.clone().options([("synchronous_commit", "off")]);
+        let (proxy, proxied) = Proxy::start(without_disk.application_name(name)).await;
         let connect = |options| {
             PgPoolOptions::new()
                 .max_connections(1)
@@ -355,7 +357,11 @@ async fn nothing_is_saved_only_if_something_could_be() {
             .await
             .expect("PostgreSQL works");
         let on_disk = lsn("SELECT (pg_current_wal_flush_lsn() - '0/0'::pg_lsn)::bigint").await;
-        assert!(on_disk.expect("a position") >= written.expect("a position"));
+        let (on_disk, written) = (on_disk.expect("a position"), written.expect("a position"));
+        assert!(
+            on_disk >= written,
+            "{number}: {on_disk} is on the disk, and {written} was written"
+        );
     }
 
     // PostgreSQL doesn't answer, and later it does.

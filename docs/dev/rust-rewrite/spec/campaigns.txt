@@ -55,6 +55,17 @@ model expired_jobs::driven_with_an_old_go                                 ok
 model expired_jobs::driven_with_an_old_rust                               ok
 model expired_jobs::driven_with_failures_only                             ok in only 25 states
 
+model health::a_task_that_goes_on                       ok
+model health::bug_a_check_has_no_limit                  invariant State::a_fault_is_called_down
+model health::bug_a_failed_check_changes_nothing        invariant State::a_fault_is_called_down
+model health::bug_a_silent_server_is_left_out           step_property State::a_silent_server_is_named
+model health::bug_one_server_after_the_other_as_before  invariant State::an_answer_comes_in_time
+model health::bug_up_before_the_first_check             invariant State::up_was_seen_lately
+model health::bug_up_for_ever_as_before                 invariant State::up_was_seen_lately
+model health::driven                                    ok
+model health::driven_without_an_end                     ok
+model health::health                                    ok
+
 model queue_cleanup::cleanup                                              ok
 model queue_cleanup::cleanup_of_two_asks                                  ok
 model queue_cleanup::every_overdue_job_goes                               ok
@@ -101,6 +112,25 @@ model ensure_job::bug_all_before_a_copy_run_at_once                       invari
 model ensure_job::bug_no_lock_on_the_job_that_waits                       invariant State::every_change_is_read
 model ensure_job::bug_the_own_job_is_not_marked_first                     invariant State::every_change_is_read
 model ensure_job::bug_no_fixed_order                                      invariant State::no_deadlock
+
+model metadata_admission::metadata_admission                              ok
+model metadata_admission::metadata_admission_and_its_end                  ok
+model metadata_admission::bug_refuses_everything                          invariant State::what_comes_gets_what_it_deserves
+model metadata_admission::bug_overlooks_a_short_name                      invariant State::only_what_keeps_all_rules_is_saved
+model metadata_admission::bug_overlooks_a_wrong_text                      invariant State::only_what_keeps_all_rules_is_saved
+model metadata_admission::bug_overlooks_the_other_hash                    invariant State::only_what_keeps_all_rules_is_saved
+model metadata_admission::bug_overlooks_the_other_hash_and_blocks         invariant State::a_block_is_only_for_what_we_do_not_want
+model metadata_admission::bug_refuses_what_is_just_allowed                invariant State::what_comes_gets_what_it_deserves
+model metadata_admission::bug_blocks_what_cant_be_saved                   invariant State::a_block_is_only_for_what_we_do_not_want
+model metadata_admission::bug_blocks_what_it_cant_read                    invariant State::a_block_is_only_for_what_we_do_not_want
+model metadata_admission::bug_loses_a_torrent_over_our_mistake            property State::a_good_torrent_is_saved_at_last
+model metadata_admission::bug_blocks_for_a_peer                           invariant State::a_block_is_only_for_what_we_do_not_want
+model metadata_admission::bug_wants_before_it_can_save                    invariant State::a_block_is_only_for_what_we_do_not_want
+model metadata_admission::bug_blocks_nothing                              invariant State::what_comes_gets_what_it_deserves
+model metadata_admission::bug_blocks_nothing_for_ever                     property State::what_we_do_not_want_is_blocked_at_last
+model metadata_admission::bug_asks_the_next_peer_after_a_refusal          invariant State::nobody_is_asked_for_the_same_again
+model metadata_admission::bug_gives_up_after_one_peer                     invariant State::a_failed_peer_is_not_the_end
+model metadata_admission::bug_counts_a_refusal_as_a_failed_peer           invariant State::each_end_has_its_name
 
 model crawler_save::crawler_save                                         ok
 model crawler_save::a_batch_that_keeps_failing                           ok
@@ -1078,6 +1108,8 @@ test bounded_pg::a_commit_that_is_answered_with_unknown_is_unknown              
 test bounded_pg::without_a_commit_nothing_is_written                                  ok
 test bounded_pg::a_commit_without_an_answer_is_unknown                                ok
 test bounded_pg::a_client_that_falls_silent_does_not_keep_its_locks                   ok
+test bounded_pg::too_much_work_is_told_from_a_lock_and_from_silence                   ok
+test bounded_pg::nothing_is_saved_only_if_something_could_be                          ok
 
 # reader_pg is bitmagnet-db's, and has nothing to do with the module `reader` above.
 test reader_pg::after_the_limit_the_query_is_gone                                     ok
@@ -1130,6 +1162,8 @@ test importer.test::TestARolledBackSourceIsCreatedAgain                         
 test importer.test::TestADeadlockIsNoLostGroup                                        ok
 test importer.test::TestAGroupThatMeetsAnActiveJob                                    ok
 test importer.test::TestGeneratedImports                                              ok
+test importer.test::TestLiveImportAnswers                                             ok
+test importer.test::TestLiveImport                                                    skipped
 test importer.test::TestSpockDrive                                                    skipped
 
 test httpserver.test::TestImport                                                      ok
@@ -1229,15 +1263,23 @@ driver search_route::bug_never_trusts_again                       works  diverge
 driver search_route::bug_hides_the_fallback                       works  diverges
 driver search_route::bug_hides_lost_facets                        works  diverges
 
+# spock test, with the real health check, PostgreSQL and two other servers.
+driver health::the_real_health_check                    works  ok in 60 runs
+driver health::the_real_health_check_without_an_end     works  ok in 60 runs
+
 # spock test, with the real changes of the web app and the real worker.
 driver user_changes::as_before            works  ok in 30 runs
 driver user_changes::a_purge_waits        works  refused_enabled at State::commit
 driver user_changes::a_server_classifies  works  diverges at State::commit in contents
 
 # Ephyra, with the JSON API beside Go's GraphQL server.
-generated search_parity   passed 500 tests
-generated torrent_parity  passed 300 tests
+generated queue_jobs_parity  passed 300 tests
+generated search_parity      passed 500 tests
+generated torrent_parity     passed 300 tests
 test go_parity::both_find_the_same_torrents  ok
+test go_parity::health::it_passes_on_what_go_says  ok
+test go_parity::jobs::a_job_that_is_kept_for_days_hides_no_other  ok
+test go_parity::jobs::both_list_the_same_jobs  ok
 test go_parity::reads::both_know_the_same_about_a_torrent  ok
 test go_parity::lists::many_large_lists_at_once_do_not_fill_the_memory  ok
 test go_parity::lists::rows_have_the_limit_in_bytes_as_well  ok
@@ -1263,6 +1305,7 @@ generated file_extension       passed 20000 tests
 generated title_distance       passed 20000 tests
 generated best_title_match     passed 20000 tests
 generated classification       passed 20000 tests
+generated import_line          passed 20000 tests
 
 [lean]
 
@@ -1358,6 +1401,12 @@ proof bitmagnet_batch_plan.page_becomes_one_plan                     Classical.c
 proof bitmagnet_batch_plan.page_is_taken_iff                         Classical.choice, Quot.sound, propext
 proof bitmagnet_batch_plan.the_first_different_byte_decides          Classical.choice, Quot.sound, propext
 
+proof Bitmagnet.Import.every_text_has_one_cut                    Quot.sound, propext
+proof bitmagnet_import_lines.a_line_comes_out_with_its_newline   Classical.choice, Quot.sound, propext
+proof bitmagnet_import_lines.no_more_is_held_than_the_limit      Classical.choice, Quot.sound, propext
+proof bitmagnet_import_lines.the_lines_are_those_of_the_text     Classical.choice, Quot.sound, propext
+proof bitmagnet_import_lines.where_a_piece_ends_does_not_matter  Classical.choice, Quot.sound, propext
+
 proof bitmagnet_metadata_exchange.a_peer_that_has_the_metadata_is_heard        Classical.choice, Quot.sound, propext
 proof bitmagnet_metadata_exchange.an_offer_begins_with_nothing                 Classical.choice, Quot.sound, propext
 proof bitmagnet_metadata_exchange.every_exchange                               Classical.choice, Quot.sound, propext
@@ -1367,6 +1416,12 @@ proof bitmagnet_metadata_exchange.metadata_is_for_the_hash_that_was_asked_for  C
 proof bitmagnet_metadata_exchange.metadata_is_the_pieces_in_order              Classical.choice, Quot.sound, propext
 proof bitmagnet_metadata_exchange.never_more_than_the_metadata                 Classical.choice, Quot.sound, propext
 proof bitmagnet_metadata_exchange.we_greet_as_the_protocol_says                Classical.choice, Quot.sound, propext
+
+proof bitmagnet_metadata_rules.a_blocked_hash_breaks_one_of_the_three_rules   Classical.choice, Quot.sound, propext
+proof bitmagnet_metadata_rules.asks_another_iff                               Classical.choice, Quot.sound, propext
+proof bitmagnet_metadata_rules.blocked_iff                                    Classical.choice, Quot.sound, propext
+proof bitmagnet_metadata_rules.every_metadata_ends_as_it_should               Classical.choice, Quot.sound, propext
+proof bitmagnet_metadata_rules.saved_iff                                      Classical.choice, Quot.sound, propext
 
 proof bitmagnet_routing_tree.admission_rule               Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.all_is_every_member          Classical.choice, Quot.sound, propext
@@ -1541,6 +1596,20 @@ harness bitmagnet_dht::transaction::table::proofs::an_answer_ends_only_the_wait_
 harness bitmagnet_dht::transaction::table::proofs::the_count_is_that_of_the_open_queries                                          2 covers
 harness bitmagnet_dht::transaction::table::proofs::the_id_rests_after_a_query_that_was_sent_and_is_free_after_another             2 covers
 
+harness bitmagnet_dht_crawler::course::proofs::a_course_begins_in_a_possible_state_and_has_told_nothing             1 covers
+harness bitmagnet_dht_crawler::course::proofs::a_course_goes_only_forward                                           2 covers
+harness bitmagnet_dht_crawler::course::proofs::a_stop_begins_once_with_the_first_thing_that_ends_the_crawler        2 covers
+harness bitmagnet_dht_crawler::course::proofs::each_order_is_given_once                                             5 covers
+harness bitmagnet_dht_crawler::course::proofs::it_is_over_exactly_when_everything_has_ended                         2 covers
+harness bitmagnet_dht_crawler::course::proofs::it_is_ready_exactly_while_all_parts_have_started_and_none_has_ended  1 covers
+harness bitmagnet_dht_crawler::course::proofs::it_knows_what_has_happened                                           3 covers
+harness bitmagnet_dht_crawler::course::proofs::nothing_is_dropped_without_a_reason                                  2 covers
+harness bitmagnet_dht_crawler::course::proofs::the_first_queue_is_closed_exactly_when_the_maintenance_has_ended     1 covers
+harness bitmagnet_dht_crawler::course::proofs::the_network_is_told_to_end_exactly_after_all_parts_have              1 covers
+harness bitmagnet_dht_crawler::course::proofs::what_is_said_twice_changes_nothing                                   1 covers
+harness bitmagnet_dht_crawler::course::proofs::whatever_happens_leads_to_a_possible_state                           2 covers
+harness bitmagnet_dht_crawler::course::proofs::whatever_still_runs_has_been_told_to_end                             3 covers
+
 harness bitmagnet_metainfo::proofs::metadata_is_parsed_exactly_if_it_has_the_hash_that_was_asked_for  3 covers, finds_nothing for parse, any_sha1 for sha1, any_sha256 for sha256
 
 harness bitmagnet_metainfo::verified::proofs::metadata_is_taken_exactly_if_it_has_the_hash_that_was_asked_for  3 covers, any_sha1 for sha1, any_sha256 for sha256
@@ -1563,6 +1632,10 @@ harness bitmagnet_queue::cleanup::sweep::proofs::a_sweep_got_through_if_and_only
 harness bitmagnet_queue::cleanup::sweep::proofs::an_answer_is_taken_as_it_is_unless_it_contradicts_itself                        2 covers
 harness bitmagnet_queue::cleanup::sweep::proofs::the_most_overdue_job_is_that_of_all_batches_of_this_sweep_and_of_no_other       2 covers
 harness bitmagnet_queue::cleanup::sweep::proofs::the_next_batch_follows_at_once_only_if_this_one_was_full_and_deleted_something  2 covers
+
+harness bitmagnet_queue::settlement::proofs::a_job_runs_unless_it_is_late_or_miscounted  5 covers
+harness bitmagnet_queue::settlement::proofs::every_retry_leaves_one_run_less             3 covers
+harness bitmagnet_queue::settlement::proofs::the_answer_of_the_handler_settles_the_job   4 covers
 
 # In webui-react-client.yml.
 [drive-webui]

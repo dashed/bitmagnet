@@ -149,9 +149,12 @@ impl DhtBatchWriter<DhtTorrentTransactionPlan> for PgDhtTorrentBatchWriter {
     async fn write_batch(
         &self,
         plan: &DhtTorrentTransactionPlan,
-    ) -> Result<(), DhtBatchWriteError> {
+    ) -> Result<Vec<Id20>, DhtBatchWriteError> {
         let prepared = prepare_plan(plan).map_err(DhtBatchWriteError::rejected)?;
-        self.saver.save(prepared.inserts(), &plan.queue_jobs).await
+        let jobs = &plan.queue_jobs;
+        self.saver.save(prepared.inserts(), jobs).await?;
+        // It brings each torrent along.
+        Ok(vec![])
     }
 
     async fn can_save(&self) -> bool {
