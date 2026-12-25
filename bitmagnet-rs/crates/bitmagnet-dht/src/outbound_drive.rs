@@ -10,7 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{self, BufRead as _, Write as _};
-use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, UdpSocket};
+use std::net::{Ipv4Addr, Ipv6Addr, UdpSocket};
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
@@ -32,10 +32,14 @@ const BUG: &str = "SPOCK_DRIVE_DHT_ADDRESSES";
 const PLACES: [&str; 5] = ["Public", "Here", "HereInLong", "NoPort", "OnlyIpv6"];
 const NODES: [&str; 2] = ["n", "m"];
 
+/// It stays open for a whole run, and is asked whether somebody has connected.
+#[expect(clippy::disallowed_types, reason = "the address stays taken")]
+type Connections = std::net::TcpListener;
+
 /// Hears each packet and each connection that comes to one address of this machine.
 struct Listener {
     packets: UdpSocket,
-    connections: TcpListener,
+    connections: Connections,
 }
 
 impl Listener {
@@ -43,7 +47,7 @@ impl Listener {
         // Another program may have the same port for the other protocol, so this can take a few tries.
         for _ in 0..100 {
             let packets = UdpSocket::bind((ip, 0)).unwrap();
-            if let Ok(connections) = TcpListener::bind(packets.local_addr().unwrap()) {
+            if let Ok(connections) = Connections::bind(packets.local_addr().unwrap()) {
                 packets.set_nonblocking(true).unwrap();
                 connections.set_nonblocking(true).unwrap();
                 return Self {

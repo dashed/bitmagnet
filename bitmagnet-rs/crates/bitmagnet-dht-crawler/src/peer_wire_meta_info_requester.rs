@@ -699,6 +699,7 @@ mod tests {
     /// This machine stands for all addresses that nobody on the public network has.
     #[tokio::test]
     async fn no_connection_goes_to_an_address_that_is_not_public() {
+        #[expect(clippy::disallowed_types, reason = "the address stays taken")]
         let here = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         here.set_nonblocking(true).unwrap();
         let requester = DhtPeerWireMetaInfoRequester::new(peer_id(0x20));
