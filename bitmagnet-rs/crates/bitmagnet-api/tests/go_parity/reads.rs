@@ -16,7 +16,7 @@ use ephyra::TestResult;
 use serde_json::{json, Map, Value};
 
 use crate::library::{hash, library, page, suggest, Library, Page, Suggest};
-use crate::{differences, Differences, Sides};
+use crate::{differences, reached, Differences, Sides};
 
 /// What the React app selects, and the `id`.
 const DETAIL: &str = "query($input: TorrentContentSearchQueryInput!) {
@@ -454,13 +454,5 @@ fn both_know_the_same_about_a_torrent() {
     });
     println!("{report}");
     report.assert_passed();
-    let mut too_few = Vec::new();
-    for (label, at_least) in AT_LEAST {
-        let seen = report.labels.get(*label).copied().unwrap_or_default();
-        println!("{seen:5} {label}, of at least {at_least}");
-        if seen < *at_least {
-            too_few.push(label);
-        }
-    }
-    assert!(too_few.is_empty(), "too few with {too_few:?}");
+    reached(&report, AT_LEAST);
 }
