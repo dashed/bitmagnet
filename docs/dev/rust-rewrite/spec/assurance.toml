@@ -328,12 +328,32 @@ change = "All stages use the module, so none can miss the stop. What is left is 
 technique = "Types, as in crawler-stages."
 accept = "A stage can't be started without the stop and its clock."
 priority = "P1"
-needs = ["crawler-stages"]
+needs = ["crawler-stages", "crawler-order"]
 target = 4
 [guarantee.only_in]
 # A sender that keeps its place in a queue holds up a stage that ends. No input of a stage gives one out: these
 # are the routes of the maintenance, and the way back to it.
 'OwnedPermit|mpsc::Permit' = ["bitmagnet-dht/src/dht_discovered_node_scheduler.rs", "bitmagnet-dht/src/dht_discovery.rs"]
+
+[[guarantee]]
+id = "crawler-order"
+part = "DHT crawler"
+promise = "The crawler is ready only while all its parts run. What ends it first starts the one clock of its stop, nothing is closed while a part may need it, and whatever still runs has been told to end"
+owner = ["bitmagnet-rs/crates/bitmagnet-dht-crawler/src/course.rs"]
+spec = ["docs/dev/rust-rewrite/spec/crawler_stages.spock"]
+programs = ["bitmagnet-dht-crawler-app"]
+levels = [1, 2, 3, 5]
+evidence = ["model crawler_stages::*", "driver crawler_stages::*", "harness bitmagnet_dht_crawler::course::proofs::*"]
+controls = "20 bugs planted in the decisions, one at a time, in CI: `kani_controls.py bitmagnet-dht-crawler`. Those of the wiring are in the registry: `planted/crawler-stages.toml`."
+state = "The decisions are a machine without tokio. It hears what has happened and answers with orders, and the supervisor has one loop that carries them out. The proofs are about every state that the machine can be in, so they hold for a history of any length and in any order."
+bounds = "None for the decisions. The supervisor around them is driven with 60 histories for each setup, a paused clock and one stop for each."
+bypasses = "The proofs believe what the supervisor says has happened. That it says so, and that an order does what its name says, is only driven and tested. The order of the stages comes from their queues: each ends once the one before has let go of its queue, see `crawler-stages`."
+missing = "Nothing for the decisions. Whether what was at work counts as saved, lost or unsure when the time is up belongs to the books of the stages."
+change = "Done: one machine, and one loop in place of three."
+technique = "Kani, with an invariant that each step keeps."
+accept = "A queue that is closed early, a second clock and a part that nobody told to end are each refused by a proof, and in the real supervisor by a test."
+priority = "P0"
+target = 5
 
 [[guarantee]]
 id = "maintenance-end"
@@ -949,3 +969,25 @@ accept = "A server that always sends an empty feed is refused, and so is the old
 priority = "P1"
 target = 3
 needs = ["[#37](https://github.com/dashed/bitmagnet/issues/37)", "[#90](https://github.com/dashed/bitmagnet/pull/90)"]
+
+# ---- Web app ----
+
+[[guarantee]]
+id = "webui-answers"
+part = "Web app"
+promise = "A page never shows an old answer as if it were the one to its question, and never waits forever"
+owner = ["webui-react/src/api/client.ts", "webui-react/src/api/questions.ts", "webui-react/src/api/hooks.ts"]
+spec = ["docs/dev/rust-rewrite/spec/webui_question.spock"]
+programs = ["webui-react"]
+levels = [1, 2, 3]
+state = "One client asks for all pages, over GraphQL or JSON. It gives up what nobody waits for, has the time limit, and asks again after a change."
+evidence = ["model webui_question::*", "driver webui_question::*"]
+bypasses = "A page that asks by itself. ESLint refuses `fetch`, React Query and the generated types outside `src/api`, and `src/api/bypass.test.ts` tries each of these. Someone could still switch the rule off for a line."
+bounds = "One page, 3 questions and 5 requests in the model. 100 histories of 40 steps for the real client, with its GraphQL side. What an answer says is not in here."
+missing = "Two pages with the same question at once. A change that ends in an error, although the server has made it."
+change = "None."
+technique = "None beyond this."
+accept = "It holds now, for one page."
+priority = "P2"
+target = 3
+needs = ["[#41](https://github.com/dashed/bitmagnet/issues/41)"]

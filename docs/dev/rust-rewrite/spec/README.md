@@ -47,6 +47,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `crawler_stages.spock` | Does each hash get through the stages of the crawler, or leave for a reason that is counted, also at a stop? | Yes, also if the stop takes too long. See [below](#the-stages-of-the-crawler) |
 | `stage_ledger.spock` | Do the numbers of one stage add up after every step, whatever its limit and however many hashes it takes? | Yes. Proven for every size, but for what is [below](#the-books-of-one-stage) |
 | `program_frame.spock` | Does a program hear every signal, close things in order, and end within its limit whatever its work, a client or a closer does? | Yes, for the two DHT programs and the JSON API. See [below](#how-a-program-starts-runs-and-ends) |
+| `webui_question.spock` | Does a page of the web app ever show an old answer as if it were the one to its question, or wait forever, whatever the server and the person do? | No. **Before #41 it could, after a change.** See [below](#what-the-web-app-asks) |
 
 ## What is established, and what isn't
 
@@ -176,6 +177,8 @@ in `late_because`. For the broken models in `campaigns.txt`, CI only shows which
 | How a torrent search picks its backend | `bitmagnet-service`, `bitmagnet-search-serve`, `bitmagnet-search-query` | `search_route.spock` | `drive-search.sh`, `bitmagnet-service/src/search_drive` | `campaigns.py drivers` |
 | What a user changes, beside a worker | the changes in `bitmagnet-graphql`, `bitmagnet-processor`, `bitmagnet-queue`, `bitmagnet-blocking` | `user_changes.spock` | `drive-changes.sh`, `bitmagnet-graphql/tests/changes_drive/` | `campaigns.py drivers`, and a step that looks for the evidence |
 | What a torrent search finds, over JSON and in Go | `bitmagnet-api`, `bitmagnet-service`, `bitmagnet-search-query`, `internal/gql` | `bitmagnet-api/tests/go_parity/` | `go_parity/main.rs`, which starts both servers | `cargo test --test go_parity` |
+| What the web app asks, and what it shows meanwhile | `webui-react/src/api` | `webui_question.spock` | `drive-webui-question.sh`, `webui-react/src/test/drive.tsx` | `campaigns.py drivers`, in the job `drive-webui` of `webui-react.yml` |
+| What the web app makes of the answers, over GraphQL and over JSON | `webui-react/src/api/graphql.ts` and `json.ts`, beside both servers | the requests of the app's own client, in `webui-react/src/test/recorded/requests.json` | `go_parity/recorded.rs`, which compares the answers of both servers with `answers.json`, and `sameAnswers.test.ts`, which reads them | `cargo test --test go_parity`, and `pnpm test` |
 | The files of the Parquet store | `bitmagnet-parquet`, `bitmagnet-common/src/on_disk.rs` | `parquet_publish.spock`, `parquet_fold.spock`, histories in `publish_pg/` | `drive-parquet-publish.sh`, `publish_drive.rs`, `publish_pg/`, `merge_memory.rs` | `campaigns.py drivers`, `cargo test --test publish_pg`, and `--test merge_memory` in the job `docker-filesearch` |
 | Who owns the queue | none: design only | `queue_ownership.spock` | none | `campaigns.py models` |
 
@@ -1629,6 +1632,39 @@ all of it once more; exactly five; and one reply and one refusal that fail besid
 spock test docs/dev/rust-rewrite/spec/dht_loop.spock     # needs no database
 ```
 
+## What the web app asks
+
+A person types faster than a server answers. So a page of the web app (`webui-react`) can have a question,
+the answer to the one before, and a request that nobody waits for any more. `webui_question.spock` is the
+model of one page and its requests. A step is something that happens to it: the page asks another question,
+an answer, an error or nothing comes, somebody changes a torrent, the page closes. These hold in all of the
+120,828 states of `question`, with 3 questions and 5 requests:
+
+- The page waits for one request at most, and only for one about its question.
+- Unless it says that it is busy or has an error, it shows the answer to its own question, and one that the
+  server gave to a request from after the last change.
+- A late answer changes nothing. One that the page waits for is shown.
+- Each question ends, also if the server never answers (`every_question_ends`, with 2 questions and 4
+  requests).
+
+`before_a_change_keeps_the_old_request` is what the app did until #41: if it had no answer yet when
+somebody changed something, the request from before the change was good enough. React Query does that by
+itself.
+
+The `test` blocks run the real code, `useQuestion`, `useChange` and the client in `webui-react/src/api`,
+with the real React Query and React, in a page without a browser (`webui-react/src/test/drive.tsx`). The
+server behind `fetch` and the time are the driver's. It reads the state from the page, from what the server
+got and from what React Query remembers. The broken versions are edits in the real source, which
+`webui-react/scripts/drive.mjs` makes while it loads, but for `bug_the_last_answer_wins`: that is a page
+that asks by itself.
+
+Not in here: two pages that ask the same, the pages themselves, and what an answer says.
+
+```sh
+(cd webui-react && pnpm install)
+spock test docs/dev/rust-rewrite/spec/webui_question.spock     # needs no database and no Rust
+```
+
 ## The open queries of the DHT
 
 A query to another node gets an ID of two bytes, and the answer brings it back. `TransactionRegistry` has the
@@ -1872,7 +1908,7 @@ The line of a harness in `campaigns.txt` ends with the number of its covers and 
 reach. Without one, an assumption that nothing satisfies would make every assertion hold. So these fail the job,
 whatever the list says: a harness without a cover, a cover that is not reached, an assertion of a harness that is not
 reached, and a run without one of Kani's checks. The list has names and not statements, so a proof can get weaker under
-its old name. For that there are the planted bugs: `kani_controls.py` changes the code in 131 places, one at a time, and
+its old name. For that there are the planted bugs: `kani_controls.py` changes the code in 151 places, one at a time, and
 names for each the proof and the check in it that has to fail. A proof that runs out of time or memory has not refused
 anything. CI runs them again if a proof or the code that it is about changes. It divides the modules with harnesses among
 several jobs, and a module that none of them names fails them. The planted bugs are divided too, and
@@ -1961,6 +1997,27 @@ Of the messages themselves, this much is proven, with any content in strings of 
   text.
 
 Messages with other keys or in another order are not proven yet.
+
+### The start and the stop of the crawler
+
+`course.rs` in `bitmagnet-dht-crawler`, for every history of what can happen, in any order and of any length:
+
+- It is ready if and only if all seven parts have started and nothing has ended it. It goes only forward: once it ends,
+  it is never ready again, and once it has ended, it stays so.
+- The first thing that ends it, from outside or inside, begins the stop. That starts the clock, ends the search and tells
+  the maintenance to end, once. Whatever comes later changes neither the reason nor the clock.
+- The first queue is closed exactly when the maintenance has ended, and the network is told to end exactly when all parts
+  have.
+- The stages are told to drop what they have only if the time is up, or if one of them has ended too early or badly. The
+  maintenance is dropped only if the time is up.
+- Whatever still runs has been told all that it needs to end. It is over exactly when everything has ended.
+
+A proof begins with any state that keeps an invariant. Two more say that the machine begins in such a state, and that
+each step leads to one. So nothing here has a bound.
+
+What this rests on: the supervisor says what has happened, and does what it is told. That is one loop in
+`pipeline_supervisor.rs`, and the driver of `crawler_stages.spock` and the tests there are about it. Time is not in the
+proofs. That a part ends once it was told to is a promise of its own, see `crawler-stop` in `assurance.md`.
 
 ### The wait before a job runs again
 
