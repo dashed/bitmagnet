@@ -295,6 +295,13 @@ fn how_fast_the_crawlers_are_with_a_few_new_names_at_once() {
     compare(10, 3);
 }
 
+/// It needs the same.
+#[test]
+#[ignore = "requires a network namespace, BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL and BITMAGNET_GO_PROGRAM"]
+fn how_fast_the_crawlers_are_with_one_new_name_at_once() {
+    compare(1, 1);
+}
+
 /// The most that an answer has. It needs the same.
 #[test]
 #[ignore = "requires a network namespace, BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL and BITMAGNET_GO_PROGRAM"]
