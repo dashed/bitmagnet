@@ -16,9 +16,11 @@ use tantivy::columnar::Column;
 use tantivy::{i64_to_u64, u64_to_i64};
 use tantivy::{DocAddress, DocId, Order, Score, SegmentOrdinal, SegmentReader};
 
-/// Scores that round to the same number of these are equal. Tantivy adds up the parts of a score in
-/// an order that depends on the segment, so the same text can get another last bit in another one.
-const SCORE_STEPS: Score = 64.0;
+/// How many of the last bits of a score don't count, of 23. Tantivy adds up the parts of a score in an
+/// order that depends on the segment, so the same text can get another last bit in another one. What
+/// is left tells scores apart that differ by a thousandth. A step of one size for all would not do: if
+/// nearly every torrent has the word, all scores are close to 0.
+const LOOSE_BITS: u32 = 13;
 
 /// What the best candidates have most of.
 #[derive(Clone, Copy)]
@@ -151,8 +153,8 @@ impl BestOfSegment {
     /// the other fields.
     fn first(&self, doc: DocId, score: Score) -> Option<u64> {
         let first = match &self.first {
-            // Scores are not negative, and a cast of a larger one stops at the largest number.
-            First::Score => (score * SCORE_STEPS).round() as u64,
+            // The bits of numbers that are not negative are in the order of the numbers.
+            First::Score => u64::from((score.to_bits() + (1 << (LOOSE_BITS - 1))) >> LOOSE_BITS),
             First::U64(field, order) => turn(field.first(doc).unwrap_or_default(), *order),
             First::I64(field, order) => turn(time(field, doc), *order),
         };
@@ -277,13 +279,14 @@ mod tests {
         }
     }
 
-    /// Tantivy's own collector fetched 100 in both cases.
+    /// Tantivy's own collector fetched 100 in both cases. All 4,000 have the word, so all scores are
+    /// close to 0 here, and those with more words are worse nevertheless.
     #[test]
     fn only_torrents_that_are_equal_in_everything_cost_more() {
         let (usual, worst) = (work(false), work(true));
         println!("usual: {usual:?}, worst: {worst:?}");
         assert_eq!((usual.matches, usual.fetched), (4_000, 100));
-        assert!(usual.looked_at < 2_500, "{usual:?}");
+        assert!(usual.looked_at < 3_000, "{usual:?}");
         assert_eq!((worst.matches, worst.fetched), (4_000, 2_000));
     }
 }

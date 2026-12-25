@@ -742,7 +742,7 @@ Equal candidates of the path index keep their order when it writes a torrent aga
 - **Specification:** `docs/dev/rust-rewrite/spec/path_pages.spock`
 - **Evidence:** `model path_pages::*`, `driver path_pages::*`, `test follow_pg::cases::a_torrent_that_is_written_again_keeps_its_place_in_the_path_index`
 - **Controls:** in the same campaigns
-- **Bounds:** Four torrents with one text. Scores are rounded to 1/64, and two of the same text can still lie on both sides of a step. Relevance changes as the index grows. See [the README](spec/README.md#pages-of-the-path-index).
+- **Bounds:** Four torrents with one text. Scores are rounded to about a thousandth, and two of the same text can still lie on both sides of a step. Relevance changes as the index grows. See [the README](spec/README.md#pages-of-the-path-index).
 - **Missing:** The order for every set of documents, sizes and limits.
 - **Architecture:** Which documents are kept is decided by a function that knows no Tantivy.
 - **Way to L5:** Kani or Aeneas on that function.

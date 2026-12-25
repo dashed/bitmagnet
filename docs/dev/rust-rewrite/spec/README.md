@@ -1182,8 +1182,9 @@ Four limits remain:
   by offset.
 - Relevance counts how often a word is in the whole index. Torrents that fit nearly equally well can
   change places as it grows.
-- Scores are rounded to 1/64 before they are compared, because the same text can get another last bit
-  in another file. Two such scores can still lie on both sides of a rounding step.
+- Scores that differ by less than about a thousandth count as equal, because the same text can get
+  another last bit in another file. They are rounded for that, and two such scores can still lie on both
+  sides of a step.
 - A search fetches as many stored documents as before, plus those that are equal to its last candidate in
   time and size too. If very many are, it reads all their info hashes. A unit test in `best.rs` counts both.
 

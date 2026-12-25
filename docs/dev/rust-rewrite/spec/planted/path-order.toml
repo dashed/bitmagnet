@@ -4,6 +4,9 @@
 [programs.pathsearch_order]
 cargo = "-p bitmagnet-search --test pathsearch_order"
 
+[programs.best]
+cargo = "-p bitmagnet-search --lib"
+
 [programs.path_pages]
 spec = "path_pages"
 
@@ -48,10 +51,20 @@ caught_by = [
 name = "scores are compared to the last bit"
 file = "crates/bitmagnet-search/src/pathsearch/best.rs"
 edits = [
-  { old = "First::Score => (score * SCORE_STEPS).round() as u64,", new = "First::Score => u64::from(score.to_bits())," },
+  { old = "u64::from((score.to_bits() + (1 << (LOOSE_BITS - 1))) >> LOOSE_BITS)", new = "u64::from(score.to_bits())" },
 ]
 caught_by = [
   { program = "pathsearch_order", test = "the_same_text_is_equal_in_every_segment", message = "segments " },
+]
+
+[[bugs]]
+name = "scores are rounded to steps of one size"
+file = "crates/bitmagnet-search/src/pathsearch/best.rs"
+edits = [
+  { old = "u64::from((score.to_bits() + (1 << (LOOSE_BITS - 1))) >> LOOSE_BITS)", new = "(score * 64.0).round() as u64" },
+]
+caught_by = [
+  { program = "best", test = "pathsearch::best::tests::only_torrents_that_are_equal_in_everything_cost_more", message = "looked_at: 4000, fetched: 100" },
 ]
 
 # A torrent that is written again comes to the front.
