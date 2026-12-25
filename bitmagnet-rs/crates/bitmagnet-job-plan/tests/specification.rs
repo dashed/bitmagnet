@@ -4,6 +4,7 @@
 //! `bitmagnet-proofs/JobPlan` say the same for jobs of any size.
 
 use std::collections::BTreeSet;
+use std::fmt::{Debug, Display, Formatter, Result};
 
 use bitmagnet_job_plan::{
     Child, Consumer, Fate, Hash, Job, Plan, Refusal, Seen, Stop, Verdict, Why, Workflow,
@@ -19,10 +20,13 @@ const SEEN: [Seen; 6] = [
     Seen::Failed,
 ];
 
-/// They differ in the last byte, in the first one, and in both.
+/// In no job.
+const STRANGER: usize = 3;
+
+/// They differ in the last byte, in the first one, or in both.
 fn hash(torrent: usize) -> Hash {
     let mut hash = [0; 20];
-    [hash[0], hash[19]] = [[0, 1], [1, 0], [1, 1]][torrent];
+    [hash[0], hash[19]] = [[0, 1], [1, 0], [1, 1], [0, 0]][torrent];
     hash
 }
 
@@ -37,6 +41,15 @@ fn lists<T: Copy>(of: &[T], longest: usize) -> Vec<Vec<T>> {
         all.extend(last.iter().cloned());
     }
     all
+}
+
+/// The names of a job, and what was said about it. Only a failure writes it out.
+struct What<'a, T>(&'a [Hash], T);
+
+impl<T: Debug> Display for What<'_, T> {
+    fn fmt(&self, to: &mut Formatter<'_>) -> Result {
+        write!(to, "{:?} with {:?}", self.0, self.1)
+    }
 }
 
 struct Case {
@@ -62,16 +75,14 @@ impl Case {
         Job::new(&self.named, PRIORITY, "options")
     }
 
-    /// Those of the torrents for which `is` holds of their answer.
-    fn those<T: Copy>(&self, answers: &[T], without: T, is: impl Fn(T) -> bool) -> Vec<Hash> {
-        (self.torrents.iter().enumerate())
-            .filter(|(at, _)| is(answers.get(*at).copied().unwrap_or(without)))
-            .map(|(_, hash)| *hash)
+    fn those(&self, are: impl Fn(&Hash) -> bool) -> Vec<Hash> {
+        (self.torrents.iter().copied())
+            .filter(|torrent| are(torrent))
             .collect()
     }
 
     /// What is true of every plan, however it came about.
-    fn check(&self, plan: &Plan<&'static str>, what: &str) {
+    fn check(&self, plan: &Plan<&'static str>, what: &impl Display) {
         assert_eq!(*plan.options(), "options", "{what}: the options");
         assert_eq!(plan.fates().len(), self.named.len(), "{what}: the fates");
         let children = children(plan);
@@ -129,17 +140,24 @@ fn each_torrent_is_there_once_and_in_order() {
     }
 }
 
-/// Also with too few answers, and with too many.
+/// Also if nothing is said about a torrent, or something twice. Then the first counts.
 #[test]
 fn what_was_seen_decides_after_a_write() {
-    let answers = lists(&SEEN, 4);
+    let entries: Vec<(Hash, Seen)> = (0..3)
+        .flat_map(|torrent| SEEN.map(|seen| (hash(torrent), seen)))
+        .collect();
+    let answers = lists(&entries, 3);
     let mut reached = BTreeSet::new();
     for case in cases() {
         for seen in &answers {
-            let what = format!("{:?} with {seen:?}", case.named);
+            let what = What(&case.named, seen);
             let plan = case.job().after_write(seen);
             case.check(&plan, &what);
-            let those = |is: Seen| case.those(seen, Seen::Failed, |seen| seen == is);
+            let of = |torrent: &Hash| {
+                let said = seen.iter().find(|(about, _)| about == torrent);
+                said.map_or(Seen::Failed, |(_, seen)| *seen)
+            };
+            let those = |is: Seen| case.those(|torrent| of(torrent) == is);
             let failed = [those(Seen::Missing), those(Seen::Failed)].concat();
             let changed = those(Seen::Changed);
             if !failed.is_empty() && failed.len() == case.torrents.len() {
@@ -155,8 +173,7 @@ fn what_was_seen_decides_after_a_write() {
             assert_eq!(shown(children(&plan)), expected, "{what}: the children");
             reached.insert(["done", "one child", "two children"][expected.len()]);
             for (name, fate) in case.named.iter().zip(plan.fates()) {
-                let at = case.torrents.iter().position(|one| one == name);
-                let seen = at.and_then(|at| seen.get(at)).unwrap_or(&Seen::Failed);
+                let seen = of(name);
                 let is_true = match seen {
                     Seen::Saved => matches!(fate, Fate::Saved),
                     Seen::Deleted => matches!(fate, Fate::Deleted),
@@ -166,6 +183,11 @@ fn what_was_seen_decides_after_a_write() {
                 assert!(is_true, "{what}: {name:?} was {seen:?} and is {fate:?}");
             }
         }
+        // What is said about a torrent of another job changes nothing.
+        let stranger = [(hash(STRANGER), Seen::Changed)];
+        let plan = case.job().after_write(&stranger);
+        case.check(&plan, &What(&case.named, stranger));
+        assert!(children(&plan).is_empty(), "{:?}", case.named);
     }
     assert_eq!(reached.len(), 4, "{reached:?}");
 }
@@ -174,7 +196,7 @@ fn what_was_seen_decides_after_a_write() {
 fn a_job_of_which_nothing_was_written_stays() {
     for case in cases() {
         for consumer in [Consumer::Sole, Consumer::Shared] {
-            let what = format!("{:?} for {consumer:?}", case.named);
+            let what = What(&case.named, consumer);
             for stop in [Stop::Transient, Stop::Unknown] {
                 let plan = case.job().stopped(stop, consumer);
                 case.check(&plan, &what);
@@ -192,10 +214,10 @@ fn a_job_of_which_nothing_was_written_stays() {
 #[test]
 fn another_kind_of_worker_may_do_what_this_one_refuses() {
     for case in cases() {
-        let flags = vec![true; case.torrents.len()];
-        for refusal in [Refusal::Payload, Refusal::Unnamed, Refusal::Torrents(flags)] {
+        let all = case.torrents.clone();
+        for refusal in [Refusal::Payload, Refusal::Unnamed, Refusal::Torrents(all)] {
             let plan = (case.job()).stopped(Stop::Refused(refusal), Consumer::Shared);
-            let what = format!("{:?} for a shared queue", case.named);
+            let what = What(&case.named, "another kind of worker");
             case.check(&plan, &what);
             let is_left = matches!(plan.verdict(), Verdict::Leave);
             assert!(is_left, "{what}: it is not left");
@@ -205,7 +227,7 @@ fn another_kind_of_worker_may_do_what_this_one_refuses() {
 
 #[test]
 fn a_job_is_split_until_the_refused_torrent_is_alone() {
-    let answers = lists(&[true, false], 4);
+    let answers = lists(&[0, 1, 2, STRANGER].map(hash), 3);
     let mut reached = BTreeSet::new();
     for case in cases() {
         let refusals = (answers.iter())
@@ -217,11 +239,11 @@ fn a_job_is_split_until_the_refused_torrent_is_alone() {
                 Refusal::Unnamed => (false, vec![]),
                 Refusal::Torrents(refused) => (false, refused.clone()),
             };
-            let what = format!("{:?} without {refused:?}, {is_payload}", case.named);
+            let what = What(&case.named, (is_payload, &refused));
             let plan = case.job().stopped(Stop::Refused(refusal), Consumer::Sole);
             case.check(&plan, &what);
-            let apart = case.those(&refused, false, |refused| refused);
-            let rest = case.those(&refused, false, |refused| !refused);
+            let apart = case.those(|torrent| refused.contains(torrent));
+            let rest = case.those(|torrent| !refused.contains(torrent));
             let alone = case.torrents.iter().map(|one| (Why::Single, vec![*one]));
             let expected = if is_payload {
                 vec![]
@@ -258,8 +280,8 @@ fn a_child_runs_as_its_reason_says() {
     let job = || Job::new(&named, PRIORITY, ());
     let refused = |refusal| job().stopped(Stop::Refused(refusal), Consumer::Sole);
     let plans = [
-        job().after_write(&[Seen::Failed, Seen::Changed, Seen::Saved]),
-        refused(Refusal::Torrents(vec![true, false, false])),
+        job().after_write(&[(hash(1), Seen::Changed), (hash(2), Seen::Saved)]),
+        refused(Refusal::Torrents(vec![hash(0)])),
         refused(Refusal::Unnamed),
     ];
     let mut met = Vec::new();

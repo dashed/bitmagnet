@@ -59,8 +59,8 @@ pub enum Stop {
 pub enum Refusal {
     /// The job itself, whatever torrents it has.
     Payload,
-    /// These torrents: one answer for each of [`Job::torrents`].
-    Torrents(Vec<bool>),
+    /// These torrents.
+    Torrents(Vec<Hash>),
     /// One of the torrents, or all of them together. Nobody knows which.
     Unnamed,
 }
@@ -170,13 +170,14 @@ impl<O> Job<O> {
         &self.torrents
     }
 
-    /// What follows once the worker has written what it could. `seen` has an answer for each of
-    /// [`Self::torrents`]. One without an answer has failed.
+    /// What follows once the worker has written what it could, and `seen` is what it saw. A torrent
+    /// that isn't in it has failed: what nobody says anything about is not done. If one is in it
+    /// twice, the first counts.
     ///
     /// If all have failed, the job runs again. Otherwise it is done, with a job for those that
     /// failed and one for those that had changed.
     #[must_use]
-    pub fn after_write(self, seen: &[Seen]) -> Plan<O> {
+    pub fn after_write(self, seen: &[(Hash, Seen)]) -> Plan<O> {
         let failed = self.pick(seen, Seen::Missing, Vec::new());
         let failed = self.pick(seen, Seen::Failed, failed);
         if self.are_all(&failed) {
@@ -189,7 +190,7 @@ impl<O> Job<O> {
         let mut fates = Vec::new();
         let mut index = 0;
         while index < self.names.len() {
-            fates.push(fate(answer(seen, self.names[index]), place));
+            fates.push(fate(answer(seen, &self.torrents[self.names[index]]), place));
             index += 1;
         }
         self.done(children, fates)
@@ -221,7 +222,7 @@ impl<O> Job<O> {
     }
 
     /// The refused torrents apart from the others.
-    fn without(self, refused: &[bool]) -> Plan<O> {
+    fn without(self, refused: &[Hash]) -> Plan<O> {
         let apart = self.pick_refused(refused, true);
         if apart.is_empty() {
             // Then nobody has said which one it is.
@@ -236,7 +237,8 @@ impl<O> Job<O> {
         let mut fates = Vec::new();
         let mut index = 0;
         while index < self.names.len() {
-            fates.push(fate_beside_refused(is_refused(refused, self.names[index])));
+            let torrent = &self.torrents[self.names[index]];
+            fates.push(fate_beside_refused(is_refused(refused, torrent)));
             index += 1;
         }
         self.done(children, fates)
@@ -303,10 +305,10 @@ impl<O> Job<O> {
     }
 
     /// `list`, and after that the torrents with this answer.
-    fn pick(&self, seen: &[Seen], what: Seen, mut list: Vec<Hash>) -> Vec<Hash> {
+    fn pick(&self, seen: &[(Hash, Seen)], what: Seen, mut list: Vec<Hash>) -> Vec<Hash> {
         let mut torrent = 0;
         while torrent < self.torrents.len() {
-            if answer(seen, torrent) == what {
+            if answer(seen, &self.torrents[torrent]) == what {
                 list.push(self.torrents[torrent]);
             }
             torrent += 1;
@@ -315,11 +317,11 @@ impl<O> Job<O> {
     }
 
     /// The torrents that are refused, or those that are not.
-    fn pick_refused(&self, refused: &[bool], what: bool) -> Vec<Hash> {
+    fn pick_refused(&self, refused: &[Hash], what: bool) -> Vec<Hash> {
         let mut list = Vec::new();
         let mut torrent = 0;
         while torrent < self.torrents.len() {
-            if is_refused(refused, torrent) == what {
+            if is_refused(refused, &self.torrents[torrent]) == what {
                 list.push(self.torrents[torrent]);
             }
             torrent += 1;
@@ -389,7 +391,7 @@ impl Child {
     }
 }
 
-/// Where `hash` is, or the number of torrents if it isn't one of them.
+/// Where `hash` is first, or the number of these if it isn't one of them.
 fn find(torrents: &[Hash], hash: &Hash) -> usize {
     let mut torrent = 0;
     while torrent < torrents.len() {
@@ -440,14 +442,18 @@ fn alone(torrent: Hash) -> Vec<Hash> {
     alone
 }
 
-fn answer(seen: &[Seen], torrent: usize) -> Seen {
-    if torrent < seen.len() {
-        seen[torrent]
-    } else {
-        Seen::Failed
+/// What was seen of this torrent.
+fn answer(seen: &[(Hash, Seen)], torrent: &Hash) -> Seen {
+    let mut index = 0;
+    while index < seen.len() {
+        if is_same(&seen[index].0, torrent) {
+            return seen[index].1;
+        }
+        index += 1;
     }
+    Seen::Failed
 }
 
-fn is_refused(refused: &[bool], torrent: usize) -> bool {
-    torrent < refused.len() && refused[torrent]
+fn is_refused(refused: &[Hash], torrent: &Hash) -> bool {
+    find(refused, torrent) < refused.len()
 }

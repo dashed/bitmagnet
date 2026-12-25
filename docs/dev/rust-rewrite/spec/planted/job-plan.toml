@@ -58,7 +58,7 @@ caught_by = [
 name = "a torrent about which the worker says nothing counts as saved"
 file = "crates/bitmagnet-job-plan/src/lib.rs"
 edits = [
-  { old = "        Seen::Failed\n    }", new = "        Seen::Saved\n    }" },
+  { old = "    }\n    Seen::Failed\n}", new = "    }\n    Seen::Saved\n}" },
 ]
 caught_by = [
   { program = "specification", test = "what_was_seen_decides_after_a_write", message = "it does not run again" },
