@@ -642,7 +642,7 @@ fn the_start(
 
 /// The work of `Work::http_only`, and what this sees of its beginning and its end.
 fn the_clients(shared: Shared) -> Work {
-    let work = Work::http_only(router(shared.clone()));
+    let work = Work::http_only(router(shared.clone()), Duration::ZERO);
     let begin = work.begin;
     Work {
         begin: Box::new(|stop| {

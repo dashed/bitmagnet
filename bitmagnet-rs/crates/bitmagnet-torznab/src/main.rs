@@ -3,16 +3,15 @@
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use anyhow::Context;
+use anyhow::{Context as _, Result};
 use axum::extract::Request;
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::Router;
 use bitmagnet_common::go::parse_go_duration;
-use bitmagnet_common::metrics::{
-    maybe_spawn_metrics_server, register_histogram, register_int_counter,
-};
+use bitmagnet_common::metrics::{register_histogram, register_int_counter};
 use bitmagnet_db::DbConfig;
+use bitmagnet_program::{run, Ended, Program, Start, StopLimit, Work};
 use bitmagnet_torznab::{admit_pg, pg_router, Config};
 use clap::Parser;
 use prometheus::{Histogram, IntCounter};
@@ -27,7 +26,7 @@ use tracing::info;
 struct Args {
     /// Address on which the Torznab HTTP server listens.
     #[arg(long, env = "LISTEN_ADDR", default_value = "0.0.0.0:3336")]
-    listen_addr: String,
+    listen_addr: SocketAddr,
 
     /// Goose migration version the database must have applied.
     #[arg(
@@ -37,7 +36,8 @@ struct Args {
     )]
     expected_goose_version: i64,
 
-    /// How long a search may take, up to an hour. After it, the client gets an error.
+    /// How long a search may take, up to an hour. After it, the client gets an error. A stop takes up
+    /// to seven seconds more, and a pod's grace period another two.
     #[arg(
         long,
         env = "SEARCH_TIME_LIMIT",
@@ -73,40 +73,45 @@ impl TorznabMetrics {
     }
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    bitmagnet_common::init_tracing();
-    let args = Args::parse();
-    let addr = args
-        .listen_addr
-        .parse::<SocketAddr>()
-        .with_context(|| format!("invalid listen address {:?}", args.listen_addr))?;
+/// PostgreSQL has to answer in this time.
+const START_WITHIN: Duration = Duration::from_secs(30);
+/// For what a request takes beside its search, which is to read it and to write the feed.
+const BESIDE_A_SEARCH: Duration = Duration::from_secs(1);
 
-    let pool = bitmagnet_db::connect(&DbConfig::from_compatible_env()?).await?;
+fn main() -> Ended {
+    let args = Args::parse();
+    bitmagnet_common::init_tracing();
+    let request_limit = args.search_time_limit + BESIDE_A_SEARCH;
+    let program = Program {
+        name: "bitmagnet-torznab",
+        http: args.listen_addr,
+        start_within: START_WITHIN,
+        stop: StopLimit::for_requests_within(request_limit),
+    };
+    run(program, async |start| {
+        let feeds = answer(&args, start).await?;
+        Ok(Work::http_only(feeds, request_limit))
+    })
+}
+
+/// Connects to a PostgreSQL that has the right schema, and answers requests for feeds from it.
+async fn answer(args: &Args, start: &mut Start) -> Result<Router> {
+    let pool = bitmagnet_db::connect(&DbConfig::from_compatible_env()?)
+        .await
+        .context("could not connect to PostgreSQL")?;
+    let closes = pool.clone();
+    start.close_at_the_end("the PostgreSQL pool", async move { closes.close().await });
     let goose_head = admit_pg(&pool, args.expected_goose_version).await?;
     info!(
         goose_version = goose_head.version,
         "goose schema version confirmed"
     );
-
-    let _metrics_server = maybe_spawn_metrics_server().await?;
-    let request_metrics = TorznabMetrics::register();
-
-    let app = pg_router(
+    let feeds = pg_router(
         Config::default().merge_defaults(),
         pool,
         args.search_time_limit,
     );
-    let app = with_request_metrics(app, request_metrics);
-
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    info!(%addr, "bitmagnet-torznab starting");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(bitmagnet_common::serve::shutdown_signal())
-        .await?;
-
-    info!("bitmagnet-torznab stopped");
-    Ok(())
+    Ok(with_request_metrics(feeds, TorznabMetrics::register()))
 }
 
 fn parse_positive_i64(value: &str) -> Result<i64, String> {
@@ -220,7 +225,7 @@ mod tests {
             "2026071101",
         ])
         .expect("explicit Torznab arguments parse");
-        assert_eq!(overridden.listen_addr, "127.0.0.1:43336");
+        assert_eq!(overridden.listen_addr.to_string(), "127.0.0.1:43336");
         assert_eq!(overridden.expected_goose_version, 2_026_071_101);
         assert_eq!(overridden.search_time_limit, Duration::from_secs(20));
     }

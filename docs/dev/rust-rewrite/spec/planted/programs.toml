@@ -1,0 +1,74 @@
+# The frame that a program runs in, the servers that accept connections, and the limit of a request.
+
+[programs.frame]
+cargo = "-p bitmagnet-program --lib"
+
+[programs.api]
+cargo = "-p bitmagnet-api --test process"
+
+[programs.api_requests]
+cargo = "-p bitmagnet-api --test requests"
+
+[programs.torznab]
+cargo = "-p bitmagnet-torznab --test process"
+
+[[bugs]]
+name = "the frame doesn't compare the limit of a request with the stop"
+file = "crates/bitmagnet-program/src/lib.rs"
+edits = [
+  { old = "limit.saturating_add(TO_SEND_AN_ANSWER) <= times.finish,", new = "limit <= Duration::MAX," },
+]
+caught_by = [
+  { program = "frame", test = "tests::a_program_whose_requests_outlast_its_stop_does_not_start", message = "right: StartFailed" },
+]
+
+[[bugs]]
+name = "a stop leaves no time to send the answer"
+file = "crates/bitmagnet-program/src/lib.rs"
+edits = [
+  { old = "Self::OfTheWork(limit.saturating_add(TO_SEND_AN_ANSWER))", new = "Self::OfTheWork(limit)" },
+]
+caught_by = [
+  { program = "frame", test = "tests::a_program_whose_requests_outlast_its_stop_does_not_start", message = "reason: StartFailed" },
+]
+
+[[bugs]]
+name = "the API has the same stop for every limit of a request"
+file = "crates/bitmagnet-api/src/main.rs"
+edits = [
+  { old = "stop: StopLimit::for_requests_within(serve.time_limit),", new = "stop: StopLimit::Whole(Duration::from_secs(25))," },
+]
+caught_by = [
+  { program = "api", test = "a_stop_waits_for_a_request_that_takes_nearly_its_whole_limit", message = "it ended before: it answers" },
+]
+
+[[bugs]]
+name = "the limit of a request does not hold for its body"
+file = "crates/bitmagnet-api/src/endpoint.rs"
+edits = [
+  { old = "let answer = tokio::time::timeout(server.time_limit, answer).await;", new = "let answer = Ok::<_, tokio::time::error::Elapsed>(answer.await);" },
+]
+caught_by = [
+  { program = "api_requests", test = "no_endpoint_can_take_longer_than_the_limit", message = "an answer: Elapsed" },
+]
+
+[[bugs]]
+name = "nobody hears how long the grace period has to be"
+file = "crates/bitmagnet-program/src/lib.rs"
+edits = [
+  { old = "if let Some(seconds) = times.grace_period() {", new = "if let Some(seconds) = times.grace_period().filter(|_| false) {" },
+]
+caught_by = [
+  { program = "api", test = "a_signal_ends_an_api_that_waits_for_its_database", message = "is starting" },
+  { program = "torznab", test = "a_signal_ends_a_torznab_that_waits_for_its_database", message = "is starting" },
+]
+
+[[bugs]]
+name = "work gets a clock that nobody has started"
+file = "crates/bitmagnet-program/src/stop.rs"
+edits = [
+  { old = "        self.begin_for(Reason::Asked(why));\n", new = "        let _ = why;\n" },
+]
+caught_by = [
+  { program = "frame", test = "tests::whoever_begins_a_stop_gets_its_one_clock", message = "its time comes: Elapsed" },
+]

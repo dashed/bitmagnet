@@ -6,10 +6,14 @@
 //   Triage -> GetPeers -> MetaInfo -> SaveTorrent -> Scrape -> SaveSource
 //      '--------------------------------------------^
 //
-// The crawler's maintenance finds hashes. Triage asks the database what is missing. For a new
-// torrent, GetPeers asks a DHT node for peers, MetaInfo asks the peers for the torrent, and
-// SaveTorrent saves it. Scrape asks a node for the seeders of that torrent, or of one whose counts
-// are old, and SaveSource saves them.
+// The crawler's maintenance finds hashes. Triage drops the blocked ones, and asks the database what is
+// missing of the others. For a new torrent, GetPeers asks a DHT node for peers, MetaInfo asks the peers
+// for the torrent, and SaveTorrent saves it. Scrape asks a node for the seeders of that torrent, or of
+// one whose counts are old, and SaveSource saves them.
+//
+// Triage sends a batch on in order. So a hash that waits for room in the queue of GetPeers holds up
+// those behind it, also the ones for Scrape. That is meant so. Go's triage waits in the same way, in an
+// order that is left to chance.
 //
 // Every arrow is a queue with a limit, and a sender waits for room in it. GetPeers and Scrape also
 // give the nodes that they are told of back to the maintenance, which finds more hashes there. They
@@ -23,6 +27,8 @@ const ITEMS: Nat;
 // The hashes that the database has already, with counts that are old, and those that need nothing.
 const RESCRAPE: Set<Item>;
 const KNOWN: Set<Item>;
+// Those that nobody may save. Triage does not even ask the database about them.
+const BLOCKED: Set<Item>;
 // The room in each queue, and on the way back.
 const QUEUE: Nat;
 const BACK: Nat;
@@ -52,6 +58,14 @@ type Flaw =
     | GivesUpSilently
     // At the stop, MetaInfo drops a torrent that it has and cannot send yet.
     | GivesUpWhatItHas
+    // Triage sends a new hash to Scrape, or to both of its routes, or to none.
+    | TakesTheWrongRoute
+    | TakesBothRoutes
+    | TakesNoRoute
+    // While a hash waits for room in one of triage's routes, those for the other are dropped.
+    | DropsWhatIsForTheOtherRoute
+    // Triage does not say that it dropped a blocked hash.
+    | BlocksSilently
     // GetPeers and Scrape wait for room on the way back, however long it takes.
     | WaitsForTheWayBack
     // At a stop, the maintenance goes on until nobody can send it a node any more. So it waits for
@@ -68,6 +82,13 @@ type Trigger =
     | Signal
     | Network
     | Maintenance
+
+// Where triage's work on a hash ends. The first two are the ways to GetPeers and to Scrape.
+type Route =
+    | New
+    | Scraped
+    | Known
+    | Blocked
 
 type Stage =
     | Triage
@@ -88,6 +109,7 @@ type Answer =
 type End =
 // It needs nothing, or the database did not say what it needs.
     | IsKnown
+    | IsBlocked
     | NotLookedUp
     // The node did not answer, or named no peer.
     | NoNode
@@ -143,6 +165,8 @@ struct State {
     taken: Map<Stage, Nat>,
     dropped: Map<Stage, Nat>,
     ended: Map<End, Nat>,
+    // By the counts of triage: how many hashes took each route.
+    routed: Map<Route, Nat>,
     // What the database was writing when the crawler was cut off. It may be saved or not.
     unsure: Map<Stage, Nat>,
     // How many torrents SaveTorrent says it has saved.
@@ -171,6 +195,18 @@ fn moves() -> Seq<Move> {
             [Admit(s), Take(s), Ask(s), Finish(s)]
         },
     )
+}
+
+fn route(i: Item) -> Route {
+    if i in BLOCKED {
+        Blocked
+    } else if i in KNOWN {
+        Known
+    } else if i in RESCRAPE {
+        Scraped
+    } else {
+        New
+    }
 }
 
 fn works_in_batches(s: Stage) -> Bool {
@@ -210,6 +246,7 @@ impl State {
             taken: {s -> 0 for s in stages()},
             dropped: {s -> 0 for s in stages()},
             ended: {e -> 0 for e: End},
+            routed: {r -> 0 for r: Route},
             unsure: {s -> 0 for s in stages()},
             saved: 0,
             #fetched: 0,
@@ -288,14 +325,40 @@ impl State {
         match m {
             Admit(s) => self.admit(s),
             Take(s) => self.take(s),
-            Ask(s) => Self {
-                ..self,
-                asks: self.asks.update(s, hashes(self.batch[s])),
-            },
+            Ask(s) => self.ask(s),
             Finish(s) => Self {
                 ..self,
                 over: self.over | {s},
             },
+        }
+    }
+
+    // A batch goes to the database. Triage first drops the hashes in it that are blocked.
+    fn ask(self, s: Stage) -> State {
+        let taken = self.batch[s];
+        let rest = if s == Triage { taken.filter(fn(i) { !(i in BLOCKED) }) } else { taken };
+        let t = Self {
+            ..self,
+            batch: self.batch.update(s, rest),
+            asks: self.asks.update(s, hashes(rest)),
+        };
+        let blocked = taken.len() - rest.len();
+        if BlocksSilently in FLAWS { t } else { t.end(IsBlocked, blocked).takes(Blocked, blocked) }
+    }
+
+    fn takes(self, r: Route, n: Int) -> State {
+        Self {
+            ..self,
+            routed: self.routed.update(r, (self.routed[r] + n).to_nat()),
+        }
+    }
+
+    // It counts once the next queue has it.
+    fn leaves(self, from: Stage, to: Stage) -> State {
+        if from == Triage {
+            self.takes(if to == GetPeers { New } else { Scraped }, 1)
+        } else {
+            self
         }
     }
 
@@ -304,7 +367,7 @@ impl State {
         let s = Self {
             ..self,
             line: self.line.update(to, self.line[to].tail()),
-        }.enqueue(to, i);
+        }.enqueue(to, i).leaves(from, to);
         if works_in_batches(from) { s.send_all(from, s.batch[from].tail()) } else { s }
     }
 
@@ -354,7 +417,7 @@ impl State {
     // A result goes into the next queue, or waits for room there.
     fn send(self, from: Stage, i: Item, to: Stage) -> State {
         if self.line[to].len() == 0 && self.queue[to].len() < QUEUE {
-            self.enqueue(to, i)
+            self.enqueue(to, i).leaves(from, to)
         } else {
             Self {
                 ..self,
@@ -370,16 +433,31 @@ impl State {
                 ..self,
                 batch: self.batch.update(from, []),
             }
-        } else if from == Triage && rest.head() in KNOWN {
-            self.end(IsKnown, 1).send_all(from, rest.tail())
+        } else if from == Triage && route(rest.head()) == Known {
+            self.end(IsKnown, 1).takes(Known, 1).send_all(from, rest.tail())
+        } else if from == Triage && route(rest.head()) == New && TakesNoRoute in FLAWS {
+            self.send_all(from, rest.tail())
         } else {
-            let to = if from == SaveTorrent || rest.head() in RESCRAPE { Scrape } else { GetPeers };
-            let s = self.send(from, rest.head(), to);
+            let is_scrape = from == SaveTorrent
+            || route(rest.head()) == Scraped
+            || TakesTheWrongRoute in FLAWS;
+            let to = if is_scrape { Scrape } else { GetPeers };
+            let t = self.send(from, rest.head(), to);
+            let s = if from == Triage && to == GetPeers && TakesBothRoutes in FLAWS {
+                t.enqueue(Scrape, rest.head())
+            } else {
+                t
+            };
             if s.line[to].len() > 0 {
+                let stays = if from == Triage && DropsWhatIsForTheOtherRoute in FLAWS {
+                    rest.filter(fn(i) { route(i) == route(rest.head()) })
+                } else {
+                    rest
+                };
                 Self {
                     ..s,
-                    batch: s.batch.update(from, rest),
-                }
+                    batch: s.batch.update(from, stays),
+                }.give_up(from, rest.len() - stays.len())
             } else {
                 s.send_all(from, rest.tail())
             }
@@ -566,17 +644,12 @@ impl State {
         || exists s in stages() {
             self.is_filling(s) && self.batch[s].len() > 0
         };
-        let asks = {
-            s -> if self.is_filling(s) {
-                hashes(self.batch[s])
-            } else {
-                self.asks[s]
-            } for s in stages()
-        };
-        let s = Self {
-            ..self,
-            asks,
-        };
+        let s = [Triage, SaveTorrent, SaveSource].fold(
+            self,
+            fn(t, s) {
+                if self.is_filling(s) { t.ask(s) } else { t }
+            }
+        );
         if WaitsForTheWayBack in FLAWS {
             s.settle()
         } else {
@@ -878,6 +951,47 @@ impl State {
         && self.sources <= self.torrents | RESCRAPE
     }
 
+    fn is_with(self, i: Item, s: Stage) -> Bool {
+        i in self.asks[s] || i in hashes(self.queue[s]) || i in hashes(self.batch[s])
+    }
+
+    // A new hash is on its way to a torrent, and one that has only old counts on its way to new ones.
+    // The others are nowhere behind triage.
+    fn each_hash_takes_its_route(self) -> Bool {
+        all i: Item {
+            (
+                exists s in {GetPeers, MetaInfo, SaveTorrent} {
+                    self.is_with(i, s)
+                }
+                ==> route(i) == New
+            )
+            && (
+                exists s in {Scrape, SaveSource} {
+                    self.is_with(i, s)
+                }
+                ==> route(i) == Scraped || route(i) == New && i in self.torrents
+            )
+        }
+    }
+
+    // Whatever triage has taken is still with it, took exactly one route, or has another reason.
+    fn triage_counts_each_hash_once(self) -> Bool {
+        self.taken[Triage] == self.routed[New] + self.routed[Scraped] + self.routed[
+            Known
+        ] + self.routed[Blocked] + self.ended[NotLookedUp] + self.dropped[Triage] + self.batch[
+            Triage
+        ].len()
+        && self.routed[New] == self.sent[GetPeers]
+        && self.routed[Scraped] <= self.sent[Scrape]
+        && self.routed[Known] == self.ended[IsKnown]
+        && self.routed[Blocked] == self.ended[IsBlocked]
+    }
+
+    // Also if one of the two queues behind it is full: then triage waits.
+    fn triage_drops_nothing_until_the_time_is_up(self) -> Bool {
+        self.dropped[Triage] > 0 ==> self.cut_off
+    }
+
     fn nothing_new_after_a_stop(self, next: State) -> Bool {
         self.stopped ==> next.offered == self.offered
     }
@@ -932,6 +1046,7 @@ model room_for_one {
     const ITEMS = 3;
     const RESCRAPE = {2};
     const KNOWN = {};
+    const BLOCKED = {};
     const QUEUE = 1;
     const BACK = 1;
     const INFLIGHT = 1;
@@ -949,6 +1064,9 @@ model room_for_one {
         State::saved_or_not,
         State::a_stop_waits_only_for_the_database,
         State::a_stop_loses_no_torrent,
+        State::each_hash_takes_its_route,
+        State::triage_counts_each_hash_once,
+        State::triage_drops_nothing_until_the_time_is_up,
     ];
     step_properties = [State::nothing_new_after_a_stop];
     deadlock = false;
@@ -959,6 +1077,16 @@ model room_for_two {
     const INFLIGHT = 2;
     const BATCH = 2;
     const PEERS = 2;
+}
+
+// One hash for each route, and two of them in each batch.
+model every_route {
+    ..room_for_one;
+    const ITEMS = 4;
+    const RESCRAPE = {1};
+    const KNOWN = {2};
+    const BLOCKED = {3};
+    const BATCH = 2;
 }
 
 // One hash, and one that needs nothing, but every move on its own, in any order. The crawler waits
@@ -975,6 +1103,9 @@ model one_move_at_a_time {
         State::counts_agree,
         State::saved_or_not,
         State::a_stop_loses_no_torrent,
+        State::each_hash_takes_its_route,
+        State::triage_counts_each_hash_once,
+        State::triage_drops_nothing_until_the_time_is_up,
     ];
     step_properties = [
         State::nothing_new_after_a_stop,
@@ -1091,6 +1222,45 @@ model bug_gives_up_what_it_has {
     expect = invariant(State::a_stop_loses_no_torrent);
 }
 
+model bug_takes_the_wrong_route {
+    ..every_route;
+    const FLAWS = {TakesTheWrongRoute};
+    invariants = [State::each_hash_takes_its_route];
+    expect = invariant(State::each_hash_takes_its_route);
+}
+
+model bug_takes_both_routes {
+    ..every_route;
+    const FLAWS = {TakesBothRoutes};
+    invariants = [State::each_hash_takes_its_route];
+    expect = invariant(State::each_hash_takes_its_route);
+}
+
+model bug_takes_no_route {
+    ..every_route;
+    const FLAWS = {TakesNoRoute};
+    invariants = [State::triage_counts_each_hash_once];
+    expect = invariant(State::triage_counts_each_hash_once);
+}
+
+model bug_blocks_silently {
+    ..every_route;
+    const FLAWS = {BlocksSilently};
+    invariants = [State::triage_counts_each_hash_once];
+    expect = invariant(State::triage_counts_each_hash_once);
+}
+
+model bug_drops_what_is_for_the_other_route {
+    ..room_for_one;
+    // The third new hash has to wait, with the old one behind it.
+    const ITEMS = 4;
+    const RESCRAPE = {3};
+    const BATCH = 2;
+    const FLAWS = {DropsWhatIsForTheOtherRoute};
+    invariants = [State::triage_drops_nothing_until_the_time_is_up];
+    expect = invariant(State::triage_drops_nothing_until_the_time_is_up);
+}
+
 model bug_waits_for_the_way_back {
     ..every_hash_gets_through;
     const FLAWS = {WaitsForTheWayBack};
@@ -1107,9 +1277,10 @@ model bug_maintenance_waits_for_the_way_back {
 // state.
 model driven {
     ..room_for_one;
-    const ITEMS = 7;
+    const ITEMS = 8;
     const RESCRAPE = {5};
     const KNOWN = {6};
+    const BLOCKED = {7};
     view = State::is_only_for_tests;
 }
 
@@ -1125,6 +1296,7 @@ model busy {
     const ITEMS = 24;
     const RESCRAPE = {4, 9, 14, 19};
     const KNOWN = {7, 17};
+    const BLOCKED = {12, 21};
     next = State::is_busy;
 }
 
@@ -1143,9 +1315,10 @@ test real_crawler {
     runtime = exec;
     entry = "docs/dev/rust-rewrite/spec/drive-crawler-stages.sh";
     args = [
-        "items=7",
+        "items=8",
         "rescrape=5",
         "known=6",
+        "blocked=7",
         "queue=1",
         "back=1",
         "inflight=1",
@@ -1163,9 +1336,10 @@ test real_crawler_with_room_for_two {
     ..real_crawler;
     model = driven_with_room_for_two;
     args = [
-        "items=7",
+        "items=8",
         "rescrape=5",
         "known=6",
+        "blocked=7",
         "queue=1",
         "back=1",
         "inflight=2",
@@ -1183,6 +1357,7 @@ test busy_crawler {
         "items=24",
         "rescrape=4,9,14,19",
         "known=7,17",
+        "blocked=12,21",
         "queue=1",
         "back=1",
         "inflight=1",
@@ -1200,6 +1375,7 @@ test busy_crawler_with_room_for_two {
         "items=24",
         "rescrape=4,9,14,19",
         "known=7,17",
+        "blocked=12,21",
         "queue=1",
         "back=1",
         "inflight=2",
@@ -1212,9 +1388,10 @@ test busy_crawler_with_room_for_two {
 test bug_refuses_everything {
     ..real_crawler;
     args = [
-        "items=7",
+        "items=8",
         "rescrape=5",
         "known=6",
+        "blocked=7",
         "queue=1",
         "back=1",
         "inflight=1",
@@ -1228,9 +1405,10 @@ test bug_refuses_everything {
 test bug_knows_everything {
     ..real_crawler;
     args = [
-        "items=7",
+        "items=8",
         "rescrape=5",
         "known=6",
+        "blocked=7",
         "queue=1",
         "back=1",
         "inflight=1",
@@ -1247,6 +1425,7 @@ test bug_works_on_one_too_many {
         "items=24",
         "rescrape=4,9,14,19",
         "known=7,17",
+        "blocked=12,21",
         "queue=1",
         "back=1",
         "inflight=1",
@@ -1264,6 +1443,7 @@ test before_the_real_crawler_asked_on_after_a_stop {
         "items=24",
         "rescrape=4,9,14,19",
         "known=7,17",
+        "blocked=12,21",
         "queue=1",
         "back=1",
         "inflight=1",
@@ -1280,6 +1460,7 @@ test bug_the_real_maintenance_waits_for_the_way_back {
         "items=24",
         "rescrape=4,9,14,19",
         "known=7,17",
+        "blocked=12,21",
         "queue=1",
         "back=1",
         "inflight=1",
@@ -1297,6 +1478,7 @@ test before_the_real_crawler_was_dropped {
         "items=24",
         "rescrape=4,9,14,19",
         "known=7,17",
+        "blocked=12,21",
         "queue=1",
         "back=1",
         "inflight=1",
@@ -1314,6 +1496,7 @@ test before_the_real_crawler_waited_for_a_signal {
         "items=24",
         "rescrape=4,9,14,19",
         "known=7,17",
+        "blocked=12,21",
         "queue=1",
         "back=1",
         "inflight=1",

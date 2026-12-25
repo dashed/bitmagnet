@@ -344,7 +344,9 @@ impl Changes {
                     .map(|flag| (flag.to_owned(), Value::Bool(false)));
                 let params = ProcessTorrentParams {
                     classifier_flags: Some(flags.into_iter().collect()),
-                    info_hashes: vec![ProtocolId::from_hex(&hash.to_string()).expect("a hash")],
+                    info_hashes: ProtocolId::from_hex(&hash.to_string())
+                        .expect("a hash")
+                        .into(),
                     ..ProcessTorrentParams::default()
                 };
                 match self
@@ -688,7 +690,7 @@ impl World {
 
     fn job(&self) -> Result<QueueJob> {
         let params = ProcessTorrentParams {
-            info_hashes: vec![ProtocolId::from_hex(&self.hash())?],
+            info_hashes: ProtocolId::from_hex(&self.hash())?.into(),
             ..ProcessTorrentParams::default()
         };
         Ok(process_torrent_job(&params, QueueJobOptions::default())?)
