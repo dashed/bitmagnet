@@ -943,6 +943,7 @@ mod tests {
     use std::time::Duration;
 
     use bitmagnet_classifier::ClassifierInput;
+    use bitmagnet_model::InfoHash;
     use bitmagnet_queue::{
         ProcessTorrentAdmission, ProcessTorrentParams, ProtocolId, QueueJobStatus,
     };

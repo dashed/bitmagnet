@@ -23,7 +23,6 @@ use std::collections::HashMap;
 use std::future::{poll_fn, Future};
 use std::net::SocketAddrV4;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::task::Poll;
 
 use bitmagnet_db::{
@@ -1515,7 +1514,7 @@ mod tests {
     use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
     use std::num::NonZeroUsize;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Mutex, MutexGuard};
+    use std::sync::{Arc, Mutex, MutexGuard};
     use std::task::{Context, Poll};
     use std::time::Duration;
 
@@ -1673,6 +1672,13 @@ mod tests {
                         let _ = stopping.send(());
                         DhtCrawlerMaintenanceSupervisorExit::ShutdownBeforeStart
                     })
+                });
+            }
+            if trigger == triage {
+                // The other stages are told to stop at once then, so only the
+                // maintenance can still take its time.
+                factories.maintenance = Box::new(|_stop| {
+                    scripted_maintenance_run(|_started, _stopping| std::future::pending())
                 });
             }
             // The database never says a word.

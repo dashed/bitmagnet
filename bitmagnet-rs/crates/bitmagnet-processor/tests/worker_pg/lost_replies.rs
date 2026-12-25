@@ -15,6 +15,7 @@ use bitmagnet_commit_trace::observer::{self, Observer};
 use bitmagnet_commit_trace::process_torrent;
 use serde_json::json;
 use sqlx::postgres::PgSslMode;
+use sqlx::{Connection as _, PgConnection};
 use tokio::task::JoinHandle;
 
 use super::commit_proxy::{Commit, CommitProxy, Fate, Held};

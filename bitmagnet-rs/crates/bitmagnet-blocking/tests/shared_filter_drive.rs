@@ -8,6 +8,7 @@
 //! Every reply is read back from the database: which torrents there are, who has locked them, what
 //! is blocked, and what each process waits for. The driver keeps what it asked for, and counts.
 
+#[allow(dead_code)] // Its other users need the roles in it too.
 #[path = "../../bitmagnet-processor/tests/drive/mod.rs"]
 mod drive;
 

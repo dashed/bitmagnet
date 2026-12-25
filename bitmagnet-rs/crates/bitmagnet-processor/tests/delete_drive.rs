@@ -500,11 +500,17 @@ impl Drive {
 
     /// Lets the worker go on, until it wants to settle or has given the job back.
     async fn write(&mut self) -> Result<()> {
-        let read = self.read().await?;
-        let failed = |row: &Read| ["Gone", "Broken"].contains(&row.was);
-        let changed = |row: &Read| !failed(row) && row.is != "Gone" && row.touched;
+        let (read, blocked) = (self.read().await?, self.blocked().await?);
+        let failed = |(torrent, row): (&String, &Read)| match row.was {
+            "Broken" => true,
+            // An earlier run has deleted it, so there is nothing left to do.
+            "Gone" => !blocked.contains(torrent.as_str()),
+            _ => false,
+        };
+        let changed =
+            |row: &Read| ["Banned", "Plain"].contains(&row.was) && row.is != "Gone" && row.touched;
         self.new_jobs =
-            usize::from(read.values().any(failed)) + usize::from(read.values().any(changed));
+            usize::from(read.iter().any(failed)) + usize::from(read.values().any(changed));
         execute(&mut self.reader, "COMMIT").await?;
         self.run_to_a_stop().await?;
         if self.stopped().await?.is_some() {
@@ -639,10 +645,6 @@ impl Drive {
         let named = |hashes: Vec<String>| -> Result<BTreeSet<_>> {
             hashes.iter().map(|hash| self.torrent(hash)).collect()
         };
-        let hashes = TORRENTS.map(|name| self.hash(name).parse::<InfoHash>());
-        let hashes: Vec<InfoHash> = hashes.into_iter().collect::<Result<_, _>>()?;
-        let filter = blocked(&mut *self.pool.acquire().await?, &hashes).await?;
-        let filter = named(filter.iter().map(ToString::to_string).collect())?;
         Ok(json!({
             "torrent": torrent,
             "jobs": active.into_iter().collect::<Vec<_>>(),
@@ -657,11 +659,21 @@ impl Drive {
             "classified": named(classified)?,
             "failed": failed,
             "audited": named(audited)?,
-            "filter": filter,
+            "filter": self.blocked().await?,
             "changes": self.changes,
             "failed_commits": self.failed_commits,
             "failed_settles": self.failed_settles,
         }))
+    }
+
+    /// The torrents whose hashes the filter has.
+    async fn blocked(&self) -> Result<BTreeSet<&'static str>> {
+        let hashes = TORRENTS.map(|name| self.hash(name).parse::<InfoHash>());
+        let hashes: Vec<InfoHash> = hashes.into_iter().collect::<Result<_, _>>()?;
+        let blocked = blocked(&mut *self.pool.acquire().await?, &hashes).await?;
+        (blocked.iter())
+            .map(|hash| self.torrent(&hash.to_string()))
+            .collect()
     }
 
     async fn jobs(&self) -> Result<Vec<Job>> {

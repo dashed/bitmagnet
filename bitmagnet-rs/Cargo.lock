@@ -1247,6 +1247,7 @@ dependencies = [
  "chrono",
  "clap",
  "ephyra",
+ "fastrand",
  "futures",
  "hex",
  "prometheus",
