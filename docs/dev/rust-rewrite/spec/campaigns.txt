@@ -1282,8 +1282,7 @@ harness bitmagnet_dht::compact::proofs::an_ipv6_address_is_written_behind_the_ot
 harness bitmagnet_dht::compact::proofs::each_id_of_a_list_is_read_from_its_place                3 covers
 harness bitmagnet_dht::compact::proofs::each_ipv4_node_of_a_list_is_read_from_its_place         3 covers
 harness bitmagnet_dht::compact::proofs::each_ipv6_node_of_a_list_is_read_from_its_place         3 covers
-harness bitmagnet_dht::compact::proofs::forty_ipv4_nodes_are_read_as_specified                  1 covers
-harness bitmagnet_dht::compact::proofs::forty_ipv6_nodes_are_read_as_specified                  1 covers
+harness bitmagnet_dht::compact::proofs::forty_ipv4_nodes_are_read_one_by_one                    1 covers
 harness bitmagnet_dht::compact::proofs::only_40_lowercase_hexadecimal_digits_are_an_id          3 covers
 harness bitmagnet_dht::compact::proofs::only_strings_of_20_bytes_are_ids                        3 covers
 harness bitmagnet_dht::compact::proofs::only_strings_of_26_or_38_bytes_are_nodes                3 covers

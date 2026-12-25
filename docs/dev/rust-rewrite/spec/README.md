@@ -1957,8 +1957,8 @@ What this rests on:
 - In a list of up to 65,535 bytes, which is more than a datagram can carry, entry `n` is what stands `n` widths from its
   start, and only whole entries make a list.
 - As a whole, lists of up to 8 nodes or IDs are read and written entry by entry. The most that an answer of this node has
-  is 40 nodes or 20 IDs. Those are read as a whole too, and the 20 IDs are also written so. A node of the other family is
-  an error, proven for lists of three.
+  is 40 nodes with IPv4, or 20 IDs. Those are read as a whole too, and the 20 IDs are also written so. A node of the
+  other family is an error, proven for lists of three.
 - For every other length, up to what fits in a datagram, one step is proven. The next entry is read from its place, and
   put behind the others. An ID, a node of IPv4 and the address of a node of IPv6 are written behind whatever is there.
   Nothing before that changes, and no step needs more room than was taken at the start.

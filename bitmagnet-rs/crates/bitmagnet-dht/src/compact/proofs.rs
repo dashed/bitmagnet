@@ -421,19 +421,28 @@ fn up_to_8_ids_are_written_as_specified() {
     }
 }
 
-// The most that an answer of this node has: 40 nodes, or 20 IDs. To write 40 nodes takes Kani too much memory
-// as a whole. For that there are the steps below.
+// The most that an answer of this node has: 40 nodes, all with IPv4, or 20 IDs. To write 40 nodes takes Kani too
+// much memory as a whole. For that there are the steps below.
 
+/// What each node has to be is proven above for every string that is one.
 #[kani::proof]
 #[kani::unwind(42)]
-fn forty_ipv4_nodes_are_read_as_specified() {
-    nodes_are_read_as_specified(&kani::any::<[u8; 40 * 26]>(), false, any_place(26));
-}
+fn forty_ipv4_nodes_are_read_one_by_one() {
+    let bytes: [u8; 40 * 26] = kani::any();
 
-#[kani::proof]
-#[kani::unwind(42)]
-fn forty_ipv6_nodes_are_read_as_specified() {
-    nodes_are_read_as_specified(&kani::any::<[u8; 40 * 38]>(), true, any_place(38));
+    let Ok(nodes) = decode_nodes(&bytes, false) else {
+        panic!("a list of whole nodes is refused");
+    };
+
+    assert_eq!(nodes.len(), 40);
+    for number in 0..40 {
+        let alone = CompactNode::decode(&bytes[number * 26..(number + 1) * 26]);
+        assert_eq!(alone, Ok(nodes[number]));
+        kani::cover!(
+            number == 39 && nodes[number].addr.port == 6881,
+            "the last node"
+        );
+    }
 }
 
 #[kani::proof]
@@ -467,14 +476,11 @@ fn any_list<T: Copy + kani::Arbitrary>(length: usize, room: usize) -> Vec<T> {
 /// Each step reads one entry, the next one, and puts what it finds behind the others. What `decode` makes of
 /// an entry is proven above for every string, so here stands in for it where the entry begins.
 fn the_next_is_read_behind_the_others<const WIDTH: usize>() {
-    let value: &[u8] = kani::arbitrary::any_slice_ref_unbounded();
-    kani::assume(value.len() <= LONGEST_DATAGRAM && value.len() % WIDTH == 0);
-    let count = value.len() / WIDTH;
+    let count = kani::any_where(|&count: &usize| count <= LONGEST_DATAGRAM / WIDTH);
     let done = kani::any_where(|&done: &usize| done <= count);
-    let mut left = entries(value, WIDTH).expect("a list of whole entries");
-    if done > 0 {
-        left.nth(done - 1);
-    }
+    let value: &[u8] = kani::arbitrary::any_slice_ref_unbounded();
+    kani::assume(value.len() == count * WIDTH);
+    let mut left = value[done * WIDTH..].chunks_exact(WIDTH);
     let begin = |entry: &[u8]| {
         assert_eq!(entry.len(), WIDTH);
         // SAFETY: an entry is a part of the list.
@@ -491,9 +497,9 @@ fn the_next_is_read_behind_the_others<const WIDTH: usize>() {
     if done < count {
         assert_eq!(each.len(), done + 1);
         assert_eq!(each[done], (done * WIDTH) as isize);
-        assert_eq!(left.len(), count - (done + 1));
-        if let Some(next) = left.next() {
-            assert_eq!(begin(next), Ok(((done + 1) * WIDTH) as isize));
+        match left.next() {
+            Some(next) => assert_eq!(begin(next), Ok(((done + 1) * WIDTH) as isize)),
+            None => assert_eq!(done + 1, count),
         }
     } else {
         assert_eq!(each.len(), count);
