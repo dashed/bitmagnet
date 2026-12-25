@@ -3,7 +3,6 @@ package manager
 import (
 	"time"
 
-	"github.com/bitmagnet-io/bitmagnet/internal/database/dao"
 	"github.com/bitmagnet-io/bitmagnet/internal/lazy"
 	"go.uber.org/fx"
 	"gorm.io/gorm"
@@ -11,8 +10,7 @@ import (
 
 type Params struct {
 	fx.In
-	Dao lazy.Lazy[*dao.Query]
-	DB  lazy.Lazy[*gorm.DB]
+	DB lazy.Lazy[*gorm.DB]
 }
 
 type Result struct {
@@ -23,16 +21,11 @@ type Result struct {
 func New(params Params) Result {
 	return Result{
 		Manager: lazy.New[Manager](func() (Manager, error) {
-			d, err := params.Dao.Get()
-			if err != nil {
-				return nil, err
-			}
 			db, err := params.DB.Get()
 			if err != nil {
 				return nil, err
 			}
 			return manager{
-				dao: d,
 				db:  db,
 				now: time.Now,
 			}, nil

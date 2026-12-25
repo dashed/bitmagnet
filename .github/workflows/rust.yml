@@ -173,6 +173,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # Whoever changes the line of a planted bug changes its list too. This doesn't say whether it is still caught.
+      - run: ../docs/dev/rust-rewrite/spec/planted_bugs.py fit
       - run: ../docs/dev/rust-rewrite/spec/assurance.py check
       - run: ../docs/dev/rust-rewrite/spec/assurance.py controls
 
@@ -359,11 +361,17 @@ jobs:
         working-directory: ${{ github.workspace }}
         env:
           CGO_ENABLED: "0"
-        run: go test -c -o "$RUNNER_TEMP/liveoracle" ./internal/classifier
+        run: |
+          go test -c -o "$RUNNER_TEMP/liveoracle" ./internal/classifier
+          go test -c -o "$RUNNER_TEMP/limitsoracle" ./internal/dhtcrawler
       - name: Compare the Rust parsers and classifier with Go
         run: |
           BITMAGNET_LIVE_ORACLE="$RUNNER_TEMP/liveoracle" \
             cargo test -p bitmagnet-live-parity --test live_parity -- --ignored
+      - name: Compare the limits of the crawler with Go
+        run: |
+          BITMAGNET_LIMITS_ORACLE="$RUNNER_TEMP/limitsoracle" \
+            cargo test -p bitmagnet-live-parity --test crawler_limits -- --ignored
       - name: Build the Go importer that answers
         if: ${{ !cancelled() }}
         working-directory: ${{ github.workspace }}
@@ -1261,12 +1269,13 @@ jobs:
       - name: Run the Go blocking manager's PostgreSQL tests
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
-        run: go test -tags integration -count=1 -run FailedDeletion ./internal/blocking
+        run: go test -tags integration -count=1 -run 'FailedDeletion|AFlushWithoutAConnection|LostCommit|FlushesWait' ./internal/blocking
       - name: Run the Go queue's PostgreSQL tests, and drive the real programs through their Spock models
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
         run: |
-          go test -tags integration -count=1 ./internal/database/postgres ./internal/queue ./internal/queue/server \
+          go test -tags integration -count=1 ./internal/database/postgres ./internal/queue ./internal/queue/manager \
+            ./internal/queue/server \
             ./internal/processor/batch/queue ./internal/dhtcrawler ./internal/metrics/...
           docs/dev/rust-rewrite/spec/campaigns.py drivers
       - name: Compare what ran with campaigns.txt
@@ -1436,17 +1445,31 @@ jobs:
         run: |
           npm install --global spock-cli@0.18.0
           docs/dev/rust-rewrite/spec/campaigns.py start "$RUNNER_TEMP/campaigns" >> "$GITHUB_ENV"
-      # A driver's own failure at its end does not count for spock. So user_changes leaves a file if
-      # everything came up that it is about.
+      # A driver's own failure at its end does not count for spock. So user_changes leaves a file for the
+      # mutations, one for the endpoints and one for an import beside them, if everything came up that it is
+      # about.
       - name: Drive the real search and the web app's changes through their Spock models
         working-directory: ${{ github.workspace }}
         env:
           SPOCK_DRIVE_HAPPENED: ${{ runner.temp }}/changes-happened
         run: |
-          rm -f "$SPOCK_DRIVE_HAPPENED"
+          rm -f "$SPOCK_DRIVE_HAPPENED".*
           docs/dev/rust-rewrite/spec/campaigns.py drivers
-          cat "$SPOCK_DRIVE_HAPPENED"
-      # Also after a driver has failed, so that one run shows all that is wrong.
+          cat "$SPOCK_DRIVE_HAPPENED".Mutations "$SPOCK_DRIVE_HAPPENED".Endpoints \
+            "$SPOCK_DRIVE_HAPPENED".PutsBack
+      # Also after a step before has failed, so that one run shows all that is wrong.
+      - name: Make the web app's changes on PostgreSQL, with the role of a deployment
+        if: ${{ !cancelled() && steps.record.outcome == 'success' }}
+        working-directory: ${{ github.workspace }}
+        run: |
+          cargo test --manifest-path bitmagnet-rs/Cargo.toml \
+            -p bitmagnet-api --test changes_pg -- --ignored
+      - name: See what a search leaves behind in PostgreSQL when its time is over
+        if: ${{ !cancelled() && steps.record.outcome == 'success' }}
+        working-directory: ${{ github.workspace }}
+        run: |
+          cargo test --manifest-path bitmagnet-rs/Cargo.toml \
+            -p bitmagnet-service --test limit_pg -- --ignored
       - name: Send generated searches to the JSON API and to Go's server
         if: ${{ !cancelled() && steps.record.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
