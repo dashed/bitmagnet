@@ -262,7 +262,6 @@ bitmagnet-search normalize_segments
 bitmagnet-search run_facets
 bitmagnet-search tsquery_to_tantivy
 bitmagnet-search-query AggregationGroup::sorted_items
-bitmagnet-search-query Bind
 bitmagnet-search-query Criteria::content_collection
 bitmagnet-search-query Criteria::content_genre
 bitmagnet-search-query Criteria::file_extension_in
@@ -275,10 +274,8 @@ bitmagnet-search-query Criteria::video_codec_in
 bitmagnet-search-query Criteria::video_modifier_in
 bitmagnet-search-query Criteria::video_source_in
 bitmagnet-search-query OrderDirection::is_desc
-bitmagnet-search-query SearchQuery::binds
 bitmagnet-search-query SearchQuery::fetch_info_hashes
 bitmagnet-search-query SearchQuery::fetch_with
-bitmagnet-search-query SearchQuery::new
 bitmagnet-search-query build_search_query
 bitmagnet-search-serve ComposerConfig::resolved_max_concurrent_refines
 bitmagnet-search-serve DEFAULT_MAX_WATERMARK_LAG
