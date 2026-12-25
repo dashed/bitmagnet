@@ -1302,6 +1302,7 @@ dependencies = [
  "bitmagnet-content-search",
  "bitmagnet-db",
  "bitmagnet-fts",
+ "bitmagnet-job-plan",
  "bitmagnet-model",
  "bitmagnet-program",
  "bitmagnet-queue",

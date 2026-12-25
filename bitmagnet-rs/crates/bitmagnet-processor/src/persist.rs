@@ -16,7 +16,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 
-use bitmagnet_blocking::{BlockError, UnchangedTorrents};
+use bitmagnet_blocking::{BlockError, UnchangedTorrents, Written};
 use bitmagnet_db::BoundedError;
 use bitmagnet_fts::Tsvector;
 use serde_json::{Map, Value};
@@ -131,11 +131,12 @@ pub async fn persist_write_set(
         &BTreeSet::new(),
     )
     .await
+    .map(|written| written.changed.into_iter().collect())
 }
 
 /// [`persist_write_set`] for a classifier result that also knows which empty
-/// episode maps Go had allocated: those rows store `{}` instead of `NULL`.
-#[must_use = "the returned torrents must be classified again"]
+/// episode maps Go had allocated: those rows store `{}` instead of `NULL`. It says what
+/// became of every torrent.
 pub(crate) async fn persist_write_set_with_episode_objects(
     pool: &PgPool,
     write_set: &WriteSet,
@@ -143,7 +144,7 @@ pub(crate) async fn persist_write_set_with_episode_objects(
     content_persistence: &BTreeMap<ContentPersistenceKey, ContentPersistence>,
     versions: &BTreeMap<String, InputVersion>,
     empty_episode_objects: &BTreeSet<String>,
-) -> Result<BTreeSet<InfoHash>, PersistError> {
+) -> Result<Written, PersistError> {
     let mut prepared =
         PreparedWriteSet::new(write_set, persistence, content_persistence, versions)?;
     for (row, tc) in prepared
@@ -157,14 +158,14 @@ pub(crate) async fn persist_write_set_with_episode_objects(
     }
 
     if prepared.saves.is_empty() && prepared.deletes.is_empty() {
-        return Ok(BTreeSet::new());
+        return Ok(Written::default());
     }
 
     let deletes = !prepared.deletes.is_empty();
     let unchanged = UnchangedTorrents::begin(pool, &prepared.saves, &prepared.deletes)
         .await
         .map_err(|error| PersistError::of(error, deletes))?;
-    let written = unchanged
+    unchanged
         .save(async |mut tx, saves| {
             prepared.keep_only(saves);
             let saved: Vec<_> = saves
@@ -197,8 +198,7 @@ pub(crate) async fn persist_write_set_with_episode_objects(
         .await?
         .commit()
         .await
-        .map_err(|error| PersistError::of(error, deletes))?;
-    Ok(written.changed.into_iter().collect())
+        .map_err(|error| PersistError::of(error, deletes))
 }
 
 /// Run every pure persistence-input check without touching the DB.

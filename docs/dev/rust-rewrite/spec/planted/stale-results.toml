@@ -46,7 +46,7 @@ caught_by = [
 name = "a torrent that has changed gets no new job"
 file = "crates/bitmagnet-processor/src/writer_plan.rs"
 edits = [
-  { old = ".chain(put_back_job(request, priority, &changed)?)", new = ".chain(put_back_job(request, priority, &changed)?.filter(|_| false))" },
+  { old = "(&written.changed, Seen::Changed),", new = "(&written.changed, Seen::Gone)," },
 ]
 caught_by = [
   { program = "worker_pg", test = "stale::a_torrent_that_changed_since_it_was_read_is_classified_again", message = "another name, which is not banned: []" },
@@ -247,7 +247,7 @@ caught_by = [
 name = "a job with a torrent that has changed fails, and is tried again"
 file = "crates/bitmagnet-processor/src/worker.rs"
 edits = [
-  { old = "let _ = notes.put_back.set(put_back);", new = 'return Ok(JobVerdict::Fail(format!("{put_back} torrents have changed")));' },
+  { old = "let _ = notes.put_back.set(child.torrents().len());", new = 'return Err(Stopped::for_now(&format!("{} torrents have changed", child.torrents().len())));' },
 ]
 caught_by = [
   { program = "worker_pg", test = "stale::a_torrent_that_changed_since_it_was_read_is_classified_again", message = 'another name, which is not banned left: "retry" right: "processed"' },
@@ -299,7 +299,9 @@ caught_by = [
 name = "the new job forgets the mode, the workflow and the flags"
 file = "crates/bitmagnet-processor/src/writer_plan.rs"
 edits = [
-  { old = "..request.clone()", new = "..ProcessTorrentParams::default()" },
+  { old = "classify_mode: request.classify_mode,", new = "classify_mode: 0," },
+  { old = "Workflow::AsNamed => request.classifier_workflow.clone(),", new = "Workflow::AsNamed => String::new()," },
+  { old = "classifier_flags: request.classifier_flags.clone(),", new = "classifier_flags: Default::default()," },
 ]
 caught_by = [
   { program = "worker_pg", test = "stale::the_new_job_keeps_the_request", message = 'payload: Object {"InfoHashes": Array [String("d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4"), String("e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5")]}, status: "pending"' },
@@ -309,13 +311,7 @@ caught_by = [
 name = "the new job has the default priority"
 file = "crates/bitmagnet-processor/src/writer_plan.rs"
 edits = [
-  { old = """
-        .with_priority(priority)
-        .with_delay(PUT_BACK_PAUSE);
-""", new = """
-        .with_priority(priority * 0)
-        .with_delay(PUT_BACK_PAUSE);
-""" },
+  { old = ".with_priority(child.priority())", new = ".with_priority(child.priority() * 0)" },
 ]
 caught_by = [
   { program = "worker_pg", test = "stale::the_new_job_keeps_the_request", message = "priority: 0, pause: 5 }" },
@@ -325,7 +321,7 @@ caught_by = [
 name = "the new job runs at once, while the torrent may still be written"
 file = "crates/bitmagnet-processor/src/writer_plan.rs"
 edits = [
-  { old = ".with_delay(PUT_BACK_PAUSE)", new = ".with_delay(PUT_BACK_PAUSE * 0)" },
+  { old = "Duration::from_secs(child.pause())", new = "Duration::from_secs(child.pause() * 0)" },
 ]
 caught_by = [
   { program = "worker_pg", test = "stale::the_new_job_keeps_the_request", message = "priority: 7, pause: 0 }" },
