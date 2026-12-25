@@ -15,7 +15,6 @@ mod dht_dispatch;
 mod dht_inbound_stats;
 mod dht_info_hash_deduper;
 mod dht_info_hash_triage;
-mod dht_info_hash_triage_routes;
 mod dht_oldest_node_find_producer;
 mod dht_oldest_node_ping_producer;
 mod dht_responder;
@@ -33,6 +32,7 @@ mod ktable_core;
 mod node_table;
 mod outbound;
 mod query_send;
+pub mod queue;
 mod rate_limit;
 mod receive;
 mod reply;
@@ -103,14 +103,11 @@ pub use dht_dispatch::{DhtDispatchOutcome, DhtDispatcher};
 pub use dht_inbound_stats::{register_inbound_metrics, DhtInboundStats, DhtInboundStatsSnapshot};
 pub use dht_info_hash_deduper::DhtInfoHashDeduper;
 pub use dht_info_hash_triage::{
-    dht_info_hash_triage_channel, DhtInfoHashTriageInput, DhtInfoHashTriageInputClosed,
-    DhtInfoHashTriageReceiver, DhtInfoHashTriageRequest, DHT_INFO_HASH_TRIAGE_DEFAULT_CAPACITY,
-};
-pub use dht_info_hash_triage_routes::{
-    dht_get_peers_channel, dht_get_peers_channel_with_capacity, dht_scrape_channel,
-    dht_scrape_channel_with_capacity, DhtGetPeersInput, DhtGetPeersInputClosed,
-    DhtGetPeersReceiver, DhtScrapeInput, DhtScrapeInputClosed, DhtScrapeReceiver,
-    DHT_GET_PEERS_ROUTE_CAPACITY, DHT_SCRAPE_ROUTE_CAPACITY,
+    dht_get_peers_channel, dht_get_peers_channel_with_capacity, dht_info_hash_triage_channel,
+    dht_scrape_channel, dht_scrape_channel_with_capacity, DhtGetPeersInput, DhtGetPeersReceiver,
+    DhtInfoHashTriageInput, DhtInfoHashTriageReceiver, DhtInfoHashTriageRequest, DhtScrapeInput,
+    DhtScrapeReceiver, DHT_GET_PEERS_ROUTE_CAPACITY, DHT_INFO_HASH_TRIAGE_DEFAULT_CAPACITY,
+    DHT_SCRAPE_ROUTE_CAPACITY,
 };
 pub use dht_oldest_node_find_producer::{
     DhtOldestNodeFindProducer, DhtOldestNodeFindProducerExit, DhtOldestNodeFindProducerStats,
