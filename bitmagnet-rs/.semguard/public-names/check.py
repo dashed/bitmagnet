@@ -72,6 +72,7 @@ mod closed {
         pub fn nobody_calls_it() {}
         pub fn in_a_guard(&self) -> bool { true }
         pub fn by_a_test(&self) {}
+        pub fn in_a_macro_rules(&self) {}
         pub(crate) fn inside(&self) {}
     }
     pub struct NobodyNamesIt;
@@ -97,7 +98,8 @@ fn main() {
 }
 """
 TEST = "#[test]\nfn uses() { bitmagnet_planted::Kind::new().by_a_test(); }\n"
-UNUSED = {"nobody", "only_inside", "in_a_comment", "NOBODY", "InABody", "Kind::nobody_calls_it", "NobodyNamesIt"}
+UNUSED = {"nobody", "only_inside", "in_a_comment", "NOBODY", "InABody", "Kind::nobody_calls_it",
+          "Kind::in_a_macro_rules", "NobodyNamesIt"}
 ONLY_TESTS = {"Kind::by_a_test"}
 USED = {"by_another_name", "by_its_path", "Shown", "ShownByAField", "Bound", "bounded", "Failure", "ShownByAVariant",
         "Parsed", "in_an_attribute", "in_a_macro_rules", "Kind", "Kind::IN_AN_ATTRIBUTE", "Kind::new",

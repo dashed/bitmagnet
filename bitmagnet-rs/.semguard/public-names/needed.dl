@@ -50,7 +50,7 @@ needed(N, Who) :- public(N), in_crate(N, C), method(N, _), symbol(N, _, Name), c
                   !library_file(File, C), whose(File, Who).
 needed(N, Who) :- public(N), in_crate(N, C), method(N, T), symbol(N, _, Name), symbol(T, _, Type),
                   said(File, Type, Name), !library_file(File, C), whose(File, Who).
-needed(N, Who) :- public(N), in_crate(N, C), symbol(N, _, Name), said(File, C, Name),
+needed(N, Who) :- public(N), in_crate(N, C), !method(N, _), symbol(N, _, Name), said(File, C, Name),
                   !library_file(File, C), whose(File, Who).
 whose(File, "test") :- test_file(File).
 whose(File, "program") :- defined_at(_, File, _), !test_file(File).
