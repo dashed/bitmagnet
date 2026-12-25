@@ -38,10 +38,11 @@ use tokio::task::JoinHandle;
 
 use super::*;
 use crate::batch_write::DhtBatchWriteError;
+use crate::budget::{Budget, DhtHeldInfo, HELD_LIMIT};
 use crate::get_peers::DhtGetPeersWorkerCore;
 use crate::persist_source_route::dht_persist_source_channel_with_capacity;
 use crate::persist_torrent_route::dht_persist_torrent_channel_with_capacity;
-use crate::request_meta_info::DhtRequestMetaInfoWorkerConfig;
+use crate::request_meta_info::{DhtRequestMetaInfoWorkerConfig, TIME_FOR_ONE_HASH};
 use crate::scrape::DhtScrapeWorkerCore;
 use crate::{
     dht_request_meta_info_channel_with_capacity, DhtGetPeersWorkerStatsHandle,
@@ -59,7 +60,9 @@ mod histories;
 type AnyError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
 /// How long a batch waits for more. The way back gives up after one second.
-const BATCH_INTERVAL: Duration = Duration::from_secs(10);
+///
+/// So short that a driven run never adds up to [`TIME_FOR_ONE_HASH`] by itself.
+const BATCH_INTERVAL: Duration = Duration::from_secs(2);
 const STAGES: [&str; 6] = [
     "Triage",
     "GetPeers",
@@ -336,9 +339,10 @@ struct Peers {
 
 #[async_trait::async_trait]
 impl DhtMetaInfoRequester for Peers {
-    async fn request(&self, info_hash: Id20, peer: SocketAddr) -> Result<ParsedInfo, AnyError> {
+    async fn request(&self, info_hash: Id20, peer: SocketAddr) -> Result<DhtHeldInfo, AnyError> {
         let index = usize::from(peer.port()) - 1;
-        self.requests.ask((self.items[&info_hash], index)).await
+        let answer = self.requests.ask((self.items[&info_hash], index)).await;
+        answer.map(DhtHeldInfo::from)
     }
 }
 
@@ -671,6 +675,7 @@ impl Crawler {
                 scrape: scrape_stats,
                 persist_torrent: torrent_stats,
                 persist_source: source_stats,
+                budget: Budget::new(HELD_LIMIT),
             },
             over,
             lifecycle,
@@ -777,6 +782,14 @@ impl Crawler {
                     return false;
                 }
                 self.runtime.block_on(tokio::time::advance(BATCH_INTERVAL));
+                true
+            }
+            "five_minutes_pass" => {
+                if self.peers.requests.asked().is_empty() {
+                    return false;
+                }
+                let minutes = tokio::time::advance(TIME_FOR_ONE_HASH);
+                self.runtime.block_on(minutes);
                 true
             }
             "took_a_node" => {
@@ -1057,13 +1070,13 @@ impl Crawler {
                 ["IsKnown", triage.known],
                 ["IsBlocked", triage.blocked],
                 ["NotLookedUp", triage.lookup_failure_dropped],
-                ["NoNode", get_peers.queries_failed],
+                ["NoNode", get_peers.queries_failed + get_peers.queries_not_sent],
                 ["NoPeers", get_peers.responses_without_peers],
-                ["NoInfo", meta_info.all_peers_failed],
+                ["NoInfo", meta_info.all_peers_failed + meta_info.out_of_time],
                 ["IsBanned", meta_info.banned],
                 ["TorrentRefused", torrent.writer_rejected_projected],
                 ["TorrentUnheard", torrent.writer_outcome_unknown_projected],
-                ["NotScraped", scrape.queries_failed],
+                ["NotScraped", scrape.queries_failed + scrape.queries_not_sent],
                 ["SourceSaved", source.sources_persisted],
                 ["SourceRefused", source.writer_rejected_sources],
                 ["SourceUnheard", source.writer_outcome_unknown_sources],
@@ -1110,6 +1123,7 @@ impl Crawler {
             persist_torrent: self.stats.persist_torrent.snapshot(),
             scrape: self.stats.scrape.snapshot(),
             persist_source: self.stats.persist_source.snapshot(),
+            budget: self.stats.budget.stats(),
             places: self.stats.places(),
         }
     }
