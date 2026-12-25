@@ -29,7 +29,8 @@ Go's behaviour is no specification of a guarantee. Only the parsers and the clas
 | DHT crawler | [The books of a stage count each hash and each result once, and let no more batches work than its limit](#stage-books) | L1, L2, L3, L4, L5 | L5 | P0 |
 | DHT crawler | [A stop ends the crawler in time, from outside or inside, also with a silent database, and says what it cut off](#crawler-stop) | L1, L2, L3 | L4 | P1 |
 | DHT crawler | [A stop from outside is a good end for the crawler's maintenance, in whatever order its tasks hear it. A task that had ended by itself, failed or panicked is reported](#maintenance-end) | L1, L2, L3 | L3 | P2 |
-| DHT crawler | [A program hears every signal, closes what it opened in order, ends within its limit whatever its work or a client does, and says that all went well only if that is true. A stop leaves each request the time that it may take](#program-end) | L1, L2, L3 | L4 | P1 |
+| DHT crawler | [A program hears every signal, closes what it opened in order, ends within its limit whatever its work or a client does, and says that all went well only if that is true. A stop leaves each request the time that it may take](#program-end) | L1, L2, L3 | L5 | P1 |
+| DHT crawler | [A stop takes no longer than its limit, the work has its share of it, and a pod is asked for a grace period that is enough](#stop-times) | L5 | L5 | P1 |
 | DHT crawler | [A batch of torrents is saved together with jobs that will read it, or not at all](#crawler-save) | L1, L2, L3 | L3 | P0 |
 | DHT crawler | [Metadata is taken only if it has the hash that was asked for](#crawler-metadata) | none | L5 | P1 |
 | DHT crawler | [The ID of a node is never taken for the hash of a torrent, nor the other way round](#identities) | none | L4 | P2 |
@@ -251,15 +252,32 @@ A program hears every signal, closes what it opened in order, ends within its li
 - **Programs:** `bitmagnet-api`, `bitmagnet-dht-crawler-app`, `bitmagnet-dht-observe`, `bitmagnet-torznab`
 - **Choke points:** `SignalKind::terminate|signal::ctrl_c\(` only in `bitmagnet-common/src/signals.rs`; `hyper(_util)?::server|serve_connection\(` only in `bitmagnet-program/src/http.rs`; `\.accept\(\)|TcpListenerStream|UnixListenerStream|TcpIncoming|\.serve_with_shutdown\(` only in `bitmagnet-common/src/accept.rs`
 - **Ways around it:** All other programs. Work that blocks every thread of tokio, and a start that blocks its own thread, stop the clock.
-- **Now:** L1, L2, L3. Work can't be made without the stop, and `main` can only return an end that the frame has made. How a stop's time is shared out is proven for every limit: the parts add up to it, and nothing overflows.
+- **Now:** L1, L2, L3. Work can't be made without the stop, and `main` can only return an end that the frame has made.
 - **Specification:** `docs/dev/rust-rewrite/spec/program_frame.spock`
-- **Evidence:** `model program_frame::*`, `driver program_frame::*`, `harness bitmagnet_program::stop::proofs::*`
+- **Evidence:** `model program_frame::*`, `driver program_frame::*`
 - **Controls:** in the same campaigns
 - **Bounds:** 3 signals, 2 closers and 2 stops that the work asks for, with a paused clock and real sockets for HTTP. The metrics server and the signals are played by the driver. Real signals have a few fixed cases, and so has the comparison of a request's limit with the stop.
-- **Missing:** For level 4: the programs that are not in the frame yet, and that work which blocks every thread stops the clock.
-- **Architecture:** The other programs move in one after the other.
-- **Way to L4:** Types for the ways around it. Kani for the arithmetic, which has no I/O, is done.
-- **Done when:** A proof covers every limit, and a wrong share, a wrong rounding and a day without end are each refused.
+- **Missing:** For level 5, a proof about the code that decides what the frame does next. How it shares out the time is proven, see `stop-times`.
+- **Architecture:** What comes next is decided by a function without tokio, as with the stages. The other programs move in one after the other.
+- **Way to L5:** Types for the ways around it, and Kani for that function.
+- **Done when:** The function is proven for every order of what can happen, and a frame that hides a loss is refused.
+- **Depends on:** stop-times
+
+### stop-times
+
+A stop takes no longer than its limit, the work has its share of it, and a pod is asked for a grace period that is enough.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-program/src/stop.rs`
+- **Programs:** `bitmagnet-api`, `bitmagnet-dht-crawler-app`, `bitmagnet-dht-observe`, `bitmagnet-torznab`
+- **Ways around it:** none known
+- **Now:** L5. Proven for every limit, to the nanosecond. The parts of a stop add up to exactly the limit, or to a day if that is less.
+- **Evidence:** `harness bitmagnet_program::stop::proofs::*`
+- **Controls:** 15 bugs planted in the Rust code, one at a time, in CI: `kani_controls.py bitmagnet-program`
+- **Bounds:** This is about how the time is shared out, and not about how long a stop really takes. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself).
+- **Missing:** Nothing for level 5. Outside of the proof: tokio's clock, and that the frame keeps to these times, which is for `program-end`.
+- **Architecture:** None was needed: `Times` has no clock.
+- **Way to L5:** Kani, for every limit.
+- **Done when:** The harnesses run in CI, and a wrong share, a wrong rounding and a stop without an end are each refused.
 
 ### crawler-save
 
