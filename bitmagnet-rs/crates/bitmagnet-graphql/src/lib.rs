@@ -45,14 +45,6 @@ pub use schema::{
     MAX_QUEUE_JOBS_OFFSET, MAX_QUEUE_NAME_CHARS,
 };
 pub use schema::{
-    PgTorrentFilesRuntime, TorrentFilesBlob, TorrentFilesError, TorrentFilesLimits,
-    TorrentFilesRuntime, TorrentFilesRuntimeData, TORRENT_FILES_SQL,
-};
-pub use schema::{
     PgTorrentSourcesRuntime, TorrentSourceRecord, TorrentSourcesError, TorrentSourcesRuntime,
     TorrentSourcesRuntimeData, MAX_TORRENT_SOURCES,
-};
-pub use schema::{
-    PgTorrentTagsRuntime, SuggestTagsRequest, SuggestedTagRecord, TorrentTagsError,
-    TorrentTagsRuntime, TorrentTagsRuntimeData,
 };

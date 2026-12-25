@@ -16,9 +16,12 @@ bitmagnet-search-serve = { path = "../bitmagnet-search-serve" }
 async-trait = { workspace = true }
 chrono = { version = "0.4", default-features = false, features = ["alloc"] }
 clap = { workspace = true, features = ["derive", "env"] }
+serde = { workspace = true, features = ["derive"] }
+sqlx = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tonic = { workspace = true, features = ["transport"] }
+tracing = { workspace = true }
 
 [dev-dependencies]
 # The driver writes torrents with the real processor's text of them.
@@ -26,7 +29,6 @@ bitmagnet-classifier = { path = "../bitmagnet-classifier" }
 bitmagnet-processor = { path = "../bitmagnet-processor" }
 anyhow = { workspace = true }
 serde_json = { workspace = true }
-sqlx = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]

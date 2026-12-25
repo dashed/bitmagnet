@@ -9,6 +9,7 @@ use bitmagnet_api::{Api, Server};
 use bitmagnet_common::go::parse_go_duration;
 use bitmagnet_db::{admit_pg, DbConfig};
 use bitmagnet_program::{run, Ended, Program, Start, StopLimit, Work};
+use bitmagnet_service::catalog::Catalog;
 use bitmagnet_service::{PathsearchMetrics, Service, Settings};
 use clap::{Parser, Subcommand};
 
@@ -93,7 +94,7 @@ async fn answer(api: Api, serve: Serve, start: &mut Start) -> Result<Work> {
         "the database has the expected schema"
     );
     let metrics = Arc::new(PathsearchMetrics::register());
-    let searches = Service::start(pool, &serve.search, metrics)?;
+    let searches = Service::start(pool.clone(), &serve.search, metrics)?;
     let search_limit = searches.time_limit();
     ensure!(
         serve.time_limit > search_limit,
@@ -104,6 +105,7 @@ async fn answer(api: Api, serve: Serve, start: &mut Start) -> Result<Work> {
         std::env::var("BITMAGNET_VERSION").unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_owned());
     let router = api.serve(Server {
         torrents: Arc::new(searches),
+        catalog: Catalog::new(pool, search_limit),
         version,
         time_limit: serve.time_limit,
     });
