@@ -20,7 +20,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use bitmagnet_campaign::prelude::*;
-use bitmagnet_campaign::{gens, Report};
+use bitmagnet_campaign::{assert_seen, run, Refusal, Seen};
 use bitmagnet_dht::{
     ByteString, CompactAddr, CryptoTransactionIdIssuer, DatagramSender, DeliveryOutcome,
     DhtAddressBusy, DhtClient, DhtOutboundRateLimiter, Id20, KrpcMessage, MessageReturn,
