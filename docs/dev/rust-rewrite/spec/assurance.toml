@@ -370,17 +370,36 @@ evidence = ["model program_frame::*", "driver program_frame::*"]
 bounds = "3 signals, 2 closers and 2 stops that the work asks for, with a paused clock and real sockets for HTTP. The metrics server and the signals are played by the driver. Real signals have a few fixed cases, and so has the comparison of a request's limit with the stop."
 bypasses = "All other programs. Work that blocks every thread of tokio, and a start that blocks its own thread, stop the clock."
 state = "Work can't be made without the stop, and `main` can only return an end that the frame has made."
-missing = "A proof of the arithmetic of the limit for every limit."
-change = "None is needed for the proof. The other programs move in one after the other."
-technique = "Types for the ways around it. Kani for the arithmetic, which has no I/O."
-accept = "A proof covers every limit."
+missing = "For level 5, a proof about the code that decides what the frame does next. How it shares out the time is proven, see `stop-times`."
+change = "What comes next is decided by a function without tokio, as with the stages. The other programs move in one after the other."
+technique = "Types for the ways around it, and Kani for that function."
+accept = "The function is proven for every order of what can happen, and a frame that hides a loss is refused."
 priority = "P1"
-target = 4
+target = 5
+needs = ["stop-times"]
 [guarantee.only_in]
 'SignalKind::terminate|signal::ctrl_c\(' = ["bitmagnet-common/src/signals.rs"]
 'hyper(_util)?::server|serve_connection\(' = ["bitmagnet-program/src/http.rs"]
 # Whoever accepts by itself can forget to pause after a failure. `axum::serve` pauses for a second too.
 '\.accept\(\)|TcpListenerStream|UnixListenerStream|TcpIncoming|\.serve_with_shutdown\(' = ["bitmagnet-common/src/accept.rs"]
+
+[[guarantee]]
+id = "stop-times"
+part = "DHT crawler"
+promise = "A stop takes no longer than its limit, the work has its share of it, and a pod is asked for a grace period that is enough"
+owner = ["bitmagnet-rs/crates/bitmagnet-program/src/stop.rs"]
+programs = ["bitmagnet-api", "bitmagnet-dht-crawler-app", "bitmagnet-dht-observe", "bitmagnet-torznab"]
+levels = [5]
+state = "Proven for every limit, to the nanosecond. The parts of a stop add up to exactly the limit, or to a day if that is less."
+evidence = ["harness bitmagnet_program::stop::proofs::*"]
+controls = "15 bugs planted in the Rust code, one at a time, in CI: `kani_controls.py bitmagnet-program`"
+bounds = "This is about how the time is shared out, and not about how long a stop really takes. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself)."
+missing = "Nothing for level 5. Outside of the proof: tokio's clock, and that the frame keeps to these times, which is for `program-end`."
+change = "None was needed: `Times` has no clock."
+technique = "Kani, for every limit."
+accept = "The harnesses run in CI, and a wrong share, a wrong rounding and a stop without an end are each refused."
+priority = "P1"
+target = 5
 
 [[guarantee]]
 id = "crawler-save"
