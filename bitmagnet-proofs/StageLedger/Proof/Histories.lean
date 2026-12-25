@@ -11,14 +11,17 @@ variable {limit : Nat}
 theorem size_step (s : Stage) (x : Step) : (s.step limit x).2.size ≤ s.size + 1 := by
   cases x with
   | take => simp only [step]; split <;> simp [size] <;> omega
-  | start => simp only [step]; split <;> simp [size]
+  | start => simp only [step]; split <;> simp [size] <;> omega
   | find b => simp only [step]; split <;> simp [size]; omega
   | handOn b t => simp only [step]; split; · simp [size]
                   split <;> simp [size]
   | done b n => simp only [step]; split; · simp [size]
                 split <;> simp [size]
-  | act b => simp only [step]; split <;> simp [size]
-  | hasActed b => simp only [step]; split <;> simp [size]
+  | act b => simp only [step]; split <;> simp [size, put]
+  | hasActed b => simp only [step]; split <;> simp [size, put]
+  | holdBack b => simp only [step]; split <;> simp [size, put]
+  | goOn b => simp only [step]; split <;> simp [size, put]
+  | onlyHandsOn b => simp only [step]; split <;> simp [size, put]
   | finish b how =>
     simp only [step]; split
     · simp [size]
@@ -35,7 +38,7 @@ theorem closed_step {s : Stage} (h : s.isClosed = true) (x : Step) : (s.step lim
 /-- Once a stage is closed, nothing goes to work any more, and no batch gets a new item. -/
 theorem started_step {s : Stage} (h : s.isClosed = true) (x : Step) :
     (s.step limit x).2.started = s.started ∧ (s.step limit x).2.items.length = s.items.length := by
-  cases x <;> simp only [step] <;> (repeat' split) <;> simp_all
+  cases x <;> simp only [step] <;> (repeat' split) <;> simp_all [put]
 
 theorem closed_run : ∀ (xs : List Step) {s : Stage}, s.isClosed = true →
     (run limit s xs).2.isClosed = true ∧ (run limit s xs).2.started = s.started ∧
@@ -53,7 +56,7 @@ theorem countP_zero {α : Type} {p : α → Bool} {l : List α} (h : ∀ x ∈ l
 /-- Without a batch at work, no item is at work and no result waits. -/
 theorem idle {s : Stage} (h : Sound limit s) (hb : s.batches = []) :
     s.items.countP Item.isAtWork = 0 ∧ s.results.countP Found.isWaiting = 0 := by
-  have hn (b : Nat) : s.acts b = none := by simp [acts, hb]
+  have hn (b : Nat) : s.batch b = none := by simp [batch, hb]
   constructor
   · refine countP_zero fun x hx => ?_
     cases x with
