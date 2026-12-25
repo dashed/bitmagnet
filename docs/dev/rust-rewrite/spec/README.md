@@ -1600,7 +1600,7 @@ The line of a harness in `campaigns.txt` ends with the number of its covers and 
 reach. Without one, an assumption that nothing satisfies would make every assertion hold. So these fail the job,
 whatever the list says: a harness without a cover, a cover that is not reached, an assertion of a harness that is not
 reached, and a run without one of Kani's checks. The list has names and not statements, so a proof can get weaker under
-its old name. For that there are the planted bugs: `kani_controls.py` changes the code in 73 places, one at a time, and
+its old name. For that there are the planted bugs: `kani_controls.py` changes the code in 78 places, one at a time, and
 names for each the proof and the check in it that has to fail. A proof that runs out of time or memory has not refused
 anything. CI runs them again if a proof or the code that it is about changes. It gives the crates to two machines, and
 a crate with a harness that is in none of the jobs fails them.
@@ -1668,7 +1668,12 @@ other. Which indexes an address has comes from SHA-1, and is compared with Go fo
   and for ASCII being UTF-8. With its real parser, numbers of up to 5 digits come out as they are written.
 - An ID is a string of 20 bytes.
 
-Whole messages are not proven yet.
+Of the messages themselves, this much is proven, with any content in strings of fixed lengths:
+
+- From a list of up to three `values`, each address comes out, in order. An entry that is no address costs no other one.
+- An `ip` without a port costs nothing: the message comes out as if it had none.
+
+Other messages are not proven yet.
 
 ### The wait before a job runs again
 

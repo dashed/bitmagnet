@@ -1043,6 +1043,11 @@ harness bitmagnet_dht::inbound::proofs::a_string_with_a_long_length_is_an_error_
 harness bitmagnet_dht::inbound::proofs::only_numbers_as_bep_3_writes_them_are_numbers                   5 covers
 harness bitmagnet_dht::inbound::proofs::the_text_of_a_number_ends_at_the_first_e                        3 covers
 
+harness bitmagnet_dht::inbound::proofs::message::a_list_of_one_address_brings_it              2 covers
+harness bitmagnet_dht::inbound::proofs::message::an_ip_without_a_port_costs_nothing           2 covers
+harness bitmagnet_dht::inbound::proofs::message::an_odd_entry_costs_no_other_address          1 covers
+harness bitmagnet_dht::inbound::proofs::message::three_addresses_of_a_list_come_out_in_order  1 covers
+
 harness bitmagnet_dht::scrape::proofs::an_index_sets_its_own_bit_and_no_other        4 covers
 harness bitmagnet_dht::scrape::proofs::only_strings_of_256_bytes_are_scrape_filters  3 covers
 
