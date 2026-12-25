@@ -14,6 +14,7 @@
 mod lean_program;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Debug;
 use std::ops::ControlFlow;
 
 use bitmagnet_campaign::{Refusal, Seen};
@@ -88,6 +89,46 @@ fn error(error: &BatchPlanError) -> Value {
         BatchPlanError::Finalized => json!("finalized"),
         BatchPlanError::InvalidPage => json!("invalidPage"),
         BatchPlanError::Job(error) => panic!("no job could be made: {error}"),
+    }
+}
+
+/// The first field in which the planner differs from Lean. The names go by the alphabet.
+fn difference(at: &str, lean: &Value, rust: &Value) -> Option<String> {
+    if lean == rust {
+        return None;
+    }
+    match (lean, rust) {
+        (Value::Object(expected), Value::Object(got)) => {
+            let names: BTreeSet<_> = expected.keys().chain(got.keys()).collect();
+            names.into_iter().find_map(|name| {
+                let dot = if at.is_empty() { "" } else { "." };
+                difference(&format!("{at}{dot}{name}"), &lean[name], &rust[name])
+            })
+        }
+        (Value::Array(expected), Value::Array(got)) if expected.len() == got.len() => {
+            let mut pairs = expected.iter().zip(got).enumerate();
+            pairs
+                .find_map(|(index, (lean, rust))| difference(&format!("{at}[{index}]"), lean, rust))
+        }
+        (Value::Array(expected), Value::Array(got)) => {
+            let than = if got.len() < expected.len() {
+                "fewer"
+            } else {
+                "more"
+            };
+            Some(format!("{at}: {than} than in Lean"))
+        }
+        _ => Some(format!("{at}: {rust}, and in Lean {lean}")),
+    }
+}
+
+/// The field is the reason, so the smallest case is about the field that differed first.
+fn compare(input: &dyn Debug, lean: &Value, rust: &Value) -> Result<(), Refusal> {
+    match difference("", lean, rust) {
+        None => Ok(()),
+        Some(difference) => Err(Refusal::from_message(format!(
+            "differs at {difference}\n{input:?}\n  lean: {lean:#}\n  rust: {rust:#}"
+        ))),
     }
 }
 
@@ -423,29 +464,20 @@ fn kinds_of(calls: &Calls, at: usize, before: &Value, after: &Value) -> Vec<&'st
 #[ignore = "needs BITMAGNET_LEAN_BATCH_PLANNER"]
 fn each_call_does_what_the_lean_definition_does() {
     let lean = Definition::start("BITMAGNET_LEAN_BATCH_PLANNER");
-    let agree = |input: &Calls, call: &str, expected: Value, rust: Value| {
-        let Some(part) = differing(&expected, &rust) else {
-            return Ok(rust);
-        };
-        let reason = format!("{call}: Lean and Rust differ in {part}");
-        let shown = format!("{input:?}\n  lean: {expected:#}\n  rust: {rust:#}");
-        Err(Refusal::new(reason, shown))
-    };
     let report = bitmagnet_campaign::run(
         &config("batch_planner", 10_000),
         calls.with_shrink(shrink_calls),
         |input: Calls| {
-            let new = lean.ask(&json!({ "new": input.message }));
-            let mut before = agree(&input, "new", new, seen_after(&input.message, &[]))?;
+            let mut before = lean.ask(&json!({ "new": input.message }));
+            compare(&input, &before, &seen_after(&input.message, &[]))?;
             let mut kinds = BTreeSet::new();
             for (at, call) in input.calls.iter().enumerate() {
-                let name = match call {
-                    Call::AddPage(_) => "add_page",
-                    Call::Finalize => "finalize",
-                };
-                let expected = lean.ask(&call.operation());
-                let rust = seen_after(&input.message, &input.calls[..=at]);
-                let after = agree(&input, name, expected, rust)?;
+                let after = lean.ask(&call.operation());
+                compare(
+                    &input,
+                    &after,
+                    &seen_after(&input.message, &input.calls[..=at]),
+                )?;
                 kinds.extend(kinds_of(&input, at, &before, &after));
                 before = after;
             }
@@ -556,19 +588,6 @@ fn run(batch: &Batch, chunks: usize) -> Value {
     json!({ "error": "unfinished" })
 }
 
-/// The first part of two answers that differs.
-fn differing(lean: &Value, rust: &Value) -> Option<String> {
-    let part = match (lean.as_object(), rust.as_object()) {
-        (Some(lean), Some(rust)) => {
-            let mut parts = lean.keys().chain(rust.keys());
-            parts.find(|part| lean.get(*part) != rust.get(*part))
-        }
-        _ => None,
-    };
-    let whole = || "the whole answer".to_owned();
-    (lean != rust).then(|| part.cloned().unwrap_or_else(whole))
-}
-
 const KINDS_OF_BATCHES: [&str; 9] = [
     "one chunk",
     "three chunks or more",
@@ -598,13 +617,10 @@ fn a_batch_ends_as_the_lean_definition_does() {
             }}));
             let rust = run(&batch, chunks);
 
-            let shown = || format!("{batch:?}\n  lean: {expected:#}\n  rust: {rust:#}");
-            if let Some(part) = differing(&expected, &rust) {
-                let reason = format!("Lean and Rust differ in {part}");
-                return Err(Refusal::new(reason, shown()));
-            }
+            compare(&batch, &expected, &rust)?;
             let Some(plans) = rust["plans"].as_array() else {
-                return Err(Refusal::new("the batch does not end", shown()));
+                let shown = format!("{batch:?}: {rust}");
+                return Err(Refusal::new("the batch does not end", shown));
             };
 
             let size = |plan: &Value| plan["chunkSize"].as_u64().unwrap_or_default();
