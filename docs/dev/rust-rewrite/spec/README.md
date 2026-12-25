@@ -1920,6 +1920,29 @@ cargo test -p bitmagnet-crawler-network
 cargo test -p bitmagnet-dht-crawler-app --test whole_crawler
 ```
 
+### Worlds that Ephyra makes up
+
+`generated.rs` has a campaign, `whole_crawler`. Each of its worlds is drawn from the seed, down to the
+hashes, so the same seed gives the same network:
+
+- nodes that never answer, answer late, with an error or with something else, that forget the peers
+  they know of, have no counts, or leave on the way
+- peers that refuse, close, say nothing, lie, or break off
+- torrents that the database has already, has with old counts, or has blocked. Names that are no text,
+  and more files than are saved
+- a database whose commits take seconds, one that rolls the first save back, and one whose reply to it
+  gets lost
+
+What a crawler must do with each torrent follows from the world. If it depends on luck, such as on which of two
+nodes is asked first, only what doesn't is compared. The campaign fails for each of the kinds of trouble
+that one of the programs never met.
+
+Both leave a node alone for five minutes if it named no new hash. So in a world where torrents appear
+one after the other, each node also has one that is there from the start.
+
+`crowded.rs` is a world with more silent peers than a crawler has places. The good ones appear after
+those, so a crawler that doesn't get its places back saves none of them.
+
 ### Crawlers that are stopped and killed
 
 A crawler says in its metrics how many torrents it has saved. In the campaign `crawler_lives` the test reads
@@ -1944,8 +1967,7 @@ and no step fits.
 ### What this doesn't show
 
 - Anything about the real network: who is there, what they send, and how many of them answer.
-- Load. The world is small, and all its nodes answer.
-- A database that is slow or fails, and a crawler that is stopped or killed on the way.
+- Load, and how fast a crawler is. The worlds are small.
 
 ## Reading the standby counter
 
