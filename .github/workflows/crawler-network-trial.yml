@@ -54,7 +54,7 @@ jobs:
         working-directory: bitmagnet-rs
         run: |
           BITMAGNET_GO_PROGRAM="$RUNNER_TEMP/bitmagnet" enclosed \
-            cargo test --release --offline --locked -p bitmagnet-dht-crawler-app --test whole_crawler -- --ignored --nocapture --test-threads=1 how_fast_the
+            cargo test --release --offline --locked -p bitmagnet-dht-crawler-app --test whole_crawler -- --ignored --nocapture --test-threads=1 one_new_name a_few_new_names
       - name: Lints
         if: ${{ !cancelled() }}
         working-directory: bitmagnet-rs
