@@ -272,8 +272,9 @@ impl Claimed {
 
     /// Run `handler` on the job, and return what it decided.
     ///
-    /// A job past its deadline fails without running it, and without counting
-    /// an attempt. A panic fails the job as well: the handler may already have
+    /// A job past its deadline fails for good without running it, and without
+    /// counting an attempt: a deadline doesn't move, so no later try could run
+    /// it either. A panic fails the job as well: the handler may already have
     /// caused side effects.
     async fn run<H, Fut>(self, handler: H) -> (Ran, JobVerdict)
     where
@@ -282,7 +283,7 @@ impl Claimed {
     {
         let mut ran = self.ran;
         if self.deadline_exceeded {
-            return (ran, JobVerdict::Fail(DEADLINE_ERROR.to_owned()));
+            return (ran, JobVerdict::FailNow(DEADLINE_ERROR.to_owned()));
         }
         if ran.job.original_status == QueueJobStatus::Retry {
             ran.job.retries = ran.job.retries.saturating_add(1);
