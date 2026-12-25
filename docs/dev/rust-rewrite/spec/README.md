@@ -130,6 +130,12 @@ run into the pull request. Everybody can read both, so a list says nothing about
 open. If a test starts a program that is not Rust, such as Go's server, the list asks for it by its name in
 `HELPERS` in `planted_bugs.py`.
 
+A driver has to notice the bug within the first tenth of its runs, or in the first one if there are few, and
+the table says in which run it did. Later is luck: the seeds are always the same, but with any change of the
+model they pick other steps. Then give the bug a path of its own, a `test` in the spec whose model takes only
+the steps that lead to it. If only numbers make it late, such as a limit that few runs reach, the list says so
+in `late_because`. For the broken models in `campaigns.txt`, CI only shows which of them are refused late.
+
 | Contract | Code it is about | Model or generator | Driver or reader | What runs it |
 | --- | --- | --- | --- | --- |
 | Go on standby | `internal/queue/server` | `queue_standby.spock` | `drive-go-queue.sh`, `spock_drive_integration_test.go` | `campaigns.py drivers` |
@@ -149,6 +155,7 @@ open. If a test starts a program that is not Rust, such as Go's server, the list
 | A job for each change, with any number of callers and workers | migration 38 | theorems in Lean, see [`bitmagnet-lean`](../../../../bitmagnet-lean/README.md) | `lean_ensure_job.rs`, for a call that nobody disturbs; for the steps in between, `drive-ensure-job.sh` | `campaigns.py theorems`, `cargo test --test lean_ensure_job`, in the job `lean` |
 | What the crawler saves | `bitmagnet-dht-crawler`, beside itself and beside the worker of `bitmagnet-queue` | `crawler_save.spock`, histories and rows in `save_pg/` | `drive-crawler-save.sh`, `save_pg/`, `persist_rows_integration_test.go` | `campaigns.py drivers`, `cargo test --test save_pg` |
 | How a batch is planned, at any size | `bitmagnet-queue` | theorems in Lean, see [`bitmagnet-lean`](../../../../bitmagnet-lean/README.md); calls in `lean_batch_planner.rs` | `lean_batch_planner.rs`, beside the definition that the theorems are about | `campaigns.py theorems`, `cargo test --test lean_batch_planner`, in the job `lean` |
+| That a torrent is written only as it was read, with any number of writers | `bitmagnet-blocking` | theorems in Lean, see [`bitmagnet-lean`](../../../../bitmagnet-lean/README.md); histories in `versions/beside_lean.rs` | `versions/beside_lean.rs`: the definition that the theorems are about, and the code on PostgreSQL, step by step | `campaigns.py theorems`, `cargo test -p bitmagnet-blocking beside_lean`, in the job `lean` |
 | The routing tree of the DHT, for every history | `bitmagnet-routing-tree` | theorems in Lean about the translated code, see [`bitmagnet-proofs`](../../../../bitmagnet-proofs/README.md) | none: it is the code | `campaigns.py proofs`, in `proofs.yml` |
 | The books of a crawler stage, for every history | `bitmagnet-stage-ledger` | theorems in Lean about the translated code, see [`bitmagnet-proofs`](../../../../bitmagnet-proofs/README.md) | none: it is the code | `campaigns.py proofs`, in `proofs.yml` |
 | The cells of the Bloom filter and of the scrape filter, compact addresses, nodes and IDs, and both waits after a failure, for every value | `bitmagnet-bloom`, `bitmagnet-common`, `bitmagnet-dht`, `bitmagnet-queue` | none: the harnesses in `proofs.rs` are about [the code itself](#proofs-about-the-rust-code-itself) | none: it is the code | `campaigns.py harnesses`, in `proofs.yml` |
@@ -1496,8 +1503,9 @@ clock that only a step moves. The driver reads the state from what the loop asks
 counters and from its free places. The real socket is not in here; the tests in
 `bitmagnet-dht/tests/no_peer_ends_the_loop.rs` have that.
 
-Five failed receives in a row hardly ever come up by chance. So two of the blocks have a history of their
-own: four failures in a row, then a query, and all of it once more; and exactly five.
+Five failed receives in a row hardly ever come up by chance, and a second refusal after one that failed
+seldom does. So three of the blocks have a history of their own: four failures in a row, then a query, and
+all of it once more; exactly five; and one reply and one refusal that fail beside one that does not.
 
 ```sh
 spock test docs/dev/rust-rewrite/spec/dht_loop.spock     # needs no database
@@ -1607,8 +1615,15 @@ does not say that all went well. A handler that panics costs only its own connec
 Such a program says how long a request may take, and the frame doesn't start it if a stop leaves less.
 The model leaves that out. The crate's tests have it.
 
-One end has a history of its own in the driver, as chance hardly ever finds it: a client that only asks how
-the work is gets cut, and all else is good. That is a good end.
+Chance finds some ends seldom or never. So the driver has a path of its own to each of these five:
+
+| Test | The end |
+| --- | --- |
+| `frame_cuts_a_client` | A client that only asks how the work is gets cut, and all else is good. That is a good end |
+| `frame_stops_during_the_start` | A signal comes before the work begins, and what was opened is closed. That is a good end |
+| `frame_drops_the_work` | The time is up, and the work is dropped. Two closers wait until it has gone |
+| `frame_loses_its_http_server` | A handler panics. What was opened is closed all the same |
+| `frame_leaves_the_metrics` | The work asks for a stop, and the metrics server never ends |
 
 Each `bug_` model breaks one of these in one way, and is refused by the rule that it names. For example, in
 `bug_only_a_signal_starts_the_clock` a program whose work asks for a stop itself never ends.
