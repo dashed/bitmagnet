@@ -175,6 +175,7 @@ inductive stage_ledger::any_size~IgnoresTheLimit                  refused State:
 inductive stage_ledger::any_size~StartsWhenClosed                 refused State::start satisfies State::nothing_starts_once_closed
 
 model program_frame::program                                              ok
+model program_frame::clients_are_the_work                                 ok
 model program_frame::bug_never_runs_the_work                              invariant State::it_runs_the_work
 model program_frame::bug_misses_a_signal_during_the_start                 invariant State::hears_every_reason_to_stop
 model program_frame::bug_misses_the_second_signal                         invariant State::time_is_up_at_a_second_signal
@@ -195,6 +196,10 @@ model program_frame::bug_waits_for_metrics                                invari
 model program_frame::bug_says_clean_whatever_was_dropped                  invariant State::a_clean_report_is_true
 model program_frame::bug_fails_for_a_client                               invariant State::a_good_end_is_reported_as_clean
 model program_frame::bug_closes_nothing_after_http_broke                  invariant State::nothing_is_left_while_there_is_time
+model program_frame::bug_hurries_clients_that_are_the_work                step_property State::a_client_has_time
+model program_frame::bug_waits_for_clients_that_are_the_work              invariant State::a_client_holds_nothing_up_for_long
+model program_frame::bug_says_clean_for_work_that_it_cut                  invariant State::a_clean_report_is_true
+model program_frame::bug_one_request_ends_all                             invariant State::one_request_ends_no_other
 
 model queue_ownership::guarded_rollout                                    ok
 model queue_ownership::bug_wrong_order                                    invariant State::queue_is_served
@@ -539,6 +544,7 @@ driver stage_ledger::bug_has_a_lower_limit                        refused_enable
 
 driver program_frame::frame                                               ok in 150 runs
 driver program_frame::frame_to_every_corner                               ok in 50 runs
+driver program_frame::clients_are_the_work_of_the_frame                   ok in 100 runs
 driver program_frame::bug_frame_misses_the_second_signal                  diverges
 driver program_frame::bug_frame_misses_a_signal_during_the_start          diverges
 driver program_frame::bug_frame_refuses_everything                        refused_enabled before its first step

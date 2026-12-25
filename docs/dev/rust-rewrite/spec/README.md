@@ -38,7 +38,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `maintenance_stop.spock` | Does the crawler's maintenance tell a stop from a child that ended by itself, whoever hears the stop first? | Yes. See [below](#the-end-of-the-crawlers-maintenance) |
 | `crawler_stages.spock` | Does each hash get through the stages of the crawler, or leave for a reason that is counted, also at a stop? | Yes, also if the stop takes too long. See [below](#the-stages-of-the-crawler) |
 | `stage_ledger.spock` | Do the numbers of one stage add up after every step, whatever its limit and however many hashes it takes? | Yes. Proven for every size, but for what is [below](#the-books-of-one-stage) |
-| `program_frame.spock` | Does a program hear every signal, close things in order, and end within its limit whatever its work, a client or a closer does? | Yes, for the two DHT programs. See [below](#how-a-program-starts-runs-and-ends) |
+| `program_frame.spock` | Does a program hear every signal, close things in order, and end within its limit whatever its work, a client or a closer does? | Yes, for the two DHT programs and the JSON API. See [below](#how-a-program-starts-runs-and-ends) |
 
 ## What is established, and what isn't
 
@@ -1473,6 +1473,11 @@ does all it can. These hold in all of the 227,952 states of `program`, with 3 si
 - What is left open is left because the time was over. Nothing else is an excuse, also not a handler that
   has panicked.
 - The program ends within its limit. It says that all went well if that is true, and only then.
+
+A program such as the JSON API has no other work than its clients. After a stop it takes no new request, and
+those that are under way get the time to finish that other work has. If one of them is cut then, the program
+does not say that all went well. A handler that panics costs only its own connection. The model
+`clients_are_the_work` has these rules, and a part of the driver's runs takes it.
 
 Each `bug_` model breaks one of these in one way, and is refused by the rule that it names. For example, in
 `bug_only_a_signal_starts_the_clock` a program whose work asks for a stop itself never ends.
