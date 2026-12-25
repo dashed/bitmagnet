@@ -198,6 +198,30 @@ caught_by = [
 ]
 
 [[bugs]]
+name = "the loop hears of the end of a task that is still going away"
+file = "crates/bitmagnet-dht-crawler/src/stage.rs"
+edits = [
+  { old = "                tasks.spawn(see_through(Arc::clone(&stage), T::input(batch), held));\n", new = """
+                struct Ends(tokio::task::JoinHandle<()>);
+                impl Drop for Ends {
+                    fn drop(&mut self) {
+                        self.0.abort();
+                    }
+                }
+                let work = tokio::spawn(see_through(Arc::clone(&stage), T::input(batch), held));
+                tasks.spawn(async move {
+                    let mut work = Ends(work);
+                    if let Err(panic) = (&mut work.0).await {
+                        resume_unwind(panic.into_panic());
+                    }
+                });
+""" },
+]
+caught_by = [
+  { program = "crawler", test = "stage::tests::it_hears_that_a_task_has_ended_only_when_all_of_it_is_gone", message = "a task has ended, and its batch is still at work" },
+]
+
+[[bugs]]
 name = "a stage ends as soon as its queue is empty"
 file = "crates/bitmagnet-dht-crawler/src/stage.rs"
 edits = [

@@ -396,6 +396,7 @@ impl<Q: Queue, R> Drop for Intake<'_, Q, R> {
 mod tests {
     use std::future::{pending, poll_fn};
     use std::num::NonZeroUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::Poll;
 
     use tokio::sync::{mpsc, oneshot};
@@ -790,6 +791,65 @@ mod tests {
         assert_eq!((&mut stage.run).await.unwrap(), Ended::TimeIsUp);
         assert_eq!(stage.items(), [2, 0, 0, 2, 0, 0]);
         assert_eq!(stage.places(), [2, 0, 0, 0]);
+    }
+
+    /// Its tasks work for ever, and take a while to go away when they are dropped.
+    struct Lingers {
+        is_at_work: mpsc::Sender<()>,
+        gone: Arc<AtomicUsize>,
+    }
+
+    struct Lingering(Arc<AtomicUsize>);
+
+    impl Drop for Lingering {
+        fn drop(&mut self) {
+            std::thread::sleep(Duration::from_millis(50));
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl Stage for Lingers {
+        type Input = Item;
+        type Found = ();
+        type Reason = Why;
+
+        async fn work(&self, _: Item, _: &mut Held<Self>) -> Rest<Why> {
+            let _lingering = Lingering(Arc::clone(&self.gone));
+            self.is_at_work.send(()).await.unwrap();
+            pending().await
+        }
+
+        async fn hand_on(&self, (): ()) -> HandedOn {
+            HandedOn::Taken
+        }
+    }
+
+    /// The proofs about the loop rest on this: Tokio drops all of a task before it says that the task has
+    /// ended. The books stop the program if that is not so. On one thread nothing could go wrong here.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn it_hears_that_a_task_has_ended_only_when_all_of_it_is_gone() {
+        let (input, mut queue) = mpsc::channel(3);
+        for _ in 0..3 {
+            input.try_send(Finds(0)).unwrap();
+        }
+        let (is_at_work, mut at_work) = mpsc::channel(3);
+        let gone = Arc::new(AtomicUsize::new(0));
+        let stage = Lingers {
+            is_at_work,
+            gone: Arc::clone(&gone),
+        };
+        let books = Books::default();
+        books.begin(NonZeroUsize::new(3).unwrap(), NonZeroUsize::MIN);
+        let all_are_at_work = async {
+            for _ in 0..3 {
+                at_work.recv().await.unwrap();
+            }
+        };
+        let ended = run(stage, &mut queue, Singles, &books, all_are_at_work).await;
+        assert_eq!(ended, Ended::TimeIsUp);
+        assert_eq!(gone.load(Ordering::SeqCst), 3);
+        let counts = books.counts();
+        assert_eq!((counts.taken, counts.dropped), (3, 3));
     }
 
     #[tokio::test]
