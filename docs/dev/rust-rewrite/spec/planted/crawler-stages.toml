@@ -120,7 +120,7 @@ caught_by = [
 name = "a question to a node waits for its turn as work"
 file = "crates/bitmagnet-dht-crawler/src/node_query.rs"
 edits = [
-  { old = "held.wait_its_turn(its_turn).await.await", new = "{ let _ = &held; its_turn.await.await }" },
+  { old = "match held.wait_its_turn(its_turn).await {", new = "let _ = &held;\n            match its_turn.await {" },
 ]
 caught_by = [
   { program = "crawler", test = "downstream_composition::tests::a_question_that_waits_for_its_turn_is_held_back_and_does_not_work", message = "is_scrape false left: (5, 0) right: (4, 1)" },
