@@ -186,10 +186,9 @@ impl Endpoint for ListTorrentFiles {
         Body(request): Self::Request,
     ) -> Result<TorrentFilesAnswer, Failure> {
         let Hash(info_hash) = request.info_hash;
-        let files = server.catalog.files(info_hash).await?;
-        Ok(TorrentFilesAnswer {
-            files: files.map(|files| TorrentFiles::page(files, &request)),
-        })
+        let page = move |files| TorrentFiles::page(files, &request);
+        let files = server.catalog.files(info_hash, page).await?;
+        Ok(TorrentFilesAnswer { files })
     }
 }
 
