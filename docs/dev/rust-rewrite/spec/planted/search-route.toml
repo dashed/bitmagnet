@@ -1,8 +1,4 @@
 # What a search for torrents asks, which backend answers, and what the answer says of it.
-#
-# These can only be seen by spock's driver, search_route::one_search_at_a_time, which a list can't
-# name yet: a timeout is an empty page; a failing database is an empty page; the first failure
-# switches the index off; PostgreSQL gets no time limit.
 
 [programs.api_requests]
 cargo = "-p bitmagnet-api --test requests"
@@ -18,6 +14,21 @@ cargo = "-p bitmagnet-search-query --lib"
 
 [programs.graphql]
 cargo = "-p bitmagnet-graphql --lib"
+
+[programs.limit]
+cargo = "-p bitmagnet-service --test limit_pg"
+databases = { BITMAGNET_SEARCH_TEST_DATABASE_URL = "limit_pg" }
+
+# Only Spock's driver sees these three.
+[programs.route]
+spec = "search_route"
+databases = { BITMAGNET_SEARCH_TEST_DATABASE_URL = "search_route" }
+
+# The same searches, answered by Go's server.
+[programs.go]
+cargo = "-p bitmagnet-api --test go_parity"
+databases = { BITMAGNET_SEARCH_TEST_DATABASE_URL = "go_parity" }
+helpers = { BITMAGNET_GO_SERVER = "go-server" }
 
 [[bugs]]
 name = "an estimate looks exact"
@@ -56,6 +67,7 @@ edits = [
   { old = "PageSize::new(small(limit))", new = "PageSize::new(small(limit) * 0 + 100)" },
 ]
 caught_by = [
+  { program = "go", test = "what_was_found_before_is_equal", message = "Go and Rust differ: [" },
   { program = "api_requests", test = "an_empty_request_is_for_the_newest_torrents", message = "left: (100, 0) right: (20, 0)" },
 ]
 
@@ -280,6 +292,7 @@ edits = [
   { old = "TorrentTag | ContentGenre => FacetLogic::And,\n        ContentType |", new = "ContentGenre => FacetLogic::And,\n        TorrentTag | ContentType |" },
 ]
 caught_by = [
+  { program = "go", test = "what_was_found_before_is_equal", message = "Go and Rust differ: [" },
   { program = "query", test = "facets::tests::facet_criteria_cover_every_facet_and_null_bucket", message = "left: Or([TorrentTag([\"approved\"]), TorrentTag([\"trusted\"])])" },
 ]
 
@@ -291,4 +304,45 @@ edits = [
 ]
 caught_by = [
   { program = "query", test = "search::tests::every_order_ends_with_the_id_in_its_direction", message = "ORDER BY _order_0 DESC LIMIT 10" },
+]
+
+[[bugs]]
+name = "PostgreSQL gets no time limit"
+file = "crates/bitmagnet-service/src/backends.rs"
+edits = [
+  { old = "Reader::until(&self.pool, until)", new = "{ let _ = until; Reader::without_limit(&self.pool) }" },
+]
+caught_by = [
+  { program = "limit", test = "after_the_answer_no_search_still_runs", message = "still run" },
+]
+
+[[bugs]]
+name = "a timeout is an empty page"
+file = "crates/bitmagnet-service/src/torrents.rs"
+edits = [
+  { old = ".unwrap_or(Err(Error::TimedOut))", new = ".unwrap_or(Ok(TorrentAnswer { result: SearchResult::default(), source: Source::PostgreSql { fallback: None } }))" },
+]
+caught_by = [
+  { program = "route", driver = "one_search_at_a_time", ends = "diverges", at = "pass_time" },
+]
+
+[[bugs]]
+name = "a failing database is an empty page"
+file = "crates/bitmagnet-service/src/torrents.rs"
+edits = [
+  { old = "result: backends.postgresql(plan.postgresql, until).await?,", new = "result: backends.postgresql(plan.postgresql, until).await.unwrap_or_default()," },
+]
+caught_by = [
+  { program = "route", driver = "one_search_at_a_time", ends = "diverges", at = "database_fails" },
+]
+
+[[bugs]]
+name = "the first failure switches the index off"
+file = "crates/bitmagnet-service/src/torrents.rs"
+edits = [
+  { old = "PathAnswer::Declined(reason) => Some(reason),", new = "PathAnswer::Declined(reason) => { OFF.store(true, std::sync::atomic::Ordering::SeqCst); Some(reason) }" },
+  { old = "    if let Some(request) = plan.path_index.filter(|_| backends.asks_path_index()) {", new = "    static OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);\n    if let Some(request) = plan.path_index.filter(|_| backends.asks_path_index() && !OFF.load(std::sync::atomic::Ordering::SeqCst)) {" },
+]
+caught_by = [
+  { program = "route", driver = "one_search_at_a_time", ends = "diverges", at = "start" },
 ]
