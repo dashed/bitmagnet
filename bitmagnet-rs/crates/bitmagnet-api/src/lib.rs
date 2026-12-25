@@ -7,9 +7,13 @@
 
 mod endpoint;
 mod failure;
+mod health;
 mod input;
 mod json;
+mod queue;
 mod search;
+mod tags;
+mod torrent;
 mod version;
 
 use std::sync::Arc;
@@ -36,6 +40,11 @@ impl Api {
     pub fn new() -> Self {
         endpoint::Builder::new()
             .add::<search::SearchTorrents>()
+            .add::<torrent::GetTorrent>()
+            .add::<torrent::ListTorrentFiles>()
+            .add::<tags::SuggestTags>()
+            .add::<queue::ListQueueJobs>()
+            .add::<health::GetHealth>()
             .add::<version::GetVersion>()
             .build()
     }
