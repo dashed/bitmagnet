@@ -344,6 +344,8 @@ model stale_results::stopped_before_it_ends                               ok
 model stale_results::stopped_beside_a_failure                             ok
 model stale_results::is_stopped_beside_a_failure                          invariant State::is_never_stopped_beside_a_failure
 model stale_results::only_stopped_beside_a_failure                        ok in only 23 states
+model stale_results::fails_twice                                          ok in only 14 states
+model stale_results::a_change_beside_a_good_one                           ok in only 11 states
 model stale_results::a_slow_run                                           ok
 model stale_results::a_slow_write                                         ok
 model stale_results::a_split                                              ok
@@ -367,6 +369,7 @@ model stale_results::bug_takes_its_own_job                                invari
 model stale_results::bug_forgets_the_request                              invariant State::a_rematch_stays_one
 model stale_results::beside_a_running_job                                 ok in only 15 states
 model stale_results::bug_refused_beside_a_running_job                     invariant State::the_rows_are_current
+model stale_results::never_compares                                       ok in only 7 states
 
 model sole_settlement::sole_worker                                        ok
 model sole_settlement::bug_split_outside_the_settle                       invariant State::no_torrent_lost
@@ -407,13 +410,15 @@ model import_stream::open_stream                                          ok
 model delete_jobs::delete_jobs                                            ok
 model delete_jobs::driven                                                 ok
 model delete_jobs::a_change                                               ok
+model delete_jobs::a_second_run                                           ok in only 52 states
 model delete_jobs::bug_delete_needs_a_neighbour                           invariant State::nothing_is_skipped
 model delete_jobs::bug_failures_first                                     step_property State::no_job_beside_its_own
 model delete_jobs::bug_no_second_look                                     invariant State::deletes_what_it_read
 model delete_jobs::bug_blocks_what_it_keeps                               invariant State::blocks_what_is_gone
 model delete_jobs::bug_blocks_nothing                                     invariant State::deletions_are_blocked
 model delete_jobs::bug_misses_what_it_deleted                             invariant State::only_failures_fail
-model delete_jobs::misses_what_it_deleted                                 ok
+model delete_jobs::blocks_nothing                                         ok in only 70 states
+model delete_jobs::misses_what_it_deleted                                 ok in only 70 states
 
 model lost_replies::lost_replies                                          ok
 model lost_replies::jobs_end_once_faults_stop                             ok
@@ -651,10 +656,12 @@ driver stale_results::a_worker_that_is_stopped_beside_a_failure   works  ok in 5
 driver stale_results::a_job_that_runs_out_of_time                 waits  ok in 30 runs
 driver stale_results::a_job_that_fails_runs_again                 works  ok in 30 runs
 driver stale_results::a_job_beside_a_running_one                  works  ok in 3 runs
-driver stale_results::compares                                    works  diverges
+driver stale_results::a_torrent_that_fails_twice                  works  ok in 1 runs
+driver stale_results::a_changed_torrent_beside_a_good_one         works  ok in 1 runs
+driver stale_results::compares                                    works  diverges at State::commits in rows
 driver stale_results::is_not_refused_in_silence                   works  diverges
-driver stale_results::puts_back_only_what_changed                 works  diverges
-driver stale_results::queues_what_failed                          works  diverges
+driver stale_results::puts_back_only_what_changed                 works  diverges at State::compares in step
+driver stale_results::queues_what_failed                          works  diverges at State::ends in jobs
 driver stale_results::bug_saves_nothing                           works  diverges
 
 driver dht_loop::dht_loop                                  works  ok in 150 runs
@@ -791,14 +798,15 @@ driver import_stream::bug_drops_the_last_group                    works  diverge
 
 driver delete_jobs::delete_worker                                 works  ok in 27 runs
 driver delete_jobs::a_change                                      works  ok in 27 runs
+driver delete_jobs::a_second_run                                  works  ok in 1 runs
 driver delete_jobs::bug_deletes_nothing                           works  diverges
 driver delete_jobs::bug_needs_a_neighbour                         works  diverges
 driver delete_jobs::is_not_as_before                              works  diverges
 driver delete_jobs::replaces_only_what_is_done                    works  diverges
 driver delete_jobs::looks_twice                                   works  diverges
 driver delete_jobs::blocks_only_what_is_gone                      works  diverges
-driver delete_jobs::does_block                                    works  diverges
-driver delete_jobs::knows_what_it_deleted                         works  diverges
+driver delete_jobs::does_block                                    works  diverges at State::write in filter
+driver delete_jobs::knows_what_it_deleted                         works  diverges at State::write in jobs
 
 driver shared_filter::ours_and_go                                 works  ok in 30 runs
 driver shared_filter::two_of_ours                                 works  ok in 30 runs
@@ -964,6 +972,11 @@ test reader::a_model_that_is_not_there_is_no_verdict                            
 test reader::a_campaign_without_runs_fails                                            ok
 test reader::a_campaign_that_misses_a_step_fails                                      ok
 
+test bounded_pg::a_commit_gives_out_what_it_has_written                               ok
+test bounded_pg::a_commit_that_fails_gives_out_the_error                              ok
+test bounded_pg::without_a_commit_nothing_is_written                                  ok
+test bounded_pg::a_commit_without_an_answer_is_unknown                                ok
+
 # reader_pg is bitmagnet-db's, and has nothing to do with the module `reader` above.
 test reader_pg::after_the_limit_the_query_is_gone                                     ok
 test reader_pg::postgresql_keeps_the_limit_by_itself                                  ok
@@ -971,6 +984,8 @@ test reader_pg::after_the_caller_left_the_query_is_gone                         
 test reader_pg::a_read_leaves_no_settings_and_no_transaction                          ok
 test reader_pg::a_snapshot_sees_one_moment                                            ok
 test reader_pg::the_limit_is_for_the_whole_snapshot                                   ok
+test reader_pg::a_read_cannot_write                                                   ok
+test reader_pg::a_commit_that_fails_is_an_error                                       ok
 
 test recorded::the_reader_agrees_with_the_binary_on_the_recorded_runs                 ok
 
@@ -1382,6 +1397,8 @@ harness bitmagnet_dht::transaction::table::proofs::an_answer_ends_no_other_query
 harness bitmagnet_dht::transaction::table::proofs::an_answer_ends_only_the_wait_of_the_query_that_has_its_id_and_asked_this_node  5 covers
 harness bitmagnet_dht::transaction::table::proofs::the_count_is_that_of_the_open_queries                                          2 covers
 harness bitmagnet_dht::transaction::table::proofs::the_id_rests_after_a_query_that_was_sent_and_is_free_after_another             2 covers
+
+harness bitmagnet_metainfo::verified::proofs::metadata_is_taken_exactly_if_it_has_the_hash_that_was_asked_for  3 covers, any_sha1 for sha1, any_sha256 for sha256
 
 harness bitmagnet_program::stop::proofs::a_second_signal_can_only_shorten_the_time_to_finish             2 covers
 harness bitmagnet_program::stop::proofs::a_stop_leaves_a_request_its_time_if_that_is_less_than_a_day     2 covers

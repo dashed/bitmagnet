@@ -25,7 +25,7 @@ const FIXTURE_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../testdata/parity/dht/dht_crawler_sample_infohashes_worker.jsonl"
 ));
-const FIXTURE_SHA256: &str = "4c806704f9e8fb628af275e590bf357bb2402e130e61a02f3292d73c4c9b2f74";
+const FIXTURE_SHA256: &str = "9d7880a9c4a2e05a71d96d28f0c8ca4ffdd1833ccc8bba0cf3e67ef6cc7dcb1d";
 const FIXTURE_IDS: [&str; 5] = [
     "production_source_callback_interval_put_and_fanout_contract",
     "actual_buffered_lane_mutated_interface_node_candidate_skipped",
@@ -101,7 +101,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 17] = [
     (
         "internal/dhtcrawler/config.go",
         include_bytes!("../../../../internal/dhtcrawler/config.go"),
-        "b3cac15378cdca0f21c5f21f37aeb0679815d5bacd16bfa0c3bac2af56db87ef",
+        "a3a40dac688addedf02bcceda6f085e314cf2ad90d83a9fef6773aff7f4e34a3",
     ),
     (
         "internal/dhtcrawler/crawler.go",
@@ -181,7 +181,7 @@ const PREREQUISITE_FIXTURES: [(&str, &[u8], &str); 4] = [
         include_bytes!(
             "../../../../testdata/parity/dht/dht_crawler_sample_infohashes_producer.jsonl"
         ),
-        "02128783dc7576ee5fd643e4fbc64c6e31ee86ee93ba61d1da90974a6c2d2872",
+        "048ee6a2ed9ef6008b8867a6e1a4b5c51fc375cb640fe341701050c1fff8e76e",
     ),
     (
         "testdata/parity/dht/ktable_temporal.jsonl",
