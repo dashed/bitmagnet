@@ -48,7 +48,7 @@ Go's behaviour is no specification of a guarantee. Only the parsers and the clas
 | Classification and deletion | [A torrent that the classifier deletes goes away, and no other, nor one that changed since it was read](#deletions) | L1, L2, L3 | L4 | P1 |
 | Classification and deletion | [A result is saved only for the version of the torrent that it was made from, and one row is left](#fresh-classification) | L1, L2, L3 | L3 | P1 |
 | Classification and deletion | [What a user is told of a deletion, a tag, a reprocess or a purge is true, a refused request changed nothing, and only an import brings a deleted torrent back](#user-changes) | L1, L2, L3 | L4 | P1 |
-| Classification and deletion | [The hash of a deleted torrent is in the filter once the deletion is reported, whoever else writes it and whatever is killed](#blocked-stays-blocked) | L1 | L3 | P0 |
+| Classification and deletion | [The hash of a deleted torrent is in the filter once the deletion is reported, whoever else writes it and whatever is killed](#blocked-stays-blocked) | L1, L2, L3 | L4 | P1 |
 | Classification and deletion | [A write to a cell of the filter changes no other cell, a cell never goes below zero, and right after an entry is added it is found](#filter-cells) | L5 | L5 | P0 |
 | Classification and deletion | [The parsers and the classifier answer as Go's do](#parsers) | L3 | L3 | P2 |
 | Search and storage | [A search index has every change up to its watermark, also after a power cut, and catches up with a backlog of any size](#index-follows) | L1, L2, L3 | L5 | P2 |
@@ -470,7 +470,7 @@ Each queue worker does its work with the rights that are listed for it, and no o
 - **Programs:** `bitmagnet-processor`
 - **Ways around it:** none known
 - **Now:** L3.
-- **Evidence:** `driver batch_queue::batch_worker*`, `driver queue_worker::*_worker*`, `driver both_workers::*`, `driver same_torrent::both_workers_on_one_torrent`, `driver stale_results::two_rust_workers*`, `driver lost_replies::real_worker*`, `test worker_pg::lost_replies::each_commit_can_fail_or_go_unheard`, `test queue_pg::rights::*`
+- **Evidence:** `driver batch_queue::batch_worker*`, `driver queue_worker::*_worker*`, `driver both_workers::*`, `driver same_torrent::both_workers_on_one_torrent`, `driver stale_results::two_rust_workers*`, `driver lost_replies::real_worker*`, `test worker_pg::lost_replies::each_commit_can_fail_or_go_unheard`, `test worker_pg::start::*`, `test queue_pg::rights::*`
 - **Controls:** Each right taken from its role, one at a time. `queue_pg::rights` fails without any one of the batch worker's. The drivers and `worker_pg` fail without any one of the `process_torrent` worker's, but for the two under Missing.
 - **Bounds:** What the runs of these drivers execute.
 - **Missing:** Two rights of the `process_torrent` worker that no test has been seen to miss: `DELETE` on `torrent_contents`, with which it replaces a classification, and `UPDATE` on `bloom_filters`, with which it blocks the hash of a deleted torrent. The driver of the deletions, `delete_drive`, still connects as a superuser. Nothing compares the files with the roles of a deployment.
@@ -521,8 +521,8 @@ A commit whose reply is lost counts as unknown, never as done or as rolled back.
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-db/src/bounded.rs`
 - **Programs:** `bitmagnet-processor`
-- **Choke points:** `\bpool\.begin(_with)?\(|transaction = self\.pool\.begin\(` only in `bitmagnet-blocking/src/versions.rs`, `bitmagnet-content-search/src/pg.rs`, `bitmagnet-dht-crawler/src/pg_save.rs`, `bitmagnet-graphql/src/schema/metrics.rs`, `bitmagnet-graphql/src/schema/queue_jobs.rs`, `bitmagnet-graphql/src/schema/queue_mutations.rs`, `bitmagnet-graphql/src/schema/torrent_tag_mutations.rs`, `bitmagnet-processor/src/load.rs`, `bitmagnet-processor/src/shadow.rs`, `bitmagnet-processor/src/writer_load.rs`, `bitmagnet-queue/src/claim.rs`
-- **Ways around it:** Everybody who begins a transaction with sqlx: the files under `only_in`.
+- **Choke points:** `\b(pool(\(\))?|connection)\s*\.begin(_with)?\(` only in `bitmagnet-blocking/src/filter.rs`, `bitmagnet-blocking/src/versions.rs`, `bitmagnet-commit-trace/src/observer.rs`, `bitmagnet-content-search/src/pg.rs`, `bitmagnet-dht-crawler/src/pg_save.rs`, `bitmagnet-graphql/src/schema/metrics.rs`, `bitmagnet-graphql/src/schema/queue_jobs.rs`, `bitmagnet-graphql/src/schema/queue_mutations.rs`, `bitmagnet-graphql/src/schema/torrent_tag_mutations.rs`, `bitmagnet-processor/src/load.rs`, `bitmagnet-processor/src/shadow.rs`, `bitmagnet-processor/src/writer_load.rs`, `bitmagnet-queue/src/claim.rs`, `bitmagnet-queue/src/producer_pg.rs`
+- **Ways around it:** Everybody who begins a transaction with sqlx: the files under `only_in`. One of them is no program's: `observer.rs` is a tool for tests, and writes only to a test database that is thrown away.
 - **Now:** L1, L2, L3.
 - **Specification:** `docs/dev/rust-rewrite/spec/lost_replies.spock`
 - **Evidence:** `model lost_replies::*`, `driver lost_replies::*`, `test worker_pg::lost_replies::*`, `driver crawler_save::*`
@@ -538,9 +538,9 @@ A commit whose reply is lost counts as unknown, never as done or as rolled back.
 
 A torrent that the classifier deletes goes away, and no other, nor one that changed since it was read.
 
-- **Owner:** `bitmagnet-rs/crates/bitmagnet-blocking/src/versions.rs`, `bitmagnet-rs/crates/bitmagnet-blocking/src/pg.rs`
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-blocking/src/versions.rs`, `bitmagnet-rs/crates/bitmagnet-blocking/src/filter.rs`
 - **Programs:** `bitmagnet-processor`
-- **Choke points:** `DELETE FROM (public\.)?torrents\b` only in `bitmagnet-blocking/src/pg.rs`, `bitmagnet-blocking/src/versions.rs`
+- **Choke points:** `DELETE FROM (public\.)?torrents\b` only in `bitmagnet-blocking/src/filter.rs`, `bitmagnet-blocking/src/versions.rs`
 - **Ways around it:** none known
 - **Now:** L1, L2, L3.
 - **Specification:** `docs/dev/rust-rewrite/spec/delete_jobs.spock`, `bitmagnet-lean/Bitmagnet/Blocking/Versions.lean`
@@ -564,7 +564,7 @@ A result is saved only for the version of the torrent that it was made from, and
 - **Now:** L1, L2, L3.
 - **Specification:** `docs/dev/rust-rewrite/spec/stale_results.spock`, `docs/dev/rust-rewrite/spec/same_torrent.spock`, `bitmagnet-lean/Bitmagnet/Blocking/Versions.lean`
 - **Evidence:** `model stale_results::*`, `driver stale_results::*`, `test worker_pg::stale::*`, `model same_torrent::*`, `driver same_torrent::*`, `theorem Bitmagnet.Blocking.Versions.*`, `generated versions`, `test bitmagnet_blocking::versions::beside_lean::*`, `test writer_load_pg::the_version_is_that_of_the_rows_that_were_loaded`
-- **Controls:** In the same campaigns, and bugs planted in the Rust code, one at a time and started by hand: 26 of [`stale-results`](spec/planted/stale-results.toml), and 21 of [`versioned-mutation`](spec/planted/versioned-mutation.toml), in `hold_unchanged` and in the loader that reads the versions
+- **Controls:** In the same campaigns, and bugs planted in the Rust code, one at a time and started by hand: 25 of [`stale-results`](spec/planted/stale-results.toml), and 21 of [`versioned-mutation`](spec/planted/versioned-mutation.toml), in `hold_unchanged` and in the loader that reads the versions
 - **Bounds:** None for the theorems, but they take it that whoever adds a row to `torrent_contents` has locked the torrent, that the versions come from the same snapshot as the rows that are classified, and that no transaction number comes back between a read and its comparison, for which 2^32 transactions would have to begin. Two workers, two torrents and up to three requests in the model. 30 histories for each setup on PostgreSQL, and 1,500 generated ones of other transactions beside `hold_unchanged`.
 - **Missing:** A proof about the SQL itself, and a save without a comparison that does not compile.
 - **Architecture:** None for this level. The save and the deletion share one comparison, `UnchangedTorrents`.
@@ -594,20 +594,20 @@ What a user is told of a deletion, a tag, a reprocess or a purge is true, a refu
 
 The hash of a deleted torrent is in the filter once the deletion is reported, whoever else writes it and whatever is killed.
 
-- **Owner:** `bitmagnet-rs/crates/bitmagnet-blocking/src/pg.rs`
-- **Programs:** `bitmagnet-processor`
-- **Choke points:** `lo_put\(\$1|UPDATE (public\.)?bloom_filters|INSERT INTO (public\.)?bloom_filters` only in `bitmagnet-blocking/src/pg.rs`
-- **Ways around it:** Go rewrites the whole filter.
-- **Now:** L1. The model shows that it does **not** hold today: a kill loses what is in memory (`known_limit_kill_loses_a_hash`).
-- **Specification:** `docs/dev/rust-rewrite/spec/worker_loop/WorkerLoop.tla`
-- **Evidence:** none that gives a level
-- **Controls:** none yet
-- **Bounds:** The filter forgets on purpose, so a hash can leave it again after some thousand others.
-- **Missing:** The deletion and its entry in the filter in one transaction.
-- **Architecture:** One function that deletes and blocks, and the lock on the filter in one place.
-- **Way to L3:** Spock drives real workers that are killed, beside Go.
-- **Done when:** `known_limit_kill_loses_a_hash` is gone from campaigns.txt.
-- **Depends on:** [#34](https://github.com/dashed/bitmagnet/issues/34), [#94](https://github.com/dashed/bitmagnet/pull/94)
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-blocking/src/filter.rs`, `bitmagnet-rs/crates/bitmagnet-bloom/src/partial.rs`
+- **Programs:** `bitmagnet-processor`, `bitmagnet-dht-crawler-app`, `bitmagnet-graphql`
+- **Choke points:** `lo_put\(\$1|UPDATE (public\.)?bloom_filters|INSERT INTO (public\.)?bloom_filters` only in `bitmagnet-blocking/src/filter.rs`
+- **Ways around it:** Go has a buffer of its own, and loses what is in it when it is killed.
+- **Now:** L1, L2, L3. The transaction that deletes a torrent writes its hash to the filter as its last act. Nothing waits in memory.
+- **Specification:** `docs/dev/rust-rewrite/spec/blocked_hashes.spock`, `docs/dev/rust-rewrite/spec/deletion_locks.spock`, `docs/dev/rust-rewrite/spec/shared_filter.spock`, `docs/dev/rust-rewrite/spec/stable_filter.spock`
+- **Evidence:** `model blocked_hashes::*`, `model deletion_locks::*`, `model shared_filter::*`, `driver shared_filter::*`, `generated blocked_histories`
+- **Controls:** in the same campaigns
+- **Bounds:** The filter forgets on purpose, so a hash can leave it again after some thousand others. One or two of our processes beside one of Go, and a few hashes.
+- **Missing:** For level 4, a deletion that a user asked for and one of the classifier are two statements. Whoever has the filter's lock can only write the filter and commit already.
+- **Architecture:** One statement, whose parameter says who decided, see `deletions`.
+- **Way to L4:** Types for the parameter.
+- **Done when:** `DELETE FROM torrents` is left in one file.
+- **Depends on:** [#34](https://github.com/dashed/bitmagnet/issues/34), [#101](https://github.com/dashed/bitmagnet/issues/101)
 
 ### filter-cells
 
@@ -615,12 +615,12 @@ A write to a cell of the filter changes no other cell, a cell never goes below z
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-bloom/src/lib.rs`
 - **Programs:** `bitmagnet-processor`, `bitmagnet-dht-crawler-app`
-- **Choke points:** `StableBloomFilter::(new|from_bytes|read_from)\(` only in `bitmagnet-blocking/src/pg.rs`, `bitmagnet-dht/src/dht_info_hash_deduper.rs`
+- **Choke points:** `StableBloomFilter::(new|from_bytes|read_from)\(` only in `bitmagnet-blocking/src/filter.rs`, `bitmagnet-dht/src/dht_info_hash_deduper.rs`
 - **Ways around it:** none known
 - **Now:** L5. Proven for every content and every size that the constructor accepts, so also for both filters of production. What was just added is found directly afterwards. **It is not found forever**: the filter forgets on purpose, and an entry can be gone after three more. Recorded filters of Go are compared as well.
 - **Evidence:** `harness bitmagnet_bloom::proofs::*`
 - **Controls:** 21 bugs planted in the Rust code, one at a time, in CI: `kani_controls.py bitmagnet-bloom`
-- **Bounds:** Whole entries and the bytes of a stream are for five hash functions, as in production. That the hash is the one of Go is for recorded cases only. Proofs about entries replace the functions about cells by what is proven about them, and that step is by hand. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself).
+- **Bounds:** The proofs are about a filter in one piece. The worker touches only some pages of the shared one, with the same functions, and that it takes the right page is compared in generated cases. Whole entries and the bytes of a stream are for five hash functions, as in production. That the hash is the one of Go is for recorded cases only. Proofs about entries replace the functions about cells by what is proven about them, and that step is by hand. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself).
 - **Missing:** Nothing for level 5.
 - **Architecture:** Done: the loop of a decrement has no division.
 - **Way to L5:** Kani, for every value of a byte, an index and a start.
