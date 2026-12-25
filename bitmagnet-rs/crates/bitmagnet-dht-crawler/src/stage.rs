@@ -58,7 +58,7 @@ use crate::{
 
 mod books;
 pub use books::DhtCrawlerStagePlaces;
-pub(crate) use books::{Books, Found, Held, Rest};
+pub(crate) use books::{Books, Held, Rest};
 
 /// Why an item can leave the crawler in a stage. [`reasons`] makes the enum for it.
 pub(crate) trait Reason: Copy + Send + 'static {
@@ -444,7 +444,7 @@ mod tests {
     }
 
     /// Hands a unit to the next stage for each result.
-    struct Scripted(mpsc::Sender<()>);
+    pub(super) struct Scripted(mpsc::Sender<()>);
 
     impl Stage for Scripted {
         type Input = Item;
