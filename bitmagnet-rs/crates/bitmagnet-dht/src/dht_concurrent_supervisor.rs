@@ -128,6 +128,7 @@ impl FailedReceives {
         I: TransactionIdIssuer,
     {
         if let Some(next_try) = self.next_try {
+            #[expect(clippy::disallowed_methods, reason = "the shared wait after a failure")]
             tokio::time::sleep_until(next_try).await;
         }
         receiver.receive_one().await

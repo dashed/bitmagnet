@@ -125,7 +125,9 @@ impl Batches {
             return pending().await;
         };
         loop {
-            sleep_until(*look).await;
+            #[expect(clippy::disallowed_methods, reason = "looks again and again")]
+            let next_look = sleep_until(*look);
+            next_look.await;
             *look = Instant::now() + LOOK_INTERVAL;
             if budget.is_filling() {
                 return;
@@ -352,9 +354,11 @@ impl<'a, Q: Queue> Intake<'a, Q> {
         if !self.is_open {
             return None;
         }
+        #[expect(clippy::disallowed_methods, reason = "a time limit for the batch")]
+        let due = sleep_until(self.due);
         tokio::select! {
             biased;
-            () = sleep_until(self.due), if !self.batch.is_empty() => {}
+            () = due, if !self.batch.is_empty() => {}
             () = self.takes.wait_until_early(&mut self.look), if !self.batch.is_empty() => {}
             item = self.queue.recv() => match item {
                 Some(item) => {

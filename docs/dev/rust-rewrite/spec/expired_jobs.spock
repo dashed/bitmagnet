@@ -1,0 +1,326 @@
+// A job past its deadline, however often it is claimed.
+//
+// Code: handleJob in internal/queue/server/server.go, and Claimed::run in
+// bitmagnet-rs/crates/bitmagnet-queue/src/claim.rs. Both look at the deadline once, when they have
+// claimed the job. A deadline doesn't move, so a job that is past it can't succeed any more.
+//
+// Before #249 both gave such a job another try, and did not count this one. So it came back for ever.
+//
+// A poll is one step here: it claims a job, runs it and settles it. both_workers.spock has the steps
+// between, and two workers that want one job.
+
+type Job;
+
+type Worker =
+    | Go
+    | Rust
+
+type Status =
+    | Pending
+    | Retry
+    | Processed
+    | Failed
+
+const WORKERS: Set<Worker>;
+// Who gives an expired job another try while it has some left, without counting this one.
+const TRIES_EXPIRED_AGAIN: Set<Worker>;
+// Who runs an expired job like any other.
+const IGNORES_DEADLINES: Set<Worker>;
+// Who fails every job.
+const FAILS_ALL: Set<Worker>;
+const MAX_RETRIES: Nat;
+
+struct State {
+    status: Map<Job, Status>,
+    retries: Map<Job, Nat>,
+    // The jobs that wait after a failed run.
+    pausing: Set<Job>,
+    // The jobs whose deadline has passed.
+    expired: Set<Job>,
+    // How often each job's handler has run.
+    runs: Map<Job, Nat>,
+    // Only a rule reads this: how often each job was claimed. It stops counting at one claim more
+    // than a job may have, since the old workers claimed a job for ever.
+    #claims: Map<Job, 0..=MAX_RETRIES + 2>,
+}
+
+impl State {
+    action init() -> State {
+        State { status: {}, retries: {}, pausing: {}, expired: {}, runs: {}, #claims: {}, }
+    }
+
+    fn waits(self, j: Job) -> Bool {
+        j in self.status.keys() && self.status[j] in {Pending, Retry}
+    }
+
+    fn due(self) -> Set<Job> {
+        {j for j in self.status.keys() if self.waits(j) && !(j in self.pausing)}
+    }
+
+    // Its deadline is still to come.
+    action enqueue(self, j: Job) -> State {
+        require !(j in self.status.keys());
+        Self {
+            ..self,
+            status: self.status.update(j, Pending),
+            retries: self.retries.update(j, 0),
+            runs: self.runs.update(j, 0),
+            #claims: self.#claims.update(j, 0),
+        }
+    }
+
+    action expires(self, j: Job) -> State {
+        require self.waits(j) && !(j in self.expired);
+        Self {
+            ..self,
+            expired: self.expired | {j},
+        }
+    }
+
+    action pause_ends(self, j: Job) -> State {
+        require j in self.pausing;
+        Self {
+            ..self,
+            pausing: self.pausing - {j},
+        }
+    }
+
+    // `works` is what the handler would say. A poll with nothing to claim changes nothing.
+    action polls(self, w: Worker, works: Bool) -> State {
+        require w in WORKERS;
+        let due = self.due();
+        if due == {} {
+            self
+        } else {
+            let j = one_of(due);
+            Self {
+                ..self.settled(w, j, works),
+                #claims: self.#claims.update(j, {self.#claims[j] + 1, MAX_RETRIES + 2}.min()),
+            }
+        }
+    }
+
+    fn settled(self, w: Worker, j: Job, works: Bool) -> State {
+        if w in FAILS_ALL {
+            self.ends(j, Failed)
+        } else if j in self.expired && !(w in IGNORES_DEADLINES) {
+            if w in TRIES_EXPIRED_AGAIN && self.retries[j] < MAX_RETRIES {
+                self.tries_again(j)
+            } else {
+                self.ends(j, Failed)
+            }
+        } else {
+            self.runs(j).answered(j, works)
+        }
+    }
+
+    // The first run is no retry.
+    fn runs(self, j: Job) -> State {
+        let counted = if self.status[j] == Retry { 1 } else { 0 };
+        Self {
+            ..self,
+            retries: self.retries.update(j, self.retries[j] + counted),
+            runs: self.runs.update(j, self.runs[j] + 1),
+        }
+    }
+
+    fn answered(self, j: Job, works: Bool) -> State {
+        if works {
+            self.ends(j, Processed)
+        } else if self.retries[j] < MAX_RETRIES {
+            self.tries_again(j)
+        } else {
+            self.ends(j, Failed)
+        }
+    }
+
+    fn tries_again(self, j: Job) -> State {
+        Self {
+            ..self,
+            status: self.status.update(j, Retry),
+            pausing: self.pausing | {j},
+        }
+    }
+
+    fn ends(self, j: Job, status: Status) -> State {
+        Self {
+            ..self,
+            status: self.status.update(j, status),
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any j: Job { self.enqueue(j), self.expires(j), self.pause_ends(j), },
+            any w in WORKERS,
+            works in {true, false} {
+                self.polls(w, works)
+            },
+        }
+    }
+
+    action works(self) -> State {
+        any {
+            any j: Job {
+                self.pause_ends(j)
+            },
+            any w in WORKERS,
+            works in {true, false} {
+                self.polls(w, works)
+            },
+        }
+    }
+
+    fn an_expired_job_does_not_run(self, next: State) -> Bool {
+        all j in self.expired {
+            next.runs[j] == self.runs[j]
+        }
+    }
+
+    // The first try, and each retry it is allowed.
+    fn claims_are_bounded(self) -> Bool {
+        all j in self.#claims.keys() {
+            self.#claims[j] <= 1 + MAX_RETRIES
+        }
+    }
+
+    // A job doesn't fail for good before its time.
+    fn a_job_fails_for_a_reason(self) -> Bool {
+        all j in self.status.keys() {
+            self.status[j] == Failed ==> j in self.expired || self.retries[j] == MAX_RETRIES
+        }
+    }
+
+    fn every_job_ends() -> Temporal {
+        all j: Job {
+            leads_to(fn(s: State) { s.waits(j) }, fn(s: State) { !s.waits(j) })
+        }
+    }
+}
+
+model an_expired_job_fails_for_good {
+    type Job = {j1, j2};
+    const WORKERS = {Go, Rust};
+    const TRIES_EXPIRED_AGAIN = {};
+    const IGNORES_DEADLINES = {};
+    const FAILS_ALL = {};
+    const MAX_RETRIES = 2;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::claims_are_bounded,
+        State::a_job_fails_for_a_reason,
+    ];
+    step_properties = [State::an_expired_job_does_not_run];
+    symmetry = [Job];
+    deadlock = false;
+}
+
+model every_job_ends {
+    ..an_expired_job_fails_for_good;
+    invariants = [];
+    step_properties = [];
+    symmetry = [];
+    properties = [State::every_job_ends];
+    fairness = [weakly_fair(fn(s: State) { s.works() })];
+}
+
+// Both workers before #249.
+model bug_an_expired_job_is_tried_again {
+    ..an_expired_job_fails_for_good;
+    const TRIES_EXPIRED_AGAIN = {Go, Rust};
+    invariants = [State::claims_are_bounded];
+    step_properties = [];
+    expect = invariant(State::claims_are_bounded);
+}
+
+model bug_an_expired_job_is_tried_for_ever {
+    ..every_job_ends;
+    const TRIES_EXPIRED_AGAIN = {Go, Rust};
+    expect = property(State::every_job_ends);
+}
+
+model bug_an_expired_job_runs {
+    ..an_expired_job_fails_for_good;
+    const IGNORES_DEADLINES = {Rust};
+    invariants = [];
+    expect = step_property(State::an_expired_job_does_not_run);
+}
+
+model bug_every_job_fails {
+    ..an_expired_job_fails_for_good;
+    const FAILS_ALL = {Rust};
+    invariants = [State::a_job_fails_for_a_reason];
+    step_properties = [];
+    expect = invariant(State::a_job_fails_for_a_reason);
+}
+
+// A Go from before #249 beside a new Rust worker. Go can still put an expired job off, any number of
+// times. The job ends once Rust gets it, so this is no worse than with two old ones.
+model every_job_ends_beside_an_old_go {
+    ..every_job_ends;
+    const TRIES_EXPIRED_AGAIN = {Go};
+    fairness = [
+        all j: Job {
+            weakly_fair(fn(s: State) { s.pause_ends(j) })
+        },
+        all works in {true, false} {
+            strongly_fair(fn(s: State) { s.polls(Rust, works) })
+        },
+    ];
+}
+
+// What the tests below steer the real code through. MAX_RETRIES is driveMaxRetries of the driver.
+model driven {
+    ..an_expired_job_fails_for_good;
+    const MAX_RETRIES = 1;
+    symmetry = [];
+}
+
+model driven_with_an_old_go {
+    ..driven;
+    const TRIES_EXPIRED_AGAIN = {Go};
+    invariants = [];
+}
+
+model driven_with_an_old_rust {
+    ..driven;
+    const TRIES_EXPIRED_AGAIN = {Rust};
+    invariants = [];
+}
+
+model driven_with_failures_only {
+    ..driven;
+    const FAILS_ALL = {Go, Rust};
+    invariants = [];
+}
+
+// spock picks each step, and drive-both-workers.sh takes it with the real handler of each worker.
+test expired_jobs_in_both_workers {
+    model = driven;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-both-workers.sh";
+    args = ["expired"];
+    seeds = 50;
+    steps = 20;
+}
+
+// Neither worker does what it did before #249, and neither fails every job.
+test go_does_not_try_again {
+    ..expired_jobs_in_both_workers;
+    model = driven_with_an_old_go;
+    expect = diverges;
+}
+
+test rust_does_not_try_again {
+    ..expired_jobs_in_both_workers;
+    model = driven_with_an_old_rust;
+    expect = diverges;
+}
+
+test a_job_in_time_runs {
+    ..expired_jobs_in_both_workers;
+    model = driven_with_failures_only;
+    expect = diverges;
+}
