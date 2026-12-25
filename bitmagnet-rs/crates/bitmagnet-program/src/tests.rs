@@ -1,6 +1,10 @@
 //! What the model leaves out: a real runtime with threads, panics, and the numbers of the limit.
 
-use std::io::Write as _;
+#![expect(
+    clippy::disallowed_types,
+    reason = "the frame gets the listener itself"
+)]
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -161,8 +165,9 @@ where
         let outside = Outside {
             name: "a program",
             signals: Once(Some(signal_after)),
-            http: Connections::new("http", listener),
+            http: Some(Connections::new("http", listener)),
             metrics: None,
+            measures: Measures::default(),
         };
         let stop = Stop::new(Times::new(LONG, stop));
         tokio::time::timeout(LONG, frame::run(stop, outside, start))
@@ -376,6 +381,119 @@ fn nothing_closes_beside_what_is_still_there() {
             assert_eq!(report.not_closed, ["the rest"]);
         }
     }
+}
+
+/// `None` for a part that has to be dropped at the stop.
+#[test]
+fn a_part_beside_the_work_ends_with_it_and_not_before() {
+    async fn panics() {
+        panic!("on purpose")
+    }
+    for (signal_after, part, reason) in [
+        (LONG, Some(Box::pin(async {}) as BoxFuture<()>), "PartEnded"),
+        (LONG, Some(Box::pin(panics())), "PartEnded"),
+        (Duration::ZERO, None, "Signal"),
+    ] {
+        let used = Arc::new(());
+        let uses = Arc::clone(&used);
+        let report = run_with(signal_after, UNHURRIED, async |start| {
+            start.close_at_the_end("what it uses", async move {
+                assert_eq!(Arc::strong_count(&used), 1, "nobody else has it");
+            });
+            let part = async move {
+                let _uses = uses;
+                part.unwrap_or_else(|| Box::pin(std::future::pending()))
+                    .await;
+            };
+            Ok(waits_for_its_stop().beside("the part", Some(part)))
+        });
+        assert!(
+            format!("{:?}", report.reason).starts_with(reason),
+            "{report:?}"
+        );
+        assert!(matches!(report.work, WorkEnd::Ended(Ok(()))), "{report:?}");
+        assert!(report.not_closed.is_empty(), "{report:?}");
+        assert_eq!(report.is_clean(), reason == "Signal");
+    }
+}
+
+/// Blocks the thread of its task, and says so from another one. A task that it wakes from its own
+/// thread would have to wait for that.
+fn blocks_its_thread(released: &mpsc::Receiver<()>, says_so: impl FnOnce() + Send + 'static) {
+    std::thread::spawn(says_so);
+    let _ = released.recv_timeout(LONG);
+}
+
+#[test]
+fn a_part_that_blocks_its_thread_is_not_gone() {
+    let (release, released) = mpsc::channel();
+    let report = run_with(LONG, WITHIN_1, async move |start| {
+        start.close_at_the_end("what it uses", async {});
+        let (gives, given) = tokio::sync::oneshot::channel::<Stop>();
+        let waits = |stop: Stop| {
+            let _ = gives.send(stop.clone());
+            async move { stop.asked().await }
+        };
+        let part = async move {
+            let stop = given.await.unwrap();
+            blocks_its_thread(&released, move || drop(stop.begin("on purpose")));
+        };
+        let work = Work::new(Router::new(), waits, |_| Ok(()));
+        Ok(work.beside("the part", Some(part)))
+    });
+    drop(release);
+    assert!(matches!(report.work, WorkEnd::StillThere), "{report:?}");
+    assert_eq!(report.not_closed, ["what it uses"]);
+}
+
+#[test]
+fn a_client_that_is_cut_does_not_hide_a_part_that_is_still_there() {
+    let listener = an_address();
+    let _client = asks_for(listener.local_addr().unwrap(), "/never");
+    let (release, released) = mpsc::channel();
+    // Three quarters of it are for a request, and each needs a second to send its answer.
+    let stop = StopLimit::Whole(Duration::from_secs(2));
+    let report = run_on(listener, LONG, stop, async move |start| {
+        start.close_at_the_end("what it uses", async {});
+        let (asks, mut asked) = tokio::sync::mpsc::channel(1);
+        let never = get(move || async move {
+            asks.send(()).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let (ends, ended) = tokio::sync::oneshot::channel::<()>();
+        let blocks = async move {
+            asked.recv().await;
+            blocks_its_thread(&released, move || drop(ends));
+        };
+        let ends_after_that = async move {
+            let _ = ended.await;
+        };
+        let work = Work::http_only(Router::new().route("/never", never), Duration::ZERO);
+        Ok(work
+            .beside("one", Some(ends_after_that))
+            .beside("another", Some(blocks)))
+    });
+    drop(release);
+    assert_eq!(report.http, HttpEnd::Cut, "{report:?}");
+    assert!(matches!(report.work, WorkEnd::StillThere), "{report:?}");
+    assert_eq!(report.not_closed, ["what it uses"]);
+}
+
+#[test]
+fn nothing_is_gathered_for_the_metrics_while_the_rest_closes() {
+    let report = run_with(Duration::ZERO, UNHURRIED, async |start| {
+        let used = Arc::new(());
+        let gathers = Arc::clone(&used);
+        start.measure(move || {
+            let _uses = Arc::clone(&gathers);
+            async { Ok(Vec::new()) }
+        });
+        start.close_at_the_end("what it uses", async move {
+            assert_eq!(Arc::strong_count(&used), 1, "nobody else has it");
+        });
+        Ok(waits_for_its_stop())
+    });
+    assert!(report.is_clean(), "{report:?}");
 }
 
 #[test]

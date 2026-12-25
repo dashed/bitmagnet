@@ -4,7 +4,7 @@
 //! This crate consumes typed DHT discovery products and makes database- and
 //! policy-dependent routing decisions. The core worker still receives injected
 //! collaborators, while this crate supplies concrete adapters for PostgreSQL
-//! triage lookup and the persistent blocking manager. A staged pipeline
+//! triage lookup and the blocked torrents. A staged pipeline
 //! supervisor owns the constructed crawler lifecycle. The separate
 //! `bitmagnet-dht-crawler-app` crate supplies secret-free CLI configuration,
 //! environment-only database loading, process supervision, health endpoints,
@@ -13,7 +13,9 @@
 
 mod app_config;
 mod batch_write;
-mod blocking_manager_filter;
+mod blocked_torrents;
+mod chunks;
+mod course;
 mod downstream_composition;
 mod get_peers;
 mod info_hash_triage;
@@ -35,6 +37,7 @@ mod pipeline_supervisor;
 mod rate_limited_meta_info_requester;
 mod request_meta_info;
 mod request_meta_info_route;
+mod save_filter;
 mod scrape;
 mod search;
 mod stage;
@@ -65,6 +68,8 @@ pub use app_config::{
     DhtCrawlerAppConfig, DhtCrawlerAppConfigError, DhtCrawlerAppProjection,
     DhtCrawlerObserveOnlyAppConfig,
 };
+pub use blocked_torrents::PgBlockedTorrents;
+pub use course::DhtCrawlerPipelineLifecycle;
 pub use info_hash_triage::{
     DhtInfoHashBlockFilter, DhtInfoHashTriageStats, DhtInfoHashTriageWorker,
     DhtInfoHashTriageWorkerExit, DhtTorrentTriageLookup,
@@ -97,12 +102,14 @@ pub use pg_torrent_triage_lookup::PgDhtTorrentTriageLookup;
 pub use pg_torrent_v2_lookup::PgDhtTorrentV2Lookup;
 pub use pipeline_supervisor::{
     DhtCrawlerPipelineDownstreamObservabilitySnapshot, DhtCrawlerPipelineExit,
-    DhtCrawlerPipelineHandles, DhtCrawlerPipelineLifecycle,
-    DhtCrawlerPipelineMaintenanceObservabilitySnapshot, DhtCrawlerPipelineObservabilityHandle,
-    DhtCrawlerPipelineObservabilitySnapshot, DhtCrawlerPipelineObservedLifecycle,
+    DhtCrawlerPipelineHandles, DhtCrawlerPipelineMaintenanceObservabilitySnapshot,
+    DhtCrawlerPipelineObservabilityHandle, DhtCrawlerPipelineObservabilitySnapshot,
+    DhtCrawlerPipelineObservedLifecycle, DhtCrawlerPipelinePlaces,
     DhtCrawlerPipelineRuntimeObservabilitySnapshot, DhtCrawlerPipelineStartError,
     DhtCrawlerPipelineSupervisor,
 };
+pub use save_filter::DhtSaveFilter;
+pub use stage::DhtCrawlerStagePlaces;
 
 pub(crate) use app_config::DhtCrawlerAppProjectionError;
 pub(crate) use downstream_composition::{
@@ -110,8 +117,7 @@ pub(crate) use downstream_composition::{
     DhtCrawlerDownstreamLaneConfig, DhtCrawlerDownstreamStatsHandle, DhtCrawlerDownstreamWorkers,
 };
 pub(crate) use get_peers::{
-    DhtGetPeersWorker, DhtGetPeersWorkerConfig, DhtGetPeersWorkerExit, DhtGetPeersWorkerStats,
-    DhtGetPeersWorkerStatsHandle,
+    DhtGetPeersWorker, DhtGetPeersWorkerExit, DhtGetPeersWorkerStats, DhtGetPeersWorkerStatsHandle,
 };
 pub(crate) use info_hash_triage::{
     DhtInfoHashTriageConfig, DhtInfoHashTriageStatsHandle, DhtTorrentTriageRow,
@@ -134,9 +140,9 @@ pub(crate) use persist_torrent_worker::{
 pub(crate) use pipeline_supervisor::DhtCrawlerPipelineLifecycleHandle;
 pub(crate) use request_meta_info::{
     DefaultDhtMetaInfoBanningChecker, DhtInfoHashBlocker, DhtMetaInfoBanningChecker,
-    DhtMetaInfoRequester, DhtRequestMetaInfoWorker, DhtRequestMetaInfoWorkerConfig,
-    DhtRequestMetaInfoWorkerExit, DhtRequestMetaInfoWorkerStats,
-    DhtRequestMetaInfoWorkerStatsHandle, RequestMetaInfoCollaboratorError,
+    DhtMetaInfoRequester, DhtRequestMetaInfoWorker, DhtRequestMetaInfoWorkerExit,
+    DhtRequestMetaInfoWorkerStats, DhtRequestMetaInfoWorkerStatsHandle,
+    RequestMetaInfoCollaboratorError,
 };
 pub(crate) use request_meta_info_route::{
     dht_request_meta_info_channel_with_capacity, DhtMetaInfoRequest, DhtRequestMetaInfoInput,

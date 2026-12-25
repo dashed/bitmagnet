@@ -13,7 +13,6 @@
 //! - `again` moves tokio's clock past the pause between two sweeps.
 //! - `metrics` answers with what `/metrics` would, as one JSON string.
 
-use std::convert::Infallible;
 use std::time::Duration;
 
 use anyhow::{bail, Context as _, Result};
@@ -39,15 +38,11 @@ const PACE: Pace = Pace {
     job_timeout: LONG,
     // Half of it is how long a sweep may take, and the driver holds some.
     stop_grace: LONG,
-    flush_every: None,
-    flush_timeout: Duration::ZERO,
 };
 
 struct GivesBack;
 
 impl QueueWork for GivesBack {
-    type FlushError = Infallible;
-
     fn claim(&self) -> Claim<'_> {
         Claim::Next(PROCESS_TORRENT_BATCH)
     }
@@ -96,7 +91,7 @@ async fn run(url: &str) -> Result<()> {
         stop.recv().await;
     });
     tokio::select! {
-        stopped = worker => stopped.flushed.context("the last flush"),
+        _ = worker => Ok(()),
         answered = answer(&registry) => answered,
     }
 }

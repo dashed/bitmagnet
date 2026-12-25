@@ -12,6 +12,9 @@ use tokio::time::Instant;
 
 use crate::StopLimit;
 
+#[cfg(kani)]
+mod proofs;
+
 /// Why a program stops. The first reason counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Reason {
@@ -21,6 +24,8 @@ pub(crate) enum Reason {
     /// The work asked for it, and said why.
     Asked(&'static str),
     WorkEnded,
+    /// Something that [`Work::beside`](crate::Work::beside) runs has ended, or panicked.
+    PartEnded(&'static str),
     HttpEnded,
     MetricsEnded,
 }
@@ -33,6 +38,7 @@ impl fmt::Display for Reason {
             Self::StartTookTooLong => formatter.write_str("the start took too long"),
             Self::Asked(why) => formatter.write_str(why),
             Self::WorkEnded => formatter.write_str("the work ended by itself"),
+            Self::PartEnded(what) => write!(formatter, "{what} ended by itself"),
             Self::HttpEnded => formatter.write_str("the HTTP server ended by itself"),
             Self::MetricsEnded => formatter.write_str("the metrics server ended by itself"),
         }
@@ -155,15 +161,15 @@ impl Stop {
     /// Asks the whole program to stop, if nothing has yet. Its time begins now, and `why` is in the
     /// log. If the program is stopping already, this changes nothing.
     ///
-    /// There is no other way to the clock of the stop. So no work can wait for one that nobody has
-    /// started.
+    /// Whoever waits for a clock of their own gets it only here, so nobody can wait for one that
+    /// was never started.
     pub fn begin(&self, why: &'static str) -> TimeIsUp {
         self.begin_for(Reason::Asked(why));
         self.time_is_up()
     }
 
-    /// This never resolves before [`Self::asked`].
-    pub(crate) fn time_is_up(&self) -> TimeIsUp {
+    /// Resolves when the time that a stop leaves is over, and never before [`Self::asked`].
+    pub fn time_is_up(&self) -> TimeIsUp {
         let stop = self.clone();
         TimeIsUp(Box::pin(stop.after_the_time_to_finish(Duration::ZERO)))
     }
@@ -219,6 +225,7 @@ impl Stop {
         let mut asked = self.asked.subscribe();
         loop {
             let up = self.time_to_finish_ends(&asked.borrow_and_update());
+            #[expect(clippy::disallowed_methods, reason = "a time limit")]
             let wait = async {
                 match up {
                     Some(up) => tokio::time::sleep_until(up + more).await,

@@ -18,7 +18,7 @@ edits = [
   { old = "if current == *read && current == locked {", new = "if (sql.hints.is_some() || current == *read) && current == locked {" },
 ]
 caught_by = [
-  { program = "worker_pg", test = "deletes::a_torrent_that_changed_after_the_last_look_is_not_deleted", message = "another name, which is not banned left: Left { torrent: false, associations: 0, audited: true, blocked: false }" },
+  { program = "worker_pg", test = "deletes::a_torrent_that_changed_since_it_was_read_is_not_deleted", message = "another name, which is not banned beside [\"c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3\"] left: Left { torrent: false, associations: 0, audited: true, blocked: true }" },
 ]
 
 [[bugs]]
@@ -28,7 +28,7 @@ edits = [
   { old = "if current == *read && current == locked {", new = "if current == locked {" },
 ]
 caught_by = [
-  { program = "worker_pg", test = "deletes::a_torrent_that_changed_after_the_last_look_is_not_deleted", message = "another name, which is not banned left: Left { torrent: false, associations: 0, audited: true, blocked: false }" },
+  { program = "worker_pg", test = "deletes::a_torrent_that_changed_since_it_was_read_is_not_deleted", message = "another name, which is not banned beside [\"c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3\"] left: Left { torrent: false, associations: 0, audited: true, blocked: true }" },
   { program = "worker_pg", test = "stale::a_torrent_that_changed_since_it_was_read_is_classified_again", message = "another name, which is not banned: []" },
 ]
 
@@ -63,23 +63,19 @@ caught_by = [
 ]
 
 [[bugs]]
-name = "what came in while the locks were taken is not seen"
-file = "crates/bitmagnet-blocking/src/versions.rs"
-edits = [
-  { old = "if current == *read && current == locked {", new = "if locked == *read {" },
-]
-caught_by = [
-  { program = "worker_pg", test = "deletes::a_flush_looks_at_what_was_committed_while_it_ran", message = "another worker's classification as something else, Overtakes: Left { torrent: false, associations: 0, audited: true, blocked: true }" },
-]
-
-[[bugs]]
 name = "the locks are gone before anything is written"
 file = "crates/bitmagnet-blocking/src/versions.rs"
 edits = [
-  { old = "        let deletes = hold_unchanged(&mut transaction, delete, Hold::Delete).await?;\n", new = """
-        let deletes = hold_unchanged(&mut transaction, delete, Hold::Delete).await?;
-        transaction.commit().await?;
-        let transaction = pool.begin_with(BEGIN_SQL).await?;
+  { old = """
+        let deletes = hold_unchanged(&mut transaction, delete, Hold::Delete)
+            .await
+            .map_err(BlockError::Hold)?;
+""", new = """
+        let deletes = hold_unchanged(&mut transaction, delete, Hold::Delete)
+            .await
+            .map_err(BlockError::Hold)?;
+        transaction.commit().await.map_err(BlockError::Commit)?;
+        let transaction = pool.begin_with(BEGIN_SQL).await.map_err(BlockError::Begin)?;
 """ },
 ]
 caught_by = [
@@ -93,7 +89,7 @@ edits = [
   { old = "if current == *read && current == locked {", new = "if current.torrent == read.torrent && current.torrent == locked.torrent {" },
 ]
 caught_by = [
-  { program = "worker_pg", test = "deletes::a_torrent_that_changed_after_the_last_look_is_not_deleted", message = "an importer's first hint left: Left { torrent: false, associations: 0, audited: true, blocked: false }" },
+  { program = "worker_pg", test = "deletes::a_torrent_that_changed_since_it_was_read_is_not_deleted", message = "an importer's first hint beside [\"c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3\"] left: Left { torrent: false, associations: 0, audited: true, blocked: true }" },
   { program = "worker_pg", test = "stale::a_torrent_that_changed_since_it_was_read_is_classified_again", message = "an importer's first hint: []" },
 ]
 
@@ -104,7 +100,7 @@ edits = [
   { old = "if current == *read && current == locked {", new = "if (&current.torrent, &current.contents) == (&read.torrent, &read.contents) && current == locked {" },
 ]
 caught_by = [
-  { program = "worker_pg", test = "deletes::a_torrent_that_changed_after_the_last_look_is_not_deleted", message = "an importer's first hint left: Left { torrent: false, associations: 0, audited: true, blocked: false }" },
+  { program = "worker_pg", test = "deletes::a_torrent_that_changed_since_it_was_read_is_not_deleted", message = "an importer's first hint beside [\"c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3\"] left: Left { torrent: false, associations: 0, audited: true, blocked: true }" },
   { program = "worker_pg", test = "stale::a_torrent_that_changed_since_it_was_read_is_classified_again", message = "an importer's first hint: []" },
 ]
 
@@ -115,7 +111,7 @@ edits = [
   { old = "if current == *read && current == locked {", new = "if (&current.torrent, &current.hint) == (&read.torrent, &read.hint) && current == locked {" },
 ]
 caught_by = [
-  { program = "worker_pg", test = "deletes::a_torrent_that_changed_after_the_last_look_is_not_deleted", message = "another worker's classification left: Left { torrent: false, associations: 0, audited: true, blocked: false }" },
+  { program = "worker_pg", test = "deletes::a_torrent_that_changed_since_it_was_read_is_not_deleted", message = "another worker's classification beside [\"c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3\"] left: Left { torrent: false, associations: 0, audited: true, blocked: true }" },
   { program = "worker_pg", test = "stale::a_torrent_that_changed_since_it_was_read_is_classified_again", message = "another worker's classification: []" },
 ]
 
@@ -123,9 +119,9 @@ caught_by = [
 name = "a job is done before the job for the rest is there"
 file = "crates/bitmagnet-queue/src/claim.rs"
 edits = [
-  { old = "        ensure_jobs_after_commit(&mut tx, children).await?;\n", new = """
-        sqlx::raw_sql("COMMIT; BEGIN").execute(&mut *tx).await?;
-        ensure_jobs_after_commit(&mut tx, children).await?;
+  { old = "                ensure_jobs_after_commit(&mut self.claim, children).await?;\n", new = """
+                sqlx::raw_sql("COMMIT; BEGIN").execute(&mut *self.claim).await?;
+                ensure_jobs_after_commit(&mut self.claim, children).await?;
 """ },
 ]
 caught_by = [
@@ -136,14 +132,17 @@ caught_by = [
 name = "a job takes itself for the new one, which is identical"
 file = "crates/bitmagnet-queue/src/claim.rs"
 edits = [
-  { old = "pub(super) struct Held(Transaction<'static, Postgres>);", new = "pub(super) struct Held(pub(super) Transaction<'static, Postgres>);" },
   { old = """
-        let (mut tx, _) = self.mark(End::Processed).await?;
-        ensure_jobs_after_commit(&mut tx, children).await?;
+            statement.execute(&mut *self.claim).await?;
+            // Not every worker may call the function for it.
+            if !children.is_empty() {
+                ensure_jobs_after_commit(&mut self.claim, children).await?;
+            }
 """, new = """
-        let mut unmarked = self;
-        ensure_jobs_after_commit(&mut unmarked.held.0, children).await?;
-        let (tx, _) = unmarked.mark(End::Processed).await?;
+            if !children.is_empty() {
+                ensure_jobs_after_commit(&mut self.claim, children).await?;
+            }
+            statement.execute(&mut *self.claim).await?;
 """ },
 ]
 caught_by = [
@@ -154,10 +153,10 @@ caught_by = [
 name = "an identical job that runs takes the place of the new one"
 file = "crates/bitmagnet-queue/src/claim.rs"
 edits = [
-  { old = "        ensure_jobs_after_commit(&mut tx, children).await?;\n", new = """
-        for child in children {
-            crate::insert_job_idempotent_with_executor(&mut *tx, child).await?;
-        }
+  { old = "                ensure_jobs_after_commit(&mut self.claim, children).await?;\n", new = """
+                for child in children {
+                    crate::insert_job_idempotent_with_executor(&mut *self.claim, child).await?;
+                }
 """ },
 ]
 caught_by = [
@@ -262,8 +261,14 @@ caught_by = [
 name = "one torrent that has changed keeps the others of its job from being saved"
 file = "crates/bitmagnet-blocking/src/versions.rs"
 edits = [
-  { old = "        let saves = hold_unchanged(&mut transaction, save, Hold::Save).await?;\n", new = """
-        let mut saves = hold_unchanged(&mut transaction, save, Hold::Save).await?;
+  { old = """
+        let saves = hold_unchanged(&mut transaction, save, Hold::Save)
+            .await
+            .map_err(BlockError::Hold)?;
+""", new = """
+        let mut saves = hold_unchanged(&mut transaction, save, Hold::Save)
+            .await
+            .map_err(BlockError::Hold)?;
         if !saves.changed.is_empty() {
             saves.changed.append(&mut saves.unchanged);
         }
@@ -277,8 +282,14 @@ caught_by = [
 name = "every torrent to save counts as changed, each time"
 file = "crates/bitmagnet-blocking/src/versions.rs"
 edits = [
-  { old = "        let saves = hold_unchanged(&mut transaction, save, Hold::Save).await?;\n", new = """
-        let mut saves = hold_unchanged(&mut transaction, save, Hold::Save).await?;
+  { old = """
+        let saves = hold_unchanged(&mut transaction, save, Hold::Save)
+            .await
+            .map_err(BlockError::Hold)?;
+""", new = """
+        let mut saves = hold_unchanged(&mut transaction, save, Hold::Save)
+            .await
+            .map_err(BlockError::Hold)?;
         saves.changed.append(&mut saves.unchanged);
 """ },
 ]

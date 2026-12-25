@@ -3,6 +3,7 @@
 package webuireact
 
 import (
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -19,7 +20,7 @@ func TestHandlerServesReactApp(t *testing.T) {
 			Data: []byte(`console.log("asset loaded");`),
 		},
 	}
-	handler := Handler(fsys)
+	handler := handlerFor(t, fsys, "")
 
 	t.Run("redirects mount path to trailing slash", func(t *testing.T) {
 		response := httptest.NewRecorder()
@@ -71,6 +72,32 @@ func TestHandlerServesReactApp(t *testing.T) {
 	})
 }
 
+func handlerFor(t *testing.T, fsys fs.FS, list string) http.Handler {
+	t.Helper()
+
+	operations, err := ParseOperations(list)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	handler, err := Handler(fsys, operations)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return handler
+}
+
+// The page that was really built has the tag that Go looks for.
+func TestHandlerNamesOperationsInTheRealPage(t *testing.T) {
+	response := httptest.NewRecorder()
+	handlerFor(t, FS, "version").ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/app/", nil))
+
+	if body := response.Body.String(); !strings.Contains(body, `content="graphql json=version"`) {
+		t.Fatalf("the page doesn't name the operation: %q", body)
+	}
+}
+
 func assertIndexResponse(t *testing.T, response *httptest.ResponseRecorder) {
 	t.Helper()
 
@@ -92,7 +119,7 @@ func TestHandlerReviewPins(t *testing.T) {
 		"index.html":      {Data: []byte(`<!doctype html><html><body>shell</body></html>`)},
 		"assets/index.js": {Data: []byte(`console.log("ok");`)},
 	}
-	handler := Handler(fsys)
+	handler := handlerFor(t, fsys, "")
 
 	t.Run("missing hashed asset 404s instead of serving the HTML shell", func(t *testing.T) {
 		response := httptest.NewRecorder()
@@ -127,6 +154,24 @@ func TestHandlerReviewPins(t *testing.T) {
 
 		if location := response.Header().Get("Location"); location != "/app/?q=1&x=2" {
 			t.Fatalf("expected query-preserving redirect, got %q", location)
+		}
+	})
+
+	t.Run("a browser asks for the page each time", func(t *testing.T) {
+		for target, expected := range map[string]string{
+			"/app/":                "no-cache",
+			"/app/some/deep/route": "no-cache",
+			"/app/assets/index.js": "",
+		} {
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, target, nil))
+
+			if response.Code != http.StatusOK {
+				t.Fatalf("%s: expected status %d, got %d", target, http.StatusOK, response.Code)
+			}
+			if got := response.Header().Get("Cache-Control"); got != expected {
+				t.Fatalf("%s: expected Cache-Control %q, got %q", target, expected, got)
+			}
 		}
 	})
 }

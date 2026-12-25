@@ -6,6 +6,10 @@
 known("bitmagnet_dht_crawler::app_config", "bitmagnet_dht_crawler::observe_only_supervisor").
 known("bitmagnet_dht_crawler::observe_only_supervisor", "bitmagnet_dht_crawler::pipeline_supervisor").
 known("bitmagnet_dht_crawler::pipeline_supervisor", "bitmagnet_dht_crawler::app_config").
+% #204 made this one, with the places of the whole pipeline in `pipeline_supervisor`.
+known("bitmagnet_dht_crawler::app_config", "bitmagnet_dht_crawler::downstream_composition").
+known("bitmagnet_dht_crawler::downstream_composition", "bitmagnet_dht_crawler::pipeline_supervisor").
+known("bitmagnet_dht_crawler::pipeline_supervisor", "bitmagnet_dht_crawler::downstream_composition").
 known("bitmagnet_graphql::health", "bitmagnet_graphql::schema").
 known("bitmagnet_graphql::schema", "bitmagnet_graphql::health").
 known("bitmagnet_parquet::export", "bitmagnet_parquet::publish").

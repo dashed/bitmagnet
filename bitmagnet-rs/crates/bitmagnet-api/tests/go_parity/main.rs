@@ -11,6 +11,10 @@
 //! A difference doesn't end the test. It goes on with the other parts of the answers, and gives for
 //! each part that differs the shortest search that shows it.
 //!
+//! `reads` does the same for what is known about one torrent, its files and the tags.
+//!
+//! The web app's tests get their answers from here as well, see [`recorded`].
+//!
 //! Needs Go's server and a migrated database, which is only copied:
 //!
 //! ```sh
@@ -19,7 +23,13 @@
 //!   cargo test -p bitmagnet-api --test go_parity -- --ignored
 //! ```
 
+#[path = "../../../bitmagnet-common/tests/support/address.rs"]
+mod address;
 mod database;
+mod library;
+mod lists;
+mod reads;
+mod recorded;
 mod request;
 mod servers;
 
@@ -28,7 +38,7 @@ use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
-use anyhow::{Context as _, Result};
+use anyhow::{ensure, Context as _, Result};
 use ephyra::prelude::*;
 use ephyra::{Report, TestResult};
 use serde_json::{json, Value};
@@ -41,6 +51,8 @@ use request::{Search, FACETS};
 use servers::Servers;
 
 const TEMPLATE_URL: &str = "BITMAGNET_SEARCH_TEST_DATABASE_URL";
+/// What the role of the JSON API may do. It gets nothing else here either.
+const RIGHTS: &str = include_str!("../../rights.sql");
 /// More than any generated database has.
 const ALL: u32 = 100;
 
@@ -48,7 +60,9 @@ struct Sides {
     runtime: Runtime,
     pool: PgPool,
     servers: Option<Servers>,
-    /// To drop the copy.
+    /// The database for the JSON API, with the rights that it has.
+    for_rust: String,
+    /// To drop the copy, and the role that has its name.
     template: PgConnectOptions,
     /// How many searches both have answered, with every part of the answers looked at.
     compared: AtomicU64,
@@ -78,6 +92,7 @@ impl Sides {
             now,
             runtime,
             servers: None,
+            for_rust: String::new(),
             copy,
             template,
             compared: AtomicU64::new(0),
@@ -85,7 +100,21 @@ impl Sides {
         // The address as it was given. sqlx would add settings of its own, which Go doesn't know.
         let mut address = reqwest::Url::parse(&url)?;
         address.set_path(&format!("/{}", sides.copy));
-        let servers = sides.runtime.block_on(Servers::start(address.as_str()))?;
+        let for_go = address.to_string();
+        let role = &sides.copy;
+        let rights = RIGHTS.replace("bitmagnet_api;", &format!("{role};"));
+        let rights = format!("CREATE ROLE {role}; {rights}");
+        let rights = sqlx::raw_sql(sqlx::AssertSqlSafe(rights));
+        sides.runtime.block_on(rights.execute(&sides.pool))?;
+        // As who connects, but with the rights of the role.
+        address.query_pairs_mut().append_pair("options[role]", role);
+        let as_role: PgConnectOptions = address.as_str().parse()?;
+        let who = sides.runtime.block_on(who_is(&as_role))?;
+        ensure!(who == *role, "the JSON API would run as {who}");
+
+        sides.for_rust = address.to_string();
+        let servers = Servers::start(&for_go, &sides.for_rust);
+        let servers = sides.runtime.block_on(servers)?;
         sides.servers = Some(servers);
         Ok(sides)
     }
@@ -99,10 +128,19 @@ impl Drop for Sides {
     fn drop(&mut self) {
         self.servers = None;
         let drop = format!(r#"DROP DATABASE IF EXISTS "{}" WITH (FORCE)"#, self.copy);
-        if let Err(error) = self.runtime.block_on(run_on_server(&self.template, &drop)) {
-            eprintln!("{} is still there: {error}", self.copy);
+        let role = format!("DROP ROLE IF EXISTS {}", self.copy);
+        for drop in [drop, role] {
+            if let Err(error) = self.runtime.block_on(run_on_server(&self.template, &drop)) {
+                eprintln!("{} is still there: {error}", self.copy);
+            }
         }
     }
+}
+
+async fn who_is(options: &PgConnectOptions) -> Result<String> {
+    let mut connection = options.connect().await?;
+    let who = sqlx::query_scalar("SELECT current_user::text");
+    Ok(who.fetch_one(&mut connection).await?)
 }
 
 async fn run_on_server(template: &PgConnectOptions, statement: &str) -> Result<()> {
@@ -537,6 +575,17 @@ fn what_was_found_before_is_equal() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+#[test]
+#[ignore = "needs BITMAGNET_GO_SERVER and BITMAGNET_SEARCH_TEST_DATABASE_URL"]
+fn the_web_app_has_recorded_answers_of_today() {
+    let sides = Sides::start("recorded").expect("start both servers");
+    let check = recorded::check(sides.servers(), &sides.pool);
+    sides
+        .runtime
+        .block_on(check)
+        .expect("both answer as recorded");
 }
 
 #[test]

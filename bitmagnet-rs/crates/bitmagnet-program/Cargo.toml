@@ -13,7 +13,11 @@ anyhow.workspace = true
 axum = "0.8"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["service", "tokio"] }
+prometheus.workspace = true
 tokio.workspace = true
+tonic.workspace = true
+tonic-health.workspace = true
+tower-service = "0.3"
 tracing.workspace = true
 
 [dev-dependencies]

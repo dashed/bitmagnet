@@ -13,9 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bitmagnet_blocking::{
-    BlockingFinalizeOutcome, BlockingFinalizer, BlockingManager as PersistentBlockingManager,
-};
+use bitmagnet_blocking::{blocked, delete_and_block};
 use bitmagnet_classifier::resolver::tmdb;
 use bitmagnet_classifier::{ContentResolver, ContentResultItem, ResolveError};
 use bitmagnet_content_search::PgContentSearch;
@@ -58,6 +56,8 @@ mod lost_replies;
 mod roles;
 #[path = "worker_pg/stale.rs"]
 mod stale;
+#[path = "worker_pg/start.rs"]
+mod start;
 #[path = "worker_pg/worker_loop.rs"]
 mod worker_loop;
 
@@ -270,7 +270,6 @@ fn worker(pool: &PgPool, config: ProcessTorrentWorkerConfig) -> ProcessTorrentWo
     ProcessTorrentWorker::new(
         QueueStore::new(pool.clone()),
         Materializer::from_core().expect("compile embedded classifier"),
-        Arc::new(PersistentBlockingManager::new(pool.clone())),
         config,
     )
 }
@@ -360,14 +359,9 @@ async fn success_persists_exactly_what_the_direct_writer_path_persists() {
         .await
         .expect("compose writer plan");
     assert_eq!(plan.write_set().torrent_contents.len(), 2);
-    persist_writer_plan(
-        &pool,
-        &params,
-        &plan,
-        &PersistentBlockingManager::new(pool.clone()),
-    )
-    .await
-    .expect("persist writer plan directly");
+    persist_writer_plan(&pool, &params, &plan)
+        .await
+        .expect("persist writer plan directly");
     let direct = live_image(&pool).await;
     assert!(direct.iter().filter(|row| row.starts_with("tc ")).count() == 2);
 
@@ -889,7 +883,7 @@ async fn deadline_and_timeout_failures_use_go_text() {
     let worker = worker(&pool, fast_config());
     worker.run_once().await.unwrap();
     let row = job_row(&pool, &expired).await;
-    assert_eq!(row.status, "retry");
+    assert_eq!(row.status, "failed", "a deadline doesn't move");
     assert_eq!(row.retries, 0);
     assert_eq!(
         row.error.as_deref(),
@@ -909,7 +903,6 @@ async fn deadline_and_timeout_failures_use_go_text() {
     let impatient = ProcessTorrentWorker::new(
         QueueStore::new(pool.clone()),
         Materializer::from_core().unwrap(),
-        Arc::new(PersistentBlockingManager::new(pool.clone())),
         ProcessTorrentWorkerConfig {
             job_timeout: Duration::from_nanos(1),
             ..fast_config()
@@ -1103,7 +1096,6 @@ async fn an_abstained_job_lets_others_pass_and_its_exclusion_is_bounded() {
     let worker = ProcessTorrentWorker::new(
         QueueStore::new(pool.clone()),
         Materializer::from_core().unwrap(),
-        Arc::new(PersistentBlockingManager::new(pool.clone())),
         ProcessTorrentWorkerConfig {
             check_interval: Duration::from_millis(20),
             abstain_cooloff: Duration::from_secs(3_600),
@@ -1141,7 +1133,6 @@ async fn an_abstained_job_lets_others_pass_and_its_exclusion_is_bounded() {
     let expiring = ProcessTorrentWorker::new(
         QueueStore::new(pool.clone()),
         Materializer::from_core().unwrap(),
-        Arc::new(PersistentBlockingManager::new(pool.clone())),
         ProcessTorrentWorkerConfig {
             check_interval: Duration::from_millis(20),
             abstain_cooloff: Duration::from_millis(100),
@@ -1168,7 +1159,6 @@ async fn an_abstained_job_lets_others_pass_and_its_exclusion_is_bounded() {
     let capped = ProcessTorrentWorker::new(
         QueueStore::new(pool.clone()),
         Materializer::from_core().unwrap(),
-        Arc::new(PersistentBlockingManager::new(pool.clone())),
         ProcessTorrentWorkerConfig {
             abstain_cooloff: Duration::from_secs(3_600),
             max_excluded: 1,
@@ -1243,7 +1233,7 @@ async fn shutdown_lets_an_in_flight_job_settle_within_the_grace() {
         tokio::time::sleep(Duration::from_millis(200)).await;
         lock.rollback().await.expect("release torrent_contents");
     };
-    let (stopped, ()) = tokio::time::timeout(Duration::from_secs(20), async {
+    let ((), ()) = tokio::time::timeout(Duration::from_secs(20), async {
         tokio::join!(
             worker.run_until(async {
                 let _ = stopped.await;
@@ -1253,7 +1243,6 @@ async fn shutdown_lets_an_in_flight_job_settle_within_the_grace() {
     })
     .await
     .expect("the worker stops once its in-flight job settles");
-    stopped.unwrap();
 
     let row = job_row(&pool, &id).await;
     assert_eq!((row.status.as_str(), row.retries), ("processed", 0));
@@ -1290,7 +1279,7 @@ async fn shutdown_abandons_a_job_still_running_after_the_grace() {
         stop.send(()).expect("worker is running");
     };
     // The job timeout is ten minutes; only the grace can end this in time.
-    let (stopped, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+    let ((), ()) = tokio::time::timeout(Duration::from_secs(10), async {
         tokio::join!(
             stopping.run_until(async {
                 let _ = stopped.await;
@@ -1300,7 +1289,6 @@ async fn shutdown_abandons_a_job_still_running_after_the_grace() {
     })
     .await
     .expect("shutdown is bounded by the grace, not the job timeout");
-    stopped.unwrap();
     drop(stopping);
     lock.rollback().await.expect("release torrent_contents");
 
@@ -1361,7 +1349,7 @@ async fn database_errors_are_counted_and_the_worker_keeps_polling() {
         .await;
         stop.send(()).expect("worker is still running");
     };
-    let (stopped, ()) = tokio::time::timeout(Duration::from_secs(20), async {
+    let ((), ()) = tokio::time::timeout(Duration::from_secs(20), async {
         tokio::join!(
             worker.run_until(async {
                 let _ = stopped.await;
@@ -1371,7 +1359,6 @@ async fn database_errors_are_counted_and_the_worker_keeps_polling() {
     })
     .await
     .expect("the worker outlives database errors and then processes the job");
-    stopped.unwrap();
 
     let row = job_row(&pool, &id).await;
     assert_eq!((row.status.as_str(), row.retries), ("processed", 0));
@@ -1613,7 +1600,7 @@ async fn progress_metrics_time_each_claimed_job_and_stamp_every_poll() {
     );
     assert_eq!(job_duration(&metrics, "count", "failed"), 1.0);
 
-    // A job past its deadline settles as a retry without running.
+    // A job past its deadline fails without running, though it has retries left.
     let expired = enqueue(&store, &supported_params(&[HASH_B, HASH_A])).await;
     sqlx::query(
         "UPDATE queue_jobs SET deadline = clock_timestamp() - interval '1 second' WHERE id = $1",
@@ -1625,19 +1612,19 @@ async fn progress_metrics_time_each_claimed_job_and_stamp_every_poll() {
     let (outcome, before, after, metrics) = poll().await;
     assert!(matches!(
         outcome,
-        AdmittedConsumeOutcome::Settled(ConsumeOutcome::RetryScheduled { ref job, .. }) if job.id == expired
+        AdmittedConsumeOutcome::Settled(ConsumeOutcome::Failed { ref job, .. }) if job.id == expired
     ));
     assert!(
         (before..=after).contains(&metrics[LAST_SETTLED]),
         "{metrics:?}"
     );
-    assert_eq!(job_duration(&metrics, "count", "retry"), 2.0);
+    assert_eq!(job_duration(&metrics, "count", "failed"), 2.0);
 
     // Each outcome's histogram counts exactly its counter's jobs.
     for (outcome, reason, count) in [
         ("processed", "", 1),
-        ("retry", "", 2),
-        ("failed", "", 1),
+        ("retry", "", 1),
+        ("failed", "", 2),
         ("abstained", "hint", 1),
     ] {
         assert_eq!(jobs.with_label_values(&[outcome, reason]).get(), count);
@@ -1738,7 +1725,7 @@ async fn the_liveness_check_spans_a_stalled_job_and_catches_a_wedged_claim() {
         stop.send(()).expect("worker is still running");
         (stalled, live_for)
     };
-    let (stopped, (stalled, live_for)) = tokio::time::timeout(Duration::from_secs(30), async {
+    let ((), (stalled, live_for)) = tokio::time::timeout(Duration::from_secs(30), async {
         tokio::join!(
             stalling.run_until(async {
                 let _ = stopped.await;
@@ -1748,7 +1735,6 @@ async fn the_liveness_check_spans_a_stalled_job_and_catches_a_wedged_claim() {
     })
     .await
     .expect("the stalled job times out and the worker stops");
-    stopped.unwrap();
     assert!(stalled.iter().all(Result::is_ok), "{stalled:?}");
     assert!(
         live_for > bound + slack,
@@ -1797,7 +1783,7 @@ async fn the_liveness_check_spans_a_stalled_job_and_catches_a_wedged_claim() {
         stop.send(()).expect("worker is still running");
         (first, stale, stale_at)
     };
-    let (stopped, (first, text, at)) = tokio::time::timeout(Duration::from_secs(30), async {
+    let ((), (first, text, at)) = tokio::time::timeout(Duration::from_secs(30), async {
         tokio::join!(
             wedged.run_until(async {
                 let _ = stopped.await;
@@ -1807,7 +1793,6 @@ async fn the_liveness_check_spans_a_stalled_job_and_catches_a_wedged_claim() {
     })
     .await
     .expect("the claim completes once the lock is released");
-    stopped.unwrap();
     assert!(first.is_ok(), "{first:?}");
     assert!(
         text.starts_with("stale: claiming, progress overdue by "),
@@ -1816,85 +1801,31 @@ async fn the_liveness_check_spans_a_stalled_job_and_catches_a_wedged_claim() {
     assert!(at >= bound + slack, "{at:?}");
 }
 
-/// The statement both Go and Rust blocking managers take before reading the
-/// shared filter.
+/// What Go and Rust run before they read the shared filter to change it.
 const BLOOM_FILTER_LOCK_SQL: &str = "SELECT pg_catalog.pg_advisory_xact_lock(\
     pg_catalog.hashtextextended('bloom_filters:blocked_torrents', 0))";
 
-async fn wait_for_advisory_lock_waiters(pool: &PgPool, waiters: i64) {
-    for _ in 0..400 {
-        let waiting: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM pg_stat_activity \
-             WHERE datname = current_database() AND wait_event = 'advisory'",
-        )
-        .fetch_one(pool)
-        .await
-        .expect("read advisory lock waiters");
-        if waiting >= waiters {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    panic!("{waiters} blocking flushes never waited for the bloom-filter lock");
-}
-
-#[tokio::test]
-#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
-async fn concurrent_blocking_flushes_keep_every_writers_hashes() {
+/// Which of these torrents are blocked, for a connection that has seen nothing before.
+async fn blocked_now(info_hashes: &[&str]) -> Vec<String> {
     let pool = connect().await;
-    reset(&pool).await;
-    let first: InfoHash = HASH_A.parse().unwrap();
-    let second: InfoHash = HASH_B.parse().unwrap();
-    // Persist a filter first, so both flushes read, extend, and rewrite it.
-    PersistentBlockingManager::new(pool.clone())
-        .block(&[HASH_MISSING.parse().unwrap()], true)
+    let hashes: Vec<InfoHash> = (info_hashes.iter())
+        .map(|hash| hash.parse().expect("info hash"))
+        .collect();
+    let mut connection = pool.acquire().await.expect("a connection");
+    let blocked = blocked(&mut connection, &hashes)
         .await
-        .expect("seed the persisted filter");
-
-    // Hold the lock as another process's in-progress flush would. Both
-    // flushes must queue behind it, then apply their hashes one at a time
-    // rather than each rewriting the filter it read.
-    let mut holder = pool.begin().await.unwrap();
-    sqlx::query(BLOOM_FILTER_LOCK_SQL)
-        .execute(&mut *holder)
-        .await
-        .unwrap();
-    let (one, two) = (
-        PersistentBlockingManager::new(pool.clone()),
-        PersistentBlockingManager::new(pool.clone()),
-    );
-    let release = async {
-        wait_for_advisory_lock_waiters(&pool, 2).await;
-        holder.commit().await.unwrap();
-    };
-    let (batch_one, batch_two) = ([first], [second]);
-    let (flushed_one, flushed_two, ()) = tokio::time::timeout(Duration::from_secs(60), async {
-        tokio::join!(
-            one.block(&batch_one, true),
-            two.block(&batch_two, true),
-            release
-        )
-    })
-    .await
-    .expect("both flushes finish once the lock is released");
-    flushed_one.expect("first flush");
-    flushed_two.expect("second flush");
-
-    let reloaded = PersistentBlockingManager::new(pool.clone());
-    assert_eq!(
-        reloaded.filter(&[first, second]).await.unwrap(),
-        Vec::<InfoHash>::new(),
-        "the persisted filter keeps both concurrent writers' hashes"
-    );
+        .expect("ask the filter");
+    drop(connection);
+    pool.close().await;
+    blocked.iter().map(ToString::to_string).collect()
 }
 
-// --- Blocking failures under a least-privilege role ------------------------
+// --- Deletions ---------------------------------------------------------------
 
 /// The repository's synthetic banned-keyword fixture (the classifier smoke
 /// test's): the core workflow deletes it.
 const BANNED_NAME: &str = "Synthetic paedo marker.txt";
 const PROBE_ROLE: &str = "bitmagnet_blocking_probe";
-const BLOCKING_FAILURES: &str = "bitmagnet_process_torrent_worker_blocking_failures_total";
 
 /// A writer the log capture appends to.
 #[derive(Clone, Default)]
@@ -1915,28 +1846,14 @@ impl Write for Capture {
 }
 
 impl Capture {
-    /// The captured blocking-failure lines, level first.
-    fn blocking_lines(&self) -> Vec<String> {
+    /// The lines about failed deletions, level first.
+    fn failed_deletions(&self) -> Vec<String> {
         let text = String::from_utf8(self.0.lock().expect("capture lock").clone()).unwrap();
         text.lines()
             .filter(|line| line.contains("blocking whole-torrent deletes failed"))
             .map(|line| line.trim_start().to_owned())
             .collect()
     }
-}
-
-/// The blocking-failure series as scraped, by label set.
-fn scraped_blocking_failures(registry: &prometheus::Registry) -> BTreeMap<String, u64> {
-    let text = prometheus::TextEncoder::new()
-        .encode_to_string(&registry.gather())
-        .expect("encode metrics");
-    text.lines()
-        .filter_map(|line| line.strip_prefix(BLOCKING_FAILURES)?.strip_prefix('{'))
-        .map(|series| {
-            let (labels, value) = series.split_once("} ").expect("series value");
-            (labels.to_owned(), value.parse().expect("integer count"))
-        })
-        .collect()
 }
 
 async fn drop_probe_role(pool: &PgPool) {
@@ -1992,116 +1909,165 @@ async fn probe_role_pool(pool: &PgPool, grants: &[&'static str]) -> PgPool {
         .expect("connect as the probe role")
 }
 
+/// The deletions that failed, as `/metrics` counts them. All its series are there from
+/// the start, so that the first failure is an increase.
+fn failures_counted(registry: &prometheus::Registry) -> BTreeMap<String, u64> {
+    let page = prometheus::TextEncoder::new()
+        .encode_to_string(&registry.gather())
+        .expect("encode the metrics");
+    let series: Vec<_> = page
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("bitmagnet_process_torrent_worker_blocking_failures_total{")
+        })
+        .map(|series| series.split_once("} ").expect("a series and its value"))
+        .collect();
+    assert_eq!(series.len(), 3 * 9, "{page}");
+    (series.into_iter())
+        .map(|(labels, count)| (labels.to_owned(), count.parse().expect("a count")))
+        .filter(|(_, count)| *count > 0)
+        .collect()
+}
+
+/// A right that a deletion needs, and what the worker says without it.
+struct Right {
+    take: String,
+    give: String,
+    op: &'static str,
+    cause: String,
+}
+
+/// Every right that only a deletion needs, taken away one at a time. The job is tried
+/// again, and its error, the log and the counter all say which step failed and why.
 #[tokio::test]
 #[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
-async fn a_blocking_failure_logs_and_counts_its_cause_and_keeps_gos_job_text() {
+async fn a_failed_deletion_names_its_cause() {
     let pool = connect().await;
     reset(&pool).await;
-    seed_torrent(&pool, HASH_A, BANNED_NAME, 1_000).await;
-    seed_torrent(&pool, HASH_B, "Synthetic Story.m4b", 60_000_000).await;
-    let id = enqueue(
-        &QueueStore::new(pool.clone()),
-        &supported_params(&[HASH_A, HASH_B]),
-    )
-    .await;
-    // A worker's role that lacks both grants for blocking.
-    let grants = [
-        "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public \
-         TO bitmagnet_blocking_probe",
-        "GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO bitmagnet_blocking_probe",
-        "REVOKE ALL ON deleted_torrents FROM bitmagnet_blocking_probe",
-    ];
-    let probe = probe_role_pool(&pool, &grants).await;
-    let registry = prometheus::Registry::new();
-    let failures = bitmagnet_processor::register_blocking_failure_metrics(&registry).unwrap();
-    let capture = Capture::default();
-    let sink = capture.clone();
-    let _logs = tracing::subscriber::set_default(
-        tracing_subscriber::fmt()
-            .with_ansi(false)
-            .without_time()
-            .with_writer(move || sink.clone())
-            .finish(),
-    );
-    // A callsite's interest cached before this subscriber existed would hide
-    // its lines.
-    tracing::callsite::rebuild_interest_cache();
-    let probe_worker =
-        || worker(&probe, fast_config()).with_blocking_failure_metrics(failures.clone());
-    let go_text = "job failed to process: blocking whole-torrent deletes failed";
-    let line = |op: &str, error: &str| {
-        format!(
-            "ERROR bitmagnet_processor::worker: blocking whole-torrent deletes failed \
-             job_id={id} op=\"{op}\" sqlstate=\"42501\" error=atomic blocking-store commit failed: \
-             {error}"
-        )
-    };
-
-    // Every series exists, at zero, before the first job.
-    let scraped = scraped_blocking_failures(&registry);
-    assert_eq!(scraped.len(), 4 * 8, "{scraped:?}");
-    assert!(scraped.values().all(|count| *count == 0), "{scraped:?}");
-
-    // Without a grant on deleted_torrents, its audit trigger refuses the delete.
-    let outcome = probe_worker().run_once().await.unwrap();
-    assert!(
-        matches!(
-            outcome,
-            AdmittedConsumeOutcome::Settled(ConsumeOutcome::RetryScheduled { .. })
-        ),
-        "{outcome:?}"
-    );
-    assert_eq!(job_row(&pool, &id).await.error.as_deref(), Some(go_text));
-    // The server's message, without the source line SQLx's text appends.
-    let delete_line = line(
-        "delete_torrents",
-        "failed to delete blocked torrents: permission denied for table deleted_torrents",
-    );
-    assert_eq!(capture.blocking_lines(), [delete_line.as_str()]);
-
-    // With it, the filter is a large object another role owns.
-    sqlx::query("GRANT SELECT, INSERT, UPDATE ON deleted_torrents TO bitmagnet_blocking_probe")
-        .execute(&pool)
+    let id = enqueue_blocking_job(&pool, HASH_A, HASH_B).await;
+    delete_and_block(&pool, &[HASH_MISSING.parse().unwrap()])
         .await
-        .expect("grant deleted_torrents");
-    PersistentBlockingManager::new(pool.clone())
-        .block(&[HASH_MISSING.parse().unwrap()], true)
-        .await
-        .expect("the owner persists the filter");
+        .expect("the owner makes the filter");
     let oid: i64 =
         sqlx::query_scalar("SELECT oid::bigint FROM bloom_filters WHERE key = 'blocked_torrents'")
             .fetch_one(&pool)
             .await
             .expect("read the filter's large object");
-    make_ready(&pool, &id).await;
-    let outcome = probe_worker().run_once().await.unwrap();
-    assert!(
-        matches!(
-            outcome,
-            AdmittedConsumeOutcome::Settled(ConsumeOutcome::RetryScheduled { .. })
-        ),
-        "{outcome:?}"
-    );
-    assert_eq!(job_row(&pool, &id).await.error.as_deref(), Some(go_text));
-    let filter_line = line(
-        "bloom_filter",
-        &format!(
-            "failed to read current bloom-filter large object: \
-             permission denied for large object {oid}"
-        ),
-    );
-    assert_eq!(
-        capture.blocking_lines(),
-        [delete_line.as_str(), filter_line.as_str()]
-    );
-    assert!(live_image(&pool)
-        .await
-        .contains(&format!("torrent {HASH_A}")));
-
-    // With both grants the same job blocks and deletes the torrent.
+    let grants = [
+        "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public \
+         TO bitmagnet_blocking_probe",
+        "GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO bitmagnet_blocking_probe",
+    ];
+    let probe = probe_role_pool(&pool, &grants).await;
     grant_the_filter(&pool).await;
+    let registry = prometheus::Registry::new();
+    let metrics = bitmagnet_processor::register_worker_metrics(&registry).unwrap();
+    let failures = bitmagnet_processor::register_blocking_failure_metrics(&registry).unwrap();
+    let (capture, _logs) = capture_logs();
+    let probe_worker = worker(&probe, fast_config())
+        .with_metrics(metrics.clone())
+        .with_blocking_failure_metrics(failures);
+    let mut counted = failures_counted(&registry);
+    assert_eq!(counted, BTreeMap::new());
+
+    let role = PROBE_ROLE;
+    let on_table = |rights: &str, table: &str, op, step: &str| Right {
+        take: format!("REVOKE {rights} ON {table} FROM {role}"),
+        give: format!("GRANT {rights} ON {table} TO {role}"),
+        op,
+        cause: format!("{step}: permission denied for table {table}"),
+    };
+    let read = "failed to read the filter of blocked torrents";
+    let mut rights = vec![
+        on_table(
+            "UPDATE",
+            "torrent_hints",
+            "delete_torrents",
+            "failed to lock the torrents",
+        ),
+        on_table(
+            "INSERT",
+            "deleted_torrents",
+            "delete_torrents",
+            "failed to delete blocked torrents",
+        ),
+        on_table("SELECT", "bloom_filters", "bloom_filter", read),
+    ];
+    for (right, step) in [
+        ("SELECT", read),
+        ("UPDATE", "failed to write the filter of blocked torrents"),
+    ] {
+        rights.push(Right {
+            take: format!("REVOKE {right} ON LARGE OBJECT {oid} FROM {role}"),
+            give: format!("GRANT {right} ON LARGE OBJECT {oid} TO {role}"),
+            op: "bloom_filter",
+            cause: format!("{step}: permission denied for large object {oid}"),
+        });
+    }
+    // It has nothing to do with rights, but fails last: the deletion is checked when
+    // the transaction is committed.
+    rights.push(Right {
+        take: "CREATE FUNCTION refuse_at_commit() RETURNS trigger LANGUAGE plpgsql AS $$ \
+               BEGIN RAISE EXCEPTION 'refused at the commit' USING ERRCODE = '42501'; END $$; \
+               CREATE CONSTRAINT TRIGGER refuse_at_commit AFTER DELETE ON torrents \
+               DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION refuse_at_commit()"
+            .to_owned(),
+        give: "DROP FUNCTION refuse_at_commit CASCADE".to_owned(),
+        op: "transaction",
+        cause: "failed to commit blocked torrents: refused at the commit".to_owned(),
+    });
+
+    let owner = async |sql: &str| {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned()))
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|error| panic!("`{sql}`: {error}"));
+    };
+    owner("DROP FUNCTION IF EXISTS refuse_at_commit CASCADE").await; // A failed test may have left it.
+    let mut lines = Vec::new();
+    for Right {
+        take,
+        give,
+        op,
+        cause,
+    } in rights
+    {
+        owner(&take).await;
+        // The retries are not what this is about.
+        owner("UPDATE queue_jobs SET retries = 0").await;
+        make_ready(&pool, &id).await;
+        let outcome = probe_worker.run_once().await.unwrap();
+        owner(&give).await;
+        assert!(
+            matches!(
+                outcome,
+                AdmittedConsumeOutcome::Settled(ConsumeOutcome::RetryScheduled { .. })
+            ),
+            "{take}: {outcome:?}"
+        );
+        // The server's message, without the source line SQLx's text appends.
+        assert_eq!(
+            job_row(&pool, &id).await.error,
+            Some(format!(
+                "job failed to process: blocking whole-torrent deletes failed: {cause}"
+            ))
+        );
+        lines.push(format!(
+            "ERROR bitmagnet_processor::worker: blocking whole-torrent deletes failed \
+             job_id={id} op=\"{op}\" sqlstate=\"42501\" error={cause}"
+        ));
+        assert_eq!(capture.failed_deletions(), lines);
+        *(counted.entry(format!("op=\"{op}\",sqlstate_class=\"42501\""))).or_default() += 1;
+        assert_eq!(failures_counted(&registry), counted, "{take}");
+        assert!(torrent_exists(&pool, HASH_A).await, "{take}");
+        assert_eq!(blocked_now(&[HASH_A]).await, [""; 0], "{take}");
+    }
+    let failed = metrics.with_label_values(&["retry", "deletion"]).get();
+    assert_eq!(failed, u64::try_from(lines.len()).unwrap());
+
+    // With all of them the same job deletes the torrent and blocks it.
     make_ready(&pool, &id).await;
-    let outcome = probe_worker().run_once().await.unwrap();
+    let outcome = probe_worker.run_once().await.unwrap();
     assert!(
         matches!(
             outcome,
@@ -2109,30 +2075,136 @@ async fn a_blocking_failure_logs_and_counts_its_cause_and_keeps_gos_job_text() {
         ),
         "{outcome:?}"
     );
-    let image = live_image(&pool).await;
-    assert!(!image.contains(&format!("torrent {HASH_A}")), "{image:#?}");
-    assert!(image.contains(&format!("torrent {HASH_B}")), "{image:#?}");
-    assert_eq!(capture.blocking_lines().len(), 2);
+    assert!(!torrent_exists(&pool, HASH_A).await);
+    assert!(torrent_exists(&pool, HASH_B).await);
+    assert_eq!(blocked_now(&[HASH_A, HASH_B]).await, [HASH_A]);
+    assert_eq!(capture.failed_deletions().len(), lines.len());
+    assert_eq!(failures_counted(&registry), counted);
 
-    let scraped = scraped_blocking_failures(&registry);
-    let counted: BTreeMap<&str, u64> = scraped
-        .iter()
-        .filter(|(_, count)| **count > 0)
-        .map(|(labels, count)| (labels.as_str(), *count))
-        .collect();
+    // A job whose torrent is gone asks the filter, and has to be able to.
+    let gone = enqueue(&QueueStore::new(pool.clone()), &supported_params(&[HASH_A])).await;
+    owner(&format!("REVOKE SELECT ON bloom_filters FROM {role}")).await;
+    probe_worker.run_once().await.unwrap();
+    let cause = format!("{read}: permission denied for table bloom_filters");
     assert_eq!(
-        counted,
-        BTreeMap::from([
-            ("op=\"bloom_filter\",sqlstate_class=\"42501\"", 1),
-            ("op=\"delete_torrents\",sqlstate_class=\"42501\"", 1),
-        ])
+        job_row(&pool, &gone).await.error,
+        Some(format!("job failed to process: {cause}"))
     );
+    assert!(
+        capture.text().contains(&format!(
+            "blocked failed job_id={gone} op=\"bloom_filter\" sqlstate=\"42501\" error={cause}"
+        )),
+        "{}",
+        capture.text()
+    );
+    *(counted.get_mut("op=\"bloom_filter\",sqlstate_class=\"42501\"")).expect("counted") += 1;
+    assert_eq!(failures_counted(&registry), counted);
 
     probe.close().await;
     drop_probe_role(&pool).await;
 }
 
-// --- The timed blocking flush ------------------------------------------------
+/// Each job's deletion is in the filter when the job is settled. Nothing has to be
+/// written later, so nothing is lost if the process is killed now.
+#[tokio::test]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
+async fn a_deleted_torrent_is_blocked_when_its_job_is_settled() {
+    let pool = connect().await;
+    reset(&pool).await;
+    let all = [HASH_A, HASH_B, HASH_BANNED_LATER, HASH_KEPT_LATER];
+    let worker = worker(&pool, fast_config());
+    let first = enqueue_blocking_job(&pool, HASH_A, HASH_B).await;
+    let second = enqueue_blocking_job(&pool, HASH_BANNED_LATER, HASH_KEPT_LATER).await;
+    assert_eq!(blocked_now(&all).await, [""; 0]);
+
+    worker.run_once().await.expect("run the first job");
+    assert_eq!(job_status(&pool, &first).await, "processed");
+    assert_eq!(blocked_now(&all).await, [HASH_A]);
+    worker.run_once().await.expect("run the second job");
+    assert_eq!(job_status(&pool, &second).await, "processed");
+    assert_eq!(blocked_now(&all).await, [HASH_A, HASH_BANNED_LATER]);
+    for (info_hash, exists) in all.into_iter().zip([false, true, false, true]) {
+        assert_eq!(
+            torrent_exists(&pool, info_hash).await,
+            exists,
+            "{info_hash}"
+        );
+    }
+}
+
+/// Go's flush can hold the filter's lock for long. The job that needs it is left
+/// alone for a while, uses up none of its runs, and is done once the lock is free.
+/// Other jobs go on.
+#[tokio::test]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
+async fn a_job_waits_for_a_locked_filter_without_losing_a_run() {
+    let pool = connect().await;
+    reset(&pool).await;
+    let deleting = enqueue_blocking_job(&pool, HASH_A, HASH_B).await;
+    let before = job_row(&pool, &deleting).await;
+    seed_torrent(&pool, HASH_KEPT_LATER, "Synthetic Story.m4b", 60_000_000).await;
+    let store = QueueStore::new(pool.clone());
+    let other = enqueue(&store, &supported_params(&[HASH_KEPT_LATER])).await;
+
+    let registry = prometheus::Registry::new();
+    let metrics = bitmagnet_processor::register_worker_metrics(&registry).unwrap();
+    let failures = bitmagnet_processor::register_blocking_failure_metrics(&registry).unwrap();
+    let impatient = impatient_pool().await;
+    let cooloff = Duration::from_millis(300);
+    let worker = worker(
+        &impatient,
+        ProcessTorrentWorkerConfig {
+            abstain_cooloff: cooloff,
+            ..fast_config()
+        },
+    )
+    .with_metrics(metrics.clone())
+    .with_blocking_failure_metrics(failures);
+    let holder = lock_the_filter(&pool).await;
+    let AdmittedConsumeOutcome::Abstained { job, .. } = worker.run_once().await.unwrap() else {
+        panic!("the job did not wait for the filter");
+    };
+    assert_eq!(job.id, deleting);
+    assert_eq!(job_row(&pool, &deleting).await, before);
+    assert!(torrent_exists(&pool, HASH_A).await);
+    assert_eq!(metrics.with_label_values(&["abstained", "filter"]).get(), 1);
+    // An alert can tell it from a failure by its class.
+    let busy = BTreeMap::from([("op=\"bloom_filter\",sqlstate_class=\"55P03\"".to_owned(), 1)]);
+    assert_eq!(failures_counted(&registry), busy);
+    worker.run_once().await.expect("run the other job");
+    assert_eq!(job_status(&pool, &other).await, "processed");
+
+    holder.rollback().await.expect("free the filter");
+    tokio::time::sleep(cooloff).await;
+    worker.run_once().await.expect("run the job again");
+    let after = job_row(&pool, &deleting).await;
+    assert_eq!((after.status.as_str(), after.retries), ("processed", 0));
+    assert!(!torrent_exists(&pool, HASH_A).await);
+    assert_eq!(blocked_now(&[HASH_A, HASH_B]).await, [HASH_A]);
+    assert_eq!(failures_counted(&registry), busy);
+}
+
+/// Someone who has the filter's lock.
+async fn lock_the_filter(pool: &PgPool) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut holder = pool.begin().await.expect("begin");
+    sqlx::query(BLOOM_FILTER_LOCK_SQL)
+        .execute(&mut *holder)
+        .await
+        .expect("lock the filter");
+    holder
+}
+
+/// The pool of a worker that waits for a lock for less long than in production.
+async fn impatient_pool() -> PgPool {
+    let pool = connect().await;
+    let options = (*pool.connect_options()).clone();
+    pool.close().await;
+    PgPoolOptions::new()
+        .max_connections(4)
+        .connect_with(options.options([("lock_timeout", "60ms")]))
+        .await
+        .expect("connect the worker")
+}
 
 /// A later job's banned torrent and the torrent it is batched with.
 const HASH_BANNED_LATER: &str = "a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7";
@@ -2150,18 +2222,6 @@ async fn enqueue_blocking_job(pool: &PgPool, banned: &str, kept: &str) -> String
     .await
 }
 
-fn worker_blocking_with(
-    pool: &PgPool,
-    manager: &PersistentBlockingManager,
-) -> ProcessTorrentWorker {
-    ProcessTorrentWorker::new(
-        QueueStore::new(pool.clone()),
-        Materializer::from_core().expect("compile embedded classifier"),
-        Arc::new(manager.clone()),
-        fast_config(),
-    )
-}
-
 async fn torrent_exists(pool: &PgPool, info_hash: &str) -> bool {
     sqlx::query_scalar("SELECT EXISTS (SELECT FROM torrents WHERE info_hash = decode($1, 'hex'))")
         .bind(info_hash)
@@ -2170,716 +2230,8 @@ async fn torrent_exists(pool: &PgPool, info_hash: &str) -> bool {
         .expect("read torrent existence")
 }
 
-/// The filter's large-object page versions: every write replaces them, even
-/// one that leaves the bytes unchanged.
-async fn filter_object_versions(pool: &PgPool) -> Vec<String> {
-    let versions: Vec<String> = sqlx::query_scalar(
-        "SELECT xmin::text FROM pg_largeobject \
-         WHERE loid = (SELECT oid FROM bloom_filters WHERE key = 'blocked_torrents') \
-         ORDER BY pageno",
-    )
-    .fetch_all(pool)
-    .await
-    .expect("read the filter's large-object pages");
-    assert!(!versions.is_empty(), "the filter has a large object");
-    versions
-}
-
-async fn filter_row_version(pool: &PgPool) -> String {
-    sqlx::query_scalar("SELECT xmin::text FROM bloom_filters WHERE key = 'blocked_torrents'")
-        .fetch_one(pool)
-        .await
-        .expect("read the filter row's version")
-}
-
 async fn job_status(pool: &PgPool, id: &str) -> String {
     job_row(pool, id).await.status
-}
-
-/// Records each finalization of the manager it wraps.
-struct RecordingFinalizer {
-    manager: PersistentBlockingManager,
-    outcomes: Mutex<Vec<BlockingFinalizeOutcome>>,
-}
-
-#[async_trait]
-impl BlockingFinalizer for RecordingFinalizer {
-    async fn finalize(&self) -> Result<BlockingFinalizeOutcome, bitmagnet_blocking::BlockingError> {
-        let outcome = self.manager.finalize().await?;
-        self.outcomes.lock().expect("outcomes lock").push(outcome);
-        Ok(outcome)
-    }
-}
-
-/// Two blocking jobs inside `max_flush_wait`. Each job deletes its banned
-/// torrent itself, but only the first job's block flushes: the second's hash
-/// stays buffered, out of the persisted filter, until the worker's timed flush
-/// adds it, with no third job and no shutdown. The last flush then finds
-/// nothing to do.
-#[tokio::test]
-#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
-async fn the_timed_flush_persists_a_later_jobs_blocked_hash_before_shutdown() {
-    const WAIT: Duration = Duration::from_secs(3);
-    let pool = connect().await;
-    reset(&pool).await;
-    let manager = PersistentBlockingManager::with_max_flush_wait(pool.clone(), WAIT);
-    let worker = worker_blocking_with(&pool, &manager)
-        .with_blocking_flush(Arc::new(manager.clone()), manager.max_flush_wait());
-
-    // The manager's first block flushes.
-    let first = enqueue_blocking_job(&pool, HASH_A, HASH_B).await;
-    worker.run_once().await.unwrap();
-    assert_eq!(job_status(&pool, &first).await, "processed");
-    assert!(!torrent_exists(&pool, HASH_A).await);
-    let first_flush = filter_object_versions(&pool).await;
-
-    let second = enqueue_blocking_job(&pool, HASH_BANNED_LATER, HASH_KEPT_LATER).await;
-    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let started = tokio::time::Instant::now();
-    let run = worker.run_until(async {
-        let _ = stopped.await;
-    });
-    tokio::pin!(run);
-
-    // Inside the wait, the second job deletes its banned torrent, as Go's
-    // does, but its block only buffers: the filter is as the first left it.
-    let processed = async {
-        for _ in 0..400 {
-            if job_status(&pool, &second).await == "processed" {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        panic!("timed out waiting for the second job");
-    };
-    tokio::select! {
-        _ = run.as_mut() => panic!("the worker loop returned before shutdown"),
-        () = processed => {}
-    }
-    assert!(
-        started.elapsed() < WAIT,
-        "the second job ran inside the wait"
-    );
-    assert!(!torrent_exists(&pool, HASH_BANNED_LATER).await);
-    assert!(torrent_exists(&pool, HASH_KEPT_LATER).await);
-    assert_eq!(filter_object_versions(&pool).await, first_flush);
-
-    // The timed flush rewrites the filter while the loop idles.
-    let rewritten = async {
-        for _ in 0..400 {
-            if filter_object_versions(&pool).await != first_flush {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        panic!("timed out waiting for the timed flush");
-    };
-    tokio::select! {
-        _ = run.as_mut() => panic!("the worker loop returned before shutdown"),
-        () = rewritten => {}
-    }
-    assert!(started.elapsed() >= WAIT, "rewritten by the timed flush");
-    let timed_flush = filter_object_versions(&pool).await;
-    let queued: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM queue_jobs WHERE status IN ('pending', 'retry')")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(queued, 0, "no third job");
-
-    stop.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), run)
-        .await
-        .expect("the loop stops")
-        .expect("the last flush ends well");
-    // Nothing is left.
-    assert_eq!(
-        manager.finalize().await.unwrap(),
-        BlockingFinalizeOutcome::NothingPending
-    );
-    assert_eq!(filter_object_versions(&pool).await, timed_flush);
-
-    // The persisted filter holds both jobs' blocked hashes.
-    let hashes = [HASH_A, HASH_BANNED_LATER, HASH_KEPT_LATER].map(|hash| hash.parse().unwrap());
-    assert_eq!(
-        PersistentBlockingManager::new(pool.clone())
-            .filter(&hashes)
-            .await
-            .unwrap(),
-        [HASH_KEPT_LATER.parse::<InfoHash>().unwrap()]
-    );
-}
-
-/// A timed flush with nothing buffered neither writes the filter's large
-/// object nor touches its `bloom_filters` row.
-#[tokio::test]
-#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
-async fn an_empty_timed_flush_writes_nothing() {
-    const WAIT: Duration = Duration::from_millis(200);
-    let pool = connect().await;
-    reset(&pool).await;
-    let manager = PersistentBlockingManager::with_max_flush_wait(pool.clone(), WAIT);
-    let recorder = Arc::new(RecordingFinalizer {
-        manager: manager.clone(),
-        outcomes: Mutex::new(Vec::new()),
-    });
-    let worker = worker_blocking_with(&pool, &manager)
-        .with_blocking_flush(recorder.clone(), manager.max_flush_wait());
-    let id = enqueue_blocking_job(&pool, HASH_A, HASH_B).await;
-    worker.run_once().await.unwrap();
-    assert_eq!(job_status(&pool, &id).await, "processed");
-    let (object, row) = (
-        filter_object_versions(&pool).await,
-        filter_row_version(&pool).await,
-    );
-
-    tokio::time::timeout(
-        Duration::from_secs(10),
-        worker.run_until(async {
-            while recorder.outcomes.lock().expect("outcomes lock").len() < 4 {
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-        }),
-    )
-    .await
-    .expect("four timed flushes")
-    .unwrap();
-    let outcomes = recorder.outcomes.lock().expect("outcomes lock").clone();
-    assert!(
-        outcomes.len() >= 4
-            && outcomes
-                .iter()
-                .all(|outcome| *outcome == BlockingFinalizeOutcome::NothingPending),
-        "{outcomes:?}"
-    );
-    assert_eq!(filter_object_versions(&pool).await, object);
-    assert_eq!(filter_row_version(&pool).await, row);
-}
-
-/// A blocked hash still buffered when the loop stops reaches the filter once,
-/// by the flush that ends the loop; a second flush finds nothing.
-#[tokio::test]
-#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
-async fn shutdown_flushes_a_pending_block_exactly_once() {
-    let pool = connect().await;
-    reset(&pool).await;
-    let manager =
-        PersistentBlockingManager::with_max_flush_wait(pool.clone(), Duration::from_secs(3_600));
-    let recorder = Arc::new(RecordingFinalizer {
-        manager: manager.clone(),
-        outcomes: Mutex::new(Vec::new()),
-    });
-    let worker = worker_blocking_with(&pool, &manager)
-        .with_blocking_flush(recorder.clone(), manager.max_flush_wait());
-
-    let first = enqueue_blocking_job(&pool, HASH_A, HASH_B).await;
-    worker.run_once().await.unwrap();
-    assert_eq!(job_status(&pool, &first).await, "processed");
-    let before = filter_object_versions(&pool).await;
-    let second = enqueue_blocking_job(&pool, HASH_BANNED_LATER, HASH_KEPT_LATER).await;
-    let flushed_at_stop = Mutex::new(None);
-    tokio::time::timeout(
-        Duration::from_secs(30),
-        worker.run_until(async {
-            while job_status(&pool, &second).await != "processed" {
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-            *flushed_at_stop.lock().expect("versions lock") =
-                Some(filter_object_versions(&pool).await);
-        }),
-    )
-    .await
-    .expect("the loop stops")
-    .expect("the shutdown flush commits");
-    assert_eq!(
-        flushed_at_stop.into_inner().expect("versions lock"),
-        Some(before.clone()),
-        "still buffered when the loop stops"
-    );
-
-    assert_eq!(
-        *recorder.outcomes.lock().expect("outcomes lock"),
-        [BlockingFinalizeOutcome::Flushed {
-            unique_hash_count: 1
-        }]
-    );
-    let after = filter_object_versions(&pool).await;
-    assert_ne!(after, before);
-    assert_eq!(
-        manager.finalize().await.unwrap(),
-        BlockingFinalizeOutcome::NothingPending
-    );
-    assert_eq!(filter_object_versions(&pool).await, after);
-
-    let hashes = [HASH_BANNED_LATER, HASH_KEPT_LATER].map(|hash| hash.parse().unwrap());
-    assert_eq!(
-        PersistentBlockingManager::new(pool.clone())
-            .filter(&hashes)
-            .await
-            .unwrap(),
-        [HASH_KEPT_LATER.parse::<InfoHash>().unwrap()]
-    );
-}
-
-/// Enqueue `jobs` blocking jobs, each with its own banned and kept torrent;
-/// the banned hashes, in order.
-async fn enqueue_blocking_backlog(pool: &PgPool, jobs: usize) -> Vec<InfoHash> {
-    let mut banned = Vec::with_capacity(jobs);
-    for job in 0..jobs {
-        let (hash, kept) = (format!("ab{job:038x}"), format!("cd{job:038x}"));
-        enqueue_blocking_job(pool, &hash, &kept).await;
-        banned.push(hash.parse().expect("info hash"));
-    }
-    banned
-}
-
-async fn processed_jobs(pool: &PgPool) -> usize {
-    let processed: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM queue_jobs WHERE status = 'processed'")
-            .fetch_one(pool)
-            .await
-            .expect("count processed jobs");
-    usize::try_from(processed).expect("a count")
-}
-
-/// Locks only a claim transaction holds on `queue_jobs`, from its claim to its
-/// settlement: while one is held, a job is in flight. A plain read's lock is
-/// weaker.
-async fn claim_locks(pool: &PgPool) -> i64 {
-    sqlx::query_scalar(
-        "SELECT count(*) FROM pg_locks \
-         WHERE relation = 'queue_jobs'::regclass \
-           AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
-           AND mode IN ('RowShareLock', 'RowExclusiveLock') AND granted",
-    )
-    .fetch_one(pool)
-    .await
-    .expect("read claim locks")
-}
-
-/// One finalization: when it began and ended, the jobs processed and the
-/// claim locks held when it began, and its outcome.
-#[derive(Debug, Clone, Copy)]
-struct ObservedFlush {
-    began: tokio::time::Instant,
-    ended: tokio::time::Instant,
-    processed: usize,
-    claim_locks: i64,
-    outcome: BlockingFinalizeOutcome,
-}
-
-/// Finalizes the manager it wraps and records each call. With `hold`, the
-/// first call waits for `release` after signalling `entered`.
-struct ObservedFinalizer {
-    pool: PgPool,
-    manager: PersistentBlockingManager,
-    hold: bool,
-    entered: tokio::sync::Notify,
-    release: tokio::sync::Notify,
-    flushes: Mutex<Vec<ObservedFlush>>,
-}
-
-impl ObservedFinalizer {
-    fn new(pool: &PgPool, manager: &PersistentBlockingManager, hold: bool) -> Self {
-        Self {
-            pool: pool.clone(),
-            manager: manager.clone(),
-            hold,
-            entered: tokio::sync::Notify::new(),
-            release: tokio::sync::Notify::new(),
-            flushes: Mutex::new(Vec::new()),
-        }
-    }
-
-    fn flushes(&self) -> Vec<ObservedFlush> {
-        self.flushes.lock().expect("flushes lock").clone()
-    }
-}
-
-#[async_trait]
-impl BlockingFinalizer for ObservedFinalizer {
-    async fn finalize(&self) -> Result<BlockingFinalizeOutcome, bitmagnet_blocking::BlockingError> {
-        let began = tokio::time::Instant::now();
-        let (processed, claim_locks) = (
-            processed_jobs(&self.pool).await,
-            claim_locks(&self.pool).await,
-        );
-        if self.hold && self.flushes.lock().expect("flushes lock").is_empty() {
-            self.entered.notify_one();
-            self.release.notified().await;
-        }
-        let outcome = self.manager.finalize().await?;
-        self.flushes
-            .lock()
-            .expect("flushes lock")
-            .push(ObservedFlush {
-                began,
-                ended: tokio::time::Instant::now(),
-                processed,
-                claim_locks,
-                outcome,
-            });
-        Ok(outcome)
-    }
-}
-
-const fn flushed_hashes(outcome: BlockingFinalizeOutcome) -> usize {
-    match outcome {
-        BlockingFinalizeOutcome::NothingPending => 0,
-        BlockingFinalizeOutcome::Flushed { unique_hash_count } => unique_hash_count,
-    }
-}
-
-/// A backlog that outlasts the flush period gets timed flushes between its
-/// jobs, never beside one, each a full period after the last ended; with the
-/// shutdown flush, each blocked hash is flushed exactly once. The backlog is
-/// long for a fast machine, and a slow one is stopped in the middle of it.
-#[tokio::test]
-#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
-async fn timed_flushes_run_between_a_backlogs_jobs_never_beside_one() {
-    const JOBS: usize = 60;
-    const PERIOD: Duration = Duration::from_millis(30);
-    let pool = connect().await;
-    reset(&pool).await;
-    // Only the first `block` flushes; the timer flushes the rest.
-    let manager =
-        PersistentBlockingManager::with_max_flush_wait(pool.clone(), Duration::from_secs(3_600));
-    let finalizer = Arc::new(ObservedFinalizer::new(&pool, &manager, false));
-    let worker =
-        worker_blocking_with(&pool, &manager).with_blocking_flush(finalizer.clone(), PERIOD);
-    let banned = enqueue_blocking_backlog(&pool, JOBS).await;
-
-    let started = tokio::time::Instant::now();
-    tokio::time::timeout(
-        Duration::from_secs(60),
-        worker.run_until(async {
-            // Two flushes that had something: a job ran between them.
-            let had_some = |flush: &ObservedFlush| flushed_hashes(flush.outcome) > 0;
-            while finalizer.flushes().into_iter().filter(had_some).count() < 2
-                && processed_jobs(&pool).await < JOBS
-            {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        }),
-    )
-    .await
-    .expect("the loop stops")
-    .expect("the shutdown flush commits");
-    let processed = processed_jobs(&pool).await;
-
-    let flushes = finalizer.flushes();
-    assert!(
-        flushes.iter().all(|flush| flush.claim_locks == 0),
-        "a flush began beside a job: {flushes:?}"
-    );
-    // The first job's `block` flushed its own hash.
-    let flushed: usize = flushes
-        .iter()
-        .map(|flush| flushed_hashes(flush.outcome))
-        .sum();
-    assert_eq!(flushed, processed - 1, "{flushes:?}");
-    // The last one comes with the stop, whatever the period.
-    let (_, flushes) = flushes.split_last().expect("the last flush");
-    assert!(
-        flushes.iter().any(|flush| flush.processed < processed
-            && matches!(flush.outcome, BlockingFinalizeOutcome::Flushed { .. })),
-        "no timed flush before the last job settled: {flushes:?}"
-    );
-    assert!(flushes[0].began >= started + PERIOD, "{flushes:?}");
-    for pair in flushes.windows(2) {
-        assert!(
-            pair[1].began >= pair[0].ended + PERIOD,
-            "a timed flush began within a period of the last: {pair:?}"
-        );
-    }
-    // The jobs run in the order in which they were queued.
-    assert_eq!(
-        PersistentBlockingManager::new(pool.clone())
-            .filter(&banned[..processed])
-            .await
-            .unwrap(),
-        Vec::<InfoHash>::new()
-    );
-}
-
-/// A shutdown that arrives while a timed flush runs between a backlog's jobs
-/// lets the flush finish, then claims nothing more: the loop returns with the
-/// rest of the backlog pending, and the shutdown flush finds nothing new.
-#[tokio::test]
-#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
-async fn a_shutdown_during_a_timed_flush_between_jobs_claims_nothing_more() {
-    const JOBS: usize = 60;
-    let pool = connect().await;
-    reset(&pool).await;
-    let manager =
-        PersistentBlockingManager::with_max_flush_wait(pool.clone(), Duration::from_secs(3_600));
-    let finalizer = Arc::new(ObservedFinalizer::new(&pool, &manager, true));
-    let worker = worker_blocking_with(&pool, &manager)
-        .with_blocking_flush(finalizer.clone(), Duration::from_millis(30));
-    enqueue_blocking_backlog(&pool, JOBS).await;
-    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let run = worker.run_until(async {
-        let _ = stopped.await;
-    });
-    tokio::pin!(run);
-
-    tokio::time::timeout(Duration::from_secs(30), async {
-        tokio::select! {
-            outcome = &mut run => panic!("the loop returned before shutdown: {outcome:?}"),
-            () = finalizer.entered.notified() => {}
-        }
-    })
-    .await
-    .expect("a timed flush starts");
-    let processed = processed_jobs(&pool).await;
-    assert!(
-        (1..JOBS).contains(&processed),
-        "the flush runs between jobs: {processed} of {JOBS} processed"
-    );
-    assert_eq!(claim_locks(&pool).await, 0, "no job in flight");
-    stop.send(()).unwrap();
-    finalizer.release.notify_one();
-    tokio::time::timeout(Duration::from_secs(30), &mut run)
-        .await
-        .expect("the loop returns once the flush completes")
-        .expect("the shutdown flush commits");
-
-    assert_eq!(processed_jobs(&pool).await, processed, "nothing claimed");
-    assert_eq!(claim_locks(&pool).await, 0);
-    // The first job's `block` flushed its own hash; the timed flush the rest.
-    let timed = if processed == 1 {
-        BlockingFinalizeOutcome::NothingPending
-    } else {
-        BlockingFinalizeOutcome::Flushed {
-            unique_hash_count: processed - 1,
-        }
-    };
-    let flushes = finalizer.flushes();
-    assert_eq!(
-        flushes
-            .iter()
-            .map(|flush| (flush.processed, flush.claim_locks, flush.outcome))
-            .collect::<Vec<_>>(),
-        [
-            (processed, 0, timed),
-            (processed, 0, BlockingFinalizeOutcome::NothingPending)
-        ]
-    );
-}
-
-/// A timed flush waits at most 5 s for the filter's advisory lock, which
-/// another process's flush holds, then fails like any other: counted, with its
-/// buffer kept for the next flush.
-#[tokio::test]
-#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
-async fn a_timed_flush_gives_up_on_a_held_filter_lock_and_keeps_its_buffer() {
-    let pool = connect().await;
-    reset(&pool).await;
-    let manager =
-        PersistentBlockingManager::with_max_flush_wait(pool.clone(), Duration::from_secs(3_600));
-    let registry = prometheus::Registry::new();
-    let failures = bitmagnet_processor::register_blocking_failure_metrics(&registry).unwrap();
-    let worker = worker_blocking_with(&pool, &manager)
-        .with_blocking_failure_metrics(failures.clone())
-        .with_blocking_flush(Arc::new(manager.clone()), Duration::from_millis(100));
-    for (banned, kept) in [(HASH_A, HASH_B), (HASH_BANNED_LATER, HASH_KEPT_LATER)] {
-        let id = enqueue_blocking_job(&pool, banned, kept).await;
-        worker.run_once().await.unwrap();
-        assert_eq!(job_status(&pool, &id).await, "processed");
-    }
-    let before = filter_object_versions(&pool).await;
-
-    let mut holder = pool.begin().await.expect("begin the lock holder");
-    sqlx::query(
-        "SELECT pg_catalog.pg_advisory_xact_lock(\
-         pg_catalog.hashtextextended('bloom_filters:blocked_torrents', 0))",
-    )
-    .execute(&mut *holder)
-    .await
-    .expect("hold the filter's advisory lock");
-    let lock_timeouts = failures.with_label_values(&["bloom_filter", "other"]);
-    let started = tokio::time::Instant::now();
-    let mut waited = Duration::ZERO;
-    tokio::time::timeout(
-        Duration::from_secs(30),
-        worker.run_until(async {
-            while lock_timeouts.get() == 0 {
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-            waited = started.elapsed();
-            assert_eq!(filter_object_versions(&pool).await, before);
-            // The last flush gets the lock.
-            holder.rollback().await.expect("release the lock");
-        }),
-    )
-    .await
-    .expect("a timed flush gives up")
-    .expect("the last flush commits");
-    assert!(
-        (Duration::from_secs(5)..Duration::from_secs(9)).contains(&waited),
-        "{waited:?}"
-    );
-    let counted: BTreeMap<String, u64> = scraped_blocking_failures(&registry)
-        .into_iter()
-        .filter(|(_, count)| *count > 0)
-        .collect();
-    assert_eq!(
-        counted,
-        BTreeMap::from([("op=\"bloom_filter\",sqlstate_class=\"other\"".to_owned(), 1)])
-    );
-    assert_eq!(
-        manager.finalize().await.unwrap(),
-        BlockingFinalizeOutcome::NothingPending
-    );
-    let hashes = [HASH_BANNED_LATER, HASH_KEPT_LATER].map(|hash| hash.parse().unwrap());
-    assert_eq!(
-        PersistentBlockingManager::new(pool.clone())
-            .filter(&hashes)
-            .await
-            .unwrap(),
-        [HASH_KEPT_LATER.parse::<InfoHash>().unwrap()]
-    );
-}
-
-/// An error and its sources, outermost first, as `anyhow` prints them.
-fn error_chain(error: &(dyn std::error::Error + 'static)) -> Vec<String> {
-    std::iter::successors(Some(error), |error| error.source())
-        .map(ToString::to_string)
-        .collect()
-}
-
-/// Sessions of the test database inside a transaction, and advisory locks
-/// held or awaited in it, other than the session asking.
-async fn open_transactions_and_advisory_locks(pool: &PgPool) -> (i64, i64) {
-    sqlx::query_as(
-        "SELECT \
-           (SELECT count(*) FROM pg_stat_activity \
-            WHERE datname = current_database() AND pid <> pg_backend_pid() \
-              AND state LIKE 'idle in transaction%'), \
-           (SELECT count(*) FROM pg_locks \
-            WHERE locktype = 'advisory' AND pid <> pg_backend_pid() \
-              AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))",
-    )
-    .fetch_one(pool)
-    .await
-    .expect("read open transactions and advisory locks")
-}
-
-/// A flush that outlives the flush timeout, here waiting on the filter's
-/// advisory lock that another process holds, is abandoned at the timeout,
-/// well before the server's 5 s `lock_timeout`: a timed one is counted and a
-/// shutdown one fails with the error the binary exits with, and both keep the
-/// buffer. Each abandoned transaction still waits on the server until the lock
-/// is free, then rolls back and releases it.
-#[tokio::test]
-#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
-async fn a_flush_past_the_flush_timeout_is_abandoned_and_keeps_its_buffer() {
-    const FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
-    let pool = connect().await;
-    reset(&pool).await;
-    // The lock holder and every check use their own pool.
-    let observer = connect().await;
-    let manager =
-        PersistentBlockingManager::with_max_flush_wait(pool.clone(), Duration::from_secs(3_600));
-    let registry = prometheus::Registry::new();
-    let failures = bitmagnet_processor::register_blocking_failure_metrics(&registry).unwrap();
-    let worker = ProcessTorrentWorker::new(
-        QueueStore::new(pool.clone()),
-        Materializer::from_core().expect("compile embedded classifier"),
-        Arc::new(manager.clone()),
-        ProcessTorrentWorkerConfig {
-            flush_timeout: FLUSH_TIMEOUT,
-            ..fast_config()
-        },
-    )
-    .with_blocking_failure_metrics(failures.clone())
-    .with_blocking_flush(Arc::new(manager.clone()), Duration::from_millis(100));
-    for (banned, kept) in [(HASH_A, HASH_B), (HASH_BANNED_LATER, HASH_KEPT_LATER)] {
-        let id = enqueue_blocking_job(&pool, banned, kept).await;
-        worker.run_once().await.unwrap();
-        assert_eq!(job_status(&pool, &id).await, "processed");
-    }
-    let before = filter_object_versions(&observer).await;
-
-    let mut holder = observer.begin().await.expect("begin the lock holder");
-    sqlx::query(
-        "SELECT pg_catalog.pg_advisory_xact_lock(\
-         pg_catalog.hashtextextended('bloom_filters:blocked_torrents', 0))",
-    )
-    .execute(&mut *holder)
-    .await
-    .expect("hold the filter's advisory lock");
-    let started = tokio::time::Instant::now();
-    let timeouts = failures.with_label_values(&["other", "none"]);
-    let mut stopped = started;
-    let error = tokio::time::timeout(
-        Duration::from_secs(30),
-        worker.run_until(async {
-            while timeouts.get() == 0 {
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-            stopped = tokio::time::Instant::now();
-        }),
-    )
-    .await
-    .expect("both flushes end")
-    .expect_err("the last flush times out");
-    for waited in [stopped - started, stopped.elapsed()] {
-        assert!(
-            (FLUSH_TIMEOUT..Duration::from_secs(3)).contains(&waited),
-            "{waited:?}"
-        );
-    }
-    let counted: BTreeMap<String, u64> = scraped_blocking_failures(&registry)
-        .into_iter()
-        .filter(|(_, count)| *count > 0)
-        .collect();
-    assert_eq!(
-        counted,
-        BTreeMap::from([("op=\"other\",sqlstate_class=\"none\"".to_owned(), 1)])
-    );
-
-    assert_eq!(
-        error_chain(&error),
-        [
-            "flushing blocked info hashes on shutdown",
-            "blocking flush timed out after 1s",
-        ]
-    );
-    assert_eq!(filter_object_versions(&observer).await, before);
-    // Both abandoned flushes still wait for the lock on the server.
-    let (_, advisory) = open_transactions_and_advisory_locks(&observer).await;
-    assert_eq!(advisory, 1 + 2, "the holder's lock and two waiters");
-
-    holder.rollback().await.expect("release the lock");
-    let settled = async {
-        loop {
-            if open_transactions_and_advisory_locks(&observer).await == (0, 0) {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(10), settled)
-        .await
-        .expect("the abandoned flushes roll back and release the lock");
-    assert_eq!(filter_object_versions(&observer).await, before);
-
-    // The buffer was kept.
-    assert_eq!(
-        manager.finalize().await.unwrap(),
-        BlockingFinalizeOutcome::Flushed {
-            unique_hash_count: 1
-        }
-    );
-    let hashes = [HASH_BANNED_LATER, HASH_KEPT_LATER].map(|hash| hash.parse().unwrap());
-    assert_eq!(
-        PersistentBlockingManager::new(pool.clone())
-            .filter(&hashes)
-            .await
-            .unwrap(),
-        [HASH_KEPT_LATER.parse::<InfoHash>().unwrap()]
-    );
 }
 
 // --- The flags-on switch ---------------------------------------------------
@@ -2986,7 +2338,6 @@ fn flags_on_worker(pool: &PgPool) -> ProcessTorrentWorker {
             tokio::runtime::Handle::current(),
         )
         .expect("compile embedded classifier"),
-        Arc::new(PersistentBlockingManager::new(pool.clone())),
         fast_config(),
     )
 }
@@ -3714,7 +3065,6 @@ fn counting_worker(
             tokio::runtime::Handle::current(),
         )
         .expect("compile embedded classifier"),
-        Arc::new(PersistentBlockingManager::new(pool.clone())),
         config,
     )
 }
@@ -3876,26 +3226,6 @@ fn tmdb_worker_retrying<T: Transport + 'static>(
     worker_config: ProcessTorrentWorkerConfig,
     key_check_retry: Option<KeyCheckRetry>,
 ) -> ProcessTorrentWorker {
-    let manager = Arc::new(PersistentBlockingManager::new(pool.clone()));
-    tmdb_worker_blocking_with(
-        pool,
-        tmdb,
-        parallelism,
-        worker_config,
-        key_check_retry,
-        manager,
-    )
-}
-
-/// [`tmdb_worker_retrying`] over the test's own blocking manager.
-fn tmdb_worker_blocking_with<T: Transport + 'static>(
-    pool: &PgPool,
-    tmdb: &Arc<T>,
-    parallelism: usize,
-    worker_config: ProcessTorrentWorkerConfig,
-    key_check_retry: Option<KeyCheckRetry>,
-    manager: Arc<dyn bitmagnet_processor::BlockingManager>,
-) -> ProcessTorrentWorker {
     let config = TmdbConfig {
         key_check_retry,
         base_url: "http://tmdb.invalid/3".to_owned(),
@@ -3920,7 +3250,6 @@ fn tmdb_worker_blocking_with<T: Transport + 'static>(
         .expect("compile embedded classifier")
         .with_classify_parallelism(NonZeroUsize::new(parallelism).expect("nonzero"))
         .expect("classify pool"),
-        manager,
         worker_config,
     )
 }
@@ -7679,14 +7008,16 @@ fn sole_401_worker(
 async fn run_until_it_pauses(worker: &ProcessTorrentWorker) {
     let liveness = worker.liveness();
     let pauses = async {
+        // The loop asks for the stop before its first poll. After an earlier run the
+        // check still says then that it waits.
+        tokio::task::yield_now().await;
         while !idles(&liveness) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     };
     tokio::time::timeout(Duration::from_secs(60), worker.run_until(pauses))
         .await
-        .expect("the worker pauses")
-        .unwrap();
+        .expect("the worker pauses");
 }
 
 /// Capture the log lines emitted on this thread while the guard lives.

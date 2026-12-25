@@ -5,11 +5,10 @@
 
 mod health;
 pub mod normalize;
-mod pg;
 pub mod schema;
 
+pub use bitmagnet_db::{admit_pg, PgAdmissionError};
 pub use health::RuntimeConfig;
-pub use pg::{admit_pg, PgAdmissionError};
 pub use schema::SearchRuntimeData;
 pub use schema::{
     admit_torrent_delete_writer_authority, PgTorrentDeleteMutationsRuntime,
@@ -46,14 +45,6 @@ pub use schema::{
     MAX_QUEUE_JOBS_OFFSET, MAX_QUEUE_NAME_CHARS,
 };
 pub use schema::{
-    PgTorrentFilesRuntime, TorrentFilesBlob, TorrentFilesError, TorrentFilesLimits,
-    TorrentFilesRuntime, TorrentFilesRuntimeData, TORRENT_FILES_SQL,
-};
-pub use schema::{
     PgTorrentSourcesRuntime, TorrentSourceRecord, TorrentSourcesError, TorrentSourcesRuntime,
     TorrentSourcesRuntimeData, MAX_TORRENT_SOURCES,
-};
-pub use schema::{
-    PgTorrentTagsRuntime, SuggestTagsRequest, SuggestedTagRecord, TorrentTagsError,
-    TorrentTagsRuntime, TorrentTagsRuntimeData,
 };

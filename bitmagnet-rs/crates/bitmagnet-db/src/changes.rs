@@ -74,6 +74,9 @@ const CONTENTS_SQL: &str = changed_keys_sql!("torrent_contents", "updated_at");
 ///
 /// A torrent can be named more than once, by several sources and by several rows
 /// of [`ChangeSource::Contents`].
+///
+/// Old rows of [`ChangeSource::Deleted`] get pruned, and a page does not say whether some
+/// are gone. Ask [`deletions_after`](crate::deletions_after) once the last page is read.
 pub async fn read_changed_torrent_keys(
     pool: &PgPool,
     source: ChangeSource,

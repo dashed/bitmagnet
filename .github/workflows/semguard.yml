@@ -45,6 +45,8 @@ jobs:
           echo "$RUNNER_TEMP/semguard" >> "$GITHUB_PATH"
       - name: The rules hold
         run: semguard check --no-server --format github
+      - name: No new public name that nobody uses
+        run: .semguard/public-names/check.py
       - name: Each rule finds a bypass
         run: .semguard/check.py
       # Also here, because rust.yml needn't start for a change of only a rule.

@@ -2,7 +2,6 @@
 
 #![allow(dead_code, reason = "not every test uses all of it")]
 
-use std::convert::Infallible;
 use std::future::Future;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -19,8 +18,6 @@ const PACE: Pace = Pace {
     check_jitter: Duration::ZERO,
     job_timeout: Duration::from_secs(3_600),
     stop_grace: Duration::ZERO,
-    flush_every: None,
-    flush_timeout: Duration::ZERO,
 };
 
 struct Once<'a, H> {
@@ -33,8 +30,6 @@ where
     H: FnOnce(DequeuedJob) -> Fut + Send,
     Fut: Future<Output = JobVerdict> + Send,
 {
-    type FlushError = Infallible;
-
     fn claim(&self) -> Claim<'_> {
         self.claim.clone()
     }

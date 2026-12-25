@@ -4,6 +4,7 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"reflect"
 	"testing"
 	"time"
@@ -121,6 +122,99 @@ func TestHandleJobStandbyClaimsOnlyOverdueJobs(t *testing.T) {
 	for _, mode := range []string{claimModeStandby, claimModeActive} {
 		if got := testutil.ToFloat64(jobsClaimed.WithLabelValues("process_torrent", mode)); got != 2 {
 			t.Fatalf("claims{mode=%q} = %v, want 2", mode, got)
+		}
+	}
+}
+
+// TestHandleJobFailsAnExpiredJobForGood polls again and again, each time as if the pause after a
+// failure were over. A deadline doesn't move, so another try could never succeed.
+func TestHandleJobFailsAnExpiredJobForGood(t *testing.T) {
+	t.Parallel()
+
+	query := newIntegrationQuery(t)
+	db := query.QueueJob.UnderlyingDB()
+	now := time.Now()
+
+	const (
+		hour       = time.Hour
+		maxRetries = 3
+	)
+
+	seed := []struct {
+		id       string
+		status   model.QueueJobStatus
+		retries  uint
+		deadline time.Duration
+		want     string
+	}{
+		{id: "first try", status: model.QueueJobStatusPending, deadline: -hour, want: "failed after 0 retries"},
+		{id: "retry", status: model.QueueJobStatusRetry, retries: 1, deadline: -hour, want: "failed after 1 retries"},
+		{id: "in time", status: model.QueueJobStatusRetry, retries: 1, deadline: hour, want: "processed after 2 retries"},
+	}
+
+	for _, job := range seed {
+		if err := db.Exec(
+			`INSERT INTO queue_jobs
+			 (id, fingerprint, queue, status, payload, retries, max_retries, run_after, deadline,
+			  archival_duration, created_at)
+			 VALUES (?, ?, 'process_torrent', ?, '{}', ?, ?, ?, ?, ?, ?)`,
+			job.id, job.id, job.status, job.retries, maxRetries, now.Add(-hour), now.Add(job.deadline),
+			model.Duration(7*24*hour), now,
+		).Error; err != nil {
+			t.Fatalf("seed job %q: %v", job.id, err)
+		}
+	}
+
+	var ran []string
+
+	srv := server{
+		query:       query,
+		jobsClaimed: newJobsClaimedTotal(),
+		logger:      zap.NewNop().Sugar(),
+	}
+	h := srv.newServerHandler(handler.New("process_torrent", func(_ context.Context, job model.QueueJob) error {
+		ran = append(ran, job.ID)
+
+		return nil
+	}), nil)
+
+	claims := map[string]int{}
+
+	for range 10 {
+		id, _, err := h.handleJob(context.Background())
+		if err != nil {
+			t.Fatalf("handleJob: %v", err)
+		}
+
+		if id != "" {
+			claims[id]++
+		}
+
+		if err := db.Exec(
+			"UPDATE queue_jobs SET run_after = ? WHERE status IN ('pending', 'retry')", now.Add(-hour),
+		).Error; err != nil {
+			t.Fatalf("end the pause: %v", err)
+		}
+	}
+
+	if want := []string{"in time"}; !reflect.DeepEqual(ran, want) {
+		t.Errorf("the handler ran for %q, want %q", ran, want)
+	}
+
+	for _, seeded := range seed {
+		var job model.QueueJob
+		if err := db.Where("id = ?", seeded.id).Take(&job).Error; err != nil {
+			t.Fatalf("read job %q: %v", seeded.id, err)
+		}
+
+		got := fmt.Sprintf("%s after %d retries", job.Status, job.Retries)
+		if got != seeded.want || claims[seeded.id] != 1 {
+			t.Errorf("job %q: %s and %d claims, want %s and 1", seeded.id, got, claims[seeded.id], seeded.want)
+		}
+
+		expired := seeded.deadline < 0
+		if job.Error.Valid != expired || expired && job.Error.String != ErrJobExceededDeadline.Error() {
+			t.Errorf("job %q has the error %q", seeded.id, job.Error.String)
 		}
 	}
 }
