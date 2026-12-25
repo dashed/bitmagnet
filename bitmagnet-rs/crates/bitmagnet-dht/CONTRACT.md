@@ -342,6 +342,8 @@ or a runtime:
   peers and are still exact `Found` results. Duplicate puts accumulate peers;
   IP-only identity makes the last port in one or later updates win. A rejected
   hash put changes neither payload nor reverse state, including at capacity;
+- the table holds at most 50 peers for a hash, as in Go. These are the ones that
+  were named last, and as many as a reply has room for;
 - missing-hash lookup returns the node table's exact closest-node traversal,
   while a present empty hash never falls through. Public hash peers and reverse
   hash IDs are sorted only to replace Go map iteration nondeterminism with a
