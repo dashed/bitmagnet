@@ -1,8 +1,8 @@
 //! Search-serving tier for the bitmagnet Rust rewrite (Phase 2).
 //!
 //! This crate is the search-serving tier that GraphQL resolvers call: the L1
-//! blob-refine composer, the L3 gRPC client, and the engine-level Tantivy-serve
-//! router decorator. C1 freezes their shared contract; C2 implements the L3 RPC
+//! blob-refine composer and the L3 gRPC client. C1 freezes their shared contract;
+//! C2 implements the L3 RPC
 //! client and its fail-closed background health poller; C3 implements the
 //! bounded exact-refine composer backed by Lane S's real PostgreSQL query API.
 
@@ -26,18 +26,18 @@ pub use candidates::{CandidateSource, HealthGate};
 pub use client::{Client, ClientConfig};
 pub use composer::Composer;
 pub use config::{
-    ComposerConfig, DisabledServeRouter, ServeConfig, ServeMode, DEFAULT_MAX_CANDIDATES,
-    DEFAULT_MAX_CHUNK_TORRENTS, DEFAULT_MAX_DECODE_CANDIDATES,
-    DEFAULT_MAX_REFINE_DECOMPRESSED_BYTES, DEFAULT_MAX_REFINE_FILES, DEFAULT_MIN_QUERY_LENGTH,
-    DEFAULT_OVERSAMPLE_FACTOR, DEFAULT_REFINE_DECODED_BYTE_BUDGET, DEFAULT_REFINE_FILE_BUDGET,
-    DEFAULT_RETAINED_BYTE_BUDGET, DEFAULT_RETAINED_FILE_BUDGET, DEFAULT_ROUTE_TIMEOUT,
+    ComposerConfig, DEFAULT_MAX_CANDIDATES, DEFAULT_MAX_CHUNK_TORRENTS,
+    DEFAULT_MAX_DECODE_CANDIDATES, DEFAULT_MAX_REFINE_DECOMPRESSED_BYTES, DEFAULT_MAX_REFINE_FILES,
+    DEFAULT_MIN_QUERY_LENGTH, DEFAULT_OVERSAMPLE_FACTOR, DEFAULT_REFINE_DECODED_BYTE_BUDGET,
+    DEFAULT_REFINE_FILE_BUDGET, DEFAULT_RETAINED_BYTE_BUDGET, DEFAULT_RETAINED_FILE_BUDGET,
+    DEFAULT_ROUTE_TIMEOUT,
 };
 pub use filters::{FileRow, FileRowSort, FileRowsResult, Filters, PathGroup};
 pub use health::{
     gate, poll_once, poll_once_with_metrics, spawn_health_poller, spawn_health_poller_with_metrics,
     HealthConfig, HealthState, DEFAULT_MAX_WATERMARK_LAG,
 };
-pub use metrics::{PathsearchMetrics, RouteResult, ServeMetrics, ServeOutcome};
+pub use metrics::{PathsearchMetrics, RouteResult, ServeMetrics};
 pub use pg::{
     AggregationGroup, AggregationItem, Aggregations, Criteria, HydrateOptions, PgSearch,
     PgSearchBackend, QueryOptions, RefineMetadata, SearchBuildConfig, SearchOptions, SearchRequest,

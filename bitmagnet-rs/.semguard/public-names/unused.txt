@@ -294,7 +294,6 @@ bitmagnet-search-serve DEFAULT_MAX_WATERMARK_LAG
 bitmagnet-search-serve DEFAULT_MIN_QUERY_LENGTH
 bitmagnet-search-serve DEFAULT_OVERSAMPLE_FACTOR
 bitmagnet-search-serve DEFAULT_ROUTE_TIMEOUT
-bitmagnet-search-serve DisabledServeRouter
 bitmagnet-search-serve Filters::predicate
 bitmagnet-search-serve HealthState::last_success_epoch
 bitmagnet-search-serve HealthState::new
@@ -315,14 +314,7 @@ bitmagnet-search-serve RefinePredicate::substr
 bitmagnet-search-serve RouteResult
 bitmagnet-search-serve SearchRequest::for_candidates
 bitmagnet-search-serve SearchRequest::for_hydration_candidates
-bitmagnet-search-serve ServeConfig
-bitmagnet-search-serve ServeMetrics::inc_serve
 bitmagnet-search-serve ServeMetrics::new
-bitmagnet-search-serve ServeMetrics::set_health
-bitmagnet-search-serve ServeMode
-bitmagnet-search-serve ServeMode::serving
-bitmagnet-search-serve ServeMode::tantivy_backed
-bitmagnet-search-serve ServeOutcome
 bitmagnet-search-serve distinct_matched_paths
 bitmagnet-search-serve normalize_target
 bitmagnet-search-serve paginate

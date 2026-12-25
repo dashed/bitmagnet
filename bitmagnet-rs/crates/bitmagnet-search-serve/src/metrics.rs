@@ -8,6 +8,12 @@
 
 const PATH_PREFIX: &str = "bitmagnet_search_pathsearch";
 const SERVE_PREFIX: &str = "bitmagnet_search_serve";
+const SERVE_OUTCOMES: [&str; 4] = [
+    "served",
+    "fallback_error",
+    "fallback_empty",
+    "fallback_hydrate_error",
+];
 const PHASE_DURATION_BUCKET_START_SECONDS: f64 = 0.001;
 const PHASE_DURATION_BUCKET_FACTOR: f64 = 2.0;
 const PHASE_DURATION_BUCKET_COUNT: usize = 14;
@@ -131,30 +137,6 @@ impl RouteResult {
             Self::Fallback => "fallback",
             Self::Ineligible => "ineligible",
             Self::Error => "error",
-        }
-    }
-}
-
-/// Stable labels for `bitmagnet_search_serve_total`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ServeOutcome {
-    /// Tantivy returned hits that PostgreSQL hydrated and served.
-    Served,
-    /// The sidecar call failed and the router fell back to PostgreSQL.
-    FallbackError,
-    /// Tantivy returned an empty response that was not authoritative.
-    FallbackEmpty,
-    /// PostgreSQL could not hydrate the Tantivy hit set.
-    FallbackHydrateError,
-}
-
-impl ServeOutcome {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Served => "served",
-            Self::FallbackError => "fallback_error",
-            Self::FallbackEmpty => "fallback_empty",
-            Self::FallbackHydrateError => "fallback_hydrate_error",
         }
     }
 }
@@ -481,13 +463,8 @@ impl ServeMetrics {
                 "Last observed main-search follow-loop watermark as Unix epoch seconds.",
             ),
         };
-        for outcome in [
-            ServeOutcome::Served,
-            ServeOutcome::FallbackError,
-            ServeOutcome::FallbackEmpty,
-            ServeOutcome::FallbackHydrateError,
-        ] {
-            metrics.serve_total.with_label_values(&[outcome.label()]);
+        for outcome in SERVE_OUTCOMES {
+            metrics.serve_total.with_label_values(&[outcome]);
         }
         metrics
     }
@@ -506,17 +483,6 @@ impl ServeMetrics {
                 .unwrap_or_else(|error| panic!("failed to register serve metric: {error}"));
         }
         metrics
-    }
-
-    /// Records one dormant/future Tantivy serve attempt.
-    pub fn inc_serve(&self, outcome: ServeOutcome) {
-        self.serve_total.with_label_values(&[outcome.label()]).inc();
-    }
-
-    /// Publishes the cached future serving gate and watermark.
-    pub fn set_health(&self, eligible: bool, watermark_epoch: i64) {
-        self.sidecar_healthy.set(i64::from(eligible));
-        self.watermark_epoch.set(watermark_epoch);
     }
 
     fn collectors(&self) -> Vec<Box<dyn prometheus::core::Collector>> {
@@ -701,36 +667,16 @@ mod tests {
     }
 
     #[test]
-    fn serve_facade_is_observable_without_enabling_c5() {
-        let metrics = ServeMetrics::new();
-        metrics.set_health(true, 1_700_000_000);
-        for outcome in [
-            ServeOutcome::Served,
-            ServeOutcome::FallbackError,
-            ServeOutcome::FallbackEmpty,
-            ServeOutcome::FallbackHydrateError,
-        ] {
-            metrics.inc_serve(outcome);
-            assert_eq!(
-                metrics
-                    .serve_total
-                    .with_label_values(&[outcome.label()])
-                    .get(),
-                1
-            );
-        }
-        assert_eq!(metrics.sidecar_healthy.get(), 1);
-        assert_eq!(metrics.watermark_epoch.get(), 1_700_000_000);
-    }
-
-    #[test]
     fn registered_collectors_are_exposed_by_common_metrics_layer() {
         let pathsearch = PathsearchMetrics::register();
         let serve = ServeMetrics::register();
         pathsearch.inc_route(RouteResult::Served);
         pathsearch.add_refine_metadata_candidates(RefineMetadataCandidateState::MissingSummary, 3);
         drop(pathsearch.start_phase_timer(PathsearchPhase::RouteTotal));
-        serve.inc_serve(ServeOutcome::FallbackEmpty);
+        serve
+            .serve_total
+            .with_label_values(&["fallback_empty"])
+            .inc();
 
         let text = bitmagnet_common::metrics::gather_text();
         assert!(text.lines().any(|line| {
