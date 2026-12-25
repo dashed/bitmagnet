@@ -1,10 +1,10 @@
 //! Owned execution of the crawler's DHT `get_peers` stage.
 
 use std::future::Future;
-#[cfg(test)]
-use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+#[cfg(test)]
+use std::{future::ready, net::SocketAddr};
 
 #[cfg(test)]
 use bitmagnet_dht::RoutingNode;
@@ -18,7 +18,9 @@ use crate::node_query::{
     Asked, BoxFuture, NodeAnswer, NodeQuery, NodeQueryCounts, Probes, Question,
 };
 use crate::search::Search;
-use crate::stage::{self, as_usize, handed_on, Books, Counter, Ended, Held, Singles, Stage};
+use crate::stage::{
+    self, as_usize, handed_on, Books, Counter, DhtCrawlerStagePlaces, Ended, Held, Singles, Stage,
+};
 use crate::{DhtMetaInfoRequest, DhtRequestMetaInfoInput};
 
 const DEFAULT_MAX_INFLIGHT: NonZeroUsize = NonZeroUsize::new(200).unwrap();
@@ -74,7 +76,7 @@ pub struct DhtGetPeersWorkerStatsHandle {
 /// One non-transactional snapshot of monotonic `get_peers` counters.
 ///
 /// After normal EOF, `dequeued = queries_started = tasks_completed`,
-/// `queries_started = queries_succeeded + queries_failed`,
+/// `queries_started = queries_succeeded + queries_failed + queries_not_sent`,
 /// `put_node_commands = queries_succeeded`, and
 /// `drop_addr_commands = queries_failed`. Successful responses satisfy
 /// `queries_succeeded = responses_without_peers + responses_with_peers`.
@@ -104,6 +106,9 @@ pub struct DhtGetPeersWorkerStats {
     pub tasks_completed: u64,
     pub queries_succeeded: u64,
     pub queries_failed: u64,
+    /// Requests whose node was not asked, because too many waited already for their turn to
+    /// ask the same address. The table is not told.
+    pub queries_not_sent: u64,
     /// Requests that were given up because the crawler stopped: their node was not
     /// asked, or not heard out.
     pub queries_stopped: u64,
@@ -133,6 +138,11 @@ pub struct DhtGetPeersWorkerStats {
 }
 
 impl DhtGetPeersWorkerStatsHandle {
+    #[must_use]
+    pub(crate) fn places(&self) -> DhtCrawlerStagePlaces {
+        self.items.places()
+    }
+
     /// The counts of requests and results are of one moment, so their sums are right
     /// then. The others are read one by one, and theirs are right once the worker has
     /// ended.
@@ -150,6 +160,7 @@ impl DhtGetPeersWorkerStatsHandle {
             tasks_completed: items.worked,
             queries_succeeded: nodes.succeeded.get(),
             queries_failed: nodes.failed.get(),
+            queries_not_sent: nodes.not_sent.get(),
             queries_stopped: nodes.stopped.get(),
             put_node_commands: nodes.put_node_commands.get(),
             drop_addr_commands: nodes.drop_addr_commands.get(),
@@ -258,7 +269,12 @@ impl DhtGetPeersWorker {
         let client = self.client.clone();
         let question: Question<GetPeersResult> = Box::new(move |node, info_hash| {
             let client = client.clone();
-            Box::pin(async move { client.get_peers(node, info_hash).await.ok() })
+            Box::pin(async move {
+                let query = client.admit(node).await?;
+                let answer: BoxFuture<_> =
+                    Box::pin(async move { query.get_peers(info_hash).await.ok() });
+                Ok(answer)
+            })
         });
         self.core
             .run(shutdown, question, Probes::default(), None)
@@ -329,7 +345,8 @@ impl DhtGetPeersWorkerCore {
     {
         let question: Question<GetPeersResult> = Box::new(move |node, info_hash| {
             let answer = query(node, info_hash);
-            Box::pin(async move { answer.await.ok() })
+            let answer: BoxFuture<_> = Box::pin(async move { answer.await.ok() });
+            Box::pin(ready(Ok(answer)))
         });
         let probes = Probes {
             way_back_deadline: Some(Box::new(fanout_deadline)),
@@ -398,14 +415,14 @@ impl Stage for GetPeersStage {
     type Found = DhtMetaInfoRequest;
 
     async fn work(&self, request: Self::Input, held: &mut Held<Self::Found>) -> Option<()> {
-        let GetPeersResult { nodes, values, .. } = match self.node.ask(&request).await {
+        let GetPeersResult { nodes, values, .. } = match self.node.ask(&request, held).await {
             Asked::Answer(answer) => answer,
-            Asked::NoAnswer => return Some(()),
+            Asked::NoAnswer | Asked::NotSent => return Some(()),
             Asked::Stopped => return None,
         };
         if values.is_empty() {
             self.answers.without_peers.one();
-            self.node.send_back(nodes).await;
+            self.node.send_back(nodes, held).await;
             return Some(());
         }
         self.answers.with_peers.one();
@@ -416,7 +433,7 @@ impl Stage for GetPeersStage {
             source_node_addr: request.source_node_addr,
             peers: values,
         });
-        self.node.send_back(nodes).await;
+        self.node.send_back(nodes, held).await;
         self.node.tell_table(KTableCommand::PutHash {
             id: request.info_hash,
             peers,
@@ -449,8 +466,8 @@ mod tests {
     use std::sync::Mutex;
 
     use bitmagnet_dht::{
-        dht_discovery_channel, dht_get_peers_channel, DhtDiscoveryReceiver, DhtGetPeersInput,
-        KTableNodeOption,
+        dht_discovery_channel, dht_get_peers_channel, DhtAddressBusy, DhtDiscoveryReceiver,
+        DhtGetPeersInput, KTableNodeOption,
     };
     use tokio::sync::{oneshot, Semaphore};
 
@@ -673,6 +690,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_node_that_was_not_asked_stays_in_the_table() {
+        let (input, mut core, stats, table, _, _meta_receiver, _discovery_receiver) = core(1, 1);
+        let _ = table.put_node(node(9));
+        let request = DhtInfoHashTriageRequest {
+            info_hash: id(7),
+            source_node_addr: node(9).addr,
+        };
+        input.send(request).await.unwrap();
+        drop(input);
+
+        let busy: Question<GetPeersResult> = Box::new(|_, _| Box::pin(ready(Err(DhtAddressBusy))));
+        let exit = core.run(pending(), busy, Probes::default(), None).await;
+        assert_eq!(exit, DhtGetPeersWorkerExit::InputClosed);
+        assert!(table.node_handle(id(9)).is_some());
+        assert_eq!(
+            stats.snapshot(),
+            DhtGetPeersWorkerStats {
+                dequeued: 1,
+                queries_started: 1,
+                queries_not_sent: 1,
+                tasks_completed: 1,
+                ..Default::default()
+            }
+        );
+    }
+
+    #[tokio::test]
     async fn success_preserves_recursive_order_peer_duplicates_and_command_order() {
         let (input, mut core, stats, table, _, mut meta_receiver, mut discovery_receiver) =
             core(1, 4);
@@ -784,6 +828,8 @@ mod tests {
             .await
         });
         yield_until(|| stats.snapshot().recursive_nodes_queued == 1).await;
+        let places = stats.places();
+        assert_eq!(places.handing_on, 1, "it waits for the maintenance");
         tokio::time::advance(RECURSIVE_FANOUT_TIMEOUT).await;
         assert_eq!(run.await.unwrap(), DhtGetPeersWorkerExit::InputClosed);
         assert_eq!(discovery_receiver.recv().await, Some(node(1)));

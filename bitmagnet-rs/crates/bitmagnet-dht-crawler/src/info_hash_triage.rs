@@ -14,7 +14,10 @@ use bitmagnet_model::FilesStatus;
 use bitmagnet_stage_ledger::HandedOn;
 
 use crate::persist_torrent::keeps_file_list;
-use crate::stage::{self, as_usize, handed_on, Batch, Batches, Books, Counter, Ended, Held, Stage};
+use crate::stage::{
+    self, as_usize, handed_on, Batch, Batches, Books, Counter, DhtCrawlerStagePlaces, Ended, Held,
+    Stage,
+};
 
 /// Go production's maximum number of requests in one triage batch.
 pub(crate) const DHT_INFO_HASH_TRIAGE_BATCH_LIMIT: usize = 1_000;
@@ -205,6 +208,11 @@ pub struct DhtInfoHashTriageStats {
 
 impl DhtInfoHashTriageStatsHandle {
     #[must_use]
+    pub(crate) fn places(&self) -> DhtCrawlerStagePlaces {
+        self.items.places()
+    }
+
+    #[must_use]
     pub fn snapshot(&self) -> DhtInfoHashTriageStats {
         let (items, counts) = (self.items.counts(), &self.counts);
         DhtInfoHashTriageStats {
@@ -353,6 +361,7 @@ impl DhtInfoHashTriageWorker {
         let batches = Batches {
             size: triage.config.batch_limit,
             within: triage.config.batch_interval,
+            early: None,
         };
         let ended = stage::run(triage, &mut input, batches, &items, shutdown).await;
         let counts = items.counts();

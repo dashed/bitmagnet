@@ -2,6 +2,8 @@
 
 use chrono::{DateTime, TimeDelta, Utc};
 use sqlx::postgres::types::PgInterval;
+use sqlx::postgres::PgArguments;
+use sqlx::query::Query;
 use sqlx::{Postgres, QueryBuilder, Transaction};
 
 use crate::{
@@ -416,19 +418,34 @@ pub async fn ensure_jobs_after_commit(
     transaction: &mut Transaction<'_, Postgres>,
     jobs: &[QueueJob],
 ) -> Result<(), QueuePgError> {
-    ensure(
-        transaction,
+    ensure_jobs_statement(jobs)?
+        .execute(&mut **transaction)
+        .await?;
+    Ok(())
+}
+
+/// The one statement of [`ensure_jobs_after_commit`], for a transaction of another
+/// type, such as one with a time limit. All that is said there holds here too.
+///
+/// The jobs are due from the time of this call.
+///
+/// # Errors
+///
+/// An invalid job.
+pub fn ensure_jobs_statement(
+    jobs: &[QueueJob],
+) -> Result<Query<'_, Postgres, PgArguments>, QueuePgError> {
+    statement(
         jobs,
         "SELECT public.ensure_process_torrent_jobs(\
            $1::text[], $2::timestamptz[], $3::integer[], $4::integer[], $5::timestamptz\
          )",
     )
-    .await
 }
 
-/// [`ensure_jobs_after_commit`] for somebody who waits for the result, such as a
-/// user who asks for a new classification: each job is also due once `transaction`
-/// has committed.
+/// The statement of [`ensure_jobs_after_commit`] for somebody who waits for the
+/// result, such as a user who asks for a new classification: each job is also due
+/// once the transaction that runs it has committed.
 ///
 /// A job that waits becomes what a new one would be: pending, with all its tries,
 /// due now and with the priority of the one in `jobs`. It keeps an earlier time and
@@ -454,31 +471,27 @@ pub async fn ensure_jobs_after_commit(
 /// # Errors
 ///
 /// Those of [`ensure_jobs_after_commit`]. A job with a delay is an invalid one.
-pub async fn ensure_jobs_due_now(
-    transaction: &mut Transaction<'_, Postgres>,
+pub fn ensure_jobs_due_now(
     jobs: &[QueueJob],
-) -> Result<(), QueuePgError> {
+) -> Result<Query<'_, Postgres, PgArguments>, QueuePgError> {
     if jobs.iter().any(|job| !job.delay.is_zero()) {
         return Err(QueuePgError::InvalidProducerJob(
             "a job that is due now has no delay",
         ));
     }
-    ensure(
-        transaction,
+    statement(
         jobs,
         "SELECT public.ensure_process_torrent_jobs(\
            $1::text[], $2::timestamptz[], $3::integer[], $4::integer[], $5::timestamptz, \
            due_now => true\
          )",
     )
-    .await
 }
 
-async fn ensure(
-    transaction: &mut Transaction<'_, Postgres>,
-    jobs: &[QueueJob],
-    statement: &'static str,
-) -> Result<(), QueuePgError> {
+fn statement<'q>(
+    jobs: &'q [QueueJob],
+    sql: &'static str,
+) -> Result<Query<'q, Postgres, PgArguments>, QueuePgError> {
     let now = Utc::now();
     // PostgreSQL counts microseconds, so no two of them are due at the same time.
     let order = (0..).map(|place| now + TimeDelta::microseconds(place));
@@ -498,15 +511,45 @@ async fn ensure(
         priorities.push(job.priority);
         max_retries.push(values.max_retries);
     }
-    sqlx::query(statement)
+    Ok(sqlx::query(sql)
         .bind(payloads)
         .bind(run_afters)
         .bind(priorities)
         .bind(max_retries)
-        .bind(now)
-        .execute(&mut **transaction)
-        .await?;
-    Ok(())
+        .bind(now))
+}
+
+/// The statement that adds `job` with the ID `id`, unless there is one with that ID. It returns the
+/// ID if it has added the job.
+///
+/// So somebody who does not know whether an earlier try was committed can try again. That holds as
+/// long as the job's row is there, also after it has ended.
+///
+/// # Errors
+///
+/// An invalid job.
+pub fn insert_job_once<'a>(
+    id: &'a str,
+    job: &'a QueueJob,
+) -> Result<Query<'a, Postgres, PgArguments>, QueuePgError> {
+    let values = prepare_pg_queue_job_values(job)?;
+    let now = Utc::now();
+    let run_after = PreparedQueueJob::materialize_at(job.clone(), now)?.run_after;
+    Ok(sqlx::query(
+        "INSERT INTO queue_jobs (id, fingerprint, queue, status, payload, max_retries, run_after, \
+           archival_duration, created_at, priority) \
+         VALUES ($1, $2, $3, 'pending', $4::jsonb, $5, $6, $7, $8, $9) \
+         ON CONFLICT (id) DO NOTHING RETURNING id",
+    )
+    .bind(id)
+    .bind(&job.fingerprint)
+    .bind(&job.queue)
+    .bind(&job.payload)
+    .bind(values.max_retries)
+    .bind(run_after)
+    .bind(values.archival_duration)
+    .bind(now)
+    .bind(job.priority))
 }
 
 fn validate_common_job(job: &QueueJob) -> Result<serde_json::Value, QueuePgError> {
@@ -545,6 +588,8 @@ fn json_contains_nul(value: &serde_json::Value) -> bool {
     }
 }
 
+/// Go's worker reads the whole row to claim a job, and can't read an interval with days or months. It
+/// would fail at that job each time, and not get to those behind it. So all of it is in microseconds.
 fn duration_interval(
     field: &'static str,
     duration: std::time::Duration,
@@ -624,6 +669,20 @@ mod tests {
         );
         assert_eq!(values.job.priority, 10);
         assert_eq!(values.job.payload, job.payload);
+    }
+
+    #[test]
+    fn an_interval_never_has_days_or_months() {
+        const DAY: u64 = 86_400;
+        for seconds in [0, 1, DAY, 7 * DAY, 31 * DAY, 400 * DAY] {
+            let duration = Duration::from_secs(seconds);
+            let interval = duration_interval("archival_duration", duration).unwrap();
+            assert_eq!((interval.months, interval.days), (0, 0));
+            assert_eq!(
+                u64::try_from(interval.microseconds),
+                Ok(seconds * 1_000_000)
+            );
+        }
     }
 
     #[test]
