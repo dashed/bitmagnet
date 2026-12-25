@@ -3,6 +3,9 @@
 
 use super::DhtCrawlerMaintenanceChild as Child;
 
+#[cfg(kani)]
+mod proofs;
+
 /// Who has ended, and when.
 #[derive(Default)]
 pub(super) struct Ends {
