@@ -33,6 +33,7 @@ mod pipeline_supervisor;
 mod rate_limited_meta_info_requester;
 mod request_meta_info;
 mod routes;
+mod save_filter;
 mod scrape;
 mod search;
 mod stage;
@@ -102,6 +103,7 @@ pub use routes::{
     dht_persist_source_channel, dht_persist_torrent_channel, DhtPersistSourceRequest,
     DhtPersistTorrentInput, DhtPersistTorrentRequest,
 };
+pub use save_filter::DhtSaveFilter;
 pub use stage::DhtCrawlerStagePlaces;
 
 pub(crate) use app_config::DhtCrawlerAppProjectionError;
