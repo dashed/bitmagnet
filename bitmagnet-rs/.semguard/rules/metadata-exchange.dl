@@ -1,0 +1,7 @@
+% Only the requester asks a peer for metadata and puts the pieces together.
+%
+% The proofs about sizes, places and the end are about this assembly, and only with it does the hash that was asked for
+% stay with the bytes. Whoever puts pieces together in another way goes around both.
+door("bitmagnet_metadata_exchange::Asked", "crates/bitmagnet-dht-crawler/src/peer_wire_meta_info_requester.rs").
+door("bitmagnet_metadata_exchange::Assembly", "crates/bitmagnet-dht-crawler/src/peer_wire_meta_info_requester.rs").
+names(From, To, File, Line), door(To, _), !door(To, File), !at_home(To, File)

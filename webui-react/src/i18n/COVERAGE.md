@@ -14,7 +14,7 @@ beyond-parity search surface. Angular never exposed file search, path
 typeahead, or collapse-path browsing, so there is no Angular Transloco source
 catalog to map from.
 
-`outdated.*` and `health.neverChecked` are en-only too. They came with the client in `src/api`.
+`changes.*`, `outdated.*` and `health.neverChecked` are en-only too. They came with the client in `src/api`.
 
 ## Mapping Summary
 

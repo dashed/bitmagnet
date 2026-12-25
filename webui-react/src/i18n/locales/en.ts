@@ -70,6 +70,9 @@ const en = {
     title: "bitmagnet",
     version: "v0.0.0",
   },
+  changes: {
+    unknown: "No answer came back. The server may have done it, or may still do it.",
+  },
   contentTypes: {
     audiobook: "Audiobook",
     comic: "Comic",
@@ -376,6 +379,7 @@ const en = {
   outdated: {
     body: "The server was updated and doesn't answer this page any more.",
     reload: "Reload",
+    signedOut: "The login has expired.",
     title: "Reload this page",
   },
   palette: {

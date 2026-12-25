@@ -29,8 +29,7 @@ const LATE: Duration = Duration::from_secs(6);
 const RUMOUR: [u8; 12] = *b"nobody has: ";
 
 /// A hash that no node has named before, and that no peer has. Both crawlers leave a node alone for
-/// more than five minutes after an answer without a new hash. They often ask twice before the first
-/// answer is there, so the second one would be such an answer, and what appears later would be found
+/// more than five minutes after an answer without a new hash. What appears in that time would be found
 /// after the end of the test.
 fn a_rumour(node: usize, nth: usize) -> Hash {
     let mut hash = [0; 20];
