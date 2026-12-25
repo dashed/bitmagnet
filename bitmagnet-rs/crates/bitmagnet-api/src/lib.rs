@@ -9,6 +9,7 @@ mod endpoint;
 mod failure;
 mod input;
 mod json;
+mod measure;
 mod search;
 mod tags;
 mod torrent;
