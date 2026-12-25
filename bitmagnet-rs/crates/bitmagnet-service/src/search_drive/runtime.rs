@@ -16,9 +16,10 @@ use tokio::time::Instant;
 
 use super::{torrents, Setup, UNIT};
 use crate::backends::{Backends, Connections, PathRequest};
+use crate::route::{Answer, Source};
 use crate::service::{connect, Health, PathIndexSettings};
 use crate::times::SearchTimes;
-use crate::torrents::{search, Error, Rules, Source, TorrentAnswer, TorrentQuery};
+use crate::torrents::{search, Error, Rules, TorrentQuery};
 
 /// What the service must not do. The first three are what the Rust code did before.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -130,14 +131,14 @@ impl Watched {
     }
 
     /// What the service answers, unless a bug hides something in it.
-    pub(super) async fn search(&self, query: TorrentQuery) -> Result<TorrentAnswer, Error> {
+    pub(super) async fn search(&self, query: TorrentQuery) -> Result<Answer<SearchResult>, Error> {
         let answer = search(self, self.rules, query).await;
         if self.bug == Some(Bug::AlwaysRefuses) {
             return Err(Error::Unavailable("no".to_owned()));
         }
         let mut answer = answer?;
         match (self.bug, &mut answer.source) {
-            (Some(Bug::HidesTheFallback), Source::PostgreSql { fallback }) => *fallback = None,
+            (Some(Bug::HidesTheFallback), Source::Other { fallback }) => *fallback = None,
             (Some(Bug::HidesLostFacets), Source::PathIndex { missing }) => {
                 missing.remove(&Missing::Facets);
             }

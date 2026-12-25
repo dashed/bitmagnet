@@ -107,8 +107,12 @@ impl From<bitmagnet_service::Error> for Failure {
             Error::Refused(why) => Self::invalid(why, None),
             // The log has the row.
             Error::Damaged => Self::new(Code::Internal, "A result is incomplete in the database."),
+            Error::NotConfigured(what) => {
+                let message = format!("This server is not set up for {what}.");
+                Self::new(Code::Unavailable, message)
+            }
             // The reason can name tables and addresses, so it is for the log only.
-            error @ (Error::Unavailable(_) | Error::NotConfigured(_)) => {
+            error @ Error::Unavailable(_) => {
                 tracing::warn!(%error, "a request failed");
                 Self::new(
                     Code::Unavailable,

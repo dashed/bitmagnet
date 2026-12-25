@@ -7,6 +7,7 @@
 
 mod endpoint;
 mod failure;
+mod files;
 mod health;
 mod input;
 mod json;
@@ -21,14 +22,14 @@ use std::time::Duration;
 
 use bitmagnet_service::catalog::Catalog;
 use bitmagnet_service::health::Health;
-use bitmagnet_service::TorrentSearch;
+use bitmagnet_service::Search;
 
 pub use endpoint::Api;
 
 /// What the endpoints work with.
 pub struct Server {
-    /// Finds torrents.
-    pub torrents: Arc<dyn TorrentSearch>,
+    /// Finds torrents, files and paths.
+    pub search: Arc<dyn Search>,
     /// Knows all about one torrent, the tags, and the jobs of the queues.
     pub catalog: Catalog,
     /// Knows what works, here and on other servers.
@@ -46,6 +47,9 @@ impl Api {
     pub fn new() -> Self {
         endpoint::Builder::new()
             .add::<search::SearchTorrents>()
+            .add::<files::SearchFiles>()
+            .add::<files::SearchPaths>()
+            .add::<files::SuggestPaths>()
             .add::<torrent::GetTorrent>()
             .add::<torrent::ListTorrentFiles>()
             .add::<tags::SuggestTags>()

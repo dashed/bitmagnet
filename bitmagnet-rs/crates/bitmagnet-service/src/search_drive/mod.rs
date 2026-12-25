@@ -26,7 +26,7 @@ use anyhow::{bail, ensure, Context as _, Result};
 use bitmagnet_proto::v1::path_search_health::ServingStatus;
 use bitmagnet_proto::v1::{PathCandidate, PathCandidatesResponse, PathSearchHealth};
 use bitmagnet_search_query::{
-    FacetRequest, OrderDirection, TorrentContentFacet, TorrentContentOrder,
+    FacetRequest, OrderDirection, SearchResult, TorrentContentFacet, TorrentContentOrder,
     TorrentContentOrderField,
 };
 use bitmagnet_search_serve::{poll_once, Missing, Reason, Trust};
@@ -40,9 +40,10 @@ use index::Index;
 use relay::{Kind, Relay, Verdict};
 use runtime::{Bug, Watched};
 
+use crate::route::{Answer, Source};
 use crate::service::Health;
 use crate::spock::{answer, option, stop_the_clock, Args, Driven, Outcome};
-use crate::torrents::{Error, Source, TorrentAnswer, TorrentQuery};
+use crate::torrents::{Error, TorrentQuery};
 
 /// Names a migrated database. The driver works in a copy of it.
 const TEMPLATE_URL: &str = "BITMAGNET_SEARCH_TEST_DATABASE_URL";
@@ -247,8 +248,8 @@ struct Search {
     suits: bool,
     age: u32,
     waited: Option<u32>,
-    task: Option<JoinHandle<Result<TorrentAnswer, Error>>>,
-    answer: Option<Result<TorrentAnswer, Error>>,
+    task: Option<JoinHandle<Result<Answer<SearchResult>, Error>>>,
+    answer: Option<Result<Answer<SearchResult>, Error>>,
 }
 
 struct Check {
@@ -739,7 +740,7 @@ fn candidates(request: &str, query: &str, finds: bool) -> PathCandidatesResponse
 }
 
 /// An answer as the model writes it.
-fn answer_state(answer: &Result<TorrentAnswer, Error>) -> Result<Value> {
+fn answer_state(answer: &Result<Answer<SearchResult>, Error>) -> Result<Value> {
     let answer = match answer {
         Ok(answer) => answer,
         Err(Error::Busy) => return Ok(json!("Busy")),
@@ -758,7 +759,7 @@ fn answer_state(answer: &Result<TorrentAnswer, Error>) -> Result<Value> {
             let names = names.collect::<Result<Vec<_>>>()?;
             json!({ "FromIndex": { "some": some, "missing": names } })
         }
-        Source::PostgreSql { fallback } => json!({
+        Source::Other { fallback } => json!({
             "FromPostgreSql": {
                 "some": some,
                 "fallback": option((*fallback).map(reason_state)),
@@ -768,7 +769,7 @@ fn answer_state(answer: &Result<TorrentAnswer, Error>) -> Result<Value> {
 }
 
 /// Fails if an answer has other torrents or facets than it should, and does not say so.
-fn check_content(request: &str, query: &str, answer: &TorrentAnswer) -> Result<()> {
+fn check_content(request: &str, query: &str, answer: &Answer<SearchResult>) -> Result<()> {
     let result = &answer.result;
     let found: BTreeSet<_> = result.items.iter().map(|item| item.info_hash).collect();
     let expected = BTreeSet::from_iter(torrents::matching(request, query));
@@ -780,7 +781,7 @@ fn check_content(request: &str, query: &str, answer: &TorrentAnswer) -> Result<(
 
     let lacks = |part| match &answer.source {
         Source::PathIndex { missing } => missing.contains(&part),
-        Source::PostgreSql { .. } => false,
+        Source::Other { .. } => false,
     };
     ensure!(
         found.is_empty() || lacks(Missing::Time) || found == expected,

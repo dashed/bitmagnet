@@ -1,190 +1,148 @@
-//! The searches for files, as the GraphQL server uses them.
-//!
-//! Its resolvers still choose the backend of these themselves, so this module shows more than a
-//! transport should see. It goes away with that server. The JSON API gets an operation like
-//! [`TorrentSearch`] for files.
+//! The searches for files, and for the paths that they have.
 
 use std::collections::{HashMap, HashSet};
+use std::future::ready;
 
 use bitmagnet_model::InfoHash;
 use bitmagnet_search_query::{Criteria, HydrateOptions, SearchOptions};
-pub use bitmagnet_search_serve::{FileRow, FileRowSort, FileRowsResult, Filters, PathGroup};
-use bitmagnet_search_serve::{QueryOptions, SearchRequest};
-use tokio::time::{timeout_at, Instant};
+pub use bitmagnet_search_serve::{
+    FileOrder, FileOrderBy, FilePage, FileRow, Filters, PathGroup, PathGroups,
+};
+use bitmagnet_search_serve::{PathAnswer, QueryOptions, Reason, SearchRequest, SearchServe};
+use tokio::time::Instant;
 
 use crate::backends::Backends;
-use crate::file_search_client::{L2FileRowsResult, L2FileSearchBackend};
-use crate::torrents::{Error, Result, TorrentSearch};
+use crate::file_index::{FileIndex, Hits};
+use crate::route::{first_the_path_index, Answer};
+use crate::torrents::{Error, PageSize, Result};
 
-/// Feature switches evaluated by the resolver layer.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct SearchFeatures {
-    /// Enable the L2 file-search read surface.
-    pub file_search_enabled: bool,
-    /// Enable L2 file facet aggregation.
-    pub file_search_facets_enabled: bool,
-    /// Prefer the L3 prefix-index Suggest RPC before typeahead fallbacks.
-    pub file_search_typeahead_rpc_enabled: bool,
-}
-
-/// Validated file-search request.
+/// One search for files.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct FileSearchRequest {
-    /// Normalized text query.
-    pub query: String,
-    /// LIKE-escaped query for L2.
-    pub query_like_pattern: String,
-    /// Normalized extensions.
-    pub extensions: Vec<String>,
-    /// Minimum file size.
-    pub min_size: u64,
-    /// Maximum file size.
-    pub max_size: u64,
-    /// Optional single-torrent scope.
-    pub info_hash: Option<InfoHash>,
-    /// Requested ordering.
-    pub sort: Vec<FileRowSort>,
-    /// Clamped page size.
-    pub limit: u32,
-    /// Row offset.
+pub struct FileQuery {
+    /// Which files. Without a text, those of any name.
+    pub filters: Filters,
+    /// What comes first: the largest, if this is empty. All but the size, the path and the info hash
+    /// needs a text, as only the path index reads the torrents.
+    pub order: Vec<FileOrder>,
+    /// Files of a page. It can have fewer than that before the last one, as an index may still name a
+    /// file whose torrent is gone.
+    pub limit: PageSize,
+    /// Files before the page.
     pub offset: u32,
-    /// Skip the exact L2 count.
-    pub skip_total_count: bool,
+    /// Count all files.
+    pub total_count: bool,
 }
 
-/// Validated file facet request.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct FileFacetsRequest {
-    /// Normalized query.
-    pub query: String,
-    /// LIKE-escaped query.
-    pub query_like_pattern: String,
-    /// Normalized extensions.
-    pub extensions: Vec<String>,
-    /// Minimum size.
-    pub min_size: u64,
-    /// Maximum size.
-    pub max_size: u64,
-    /// Known facet fields.
-    pub fields: Vec<String>,
-}
-
-/// One L2 file facet bucket.
+/// How many files have an extension.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FileFacetBucket {
-    /// Bucket value.
-    pub value: String,
-    /// Exact file count.
-    pub count: u64,
-    /// Summed file size.
-    pub total_size: u64,
+pub struct ExtensionCount {
+    /// Without a dot, and empty for the files that have none.
+    pub extension: String,
+    /// How many.
+    pub files: u64,
+    /// Their size together.
+    pub bytes: u64,
 }
 
-/// One L2 file facet.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FileFacet {
-    /// Facet field.
-    pub field: String,
-    /// Buckets.
-    pub buckets: Vec<FileFacetBucket>,
+/// What the settings offer for files.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Offers {
+    /// Any search for files or for the beginning of a path.
+    pub(crate) files: bool,
+    /// Counting files by their extension.
+    pub(crate) extensions: bool,
+    /// Asking the path index for its own suggestions first.
+    pub(crate) suggestions: bool,
 }
 
-/// L2 file facet result.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct FileFacetsResult {
-    /// Facets in backend order.
-    pub facets: Vec<FileFacet>,
+/// For a server that has no search for files.
+pub(crate) const NO_SEARCH: Error = Error::NotConfigured("file search");
+
+/// See [`crate::Search::files`].
+pub(crate) async fn search(
+    backends: &dyn Backends,
+    until: Instant,
+    query: FileQuery,
+) -> Result<Answer<FilePage>> {
+    let has_text = !query.filters.query.trim().is_empty();
+    let path_index = has_text.then(|| backends.paths_of_files(&query));
+    first_the_path_index(until, path_index, |fallback| {
+        by_file_index(backends, until, &query, fallback)
+    })
+    .await
 }
 
-/// Validated L2 path-typeahead request.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FilePathTypeaheadRequest {
-    /// Normalized prefix.
-    pub prefix: String,
-    /// LIKE-escaped prefix.
-    pub prefix_like_pattern: String,
-    /// Clamped limit.
-    pub limit: u32,
+async fn by_file_index(
+    backends: &dyn Backends,
+    until: Instant,
+    query: &FileQuery,
+    fallback: Option<Reason>,
+) -> Result<FilePage> {
+    if !query.order.iter().all(|order| FileIndex::knows(order.by)) {
+        let why = "files have this order only in a search for a text that the path index knows";
+        return Err(nobody_else(fallback, why));
+    }
+    hydrate(backends, backends.file_index(query).await?, until).await
 }
 
-/// The searches of the GraphQL server.
-#[async_trait::async_trait]
-pub trait SearchRuntime: TorrentSearch {
-    /// Attempt collapsed-path composition.
-    async fn collapse_paths(
-        &self,
-        _filters: Filters,
-        _limit: u32,
-        _offset: u32,
-    ) -> Result<(Vec<PathGroup>, bool)> {
-        Ok((Vec::new(), false))
+/// Why there is no answer when only the path index could have given one, and did not.
+fn nobody_else(fallback: Option<Reason>, unsuited: &str) -> Error {
+    match fallback {
+        Some(reason) => Error::Unavailable(format!("the path index did not answer: {reason:?}")),
+        None => Error::Refused(unsuited.to_owned()),
     }
+}
 
-    /// Attempt routed exact-refined file rows.
-    async fn search_file_rows(
-        &self,
-        _filters: Filters,
-        _limit: u32,
-        _offset: u32,
-        _sort_by: Vec<FileRowSort>,
-    ) -> Result<(FileRowsResult, bool)> {
-        Ok((FileRowsResult::default(), false))
-    }
+const TOO_SHORT: &str = "the path index can't look for such a short text";
 
-    /// Attempt candidate-derived path typeahead.
-    async fn path_typeahead(&self, _prefix: String, _limit: u32) -> Result<(Vec<String>, bool)> {
-        Ok((Vec::new(), false))
+/// See [`crate::Search::path_groups`].
+pub(crate) async fn path_groups(
+    paths: &dyn SearchServe,
+    until: Instant,
+    text: String,
+    limit: PageSize,
+    offset: u32,
+) -> Result<Answer<PathGroups>> {
+    if !paths.collapse_enabled() {
+        return Err(Error::NotConfigured("a search for paths"));
     }
+    let filters = Filters {
+        query: text,
+        ..Filters::default()
+    };
+    let groups = async {
+        let groups = paths.path_groups(filters, any_candidate(), limit.rows(), offset);
+        Ok(groups.await?)
+    };
+    let nobody = |fallback| ready(Err(nobody_else(fallback, TOO_SHORT)));
+    first_the_path_index(until, Some(groups), nobody).await
+}
 
-    /// Attempt the L3 prefix-index Suggest RPC.
-    async fn suggest(&self, _prefix: String, _limit: u32) -> Result<(Vec<String>, bool)> {
-        Ok((Vec::new(), false))
+/// See [`crate::Search::suggest_paths`]. With `own`, the index is first asked for its own suggestions,
+/// which need no torrent.
+pub(crate) async fn suggest_paths(
+    paths: &dyn SearchServe,
+    own: bool,
+    until: Instant,
+    prefix: String,
+    limit: PageSize,
+) -> Result<Answer<Vec<String>>> {
+    let from_torrents = paths.typeahead_enabled();
+    if !own && !from_torrents {
+        return Err(Error::NotConfigured("suggesting paths"));
     }
-
-    /// Execute the L2 file-search fallback.
-    async fn file_search(&self, _request: FileSearchRequest) -> Result<FileRowsResult> {
-        Err(Error::NotConfigured("L2 file search"))
-    }
-
-    /// Execute the L2 file-facet fallback.
-    async fn file_search_facets(&self, _request: FileFacetsRequest) -> Result<FileFacetsResult> {
-        Err(Error::NotConfigured("L2 file facets"))
-    }
-
-    /// Execute the L2 path-typeahead fallback.
-    async fn file_path_typeahead(&self, _request: FilePathTypeaheadRequest) -> Result<Vec<String>> {
-        Err(Error::NotConfigured("L2 path typeahead"))
-    }
-
-    /// Broad-gram eligibility gate.
-    fn eligible(&self, _query: &str) -> bool {
-        false
-    }
-
-    /// Cached L3 health gate.
-    fn healthy(&self) -> bool {
-        false
-    }
-
-    /// Path-typeahead route switch.
-    fn typeahead_enabled(&self) -> bool {
-        false
-    }
-
-    /// File-search text route switch.
-    fn file_search_route_text_enabled(&self) -> bool {
-        false
-    }
-
-    /// Collapse-path route switch.
-    fn collapse_enabled(&self) -> bool {
-        false
-    }
-
-    /// Resolver-owned feature switches.
-    fn features(&self) -> SearchFeatures {
-        SearchFeatures::default()
-    }
+    let suggestions = async {
+        if own {
+            let answer = paths.suggest(prefix.clone(), limit.rows()).await?;
+            if !from_torrents || matches!(answer, PathAnswer::Served { .. }) {
+                return Ok(answer);
+            }
+        }
+        let suggestions = paths.path_typeahead(prefix, any_candidate(), limit.rows());
+        Ok(suggestions.await?)
+    };
+    let nobody = |fallback| ready(Err(nobody_else(fallback, TOO_SHORT)));
+    first_the_path_index(until, Some(suggestions), nobody).await
 }
 
 /// Reads candidates for a request that has no other filter.
@@ -209,70 +167,39 @@ pub(crate) fn any_candidate() -> QueryOptions {
     }
 }
 
-/// Asks the index of files, and reads the torrent of each file from PostgreSQL.
-pub(crate) async fn search(
-    files: &dyn L2FileSearchBackend,
-    backends: &dyn Backends,
-    request: &FileSearchRequest,
-    until: Instant,
-) -> Result<FileRowsResult> {
-    let rows = async { hydrate(backends, files.search_files(request).await?, until).await };
-    timeout_at(until, rows)
-        .await
-        .unwrap_or(Err(Error::TimedOut))
-}
-
-/// Reads the torrents of a page in one query, each once, and keeps the page's order and its
-/// duplicates.
-async fn hydrate(
-    backends: &dyn Backends,
-    page: L2FileRowsResult,
-    until: Instant,
-) -> Result<FileRowsResult> {
-    let mut rows = Vec::with_capacity(page.hits.len());
-    if !page.hits.is_empty() {
-        let mut seen = HashSet::with_capacity(page.hits.len());
-        let info_hashes = page
-            .hits
-            .iter()
-            .filter_map(|hit| seen.insert(hit.info_hash).then_some(hit.info_hash))
-            .collect();
+/// Reads the torrents of a page in one query, each once, and keeps the page's order. The index can still
+/// name a file whose torrent is gone, and that is left out. Go fails then.
+async fn hydrate(backends: &dyn Backends, page: Hits, until: Instant) -> Result<FilePage> {
+    let mut torrents = HashMap::<InfoHash, _>::new();
+    if !page.files.is_empty() {
+        let mut seen = HashSet::with_capacity(page.files.len());
+        let info_hashes = page.files.iter().map(|hit| hit.info_hash);
+        let info_hashes = info_hashes.filter(|hash| seen.insert(*hash)).collect();
         let options = SearchOptions {
             filter: Some(Criteria::TorrentContentInfoHashIn(info_hashes)),
             limit: None,
             ..SearchOptions::default()
         };
         let found = backends.postgresql(options, until).await?;
-
         // As in Go's map, the last of several rows for a torrent wins.
-        let torrents: HashMap<InfoHash, _> = found
-            .items
-            .into_iter()
-            .map(|item| (item.info_hash, item))
-            .collect();
-        for hit in page.hits {
-            let Some(torrent) = torrents.get(&hit.info_hash) else {
-                return Err(Error::Unavailable(format!(
-                    "file search torrent content missing for info_hash {}",
-                    hit.info_hash
-                )));
-            };
-            rows.push(FileRow {
-                info_hash: hit.info_hash,
-                index: hit.index,
-                path: hit.path,
-                extension: hit.extension,
-                size: hit.size,
-                torrent_content: torrent.clone(),
-            });
-        }
+        torrents.extend(found.items.into_iter().map(|item| (item.info_hash, item)));
     }
-
-    Ok(FileRowsResult {
-        rows,
+    let rows = page.files.into_iter().filter_map(|hit| {
+        Some(FileRow {
+            torrent_content: torrents.get(&hit.info_hash)?.clone(),
+            info_hash: hit.info_hash,
+            index: hit.index,
+            path: hit.path,
+            extension: hit.extension,
+            size: hit.size,
+        })
+    });
+    Ok(FilePage {
+        rows: rows.collect(),
         total_count: page.total_count,
         total_count_is_estimate: page.total_count_is_estimate,
         has_next_page: page.has_next_page,
+        more_match: page.more_match,
     })
 }
 
@@ -283,34 +210,52 @@ mod tests {
     use async_trait::async_trait;
     use bitmagnet_model::BlobFile;
     use bitmagnet_search_query::{SearchResult, SearchResultItem};
-    use bitmagnet_search_serve::PathAnswer;
+    use bitmagnet_search_serve::Missing;
 
     use super::*;
     use crate::backends::PathRequest;
-    use crate::file_search_client::L2FileHit;
+    use crate::file_index::Hit;
+    use crate::route::Source;
     use crate::times::SearchTimes;
 
-    /// PostgreSQL with these torrents, which notes what it is asked.
-    struct PostgreSql {
+    /// What the path index answers for files.
+    type Paths = fn() -> Result<PathAnswer<FilePage>>;
+
+    /// The two indexes, and PostgreSQL with these torrents. It notes what it is asked.
+    struct Three {
+        path_index: Paths,
+        file_index: Hits,
         torrents: Vec<SearchResultItem>,
         asked: Mutex<Vec<SearchOptions>>,
     }
 
-    impl PostgreSql {
-        fn new(torrents: Vec<SearchResultItem>) -> Self {
+    impl Three {
+        fn new(torrents: Vec<SearchResultItem>, file_index: Hits) -> Self {
             Self {
+                path_index: || Ok(PathAnswer::Unsuited),
+                file_index,
                 torrents,
                 asked: Mutex::default(),
             }
         }
 
-        async fn hydrate(&self, page: L2FileRowsResult) -> Result<FileRowsResult> {
-            hydrate(self, page, SearchTimes::DEFAULT.deadline()).await
+        async fn search(&self, query: FileQuery) -> Result<Answer<FilePage>> {
+            search(self, SearchTimes::DEFAULT.deadline(), query).await
+        }
+    }
+
+    fn text(text: &str) -> FileQuery {
+        FileQuery {
+            filters: Filters {
+                query: text.to_owned(),
+                ..Filters::default()
+            },
+            ..FileQuery::default()
         }
     }
 
     #[async_trait]
-    impl Backends for PostgreSql {
+    impl Backends for Three {
         fn asks_path_index(&self) -> bool {
             false
         }
@@ -330,14 +275,22 @@ mod tests {
                 ..SearchResult::default()
             })
         }
+
+        async fn paths_of_files(&self, _query: &FileQuery) -> Result<PathAnswer<FilePage>> {
+            (self.path_index)()
+        }
+
+        async fn file_index(&self, _query: &FileQuery) -> Result<Hits> {
+            Ok(self.file_index.clone())
+        }
     }
 
     fn info_hash(digit: char) -> InfoHash {
         digit.to_string().repeat(40).parse().expect("valid hash")
     }
 
-    fn hit(info_hash: InfoHash, index: u32, path: &str) -> L2FileHit {
-        L2FileHit {
+    fn hit(info_hash: InfoHash, index: u32, path: &str) -> Hit {
+        Hit {
             info_hash,
             index,
             path: path.to_owned(),
@@ -356,35 +309,43 @@ mod tests {
             extension: "mkv".to_owned(),
             size: 999,
         }];
-        let postgresql = PostgreSql::new(vec![
+        let torrents = vec![
             SearchResultItem::for_test(second, "old second", 200),
             first_row.clone(),
             SearchResultItem::for_test(second, "new second", 201),
-        ]);
-
-        let result = postgresql
-            .hydrate(L2FileRowsResult {
-                hits: vec![
+        ];
+        let gone = info_hash('3');
+        let three = Three::new(
+            torrents,
+            Hits {
+                files: vec![
                     hit(second, 2, "second-a.mkv"),
+                    hit(gone, 5, "gone.mkv"),
                     hit(first, 1, "first.mkv"),
                     hit(second, 3, "second-b.mkv"),
                 ],
                 total_count: 77,
                 total_count_is_estimate: true,
                 has_next_page: true,
-            })
-            .await
-            .expect("hydrate rows");
+                more_match: true,
+            },
+        );
 
+        let Answer { result, source } = three.search(text("")).await.expect("a page");
+
+        assert_eq!(source, Source::Other { fallback: None });
         let expected = SearchOptions {
-            filter: Some(Criteria::TorrentContentInfoHashIn(vec![second, first])),
+            filter: Some(Criteria::TorrentContentInfoHashIn(vec![
+                second, gone, first,
+            ])),
             limit: None,
             ..SearchOptions::default()
         };
-        assert_eq!(*postgresql.asked.lock().unwrap(), [expected]);
+        assert_eq!(*three.asked.lock().unwrap(), [expected]);
         assert_eq!(result.total_count, 77);
         assert!(result.total_count_is_estimate);
         assert!(result.has_next_page);
+        assert!(result.more_match);
         let rows: Vec<_> = result
             .rows
             .iter()
@@ -402,26 +363,226 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_empty_page_reads_nothing_and_a_lost_torrent_is_an_error() {
-        let postgresql = PostgreSql::new(Vec::new());
-        let empty = L2FileRowsResult {
+    async fn an_empty_page_reads_no_torrent() {
+        let empty = Hits {
             total_count: 4,
-            ..L2FileRowsResult::default()
+            ..Hits::default()
         };
-        let result = postgresql.hydrate(empty).await.expect("empty page");
-        assert!(result.rows.is_empty());
-        assert_eq!(result.total_count, 4);
-        assert!(postgresql.asked.lock().unwrap().is_empty());
+        let three = Three::new(Vec::new(), empty);
+        let page = three.search(text("")).await.expect("a page").result;
+        assert!(page.rows.is_empty());
+        assert_eq!(page.total_count, 4);
+        assert!(three.asked.lock().unwrap().is_empty());
+    }
 
-        let hash = info_hash('a');
-        let page = L2FileRowsResult {
-            hits: vec![hit(hash, 1, "missing.mkv")],
-            ..L2FileRowsResult::default()
+    #[tokio::test]
+    async fn the_file_index_answers_what_the_path_index_does_not() {
+        let mut three = Three::new(Vec::new(), Hits::default());
+        three.path_index = || {
+            Ok(PathAnswer::Served {
+                result: FilePage::default(),
+                missing: [Missing::Time].into(),
+            })
         };
-        let error = postgresql
-            .hydrate(page)
-            .await
-            .expect_err("not in PostgreSQL");
-        assert!(error.to_string().contains(&hash.to_string()));
+        let source = |answer: Result<Answer<FilePage>>| answer.expect("an answer").source;
+        let missing = [Missing::Time].into();
+        let answer = three.search(text("matrix")).await;
+        assert_eq!(source(answer), Source::PathIndex { missing });
+        // Without a text there is nothing that it could look for.
+        let answer = three.search(text(" ")).await;
+        assert_eq!(source(answer), Source::Other { fallback: None });
+
+        three.path_index = || Ok(PathAnswer::Declined(Reason::IndexBehind));
+        let fallback = Some(Reason::IndexBehind);
+        let answer = three.search(text("matrix")).await;
+        assert_eq!(source(answer), Source::Other { fallback });
+
+        three.path_index = || Err(Error::Busy);
+        let answer = three.search(text("matrix")).await;
+        assert!(matches!(answer, Err(Error::Busy)));
+    }
+
+    /// The file index would put them in order of their size, and say nothing.
+    #[tokio::test]
+    async fn an_order_that_only_the_path_index_knows_is_never_another_one() {
+        let by_seeders = |words| FileQuery {
+            order: vec![FileOrder {
+                by: FileOrderBy::Seeders,
+                descending: true,
+            }],
+            ..text(words)
+        };
+        let mut three = Three::new(Vec::new(), Hits::default());
+        for words in ["", "ab"] {
+            let error = three.search(by_seeders(words)).await.expect_err("no order");
+            assert!(matches!(error, Error::Refused(_)), "{error}");
+        }
+        three.path_index = || Ok(PathAnswer::Declined(Reason::IndexUnavailable));
+        let error = three.search(by_seeders("matrix")).await;
+        assert!(error.expect_err("no order").is_temporary());
+        three.path_index = || {
+            Ok(PathAnswer::Served {
+                result: FilePage::default(),
+                missing: [].into(),
+            })
+        };
+        assert!(three.search(by_seeders("matrix")).await.is_ok());
+    }
+
+    /// A path index of which each part gives its answer. Without one, that part is switched off.
+    #[derive(Default)]
+    struct PathIndex {
+        groups: Option<Reply<PathGroups>>,
+        own: Option<Reply<Vec<String>>>,
+        from_torrents: Option<Reply<Vec<String>>>,
+    }
+
+    type Reply<T> = fn() -> bitmagnet_search_serve::Result<PathAnswer<T>>;
+
+    #[async_trait]
+    impl SearchServe for PathIndex {
+        async fn torrent_content(
+            &self,
+            _filters: Filters,
+            _options: QueryOptions,
+            _limit: u32,
+            _offset: u32,
+            _order: Vec<bitmagnet_search_serve::SortBy>,
+        ) -> bitmagnet_search_serve::Result<PathAnswer<SearchResult>> {
+            Ok(PathAnswer::Unsuited)
+        }
+
+        async fn path_groups(
+            &self,
+            filters: Filters,
+            _options: QueryOptions,
+            limit: u32,
+            offset: u32,
+        ) -> bitmagnet_search_serve::Result<PathAnswer<PathGroups>> {
+            assert_eq!((filters.query.as_str(), limit, offset), ("words", 10, 30));
+            self.groups.expect("asked only if it is on")()
+        }
+
+        async fn files(
+            &self,
+            _filters: Filters,
+            _options: QueryOptions,
+            _limit: u32,
+            _offset: u32,
+            _order: Vec<FileOrder>,
+        ) -> bitmagnet_search_serve::Result<PathAnswer<FilePage>> {
+            Ok(PathAnswer::Unsuited)
+        }
+
+        async fn path_typeahead(
+            &self,
+            prefix: String,
+            _options: QueryOptions,
+            limit: u32,
+        ) -> bitmagnet_search_serve::Result<PathAnswer<Vec<String>>> {
+            assert_eq!((prefix.as_str(), limit), ("words", 10));
+            self.from_torrents.expect("asked only if it is on")()
+        }
+
+        async fn suggest(
+            &self,
+            prefix: String,
+            limit: u32,
+        ) -> bitmagnet_search_serve::Result<PathAnswer<Vec<String>>> {
+            assert_eq!((prefix.as_str(), limit), ("words", 10));
+            self.own.expect("asked only if it is on")()
+        }
+
+        fn typeahead_enabled(&self) -> bool {
+            self.from_torrents.is_some()
+        }
+
+        fn file_search_route_text_enabled(&self) -> bool {
+            false
+        }
+
+        fn collapse_enabled(&self) -> bool {
+            self.groups.is_some()
+        }
+    }
+
+    fn served<T: Default>() -> bitmagnet_search_serve::Result<PathAnswer<T>> {
+        Ok(PathAnswer::Served {
+            result: T::default(),
+            missing: [Missing::Memory].into(),
+        })
+    }
+
+    fn declined<T>() -> bitmagnet_search_serve::Result<PathAnswer<T>> {
+        Ok(PathAnswer::Declined(Reason::IndexFailed))
+    }
+
+    fn unsuited<T>() -> bitmagnet_search_serve::Result<PathAnswer<T>> {
+        Ok(PathAnswer::Unsuited)
+    }
+
+    /// What became of a question that only the path index can answer.
+    fn outcome<T>(answer: Result<Answer<T>>) -> &'static str {
+        match answer {
+            Ok(Answer { source, .. }) => {
+                let missing = [Missing::Memory].into();
+                assert_eq!(source, Source::PathIndex { missing });
+                "answered"
+            }
+            Err(Error::Unavailable(_)) => "unavailable",
+            Err(Error::Refused(_)) => "refused",
+            Err(Error::NotConfigured(_)) => "off",
+            Err(Error::Busy) => "busy",
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn no_path_is_never_the_same_as_no_answer() {
+        let cases: [(Option<Reply<PathGroups>>, _); 5] = [
+            (Some(served), "answered"),
+            (Some(declined), "unavailable"),
+            (Some(unsuited), "refused"),
+            (Some(|| Err(bitmagnet_search_serve::Error::Busy)), "busy"),
+            (None, "off"),
+        ];
+        for (groups, expected) in cases {
+            let paths = PathIndex {
+                groups,
+                ..PathIndex::default()
+            };
+            let (until, limit) = (SearchTimes::DEFAULT.deadline(), PageSize::default());
+            let answer = path_groups(&paths, until, "words".to_owned(), limit, 30).await;
+            assert_eq!(outcome(answer), expected);
+        }
+    }
+
+    /// The index's own suggestions come first, and the torrents only if it has none to give.
+    #[tokio::test]
+    async fn suggestions_come_from_the_first_that_has_an_answer() {
+        type Suggestions = Option<Reply<Vec<String>>>;
+        let cases: [(Suggestions, Suggestions, _); 9] = [
+            (None, None, "off"),
+            (Some(served), None, "answered"),
+            (Some(declined), None, "unavailable"),
+            (Some(unsuited), None, "refused"),
+            // The torrents are not asked for what is there.
+            (Some(served), Some(declined), "answered"),
+            (Some(declined), Some(served), "answered"),
+            (Some(declined), Some(unsuited), "refused"),
+            (None, Some(served), "answered"),
+            (None, Some(declined), "unavailable"),
+        ];
+        for (own, from_torrents, expected) in cases {
+            let paths = PathIndex {
+                own,
+                from_torrents,
+                ..PathIndex::default()
+            };
+            let (until, limit) = (SearchTimes::DEFAULT.deadline(), PageSize::default());
+            let prefix = "words".to_owned();
+            let answer = suggest_paths(&paths, own.is_some(), until, prefix, limit).await;
+            assert_eq!(outcome(answer), expected);
+        }
     }
 }
