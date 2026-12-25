@@ -682,6 +682,8 @@ mod tests {
     #[tokio::test]
     async fn a_node_that_was_not_asked_stays_in_the_table() {
         let (input, mut core, stats, table, _, _persist_receiver, _discovery_receiver) = core(1, 1);
+        // Twice, so that the table finds it by its address too, see `KTableCore`.
+        let _ = table.put_node(node(9));
         let _ = table.put_node(node(9));
         let request = DhtInfoHashTriageRequest {
             info_hash: id(7),
@@ -705,6 +707,8 @@ mod tests {
                 ..Default::default()
             }
         );
+
+        assert!(table.drop_addr(node(9).addr), "the table would find it");
     }
 
     #[tokio::test]
