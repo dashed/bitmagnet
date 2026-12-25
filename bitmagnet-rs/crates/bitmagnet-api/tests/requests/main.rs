@@ -239,6 +239,35 @@ async fn a_request_that_makes_no_sense_is_refused_and_says_where() {
     }
 }
 
+#[tokio::test]
+async fn a_time_that_makes_no_sense_is_refused() {
+    for path in ["/api/queue/metrics", "/api/torrents/metrics"] {
+        for (request, field) in [
+            (json!({}), None),
+            (json!({ "bucket": "week" }), Some("bucket")),
+            (
+                json!({ "bucket": "day", "from": "2024-01-31" }),
+                Some("from"),
+            ),
+            (
+                json!({ "bucket": "day", "until": "2024-02-30T00:00:00Z" }),
+                Some("until"),
+            ),
+            (
+                // An hour later, though it looks earlier.
+                json!({
+                    "bucket": "day",
+                    "from": "2024-01-31T23:00:00-02:00",
+                    "until": "2024-02-01T00:00:00Z",
+                }),
+                Some("until"),
+            ),
+        ] {
+            refused(path, &request.to_string(), field).await;
+        }
+    }
+}
+
 /// Every endpoint refuses `request`, and calls nothing.
 async fn refused(path: &str, request: &str, field: Option<&str>) {
     let (router, torrents) = server(Some(from_postgresql));
@@ -407,6 +436,9 @@ async fn a_database_that_is_away_is_no_empty_answer() {
         ("/api/torrents/detail", &one),
         ("/api/torrents/files", &one),
         ("/api/torrents/tags/suggest", &json!({})),
+        ("/api/queue/jobs", &json!({})),
+        ("/api/queue/metrics", &json!({ "bucket": "day" })),
+        ("/api/torrents/metrics", &json!({ "bucket": "day" })),
     ] {
         let since = tokio::time::Instant::now();
         let (status, _, answer) = post(server(None).0, path, body.to_string()).await;

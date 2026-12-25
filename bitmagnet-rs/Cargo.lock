@@ -858,6 +858,7 @@ dependencies = [
  "bitmagnet-program",
  "bitmagnet-queue",
  "bitmagnet-service",
+ "chrono",
  "clap",
  "ephyra",
  "futures",
