@@ -947,12 +947,12 @@ name = "bitmagnet-common"
 version = "0.1.0"
 dependencies = [
  "figment",
+ "futures",
  "prometheus",
  "serde",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
- "tokio-stream",
  "tonic",
  "tonic-health",
  "tracing",

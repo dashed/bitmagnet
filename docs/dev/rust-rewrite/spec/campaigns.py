@@ -147,14 +147,39 @@ def from_spock_trace(name, text):
     yield f"trace {name}", ended, ""
 
 
-def from_spock_test(text):
+def without_end(text, name, end):
+    """A spec in which the test `name` no longer says that it ends so. Only then spock tells where."""
+    test = re.search(rf"^test {name} \{{\n.*?^\}}", text, re.M | re.S)
+    without, found = re.subn(rf"^ *expect = {end};\n", "", test[0] if test else "", flags=re.M)
+    if found != 1:
+        raise NoVerdict(f"the test {name} does not say `expect = {end};`")
+    return text.replace(test[0], without)
+
+
+def place(detail):
+    """The step at which a run left its model, and the first field that differs."""
+    if refused := re.match(r"driver refused `([\w:]+)`", detail):
+        return f" at {refused[1]}"
+    if left := re.search(r"the spec's ([\w:]+).*? gives .*?, and the line says (\w+) = ", detail):
+        return f" at {left[1]} in {left[2]}"
+    raise NoVerdict(f"spock does not say where: {detail}")
+
+
+def driver(test):
+    return f"driver {Path(test['spec']).stem}::{test['name']}"
+
+
+def from_spock_test(text, placed=None):
+    """`placed` is the campaign, if this was the run of a spec `without_end`."""
     for report in json.loads(text):
         ended, runs = report["actual"], report["seeds_run"]
         if ended == "ok":
             ended = f"ok in {runs} runs"
         elif ended != "error" and not report["actions_covered"]:
             ended += " before its first step"
-        if not report["passed"]:
+        if placed and ended in ("diverges", "refused_enabled"):
+            ended += place(report["detail"])
+        elif not report["passed"]:
             ended += f"{UNLIKE_SPEC} {report['expected']}: {report.get('detail')}"
             if report.get("replay"):
                 ended += f"\n  {report['replay']}\n"
@@ -163,8 +188,19 @@ def from_spock_test(text):
             details += f", seed {report['failed_seed']}"
         if report.get("shrunk_steps"):
             details += f", {report['shrunk_steps']} steps"
-        name = f"driver {Path(report['spec']).stem}::{report['name']}"
-        yield name, ended, f"{details}, {report['seconds']:.0f} s"
+        yield placed or driver(report), ended, f"{details}, {report['seconds']:.0f} s"
+
+
+def left_at(detail):
+    """The action at which a driver left its model, from the `detail` that `spock test` gives of one that
+    should fit. Nothing if it failed in another way, or before its first step."""
+    if refused := re.match(r"driver refused `([\w:]+)`", detail):
+        return refused[1]
+    line = re.match(r"error: .* line (\d+) of ", detail)
+    if not line or line[1] == "1":
+        return None
+    step = re.search(rf'^ *{line[1]} \| {{"action":"([\w:]+)"', detail, re.M)
+    return step and step[1]
 
 
 def from_ephyra(text):
@@ -424,13 +460,27 @@ def compile_first(scripts):
     return broken
 
 
+def drive_one(test, end):
+    """What `from_spock_test` takes. If the end that the test must have names a place, so does this."""
+    run_test = ("--test", test["name"], "--json")
+    if " at " not in end:
+        return (run(SPOCK, "test", test["spec"], *run_test, verdicts=(1,)),)
+    spec = SPEC / test["spec"]
+    copy = spec.with_name(f"{spec.stem}_{test['name']}_without_its_end.spock")
+    try:
+        copy.write_text(without_end(spec.read_text(), test["name"], end.split()[0]))
+        return run(SPOCK, "test", str(copy), *run_test, verdicts=(1,)), driver(test)
+    finally:
+        copy.unlink(missing_ok=True)
+
+
 def drivers():
     yield from version(SPOCK)
     tests = json.loads(run(SPOCK, "test", "--list", "--json", str(SPEC)))
     started = {Path(test["entry"]).name for test in tests}
-    others = expected("driver").keys() - expected("driver", job=this_job()).keys()
-    tests = [test for test in tests
-             if f"driver {Path(test['spec']).stem}::{test['name']}" not in others]
+    ends = expected("driver")
+    others = ends.keys() - expected("driver", job=this_job()).keys()
+    tests = [test for test in tests if driver(test) not in others]
     broken = [f"no `test` block starts {script.name}"
               for script in sorted(SPEC.glob("drive-*.sh")) if script.name not in started]
     needed = {Path(test["entry"]).name for test in tests}
@@ -450,8 +500,7 @@ def drivers():
                 except IndexError:  # Another thread took the last one.
                     break
                 try:
-                    reports[number] = run(SPOCK, "test", test["spec"], "--test", test["name"],
-                                          "--json", verdicts=(1,))
+                    reports[number] = drive_one(test, ends.get(driver(test), ""))
                 except NoVerdict as error:
                     broken.append(str(error))
 
@@ -462,7 +511,7 @@ def drivers():
             thread.result()
     for report in reports:
         try:
-            yield from from_spock_test(report or "[]")
+            yield from from_spock_test(*report or ["[]"])
         except NoVerdict as error:
             broken.append(str(error))
     if broken:
@@ -497,7 +546,7 @@ def proofs():
     yield from sorted(from_proofs(built(PROOFS, files)))
 
 
-def kani(crates, *options):
+def kani(crates, *options, workspace=WORKSPACE):
     """Kani's report on the harnesses of these crates."""
     with tempfile.TemporaryDirectory() as scratch:
         report = Path(scratch) / "kani.json"
@@ -509,7 +558,7 @@ def kani(crates, *options):
                         "-Z", "export-json", "--export-json", report, *options,
                         # CBMC follows each byte of an array up to this size. Without that, a decoder that
                         # reads a fixed key out of a datagram has to consider every other key as well.
-                        "--cbmc-args", "--max-field-sensitivity-array-size", "192"], cwd=WORKSPACE,
+                        "--cbmc-args", "--max-field-sensitivity-array-size", "640"], cwd=workspace,
                        preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_AS, (4 << 30, 4 << 30)))
         if not report.exists():
             raise NoVerdict("`cargo kani` gave no report")

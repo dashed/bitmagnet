@@ -98,26 +98,17 @@ jobs:
           # Each module with a proof has to be in one of these.
           - campaigns.py harnesses bitmagnet-bloom bitmagnet-common bitmagnet-queue
           - campaigns.py harnesses bitmagnet-dht::compact bitmagnet-dht::scrape
+          - campaigns.py harnesses bitmagnet-dht::inbound::answer_proofs
           - campaigns.py harnesses bitmagnet-dht::inbound::message_proofs
           - campaigns.py harnesses bitmagnet-dht::inbound::proofs
-          # Bugs planted in the code, a part of them on each machine.
-          - kani_controls.py bitmagnet-bloom 1/3
-          - kani_controls.py bitmagnet-bloom 2/3
-          - kani_controls.py bitmagnet-bloom 3/3
-          - kani_controls.py bitmagnet-dht 1/12
-          - kani_controls.py bitmagnet-dht 2/12
-          - kani_controls.py bitmagnet-dht 3/12
-          - kani_controls.py bitmagnet-dht 4/12
-          - kani_controls.py bitmagnet-dht 5/12
-          - kani_controls.py bitmagnet-dht 6/12
-          - kani_controls.py bitmagnet-dht 7/12
-          - kani_controls.py bitmagnet-dht 8/12
-          - kani_controls.py bitmagnet-dht 9/12
-          - kani_controls.py bitmagnet-dht 10/12
-          - kani_controls.py bitmagnet-dht 11/12
-          - kani_controls.py bitmagnet-dht 12/12
-          - kani_controls.py bitmagnet-common 1/1
-          - kani_controls.py bitmagnet-queue 1/1
+          - campaigns.py harnesses bitmagnet-dht::failed_receive bitmagnet-dht::inbound::skip_proofs
+          # Bugs planted in the code, a part of them on each machine, and there four at a time. GitHub
+          # gives us about 20 machines for everything, so rather fill these than add one.
+          - kani_controls.py bitmagnet-bloom bitmagnet-common bitmagnet-queue
+          - kani_controls.py bitmagnet-dht 1/4
+          - kani_controls.py bitmagnet-dht 2/4
+          - kani_controls.py bitmagnet-dht 3/4
+          - kani_controls.py bitmagnet-dht 4/4
     env:
       RUSTUP_TOOLCHAIN: "1.99.1"
       KANI_VERSION: "0.69.0"
@@ -150,7 +141,7 @@ jobs:
           done | sort -u)"
           case "$RUN" in
             campaigns.py*) about="$(echo "$about" | cut -d/ -f1-3 | sort -u) bitmagnet-rs/Cargo.toml" ;;
-            *) about="$about docs/dev/rust-rewrite/spec/kani_controls.py" ;;
+            *) about="$about docs/dev/rust-rewrite/spec/kani_controls.py docs/dev/rust-rewrite/spec/controls.py" ;;
           esac
           if git diff --quiet "$base" HEAD -- $about \
             docs/dev/rust-rewrite/spec/campaigns.py .github/workflows/proofs.yml &&

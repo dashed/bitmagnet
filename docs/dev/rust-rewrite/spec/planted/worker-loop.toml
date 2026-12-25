@@ -1,0 +1,171 @@
+# The loop that the queue workers share, and what the process_torrent worker does in it.
+
+[programs.worker_pg]
+cargo = "-p bitmagnet-processor --test worker_pg"
+databases = { BITMAGNET_PROCESSOR_TEST_DATABASE_URL = "bitmagnet_processor_writer_load_test" }
+
+[programs.queue_pg]
+cargo = "-p bitmagnet-queue --test queue_pg"
+databases = { BITMAGNET_QUEUE_TEST_DATABASE_URL = "bitmagnet_queue_test" }
+
+[[bugs]]
+name = "the claim does not exclude the refused jobs"
+file = "crates/bitmagnet-processor/src/worker.rs"
+edits = [
+  { old = "excluded_ids: self.worker.excluded_ids(),", new = "excluded_ids: Vec::new()," },
+]
+caught_by = [
+  { program = "worker_pg", test = "an_abstained_job_lets_others_pass_and_its_exclusion_is_bounded", message = "AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { job }) if job.id == admitted" },
+]
+
+[[bugs]]
+name = "the worker keeps the notes of one job for the next"
+file = "crates/bitmagnet-processor/src/worker.rs"
+edits = [
+  { old = """
+                *self.notes.lock().expect("notes lock") = JobNotes::new();
+""", new = "" },
+]
+caught_by = [
+  { program = "worker_pg", test = "each_job_of_a_run_is_counted_with_its_own_reason", message = "left: [2, 0] right: [1, 1]" },
+]
+
+[[bugs]]
+name = "the liveness check does not learn of a claimed job"
+file = "crates/bitmagnet-processor/src/worker.rs"
+edits = [
+  { old = "                liveness.arm_job(&job.id, config.job_timeout);\n", new = "" },
+]
+caught_by = [
+  { program = "worker_pg", test = "the_liveness_check_spans_a_stalled_job_and_catches_a_wedged_claim", message = "timed out waiting for the job to be claimed" },
+]
+
+[[bugs]]
+name = "a claim may take as long as a job"
+file = "crates/bitmagnet-processor/src/worker.rs"
+edits = [
+  { old = "let wait = self.worker.store.pool().options().get_acquire_timeout();", new = "let wait = config.job_timeout;" },
+]
+caught_by = [
+  { program = "worker_pg", test = "the_liveness_check_spans_a_stalled_job_and_catches_a_wedged_claim", message = "timed out waiting for a wedged claim to go stale" },
+]
+
+[[bugs]]
+name = "a timed flush that fails is not counted"
+file = "crates/bitmagnet-processor/src/worker.rs"
+edits = [
+  { old = "Event::TimedFlushFailed(failure) => self.worker.timed_flush_failed(failure),", new = "Event::TimedFlushFailed(_) => {}" },
+]
+caught_by = [
+  { program = "worker_pg", test = "a_timed_flush_gives_up_on_a_held_filter_lock_and_keeps_its_buffer", message = "a timed flush gives up: Elapsed" },
+]
+
+[[bugs]]
+name = "the worker ends without its last flush"
+file = "crates/bitmagnet-processor/src/worker.rs"
+edits = [
+  { old = "        match (when, flush.finalizer.finalize().await?) {\n", new = """
+        if when == Flush::Last {
+            return Ok(());
+        }
+        match (when, flush.finalizer.finalize().await?) {
+""" },
+]
+caught_by = [
+  { program = "worker_pg", test = "shutdown_flushes_a_pending_block_exactly_once", message = "left: [] right: [Flushed { unique_hash_count: 1 }]" },
+]
+
+[[bugs]]
+name = "a job that takes too long has another error text than in Go"
+file = "crates/bitmagnet-processor/src/worker.rs"
+edits = [
+  { old = '"job exceeded its {} timeout: context deadline exceeded",', new = '"job exceeded its {} timeout",' },
+]
+caught_by = [
+  { program = "worker_pg", test = "deadline_and_timeout_failures_use_go_text", message = 'left: Some("job exceeded its 1ns timeout") right: Some("job exceeded its 1ns timeout: context deadline exceeded")' },
+]
+
+[[bugs]]
+name = "the loop ends at a database error"
+file = "crates/bitmagnet-queue/src/worker.rs"
+edits = [
+  { old = "            Turn::Stopped => {}\n", new = "            Turn::Stopped => break,\n" },
+  { old = "            self.counts.database_errors.inc();\n", new = """
+            self.counts.database_errors.inc();
+            return Err(Turn::Stopped);
+""" },
+]
+caught_by = [
+  { program = "worker_pg", test = "database_errors_are_counted_and_the_worker_keeps_polling", message = "timed out waiting for two failed polls" },
+]
+
+[[bugs]]
+name = "the loop flushes only while it has no job"
+file = "crates/bitmagnet-queue/src/worker.rs"
+edits = [
+  { old = """
+        worker.flush_if_due().await;
+        worker.clean_up_if_due(&mut stop).await;
+""", new = """
+        worker.clean_up_if_due(&mut stop).await;
+""" },
+]
+caught_by = [
+  { program = "worker_pg", test = "timed_flushes_run_between_a_backlogs_jobs_never_beside_one", message = "no timed flush before the last job settled" },
+]
+
+[[bugs]]
+name = "the loop flushes while a job runs, instead of between two"
+file = "crates/bitmagnet-queue/src/worker.rs"
+edits = [
+  { old = """
+        worker.flush_if_due().await;
+        worker.clean_up_if_due(&mut stop).await;
+""", new = """
+        worker.clean_up_if_due(&mut stop).await;
+""" },
+  { old = "            self.queue.seen(Event::Claimed(&job));\n", new = """
+            self.queue.seen(Event::Claimed(&job));
+            if self.flush_at.is_some_and(|at| Instant::now() >= at) {
+                let _ = self.flush(Flush::Timed).await;
+            }
+""" },
+]
+caught_by = [
+  { program = "worker_pg", test = "timed_flushes_run_between_a_backlogs_jobs_never_beside_one", message = "a flush began beside a job" },
+]
+
+[[bugs]]
+name = "the loop does not pause"
+file = "crates/bitmagnet-queue/src/worker.rs"
+edits = [
+  { old = "Turn::Pause => worker.pause(&mut stop).await,", new = "Turn::Pause => tokio::task::yield_now().await," },
+]
+caught_by = [
+  { program = "worker_pg", test = "worker_loop::the_hard_cases_follow_the_model", message = "more refused jobs than the exclusion list holds: Error: Trace does not conform to WorkerLoopTrace" },
+]
+
+[[bugs]]
+name = "the loop claims a job after it was told to stop"
+file = "crates/bitmagnet-queue/src/worker.rs"
+edits = [
+  { old = "() = stop.given() => return Err(Turn::Stopped),", new = "() = stop.given(), if false => return Err(Turn::Stopped)," },
+]
+caught_by = [
+  { program = "worker_pg", test = "a_shutdown_during_a_timed_flush_between_jobs_claims_nothing_more", message = "nothing claimed" },
+  { program = "worker_pg", test = "worker_loop::the_hard_cases_follow_the_model", message = "SIGTERM during a flush between two jobs: Error: Trace does not conform to WorkerLoopTrace" },
+  { program = "queue_pg", test = "a_stop_during_a_claim_gives_the_job_back", message = "the stop does not wait for the claim: Elapsed" },
+]
+
+[[bugs]]
+name = "the loop pauses after a job that left another"
+file = "crates/bitmagnet-queue/src/worker.rs"
+edits = [
+  { old = "            Ok(AdmittedConsumeOutcome::Settled(_) | AdmittedConsumeOutcome::Split { .. }) => {\n", new = """
+            Ok(AdmittedConsumeOutcome::Split { .. }) => Turn::Pause,
+            Ok(AdmittedConsumeOutcome::Settled(_)) => {
+""" },
+]
+caught_by = [
+  { program = "queue_pg", test = "a_job_that_another_leaves_is_taken_without_a_pause", message = "the loop pauses first, after" },
+]
