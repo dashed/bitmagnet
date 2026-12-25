@@ -455,6 +455,11 @@ SAY_NOTHING = {
     "theorem a": "propext, sorryAx",
     "proof a": "Lean.ofReduceBool",
 }
+# Ends of a driver's script that do not run the code of the web app.
+NOT_THE_WEB_APP = [
+    'cd "$(dirname "$0")/../webui-react"\nexec node -e 0 "$@"',
+    'cd "$(dirname "$0")/../webui"\nexec node scripts/drive.mjs "$@"',
+]
 
 
 def faults(lines, sources):
@@ -502,6 +507,10 @@ def faults(lines, sources):
         levels=[3], evidence=["driver batch_queue::batch_worker", skipped])
     # It drives Go's program only.
     yield "none of its owner's crates is in", on("queue-one-owner", levels=[3], evidence=["driver queue_standby::*"])
+    # It drives the web app only.
+    yield "none of its owner's crates is in", on(
+        "webui-answers", levels=[3], evidence=["driver webui_question::*"],
+        owner=["bitmagnet-rs/crates/bitmagnet-queue/src/lib.rs"])
     # The same crate, and even a name that begins in the same way, but another file.
     yield "it is not in a module of its `owner`", proven({DECODER: LOOKS}, owner=[
         "bitmagnet-rs/crates/bitmagnet-dht/src/lib.rs"])
@@ -567,6 +576,13 @@ def faults(lines, sources):
             "fn after() {\n    KrpcMessage::decode_inbound(bytes);\n}\n")})
     yield "receive.rs has no", lambda at: at["sources"].update({"bitmagnet-dht/src/receive.rs":
         sources["bitmagnet-dht/src/receive.rs"].replace("decode_inbound", "decode")})
+    # Each way to write that a transaction begins. The search once saw only the first.
+    for number, code in enumerate(("pool.begin().await", "self.pool().begin().await", "connection.begin().await",
+                                   "pool\n        .begin_with(BEGIN_SQL)\n        .await",
+                                   "self.pool()\n        .begin()\n        .await")):
+        path = f"bitmagnet-queue/src/begins{number}.rs"
+        yield f"commit-outcome: {path} goes around the owner", lambda at, path=path, code=code: at["sources"].update(
+            {path: f"    let tx = {code}?;"})
 
 
 def controls(file, lines, sources):
@@ -579,6 +595,9 @@ def controls(file, lines, sources):
     for campaign, ended in SAY_NOTHING.items():
         if evidence.judged(campaign, ended) is not None:
             yield f"PLANTED AND NOT FOUND: `{campaign}  {ended}` counts for something"
+    for script in NOT_THE_WEB_APP:
+        if evidence.starts_web(script):
+            yield f"PLANTED AND NOT FOUND: `{script}` counts as the web app"
     for reason, plant in faults(lines, sources):
         planted = {**deepcopy(file), "sources": dict(sources), "lines": dict(lines)}
         plant(planted)
@@ -596,7 +615,7 @@ def main():
     lines, sources = campaigns(), production()
     if command == "controls":
         missed = list(controls(file, lines, sources))
-        count = len(SAY_NOTHING) + len(list(faults(lines, sources)))
+        count = len(SAY_NOTHING) + len(NOT_THE_WEB_APP) + len(list(faults(lines, sources)))
         print(*(missed or [f"Each of the {count} planted faults was found, for its own reason."]), sep="\n")
         return 1 if missed else 0
     wrong = list(problems(guarantees, abstractions, lines, sources, spare))

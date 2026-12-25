@@ -5,21 +5,29 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Buffered persistent info-hash blocking policy for bitmagnet."
+description = "Deletes torrents and blocks their hashes, for bitmagnet."
 
 [dependencies]
-async-trait.workspace = true
 bitmagnet-bloom = { path = "../bitmagnet-bloom" }
 bitmagnet-model = { path = "../bitmagnet-model" }
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
 sqlx.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
 
 [dev-dependencies]
-# src/versions/beside_lean.rs: generated histories, for the code and its Lean definition.
+anyhow.workspace = true
+# Generates the histories of filter_pg, and those of src/versions/beside_lean.rs, for the code and its
+# Lean definition.
 ephyra = "=0.0.1"
+futures.workspace = true
+# Only for its URLs.
+reqwest.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
+
+[[test]]
+name = "shared_filter_drive"
+path = "tests/shared_filter_drive.rs"
+harness = false
 
 [lints]
 workspace = true

@@ -2,13 +2,14 @@ import { describe, expect, it } from "vitest";
 
 import {
   formatPublishedRangeValue,
-  getFileSearchSort,
+  getFileSearch,
   getPublishedRangeInputValues,
-  getTorrentSearchFacets,
+  getTorrentSearch,
   isValidPublishedAtValue,
   normalizeLegacyTorrentSearch,
   parseTorrentSearchParams,
   stringifyTorrentSearchParams,
+  TORRENT_SEARCH_FACET_KEYS,
   validateTorrentSearchParams,
 } from "./searchParams";
 
@@ -78,33 +79,18 @@ describe("torrent search params", () => {
       video_source: "BluRay,null",
     });
 
-    expect(getTorrentSearchFacets(search)).toMatchObject({
-      genre: {
-        aggregate: true,
-        filter: ["action", "sci-fi"],
-      },
-      torrentFileType: {
-        aggregate: true,
-        filter: ["video"],
-      },
-      torrentSource: {
-        aggregate: true,
-        filter: ["dht"],
-      },
-      torrentTag: {
-        aggregate: true,
-        filter: ["freeleech"],
-      },
-      videoResolution: {
-        aggregate: true,
-        filter: ["V1080p", null],
-      },
-      videoSource: {
-        aggregate: true,
-        filter: ["BluRay", null],
-      },
+    const { facets, filters } = getTorrentSearch(search);
+
+    expect(filters).toMatchObject({
+      file_type: ["video"],
+      genre: ["action", "sci-fi"],
+      torrent_source: ["dht"],
+      torrent_tag: ["freeleech"],
+      video_resolution: ["V1080p", null],
+      video_source: ["BluRay", null],
     });
-    expect(getTorrentSearchFacets(search).torrentTag).not.toHaveProperty("logic");
+    // The values of each filter are counted too, so that the page can offer the others.
+    expect(facets).toEqual(["content_type", ...TORRENT_SEARCH_FACET_KEYS]);
   });
 
   it("round-trips custom published date ranges through the legacy published_at param", () => {
@@ -125,7 +111,7 @@ describe("torrent search params", () => {
       published_at: publishedAt,
       query: "matrix",
     });
-    expect(getTorrentSearchFacets(search).publishedAt).toBe(publishedAt);
+    expect(getTorrentSearch(search).filters.publishedAt).toBe(publishedAt);
     expect(formatPublishedRangeValue("2023-01-01", "2023-01-31")).toBe(publishedAt);
   });
 
@@ -138,7 +124,7 @@ describe("torrent search params", () => {
 
     expect(search.publishedAt).toBeUndefined();
     expect(stringifyTorrentSearchParams(search)).toEqual({ query: "matrix" });
-    expect(getTorrentSearchFacets(search)).not.toHaveProperty("publishedAt");
+    expect(getTorrentSearch(search).filters.publishedAt).toBeUndefined();
     expect(isValidPublishedAtValue("2023-01-01")).toBe(true);
     expect(isValidPublishedAtValue("3M")).toBe(true);
     expect(isValidPublishedAtValue("3mo")).toBe(false);
@@ -187,12 +173,10 @@ describe("torrent search params", () => {
       order: "last_seen",
       query: "sample",
     });
-    expect(getFileSearchSort(lastSeenSearch)).toEqual([
-      {
-        descending: true,
-        field: "last_seen",
-      },
-    ]);
+    expect(getFileSearch(lastSeenSearch).order).toEqual({
+      descending: true,
+      field: "last_seen",
+    });
 
     expect(
       stringifyTorrentSearchParams(

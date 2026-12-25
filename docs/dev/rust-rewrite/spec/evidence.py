@@ -16,6 +16,8 @@ import campaigns
 SPEC = campaigns.SPEC
 ROOT = SPEC.parents[3]
 CRATES = campaigns.WORKSPACE / "crates"
+# The web app counts like a crate that needs no other.
+WEB = "webui-react"
 
 SOME = r"[1-9]\d*"
 AXIOM = r"(?:propext|Classical\.choice|Quot\.sound)"
@@ -55,6 +57,8 @@ def judged(campaign, ended):
 @cache
 def built_from(crate):
     """The crates of the workspace that end up in a program, with itself."""
+    if crate == WEB:
+        return {WEB}
     manifest = CRATES / crate / "Cargo.toml"
     if not manifest.exists():
         return set()
@@ -63,7 +67,8 @@ def built_from(crate):
 
 
 def crates_of(owner):
-    return {path.split("/")[2] for path in owner if path.startswith("bitmagnet-rs/crates/")}
+    return ({path.split("/")[2] for path in owner if path.startswith("bitmagnet-rs/crates/")}
+            | {WEB for path in owner if path.startswith(f"{WEB}/src/")})
 
 
 @cache
@@ -90,6 +95,13 @@ def is_in(name, path):
                           (ROOT / path).read_text()))
 
 
+def starts_web(text):
+    """Whether a script ends as the driver of the web app: in its folder, where drive.mjs loads its code."""
+    code = [line for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+    return (any(re.fullmatch(rf'cd ".*/{WEB}"', line) for line in code)
+            and bool(re.fullmatch(r'exec node (?:--\S+ )*scripts/drive\.mjs "\$@"', code[-1])))
+
+
 @cache
 def driven(spec):
     """The crates that all drivers of a spec are built from."""
@@ -97,7 +109,8 @@ def driven(spec):
     of_each = []
     for entry in entries:
         packages = re.findall(r"-p (\S+)", " ".join(campaigns.cargo_builds(ROOT / entry)))
-        of_each.append(set().union(*map(built_from, packages)))
+        web = [WEB] if starts_web((ROOT / entry).read_text()) else []
+        of_each.append(set().union(*map(built_from, packages + web)))
     return set.intersection(*of_each) if of_each else set()
 
 
