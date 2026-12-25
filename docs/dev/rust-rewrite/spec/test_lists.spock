@@ -1,0 +1,208 @@
+// Did every ignored test run in a job of rust.yml?
+//
+// `cargo test` leaves the `#[ignore]`d tests out and passes. So one job lists them all, and each job that runs some
+// uploads which ones it has run. Somebody has to compare. A job of its own waits for all others, and then once more
+// for a machine. So verified.py does it, right before it says yes.
+//
+// GitHub can show a list later than it takes it, and it keeps the list of a job that runs again until there is
+// another one. So verified.py takes a list only if it is from the last attempt of its job, and without one from each
+// job it says no. Then somebody asks again, or runs that job again.
+//
+// Code: `lists_of` and `GitHub.compare` in .github/verified.py. How the lists are compared is not in here.
+
+type Job;
+
+// So often a job runs.
+const ATTEMPTS: Nat;
+
+type Design =
+// What the code does.
+    | OnlyTheLastAttempts
+    // It is enough that all jobs are green.
+    | NobodyCompares
+    | AnyAttempt
+    // A list that is not there does not count, if no test is missing in the others.
+    | OnlyWhatIsThere
+
+const DESIGN: Design;
+
+type List =
+    | Nothing
+    // The list of this attempt. The job has left out a test that no other job runs.
+    | Lacks(Int)
+    | Full(Int)
+
+type Phase =
+    | Runs
+    | Green
+    | Red
+
+struct Run {
+    phase: Map<Job, Phase>,
+    attempt: Map<Job, 1..=ATTEMPTS>,
+    // The list of the last attempt.
+    list: Map<Job, List>,
+    // The one that GitHub shows.
+    shown: Map<Job, List>,
+    // verified.py has said yes, and nothing has run since.
+    yes: Bool,
+}
+
+impl Run {
+    action init() -> Run {
+        Run {
+            phase: {j -> Runs for j: Job},
+            attempt: {j -> 1 for j: Job},
+            list: {j -> Nothing for j: Job},
+            shown: {j -> Nothing for j: Job},
+            yes: false,
+        }
+    }
+
+    // A job is only green with a list.
+    action pass(self, j: Job, lacks: Bool) -> Run {
+        require self.phase[j] == Runs;
+        let made = if lacks { Lacks(self.attempt[j]) } else { Full(self.attempt[j]) };
+        Self {
+            ..self,
+            phase: self.phase.update(j, Green),
+            list: self.list.update(j, made),
+        }
+    }
+
+    action fail(self, j: Job) -> Run {
+        require self.phase[j] == Runs;
+        Self {
+            ..self,
+            phase: self.phase.update(j, Red),
+        }
+    }
+
+    action show(self, j: Job) -> Run {
+        require self.list[j] != Nothing && self.shown[j] != self.list[j];
+        Self {
+            ..self,
+            shown: self.shown.update(j, self.list[j]),
+        }
+    }
+
+    // GitHub's answer can lack a list at any time. After some days there is none any more.
+    action hide(self, j: Job) -> Run {
+        require self.shown[j] != Nothing;
+        Self {
+            ..self,
+            shown: self.shown.update(j, Nothing),
+        }
+    }
+
+    // Somebody starts it again.
+    action again(self, j: Job) -> Run {
+        require self.phase[j] in {Green, Red} && self.attempt[j] < ATTEMPTS;
+        Self {
+            ..self,
+            phase: self.phase.update(j, Runs),
+            attempt: self.attempt.update(j, self.attempt[j] + 1),
+            list: self.list.update(j, Nothing),
+            yes: false,
+        }
+    }
+
+    // Whether verified.py is content with what GitHub shows for this job.
+    fn takes(self, j: Job) -> Bool {
+        match self.shown[j] {
+            Nothing => DESIGN in {NobodyCompares, OnlyWhatIsThere},
+            Lacks(_) => DESIGN == NobodyCompares,
+            Full(from) => DESIGN != OnlyTheLastAttempts || from == self.attempt[j],
+        }
+    }
+
+    fn says_yes(self) -> Bool {
+        !self.phase.keys().any(fn(j) { self.phase[j] != Green || !self.takes(j) })
+    }
+
+    action ask(self) -> Run {
+        require !self.yes && self.says_yes();
+        Self {
+            ..self,
+            yes: true,
+        }
+    }
+
+    action next(self) -> Run {
+        any {
+            any j: Job {
+                any lacks: Bool {
+                    self.pass(j, lacks)
+                },
+                self.fail(j),
+                self.show(j),
+                self.hide(j),
+                self.again(j),
+            },
+            self.ask(),
+        }
+    }
+
+    fn a_yes_means_that_every_test_ran(self) -> Bool {
+        self.yes
+        ==> !self.phase.keys().any(
+            fn(j) {
+                self.phase[j] != Green || self.list[j] != Full(self.attempt[j])
+            }
+        )
+    }
+
+    // If every test ran, and GitHub shows the lists, whoever asks gets a yes.
+    fn no_good_run_is_refused(self) -> Bool {
+        !self.phase.keys().any(
+            fn(j) {
+                self.list[j] != Full(self.attempt[j]) || self.shown[j] != self.list[j]
+            },
+        )
+        ==> self.says_yes()
+    }
+
+    // This is wrong. What breaks it shows that there is a yes, also after a job has run again.
+    fn nobody_says_yes_to_a_second_attempt(self) -> Bool {
+        self.yes ==> !self.phase.keys().any(fn(j) { self.attempt[j] == 2 })
+    }
+}
+
+model lists {
+    type Job = {a, b, c};
+    const ATTEMPTS = 3;
+    const DESIGN = OnlyTheLastAttempts;
+    init = Run::init;
+    next = Run::next;
+    invariants = [
+        Run::a_yes_means_that_every_test_ran,
+        Run::no_good_run_is_refused,
+    ];
+    symmetry = [Job];
+    deadlock = false;
+}
+
+model a_yes_is_possible {
+    ..lists;
+    invariants = [Run::nobody_says_yes_to_a_second_attempt];
+    expect = invariant(Run::nobody_says_yes_to_a_second_attempt);
+}
+
+model bug_nobody_compares {
+    ..lists;
+    const DESIGN = NobodyCompares;
+    expect = invariant(Run::a_yes_means_that_every_test_ran);
+}
+
+// A job has run everything. Then it runs again and leaves a test out, and GitHub still shows the first list.
+model bug_a_list_of_an_older_attempt {
+    ..lists;
+    const DESIGN = AnyAttempt;
+    expect = invariant(Run::a_yes_means_that_every_test_ran);
+}
+
+model bug_a_list_that_is_not_there {
+    ..lists;
+    const DESIGN = OnlyWhatIsThere;
+    expect = invariant(Run::a_yes_means_that_every_test_ran);
+}

@@ -29,10 +29,12 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | DHT messages | [The routing tree is exactly the set of IDs that were admitted and not dropped, each with its own value, and its counts are true](#dht-routing-tree) | L1 | L5 | P0 |
 | DHT messages | [After every change, what the map by address names is there, and a hash has at most 50 peers, the ones that were named last](#dht-table) | L1, L2, L3 | L5 | P1 |
 | DHT messages | [Each query ends exactly once: with the answer of the node that was asked, with its error, or with the timeout](#dht-transactions) | L1, L2, L3 | L5 | P1 |
+| DHT messages | [Queries and connections of our own go only to addresses that somebody on the public network can have. Whoever asks us gets a reply, wherever the query came from](#dht-addresses) | L1, L2, L3 | L5 | P1 |
 | DHT crawler | [Each hash gets through the stages, or leaves for a reason that is counted](#crawler-stages) | L1, L2, L3 | L5 | P0 |
 | DHT crawler | [If a budget is set, the places of three stages stay within it, each stage has at least one, and no other split of it is faster for the proportions that the crawler assumes](#stage-places) | L1 | L5 | P2 |
 | DHT crawler | [The books of a stage count each hash and each result once, and what each of its places does](#stage-books) | L1, L2, L3, L4 | L5 | P0 |
 | DHT crawler | [A stop ends the crawler in time, from outside or inside, also with a silent database, and says what it cut off](#crawler-stop) | L1, L2, L3 | L5 | P1 |
+| DHT crawler | [The crawler is ready only while all its parts run. What ends it first starts the one clock of its stop, nothing is closed while a part may need it, and whatever still runs has been told to end](#crawler-order) | L1, L2, L3, L5 | L5 | P0 |
 | DHT crawler | [A stop from outside is a good end for the crawler's maintenance, in whatever order its tasks hear it. A task that had ended by itself, failed or panicked is reported](#maintenance-end) | L1, L2, L3, L5 | L5 | P2 |
 | DHT crawler | [A program hears every signal, closes what it opened in order, ends within its limit whatever its work or a client does, and says that all went well only if that is true. A stop leaves each request the time that it may take](#program-end) | L1, L2, L3 | L5 | P1 |
 | DHT crawler | [A stop takes no longer than its limit, the work has its share of it, and a pod is asked for a grace period that is enough](#stop-times) | L5 | L5 | P1 |
@@ -186,6 +188,24 @@ Each query ends exactly once: with the answer of the node that was asked, with i
 - **Done when:** An answer from another address, a second answer and an answer after the timeout are each shown to be ignored, and planted bugs for all three are refused.
 - **Depends on:** [#220](https://github.com/dashed/bitmagnet/issues/220), [#38](https://github.com/dashed/bitmagnet/issues/38)
 
+### dht-addresses
+
+Queries and connections of our own go only to addresses that somebody on the public network can have. Whoever asks us gets a reply, wherever the query came from.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-dht/src/outbound.rs`
+- **Programs:** `bitmagnet-dht-crawler-app`, `bitmagnet-dht-observe`
+- **Choke points:** `QueryWayOut::new\(` only in `bitmagnet-dht/src/dht_runtime.rs`; `Reach::Public\.connect\(` only in `bitmagnet-dht-crawler/src/peer_wire_meta_info_requester.rs`
+- **Ways around it:** none known
+- **Now:** L1, L2, L3. There are two ways out, both in one file: the sender for a query comes with the address that has passed, and connections are opened there. A Semguard rule finds whoever goes around them. Unit tests go through both edges of each range that isn't public, and compare the list with a recording of Go's. The planted bugs have not run yet.
+- **Specification:** `docs/dev/rust-rewrite/spec/dht_addresses.spock`
+- **Evidence:** `model dht_addresses::*`, `driver dht_addresses::*`
+- **Refused:** L2: 7 in the same campaigns; L3: 4 in the same campaigns; 2 bugs planted in the code by [`planted/dht-addresses.toml`](spec/planted/dht-addresses.toml), when somebody starts them
+- **Bounds:** 2 nodes and 5 kinds of addresses. In the driver, 12 queries and connections of our own and 4 queries of others in a run, one after another.
+- **Missing:** A proof about the list of ranges, for every address. The rule doesn't see the sockets of the standard library. Go counts the refused addresses, and Rust doesn't yet.
+- **Architecture:** Done: `QueryWayOut` and `Reach::connect`.
+- **Way to L5:** Kani for `Reach::pass`: every address and port gets the answer of a definition that is written another way.
+- **Done when:** The harness runs in CI, and a range that ends one address too early is refused.
+
 ## DHT crawler
 
 ### crawler-stages
@@ -266,7 +286,26 @@ A stop ends the crawler in time, from outside or inside, also with a silent data
 - **Architecture:** All stages use the module, so none can miss the stop. What is left is that value, and that the ledger decides what the loop of a stage does next, `Ledger::next`.
 - **Way to L5:** Types, as in crawler-stages. Aeneas and Lean for `Ledger::next`. Kani for how the time of a stop is shared out, see [#205](https://github.com/dashed/bitmagnet/pull/205). That a task ends when it is dropped, and that the clock is heard, is up to Tokio and stays at level 3.
 - **Done when:** A stage can't be started without the stop and its clock. A theorem for every history: once a stage is closed nothing starts, and its loop ends when nobody can send any more and each batch at work has ended or was dropped. A proof for every limit that the parts of a stop add up to it.
-- **Depends on:** [#232](https://github.com/dashed/bitmagnet/issues/232), crawler-stages
+- **Depends on:** crawler-stages, crawler-order
+
+### crawler-order
+
+The crawler is ready only while all its parts run. What ends it first starts the one clock of its stop, nothing is closed while a part may need it, and whatever still runs has been told to end.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/course.rs`
+- **Programs:** `bitmagnet-dht-crawler-app`
+- **Ways around it:** The proofs believe what the supervisor says has happened. That it says so, and that an order does what its name says, is only driven and tested. The order of the stages comes from their queues: each ends once the one before has let go of its queue, see `crawler-stages`.
+- **Now:** L1, L2, L3, L5. The decisions are a machine without tokio. It hears what has happened and answers with orders, and the supervisor has one loop that carries them out. The proofs are about every state that the machine can be in, so they hold for a history of any length and in any order.
+- **Specification:** `docs/dev/rust-rewrite/spec/crawler_stages.spock`
+- **Evidence:** `model crawler_stages::*`, `driver crawler_stages::*`, `harness bitmagnet_dht_crawler::course::proofs::*`
+- **Proven:** The crawler is ready if and only if all parts have started and nothing has ended it (`harness bitmagnet_dht_crawler::course::proofs::it_is_ready_exactly_while_all_parts_have_started_and_none_has_ended`); Whatever ends the crawler first gives the order to start the clock, and nothing after it does so again (`harness bitmagnet_dht_crawler::course::proofs::a_stop_begins_once_with_the_first_thing_that_ends_the_crawler`); No order is given twice (`harness bitmagnet_dht_crawler::course::proofs::each_order_is_given_once`); The first queue is closed once the maintenance has ended, and not before (`harness bitmagnet_dht_crawler::course::proofs::the_first_queue_is_closed_exactly_when_the_maintenance_has_ended`); The network is told to end once all parts have ended, and not before (`harness bitmagnet_dht_crawler::course::proofs::the_network_is_told_to_end_exactly_after_all_parts_have`); The maintenance is dropped only once the time is up. The stages drop their work only then, or after something in the crawler has failed (`harness bitmagnet_dht_crawler::course::proofs::nothing_is_dropped_without_a_reason`); In a stop, whatever has not ended has been told all that it needs to end (`harness bitmagnet_dht_crawler::course::proofs::whatever_still_runs_has_been_told_to_end`); The crawler is over if and only if everything in it has ended (`harness bitmagnet_dht_crawler::course::proofs::it_is_over_exactly_when_everything_has_ended`); All of this is proven for the states that the invariant allows, and each step from one of them leads to another one (`harness bitmagnet_dht_crawler::course::proofs::whatever_happens_leads_to_a_possible_state`); The first state is one of them, and no order has been given in it (`harness bitmagnet_dht_crawler::course::proofs::a_course_begins_in_a_possible_state_and_has_told_nothing`)
+- **Refused:** L2: 17 in the same campaigns; L3: 6 in the same campaigns; 20 bugs planted in the code by [`kani_controls.py`](spec/kani_controls.py), in CI
+- **About the controls:** Bugs in the supervisor that carries the orders out are in the registry: `planted/crawler-stages.toml`.
+- **Bounds:** None for the decisions. The supervisor around them is driven with 60 histories for each setup, a paused clock and one stop for each.
+- **Missing:** Nothing for the decisions. Whether what was at work counts as saved, lost or unsure when the time is up belongs to the books of the stages.
+- **Architecture:** Done: one machine, and one loop in place of three.
+- **Way to L5:** Kani, with an invariant that each step keeps.
+- **Done when:** A queue that is closed early, a second clock and a part that nobody told to end are each refused by a proof, and in the real supervisor by a test.
 
 ### maintenance-end
 
@@ -651,7 +690,7 @@ A commit whose reply is lost counts as unknown, never as done or as rolled back.
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-db/src/bounded.rs`
 - **Programs:** `bitmagnet-processor`
-- **Choke points:** `\b(pool(\(\))?|connection)\s*\.begin(_with)?\(` only in `bitmagnet-blocking/src/filter.rs`, `bitmagnet-blocking/src/versions.rs`, `bitmagnet-commit-trace/src/observer.rs`, `bitmagnet-content-search/src/pg.rs`, `bitmagnet-dht-crawler/src/pg_save.rs`, `bitmagnet-graphql/src/schema/metrics.rs`, `bitmagnet-graphql/src/schema/queue_jobs.rs`, `bitmagnet-graphql/src/schema/queue_mutations.rs`, `bitmagnet-graphql/src/schema/torrent_tag_mutations.rs`, `bitmagnet-processor/src/load.rs`, `bitmagnet-processor/src/shadow.rs`, `bitmagnet-processor/src/writer_load.rs`, `bitmagnet-queue/src/claim.rs`, `bitmagnet-queue/src/producer_pg.rs`
+- **Choke points:** `\b(pool(\(\))?|connection)\s*\.begin(_with)?\(` only in `bitmagnet-blocking/src/filter.rs`, `bitmagnet-blocking/src/versions.rs`, `bitmagnet-commit-trace/src/observer.rs`, `bitmagnet-content-search/src/pg.rs`, `bitmagnet-dht-crawler/src/pg_save.rs`, `bitmagnet-graphql/src/schema/metrics.rs`, `bitmagnet-graphql/src/schema/queue_mutations.rs`, `bitmagnet-graphql/src/schema/torrent_tag_mutations.rs`, `bitmagnet-processor/src/load.rs`, `bitmagnet-processor/src/shadow.rs`, `bitmagnet-processor/src/writer_load.rs`, `bitmagnet-queue/src/claim.rs`, `bitmagnet-queue/src/producer_pg.rs`
 - **Ways around it:** Everybody who begins a transaction with sqlx: the files under `only_in`. One of them is no program's: `observer.rs` is a tool for tests, and writes only to a test database that is thrown away.
 - **Now:** L1, L2. The drivers lose replies on the commits of the real `process_torrent` worker, and those of `crawler_save.spock` on the crawler's. Both take a lost reply as unknown. But they commit with sqlx and keep the rule by themselves, not through this owner. **So that is no level 3 for it.** Its own test loses a reply too, `a_commit_without_an_answer_is_unknown`, and is in no campaign yet.
 - **Specification:** `docs/dev/rust-rewrite/spec/lost_replies.spock`
