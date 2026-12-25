@@ -175,6 +175,7 @@ inductive stage_ledger::any_size~IgnoresTheLimit                  refused State:
 inductive stage_ledger::any_size~StartsWhenClosed                 refused State::start satisfies State::nothing_starts_once_closed
 
 model program_frame::program                                              ok
+model program_frame::cuts_a_client                                        ok in only 7 states
 model program_frame::clients_are_the_work                                 ok
 model program_frame::bug_never_runs_the_work                              invariant State::it_runs_the_work
 model program_frame::bug_misses_a_signal_during_the_start                 invariant State::hears_every_reason_to_stop
@@ -542,6 +543,7 @@ driver stage_ledger::bug_has_a_higher_limit                       diverges
 driver stage_ledger::bug_has_a_lower_limit                        refused_enabled
 
 driver program_frame::frame                                               ok in 150 runs
+driver program_frame::frame_cuts_a_client                                 ok in 1 runs
 driver program_frame::frame_to_every_corner                               ok in 50 runs
 driver program_frame::clients_are_the_work_of_the_frame                   ok in 100 runs
 driver program_frame::bug_frame_misses_the_second_signal                  diverges
