@@ -1903,7 +1903,7 @@ The line of a harness in `campaigns.txt` ends with the number of its covers and 
 reach. Without one, an assumption that nothing satisfies would make every assertion hold. So these fail the job,
 whatever the list says: a harness without a cover, a cover that is not reached, an assertion of a harness that is not
 reached, and a run without one of Kani's checks. The list has names and not statements, so a proof can get weaker under
-its old name. For that there are the planted bugs: `kani_controls.py` changes the code in 148 places, one at a time, and
+its old name. For that there are the planted bugs: `kani_controls.py` changes the code in 152 places, one at a time, and
 names for each the proof and the check in it that has to fail. A proof that runs out of time or memory has not refused
 anything. CI runs them again if a proof or the code that it is about changes. It divides the modules with harnesses among
 several jobs, and a module that none of them names fails them. The planted bugs are divided too, and
@@ -2013,6 +2013,9 @@ tokio. That it passes on a panic, and that it looks who has ended before it tell
 the hash that was asked for, or the first 20 bytes of its SHA-256 are. The digests are about all of it, and the parser
 gets the same bytes with their own digests. The parser takes nothing else, because only this comparison makes a
 `VerifiedInfo`, and nothing but the parser makes a `ParsedInfo`.
+
+`parse_info_bytes` in `lib.rs` is the only door to both. It compares with the hash that its caller asks for, and says
+what the parser says, or that the hash is wrong. In this proof a stand-in takes the place of the parser.
 
 In place of the two digests stand any 20 and any 32 bytes. That `sha1` and `sha2` compute what they say is for the
 recorded cases, and that nobody finds other metadata with the same digest is an assumption.

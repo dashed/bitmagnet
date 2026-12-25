@@ -326,14 +326,14 @@ Metadata is taken only if it has the hash that was asked for.
 - **Programs:** `bitmagnet-dht-crawler-app`
 - **Choke points:** `\bparse_info_bytes\(` only in `bitmagnet-dht-crawler/src/peer_wire_meta_info_requester.rs`, `bitmagnet-metainfo/src/lib.rs`; `\bVerifiedInfo::new\(|\bParsedInfo \{` only in `bitmagnet-metainfo/src/lib.rs`
 - **Ways around it:** none known
-- **Now:** L4, L5. Proven for metadata of any length and any hash: it is taken if and only if its SHA-1 is that hash, or the first 20 bytes of its SHA-256 are.
-- **Evidence:** `harness bitmagnet_metainfo::verified::proofs::*`
-- **Controls:** 8 bugs planted in the Rust code, one at a time, in CI: `kani_controls.py bitmagnet-metainfo`
+- **Now:** L4, L5. Proven for metadata of any length and any hash: it is taken if and only if its SHA-1 is that hash, or the first 20 bytes of its SHA-256 are. That goes for the comparison, and for the one function that calls it with the hash that was asked for.
+- **Evidence:** `harness bitmagnet_metainfo::proofs::*`, `harness bitmagnet_metainfo::verified::proofs::*`
+- **Controls:** 12 bugs planted in the Rust code, one at a time, in CI: `kani_controls.py bitmagnet-metainfo`
 - **Bounds:** Any 20 and any 32 bytes stand for the two digests. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself).
 - **Missing:** Nothing for level 5. Assumed: `sha1` and `sha2` compute what they say, and nobody finds other metadata with the same digest. Outside of the proof: the sockets, and what the parser makes of the bytes.
 - **Architecture:** Done: the comparison makes a value that nothing else can make, and the parser takes only that.
 - **Way to L5:** Types for the ways around it, and Kani for the comparison.
-- **Done when:** The harness runs in CI. A comparison that is left out, one of a part of the hash, and one that takes nothing are each refused.
+- **Done when:** The harnesses run in CI. A comparison that is left out, one of a part of the hash, one with another hash than the one that was asked for, and one that takes nothing are each refused.
 
 ### identities
 
