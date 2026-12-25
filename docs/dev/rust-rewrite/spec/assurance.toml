@@ -21,8 +21,8 @@
 [[abstraction]]
 name = "A transaction with a limit and three answers"
 owner = "bitmagnet-rs/crates/bitmagnet-db/src/bounded.rs"
-rules_out = "A lost reply taken for success or for a rollback, a statement that hangs, a limit that somebody forgot"
-state = "In use for reads and for the worker's writes to come. Two answers only for `sqlx`, which is why the others have to move."
+rules_out = "A lost reply taken for success or for a rollback, a read that writes, a statement that hangs, a limit that somebody forgot"
+state = "In use for reads, in which PostgreSQL refuses to write, and for the worker's writes to come. Two answers only for `sqlx`, which is why the others have to move."
 next = "The writers of the crawler that save sources, then the claim. GraphQL's go with [#44](https://github.com/dashed/bitmagnet/issues/44)."
 guarantees = ["commit-outcome"]
 
@@ -429,18 +429,23 @@ needs = ["queue-covers-change", "[#39](https://github.com/dashed/bitmagnet/issue
 id = "crawler-metadata"
 part = "DHT crawler"
 promise = "Metadata is taken only if it has the hash that was asked for"
-owner = ["bitmagnet-rs/crates/bitmagnet-metainfo/src/lib.rs"]
+owner = ["bitmagnet-rs/crates/bitmagnet-metainfo/src/lib.rs", "bitmagnet-rs/crates/bitmagnet-metainfo/src/verified.rs"]
 programs = ["bitmagnet-dht-crawler-app"]
-state = "Fixed cases, and recorded answers of Go."
-missing = "Anything that holds for every input."
-change = "The parser gives out a type that only it can make, after it has compared the hash."
-technique = "Types for the comparison, and Kani for the parser."
-accept = "Code that has parsed metadata has proof of the comparison in its type, and a parser without the comparison is refused."
+levels = [4, 5]
+state = "Proven for metadata of any length and any hash: it is taken if and only if its SHA-1 is that hash, or the first 20 bytes of its SHA-256 are."
+by_construction = "The parser takes only a `VerifiedInfo`, and only the comparison makes one. All that the crawler does with metadata needs a `ParsedInfo`, and only the parser makes one."
+evidence = ["harness bitmagnet_metainfo::verified::proofs::*"]
+controls = "8 bugs planted in the Rust code, one at a time, in CI: `kani_controls.py bitmagnet-metainfo`"
+bounds = "Any 20 and any 32 bytes stand for the two digests. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself)."
+missing = "Nothing for level 5. Assumed: `sha1` and `sha2` compute what they say, and nobody finds other metadata with the same digest. Outside of the proof: the sockets, and what the parser makes of the bytes."
+change = "Done: the comparison makes a value that nothing else can make, and the parser takes only that."
+technique = "Types for the ways around it, and Kani for the comparison."
+accept = "The harness runs in CI. A comparison that is left out, one of a part of the hash, and one that takes nothing are each refused."
 priority = "P1"
 target = 5
-needs = ["dht-decoder"]
 [guarantee.only_in]
 '\bparse_info_bytes\(' = ["bitmagnet-dht-crawler/src/peer_wire_meta_info_requester.rs", "bitmagnet-metainfo/src/lib.rs"]
+'\bVerifiedInfo::new\(|\bParsedInfo \{' = ["bitmagnet-metainfo/src/lib.rs"]
 
 [[guarantee]]
 id = "identities"
@@ -931,14 +936,34 @@ part = "Search and storage"
 promise = "The pages of a torrent search neither skip nor repeat a torrent while nothing changes"
 owner = ["bitmagnet-rs/crates/bitmagnet-search-query/src/order.rs"]
 programs = ["bitmagnet-api", "bitmagnet-graphql"]
-missing = "The path index gives equal candidates in the order of their place in its files, which an update can change. And a client that reads page by page, in a model and against the real server."
-change = "The index orders equal candidates by their info hash."
-technique = "Spock updates the real index while a client reads page by page."
-accept = "An order that depends on the place in the index is refused."
+missing = "A client that reads the real server page by page, while the database and the index change. For the index alone there is one, see [path-index-order](#path-index-order)."
+change = "None."
+technique = "Spock updates the database while a client reads the real server page by page."
+accept = "An order without the last key is refused, for PostgreSQL and for the index."
 priority = "P2"
 target = 3
 [guarantee.only_in]
 '\btotal_order\(' = ["bitmagnet-search-query/src/order.rs", "bitmagnet-search-query/src/query.rs", "bitmagnet-search-query/src/search.rs"]
+
+[[guarantee]]
+id = "path-index-order"
+part = "Search and storage"
+promise = "Equal candidates of the path index keep their order when it writes a torrent again or merges its files"
+owner = ["bitmagnet-rs/crates/bitmagnet-search/src/pathsearch/best.rs"]
+spec = ["docs/dev/rust-rewrite/spec/path_pages.spock"]
+programs = ["bitmagnet-search"]
+levels = [1, 2, 3]
+evidence = ["model path_pages::*", "driver path_pages::*", "test follow_pg::cases::a_torrent_that_is_written_again_keeps_its_place_in_the_path_index"]
+bounds = "Four torrents with one text. Scores are rounded to about a thousandth, and two of the same text can still lie on both sides of a step. Relevance changes as the index grows. See [the README](spec/README.md#pages-of-the-path-index)."
+bypasses = "The main index still sorts with Tantivy's own collector."
+missing = "The order for every set of documents, sizes and limits."
+change = "Which documents are kept is decided by a function that knows no Tantivy."
+technique = "Kani or Aeneas on that function."
+accept = "A limit that is applied before the info hashes are compared is refused by the proof."
+priority = "P2"
+target = 5
+[guarantee.only_in]
+'\bTopDocs\b' = ["bitmagnet-search/src/query.rs"]
 
 [[guarantee]]
 id = "torznab-pages"

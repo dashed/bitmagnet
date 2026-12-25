@@ -140,7 +140,7 @@ async fn work_is_there_as_a_whole_or_not_at_all() {
     table.drop().await;
 }
 
-/// `Reader` would return the two rows here.
+/// The constraint is deferred, so the rows are there before it fails.
 #[tokio::test]
 #[ignore = "requires a live PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]
 async fn a_commit_that_fails_gives_out_the_error() {

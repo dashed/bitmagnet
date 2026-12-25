@@ -232,17 +232,13 @@ impl<T> BoundedTransaction<T> {
         (self.returned, transaction)
     }
 
-    /// As [`Self::commit`], for a transaction that has written nothing.
-    ///
-    /// Its rows are here, and no COMMIT makes them better. So if that fails, it only says that the
-    /// connection is of no more use.
-    pub(crate) async fn end_read(mut self) -> Result<T, BoundedError> {
-        match run(&mut self.connection, self.until, "COMMIT").await {
-            Ok(()) => self.connection.give_back(),
-            Err(BoundedError::Database(_)) => {}
-            Err(BoundedError::TimedOut) => return Err(BoundedError::TimedOut),
-        }
-        Ok(self.returned)
+    /// As [`Self::commit`], for a transaction that can't write. So it doesn't matter what became of
+    /// it if this fails. There are no rows then: on a server whose transactions are `SERIALIZABLE`,
+    /// they are only right once this has worked.
+    pub(crate) async fn end_read(self) -> Result<T, BoundedError> {
+        self.commit().await.map_err(|error| match error {
+            CommitError::RolledBack(error) | CommitError::Unknown(error) => error,
+        })
     }
 
     /// As [`Self::work`], for [`crate::Write`]: `work` also gets what this has returned so far.
