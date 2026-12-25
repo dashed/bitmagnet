@@ -1,0 +1,242 @@
+# The routing tree. Lean has to refuse the proofs about each of these, and a test finds the wrong answer: a
+# proof alone would also stop at right code that is written in another way.
+
+[programs.specification]
+cargo = "-p bitmagnet-routing-tree --test specification"
+
+[[bugs]]
+name = "a drop leaves the cached count of the branch as it was"
+file = "crates/bitmagnet-routing-tree/src/lib.rs"
+edits = [
+  { old = '''
+                    return false;
+                }
+                counts[branch] = children[branch].count();
+''', new = '''
+                    return false;
+                }
+''' },
+]
+caught_by = [
+  { proof = "remove_spec", loses = ["every_history", "drop_removes_exactly"] },
+  { program = "specification", test = "each_answer_is_that_of_the_specification", message = "not as count_is_true says" },
+]
+
+[[bugs]]
+name = "a branch whose last member is in the second child stays a branch"
+file = "crates/bitmagnet-routing-tree/src/lib.rs"
+edits = [
+  { old = "} else if total == 1 {", new = "} else if total == 1 && counts[0] == 1 {" },
+]
+caught_by = [
+  { proof = "remove_spec", loses = ["every_history", "drop_removes_exactly"] },
+  { program = "specification", test = "each_answer_is_that_of_the_specification", message = "not as admission_rule says" },
+]
+
+[[bugs]]
+name = "a drop leaves the count of the bucket as it was"
+file = "crates/bitmagnet-routing-tree/src/lib.rs"
+edits = [
+  { old = '''
+        self.bucket_counts[bucket] -= 1;
+        true''', new = '''
+        let _ = bucket;
+        true''' },
+]
+caught_by = [
+  { proof = "drop_spec", loses = ["every_history", "drop_removes_exactly"] },
+  { program = "specification", test = "each_answer_is_that_of_the_specification", message = "not as gets_in_while_there_is_room says" },
+]
+
+[[bugs]]
+name = "put does not look whether the ID is a member"
+file = "crates/bitmagnet-routing-tree/src/lib.rs"
+edits = [
+  { old = '''
+        if self.root.contains(distance, 0) {
+            return RoutingPutResult::AlreadyExists;
+        }
+
+''', new = "" },
+]
+caught_by = [
+  { proof = "put_spec", loses = ["every_history", "put_adds_or_changes_nothing", "admission_rule", "origin_never_gets_in", "gets_in_while_there_is_room"] },
+  # The crate says it before the test does, by an assertion that a released program doesn't have.
+  { program = "specification", test = "each_answer_is_that_of_the_specification", message = "assertion `left != right` failed" },
+]
+
+[[bugs]]
+name = "the second child is asked for the whole limit"
+file = "crates/bitmagnet-routing-tree/src/lib.rs"
+edits = [
+  { old = '''
+.closest_without_path(limit - result.len());
+                    result.extend_from_slice(&more);
+                }
+                result
+            }
+        }
+    }
+
+    fn closest_without_path''', new = '''
+.closest_without_path(limit);
+                    result.extend_from_slice(&more);
+                }
+                result
+            }
+        }
+    }
+
+    fn closest_without_path''' },
+]
+caught_by = [
+  { proof = "closest_spec", loses = ["closest_is_distinct_members", "closest_is_the_first"] },
+  { program = "specification", test = "each_answer_is_that_of_the_specification", message = "not as closest_is_distinct_members says" },
+]
+
+[[bugs]]
+name = "the origin is not refused, and goes into the last bucket"
+file = "crates/bitmagnet-routing-tree/src/lib.rs"
+edits = [
+  { old = '''
+        if id == self.origin {
+            return RoutingPutResult::Rejected;
+        }
+
+''', new = "" },
+  { old = '''
+        let bucket = leading_zeros(distance);
+        if self''', new = '''
+        let bucket = leading_zeros(distance).min(ROUTING_ID_BITS - 1);
+        if self''' },
+]
+caught_by = [
+  { proof = "put_spec", loses = ["every_history", "put_adds_or_changes_nothing", "admission_rule", "origin_never_gets_in", "gets_in_while_there_is_room"] },
+  { program = "specification", test = "each_answer_is_that_of_the_specification", message = "not as origin_never_gets_in says" },
+]
+
+[[bugs]]
+name = "closest starts with the branch away from the target"
+file = "crates/bitmagnet-routing-tree/src/lib.rs"
+edits = [
+  { old = "let mut result = children[branch].closest_to_subpath(path, next_depth, limit);", new = "let mut result = children[1 - branch].closest_to_subpath(path, next_depth, limit);" },
+  { old = "let more = children[1 - branch].closest_without_path(", new = "let more = children[branch].closest_without_path(" },
+]
+caught_by = [
+  { proof = "closest_spec", loses = ["closest_is_distinct_members", "closest_is_the_first"] },
+  { program = "specification", test = "each_answer_is_that_of_the_specification", message = "not as closest_is_the_first says" },
+]
+
+[[bugs]]
+name = "a bucket takes one more than its capacity"
+file = "crates/bitmagnet-routing-tree/src/lib.rs"
+edits = [
+  { old = '''
+if self.bucket_counts[bucket] >= self.bucket_capacity
+''', new = '''
+if self.bucket_counts[bucket] > self.bucket_capacity
+''' },
+]
+caught_by = [
+  { proof = "put_spec", loses = ["every_history", "put_adds_or_changes_nothing", "admission_rule", "origin_never_gets_in", "gets_in_while_there_is_room"] },
+  { program = "specification", test = "each_answer_is_that_of_the_specification", message = "not as admission_rule says" },
+]
+
+[[bugs]]
+name = "contains stays one level behind after the first branch"
+file = "crates/bitmagnet-routing-tree/src/lib.rs"
+edits = [
+  { old = "children[branch].contains(id, depth + 1)", new = "children[branch].contains(id, depth)" },
+]
+caught_by = [
+  { proof = "contains_spec", loses = ["every_history", "put_adds_or_changes_nothing", "admission_rule", "origin_never_gets_in", "gets_in_while_there_is_room", "contains_is_membership"] },
+  { program = "specification", test = "each_answer_is_that_of_the_specification", message = "not as contains_is_membership says" },
+]
+
+[[bugs]]
+name = "the comparison with a leaf starts one bit too late"
+file = "crates/bitmagnet-routing-tree/src/lib.rs"
+edits = [
+  { old = '''
+for index in depth..ROUTING_ID_BITS {
+                    if bit(path''', new = '''
+for index in depth + 1..ROUTING_ID_BITS {
+                    if bit(path''' },
+]
+caught_by = [
+  { proof = "closer_spec", loses = ["every_history", "put_adds_or_changes_nothing", "admission_rule", "origin_never_gets_in", "gets_in_while_there_is_room"] },
+  { program = "specification", test = "each_answer_is_that_of_the_specification", message = "not as admission_rule says" },
+]
+
+[[bugs]]
+name = "a refused ID still raises the count of its bucket"
+file = "crates/bitmagnet-routing-tree/src/lib.rs"
+edits = [
+  { old = '''
+        if self.bucket_counts[bucket] >= self.bucket_capacity
+            && (!self.splitting_enabled
+                || self.root.count_closer_than_subpath(distance, 0) >= self.bucket_capacity)
+        {
+            return RoutingPutResult::Rejected;
+        }
+''', new = '''
+        self.bucket_counts[bucket] += 1;
+        if self.bucket_counts[bucket] > self.bucket_capacity
+            && (!self.splitting_enabled
+                || self.root.count_closer_than_subpath(distance, 0) >= self.bucket_capacity)
+        {
+            return RoutingPutResult::Rejected;
+        }
+''' },
+  { old = '''
+        self.root.insert_unique(distance, 0);
+        self.bucket_counts[bucket] += 1;
+''', new = '''
+        self.root.insert_unique(distance, 0);
+''' },
+]
+caught_by = [
+  { proof = "put_spec", loses = ["every_history", "put_adds_or_changes_nothing", "admission_rule", "origin_never_gets_in", "gets_in_while_there_is_room"] },
+  { program = "specification", test = "each_answer_is_that_of_the_specification", message = "not as gets_in_while_there_is_room says" },
+]
+
+[[bugs]]
+name = "put refuses every ID that is not a member"
+file = "crates/bitmagnet-routing-tree/src/lib.rs"
+edits = [
+  { old = '''
+>= self.bucket_capacity)
+        {''', new = '''
+>= self.bucket_capacity)
+            || bucket <= ROUTING_ID_BITS
+        {''' },
+]
+caught_by = [
+  { proof = "put_spec", loses = ["every_history", "put_adds_or_changes_nothing", "admission_rule", "origin_never_gets_in", "gets_in_while_there_is_room"] },
+  { program = "specification", test = "each_answer_is_that_of_the_specification", message = "not as gets_in_while_there_is_room says" },
+]
+
+[[bugs]]
+name = "a leaf counts by its distance, and not by the rule of Go"
+file = "crates/bitmagnet-routing-tree/src/lib.rs"
+edits = [
+  { old = '''
+                for index in depth..ROUTING_ID_BITS {
+                    if bit(path, index) && !bit(*id, index) {
+                        return 0;
+                    }
+                }
+                1
+''', new = '''
+                for index in depth..ROUTING_ID_BITS {
+                    if bit(path, index) != bit(*id, index) {
+                        return usize::from(bit(path, index));
+                    }
+                }
+                0
+''' },
+]
+caught_by = [
+  { proof = "leaf_closer_spec", loses = ["every_history", "put_adds_or_changes_nothing", "admission_rule", "origin_never_gets_in", "gets_in_while_there_is_room"] },
+  { program = "specification", test = "each_answer_is_that_of_the_specification", message = "not as admission_rule says" },
+]

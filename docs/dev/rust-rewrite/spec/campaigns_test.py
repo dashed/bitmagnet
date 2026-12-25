@@ -18,8 +18,10 @@ from unittest import mock
 
 sys.dont_write_bytecode = True
 import campaigns
+import evidence
 import kani_controls
 import planted_bugs
+import proof_controls
 
 LIST = """
 [job]
@@ -1337,6 +1339,8 @@ caught_by = [{ program = "p", test = "a::b", message = "it is 2" }, { program = 
             (bug + edit + caught.replace('"m"', '"m", late_because = "why"'), "argument 'late_because'"),
             ('[programs.x]\nlimit = 3\n' + bug + edit + caught, "x: it needs either `cargo` or `spec`"),
             (bug + "edits = []\n" + caught, "it needs an edit"),
+            (bug + edit + 'caught_by = [{ proof = "a_spec", loses = ["it_adds"] }]\n', "a test has to notice the bug too"),
+            (bug + edit + caught.replace("[{", '[{ proof = "a_spec", loses = [] }, {'), "and what it `loses`"),
             (bug + edit + caught + 'expect = "x"\n', "unexpected keyword argument 'expect'"),
             (bug + edit, "KeyError: 'caught_by'"),
             (bug + edit.replace("fine", "gone") + caught, "`gone` is 0 times in the code"),
@@ -1380,6 +1384,150 @@ caught_by = [{ program = "p", test = "a::b", message = "it is 2" }, { program = 
             with self.subTest(file.name):
                 self.assertEqual(file.suffix, ".toml")
                 self.assertTrue(planted_bugs.read(file.stem)[1])
+
+
+class ProofControls(unittest.TestCase):
+    """With stand-ins for Lean and for the translator, whose translation is the code itself. A line `-- says WHAT`
+    in the code makes Lean say that."""
+
+    TRANSLATE = """#!/bin/sh
+code="$(cat "$2/crates/one/src/lib.rs")"
+case "$code" in *untranslated*) exit 2 ;; esac
+printf 'module\\npublic import Aeneas\\n@[expose] public section\\n%s\\n' "$code" > "$4"
+"""
+    LAKE = r"""#!/usr/bin/env python3
+import json, re, sys
+lines = open(sys.argv[-1]).read().splitlines()
+said = dict(re.findall(r"^-- (\w+) says (.*)$", "\n".join(lines), re.M))
+for name, what in said.items():
+    at = [number for number, line in enumerate(lines, 1) if re.search(rf"\b{name}\b", line)][-1]
+    if name in ("add_spec", "all_spec", "add"):
+        print(json.dumps({"severity": "error", "pos": {"line": at + 1, "column": 2}, "data": what}))
+for line in lines:
+    if line.startswith("#print axioms "):
+        name = line.split()[-1]
+        rests = said.get(name.split(".")[-1], "propext")
+        if rests != "nothing":
+            print(json.dumps({"severity": "information", "pos": {"line": len(lines), "column": 0},
+                              "data": f"'{name}' depends on axioms: [{rests}]"}))
+"""
+    FILES = {
+        "Proof/Lemmas.lean": "module\npublic import One.Translated\npublic import One.Spec\n\n"
+                             "@[expose] public section\n\nnamespace one\n\n@[step]\ntheorem T.add_spec : True :=\n"
+                             "  trivial\n\ntheorem all_spec : True :=\n  trivial\n\nend one\n",
+        "Spec.lean": "module\npublic import Mathlib.Order.Basic\n\n@[expose] public section\n",
+        "Promises.lean": "module\npublic import One.Proof.Lemmas\n\n@[expose] public section\n\nnamespace one\n\n"
+                         "private theorem own : True :=\n  trivial\n\ntheorem it_adds : True :=\n  trivial\n\n"
+                         "theorem it_ends : True :=\n  trivial\n\nend one\n",
+    }
+    BREAKS = ("add_spec says unsolved goals", "it_adds says propext, sorryAx")
+
+    def plant(self, bugs, code="def add := 1", catch='proof = "add_spec", loses = ["it_adds"]', arguments=()):
+        """The exit code and what was printed. `bugs` are {name: what Lean says then}."""
+        with tempfile.TemporaryDirectory() as scratch:
+            scratch = Path(scratch)
+            source, proofs = scratch / "bitmagnet-rs/crates/one/src/lib.rs", scratch / "bitmagnet-proofs"
+            listed = '[programs.p]\ncargo = "-p one"\n'
+            for name, says in bugs.items():
+                planted = "\\n".join([code, *(f"-- {line}" for line in says)])
+                listed += (f'[[bugs]]\nname = "{name}"\nfile = "crates/one/src/lib.rs"\nedits = [{{ old = "{code}", '
+                           f'new = "{planted}" }}]\ncaught_by = [{{ {catch} }}, '
+                           '{ program = "p", test = "a", message = "b" }]\n')
+            for file, text in {source: code, scratch / "some.toml": listed, scratch / "lake": self.LAKE,
+                               proofs / "translate.sh": self.TRANSLATE, proofs / "crates.txt": "# A\none  One\n",
+                               proofs / "One/Translated.lean":
+                                   f"module\npublic import Aeneas\n@[expose] public section\ndef add := 1\n",
+                               **{proofs / "One" / name: text for name, text in self.FILES.items()}}.items():
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text(text)
+                file.chmod(0o755)
+            cached = (proof_controls.planted, proof_controls.modules, proof_controls.theorems, evidence.theorems)
+            for one in cached:
+                one.cache_clear()
+            try:
+                with (mock.patch.multiple(campaigns, WORKSPACE=scratch / "bitmagnet-rs", PROOFS=proofs,
+                                          LAKE=str(scratch / "lake")),
+                      mock.patch.object(evidence, "ROOT", scratch), mock.patch.object(planted_bugs, "LISTS", scratch),
+                      mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(scratch / "summary")}),
+                      mock.patch.object(sys, "argv", ["proof_controls.py", *arguments]),
+                      contextlib.redirect_stdout(io.StringIO()) as printed):
+                    try:
+                        ended = proof_controls.main()
+                    except SystemExit as error:
+                        ended = str(error.code)
+                    self.summary = (scratch / "summary").read_text() if (scratch / "summary").exists() else ""
+            finally:
+                for one in cached:
+                    one.cache_clear()
+            return ended, printed.getvalue()
+
+    def test_a_proof_has_to_stop_where_the_list_says(self):
+        ended, printed = self.plant({"it adds two": self.BREAKS})
+        self.assertEqual(ended, 0, printed)
+        self.assertIn("One: without a bug every proof goes through", printed)
+        self.assertIn("refused: it adds two", printed)
+        self.assertIn("add_spec: unsolved goals\n  without a proof: it_adds\n", printed)
+        self.assertIn("| it adds two | add_spec | unsolved goals | it_adds |", self.summary)
+
+    def test_nothing_else_is_refused(self):
+        lost = "it_adds says sorryAx"
+        for why, says in {
+                "it has no translation": ("untranslated",),
+                "every proof goes through": ("another way to write it",),
+                "Lean refuses the translation itself: type mismatch": ("add says type mismatch", *self.BREAKS),
+                "at T.add_spec Lean gives no verdict about the proof: (deterministic) timeout at `whnf`":
+                    ("add_spec says (deterministic) timeout at `whnf`", lost),
+                "at T.add_spec Lean gives no verdict about the proof: Unknown constant `one.add`":
+                    ("add_spec says Unknown constant `one.add`", lost),
+                "Lean stops at all_spec: unsolved goals": ("all_spec says unsolved goals", lost),
+                "still proven: it_adds": ("add_spec says unsolved goals",),
+                "Lean says nothing about it_ends": (*self.BREAKS, "it_ends says nothing"),
+        }.items():
+            with self.subTest(why):
+                ended, printed = self.plant({"a bug": says, "a real one": self.BREAKS})
+                self.assertEqual(ended, 1)
+                self.assertIn("NOT AS PREDICTED: a bug", printed)
+                self.assertIn(f"add_spec: {why}", printed)
+                self.assertIn("refused: a real one", printed)
+                self.assertTrue(printed.endswith("\nNot as predicted:\na bug\n"), printed)
+
+    def test_a_bug_that_changes_no_translation_says_nothing(self):
+        ended, printed = self.plant({"no change": ()})
+        self.assertEqual(ended, 1)
+        self.assertIn("add_spec: the translation is the same as without this bug", printed)
+
+    def test_the_proofs_have_to_go_through_without_a_bug(self):
+        self.assertEqual(self.plant({"a bug": self.BREAKS}, code="def add := 2")[0],
+                         "Without a bug, One: the translation is not the committed one")
+        for says, why in {"add_spec says unsolved goals": "at T.add_spec Lean says: unsolved goals",
+                          "it_ends says propext, sorryAx": "no proof for one.it_ends",
+                          "it_ends says nothing": "no proof for one.it_ends"}.items():
+            always = self.LAKE.replace("said = dict(", f"said = dict([{says.split(' says ')}] + ")
+            with self.subTest(why), mock.patch.object(self, "LAKE", always):
+                self.assertEqual(self.plant({"a bug": self.BREAKS})[0], f"Without a bug, One: {why}")
+
+    def test_the_list_has_to_name_what_is_there(self):
+        for catch, why in {
+                'proof = "sub_spec", loses = ["it_adds"]': "a bug: One has no theorem sub_spec",
+                'proof = "add_spec", loses = ["own"]': "a bug: One has no promise own",
+                'proof = "add_spec", loses = []': "some.toml: a bug: name one `proof`, the first that stops, and what "
+                                                  "it `loses`"}.items():
+            self.assertEqual(self.plant({"a bug": self.BREAKS}, catch=catch)[0], why)
+        self.assertIn("crates.txt has no Two", self.plant({"a bug": self.BREAKS}, arguments=["Two"])[0])
+        self.assertEqual(self.plant({"a bug": self.BREAKS}, arguments=["One"])[0], 0)
+
+    def test_what_depends_on_the_translation_is_in_one_file(self):
+        text, where = proof_controls.joined("BatchPlan", "module\npublic import Aeneas\ndef it := 1\n\n@[simp]\ndef "
+                                                         "other := 2\n")
+        lines = text.splitlines()
+        self.assertEqual(lines[:2], ["module", "public import Aeneas"])
+        # This one does not, so it stays compiled.
+        self.assertIn("public import BatchPlan.Proof.Loop", lines)
+        self.assertNotIn("public import BatchPlan.Proof.Page", lines)
+        self.assertEqual(where[lines.index("def it := 1")], ("BatchPlan.Translated", "it"))
+        self.assertEqual(where[lines.index("@[simp]")], ("BatchPlan.Translated", "other"))
+        at = next(number for number, line in enumerate(lines) if line.startswith("theorem page_is_taken_iff"))
+        self.assertEqual(where[at], ("BatchPlan.Promises", "page_is_taken_iff"))
 
 
 class TestBinaries(unittest.TestCase):

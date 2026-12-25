@@ -5,12 +5,12 @@ a crate of `bitmagnet-rs` into Lean, and official Lean checks what is proven abo
 [`bitmagnet-lean`](../bitmagnet-lean) it is different: there the definitions are written by hand, and tests
 compare them with the code. `BatchPlan` uses one of those definitions as its specification.
 
-| Crate                    | Promise                                                                                                       | Folder                                                                     |
-| ------------------------ | ------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
-| `bitmagnet-batch-plan`   | Each torrent of a batch is planned once, a chunk is bounded, and a batch ends                                 | [`BatchPlan`](BatchPlan) ([below](#the-batch-planner))                     |
-| `bitmagnet-routing-tree` | The tree is the set of the IDs that were admitted and not dropped, and answers like that set                  | [`RoutingTree`](RoutingTree) ([below](#the-routing-tree))                  |
-| `bitmagnet-stage-ledger` | The books of a crawler stage show what became of each item and each result                                    | [`StageLedger`](StageLedger) ([below](#the-books-of-a-crawler-stage))      |
-| `bitmagnet-stage-places` | The places of the crawler's stages stay within a budget, and waste no more of it than one place in each costs | [`StagePlaces`](StagePlaces) ([below](#the-places-of-the-crawlers-stages)) |
+| Crate                    | Promise                                                                                      | Folder                                                                     |
+| ------------------------ | -------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
+| `bitmagnet-batch-plan`   | Each torrent of a batch is planned once, a chunk is bounded, and a batch ends                | [`BatchPlan`](BatchPlan) ([below](#the-batch-planner))                     |
+| `bitmagnet-routing-tree` | The tree is the set of the IDs that were admitted and not dropped, and answers like that set | [`RoutingTree`](RoutingTree) ([below](#the-routing-tree))                  |
+| `bitmagnet-stage-ledger` | The books of a crawler stage show what became of each item and each result                   | [`StageLedger`](StageLedger) ([below](#the-books-of-a-crawler-stage))      |
+| `bitmagnet-stage-places` | The places of the crawler's stages stay within a budget, and no split of it is faster        | [`StagePlaces`](StagePlaces) ([below](#the-places-of-the-crawlers-stages)) |
 
 Each folder has the same files:
 
@@ -52,6 +52,39 @@ name and not translate.
 5. Each theorem of `Promises.lean` that is not `private` gets a line in `campaigns.txt`, under `[proofs]`.
    `campaigns.py proofs` prints the lines that are missing.
 6. The section below, for the new crate: what is promised, what is left out, and every bound.
+7. Planted bugs, or the proofs count for nothing in the [matrix](../docs/dev/rust-rewrite/assurance.md).
+
+## Planted bugs
+
+Proofs that accept any code would be worth nothing. So CI plants bugs in the Rust code, one at a time, translates the
+crate again, and Lean has to refuse the proofs about it. The crate as it is goes the same way first, and there every
+proof has to go through.
+
+```sh
+../docs/dev/rust-rewrite/spec/proof_controls.py            # all, after `campaigns.py proofs` has built them
+../docs/dev/rust-rewrite/spec/proof_controls.py BatchPlan  # those of one folder
+```
+
+The bugs are in the lists in [`planted`](../docs/dev/rust-rewrite/spec/planted), such as `routing-tree.toml`. Each says,
+from before the first run, at which theorem Lean stops first, and which promises have no proof then:
+
+```toml
+caught_by = [
+  { proof = "remove_spec", loses = ["every_history", "drop_removes_exactly"] },
+  { program = "specification", test = "each_answer_is_that_of_the_specification", message = "not as count_is_true says" },
+]
+```
+
+- **Each bug needs a test too, and that test has to notice it.** A proof also stops at right code that is written in
+  another way, because its steps no longer fit there. So a stop shows that a change doesn't get past the proofs. It
+  doesn't show that the change is a bug: only a wrong answer does. Without this rule, a list of harmless changes would
+  look like a list of bugs that were caught. `planted-bugs.yml` runs the tests.
+- **Only a refused proof counts.** These don't: no translation, the same translation as without the bug, a translation
+  that Lean itself refuses, a name that is gone, and a proof that runs out of time or memory. If a planted bug makes a
+  function disappear, plant it in another way.
+- **More promises lose their proof than are false.** They rest on the same lemmas and fall together.
+
+CI does this for the crates whose code, proofs or list has changed, and for all of them if the tools have.
 
 ## What is trusted
 
@@ -110,12 +143,12 @@ it.
 
 ### Planted bugs in the batch planner
 
-Each of these bugs was put into `src/lib.rs` of the crate, one at a time. The crate was translated again, and Lean
-checked the proofs against that translation. An unmodified copy went the same way, and all of it passes.
+These are the bugs of [`batch-plan.toml`](../docs/dev/rust-rewrite/spec/planted/batch-plan.toml), see
+[above](#planted-bugs). For most of them the comparison of the planner with the definition is the test.
 
-A proof that stops doesn't say that a promise is false. So each copy also ran in two programs, which have the rules
-written out in Rust. One gives 20,000 random histories to a chunk and prints the first wrong answer. The other checks
-each promise by itself, 20,000 times. The numbers are those of the promises above.
+Before they were a list, each also ran by hand in two programs, which have the rules written out in Rust. One gives
+20,000 random histories to a chunk and prints the first wrong answer. The other checks each promise by itself, 20,000
+times. The last two columns are from there, and the numbers are those of the promises above.
 
 | Bug in the Rust code                                              | Proof that stops      | Promises that are false | First wrong answer                                 |
 | ----------------------------------------------------------------- | --------------------- | ----------------------- | -------------------------------------------------- |
@@ -160,7 +193,7 @@ stop. The other two are those near 2<sup>64</sup>.
 Three mistakes in the definition, with the right code, stop a proof too: it takes a hash that is equal to the last
 one (`ascend_spec`), it ends a chunk at a full page (`page_spec`), it wants a page too many (`wants_a_page_spec`).
 
-CI doesn't run any of this again.
+CI doesn't run these three.
 
 ## The routing tree
 
@@ -189,15 +222,11 @@ something that is missing.
 - `bitmagnet-dht` wraps the crate and converts its own type for an ID. That is not translated. Tests with the
   recorded answers of Go go through it.
 
-### Planted bugs
+### Planted bugs in the routing tree
 
-Proofs that accept any code would be worth nothing. So each of these bugs was put into `src/lib.rs`, one at a
-time. The crate was translated again, and Lean checked all proofs against that translation. An unmodified copy
-went the same way, and all of it passes.
-
-A proof that breaks says where, and not which promise is false: another way to write the same function can
-break a proof too. So each crate also ran 20,000 random histories against `Spec.lean` written out in Rust. The
-unmodified copy gave no wrong answer. Of the others, the last column has the first one.
+These are the bugs of [`routing-tree.toml`](../docs/dev/rust-rewrite/spec/planted/routing-tree.toml), see
+[above](#planted-bugs). Their test is `tests/specification.rs` of the crate: random histories against `Spec.lean`,
+written out in Rust. The last column has the first wrong answer.
 
 | Bug in the Rust code                                             | Proof that stops, at the changed step | Promises without a proof      | First wrong answer                    |
 | ---------------------------------------------------------------- | ------------------------------------- | ----------------------------- | ------------------------------------- |
@@ -223,13 +252,8 @@ unmodified copy gave no wrong answer. Of the others, the last column has the fir
   that the tree does.
 - **`closest`** stands for `closest_is_distinct_members` and `closest_is_the_first`.
 
-A call of the derived `Debug` in `put` tests no promise: Aeneas already refuses to translate it.
-
 Two mistakes in `Spec.lean`, with the right code, stop `put_spec` too: a bucket that never has room, and one with
-room for one more than its capacity.
-
-CI doesn't run these again. For another crate do both, the proofs and the histories. If a planted bug makes a
-function disappear, Lean only complains about a missing name. Plant it in another way then.
+room for one more than its capacity. CI doesn't run these two.
 
 ## The books of a crawler stage
 
@@ -263,25 +287,37 @@ driver of `stage_ledger.spock` goes through `new`, with the limits 1 and 2. `cra
 
 The crawler asks nodes for hashes, looks up peers, and fetches metadata. Each of these stages has a fixed number of
 places, and a piece of work holds one until it is done. How many should each have? `places` in the crate answers
-that for any number of stages, from two numbers for each: what a place costs, in bytes or whatever the budget is in,
-and for how long one saved torrent holds places there (`held`). That is the average time of a piece of work, times
-the number of pieces that a saved torrent takes. Only the product matters.
+that for any number of stages, from three numbers for each: what a place costs, in bytes or whatever the budget is in,
+for how long one saved torrent holds places there (`held`), and the most places that it can use, if a rate limit sets
+one (`most`). `held` is the average time of a piece of work, times the number of pieces that a saved torrent takes. Only
+the product matters.
 
 `Spec.lean` knows no rates. A run is a list of pieces of work for each stage, each with its first tick and its
 length, and there are never more of them at work than the stage has places. The bounds below follow from counting them.
-Only the theorems of the third promise are about the translated code. The others are about any places, whoever chose
-them.
+Promises 3 to 6 are about the translated code. The others are about any places, whoever chose them.
 
-| Promise                                                                                                                                                                                          | Theorems                                                                                                                            |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------- |
-| 1. No run saves more than its tightest stage lets through, `places / held`. And that much can be reached.                                                                                        | `no_run_saves_more_than_a_stage_lets_through`, `what_the_places_let_through_is_reached`                                             |
-| 2. No split saves more than the budget allows. Places in proportion to `held` get there.                                                                                                         | `no_split_saves_more_than_the_budget_allows`, `places_in_proportion_are_the_best`                                                   |
-| 3. `places`, in whole numbers: it stays within the budget, each stage has a place, and the split wastes no more than one place in each stage costs. There is an answer whenever one is possible. | `the_places_stay_within_the_budget`, `the_places_save_what_the_budget_allows`, `places_has_an_answer_iff_there_is_one`              |
-| 4. More places for a stage change nothing, exactly if another one is at least as tight. For the only tightest stage they help in full up to the second tightest, and no further.                 | `more_places_change_nothing_iff_another_is_as_tight`, `more_places_for_the_tightest_help`, `more_places_help_only_up_to_the_second` |
+| Promise                                                                                                                                                                          | Theorems                                                                                                                            |
+| -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| 1. No run saves more than its tightest stage lets through, `places / held`. And that much can be reached.                                                                        | `no_run_saves_more_than_a_stage_lets_through`, `what_the_places_let_through_is_reached`                                             |
+| 2. No split saves more than the budget allows. Places in proportion to `held` get there.                                                                                         | `no_split_saves_more_than_the_budget_allows`, `places_in_proportion_are_the_best`                                                   |
+| 3. `places` stays within the budget, gives each stage a place, and none more than its limit. There is an answer exactly if one is possible.                                      | `the_places_stay_within_the_budget`, `places_has_an_answer_iff_there_is_one`                                                        |
+| 4. **Its split is the best in whole places.** No other one that there is to choose is faster, and none that is as fast costs less.                                               | `no_split_within_the_budget_is_faster`, `none_as_fast_costs_less`                                                                   |
+| 5. A larger budget is never worse, and whole numbers cost no more than one place in each stage.                                                                                  | `a_larger_budget_is_never_worse`, `the_places_save_what_the_budget_allows`                                                          |
+| 6. With rate limits, the best rate is the lower one of the best rate without them and of what each limit lets through.                                                           | `a_rate_limit_caps_the_best_rate`                                                                                                   |
+| 7. A rate limit is as good as a number of places: `starts` in each period, times the periods that a piece of work takes.                                                         | `a_rate_limit_is_a_number_of_places`                                                                                                |
+| 8. More places for a stage change nothing, exactly if another one is at least as tight. For the only tightest stage they help in full up to the second tightest, and no further. | `more_places_change_nothing_iff_another_is_as_tight`, `more_places_for_the_tightest_help`, `more_places_help_only_up_to_the_second` |
+
+That a call of `places` ends, without a panic and without an overflow, is part of each theorem about it, for every
+budget up to 2<sup>64</sup> − 1 and all numbers of 32 bits.
+
+**How it finds the split.** A split is as fast as its tightest stage, and that one has a whole number of places. So the
+best rate is `n / held` for some stage and some whole `n`. For each stage, `places` halves the range of `n` until it has
+the last one whose rate fits into the budget, and then takes the fastest of these rates. `needs_is_best` in
+`Proof/Best.lean` says that this is enough. Rates are compared as fractions, so nothing is rounded on the way.
 
 **Rounding down is not enough.** With a budget of 3, places that cost 1 and 2, and `held` 4 and 1, the second stage
-would get no place, and with one place for it the two would cost 4. So `places` gives each stage one first, and
-divides the rest.
+would get no place. An earlier version gave each stage one place first, and divided the rest in proportion, rounded
+down. For 7 places and `held` 1 : 2 : 4 that made 1, 2 and 3. The best is 1, 2 and 4.
 
 **What this doesn't say:**
 
@@ -295,11 +331,11 @@ divides the rest.
   budget first and adds them to the answer, so the theorems are about the others. Their number depends on the answer
   too, and no theorem says how.
 - **That the budget is a limit**, unless `cost` is the most that a place can take, and not the average.
-- **Anything about other limits**, such as a rate of queries, bandwidth or the database. A stage that may start `L`
-  pieces of work a second, and needs `r` of them for a saved torrent, saves at most `L / r` a second. If that is less
-  than its places let through, more places change nothing in any stage. No theorem here says so.
+- **Anything about bandwidth or the database.** Promise 7 needs the longest time that a piece of work takes. With an
+  average, `most` is an estimate as well.
 - **That the crawler reaches it.** The run that does so has steady work of equal length, and nothing goes wrong.
 
-**In the crawler**, `stage_places.rs` divides `DHT_CRAWLER_PLACES`. Each place costs 1 there, and `held` is 1 : 2 : 4,
-which is how Go divides its places. Nobody has measured it, so for the crawler promise 3 only says that the split stays
-within the budget and gives each stage a place. Numbers for single stages are possible only without a budget.
+**In the crawler**, `stage_places.rs` divides `DHT_CRAWLER_PLACES`. Each place costs 1 there, no stage has a `most`, and
+`held` is 1 : 2 : 4, which is how Go divides its places. Nobody has measured it. So for the crawler this is the best
+split for Go's proportions, and no theorem says that it is a good one. Numbers for single stages are possible only
+without a budget.
