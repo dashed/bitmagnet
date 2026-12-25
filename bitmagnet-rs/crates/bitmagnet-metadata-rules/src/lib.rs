@@ -11,6 +11,8 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+extern crate alloc;
+
 mod lookup;
 
 pub use lookup::{begin, Asked, Next};
@@ -148,6 +150,8 @@ pub enum Reason {
     Peer,
     /// The memory for what peers send is full. That says nothing about this peer or this torrent.
     NoRoom,
+    /// Too many others wait for the address of this peer, so it was not asked.
+    Busy,
     /// The bytes have the hash, and our parser can't read them.
     Unreadable(Unreadable),
     /// We have read them, and what they say can't be saved.
@@ -171,7 +175,7 @@ pub enum Then {
 #[must_use]
 pub const fn then(reason: Reason) -> Then {
     match reason {
-        Reason::Peer | Reason::NoRoom => Then::AskAnother,
+        Reason::Peer | Reason::NoRoom | Reason::Busy => Then::AskAnother,
         Reason::Unreadable(_) | Reason::Odd(_) => Then::Rest,
         Reason::Unwanted(_) => Then::Block,
     }
@@ -358,6 +362,7 @@ mod tests {
         use Unreadable::{Bencode, Empty, Field, TooLarge, Trailing, Version};
         assert_eq!(then(Reason::Peer), Then::AskAnother);
         assert_eq!(then(Reason::NoRoom), Then::AskAnother);
+        assert_eq!(then(Reason::Busy), Then::AskAnother);
         for why in [Empty, Bencode, Trailing, Field, TooLarge, Version] {
             assert_eq!(then(Reason::Unreadable(why)), Then::Rest);
         }
