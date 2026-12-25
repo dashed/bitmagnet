@@ -111,12 +111,12 @@ class Image:
         return used
 
     def job(self, text):
-        """The part of the workflow that builds it."""
+        """The part of the workflow that builds it. None if there is none, as before an image is new."""
         found = [job for job in re.split(r"(?m)^  (?=[a-z-]+:$)", text)
                  if f"docker/Dockerfile.{self.name}\n" in job]
-        if len(found) != 1:
+        if len(found) > 1:
             raise SystemExit(f"{len(found)} jobs build the image {self.name}")
-        return found[0]
+        return found[0] if found else None
 
     def is_changed_by(self, file, before, after):
         """`before` and `after` read a file as it was, and as it is now."""
@@ -124,7 +124,10 @@ class Image:
             return True
         part = {WORKFLOW: self.job, MANIFEST: self.manifest, LOCK: self.locked}.get(file)
         if part:
-            return part(before(file)) != part(after(file))
+            now = part(after(file))
+            if now is None:
+                raise SystemExit(f"no job builds the image {self.name}")
+            return part(before(file)) != now
         parts = file.split("/")
         if parts[0] != "bitmagnet-rs" or file.endswith(".md"):
             return False
@@ -355,7 +358,7 @@ def proofs_to_run():
     yield "without=" + json.dumps([{"run": run} for run in without])
 
 
-ALL = ["search", "filesearch", "graphql", "process-torrent-batch", "process-torrent-worker",
+ALL = ["search", "filesearch", "api", "graphql", "process-torrent-batch", "process-torrent-worker",
        "dht-observe"]
 WORKERS = ["process-torrent-batch", "process-torrent-worker"]
 RELEASED = '[profile.release]\nlto = "thin"\n'
@@ -367,6 +370,8 @@ CONTROLS = [
     # The GraphQL API reprocesses torrents with it.
     ("bitmagnet-rs/crates/bitmagnet-processor/src/persist.rs", None, ["graphql", *WORKERS]),
     ("bitmagnet-rs/crates/bitmagnet-dht-observe/src/main.rs", None, ["dht-observe"]),
+    # The GraphQL API searches with it, too.
+    ("bitmagnet-rs/crates/bitmagnet-service/src/lib.rs", None, ["api", "graphql"]),
     ("bitmagnet-rs/crates/bitmagnet-live-parity/Cargo.toml", None, []),
     ("bitmagnet-rs/proto/any.proto", None, ALL),
     ("bitmagnet-rs/rust-toolchain.toml", None, ALL),
@@ -542,9 +547,23 @@ def control_starts():
             yield f"{files}: rust.yml " + ("does not start" if expected else "starts")
 
 
+def control_new_image():
+    """An image is built in the pull request that adds its job, and it has to have one."""
+    text = (ROOT / WORKFLOW).read_text()
+    without = text.replace("  " + Image("api", crates()).job(text), "")
+    found = to_build(ALL, [WORKFLOW], lambda _: without, lambda _: text)
+    if found != ["api"]:
+        yield f"the job of the image api is new: expected only this image, found {found}"
+    try:
+        found = to_build(["api"], [WORKFLOW], lambda _: text, lambda _: without)
+        yield f"no job builds the image api: expected a refusal, found {found}"
+    except SystemExit:
+        pass
+
+
 def controls():
     wrong = 0
-    for why in (*control_paths(), *control_proofs(), *control_starts()):
+    for why in (*control_paths(), *control_proofs(), *control_starts(), *control_new_image()):
         wrong += 1
         print(why)
     for file, change, expected in CONTROLS:
@@ -561,7 +580,7 @@ def controls():
         if found != expected:
             wrong += 1
             print(f"{file} {change or ''}: expected {expected}, found {found}")
-    print(f"{len(CONTROLS) + len(PATHS) + len(PROOF_PATHS) + len(STARTS_RUST)} controls, {wrong} wrong")
+    print(f"{len(CONTROLS) + len(PATHS) + len(PROOF_PATHS) + len(STARTS_RUST) + 2} controls, {wrong} wrong")
     return wrong
 
 
