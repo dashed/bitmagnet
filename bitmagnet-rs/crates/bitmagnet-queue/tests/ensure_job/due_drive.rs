@@ -174,8 +174,6 @@ impl Drive {
         let action = request["action"].as_str().unwrap_or_default();
         match action.rsplit("::").next().unwrap_or_default() {
             "looks" => self.looks(caller()?).await,
-            // The real code has no such steps.
-            "pulls_first" | "pulls_afterwards" => Ok(false),
             step @ ("commits" | "rolls_back") => {
                 let name = caller()?;
                 if !matches!(self.callers.get(name), Some(Phase::Ready(_))) {

@@ -255,12 +255,7 @@ impl State {
 
     action goes_on(self) -> State {
         any {
-            any c: Caller {
-                self.pulls_first(c),
-                self.looks(c),
-                self.pulls_afterwards(c),
-                self.commits(c),
-            },
+            any c: Caller { self.looks(c), self.commits(c), },
             any n in self.jobs.keys() { self.claims(n), self.ends(n), },
         }
     }
@@ -275,6 +270,11 @@ impl State {
                 self.fails(n)
             },
         }
+    }
+
+    // With a statement of its own, which the code does not have.
+    action next_with_a_pull(self) -> State {
+        any { self.next(), any c: Caller { self.pulls_first(c), self.pulls_afterwards(c), }, }
     }
 
     // A user who has the answer has been served, or a job that is due waits.
@@ -365,12 +365,14 @@ model every_user_gets_a_worker {
 model bug_a_pull_before_the_look {
     ..due_now;
     const WAY = PullsFirst;
+    next = State::next_with_a_pull;
     expect = invariant(State::an_answer_means_now);
 }
 
 model bug_a_pull_after_the_look {
     ..due_now;
     const WAY = PullsAfterwards;
+    next = State::next_with_a_pull;
     expect = invariant(State::an_answer_means_now);
 }
 

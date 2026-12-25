@@ -614,9 +614,9 @@ driver ensure_job::bug_real_ensure_job_does_nothing            diverges before i
 
 driver job_due_now::real_due_now                               ok in 60 runs
 driver job_due_now::real_due_now_beside_go                     ok in 60 runs
-driver job_due_now::bug_real_pull_before_the_look              diverges
-driver job_due_now::bug_real_pull_after_the_look               diverges
-driver job_due_now::bug_real_call_without_due_now              diverges
+driver job_due_now::bug_real_pull_before_the_look              diverges at State::looks in caller
+driver job_due_now::bug_real_pull_after_the_look               diverges at State::looks in caller
+driver job_due_now::bug_real_call_without_due_now              diverges before its first step
 driver job_due_now::bug_real_refuses_everything                refused_enabled before its first step
 
 driver queue_worker::batch_worker                                   ok in 4 runs
