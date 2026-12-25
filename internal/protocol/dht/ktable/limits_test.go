@@ -3,7 +3,9 @@ package ktable
 import (
 	"encoding/binary"
 	"errors"
+	"math/rand"
 	"net/netip"
+	"slices"
 	"testing"
 
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol"
@@ -76,8 +78,9 @@ func TestHashKeepsThePeersOfWhichWeHeardLast(t *testing.T) {
 	for _, c := range []struct {
 		name string
 		// atOnce is how many peers come with one command.
-		atOnce int
-	}{{"one by one", 1}, {"all at once", 3 * maxHashPeers}} {
+		atOnce   int
+		replaced int
+	}{{"one by one", 1, 2 * maxHashPeers}, {"all at once", 4 * maxHashPeers, 0}} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
 
@@ -108,7 +111,8 @@ func TestHashKeepsThePeersOfWhichWeHeardLast(t *testing.T) {
 			}
 
 			assert.ElementsMatch(t, want, table.hashes.items[id].Peers())
-			assert.Equal(t, 2*maxHashPeers, overLimit("peer"))
+			// Only those that had a place are counted.
+			assert.Equal(t, c.replaced, overLimit("peer"))
 			assert.Len(t, table.addrs.addrs, maxHashPeers, "addresses of peers that are gone")
 		})
 	}
@@ -136,4 +140,94 @@ func TestReplacedPeerStaysKnownForWhatElseItHas(t *testing.T) {
 	assert.Equal(t, addrs[:1], table.FilterKnownAddrs(addrs))
 	assert.True(t, table.hashes.drop(full, errTest))
 	assert.Len(t, table.addrs.addrs, 1)
+}
+
+// oneByOne puts one peer after the other at the end of the list, and then takes away those that are too many.
+func oneByOne(list []HashPeer, told []HashPeer) []HashPeer {
+	list = slices.Clone(list)
+
+	for _, p := range told {
+		list = slices.DeleteFunc(list, func(known HashPeer) bool { return sameHost(known, p) })
+		list = append(list, p)
+	}
+
+	return list[max(len(list)-maxHashPeers, 0):]
+}
+
+func TestManyPeersAtOnceAreTheSameAsOneByOne(t *testing.T) {
+	t.Parallel()
+
+	//nolint:gosec // The same lists each time.
+	random := rand.New(rand.NewSource(20261225))
+
+	for range 100 {
+		table, overLimit := newTestTable(t)
+		id := protocol.RandomNodeID()
+		hosts, replaced := 1+random.Intn(3*maxHashPeers), 0
+
+		var want []HashPeer
+
+		for range 6 {
+			told := make([]HashPeer, random.Intn(3*maxHashPeers))
+			for i := range told {
+				port := uint16(1 + random.Intn(3))
+				told[i] = HashPeer{Addr: netip.AddrPortFrom(testAddr(random.Intn(hosts)).Addr(), port)}
+			}
+
+			before := want
+			want = oneByOne(before, told)
+
+			for _, p := range before {
+				if !slices.ContainsFunc(want, func(kept HashPeer) bool { return sameHost(kept, p) }) {
+					replaced++
+				}
+			}
+
+			table.PutHash(id, told)
+			require.Len(t, table.hashes.items[id].peers, len(want))
+			require.True(t, slices.Equal(want, table.hashes.items[id].peers))
+			require.Equal(t, replaced, overLimit("peer"))
+			require.Len(t, table.addrs.addrs, len(want))
+
+			for _, p := range want {
+				// Not Contains, which goes through the whole map.
+				require.NotNil(t, table.addrs.addrs[p.Addr.Addr().String()])
+			}
+		}
+	}
+}
+
+func TestEachPeerIsOnlyComparedWithThoseThatStay(t *testing.T) {
+	t.Parallel()
+
+	const told = 1_000
+
+	for _, c := range []struct {
+		name  string
+		hosts int
+		most  int
+	}{
+		{"all of them different", told, maxHashPeers * maxHashPeers},
+		{"few enough for all to stay", maxHashPeers - 1, maxHashPeers * told},
+		{"always the same one", 1, told},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+
+			peers := make([]HashPeer, told)
+			for n := range peers {
+				peers[n] = HashPeer{Addr: testAddr(n % c.hosts)}
+			}
+
+			compared := 0
+			kept := lastOfEach(peers, maxHashPeers, func(a HashPeer, b HashPeer) bool {
+				compared++
+
+				return sameHost(a, b)
+			})
+
+			assert.Len(t, kept, min(c.hosts, maxHashPeers))
+			assert.LessOrEqual(t, compared, c.most)
+		})
+	}
 }

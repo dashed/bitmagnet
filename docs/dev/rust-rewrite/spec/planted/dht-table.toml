@@ -34,17 +34,28 @@ caught_by = [
 name = "a hash keeps one peer too many"
 file = "crates/bitmagnet-dht/src/ktable_core.rs"
 edits = [
-  { old = "entry.peers.len().saturating_sub(self.max_peers)", new = "entry.peers.len().saturating_sub(self.max_peers + 1)" },
+  { old = "last_of_each(known, self.max_peers, is_same_host)", new = "last_of_each(known, self.max_peers + 1, is_same_host)" },
 ]
 caught_by = [
   { program = "table", driver = "real_dht_table_more_peers", ends = "diverges", at = "put_hash" },
 ]
 
 [[bugs]]
-name = "the peer that was named last goes"
+name = "a list is read from its beginning"
 file = "crates/bitmagnet-dht/src/ktable_core.rs"
 edits = [
-  { old = "entry.peers.drain(..too_many)", new = "entry.peers.drain(entry.peers.len() - too_many..)" },
+  { old = "for item in items.rev() {", new = "for item in items {" },
+  { old = "    kept.reverse();\n", new = "" },
+]
+caught_by = [
+  { program = "table", driver = "real_dht_table_more_peers", ends = "diverges", at = "put_hash" },
+]
+
+[[bugs]]
+name = "the list comes out the wrong way round"
+file = "crates/bitmagnet-dht/src/ktable_core.rs"
+edits = [
+  { old = "    kept.reverse();\n", new = "" },
 ]
 caught_by = [
   { program = "table", driver = "real_dht_table_more_peers", ends = "diverges", at = "put_hash" },
@@ -54,18 +65,10 @@ caught_by = [
 name = "a peer that is named again stays where it was"
 file = "crates/bitmagnet-dht/src/ktable_core.rs"
 edits = [
-  { old = """
-            entry
-                .peers
-                .retain(|known| ReverseAddress::from_socket_addr(known.addr) != key);
-            entry.peers.push(peer);
-""", new = """
-            match (entry.peers.iter_mut())
-                .find(|known| ReverseAddress::from_socket_addr(known.addr) == key)
-            {
-                Some(known) => *known = peer,
-                None => entry.peers.push(peer),
-            }
+  { old = "        let known = entry.peers.iter().chain(&told).copied();\n", new = """
+        let is_new = |peer: &&KTableHashPeer| !entry.peers.iter().any(|known| is_same_host(known, peer));
+        let known = (entry.peers.iter().chain(told.iter().filter(is_new)).copied()).collect::<Vec<_>>();
+        let known = known.into_iter();
 """ },
 ]
 caught_by = [

@@ -1732,6 +1732,9 @@ The `test` blocks run the real `KTableCore` (`bitmagnet-dht/src/ktable_core_driv
 model. Other IDs fill one bucket of each tree up to the last place, so the real rule of admission counts. The
 driver has the core alone. The lock around it, and what others do meanwhile, is in no test here.
 
+A list of peers is read from its end, so only those that stay are put into the maps. A test gives generated
+lists to the real core, and compares each result with putting one peer after the other.
+
 ```sh
 spock test docs/dev/rust-rewrite/spec/dht_table.spock     # needs no database
 ```
