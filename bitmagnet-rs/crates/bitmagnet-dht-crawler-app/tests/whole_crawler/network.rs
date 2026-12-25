@@ -165,7 +165,7 @@ async fn node(played: Arc<Played>, number: usize, socket: Arc<UdpSocket>) {
             continue;
         };
         let datagram = &datagram[..length];
-        let Some((asks, reply)) = played.hear(number, questions, datagram, from) else {
+        let Some(reply) = played.hear(number, questions, datagram, from) else {
             continue;
         };
         questions += 1;
@@ -199,7 +199,6 @@ async fn node(played: Arc<Played>, number: usize, socket: Arc<UdpSocket>) {
             ])
             .encode()
         });
-        let _ = asks;
         tokio::spawn(async move {
             if is_late {
                 sleep(LATE).await;
@@ -231,13 +230,7 @@ impl Played {
     }
 
     /// The question in a datagram, and what a good node says to it.
-    fn hear(
-        &self,
-        node: usize,
-        nth: usize,
-        datagram: &[u8],
-        from: SocketAddr,
-    ) -> Option<(Asks, Value)> {
+    fn hear(&self, node: usize, nth: usize, datagram: &[u8], from: SocketAddr) -> Option<Value> {
         self.seen.lock().unwrap().askers.insert(from);
         match self.read(node, datagram) {
             Ok(None) => {

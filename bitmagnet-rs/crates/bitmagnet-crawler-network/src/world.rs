@@ -471,10 +471,10 @@ mod tests {
         assert_eq!(fate(&[good()], &gives), Fate::Found);
         assert_eq!(fate(&[good(), good(), silent.clone()], &gives), Fate::Found);
         assert_eq!(fate(&[good()], &[PeerDoes::Lies]), Fate::Lost);
-        assert_eq!(fate(&[forgetful.clone()], &gives), Fate::Lost);
         assert_eq!(fate(&[silent], &gives), Fate::Lost);
         assert_eq!(fate(&[], &gives), Fate::Lost);
-        assert_eq!(fate(&[good(), forgetful], &gives), Fate::Either);
+        assert_eq!(fate(&[good(), forgetful.clone()], &gives), Fate::Either);
+        assert_eq!(fate(&[forgetful], &gives), Fate::Lost);
         assert_eq!(fate(&[leaves], &gives), Fate::Either);
     }
 
