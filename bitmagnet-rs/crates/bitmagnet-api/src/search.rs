@@ -12,7 +12,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::endpoint::{Body, Endpoint};
 use crate::failure::Failure;
-use crate::input::{Fixed, List, Text, TimeFrame, ValueOf, Whole, LARGEST_NUMBER};
+use crate::input::{
+    ContentType, FileType, Language, List, Text, TimeFrame, ValueOf, VideoResolution, VideoSource,
+    Whole, LARGEST_NUMBER,
+};
 use crate::Server;
 
 pub(crate) struct SearchTorrents;
@@ -103,25 +106,6 @@ struct SizeRange {
     min: Option<Whole<0, LARGEST_NUMBER>>,
     max: Option<Whole<0, LARGEST_NUMBER>>,
 }
-
-macro_rules! fixed {
-    ($($name:ident),+) => {$(
-        #[derive(Debug, Clone, Copy)]
-        struct $name;
-
-        impl Fixed for $name {
-            const NAME: &'static str = stringify!($name);
-            const FACET: TorrentContentFacet = TorrentContentFacet::$name;
-        }
-    )+};
-}
-fixed!(
-    ContentType,
-    FileType,
-    Language,
-    VideoResolution,
-    VideoSource
-);
 
 /// By what the matching torrents can be counted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -326,7 +310,7 @@ struct TorrentItem {
     id: String,
     info_hash: String,
     title: String,
-    content_type: Option<String>,
+    content_type: Option<ValueOf<ContentType>>,
     seeders: Option<u32>,
     leechers: Option<u32>,
     dht_seen_count: i32,
@@ -449,7 +433,9 @@ impl From<SearchResultItem> for TorrentItem {
     fn from(item: SearchResultItem) -> Self {
         Self {
             info_hash: item.info_hash.to_string(),
-            content_type: item.content_type.map(|kind| kind.as_str().to_owned()),
+            content_type: item
+                .content_type
+                .and_then(|kind| ValueOf::new(kind.as_str())),
             seeders: item.torrent_content.seeders,
             leechers: item.torrent_content.leechers,
             dht_seen_count: item.dht_seen_count,
