@@ -122,15 +122,19 @@ def git_says(*args):
     return subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True, check=False).returncode == 0
 
 
-def github(path, *args):
-    """All that GitHub answers, page by page."""
-    said = subprocess.run(["gh", "api", *args, f"{GITHUB}/{path}"], check=True, capture_output=True, text=True).stdout
+def answers(*args):
+    """All that GitHub says, page by page."""
+    said = subprocess.run(["gh", "api", *args], check=True, capture_output=True, text=True).stdout
     decoder, pages = json.JSONDecoder(), []
     while said := said.strip():
         page, end = decoder.raw_decode(said)
         pages.append(page)
         said = said[end:]
     return pages
+
+
+def github(path, *args):
+    return answers(*args, f"{GITHUB}/{path}")
 
 
 # What a workflow says about itself. There is no reader for YAML here, so whatever is written in another
@@ -281,25 +285,72 @@ def judge_run(name, event, run, checks, record, verified):
     return wrong[1:] if wrong[0:1] == ended and any(kind == ended[0][0] for kind, _ in wrong[1:]) else wrong
 
 
+# All workflows and checks of a commit. A rerun takes the place of what was there before.
+ABOUT = """query($owner: String!, $name: String!, $commit: GitObjectID!, $endCursor: String) {
+  repository(owner: $owner, name: $name) { object(oid: $commit) { ... on Commit {
+    checkSuites(first: 50, after: $endCursor) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        databaseId status conclusion
+        workflowRun { databaseId event createdAt workflow { name } file { path } }
+        checkRuns(first: 100, filterBy: {checkType: LATEST}) { totalCount nodes { id name status conclusion } }
+      }
+    }
+  } } }
+}"""
+NOTICES = """query($checks: [ID!]!) {
+  nodes(ids: $checks) { ... on CheckRun { id annotations(first: 100) { nodes { title message } } } }
+}"""
+
+
+def read_suite(suite, commit):
+    """The run of a workflow, if this is one, and its checks."""
+    def ended(it):
+        return {"status": it["status"].lower(), "conclusion": it["conclusion"] and it["conclusion"].lower()}
+
+    checks = [{"id": check["id"], "name": check["name"], "check_suite": {"id": suite["databaseId"]}, **ended(check)}
+              for check in suite["checkRuns"]["nodes"]]
+    if len(checks) != suite["checkRuns"]["totalCount"]:
+        raise SystemExit(f"a workflow has {suite['checkRuns']['totalCount']} jobs, and I only see {len(checks)}")
+    if not (run := suite["workflowRun"]):
+        return [], checks
+    return [{"id": run["databaseId"], "check_suite_id": suite["databaseId"], "head_sha": commit,
+             "event": run["event"], "created_at": run["createdAt"], "name": run["workflow"]["name"],
+             "path": (run["file"] or {}).get("path", ""), **ended(suite)}], checks
+
+
 class GitHub:
     """What it says about commits, each asked only once."""
 
     def __init__(self):
-        self.known = {}
+        self.known, self.records = {}, {}
 
     def about(self, commit):
         if commit not in self.known:
-            runs = [run for page in github(f"actions/runs?head_sha={commit}&per_page=100", "--paginate")
-                    for run in page["workflow_runs"]]
-            # GitHub doesn't know a merge that isn't pushed yet, and refuses to speak about its checks.
-            checks = [check for page in github(f"commits/{commit}/check-runs?per_page=100", "--paginate")
-                      for check in page["check_runs"]] if runs else []
+            owner, name = GITHUB.split("/")[1:]
+            runs, checks = [], []
+            for page in answers("graphql", "--paginate", "-f", f"owner={owner}", "-f", f"name={name}",
+                                "-f", f"commit={commit}", "-f", f"query={ABOUT}"):
+                # GitHub doesn't know a merge that isn't pushed yet.
+                for suite in ((page["data"]["repository"]["object"] or {}).get("checkSuites") or {}).get("nodes", ()):
+                    its_run, its_checks = read_suite(suite, commit)
+                    runs += its_run
+                    checks += its_checks
             self.known[commit] = runs, checks
+            self.read_notices([check["id"] for check in checks
+                               if check["name"] in DECIDERS and check["conclusion"] == "success"])
         return self.known[commit]
 
+    def read_notices(self, checks):
+        """What these jobs have left out. They have ended, so that can't change any more."""
+        asked = [word for check in checks for word in ("-f", f"checks[]={check}")]
+        for page in answers("graphql", *asked, "-f", f"query={NOTICES}") if checks else ():
+            for check in page["data"]["nodes"]:
+                self.records[check["id"]] = [json.loads(note["message"]) for note in check["annotations"]["nodes"]
+                                             if note["title"] == RECORD]
+
     def record(self, check):
-        return [json.loads(note["message"]) for page in github(f"check-runs/{check}/annotations?per_page=100")
-                for note in page if note["title"] == RECORD]
+        return self.records[check]
 
     def with_status(self, commits):
         """Those of at most 100 commits that have the status `verified`, in one question."""
@@ -309,8 +360,7 @@ class GitHub:
         asked = " ".join(f'c{number}: object(oid: "{commit}") {{ ... on Commit {{ status {{ context(name: "{NAME}") '
                          "{ state } } } }" for number, commit in enumerate(commits))
         query = f'{{ repository(owner: "{owner}", name: "{name}") {{ {asked} }} }}'
-        said = json.loads(subprocess.run(["gh", "api", "graphql", "-f", f"query={query}"], check=True,
-                                         capture_output=True, text=True).stdout)["data"]["repository"]
+        said = answers("graphql", "-f", f"query={query}")[0]["data"]["repository"]
         return [commit for number, commit in enumerate(commits)
                 if (((said[f"c{number}"] or {}).get("status") or {}).get("context") or {}).get("state") == "SUCCESS"]
 
@@ -553,17 +603,12 @@ def on_the_line(commit):
     return tell(f"verified: {commit[:9]} of the main line", f"not verified: {commit[:9]} of the main line", wrong)
 
 
-def still_runs(commit):
-    """The workflows that haven't ended. One question, for the many times in which there are some."""
-    runs = [run for page in github(f"actions/runs?head_sha={commit}&per_page=100", "--paginate")
-            for run in page["workflow_runs"] if run["event"] in ("push", "pull_request")]
-    return sorted({run["name"] for run in runs if run["status"] != "completed"})
-
-
 def write_status(commit):
-    if running := still_runs(commit):
-        return say(commit, "pending", f"waits for {', '.join(running)}"[:140])
     said, commits = GitHub(), line()
+    runs, _ = said.about(commit)
+    if running := sorted({run["name"] for run in runs
+                          if run["event"] in ("push", "pull_request") and run["status"] != "completed"}):
+        return say(commit, "pending", f"waits for {', '.join(running)}"[:140])
     if commit in commits:
         wrong = judge_line(commit, commits, lambda at, paths, only: said.judge(at, "push", paths, only))
     else:

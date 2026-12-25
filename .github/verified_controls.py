@@ -1,5 +1,6 @@
 """Does verified.py say no where it has to, and for the right reason? `verified.py controls` runs this."""
 
+import json
 import py_compile
 import re
 import tempfile
@@ -306,6 +307,58 @@ def control_faults():
             fault(world)
         if sorted(found := world.wrong()) != sorted(expected):
             yield f"{fault and fault.__name__}, {event}: expected {expected}, found {found}"
+
+
+def control_answers():
+    """Whether GitHub's own words are read as the runs, checks and notices that `judge` knows."""
+    def suite(number, path, conclusion, *jobs, event="push", more=0):
+        return {"databaseId": number, "status": "COMPLETED" if conclusion else "QUEUED", "conclusion": conclusion,
+                "workflowRun": path and {"databaseId": number + 100, "event": event, "workflow": {"name": "x"},
+                                         "createdAt": "2027-01-01T00:00:00Z", "file": {"path": path}},
+                "checkRuns": {"totalCount": len(jobs) + more, "nodes": [
+                    {"id": f"{number}/{name}", "name": name, "status": "COMPLETED" if ended else "IN_PROGRESS",
+                     "conclusion": ended} for name, ended in jobs]}}
+
+    decides, asked = "which checks have to run", []
+    said = json.dumps({"jobs": ["test"], "since": OTHER})
+    good = [suite(1, CHECKS, "SUCCESS", (decides, "SUCCESS"), ("lint", "SUCCESS"), ("test", "SKIPPED")),
+            suite(2, RUST, "SUCCESS", ("clippy", "SUCCESS")), suite(3, None, "NEUTRAL", ("CodeQL", "NEUTRAL"))]
+
+    def answers(*words):
+        asked.append(words)
+        if f"query={verified.NOTICES}" in words:
+            return [{"data": {"nodes": [{"id": word.removeprefix("checks[]="), "annotations": {"nodes": [
+                {"title": "", "message": "a warning"}, {"title": verified.RECORD, "message": said}]}}
+                for word in words if word.startswith("checks[]=")]}}]
+        # Each workflow on a page of its own.
+        return [{"data": {"repository": {"object": {"checkSuites": {"nodes": [each]}}}}} for each in suites] or [
+            {"data": {"repository": {"object": None}}}]
+
+    real, verified.answers = verified.answers, answers
+    for what, suites, expected in (
+            ("all is well", good, []),
+            ("nothing is known", [], [("absent", "checks.yml has not run"), ("absent", "rust.yml has not run")]),
+            ("a check has failed", [good[0], suite(2, RUST, "FAILURE", ("clippy", "FAILURE"))],
+             [("failed", "rust.yml, clippy: failure")]),
+            ("a check still runs", [good[0], suite(2, RUST, None, ("clippy", None))],
+             [("waiting", "rust.yml is queued, with 1 unfinished jobs")]),
+            ("somebody has started it by hand", [good[0], suite(2, RUST, "SUCCESS", event="workflow_dispatch")],
+             [("absent", "rust.yml has not run")]),
+            ("CodeQL has found something", [*good[:2], suite(3, None, "FAILURE", ("CodeQL", "FAILURE"))],
+             [("failed", "CodeQL: failure")])):
+        github = verified.GitHub()
+        github.with_status = lambda commits: commits
+        if (found := github.judge(COMMIT, "push", {CHECKS, RUST}, only=False)) != expected:
+            yield f"in GitHub's words, {what}: expected {expected}, found {found}"
+    if len([words for words in asked if f"query={verified.NOTICES}" in words]) != 5:
+        yield "the notices are not asked for once, and only if there can be some"
+    suites = [suite(1, CHECKS, "SUCCESS", ("lint", "SUCCESS"), more=1)]
+    try:
+        verified.GitHub().about(COMMIT)
+        yield "a workflow with more jobs than the answer has counts as complete"
+    except SystemExit:
+        pass
+    verified.answers = real
 
 
 class Repository:
@@ -681,7 +734,7 @@ def control_states():
 
 
 def controls():
-    wrong = [*control_judge(), *control_states(), *control_workflows(), *control_own_page()]
+    wrong = [*control_judge(), *control_answers(), *control_states(), *control_workflows(), *control_own_page()]
     here = verified.ROOT
     for control in (control_merges, control_page, control_readme, control_line):
         with tempfile.TemporaryDirectory() as folder:
