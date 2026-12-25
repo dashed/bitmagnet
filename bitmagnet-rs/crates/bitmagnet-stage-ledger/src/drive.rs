@@ -177,7 +177,7 @@ impl Stage {
         let says = match self.ledger.next() {
             Next::Start => "Start".to_owned(),
             Next::Close => "Close".to_owned(),
-            Next::Wait(wait) => format!("{wait:?}"),
+            Next::Wait(wait) => what_it_hears(wait),
             Next::End(ended) => format!("End{ended:?}"),
         };
         json!({
@@ -219,6 +219,21 @@ impl Stage {
             "acts_dropped": acts_dropped,
         })
     }
+}
+
+/// The name of what the loop waits for, made of what its guards ask. So a wrong guard shows too.
+fn what_it_hears(wait: Wait) -> String {
+    let hears = [
+        (wait.is_for_an_item(), "Item"),
+        (wait.is_until_due(), "Due"),
+        (wait.is_for_a_task(), "Task"),
+    ];
+    let names: Vec<_> = hears
+        .iter()
+        .filter(|(hears, _)| *hears)
+        .map(|(_, name)| *name)
+        .collect();
+    names.join("Or")
 }
 
 /// Answers `spock test`. Without it there is nothing to do here.
