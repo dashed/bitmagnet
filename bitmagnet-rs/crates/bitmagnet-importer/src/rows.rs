@@ -57,8 +57,8 @@ impl<'a> Rows<'a> {
         sqlx::query(
             "INSERT INTO torrent_sources (key, name, created_at, updated_at) \
              SELECT key, key, now(), now() \
-             FROM unnest($1::text[]) WITH ORDINALITY AS new (key, at) \
-             ORDER BY at \
+             FROM unnest($1::text[]) AS new (key) \
+             ORDER BY key \
              ON CONFLICT DO NOTHING",
         )
         .bind(Vec::from_iter(names))
@@ -183,9 +183,9 @@ impl<'a> Rows<'a> {
             "INSERT INTO torrents_torrent_sources AS old \
                (source, info_hash, import_id, published_at, created_at, updated_at) \
              SELECT source, info_hash, $1, published_at, now(), now() \
-             FROM unnest($2::text[], $3::bytea[], $4::timestamptz[]) WITH ORDINALITY \
-               AS new (source, info_hash, published_at, at) \
-             ORDER BY at \
+             FROM unnest($2::text[], $3::bytea[], $4::timestamptz[]) \
+               AS new (source, info_hash, published_at) \
+             ORDER BY source, info_hash \
              ON CONFLICT (source, info_hash) DO UPDATE SET \
                import_id = EXCLUDED.import_id, \
                published_at = EXCLUDED.published_at, \
