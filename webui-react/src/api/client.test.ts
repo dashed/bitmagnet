@@ -1,0 +1,189 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { IncompleteBackend } from "./backend";
+import { createClient } from "./client";
+import { ApiError } from "./failure";
+import { graphql } from "./graphql";
+import { json } from "./json";
+
+const HTML = "<html>404 page not found</html>";
+
+function clientOf(backend: IncompleteBackend, ...answers: [status: number, body: unknown][]) {
+  const send = vi.fn<(url: string, init: RequestInit) => Promise<Response>>(() => {
+    const [status, body] = answers.shift() ?? [500, ""];
+
+    return Promise.resolve(
+      new Response(typeof body === "string" ? body : JSON.stringify(body), { status }),
+    );
+  });
+
+  return { client: createClient(backend, "http://server", send), send };
+}
+
+const failureOf = (asking: Promise<unknown>) =>
+  asking.then(
+    () => {
+      throw new Error("There was an answer.");
+    },
+    (error: unknown) => {
+      expect(error).toBeInstanceOf(ApiError);
+      const { field, message, reason, temporary } = error as ApiError;
+
+      return { field, message, reason, temporary };
+    },
+  );
+
+describe("the client", () => {
+  it("asks both servers in their own way", async () => {
+    const go = clientOf(graphql, [200, { data: { version: "v1" } }]);
+    const rust = clientOf(json, [200, { version: "v1" }]);
+
+    expect(await go.client.ask("version", null)).toBe("v1");
+    expect(await rust.client.ask("version", null)).toBe("v1");
+
+    expect(go.send).toHaveBeenCalledExactlyOnceWith(
+      "http://server/graphql",
+      expect.objectContaining({
+        body: expect.stringContaining('"variables":{}') as string,
+        headers: { "Content-Type": "application/json" },
+        method: "POST",
+      }),
+    );
+    expect(rust.send).toHaveBeenCalledExactlyOnceWith(
+      "http://server/api/version",
+      expect.objectContaining({ body: undefined, headers: undefined, method: "GET" }),
+    );
+  });
+
+  it.each([
+    ["an error in the answer", 200, { data: null, errors: [{ message: "No." }] }, "No.", true],
+    ["a wrong request", 422, { data: null, errors: [{ message: "No." }] }, "No.", false],
+    ["a proxy", 502, "<html>", "The server answered with the status 502.", true],
+    ["no JSON", 200, "<html>", "The server answered with the status 200.", true],
+  ])("tells what Go says: %s", async (_, status, body, message, temporary) => {
+    const { client } = clientOf(graphql, [status, body]);
+
+    expect(await failureOf(client.ask("version", null))).toEqual({
+      field: undefined,
+      message,
+      reason: "refused",
+      temporary,
+    });
+    expect(client.isOutdated()).toBe(false);
+  });
+
+  it.each([
+    ["invalid_request", 400, "refused", false, "filters.size.min"],
+    ["busy", 503, "refused", true, undefined],
+    ["timed_out", 504, "timed_out", true, undefined],
+    // Not every 404 says that the server is another one.
+    ["torrents_not_found", 404, "refused", false, undefined],
+  ])("tells what Rust says: %s", async (code, status, reason, temporary, field) => {
+    const error = { code, field: field ?? null, message: "Why not.", temporary };
+    const { client } = clientOf(json, [status, { error }]);
+
+    expect(await failureOf(client.ask("version", null))).toEqual({
+      field,
+      message: "Why not.",
+      reason,
+      temporary,
+    });
+    expect(client.isOutdated()).toBe(false);
+  });
+
+  it.each([
+    ["Go is gone", graphql, 404, HTML],
+    ["Go is gone, and Rust knows no such path", graphql, 404, { error: { code: "not_found" } }],
+    ["Rust is gone", json, 404, HTML],
+    ["Rust has no such path", json, 404, { error: { code: "not_found", message: "Nothing." } }],
+  ])("says once that the page is out of date: %s", async (_, backend, status, body) => {
+    const { client } = clientOf(backend, [status, body], [status, body]);
+    const listener = vi.fn();
+    client.subscribe(listener);
+
+    expect((await failureOf(client.ask("version", null))).reason).toBe("other_server");
+    expect((await failureOf(client.ask("version", null))).temporary).toBe(false);
+    expect(client.isOutdated()).toBe(true);
+    expect(listener).toHaveBeenCalledTimes(1);
+  });
+
+  it("says so if it doesn't understand the answer, or the server can't do it", async () => {
+    const { client, send } = clientOf(json, [200, { somethingElse: 1 }]);
+
+    expect((await failureOf(client.ask("countTorrents", null))).reason).toBe("refused");
+    expect((await failureOf(client.ask("health", null))).message).toContain("health");
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it("is told by the browser that there is no server", async () => {
+    const client = createClient(graphql, "", () =>
+      Promise.reject(new TypeError("Failed to fetch")),
+    );
+
+    expect(await failureOf(client.ask("version", null))).toMatchObject({
+      reason: "unreachable",
+      temporary: true,
+    });
+  });
+});
+
+describe("a request that ends early", () => {
+  let answer: (response: Response) => void;
+  const signals: AbortSignal[] = [];
+  /** Unlike a browser, it doesn't care about the end of a request, and answers all the same. */
+  const send = vi.fn((_url: string, init: RequestInit) => {
+    signals.push(init.signal as AbortSignal);
+
+    return new Promise<Response>((resolve) => {
+      answer = resolve;
+    });
+  });
+  const client = createClient(graphql, "", send);
+  const version = () => Response.json({ data: { version: "v1" } });
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    signals.length = 0;
+    send.mockClear();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("isn't even sent if its end came first", async () => {
+    await expect(client.ask("version", null, AbortSignal.abort("gone"))).rejects.toBe("gone");
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("ends at the server too, and gives no answer any more", async () => {
+    const controller = new AbortController();
+    const asking = client.ask("version", null, controller.signal);
+    controller.abort("gone");
+    answer(version());
+
+    await expect(asking).rejects.toBe("gone");
+    expect(signals[0]?.aborted).toBe(true);
+  });
+
+  it("has a time limit, and a late answer is none", async () => {
+    const asking = failureOf(client.ask("version", null));
+    await vi.advanceTimersByTimeAsync(graphql.timeLimitMs - 1);
+    expect(signals[0]?.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(signals[0]?.aborted).toBe(true);
+    answer(version());
+
+    expect(await asking).toMatchObject({ reason: "timed_out", temporary: false });
+  });
+
+  it("leaves nothing behind once it has its answer", async () => {
+    const controller = new AbortController();
+    const asking = client.ask("version", null, controller.signal);
+    answer(version());
+
+    expect(await asking).toBe("v1");
+    expect(vi.getTimerCount()).toBe(0);
+    controller.abort();
+    expect(signals[0]?.aborted).toBe(false);
+  });
+});

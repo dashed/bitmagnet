@@ -214,6 +214,14 @@ model crawler_stages::driven_with_room_for_two                   ok in only 1 st
 model crawler_stages::busy                                       ok in only 1 states
 model crawler_stages::busy_with_room_for_two                     ok in only 1 states
 
+model webui_question::question                                ok
+model webui_question::every_question_ends                     ok
+model webui_question::bug_never_cancels                       invariant State::waits_for_one_request
+model webui_question::bug_shows_whatever_comes                invariant State::nothing_old_looks_new
+model webui_question::before_a_change_keeps_the_old_request   invariant State::nothing_old_looks_new
+model webui_question::bug_waits_forever                       property State::every_question_ends
+model webui_question::driven                                  ok in only 1 states
+
 model stage_ledger::small                                         ok
 model stage_ledger::small_one_at_a_time                           ok
 model stage_ledger::a_closed_stage_ends                           ok
@@ -1074,6 +1082,7 @@ driver user_changes::a_server_classifies  works  diverges at State::commit in co
 # Ephyra, with the JSON API beside Go's GraphQL server.
 generated search_parity  passed 500 tests
 test go_parity::both_find_the_same_torrents  ok
+test go_parity::the_web_app_has_recorded_answers_of_today  ok
 test go_parity::what_was_found_before_is_equal  ok
 
 [live-go-parity]
@@ -1206,6 +1215,7 @@ proof bitmagnet_stage_ledger.nothing_starts_after_the_end  Classical.choice, Quo
 proof bitmagnet_stage_ledger.starts_while_there_is_room    Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_ledger.the_limit_holds               propext
 
+proof StagePlaces.a_rate_limit_is_a_number_of_places                  Classical.choice, Quot.sound, propext
 proof StagePlaces.more_places_change_nothing_iff_another_is_as_tight  Classical.choice, Quot.sound, propext
 proof StagePlaces.more_places_for_the_tightest_help                   propext
 proof StagePlaces.more_places_help_only_up_to_the_second              Classical.choice, Quot.sound, propext
@@ -1213,6 +1223,10 @@ proof StagePlaces.no_run_saves_more_than_a_stage_lets_through         Classical.
 proof StagePlaces.no_split_saves_more_than_the_budget_allows          Classical.choice, Quot.sound, propext
 proof StagePlaces.places_in_proportion_are_the_best                   Classical.choice, Quot.sound, propext
 proof StagePlaces.what_the_places_let_through_is_reached              Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_places.a_larger_budget_is_never_worse           Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_places.a_rate_limit_caps_the_best_rate          Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_places.no_split_within_the_budget_is_faster     Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_places.none_as_fast_costs_less                  Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_places.places_has_an_answer_iff_there_is_one    Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_places.the_places_save_what_the_budget_allows   Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_places.the_places_stay_within_the_budget        Classical.choice, Quot.sound, propext
@@ -1271,6 +1285,9 @@ harness bitmagnet_dht::compact::proofs::up_to_8_ipv4_nodes_are_read_as_specified
 harness bitmagnet_dht::compact::proofs::up_to_8_ipv4_nodes_are_written_as_specified             2 covers
 harness bitmagnet_dht::compact::proofs::up_to_8_ipv6_nodes_are_read_as_specified                2 covers
 harness bitmagnet_dht::compact::proofs::up_to_8_ipv6_nodes_are_written_as_specified             2 covers
+
+harness bitmagnet_dht::dht_crawler_maintenance_supervisor::ends::proofs::an_end_is_good_exactly_if_a_stop_from_outside_ended_every_task  4 covers
+harness bitmagnet_dht::dht_crawler_maintenance_supervisor::ends::proofs::an_end_names_who_ended_by_itself_and_who_was_first              2 covers
 
 harness bitmagnet_dht::failed_receive::proofs::each_failure_in_a_row_waits_twice_as_long_and_the_fifth_is_the_last  3 covers
 harness bitmagnet_dht::failed_receive::proofs::the_socket_is_gone_one_and_a_half_seconds_after_the_first_failure    1 covers
@@ -1338,3 +1355,15 @@ harness bitmagnet_program::stop::proofs::the_work_can_have_a_time_of_its_own    
 harness bitmagnet_queue::backoff::proofs::every_draw_is_below_its_limit                   2 covers
 harness bitmagnet_queue::backoff::proofs::every_wait_lies_within_its_envelope             2 covers
 harness bitmagnet_queue::backoff::proofs::the_wait_is_the_formula_up_to_the_longest_wait  4 covers
+
+# In webui-react.yml.
+[drive-webui]
+
+tool spock  0.18.0
+
+driver webui_question::real_client                                  works  ok in 100 runs
+driver webui_question::bug_never_cancels_a_request                  works  diverges
+driver webui_question::before_an_old_answer_counts_after_a_change   works  diverges
+driver webui_question::bug_has_no_time_limit                        works  refused_enabled
+driver webui_question::bug_the_last_answer_wins                     works  diverges
+driver webui_question::bug_refuses_everything                       works  refused_enabled before its first step
