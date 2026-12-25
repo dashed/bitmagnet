@@ -370,13 +370,23 @@ fn expected_nodes(values: Option<&[FixtureNode]>) -> Vec<RoutingNode> {
         .collect()
 }
 
+/// Rust gives the samples in a random order.
+fn sorted(samples: Option<&[Id20]>) -> Option<Vec<Id20>> {
+    let mut samples = samples?.to_vec();
+    samples.sort_unstable();
+    Some(samples)
+}
+
+/// In the order of the addresses, because Rust takes the peers in a random one.
 fn expected_values(values: Option<&[FixtureAddr]>) -> Vec<SocketAddr> {
-    values
+    let mut values: Vec<_> = values
         .unwrap_or_default()
         .iter()
         .copied()
         .map(fixture_addr)
-        .collect()
+        .collect();
+    values.sort();
+    values
 }
 
 fn assert_transport_error(
@@ -681,7 +691,8 @@ async fn real_go_peer_scrape_and_sample_projection_matches_the_typed_client() {
                             false,
                             &fixture.id,
                         );
-                        let result = result.expect("real-Go success case succeeds in Rust");
+                        let mut result = result.expect("real-Go success case succeeds in Rust");
+                        result.values.sort();
                         assert_eq!(
                             result,
                             GetPeersResult {
@@ -818,7 +829,8 @@ async fn real_go_peer_scrape_and_sample_projection_matches_the_typed_client() {
                         false,
                         &fixture.id,
                     );
-                    let result: GetPeersScrapeResult = result.expect("successful scrape");
+                    let mut result: GetPeersScrapeResult = result.expect("successful scrape");
+                    result.values.sort();
                     assert_peer_result_projection(
                         &fixture.expected.result,
                         result.id,
@@ -879,7 +891,10 @@ async fn real_go_peer_scrape_and_sample_projection_matches_the_typed_client() {
                         false,
                         &fixture.id,
                     );
-                    let result = result.expect("real-Go sample success case succeeds in Rust");
+                    let mut result = result.expect("real-Go sample success case succeeds in Rust");
+                    let sent = &fixture.expected.result.samples;
+                    assert_eq!(sorted(result.samples.as_deref()), sorted(sent.as_deref()));
+                    result.samples.clone_from(sent);
                     assert_eq!(
                         result,
                         SampleInfoHashesResult {
