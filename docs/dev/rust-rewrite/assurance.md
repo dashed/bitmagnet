@@ -100,14 +100,14 @@ No packet ends the loop that takes every datagram, and a reply that cannot be se
 - **Programs:** `bitmagnet-dht-crawler-app`, `bitmagnet-dht-observe`
 - **Choke points:** `send_dht_reply\(` only in `bitmagnet-dht/src/dht_concurrent_supervisor.rs`; `DhtConcurrentSupervisor::new\(` only in `bitmagnet-dht/src/dht_runtime.rs`
 - **Ways around it:** A panic in the loop or in the responder ends it, on purpose.
-- **Now:** L1, L2, L3. A failed reply has no way to the end of the loop: the one function that sends replies returns nothing.
+- **Now:** L1, L2, L3. A failed reply has no way to the end of the loop: the one function that sends replies returns nothing. How long the loop waits after a failed receive, and that it ends after the fifth in a row, is proven for every number of failures.
 - **Specification:** `docs/dev/rust-rewrite/spec/dht_loop.spock`
-- **Evidence:** `model dht_loop::*`, `driver dht_loop::*`
+- **Evidence:** `model dht_loop::*`, `driver dht_loop::*`, `harness bitmagnet_dht::failed_receive::proofs::*`
 - **Controls:** in the same campaigns
 - **Bounds:** 12 queries, 12 failed receives, 2 replies and 2 refusals at a time, with a scripted socket and a paused clock. Real sockets have a few fixed cases.
-- **Missing:** A proof of the waits, and one that the responder and the decoder never panic.
+- **Missing:** A proof that the responder and the decoder never panic.
 - **Architecture:** None for the waits: `failed_receive.rs` has no clock and no error in it.
-- **Way to L5:** Kani on `wait_after` for every number of failures. The panics belong to `dht-decoder` and to the responder.
+- **Way to L5:** Kani. The waits are done. The panics belong to `dht-decoder` and to the responder.
 - **Done when:** The harness runs in CI, and a wait of nothing and a loop that never gives up are refused.
 - **Depends on:** dht-decoder
 
