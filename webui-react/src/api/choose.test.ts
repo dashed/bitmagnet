@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, type MockInstance, vi } from "vitest";
 
 import page from "../../index.html?raw";
 import { choose, chooseHere } from "./choose";
@@ -67,11 +67,15 @@ describe("the choice of the API", () => {
 });
 
 describe("the choice for this page", () => {
-  const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  let warn: MockInstance<typeof console.warn>;
+
+  // The setup for all tests restores it after each.
+  beforeEach(() => {
+    warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  });
 
   afterEach(() => {
     document.head.innerHTML = "";
-    warn.mockClear();
     vi.unstubAllGlobals();
   });
 
