@@ -106,6 +106,10 @@ fn a_node_tells_what_it_knows() {
                 ];
                 let answer = client::ask(node, "get_peers", &about[..1]).await.unwrap();
                 let answer = answer.get("r").unwrap();
+                if network::is_a_rumour(&hash) {
+                    assert!(answer.get("values").is_none());
+                    continue;
+                }
                 let Some(Value::List(peers)) = answer.get("values") else {
                     panic!("no peers");
                 };
@@ -207,11 +211,25 @@ fn a_torrent_appears_at_its_time() {
             let target = [("target", Value::bytes([5; 20]))];
             let answer = client::ask(network.first_node(), "sample_infohashes", &target).await;
             let answer = answer.unwrap().get("r").unwrap().get("samples").cloned();
-            answer.unwrap().as_bytes().unwrap().len()
+            let samples = answer
+                .unwrap()
+                .as_bytes()
+                .unwrap()
+                .as_chunks::<20>()
+                .0
+                .to_vec();
+            let (rumours, there): (Vec<_>, Vec<_>) =
+                samples.into_iter().partition(network::is_a_rumour);
+            assert_eq!(rumours.len(), 1);
+            (rumours[0], there.len())
         };
-        assert_eq!(samples().await, 0);
+        let (first, there) = samples().await;
+        assert_eq!(there, 0);
         tokio::time::sleep(Duration::from_secs(2)).await;
-        assert_eq!(samples().await, 20);
+        let (second, there) = samples().await;
+        assert_eq!(there, 1);
+        // Each answer has something new.
+        assert_ne!(first, second);
     });
 }
 
