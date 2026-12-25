@@ -2438,8 +2438,9 @@ is counted before its commit is noticed. All lives of a crawler have the same da
 - It is asked to stop. Ours must save all that peers gave it. Go gives that up.
 - It is killed while it has torrents that are not saved.
 - It is killed during a save, before the server gets the commit, and after it.
-- The database refuses connections for about a minute. Ours must lose nothing, and Go may.
-- It does so until ours has given up a batch too. Both must save what they find later.
+- The database refuses connections for about a minute. Go gives up a batch, and the test wants to see that:
+  it must be missing after Go's next save. Ours must lose nothing.
+- It does so until ours has failed three times, by its own count. It must still lose nothing.
 
 A last life goes on until every torrent of the world is saved.
 
