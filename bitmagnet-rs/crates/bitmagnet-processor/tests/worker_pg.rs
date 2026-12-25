@@ -883,7 +883,7 @@ async fn deadline_and_timeout_failures_use_go_text() {
     let worker = worker(&pool, fast_config());
     worker.run_once().await.unwrap();
     let row = job_row(&pool, &expired).await;
-    assert_eq!(row.status, "retry");
+    assert_eq!(row.status, "failed", "a deadline doesn't move");
     assert_eq!(row.retries, 0);
     assert_eq!(
         row.error.as_deref(),
