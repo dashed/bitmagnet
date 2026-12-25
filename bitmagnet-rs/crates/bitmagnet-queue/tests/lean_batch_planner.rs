@@ -14,14 +14,16 @@
 mod lean_program;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Debug;
 use std::ops::ControlFlow;
 
+use bitmagnet_campaign::prelude::Source;
+use bitmagnet_campaign::prelude::*;
+use bitmagnet_campaign::{Refusal, Seen};
 use bitmagnet_queue::{
     BatchPlan, BatchPlanError, BatchPlanner, BatchSelection, ProcessTorrentBatchParams,
     ProcessTorrentParams, ProtocolId, QueueJob, PROCESS_TORRENT, PROCESS_TORRENT_BATCH,
 };
-use ephyra::prelude::*;
-use ephyra::{Source, TestResult};
 use lean_program::{assert_agreed, config, Definition};
 use serde_json::{json, Value};
 
@@ -117,6 +119,16 @@ fn difference(at: &str, lean: &Value, rust: &Value) -> Option<String> {
             Some(format!("{at}: {than} than in Lean"))
         }
         _ => Some(format!("{at}: {rust}, and in Lean {lean}")),
+    }
+}
+
+/// The field is the reason, so the smallest case is about the field that differed first.
+fn compare(input: &dyn Debug, lean: &Value, rust: &Value) -> Result<(), Refusal> {
+    match difference("", lean, rust) {
+        None => Ok(()),
+        Some(difference) => Err(Refusal::from_message(format!(
+            "differs at {difference}\n{input:?}\n  lean: {lean:#}\n  rust: {rust:#}"
+        ))),
     }
 }
 
@@ -372,7 +384,7 @@ const KINDS_OF_CALLS: [&str; 20] = [
     "a chunk is over its size",
 ];
 
-/// What kind of step a call was, judged by its input and by what Lean answered.
+/// What kind of step a call was, judged by its input and by what can be seen of the planner.
 fn kinds_of(calls: &Calls, at: usize, before: &Value, after: &Value) -> Vec<&'static str> {
     let message = &calls.message;
     let taken = after["error"].is_null();
@@ -452,31 +464,24 @@ fn kinds_of(calls: &Calls, at: usize, before: &Value, after: &Value) -> Vec<&'st
 #[ignore = "needs BITMAGNET_LEAN_BATCH_PLANNER"]
 fn each_call_does_what_the_lean_definition_does() {
     let lean = Definition::start("BITMAGNET_LEAN_BATCH_PLANNER");
-    let report = check(
+    let report = bitmagnet_campaign::run(
         &config("batch_planner", 10_000),
         calls.with_shrink(shrink_calls),
         |input: Calls| {
             let mut before = lean.ask(&json!({ "new": input.message }));
-            let mut rust = seen_after(&input.message, &[]);
-            // Ephyra counts each time that a label is given, and this counts tests.
+            compare(&input, &before, &seen_after(&input.message, &[]))?;
             let mut kinds = BTreeSet::new();
             for (at, call) in input.calls.iter().enumerate() {
-                if before != rust {
-                    break;
-                }
                 let after = lean.ask(&call.operation());
+                compare(
+                    &input,
+                    &after,
+                    &seen_after(&input.message, &input.calls[..=at]),
+                )?;
                 kinds.extend(kinds_of(&input, at, &before, &after));
-                rust = seen_after(&input.message, &input.calls[..=at]);
                 before = after;
             }
-            kinds.into_iter().for_each(label);
-            TestResult::check(
-                before == rust,
-                format!(
-                    "differs at {}\n{input:?}\n  lean: {before:#}\n  rust: {rust:#}",
-                    difference("", &before, &rust).unwrap_or_default()
-                ),
-            )
+            Ok(Seen::from_iter(kinds))
         },
     );
     assert_agreed(&report, &KINDS_OF_CALLS);
@@ -589,9 +594,9 @@ const KINDS_OF_BATCHES: [&str; 9] = [
     "a chunk over its size",
     "a last chunk without a torrent",
     "nothing matches",
-    "it starts at a torrent",
+    "it leaves out the torrent that it starts at",
     "it leaves out the hash of zeros",
-    "a torrent comes or goes, and one stays",
+    "it names one torrent that comes or goes, and one that stays",
     "ten torrents or more",
 ];
 
@@ -599,7 +604,7 @@ const KINDS_OF_BATCHES: [&str; 9] = [
 #[ignore = "needs BITMAGNET_LEAN_BATCH_PLANNER"]
 fn a_batch_ends_as_the_lean_definition_does() {
     let lean = Definition::start("BITMAGNET_LEAN_BATCH_PLANNER");
-    let report = check(
+    let report = bitmagnet_campaign::run(
         &config("batch_runs", 10_000),
         batch.with_shrink(shrink_batch),
         |batch: Batch| {
@@ -612,49 +617,56 @@ fn a_batch_ends_as_the_lean_definition_does() {
             }}));
             let rust = run(&batch, chunks);
 
-            let start = batch.message.info_hash_greater_than;
-            let every = |hash: &ProtocolId| batch.tables.iter().all(|table| table.contains(hash));
-            let any = |wanted: &dyn Fn(&ProtocolId) -> bool| {
-                batch
-                    .tables
-                    .iter()
-                    .flatten()
-                    .any(|hash| *hash > start && wanted(hash))
+            compare(&batch, &expected, &rust)?;
+            let Some(plans) = rust["plans"].as_array() else {
+                let shown = format!("{batch:?}: {rust}");
+                return Err(Refusal::new("the batch does not end", shown));
             };
-            if let Some(plans) = expected["plans"].as_array() {
-                let size = |plan: &Value| plan["chunkSize"].as_u64().unwrap_or_default();
-                let torrents: u64 = plans.iter().map(size).sum();
-                classify(plans.len() == 1, "one chunk");
-                classify(plans.len() >= 3, "three chunks or more");
-                classify(
-                    plans
-                        .iter()
-                        .any(|plan| size(plan) > batch.message.chunk_size),
+
+            let size = |plan: &Value| plan["chunkSize"].as_u64().unwrap_or_default();
+            let torrents: u64 = plans.iter().map(size).sum();
+            let jobs = plans.iter().filter_map(|plan| plan["jobs"].as_array());
+            let named = jobs
+                .flatten()
+                .filter_map(|job| job["payload"]["infoHashes"].as_array());
+            let named: BTreeSet<ProtocolId> = named
+                .flatten()
+                .map(|hash| serde_json::from_value(hash.clone()).expect("a hash"))
+                .collect();
+            let start = batch.message.info_hash_greater_than;
+            let leaves_start_out = batch.tables[0].contains(&start) && !named.contains(&start);
+            let stays = |hash: &&ProtocolId| batch.tables.iter().all(|table| table.contains(hash));
+            let staying = named.iter().filter(stays).count();
+            let mut seen = Seen::nothing();
+            for (happened, kind) in [
+                (plans.len() == 1, "one chunk"),
+                (plans.len() >= 3, "three chunks or more"),
+                (
+                    (plans.iter()).any(|plan| size(plan) > batch.message.chunk_size),
                     "a chunk over its size",
-                );
-                classify(
+                ),
+                (
                     plans.len() > 1 && plans.last().map(size) == Some(0),
                     "a last chunk without a torrent",
-                );
-                classify(torrents == 0, "nothing matches");
-                classify(torrents >= 10, "ten torrents or more");
-            }
-            classify(batch.tables[0].contains(&start), "it starts at a torrent");
-            classify(
-                start == ProtocolId::zero() && batch.tables[0].contains(&start),
-                "it leaves out the hash of zeros",
-            );
-            classify(
-                any(&every) && any(&|hash| !every(hash)),
-                "a torrent comes or goes, and one stays",
-            );
-            TestResult::check(
-                expected == rust && expected["plans"].is_array(),
-                format!(
-                    "differs at {}\n{batch:?}\n  lean: {expected:#}\n  rust: {rust:#}",
-                    difference("", &expected, &rust).unwrap_or_default()
                 ),
-            )
+                (torrents == 0, "nothing matches"),
+                (torrents >= 10, "ten torrents or more"),
+                (
+                    leaves_start_out,
+                    "it leaves out the torrent that it starts at",
+                ),
+                (
+                    leaves_start_out && start == ProtocolId::zero(),
+                    "it leaves out the hash of zeros",
+                ),
+                (
+                    (1..named.len()).contains(&staying),
+                    "it names one torrent that comes or goes, and one that stays",
+                ),
+            ] {
+                seen.mark(happened, kind);
+            }
+            Ok(seen)
         },
     );
     assert_agreed(&report, &KINDS_OF_BATCHES);
