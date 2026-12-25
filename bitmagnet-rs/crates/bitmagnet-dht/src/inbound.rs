@@ -450,34 +450,40 @@ impl<'a> Cursor<'a> {
                     });
                 }
             }
-            b'l' => {
-                self.start_list("unknown value", depth)?;
-                while !self.end_container()? {
-                    self.skip_generic(depth + 1)?;
-                }
-            }
-            b'd' => {
-                self.start_dictionary("unknown value", depth)?;
-                let mut previous: Option<&[u8]> = None;
-                while !self.end_container()? {
-                    let (offset, key) = self.parse_bytes("unknown dictionary key")?;
-                    if previous.is_some_and(|last| last.cmp(key) != Ordering::Less) {
-                        return Err(InboundError::Syntax {
-                            kind: InboundSyntaxKind::NonCanonicalUnknownDictionary,
-                            offset,
-                        });
-                    }
-                    previous = Some(key);
-                    self.require_dictionary_value()?;
-                    self.skip_generic(depth + 1)?;
-                }
-            }
+            b'l' => self.skip_generic_list(depth)?,
+            b'd' => self.skip_generic_dictionary(depth)?,
             _ => {
                 return Err(InboundError::Syntax {
                     kind: InboundSyntaxKind::UnexpectedValueType,
                     offset: self.offset,
                 });
             }
+        }
+        Ok(())
+    }
+
+    fn skip_generic_list(&mut self, depth: usize) -> Result<(), InboundError> {
+        self.start_list("unknown value", depth)?;
+        while !self.end_container()? {
+            self.skip_generic(depth + 1)?;
+        }
+        Ok(())
+    }
+
+    fn skip_generic_dictionary(&mut self, depth: usize) -> Result<(), InboundError> {
+        self.start_dictionary("unknown value", depth)?;
+        let mut previous: Option<&[u8]> = None;
+        while !self.end_container()? {
+            let (offset, key) = self.parse_bytes("unknown dictionary key")?;
+            if previous.is_some_and(|last| last.cmp(key) != Ordering::Less) {
+                return Err(InboundError::Syntax {
+                    kind: InboundSyntaxKind::NonCanonicalUnknownDictionary,
+                    offset,
+                });
+            }
+            previous = Some(key);
+            self.require_dictionary_value()?;
+            self.skip_generic(depth + 1)?;
         }
         Ok(())
     }
@@ -506,28 +512,30 @@ impl<'a> Cursor<'a> {
                 }
                 self.offset += 1;
             }
-            b'l' | b'd' => {
-                let token = self.peek()?;
-                self.start_container(
-                    "raw BEP-44 value",
-                    if token == b'l' {
-                        InboundShapeKind::List
-                    } else {
-                        InboundShapeKind::Dictionary
-                    },
-                    token,
-                    depth,
-                )?;
-                while !self.end_container()? {
-                    self.skip_raw(depth + 1)?;
-                }
-            }
+            token @ (b'l' | b'd') => self.skip_raw_container(token, depth)?,
             _ => {
                 return Err(InboundError::Syntax {
                     kind: InboundSyntaxKind::UnexpectedValueType,
                     offset: self.offset,
                 });
             }
+        }
+        Ok(())
+    }
+
+    fn skip_raw_container(&mut self, token: u8, depth: usize) -> Result<(), InboundError> {
+        self.start_container(
+            "raw BEP-44 value",
+            if token == b'l' {
+                InboundShapeKind::List
+            } else {
+                InboundShapeKind::Dictionary
+            },
+            token,
+            depth,
+        )?;
+        while !self.end_container()? {
+            self.skip_raw(depth + 1)?;
         }
         Ok(())
     }
@@ -775,7 +783,13 @@ fn valid_generic_integer(raw: &[u8]) -> bool {
 }
 
 #[cfg(kani)]
+mod answer_proofs;
+#[cfg(kani)]
+mod message_proofs;
+#[cfg(kani)]
 mod proofs;
+#[cfg(kani)]
+mod skip_proofs;
 
 #[cfg(test)]
 mod tests {

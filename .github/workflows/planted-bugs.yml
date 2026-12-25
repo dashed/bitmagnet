@@ -1,0 +1,121 @@
+name: Planted bugs
+run-name: Planted bugs, ${{ inputs.list }}
+
+# Whether the tests notice bugs. Started by hand, for one list in docs/dev/rust-rewrite/spec/planted:
+#   gh workflow run planted-bugs.yml --ref BRANCH -f list=NAME
+# No pull request waits for it.
+on:
+  workflow_dispatch:
+    inputs:
+      list:
+        description: A file in docs/dev/rust-rewrite/spec/planted, without .toml
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+# One list at a time, so that the checks of pull requests keep most of the machines. The others wait.
+concurrency:
+  group: planted-bugs
+  queue: max
+
+env:
+  LIST: ${{ inputs.list }}
+
+jobs:
+  divide:
+    name: divide the list
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      parts: ${{ steps.divide.outputs.parts }}
+    steps:
+      - uses: actions/checkout@v4
+      # Also fails if a bug no longer fits the code.
+      - id: divide
+        run: |
+          parts="$(docs/dev/rust-rewrite/spec/planted_bugs.py parts "$LIST")"
+          echo "parts=$parts" >> "$GITHUB_OUTPUT"
+
+  plant:
+    name: plant ${{ matrix.part }}
+    needs: divide
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        part: ${{ fromJSON(needs.divide.outputs.parts) }}
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: bitmagnet
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+    env:
+      RUSTUP_TOOLCHAIN: "1.99.1"
+      # Each test gets a copy of it.
+      POSTGRES_DSN: postgres://postgres:postgres@localhost:5432/bitmagnet?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23.6"
+      - uses: ./.github/actions/postgres-without-disk
+      - name: Apply goose migrations (the Go schema is the source of truth)
+        run: |
+          go install github.com/pressly/goose/v3/cmd/goose@v3.24.1
+          "$(go env GOPATH)/bin/goose" -dir migrations postgres "$POSTGRES_DSN" up
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: ./.github/actions/protoc
+      - uses: ./.github/actions/optimised-dependencies
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bitmagnet-rs
+          # What that job of rust.yml saves on the main line. Nothing is saved here.
+          shared-key: test-pg
+          save-if: false
+      # worker_pg asks it whether the model allows each run of the worker.
+      - run: npm install --global --ignore-scripts everystate@0.4.6
+      - name: Plant the bugs, one at a time
+        env:
+          PART: ${{ matrix.part }}
+        run: docs/dev/rust-rewrite/spec/planted_bugs.py run "$LIST" "$PART" "$RUNNER_TEMP/results.json"
+      - name: Keep the results for the table
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: results-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/results.json
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 1
+
+  # A part that has not run is missing in it, and fails it.
+  table:
+    name: table
+    needs: [divide, plant]
+    if: ${{ !cancelled() && needs.divide.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: results-*
+          path: ${{ runner.temp }}/results
+      - name: Write the summary, to paste into a pull request
+        run: |
+          set -o pipefail; shopt -s nullglob
+          docs/dev/rust-rewrite/spec/planted_bugs.py table "$LIST" "$RUNNER_TEMP"/results/*/results.json \
+            | tee "$GITHUB_STEP_SUMMARY"
