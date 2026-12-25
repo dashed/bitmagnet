@@ -16,6 +16,7 @@ use ephyra::TestResult;
 use serde_json::{json, Map, Value};
 use sqlx::PgPool;
 
+use crate::database::some_of;
 use crate::{differences, reached, Differences, Sides, ALL};
 
 const JOBS: &str = "query($input: QueueJobsQueryInput!) {
@@ -79,16 +80,14 @@ struct Scenario {
 
 fn scenario(g: &mut Source) -> Scenario {
     let mut jobs: Vec<Job> = Vec::new();
-    for _ in 0..*g.pick(&[0, 1, 3, 6, 12]) {
+    for _ in 0..*g.pick(&[0, 1, 6, 12, 12]) {
         let job = job(g);
         if jobs.iter().all(|other| other.id != job.id) {
             jobs.push(job);
         }
     }
-    Scenario {
-        jobs,
-        asked: (0..4).map(|_| asked(g)).collect(),
-    }
+    let asked = (0..4).map(|_| asked(g, jobs.len())).collect();
+    Scenario { jobs, asked }
 }
 
 pub(crate) fn job(g: &mut Source) -> Job {
@@ -107,21 +106,20 @@ pub(crate) fn job(g: &mut Source) -> Job {
     }
 }
 
-fn asked(g: &mut Source) -> Asked {
-    let mut some = |values: &'static [&'static str]| {
-        let mut some = Vec::new();
-        for _ in 0..g.int(0..=2_u32) {
-            let value = *g.pick(values);
-            if !some.contains(&value) {
-                some.push(value);
-            }
-        }
-        some
+fn asked(g: &mut Source, jobs: usize) -> Asked {
+    let limit = *g.pick(&[1, 2, 3, 100]);
+    let (mut queues, mut statuses) = (Vec::new(), Vec::new());
+    let page = if g.bool() {
+        // All jobs, near their last page. By chance few requests get there.
+        let last = u32::try_from(jobs).expect("a few").div_ceil(limit).max(1);
+        *g.pick(&[1, last, last, last + 1])
+    } else {
+        (queues, statuses) = (some_of(g, QUEUES), some_of(g, STATUSES));
+        *g.pick(&[1, 1, 1, 2, 3, 10_000])
     };
-    let (queues, statuses) = (some(QUEUES), some(STATUSES));
     Asked {
-        page: *g.pick(&[1, 1, 1, 2, 3, 10_000]),
-        limit: *g.pick(&[1, 2, 3, 100]),
+        page,
+        limit,
         order: g.bool_with(0.8).then(|| {
             let by = *g.pick(&["createdAt", "ranAt", "priority"]);
             (by, g.bool())

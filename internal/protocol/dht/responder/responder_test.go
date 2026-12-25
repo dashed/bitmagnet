@@ -7,11 +7,13 @@ import (
 	"time"
 
 	"github.com/anacrolix/dht/v2/krpc"
+	"github.com/anacrolix/torrent/bencode"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol/dht"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol/dht/ktable"
 	ktable_mocks "github.com/bitmagnet-io/bitmagnet/internal/protocol/dht/ktable/mocks"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 type testResponderMocks struct {
@@ -404,4 +406,32 @@ func TestResponder_unknown_method(t *testing.T) {
 	}
 	_, err := mocks.responder.Respond(context.Background(), msg)
 	assert.Equal(t, err, ErrMethodUnknown)
+}
+
+func TestResponder_get_peers__fits_one_packet(t *testing.T) {
+	t.Parallel()
+
+	table := ktable.New(ktable.Params{NodeID: protocol.RandomNodeID()}).Table
+	hash := protocol.RandomNodeID()
+
+	for i := range byte(200) {
+		table.PutHash(hash, []ktable.HashPeer{{
+			Addr: netip.AddrPortFrom(netip.AddrFrom16([16]byte{0x20, 1, 15: i}), 6881),
+		}})
+	}
+
+	mocks := newTestResponderMocks(t)
+	mocks.responder.kTable = table
+
+	ret, err := mocks.responder.Respond(context.Background(), dht.RecvMsg{
+		From: mocks.sender.Addr.ToAddrPort(),
+		Msg:  dht.Msg{Q: dht.QGetPeers, A: &dht.MsgArgs{ID: mocks.sender.ID, InfoHash: hash}},
+	})
+	require.NoError(t, err)
+	assert.Len(t, ret.Values, 50)
+
+	// Others choose the transaction ID, and don't make it long.
+	packet, err := bencode.Marshal(dht.Msg{T: "transaction id", Y: dht.YResponse, R: &ret})
+	require.NoError(t, err)
+	assert.Less(t, len(packet), 1280)
 }
