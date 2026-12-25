@@ -35,10 +35,11 @@
 //!   put a result for the next stage in its place ([`Rest`]). The reasons are an enum of
 //!   the stage. So a hash that ends without one does not compile.
 
-use std::future::{pending, Future};
+use std::future::Future;
 use std::marker::PhantomData;
 use std::ops::Deref;
 use std::panic::resume_unwind;
+use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
