@@ -25,6 +25,7 @@ mod small;
 #[path = "../../../bitmagnet-program/tests/support/mod.rs"]
 mod support;
 
+use std::any::Any;
 use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::net::Ipv4Addr;
@@ -37,6 +38,16 @@ use crawlers::Program;
 use network::{Asks, Event, Network, Places};
 use run::{Case, Trouble, Wanted, SCALING_FACTOR};
 use tokio::runtime::Runtime;
+
+/// The words of a panic in another thread. Without them the test would only say that there was one.
+fn what_it_said(panic: Box<dyn Any + Send>) -> String {
+    match panic.downcast::<String>() {
+        Ok(said) => *said,
+        Err(panic) => (panic.downcast_ref::<&str>())
+            .map_or("no words", |said| *said)
+            .to_owned(),
+    }
+}
 
 fn runtime() -> Runtime {
     tokio::runtime::Builder::new_multi_thread()
