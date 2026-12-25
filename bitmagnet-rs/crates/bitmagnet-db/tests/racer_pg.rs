@@ -201,3 +201,38 @@ async fn a_pool_of_one_connection_has_no_second_statement() {
     assert_eq!(server.end_of_the_second(), Some(Second::NotStarted));
     assert_eq!(server.busy().await, []);
 }
+
+/// Whoever gets the connection next would have other plans, and nobody would see why.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]
+async fn a_setting_is_off_for_one_read_only() {
+    // With one connection, the next read has the same one.
+    let server = Server::start(1).await;
+    let mut seen = Vec::new();
+    for without in [
+        &["enable_seqscan", "enable_sort"][..],
+        &[],
+        &["enable_sort"],
+    ] {
+        let statement = || {
+            Statement {
+            query: sqlx::query(
+                "SELECT pg_backend_pid() AS backend, current_setting('enable_seqscan') AS seqscan, \
+                 current_setting('enable_sort') AS sort",
+            ),
+            without,
+        }
+        };
+        let until = Instant::now() + SOON;
+        let answer = server.racer.fetch_all(until, statement(), statement());
+        let (rows, snapshot) = answer.await.expect("an answer");
+        snapshot.end().await.expect("the end");
+        let row = &rows[0];
+        let settings: (String, String) = (row.get("seqscan"), row.get("sort"));
+        seen.push((row.get::<i32, _>("backend"), settings));
+    }
+    let backend = seen[0].0;
+    let settings = [("off", "off"), ("on", "on"), ("on", "off")];
+    let wanted = settings.map(|(seqscan, sort)| (backend, (seqscan.to_owned(), sort.to_owned())));
+    assert_eq!(seen, wanted, "the settings of each read");
+}
