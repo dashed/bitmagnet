@@ -37,6 +37,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | DHT crawler | [A program hears every signal, closes what it opened in order, ends within its limit whatever its work or a client does, and says that all went well only if that is true. A stop leaves each request the time that it may take](#program-end) | L1, L2, L3 | L5 | P1 |
 | DHT crawler | [A stop takes no longer than its limit, the work has its share of it, and a pod is asked for a grace period that is enough](#stop-times) | L5 | L5 | P1 |
 | DHT crawler | [A torrent is saved together with a job that will read it, or not at all, and one that can't be saved costs no other](#crawler-save) | L1, L2, L3 | L5 | P0 |
+| DHT crawler | [Metadata from a peer is put together completely and in order, or not at all, and it is compared with the hash that this peer was asked for](#metadata-exchange) | L2, L3, L4 | L5 | P1 |
 | DHT crawler | [A torrent with two info hashes is saved once, is not asked for again, and does not come back under one hash after it was blocked under the other](#torrent-two-names) | L1, L2 | L3 | P1 |
 | DHT crawler | [Metadata is taken only if it has the hash that was asked for](#crawler-metadata) | L4, L5 | L5 | P1 |
 | DHT crawler | [The ID of a node is never taken for the hash of a torrent, nor the other way round](#identities) | none | L4 | P2 |
@@ -58,7 +59,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Classification and deletion | [The hash of a deleted torrent is in the filter once the deletion is reported, whoever else writes it and whatever is killed](#blocked-stays-blocked) | L1, L2, L3 | L4 | P1 |
 | Classification and deletion | [A write to a cell of the filter changes no other cell, a cell never goes below zero, and right after an entry is added it is found](#filter-cells) | L5 | L5 | P0 |
 | Classification and deletion | [The parsers and the classifier answer as Go's do](#parsers) | none | L3 | P2 |
-| Search and storage | [A search index has every change up to its watermark, also after a power cut or once old deletions are pruned, and catches up with a backlog of any size](#index-follows) | L1 | L5 | P2 |
+| Search and storage | [A search index has every change up to its watermark, also after a power cut or once old deletions are pruned, and catches up with a backlog of any size](#index-follows) | L1, L2, L3 | L5 | P2 |
 | Search and storage | [A follower whose rounds fail always pauses, and never longer than five minutes, whatever its interval and however often it fails](#follower-wait) | L5 | L5 | P2 |
 | Search and storage | [What the manifest names is complete and on disk, whenever the power fails](#parquet-publish) | L1, L2, L3, L4 | L4 | P1 |
 | Search and storage | [Folding layers of the file search never changes an answer, and a deleted torrent never comes back](#parquet-layers) | none | L3 | P1 |
@@ -336,6 +337,26 @@ A torrent is saved together with a job that will read it, or not at all, and one
 - **Way to L5:** The answers are: saved, busy, refused, too much at once, failed for another reason, and unknown. The function says whether to try again, to halve the batch, to give up or that it is done. Aeneas translates it, and Lean proves it. **What PostgreSQL does stays at level 3**: Spock drives the real writer beside jobs that wait and run, and Ephyra compares it with Go.
 - **Done when:** Theorems for batches of every size and answers in every order: a torrent counts as saved only after an answer that says so, one whose commit was not heard is never reported as not saved, none is forgotten when a batch is halved, and it comes to an end. The writer decides nothing by itself. `INSERT INTO queue_jobs` is left in one file of the workspace.
 - **Depends on:** [#230](https://github.com/dashed/bitmagnet/issues/230), [#231](https://github.com/dashed/bitmagnet/issues/231), queue-covers-change, [#39](https://github.com/dashed/bitmagnet/issues/39)
+
+### metadata-exchange
+
+Metadata from a peer is put together completely and in order, or not at all, and it is compared with the hash that this peer was asked for.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-metadata-exchange/src/lib.rs`
+- **Programs:** `bitmagnet-dht-crawler-app`
+- **Choke points:** `\bAsked::new\(` only in `bitmagnet-dht-crawler/src/peer_wire_meta_info_requester.rs`; `\bAssembly \{` only in `bitmagnet-metadata-exchange/src/lib.rs`
+- **Ways around it:** none known
+- **Now:** L2, L3, L4. All decisions between the first bytes to a peer and the comparison are in one crate without I/O. There are theorems about its translated code, for every size, every message and every order: no panic, no more bytes than the metadata has, each piece in its place, and a peer that sends each piece once is heard. They rest on Charon and Aeneas for the translation, which nothing proves. Recorded answers of Go run through the crate too.
+- **Specification:** `docs/dev/rust-rewrite/spec/metadata_exchange.spock`, `bitmagnet-proofs/MetadataExchange/Spec.lean`
+- **Evidence:** `model metadata_exchange::*`, `driver metadata_exchange::*`, `proof bitmagnet_metadata_exchange.*`
+- **Runs too, and counts for no level:** `generated metadata_exchange`
+- **Refused:** L2: 12 in the same campaigns; L3: 2 in the same campaigns
+- **Bounds:** The theorems have none for the crate. Sockets, time limits, bencode and the length of a message are outside of it, and only driven: metadata with one to three pieces and up to six messages in the model, up to four pieces in the histories.
+- **Missing:** Level 5 is not claimed yet. Lean and the tests of the crate have refused 24 bugs that were planted in it, but only once, and CI does not plant them yet. How many peers are asked for one hash is still decided in `request_meta_info.rs`.
+- **Architecture:** The crate is new.
+- **Way to L5:** Aeneas translates the real code into Lean. Spock drives the real requester with a peer that lies, and Ephyra cuts what the peer sends anywhere.
+- **Done when:** Official Lean accepts the proofs in CI, the translation is made again and compared there, and each planted bug in the Rust code breaks a proof.
+- **Depends on:** [#228](https://github.com/dashed/bitmagnet/issues/228)
 
 ### torrent-two-names
 
@@ -749,16 +770,16 @@ A search index has every change up to its watermark, also after a power cut or o
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-search/src/writer.rs`
 - **Programs:** `bitmagnet-search`
 - **Ways around it:** none known
-- **Now:** L1. It does **not** hold today. `merge-base` prunes old deletions and does not look at how far an index is, so one that has not read them keeps those torrents and moves its watermark on (`known_limit_pruned_before_it_is_read`). As long as nothing is pruned too early, the evidence below establishes levels 2 and 3. No other model prunes, and no driver or generated history does.
+- **Now:** L1, L2, L3. PostgreSQL remembers how far old deletions were pruned, whoever does it. An index that has missed one stops, and its log asks for a new index.
 - **Specification:** `docs/dev/rust-rewrite/spec/index_follow.spock`, `docs/dev/rust-rewrite/spec/index_follow/IndexFollow.tla`
 - **Evidence:** `model index_follow::*`, `chart index_follow/*`, `driver index_follow::*`
 - **Runs too, and counts for no level:** `generated index_follow_*`, `test follow_pg::*`
-- **Refused:** L2: 14 in the same campaigns; L3: 6 in the same campaigns
-- **Bounds:** `merge-base` keeps the deletions of the last day before the cut of its base, unless `--prune-margin-secs` says otherwise. So only an index that is further behind loses any, such as one that was stopped for long or comes from an old copy. No commit is later than the lag of 30 seconds (`known_limit_a_commit_later_than_the_lag`).
-- **Missing:** A follower that notices that such deletions are gone, and refuses to go on. A design without the assumption about late commits, and a proof of the windows for every page size.
+- **Refused:** L2: 20 in the same campaigns; L3: 9 in the same campaigns
+- **Bounds:** Before migration 44, the follower can't tell whether it has missed a deletion. It goes on, and its log says so (`before_prunes_are_noticed`). No commit is later than the lag of 30 seconds (`known_limit_a_commit_later_than_the_lag`).
+- **Missing:** A design without the assumption about late commits, and a proof of the windows for every page size.
 - **Architecture:** The next window and page are chosen by a function without a database.
 - **Way to L5:** Aeneas on that function: windows leave no gap, and pages with equal times skip nothing.
-- **Done when:** `known_limit_pruned_before_it_is_read` is gone from campaigns.txt, theorems about the real function, and the limit of late commits gone or decided.
+- **Done when:** Theorems about the real function, and the limit of late commits gone or decided.
 - **Depends on:** [#213](https://github.com/dashed/bitmagnet/issues/213), [#56](https://github.com/dashed/bitmagnet/issues/56), [#101](https://github.com/dashed/bitmagnet/issues/101)
 
 ### follower-wait
@@ -892,12 +913,12 @@ A page never shows an old answer as if it were the one to its question, and neve
 - **Owner:** `webui-react/src/api/client.ts`, `webui-react/src/api/questions.ts`, `webui-react/src/api/hooks.ts`
 - **Programs:** `webui-react`
 - **Ways around it:** A page that asks by itself. ESLint refuses `fetch`, React Query and the generated types outside `src/api`, and `src/api/bypass.test.ts` tries each of these. Someone could still switch the rule off for a line.
-- **Now:** L1, L2, L3. One client asks for all pages, over GraphQL or JSON. It gives up what nobody waits for, has the time limit, and asks again after a change.
+- **Now:** L1, L2, L3. One client asks for all pages, over GraphQL or JSON. It gives up what nobody waits for, has the time limit, and asks again after a change, however that has ended. If the answer to a change is lost, it says that nobody knows.
 - **Specification:** `docs/dev/rust-rewrite/spec/webui_question.spock`
 - **Evidence:** `model webui_question::*`, `driver webui_question::*`
-- **Refused:** L2: 4 in the same campaigns; L3: 4 in the same campaigns
-- **Bounds:** One page, 3 questions and 5 requests in the model. 100 histories of 40 steps for the real client, with its GraphQL side. What an answer says is not in here.
-- **Missing:** Two pages with the same question at once. A change that ends in an error, although the server has made it.
+- **Refused:** L2: 6 in the same campaigns; L3: 6 in the same campaigns
+- **Bounds:** One page, 3 questions, 4 requests and one change at a time in the model. 100 histories of 40 steps for the real client, with its GraphQL side. What an answer says is not in here.
+- **Missing:** Two pages with the same question at once. A change that the server makes only after the app has given up on it and asked again: the page says that this can be, but doesn't show it.
 - **Architecture:** None.
 - **Way to L3:** None beyond this.
 - **Done when:** It holds now, for one page.

@@ -1029,6 +1029,7 @@ dependencies = [
  "bitmagnet-common",
  "bitmagnet-db",
  "bitmagnet-dht",
+ "bitmagnet-metadata-exchange",
  "bitmagnet-metainfo",
  "bitmagnet-model",
  "bitmagnet-queue",
@@ -1197,6 +1198,10 @@ dependencies = [
  "sqlx",
  "tokio",
 ]
+
+[[package]]
+name = "bitmagnet-metadata-exchange"
+version = "0.1.0"
 
 [[package]]
 name = "bitmagnet-metainfo"
