@@ -5,13 +5,13 @@ a crate of `bitmagnet-rs` into Lean, and official Lean checks what is proven abo
 [`bitmagnet-lean`](../bitmagnet-lean) it is different: there the definitions are written by hand, and tests
 compare them with the code. `BatchPlan` uses one of those definitions as its specification.
 
-| Crate                         | Promise                                                                                                       | Folder                                                                     |
-| ----------------------------- | ------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
-| `bitmagnet-batch-plan`        | Each torrent of a batch is planned once, a chunk is bounded, and a batch ends                                 | [`BatchPlan`](BatchPlan) ([below](#the-batch-planner))                     |
-| `bitmagnet-metadata-exchange` | Metadata from a peer is the pieces that it sent, in order, for the torrent that it was asked for              | [`MetadataExchange`](MetadataExchange) ([below](#metadata-from-a-peer))    |
-| `bitmagnet-routing-tree`      | The tree is the set of the IDs that were admitted and not dropped, and answers like that set                  | [`RoutingTree`](RoutingTree) ([below](#the-routing-tree))                  |
-| `bitmagnet-stage-ledger`      | The books of a crawler stage show what became of each item and each result                                    | [`StageLedger`](StageLedger) ([below](#the-books-of-a-crawler-stage))      |
-| `bitmagnet-stage-places`      | The places of the crawler's stages stay within a budget, and waste no more of it than one place in each costs | [`StagePlaces`](StagePlaces) ([below](#the-places-of-the-crawlers-stages)) |
+| Crate                         | Promise                                                                                          | Folder                                                                     |
+| ----------------------------- | ------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------- |
+| `bitmagnet-batch-plan`        | Each torrent of a batch is planned once, a chunk is bounded, and a batch ends                    | [`BatchPlan`](BatchPlan) ([below](#the-batch-planner))                     |
+| `bitmagnet-metadata-exchange` | Metadata from a peer is the pieces that it sent, in order, for the torrent that it was asked for | [`MetadataExchange`](MetadataExchange) ([below](#metadata-from-a-peer))    |
+| `bitmagnet-routing-tree`      | The tree is the set of the IDs that were admitted and not dropped, and answers like that set     | [`RoutingTree`](RoutingTree) ([below](#the-routing-tree))                  |
+| `bitmagnet-stage-ledger`      | The books of a crawler stage show what became of each item and each result                       | [`StageLedger`](StageLedger) ([below](#the-books-of-a-crawler-stage))      |
+| `bitmagnet-stage-places`      | The places of the crawler's stages stay within a budget, and no split of it is faster            | [`StagePlaces`](StagePlaces) ([below](#the-places-of-the-crawlers-stages)) |
 
 Each folder has the same files:
 
@@ -301,25 +301,37 @@ driver of `stage_ledger.spock` goes through `new`, with the limits 1 and 2. `cra
 
 The crawler asks nodes for hashes, looks up peers, and fetches metadata. Each of these stages has a fixed number of
 places, and a piece of work holds one until it is done. How many should each have? `places` in the crate answers
-that for any number of stages, from two numbers for each: what a place costs, in bytes or whatever the budget is in,
-and for how long one saved torrent holds places there (`held`). That is the average time of a piece of work, times
-the number of pieces that a saved torrent takes. Only the product matters.
+that for any number of stages, from three numbers for each: what a place costs, in bytes or whatever the budget is in,
+for how long one saved torrent holds places there (`held`), and the most places that it can use, if a rate limit sets
+one (`most`). `held` is the average time of a piece of work, times the number of pieces that a saved torrent takes. Only
+the product matters.
 
 `Spec.lean` knows no rates. A run is a list of pieces of work for each stage, each with its first tick and its
 length, and there are never more of them at work than the stage has places. The bounds below follow from counting them.
-Only the theorems of the third promise are about the translated code. The others are about any places, whoever chose
-them.
+Promises 3 to 6 are about the translated code. The others are about any places, whoever chose them.
 
-| Promise                                                                                                                                                                                          | Theorems                                                                                                                            |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------- |
-| 1. No run saves more than its tightest stage lets through, `places / held`. And that much can be reached.                                                                                        | `no_run_saves_more_than_a_stage_lets_through`, `what_the_places_let_through_is_reached`                                             |
-| 2. No split saves more than the budget allows. Places in proportion to `held` get there.                                                                                                         | `no_split_saves_more_than_the_budget_allows`, `places_in_proportion_are_the_best`                                                   |
-| 3. `places`, in whole numbers: it stays within the budget, each stage has a place, and the split wastes no more than one place in each stage costs. There is an answer whenever one is possible. | `the_places_stay_within_the_budget`, `the_places_save_what_the_budget_allows`, `places_has_an_answer_iff_there_is_one`              |
-| 4. More places for a stage change nothing, exactly if another one is at least as tight. For the only tightest stage they help in full up to the second tightest, and no further.                 | `more_places_change_nothing_iff_another_is_as_tight`, `more_places_for_the_tightest_help`, `more_places_help_only_up_to_the_second` |
+| Promise                                                                                                                                                                          | Theorems                                                                                                                            |
+| -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| 1. No run saves more than its tightest stage lets through, `places / held`. And that much can be reached.                                                                        | `no_run_saves_more_than_a_stage_lets_through`, `what_the_places_let_through_is_reached`                                             |
+| 2. No split saves more than the budget allows. Places in proportion to `held` get there.                                                                                         | `no_split_saves_more_than_the_budget_allows`, `places_in_proportion_are_the_best`                                                   |
+| 3. `places` stays within the budget, gives each stage a place, and none more than its limit. There is an answer exactly if one is possible.                                      | `the_places_stay_within_the_budget`, `places_has_an_answer_iff_there_is_one`                                                        |
+| 4. **Its split is the best in whole places.** No other one that there is to choose is faster, and none that is as fast costs less.                                               | `no_split_within_the_budget_is_faster`, `none_as_fast_costs_less`                                                                   |
+| 5. A larger budget is never worse, and whole numbers cost no more than one place in each stage.                                                                                  | `a_larger_budget_is_never_worse`, `the_places_save_what_the_budget_allows`                                                          |
+| 6. With rate limits, the best rate is the lower one of the best rate without them and of what each limit lets through.                                                           | `a_rate_limit_caps_the_best_rate`                                                                                                   |
+| 7. A rate limit is as good as a number of places: `starts` in each period, times the periods that a piece of work takes.                                                         | `a_rate_limit_is_a_number_of_places`                                                                                                |
+| 8. More places for a stage change nothing, exactly if another one is at least as tight. For the only tightest stage they help in full up to the second tightest, and no further. | `more_places_change_nothing_iff_another_is_as_tight`, `more_places_for_the_tightest_help`, `more_places_help_only_up_to_the_second` |
+
+That a call of `places` ends, without a panic and without an overflow, is part of each theorem about it, for every
+budget up to 2<sup>64</sup> − 1 and all numbers of 32 bits.
+
+**How it finds the split.** A split is as fast as its tightest stage, and that one has a whole number of places. So the
+best rate is `n / held` for some stage and some whole `n`. For each stage, `places` halves the range of `n` until it has
+the last one whose rate fits into the budget, and then takes the fastest of these rates. `needs_is_best` in
+`Proof/Best.lean` says that this is enough. Rates are compared as fractions, so nothing is rounded on the way.
 
 **Rounding down is not enough.** With a budget of 3, places that cost 1 and 2, and `held` 4 and 1, the second stage
-would get no place, and with one place for it the two would cost 4. So `places` gives each stage one first, and
-divides the rest.
+would get no place. An earlier version gave each stage one place first, and divided the rest in proportion, rounded
+down. For 7 places and `held` 1 : 2 : 4 that made 1, 2 and 3. The best is 1, 2 and 4.
 
 **What this doesn't say:**
 
@@ -333,11 +345,11 @@ divides the rest.
   budget first and adds them to the answer, so the theorems are about the others. Their number depends on the answer
   too, and no theorem says how.
 - **That the budget is a limit**, unless `cost` is the most that a place can take, and not the average.
-- **Anything about other limits**, such as a rate of queries, bandwidth or the database. A stage that may start `L`
-  pieces of work a second, and needs `r` of them for a saved torrent, saves at most `L / r` a second. If that is less
-  than its places let through, more places change nothing in any stage. No theorem here says so.
+- **Anything about bandwidth or the database.** Promise 7 needs the longest time that a piece of work takes. With an
+  average, `most` is an estimate as well.
 - **That the crawler reaches it.** The run that does so has steady work of equal length, and nothing goes wrong.
 
-**In the crawler**, `stage_places.rs` divides `DHT_CRAWLER_PLACES`. Each place costs 1 there, and `held` is 1 : 2 : 4,
-which is how Go divides its places. Nobody has measured it, so for the crawler promise 3 only says that the split stays
-within the budget and gives each stage a place. Numbers for single stages are possible only without a budget.
+**In the crawler**, `stage_places.rs` divides `DHT_CRAWLER_PLACES`. Each place costs 1 there, no stage has a `most`, and
+`held` is 1 : 2 : 4, which is how Go divides its places. Nobody has measured it. So for the crawler this is the best
+split for Go's proportions, and no theorem says that it is a good one. Numbers for single stages are possible only
+without a budget.
