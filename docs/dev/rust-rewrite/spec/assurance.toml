@@ -661,6 +661,24 @@ accept = "The harness runs in CI, and an overflow planted in the code is refused
 priority = "P2"
 target = 5
 
+[[guarantee]]
+id = "job-settlement"
+part = "Queue"
+promise = "A claimed job runs unless it is late or can't be counted. What its handler says decides how it ends, and each new try leaves one less"
+owner = ["bitmagnet-rs/crates/bitmagnet-queue/src/settlement.rs"]
+programs = ["bitmagnet-processor"]
+levels = [5]
+state = "Proven for every row, every answer and every draw. `claim.rs` writes what comes out, and makes no settlement of its own."
+evidence = ["harness bitmagnet_queue::settlement::proofs::*"]
+controls = "11 bugs planted in the Rust code, one at a time, in CI: `kani_controls.py bitmagnet-queue`"
+bounds = "None for the row, the answer and the draw. What PostgreSQL does with the settlement is outside, and so is the clock that says whether the deadline has passed. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself)."
+missing = "Nothing for level 5. Go decides the same in code of its own, which only the drivers check."
+change = "Done: one function without I/O decides, and `claim.rs` writes what it says."
+technique = "Kani, for every value."
+accept = "The harnesses run in CI, and each planted bug is refused."
+priority = "P0"
+target = 5
+
 # ---- Classification and deletion ----
 
 [[guarantee]]
