@@ -1047,6 +1047,7 @@ dependencies = [
  "bitmagnet-blocking",
  "bitmagnet-campaign",
  "bitmagnet-commit-trace",
+ "bitmagnet-common",
  "bitmagnet-db",
  "bitmagnet-dht",
  "bitmagnet-metadata-exchange",
