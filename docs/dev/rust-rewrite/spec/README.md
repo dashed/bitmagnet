@@ -85,12 +85,22 @@ warning that shows it.
 
 `campaigns.py drivers` runs as many `test` blocks at once as there are processors. So a driver needs a
 database of its own, and should wait for what it has to see, not for a time. If it does depend on a
-limit of less than 30 seconds, name it in `REAL_TIME` in `campaigns.py`, with the reason: of those,
-three at most run at once. Before the first driver it builds what their scripts build with
-`cargo test ... --no-run`, because a compiler takes all processors. A script that calls cargo in
-another way fails the job. A driver refuses a step that would change nothing: otherwise a run can be
-long and still go nowhere. In CI, a job leaves out the drivers that the list gives to another job. Each
-section of the list has to be of a job that compares it, or every verdict fails.
+limit of less than 30 seconds, name it in `REAL_TIME` in `campaigns.py`, with the reason. Of those that
+keep a processor busy, three at most run at once.
+
+The line of a driver also says how it spends its time, as in `driver SPEC::TEST  works  END`. One that
+`waits` uses less than half a processor, for example because its program polls once a second. Two of
+those run beside the others, and more when no others are left. The limit of three doesn't count them,
+also if `REAL_TIME` names them: they take little from the others. They can still get a processor late
+themselves, but in four runs of the job on GitHub none missed its limit. A line that says neither fails
+the job at its start. If you aren't sure, write `works`: a driver that works among those that wait takes
+time from all others, and the opposite only costs a place.
+
+Before the first driver, `campaigns.py drivers` builds what their scripts build with `cargo test ...
+--no-run`, because a compiler takes all processors. A script that calls cargo in another way fails the
+job. A driver refuses a step that would change nothing: otherwise a run can be long and still go
+nowhere. In CI, a job leaves out the drivers that the list gives to another job. Each section of the
+list has to be of a job that compares it, or every verdict fails.
 
 ```sh
 docs/dev/rust-rewrite/spec/campaigns.py models    # the same check for one kind; also charts, traces, drivers
