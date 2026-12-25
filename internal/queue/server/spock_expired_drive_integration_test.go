@@ -49,7 +49,7 @@ func (d *expiredDrive) step(action string, args []json.RawMessage) error {
 	}
 
 	switch action {
-	case "enqueue":
+	case stepEnqueue:
 		if err := d.torrentArrives(job); err != nil {
 			return err
 		}
