@@ -35,7 +35,7 @@ func TestNoRoomIsAResultOfItsOwn(t *testing.T) {
 		})
 
 		_, err := c.doRequestMetaInfo(context.Background(), protocol.ID{}, numberedPeers(len(test.answers)))
-		assert.Equal(t, test.result == "found", err == nil, name)
+		assert.Equal(t, test.answers[len(test.answers)-1] == nil, err == nil, name)
 		assert.Equal(t, len(test.answers), asked, name)
 
 		// Only the result that has been counted is there.

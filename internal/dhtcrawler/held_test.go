@@ -43,6 +43,10 @@ type noBlocking struct {
 
 func (noBlocking) Block(context.Context, []protocol.ID, bool) error { return nil }
 
+func (noBlocking) Filter(_ context.Context, hashes []protocol.ID) ([]protocol.ID, error) {
+	return hashes, nil
+}
+
 func TestBannedTorrentHoldsNothing(t *testing.T) {
 	t.Parallel()
 

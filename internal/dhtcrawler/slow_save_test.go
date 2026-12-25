@@ -59,6 +59,7 @@ func TestSlowSavesThatFail(t *testing.T) {
 
 	c, _ := replyCrawler(replies{})
 	c.dao = dao.Use(db)
+	c.blockingManager = noBlocking{}
 	c.logger = zap.NewNop().Sugar()
 	c.persistTorrents = newPersistTorrents(budget)
 	c.persistedTotal = prometheus.NewCounterVec(prometheus.CounterOpts{Name: "persisted"}, []string{"entity"})

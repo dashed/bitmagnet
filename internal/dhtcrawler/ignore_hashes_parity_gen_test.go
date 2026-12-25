@@ -333,7 +333,15 @@ func assertCrawlerIgnoreHashesSourceShapes(t *testing.T, moduleDir string) {
 func (i *ignoreHashes) testAndAdd(id protocol.ID) bool {
 	i.mutex.Lock()
 	defer i.mutex.Unlock()
-	return i.bloom.TestAndAdd(id[:])
+
+	known := i.bloom.TestAndAdd(id[:])
+
+	if _, again := i.again[id]; again {
+		delete(i.again, id)
+		return false
+	}
+
+	return known
 }`)
 	crawlerFindNodeWorkerAssertBody(t, crawlerSet, method, wantSet, want, "ignoreHashes.testAndAdd")
 
@@ -345,6 +353,7 @@ func (i *ignoreHashes) testAndAdd(id protocol.ID) bool {
 		"type ignoreHashes struct {",
 		"mutex sync.Mutex",
 		"bloom *boom.StableBloomFilter",
+		"again map[protocol.ID]struct{}",
 	} {
 		if !strings.Contains(string(contents), required) {
 			t.Fatalf("crawler ignoreHashes source missing %q", required)

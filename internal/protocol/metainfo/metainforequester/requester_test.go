@@ -45,7 +45,9 @@ func requestWithin(
 	t.Helper()
 
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
-	require.NoError(t, err)
+	if err != nil {
+		return Response{}, err
+	}
 
 	done := make(chan struct{})
 

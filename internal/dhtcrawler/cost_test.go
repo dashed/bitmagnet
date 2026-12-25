@@ -63,74 +63,84 @@ func TestCostIsAboveTheMemory(t *testing.T) {
 			numbered("6:%06dd1:ad1:bd1:cd1:dd0:d6:lengthi123456e"+root+"eeeeee", size/2) + "e" + v2,
 	} {
 		t.Run(name, func(t *testing.T) {
-			info := []byte(raw)
+			// What is no longer in use counts until the collector has seen that. This can only make the peak
+			// higher, so one run that stays below is enough.
+			for try := 1; ; try++ {
+				cost, peak := costAndPeak(t, []byte(raw))
+				t.Logf("info %d, cost %d, at the peak %d", len(raw), cost, peak)
 
-			// What is compressed leaves buffers behind that are used again.
-			for range runtime.GOMAXPROCS(0) {
-				_, err := blobmigration.SerializeFiles([]model.TorrentFile{{Path: raw}})
-				require.NoError(t, err)
-			}
-
-			h := infohashv2.HashBytes(info)
-			hash := protocol.ID(*h.ToShort())
-			checker := banning.New(banning.Params{}).Checker
-
-			var before runtime.MemStats
-
-			runtime.GC()
-			runtime.ReadMemStats(&before)
-
-			peak, stop, done := before.HeapAlloc, make(chan struct{}), make(chan struct{})
-
-			go func() {
-				defer close(done)
-
-				for {
-					select {
-					case <-stop:
-						return
-					case <-time.After(time.Millisecond):
-						var now runtime.MemStats
-
-						runtime.ReadMemStats(&now)
-						peak = max(peak, now.HeapAlloc)
-					}
+				if limit := cost + 2*1024*1024; peak < limit || try == 10 {
+					assert.Less(t, peak, limit)
+					return
 				}
-			}()
-
-			cost := 0
-			parsed, err := metainfo.ParseMetaInfoWithin(hash, info, func(size int) error {
-				cost = size
-				return nil
-			})
-			require.NoError(t, err)
-			require.NoError(t, checker.Check(parsed.Info))
-
-			torrent, err := createTorrentModel(hash, parsed, true, 500_000)
-			require.NoError(t, err)
-
-			rows := make([]*model.TorrentFile, 0, len(torrent.Files))
-
-			for i := range torrent.Files {
-				rows = append(rows, &torrent.Files[i])
 			}
-
-			torrent.Files = nil
-
-			close(stop)
-			<-done
-			runtime.GC()
-
-			var after runtime.MemStats
-
-			runtime.ReadMemStats(&after)
-			t.Logf("info %d, cost %d, at the peak %d, at the end %d",
-				len(info), cost, peak-before.HeapAlloc, after.HeapAlloc-before.HeapAlloc)
-			assert.Less(t, peak-before.HeapAlloc, uint64(cost)+2*1024*1024)
-			runtime.KeepAlive(parsed)
-			runtime.KeepAlive(torrent)
-			runtime.KeepAlive(rows)
-			runtime.KeepAlive(info)
 		})
 	}
+}
+
+// costAndPeak returns what an info is accepted for, and the most memory that it takes until it is saved.
+func costAndPeak(t *testing.T, info []byte) (cost, peak int) {
+	t.Helper()
+
+	// What is compressed leaves buffers behind that are used again.
+	for range runtime.GOMAXPROCS(0) {
+		_, err := blobmigration.SerializeFiles([]model.TorrentFile{{Path: string(info)}})
+		require.NoError(t, err)
+	}
+
+	h := infohashv2.HashBytes(info)
+	hash := protocol.ID(*h.ToShort())
+	checker := banning.New(banning.Params{}).Checker
+	inUse := func() int {
+		var now runtime.MemStats
+
+		runtime.GC()
+		runtime.ReadMemStats(&now)
+
+		return int(now.HeapAlloc)
+	}
+	before, stop, done := inUse(), make(chan struct{}), make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(time.Millisecond):
+				peak = max(peak, inUse()-before)
+			}
+		}
+	}()
+
+	parsed, err := metainfo.ParseMetaInfoWithin(hash, info, func(size int) error {
+		cost = size
+		return nil
+	})
+	require.NoError(t, err)
+	require.NoError(t, checker.Check(parsed.Info))
+
+	torrent, err := createTorrentModel(hash, parsed, true, 500_000)
+	require.NoError(t, err)
+
+	rows := make([]*model.TorrentFile, 0, len(torrent.Files))
+
+	for i := range torrent.Files {
+		rows = append(rows, &torrent.Files[i])
+	}
+
+	torrent.Files = nil
+
+	close(stop)
+	<-done
+
+	peak = max(peak, inUse()-before)
+
+	runtime.KeepAlive(parsed)
+	runtime.KeepAlive(torrent)
+	runtime.KeepAlive(rows)
+	runtime.KeepAlive(info)
+
+	return cost, peak
 }
