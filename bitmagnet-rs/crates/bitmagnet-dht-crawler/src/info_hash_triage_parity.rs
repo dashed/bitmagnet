@@ -29,7 +29,7 @@ const FIXTURE_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../testdata/parity/dht/dht_crawler_info_hash_triage.jsonl"
 ));
-const FIXTURE_SHA256: &str = "f2d51a3f4f3e2ba95979978501cff2d1bd6d3ee343b4a7d5083c20bd25e5fd20";
+const FIXTURE_SHA256: &str = "327a804d2ed78911e1a5976cc0d244a128a581c7ccf661cc47e418f099869a80";
 const FIXTURE_IDS: [&str; 7] = [
     "production_source_factory_and_lifecycle_contract",
     "dedup_filter_lookup_and_decision_matrix",
@@ -111,7 +111,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 15] = [
     (
         "internal/blocking/manager.go",
         include_bytes!("../../../../internal/blocking/manager.go"),
-        "6b50693c8b6934d419639a5663967f2e9e4fd9b4b63ae593e3b384e21c2ae934",
+        "b8c884eb05b4e847f66dca73500623e63f06ae7f74be8c7b76d4b3bfeb988a73",
     ),
     (
         "internal/concurrency/batching_channel.go",

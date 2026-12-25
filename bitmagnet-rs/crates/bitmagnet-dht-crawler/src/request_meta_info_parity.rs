@@ -33,7 +33,7 @@ const FIXTURE_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../testdata/parity/dht/dht_crawler_request_meta_info.jsonl"
 ));
-const FIXTURE_SHA256: &str = "498820b1be9085a1879970b72b2f71bcf5fa9aedec9d3729a9395c846bbde26a";
+const FIXTURE_SHA256: &str = "e7aeaf1505e74d9826f064f94f75c900e1927fcbb72ee99e2de9ed44a54ba637";
 
 const HYBRID_TORRENT: &[u8] = include_bytes!(
     "../../../../internal/protocol/metainfo/testdata/bittorrent-v2-hybrid-test.torrent"
@@ -214,7 +214,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 16] = [
     (
         "internal/blocking/manager.go",
         include_bytes!("../../../../internal/blocking/manager.go"),
-        "6b50693c8b6934d419639a5663967f2e9e4fd9b4b63ae593e3b384e21c2ae934",
+        "b8c884eb05b4e847f66dca73500623e63f06ae7f74be8c7b76d4b3bfeb988a73",
     ),
     (
         "internal/concurrency/batching_channel.go",
@@ -302,17 +302,17 @@ const PREREQUISITE_FIXTURES: [(&str, &[u8], &str); 4] = [
     (
         "testdata/parity/dht/dht_crawler_get_peers.jsonl",
         include_bytes!("../../../../testdata/parity/dht/dht_crawler_get_peers.jsonl"),
-        "963b4831ad285b927d7104239cd464f8ec74a7f138773f90ec48c4ccf6fc5d74",
+        "7644316bcb7543624ed7ded83ecd2b67f364b246913aedc3c0a50c321e7f1ebb",
     ),
     (
         "testdata/parity/dht/dht_crawler_info_hash_triage.jsonl",
         include_bytes!("../../../../testdata/parity/dht/dht_crawler_info_hash_triage.jsonl"),
-        "f2d51a3f4f3e2ba95979978501cff2d1bd6d3ee343b4a7d5083c20bd25e5fd20",
+        "327a804d2ed78911e1a5976cc0d244a128a581c7ccf661cc47e418f099869a80",
     ),
     (
         "testdata/parity/dht/dht_info_hash_block_filter.jsonl",
         include_bytes!("../../../../testdata/parity/dht/dht_info_hash_block_filter.jsonl"),
-        "51168fc9a9958dced4e5b0593334c67486cdc2ec241e8ad9581f3b0512071109",
+        "49aba799ad843667105f3a1494f0e80989a8228e0e61d9b273c7981e53ff45bf",
     ),
 ];
 

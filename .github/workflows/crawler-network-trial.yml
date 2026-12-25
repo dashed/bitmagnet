@@ -37,6 +37,15 @@ jobs:
           if go test -tags integration -count=1 -timeout 60s -run AFlushWithoutAConnection ./internal/blocking > out 2>&1; then exit 1; fi
           grep -m1 'test timed out' out
           git checkout internal
+      - name: Without the 30 seconds, the lock of a lost commit has to stay
+        if: ${{ !cancelled() }}
+        run: |
+          sed -i "s/idle_in_transaction_session_timeout = '30s'/idle_in_transaction_session_timeout = '0'/" internal/blocking/manager.go
+          git diff --exit-code && exit 1
+          if go test -tags integration -count=1 -timeout 200s -run LostCommit ./internal/blocking > out 2>&1; then exit 1; fi
+          grep -E -- '^\s*--- (FAIL|PASS)|Error:|deadline' out
+          grep -q -- '--- FAIL: TestTheNextFlushWorksAfterALostCommit' out
+          git checkout internal
       - uses: golangci/golangci-lint-action@v8
         if: ${{ !cancelled() }}
         with:
