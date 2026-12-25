@@ -7,8 +7,10 @@ use bitmagnet_dht::Id20;
 pub(super) use bitmagnet_metadata_exchange::PIECE_SIZE as DHT_PEER_WIRE_METADATA_PIECE_SIZE;
 use bitmagnet_metadata_exchange::{Asked, Assembly, Greeted};
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::time::Instant;
 
 use super::DhtPeerWireMetaInfoRequesterError as Error;
+use crate::budget::Share;
 
 pub(in super::super) const ADVERTISED_EXTENSION_BITS: [u8; 8] = [0, 0, 0, 0, 0, 0x10, 0, 0x01];
 
@@ -75,11 +77,14 @@ pub(in super::super) async fn read_all_pieces<S>(
     stream: &mut S,
     peer: SocketAddrV4,
     metadata_size: usize,
+    share: &mut Share,
+    until: Instant,
 ) -> Result<Vec<u8>, Error>
 where
     S: AsyncRead + Unpin,
 {
-    let complete = super::read_pieces(stream, peer, assembly(metadata_size)?).await?;
+    let assembly = assembly(metadata_size)?;
+    let complete = super::read_pieces(stream, peer, assembly, share, until).await?;
     Ok(complete.join().bytes().to_vec())
 }
 

@@ -20,7 +20,7 @@ type Flaw =
     | PassesOverARejection
     | TakesAPieceTwice
     | TakesAnyLength
-    // It counts the bytes, and so a short last piece can't come before the others. The Go crawler does that.
+    // It counts the bytes, and so a short last piece can't come before the others.
     | TakesTheShortPieceOnlyLast
     // A piece gets the place of the one that is missing first.
     | WritesAtTheNextPlace

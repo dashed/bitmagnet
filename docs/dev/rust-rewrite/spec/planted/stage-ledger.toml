@@ -12,9 +12,10 @@ name = "one batch more than there are places goes to work"
 file = "crates/bitmagnet-stage-ledger/src/lib.rs"
 edits = [
   { old = "!self.is_closed && self.counts.free > 0", new = "!self.is_closed" },
-  { old = "self.counts.free -= 1;", new = "self.counts.free = self.counts.free.saturating_sub(1);" },
+  { old = "self.counts.free -= 1;", new = "if self.counts.free > 0 {\n            self.counts.free -= 1;\n        }" },
 ]
 caught_by = [
+  { proof = "has_room_spec", loses = ["every_history", "nothing_starts_after_the_end", "has_room_is_true", "starts_while_there_is_room"] },
   { program = "ledger", driver = "real_ledger", ends = "diverges", at = "start" },
   { program = "ledger", driver = "real_ledger_one_at_a_time", ends = "diverges", at = "start" },
 ]
@@ -26,6 +27,7 @@ edits = [
   { old = "self.counts.free += 1;", new = "" },
 ]
 caught_by = [
+  { proof = "end_spec", loses = ["every_history", "nothing_starts_after_the_end"] },
   { program = "ledger", driver = "real_ledger", ends = "diverges", at = "end" },
 ]
 
@@ -45,6 +47,7 @@ edits = [
 """ },
 ]
 caught_by = [
+  { proof = "end_spec", loses = ["every_history", "nothing_starts_after_the_end"] },
   { program = "ledger", driver = "real_ledger", ends = "diverges", at = "end" },
 ]
 
@@ -58,6 +61,7 @@ edits = [
 """, new = "" },
 ]
 caught_by = [
+  { proof = "hold_back_spec", loses = ["every_history", "nothing_starts_after_the_end"] },
   { program = "ledger", driver = "real_ledger", ends = "diverges", at = "hold_back" },
 ]
 
@@ -75,6 +79,7 @@ edits = [
 """, new = "" },
 ]
 caught_by = [
+  { proof = "take_spec", loses = ["every_history", "nothing_starts_after_the_end"] },
   { program = "ledger", driver = "real_ledger", ends = "diverges", at = "take" },
 ]
 
@@ -85,6 +90,7 @@ edits = [
   { old = "!self.is_closed && self.counts.free > 0", new = "self.counts.free > 0" },
 ]
 caught_by = [
+  { proof = "has_room_spec", loses = ["every_history", "nothing_starts_after_the_end", "has_room_is_true", "starts_while_there_is_room"] },
   { program = "ledger", driver = "real_ledger", ends = "diverges", at = "start" },
 ]
 
@@ -95,6 +101,7 @@ edits = [
   { old = "self.counts.dropped += self.counts.filling;", new = "" },
 ]
 caught_by = [
+  { proof = "close_spec", loses = ["every_history", "nothing_starts_after_the_end"] },
   { program = "ledger", driver = "real_ledger", ends = "diverges", at = "close" },
 ]
 
@@ -107,6 +114,7 @@ edits = [
   { old = "Ending::Dropped => self.counts.dropped += entry.items,", new = "Ending::Dropped => {}" },
 ]
 caught_by = [
+  { proof = "end_spec", loses = ["every_history", "nothing_starts_after_the_end"] },
   { program = "ledger", driver = "real_ledger", ends = "diverges", at = "end" },
 ]
 
@@ -117,6 +125,7 @@ edits = [
   { old = "_ if entry.acts => {", new = "_ if entry.acts && entry.items == 0 => {" },
 ]
 caught_by = [
+  { proof = "end_spec", loses = ["every_history", "nothing_starts_after_the_end"] },
   { program = "ledger", driver = "real_ledger", ends = "diverges", at = "end" },
 ]
 
@@ -128,9 +137,10 @@ edits = [
         if items > entry.items {
             return false;
         }
-""", new = "        let items = items.min(entry.items);\n" },
+""", new = "        let items = if items > entry.items { entry.items } else { items };\n" },
 ]
 caught_by = [
+  { proof = "done_spec", loses = ["every_history", "nothing_starts_after_the_end"] },
   { program = "ledger", driver = "real_ledger", ends = "diverges", at = "done" },
 ]
 
@@ -141,6 +151,7 @@ edits = [
   { old = "entry.items -= items;", new = "" },
 ]
 caught_by = [
+  { proof = "done_spec", loses = ["every_history", "nothing_starts_after_the_end"] },
   { program = "ledger", driver = "real_ledger", ends = "diverges", at = "done" },
 ]
 
@@ -153,6 +164,7 @@ edits = [
   { old = "self.counts.results_dropped += entry.waiting;", new = "" },
 ]
 caught_by = [
+  { proof = "end_spec", loses = ["every_history", "nothing_starts_after_the_end"] },
   { program = "ledger", driver = "real_ledger", ends = "diverges", at = "end" },
 ]
 
@@ -172,6 +184,7 @@ edits = [
 """ },
 ]
 caught_by = [
+  { proof = "hand_on_spec", loses = ["every_history", "nothing_starts_after_the_end"] },
   { program = "ledger", driver = "real_ledger", ends = "diverges", at = "hand_on" },
 ]
 
@@ -182,5 +195,6 @@ edits = [
   { old = "HandedOn::Taken => self.counts.handed_on += 1,", new = "HandedOn::Taken => self.counts.handed_on += 2," },
 ]
 caught_by = [
+  { proof = "hand_on_spec", loses = ["every_history", "nothing_starts_after_the_end"] },
   { program = "ledger", driver = "real_ledger", ends = "diverges", at = "hand_on" },
 ]
