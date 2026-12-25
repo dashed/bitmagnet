@@ -18,6 +18,8 @@
 //! Every reply is read back from the database. The driver keeps no copy of the
 //! model's state; it counts only the kills and the failures it caused.
 
+#[path = "../../bitmagnet-queue/tests/consume/mod.rs"]
+mod consume;
 mod drive;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -31,6 +33,7 @@ use bitmagnet_queue::{
     JobVerdict, ProcessTorrentAdmission, ProcessTorrentBatchParams, QueueJobOptions, QueuePgError,
     QueueStore, PROCESS_TORRENT, PROCESS_TORRENT_BATCH,
 };
+use consume::consume_process_torrent;
 use drive::{Database, Drive};
 use serde_json::{json, Value};
 use sqlx::postgres::PgPoolOptions;
@@ -553,9 +556,7 @@ impl Worker {
         let store = self.store.clone();
         Ok(tokio::spawn(async move {
             let admission = ProcessTorrentAdmission::Sole;
-            store
-                .consume_admitted_process_torrent_with(admission, &[], |job| handler(job.payload))
-                .await
+            consume_process_torrent(&store, admission, &[], |job| handler(job.payload)).await
         }))
     }
 
