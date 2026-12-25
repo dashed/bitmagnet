@@ -393,7 +393,7 @@ async fn compare(sides: &Sides, it: &Scenario) -> Result<Differences> {
     for asked in &it.asked {
         compare_jobs(sides, asked, &moments, &mut found).await?;
         compare_torrents(sides, asked, &moments, &mut found).await?;
-        classify(true, format!("buckets of a {}", asked.bucket));
+        classify(true, format!("buckets of one {}", asked.bucket));
     }
     Ok(found)
 }
@@ -415,9 +415,9 @@ const AT_LEAST: &[(&str, u64)] = &[
     ("new torrents", 100),
     ("torrents that were there before", 100),
     ("a torrent that came back after exactly an hour", 10),
-    ("buckets of a minute", 100),
-    ("buckets of a hour", 100),
-    ("buckets of a day", 100),
+    ("buckets of one minute", 100),
+    ("buckets of one hour", 100),
+    ("buckets of one day", 100),
 ];
 
 #[test]

@@ -34,7 +34,7 @@ const FIXTURE_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../testdata/parity/dht/dht_crawler_request_meta_info.jsonl"
 ));
-const FIXTURE_SHA256: &str = "0d445ec74c4761f698e1887fb3ef748f42c13540b4bc4f819e6a7b3703a6f36d";
+const FIXTURE_SHA256: &str = "7f5c919d9c6f74e289893bba573b13def5b7b1ccad6a84da6b2d017a71e40b84";
 
 const HYBRID_TORRENT: &[u8] = include_bytes!(
     "../../../../internal/protocol/metainfo/testdata/bittorrent-v2-hybrid-test.torrent"
@@ -215,7 +215,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 16] = [
     (
         "internal/blocking/manager.go",
         include_bytes!("../../../../internal/blocking/manager.go"),
-        "5c703293f368e05578bf87e64fce151a487eab0734285fb7ee803c4fcd16088a",
+        "b8c884eb05b4e847f66dca73500623e63f06ae7f74be8c7b76d4b3bfeb988a73",
     ),
     (
         "internal/concurrency/batching_channel.go",
@@ -303,17 +303,17 @@ const PREREQUISITE_FIXTURES: [(&str, &[u8], &str); 4] = [
     (
         "testdata/parity/dht/dht_crawler_get_peers.jsonl",
         include_bytes!("../../../../testdata/parity/dht/dht_crawler_get_peers.jsonl"),
-        "f907c79a122ce445a154bbe137c1a2d03d8682b7e5d42e0b731eb0eed551d083",
+        "742ac43be446d14665028737df2fc7f9a84c2a3e364f87843ef57df0cc2c6ad7",
     ),
     (
         "testdata/parity/dht/dht_crawler_info_hash_triage.jsonl",
         include_bytes!("../../../../testdata/parity/dht/dht_crawler_info_hash_triage.jsonl"),
-        "b9c53bdf0ed13a48b33bf09b526d236d83854d002bac72beb6c4c5195d0dedd9",
+        "2a1ab4df1f25a027defae9dbc570c93806bf004c524be5d022dc5f086bc4df03",
     ),
     (
         "testdata/parity/dht/dht_info_hash_block_filter.jsonl",
         include_bytes!("../../../../testdata/parity/dht/dht_info_hash_block_filter.jsonl"),
-        "9c9fe0ccae23fbfec3602d4701f7472fbf8383687d09b95140401a2a6024e3f2",
+        "49aba799ad843667105f3a1494f0e80989a8228e0e61d9b273c7981e53ff45bf",
     ),
 ];
 
@@ -1532,7 +1532,7 @@ async fn exact_default_triple_ban_blocks_original_hash_false_and_ignores_error()
         .iter()
         .map(|hash| BlockCall {
             hashes: vec![encode_hex(hash.as_bytes())],
-            // Go keeps the hash for a later flush. Ours is durable at once.
+            // Go keeps the hash for a later flush. Ours is committed at once.
             flush: false,
         })
         .collect::<Vec<_>>();

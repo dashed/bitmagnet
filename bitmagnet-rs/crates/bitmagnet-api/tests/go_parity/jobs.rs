@@ -11,13 +11,13 @@
 use std::ops::ControlFlow;
 
 use anyhow::{ensure, Context as _, Result};
-use ephyra::prelude::*;
-use ephyra::TestResult;
+use bitmagnet_campaign::prelude::*;
+use bitmagnet_campaign::{assert_seen, run, Refusal, Seen};
 use serde_json::{json, Map, Value};
 use sqlx::PgPool;
 
 use crate::database::some_of;
-use crate::{differences, reached, Differences, Sides, ALL};
+use crate::{differences, Differences, Sides, ALL};
 
 const JOBS: &str = "query($input: QueueJobsQueryInput!) {
   queue { jobs(input: $input) {
@@ -240,18 +240,18 @@ fn counts(facet: &Value) -> Result<Value> {
     Ok(Value::Object(values.collect::<Result<_>>()?))
 }
 
-async fn compare(sides: &Sides, it: &Scenario) -> Result<Differences> {
+async fn compare(sides: &Sides, it: &Scenario) -> Result<(Differences, Seen)> {
     sqlx::raw_sql("DELETE FROM queue_jobs")
         .execute(&sides.pool)
         .await?;
     for job in &it.jobs {
         job.write(&sides.pool, AS_ALL_JOBS).await?;
     }
-    let mut found = Differences::new();
+    let (mut found, mut seen) = (Differences::new(), Seen::nothing());
     for asked in &it.asked {
-        compare_one(sides, &it.jobs, asked, &mut found).await?;
+        compare_one(sides, &it.jobs, asked, &mut found, &mut seen).await?;
     }
-    Ok(found)
+    Ok((found, seen))
 }
 
 async fn compare_one(
@@ -259,6 +259,7 @@ async fn compare_one(
     jobs: &[Job],
     asked: &Asked,
     found: &mut Differences,
+    seen: &mut Seen,
 ) -> Result<()> {
     let (status, rust) = sides
         .servers()
@@ -333,30 +334,30 @@ async fn compare_one(
         let (one, other) = (two[0].0.rank(by), two[1].0.rank(by));
         (one.0, one.1, one.2) == (other.0, other.1, other.2)
     });
-    classify(total == 0, "no job matches");
-    classify(!answered.is_empty(), "jobs on the page");
-    classify(level, "jobs that are level");
-    classify(same_moment, "jobs that only their id tells apart");
-    classify(rust["hasNextPage"] == true, "another page of jobs");
-    classify(
+    seen.count(total == 0, "no job matches");
+    seen.count(!answered.is_empty(), "jobs on the page");
+    seen.count(level, "jobs that are level");
+    seen.count(same_moment, "jobs that only their id tells apart");
+    seen.count(rust["hasNextPage"] == true, "another page of jobs");
+    seen.count(
         asked.page > 1 && !answered.is_empty() && rust["hasNextPage"] == false,
         "the last page of several",
     );
-    classify(
+    seen.count(
         total > 0 && answered.is_empty(),
         "a page after the last job",
     );
-    classify(
+    seen.count(
         answered.iter().any(|job| job["ranAt"].is_null()),
         "a job that has not run",
     );
-    classify(
+    seen.count(
         queues
             .as_object()
             .is_some_and(|all| all.values().any(|count| *count == 0)),
         "a queue that is asked for and has no job",
     );
-    classify(true, format!("jobs by {by}"));
+    seen.count(true, format!("jobs by {by}"));
     Ok(())
 }
 
@@ -388,18 +389,14 @@ fn both_list_the_same_jobs() {
         .seed(20_261_225)
         .tests(DATABASES)
         .no_regressions();
-    let report = check(&config, scenario.with_shrink(shrink), |it: Scenario| {
+    let report = run(&config, scenario.with_shrink(shrink), |it: Scenario| {
         let found = sides.runtime.block_on(compare(&sides, &it));
-        let found = found.expect("both servers answer");
-        if found.is_empty() {
-            return TestResult::Pass;
-        }
-        let text = found.iter().map(|(part, both)| format!("{part}: {both}"));
-        TestResult::fail(text.collect::<String>())
+        let (found, seen) = found.expect("both servers answer");
+        let found = found.into_iter();
+        Refusal::of(found.map(|(part, both)| Refusal::new(format!("{part}:"), both)))?;
+        Ok(seen)
     });
-    println!("{report}");
-    report.assert_passed();
-    reached(&report, AT_LEAST);
+    assert_seen(&report, AT_LEAST.iter().copied());
 }
 
 /// Nobody writes such a job. If somebody ever does, the list is needed most.
