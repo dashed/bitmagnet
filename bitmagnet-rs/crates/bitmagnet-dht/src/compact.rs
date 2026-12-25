@@ -357,6 +357,44 @@ mod tests {
     }
 
     #[test]
+    fn each_entry_of_a_long_list_has_its_own_place() {
+        let ids = (0..40).map(|number| Id20([number; 20]));
+        let nodes = |ip: fn(u8) -> IpAddr| {
+            let nodes = ids.clone().zip(0..40).map(|(id, number)| CompactNode {
+                id,
+                addr: CompactAddr {
+                    ip: ip(number),
+                    port: 0x0100 + u16::from(number),
+                },
+            });
+            nodes.collect::<Vec<_>>()
+        };
+        let ipv4 = nodes(|number| Ipv4Addr::new(192, 0, 2, number).into());
+        let ipv6 =
+            nodes(|number| Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, number.into()).into());
+        let ids = ids.collect::<Vec<_>>();
+
+        for count in [9, 20, 40] {
+            let mut bytes = [Vec::new(), Vec::new(), Vec::new()];
+            for number in 0..count as u8 {
+                for list in &mut bytes {
+                    list.extend([number; 20]);
+                }
+                bytes[0].extend([192, 0, 2, number, 1, number]);
+                bytes[1].extend([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+                bytes[1].extend([number, 1, number]);
+            }
+
+            for (list, nodes, ipv6) in [(&bytes[0], &ipv4, false), (&bytes[1], &ipv6, true)] {
+                assert_eq!(encode_nodes(&nodes[..count], ipv6).as_ref(), Ok(list));
+                assert_eq!(decode_nodes(list, ipv6).unwrap(), nodes[..count]);
+            }
+            assert_eq!(encode_samples(&ids[..count]), bytes[2]);
+            assert_eq!(decode_samples(&bytes[2]).unwrap(), ids[..count]);
+        }
+    }
+
+    #[test]
     fn node_lists_reject_mixed_address_families() {
         let node = CompactNode {
             id: Id20::ZERO,
