@@ -1,0 +1,251 @@
+// Who may use how many places, while a stage of the crawler gets more and another one fewer.
+//
+// This is a design: no program does it, and no code is checked against it. stage_tuner/ has it together
+// with what decides about a change, which is stage_tuner.spock alone.
+//
+// A stage's ledger keeps its limit, MOST, which never changes: what is proven about it holds for a
+// fixed one. Below that is `allowed`. Lowering it takes nothing from a work that runs. The stage starts
+// no other one until enough of them have ended.
+
+// Each of these breaks the design on purpose.
+type Flaw =
+// A place counts as given back when its stage is told, and not when its work ends.
+    | GivesTwice
+    // A stage starts a work after it has looked, without looking again.
+    | ChecksThenStarts
+    | CutsWork
+    | RaisesInAStop
+
+const FLAWS: Set<Flaw>;
+
+type Stage;
+
+// What a place of each stage costs.
+const COST: Map<Stage, Int>;
+const BUDGET: Int;
+// The limit of a stage's ledger. It never changes.
+const MOST: Int;
+
+struct Places {
+    // How many works a stage has, and how many it may have. A stage that has more starts none.
+    taken: Map<Stage, Int>,
+    allowed: Map<Stage, Int>,
+    // What all stages have or may take, in the unit of the budget.
+    promised: Int,
+    is_stopped: Bool,
+    // Only with the flaw ChecksThenStarts.
+    looked: Map<Stage, Bool>,
+    // How many works have ended.
+    #ended: Int,
+}
+
+impl Places {
+    // Nobody has a place. The first split is handed out like any other.
+    action init() -> Places {
+        Self {
+            taken: {s -> 0 for s: Stage},
+            allowed: {s -> 0 for s: Stage},
+            promised: 0,
+            is_stopped: false,
+            looked: {s -> false for s: Stage},
+            #ended: 0,
+        }
+    }
+
+    // One place less for a stage. If a work has it, the budget gets it back when that work ends.
+    action lower(self, s: Stage) -> Places {
+        require !self.is_stopped && self.allowed[s] > 0;
+        let is_free = self.taken[s] < self.allowed[s];
+        let cuts = !is_free && CutsWork in FLAWS;
+        Self {
+            ..self,
+            allowed: self.allowed.update(s, self.allowed[s] - 1),
+            taken: if cuts { self.taken.update(s, self.taken[s] - 1) } else { self.taken },
+            promised:
+                self.promised - if is_free || cuts || GivesTwice in FLAWS { COST[s] } else { 0 },
+        }
+    }
+
+    // One place more, if the budget has it. A stage that still has more works than it may gets one of
+    // its own places back, and that costs nothing.
+    action raise(self, s: Stage) -> Places {
+        require !self.is_stopped || RaisesInAStop in FLAWS;
+        require self.allowed[s] < MOST;
+        let costs = if self.taken[s] > self.allowed[s] { 0 } else { COST[s] };
+        require self.promised + costs <= BUDGET;
+        Self {
+            ..self,
+            allowed: self.allowed.update(s, self.allowed[s] + 1),
+            promised: self.promised + costs,
+        }
+    }
+
+    action start(self, s: Stage) -> Places {
+        require !(ChecksThenStarts in FLAWS) && self.taken[s] < self.allowed[s];
+        Self {
+            ..self,
+            taken: self.taken.update(s, self.taken[s] + 1),
+        }
+    }
+
+    action look(self, s: Stage) -> Places {
+        require ChecksThenStarts in FLAWS && !self.looked[s] && self.taken[s] < self.allowed[s];
+        Self {
+            ..self,
+            looked: self.looked.update(s, true),
+        }
+    }
+
+    action start_later(self, s: Stage) -> Places {
+        require self.looked[s] && self.taken[s] < MOST;
+        Self {
+            ..self,
+            looked: self.looked.update(s, false),
+            taken: self.taken.update(s, self.taken[s] + 1),
+        }
+    }
+
+    action end(self, s: Stage) -> Places {
+        require self.taken[s] > 0;
+        let was_too_many = self.taken[s] > self.allowed[s] && !(GivesTwice in FLAWS);
+        Self {
+            ..self,
+            taken: self.taken.update(s, self.taken[s] - 1),
+            promised: self.promised - if was_too_many { COST[s] } else { 0 },
+            #ended: self.#ended + 1,
+        }
+    }
+
+    action stop(self) -> Places {
+        require !self.is_stopped;
+        Self {
+            ..self,
+            is_stopped: true,
+        }
+    }
+
+    action next(self) -> Places {
+        any {
+            self.stop(),
+            any s: Stage {
+                self.lower(s),
+                self.raise(s),
+                self.start(s),
+                self.look(s),
+                self.start_later(s),
+                self.end(s),
+            },
+        }
+    }
+
+    fn the_budget_holds(self) -> Bool {
+        cost_of(self.taken, {s for s: Stage}) <= BUDGET
+    }
+
+    // A place goes to somebody else only after its work has ended.
+    fn no_place_is_promised_twice(self) -> Bool {
+        self.promised <= BUDGET
+        && self.promised == cost_of(
+            {s -> larger(self.taken[s], self.allowed[s]) for s: Stage},
+            {s for s: Stage}
+        )
+    }
+
+    fn no_work_is_cut(self, next: Places) -> Bool {
+        (
+            exists s: Stage {
+                next.taken[s] < self.taken[s]
+            }
+        )
+        ==> next.#ended == self.#ended + 1
+    }
+
+    fn a_stop_changes_nothing(self, next: Places) -> Bool {
+        self.is_stopped ==> next.is_stopped && next.allowed == self.allowed
+    }
+
+    // Whoever adds up what the stages have reads one after the other. That is safe, since only `raise`
+    // makes it more.
+    fn only_a_raise_makes_it_more(self, next: Places) -> Bool {
+        all s: Stage {
+            larger(next.taken[s], next.allowed[s]) > larger(self.taken[s], self.allowed[s])
+            ==> next.allowed[s] == self.allowed[s] + 1
+        }
+    }
+
+    fn without_history(self) -> (Map<Stage, Int>, Map<Stage, Int>, Int, Bool, Map<Stage, Bool>) {
+        (self.taken, self.allowed, self.promised, self.is_stopped, self.looked)
+    }
+}
+
+fn larger(a: Int, b: Int) -> Int {
+    if a > b { a } else { b }
+}
+
+fn cost_of(places: Map<Stage, Int>, stages: Set<Stage>) -> Int {
+    if stages == {} {
+        0
+    } else {
+        let s = choose s in stages {
+            true
+        };
+        COST[s] * places[s] + cost_of(places, stages - {s})
+    }
+}
+
+model places {
+    type Stage = {A, B};
+    const COST = {s -> if s == A { 1 } else { 2 } for s: Stage};
+    const BUDGET = 6;
+    const MOST = 4;
+    const FLAWS = {};
+    init = Places::init;
+    next = Places::next;
+    invariants = [
+        Places::the_budget_holds,
+        Places::no_place_is_promised_twice,
+    ];
+    step_properties = [
+        Places::no_work_is_cut,
+        Places::a_stop_changes_nothing,
+        Places::only_a_raise_makes_it_more,
+    ];
+    view = Places::without_history;
+    deadlock = false;
+}
+
+model places_of_three_stages {
+    ..places;
+    type Stage = {A, B, C};
+    const BUDGET = 7;
+    const MOST = 3;
+}
+
+model bug_gives_a_place_twice {
+    ..places;
+    const FLAWS = {GivesTwice};
+    expect = invariant(Places::no_place_is_promised_twice);
+}
+
+model bug_checks_then_starts {
+    ..places;
+    const FLAWS = {ChecksThenStarts};
+    invariants = [Places::the_budget_holds];
+    step_properties = [
+        Places::no_work_is_cut,
+        Places::a_stop_changes_nothing,
+    ];
+    expect = invariant(Places::the_budget_holds);
+}
+
+model bug_cuts_work {
+    ..places;
+    const FLAWS = {CutsWork};
+    expect = step_property(Places::no_work_is_cut);
+}
+
+model bug_raises_in_a_stop {
+    ..places;
+    const FLAWS = {RaisesInAStop};
+    expect = step_property(Places::a_stop_changes_nothing);
+}
