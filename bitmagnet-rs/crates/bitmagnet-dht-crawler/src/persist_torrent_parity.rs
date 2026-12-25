@@ -1426,7 +1426,7 @@ fn row_metadata_execution_flags_and_optional_key_presence_are_exact() {
     let model_optional_keys = [
         ("v1_single_default", false, false),
         ("exactly_n_files", false, true),
-        ("n_plus_one_files", false, true),
+        ("n_plus_one_files", false, false),
         ("pure_v2_top_level_single", true, false),
         ("pinned_hybrid_discovered_by_v1", true, false),
     ];
