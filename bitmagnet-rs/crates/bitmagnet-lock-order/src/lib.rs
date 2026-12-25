@@ -28,8 +28,10 @@ pub enum Lock {
     Claim,
     /// The names of sources, `torrent_sources`.
     SourceNames,
-    /// `torrents`. Whoever writes anything that hangs on a torrent holds the torrent first. So whoever
-    /// has it alone never waits for its files, tags or contents, and those have no place here.
+    /// `torrents`. Whoever writes anything that hangs on a torrent locks the torrent first, at least
+    /// `FOR NO KEY UPDATE`, which only one can have. The foreign key by itself takes `FOR KEY SHARE`,
+    /// and several can have that at once. So whoever has the torrent alone never waits for its files,
+    /// tags or contents, and those have no place here.
     Torrents,
     /// `torrent_hints`, which others can write that only share the torrent.
     Hints,

@@ -8,6 +8,10 @@ cargo = "-p bitmagnet-lock-order --lib"
 cargo = "-p bitmagnet-db --test bounded_pg"
 databases = { BITMAGNET_POSTGRES_DSN = "bitmagnet_bounded_test" }
 
+[programs.worker_pg]
+cargo = "-p bitmagnet-processor --test worker_pg"
+databases = { BITMAGNET_PROCESSOR_TEST_DATABASE_URL = "bitmagnet_processor_writer_load_test" }
+
 [programs.persist]
 cargo = "-p bitmagnet-processor --test persist_pg"
 databases = { BITMAGNET_PROCESSOR_TEST_DATABASE_URL = "bitmagnet_processor_writer_load_test" }
@@ -103,4 +107,26 @@ edits = [
 ]
 caught_by = [
   { program = "persist", test = "no_film_comes_after_the_first_collection", message = "deadlock detected" },
+]
+
+# A crawler writes the sources of many torrents in one transaction, in an order of its own.
+
+[[bugs]]
+name = "a deletion takes the sources in the order of its cascade"
+file = "crates/bitmagnet-blocking/src/versions.rs"
+edits = [
+  { old = "ORDER BY info_hash, source FOR UPDATE SKIP LOCKED", new = "ORDER BY info_hash, source" },
+]
+caught_by = [
+  { program = "worker_pg", test = "deletes::a_deletion_and_a_scrape_never_wait_for_each_other", message = "is no victim: " },
+]
+
+[[bugs]]
+name = "a deletion waits for the sources, sorted"
+file = "crates/bitmagnet-blocking/src/versions.rs"
+edits = [
+  { old = "ORDER BY info_hash, source FOR UPDATE SKIP LOCKED", new = "ORDER BY info_hash, source FOR UPDATE" },
+]
+caught_by = [
+  { program = "worker_pg", test = "deletes::a_deletion_and_a_scrape_never_wait_for_each_other", message = "is no victim: " },
 ]

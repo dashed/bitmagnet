@@ -284,7 +284,7 @@ impl OpenTransaction<'_> {
         sqlx::raw_sql("SAVEPOINT part")
             .execute(&mut *self.0)
             .await?;
-        Ok(Savepoint(self.0))
+        Ok(Savepoint(OpenTransaction(self.0)))
     }
 }
 
@@ -293,7 +293,7 @@ impl OpenTransaction<'_> {
 /// If it is dropped, it stays a part of the transaction, which can go on only if nothing failed.
 #[must_use = "a part is kept or taken back"]
 #[derive(Debug)]
-pub struct Savepoint<'c>(&'c mut PgConnection);
+pub struct Savepoint<'c>(OpenTransaction<'c>);
 
 impl Savepoint<'_> {
     /// Keeps the part. It is written if the transaction is committed.
@@ -302,7 +302,7 @@ impl Savepoint<'_> {
     ///
     /// What PostgreSQL reports.
     pub async fn commit(self) -> Result<(), sqlx::Error> {
-        let done = sqlx::raw_sql("RELEASE SAVEPOINT part").execute(self.0);
+        let done = sqlx::raw_sql("RELEASE SAVEPOINT part").execute(self.0 .0);
         done.await.map(drop)
     }
 
@@ -313,21 +313,22 @@ impl Savepoint<'_> {
     /// What PostgreSQL reports.
     pub async fn rollback(self) -> Result<(), sqlx::Error> {
         let done = sqlx::raw_sql("ROLLBACK TO SAVEPOINT part; RELEASE SAVEPOINT part");
-        done.execute(self.0).await.map(drop)
+        done.execute(self.0 .0).await.map(drop)
     }
 }
 
-impl Deref for Savepoint<'_> {
-    type Target = PgConnection;
+/// So a part can have parts of its own.
+impl<'c> Deref for Savepoint<'c> {
+    type Target = OpenTransaction<'c>;
 
-    fn deref(&self) -> &PgConnection {
-        self.0
+    fn deref(&self) -> &OpenTransaction<'c> {
+        &self.0
     }
 }
 
-impl DerefMut for Savepoint<'_> {
-    fn deref_mut(&mut self) -> &mut PgConnection {
-        self.0
+impl<'c> DerefMut for Savepoint<'c> {
+    fn deref_mut(&mut self) -> &mut OpenTransaction<'c> {
+        &mut self.0
     }
 }
 

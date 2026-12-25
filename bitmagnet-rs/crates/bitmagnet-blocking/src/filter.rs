@@ -71,8 +71,8 @@ pub enum BlockStep {
     /// Beginning or committing the transaction.
     Transaction,
     /// Locking the torrents and deleting them, with the audit trigger. To lock them
-    /// takes `UPDATE` on at least one column of `torrents`, `torrent_hints` and
-    /// `torrent_contents`.
+    /// takes `UPDATE` on at least one column of `torrents`, `torrent_hints`,
+    /// `torrent_contents` and `torrents_torrent_sources`.
     DeleteTorrents,
     /// Locking, reading or writing the filter: its `bloom_filters` row and its large
     /// object.
