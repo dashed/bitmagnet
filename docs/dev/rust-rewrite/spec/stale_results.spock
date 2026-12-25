@@ -696,6 +696,58 @@ impl State {
         }
     }
 
+    // One history: as above, and the torrent that failed fails in the second run too. Then it must get
+    // a job of its own.
+    action next_to_a_second_failure(self) -> State {
+        any {
+            {
+                require self.asked == 0;
+                self.import({t for t: Torrent}, Show)
+            },
+            self.reads(First),
+            any t: Torrent {
+                {
+                    require self.rows[t] == {};
+                    self.compares(First, {t})
+                }
+            },
+            {
+                require self.failures == 2;
+                self.compares(First, {})
+            },
+            self.commits(First),
+            self.crashes_before_it_ends(First),
+            {
+                require self.crashes == 1;
+                self.ends(First)
+            },
+        }
+    }
+
+    // One history: one of two torrents is written after the worker has read them. The other one is
+    // saved, and the first gets a new job.
+    action next_to_a_change_beside_a_good_one(self) -> State {
+        any {
+            {
+                require self.asked == 0;
+                self.import({t for t: Torrent}, Show)
+            },
+            self.reads(First),
+            any t: Torrent {
+                {
+                    require First in self.claimed.keys();
+                    self.touch(t)
+                }
+            },
+            {
+                require self.touches == 1;
+                self.compares(First, {})
+            },
+            self.commits(First),
+            self.ends(First),
+        }
+    }
+
     // No rule: a model breaks it to show that it gets there. One torrent of the only job is saved,
     // the other has failed, and the worker was stopped before it ended the job.
     fn is_never_stopped_beside_a_failure(self) -> Bool {
@@ -803,6 +855,16 @@ model only_stopped_beside_a_failure {
     next = State::next_to_a_stop_beside_a_failure;
 }
 
+model fails_twice {
+    ..only_stopped_beside_a_failure;
+    next = State::next_to_a_second_failure;
+}
+
+model a_change_beside_a_good_one {
+    ..stale_results;
+    next = State::next_to_a_change_beside_a_good_one;
+}
+
 model a_slow_run {
     ..stale_results;
     const SOURCES = 0;
@@ -907,7 +969,7 @@ model ignores_hints_when_it_saves {
 }
 
 model bug_puts_all_back {
-    ..stale_results;
+    ..a_change_beside_a_good_one;
     const MISTAKE = PutsAllBack;
     expect = invariant(State::no_needless_rerun);
 }
@@ -932,7 +994,7 @@ model bug_drops_the_failed {
 
 // The same worker, which can only end the job after it was stopped once.
 model bug_drops_the_failed_after_a_stop {
-    ..only_stopped_beside_a_failure;
+    ..fails_twice;
     const MISTAKE = DropsTheFailed;
     expect = invariant(State::the_rows_are_current);
 }
@@ -959,6 +1021,13 @@ model bug_refused_beside_a_running_job {
     ..beside_a_running_job;
     const INSERT = Refused;
     expect = invariant(State::the_rows_are_current);
+}
+
+// For the test below. Without rules, so that only the real worker can refuse it.
+model never_compares {
+    ..a_change_beside_a_good_one;
+    const MISTAKE = NeverCompares;
+    invariants = [];
 }
 
 // drive-two-rust-workers.sh takes the steps with two real workers, which stop at each `Step`.
@@ -1010,11 +1079,25 @@ test a_job_beside_a_running_one {
     seeds = 3;
 }
 
+// Chance seldom finds what these two do. There is only one way through each of them, so one run is
+// enough.
+test a_torrent_that_fails_twice {
+    ..two_rust_workers;
+    model = fails_twice;
+    seeds = 1;
+}
+
+test a_changed_torrent_beside_a_good_one {
+    ..two_rust_workers;
+    model = a_change_beside_a_good_one;
+    seeds = 1;
+}
+
 // The real workers must not fit the broken models, or the steps above would not tell them from the
 // right one.
 test compares {
-    ..two_rust_workers;
-    model = bug_never_compares;
+    ..a_changed_torrent_beside_a_good_one;
+    model = never_compares;
     expect = diverges;
 }
 
@@ -1025,13 +1108,13 @@ test is_not_refused_in_silence {
 }
 
 test puts_back_only_what_changed {
-    ..two_rust_workers;
+    ..a_changed_torrent_beside_a_good_one;
     model = bug_puts_all_back;
     expect = diverges;
 }
 
 test queues_what_failed {
-    ..a_worker_that_is_stopped_beside_a_failure;
+    ..a_torrent_that_fails_twice;
     model = bug_drops_the_failed_after_a_stop;
     expect = diverges;
 }

@@ -10,6 +10,8 @@ use axum::body::{to_bytes, Body};
 use axum::http::{header, Request, StatusCode};
 use axum::Router;
 use bitmagnet_api::{Api, Server};
+use bitmagnet_db::PgPool;
+use bitmagnet_service::catalog::Catalog;
 use bitmagnet_service::query::{
     AggregationGroup, AggregationItem, Criteria, FacetLogic, OrderDirection, SearchResult,
     SearchResultItem, TorrentContentFacet, TorrentContentOrderField,
@@ -45,8 +47,10 @@ fn server(answer: Option<Answer>) -> (Router, Arc<Scripted>) {
         answer,
         queries: Mutex::default(),
     });
+    let nobody = PgPool::connect_lazy("postgres://127.0.0.1:1/nobody").expect("a valid address");
     let router = Api::new().serve(Server {
         torrents: torrents.clone(),
+        catalog: Catalog::new(nobody, Duration::from_secs(5)),
         version: "1.2.3".to_owned(),
         time_limit: Duration::from_secs(30),
     });
@@ -76,7 +80,11 @@ async fn send(router: Router, request: Request<Body>) -> (StatusCode, bool, Valu
 }
 
 async fn search(router: Router, body: impl Into<Body>) -> (StatusCode, bool, Value) {
-    let request = Request::post("/api/torrents/search")
+    post(router, "/api/torrents/search", body).await
+}
+
+async fn post(router: Router, path: &str, body: impl Into<Body>) -> (StatusCode, bool, Value) {
+    let request = Request::post(path)
         .header(header::CONTENT_TYPE, "application/json")
         .body(body.into())
         .expect("a request");
@@ -361,6 +369,25 @@ async fn no_endpoint_can_take_longer_than_the_limit() {
         assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
         assert_eq!(answer["error"]["code"], "timed_out");
         assert_eq!(since.elapsed().as_secs(), 30);
+    }
+}
+
+/// "No such torrent" and "no files" would be wrong here: nobody has looked.
+#[tokio::test(start_paused = true)]
+async fn a_database_that_is_away_is_no_empty_answer() {
+    let one = json!({ "infoHash": "0123456789abcdef0123456789abcdef01234567" });
+    for (path, body) in [
+        ("/api/torrents/detail", &one),
+        ("/api/torrents/files", &one),
+        ("/api/torrents/tags/suggest", &json!({})),
+    ] {
+        let since = tokio::time::Instant::now();
+        let (status, _, answer) = post(server(None).0, path, body.to_string()).await;
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{path}: {answer}");
+        assert_eq!(answer["error"]["code"], "timed_out", "{path}");
+        assert_eq!(answer.as_object().map(serde_json::Map::len), Some(1));
+        // The limit of a read, and not that of the whole request.
+        assert_eq!(since.elapsed().as_secs(), 5, "{path}");
     }
 }
 
