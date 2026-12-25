@@ -27,7 +27,7 @@ const FIXTURE_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../testdata/parity/dht/dht_crawler_persist_sources.jsonl"
 ));
-const FIXTURE_SHA256: &str = "9489007355699a92a27b28171f6c719e872561150bd10530e8b9f52c5ddaa2e7";
+const FIXTURE_SHA256: &str = "b2e1f943bc9a836ad1c18cd6bad3ef07d99511ad231813ffb8990ec94523c401";
 
 const FIXTURE_IDS: [&str; 4] = [
     "production_source_factory_batcher_lifecycle_model_sql_and_schema_contract",
@@ -241,7 +241,7 @@ const PREREQUISITE_FIXTURES: [(&str, &[u8], &str); 2] = [
     (
         "testdata/parity/dht/dht_crawler_scrape.jsonl",
         include_bytes!("../../../../testdata/parity/dht/dht_crawler_scrape.jsonl"),
-        "c21cde8dbd1f7fba9e4e609ce02c67b4b634e7d822de2227d38a8848421fbb26",
+        "33895c16798ac496f635aaa25170daf82399120c2c8504c5207ad0855c37c106",
     ),
     (
         "testdata/parity/dht/scrape_bloom.jsonl",

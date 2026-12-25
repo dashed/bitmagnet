@@ -33,7 +33,7 @@ var updateDHTCrawlerPersistSourcesParity = flag.Bool(
 	"rewrite the DHT crawler persist-sources parity fixture",
 )
 
-const crawlerPersistSourcesFixtureSHA256 = "9489007355699a92a27b28171f6c719e872561150bd10530e8b9f52c5ddaa2e7"
+const crawlerPersistSourcesFixtureSHA256 = "b2e1f943bc9a836ad1c18cd6bad3ef07d99511ad231813ffb8990ec94523c401"
 
 var crawlerPersistSourcesFixtureIDs = [...]string{
 	"production_source_factory_batcher_lifecycle_model_sql_and_schema_contract",
@@ -700,7 +700,7 @@ func crawlerPersistSourcesSourceDigests(t *testing.T) map[string]string {
 func crawlerPersistSourcesPrerequisiteDigests(t *testing.T) map[string]string {
 	t.Helper()
 	want := map[string]string{
-		"testdata/parity/dht/dht_crawler_scrape.jsonl": "c21cde8dbd1f7fba9e4e609ce02c67b4b634e7d822de2227d38a8848421fbb26",
+		"testdata/parity/dht/dht_crawler_scrape.jsonl": "33895c16798ac496f635aaa25170daf82399120c2c8504c5207ad0855c37c106",
 		"testdata/parity/dht/scrape_bloom.jsonl":       "760f868a2cb53d8342e02c84b99ec0335fa20df52d5d2695b00d3f7e2d7ac287",
 	}
 	for path, expected := range want {

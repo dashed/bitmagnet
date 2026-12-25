@@ -61,14 +61,13 @@ func TestTheNextFlushWorksAfterALostCommit(t *testing.T) {
 			require.Empty(t, m.buffer)
 
 			if test.loss.stays {
-				// The session of the lost COMMIT still has the lock, so the next flush runs into its limit.
+				// The session of the lost COMMIT still has the lock, so the next flush runs into its limit. PostgreSQL
+				// ends that session by itself, and only then the one after it gets the lock.
 				m.maxFlushTime = time.Second
 				require.ErrorIs(t, m.Block(context.Background(), []protocol.ID{second}, true), context.DeadlineExceeded)
 				require.Empty(t, m.buffer)
 
 				m.maxFlushTime = time.Minute
-
-				close(link.sessionEnds)
 			}
 
 			require.NoError(t, m.Block(context.Background(), []protocol.ID{second}, true))
@@ -125,11 +124,10 @@ type loss struct {
 
 // link passes everything on between a pool and PostgreSQL, but for the next COMMIT after next is set.
 type link struct {
-	dsn         string
-	server      string
-	next        atomic.Pointer[loss]
-	lost        chan struct{}
-	sessionEnds chan struct{}
+	dsn    string
+	server string
+	next   atomic.Pointer[loss]
+	lost   chan struct{}
 }
 
 func newLink(t *testing.T, dsn string) *link {
@@ -142,7 +140,7 @@ func newLink(t *testing.T, dsn string) *link {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = listener.Close() })
 
-	l := &link{server: to.Host, lost: make(chan struct{}), sessionEnds: make(chan struct{})}
+	l := &link{server: to.Host, lost: make(chan struct{})}
 	to.Host = listener.Addr().String()
 	l.dsn = to.String()
 
@@ -218,7 +216,8 @@ func (l *link) serve(client net.Conn) {
 				}
 
 				if how.stays {
-					<-l.sessionEnds
+					// Until PostgreSQL ends the session.
+					<-answered
 				}
 
 				return
