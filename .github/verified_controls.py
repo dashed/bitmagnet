@@ -1003,7 +1003,8 @@ def control_by_hand():
     parts = re.split(r"(?m)^(?=  [\w-]+:\s*$)", (folder / verified.LISTS).read_text().partition("\njobs:\n")[2])
     needed = {part.split(":")[0].strip(): part for part in parts}
     for before, after in (("  workflow_dispatch:\n", "  push:\n  workflow_dispatch:\n"),
-                          ("save-if: false", "save-if: true"), ("          save-if: false\n", ""), ("rust-toolchain@", "rust-toolchain@9"),
+                          ("save-if: false", "save-if: true"), ("          save-if: false\n", ""),
+                          ("rust-toolchain@", "rust-toolchain@9"),
                           ('RUSTUP_TOOLCHAIN: "', 'RUSTUP_TOOLCHAIN: "9'), ("\n  clippy:\n", "\n  lints:\n"),
                           ("      - uses: ./.github/actions/optimised-dependencies\n", "")):
         if before not in text or not list(wrong_by_hand(text.replace(before, after, 1), needed)):

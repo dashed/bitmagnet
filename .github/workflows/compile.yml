@@ -26,8 +26,8 @@ defaults:
     working-directory: bitmagnet-rs
 
 # The names, the toolchain and the actions of both jobs are those of the same jobs in rust.yml, because the key of
-# the cache is made from them. So each finds the main line's dependencies compiled, and saves nothing itself.
-# verified_controls.py compares them.
+# the cache is made from them. So each finds the main line's dependencies compiled, if GitHub still has them, and
+# saves nothing itself. verified_controls.py compares them.
 jobs:
   clippy:
     name: "by hand: clippy and rustfmt"
