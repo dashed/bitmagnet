@@ -457,7 +457,17 @@ impl Stage for Triage {
         // Of several rows for one hash, the last one counts.
         let rows: HashMap<_, _> = rows.into_iter().map(|row| (row.info_hash, row)).collect();
         let under_other_hash = self.saved_under_other_hash(&allowed, &rows).await;
-        for info_hash in allowed {
+        // The first hash of each node, then the second of each, and so on.
+        let mut of_node: HashMap<_, usize> = HashMap::new();
+        let mut turns: Vec<_> = (allowed.into_iter())
+            .map(|info_hash| {
+                let turn = (of_node.entry(requests[&info_hash].source_node_addr.ip())).or_default();
+                *turn += 1;
+                (*turn, info_hash)
+            })
+            .collect();
+        turns.sort_by_key(|(turn, _)| *turn);
+        for (_, info_hash) in turns {
             let route = if under_other_hash.contains(&info_hash) {
                 Route::KnownOtherName
             } else {
