@@ -9,8 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 use std::sync::Mutex;
 
-use ephyra::prelude::*;
-use ephyra::TestResult;
+use bitmagnet_campaign::prelude::*;
+use bitmagnet_campaign::{assert_seen, Refusal, Seen};
 
 use super::torrents::{conversation, Broken, Form, Torrent};
 use super::*;
@@ -213,16 +213,18 @@ async fn start(peer: PeerIs, torrent: &Torrent) -> (SocketAddr, Option<Peer>) {
 }
 
 /// What is wrong, if these are not the same.
-fn same<T: std::fmt::Debug + PartialEq>(what: &str, is: &T, should: &T) -> Result<(), String> {
+fn same<T: std::fmt::Debug + PartialEq>(what: &str, is: &T, should: &T) -> Result<(), Refusal> {
     if is == should {
         return Ok(());
     }
-    Err(format!("{what}: {is:?}, and not {should:?}"))
+    let reason = format!("{what} is not as it should be");
+    let shown = format!("{what}: {is:?}, and not {should:?}");
+    Err(Refusal::new(reason, shown))
 }
 
 impl Lookups {
-    /// Lets the real stage look for all of them. Says how each ended, or what is wrong.
-    fn play(&self) -> Result<Vec<&'static str>, String> {
+    /// Lets the real stage look for all of them. Says what it did, or what is wrong with that.
+    fn play(&self) -> Result<Seen, Refusal> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -230,7 +232,7 @@ impl Lookups {
         runtime.block_on(self.run())
     }
 
-    async fn run(&self) -> Result<Vec<&'static str>, String> {
+    async fn run(&self) -> Result<Seen, Refusal> {
         let requester = DhtPeerWireMetaInfoRequester::with_config(
             Id20::from_slice(b"-XX0001-us0123456789").unwrap(),
             Budget::new(HELD_LIMIT),
@@ -284,11 +286,11 @@ impl Lookups {
                 (request.meta_info.info_hash_v2()).map(|hash| *hash.first_chunk().unwrap()),
             ];
             if !has.contains(&Some(hash)) || !saved.insert(hash) {
-                return Err(format!("{hash:02x?} is saved twice, or as another one"));
+                let reason = "a hash is saved twice, or as another one";
+                return Err(Refusal::new(reason, format!("{hash:02x?}")));
             }
         }
 
-        let mut ends = Vec::new();
         let (mut to_save, mut to_block) = (BTreeSet::new(), Vec::new());
         let mut should = DhtRequestMetaInfoWorkerStats::default();
         let mut labels: BTreeMap<&str, u64> = BTreeMap::new();
@@ -302,7 +304,8 @@ impl Lookups {
                     if at < asked {
                         talk.await.unwrap();
                     } else if talk.is_finished() {
-                        return Err(format!("peer {at} of {hash:02x?} was asked for nothing"));
+                        let reason = "a peer was asked for nothing";
+                        return Err(Refusal::new(reason, format!("peer {at} of {hash:02x?}")));
                     } else {
                         talk.abort();
                     }
@@ -315,7 +318,6 @@ impl Lookups {
             should.peer_occurrences_skipped += (looked.peers.len() - asked) as u64;
             if found.is_none() {
                 should.all_peers_failed += 1;
-                ends.push("nobody has it");
                 continue;
             }
             should.request_attempts_succeeded += 1;
@@ -324,12 +326,10 @@ impl Lookups {
                     to_save.insert(hash);
                     should.allowed += 1;
                     should.persist_queued += 1;
-                    ends.push("saved");
                 }
                 Deserves::Rest(why) => {
                     *labels.entry(why).or_default() += 1;
                     should.refused += 1;
-                    ends.push(why);
                 }
                 Deserves::Block(reasons) => {
                     to_block.push(hash);
@@ -337,14 +337,11 @@ impl Lookups {
                     should.block_calls_started += 1;
                     if looked.can_block {
                         should.block_succeeded += 1;
-                        ends.push("blocked");
                     } else {
                         should.block_failed_ignored += 1;
-                        ends.push("blocked by nobody");
                     }
                     for why in reasons {
                         *labels.entry(why).or_default() += 1;
-                        ends.push(why);
                     }
                 }
             }
@@ -372,7 +369,16 @@ impl Lookups {
         same("blocked", &blocked, &to_block)?;
         same("the reasons", &counted, &labels)?;
         same("the counters", &stats, &should)?;
-        Ok(ends)
+
+        let mut seen = Seen::nothing();
+        seen.mark(!saved.is_empty(), "saved");
+        seen.mark(stats.block_succeeded > 0, "blocked");
+        seen.mark(stats.block_failed_ignored > 0, "blocked by nobody");
+        seen.mark(stats.all_peers_failed > 0, "nobody has it");
+        for reason in counted.into_keys() {
+            seen.mark(true, reason);
+        }
+        Ok(seen)
     }
 }
 
@@ -391,7 +397,7 @@ const WANTED: [&str; 9] = [
 
 #[test]
 fn each_hash_gets_what_its_metadata_deserves() {
-    let report = check(
+    let report = bitmagnet_campaign::run(
         &Config::default()
             .name("metadata_admission")
             .seed(20_261_225)
@@ -400,21 +406,7 @@ fn each_hash_gets_what_its_metadata_deserves() {
             .timeout(Duration::from_secs(1_200))
             .no_regressions(),
         lookups,
-        |lookups: Lookups| match lookups.play() {
-            Ok(ends) => {
-                for end in ends {
-                    classify(true, end);
-                }
-                TestResult::Pass
-            }
-            Err(why) => TestResult::fail(why),
-        },
+        |lookups: Lookups| lookups.play(),
     );
-    println!("{report}");
-    let missing: Vec<_> = WANTED
-        .into_iter()
-        .filter(|wanted| !report.labels.contains_key(*wanted))
-        .collect();
-    report.assert_passed();
-    assert!(missing.is_empty(), "no lookup ended with {missing:?}");
+    assert_seen(&report, WANTED.map(|wanted| (wanted, 1)));
 }
