@@ -333,16 +333,19 @@ async fn seed(pool: &PgPool, jobs: &[Job]) -> (Vec<String>, Vec<Option<String>>)
 
 /// The rows that the worker left, as the model sees them.
 async fn left_behind(recorder: &Recorder) -> serde_json::Map<String, Value> {
-    // The server may still be finishing what an abandoned job sent it.
+    // The server may still be finishing what an abandoned job sent it. Whoever only
+    // holds the filter's lock is not at work.
+    let deadline = Instant::now() + Duration::from_secs(60);
     while sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS (SELECT FROM pg_stat_activity \
          WHERE datname = current_database() AND backend_type = 'client backend' \
-           AND state <> 'idle' AND pid <> pg_backend_pid())",
+           AND state = 'active' AND pid <> pg_backend_pid())",
     )
     .fetch_one(&recorder.pool)
     .await
     .expect("read what the server does")
     {
+        assert!(Instant::now() < deadline, "the server is still at work");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     let ids = recorder.seen.lock().expect("seen lock").ids.clone();
