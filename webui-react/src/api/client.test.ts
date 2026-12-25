@@ -5,6 +5,7 @@ import { choose } from "./choose";
 import { createClient } from "./client";
 import { ApiError } from "./failure";
 import { graphql } from "./graphql";
+import { json } from "./json";
 
 const GO = choose("graphql", null).choice;
 const RUST = choose("json", null).choice;
@@ -202,18 +203,21 @@ describe("a change", () => {
 
 describe("a change over the JSON API", () => {
   // The app still sends all its changes to Go, so the operation is only here.
-  const backend: IncompleteBackend = {
-    ...json,
-    operations: {
-      deleteTorrents: {
-        ask: () => ({ body: {}, method: "POST", path: "/api/torrents/delete" }),
-        read: () => null,
+  const choice: Choice = {
+    ...RUST,
+    deleteTorrents: {
+      ...json,
+      operations: {
+        deleteTorrents: {
+          ask: () => ({ body: {}, method: "POST", path: "/api/torrents/delete" }),
+          read: () => null,
+        },
       },
     },
   };
   const change = (code: string, status: number) => {
     const error = { code, message: "Why not.", temporary: false };
-    const { client, send } = clientOf(backend, [status, { error }]);
+    const { client, send } = clientOf(choice, [status, { error }]);
 
     return { changing: client.change("deleteTorrents", { infoHashes: ["a"] }), send };
   };
