@@ -18,7 +18,7 @@ const FIXTURE_TEXT: &str =
     include_str!("../../../../testdata/parity/dht/dht_crawler_find_node_producer.jsonl");
 const FIXTURE_BYTES: &[u8] =
     include_bytes!("../../../../testdata/parity/dht/dht_crawler_find_node_producer.jsonl");
-const FIXTURE_SHA256: &str = "af63326fdfa558d72403aa1219e13e85d5f5103e4e393e47e631cc554bafef8f";
+const FIXTURE_SHA256: &str = "fe8a8e09a5a33200f2790d1245b74cd0cac1048c5e59718d74866f0934aa9db7";
 const FIXTURE_IDS: [&str; 3] = [
     "production_source_factory_and_lifecycle_contract",
     "already_cancelled_still_queries_before_first_send",
@@ -56,7 +56,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 6] = [
     (
         "internal/dhtcrawler/config.go",
         include_bytes!("../../../../internal/dhtcrawler/config.go"),
-        "b3cac15378cdca0f21c5f21f37aeb0679815d5bacd16bfa0c3bac2af56db87ef",
+        "a3a40dac688addedf02bcceda6f085e314cf2ad90d83a9fef6773aff7f4e34a3",
     ),
     (
         "internal/dhtcrawler/crawler.go",

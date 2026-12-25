@@ -8,7 +8,6 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
@@ -320,7 +319,8 @@ async fn table_fingerprints(pool: &PgPool) -> BTreeMap<String, (i64, String)> {
 }
 
 async fn assert_goose_mismatch_precedes_listener_bind(dsn: &str) {
-    let occupied = TcpListener::bind("127.0.0.1:0").expect("reserve a loopback listener");
+    #[expect(clippy::disallowed_types, reason = "the address stays taken")]
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve a loopback listener");
     let listen_addr = occupied.local_addr().expect("reserved listener address");
     let output = mismatch_process(dsn, &listen_addr.to_string()).await;
     assert!(
