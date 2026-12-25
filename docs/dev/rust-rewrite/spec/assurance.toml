@@ -173,11 +173,13 @@ needs = ["[#217](https://github.com/dashed/bitmagnet/issues/217)"]
 "harness bitmagnet_dht::compact::proofs::a_node_with_ipv4_is_written_as_specified_and_read_back" = "Each node with an address of IPv4 is written as specified, and read back"
 "harness bitmagnet_dht::compact::proofs::a_node_with_ipv6_is_written_as_specified_and_read_back" = "Each node with an address of IPv6 is written as specified, and read back"
 "harness bitmagnet_dht::compact::proofs::only_strings_of_26_or_38_bytes_are_nodes" = "A string of any other length is no node, but an error"
-"harness bitmagnet_dht::compact::proofs::an_id_is_40_lowercase_hexadecimal_digits_and_read_back" = "Each ID has 40 digits as its text, and is read back from them"
 "harness bitmagnet_dht::compact::proofs::only_strings_of_20_bytes_are_ids" = "A string of any other length is no ID, but an error"
-"harness bitmagnet_dht::compact::proofs::each_ipv4_node_of_a_list_is_read_from_its_place" = "In each list that fits in a datagram, a node with IPv4 is read from its place"
-"harness bitmagnet_dht::compact::proofs::each_ipv6_node_of_a_list_is_read_from_its_place" = "In each list that fits in a datagram, a node with IPv6 is read from its place"
-"harness bitmagnet_dht::compact::proofs::each_id_of_a_list_is_read_from_its_place" = "In each list that fits in a datagram, an ID is read from its place"
+"harness bitmagnet_dht::compact::proofs::each_ipv4_node_of_a_list_is_read_from_its_place" = "In each list that fits in a datagram, entry n with IPv4 is the bytes n widths from the start"
+"harness bitmagnet_dht::compact::proofs::each_ipv6_node_of_a_list_is_read_from_its_place" = "In each list that fits in a datagram, entry n with IPv6 is the bytes n widths from the start"
+"harness bitmagnet_dht::compact::proofs::each_id_of_a_list_is_read_from_its_place" = "In each list that fits in a datagram, ID n is the bytes n widths from the start"
+"harness bitmagnet_dht::compact::proofs::up_to_8_ipv4_nodes_are_read_as_specified" = "A list of up to 8 nodes with IPv4 is read as specified"
+"harness bitmagnet_dht::compact::proofs::up_to_8_ipv6_nodes_are_read_as_specified" = "A list of up to 8 nodes with IPv6 is read as specified"
+"harness bitmagnet_dht::compact::proofs::up_to_8_ids_are_read_as_specified" = "A list of up to 8 IDs is read as specified"
 "harness bitmagnet_dht::compact::proofs::up_to_8_ipv4_nodes_are_written_as_specified" = "A list of up to 8 nodes with IPv4 is written as specified"
 "harness bitmagnet_dht::compact::proofs::up_to_8_ipv6_nodes_are_written_as_specified" = "A list of up to 8 nodes with IPv6 is written as specified"
 "harness bitmagnet_dht::compact::proofs::up_to_8_ids_are_written_as_specified" = "A list of up to 8 IDs is written as specified"
@@ -688,7 +690,7 @@ target = 5
 [guarantee.states]
 "harness bitmagnet_queue::backoff::proofs::every_wait_lies_within_its_envelope" = "Each wait lies between the shortest and the longest one for its number of retries, and both of these within the limits"
 "harness bitmagnet_queue::backoff::proofs::the_wait_is_the_formula_up_to_the_longest_wait" = "Each wait is the one of the formula, or the longest of all from 310 retries on"
-"harness bitmagnet_queue::backoff::proofs::every_draw_is_below_its_limit" = "What is drawn at random for a wait is below its limit"
+"harness bitmagnet_queue::backoff::proofs::every_draw_is_below_its_limit" = "For any reading of the clock, what is drawn for a wait is below its limit"
 
 # ---- Classification and deletion ----
 
@@ -834,7 +836,7 @@ target = 5
 [guarantee.states]
 "harness bitmagnet_bloom::proofs::writing_a_cell_changes_its_bits_and_no_others" = "A write to a cell changes no other cell"
 "harness bitmagnet_bloom::proofs::a_decrement_takes_one_from_each_cell_of_its_run_down_to_zero" = "A cell never goes below zero"
-"harness bitmagnet_bloom::proofs::right_after_add_an_entry_is_found" = "Right after an entry is added it is found"
+"harness bitmagnet_bloom::proofs::right_after_add_an_entry_is_found" = "Right after an entry is added it is found, in a filter with five hash functions as in production"
 [guarantee.only_in]
 'StableBloomFilter::(new|from_bytes|read_from)\(' = ["bitmagnet-blocking/src/pg.rs", "bitmagnet-dht/src/dht_info_hash_deduper.rs"]
 
@@ -896,6 +898,7 @@ priority = "P2"
 target = 5
 [guarantee.states]
 "harness bitmagnet_common::backoff::proofs::a_loop_always_pauses_and_after_a_failure_at_most_five_minutes" = "There is a pause after every round, and after a failure it is never longer than five minutes"
+"harness bitmagnet_common::backoff::proofs::the_first_failure_waits_the_first_wait" = "The first failure waits the interval, or the longest wait if that is less"
 "harness bitmagnet_common::backoff::proofs::each_further_failure_doubles_the_wait_up_to_the_longest" = "Each further failure doubles the wait, up to the longest"
 
 [[guarantee]]
