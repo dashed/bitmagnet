@@ -5,11 +5,14 @@
 //! without its description, and none has a way of its own around the size of a request, the time
 //! limit or the form of an error.
 
+mod change;
 mod endpoint;
 mod failure;
+mod health;
 mod input;
 mod json;
 mod measure;
+mod queue;
 mod search;
 mod tags;
 mod torrent;
@@ -19,7 +22,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bitmagnet_service::catalog::Catalog;
-use bitmagnet_service::TorrentSearch;
+use bitmagnet_service::health::Health;
+use bitmagnet_service::{Changes, TorrentSearch};
+
+use change::Change;
 
 pub use endpoint::Api;
 
@@ -27,8 +33,12 @@ pub use endpoint::Api;
 pub struct Server {
     /// Finds torrents.
     pub torrents: Arc<dyn TorrentSearch>,
-    /// Knows all about one torrent, and the tags.
+    /// Knows all about one torrent, the tags, and the jobs of the queues.
     pub catalog: Catalog,
+    /// Makes what a user changes. Without it, the server refuses every change.
+    pub changes: Option<Changes>,
+    /// Knows what works, here and on other servers.
+    pub health: Health,
     /// Shown to people, for example `1.2.3`.
     pub version: String,
     /// The longest that any request may take, with the time in which its body arrives. What an endpoint
@@ -45,6 +55,13 @@ impl Api {
             .add::<torrent::GetTorrent>()
             .add::<torrent::ListTorrentFiles>()
             .add::<tags::SuggestTags>()
+            .add::<queue::ListQueueJobs>()
+            .add::<health::GetHealth>()
+            .add::<Change<change::ChangeTags>>()
+            .add::<Change<change::ReprocessTorrents>>()
+            .add::<Change<change::DeleteTorrents>>()
+            .add::<Change<change::PurgeQueue>>()
+            .add::<Change<change::ReprocessMany>>()
             .add::<version::GetVersion>()
             .build()
     }

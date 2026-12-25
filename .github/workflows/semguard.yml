@@ -49,3 +49,6 @@ jobs:
         run: .semguard/public-names/check.py
       - name: Each rule finds a bypass
         run: .semguard/check.py
+      # Also here, because rust.yml needn't start for a change of only a rule.
+      - name: Each rule belongs to a guarantee
+        run: ../docs/dev/rust-rewrite/spec/assurance.py check

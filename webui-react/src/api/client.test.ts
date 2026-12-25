@@ -5,6 +5,7 @@ import { choose } from "./choose";
 import { createClient } from "./client";
 import { ApiError } from "./failure";
 import { graphql } from "./graphql";
+import { json } from "./json";
 
 const GO = choose("graphql", null).choice;
 const RUST = choose("json", null).choice;
@@ -197,6 +198,47 @@ describe("a change", () => {
     const client = createClient(GO, "", () => Promise.reject(new TypeError("Failed to fetch")));
 
     expect(await change(client)).toBe("unknown");
+  });
+});
+
+describe("a change over the JSON API", () => {
+  // The app still sends all its changes to Go, so the operation is only here.
+  const choice: Choice = {
+    ...RUST,
+    deleteTorrents: {
+      ...json,
+      operations: {
+        deleteTorrents: {
+          ask: () => ({ body: {}, method: "POST", path: "/api/torrents/delete" }),
+          read: () => null,
+        },
+      },
+    },
+  };
+  const change = (code: string, status: number) => {
+    const error = { code, message: "Why not.", temporary: false };
+    const { client, send } = clientOf(choice, [status, { error }]);
+
+    return { changing: client.change("deleteTorrents", { infoHashes: ["a"] }), send };
+  };
+
+  it.each([
+    ["foreign_page", 403],
+    ["read_only", 403],
+    ["torrents_not_found", 404],
+    ["torrents_replaced", 409],
+  ])("is an error if the server has changed nothing: %s", async (code, status) => {
+    const { changing, send } = change(code, status);
+
+    expect(await failureOf(changing)).toMatchObject({ message: "Why not.", reason: "refused" });
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it("has an unknown end if the server doesn't know it, and isn't sent again", async () => {
+    const { changing, send } = change("outcome_unknown", 504);
+
+    expect(await changing).toBe("unknown");
+    expect(send).toHaveBeenCalledTimes(1);
   });
 });
 
