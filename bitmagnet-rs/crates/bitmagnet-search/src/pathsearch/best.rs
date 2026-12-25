@@ -4,6 +4,8 @@
 //! update moves a torrent to another place, and so can a merge. Then the next page would skip a
 //! torrent or show one again. So nothing in the order here depends on the place: of equal
 //! candidates the newest comes first, then the largest, then the one with the smallest info hash.
+//! The time is that of the torrent's creation. Neither it nor the size changes when a torrent is
+//! written again.
 //!
 //! The info hash alone would do, but it is read from the stored documents. Millions can be equal,
 //! for example in a search for `mkv`, and nearly all of them differ in their time or size, which

@@ -11,6 +11,11 @@
 //
 // Torrents that come, go or get another text between two pages move the others, as with every list
 // that is read by offset. That is a limit of such lists, and torznab_feed.spock has it.
+//
+// The time is the one when the database got the torrent, `torrents.created_at` in seconds. No program
+// changes it, or the size, for as long as the torrent is there. One that is deleted and imported again
+// is another torrent. The time of the last update would not do: a torrent that is written again would
+// come to the front.
 
 const PAGE: Nat;
 // How often a torrent is written again, or the files are merged.
@@ -31,6 +36,8 @@ type Design =
     | Right
     // As it was: equal ones are in the order of their place.
     | ByPlace
+    // Of equal ones the one that was written last comes first.
+    | ByLastUpdate
     | AlwaysEmpty
     | IgnoresTheOffset
     // Gives the best candidates of the first file only.
@@ -132,10 +139,20 @@ impl State {
         }
     }
 
+    // The order, with this torrent before all that are equal to it.
+    fn with_first(self, t: Torrent) -> Seq<Torrent> {
+        let rest = self.order.filter(fn(o) { o != t });
+        rest.filter(fn(o) { value(o) < value(t) }) ++ [t] ++ rest.filter(
+            fn(o) {
+                value(o) >= value(t)
+            }
+        )
+    }
+
     // The torrent gets another place in the index.
     action write_again(self, t: Torrent) -> State {
         require self.changes < CHANGES;
-        any order in ORDERS {
+        any order in if DESIGN == ByLastUpdate { {self.with_first(t)} } else { ORDERS } {
             Self {
                 ..self,
                 changes: self.changes + 1,
@@ -147,7 +164,7 @@ impl State {
     // All files of the index become one, which leaves out what was written again since.
     action merge(self) -> State {
         require self.changes < CHANGES;
-        any order in ORDERS {
+        any order in if DESIGN == ByLastUpdate { {self.order} } else { ORDERS } {
             Self {
                 ..self,
                 changes: self.changes + 1,
@@ -217,6 +234,12 @@ model bug_by_place_skips {
     const DESIGN = ByPlace;
     invariants = [State::every_torrent_is_there];
     expect = invariant(State::every_torrent_is_there);
+}
+
+model bug_by_last_update {
+    ..pages;
+    const DESIGN = ByLastUpdate;
+    expect = invariant(State::no_torrent_is_there_twice);
 }
 
 model bug_always_empty {
@@ -303,5 +326,12 @@ test by_time {
 test before_by_place {
     ..by_relevance;
     args = ["page=1", "changes=6", "bug=by_place"];
+    expect = diverges;
+}
+
+// The index gets the time of the last update in place of the creation.
+test bug_real_index_by_last_update {
+    ..by_relevance;
+    args = ["page=1", "changes=6", "bug=by_last_update"];
     expect = diverges;
 }

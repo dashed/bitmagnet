@@ -66,6 +66,8 @@ struct Setup {
     sort: Vec<SortBy>,
     /// Asks Tantivy's own collector, as the code did before.
     by_place: bool,
+    /// Writes a torrent with the time of its last update in place of its creation.
+    by_last_update: bool,
 }
 
 impl Setup {
@@ -75,6 +77,7 @@ impl Setup {
             changes: 0,
             sort: Vec::new(),
             by_place: false,
+            by_last_update: false,
         };
         for arg in args {
             match arg.split_once('=').context("arguments are name=value")? {
@@ -85,6 +88,7 @@ impl Setup {
                     descending: arg.starts_with("descending"),
                 }),
                 ("bug", "by_place") => setup.by_place = true,
+                ("bug", "by_last_update") => setup.by_last_update = true,
                 _ => bail!("unknown argument {arg}"),
             }
         }
@@ -141,7 +145,11 @@ impl Pages {
     /// Each commit makes a file of its own.
     fn write(&mut self, numbers: &[u8]) -> Result<()> {
         for number in numbers {
-            upsert(&self.writer, &self.fields, &torrent(*number))?;
+            let mut torrent = torrent(*number);
+            if self.setup.by_last_update {
+                torrent.published_at += 10 * i64::from(self.changes);
+            }
+            upsert(&self.writer, &self.fields, &torrent)?;
         }
         self.writer.commit()?;
         self.reader.reload()?;
@@ -205,8 +213,8 @@ impl Pages {
             "begin_again" if self.is_at_the_end() => self.pages.clear(),
             "write_again" if self.changes < self.setup.changes => {
                 let number = args["t"].as_u64().context("which torrent?")?;
-                self.write(&[u8::try_from(number)?])?;
                 self.changes += 1;
+                self.write(&[u8::try_from(number)?])?;
             }
             "merge" if self.changes < self.setup.changes => {
                 self.merge()?;
