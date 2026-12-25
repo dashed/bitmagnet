@@ -103,7 +103,7 @@ model crawler_save::driven_with_several_jobs                             ok in o
 
 model torrent_two_names::two_names                                     ok
 model torrent_two_names::wrong_filter                                  ok
-model torrent_two_names::wrong_about_a_row                             ok
+model torrent_two_names::wrong_about_a_row                             ok in only 51 states
 model torrent_two_names::torrents_are_saved                            invariant State::nothing_is_ever_saved
 model torrent_two_names::bug_triage_knows_one_name                     invariant State::what_we_have_is_not_asked_for
 model torrent_two_names::bug_an_unwanted_one_comes_back                invariant State::what_is_not_wanted_stays_away
