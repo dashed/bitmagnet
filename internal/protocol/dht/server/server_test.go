@@ -81,7 +81,7 @@ func newTestServer(issuer IDIssuer) (*server, *fakeSocket, prometheusCollector) 
 	s := &server{
 		stopped:          make(chan struct{}),
 		socket:           sock,
-		queryTimeout:     200 * time.Millisecond,
+		queryTimeout:     time.Minute,
 		queries:          make(map[string]pendingQuery),
 		responderTimeout: time.Second,
 		idIssuer:         issuer,
@@ -183,14 +183,15 @@ func TestQueryDropsSpoofedAddr(t *testing.T) {
 
 	// Matching TID but a different source address: off-path injection, dropped.
 	s.handleResponse(response(attacker, "tid2"))
+	cancel()
 
 	select {
 	case res := <-resCh:
 		if res.err == nil {
-			t.Fatal("expected query to time out after dropping spoofed response")
+			t.Fatal("the query got the spoofed response")
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("query did not return (should have timed out)")
+		t.Fatal("query did not return after it was cancelled")
 	}
 
 	if got := testutil.ToFloat64(s.responseDropped.WithLabelValues("addr_mismatch")); got != 1 {
@@ -214,14 +215,15 @@ func TestQueryDropsWrongPort(t *testing.T) {
 	waitForQuery(t, s, "tidp")
 
 	s.handleResponse(response(wrongPort, "tidp"))
+	cancel()
 
 	select {
 	case res := <-resCh:
 		if res.err == nil {
-			t.Fatal("expected query to time out after dropping wrong-port response")
+			t.Fatal("the query got the response from the wrong port")
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("query did not return (should have timed out)")
+		t.Fatal("query did not return after it was cancelled")
 	}
 
 	if got := testutil.ToFloat64(s.responseDropped.WithLabelValues("addr_mismatch")); got != 1 {
