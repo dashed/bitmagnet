@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"testing"
 	"time"
@@ -353,15 +354,16 @@ func ktableTemporalNodeOption(
 
 func ktableTemporalProjectHandle(value *node) ktableTemporalHandleState {
 	now := time.Now()
+	state := value.state.Load()
 	nextState := "zero"
-	if !value.nextSampleInfoHashesTime.IsZero() {
+	if !state.nextSampleInfoHashesTime.IsZero() {
 		nextState = "future"
-		if value.nextSampleInfoHashesTime.Before(now) {
+		if state.nextSampleInfoHashesTime.Before(now) {
 			nextState = "past"
 		}
 	}
 	support := "unknown"
-	switch value.bep51Support {
+	switch state.bep51Support {
 	case protocolSupportYes:
 		support = "yes"
 	case protocolSupportNo:
@@ -373,9 +375,9 @@ func ktableTemporalProjectHandle(value *node) ktableTemporalHandleState {
 		LastResponded:     !value.Time().IsZero(),
 		Dropped:           value.Dropped(),
 		Bep51Support:      support,
-		SampledNum:        int64(value.sampledNum),
-		LastDiscoveredNum: int64(value.lastDiscoveredNum),
-		TotalNum:          int64(value.totalNum),
+		SampledNum:        int64(state.sampledNum),
+		LastDiscoveredNum: int64(state.lastDiscoveredNum),
+		TotalNum:          int64(state.totalNum),
 		NextSampleState:   nextState,
 		Candidate:         value.IsSampleInfoHashesCandidate(),
 	}
@@ -392,7 +394,7 @@ func ktableTemporalProjectSample(table *table, sample SampleHashesAndNodesResult
 		}
 		hashIDs[id] = struct{}{}
 		stored, exists := table.hashes.items[id]
-		if !exists || stored.public() != value {
+		if !exists || !slices.Equal(stored.Peers(), value.Peers()) {
 			hashesAreSubset = false
 		}
 	}

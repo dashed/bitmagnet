@@ -12,7 +12,9 @@ use bitmagnet_stage_ledger::HandedOn;
 
 use crate::batch_write::{DhtBatchWriteError, Writes};
 use crate::persist_source_route::{DhtPersistSourceReceiver, DhtPersistSourceRequest};
-use crate::stage::{self, as_usize, Batch, Batches, Books, Counter, Ended, Held, Stage};
+use crate::stage::{
+    self, as_usize, Batch, Batches, Books, Counter, DhtCrawlerStagePlaces, Ended, Held, Stage,
+};
 
 /// Go production's maximum number of raw scrape observations in one batch.
 pub(crate) const DHT_PERSIST_SOURCE_BATCH_LIMIT: usize = 1_000;
@@ -138,6 +140,11 @@ pub struct DhtPersistSourceWorkerStats {
 }
 
 impl DhtPersistSourceWorkerStatsHandle {
+    #[must_use]
+    pub(crate) fn places(&self) -> DhtCrawlerStagePlaces {
+        self.items.places()
+    }
+
     /// The counts of requests and results are of one moment, so their sums are right
     /// then. The others are read one by one, and theirs are right once the worker has
     /// ended.
@@ -248,6 +255,7 @@ impl DhtPersistSourceWorker {
         let batches = Batches {
             size: self.config.batch_limit,
             within: self.config.batch_interval,
+            early: None,
         };
         let books = &self.stats.items;
         let ended = stage::run(stage, &mut self.input, batches, books, shutdown).await;

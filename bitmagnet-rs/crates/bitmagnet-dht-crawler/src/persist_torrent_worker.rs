@@ -16,6 +16,7 @@ use bitmagnet_dht::{DhtInfoHashTriageRequest, DhtScrapeInput, Id20};
 use bitmagnet_stage_ledger::HandedOn;
 
 use crate::batch_write::{DhtBatchWriteError, Writes};
+use crate::budget::Budget;
 use crate::chunks::chunks;
 use crate::persist_torrent::{
     DhtResolvedExistingV2, DhtTorrentPersistPlan, DhtTorrentPlanConfig, DhtTorrentPlanDiagnostic,
@@ -23,7 +24,10 @@ use crate::persist_torrent::{
 };
 use crate::persist_torrent_route::{DhtPersistTorrentReceiver, DhtPersistTorrentRequest};
 use crate::save_filter::DhtSaveFilter;
-use crate::stage::{self, as_usize, handed_on, Batch, Batches, Books, Counter, Ended, Held, Stage};
+use crate::stage::{
+    self, as_usize, handed_on, Batch, Batches, Books, Counter, DhtCrawlerStagePlaces, Ended, Held,
+    Stage,
+};
 
 /// Maximum raw requests in one production torrent-persistence batch.
 pub(crate) const DHT_PERSIST_TORRENT_BATCH_LIMIT: usize = 1_000;
@@ -165,6 +169,11 @@ pub struct DhtPersistTorrentWorkerStats {
 }
 
 impl DhtPersistTorrentWorkerStatsHandle {
+    #[must_use]
+    pub(crate) fn places(&self) -> DhtCrawlerStagePlaces {
+        self.items.places()
+    }
+
     /// The counts of requests and scrapes are of one moment, so their sums are right then.
     /// So are those of the writes among each other. All together they are right once the
     /// stage has ended.
@@ -221,6 +230,7 @@ pub struct DhtPersistTorrentWorker {
     input: DhtPersistTorrentReceiver,
     stage: SaveTorrentStage,
     config: DhtPersistTorrentWorkerConfig,
+    early: Option<Budget>,
     stats: DhtPersistTorrentWorkerStatsHandle,
 }
 
@@ -276,10 +286,18 @@ impl DhtPersistTorrentWorker {
                 input,
                 stage,
                 config,
+                early: None,
                 stats: stats.clone(),
             },
             stats,
         )
+    }
+
+    /// Torrents hold parts of `budget` until they are saved. While it fills up, they don't wait for a full
+    /// batch.
+    pub(crate) fn saving_early(mut self, budget: Budget) -> Self {
+        self.early = Some(budget);
+        self
     }
 
     /// Saves torrents until nobody can send any more, or until `time_is_up`.
@@ -290,6 +308,7 @@ impl DhtPersistTorrentWorker {
         let batches = Batches {
             size: self.config.batch_limit,
             within: self.config.batch_interval,
+            early: self.early,
         };
         let books = &self.stats.items;
         let ended = stage::run(self.stage, &mut self.input, batches, books, time_is_up).await;
@@ -420,12 +439,14 @@ mod tests {
     use std::sync::Mutex;
 
     use bitmagnet_dht::dht_scrape_channel_with_capacity;
-    use bitmagnet_metainfo::parse_info_bytes;
+    use bitmagnet_metainfo::{parse_info_bytes, ParsedInfo};
     use sha1::Sha1;
     use sha2::{Digest, Sha256};
     use tokio::sync::oneshot;
     use tokio::task::yield_now;
+    use tokio::time::Instant;
 
+    use crate::budget::DhtHeldInfo;
     use crate::persist_torrent_route::dht_persist_torrent_channel;
     use crate::save_filter::tests::blocked;
 
@@ -441,7 +462,7 @@ mod tests {
         DhtPersistTorrentRequest {
             info_hash: Id20::from_slice(&hash).unwrap(),
             source_node_addr: SocketAddr::from((Ipv4Addr::new(192, 0, 2, marker), 10_000)),
-            meta_info: Arc::new(parse_info_bytes(hash, raw).unwrap()),
+            meta_info: Arc::new(parse_info_bytes(hash, raw).unwrap().into()),
         }
     }
 
@@ -618,6 +639,68 @@ mod tests {
             end.scrapes.push(scrape.info_hash);
         }
         end
+    }
+
+    /// Notes how much memory the torrents have while it saves.
+    struct Weighs {
+        budget: Budget,
+        held: Mutex<Vec<usize>>,
+    }
+
+    #[async_trait]
+    impl DhtTorrentV2Lookup for Weighs {
+        async fn lookup_existing_v2(
+            &self,
+            _: &[[u8; 32]],
+        ) -> Result<Vec<DhtExistingV2Row>, PersistTorrentCollaboratorError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[async_trait]
+    impl DhtTorrentBatchWriter for Weighs {
+        async fn write_batch(
+            &self,
+            _: &DhtTorrentTransactionPlan,
+        ) -> Result<(), DhtBatchWriteError> {
+            self.held.lock().unwrap().push(self.budget.stats().held);
+            Err(DhtBatchWriteError::rejected("the database is full"))
+        }
+    }
+
+    #[tokio::test]
+    async fn torrents_have_their_memory_until_the_database_has_answered() {
+        let budget = Budget::new(102_400);
+        let database = Arc::new(Weighs {
+            budget: budget.clone(),
+            held: Mutex::default(),
+        });
+        let (input, receiver) = dht_persist_torrent_channel();
+        for marker in 1..=3 {
+            let mut share = budget.share();
+            share.resize(100, Instant::now()).await.unwrap();
+            let mut request = v1_request(marker);
+            let info = ParsedInfo::clone(&request.meta_info);
+            request.meta_info = Arc::new(DhtHeldInfo::new(info, share));
+            input.send(request).await.unwrap();
+        }
+        drop(input);
+        let (scrape, _scrapes) = dht_scrape_channel_with_capacity(NonZeroUsize::MIN);
+        let (worker, stats) = DhtPersistTorrentWorker::with_config(
+            receiver,
+            scrape,
+            blocked(&[]),
+            database.clone(),
+            database.clone(),
+            DhtPersistTorrentWorkerConfig {
+                batch_limit: NonZeroUsize::new(2).unwrap(),
+                ..DhtPersistTorrentWorkerConfig::default()
+            },
+        );
+        worker.run(pending()).await;
+        assert_eq!(stats.snapshot().writer_rejections, 2);
+        assert_eq!(*database.held.lock().unwrap(), [300, 100]);
+        assert_eq!(budget.stats().held, 0);
     }
 
     /// Each request ends in one way.

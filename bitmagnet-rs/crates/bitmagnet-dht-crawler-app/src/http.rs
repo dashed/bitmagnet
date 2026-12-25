@@ -9,11 +9,13 @@ use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use bitmagnet_common::metrics::register_computed_gauge;
+use bitmagnet_common::metrics::{
+    register_computed_counters, register_computed_gauge, register_computed_gauges,
+};
 use bitmagnet_dht::{register_inbound_metrics, DhtRuntimeHealthFailure, DhtRuntimeHealthStatus};
 use bitmagnet_dht_crawler::{
     DhtCrawlerPipelineObservabilityHandle, DhtCrawlerPipelineObservabilitySnapshot,
-    DhtCrawlerPipelineObservedLifecycle,
+    DhtCrawlerPipelineObservedLifecycle, DhtCrawlerStagePlaces,
 };
 use serde::Serialize;
 
@@ -254,7 +256,90 @@ fn register_writer_metrics_from_source(source: WriterSnapshotSource) {
         "Source writer calls with an unknown database outcome.",
         |snapshot| snapshot.downstream.persist_source.writer_outcomes_unknown as f64,
     );
+    register_snapshot_gauge(
+        &source,
+        "bitmagnet_meta_info_requester_held_bytes",
+        "Memory for meta info that is being read or waits to be saved, as we estimate it.",
+        |snapshot| snapshot.downstream.budget.held as f64,
+    );
+    register_snapshot_gauge(
+        &source,
+        "bitmagnet_meta_info_requester_waits_total",
+        "Total number of times that a meta info request had to wait for memory.",
+        |snapshot| snapshot.downstream.budget.waits as f64,
+    );
+    let requests = source.clone();
+    register_computed_counters(
+        "bitmagnet_meta_info_requester_no_room_total",
+        "Total number of meta info requests that failed because of the limit for memory.",
+        "reason",
+        move || {
+            let requests = requests.snapshot().downstream.request_meta_info;
+            [
+                ("full", requests.request_attempts_no_memory),
+                ("too_large", requests.request_attempts_too_large),
+            ]
+        },
+    );
+    register_places_metrics(&source);
     register_inbound_metrics(move || source.snapshot().runtime.inbound);
+}
+
+/// For each stage. Its four numbers of places are always as many as it has.
+///
+/// If all places of a stage hand on, the brake is a stage somewhere after it, and all places of
+/// that one work or are held back. [`DhtCrawlerStagePlaces`] says more.
+fn register_places_metrics(source: &WriterSnapshotSource) {
+    type Value = fn(DhtCrawlerStagePlaces) -> f64;
+    let metrics: [(&str, &str, Value); 8] = [
+        (
+            "bitmagnet_dht_crawler_free_places",
+            "Places of a crawler stage that could take more work. If there are none, the stage can still be just large enough for what arrives.",
+            |places| places.free as f64,
+        ),
+        (
+            "bitmagnet_dht_crawler_working_places",
+            "Places of a crawler stage that work. Waiting for an answer or for a connection to the database is work.",
+            |places| places.working as f64,
+        ),
+        (
+            "bitmagnet_dht_crawler_held_back_places",
+            "Places of a crawler stage that wait for one of the crawler's own rate limits. If many do, more places don't help much.",
+            |places| places.held_back as f64,
+        ),
+        (
+            "bitmagnet_dht_crawler_handing_on_places",
+            "Places of a crawler stage that are through with their work, and wait for somebody else to have room. If all do, some stage after this one is the brake, and there all places work or are held back.",
+            |places| places.handing_on as f64,
+        ),
+        (
+            "bitmagnet_dht_crawler_works_ended",
+            "How often a place of a crawler stage was through with its work, whichever way it ended.",
+            |places| places.works_ended as f64,
+        ),
+        (
+            "bitmagnet_dht_crawler_work_seconds",
+            "How long the places of a crawler stage have worked, all together.",
+            |places| places.work_time.as_secs_f64(),
+        ),
+        (
+            "bitmagnet_dht_crawler_held_back_seconds",
+            "How long the places of a crawler stage have waited for one of the crawler's own rate limits, all together.",
+            |places| places.held_back_time.as_secs_f64(),
+        ),
+        (
+            "bitmagnet_dht_crawler_hand_on_seconds",
+            "How long the places of a crawler stage have waited for somebody else to have room, all together.",
+            |places| places.hand_on_time.as_secs_f64(),
+        ),
+    ];
+    for (name, help, value) in metrics {
+        let source = source.clone();
+        register_computed_gauges(name, help, "stage", move || {
+            let stages = source.snapshot().downstream.places.by_stage();
+            stages.map(|(stage, places)| (stage, value(places)))
+        });
+    }
 }
 
 fn register_snapshot_gauge<F>(source: &WriterSnapshotSource, name: &str, help: &str, value: F)
@@ -344,8 +429,8 @@ mod tests {
     use bitmagnet_common::metrics::gather_text;
     use bitmagnet_dht::{DhtInboundStatsSnapshot, DhtRuntimeHealthSnapshot};
     use bitmagnet_dht_crawler::{
-        DhtCrawlerPipelineDownstreamObservabilitySnapshot,
-        DhtCrawlerPipelineMaintenanceObservabilitySnapshot,
+        DhtBudgetStats, DhtCrawlerPipelineDownstreamObservabilitySnapshot,
+        DhtCrawlerPipelineMaintenanceObservabilitySnapshot, DhtCrawlerPipelinePlaces,
         DhtCrawlerPipelineRuntimeObservabilitySnapshot, DhtInfoHashTriageStats,
         DhtPersistSourceWorkerStats, DhtPersistTorrentWorkerStats,
     };
@@ -358,6 +443,9 @@ mod tests {
         lifecycle: DhtCrawlerPipelineObservedLifecycle,
         health: DhtRuntimeHealthSnapshot,
     ) -> DhtCrawlerPipelineObservabilitySnapshot {
+        let mut downstream = DhtCrawlerPipelineDownstreamObservabilitySnapshot::default();
+        downstream.request_meta_info.request_attempts_no_memory = 67;
+        downstream.request_meta_info.request_attempts_too_large = 71;
         DhtCrawlerPipelineObservabilitySnapshot {
             lifecycle,
             runtime: DhtCrawlerPipelineRuntimeObservabilitySnapshot {
@@ -386,7 +474,24 @@ mod tests {
                     writer_outcomes_unknown: 7,
                     ..DhtPersistSourceWorkerStats::default()
                 },
-                ..DhtCrawlerPipelineDownstreamObservabilitySnapshot::default()
+                places: DhtCrawlerPipelinePlaces {
+                    request_meta_info: DhtCrawlerStagePlaces {
+                        free: 23,
+                        working: 29,
+                        held_back: 47,
+                        handing_on: 31,
+                        works_ended: 37,
+                        work_time: Duration::from_millis(41_500),
+                        held_back_time: Duration::from_millis(53_750),
+                        hand_on_time: Duration::from_millis(43_250),
+                    },
+                    ..DhtCrawlerPipelinePlaces::default()
+                },
+                budget: DhtBudgetStats {
+                    held: 59,
+                    waits: 61,
+                },
+                ..downstream
             },
         }
     }
@@ -516,7 +621,20 @@ mod tests {
             "bitmagnet_dht_crawler_torrent_writer_outcomes_unknown 3",
             "bitmagnet_dht_crawler_sources_persisted 13",
             "bitmagnet_dht_crawler_source_writer_outcomes_unknown 7",
+            "bitmagnet_dht_crawler_free_places{stage=\"request_meta_info\"} 23",
+            "bitmagnet_dht_crawler_working_places{stage=\"request_meta_info\"} 29",
+            "bitmagnet_dht_crawler_held_back_places{stage=\"request_meta_info\"} 47",
+            "bitmagnet_dht_crawler_handing_on_places{stage=\"request_meta_info\"} 31",
+            "bitmagnet_dht_crawler_works_ended{stage=\"request_meta_info\"} 37",
+            "bitmagnet_dht_crawler_work_seconds{stage=\"request_meta_info\"} 41.5",
+            "bitmagnet_dht_crawler_held_back_seconds{stage=\"request_meta_info\"} 53.75",
+            "bitmagnet_dht_crawler_hand_on_seconds{stage=\"request_meta_info\"} 43.25",
+            "bitmagnet_dht_crawler_working_places{stage=\"triage\"} 0",
             "bitmagnet_dht_inbound_total{outcome=\"reply_transport_failed\"} 19",
+            "bitmagnet_meta_info_requester_held_bytes 59",
+            "bitmagnet_meta_info_requester_waits_total 61",
+            "bitmagnet_meta_info_requester_no_room_total{reason=\"full\"} 67",
+            "bitmagnet_meta_info_requester_no_room_total{reason=\"too_large\"} 71",
         ] {
             assert!(metrics.lines().any(|line| line == expected), "{expected}");
         }

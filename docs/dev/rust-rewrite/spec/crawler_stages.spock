@@ -167,6 +167,11 @@ struct State {
     ended: Map<End, Nat>,
     // By the counts of triage: how many hashes took each route.
     routed: Map<Route, Nat>,
+    // By the books of the stages: how many of its places work, and how many are through with their
+    // work and only wait for room, in the next queue or on the way back. A batch has one place, once
+    // it goes to the database. So whoever looks at a stage that is held up sees that it is.
+    working: Map<Stage, Nat>,
+    handing_on: Map<Stage, Nat>,
     // What the database was writing when the crawler was cut off. It may be saved or not.
     unsure: Map<Stage, Nat>,
     // How many torrents SaveTorrent says it has saved.
@@ -247,6 +252,8 @@ impl State {
             dropped: {s -> 0 for s in stages()},
             ended: {e -> 0 for e: End},
             routed: {r -> 0 for r: Route},
+            working: {s -> 0 for s in stages()},
+            handing_on: {s -> 0 for s in stages()},
             unsure: {s -> 0 for s in stages()},
             saved: 0,
             #fetched: 0,
@@ -293,6 +300,29 @@ impl State {
             (to, n) for to in stages(),
             n in 0..self.line[to].len() if self.line[to][n].0 == s
         }.len()
+    }
+
+    // Both follow from the rest of the state. The books of the real stages have to say the same.
+    fn with_places(self) -> State {
+        Self {
+            ..self,
+            working:
+                {
+                    s -> if works_in_batches(s) {
+                        if self.asks[s] == {} { 0 } else { 1 }
+                    } else {
+                        self.asks[s].len()
+                    } for s in stages()
+                },
+            handing_on:
+                {
+                    s -> if works_in_batches(s) {
+                        if self.is_sending(s) { 1 } else { 0 }
+                    } else {
+                        (self.running(s) - self.asks[s].len()).to_nat()
+                    } for s in stages()
+                },
+        }
     }
 
     // A stage that works in batches waits for more hashes, or for the timer.
@@ -495,12 +525,12 @@ impl State {
     }
 
     fn settle(self) -> State {
-        if AT_ONCE { self.settled() } else { self }
+        if AT_ONCE { self.settled() } else { self.with_places() }
     }
 
     fn settled(self) -> State {
         match moves().find(fn(m) { self.can(m) }) {
-            None => self,
+            None => self.with_places(),
             Some(m) => self.after(m).settled(),
         }
     }
@@ -564,7 +594,8 @@ impl State {
         }
     }
 
-    // A node does not answer in time, or not what it was asked.
+    // A node does not answer in time, or not what it was asked. Or it is not asked at all, as the queue
+    // for its address is too long. Only the table knows that difference.
     action no_answer(self, s: Stage, i: Item) -> State {
         require s in {GetPeers, Scrape} && i in self.asks[s];
         Self {
@@ -644,18 +675,30 @@ impl State {
         || exists s in stages() {
             self.is_filling(s) && self.batch[s].len() > 0
         };
+        let waiters = one_of(orders(self.returning));
+        self.timers_end(waiters)
+    }
+
+    // The peers of a hash have five minutes together. After that, MetaInfo asks none of the rest.
+    action five_minutes_pass(self) -> State {
+        require self.asks[MetaInfo] != {};
+        let waiters = one_of(orders(self.returning));
+        Self {
+            ..self,
+            asks: self.asks.update(MetaInfo, {}),
+            failed_peers: {},
+        }.end(NoInfo, self.asks[MetaInfo].len()).timers_end(waiters)
+    }
+
+    // Nobody says who of those that wait for the way back is told first.
+    fn timers_end(self, waiters: Seq<Waiter>) -> State {
         let s = [Triage, SaveTorrent, SaveSource].fold(
             self,
             fn(t, s) {
                 if self.is_filling(s) { t.ask(s) } else { t }
             }
         );
-        if WaitsForTheWayBack in FLAWS {
-            s.settle()
-        } else {
-            let waiters = one_of(orders(self.returning));
-            s.release(waiters).settle()
-        }
+        if WaitsForTheWayBack in FLAWS { s.settle() } else { s.release(waiters).settle() }
     }
 
     // The maintenance takes a node from the way back.
@@ -753,13 +796,13 @@ impl State {
                 },
             over: if is_silent { self.over } else { stages() },
             cut_off: true,
-        }
+        }.with_places()
     }
 
     // One of the crawler's own moves, when AT_ONCE is off.
     action move_on(self) -> State {
         let m = one_of({m for m: Move if self.can(m)});
-        self.after(m)
+        self.after(m).with_places()
     }
 
     // Whoever is asked answers in some way, and time passes.
@@ -788,6 +831,7 @@ impl State {
                 self.wrote(s, answer)
             },
             self.time_passes(),
+            self.five_minutes_pass(),
         }
     }
 
