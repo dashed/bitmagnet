@@ -942,6 +942,11 @@ test reader::a_model_that_is_not_there_is_no_verdict                            
 test reader::a_campaign_without_runs_fails                                            ok
 test reader::a_campaign_that_misses_a_step_fails                                      ok
 
+test bounded_pg::a_commit_gives_out_what_it_has_written                               ok
+test bounded_pg::a_commit_that_fails_gives_out_the_error                              ok
+test bounded_pg::without_a_commit_nothing_is_written                                  ok
+test bounded_pg::a_commit_without_an_answer_is_unknown                                ok
+
 # reader_pg is bitmagnet-db's, and has nothing to do with the module `reader` above.
 test reader_pg::after_the_limit_the_query_is_gone                                     ok
 test reader_pg::postgresql_keeps_the_limit_by_itself                                  ok
@@ -949,6 +954,8 @@ test reader_pg::after_the_caller_left_the_query_is_gone                         
 test reader_pg::a_read_leaves_no_settings_and_no_transaction                          ok
 test reader_pg::a_snapshot_sees_one_moment                                            ok
 test reader_pg::the_limit_is_for_the_whole_snapshot                                   ok
+test reader_pg::a_read_cannot_write                                                   ok
+test reader_pg::a_commit_that_fails_is_an_error                                       ok
 
 test recorded::the_reader_agrees_with_the_binary_on_the_recorded_runs                 ok
 
