@@ -522,6 +522,33 @@ mod tests {
         assert_eq!(next.await.unwrap(), Ok(()));
     }
 
+    /// Only the last place in the line can go back, because the later ones have their time already.
+    /// So if the first of two gives up before the second, its token is lost. That allows less than
+    /// the rate, and never more.
+    #[tokio::test(start_paused = true)]
+    async fn a_place_goes_back_only_from_the_end_of_the_line() {
+        for (last_goes_first, next_turn) in [(true, 1), (false, 2)] {
+            let limiter = DhtOutboundRateLimiter::new();
+            for _ in 0..4 {
+                limiter.wait(address(1)).await.unwrap();
+            }
+            let start = Instant::now();
+            let mut first = Box::pin(limiter.wait(address(1)));
+            let mut last = Box::pin(limiter.wait(address(1)));
+            assert_eq!(now(&mut first).await, None);
+            assert_eq!(now(&mut last).await, None);
+            if last_goes_first {
+                drop(last);
+                drop(first);
+            } else {
+                drop(first);
+                drop(last);
+            }
+            limiter.wait(address(1)).await.unwrap();
+            assert_eq!(start.elapsed(), Duration::from_secs(next_turn));
+        }
+    }
+
     /// What it says now, if it does.
     async fn now<F: Future + Unpin>(future: &mut F) -> Option<F::Output> {
         tokio::select! {
