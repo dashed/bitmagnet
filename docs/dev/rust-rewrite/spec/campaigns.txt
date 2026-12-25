@@ -1025,7 +1025,10 @@ test httpserver.test::TestAnImportThatIsCutOffIsNotComplete                     
 
 [test-long]
 
-generated shared_bloom_pages  passed 100 tests
+generated shared_bloom_pages  passed 100 tests, seed 20261224
+    reached a hash that is in it; a hash that is not
+    reached a run over a border changes several parts
+    reached a run over the end changes several parts
 
 # The broken crawlers have to be found: the number of histories before that is always the same.
 generated crawler_histories                                  passed 1000 tests, seed 20261224
@@ -1038,9 +1041,9 @@ generated crawler_histories::knows-everything                failed 0 tests, see
     because the model refuses "looked_up", Fields({"asks", "ended", "routed", "sent", "taken", "working"})
 generated crawler_histories::one-too-many                    failed 0 tests, seed 20261224
     because the model refuses "looked_up", Fields({"asks", "taken", "working"})
-generated crawler_histories::asks-on                         failed 0 tests, seed 20261224
+generated crawler_histories::asks-on                         failed 3 tests, seed 20261224
     because the stop waits, and not for the database
-generated crawler_histories::maintenance-waits               failed 0 tests, seed 20261224
+generated crawler_histories::maintenance-waits               failed 3 tests, seed 20261224
     because the stop waits, and not for the database
 generated crawler_histories::drops-the-crawler               failed 23 tests, seed 20261224
     because the model refuses "cut", Fields({"over"})
