@@ -73,8 +73,13 @@ func (m reverseMap) dropAddr(addr netip.Addr) bool {
 
 func (m reverseMap) dropHashForAddrs(hash ID, addrs ...netip.Addr) {
 	for _, addr := range addrs {
-		if info, ok := m.addrs[addr.String()]; ok {
+		str := addr.String()
+		if info, ok := m.addrs[str]; ok {
 			info.dropHashes(hash)
+
+			if len(info.hashes) == 0 && info.peerID.IsZero() {
+				delete(m.addrs, str)
+			}
 		}
 	}
 }
