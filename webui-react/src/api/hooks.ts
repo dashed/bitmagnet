@@ -2,7 +2,7 @@ import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tansta
 import { createContext, useContext, useSyncExternalStore } from "react";
 
 import type { Client, Outcome } from "./client";
-import type { ApiError } from "./failure";
+import type { ApiError, EndOfPage } from "./failure";
 import { questionOptions } from "./questions";
 import type { Change, Changes, Question, Questions } from "./types";
 
@@ -112,9 +112,9 @@ export function useChange<C extends Change>(change: C, { onDone, onError, onUnkn
   return { error, isPending, reset, send: mutate };
 }
 
-/** Whether another server answers than the one that this page came from. Then only a new page helps. */
-export function useIsOutdated(): boolean {
+/** Why only a new page can go on, or `null` as long as this one can. */
+export function useEndOfPage(): EndOfPage | null {
   const client = useClient();
 
-  return useSyncExternalStore(client.subscribe, client.isOutdated);
+  return useSyncExternalStore(client.subscribe, client.endOfPage);
 }

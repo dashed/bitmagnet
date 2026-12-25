@@ -379,6 +379,7 @@ const en = {
   outdated: {
     body: "The server was updated and doesn't answer this page any more.",
     reload: "Reload",
+    signedOut: "The login has expired.",
     title: "Reload this page",
   },
   palette: {

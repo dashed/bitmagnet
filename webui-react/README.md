@@ -41,6 +41,7 @@ page **with the replaced value**, since the same build is delivered with either.
 have a hash in their names and can be kept forever.
 
 In a tab that stays open during the switch, the old API is gone. The app then shows once that the page has
-to be reloaded. It never changes to the other API by itself.
+to be reloaded. It never changes to the other API by itself. It says the same if a login in front of the
+server has expired: the client follows no redirect, since neither API sends any.
 
 `VITE_API=json pnpm dev` uses the JSON API with what it can do so far.

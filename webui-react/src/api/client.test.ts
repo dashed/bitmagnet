@@ -69,7 +69,7 @@ describe("the client", () => {
       reason,
       temporary,
     });
-    expect(client.isOutdated()).toBe(false);
+    expect(client.endOfPage()).toBeNull();
   });
 
   it.each([
@@ -88,7 +88,7 @@ describe("the client", () => {
       reason,
       temporary,
     });
-    expect(client.isOutdated()).toBe(false);
+    expect(client.endOfPage()).toBeNull();
   });
 
   it.each([
@@ -103,8 +103,30 @@ describe("the client", () => {
 
     expect((await failureOf(client.ask("version", null))).reason).toBe("other_server");
     expect((await failureOf(client.ask("version", null))).temporary).toBe(false);
-    expect(client.isOutdated()).toBe(true);
+    expect(client.endOfPage()).toBe("other_server");
     expect(listener).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    // What a browser gives for a redirect that it isn't told to follow.
+    ["sends the app to a login", { status: 0, type: "opaqueredirect" }],
+    ["asks who this is", { status: 401, type: "basic" }],
+  ])("says once that the login has expired if something %s", async (_, response) => {
+    const send = vi.fn<(url: string, init: RequestInit) => Promise<Response>>(() =>
+      Promise.resolve({ ...response, text: () => Promise.resolve("") } as Response),
+    );
+    const client = createClient(graphql, "", send);
+    const listener = vi.fn();
+    client.subscribe(listener);
+
+    expect((await failureOf(client.ask("version", null))).reason).toBe("signed_out");
+    // The server never got this.
+    expect((await failureOf(client.change("deleteTorrents", { infoHashes: ["a"] }))).reason).toBe(
+      "signed_out",
+    );
+    expect(client.endOfPage()).toBe("signed_out");
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0]?.[1].redirect).toBe("manual");
   });
 
   it("says so if it doesn't understand the answer, or the server can't do it", async () => {

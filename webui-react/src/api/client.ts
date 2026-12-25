@@ -1,5 +1,5 @@
 import type { IncompleteBackend, Operation, OperationName } from "./backend";
-import { ApiError, IS_A_NO } from "./failure";
+import { ApiError, type EndOfPage, endsPage, IS_A_NO, SIGNED_OUT } from "./failure";
 import type { Change, Changes, Question, Questions } from "./types";
 
 type Send = (url: string, init: RequestInit) => Promise<Response>;
@@ -20,9 +20,9 @@ export type Client = {
    * of a change that was given up.
    */
   change: <C extends Change>(change: C, request: Changes[C]) => Promise<Outcome>;
-  /** Whether the server has turned out not to be the one that this page was made for. */
-  isOutdated: () => boolean;
-  /** Calls `listener` when `isOutdated` changes. Returns how to stop that. */
+  /** Why only a new page can go on, or `null` as long as this one can. */
+  endOfPage: () => EndOfPage | null;
+  /** Calls `listener` when `endOfPage` changes. Returns how to stop that. */
   subscribe: (listener: () => void) => () => void;
 };
 
@@ -40,7 +40,7 @@ export function createClient(
   send: Send = (url, init) => fetch(url, init),
 ): Client {
   const listeners = new Set<() => void>();
-  let outdated = false;
+  let end: EndOfPage | null = null;
 
   async function call(name: OperationName, request: never, signal?: AbortSignal): Promise<unknown> {
     signal?.throwIfAborted();
@@ -67,15 +67,19 @@ export function createClient(
 
     let status: number;
     let answer: unknown;
+    let isLogin: boolean;
 
     try {
       const response = await send(origin + path, {
         body: body === undefined ? undefined : JSON.stringify(body),
         headers: body === undefined ? undefined : { "Content-Type": "application/json" },
         method,
+        // Otherwise the browser would go on to the login and look for an answer there.
+        redirect: "manual",
         signal: stop.signal,
       });
       status = response.status;
+      isLogin = response.type === "opaqueredirect" || status === 401;
       answer = parse(await response.text());
       // An answer can cross with the end. The end wins.
       stop.signal.throwIfAborted();
@@ -91,11 +95,11 @@ export function createClient(
       signal?.removeEventListener("abort", cancel);
     }
 
-    const failure = backend.failure(status, answer);
+    const failure = isLogin ? SIGNED_OUT : backend.failure(status, answer);
 
     if (failure) {
-      if (failure.reason === "other_server" && !outdated) {
-        outdated = true;
+      if (endsPage(failure.reason) && !end) {
+        end = failure.reason;
         listeners.forEach((listener) => listener());
       }
 
@@ -128,7 +132,7 @@ export function createClient(
         throw error;
       }
     },
-    isOutdated: () => outdated,
+    endOfPage: () => end,
     subscribe: (listener) => {
       listeners.add(listener);
 
