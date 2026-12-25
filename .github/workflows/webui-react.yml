@@ -2,6 +2,7 @@ name: WebUI React
 
 on:
   push:
+    branches: [alberto/my-fork]
     paths:
       - webui-react/**
       - graphql/schema/**
