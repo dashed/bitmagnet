@@ -3,26 +3,41 @@
 [programs.answers]
 cargo = "-p bitmagnet-node-answers --lib"
 
+# Both are 20 bytes in the crawler. Here they are types of their own.
 [[bugs]]
 name = "the hash that goes on is the name of the node"
 file = "crates/bitmagnet-node-answers/src/lib.rs"
 edits = [
-  { old = "Becomes::GoesOn(found(question, answer.knows))\n            };", new = "Becomes::GoesOn(found(Question { hash: answer.id, ..question }, answer.knows))\n            };" },
+  { old = "Becomes::GoesOn(found(question, answer.knows))\n            };", new = "Becomes::GoesOn(found(Question { hash: answer.id, node: question.node }, answer.knows))\n            };" },
 ]
 caught_by = [
-  { program = "answers", test = "tests::who_has_a_torrent", message = "GoesOn(Found { hash: [2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2], node: \"asked\", knows: [\"b\", \"a\", \"b\"] })) right:" },
-  { proof = "get_peers_does_exactly_this", loses = ["a_hash_ends_once_and_last", "each_named_node_goes_back", "it_is_about_what_was_asked", "only_an_answer_goes_on", "only_silence_is_held_against_a_node"] },
+  { program = "answers", refused = "expected type parameter `H`, found type parameter `I`" },
 ]
 
 [[bugs]]
 name = "the counts that go on belong to the name of the node"
 file = "crates/bitmagnet-node-answers/src/lib.rs"
 edits = [
-  { old = "becomes: Becomes::GoesOn(found(question, answer.knows)),", new = "becomes: Becomes::GoesOn(found(Question { hash: answer.id, ..question }, answer.knows))," },
+  { old = "becomes: Becomes::GoesOn(found(question, answer.knows)),", new = "becomes: Becomes::GoesOn(found(Question { hash: answer.id, node: question.node }, answer.knows))," },
 ]
 caught_by = [
-  { program = "answers", test = "tests::how_many_have_a_torrent", message = "GoesOn(Found { hash: [2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2], node: \"asked\", knows: 0 })) right:" },
-  { proof = "scrape_does_exactly_this", loses = ["a_hash_ends_once_and_last", "each_named_node_goes_back", "it_is_about_what_was_asked", "only_an_answer_goes_on", "only_silence_is_held_against_a_node"] },
+  { program = "answers", refused = "expected type parameter `H`, found type parameter `I`" },
+]
+
+[[bugs]]
+name = "the first peer stands for the node that was asked"
+file = "crates/bitmagnet-node-answers/src/lib.rs"
+edits = [
+  { old = """
+pub fn after_get_peers<H, I, A, N>(
+""", new = """
+pub fn after_get_peers<H, I, A: Copy, N>(
+""" },
+  { old = "Becomes::GoesOn(found(question, answer.knows))\n            };", new = "Becomes::GoesOn(found(Question { hash: question.hash, node: answer.knows[0] }, answer.knows))\n            };" },
+]
+caught_by = [
+  { program = "answers", test = "tests::who_has_a_torrent", message = "GoesOn(Found { hash: Hash, node: \"b\", knows: [\"b\", \"a\", \"b\"] })) right:" },
+  { proof = "get_peers_does_exactly_this", loses = ["a_hash_ends_once_and_last", "each_named_node_goes_back", "it_is_about_what_was_asked", "only_an_answer_goes_on", "only_silence_is_held_against_a_node"] },
 ]
 
 [[bugs]]

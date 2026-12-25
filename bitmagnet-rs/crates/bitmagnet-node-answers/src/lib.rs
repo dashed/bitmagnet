@@ -6,8 +6,11 @@
 //!
 //! [`learns`] is about each question by itself. [`after_get_peers`] and [`after_scrape`] say how the hash ends.
 //!
-//! An address, a node and what a scrape brings are any types here, so nothing can be decided by looking into
-//! them.
+//! Hashes, names of nodes, addresses, nodes and counts are any types here. So nothing can be decided by looking
+//! into them, and a name that stands where a hash belongs does not compile, although both are 20 bytes.
+//!
+//! In the types, `H` is the hash of a torrent, `I` the name of a node, `A` an address, `N` a node that an answer
+//! names, `T` what an answer says about the hash, and `W` a reason.
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
@@ -19,13 +22,10 @@ mod tests;
 
 use alloc::vec::Vec;
 
-/// The ID of a node, or the info hash of a torrent.
-pub type Id = [u8; 20];
-
 /// Which node was asked about which hash.
 #[derive(Clone, Copy)]
-pub struct Question<A> {
-    pub hash: Id,
+pub struct Question<H, A> {
+    pub hash: H,
     pub node: A,
 }
 
@@ -41,9 +41,9 @@ pub enum Asked<T> {
 }
 
 /// What a node has answered.
-pub struct Answer<N, T> {
+pub struct Answer<I, N, T> {
     /// How the node calls itself.
-    pub id: Id,
+    pub id: I,
     /// Other nodes that it names.
     pub nodes: Vec<N>,
     /// What it knows about the hash.
@@ -52,18 +52,18 @@ pub struct Answer<N, T> {
 
 /// How the work on a hash ends, in the order in which that is done.
 #[must_use]
-pub struct Ends<A, N, T, W> {
+pub struct Ends<H, A, N, T, W> {
     /// They go back to the crawler's maintenance, which finds more hashes there.
     pub nodes: Vec<N>,
-    pub becomes: Becomes<A, T, W>,
+    pub becomes: Becomes<H, A, T, W>,
 }
 
 /// What the routing table learns about the node that was asked.
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
-pub enum Learns<A> {
+pub enum Learns<I, A> {
     /// A node of this name answers at this address.
     Answers {
-        id: Id,
+        id: I,
         node: A,
     },
     /// Nobody answers at this address.
@@ -75,9 +75,9 @@ pub enum Learns<A> {
 
 /// What becomes of the hash.
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
-pub enum Becomes<A, T, W> {
+pub enum Becomes<H, A, T, W> {
     /// The next stage gets this.
-    GoesOn(Found<A, T>),
+    GoesOn(Found<H, A, T>),
     /// It leaves the crawler for this reason.
     Leaves(W),
     /// The stop has ended the work on it.
@@ -86,8 +86,8 @@ pub enum Becomes<A, T, W> {
 
 /// What a node knew about the hash that it was asked for.
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
-pub struct Found<A, T> {
-    pub hash: Id,
+pub struct Found<H, A, T> {
+    pub hash: H,
     /// The node that was asked.
     pub node: A,
     pub knows: T,
@@ -110,7 +110,10 @@ pub enum NoCounts {
 }
 
 /// What the routing table learns from what became of a question to this node.
-pub const fn learns<A: Copy, N, T>(node: A, asked: &Asked<Answer<N, T>>) -> Learns<A> {
+pub const fn learns<I: Copy, A: Copy, N, T>(
+    node: A,
+    asked: &Asked<Answer<I, N, T>>,
+) -> Learns<I, A> {
     match asked {
         Asked::Answer(answer) => Learns::Answers {
             id: answer.id,
@@ -122,10 +125,10 @@ pub const fn learns<A: Copy, N, T>(node: A, asked: &Asked<Answer<N, T>>) -> Lear
 }
 
 /// After the question who has a torrent. If somebody has it, the peers go on.
-pub fn after_get_peers<A, N>(
-    question: Question<A>,
-    asked: Asked<Answer<N, Vec<A>>>,
-) -> Ends<A, N, Vec<A>, NoPeer> {
+pub fn after_get_peers<H, I, A, N>(
+    question: Question<H, A>,
+    asked: Asked<Answer<I, N, Vec<A>>>,
+) -> Ends<H, A, N, Vec<A>, NoPeer> {
     match asked {
         Asked::Answer(answer) => {
             let becomes = if answer.knows.len() == 0 {
@@ -146,10 +149,10 @@ pub fn after_get_peers<A, N>(
 
 /// After the question how many have a torrent. The answer can name peers as well. They are not used, so they
 /// don't get here.
-pub fn after_scrape<A, N, T>(
-    question: Question<A>,
-    asked: Asked<Answer<N, T>>,
-) -> Ends<A, N, T, NoCounts> {
+pub fn after_scrape<H, I, A, N, T>(
+    question: Question<H, A>,
+    asked: Asked<Answer<I, N, T>>,
+) -> Ends<H, A, N, T, NoCounts> {
     match asked {
         Asked::Answer(answer) => Ends {
             nodes: answer.nodes,
@@ -161,7 +164,7 @@ pub fn after_scrape<A, N, T>(
     }
 }
 
-fn found<A, T>(question: Question<A>, knows: T) -> Found<A, T> {
+fn found<H, A, T>(question: Question<H, A>, knows: T) -> Found<H, A, T> {
     Found {
         hash: question.hash,
         node: question.node,
@@ -169,7 +172,7 @@ fn found<A, T>(question: Question<A>, knows: T) -> Found<A, T> {
     }
 }
 
-const fn without_nodes<A, N, T, W>(becomes: Becomes<A, T, W>) -> Ends<A, N, T, W> {
+const fn without_nodes<H, A, N, T, W>(becomes: Becomes<H, A, T, W>) -> Ends<H, A, N, T, W> {
     Ends {
         nodes: Vec::new(),
         becomes,

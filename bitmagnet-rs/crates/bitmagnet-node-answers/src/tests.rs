@@ -1,26 +1,29 @@
 use super::*;
 
-const HASH: Id = [1; 20];
-const NODE: Id = [2; 20];
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Hash;
 
-const fn question() -> Question<&'static str> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Name;
+
+const fn question() -> Question<Hash, &'static str> {
     Question {
-        hash: HASH,
+        hash: Hash,
         node: "asked",
     }
 }
 
-fn answer<T>(knows: T) -> Asked<Answer<&'static str, T>> {
+fn answer<T>(knows: T) -> Asked<Answer<Name, &'static str, T>> {
     Asked::Answer(Answer {
-        id: NODE,
+        id: Name,
         nodes: vec!["one", "two", "one"],
         knows,
     })
 }
 
-const fn goes_on<T, W>(knows: T) -> Becomes<&'static str, T, W> {
+const fn goes_on<T, W>(knows: T) -> Becomes<Hash, &'static str, T, W> {
     Becomes::GoesOn(Found {
-        hash: HASH,
+        hash: Hash,
         node: "asked",
         knows,
     })
@@ -30,7 +33,7 @@ const fn goes_on<T, W>(knows: T) -> Becomes<&'static str, T, W> {
 fn the_table_forgets_a_node_only_if_it_was_silent() {
     let learns = |asked| learns("asked", &asked);
     let node = "asked";
-    assert_eq!(learns(answer(())), Learns::Answers { id: NODE, node });
+    assert_eq!(learns(answer(())), Learns::Answers { id: Name, node });
     assert_eq!(learns(Asked::NoAnswer), Learns::IsSilent { node });
     assert_eq!(learns(Asked::NotSent), Learns::Nothing);
     assert_eq!(learns(Asked::Stopped), Learns::Nothing);
