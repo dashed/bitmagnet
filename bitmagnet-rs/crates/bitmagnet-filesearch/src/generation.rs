@@ -122,6 +122,10 @@ impl GenerationManager {
 
     /// Reloads at this interval, so that a new generation is seen without any RPC. Never ends.
     pub async fn reload_every(self: Arc<Self>, interval: Duration) {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a steady beat, also after a failure"
+        )]
         let mut tick = tokio::time::interval(interval);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
