@@ -155,6 +155,10 @@ impl Allowed {
         let mut index = 0;
         while index < self.hashes.len() {
             let hash = self.hashes[index].hash;
+            #[expect(
+                clippy::redundant_pattern_matching,
+                reason = "Aeneas knows nothing about `is_none`"
+            )]
             if let None = row_of(&hash, rows) {
                 without.push(hash);
             }

@@ -156,10 +156,16 @@ After an error nothing is left out, and `other_hash_lookup_failures` counts it. 
 rules are in `docs/dev/rust-rewrite/spec/torrent_two_names.spock`, and
 `drive-two-names-rust.sh` holds the triage and the save against them.
 
-`DhtInfoHashTriageClock::now_unix_micros` is read lazily only for a candidate
-that reaches the timestamp-staleness predicate. The system implementation
-projects wall time into a signed Unix-microsecond value; deterministic callers
-can inject an alternate clock.
+`DhtInfoHashTriageClock::now_unix_micros` is read once for a batch, after the
+lookup, so all its hashes are judged at one moment. Go reads the time for each
+hash. If nothing is left after the filter, nobody reads it. The system
+implementation projects wall time into a signed Unix-microsecond value;
+deterministic callers can inject an alternate clock.
+
+What becomes of each hash is decided in a crate of its own, `bitmagnet-triage`,
+which has no queue, no database and no clock. The worker asks the questions, and
+sends the hashes on in the order of the batch, whatever the order of the filter's
+answer is.
 
 ### Blocked torrents
 
@@ -302,7 +308,7 @@ A list of files is saved whole or not at all. A torrent with more files than
 `save_files_threshold` has the status `over_threshold` and its number of files, but
 no rows in `torrent_files`, no blob, no extensions and no summary. The search and the
 classifier take a torrent with this status to have no list. It gets its job and its
-scrape like any other. `keeps_file_list` is the rule, for the triage as well: it asks
+scrape like any other. `keeps_file_list` in `bitmagnet-triage` is the rule, for both: triage asks
 for the torrent again only if the limit is at least its number of files.
 
 A list that is saved already stays. If a torrent has the status `multi` and the
@@ -1246,8 +1252,8 @@ It deliberately differs at the surrounding ownership boundary:
   and no one-batch output buffer;
 - each completed or EOF-flushed batch starts a fresh delay, so there is no
   catch-up schedule;
-- filtered hashes route in first-filtered order instead of Go map iteration
-  order;
+- hashes route in the order of the batch instead of Go map iteration order, and
+  all of a batch are judged at one moment instead of one each;
 - the worker consumes abstract async collaborators; this crate supplies the
   SQLx lookup and persistent-manager adapters, and proves their public
   construction in an offline test, but not a live PostgreSQL or production
@@ -1277,11 +1283,12 @@ and future metainfo request; after `PutHash` it can abandon only the blocked
 metainfo request. The guards account those owned deltas exactly. Rust stores no
 Go error cause in KTable and does not reproduce the swallowed Go lane error.
 
-Three limits are the same as Go's, and each belongs to what it limits, so that no
+Four limits are the same as Go's, and each belongs to what it limits, so that no
 caller can forget it:
 
 - `DhtClient` takes at most 200 peers of a get-peers reply, in a random order. No
   other code sees the rest.
+- The worker for samples takes at most 20 new hashes of one, in a random order.
 - `DhtOutboundRateLimiter` refuses a turn that would take more than 20 seconds, at
   once and without a place in the line. A query that was not sent is an answer of
   its own, `DhtAsked::NotSent`, and only `NoAnswer` drops a node. So the node stays
@@ -1295,11 +1302,10 @@ caller can forget it:
 Go counts how many peers it has asked for each hash, in the histogram
 `bitmagnet_dht_crawler_peers_asked`. This port has the sums only.
 
-Go has two limits that this port does not have yet. It takes at most 20 new hashes
-of a sample, in a random order. And if PostgreSQL refuses a value of a batch of
-torrents, Go divides the batch until only the torrent with that value is left out.
-This port counts such a batch as `Rejected`. The strict consumers replay rows in which none of
-these limits is reached.
+Go has one limit that this port does not have yet. If PostgreSQL refuses a value of
+a batch of torrents, Go divides the batch until only the torrent with that value is
+left out. This port counts such a batch as `Rejected`. The strict consumers replay
+rows in which none of these limits is reached.
 
 ## Lifecycle, cancellation, and accounting
 
@@ -1436,14 +1442,15 @@ If many places are held back, more places don't help much.
   it and tells the other stages to end. Before, a panic counted nothing. Only the
   request that the task worked on is in no public counter: the exit has the panic.
 
-**Triage** has two routes behind it. It says for each hash which of four ways it goes:
+**Triage** has two routes behind it. It says for each hash which of five ways it goes:
 
-| Route     | What becomes of the hash                                   |
-| --------- | ---------------------------------------------------------- |
-| `new`     | It goes to get-peers, for its torrent.                     |
-| `scraped` | It goes to scrape, for new counts.                         |
-| `known`   | It ends here: the database has all of it.                  |
-| `blocked` | It ends here: nobody may save it, and nobody is asked.     |
+| Route | What becomes of the hash |
+| --- | --- |
+| `new` | It goes to get-peers, for its torrent. |
+| `scraped` | It goes to scrape, for new counts. |
+| `known` | It ends here: the database has all of it. |
+| `known_other_name` | It ends here: the database has the torrent under its other hash. |
+| `blocked` | It ends here: nobody may save it, and nobody is asked. |
 
 A hash that goes on has a reason too: what the database lacks of it. It goes to get-peers if that is the torrent,
 its files, their number, or the files of a torrent that had too many for the limit before. It goes to scrape
@@ -1556,7 +1563,7 @@ reconstructs every row's expected schema values before replay.
 The decision-matrix replay runs the actual Rust worker over twelve dequeued
 requests in two batches. It proves first-request duplicate retention, filter
 and lookup calls, five get-peers actions, two scrape actions, two policy
-discards, three lazy clock reads, and `InputClosed`. Its other nonzero stats are
+discards, one clock read for the batch that reaches the lookup, and `InputClosed`. Its other nonzero stats are
 one input duplicate, two filter calls, nine returned hashes, two suppressed
 hashes, and one lookup call. The empty-filter replay reaches `InputClosed` with
 two dequeued requests, two batches, two filter calls, two suppressed hashes,

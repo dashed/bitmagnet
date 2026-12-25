@@ -156,6 +156,10 @@ pub(crate) async fn save_again<I: Iterator<Item = Insert> + Send>(
         }
         tracing::warn!(attempt, error = %not_saved.error, "saving a batch of torrents again");
         attempt += 1;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the same pause each time, and at most three tries"
+        )]
         tokio::time::sleep(pause).await;
     }
 }

@@ -161,8 +161,7 @@ structure Ledger where
   is_closed : Bool
 
 /-- [bitmagnet_stage_ledger::Place]
-    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 132:0-140:1
-    Visibility: public -/
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 132:0-140:1 -/
 @[discriminant isize]
 inductive Place where
 | Works : Place

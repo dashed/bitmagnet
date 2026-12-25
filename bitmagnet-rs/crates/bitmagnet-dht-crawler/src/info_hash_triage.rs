@@ -215,7 +215,7 @@ pub struct DhtInfoHashTriageStats {
 
 impl DhtInfoHashTriageStatsHandle {
     #[must_use]
-    pub fn places(&self) -> DhtCrawlerStagePlaces {
+    pub(crate) fn places(&self) -> DhtCrawlerStagePlaces {
         self.items.places()
     }
 
@@ -263,10 +263,9 @@ pub enum DhtInfoHashTriageWorkerExit {
 
 /// Owned sequential info-hash triage worker.
 ///
-/// Input duplicates use the first request. Filter and lookup failures drop only
-/// the current batch and continue. Lookup duplicates use the final row. Rust
-/// routes the first occurrence of each filtered hash deterministically; Go's
-/// map iteration order is deliberately not reproduced.
+/// It asks the filter and the database, and sends the hashes on. What becomes of each is
+/// decided in `bitmagnet-triage`. A failure of the filter or of the lookup drops only the
+/// current batch.
 ///
 /// It is a stage of the crawler like the others (`stage.rs`), and works on one batch
 /// at a time. A batch is sent on in order: a hash that waits for room in one route holds up
@@ -274,7 +273,7 @@ pub enum DhtInfoHashTriageWorkerExit {
 /// the same way, in the random order of a map.
 ///
 /// Other than in Go, a batch waits from its first hash, none is kept ready beside the one at
-/// work, and the order is that of the filter.
+/// work, the order is that of the batch, and all its hashes are judged at one moment.
 #[must_use = "the worker must be run to consume info-hash triage requests"]
 pub struct DhtInfoHashTriageWorker {
     input: DhtInfoHashTriageReceiver,
