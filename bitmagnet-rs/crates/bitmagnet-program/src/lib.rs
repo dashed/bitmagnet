@@ -22,6 +22,7 @@ mod frame;
 mod grpc;
 mod http;
 mod measures;
+mod order;
 mod stop;
 mod task;
 

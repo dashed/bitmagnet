@@ -8,8 +8,9 @@ use std::time::{Duration, Instant};
 use axum::routing::get;
 
 use super::*;
-use crate::frame::{Ears, WorkEnd};
+use crate::frame::Ears;
 use crate::http::HttpEnd;
+use crate::order::WorkEnd;
 use crate::stop::Reason;
 use bitmagnet_common::signals::Signal;
 
@@ -407,7 +408,7 @@ fn a_part_beside_the_work_ends_with_it_and_not_before() {
             format!("{:?}", report.reason).starts_with(reason),
             "{report:?}"
         );
-        assert!(matches!(report.work, WorkEnd::Ended(Ok(()))), "{report:?}");
+        assert!(matches!(report.work, WorkEnd::Ended), "{report:?}");
         assert!(report.not_closed.is_empty(), "{report:?}");
         assert_eq!(report.is_clean(), reason == "Signal");
     }
