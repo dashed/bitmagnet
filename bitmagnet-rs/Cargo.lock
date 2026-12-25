@@ -1453,6 +1453,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "bitmagnet-stage-places"
+version = "0.1.0"
+
+[[package]]
 name = "bitmagnet-tape"
 version = "0.1.0"
 dependencies = [

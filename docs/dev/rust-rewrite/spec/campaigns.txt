@@ -974,7 +974,7 @@ proof bitmagnet_stage_ledger.starts_while_there_is_room    Classical.choice, Quo
 proof bitmagnet_stage_ledger.the_limit_holds               propext
 
 proof StagePlaces.more_places_change_nothing_iff_another_is_as_tight  Classical.choice, Quot.sound, propext
-proof StagePlaces.more_places_for_the_tightest_help                   Classical.choice, Quot.sound, propext
+proof StagePlaces.more_places_for_the_tightest_help                   propext
 proof StagePlaces.more_places_help_only_up_to_the_second              Classical.choice, Quot.sound, propext
 proof StagePlaces.no_run_saves_more_than_a_stage_lets_through         Classical.choice, Quot.sound, propext
 proof StagePlaces.no_split_saves_more_than_the_budget_allows          Classical.choice, Quot.sound, propext
