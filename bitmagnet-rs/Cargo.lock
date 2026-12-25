@@ -855,6 +855,7 @@ dependencies = [
  "bitmagnet-db",
  "bitmagnet-fts",
  "bitmagnet-model",
+ "bitmagnet-program",
  "bitmagnet-service",
  "clap",
  "ephyra",
