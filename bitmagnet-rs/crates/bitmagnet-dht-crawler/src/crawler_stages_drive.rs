@@ -37,7 +37,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use super::*;
-use crate::batch_write::DhtBatchWriteError;
+use crate::batch_write::{DhtBatchWriteError, DhtBatchWriter};
 use crate::budget::{Budget, DhtHeldInfo, HELD_LIMIT};
 use crate::get_peers::DhtGetPeersWorkerCore;
 use crate::request_meta_info::{DhtRequestMetaInfoWorkerConfig, TIME_FOR_ONE_HASH};
@@ -50,9 +50,9 @@ use crate::{
     DhtInfoHashBlockFilter, DhtInfoHashBlocker, DhtInfoHashTriageConfig, DhtInfoHashTriageWorker,
     DhtMetaInfoBanningChecker, DhtMetaInfoRequester, DhtPersistSourceWorker,
     DhtPersistSourceWorkerConfig, DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig,
-    DhtRequestMetaInfoWorker, DhtSaveFilter, DhtScrapeWorkerStatsHandle, DhtSourceBatchWriter,
-    DhtSourceWrite, DhtTorrentBatchWriter, DhtTorrentTransactionPlan, DhtTorrentTriageLookup,
-    DhtTorrentTriageRow, DhtTorrentV2Lookup, SystemDhtInfoHashTriageClock,
+    DhtRequestMetaInfoWorker, DhtSaveFilter, DhtScrapeWorkerStatsHandle, DhtSourceWrite,
+    DhtTorrentTransactionPlan, DhtTorrentTriageLookup, DhtTorrentTriageRow, DhtTorrentV2Lookup,
+    SystemDhtInfoHashTriageClock,
 };
 
 #[path = "crawler_stages_histories.rs"]
@@ -265,10 +265,65 @@ struct Database {
     /// How many of these triage asked the filter about.
     turned_away: Arc<AtomicUsize>,
     lookups: Desk<Vec<usize>, Result<Vec<DhtTorrentTriageRow>, AnyError>>,
-    torrent_writes: Desk<Vec<usize>, Result<(), DhtBatchWriteError>>,
-    source_writes: Desk<Vec<usize>, Result<(), DhtBatchWriteError>>,
+    torrent_writes: Writer,
+    source_writes: Writer,
     torrents: Arc<Mutex<BTreeSet<usize>>>,
     sources: Arc<Mutex<BTreeSet<usize>>>,
+}
+
+/// What the model says becomes of a batch. How often the crawler tries that is not its business
+/// (`crawler_save.spock`), so all tries of a batch end in the same way.
+#[derive(Clone, Copy)]
+enum Wrote {
+    Saved,
+    Refused,
+    Unheard,
+}
+
+#[derive(Clone, Default)]
+struct Writer {
+    desk: Desk<Vec<usize>, Wrote>,
+    /// Those that will be tried again, each by itself in the end, and refused again.
+    refused: Arc<Mutex<BTreeSet<usize>>>,
+    /// So many more tries get no reply either.
+    unheard: Arc<AtomicU64>,
+}
+
+impl Writer {
+    async fn write(&self, items: Vec<usize>, tries: u64) -> Result<(), DhtBatchWriteError> {
+        let source = || Box::new(std::io::Error::other("no database"));
+        let is_again = |left: u64| left.checked_sub(1);
+        if (self.unheard)
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, is_again)
+            .is_ok()
+        {
+            return Err(DhtBatchWriteError::OutcomeUnknown { source: source() });
+        }
+        let is_refused = {
+            let refused = self.refused.lock().unwrap();
+            !items.is_empty() && items.iter().all(|item| refused.contains(item))
+        };
+        let wrote = if is_refused {
+            Wrote::Refused
+        } else {
+            self.desk.ask(items.clone()).await
+        };
+        match wrote {
+            Wrote::Saved => Ok(()),
+            Wrote::Refused => {
+                let mut refused = self.refused.lock().unwrap();
+                match items[..] {
+                    [item] => drop(refused.remove(&item)),
+                    _ => refused.extend(items),
+                }
+                Err(DhtBatchWriteError::Rejected { source: source() })
+            }
+            Wrote::Unheard => {
+                self.unheard.store(tries - 1, Ordering::Relaxed);
+                Err(DhtBatchWriteError::OutcomeUnknown { source: source() })
+            }
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -311,21 +366,34 @@ impl DhtTorrentV2Lookup for Database {
 }
 
 #[async_trait::async_trait]
-impl DhtTorrentBatchWriter for Database {
+impl DhtBatchWriter<DhtTorrentTransactionPlan> for Database {
     async fn write_batch(
         &self,
         plan: &DhtTorrentTransactionPlan,
-    ) -> Result<(), DhtBatchWriteError> {
+    ) -> Result<Vec<Id20>, DhtBatchWriteError> {
         let items = plan.torrents.iter().map(|row| self.items[&row.info_hash]);
-        self.torrent_writes.ask(items.collect()).await
+        self.torrent_writes.write(items.collect(), 3).await?;
+        Ok(vec![])
+    }
+
+    async fn can_save(&self) -> bool {
+        true
     }
 }
 
 #[async_trait::async_trait]
-impl DhtSourceBatchWriter for Database {
-    async fn write_batch(&self, rows: &[DhtSourceWrite]) -> Result<(), DhtBatchWriteError> {
+impl DhtBatchWriter<Vec<DhtSourceWrite>> for Database {
+    async fn write_batch(
+        &self,
+        rows: &Vec<DhtSourceWrite>,
+    ) -> Result<Vec<Id20>, DhtBatchWriteError> {
         let items = rows.iter().map(|row| self.items[&row.info_hash]);
-        self.source_writes.ask(items.collect()).await
+        self.source_writes.write(items.collect(), 1).await?;
+        Ok(vec![])
+    }
+
+    async fn can_save(&self) -> bool {
+        true
     }
 }
 
@@ -421,8 +489,8 @@ impl Crawler {
             blocked: setup.blocked.clone(),
             turned_away: Arc::default(),
             lookups: Desk::default(),
-            torrent_writes: Desk::default(),
-            source_writes: Desk::default(),
+            torrent_writes: Writer::default(),
+            source_writes: Writer::default(),
             torrents: Arc::default(),
             sources: Arc::default(),
         };
@@ -500,6 +568,7 @@ impl Crawler {
             DhtPersistTorrentWorkerConfig {
                 batch_limit: setup.batch,
                 batch_interval: BATCH_INTERVAL,
+                pause: Duration::ZERO,
                 ..DhtPersistTorrentWorkerConfig::default()
             },
         );
@@ -519,6 +588,7 @@ impl Crawler {
             DhtPersistSourceWorkerConfig {
                 batch_limit: setup.batch,
                 batch_interval: BATCH_INTERVAL,
+                pause: Duration::ZERO,
             },
         );
 
@@ -925,39 +995,26 @@ impl Crawler {
     }
 
     fn wrote(&self, stage: &str, answer: &str) -> bool {
-        let saves = |table: &Mutex<BTreeSet<usize>>, items: &[usize]| {
-            if answer != "Refused" {
-                table.lock().unwrap().extend(items);
-            }
+        let wrote = match answer {
+            "Saved" => Wrote::Saved,
+            "Refused" => Wrote::Refused,
+            "Unheard" => Wrote::Unheard,
+            _ => panic!("{answer} is no answer"),
         };
-        let refused = || std::io::Error::other("no database");
-        match stage {
-            "SaveTorrent" => self.database.torrent_writes.answer(
-                |_| true,
-                |items| {
-                    saves(&self.database.torrents, items);
-                    match answer {
-                        "Saved" => Ok(()),
-                        "Refused" => Err(DhtBatchWriteError::rejected(refused())),
-                        "Unheard" => Err(DhtBatchWriteError::outcome_unknown(refused())),
-                        _ => panic!("{answer} is no answer"),
-                    }
-                },
-            ),
-            "SaveSource" => self.database.source_writes.answer(
-                |_| true,
-                |items| {
-                    saves(&self.database.sources, items);
-                    match answer {
-                        "Saved" => Ok(()),
-                        "Refused" => Err(DhtBatchWriteError::rejected(refused())),
-                        "Unheard" => Err(DhtBatchWriteError::outcome_unknown(refused())),
-                        _ => panic!("{answer} is no answer"),
-                    }
-                },
-            ),
-            _ => false,
-        }
+        let (writer, table) = match stage {
+            "SaveTorrent" => (&self.database.torrent_writes, &self.database.torrents),
+            "SaveSource" => (&self.database.source_writes, &self.database.sources),
+            _ => return false,
+        };
+        writer.desk.answer(
+            |_| true,
+            |items| {
+                if !matches!(wrote, Wrote::Refused) {
+                    table.lock().unwrap().extend(items);
+                }
+                wrote
+            },
+        )
     }
 
     /// What the places of each stage do. Each of them does one thing, at every moment.
@@ -1001,9 +1058,9 @@ impl Crawler {
                 sorted(self.database.lookups.asked().concat()),
                 sorted(self.get_peers.asked()),
                 sorted(requests.iter().map(|(item, _)| *item).collect()),
-                sorted(self.database.torrent_writes.asked().concat()),
+                sorted(self.database.torrent_writes.desk.asked().concat()),
                 sorted(self.scrapes.asked()),
-                sorted(self.database.source_writes.asked().concat()),
+                sorted(self.database.source_writes.desk.asked().concat()),
             ]),
             "failed_peers": requests
                 .iter()
