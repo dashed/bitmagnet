@@ -97,7 +97,7 @@ theorem after_write_spec {j : Job O} {named : List RawHash} (hj : j.Shows named)
       · rw [ite_eq_right (some_.1 none_)]; simp [JobPlan.children, none_]
       · rw [ite_eq_left (by simpa using mt some_.2 none_)]; simp [JobPlan.children, none_]
     unfold Job.after_write_loop
-    refine spec_bind (fates_of_torrents hj
+    refine spec_bind (fates_of_torrents (fun fates => (j.torrents, j.names, j.priority, j.options, fates)) hj
       (fun h => fateAfter first.val.length (seenOf seen.val h)) ?_ ?_) ?_
     · intro fates i hi length ht
       have : j.names.val.length ≤ Usize.max := j.names.property
@@ -105,7 +105,7 @@ theorem after_write_spec {j : Job O} {named : List RawHash} (hj : j.Shows named)
       have more : i < alloc.vec.Vec.len j.names := by scalar_tac
       simp only [more, ite_true, alloc.vec.Vec.index_slice_index]
       step as ⟨n, hn⟩
-      have hn : n = j.names.val[i.val] := by rw [hn]
+      have hn : n = j.names.val[i.val] := hn
       subst hn
       step as ⟨h, hh⟩
       apply spec_bind (answer_spec seen h)
@@ -117,17 +117,17 @@ theorem after_write_spec {j : Job O} {named : List RawHash} (hj : j.Shows named)
       refine ⟨next, k, rfl, hk, ?_⟩
       rw [hnext, List.map_append, List.map_singleton, hf, hs, hh]
       simp
+      rfl
     · intro fates i hi
       unfold Job.after_write_loop.body
       have more : ¬ i < alloc.vec.Vec.len j.names := by scalar_tac
       simp only [more, ite_false]
-    · intro fates hfates
-      unfold Job.done
+    · rintro _ ⟨fates, rfl, hfates⟩
+      unfold Job.into_plan
       refine (spec_ok _).2 ⟨?_, rfl, ?_⟩
       · change JobPlan.Plan.mk (.done (both.val.map Child.means)) (fates.val.map Fate.means) = _
         rw [h2, hfates, hf, hc, place]
         refine congrArg (JobPlan.Plan.mk _) (List.map_congr_left fun h _ => ?_)
-        change fateAfter _ (seenOf seen.val h) = _
         cases seenOf seen.val h <;> rfl
       · rintro _ ⟨⟩
         exact k2 (k1 (by simp))

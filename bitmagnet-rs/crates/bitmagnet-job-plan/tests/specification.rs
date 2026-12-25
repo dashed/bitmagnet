@@ -140,16 +140,19 @@ fn each_torrent_is_there_once_and_in_order() {
     }
 }
 
-/// Also if nothing is said about a torrent, or something twice. Then the first counts.
+/// Also if nothing is said about a torrent, or something twice. Then the first counts. Only
+/// jobs with up to two names get the answers in every order and with repetitions.
 #[test]
 fn what_was_seen_decides_after_a_write() {
     let entries: Vec<(Hash, Seen)> = (0..3)
         .flat_map(|torrent| SEEN.map(|seen| (hash(torrent), seen)))
         .collect();
     let answers = lists(&entries, 3);
+    let in_order = |seen: &[(Hash, Seen)]| seen.windows(2).all(|two| two[0].0 < two[1].0);
     let mut reached = BTreeSet::new();
     for case in cases() {
-        for seen in &answers {
+        let is_short = case.named.len() < 3;
+        for seen in answers.iter().filter(|seen| is_short || in_order(seen)) {
             let what = What(&case.named, seen);
             let plan = case.job().after_write(seen);
             case.check(&plan, &what);

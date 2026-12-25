@@ -54,11 +54,8 @@ theorem answer_spec (seen : Slice (RawHash × Seen)) (h : RawHash) :
       rintro same rfl
       by_cases eq : x = h
       · simp only [eq, decide_true, ite_true]
-        apply spec_bind (Slice.index_usize_spec seen i (by scalar_tac))
-        rintro ⟨x', s'⟩ hx'
-        have hx' : seen.val[i.val] = (x', s') := hx'.symm
         refine (spec_ok _).2 ?_
-        rw [seenOf_first hi (by rw [hx, eq]) before, hx']
+        rw [seenOf_first hi (by rw [hx, eq]) before, hx]
       · simp only [eq, decide_false, Bool.false_eq_true, ite_false]
         step as ⟨next, hnext⟩
         refine ⟨by scalar_tac, ?_, by scalar_tac⟩
@@ -138,22 +135,16 @@ theorem pick_spec {j : Job O} {named : List RawHash} (hj : j.Shows named) (seen 
       intro b hb
       have hb : b = p t[i.val] := by
         rw [hb, ← hp, hs, hh, hw]
-      cases b
-      · simp only [Bool.false_eq_true, ite_false]
-        step as ⟨next, hnext⟩
-        refine ⟨by omega, ?_, by omega⟩
-        rw [hnext, take_succ_eq hi, List.filter_append, sofar, List.filter_singleton, ← hb]; simp
-      · simp only [ite_true]
-        rw [List.filter_singleton, ← hb] at most
-        simp only [Bool.cond_true, List.length_singleton] at most
-        step as ⟨x, hx⟩
-        have hx : x = t[i.val] := by rw [hx]; simp only [hjt]
-        have size := congrArg List.length sofar
-        rw [List.length_append] at size
-        step as ⟨some', hsome⟩
-        step as ⟨next, hnext⟩
-        refine ⟨by omega, ?_, by omega⟩
-        rw [hsome, hnext, take_succ_eq hi, List.filter_append, sofar, List.filter_singleton, ← hb, hx]; simp
+      have size := congrArg List.length sofar
+      rw [List.length_append] at size
+      rw [List.filter_singleton, ← hb] at most
+      apply spec_bind (push_if (b = true) _ h (by
+        rintro rfl; simp only [Bool.cond_true, List.length_singleton] at most; omega))
+      intro some' hsome
+      step as ⟨next, hnext⟩
+      refine ⟨by omega, ?_, by omega⟩
+      rw [hsome, hnext, take_succ_eq hi, List.filter_append, sofar, List.filter_singleton, ← hb, hh]
+      cases b <;> simp
     · have hi : i.val = t.length := by
         have : ¬ i.val < t.length := by rw [← hjt]; scalar_tac
         omega
@@ -170,7 +161,7 @@ theorem pick_refused_spec {j : Job O} {named : List RawHash} (hj : j.Shows named
   generalize hp : (fun h => refusedOf refused.val h == what) = p
   generalize ht : JobPlan.torrents named = t
   have hjt : j.torrents.val = t := by rw [hj.torrents, ht]
-  simp only
+  rw [hjt] at fits
   apply loop.spec_decr_nat (fun x => t.length - x.2.val)
     (fun x => x.2.val ≤ t.length ∧ x.1.val = (t.take x.2.val).filter p)
   · rintro ⟨some_, i⟩ ⟨top, sofar⟩
@@ -187,23 +178,15 @@ theorem pick_refused_spec {j : Job O} {named : List RawHash} (hj : j.Shows named
       intro b hb
       have hb : (b == what) = p t[i.val] := by
         rw [hb, ← hp, hh]
-      by_cases same : b = what
-      · simp only [same, ite_true]
-        rw [beq_iff_eq.2 same] at hb
-        step as ⟨x, hx⟩
-        have hx : x = t[i.val] := by rw [hx]; simp only [hjt]
-        have size := congrArg List.length sofar
-        have few := List.length_filter_le p (t.take i.val)
-        rw [List.length_take] at few
-        step as ⟨some', hsome⟩
-        step as ⟨next, hnext⟩
-        refine ⟨by omega, ?_, by omega⟩
-        rw [hsome, hnext, take_succ_eq hi, List.filter_append, sofar, List.filter_singleton, ← hb, hx]; simp
-      · simp only [same, ite_false]
-        rw [beq_eq_false_iff_ne.2 same] at hb
-        step as ⟨next, hnext⟩
-        refine ⟨by omega, ?_, by omega⟩
-        rw [hnext, take_succ_eq hi, List.filter_append, sofar, List.filter_singleton, ← hb]; simp
+      have size := congrArg List.length sofar
+      have few := List.length_filter_le p (t.take i.val)
+      rw [List.length_take] at few
+      apply spec_bind (push_if (b = what) _ h fun _ => by omega)
+      intro some' hsome
+      step as ⟨next, hnext⟩
+      refine ⟨by omega, ?_, by omega⟩
+      rw [hsome, hnext, take_succ_eq hi, List.filter_append, sofar, List.filter_singleton, ← hb, hh]
+      cases b <;> cases what <;> simp
     · have hi : i.val = t.length := by
         have : ¬ i.val < t.length := by rw [← hjt]; scalar_tac
         omega
@@ -213,15 +196,16 @@ theorem pick_refused_spec {j : Job O} {named : List RawHash} (hj : j.Shows named
 
 /-! ## The fates of all names -/
 
-/-- A loop that adds one fate for each name, in their order. -/
-theorem fates_spec (names : alloc.vec.Vec Usize) (g : Nat → JobPlan.Fate)
-    {body : alloc.vec.Vec Fate × Usize → Result (ControlFlow (alloc.vec.Vec Fate × Usize) (alloc.vec.Vec Fate))}
+/-- A loop that adds one fate for each name, in their order. What it returns may have more in it. -/
+theorem fates_spec {α : Type} (with_more : alloc.vec.Vec Fate → α) (names : alloc.vec.Vec Usize)
+    (g : Nat → JobPlan.Fate)
+    {body : alloc.vec.Vec Fate × Usize → Result (ControlFlow (alloc.vec.Vec Fate × Usize) α)}
     (more : ∀ fates i, ∀ hi : i.val < names.val.length, fates.val.length = i.val →
       body (fates, i) ⦃ r => ∃ next k, r = .cont (next, k) ∧ k.val = i.val + 1 ∧
         next.val.map Fate.means = fates.val.map Fate.means ++ [g (names.val[i.val]).val] ⦄)
-    (done : ∀ fates i, ¬ i.val < names.val.length → body (fates, i) = ok (.done fates)) :
+    (done : ∀ fates i, ¬ i.val < names.val.length → body (fates, i) = ok (.done (with_more fates))) :
     loop body (alloc.vec.Vec.new Fate, 0#usize) ⦃ r =>
-      r.val.map Fate.means = names.val.map fun n => g n.val ⦄ := by
+      ∃ fates, r = with_more fates ∧ fates.val.map Fate.means = names.val.map fun n => g n.val ⦄ := by
   apply loop.spec_decr_nat (fun x => names.val.length - x.2.val)
     (fun x => x.2.val ≤ names.val.length ∧
       x.1.val.map Fate.means = (names.val.take x.2.val).map fun n => g n.val)
@@ -236,7 +220,7 @@ theorem fates_spec (names : alloc.vec.Vec Usize) (g : Nat → JobPlan.Fate)
       simp only
       rw [hn, hk, take_succ_eq hi, List.map_append, sofar]; rfl
     · rw [done fates i hi]
-      simp only [spec_ok]
+      refine (spec_ok _).2 ⟨fates, rfl, ?_⟩
       rw [sofar, List.take_of_length_le (by omega)]
   · exact ⟨by simp, by simp⟩
 
@@ -247,19 +231,21 @@ theorem names_mean {j : Job O} {named : List RawHash} (hj : j.Shows named) (g : 
   simpa only [List.map_map, Function.comp_def] using this
 
 /-- [`fates_spec`] for a fate that depends on the torrent alone. -/
-theorem fates_of_torrents {j : Job O} {named : List RawHash} (hj : j.Shows named) (g : RawHash → JobPlan.Fate)
-    {body : alloc.vec.Vec Fate × Usize → Result (ControlFlow (alloc.vec.Vec Fate × Usize) (alloc.vec.Vec Fate))}
+theorem fates_of_torrents {α : Type} (with_more : alloc.vec.Vec Fate → α) {j : Job O} {named : List RawHash}
+    (hj : j.Shows named) (g : RawHash → JobPlan.Fate)
+    {body : alloc.vec.Vec Fate × Usize → Result (ControlFlow (alloc.vec.Vec Fate × Usize) α)}
     (more : ∀ fates i, ∀ hi : i.val < j.names.val.length, fates.val.length = i.val →
       ∀ ht : (j.names.val[i.val]).val < j.torrents.val.length,
       body (fates, i) ⦃ r => ∃ next k, r = .cont (next, k) ∧ k.val = i.val + 1 ∧
         next.val.map Fate.means = fates.val.map Fate.means ++ [g j.torrents.val[(j.names.val[i.val]).val]] ⦄)
-    (done : ∀ fates i, ¬ i.val < j.names.val.length → body (fates, i) = ok (.done fates)) :
-    loop body (alloc.vec.Vec.new Fate, 0#usize) ⦃ r => r.val.map Fate.means = named.map g ⦄ := by
+    (done : ∀ fates i, ¬ i.val < j.names.val.length → body (fates, i) = ok (.done (with_more fates))) :
+    loop body (alloc.vec.Vec.new Fate, 0#usize) ⦃ r =>
+      ∃ fates, r = with_more fates ∧ fates.val.map Fate.means = named.map g ⦄ := by
   have there (h : RawHash) (hh : h ∈ named) :
       JobPlan.indexOf (JobPlan.torrents named) h < (JobPlan.torrents named).length :=
     JobPlan.indexOf_lt.2 (JobPlan.mem_torrents.2 hh)
   let by_place (n : Nat) := (j.torrents.val[n]?).elim .inParent g
-  have := fates_spec j.names by_place (body := body) (fun fates i hi size => by
+  have := fates_spec with_more j.names by_place (body := body) (fun fates i hi size => by
     have ht : (j.names.val[i.val]).val < j.torrents.val.length := by
       have mem : (j.names.val[i.val]).val ∈ j.names.val.map (·.val) := List.mem_map_of_mem (List.getElem_mem hi)
       rw [hj.names] at mem
@@ -270,7 +256,8 @@ theorem fates_of_torrents {j : Job O} {named : List RawHash} (hj : j.Shows named
     refine ⟨next, k, hr, hk, ?_⟩
     rw [hn]; simp only [by_place, List.getElem?_eq_getElem ht, Option.elim_some]) done
   apply spec_mono this
-  intro r hr
+  rintro r ⟨fates, rfl, hr⟩
+  refine ⟨fates, rfl, ?_⟩
   rw [hr, names_mean hj by_place]
   refine List.map_congr_left fun h hh => ?_
   have lt := there h hh
@@ -287,8 +274,7 @@ theorem whole_spec {j : Job O} {named : List RawHash} (hj : j.Shows named) (v : 
     (none_ : ∀ children, v ≠ .Done children) :
     j.whole v f ⦃ p => p.means = JobPlan.whole named v.means f.means ∧ p.Keeps j ⦄ := by
   unfold Job.whole Job.whole_loop
-  simp only
-  refine spec_bind (fates_spec j.names (fun _ => f.means) ?_ ?_) ?_
+  refine spec_bind (fates_spec (fun fates => (j.options, fates)) j.names (fun _ => f.means) ?_ ?_) ?_
   · intro fates i hi size
     have : j.names.val.length ≤ Usize.max := j.names.property
     unfold Job.whole_loop.body
@@ -301,9 +287,8 @@ theorem whole_spec {j : Job O} {named : List RawHash} (hj : j.Shows named) (v : 
     unfold Job.whole_loop.body
     have more : ¬ i < alloc.vec.Vec.len j.names := by scalar_tac
     simp only [more, ite_false]
-  · intro fates hf
-    simp only [spec_ok]
-    refine ⟨?_, rfl, fun children h => absurd h (none_ children)⟩
+  · rintro _ ⟨fates, rfl, hf⟩
+    refine (spec_ok _).2 ⟨?_, rfl, fun children h => absurd h (none_ children)⟩
     unfold Plan.means JobPlan.whole
     rw [hf, names_mean hj fun _ => f.means]
 

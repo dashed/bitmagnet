@@ -106,6 +106,16 @@ caught_by = [
 ]
 
 [[bugs]]
+name = "no job follows for the refused torrents"
+file = "crates/bitmagnet-job-plan/src/lib.rs"
+edits = [
+  { old = "let children = self.with(Vec::new(), apart, Why::Refused);", new = "let children = Vec::new();" },
+]
+caught_by = [
+  { program = "specification", test = "a_job_is_split_until_the_refused_torrent_is_alone", message = ": the children that have" },
+]
+
+[[bugs]]
 name = "the refused torrents stay with the others"
 file = "crates/bitmagnet-job-plan/src/lib.rs"
 edits = [

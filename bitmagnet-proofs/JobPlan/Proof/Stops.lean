@@ -75,7 +75,7 @@ theorem one_by_one_spec {j : Job O} {named : List RawHash} (hj : j.Shows named) 
       · exact ⟨by simp, by simp, by simp⟩
     · rintro children ⟨hc, kc⟩
       unfold Job.one_by_one_loop1
-      refine spec_bind (fates_spec j.names (fun n => .inChild n) ?_ ?_) ?_
+      refine spec_bind (fates_spec (fun fates => fates) j.names (fun n => .inChild n) ?_ ?_) ?_
       · intro fates i hi length
         have : j.names.val.length ≤ Usize.max := j.names.property
         unfold Job.one_by_one_loop1.body
@@ -90,8 +90,10 @@ theorem one_by_one_spec {j : Job O} {named : List RawHash} (hj : j.Shows named) 
         unfold Job.one_by_one_loop1.body
         have more : ¬ i < alloc.vec.Vec.len j.names := by scalar_tac
         simp only [more, ite_false]
-      · intro fates hfates
-        unfold Job.done
+      · rintro fates ⟨same, eq, hfates⟩
+        have eq : same = fates := eq.symm
+        rw [eq] at hfates
+        unfold Job.into_plan
         refine (spec_ok _).2 ⟨?_, rfl, ?_⟩
         · change JobPlan.Plan.mk (.done (children.val.map Child.means)) (fates.val.map Fate.means) = _
           rw [hc, hfates, names_mean hj, hj.torrents]
@@ -160,14 +162,15 @@ theorem without_spec {j : Job O} {named : List RawHash} (hj : j.Shows named) (re
     simp [JobPlan.children, empty, some_, Why.means]
   rw [two, ha, hrest] at h2
   unfold Job.without_loop
-  refine spec_bind (fates_of_torrents hj (fun h => .inChild (if r h then 0 else 1)) ?_ ?_) ?_
+  refine spec_bind (fates_of_torrents (fun fates => (j.torrents, j.names, j.priority, j.options, fates)) hj
+    (fun h => .inChild (if r h then 0 else 1)) ?_ ?_) ?_
   · intro fates i hi length ht
     have : j.names.val.length ≤ Usize.max := j.names.property
     unfold Job.without_loop.body
     have more : i < alloc.vec.Vec.len j.names := by scalar_tac
     simp only [more, ite_true, alloc.vec.Vec.index_slice_index]
     step as ⟨n, hn⟩
-    have hn : n = j.names.val[i.val] := by rw [hn]
+    have hn : n = j.names.val[i.val] := hn
     subst hn
     step as ⟨h, hh⟩
     apply spec_bind (is_refused_spec refused h)
@@ -178,12 +181,13 @@ theorem without_spec {j : Job O} {named : List RawHash} (hj : j.Shows named) (re
     step as ⟨k, hk⟩
     refine ⟨next, k, rfl, hk, ?_⟩
     rw [hnext, List.map_append, List.map_singleton, hf, hs, hh, hr]
+    rfl
   · intro fates i hi
     unfold Job.without_loop.body
     have more : ¬ i < alloc.vec.Vec.len j.names := by scalar_tac
     simp only [more, ite_false]
-  · intro fates hfates
-    unfold Job.done
+  · rintro _ ⟨fates, rfl, hfates⟩
+    unfold Job.into_plan
     refine (spec_ok _).2 ⟨?_, rfl, ?_⟩
     · change JobPlan.Plan.mk (.done (both.val.map Child.means)) (fates.val.map Fate.means) = _
       rw [h2, hfates]

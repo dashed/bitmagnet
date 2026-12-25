@@ -122,6 +122,15 @@ theorem find_spec (torrents : Slice RawHash) (hash : RawHash) :
       rw [hi, JobPlan.indexOf_absent before]
   · exact ⟨by scalar_tac, by simp⟩
 
+/-- Adding one element only if something holds. -/
+theorem push_if {α : Type} (p : Prop) [Decidable p] (list : alloc.vec.Vec α) (x : α)
+    (room : p → list.val.length < Usize.max) :
+    (if p then alloc.vec.Vec.push list x else ok list) ⦃ r => r.val = list.val ++ if p then [x] else [] ⦄ := by
+  by_cases h : p
+  · simp only [h, ite_true]
+    exact alloc.vec.Vec.push_spec list x (room h)
+  · simp only [h, ite_false, spec_ok, List.append_nil]
+
 /-! ## Reading a job -/
 
 /-- What was read so far keeps its place when a torrent is added. -/
@@ -165,6 +174,10 @@ theorem new_spec (named : Slice RawHash) (priority : I32) (options : O) :
         have hat : at_.val = JobPlan.indexOf torrents.val x := by simpa [alloc.vec.Vec.deref] using hat
         have next_ := take_succ_eq hi
         rw [← hx] at next_
+        apply spec_bind (push_if (at_ = alloc.vec.Vec.len torrents) torrents x fun _ => by omega)
+        intro torrents' ht'
+        step as ⟨names', hn'⟩
+        step as ⟨j, hj⟩
         by_cases new : at_ = alloc.vec.Vec.len torrents
         · have absent : x ∉ named.val.take i.val := by
             rw [← JobPlan.mem_torrents, ← ht]
@@ -172,28 +185,19 @@ theorem new_spec (named : Slice RawHash) (priority : I32) (options : O) :
             have := JobPlan.indexOf_lt.2 h
             have : at_.val = torrents.val.length := by rw [new]; simp
             omega
-          simp only [new, ite_true]
-          step as ⟨y, hy⟩
-          step as ⟨torrents', ht'⟩
-          step as ⟨names', hn'⟩
-          step as ⟨j, hj⟩
-          have ty : y = x := by rw [hy, hx]
           refine ⟨by scalar_tac, ?_, ?_, by scalar_tac⟩
-          · rw [ht', hj, next_, JobPlan.torrents_snoc, ite_eq_right absent, ht, ty]
+          · rw [ht', ite_eq_left new, hj, next_, JobPlan.torrents_snoc, ite_eq_right absent, ht]
           · rw [hn', hj, next_, List.map_append, List.map_append, indexOf_snoc, ← hn]
             congr 1
             rw [JobPlan.torrents_snoc, ite_eq_right absent, ← ht]
             have : x ∉ torrents.val := by rw [ht, JobPlan.mem_torrents]; exact absent
-            simp [JobPlan.indexOf_snoc_new this]
+            simp [new, JobPlan.indexOf_snoc_new this]
         · have there : x ∈ named.val.take i.val := by
             rw [← JobPlan.mem_torrents, ← ht]
             by_contra h
             exact new (UScalar.eq_of_val_eq (by rw [hat, JobPlan.indexOf_absent h]; simp))
-          simp only [new, ite_false]
-          step as ⟨names', hn'⟩
-          step as ⟨j, hj⟩
           refine ⟨by scalar_tac, ?_, ?_, by scalar_tac⟩
-          · rw [hj, next_, JobPlan.torrents_snoc, ite_eq_left there, ht]
+          · rw [ht', ite_eq_right new, List.append_nil, hj, next_, JobPlan.torrents_snoc, ite_eq_left there, ht]
           · rw [hn', hj, next_, List.map_append, List.map_append, indexOf_snoc, ← hn]
             congr 1
             rw [JobPlan.torrents_snoc, ite_eq_left there, ← ht]

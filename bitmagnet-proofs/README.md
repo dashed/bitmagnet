@@ -43,7 +43,8 @@ name and not translate.
 3. `./translate.sh` writes `Translated.lean`. If Aeneas can't translate something, write it more plainly in Rust.
    Never edit the translation. The script fails if a function of the crate is not in it. One public function that
    Aeneas can't translate may be named in `crates.txt`, if all it does is call another one that is translated.
-   A translation counts only once Lean has compiled it: Aeneas can report success for code that Lean refuses.
+   A translation counts only once Lean has compiled it: Aeneas can report success for code that Lean refuses. A method that is
+   called `done` is one: Lean takes it for the end of a loop.
    It did so for `ended: self.ended || count < page_size` in a struct literal. A small function of its own for
    the expression helped.
    A function of the standard library also needs a theorem in Aeneas's library, or nothing can be proven about

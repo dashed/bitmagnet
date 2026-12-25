@@ -193,7 +193,7 @@ impl<O> Job<O> {
             fates.push(fate(answer(seen, &self.torrents[self.names[index]]), place));
             index += 1;
         }
-        self.done(children, fates)
+        self.into_plan(children, fates)
     }
 
     /// What follows if nothing was written.
@@ -241,7 +241,7 @@ impl<O> Job<O> {
             fates.push(fate_beside_refused(is_refused(refused, torrent)));
             index += 1;
         }
-        self.done(children, fates)
+        self.into_plan(children, fates)
     }
 
     fn one_by_one(self) -> Plan<O> {
@@ -260,7 +260,7 @@ impl<O> Job<O> {
             fates.push(Fate::InChild(self.names[index]));
             index += 1;
         }
-        self.done(children, fates)
+        self.into_plan(children, fates)
     }
 
     /// The same for each name in the job.
@@ -278,7 +278,7 @@ impl<O> Job<O> {
         }
     }
 
-    fn done(self, children: Vec<Child>, fates: Vec<Fate>) -> Plan<O> {
+    fn into_plan(self, children: Vec<Child>, fates: Vec<Fate>) -> Plan<O> {
         Plan {
             verdict: Verdict::Done(children),
             fates,
