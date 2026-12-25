@@ -20,6 +20,10 @@ help. Then the commit before it counts, unless something has failed on the merge
 
 On the main line a workflow with `paths` doesn't start for each commit. What counts is its run on the
 last commit that it starts for. That needs git with the history, and GitHub through `gh`.
+
+Several merges in a row get one complete run, on the last of them. A commit in the middle loses its own
+runs. It is covered by a later one that contains it and is verified, but it isn't verified itself: the
+later one can repair what this one breaks. So nothing has to run for it, and nobody should deploy it.
 """
 
 import json
@@ -219,8 +223,9 @@ class GitHub:
         if commit not in self.known:
             runs = [run for page in github(f"actions/runs?head_sha={commit}&per_page=100", "--paginate")
                     for run in page["workflow_runs"]]
+            # GitHub doesn't know a merge that isn't pushed yet, and refuses to speak about its checks.
             checks = [check for page in github(f"commits/{commit}/check-runs?per_page=100", "--paginate")
-                      for check in page["check_runs"]]
+                      for check in page["check_runs"]] if runs else []
             self.known[commit] = runs, checks
         return self.known[commit]
 
@@ -375,6 +380,8 @@ def on_the_line(commit):
         return 3
     said = GitHub()
     wrong = judge_line(commit, commits, lambda at, paths, only: said.judge(at, "push", paths, only))
+    if wrong and (later := said.with_status(commits[:commits.index(commit)][-100:])):
+        print(f"{commit[:9]} is covered by {later[-1][:9]}, which contains it and is verified. Take that one.")
     return tell(f"verified: {commit[:9]} of the main line", f"not verified: {commit[:9]} of the main line", wrong)
 
 
@@ -395,10 +402,19 @@ def write_status(commit):
         wrong = said.judge(commit, "pull_request", expected_of(commit))
     # A workflow can be missing only because its turn hasn't come.
     order = [text for wanted in ("failed", "waiting", "missing", "absent") for kind, text in wrong if kind == wanted]
-    kinds = {kind for kind, _ in wrong}
-    state = "success" if not wrong else "pending" if "waiting" in kinds and "failed" not in kinds else "failure"
+    state = state_of(wrong, in_the_middle=commit in commits[1:])
+    if state == "pending" and commit in commits[1:]:
+        return say(commit, state, "has no complete run of its own, a later commit covers it")
     more = f" (and {len(order) - 1} more)" if len(order) > 1 else ""
     return say(commit, state, f"{order[0][:139 - len(more)]}{more}" if order else "all that it needs has passed")
+
+
+def state_of(wrong, in_the_middle):
+    """What GitHub shows. A commit in the middle of others has lost its runs to a later one, and that is no fault."""
+    kinds = {kind for kind, _ in wrong}
+    if not wrong:
+        return "success"
+    return "failure" if "failed" in kinds or not in_the_middle and "waiting" not in kinds else "pending"
 
 
 def say(commit, state, text):

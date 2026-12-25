@@ -198,7 +198,11 @@ workflow `Verified` writes it down as the status `verified`. These are a no:
 - a run on another commit. Only a merge that takes in the main line can go without one, if git makes the same merge
   without help and nothing has failed on it
 
-On the main line each commit keeps its own run. The proofs there leave out what hasn't changed since the last verified
+Several merges in a row get one complete run, on the last of them. A commit in the middle is covered by a later one
+that contains it and is verified, so nothing has to run for it. It isn't verified itself, because the later one can
+repair what this one breaks. So deploy the later one.
+
+On the main line GitHub doesn't drop a run by itself because a newer one waits. The proofs there leave out what hasn't changed since the last verified
 commit, and not since the one before, which may have lost its run.
 
 ```sh

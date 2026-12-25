@@ -378,8 +378,19 @@ def control_workflows():
             yield f"{path}: a waiting run of the main line is cancelled as soon as the next one waits"
 
 
+def control_states():
+    """What GitHub shows on a commit."""
+    for kinds, in_the_middle, expected in (
+            ([], False, "success"), ([], True, "success"),
+            (["missing"], False, "failure"), (["missing", "absent"], True, "pending"),
+            (["waiting", "missing"], False, "pending"),
+            (["failed", "waiting"], False, "failure"), (["failed", "missing"], True, "failure")):
+        if (found := verified.state_of([(kind, "x") for kind in kinds], in_the_middle)) != expected:
+            yield f"{kinds}, in the middle: {in_the_middle}: expected {expected}, found {found}"
+
+
 def controls():
-    wrong = [*control_judge(), *control_workflows()]
+    wrong = [*control_judge(), *control_states(), *control_workflows()]
     here = verified.ROOT
     for control in (control_merges, control_line):
         with tempfile.TemporaryDirectory() as folder:
