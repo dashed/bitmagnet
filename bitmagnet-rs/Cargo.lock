@@ -1028,6 +1028,7 @@ dependencies = [
  "bitmagnet-commit-trace",
  "bitmagnet-db",
  "bitmagnet-dht",
+ "bitmagnet-metadata-exchange",
  "bitmagnet-metainfo",
  "bitmagnet-model",
  "bitmagnet-queue",
@@ -1111,6 +1112,7 @@ dependencies = [
  "bitmagnet-common",
  "bitmagnet-model",
  "bitmagnet-parquet",
+ "bitmagnet-program",
  "bitmagnet-proto",
  "clap",
  "duckdb",
@@ -1124,6 +1126,7 @@ dependencies = [
  "tonic",
  "tonic-prost",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -1196,6 +1199,10 @@ dependencies = [
  "sqlx",
  "tokio",
 ]
+
+[[package]]
+name = "bitmagnet-metadata-exchange"
+version = "0.1.0"
 
 [[package]]
 name = "bitmagnet-metainfo"
@@ -1294,7 +1301,10 @@ dependencies = [
  "prometheus",
  "serde_json",
  "tokio",
+ "tonic",
+ "tonic-health",
  "tower",
+ "tower-service",
  "tracing",
 ]
 
@@ -1368,6 +1378,7 @@ dependencies = [
  "bitmagnet-db",
  "bitmagnet-fts",
  "bitmagnet-model",
+ "bitmagnet-program",
  "bitmagnet-proto",
  "clap",
  "ephyra",

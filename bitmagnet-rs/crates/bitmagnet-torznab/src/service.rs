@@ -55,6 +55,8 @@ where
         // Axum wildcards require a non-empty capture, so the explicit slash
         // route mirrors Gin's empty `*any` match.
         .route("/torznab/", get(handle::<C>))
+        // Go redirects this one to the one above. A client that does not follow gets its feed here.
+        .route("/torznab", get(handle::<C>))
         .route("/torznab/{*path}", get(handle::<C>))
         .with_state(state)
 }
@@ -239,6 +241,7 @@ mod tests {
     #[tokio::test]
     async fn caps_paths_use_the_resolved_profile_and_xml_content_type() {
         let cases = [
+            ("/torznab?t=caps", Profile::default_profile()),
             ("/torznab/?t=caps", Profile::default_profile()),
             ("/torznab/api?t=caps", Profile::default_profile()),
             ("/torznab/default?t=caps", Profile::default_profile()),
