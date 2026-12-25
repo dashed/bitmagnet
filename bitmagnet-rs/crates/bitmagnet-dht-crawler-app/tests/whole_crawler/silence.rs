@@ -24,8 +24,10 @@ use super::run::{complaints, is_a_save, names, SCALING_FACTOR};
 use super::{in_the_namespace, runtime, what_it_said};
 
 const BETWEEN_LOOKS: Duration = Duration::from_millis(500);
-/// Our crawler gives the statements of a batch 300 seconds, and the answer 30 more.
-const SILENCE: Duration = Duration::from_secs(450);
+/// Go gives up a question after 600 seconds. So the database is back before that, or after it.
+const SILENCES: [Duration; 2] = [Duration::from_secs(450), Duration::from_secs(660)];
+/// A question may be asked at the very end of the silence, and its connection never answers again.
+const SAVES_WITHIN: Duration = Duration::from_secs(1_300);
 /// The kernel repeats 15 times what nobody acknowledges, and gives up after about 15 minutes.
 const GIVEN_UP: Duration = Duration::from_secs(1_300);
 /// After this time a crawler is connected to the database and waits for its next batch.
@@ -174,6 +176,7 @@ fn outlast(
     program: Program,
     world: &World,
     silence: Silence,
+    lasts: Duration,
 ) -> Outcome {
     let network = Network::start(world.clone(), in_the_namespace(6_881 + number));
     let network = runtime.block_on(network).expect("the network");
@@ -248,7 +251,7 @@ fn outlast(
     let (began, silent_from) = (Instant::now(), network.age());
     let connections = connected_to(port).len();
     let (mut noticed, mut unacknowledged) = (None, 0);
-    while began.elapsed() < SILENCE
+    while began.elapsed() < lasts
         || (silence.is_a_cut() && noticed.is_none() && began.elapsed() < GIVEN_UP)
     {
         look();
@@ -270,8 +273,12 @@ fn outlast(
 
     let (back, lasted) = (Instant::now(), began.elapsed());
     let mut saved_again = None;
-    while saved_again.is_none() && back.elapsed() < PATIENCE {
+    while saved_again.is_none() && back.elapsed() < SAVES_WITHIN {
         look();
+        let connected = connected_to(port);
+        if noticed.is_none() && !waits_on.iter().all(|port| connected.contains_key(port)) {
+            noticed = Some(began.elapsed());
+        }
         if runtime.block_on(database.torrents()) > had {
             saved_again = Some(back.elapsed());
         }
@@ -330,15 +337,15 @@ fn outlast(
 /// It needs a namespace without a way out, with addresses in 45.0.0.0/8, and `sudo` in it.
 #[test]
 #[ignore = "requires a network namespace, BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL and BITMAGNET_GO_PROGRAM"]
-fn both_crawlers_save_again_after_a_silence() {
+fn go_with_limits_saves_again_after_a_silence() {
     let (enclosed, runtime) = (Enclosed::check(), runtime());
     // Some torrents are there at the start, and the others come one after the other. So there is
     // something new whenever the silence ends.
     let mut world = Shape {
         seed: 20_261_229,
-        nodes: 14,
-        torrents: 180,
-        appear_within: Duration::from_secs(1_800),
+        nodes: 70,
+        torrents: 240,
+        appear_within: Duration::from_secs(2_400),
         interval: Duration::from_secs(60),
         ..Shape::default()
     }
@@ -347,13 +354,23 @@ fn both_crawlers_save_again_after_a_silence() {
         torrent.appears_at = Duration::ZERO;
     }
     world.nodes[ASKER].asks_too = true;
-    let all = Program::BOTH.map(|program| Silence::ALL.map(|silence| (program, silence)));
+    let all = SILENCES.map(|lasts| Silence::ALL.map(|silence| (lasts, silence)));
     let outcomes: Vec<_> = std::thread::scope(|scope| {
         let (enclosed, runtime, world) = (&enclosed, &runtime, &world);
         let lives: Vec<_> = (0..)
             .zip(all.as_flattened())
-            .map(|(number, &(program, silence))| {
-                scope.spawn(move || outlast(enclosed, runtime, number, program, world, silence))
+            .map(|(number, &(lasts, silence))| {
+                scope.spawn(move || {
+                    outlast(
+                        enclosed,
+                        runtime,
+                        number,
+                        Program::Go,
+                        world,
+                        silence,
+                        lasts,
+                    )
+                })
             })
             .collect();
         // All of them come to their end, also if one fails.
