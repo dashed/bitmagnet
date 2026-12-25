@@ -106,6 +106,8 @@ pub(crate) struct Played {
     seen: Mutex<Seen>,
     /// How often each node was asked for its hashes.
     samples: Vec<AtomicUsize>,
+    /// Since when each node has named the same hashes, and how often it has taken others before.
+    named: Vec<Mutex<(Duration, usize)>>,
 }
 
 pub(crate) struct Network {
@@ -120,6 +122,7 @@ impl Network {
         let played = Arc::new(Played {
             directory: Directory::of(&world),
             samples: world.nodes.iter().map(|_| AtomicUsize::new(0)).collect(),
+            named: world.nodes.iter().map(|_| Mutex::default()).collect(),
             world,
             places,
             began: Instant::now(),
@@ -400,6 +403,16 @@ impl Played {
         }))
     }
 
+    /// Which of its hashes a node names now. It takes others once its interval is over, and not before,
+    /// however often somebody asks.
+    fn turn(&self, node: usize, now: Duration) -> usize {
+        let (since, turn) = &mut *self.named[node].lock().unwrap();
+        if now.saturating_sub(*since) >= self.world.interval {
+            (*since, *turn) = (now, *turn + 1);
+        }
+        *turn
+    }
+
     fn answer(&self, node: usize, asks: Asks, about: Option<HashOf>, target: &Hash) -> Value {
         let is = &self.world.nodes[node];
         let mut answer = vec![("id", Value::bytes(is.id))];
@@ -431,8 +444,9 @@ impl Played {
                 new_at_once,
                 ..
             } = self.world;
+            let turn = self.turn(node, now);
             let names = (0..names_at_once.min(there.len())).flat_map(|n| {
-                let name = *there[(nth * new_at_once + n) % there.len()];
+                let name = *there[(turn * new_at_once + n) % there.len()];
                 (self.seen.lock().unwrap().named.entry(name)).or_insert(now);
                 self.directory.hash(name)
             });
