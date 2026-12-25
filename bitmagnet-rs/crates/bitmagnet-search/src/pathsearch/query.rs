@@ -3,12 +3,13 @@
 use std::collections::HashSet;
 
 use anyhow::Context;
-use tantivy::collector::{Count, MultiCollector, TopDocs};
+use tantivy::collector::{Count, MultiCollector};
 use tantivy::query::{BooleanQuery, BoostQuery, EmptyQuery, Occur, Query, TermQuery};
 use tantivy::schema::{Field, IndexRecordOption, Value};
 use tantivy::tokenizer::TokenStream;
-use tantivy::{DocAddress, Index, IndexReader, Order, Score, Searcher, TantivyDocument, Term};
+use tantivy::{DocAddress, Index, IndexReader, Order, Searcher, TantivyDocument, Term};
 
+use crate::pathsearch::best::{Best, By};
 use crate::pathsearch::schema::{Fields, PATH_TOKENIZER};
 use crate::proto::{PathCandidate, PathCandidatesRequest, PathCandidatesResponse, SortBy};
 
@@ -84,7 +85,7 @@ pub fn run_path_candidates(
 /// conjunctions are combined as `Should` clauses so the word matches when it
 /// appears in either field — with the name conjunction wrapped in a
 /// [`BoostQuery`] (weight [`name_boost`]) so name matches rank above path-only
-/// matches under `order_by_score`. The per-word clauses are then ANDed
+/// matches by relevance. The per-word clauses are then ANDed
 /// (`Must`) so a doc is a candidate only when all words are present, though each
 /// word may land in a different field and the words need not be adjacent.
 ///
@@ -212,30 +213,26 @@ fn candidate_limit(limit: u32, oversample: u32) -> usize {
     limit.saturating_add(oversample).min(MAX_CANDIDATES)
 }
 
-#[derive(Clone, Copy)]
-enum FastType {
-    U64,
-    I64,
-}
-
-fn sort_key(sort: &[SortBy]) -> Option<(&'static str, FastType, Order)> {
-    let first = sort.first()?;
+fn order(sort: &[SortBy]) -> By {
+    let Some(first) = sort.first() else {
+        return By::Score;
+    };
     let order = if first.descending {
         Order::Desc
     } else {
         Order::Asc
     };
     match first.field.as_str() {
-        "seeders" => Some(("seeders", FastType::U64, order)),
-        "size" => Some(("size", FastType::U64, order)),
-        "files_count" => Some(("files_count", FastType::U64, order)),
-        "published_at" => Some(("published_at", FastType::I64, order)),
-        _ => None,
+        "seeders" => By::U64("seeders", order),
+        "size" => By::U64("size", order),
+        "files_count" => By::U64("files_count", order),
+        "published_at" => By::I64("published_at", order),
+        _ => By::Score,
     }
 }
 
 /// Collect the ranked page and its matching-document total in one Tantivy
-/// traversal. Running `Count` and `TopDocs` through separate `search` calls
+/// traversal. Running `Count` and [`Best`] through separate `search` calls
 /// evaluates the same ngram query twice; `MultiCollector` preserves both fruits
 /// while sharing the segment walk and scoring work.
 fn collect_candidates_and_count(
@@ -245,76 +242,37 @@ fn collect_candidates_and_count(
     limit: usize,
     sort: &[SortBy],
 ) -> anyhow::Result<(Vec<PathCandidate>, u64)> {
-    match sort_key(sort) {
-        None => {
-            let mut collectors = MultiCollector::new();
-            let top_docs = collectors.add_collector(TopDocs::with_limit(limit).order_by_score());
-            let count = collectors.add_collector(Count);
-            let mut fruits = searcher.search(query, &collectors)?;
-            let candidate_total = count.extract(&mut fruits) as u64;
-            let candidates = top_docs
-                .extract(&mut fruits)
-                .into_iter()
-                .map(|(score, addr)| candidate(searcher, fields, addr, score, 0))
-                .collect::<anyhow::Result<Vec<_>>>()?;
-            Ok((candidates, candidate_total))
-        }
-        Some((name, FastType::U64, order)) => {
-            let mut collectors = MultiCollector::new();
-            let top_docs = collectors
-                .add_collector(TopDocs::with_limit(limit).order_by_fast_field::<u64>(name, order));
-            let count = collectors.add_collector(Count);
-            let mut fruits = searcher.search(query, &collectors)?;
-            let candidate_total = count.extract(&mut fruits) as u64;
-            let candidates = top_docs
-                .extract(&mut fruits)
-                .into_iter()
-                .map(|(sort_value, addr)| {
-                    candidate(searcher, fields, addr, 0.0, sort_value.unwrap_or_default())
-                })
-                .collect::<anyhow::Result<Vec<_>>>()?;
-            Ok((candidates, candidate_total))
-        }
-        Some((name, FastType::I64, order)) => {
-            let mut collectors = MultiCollector::new();
-            let top_docs = collectors
-                .add_collector(TopDocs::with_limit(limit).order_by_fast_field::<i64>(name, order));
-            let count = collectors.add_collector(Count);
-            let mut fruits = searcher.search(query, &collectors)?;
-            let candidate_total = count.extract(&mut fruits) as u64;
-            let candidates = top_docs
-                .extract(&mut fruits)
-                .into_iter()
-                .map(|(sort_value, addr)| {
-                    let value = sort_value
-                        .and_then(|v| u64::try_from(v).ok())
-                        .unwrap_or_default();
-                    candidate(searcher, fields, addr, 0.0, value)
-                })
-                .collect::<anyhow::Result<Vec<_>>>()?;
-            Ok((candidates, candidate_total))
-        }
-    }
+    let by = order(sort);
+    let mut collectors = MultiCollector::new();
+    let best = collectors.add_collector(Best { by, limit });
+    let count = collectors.add_collector(Count);
+    let mut fruits = searcher.search(query, &collectors)?;
+    let candidate_total = count.extract(&mut fruits) as u64;
+
+    let mut found = best.extract(&mut fruits);
+    // The index stores neighbours together, and there can be many that are equal to the last.
+    found.sort_unstable_by_key(|it| it.address);
+    let mut found = found
+        .into_iter()
+        .map(|it| Ok((info_hash(searcher, fields, it.address)?, it)))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    found.sort_unstable_by(|(left, a), (right, b)| a.place(left).cmp(&b.place(right)));
+    found.truncate(limit);
+
+    let candidates = found.into_iter().map(|(info_hash, it)| PathCandidate {
+        info_hash,
+        score: it.score,
+        sort_value: it.sort_value(by),
+    });
+    Ok((candidates.collect(), candidate_total))
 }
 
-fn candidate(
-    searcher: &Searcher,
-    fields: &Fields,
-    addr: DocAddress,
-    score: Score,
-    sort_value: u64,
-) -> anyhow::Result<PathCandidate> {
+fn info_hash(searcher: &Searcher, fields: &Fields, addr: DocAddress) -> anyhow::Result<Vec<u8>> {
     let doc: TantivyDocument = searcher.doc(addr)?;
-    let info_hash = doc
-        .get_first(fields.info_hash)
+    doc.get_first(fields.info_hash)
         .and_then(|v| v.as_bytes())
         .map(<[u8]>::to_vec)
-        .context("pathsearch hit missing stored info_hash")?;
-    Ok(PathCandidate {
-        info_hash,
-        score,
-        sort_value,
-    })
+        .context("pathsearch hit missing stored info_hash")
 }
 
 #[cfg(test)]

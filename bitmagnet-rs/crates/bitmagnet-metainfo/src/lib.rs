@@ -10,9 +10,11 @@ use std::collections::BTreeMap;
 
 use bendy::decoding::{Decoder, FromBencode};
 use bendy::value::Value;
-use sha1::{Digest as _, Sha1};
-use sha2::Sha256;
 use thiserror::Error;
+
+mod verified;
+
+use verified::VerifiedInfo;
 
 /// Maximum nested list/dictionary depth accepted from an untrusted peer.
 pub const MAX_INFO_NESTING_DEPTH: usize = 64;
@@ -357,7 +359,8 @@ impl Info {
     }
 }
 
-/// A verified info dictionary plus every identity it legitimately carries.
+/// A verified info dictionary plus every identity it legitimately carries. Whoever has one has metadata
+/// with the hash that was asked for: only [`parse_info_bytes`] makes one, after it has compared the hash.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedInfo {
     info: Info,
@@ -654,12 +657,13 @@ pub fn parse_info_bytes(
     requested: [u8; 20],
     raw_info: &[u8],
 ) -> Result<ParsedInfo, ParseInfoError> {
-    let v1: [u8; 20] = Sha1::digest(raw_info).into();
-    let v2: [u8; 32] = Sha256::digest(raw_info).into();
-    if requested != v1 && requested.as_slice() != &v2[..20] {
-        return Err(ParseInfoError::WrongHash);
-    }
+    let verified = VerifiedInfo::new(requested, raw_info).ok_or(ParseInfoError::WrongHash)?;
+    parse(&verified)
+}
 
+/// The only place that makes a [`ParsedInfo`].
+fn parse(verified: &VerifiedInfo<'_>) -> Result<ParsedInfo, ParseInfoError> {
+    let raw_info = verified.raw();
     let mut decoder = Decoder::new(raw_info).with_max_depth(MAX_INFO_NESTING_DEPTH);
     let object = decoder
         .next_object()
@@ -677,8 +681,8 @@ pub fn parse_info_bytes(
     if info.has_v2() && !info.file_tree.paths_fit(0, &mut paths_left) {
         return Err(ParseInfoError::PathsTooLong);
     }
-    let info_hash_v1 = info.has_v1().then_some(v1);
-    let info_hash_v2 = info.has_v2().then_some(v2);
+    let info_hash_v1 = info.has_v1().then(|| verified.v1());
+    let info_hash_v2 = info.has_v2().then(|| verified.v2());
     let meta_version = if info.has_v2() {
         MetaVersion::V2
     } else {

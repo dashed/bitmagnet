@@ -1,0 +1,5 @@
+% The path index doesn't sort with Tantivy's own collector.
+%
+% That one gives equal documents in the order of their place, which changes. The main index still uses it.
+door("tantivy::collector::TopDocs", "crates/bitmagnet-search/src/query.rs").
+names(From, To, File, Line), door(To, _), !door(To, File), !at_home(To, File)
