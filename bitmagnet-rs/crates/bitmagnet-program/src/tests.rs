@@ -1,6 +1,5 @@
 //! What the model leaves out: a real runtime with threads, panics, and the numbers of the limit.
 
-use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
