@@ -222,9 +222,9 @@ caught_by = [
 name = "there is no other round after a change"
 file = "crates/bitmagnet-blocking/src/versions.rs"
 edits = [
-  { old = "left.retain(|info_hash, _| unchanged.contains(info_hash));", new = '''
+  { old = "left.retain(|info_hash, _| now.unchanged.contains(info_hash));", new = '''
 left.clear();
-        held.unchanged = unchanged;''' },
+        held.unchanged = now.unchanged;''' },
 ]
 caught_by = [
   { program = "blocking", test = "versions::beside_lean::the_runs_that_a_weaker_rule_misses", message = "reads, writes torrent, commits, save both, next, next, next, next: step 6, Next real: yes, returned, 2 rows" },

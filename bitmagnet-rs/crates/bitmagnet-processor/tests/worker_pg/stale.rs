@@ -474,6 +474,7 @@ async fn only_what_is_written_is_locked_and_no_more_than_it_takes() {
             saved,
             deleted,
             changed: vec![changed],
+            gone: Vec::new(),
         };
         assert_eq!(held.commit().await.expect("commit"), written);
         let left: Vec<_> = (input_versions(&mut connection, &[kept, changed]).await)

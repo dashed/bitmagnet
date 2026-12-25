@@ -187,8 +187,8 @@ impl WriterPlan {
         &self.failures
     }
 
-    /// What became of the torrents of the job, once `written` is committed. A torrent that is
-    /// in none of the lists is not in here either, and then it counts as failed.
+    /// What became of the torrents of the job, once `written` is committed. A torrent of which
+    /// neither says anything is not in here either, and then it counts as failed.
     fn seen(&self, written: &Written) -> Vec<(Hash, Seen)> {
         let parsed = |info_hash: &str| -> InfoHash {
             info_hash.parse().expect("the hex of a requested hash")
@@ -198,16 +198,13 @@ impl WriterPlan {
             (&written.saved, Seen::Saved),
             (&written.deleted, Seen::Deleted),
             (&written.changed, Seen::Changed),
+            (&written.gone, Seen::Gone),
         ];
         let written = (written.into_iter())
             .flat_map(|(torrents, seen)| torrents.iter().map(move |torrent| (*torrent, seen)));
-        // Each torrent to save or delete was there when it was read. So one that was not
-        // written and had not changed is gone by now. The first answer counts, so these come
-        // last.
-        let gone = (self.versions.keys().map(|info_hash| parsed(info_hash)))
-            .chain(self.done.iter().copied())
-            .map(|torrent| (torrent, Seen::Gone));
-        (failed.chain(written).chain(gone))
+        // Missing and blocked, so nobody is to bring them back.
+        let blocked = self.done.iter().map(|torrent| (*torrent, Seen::Gone));
+        (failed.chain(written).chain(blocked))
             .map(|(torrent, seen)| (*torrent.as_bytes(), seen))
             .collect()
     }
@@ -1616,7 +1613,11 @@ mod tests {
             torrent_contents: vec![row(HASH_A)],
             ..WriteSet::default()
         });
-        let jobs = jobs_after(&params, 0, &plan, &Written::default());
+        let written = Written {
+            saved: vec![HASH_A.parse().expect("fixture hash")],
+            ..Written::default()
+        };
+        let jobs = jobs_after(&params, 0, &plan, &written);
         let asked: Value = serde_json::from_str(&jobs[0].payload).expect("a payload");
         assert_eq!(
             (jobs.len(), &asked["InfoHashes"]),

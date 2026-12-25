@@ -50,18 +50,17 @@ enum Hold {
     Delete,
 }
 
-/// The torrents that a transaction holds until it ends, and those that were
-/// written since they were read, or that someone is writing. It does not hold
-/// the latter. Those that are gone are in neither list.
+/// The torrents that a transaction holds until it ends, and others that it does not
+/// hold. Each torrent that it was asked for is in one of the lists.
 #[derive(Debug, Default)]
 struct Held {
     unchanged: Vec<InfoHash>,
+    /// Written since they were read, or someone is writing them.
     changed: Vec<InfoHash>,
+    gone: Vec<InfoHash>,
 }
 
-/// What became of the torrents of a job. One that is in none of the lists was gone
-/// already, so there was nothing to do: it is neither deleted nor blocked here, and
-/// that was for whoever removed it.
+/// What became of the torrents of a job. Each one is in one of the lists.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[must_use = "a torrent that changed must be classified again"]
 pub struct Written {
@@ -72,6 +71,9 @@ pub struct Written {
     /// These were written since they were read, or somebody was writing them.
     /// Nothing was done with them, and they have to be classified again.
     pub changed: Vec<InfoHash>,
+    /// These were no longer there, so there was nothing to do. They are neither deleted
+    /// nor blocked here: that was for whoever removed them.
+    pub gone: Vec<InfoHash>,
 }
 
 /// A transaction that writes classified torrents, as long as they are still what
@@ -113,6 +115,7 @@ impl UnchangedTorrents {
                 saved: saves.unchanged,
                 deleted: deletes.unchanged,
                 changed: [saves.changed, deletes.changed].concat(),
+                gone: [saves.gone, deletes.gone].concat(),
             })
         });
         Ok(Self(hold.await?))
@@ -290,17 +293,18 @@ async fn hold_unchanged(
     let mut left = read.clone();
     while !left.is_empty() {
         let mut attempt = transaction.begin().await?;
-        let (unchanged, changed) = lock_and_compare(&mut attempt, &left, hold.lock_sql()).await?;
-        if changed.is_empty() {
+        let now = lock_and_compare(&mut attempt, &left, hold.lock_sql()).await?;
+        held.gone.extend(now.gone);
+        if now.changed.is_empty() {
             attempt.commit().await?;
-            held.unchanged = unchanged;
+            held.unchanged = now.unchanged;
             break;
         }
         // This gives up its locks as well. Nobody is to wait for this transaction
         // because of a torrent that it leaves alone.
         attempt.rollback().await?;
-        left.retain(|info_hash, _| unchanged.contains(info_hash));
-        held.changed.extend(changed);
+        left.retain(|info_hash, _| now.unchanged.contains(info_hash));
+        held.changed.extend(now.changed);
     }
     Ok(held)
 }
@@ -331,12 +335,13 @@ async fn lock_sources(
         .collect()
 }
 
-/// Locks these torrents, and says which are what was read, and which are not.
+/// Locks these torrents, and says which are what was read, which are not, and which
+/// are gone.
 async fn lock_and_compare(
     transaction: &mut PgConnection,
     read: &BTreeMap<InfoHash, InputVersion>,
     sql: LockSql,
-) -> Result<(Vec<InfoHash>, Vec<InfoHash>), sqlx::Error> {
+) -> Result<Held, sqlx::Error> {
     let info_hashes: Vec<_> = read.keys().copied().collect();
     let mut locked = BTreeMap::<InfoHash, InputVersion>::new();
     for (info_hash, row) in lock(transaction, sql.contents, &info_hashes).await? {
@@ -357,9 +362,10 @@ async fn lock_and_compare(
     // A statement sees nothing that was committed after it started. So what
     // came in between two locks shows only here.
     let mut current = input_versions(transaction, &info_hashes).await?;
-    let (mut unchanged, mut changed) = (Vec::new(), Vec::new());
+    let mut held = Held::default();
     for (info_hash, read) in read {
         let Some(current) = current.remove(info_hash) else {
+            held.gone.push(*info_hash);
             continue;
         };
         let mut locked = locked.remove(info_hash).unwrap_or_default();
@@ -367,12 +373,12 @@ async fn lock_and_compare(
             locked.hint.clone_from(&current.hint);
         }
         if current == *read && current == locked {
-            unchanged.push(*info_hash);
+            held.unchanged.push(*info_hash);
         } else {
-            changed.push(*info_hash);
+            held.changed.push(*info_hash);
         }
     }
-    Ok((unchanged, changed))
+    Ok(held)
 }
 
 async fn lock(
