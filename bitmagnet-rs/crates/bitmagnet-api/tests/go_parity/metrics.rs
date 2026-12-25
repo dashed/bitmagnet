@@ -27,7 +27,8 @@ const TORRENTS: &str = "query($input: TorrentMetricsQueryInput!) {
   }
 }";
 
-const SOURCES: &[(&str, &str)] = &[("dht", "DHT"), ("a_b", ""), ("rarbg", "RARBG é")];
+/// Each source with its name. The order of the names is not that of the keys.
+const SOURCES: &[(&str, &str)] = &[("dht", "Trackers"), ("a_b", ""), ("rarbg", "DHT é")];
 /// Where buckets begin and end, and some that are exactly an hour, or a little more, apart.
 #[rustfmt::skip]
 const MOMENTS: &[&str] = &[
