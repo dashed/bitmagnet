@@ -161,8 +161,9 @@ where
         let outside = Outside {
             name: "a program",
             signals: Once(Some(signal_after)),
-            http: Connections::new("http", listener),
+            http: Some(Connections::new("http", listener)),
             metrics: None,
+            measures: Measures::default(),
         };
         let stop = Stop::new(Times::new(LONG, stop));
         tokio::time::timeout(LONG, frame::run(stop, outside, start))
@@ -376,6 +377,23 @@ fn nothing_closes_beside_what_is_still_there() {
             assert_eq!(report.not_closed, ["the rest"]);
         }
     }
+}
+
+#[test]
+fn nothing_is_gathered_for_the_metrics_while_the_rest_closes() {
+    let report = run_with(Duration::ZERO, UNHURRIED, async |start| {
+        let used = Arc::new(());
+        let gathers = Arc::clone(&used);
+        start.measure(move || {
+            let _uses = Arc::clone(&gathers);
+            async { Ok(Vec::new()) }
+        });
+        start.close_at_the_end("what it uses", async move {
+            assert_eq!(Arc::strong_count(&used), 1, "nobody else has it");
+        });
+        Ok(waits_for_its_stop())
+    });
+    assert!(report.is_clean(), "{report:?}");
 }
 
 #[test]

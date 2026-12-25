@@ -206,7 +206,7 @@ Two `process_torrent` jobs for the same torrents are the same only if both name 
 order and as often. In Rust a job names each once: `ProcessTorrentParams::info_hashes` is a
 `JobTorrents`, which drops repeats, also those of a job that Go queued. The order stays.
 
-The rule is one function in PostgreSQL, `ensure_process_torrent_jobs` of migration 38, which
+The rule is one function in PostgreSQL, `ensure_process_torrent_jobs` of migrations 38 and 43, which
 Go and the functions of the batch queue can call too. It is only for the queue
 `process_torrent`, and takes the payload as text, since the fingerprint comes from the text. It
 runs with the rights of its caller, who needs `SELECT`, `INSERT` and `UPDATE` on at least one
@@ -235,8 +235,9 @@ after 1,000 such rounds for one job it raises `QJ001`. Contention does not get t
 `queue_jobs` that drops the insert without an error does.
 
 What it does not promise: when the job runs, since a job that has failed waits for its next
-try, and that only one job has a torrent. If number 1 has ended while a copy waits, the next
-caller adds number 1 once more, which costs a run and nothing else.
+try (see [below](#a-job-that-is-due-now)), and that only one job has a torrent. If number 1 has
+ended while a copy waits, the next caller adds number 1 once more, which costs a run and nothing
+else.
 
 Two transactions can still deadlock. An insert also waits for a worker that has settled the same
 job and has not committed yet. So a worker that has settled B and asks for A, and a call for A and
@@ -253,6 +254,38 @@ The model is `docs/dev/rust-rewrite/spec/ensure_job.spock`. `tests/ensure_job` c
 sentence above on PostgreSQL, and drives the code through the steps of the model with this
 queue or Go's as the one that runs the jobs.
 
+### A job that is due now
+
+Somebody who waits for the result, such as a user who asks for a new classification, doesn't mean
+the next try in six hours. `ensure_jobs_due_now(transaction, jobs)` promises what
+`ensure_jobs_after_commit` does, and that each job is due once the transaction has committed. It is
+the same function in PostgreSQL with its last argument, `due_now`. Whoever leaves that out changes
+nothing in a job that waits.
+
+- A job that waits becomes what a new one would be: `pending`, with no retries, due now and with the
+  priority of the caller's. An earlier time and a priority that comes first stay. It has to be
+  `pending`, because a claim takes each of those before the first `retry`.
+- A job that runs is left alone, and gets a copy, as without `due_now`.
+- If another transaction holds the job that waits, there is a copy that is due. The other one may
+  only want the job to be there, and leave it due in hours. That costs a run now and then, and such a
+  lock counts towards the 100 copies, unlike in a call without `due_now`.
+- Whoever asks for the same job meanwhile waits until the transaction ends. So it has to be short.
+
+**It is only for what a person asks for.** New tries are right because somebody wants to know the
+result now. A program that asked for them with each change would keep a job that always fails from ever
+ending. It needs `UPDATE` on `status`, `retries`, `run_after` and `priority`, and a role that lacks one
+of them gets `permission denied for table queue_jobs`. That holds for a crawler with the three rights
+above, and for the worker's role in `testdata/roles`, which may not change `priority`. The owner of the
+batch queue's functions may update the whole table, so there only the code says it: `assurance.toml`
+names the one file that may have the call. It doesn't promise that the job
+starts at once: those that come first are in front of it, and a worker has to be free. No program
+calls it yet.
+
+A statement of its own can't do this, neither before the function nor after it: if the crawler holds
+the job, that statement passes it over, and the function takes it as it is. The model is
+`docs/dev/rust-rewrite/spec/job_due_now.spock`, and `tests/ensure_job/due_now.rs` has a case for each
+sentence.
+
 Still outstanding before Go queue retirement: guarded single-consumer deployment
 wiring for the batch image, bounded multi-worker orchestration for queues that
 require concurrency greater than one, and deployment metrics plumbing. Go still
@@ -260,10 +293,10 @@ require concurrency greater than one, and deployment metrics plumbing. Go still
 
 ## The worker loop
 
-`worker::work` decides when a worker claims, waits, flushes, cleans up and stops. A queue
-supplies what differs, as a `QueueWork`: which job to claim, what the handler does
-with it, whether a refused job is remembered, and what there is to flush. The batch
-worker and the `process_torrent` worker run on it.
+`worker::work` decides when a worker claims, waits, cleans up and stops. A queue supplies
+what differs, as a `QueueWork`: which job to claim, what the handler does with it, and
+whether a refused job is remembered. The batch worker and the `process_torrent` worker
+run on it.
 
 - There is one claim, and it asks for the stop first. A stop drops a claim that is
   on its way, so no job starts after it.
@@ -278,10 +311,6 @@ worker and the `process_torrent` worker run on it.
   `bitmagnet_queue_worker_dropped_jobs_total{queue}`, and exits with 0. The process
   ends soon after, so a scrape can miss that count. If the job's `COMMIT` was on its
   way, it may still get through, and the job is settled.
-- A flush never runs beside a job. One that falls due during a job waits for its end,
-  and then runs before the next claim. After a stop only the last flush starts. A
-  stop takes at most the longer of the grace and the flush timeout, and then the
-  flush timeout once more.
 
 A claim that the database never answers still hangs until a stop. The batch worker
 has no health check that would show it.
