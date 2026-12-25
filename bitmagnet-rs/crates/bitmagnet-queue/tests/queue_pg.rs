@@ -475,6 +475,46 @@ async fn a_leftover_job_does_not_stop_the_rest_of_a_batch() {
     );
 }
 
+/// A batch that asks for 250 torrents per job gets three jobs, and each torrent is in one of them.
+#[tokio::test]
+#[ignore = "requires BITMAGNET_QUEUE_TEST_DATABASE_URL pointing at a disposable, fully migrated PostgreSQL"]
+async fn a_batch_makes_no_job_with_more_than_100_torrents() {
+    let pool = connect().await;
+    reset(&pool).await;
+    let hashes: Vec<_> = (1..=250).map(|value| format!("{value:040x}")).collect();
+    for hash in &hashes {
+        seed_torrent(&pool, hash).await;
+    }
+    let payload = serde_json::json!({
+        "InfoHashGreaterThan": "0".repeat(40),
+        "UpdatedBefore": "2100-01-01T00:00:00Z",
+        "ChunkSize": 10_000,
+        "BatchSize": 250
+    });
+    let report = QueueStore::new(pool.clone())
+        .handle_process_torrent_batch_payload(&payload.to_string())
+        .await
+        .expect("handle the batch");
+    let payloads = sqlx::query_scalar::<_, String>(
+        "SELECT payload::text FROM queue_jobs WHERE queue = 'process_torrent' \
+         ORDER BY payload->'InfoHashes'->>0",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("read the jobs");
+    let jobs: Vec<Vec<String>> = payloads
+        .iter()
+        .map(|payload| {
+            let payload: serde_json::Value = serde_json::from_str(payload).expect("JSON");
+            serde_json::from_value(payload["InfoHashes"].clone()).expect("a list of hashes")
+        })
+        .collect();
+    let sizes: Vec<_> = jobs.iter().map(Vec::len).collect();
+    assert_eq!(sizes, [100, 100, 50]);
+    assert_eq!(jobs.concat(), hashes);
+    assert!(report.done, "{report:?}");
+}
+
 #[tokio::test]
 #[ignore = "requires BITMAGNET_QUEUE_TEST_DATABASE_URL pointing at a disposable, fully migrated PostgreSQL"]
 async fn queue_runtime_matches_go_contract() {

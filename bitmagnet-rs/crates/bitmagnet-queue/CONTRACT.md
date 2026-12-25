@@ -81,7 +81,10 @@ normalized payload, selects and plans each page, captures each child timestamp
 at that page boundary, captures the continuation timestamp after finalization,
 and then inserts the plan once. Zero `BatchSize` or `ChunkSize` is
 rejected fail-closed because every supported producer injects those defaults
-before persistence. Migration-backed tests pin chunk overshoot, job order,
+before persistence. A `BatchSize` above 100, which is also the default, counts as
+100: the batch makes more jobs, and no torrent is left out. **Go differs here** and makes
+jobs of any size. A job has ten minutes for all of its torrents, so with 100 there are
+six seconds for each. Migration-backed tests pin chunk overshoot, job order,
 timestamps, a parent that runs again, a leftover job from an earlier batch, and
 the empty-result no-op. An
 activated production consumer remains deliberately absent, so this milestone
