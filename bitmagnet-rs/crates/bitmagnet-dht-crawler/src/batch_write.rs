@@ -4,8 +4,8 @@
 //! ([`DhtBatchWriteError`]). [`Writes::run`] decides what follows from it:
 //!
 //! - **It says nothing about the batch**, such as a lock that somebody keeps, or a deadlock. The same
-//!   batch again, for as long as it takes. Meanwhile the stage's queue fills up, and [`WriteCounts::not_saving_since`]
-//!   says why.
+//!   batch again, for as long as it takes. Meanwhile the stage's queue fills up, and
+//!   [`WriteCounts::not_saving_since`] says why.
 //! - **The batch is to blame**, and maybe only one item in it. It is halved, down to one item, so no item
 //!   is lost because of another one.
 //! - **It doesn't say**, such as a broken connection. The same batch again. After three times the batch is

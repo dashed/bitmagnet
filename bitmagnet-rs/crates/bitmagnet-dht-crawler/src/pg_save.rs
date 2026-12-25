@@ -9,6 +9,7 @@ use sqlx::{PgPool, Postgres, QueryBuilder};
 use tokio::time::Instant;
 
 use crate::batch_write::DhtBatchWriteError;
+use crate::chunks::chunks;
 
 /// How long one try to save a batch may take. Each limit means something else when it is reached.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,13 +136,10 @@ pub(crate) fn inserts<'a, R>(
     at_most: usize,
     query: fn(&[R]) -> QueryBuilder<Postgres>,
 ) -> impl Iterator<Item = Insert> + use<'a, R> {
-    rows.chunks(at_most).enumerate().map(move |(index, chunk)| {
-        let first = index * at_most;
-        Insert {
-            table,
-            rows: first..first + chunk.len(),
-            query: query(chunk),
-        }
+    chunks(rows, at_most).map(move |(rows, chunk)| Insert {
+        table,
+        rows,
+        query: query(chunk),
     })
 }
 
