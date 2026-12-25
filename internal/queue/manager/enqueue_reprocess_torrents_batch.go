@@ -19,7 +19,7 @@ func (m manager) EnqueueReprocessTorrentsBatch(ctx context.Context, req EnqueueR
 
 	return m.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if req.Purge {
-			if err := tx.WithContext(ctx).Exec("TRUNCATE TABLE queue_jobs").Error; err != nil {
+			if err := purge(ctx, tx, PurgeJobsRequest{}, purgeTime); err != nil {
 				return fmt.Errorf("error purging queue: %w", err)
 			}
 		}
