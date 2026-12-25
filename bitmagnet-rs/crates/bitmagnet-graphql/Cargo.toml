@@ -40,5 +40,10 @@ tokio = { workspace = true }
 tonic = { workspace = true, features = ["transport"] }
 tracing.workspace = true
 
+[[test]]
+name = "changes_drive"
+path = "tests/changes_drive/main.rs"
+harness = false
+
 [lints]
 workspace = true
