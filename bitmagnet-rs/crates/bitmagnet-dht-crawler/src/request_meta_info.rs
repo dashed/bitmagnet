@@ -7,11 +7,13 @@ use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bitmagnet_dht::Id20;
 use bitmagnet_metainfo::{check_default_banning, Info, ParsedInfo};
 use bitmagnet_stage_ledger::HandedOn;
+use tokio::time::{timeout_at, Instant};
 
 use crate::search::Search;
 use crate::stage::{
@@ -24,6 +26,10 @@ use crate::{
 
 const DEFAULT_MAX_INFLIGHT: NonZeroUsize = NonZeroUsize::new(400).unwrap();
 
+/// How long we ask peers for one torrent, with all the waits for our turn. A request takes a few
+/// seconds, so that is enough for about a hundred of them.
+pub(crate) const TIME_FOR_ONE_HASH: Duration = Duration::from_secs(5 * 60);
+
 /// Error returned by an injected metainfo-request collaborator.
 pub(crate) type RequestMetaInfoCollaboratorError = Box<dyn Error + Send + Sync + 'static>;
 
@@ -35,8 +41,14 @@ pub type DhtMetaInfoAnswer<'a> =
 #[async_trait]
 pub trait DhtMetaInfoRequester: Send + Sync {
     /// Waits until this peer may be asked, and gives the request that goes out then. Whoever
-    /// has a limit waits for it here, so that the worker can tell this from the answer.
-    async fn its_turn<'a>(&'a self, info_hash: Id20, peer: SocketAddr) -> DhtMetaInfoAnswer<'a> {
+    /// has a limit waits for it here, so that the worker can tell this from the answer. If it
+    /// would not be this peer's turn before `until`, the request fails at once.
+    async fn its_turn<'a>(
+        &'a self,
+        info_hash: Id20,
+        peer: SocketAddr,
+        _until: Instant,
+    ) -> DhtMetaInfoAnswer<'a> {
         self.request(info_hash, peer)
     }
 
@@ -159,6 +171,8 @@ struct PeerCounts {
     succeeded: Counter,
     /// The peers after the first that gave the torrent.
     skipped: Counter,
+    /// The peers that were left when the time for their hash was up.
+    too_late: Counter,
     /// The peers of what was given up, and the attempts that ran then.
     stopped: Counter,
     stopped_attempts: Counter,
@@ -167,6 +181,7 @@ struct PeerCounts {
     /// Requests without a peer.
     empty: Counter,
     all_failed: Counter,
+    out_of_time: Counter,
     banned: Counter,
     blocks: Counter,
     blocked: Counter,
@@ -184,11 +199,11 @@ pub struct DhtRequestMetaInfoWorkerStatsHandle {
 ///
 /// After normal EOF:
 /// `dequeued = tasks_completed`,
-/// `peer_occurrences = request_attempts_failed +
-/// request_attempts_succeeded + peer_occurrences_skipped`,
+/// `peer_occurrences = request_attempts_failed + request_attempts_succeeded +
+/// peer_occurrences_skipped + peer_occurrences_too_late`,
 /// `request_attempts_started = request_attempts_failed + request_attempts_succeeded`,
 /// `request_attempts_succeeded = allowed + banned`,
-/// `tasks_completed = empty_peers_dropped + all_peers_failed + allowed + banned`,
+/// `tasks_completed = empty_peers_dropped + all_peers_failed + out_of_time + allowed + banned`,
 /// `banned = block_calls_started = block_succeeded + block_failed_ignored`, and
 /// `allowed = persist_queued + persist_closed_dropped`.
 ///
@@ -200,7 +215,7 @@ pub struct DhtRequestMetaInfoWorkerStatsHandle {
 /// `tasks_completed` retains its normal classification equation,
 /// `peer_occurrences = request_attempts_failed +
 /// request_attempts_succeeded + peer_occurrences_skipped +
-/// shutdown_peer_occurrences_dropped`, and `request_attempts_started =
+/// peer_occurrences_too_late + shutdown_peer_occurrences_dropped`, and `request_attempts_started =
 /// request_attempts_failed + request_attempts_succeeded +
 /// shutdown_request_attempts_cancelled`.
 /// A successful request is conserved by `allowed + banned +
@@ -221,8 +236,12 @@ pub struct DhtRequestMetaInfoWorkerStats {
     pub request_attempts_succeeded: u64,
     /// Ordered suffix occurrences skipped after the first success.
     pub peer_occurrences_skipped: u64,
+    /// The peers that were not asked, because the time for their hash was up.
+    pub peer_occurrences_too_late: u64,
     pub empty_peers_dropped: u64,
     pub all_peers_failed: u64,
+    /// Requests whose time was up before a peer gave the torrent.
+    pub out_of_time: u64,
     /// Requests that were given up because the crawler stopped.
     pub stopped: u64,
     /// The peers of those that had not failed yet.
@@ -266,8 +285,10 @@ impl DhtRequestMetaInfoWorkerStatsHandle {
             request_attempts_failed: peers.failed.get(),
             request_attempts_succeeded: peers.succeeded.get(),
             peer_occurrences_skipped: peers.skipped.get(),
+            peer_occurrences_too_late: peers.too_late.get(),
             empty_peers_dropped: peers.empty.get(),
             all_peers_failed: peers.all_failed.get(),
+            out_of_time: peers.out_of_time.get(),
             stopped: items.gave_up,
             stopped_peer_occurrences: peers.stopped.get(),
             stopped_request_attempts: peers.stopped_attempts.get(),
@@ -292,7 +313,7 @@ impl DhtRequestMetaInfoWorkerStatsHandle {
 ///
 /// Peer occurrences are tried sequentially in their original order, including
 /// duplicates. Errors fall through; the first success skips the remaining
-/// suffix. Empty inputs and all-failed tasks are dropped locally. A banning
+/// suffix, and so does the end of the time for one hash. Empty inputs and all-failed tasks are dropped locally. A banning
 /// result blocks the exact requested v1 hash with `flush = false`; that side
 /// effect's error is counted and ignored. Allowed metainfo is handed off with
 /// the original request identity. Output closure affects only that task.
@@ -427,10 +448,11 @@ impl Stage for MetaInfoStage {
             self.peers.empty.one();
             return Some(());
         }
-        let answer = {
+        let (answer, out_of_time) = {
             let mut attempts = Attempts {
                 left: request.peers.len(),
                 is_running: false,
+                out_of_time: false,
                 counts: &self.peers,
                 held,
             };
@@ -444,10 +466,15 @@ impl Stage for MetaInfoStage {
                 attempts.stopped();
                 return None;
             };
-            answer
+            (answer, attempts.out_of_time)
         };
         let Ok(meta_info) = answer else {
-            self.peers.all_failed.one();
+            let end = if out_of_time {
+                &self.peers.out_of_time
+            } else {
+                &self.peers.all_failed
+            };
+            end.one();
             return Some(());
         };
         if self.checker.check(meta_info.info()).is_err() {
@@ -487,6 +514,9 @@ pub(super) trait RequestMetaInfoAttemptObserver: Send {
     fn request_failed(&mut self);
 
     fn request_succeeded(&mut self);
+
+    /// Nobody has the torrent so far, and no other peer is asked.
+    fn time_is_up(&mut self) {}
 }
 
 /// The peers of a request that have not been asked yet, or not answered. They are
@@ -494,6 +524,7 @@ pub(super) trait RequestMetaInfoAttemptObserver: Send {
 struct Attempts<'a> {
     left: usize,
     is_running: bool,
+    out_of_time: bool,
     counts: &'a PeerCounts,
     held: &'a mut Held<DhtPersistTorrentRequest>,
 }
@@ -520,6 +551,11 @@ impl RequestMetaInfoAttemptObserver for Attempts<'_> {
         self.counts.skipped.add(self.left - 1);
         self.left = 0;
     }
+
+    fn time_is_up(&mut self) {
+        self.out_of_time = true;
+        self.counts.too_late.add(std::mem::take(&mut self.left));
+    }
 }
 
 impl Attempts<'_> {
@@ -539,26 +575,41 @@ impl Drop for Attempts<'_> {
     }
 }
 
+/// Asks the peers one after the other, until one gives the torrent or the time for one hash is
+/// up. The time begins here, so nobody can ask without that limit.
 pub(super) async fn request_first_meta_info(
     requester: &dyn DhtMetaInfoRequester,
     info_hash: Id20,
     peers: &[SocketAddr],
     observer: &mut dyn RequestMetaInfoAttemptObserver,
 ) -> Result<ParsedInfo, DhtMetaInfoRequestFailures> {
+    let until = Instant::now() + TIME_FOR_ONE_HASH;
+    let time_is_up = || Instant::now() >= until;
     let mut failures = Vec::with_capacity(peers.len());
     for peer in peers.iter().copied() {
+        if time_is_up() {
+            break;
+        }
         observer.request_started();
-        let request = (observer.waits_its_turn(requester.its_turn(info_hash, peer))).await;
-        match request.await {
-            Ok(meta_info) => {
+        let its_turn = requester.its_turn(info_hash, peer, until);
+        let answer = async { observer.waits_its_turn(its_turn).await.await };
+        match timeout_at(until, answer).await {
+            Ok(Ok(meta_info)) => {
                 observer.request_succeeded();
                 return Ok(meta_info);
             }
-            Err(error) => {
+            Ok(Err(error)) => {
                 observer.request_failed();
                 failures.push(error);
             }
+            Err(elapsed) => {
+                observer.request_failed();
+                failures.push(Box::new(elapsed));
+            }
         }
+    }
+    if time_is_up() {
+        observer.time_is_up();
     }
     Err(DhtMetaInfoRequestFailures::new(failures))
 }
@@ -771,6 +822,7 @@ mod tests {
             stats.request_attempts_failed
                 + stats.request_attempts_succeeded
                 + stats.peer_occurrences_skipped
+                + stats.peer_occurrences_too_late
         );
         assert_eq!(
             stats.request_attempts_started,
@@ -782,7 +834,11 @@ mod tests {
         );
         assert_eq!(
             stats.tasks_completed,
-            stats.empty_peers_dropped + stats.all_peers_failed + stats.allowed + stats.banned
+            stats.empty_peers_dropped
+                + stats.all_peers_failed
+                + stats.out_of_time
+                + stats.allowed
+                + stats.banned
         );
         assert_eq!(stats.block_calls_started, stats.banned);
         assert_eq!(
@@ -805,6 +861,7 @@ mod tests {
             stats.request_attempts_failed
                 + stats.request_attempts_succeeded
                 + stats.peer_occurrences_skipped
+                + stats.peer_occurrences_too_late
                 + stats.shutdown_peer_occurrences_dropped
         );
         assert_eq!(
@@ -815,7 +872,11 @@ mod tests {
         );
         assert_eq!(
             stats.tasks_completed,
-            stats.empty_peers_dropped + stats.all_peers_failed + stats.allowed + stats.banned
+            stats.empty_peers_dropped
+                + stats.all_peers_failed
+                + stats.out_of_time
+                + stats.allowed
+                + stats.banned
         );
         assert_eq!(
             stats.block_calls_started,
@@ -917,6 +978,46 @@ mod tests {
             failures.errors()[1].downcast_ref::<TestError>().unwrap().0,
             "second"
         );
+    }
+
+    /// Every peer takes some seconds and has nothing. The time counts for the hash, and not for
+    /// each peer.
+    #[tokio::test(start_paused = true)]
+    async fn no_hash_takes_longer_than_its_time() {
+        for (seconds, peers, asked) in [
+            (15, 200, 20),
+            (15, 21, 20),
+            (15, 20, 20),
+            (15, 19, 19),
+            (299, 3, 2),
+            (300, 3, 1),
+            (301, 3, 1),
+        ] {
+            let slow = requester(move |_, _| {
+                Box::pin(async move {
+                    tokio::time::sleep(Duration::from_secs(seconds)).await;
+                    Err(boxed_error("this peer does not have it"))
+                })
+            });
+            let (input, worker, stats, _output, _) =
+                worker(1, slow, allowing_checker(), successful_blocker());
+            let all = (0..peers).map(addr).collect();
+            input.send(request(1, all)).await.unwrap();
+            drop(input);
+
+            let started = Instant::now();
+            assert_eq!(
+                worker.run(pending()).await,
+                DhtRequestMetaInfoWorkerExit::InputClosed
+            );
+            let case = format!("{peers} peers of {seconds} seconds");
+            let needs = seconds * u64::from(peers);
+            assert_eq!(started.elapsed().as_secs(), needs.min(300), "{case}");
+            let stats = stats.snapshot();
+            assert_normal_conservation(stats);
+            assert_eq!(stats.request_attempts_failed, asked, "{case}");
+            assert_eq!(stats.out_of_time, u64::from(needs >= 300), "{case}");
+        }
     }
 
     #[tokio::test]

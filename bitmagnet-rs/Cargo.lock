@@ -988,6 +988,7 @@ dependencies = [
  "bitmagnet-bloom",
  "bitmagnet-common",
  "bitmagnet-routing-tree",
+ "fastrand",
  "getrandom 0.3.4",
  "hex",
  "md-5",

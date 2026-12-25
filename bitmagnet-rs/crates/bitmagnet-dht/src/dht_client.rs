@@ -20,18 +20,20 @@ pub struct FindNodeResult {
     pub nodes: Vec<RoutingNode>,
 }
 
-/// The Go-compatible projection of a successful `get_peers` response.
+/// The projection of a successful `get_peers` response.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GetPeersResult {
     pub id: Id20,
+    /// 200 peers of the response at most, chosen at random and in a random order.
     pub values: Vec<SocketAddr>,
     pub nodes: Vec<RoutingNode>,
 }
 
-/// The Go-compatible projection of a successful BEP-33 scrape response.
+/// The projection of a successful BEP-33 scrape response.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GetPeersScrapeResult {
     pub id: Id20,
+    /// Chosen as in [`GetPeersResult`].
     pub values: Vec<SocketAddr>,
     pub nodes: Vec<RoutingNode>,
     pub peers_bloom: ScrapeBloomFilter,
@@ -204,7 +206,7 @@ where
         let response = *accepted.response;
         Ok(GetPeersResult {
             id: response.id,
-            values: project_values(response.values),
+            values: some_peers(response.values.unwrap_or_default()),
             nodes: project_nodes(response.nodes),
         })
     }
@@ -243,7 +245,7 @@ where
         };
         Ok(GetPeersScrapeResult {
             id: response.id,
-            values: project_values(response.values),
+            values: some_peers(response.values.unwrap_or_default()),
             nodes: project_nodes(response.nodes),
             peers_bloom,
             seeders_bloom,
@@ -358,11 +360,18 @@ fn project_nodes(nodes: Option<Vec<CompactNode>>) -> Vec<RoutingNode> {
         .collect()
 }
 
-fn project_values(values: Option<Vec<CompactAddr>>) -> Vec<SocketAddr> {
-    values
-        .unwrap_or_default()
-        .into_iter()
-        .map(|value| SocketAddr::new(value.ip, value.port))
+/// How many peers we take from one response. An ordinary packet of up to 1,500 bytes has fewer:
+/// a peer takes 8 of them.
+const MOST_PEERS: usize = 200;
+
+/// A random choice of the peers, in a random order, so that no order of the response decides
+/// which of them we connect to. A peer that is named twice counts twice.
+fn some_peers(mut peers: Vec<CompactAddr>) -> Vec<SocketAddr> {
+    fastrand::shuffle(&mut peers);
+    peers
+        .iter()
+        .take(MOST_PEERS)
+        .map(|peer| SocketAddr::new(peer.ip, peer.port))
         .collect()
 }
 
@@ -375,6 +384,60 @@ mod tests {
     use crate::{DeliveryOutcome, TransactionId, TransactionIdSourceError};
 
     use super::*;
+
+    fn numbered(number: usize) -> CompactAddr {
+        let [.., high, low] = number.to_be_bytes();
+        CompactAddr {
+            ip: std::net::Ipv4Addr::new(10, 0, high, low).into(),
+            port: 1,
+        }
+    }
+
+    fn times_taken(peers: &[CompactAddr]) -> std::collections::HashMap<SocketAddr, usize> {
+        let mut times = std::collections::HashMap::new();
+        for peer in some_peers(peers.to_vec()) {
+            *times.entry(peer).or_default() += 1;
+        }
+        times
+    }
+
+    #[test]
+    fn a_response_gives_200_peers_at_most() {
+        for named in [0, 1, 199, 200, 201, 8_000] {
+            let peers: Vec<_> = (0..named).map(numbered).collect();
+            let taken = times_taken(&peers);
+            assert!(taken.values().all(|times| *times == 1), "{named} peers");
+            assert_eq!(taken.len(), named.min(200), "{named} peers");
+        }
+        // Each peer is named twice.
+        for named in [99, 100, 101, 4_000] {
+            let peers: Vec<_> = (0..named).chain(0..named).map(numbered).collect();
+            let taken = times_taken(&peers);
+            assert!(taken.values().all(|times| *times <= 2), "{named} twice");
+            let all: usize = taken.values().sum();
+            assert_eq!(all, (2 * named).min(200), "{named} twice");
+        }
+    }
+
+    #[test]
+    fn no_order_of_a_response_decides_which_peers_are_taken() {
+        // About half of them are from the second half of the response.
+        let peers: Vec<_> = (0..8_000).map(numbered).collect();
+        let late = SocketAddr::new(numbered(4_000).ip, 1);
+        let taken: Vec<_> = (0..20).flat_map(|_| some_peers(peers.clone())).collect();
+        assert_eq!(taken.len(), 4_000);
+        let from_the_second_half = taken.iter().filter(|peer| **peer >= late).count();
+        assert!(
+            (1_500..2_500).contains(&from_the_second_half),
+            "{from_the_second_half}"
+        );
+
+        // The first of 100 comes first in 2 of 200 responses, more or less.
+        let first = SocketAddr::new(numbered(0).ip, 1);
+        let comes_first = |_: &i32| some_peers(peers[..100].to_vec())[0] == first;
+        let times = (0..200).filter(comes_first).count();
+        assert!(times < 20, "{times}");
+    }
 
     struct NonCloneIssuer(u16);
 

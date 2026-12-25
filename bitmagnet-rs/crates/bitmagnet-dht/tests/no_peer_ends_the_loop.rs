@@ -8,7 +8,7 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use bitmagnet_dht::{
-    ByteString, DatagramReceiver, DhtConcurrentSupervisor, DhtDispatcher,
+    ByteString, DatagramReceiver, DhtAsked, DhtConcurrentSupervisor, DhtDispatcher,
     DhtInboundAdmissionPolicy, DhtInboundRateLimitDenial, DhtInboundStats, DhtInboundStatsSnapshot,
     DhtResponder, DhtRuntime, DhtRuntimeConfig, DhtRuntimeExit, Id20, KTable, KrpcMessage,
     MessageArgs, ReceivedDatagram, TokioIpv4UdpError, TokioIpv4UdpTransport, TransactionRegistry,
@@ -275,8 +275,10 @@ async fn a_peer_that_has_gone_costs_the_next_query_nothing() {
 async fn a_query_of_ours_that_the_kernel_does_not_send_fails_alone() {
     let runtime = runtime().await;
     for nowhere in NOWHERE {
-        let refused = tokio::time::timeout(LIMIT, runtime.client().ping(nowhere.into())).await;
-        assert!(refused.expect("it does not wait").is_err(), "{nowhere}");
+        let client = runtime.client();
+        let refused = tokio::time::timeout(LIMIT, client.ping(nowhere.into())).await;
+        let refused = refused.expect("it does not wait");
+        assert!(matches!(refused, DhtAsked::NoAnswer(_)), "{nowhere}");
     }
     still_works(runtime).await;
 }

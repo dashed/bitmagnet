@@ -370,13 +370,16 @@ fn expected_nodes(values: Option<&[FixtureNode]>) -> Vec<RoutingNode> {
         .collect()
 }
 
+/// In the order of the addresses, because Rust takes the peers in a random one.
 fn expected_values(values: Option<&[FixtureAddr]>) -> Vec<SocketAddr> {
-    values
+    let mut values: Vec<_> = values
         .unwrap_or_default()
         .iter()
         .copied()
         .map(fixture_addr)
-        .collect()
+        .collect();
+    values.sort();
+    values
 }
 
 fn assert_transport_error(
@@ -681,7 +684,8 @@ async fn real_go_peer_scrape_and_sample_projection_matches_the_typed_client() {
                             false,
                             &fixture.id,
                         );
-                        let result = result.expect("real-Go success case succeeds in Rust");
+                        let mut result = result.expect("real-Go success case succeeds in Rust");
+                        result.values.sort();
                         assert_eq!(
                             result,
                             GetPeersResult {
@@ -818,7 +822,8 @@ async fn real_go_peer_scrape_and_sample_projection_matches_the_typed_client() {
                         false,
                         &fixture.id,
                     );
-                    let result: GetPeersScrapeResult = result.expect("successful scrape");
+                    let mut result: GetPeersScrapeResult = result.expect("successful scrape");
+                    result.values.sort();
                     assert_peer_result_projection(
                         &fixture.expected.result,
                         result.id,
