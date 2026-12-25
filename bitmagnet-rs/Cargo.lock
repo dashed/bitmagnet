@@ -1052,6 +1052,7 @@ dependencies = [
  "anyhow",
  "axum",
  "bitmagnet-blocking",
+ "bitmagnet-commit-trace",
  "bitmagnet-common",
  "bitmagnet-crawler-network",
  "bitmagnet-db",

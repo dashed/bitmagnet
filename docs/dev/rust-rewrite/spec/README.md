@@ -1920,7 +1920,28 @@ cargo test -p bitmagnet-crawler-network
 cargo test -p bitmagnet-dht-crawler-app --test whole_crawler
 ```
 
-What this doesn't show:
+### Crawlers that are stopped and killed
+
+A crawler says in its metrics how many torrents it has saved. In the campaign `crawler_lives` the test reads
+that all the time, and then the rows in a new session. The database must never have fewer than all its lives
+together said, and each torrent must have its job. Saves take two seconds here, so one that is
+counted before its commit is noticed. The database stays the same for all lives of a crawler:
+
+- It is asked to stop. Ours must save all that peers gave it. Go gives that up.
+- It is killed while it has torrents that are not saved.
+- It is killed during a save, before the server gets the commit, and after it.
+- The database refuses connections for about a minute. Ours must lose nothing, and Go may.
+- It does so until ours has given up a batch too. Both must save what they find later.
+
+A last life goes on until every torrent of the world is saved.
+
+Every transaction is recorded with [the observer](#checking-each-commit-of-the-worker), over all lives.
+Each must be a step of the model `whole_crawler` in `crawler_save.spock`: a whole batch, with a job
+that names all of it. In the model one torrent stands for all those that the same commits wrote and
+the same jobs name. So a torrent without a job, or with one that came later, is a torrent of its own,
+and no step fits.
+
+### What this doesn't show
 
 - Anything about the real network: who is there, what they send, and how many of them answer.
 - Load. The world is small, and all its nodes answer.

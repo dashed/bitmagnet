@@ -9,6 +9,7 @@ mod client;
 #[path = "../../../bitmagnet-processor/tests/worker_pg/commit_proxy.rs"]
 #[allow(dead_code)] // Its other users need more of it.
 mod commit_proxy;
+mod commits;
 mod crawlers;
 mod crowded;
 mod database;

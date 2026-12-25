@@ -110,6 +110,7 @@ model crawler_save::bug_gives_up_at_once                                 invaria
 model crawler_save::driven                                               ok in only 1 states
 model crawler_save::driven_as_before                                     ok in only 1 states
 model crawler_save::driven_with_several_jobs                             ok in only 1 states
+model crawler_save::whole_crawler                                        ok in only 1 states
 
 model torrent_two_names::two_names                                     ok
 model torrent_two_names::wrong_filter                                  ok

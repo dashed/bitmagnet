@@ -3,11 +3,13 @@
 //! A crawler says in its metrics how many torrents it has saved. Whatever happens to it afterwards,
 //! they must be in the database, each with its job. So what it says is read all the time, and after
 //! each reading the rows, in a session that nobody has used before. A save takes seconds here, so
-//! that a crawler that speaks too early is caught.
+//! that a crawler that speaks too early is caught. In the end every commit of all lives together has to
+//! be a step of the model of what a crawler saves.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+use bitmagnet_commit_trace::reader::Verdict;
 use bitmagnet_crawler_network::{Shape, World};
 use ephyra::prelude::*;
 use ephyra::{gens, Source, TestResult};
@@ -15,12 +17,13 @@ use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
 
 use super::commit_proxy::{CommitProxy, Fate, Held};
+use super::commits::{self, WHOLE_CRAWLER};
 use super::crawlers::{Crawler, Program};
 use super::database::{Database, Everything, Saved};
 use super::door::Door;
 use super::enclosed::Enclosed;
 use super::network::{Event, Network};
-use super::run::{is_welcome, missing, name, names, SCALING_FACTOR};
+use super::run::{is_a_save, is_welcome, missing, name, names, SCALING_FACTOR};
 use super::{in_the_namespace, runtime};
 
 const BETWEEN_LOOKS: Duration = Duration::from_millis(500);
@@ -120,7 +123,7 @@ fn given(network: &Network, world: &World, since: Duration, ago: Duration) -> Ve
 async fn slow_saves(mut proxy: CommitProxy, mut first: Option<oneshot::Sender<Held>>) {
     loop {
         let held = proxy.held().await;
-        if held.statements.iter().any(|sql| sql.contains("queue_jobs")) {
+        if is_a_save(&held.statements) {
             if let Some(first) = first.take() {
                 let _ = first.send(held);
                 continue;
@@ -150,6 +153,7 @@ fn live(
         earlier: 0,
         now: 0,
     };
+    let mut observer = runtime.block_on(books.database.observe(&commits::TABLES));
     for end in ends.iter().copied().map(Some).chain([None]) {
         let (sender, mut first_save) = oneshot::channel();
         let wants_it = matches!(end, Some(End::KilledBeforeCommit | End::KilledAfterCommit));
@@ -264,6 +268,16 @@ fn live(
     assert_ne!(
         books.earlier, 0,
         "{program:?} never said that it saved anything"
+    );
+    let history = (runtime.block_on(observer.history())).expect("all commits, and nothing else");
+    let verdict = WHOLE_CRAWLER.read(&commits::recording(&history));
+    assert!(
+        matches!(verdict, Verdict::Conforms(_)),
+        "the model does not allow what {program:?} committed: {verdict}"
+    );
+    println!(
+        "The model allows the {} commits of {program:?}.",
+        history.commits.len()
     );
     runtime.block_on(books.database.drop());
 }
