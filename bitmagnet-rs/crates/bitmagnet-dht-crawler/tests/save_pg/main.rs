@@ -19,6 +19,7 @@ mod crawler;
 mod database;
 mod drive;
 mod histories;
+mod rights;
 mod rows;
 mod sources;
 mod two_names;

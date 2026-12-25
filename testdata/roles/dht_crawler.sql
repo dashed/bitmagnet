@@ -1,0 +1,50 @@
+-- The role of the DHT crawler in Rust, with the rights that its statements need and no others.
+-- `rights_pg` of bitmagnet-dht-crawler takes each of them away once, and then something fails.
+--
+-- See process_torrent_batch.sql for how to use a file like this one.
+
+CREATE ROLE {runtime} LOGIN PASSWORD 'test' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
+
+GRANT USAGE ON SCHEMA public TO {runtime};
+
+-- The migration that the crawler checks when it starts.
+GRANT SELECT ON public.goose_db_version TO {runtime};
+
+-- What it asks before it fetches a torrent, and what it saves. A torrent that exists only gets the
+-- new name. That right is also what PostgreSQL wants for the lock of a scrape.
+GRANT SELECT, INSERT, UPDATE (name, updated_at) ON public.torrents TO {runtime};
+GRANT INSERT ON public.torrent_files, public.torrent_pieces TO {runtime};
+GRANT
+  SELECT,
+  INSERT,
+  UPDATE (
+    file_count, total_size, largest_file_size, extensions,
+    has_video, has_subtitle, has_audio, compressed_bytes, updated_at
+  )
+ON public.torrent_file_summary TO {runtime};
+GRANT
+  SELECT,
+  INSERT,
+  UPDATE (seeders, leechers, published_at, updated_at, seen_count)
+ON public.torrents_torrent_sources TO {runtime};
+
+-- The jobs that classify what it has saved. It changes none. But it locks one that waits, and for that
+-- PostgreSQL wants UPDATE of one column.
+GRANT SELECT, INSERT, UPDATE (run_after) ON public.queue_jobs TO {runtime};
+
+-- It blocks a torrent that somebody has blocked under its other hash. That deletes it, if it is there,
+-- and a trigger keeps a record of the deletion, with the rights of whoever deletes.
+GRANT DELETE ON public.torrents TO {runtime};
+GRANT
+  SELECT (info_hash),
+  INSERT (info_hash, deleted_at),
+  UPDATE (deleted_at)
+ON public.deleted_torrents TO {runtime};
+
+-- The filter of deleted torrents. Its large object belongs to the role that made it. If another role
+-- did, the crawler needs SELECT and UPDATE on that object, and of the table only SELECT.
+GRANT
+  SELECT (key, oid),
+  INSERT,
+  UPDATE (oid, updated_at)
+ON public.bloom_filters TO {runtime};

@@ -39,33 +39,22 @@ async fn call_as_batch_worker(transaction: &mut sqlx::PgConnection) -> Result<()
 /// The rights on tables and functions that the worker and the functions' owner
 /// have, and nobody misses.
 async fn needless_rights(transaction: &mut sqlx::PgConnection) -> (usize, Vec<String>) {
-    let rights: Vec<String> = sqlx::query_scalar(
-        "SELECT format('%s ON %s FROM %I', acl.privilege_type, c.oid::regclass, r.rolname) \
-         FROM pg_class AS c, aclexplode(c.relacl) AS acl, pg_roles AS r \
-         WHERE r.oid = acl.grantee AND r.rolname LIKE 'rights\\_test\\_%' \
-         UNION ALL \
-         SELECT format('%s (%I) ON %s FROM %I', \
-                       acl.privilege_type, a.attname, a.attrelid::regclass, r.rolname) \
-         FROM pg_attribute AS a, aclexplode(a.attacl) AS acl, pg_roles AS r \
-         WHERE r.oid = acl.grantee AND r.rolname LIKE 'rights\\_test\\_%' \
-         UNION ALL \
-         SELECT format('EXECUTE ON FUNCTION %s FROM %I', p.oid::regprocedure, r.rolname) \
-         FROM pg_proc AS p, aclexplode(p.proacl) AS acl, pg_roles AS r \
-         WHERE r.oid = acl.grantee AND r.rolname LIKE 'rights\\_test\\_%' \
-           AND acl.grantee <> p.proowner",
-    )
-    .fetch_all(&mut *transaction)
-    .await
-    .unwrap();
+    let rights: Vec<(String, String)> =
+        sqlx::query_as(include_str!("../../../../../testdata/roles/rights.sql"))
+            .bind(r"rights\_test\_%")
+            .fetch_all(&mut *transaction)
+            .await
+            .unwrap();
     let mut needless = Vec::new();
-    for right in &rights {
+    for (right, role) in &rights {
+        let right = format!("{right} FROM {role}");
         let revoke = format!("SAVEPOINT revoked; REVOKE {right}");
         sqlx::raw_sql(sqlx::AssertSqlSafe(revoke))
             .execute(&mut *transaction)
             .await
             .unwrap();
         match call_as_batch_worker(&mut *transaction).await {
-            Ok(()) => needless.push(right.clone()),
+            Ok(()) => needless.push(right),
             Err(error) => {
                 let code = error.as_database_error().and_then(|error| error.code());
                 assert_eq!(code.as_deref(), Some("42501"), "without {right}: {error}");
@@ -82,9 +71,6 @@ async fn needless_rights(transaction: &mut sqlx::PgConnection) -> (usize, Vec<St
 /// The rights in `testdata/roles/process_torrent_batch.sql` are enough for all that
 /// the batch worker calls, and each of them is needed. The drivers do not show this:
 /// no job of theirs fails for good, and no batch asks for a type of content.
-///
-/// `USAGE` on the schema and on the type is left out. Everybody has it, unless a
-/// deployment takes it away.
 #[tokio::test]
 #[ignore = "requires the disposable migrated PostgreSQL database"]
 async fn the_batch_worker_needs_all_its_rights_and_no_more() {

@@ -333,7 +333,7 @@ impl Drive {
         if self.waiting.contains(&hash) {
             return Ok(false);
         }
-        let pool = &self.database.pool;
+        let (pool, crawler) = (&self.database.pool, &self.database.crawler_pool);
         // Then the triage can't find the other hash, and goes on as it did before.
         if self.mistake == Mistake::TriageKnowsOneName {
             let sql = "ALTER TABLE torrents RENAME info_hash_v1 TO hidden";
@@ -343,12 +343,12 @@ impl Drive {
         let (get_peers, mut asked_for) = dht_get_peers_channel();
         let (scrape, _scrapes) = dht_scrape_channel();
         let filter = Arc::new(Filter {
-            pool: pool.clone(),
+            pool: crawler.clone(),
             wrong_about: self.wrong_about.clone(),
             mistake: Mistake::None,
             asked_for: Vec::new(),
         });
-        let lookup = Arc::new(PgDhtTorrentTriageLookup::new(pool.clone()));
+        let lookup = Arc::new(PgDhtTorrentTriageLookup::new(crawler.clone()));
         let (worker, _stats) =
             DhtInfoHashTriageWorker::new(requests, get_peers, scrape, filter, lookup);
         let request = DhtInfoHashTriageRequest {
@@ -373,7 +373,7 @@ impl Drive {
             return Ok(false);
         }
         let batch = self.take_batch(first);
-        self.save_in(&self.database.pool, batch).await?;
+        self.save_in(&self.database.crawler_pool, batch).await?;
         Ok(true)
     }
 
@@ -427,7 +427,8 @@ impl Drive {
             return Ok(true);
         }
         let hashes: Vec<_> = rows.iter().map(|row| model_hash(self.id(row))).collect();
-        delete_and_block(&self.database.pool, &hashes).await?;
+        // As the crawler, since the filter belongs to whoever makes it.
+        delete_and_block(&self.database.crawler_pool, &hashes).await?;
         Ok(true)
     }
 
