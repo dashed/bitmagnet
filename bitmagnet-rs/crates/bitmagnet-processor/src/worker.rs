@@ -134,7 +134,7 @@ use prometheus::{Gauge, HistogramVec, IntCounter, IntCounterVec};
 
 use crate::liveness::{WorkerLiveness, WorkerPhase};
 use crate::persist::blocking_cause;
-use crate::writer_plan::{load_live_writer_plan, persist_for_job, split_jobs, Persisted};
+use crate::writer_plan::{load_live_writer_plan, persist_for_job, split_jobs, Persisted, PutBack};
 use crate::{
     check_organic_payload, check_payload_key_set, load_writer_plan, LoadError, MaterializeError,
     Materializer, PersistError, PersistWriterPlanError, WriterLoadError, WriterPlan,
@@ -293,8 +293,8 @@ struct JobNotes {
     claimed: OnceLock<Instant>,
     /// Why the job was refused, if it was.
     refused: OnceLock<AbstainReason>,
-    /// How many torrents had changed and go into a new job, if there are any.
-    put_back: OnceLock<usize>,
+    /// How many torrents go into a new job, if there are any.
+    put_back: OnceLock<PutBack>,
     /// The job's torrents could not be deleted, or their hashes not be blocked.
     deletion_failed: OnceLock<()>,
 }
@@ -372,7 +372,7 @@ pub struct ProcessTorrentWorker {
     excluded_full: AtomicBool,
     metrics: Option<IntCounterVec>,
     sole: Option<SoleMetrics>,
-    put_back: Option<IntCounter>,
+    put_back: Option<IntCounterVec>,
     already_blocked: Option<IntCounter>,
     blocking_failures: Option<IntCounterVec>,
     progress: Option<ProgressMetrics>,
@@ -475,7 +475,7 @@ impl ProcessTorrentWorker {
     /// Count the torrents that a job puts back into the queue (see
     /// [`register_put_back_metric`]).
     #[must_use]
-    pub fn with_put_back_metric(mut self, put_back: IntCounter) -> Self {
+    pub fn with_put_back_metric(mut self, put_back: IntCounterVec) -> Self {
         self.put_back = Some(put_back);
         self
     }
@@ -696,7 +696,7 @@ impl ProcessTorrentWorker {
                     retry = receipt.retry,
                     "process_torrent job persisted"
                 );
-                if put_back > 0 {
+                if put_back.torrents > 0 {
                     let _ = notes.put_back.set(put_back);
                 }
                 Ok(if jobs.is_empty() {
@@ -916,16 +916,20 @@ impl ProcessTorrentWorker {
     /// is written all the time, and so never settles, shows here.
     fn observe_processed(&self, job: &DequeuedJob, notes: &JobNotes) {
         tracing::info!(job_id = %job.id, retries = job.retries, "process_torrent job processed");
-        let Some(torrents) = notes.put_back.get().copied() else {
+        let Some(PutBack { torrents, scraped }) = notes.put_back.get().copied() else {
             return;
         };
         tracing::info!(
             job_id = %job.id,
             torrents,
+            scraped,
             "torrents changed while their process_torrent job was running; a new job classifies them again"
         );
         if let Some(put_back) = &self.put_back {
-            put_back.inc_by(u64::try_from(torrents).unwrap_or(u64::MAX));
+            for (reason, torrents) in [(CHANGED, torrents - scraped), (SCRAPED, scraped)] {
+                let torrents = u64::try_from(torrents).unwrap_or(u64::MAX);
+                put_back.with_label_values(&[reason]).inc_by(torrents);
+            }
         }
     }
 
@@ -1023,15 +1027,29 @@ pub fn register_worker_metrics(
     Ok(counter)
 }
 
-/// Register the counter of torrents that changed while their job was running,
-/// and so were put back into the queue. A torrent counts each time.
+/// The `reason` of a torrent that was put back because it was written, or was being
+/// written.
+const CHANGED: &str = "changed";
+/// The `reason` of one that was to be deleted while somebody was writing one of its
+/// sources, as the crawler does for each scrape.
+const SCRAPED: &str = "scraped";
+
+/// Register the counter of torrents that were put back into the queue, by `reason`: they
+/// changed while their job was running, or were scraped when it was about to delete them.
+/// A torrent counts each time.
 pub fn register_put_back_metric(
     registry: &prometheus::Registry,
-) -> Result<IntCounter, prometheus::Error> {
-    let counter = IntCounter::new(
-        "bitmagnet_process_torrent_worker_put_back_torrents_total",
-        "torrents that were written while a process_torrent job of the Rust worker was classifying them, and that a new job classifies again",
+) -> Result<IntCounterVec, prometheus::Error> {
+    let counter = IntCounterVec::new(
+        prometheus::Opts::new(
+            "bitmagnet_process_torrent_worker_put_back_torrents_total",
+            "torrents that somebody was writing while a process_torrent job of the Rust worker had them, and that a new job classifies again",
+        ),
+        &["reason"],
     )?;
+    for reason in [CHANGED, SCRAPED] {
+        counter.with_label_values(&[reason]);
+    }
     registry.register(Box::new(counter.clone()))?;
     Ok(counter)
 }

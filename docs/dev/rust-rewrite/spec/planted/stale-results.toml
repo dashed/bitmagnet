@@ -46,7 +46,7 @@ caught_by = [
 name = "a torrent that has changed gets no new job"
 file = "crates/bitmagnet-processor/src/writer_plan.rs"
 edits = [
-  { old = ".chain(put_back_job(request, priority, &changed)?)", new = ".chain(put_back_job(request, priority, &changed)?.filter(|_| false))" },
+  { old = ".chain(put_back_job(request, priority, &changed.torrents)?)", new = ".chain(put_back_job(request, priority, &changed.torrents)?.filter(|_| false))" },
 ]
 caught_by = [
   { program = "worker_pg", test = "stale::a_torrent_that_changed_since_it_was_read_is_classified_again", message = "another name, which is not banned: []" },
@@ -247,7 +247,7 @@ caught_by = [
 name = "a job with a torrent that has changed fails, and is tried again"
 file = "crates/bitmagnet-processor/src/worker.rs"
 edits = [
-  { old = "let _ = notes.put_back.set(put_back);", new = 'return Ok(JobVerdict::Fail(format!("{put_back} torrents have changed")));' },
+  { old = "let _ = notes.put_back.set(put_back);", new = 'return Ok(JobVerdict::Fail(format!("{put_back:?} have changed")));' },
 ]
 caught_by = [
   { program = "worker_pg", test = "stale::a_torrent_that_changed_since_it_was_read_is_classified_again", message = 'another name, which is not banned left: "retry" right: "processed"' },
