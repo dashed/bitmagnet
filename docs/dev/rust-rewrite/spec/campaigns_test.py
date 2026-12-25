@@ -1447,14 +1447,49 @@ caught_by = [{ program = "p", test = "a::b", message = "it is 2" }, { program = 
                 self.assertEqual(planted_bugs.table("some", [file.name]), code)
                 self.assertIn(f"\n{line}\n", printed.getvalue())
 
-    def test_the_lists_can_be_read(self):
-        """Not whether they still fit the code: only a run asks that, and no change waits for it."""
-        lists = sorted(planted_bugs.LISTS.glob("*"))
-        self.assertTrue(lists)
-        for file in lists:
-            with self.subTest(file.name):
-                self.assertEqual(file.suffix, ".toml")
-                self.assertTrue(planted_bugs.read(file.stem)[1])
+    def fits(self, lists, code):
+        """What `fit` says about these lists and these files of the workspace."""
+        with tempfile.TemporaryDirectory() as scratch:
+            for folder, files in (("lists", lists), ("workspace", code)):
+                (Path(scratch) / folder).mkdir()
+                for name, text in files.items():
+                    (Path(scratch) / folder / name).write_text(text)
+            with (mock.patch.object(planted_bugs, "LISTS", Path(scratch) / "lists"),
+                  mock.patch.object(campaigns, "WORKSPACE", Path(scratch) / "workspace"),
+                  mock.patch.object(sys, "argv", ["planted_bugs.py", "fit"]),
+                  contextlib.redirect_stdout(io.StringIO()) as printed):
+                ended = planted_bugs.main()
+            return ended, printed.getvalue().replace(scratch, "").splitlines()
+
+    def test_a_bug_that_no_longer_fits_the_code_is_named(self):
+        def listed(*bugs):
+            return '[programs.p]\ncargo = "-p one"\n' + "".join(
+                f'[[bugs]]\nname = "{name}"\nfile = "{file}"\nedits = ['
+                + ", ".join(f'{{ old = "{old}", new = "{new}" }}' for old, new in edits)
+                + ']\ncaught_by = [{ program = "p", test = "t", message = "m" }]\n' for name, file, *edits in bugs)
+
+        code = {"a.rs": "one two two"}
+        good = listed(("x", "a.rs", ("one", "1")))
+        # The second edit is for what the first one leaves.
+        after = listed(("y", "a.rs", ("one two", "three"), ("three two", "")))
+        self.assertEqual(self.fits({"good.toml": good, "after.toml": after}, code),
+                         (0, ["All 2 bugs of the 2 lists fit the code."]))
+        for wrong, why in (
+            (listed(("x", "a.rs", ("four", ""))), "x: `four` is 0 times in the code, so this control needs a change"),
+            (listed(("x", "a.rs", ("two", ""))), "x: `two` is 2 times in the code, so this control needs a change"),
+            (listed(("x", "a.rs", ("one", ""), ("one", ""))),
+             "x: `one` is 0 times in the code, so this control needs a change"),
+            (listed(("x", "gone.rs", ("one", ""))), "x: there is no gone.rs"),
+            ("bugs = []\n" + listed(), "it needs bugs, each with a name of its own"),
+            (listed(), "KeyError: 'bugs'"),
+        ):
+            with self.subTest(why):
+                self.assertEqual(self.fits({"bad.toml": wrong, "good.toml": good}, code), (1, [f"bad.toml: {why}"]))
+        # One doesn't hide another, in the same list or in the next.
+        two = listed(("x", "a.rs", ("four", "")), ("y", "a.rs", ("five", "")))
+        self.assertEqual(len(self.fits({"bad.toml": two, "worse.toml": two}, code)[1]), 4)
+        self.assertEqual(self.fits({"good.txt": good}, code), (1, ["there is no list good.txt in /lists"]))
+        self.assertEqual(self.fits({}, code), (1, ["there are no lists in /lists"]))
 
 
 class Evidence(unittest.TestCase):
