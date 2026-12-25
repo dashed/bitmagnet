@@ -30,8 +30,8 @@
 [[abstraction]]
 name = "A transaction with a limit and three answers"
 owner = "bitmagnet-rs/crates/bitmagnet-db/src/bounded.rs"
-rules_out = "A lost reply taken for success or for a rollback, a statement that hangs, a limit that somebody forgot"
-state = "In use for reads and for the worker's writes to come. Two answers only for `sqlx`, which is why the others have to move."
+rules_out = "A lost reply taken for success or for a rollback, a read that writes, a statement that hangs, a limit that somebody forgot"
+state = "In use for reads, in which PostgreSQL refuses to write, and for the worker's writes to come. Two answers only for `sqlx`, which is why the others have to move."
 next = "The writers of the crawler that save sources, then the claim. GraphQL's go with [#44](https://github.com/dashed/bitmagnet/issues/44)."
 guarantees = ["commit-outcome"]
 
@@ -307,23 +307,24 @@ needs = ["[#226](https://github.com/dashed/bitmagnet/issues/226)", "[#227](https
 [[guarantee]]
 id = "stage-places"
 part = "DHT crawler"
-promise = "If a budget is set, the places of three stages stay within it, and each stage has at least one"
+promise = "If a budget is set, the places of three stages stay within it, each stage has at least one, and no other split of it is faster for the proportions that the crawler assumes"
 owner = ["bitmagnet-rs/crates/bitmagnet-stage-places/src/lib.rs", "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage_places.rs"]
 spec = ["bitmagnet-proofs/StagePlaces/Spec.lean"]
 programs = ["bitmagnet-dht-crawler-app"]
 levels = [1]
 evidence = ["proof bitmagnet_stage_places.*", "proof StagePlaces.*"]
-controls = "For the proofs, 14 bugs planted in the crate by hand, see [#192](https://github.com/dashed/bitmagnet/pull/192). CI plants none of them, so they give no level 5. For the code around it: the list [`stage-places`](spec/planted/stage-places.toml), started by hand."
-state = "The crate `bitmagnet-stage-places` divides the budget. CI checks theorems about its translation, for every budget and any number of stages. They rest on Charon and Aeneas, which nothing proves. **They give no level 5 yet**, because nothing in CI shows that they refuse a bug. What the crawler calls it with, and that the three stages get the answer, is only tested, in `stage_places.rs` and `app_config.rs`. Without a budget, each stage has as many places as in Go, or the number that somebody sets for it. With a budget and such a number, the program does not start."
-bounds = "The theorems have none. The tests compare with Go's numbers for 20,000 scaling factors."
-missing = "For level 5, a list of planted bugs that CI translates and has the proofs refuse, and which theorem states which part of the promise. Whether the split is a good one is not known: how long a torrent holds places in each stage has not been measured."
+controls = "The list [`stage-places`](spec/planted/stage-places.toml), started by hand, has bugs in the crate and in the code around it. A test has to notice each of them. That the proofs refuse those in the crate is not checked in CI yet, so they give no level 5."
+state = "The crate `bitmagnet-stage-places` divides the budget. CI checks theorems about its translation, for every budget and any number of stages: it stays within the budget, each stage has a place and none more than its rate limit, no split is faster, none that is as fast costs less, a larger budget is never worse, there is an answer exactly if one is possible, and it ends without a panic. They rest on Charon and Aeneas, which nothing proves. **They give no level 5 yet**, because nothing in CI shows that they refuse a bug. What the crawler calls it with, and that the three stages get the answer, is only tested, in `stage_places.rs` and `app_config.rs`. The number of each stage has a type of its own, so two of them can't be swapped, and Semguard finds whoever makes one elsewhere. Without a budget, each stage has as many places as in Go, or the number that somebody sets for it. With a budget and such a number, the program does not start."
+bounds = "The theorems have none. The tests compare with all possible splits for 65,340 small cases, and with Go's numbers for 20,000 scaling factors."
+missing = "For level 5, that CI has the proofs refuse the planted bugs, and which theorem states which part of the promise. Whether the split is a good one for a real network is not known: how long a torrent holds places in each stage has never been measured, and 1 : 2 : 4 is how Go divides its places. No stage has a rate limit set, because nobody has measured how long a piece of work takes."
 change = "Done: the split is a crate of its own without dependencies."
 technique = "Aeneas on that crate."
 accept = "Official Lean accepts the proofs in CI, the translation is made again and compared there, and planted bugs in the crate each break a proof."
 priority = "P2"
 target = 5
-needs = ["[#225](https://github.com/dashed/bitmagnet/issues/225)"]
+needs = ["[#225](https://github.com/dashed/bitmagnet/issues/225)", "[#235](https://github.com/dashed/bitmagnet/issues/235)"]
 [guarantee.only_in]
+'DhtStagePlaces::new' = ["bitmagnet-dht-crawler/src/stage_places.rs", "bitmagnet-dht-crawler/src/downstream_composition.rs", "bitmagnet-dht/src/dht_crawler_maintenance_supervisor.rs"]
 '\bplaces\([a-z]+, &STAGES\)' = ["bitmagnet-dht-crawler/src/stage_places.rs"]
 '\bStagePlaces \{' = ["bitmagnet-dht-crawler/src/stage_places.rs"]
 
@@ -632,7 +633,7 @@ programs = ["bitmagnet-processor"]
 levels = [1, 3, 5]
 evidence = ["proof bitmagnet_batch_plan.*", "theorem Bitmagnet.Queue.batch_*", "theorem Bitmagnet.Queue.chunk_*", "generated batch_planner", "generated batch_runs"]
 planted = ["planted/batch-plan.toml", "planted/batch-planner.toml"]
-controls = "CI plants bugs in the crate, translates it again, and Lean refuses the proofs. For most of them it does so only because the proof no longer fits the changed code, see [`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md#planted-bugs-in-the-batch-planner). So a test has to notice each of the 22 too."
+controls = "CI plants bugs in the crate, translates it again, and Lean refuses the proofs. For most of them it does so only because the proof no longer fits the changed code, see [`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md#planted-bugs-in-the-batch-planner). So a test has to notice each of them too."
 state = "The planner turns the decisions about a page into jobs, and CI compares it with the definition in Lean, call by call. The decisions are in the crate `bitmagnet-batch-plan`. CI checks theorems about its translation, see [`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md#the-batch-planner). They rest on Charon and Aeneas, which nothing proves. The theorems about the definition give no level 2, because nothing in CI shows that they refuse a mistake in it."
 bounds = "The theorems have none, but some of them need a page size and a chunk size above 0. The comparison runs 20,000 generated cases."
 missing = "Outside of the proof: the JSON of a job, the job for the next chunk, and the loop of the handler with the database in it. The comparison and the driver of the real worker cover them."

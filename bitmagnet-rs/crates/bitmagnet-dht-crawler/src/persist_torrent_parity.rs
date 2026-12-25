@@ -12,7 +12,7 @@ const FIXTURE_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../testdata/parity/dht/dht_crawler_persist_torrents.jsonl"
 ));
-const FIXTURE_SHA256: &str = "6d9a14a56954929de153626ca25ea677b16a88e1b0dd0380ea0a82b5a7eb46b8";
+const FIXTURE_SHA256: &str = "a6df49f8dd6c26e3b1ab1e2fd8b09da72fc196a068e7bda8f2e2e241576b9eee";
 
 const FIXTURE_IDS: [&str; 6] = [
     "production_source_factory_batcher_lifecycle_lookup_dedup_transaction_and_fanout_contract",
@@ -221,7 +221,7 @@ const NORMALIZED_AST: [(&str, &str); 41] = [
     ),
     (
         "persist.createTorrentModel",
-        "2b0048fefb6200d8fdde3de19665f384e29838e3c2b0a26665da82e613cc9cf4",
+        "2ff2a00f2b3d8885870b73dee619f1db02ed434c17bcff45929cfd39ef9401b0",
     ),
     (
         "persist.dropV2Duplicate",
@@ -650,7 +650,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 45] = [
     (
         "internal/dhtcrawler/config.go",
         include_bytes!("../../../../internal/dhtcrawler/config.go"),
-        "b3cac15378cdca0f21c5f21f37aeb0679815d5bacd16bfa0c3bac2af56db87ef",
+        "a3a40dac688addedf02bcceda6f085e314cf2ad90d83a9fef6773aff7f4e34a3",
     ),
     (
         "internal/dhtcrawler/crawler.go",
@@ -665,7 +665,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 45] = [
     (
         "internal/dhtcrawler/persist.go",
         include_bytes!("../../../../internal/dhtcrawler/persist.go"),
-        "eec1ddb6407260dd442379912974c8a456ecb0443b9df4bcf018fa32b41c2d68",
+        "4e10204734c1f75ca002a9c04efc98500dc02f07f5bd1dc000d4fc13254c87c8",
     ),
     (
         "internal/dhtcrawler/request_meta_info.go",
@@ -860,7 +860,7 @@ const PREREQUISITES: [(&str, &[u8], &str); 3] = [
     (
         "testdata/parity/dht/dht_crawler_request_meta_info.jsonl",
         include_bytes!("../../../../testdata/parity/dht/dht_crawler_request_meta_info.jsonl"),
-        "49e3e441dfe974c32a99a94ca3ff5551c36a39a8b73ca397e0443b46d4729819",
+        "c67e0b551db381b8506df8747a5d15348f0ba693cd4a6f3224245f26e5f3f2cf",
     ),
     (
         "testdata/parity/queue/fingerprints.jsonl",
@@ -1426,7 +1426,7 @@ fn row_metadata_execution_flags_and_optional_key_presence_are_exact() {
     let model_optional_keys = [
         ("v1_single_default", false, false),
         ("exactly_n_files", false, true),
-        ("n_plus_one_files", false, true),
+        ("n_plus_one_files", false, false),
         ("pure_v2_top_level_single", true, false),
         ("pinned_hybrid_discovered_by_v1", true, false),
     ];
@@ -1702,25 +1702,24 @@ fn v1_threshold_v2_and_hybrid_rows_pin_hashes_and_go_model_evidence() {
         file_result(2, "media/audio.mp3", 300, "mp3", true),
     ];
     assert_eq!(exact.files.as_ref().unwrap(), &retained);
-    assert_eq!(over.files.as_ref().unwrap(), &retained);
     assert_eq!(exact.decoded_files.as_ref().unwrap(), &decoded);
-    assert_eq!(over.decoded_files.as_ref().unwrap(), &decoded);
-    assert_eq!(
-        (exact.files_data_byte_length, over.files_data_byte_length),
-        (111, 111)
-    );
+    assert_eq!(exact.files_data_byte_length, 111);
     assert_eq!(
         exact.files_data_sha256,
         "96acd62521b68897a5280d07a76710d94309d4b26848af16281c8fc6ae5fd74a"
     );
-    assert_eq!(over.files_data_sha256, exact.files_data_sha256);
     assert!(exact.decoded_files_match_retained_core_fields);
-    assert!(over.decoded_files_match_retained_core_fields);
     assert_eq!(
         exact.file_extensions.as_ref().unwrap(),
         &string_vec(&["mkv", "mp3", "srt"])
     );
-    assert_eq!(over.file_extensions, exact.file_extensions);
+    // Over the limit, a torrent is saved without its list, and not with the first part of it.
+    assert!(over.files.is_none());
+    assert!(over.decoded_files.is_none());
+    assert!(over.file_extensions.is_none());
+    assert!(!over.files_data_present);
+    assert!(over.files_data_nil);
+    assert!(over.summary.is_none());
     assert_eq!(
         (exact.pieces.piece_length, over.pieces.piece_length),
         (32_768, 32_768)
@@ -1730,26 +1729,22 @@ fn v1_threshold_v2_and_hybrid_rows_pin_hashes_and_go_model_evidence() {
         "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021222324252627"
     );
     assert_eq!(over.pieces.pieces_hex, exact.pieces.pieces_hex);
-    for (model, summary) in [
-        (exact, exact.summary.as_ref().unwrap()),
-        (over, over.summary.as_ref().unwrap()),
-    ] {
-        assert_eq!(summary.info_hash, model.info_hash);
-        assert_eq!(
-            (
-                summary.file_count,
-                summary.total_size,
-                summary.largest_file_size
-            ),
-            (3, 1_500, 1_000)
-        );
-        assert_eq!(summary.extensions, string_vec(&["mkv", "mp3", "srt"]));
-        assert!(summary.has_video && summary.has_subtitle && summary.has_audio);
-        assert!(summary.compressed_bytes_valid && summary.compressed_bytes_matches_files_data);
-        assert_eq!(summary.compressed_bytes, 111);
-        assert_eq!(summary.created_at, "2027-01-15T08:00:00.123456789Z");
-        assert_eq!(summary.updated_at, summary.created_at);
-    }
+    let summary = exact.summary.as_ref().unwrap();
+    assert_eq!(summary.info_hash, exact.info_hash);
+    assert_eq!(
+        (
+            summary.file_count,
+            summary.total_size,
+            summary.largest_file_size
+        ),
+        (3, 1_500, 1_000)
+    );
+    assert_eq!(summary.extensions, string_vec(&["mkv", "mp3", "srt"]));
+    assert!(summary.has_video && summary.has_subtitle && summary.has_audio);
+    assert!(summary.compressed_bytes_valid && summary.compressed_bytes_matches_files_data);
+    assert_eq!(summary.compressed_bytes, 111);
+    assert_eq!(summary.created_at, "2027-01-15T08:00:00.123456789Z");
+    assert_eq!(summary.updated_at, summary.created_at);
 
     let pure = &rows[3].expected.models[0];
     assert_eq!(

@@ -30,7 +30,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | DHT messages | [The node table, the hash table and the map by address agree with each other after every change](#dht-table) | none | L5 | P1 |
 | DHT messages | [Each query ends exactly once: with the answer of the node that was asked, with its error, or with the timeout](#dht-transactions) | L1, L2, L3 | L5 | P1 |
 | DHT crawler | [Each hash gets through the stages, or leaves for a reason that is counted](#crawler-stages) | L1, L2, L3 | L5 | P0 |
-| DHT crawler | [If a budget is set, the places of three stages stay within it, and each stage has at least one](#stage-places) | L1 | L5 | P2 |
+| DHT crawler | [If a budget is set, the places of three stages stay within it, each stage has at least one, and no other split of it is faster for the proportions that the crawler assumes](#stage-places) | L1 | L5 | P2 |
 | DHT crawler | [The books of a stage count each hash and each result once, and let no more batches work than its limit](#stage-books) | L1, L2, L3, L4 | L5 | P0 |
 | DHT crawler | [A stop ends the crawler in time, from outside or inside, also with a silent database, and says what it cut off](#crawler-stop) | L1, L2, L3 | L5 | P1 |
 | DHT crawler | [A stop from outside is a good end for the crawler's maintenance, in whatever order its tasks hear it. A task that had ended by itself, failed or panicked is reported](#maintenance-end) | L1, L2, L3, L5 | L5 | P2 |
@@ -204,23 +204,23 @@ Each hash gets through the stages, or leaves for a reason that is counted.
 
 ### stage-places
 
-If a budget is set, the places of three stages stay within it, and each stage has at least one.
+If a budget is set, the places of three stages stay within it, each stage has at least one, and no other split of it is faster for the proportions that the crawler assumes.
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-stage-places/src/lib.rs`, `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage_places.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`
-- **Choke points:** `\bplaces\([a-z]+, &STAGES\)` only in `bitmagnet-dht-crawler/src/stage_places.rs`; `\bStagePlaces \{` only in `bitmagnet-dht-crawler/src/stage_places.rs`
+- **Choke points:** `DhtStagePlaces::new` only in `bitmagnet-dht-crawler/src/stage_places.rs`, `bitmagnet-dht-crawler/src/downstream_composition.rs`, `bitmagnet-dht/src/dht_crawler_maintenance_supervisor.rs`; `\bplaces\([a-z]+, &STAGES\)` only in `bitmagnet-dht-crawler/src/stage_places.rs`; `\bStagePlaces \{` only in `bitmagnet-dht-crawler/src/stage_places.rs`
 - **Ways around it:** none known
-- **Now:** L1. The crate `bitmagnet-stage-places` divides the budget. CI checks theorems about its translation, for every budget and any number of stages. They rest on Charon and Aeneas, which nothing proves. **They give no level 5 yet**, because nothing in CI shows that they refuse a bug. What the crawler calls it with, and that the three stages get the answer, is only tested, in `stage_places.rs` and `app_config.rs`. Without a budget, each stage has as many places as in Go, or the number that somebody sets for it. With a budget and such a number, the program does not start.
+- **Now:** L1. The crate `bitmagnet-stage-places` divides the budget. CI checks theorems about its translation, for every budget and any number of stages: it stays within the budget, each stage has a place and none more than its rate limit, no split is faster, none that is as fast costs less, a larger budget is never worse, there is an answer exactly if one is possible, and it ends without a panic. They rest on Charon and Aeneas, which nothing proves. **They give no level 5 yet**, because nothing in CI shows that they refuse a bug. What the crawler calls it with, and that the three stages get the answer, is only tested, in `stage_places.rs` and `app_config.rs`. The number of each stage has a type of its own, so two of them can't be swapped, and Semguard finds whoever makes one elsewhere. Without a budget, each stage has as many places as in Go, or the number that somebody sets for it. With a budget and such a number, the program does not start.
 - **Specification:** `bitmagnet-proofs/StagePlaces/Spec.lean`
 - **Evidence:** `proof bitmagnet_stage_places.*`, `proof StagePlaces.*`
 - **Refused:** nothing yet
-- **About the controls:** For the proofs, 14 bugs planted in the crate by hand, see [#192](https://github.com/dashed/bitmagnet/pull/192). CI plants none of them, so they give no level 5. For the code around it: the list [`stage-places`](spec/planted/stage-places.toml), started by hand.
-- **Bounds:** The theorems have none. The tests compare with Go's numbers for 20,000 scaling factors.
-- **Missing:** For level 5, a list of planted bugs that CI translates and has the proofs refuse, and which theorem states which part of the promise. Whether the split is a good one is not known: how long a torrent holds places in each stage has not been measured.
+- **About the controls:** The list [`stage-places`](spec/planted/stage-places.toml), started by hand, has bugs in the crate and in the code around it. A test has to notice each of them. That the proofs refuse those in the crate is not checked in CI yet, so they give no level 5.
+- **Bounds:** The theorems have none. The tests compare with all possible splits for 65,340 small cases, and with Go's numbers for 20,000 scaling factors.
+- **Missing:** For level 5, that CI has the proofs refuse the planted bugs, and which theorem states which part of the promise. Whether the split is a good one for a real network is not known: how long a torrent holds places in each stage has never been measured, and 1 : 2 : 4 is how Go divides its places. No stage has a rate limit set, because nobody has measured how long a piece of work takes.
 - **Architecture:** Done: the split is a crate of its own without dependencies.
 - **Way to L5:** Aeneas on that crate.
 - **Done when:** Official Lean accepts the proofs in CI, the translation is made again and compared there, and planted bugs in the crate each break a proof.
-- **Depends on:** [#225](https://github.com/dashed/bitmagnet/issues/225)
+- **Depends on:** [#225](https://github.com/dashed/bitmagnet/issues/225), [#235](https://github.com/dashed/bitmagnet/issues/235)
 
 ### stage-books
 
@@ -483,7 +483,7 @@ A batch plans each torrent that it selects exactly once, and ends.
 - **Proven:** Page after page, a chunk does what the definition in Lean does, from any state and without a panic (`proof bitmagnet_batch_plan.every_history`); A page is taken if and only if it has no more torrents than were asked for, and they ascend from the last one (`proof bitmagnet_batch_plan.page_is_taken_iff`); The torrents of a page that is taken become one plan, as they are and at the right priority, and the chunk goes on after the last one (`proof bitmagnet_batch_plan.page_becomes_one_plan`); A chunk ends, for every page size and chunk size and whatever the database answers (`proof bitmagnet_batch_plan.chunk_ends`); For sizes above 0, no torrent is planned twice in a chunk, and none from before it (`proof bitmagnet_batch_plan.chunk_ascends`); For sizes above 0, a chunk has at most a chunk and a page of torrents, less one (`proof bitmagnet_batch_plan.chunk_is_bounded`); For sizes above 0, the next chunk starts right after the last torrent of this one (`proof bitmagnet_batch_plan.next_chunk_starts_after_the_last_torrent`); For sizes above 0 and a selection that doesn't change, the batch ends, and its plans have each torrent once and in order (`proof bitmagnet_batch_plan.batch_goes_through`)
 - **Not proven:** `bitmagnet-rs/crates/bitmagnet-queue/src/batch.rs`: It turns each plan into a job, with its JSON, and adds the job for the next chunk. CI compares it with the definition in Lean, call by call.
 - **Refused:** 22 bugs planted in the code by [`planted/batch-plan.toml`](spec/planted/batch-plan.toml), when somebody starts them; 16 bugs planted in the code by [`planted/batch-planner.toml`](spec/planted/batch-planner.toml), when somebody starts them
-- **About the controls:** CI plants bugs in the crate, translates it again, and Lean refuses the proofs. For most of them it does so only because the proof no longer fits the changed code, see [`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md#planted-bugs-in-the-batch-planner). So a test has to notice each of the 22 too.
+- **About the controls:** CI plants bugs in the crate, translates it again, and Lean refuses the proofs. For most of them it does so only because the proof no longer fits the changed code, see [`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md#planted-bugs-in-the-batch-planner). So a test has to notice each of them too.
 - **Bounds:** The theorems have none, but some of them need a page size and a chunk size above 0. The comparison runs 20,000 generated cases.
 - **Missing:** Outside of the proof: the JSON of a job, the job for the next chunk, and the loop of the handler with the database in it. The comparison and the driver of the real worker cover them.
 - **Architecture:** Done: the decisions are a crate of their own without dependencies, `bitmagnet-batch-plan`. The planner only turns its answers into jobs.
@@ -872,7 +872,7 @@ A page never shows an old answer as if it were the one to its question, and neve
 
 | Abstraction | Rules out | Now | Next |
 | --- | --- | --- | --- |
-| **A transaction with a limit and three answers**<br>`bitmagnet-db/src/bounded.rs` | A lost reply taken for success or for a rollback, a statement that hangs, a limit that somebody forgot | In use for reads and for the worker's writes to come. Two answers only for `sqlx`, which is why the others have to move. | The writers of the crawler that save sources, then the claim. GraphQL's go with [#44](https://github.com/dashed/bitmagnet/issues/44). |
+| **A transaction with a limit and three answers**<br>`bitmagnet-db/src/bounded.rs` | A lost reply taken for success or for a rollback, a read that writes, a statement that hangs, a limit that somebody forgot | In use for reads, in which PostgreSQL refuses to write, and for the worker's writes to come. Two answers only for `sqlx`, which is why the others have to move. | The writers of the crawler that save sources, then the claim. GraphQL's go with [#44](https://github.com/dashed/bitmagnet/issues/44). |
 | **A job for a change**<br>`bitmagnet-queue/src/producer_pg.rs` | A change that no job reads, a batch that fails because an equal job waits, two programs that disagree on what a duplicate is | One function in the database, so that Go and Rust share it, and rights can enforce it. | Every writer moves to it, and roles lose the right to insert jobs in any other way. |
 | **One loop for all queues**<br>`bitmagnet-queue/src/worker.rs` | A claim after a stop, a retry without a pause, a worker that ends on its first error | The batch worker and the `process_torrent` worker use it. The cleanup is a step of it. | Every new queue worker starts on it. |
 | **One stage of the crawler**<br>`bitmagnet-dht-crawler/src/stage.rs` | A hash lost without a trace, a stage that misses the stop, a limit that one stage counts differently | All stages but triage say only what they do with a hash and where the result goes. Triage shares the queue's end and the books, and has a loop of its own. The two stages that save also share what the writer's answer means, in `batch_write.rs`. | Triage's loop, if the module can end a stage because a next queue has closed. |

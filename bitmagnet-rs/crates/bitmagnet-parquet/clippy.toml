@@ -21,3 +21,7 @@ disallowed-methods = [
   { path = "tokio::time::sleep", reason = "say why this waits, see ../../clippy.toml" },
   { path = "tokio::time::sleep_until", reason = "say why this waits, see ../../clippy.toml" },
 ]
+# This file takes the place of the one for all crates, so it has what that one has.
+disallowed-types = [
+  { path = "std::net::TcpListener", reason = "for a free address use a_free_address, see ../../clippy.toml" },
+]
