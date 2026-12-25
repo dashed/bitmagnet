@@ -1725,11 +1725,7 @@ mod tests {
     /// and peers then, the stop would wait for those.
     #[tokio::test]
     async fn a_stop_ends_the_search_before_anything_else() {
-        let mut factories = normal_factories(
-            EventLog::default(),
-            Arc::new(StartGate::default()),
-            Arc::new(AtomicUsize::new(0)),
-        );
+        let mut factories = normal_factories(EventLog::default(), Arc::new(StartGate::default()));
         let (search, search_end) = Search::new();
         let (answer, answered) = oneshot::channel();
         factories.search_end = search_end;
