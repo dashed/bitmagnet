@@ -1041,6 +1041,17 @@ are needed:
 | The watermark moves before the pages are in the index | An error or a kill in between loses them |
 | A new row in `torrent_contents` is not a change | A late classification never reaches the index |
 | No sync after a commit | A power cut takes back a commit that the watermark covers |
+| Nobody looks whether deletions were pruned | An index that was behind keeps torrents that are gone |
+| The follower looks only before it reads a window | What is pruned while it reads is missed |
+| It compares its watermark with the oldest deletion that is left | If all were pruned, it misses them. If none was, the first deletion of all stops it |
+| The time of a prune is written in a transaction of its own | A prune that is rolled back stops a follower that has missed nothing |
+
+Old rows of `deleted_torrents` are pruned, by `merge-base` or by hand, and nobody asks the followers.
+So PostgreSQL remembers the time of the newest row that was pruned. Triggers write it, in the same
+transaction (migration 44). A follower whose watermark is earlier has missed a deletion. It looks
+before it moves the watermark, and stops there. The models let a prune come at any moment, also
+while a backfill builds a new index, and check both sides: the watermark is true, and no follower
+stops that has missed nothing.
 
 `index_follow/IndexFollow.tla` has the loop: errors, lost answers, a kill at any step, a restart, a
 watermark file that cannot be read, an operator who sets it back, and what an interrupted commit
@@ -1079,10 +1090,14 @@ committed, as only the path server did.
 | Test | The follower | Must |
 | --- | --- | --- |
 | `main_follower`, `main_follower_longer`, `path_follower` | As it is | Agree at every step |
+| `main_follower_prunes`, `path_follower_prunes` | As it is. Deletions are pruned at any moment, or a prune is rolled back | Agree at every step |
 | `main_follower_power_cuts`, `path_follower_power_cuts` | As it is, with two failures or power cuts in a run | Agree at every step |
 | `before_a_large_window_is_refused` | Fails a window with more deletions than a page, as before | Be caught |
 | `before_a_classification_is_ignored` | Does not read `torrent_contents`, as before | Be caught |
 | `before_the_sync_is_skipped` | Does not sync after a commit, as before | Be caught |
+| `before_prunes_are_noticed` | Has a database without migration 44 | Be caught |
+| `bug_trusts_the_oldest` | Gets the time of the oldest deletion that is left | Be caught |
+| `bug_marks_what_was_rolled_back` | As it is, but a prune that is rolled back leaves its time | Be caught |
 | `bug_saves_first` | Moves the watermark before the pages | Be caught |
 | `bug_keeps_dead_documents` | Refreshes only the torrents that PostgreSQL still has | Be caught |
 | `bug_short_lag` | Reads up to a time that is closer to now | Be caught |
@@ -1099,10 +1114,12 @@ same time. A driver must not run as root, who can write to any file.
 `bitmagnet-search/tests/follow_pg` runs the real loop on PostgreSQL, with an index on disk:
 
 - `loop_pg` runs the loop as the servers do, with a limit of two, over two ticks and a restart.
-- `histories` has Ephyra pick changes with equal times, errors, lost answers, kills, restarts and
-  power cuts. After each of them, a search must find what PostgreSQL has for every torrent that the
-  watermark covers. At the end, both indexes must equal the ones that the real backfills build from
-  nothing.
+- `histories` has Ephyra pick changes with equal times, prunes, errors, lost answers, kills, restarts
+  and power cuts. After each of them, a search must find what PostgreSQL has for every torrent that
+  the watermark covers. At the end, both indexes must equal the ones that the real backfills build
+  from nothing. An index that has missed a deletion must have stopped instead.
+- `merge_base` has the real `bitmagnet-parquet` make a base, a segment and a new base, and prune. A
+  follower that had read the deletion goes on, and one that had not stops.
 - `loop_model` records what the loop does with a generated backlog, and asks Everystate whether
   `IndexFollowTrace.tla` allows it. Four altered runs must be refused at the altered step.
 - `cases` has the power cut, a sync that fails, what an interrupted commit leaves, the limits below,
@@ -1152,12 +1169,13 @@ spock test docs/dev/rust-rewrite/spec/search_route.spock
 
 - **A commit later than the lag** (30 seconds) is missed until the torrent changes again. A row has
   the time at which its transaction began, so this includes a deletion that takes longer than that.
-- **A deletion that is pruned before a follower reads it** leaves its documents in that index.
-  `bitmagnet-parquet merge-base --dsn` prunes, and does not look at the followers' watermarks. It
-  keeps the deletions of the last day before the cut of its new base, or of `--prune-margin-secs`.
-  An index whose watermark is later than that loses nothing. For one that is further behind, no
-  error says so: its watermark moves on, and only a new index helps. The drivers and the generated
-  histories above don't prune.
+- **A deletion that is pruned before a follower reads it** can't be followed. Then the follower
+  stops: its watermark stays and ages, and its log says that a new index is needed. Until
+  migration 44 is there, it can't tell. It goes on, says so in its log once, and the index may keep
+  torrents that are gone.
+- **A prune that keeps too little** stops a new index as well. The watermark of a backfill lies an
+  hour before its start. So whoever prunes has to keep the deletions of that hour, and of the time
+  that a backfill takes. `merge-base` keeps a day.
 - **A change to `content` alone,** such as a new title, is not followed.
 - **An index whose rollback fails too** takes no more changes until its server is restarted. Searches
   go on, so the main server still reports that it serves. Its gauge `search_writable` is 0, its

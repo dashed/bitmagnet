@@ -1103,6 +1103,40 @@ test path_follower {
     ];
 }
 
+test main_follower_prunes {
+    ..main_follower;
+    model = driven_prunes;
+    args = [
+        "index=main",
+        "torrents=2",
+        "last=6",
+        "lag=2",
+        "page=1",
+        "batch=1",
+        "changes=3",
+        "failures=1",
+        "late=1",
+        "margin=2"
+    ];
+}
+
+test path_follower_prunes {
+    ..main_follower;
+    model = driven_path_prunes;
+    args = [
+        "index=path",
+        "torrents=2",
+        "last=6",
+        "lag=2",
+        "page=1",
+        "batch=1",
+        "changes=3",
+        "failures=1",
+        "late=1",
+        "margin=2"
+    ];
+}
+
 test main_follower_power_cuts {
     ..main_follower;
     model = driven_cuts;
@@ -1185,6 +1219,61 @@ test before_the_sync_is_skipped {
         "failures=1",
         "late=1",
         "bug=skips-the-sync"
+    ];
+    expect = diverges;
+}
+
+// Before migration 44, nothing says that a deletion was pruned.
+test before_prunes_are_noticed {
+    ..main_follower_prunes;
+    args = [
+        "index=main",
+        "torrents=2",
+        "last=6",
+        "lag=2",
+        "page=1",
+        "batch=1",
+        "changes=3",
+        "failures=1",
+        "late=1",
+        "margin=2",
+        "bug=cannot-tell"
+    ];
+    expect = diverges;
+}
+
+test bug_trusts_the_oldest {
+    ..main_follower_prunes;
+    args = [
+        "index=main",
+        "torrents=2",
+        "last=6",
+        "lag=2",
+        "page=1",
+        "batch=1",
+        "changes=3",
+        "failures=1",
+        "late=1",
+        "margin=2",
+        "bug=trusts-the-oldest"
+    ];
+    expect = diverges;
+}
+
+test bug_marks_what_was_rolled_back {
+    ..main_follower_prunes;
+    args = [
+        "index=main",
+        "torrents=2",
+        "last=6",
+        "lag=2",
+        "page=1",
+        "batch=1",
+        "changes=3",
+        "failures=1",
+        "late=1",
+        "margin=2",
+        "bug=marks-outside"
     ];
     expect = diverges;
 }

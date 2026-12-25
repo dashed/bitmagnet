@@ -6,7 +6,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use bitmagnet_db::ChangeSource;
+use bitmagnet_db::{ChangeSource, DeletionsAfter};
 use bitmagnet_model::InfoHash;
 use bitmagnet_search::follow::{FollowConfig, FollowedIndex, Follower, Refreshed};
 use bitmagnet_search::pathsearch::PathSearchServer;
@@ -369,6 +369,11 @@ impl<I: Subject> Lane<I> {
 
     pub(crate) fn watermark(&self) -> i64 {
         watermark(self.dir.path()).expect("a watermark")
+    }
+
+    /// What the follower's last look said about the deletions after its watermark.
+    pub(crate) fn deletions(&self) -> Option<&DeletionsAfter> {
+        self.running.as_ref().expect("running").1.deletions()
     }
 
     /// One tick of the follower at the time `now`, and what the index saw of it. After

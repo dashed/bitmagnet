@@ -21,10 +21,10 @@
 //! in a later window again; tombstoning an already-absent hash is harmless.
 
 use bitmagnet_model::InfoHash;
-use sqlx::PgPool;
+use sqlx::{PgExecutor, PgPool};
 
 use crate::changes::{read_changed_torrent_keys, ChangeSource};
-use crate::error::Result;
+use crate::error::{DbError, Result};
 
 /// SQL for [`prune_deleted_torrents`]. A merge-base cut is inclusive: every
 /// deletion at or before it has been folded into the new base.
@@ -32,10 +32,51 @@ const PRUNE_DELETED_SQL: &str = "\
 DELETE FROM deleted_torrents \
 WHERE deleted_at <= to_timestamp($1)";
 
+/// What PostgreSQL still knows of the deletions after a time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeletionsAfter {
+    /// None of them was pruned.
+    AllThere,
+    /// Some were pruned, the newest one at this time, as PostgreSQL prints it.
+    Pruned { up_to: String },
+    /// Before migration 44, PostgreSQL does not remember what was pruned.
+    Unknown,
+}
+
+const PRUNED_SQL: &str = "\
+SELECT up_to::text \
+FROM public.deletions_pruned_up_to() AS up_to \
+WHERE up_to > to_timestamp($1)";
+
+/// SQLSTATE `undefined_function`.
+const UNDEFINED_FUNCTION: &str = "42883";
+
+/// Whether deletions after `since_epoch` were pruned, by whomever.
+///
+/// Rows can be pruned while a caller reads them in pages. So it must ask after the last
+/// page: whatever was pruned before a page was read is in this answer.
+pub async fn deletions_after(pool: &PgPool, since_epoch: i64) -> Result<DeletionsAfter> {
+    let pruned: Result<Option<String>, _> = sqlx::query_scalar(PRUNED_SQL)
+        .bind(since_epoch)
+        .fetch_optional(pool)
+        .await;
+    match pruned {
+        Ok(None) => Ok(DeletionsAfter::AllThere),
+        Ok(Some(up_to)) => Ok(DeletionsAfter::Pruned { up_to }),
+        Err(sqlx::Error::Database(error))
+            if error.code().as_deref() == Some(UNDEFINED_FUNCTION) =>
+        {
+            Ok(DeletionsAfter::Unknown)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Reads the info hashes of all torrents hard-deleted in the half-open window
 /// `(since_epoch, until_epoch]` from the `deleted_torrents` audit table, in pages
 /// of `page_size`. The result is never cut short: a caller moves its watermark to
-/// `until_epoch`, and would not see the missing rows again.
+/// `until_epoch`, and would not see the missing rows again. If one was pruned, that is
+/// an error, unless the database is older than migration 44 and can't tell.
 ///
 /// A caller that need not hold them all at once reads the pages itself, with
 /// [`read_changed_torrent_keys`].
@@ -58,20 +99,29 @@ pub async fn read_deleted_torrents(
         )
         .await?;
         if page.is_empty() {
-            return Ok(out);
+            break;
         }
         out.extend(page.iter().map(|key| key.info_hash));
         after = page.into_iter().last();
+    }
+    match deletions_after(pool, since_epoch).await? {
+        DeletionsAfter::Pruned { up_to } => Err(DbError::Pruned { up_to, since_epoch }),
+        DeletionsAfter::AllThere | DeletionsAfter::Unknown => Ok(out),
     }
 }
 
 /// Delete audit tombstones at or before `cutoff_epoch`, returning the number of
 /// rows removed. Callers must derive the cutoff from a successfully published
 /// merge-base cut (normally with an additional safety margin).
-pub async fn prune_deleted_torrents(pool: &PgPool, cutoff_epoch: i64) -> Result<u64> {
+///
+/// A trigger remembers how far that was, for whoever reads them later ([`deletions_after`]).
+pub async fn prune_deleted_torrents(
+    executor: impl PgExecutor<'_>,
+    cutoff_epoch: i64,
+) -> Result<u64> {
     let result = sqlx::query(PRUNE_DELETED_SQL)
         .bind(cutoff_epoch)
-        .execute(pool)
+        .execute(executor)
         .await?;
     Ok(result.rows_affected())
 }

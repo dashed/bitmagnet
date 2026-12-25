@@ -1,0 +1,52 @@
+# What a search index misses when old deletions are pruned. planted-bugs.yml migrates the database before it
+# plants anything, so bugs in the triggers (migration 44) are not in this list: the drivers plant two of them.
+
+[programs.follow_pg]
+cargo = "-p bitmagnet-search --test follow_pg"
+databases = { BITMAGNET_SEARCH_TEST_DATABASE_URL = "bitmagnet_search_follow_test" }
+
+[programs.model]
+spec = "index_follow"
+databases = { BITMAGNET_SEARCH_TEST_DATABASE_URL = "bitmagnet_search_follow_test" }
+
+[[bugs]]
+name = "the follower looks before it reads the window, and not again"
+file = "crates/bitmagnet-search/src/follow.rs"
+edits = [
+  { old = "        self.look_for_missed_deletions(pool).await?;\n        write_watermark", new = "        let _ = pool;\n        write_watermark" },
+]
+caught_by = [
+  { program = "model", driver = "main_follower_prunes", ends = "diverges" },
+]
+
+[[bugs]]
+name = "the follower says that it has missed a deletion, and goes on"
+file = "crates/bitmagnet-search/src/follow.rs"
+edits = [
+  { old = "            bail!(\n                \"deletions up to", new = "            warn!(\n                \"deletions up to" },
+]
+caught_by = [
+  { program = "follow_pg", test = "cases::a_deletion_pruned_before_it_is_read_needs_a_new_index", message = "assertion `left == right` failed" },
+  { program = "model", driver = "main_follower_prunes", ends = "diverges" },
+]
+
+[[bugs]]
+name = "a follower stops that has read all that was pruned"
+file = "crates/bitmagnet-db/src/deleted.rs"
+edits = [
+  { old = "WHERE up_to > to_timestamp($1)", new = "WHERE up_to >= to_timestamp($1)" },
+]
+caught_by = [
+  { program = "follow_pg", test = "cases::a_prune_of_what_was_read_stops_nobody", message = "assertion `left == right` failed" },
+  { program = "model", driver = "main_follower_prunes", ends = "diverges" },
+]
+
+[[bugs]]
+name = "a look that fails counts as one that can't tell"
+file = "crates/bitmagnet-db/src/deleted.rs"
+edits = [
+  { old = "error.code().as_deref() == Some(UNDEFINED_FUNCTION)", new = "error.code().is_some()" },
+]
+caught_by = [
+  { program = "follow_pg", test = "cases::a_look_that_fails_is_a_tick_that_fails", message = "assertion `left == right` failed" },
+]
