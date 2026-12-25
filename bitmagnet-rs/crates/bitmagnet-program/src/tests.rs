@@ -15,11 +15,14 @@ use bitmagnet_common::signals::Signal;
 
 /// Much longer than a test may take.
 const LONG: Duration = Duration::from_secs(60);
+const UNHURRIED: StopLimit = StopLimit::Whole(LONG);
+const WITHIN_1: StopLimit = StopLimit::Whole(Duration::from_secs(1));
+const WITHIN_20: StopLimit = StopLimit::Whole(Duration::from_secs(20));
 
 #[test]
 fn a_stop_shares_out_its_whole_limit() {
     let seconds = |limit| {
-        let times = Times::new(Duration::ZERO, limit);
+        let times = Times::new(Duration::ZERO, StopLimit::Whole(limit));
         [times.finish, times.count, times.last, times.http].map(|time| time.as_secs_f64())
     };
     assert_eq!(
@@ -35,65 +38,59 @@ fn a_stop_shares_out_its_whole_limit() {
     );
     assert_eq!(seconds(Duration::ZERO), [0.0; 4]);
 
-    let most = Times::new(Duration::MAX, Duration::MAX);
+    let most = Times::new(Duration::MAX, StopLimit::Whole(Duration::MAX));
     let now = tokio::time::Instant::now();
     let _none_of_this_overflows = now + most.start + most.finish + most.count + most.last;
 }
 
 #[test]
-fn a_stop_can_leave_requests_their_whole_limit() {
-    let seconds = Duration::from_secs;
-    assert_eq!(Program::stop_for_requests_within(seconds(22)), seconds(28));
-    for limit in [0, 1, 2, 3, 1_000, 13_999, 14_000, 14_001, 22_000, 3_600_000] {
-        let limit = Duration::from_millis(limit);
-        let fits = |stop_within| {
-            Work::http_only(Router::new(), limit)
-                .that_fits(&Times::new(LONG, stop_within))
-                .is_ok()
-        };
-        let stop_within = Program::stop_for_requests_within(limit);
-        assert!(fits(stop_within), "{limit:?}");
-        assert!(!fits(stop_within - Duration::from_millis(1)), "{limit:?}");
+fn work_can_have_a_time_of_its_own_for_a_stop() {
+    let of_the_work = |time| {
+        let times = Times::new(Duration::ZERO, StopLimit::OfTheWork(time));
+        [times.finish, times.count, times.last, times.http].map(|time| time.as_secs_f64())
+    };
+    for seconds in [0, 1, 8, 20, 3_600] {
+        let finish = f64::from(seconds);
+        let time = Duration::from_secs(seconds.into());
+        assert_eq!(of_the_work(time), [finish, 2.5, 2.5, 1.25]);
     }
-    let endless = Work::http_only(Router::new(), Duration::MAX);
-    let stop_within = Program::stop_for_requests_within(Duration::MAX);
-    assert!(endless.that_fits(&Times::new(LONG, stop_within)).is_err());
+    assert_eq!(of_the_work(Duration::MAX), [86_400.0, 2.5, 2.5, 1.25]);
 }
 
 #[test]
 fn a_program_whose_requests_outlast_its_stop_does_not_start() {
     let limit = Duration::from_secs(22);
-    let run = |stop_within| {
-        run_with(Duration::from_secs(1), stop_within, async move |_| {
+    let run = |stop| {
+        run_with(Duration::from_secs(1), stop, async move |_| {
             Ok(Work::http_only(Router::new(), limit))
         })
     };
-    let report = run(Duration::from_secs(28));
-    assert!(report.is_clean(), "{report:?}");
-    let report = run(Duration::from_secs(27));
-    assert_eq!(report.reason, Reason::StartFailed);
+    let of_the_work = |seconds| StopLimit::OfTheWork(Duration::from_secs(seconds));
+    let whole = |seconds| StopLimit::Whole(Duration::from_secs(seconds));
+    for fits in [StopLimit::for_requests_within(limit), whole(28)] {
+        let report = run(fits);
+        assert!(report.is_clean(), "{report:?}");
+    }
+    for too_short in [of_the_work(22), whole(27)] {
+        assert_eq!(run(too_short).reason, Reason::StartFailed);
+    }
 }
 
 #[test]
 fn a_long_stop_needs_a_longer_grace_period_than_kubernetes_gives() {
-    let needs = |stop_within| {
-        let program = Program {
-            name: "a program",
-            http: SocketAddr::from(([127, 0, 0, 1], 0)),
-            start_within: LONG,
-            stop_within,
-        };
-        program.needs_a_grace_period_of()
-    };
-    assert_eq!(needs(Duration::from_secs(28)), None);
-    assert_eq!(needs(Duration::from_millis(28_001)), Some(31));
-    assert_eq!(needs(Duration::from_secs(36)), Some(38));
-    assert_eq!(needs(Duration::MAX), Some(u64::MAX));
+    let needs = |stop| Times::new(LONG, stop).grace_period();
+    let whole = |millis| StopLimit::Whole(Duration::from_millis(millis));
+    assert_eq!(needs(whole(28_000)), None);
+    assert_eq!(needs(whole(28_001)), Some(31));
+    let requests = |seconds| StopLimit::for_requests_within(Duration::from_secs(seconds));
+    assert_eq!(needs(requests(22)), None);
+    assert_eq!(needs(requests(30)), Some(38));
+    assert_eq!(needs(StopLimit::Whole(Duration::MAX)), Some(86_402));
 }
 
 #[test]
 fn a_second_signal_can_only_shorten_the_time_to_finish() {
-    let times = Times::new(Duration::ZERO, Duration::from_secs(20));
+    let times = Times::new(Duration::ZERO, WITHIN_20);
     let after = |hurried: Option<u64>| {
         times
             .finish_ends_after(hurried.map(Duration::from_secs))
@@ -108,7 +105,7 @@ fn a_second_signal_can_only_shorten_the_time_to_finish() {
 
 #[tokio::test(start_paused = true)]
 async fn whoever_begins_a_stop_gets_its_one_clock() {
-    let stop = Stop::new(Times::new(LONG, Duration::from_secs(20)));
+    let stop = Stop::new(Times::new(LONG, WITHIN_20));
     let began = tokio::time::Instant::now();
     let first = stop.begin("a part has ended");
     tokio::time::sleep(Duration::from_secs(5)).await;
@@ -133,11 +130,11 @@ impl Ears for Once {
 }
 
 /// On a runtime with threads and with the real clock.
-fn run_with<F>(signal_after: Duration, stop_within: Duration, start: F) -> Report
+fn run_with<F>(signal_after: Duration, stop: StopLimit, start: F) -> Report
 where
     F: AsyncFnOnce(&mut Start) -> anyhow::Result<Work>,
 {
-    run_on(an_address(), signal_after, stop_within, start)
+    run_on(an_address(), signal_after, stop, start)
 }
 
 fn an_address() -> std::net::TcpListener {
@@ -149,7 +146,7 @@ fn an_address() -> std::net::TcpListener {
 fn run_on<F>(
     listener: std::net::TcpListener,
     signal_after: Duration,
-    stop_within: Duration,
+    stop: StopLimit,
     start: F,
 ) -> Report
 where
@@ -164,7 +161,7 @@ where
             http: Connections::new("http", listener),
             metrics: None,
         };
-        let stop = Stop::new(Times::new(LONG, stop_within));
+        let stop = Stop::new(Times::new(LONG, stop));
         tokio::time::timeout(LONG, frame::run(stop, outside, start))
             .await
             .expect("the program ends")
@@ -181,7 +178,7 @@ fn waits_for_its_stop() -> Work {
 
 #[test]
 fn a_program_without_metrics_ends_well() {
-    let report = run_with(Duration::ZERO, LONG, async |start| {
+    let report = run_with(Duration::ZERO, UNHURRIED, async |start| {
         start.close_at_the_end("nothing", async {});
         Ok(waits_for_its_stop())
     });
@@ -196,25 +193,21 @@ fn work_that_blocks_its_thread_does_not_keep_the_program() {
     let closed = Arc::new(AtomicBool::new(false));
     let closes = Arc::clone(&closed);
     let began = Instant::now();
-    let report = run_with(
-        Duration::from_millis(50),
-        Duration::from_secs(1),
-        async move |start| {
-            start.close_at_the_end("what the work uses", async move {
-                closes.store(true, Ordering::Relaxed);
-            });
-            Ok(Work::new(
-                Router::new(),
-                move |_stop| async move {
-                    let _ = released.recv();
-                },
-                |exit| {
-                    assert!(exit.is_none(), "it has not ended");
-                    Ok(())
-                },
-            ))
-        },
-    );
+    let report = run_with(Duration::from_millis(50), WITHIN_1, async move |start| {
+        start.close_at_the_end("what the work uses", async move {
+            closes.store(true, Ordering::Relaxed);
+        });
+        Ok(Work::new(
+            Router::new(),
+            move |_stop| async move {
+                let _ = released.recv();
+            },
+            |exit| {
+                assert!(exit.is_none(), "it has not ended");
+                Ok(())
+            },
+        ))
+    });
     let took = began.elapsed();
     drop(release);
     assert!(matches!(report.work, WorkEnd::StillThere), "{report:?}");
@@ -228,7 +221,7 @@ fn work_that_blocks_its_thread_does_not_keep_the_program() {
 #[test]
 fn a_start_that_waits_for_a_blocked_thread_is_given_up() {
     let (release, released) = mpsc::channel::<()>();
-    let report = run_with(Duration::from_millis(50), LONG, async move |_| {
+    let report = run_with(Duration::from_millis(50), UNHURRIED, async move |_| {
         tokio::task::spawn_blocking(move || released.recv())
             .await?
             .ok();
@@ -244,7 +237,7 @@ fn a_start_that_waits_for_a_blocked_thread_is_given_up() {
 fn a_panic_of_the_work_ends_the_program_and_closes_the_rest() {
     let closed = Arc::new(AtomicBool::new(false));
     let closes = Arc::clone(&closed);
-    let report = run_with(LONG, LONG, async move |start| {
+    let report = run_with(LONG, UNHURRIED, async move |start| {
         start.close_at_the_end("the rest", async move {
             closes.store(true, Ordering::Relaxed);
         });
@@ -279,7 +272,7 @@ fn a_panic_of_a_handler_ends_the_program_and_closes_the_rest() {
     let address = listener.local_addr().unwrap();
     let closed = Arc::new(AtomicBool::new(false));
     let closes = Arc::clone(&closed);
-    let report = run_on(listener, LONG, LONG, async move |start| {
+    let report = run_on(listener, LONG, UNHURRIED, async move |start| {
         start.close_at_the_end("the rest", async move {
             closes.store(true, Ordering::Relaxed);
         });
@@ -308,7 +301,7 @@ fn a_handler_that_blocks_its_thread_does_not_keep_the_program() {
     let (release, released) = mpsc::channel::<()>();
     let released = Arc::new(Mutex::new(released));
     let (blocks, blocked) = mpsc::channel();
-    let report = run_on(listener, LONG, Duration::from_secs(1), async move |start| {
+    let report = run_on(listener, LONG, WITHIN_1, async move |start| {
         start.close_at_the_end("the rest", async {});
         let block = move || {
             blocks.send(()).unwrap();
@@ -347,8 +340,8 @@ fn nothing_closes_beside_what_is_still_there() {
             let (release, released) = mpsc::channel::<()>();
             let released = Arc::new(Mutex::new(released));
             let (blocks, blocked) = mpsc::channel();
-            let stop_within = Duration::from_millis(8);
-            let report = run_on(listener, LONG, stop_within, async move |start| {
+            let stop = StopLimit::Whole(Duration::from_millis(8));
+            let report = run_on(listener, LONG, stop, async move |start| {
                 start.close_at_the_end("the rest", async move {
                     begins.store(true, Ordering::Relaxed);
                 });
@@ -386,7 +379,7 @@ fn nothing_closes_beside_what_is_still_there() {
 fn a_closer_that_panics_does_not_keep_the_next_from_closing() {
     let closed = Arc::new(AtomicBool::new(false));
     let closes = Arc::clone(&closed);
-    let report = run_with(Duration::ZERO, LONG, async move |start| {
+    let report = run_with(Duration::ZERO, UNHURRIED, async move |start| {
         start.close_at_the_end("the first", async move {
             closes.store(true, Ordering::Relaxed);
         });

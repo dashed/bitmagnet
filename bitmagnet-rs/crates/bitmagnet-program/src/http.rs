@@ -299,7 +299,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (_tell, told) = oneshot::channel();
-        let stop = Stop::new(Times::new(SECOND, SECOND));
+        let stop = Stop::new(Times::new(SECOND, crate::StopLimit::Whole(SECOND)));
         let says = SaysThatItEnded::new(&stop, Reason::HttpEnded);
         let connections = Connections::new("http", listener);
         let clients = Clients::AfterTheWork;

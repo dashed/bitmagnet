@@ -8,7 +8,7 @@ use anyhow::{ensure, Context as _, Result};
 use bitmagnet_api::{Api, Server};
 use bitmagnet_common::go::parse_go_duration;
 use bitmagnet_db::DbConfig;
-use bitmagnet_program::{run, Ended, Program, Start, Work};
+use bitmagnet_program::{run, Ended, Program, Start, StopLimit, Work};
 use bitmagnet_service::{PathsearchMetrics, Service, Settings};
 use clap::{Parser, Subcommand};
 
@@ -66,7 +66,7 @@ fn main() -> Result<Ended> {
         name: "bitmagnet-api",
         http: serve.listen_addr,
         start_within: START_WITHIN,
-        stop_within: Program::stop_for_requests_within(serve.time_limit),
+        stop: StopLimit::for_requests_within(serve.time_limit),
     };
     Ok(run(program, async |start| answer(api, serve, start).await))
 }

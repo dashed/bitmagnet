@@ -53,31 +53,27 @@ pub struct Program {
     pub http: SocketAddr,
     /// The start is given up after this time.
     pub start_within: Duration,
-    /// From the first reason to stop to the end of the process. The work has three quarters of it,
-    /// or all but five seconds if that is more.
-    pub stop_within: Duration,
+    pub stop: StopLimit,
 }
 
-impl Program {
-    /// The shortest [`Self::stop_within`] that lets every request end which may take `limit`, for
-    /// [`Work::http_only`].
+/// How long a stop may take, from its first reason to the end of the process.
+#[derive(Clone, Copy, Debug)]
+pub enum StopLimit {
+    /// This long at most. The work has three quarters of it, or all but five seconds if that is more.
+    Whole(Duration),
+    /// The work has this long, and what comes after it another five seconds at most.
+    OfTheWork(Duration),
+}
+
+impl StopLimit {
+    /// For [`Work::http_only`], if a request has its answer within `limit`.
     #[must_use]
-    pub fn stop_for_requests_within(limit: Duration) -> Duration {
-        Times::stop_that_leaves(limit.saturating_add(TO_SEND_AN_ANSWER))
-    }
-
-    /// The grace period in seconds that Kubernetes has to give, if its default of 30 is too short.
-    /// It counts from before the signal arrives, which is what the two seconds are for.
-    fn needs_a_grace_period_of(&self) -> Option<u64> {
-        let needed = self.stop_within.saturating_add(Duration::from_secs(2));
-        let seconds = needed
-            .as_secs()
-            .saturating_add((needed.subsec_nanos() > 0).into());
-        (seconds > 30).then_some(seconds)
+    pub fn for_requests_within(limit: Duration) -> Self {
+        Self::OfTheWork(limit.saturating_add(TO_SEND_AN_ANSWER))
     }
 }
 
-/// A request has its answer after its limit at the latest, and the client gets it after that.
+/// The client gets its answer after the router has made it.
 const TO_SEND_AN_ANSWER: Duration = Duration::from_secs(1);
 
 /// What a program does between its start and its end.
@@ -118,7 +114,7 @@ impl Work {
     /// panics costs only its own connection.
     ///
     /// `limit` is the longest time that the router takes for any request. If a stop leaves less, the
-    /// program doesn't start. [`Program::stop_for_requests_within`] gives a stop that fits.
+    /// program doesn't start. [`StopLimit::for_requests_within`] gives one that fits.
     pub fn http_only(router: Router, limit: Duration) -> Self {
         let waits = |stop: Stop| async move { stop.asked().await };
         Self {
@@ -226,14 +222,14 @@ impl Termination for Ended {
 /// `start` connects to what the work needs, and returns the work.
 ///
 /// ```no_run
-/// use bitmagnet_program::{run, Ended, Program, Work};
+/// use bitmagnet_program::{run, Ended, Program, StopLimit, Work};
 ///
 /// fn main() -> anyhow::Result<Ended> {
 ///     let program = Program {
 ///         name: "example",
 ///         http: "127.0.0.1:3333".parse()?,
 ///         start_within: std::time::Duration::from_secs(20),
-///         stop_within: std::time::Duration::from_secs(20),
+///         stop: StopLimit::Whole(std::time::Duration::from_secs(20)),
 ///     };
 ///     Ok(run(program, async |start| {
 ///         let (sender, mut receiver) = tokio::sync::mpsc::channel::<u32>(1);
@@ -293,10 +289,11 @@ where
             .context("could not start the metrics server")?;
         let metrics_address = metrics.as_ref().map(|(_, address)| *address);
         tracing::info!(%http, metrics = ?metrics_address, "{} is starting", program.name);
-        if let Some(seconds) = program.needs_a_grace_period_of() {
+        let times = Times::new(program.start_within, program.stop);
+        if let Some(seconds) = times.grace_period() {
             tracing::warn!(
                 "a stop may take {:?}, so a pod needs a terminationGracePeriodSeconds of {seconds}",
-                program.stop_within
+                times.stop()
             );
         }
         let outside = Outside {
@@ -305,7 +302,6 @@ where
             http: Connections::new("http", listener),
             metrics: metrics.map(|(server, _)| until_told(Task::of(server))),
         };
-        let times = Times::new(program.start_within, program.stop_within);
         anyhow::Ok(frame::run(Stop::new(times), outside, start).await)
     })?;
     // What the work has spawned and left behind. Nobody waits for it.

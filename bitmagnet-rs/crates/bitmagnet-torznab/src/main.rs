@@ -11,7 +11,7 @@ use axum::Router;
 use bitmagnet_common::go::parse_go_duration;
 use bitmagnet_common::metrics::{register_histogram, register_int_counter};
 use bitmagnet_db::DbConfig;
-use bitmagnet_program::{run, Ended, Program, Start, Work};
+use bitmagnet_program::{run, Ended, Program, Start, StopLimit, Work};
 use bitmagnet_torznab::{admit_pg, pg_router, Config};
 use clap::Parser;
 use prometheus::{Histogram, IntCounter};
@@ -86,7 +86,7 @@ fn main() -> Ended {
         name: "bitmagnet-torznab",
         http: args.listen_addr,
         start_within: START_WITHIN,
-        stop_within: Program::stop_for_requests_within(request_limit),
+        stop: StopLimit::for_requests_within(request_limit),
     };
     run(program, async |start| {
         let feeds = answer(&args, start).await?;
