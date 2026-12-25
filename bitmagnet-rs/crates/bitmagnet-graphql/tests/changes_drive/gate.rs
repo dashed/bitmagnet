@@ -61,7 +61,8 @@ impl Gate {
         self.orders.send_modify(|orders| orders.passes += 1);
     }
 
-    /// Closes all connections. A new one can come at once.
+    /// Closes all connections. A new one can come at once. What the program sends over an old one
+    /// after that no longer gets to the server.
     pub(crate) fn cut(&self) {
         *self.held.lock().expect("held") = None;
         self.orders.send_modify(|orders| orders.cuts += 1);
@@ -76,7 +77,7 @@ impl Gate {
         let mut orders = self.orders.subscribe();
         let cuts = orders.borrow().cuts;
         tokio::select! {
-            sent = self.statements(from_program, to_server) => sent,
+            sent = self.statements(cuts, from_program, to_server) => sent,
             answered = tokio::io::copy(&mut from_server, &mut to_program) => {
                 answered.map(|_| ()).map_err(Into::into)
             }
@@ -84,7 +85,12 @@ impl Gate {
         }
     }
 
-    async fn statements(&self, mut from: OwnedReadHalf, mut to: OwnedWriteHalf) -> Result<()> {
+    async fn statements(
+        &self,
+        cuts: u64,
+        mut from: OwnedReadHalf,
+        mut to: OwnedWriteHalf,
+    ) -> Result<()> {
         let mut buffer = Vec::new();
         // The first message has no type.
         let mut kind = 0;
@@ -94,6 +100,10 @@ impl Gate {
                 let message = std::mem::replace(&mut buffer, rest);
                 if kind == 1 && matches!(message[0], b'P' | b'Q') {
                     self.wait_for_leave(&message).await?;
+                }
+                // One connection can be closed before the others, and the program can use those then.
+                if self.orders.borrow().cuts > cuts {
+                    return Ok(());
                 }
                 kind = 1;
                 to.write_all(&message).await?;

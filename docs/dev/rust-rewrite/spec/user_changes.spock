@@ -871,7 +871,7 @@ test a_purge_waits {
     ..as_before;
     args = [];
     model = purge_skips;
-    expect = diverges;
+    expect = refused_enabled;
 }
 
 // This one has to leave its model at the commit of a reprocess, in `contents`: the real one leaves the

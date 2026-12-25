@@ -1106,14 +1106,14 @@ for films is a stand-in, and so is the importer. The crawler isn't there.
 | Test | The model | Must |
 | --- | --- | --- |
 | `as_before` | The changes as they are: a purge waits for the worker, and the server classifies a torrent itself | Agree at every step |
-| `a_purge_waits` | A purge skips the job that a worker has | Be left at the commit of a purge |
+| `a_purge_waits` | A purge skips the job that a worker has | Refuse a step that the model allows: the commit of a purge |
 | `a_server_classifies` | A reprocess only queues a job | Be left at the commit of a reprocess, in `contents` |
 
-`spock test` doesn't say where a run has left its model, and doesn't mind if a driver ends with an
-error. So `as_before` writes a file, only if each of these came up: every change but the purge between
-the worker's read and its write, every change a second time, a purge that has to wait, a torrent that is
-gone, a database that fails, a deletion that hits an import, a reprocess with a job that waits for its
-next try, and a torrent that the worker puts back. CI looks for that file.
+`spock test` doesn't mind if a driver ends with an error. So `as_before` writes a file, only if each of
+these came up: every change but the purge between the worker's read and its write, every change a
+second time, a purge that has to wait, a torrent that is gone, a database that fails, a deletion that
+hits an import, a reprocess with a job that waits for its next try, and a torrent that the worker puts
+back. CI looks for that file.
 
 ```sh
 export BITMAGNET_PROCESSOR_TEST_DATABASE_URL='postgres://postgres:postgres@localhost:5432/bitmagnet_processor_writer_load_test?sslmode=disable'

@@ -873,7 +873,7 @@ driver search_route::bug_hides_lost_facets                        diverges
 
 # spock test, with the real changes of the web app and the real worker.
 driver user_changes::as_before            ok in 30 runs
-driver user_changes::a_purge_waits        diverges
+driver user_changes::a_purge_waits        refused_enabled
 driver user_changes::a_server_classifies  diverges
 
 # Ephyra, with the JSON API beside Go's GraphQL server.

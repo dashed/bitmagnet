@@ -741,6 +741,9 @@ impl World {
             return Ok(false);
         };
         let took = client.go_on(&pool).await?;
+        if !took {
+            eprintln!("{change:?} waits for a worker");
+        }
         let answer = match client.phase {
             Phase::Over(_, answer) => Some(answer),
             _ => None,
