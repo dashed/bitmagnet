@@ -41,6 +41,8 @@ async fn planned_for_all(pool: &PgPool) -> (i32, Vec<String>) {
         "SELECT pg_backend_pid(), ARRAY(SELECT statement FROM pg_prepared_statements \
          WHERE generic_plans > 0 AND statement LIKE '%::tsquery%')",
     )
+    // Or it would soon find itself.
+    .persistent(false)
     .fetch_one(pool)
     .await
     .expect("ask for the plans")
