@@ -3,6 +3,7 @@ package metainforequester
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/sha1" //nolint:gosec // BitTorrent v1 identity is defined as SHA-1.
 	"crypto/sha256"
 	"encoding/binary"
@@ -27,6 +28,7 @@ import (
 	"github.com/anacrolix/torrent/peer_protocol"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol/metainfo"
+	"github.com/bitmagnet-io/bitmagnet/internal/protocol/untrusted"
 )
 
 var updateMetaInfoRequesterParity = flag.Bool(
@@ -38,7 +40,7 @@ var updateMetaInfoRequesterParity = flag.Bool(
 const (
 	metaInfoRequesterSubsystem     = "metainfo_requester"
 	metaInfoRequesterPieceSize     = 16 * 1024
-	metaInfoRequesterFixtureSHA256 = "7e90724fae4c01b89ca70cd6f0be8f995cef6215cdff5ffb77785862e1c703a7"
+	metaInfoRequesterFixtureSHA256 = "a4413e8b7d0d0ecab197b6e524f18f0617d320910a11ff186bdd3a4a843710bf"
 )
 
 var metaInfoRequesterFixtureIDs = [...]string{
@@ -540,7 +542,7 @@ func metaInfoRequesterExtensionHandshakeFixture(
 	fixture := metaInfoRequesterBaseFixture(
 		metaInfoRequesterFixtureIDs[2], "RUNTIME_EXACT_WITH_CONTROLLED_GO_HAZARD",
 		"ACTUAL_EXTENSION_HANDSHAKE_HELPERS_AND_IGNORED_WRITE_ERROR", "extension_handshake_boundaries",
-		infoHash, clientID, peerID, []string{"exHandshake", "readExMessage", "readMessage"},
+		infoHash, clientID, peerID, []string{"exHandshake", "readExMessage"},
 	)
 	keepalive := metaInfoRequesterMessageWire(nil)
 	choke := metaInfoRequesterMessageWire([]byte{byte(peer_protocol.Choke)})
@@ -611,7 +613,7 @@ func metaInfoRequesterPieceRequestFixture(
 	fixture := metaInfoRequesterBaseFixture(
 		metaInfoRequesterFixtureIDs[3], "RUNTIME_EXACT",
 		"ACTUAL_REQUEST_ALL_PIECES_AND_READ_MESSAGE_HELPERS", "piece_request_and_message_boundaries",
-		infoHash, clientID, peerID, []string{"requestAllPieces", "uintToBigEndian4", "readMessage"},
+		infoHash, clientID, peerID, []string{"requestAllPieces", "uintToBigEndian4"},
 	)
 	requestCases := []struct {
 		metadataSize uint
@@ -642,28 +644,40 @@ func metaInfoRequesterPieceRequestFixture(
 		})
 	}
 
-	maxPayload := make([]byte, maxMetadataSize)
-	maxWire := metaInfoRequesterMessageWire(maxPayload)
-	maxRead, maxErr := readMessage(bytes.NewReader(maxWire))
-	fixture.Expected.Messages = append(fixture.Expected.Messages, metaInfoRequesterMessageRead{
-		ReplayDisposition: "MUST_MATCH", Label: "maximum_length_accepted",
-		DeclaredLength: maxMetadataSize, PayloadSHA256: metaInfoRequesterSHA256(maxPayload),
-		PayloadPatternByteHex: "00", PayloadPatternLength: maxMetadataSize,
-		Returned: maxErr == nil, ReturnedIsNil: maxRead == nil,
-		ReturnedLength: uint64(len(maxRead)), ReturnedSHA256: metaInfoRequesterSHA256(maxRead),
-		Error: metaInfoRequesterErrorText(maxErr),
-	})
-	tooLongPrefix := uintToBigEndian4(maxMetadataSize + 1)
-	tooLongRead, tooLongErr := readMessage(bytes.NewReader(tooLongPrefix))
-	fixture.Expected.Messages = append(fixture.Expected.Messages, metaInfoRequesterMessageRead{
-		ReplayDisposition: "MUST_MATCH", Label: "maximum_length_plus_one_rejected_before_payload_read",
-		DeclaredLength: maxMetadataSize + 1, PayloadSHA256: "",
-		PayloadPatternByteHex: "", PayloadPatternLength: 0,
-		Returned: tooLongErr == nil, ReturnedIsNil: tooLongRead == nil,
-		ReturnedLength: uint64(len(tooLongRead)), ReturnedSHA256: metaInfoRequesterSHA256(tooLongRead),
-		Error: metaInfoRequesterErrorText(tooLongErr),
-	})
+	// Every byte is 20, which is also the number of an extension message.
+	extension := func(size int) []byte { return bytes.Repeat([]byte{0x14}, size) }
+	for _, message := range []struct {
+		label    string
+		declared int
+		payload  []byte
+	}{
+		{"longest_extension_message_accepted", 2 + maxExMessageSize, extension(2 + maxExMessageSize)},
+		{"longer_extension_message_rejected_before_its_payload_is_read", 2 + maxExMessageSize + 1, extension(2)},
+		{"message_longer_than_the_metadata_rejected_before_payload_read", maxMetadataSize + 1, nil},
+	} {
+		wire := append(uintToBigEndian4(uint(message.declared)), message.payload...)
+		row := metaInfoRequesterMessageRead{
+			ReplayDisposition: "MUST_MATCH", Label: message.label,
+			DeclaredLength: uint64(message.declared), PayloadPatternLength: uint64(len(message.payload)),
+		}
+		if len(message.payload) > 0 {
+			row.PayloadPatternByteHex = "14"
+			row.PayloadSHA256 = metaInfoRequesterSHA256(message.payload)
+		}
+		read, err := readExMessage(bytes.NewReader(wire))
+		row.Returned, row.ReturnedIsNil = err == nil, read == nil
+		row.ReturnedLength, row.ReturnedSHA256 = uint64(len(read)), metaInfoRequesterSHA256(read)
+		row.Error = metaInfoRequesterErrorText(err)
+		fixture.Expected.Messages = append(fixture.Expected.Messages, row)
+	}
 	return fixture
+}
+
+func metaInfoRequesterReadPieces(wire []byte, metadataSize uint) ([]byte, error) {
+	share := untrusted.NewBudget(heldLimit).Share()
+	defer share.Release()
+
+	return readAllPieces(context.Background(), bytes.NewReader(wire), metadataSize, share)
 }
 
 func metaInfoRequesterSplitWireMessages(wire []byte) ([][]byte, error) {
@@ -694,7 +708,7 @@ func metaInfoRequesterPieceReaderFixture(
 		metaInfoRequesterFixtureIDs[4], "RUNTIME_EXACT",
 		"ACTUAL_READ_ALL_PIECES_MESSAGE_FILTER_AND_ERROR_HELPERS", "piece_reader_matrix",
 		infoHash, clientID, peerID,
-		[]string{"readAllPieces", "readUmMessage", "readExMessage", "readMessage"},
+		[]string{"readAllPieces", "readUmMessage", "readExMessage"},
 	)
 	keepalive := metaInfoRequesterMessageWire(nil)
 	choke := metaInfoRequesterMessageWire([]byte{byte(peer_protocol.Choke)})
@@ -778,7 +792,7 @@ func metaInfoRequesterRunPieceRead(
 			frameHex = append(frameHex, hex.EncodeToString(frame))
 		}
 	}
-	returned, err := readAllPieces(bytes.NewReader(input.Bytes()), metadataSize)
+	returned, err := metaInfoRequesterReadPieces(input.Bytes(), metadataSize)
 	result := metaInfoRequesterPieceRead{
 		ReplayDisposition: disposition, Label: label, MetadataSize: uint64(metadataSize),
 		InputFrameHex: frameHex, InputFrameLengths: frameLengths,
@@ -890,7 +904,7 @@ func metaInfoRequesterHazardFixture(
 		metaInfoRequesterFixtureIDs[6], "GO_UNSAFE_CONTROLLED",
 		"CONTROLLED_RECOVERY_AROUND_ACTUAL_GO_PANIC_AND_HOLE_BEHAVIORS", "controlled_go_hazards",
 		infoHash, clientID, peerID,
-		[]string{"btHandshake", "readAllPieces", "readUmMessage", "readExMessage", "readMessage"},
+		[]string{"btHandshake", "readAllPieces", "readUmMessage", "readExMessage"},
 	)
 	validResponse := metaInfoRequesterHandshakeWire(
 		NewPeerExtensionBits(ExtensionBitDht, ExtensionBitLtep), infoHash, peerID,
@@ -911,7 +925,7 @@ func metaInfoRequesterHazardFixture(
 	})
 
 	badIndexWire := metaInfoRequesterUTMetadataWire(1, 1, []byte{0xc3})
-	_, badIndexErr := readAllPieces(bytes.NewReader(badIndexWire), 1)
+	_, badIndexErr := metaInfoRequesterReadPieces(badIndexWire, 1)
 	fixture.Expected.Hazards = append(fixture.Expected.Hazards, metaInfoRequesterHazard{
 		ReplayDisposition: "MUST_MATCH", Label: "piece_index_after_the_end_is_refused",
 		Error: metaInfoRequesterErrorText(badIndexErr),
@@ -929,7 +943,7 @@ func metaInfoRequesterHazardFixture(
 		metaInfoRequesterUTMetadataWire(1, 0, pieceA),
 		metaInfoRequesterUTMetadataWire(1, 0, pieceB)...,
 	)
-	duplicateResult, duplicateErr := readAllPieces(bytes.NewReader(duplicateWire), 2*metaInfoRequesterPieceSize)
+	duplicateResult, duplicateErr := metaInfoRequesterReadPieces(duplicateWire, 2*metaInfoRequesterPieceSize)
 	if duplicateErr != nil {
 		t.Fatal(duplicateErr)
 	}
@@ -1000,8 +1014,8 @@ func metaInfoRequesterMessageWire(message []byte) []byte {
 }
 
 func metaInfoRequesterExtensionHandshakeWire(metadataSize int, utMetadata int) []byte {
-	payload, err := bencode.Marshal(rootDict{
-		M: mDict{UTMetadata: utMetadata}, MetadataSize: metadataSize,
+	payload, err := bencode.Marshal(map[string]any{
+		"m": map[string]any{"ut_metadata": utMetadata}, "metadata_size": metadataSize,
 	})
 	if err != nil {
 		panic(err)
@@ -1098,7 +1112,6 @@ func metaInfoRequesterNormalizedASTDigests(t *testing.T) map[string]string {
 		{Key: "requester.readAllPieces", Path: "internal/protocol/metainfo/metainforequester/requester.go", Function: "readAllPieces"},
 		{Key: "requester.readExMessage", Path: "internal/protocol/metainfo/metainforequester/requester.go", Function: "readExMessage"},
 		{Key: "requester.readUmMessage", Path: "internal/protocol/metainfo/metainforequester/requester.go", Function: "readUmMessage"},
-		{Key: "requester.readMessage", Path: "internal/protocol/metainfo/metainforequester/requester.go", Function: "readMessage"},
 		{Key: "metainfo.ParseMetaInfoBytes", Path: "internal/protocol/metainfo/parse.go", Function: "ParseMetaInfoBytes"},
 	}
 	result := make(map[string]string, len(specifications))
@@ -1244,7 +1257,7 @@ func metaInfoRequesterValidateFixture(t *testing.T, index int, fixture metaInfoR
 			t.Fatal("extension-handshake row optional branch drift")
 		}
 	case 3:
-		if fixture.Expected.Source != nil || fixture.Expected.ExtensionBits != nil || fixture.Expected.Parser != nil || len(fixture.Expected.PieceRequests) != 3 || len(fixture.Expected.Messages) != 2 {
+		if fixture.Expected.Source != nil || fixture.Expected.ExtensionBits != nil || fixture.Expected.Parser != nil || len(fixture.Expected.PieceRequests) != 3 || len(fixture.Expected.Messages) != 3 {
 			t.Fatal("piece-request/message row optional branch drift")
 		}
 	case 4:
@@ -1431,12 +1444,13 @@ func metaInfoRequesterValidateExactOutcomes(t *testing.T, fixture metaInfoReques
 			}
 		}
 		maximum := fixture.Expected.Messages[0]
-		if maximum.PayloadSHA256 != "e5b844cc57f57094ea4585e235f36c78c1cd222262bb89d53c94dcb4d6b3e55d" ||
-			maximum.ReturnedSHA256 != maximum.PayloadSHA256 || maximum.ReturnedLength != maxMetadataSize {
-			t.Fatal("maximum readMessage boundary drift")
+		if maximum.PayloadSHA256 == "" || maximum.ReturnedSHA256 != maximum.PayloadSHA256 ||
+			maximum.ReturnedLength != 2+maxExMessageSize {
+			t.Fatal("the longest extension message was not returned")
 		}
-		if fixture.Expected.Messages[1].Error != "message is longer than max allowed metadata size" {
-			t.Fatal("over-maximum readMessage error drift")
+		if fixture.Expected.Messages[1].Error != "extension message is too long" ||
+			fixture.Expected.Messages[2].Error != "message is longer than max allowed metadata size" {
+			t.Fatal("a message that is too long has another error")
 		}
 	case "piece_reader_matrix":
 		wantErrors := []string{
@@ -1499,7 +1513,6 @@ func metaInfoRequesterValidateSource(t *testing.T, source metaInfoRequesterSourc
 		"requester.exHandshake",
 		"requester.readAllPieces",
 		"requester.readExMessage",
-		"requester.readMessage",
 		"requester.readUmMessage",
 		"requester.requestAllPieces",
 		"requester.uintToBigEndian4",
