@@ -511,10 +511,10 @@ Each queue worker does its work with the rights that are listed for it, and no o
 - **Programs:** `bitmagnet-processor`
 - **Ways around it:** none known
 - **Now:** L3.
-- **Evidence:** `driver batch_queue::batch_worker*`, `driver queue_worker::*_worker*`, `driver both_workers::*`, `driver same_torrent::both_workers_on_one_torrent`, `driver stale_results::two_rust_workers*`, `driver lost_replies::real_worker*`, `test worker_pg::lost_replies::each_commit_can_fail_or_go_unheard`, `test worker_pg::start::*`, `test queue_pg::rights::*`
-- **Controls:** Each right taken from its role, one at a time. `queue_pg::rights` fails without any one of the batch worker's. The drivers and `worker_pg` fail without any one of the `process_torrent` worker's, but for the two under Missing.
-- **Bounds:** What the runs of these drivers execute.
-- **Missing:** Two rights of the `process_torrent` worker that no test has been seen to miss: `DELETE` on `torrent_contents`, with which it replaces a classification, and `UPDATE` on `bloom_filters`, with which it blocks the hash of a deleted torrent. The driver of the deletions, `delete_drive`, still connects as a superuser. Nothing compares the files with the roles of a deployment.
+- **Evidence:** `driver batch_queue::batch_worker*`, `driver queue_worker::*_worker*`, `driver both_workers::*`, `driver same_torrent::both_workers_on_one_torrent`, `driver stale_results::two_rust_workers*`, `driver lost_replies::real_worker*`, `test worker_pg::lost_replies::each_commit_can_fail_or_go_unheard`, `driver delete_jobs::*`, `test worker_pg::start::*`, `test worker_pg::rights::*`, `test queue_pg::rights::*`
+- **Controls:** Each right taken from its role, one at a time: `queue_pg::rights` does that for the batch worker's functions, and `worker_pg::rights` for the statements that the real `process_torrent` worker sends. Both also fail for a right too many. The planted list `worker-rights` has one of each for both roles. 31 calls that are not theirs are refused.
+- **Bounds:** The statements of one job that saves, deletes, fails and is split, and those at the start of the program.
+- **Missing:** The `process_torrent` worker writes `queue_jobs` itself, and a right on a table or a column does not tell queues apart. So a bug in this worker could settle a job of another queue, queue one there, or give a job its tries back, and nothing in the database would stop it. The batch worker can do none of that: its functions check the queue. Therefore this has no level 4. Nothing compares the files with the roles of a deployment.
 - **Architecture:** None.
 - **Way to L3:** The drivers of the real workers connect with a role made from the file.
 - **Done when:** Every driver of a Rust program that writes connects with that program's role.
