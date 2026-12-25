@@ -29,7 +29,7 @@ const FIXTURE_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../testdata/parity/dht/dht_crawler_scrape.jsonl"
 ));
-const FIXTURE_SHA256: &str = "e695e26353a5eb2aef8cded740881bd93ba71e39525f8539fa646434b98ed86f";
+const FIXTURE_SHA256: &str = "9d73e2963a33aaa66e5f31d0695e27b04f0d5938e5298e244cefc1e6bbb5224f";
 
 const FIXTURE_IDS: [&str; 8] = [
     "production_source_factory_and_lifecycle_contract",
@@ -229,7 +229,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 18] = [
     (
         "internal/dhtcrawler/config.go",
         include_bytes!("../../../../internal/dhtcrawler/config.go"),
-        "b3cac15378cdca0f21c5f21f37aeb0679815d5bacd16bfa0c3bac2af56db87ef",
+        "a3a40dac688addedf02bcceda6f085e314cf2ad90d83a9fef6773aff7f4e34a3",
     ),
     (
         "internal/dhtcrawler/crawler.go",
@@ -342,7 +342,7 @@ const PREREQUISITE_FIXTURES: [(&str, &[u8], &str); 7] = [
             env!("CARGO_MANIFEST_DIR"),
             "/../../../testdata/parity/dht/dht_crawler_info_hash_triage.jsonl"
         )),
-        "cc17c0525288c47dfeb7637292cfc1def6e047263fa4b14b0de6f8cc2bb26e60",
+        "75cb4e88f58d26f44c58b5f8ce62fd52b10b3714d09616241663a8d686e418e6",
     ),
     (
         "testdata/parity/dht/dht_crawler_discovered_nodes.jsonl",
@@ -350,7 +350,7 @@ const PREREQUISITE_FIXTURES: [(&str, &[u8], &str); 7] = [
             env!("CARGO_MANIFEST_DIR"),
             "/../../../testdata/parity/dht/dht_crawler_discovered_nodes.jsonl"
         )),
-        "095b4b6ff14a912149689192989c6f75fe528d38035859e345163229edb70024",
+        "94902987c68877ce128c406c578816cd3ec61c25a99bc2be946d97e4b34c2cb3",
     ),
     (
         "testdata/parity/dht/dht_crawler_get_peers.jsonl",
@@ -358,7 +358,7 @@ const PREREQUISITE_FIXTURES: [(&str, &[u8], &str); 7] = [
             env!("CARGO_MANIFEST_DIR"),
             "/../../../testdata/parity/dht/dht_crawler_get_peers.jsonl"
         )),
-        "1e59d6e9118d3b0895c0cda0dbcf9ecf0c0a392aa975528c5443a3cc249ba89e",
+        "90e786046c6b0d62a2d03e9c8c6d54cf7b12eb5869b2feb6f3a4e8f112c1f99e",
     ),
 ];
 

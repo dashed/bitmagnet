@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -62,16 +63,33 @@ func newFixture(t *testing.T) fixture {
 	}
 }
 
+// freeAddress returns an address where a server can listen. Nobody else gets the port during the test: a
+// socket keeps it that doesn't listen, and with SO_REUSEADDR, as net.Listen sets it, a server may have the
+// port as well. Whoever closes a listener to get a free port can lose it before the server has it.
+func freeAddress(t *testing.T) string {
+	t.Helper()
+
+	socket, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM, 0)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, syscall.Close(socket)) })
+	require.NoError(t, syscall.SetsockoptInt(socket, syscall.SOL_SOCKET, syscall.SO_REUSEADDR, 1))
+	require.NoError(t, syscall.Bind(socket, &syscall.SockaddrInet4{Addr: [4]byte{127, 0, 0, 1}}))
+
+	name, err := syscall.Getsockname(socket)
+	require.NoError(t, err)
+
+	address, ok := name.(*syscall.SockaddrInet4)
+	require.True(t, ok)
+
+	return fmt.Sprintf("127.0.0.1:%d", address.Port)
+}
+
 // serve starts the server as the application does, and returns its address and how to stop it.
 func (f fixture) serve(t *testing.T) (string, func(context.Context) error) {
 	t.Helper()
 
-	free, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	require.NoError(t, free.Close())
-
 	config := httpserver.NewDefaultConfig()
-	config.LocalAddress = free.Addr().String()
+	config.LocalAddress = freeAddress(t)
 	workers, err := worker.NewRegistry(worker.RegistryParams{
 		Workers: []worker.Worker{httpserver.New(httpserver.Params{
 			Config:  config,
