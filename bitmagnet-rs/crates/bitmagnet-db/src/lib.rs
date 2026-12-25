@@ -45,7 +45,7 @@ pub use deleted::{deletions_after, prune_deleted_torrents, read_deleted_torrents
 pub use error::{DbError, Result};
 pub use goose::{
     admit_pg, assert_goose_applied_head, read_goose_applied_head, GooseAppliedHead,
-    GooseHeadMismatch, PgAdmissionError, GOOSE_VERSION_HISTORY_SQL, NEWEST_MIGRATION,
+    GooseHeadMismatch, PgAdmissionError, NEWEST_MIGRATION,
 };
 pub use pool::{connect, ping};
 pub use reader::{Reader, Snapshot};
