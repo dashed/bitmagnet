@@ -30,6 +30,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | DHT messages | [The node table, the hash table and the map by address agree with each other after every change](#dht-table) | none | L5 | P1 |
 | DHT messages | [Each query ends exactly once: with the answer of the node that was asked, with its error, or with the timeout](#dht-transactions) | L1, L2, L3 | L5 | P1 |
 | DHT crawler | [Each hash gets through the stages, or leaves for a reason that is counted](#crawler-stages) | L1, L2, L3, L4 | L5 | P0 |
+| DHT crawler | [Triage decides about each place of a batch exactly once: the hash goes on for what the database lacks of it, or leaves because it is a double, blocked or known](#crawler-triage) | L1 | L5 | P0 |
 | DHT crawler | [If a budget is set, the places of three stages stay within it, each stage has at least one, and no other split of it is faster for the proportions that the crawler assumes](#stage-places) | L1 | L5 | P2 |
 | DHT crawler | [The books of a stage count each hash and each result once, and what each of its places does](#stage-books) | L1, L2, L3, L4 | L5 | P0 |
 | DHT crawler | [A stop ends the crawler in time, from outside or inside, also with a silent database, and says what it cut off](#crawler-stop) | L1, L2, L3 | L5 | P1 |
@@ -202,6 +203,26 @@ Each hash gets through the stages, or leaves for a reason that is counted.
 - **Way to L5:** The books are proven, see `stage-books`. For the loop, a kernel that decides what comes next, without tokio.
 - **Done when:** Each stage uses the module, no stage has a queue or a set of tasks of its own, and a hash that is dropped without a reason does not compile or is counted.
 - **Depends on:** [#226](https://github.com/dashed/bitmagnet/issues/226), [#227](https://github.com/dashed/bitmagnet/issues/227), stage-books, [#38](https://github.com/dashed/bitmagnet/issues/38)
+
+### crawler-triage
+
+Triage decides about each place of a batch exactly once: the hash goes on for what the database lacks of it, or leaves because it is a double, blocked or known.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-triage/src/lib.rs`, `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/info_hash_triage.rs`
+- **Programs:** `bitmagnet-dht-crawler-app`
+- **Choke points:** `\bBecomes::` only in `bitmagnet-triage/src/lib.rs`, `bitmagnet-dht-crawler/src/info_hash_triage.rs`
+- **Ways around it:** none known
+- **Now:** L1. The crate `bitmagnet-triage` has all decisions, and nothing else. CI checks theorems about its translation, for every batch, every answer of the filter and any rows, in any order: no panic, each place ends in the one way that the specification allows, and nothing goes on that was not in the batch. They rest on Charon and Aeneas, which nothing proves. **They give no level 5 yet**, because nothing in CI shows that they refuse a bug. The stage around it asks the filter and the database, and sends the hashes where the crate says. That is tested, and driven as a part of `crawler_stages.spock`.
+- **Specification:** `bitmagnet-proofs/Triage/Spec.lean`
+- **Evidence:** `proof bitmagnet_triage.*`
+- **Refused:** nothing yet
+- **About the controls:** The list [`triage`](spec/planted/triage.toml), started by hand, has bugs in the crate. A test has to notice each of them. That the proofs refuse them is not checked in CI yet, so they give no level 5.
+- **Bounds:** The theorems have none but the length of a list in Rust. The test compares with maps and sets for all batches of three hashes, with up to two rows.
+- **Missing:** For level 3, a driver that gives the stage rows in another order, a clock of its own and answers about other hashes. For level 5, that CI has the proofs refuse the planted bugs. How often the two Bloom filters are wrong about a hash is not said anywhere.
+- **Architecture:** Done: the decisions are a crate of their own without dependencies.
+- **Way to L5:** Aeneas on that crate.
+- **Done when:** Official Lean accepts the proofs in CI, the translation is made again and compared there, and planted bugs in the crate each break a proof.
+- **Depends on:** [#226](https://github.com/dashed/bitmagnet/issues/226)
 
 ### stage-places
 

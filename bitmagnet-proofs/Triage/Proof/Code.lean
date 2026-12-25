@@ -447,4 +447,99 @@ theorem Lacks.needs_a_peer_spec (lacks : Lacks) :
     lacks.needs_a_peer ⦃ b => b = true ↔ lacks.read.NeedsAPeer ⦄ := by
   cases lacks <;> simp [Lacks.needs_a_peer, spec_ok, Lacks.read, Triage.Lacks.NeedsAPeer]
 
+theorem fits_what {rules : Triage.Rules} {row : Option (Triage.Row RawHash)} {hash : RawHash}
+    {others : List RawHash} {any : Triage.Becomes} :
+    Triage.Fits rules row (hash ∈ others) any ↔ any = Triage.what rules row (decide (hash ∈ others)) := by
+  have := Triage.fits_iff (rules := rules) (row := row) (underOther := decide (hash ∈ others))
+    (becomes := any)
+  rwa [decide_eq_true_eq] at this
+
+/-! ## The whole batch -/
+
+theorem Allowed.sort_out_spec (allowed : Allowed) (rows : Slice Row) (others : Slice RawHash) (rules : Rules) :
+    allowed.sort_out rows others rules ⦃ sorted =>
+      sorted.val.map (fun (place, b) => (place.val, b.read)) = allowed.read.map (fun (hash, place) =>
+        (place, Triage.what rules.read (Triage.rowOf (rowsOf rows) hash) (decide (hash ∈ others.val)))) ⦄ := by
+  unfold Allowed.sort_out Allowed.sort_out_loop
+  apply loop.spec_decr_nat (fun (_, i) => allowed.hashes.val.length - i.val)
+    (fun (sorted, i) => i.val ≤ allowed.hashes.val.length ∧
+      sorted.val.map (fun (place, b) => (place.val, b.read)) =
+        ((allowed.hashes.val.take i.val).map Placed.read).map (fun (hash, place) =>
+          (place, Triage.what rules.read (Triage.rowOf (rowsOf rows) hash) (decide (hash ∈ others.val)))))
+  · rintro ⟨sorted, i⟩ ⟨le, before⟩
+    dsimp only at le before ⊢
+    unfold Allowed.sort_out_loop.body
+    dsimp only
+    split <;> rename_i more
+    · have lt : i.val < allowed.hashes.val.length := by simpa using more
+      have room : sorted.val.length < Usize.max := by
+        have len := congrArg List.length before
+        simp only [List.length_map, List.length_take] at len
+        have := vec_length allowed.hashes; omega
+      simp only [alloc.vec.Vec.index_slice_index]
+      apply spec_bind (alloc.vec.Vec.index_usize_spec allowed.hashes i lt)
+      rintro a rfl
+      apply spec_bind (becomes_spec _ rows others rules)
+      intro b hb
+      apply spec_bind (alloc.vec.Vec.push_spec sorted _ room)
+      intro more' hmore
+      apply spec_bind (next_spec i lt (vec_length allowed.hashes))
+      intro j hj
+      simp only [spec_ok, hj]
+      refine ⟨⟨by omega, ?_⟩, by omega⟩
+      rw [hmore, take_next lt, List.map_append, List.map_append, List.map_append, before]
+      simp only [List.map_cons, List.map_nil, hb, Placed.read]
+    · have : ¬ i.val < allowed.hashes.val.length := by simpa using more
+      simp only [spec_ok]
+      rw [List.take_of_length_le (by omega)] at before
+      exact before
+  · simp [alloc.vec.Vec.new]
+
+theorem Allowed.without_row_spec (allowed : Allowed) (rows : Slice Row) :
+    allowed.without_row rows ⦃ without => without.val =
+      (allowed.read.map (·.1)).filter (fun hash => Triage.rowOf (rowsOf rows) hash = none) ⦄ := by
+  unfold Allowed.without_row Allowed.without_row_loop
+  apply loop.spec_decr_nat (fun (_, i) => allowed.hashes.val.length - i.val)
+    (fun (without, i) => i.val ≤ allowed.hashes.val.length ∧ without.val.length ≤ i.val ∧ without.val =
+      (((allowed.hashes.val.take i.val).map Placed.read).map (·.1)).filter
+        (fun hash => Triage.rowOf (rowsOf rows) hash = none))
+  · rintro ⟨without, i⟩ ⟨le, few, before⟩
+    dsimp only at le few before ⊢
+    unfold Allowed.without_row_loop.body
+    dsimp only
+    split <;> rename_i more
+    · have lt : i.val < allowed.hashes.val.length := by simpa using more
+      have room : without.val.length < Usize.max := by have := vec_length allowed.hashes; omega
+      simp only [alloc.vec.Vec.index_slice_index]
+      apply spec_bind (alloc.vec.Vec.index_usize_spec allowed.hashes i lt)
+      rintro a rfl
+      apply spec_bind (row_of_spec _ rows)
+      intro found hfound
+      cases found with
+      | none =>
+        simp only [Option.map_none] at hfound
+        dsimp only
+        apply spec_bind (alloc.vec.Vec.push_spec without _ room)
+        intro more' hmore
+        apply spec_bind (next_spec i lt (vec_length allowed.hashes))
+        intro j hj
+        simp only [spec_ok, hj]
+        refine ⟨⟨by omega, by rw [hmore]; simpa using few, ?_⟩, by omega⟩
+        rw [hmore, take_next lt, List.map_append, List.map_append, List.filter_append, ← before]
+        simp [Placed.read, ← hfound]
+      | some row =>
+        simp only [Option.map_some] at hfound
+        dsimp only
+        apply spec_bind (next_spec i lt (vec_length allowed.hashes))
+        intro j hj
+        simp only [spec_ok, hj]
+        refine ⟨⟨by omega, by omega, ?_⟩, by omega⟩
+        rw [take_next lt, List.map_append, List.map_append, List.filter_append, ← before]
+        simp [Placed.read, ← hfound]
+    · have : ¬ i.val < allowed.hashes.val.length := by simpa using more
+      simp only [spec_ok]
+      rw [List.take_of_length_le (by omega)] at before
+      exact before
+  · simp [alloc.vec.Vec.new]
+
 end bitmagnet_triage

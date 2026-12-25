@@ -47,13 +47,6 @@ theorem a_foreign_hash_refuses_the_answer (batch : Batch) (answer : Slice RawHas
 
 /-! ## One hash -/
 
-theorem fits_what {rules : Triage.Rules} {row : Option (Triage.Row RawHash)} {hash : RawHash}
-    {others : List RawHash} {any : Triage.Becomes} :
-    Triage.Fits rules row (hash ∈ others) any ↔ any = Triage.what rules row (decide (hash ∈ others)) := by
-  have := Triage.fits_iff (rules := rules) (row := row) (underOther := decide (hash ∈ others))
-    (becomes := any)
-  rwa [decide_eq_true_eq] at this
-
 /-- **What a hash becomes is what fits its row, and nothing else fits.** -/
 theorem a_hash_becomes_what_fits (hash : RawHash) (rows : Slice Row) (others : Slice RawHash) (rules : Rules) :
     becomes hash rows others rules ⦃ b => ∀ any, any = b.read ↔
@@ -98,115 +91,17 @@ theorem only_counts_need_no_peer (lacks : Lacks) :
 
 /-! ## The whole batch -/
 
-theorem sort_out_spec (allowed : Allowed) (rows : Slice Row) (others : Slice RawHash) (rules : Rules) :
-    allowed.sort_out rows others rules ⦃ sorted =>
-      sorted.val.map (fun (place, b) => (place.val, b.read)) = allowed.read.map (fun (hash, place) =>
-        (place, Triage.what rules.read (Triage.rowOf (rowsOf rows) hash) (decide (hash ∈ others.val)))) ⦄ := by
-  unfold Allowed.sort_out Allowed.sort_out_loop
-  apply loop.spec_decr_nat (fun (_, i) => allowed.hashes.val.length - i.val)
-    (fun (sorted, i) => i.val ≤ allowed.hashes.val.length ∧
-      sorted.val.map (fun (place, b) => (place.val, b.read)) =
-        ((allowed.hashes.val.take i.val).map Placed.read).map (fun (hash, place) =>
-          (place, Triage.what rules.read (Triage.rowOf (rowsOf rows) hash) (decide (hash ∈ others.val)))))
-  · rintro ⟨sorted, i⟩ ⟨le, before⟩
-    dsimp only at le before ⊢
-    unfold Allowed.sort_out_loop.body
-    dsimp only
-    split <;> rename_i more
-    · have lt : i.val < allowed.hashes.val.length := by simpa using more
-      have room : sorted.val.length < Usize.max := by
-        have len := congrArg List.length before
-        simp only [List.length_map, List.length_take] at len
-        have := vec_length allowed.hashes; omega
-      simp only [alloc.vec.Vec.index_slice_index]
-      apply spec_bind (alloc.vec.Vec.index_usize_spec allowed.hashes i lt)
-      rintro a rfl
-      apply spec_bind (becomes_spec _ rows others rules)
-      intro b hb
-      apply spec_bind (alloc.vec.Vec.push_spec sorted _ room)
-      intro more' hmore
-      apply spec_bind (next_spec i lt (vec_length allowed.hashes))
-      intro j hj
-      simp only [spec_ok, hj]
-      refine ⟨⟨by omega, ?_⟩, by omega⟩
-      rw [hmore, take_next lt, List.map_append, List.map_append, List.map_append, before]
-      simp only [List.map_cons, List.map_nil, hb, Placed.read]
-    · have : ¬ i.val < allowed.hashes.val.length := by simpa using more
-      simp only [spec_ok]
-      rw [List.take_of_length_le (by omega)] at before
-      exact before
-  · simp [alloc.vec.Vec.new]
-
 /-- The database is asked under other hashes about exactly the ones that have no row. -/
 theorem asked_about_those_without_a_row (allowed : Allowed) (rows : Slice Row) :
     allowed.without_row rows ⦃ without => without.val =
-      (allowed.read.map (·.1)).filter (fun hash => Triage.rowOf (rowsOf rows) hash = none) ⦄ := by
-  unfold Allowed.without_row Allowed.without_row_loop
-  apply loop.spec_decr_nat (fun (_, i) => allowed.hashes.val.length - i.val)
-    (fun (without, i) => i.val ≤ allowed.hashes.val.length ∧ without.val.length ≤ i.val ∧ without.val =
-      (((allowed.hashes.val.take i.val).map Placed.read).map (·.1)).filter
-        (fun hash => Triage.rowOf (rowsOf rows) hash = none))
-  · rintro ⟨without, i⟩ ⟨le, few, before⟩
-    dsimp only at le few before ⊢
-    unfold Allowed.without_row_loop.body
-    dsimp only
-    split <;> rename_i more
-    · have lt : i.val < allowed.hashes.val.length := by simpa using more
-      have room : without.val.length < Usize.max := by have := vec_length allowed.hashes; omega
-      simp only [alloc.vec.Vec.index_slice_index]
-      apply spec_bind (alloc.vec.Vec.index_usize_spec allowed.hashes i lt)
-      rintro a rfl
-      apply spec_bind (row_of_spec _ rows)
-      intro found hfound
-      cases found with
-      | none =>
-        simp only [Option.map_none] at hfound
-        dsimp only
-        apply spec_bind (alloc.vec.Vec.push_spec without _ room)
-        intro more' hmore
-        apply spec_bind (next_spec i lt (vec_length allowed.hashes))
-        intro j hj
-        simp only [spec_ok, hj]
-        refine ⟨⟨by omega, by rw [hmore]; simpa using few, ?_⟩, by omega⟩
-        rw [hmore, take_next lt, List.map_append, List.map_append, List.filter_append, ← before]
-        simp [Placed.read, ← hfound]
-      | some row =>
-        simp only [Option.map_some] at hfound
-        dsimp only
-        apply spec_bind (next_spec i lt (vec_length allowed.hashes))
-        intro j hj
-        simp only [spec_ok, hj]
-        refine ⟨⟨by omega, by omega, ?_⟩, by omega⟩
-        rw [take_next lt, List.map_append, List.map_append, List.filter_append, ← before]
-        simp [Placed.read, ← hfound]
-    · have : ¬ i.val < allowed.hashes.val.length := by simpa using more
-      simp only [spec_ok]
-      rw [List.take_of_length_le (by omega)] at before
-      exact before
-  · simp [alloc.vec.Vec.new]
-
-/-- What becomes of one place in the batch. -/
-inductive End where
-  /-- The same hash stands further ahead. -/
-  | double
-  /-- The filter knows it. -/
-  | blocked
-  | becomes (what : Triage.Becomes)
-
-/-- What has to become of each place, from what stands in the batch, what the filter lets through and
-what the database says. -/
-def EndsAs (hashes answer others : List RawHash) (rows : List (Triage.Row RawHash)) (rules : Triage.Rules)
-    (place : Nat) (hash : RawHash) : End → Prop
-  | .double => hash ∈ hashes.take place
-  | .blocked => hash ∉ hashes.take place ∧ hash ∉ answer
-  | .becomes what => hash ∉ hashes.take place ∧ hash ∈ answer ∧
-      Triage.Fits rules (Triage.rowOf rows hash) (hash ∈ others) what
+      (allowed.read.map (·.1)).filter (fun hash => Triage.rowOf (rowsOf rows) hash = none) ⦄ :=
+  Allowed.without_row_spec allowed rows
 
 /-- **Each hash of a batch ends in exactly one way.** -/
 theorem exactly_one_end (hashes answer others : List RawHash) (rows : List (Triage.Row RawHash))
     (rules : Triage.Rules) (place : Nat) (hash : RawHash) :
-    ∃ e, EndsAs hashes answer others rows rules place hash e ∧
-      ∀ e', EndsAs hashes answer others rows rules place hash e' → e' = e := by
+    ∃ e, Triage.EndsAs hashes answer others rows rules place hash e ∧
+      ∀ e', Triage.EndsAs hashes answer others rows rules place hash e' → e' = e := by
   by_cases double : hash ∈ hashes.take place
   · refine ⟨.double, double, ?_⟩
     rintro (_ | _ | w) h
@@ -236,7 +131,7 @@ theorem every_batch (hashes answer others : Slice RawHash) (rows : Slice Row) (r
         (sorted.val.map (·.1.val)).Nodup ∧
         ∀ place b, (∃ raw ∈ sorted.val, raw.1.val = place ∧ raw.2.read = b) ↔
           ∃ hash, hashes.val[place]? = some hash ∧
-            EndsAs hashes.val answer.val others.val (rowsOf rows) rules.read place hash (.becomes b) ⦄ ⦄ ⦄ := by
+            Triage.EndsAs hashes.val answer.val others.val (rowsOf rows) rules.read place hash (.becomes b) ⦄ ⦄ ⦄ := by
   apply spec_mono (Batch.of_spec hashes)
   intro batch hbatch
   apply spec_mono (Batch.allow_spec batch answer)
@@ -252,7 +147,7 @@ theorem every_batch (hashes answer others : Slice RawHash) (rows : Slice Row) (r
     refine ⟨a, rfl, ?_⟩
     obtain ⟨_, ha⟩ := hallowed
     rw [hbatch] at ha
-    apply spec_mono (sort_out_spec a rows others rules)
+    apply spec_mono (Allowed.sort_out_spec a rows others rules)
     intro sorted hsorted
     rw [ha] at hsorted
     constructor

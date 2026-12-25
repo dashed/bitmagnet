@@ -1,0 +1,124 @@
+# What triage does with each hash of a batch. The proofs in bitmagnet-proofs/Triage have to stop at these too.
+# file-lists.toml has the bugs in `keeps_file_list`, and crawler-stages.toml those in the stage around the crate.
+
+[programs.triage]
+cargo = "-p bitmagnet-triage --lib"
+
+# The batch.
+
+[[bugs]]
+name = "a hash that is in the batch twice goes on twice"
+file = "crates/bitmagnet-triage/src/lib.rs"
+edits = [
+  { old = "if !is_among(&hash, hashes, place) {", new = "if !is_among(&hash, hashes, 0) {" },
+]
+caught_by = [
+  { program = "triage", test = "tests::every_small_batch_is_sorted_out", message = "left: 2 right: 1" },
+]
+
+[[bugs]]
+name = "a hash gets the node of another one, because the doubles before it are not counted"
+file = "crates/bitmagnet-triage/src/lib.rs"
+edits = [
+  { old = "firsts.push(Placed { hash, place });", new = "firsts.push(Placed { hash, place: firsts.len() });" },
+]
+caught_by = [
+  { program = "triage", test = "tests::every_small_batch_is_sorted_out", message = "left: [(1, GoesOn(Torrent))] right: [(2, GoesOn(Torrent))]" },
+]
+
+# The filter.
+
+[[bugs]]
+name = "a blocked hash goes on"
+file = "crates/bitmagnet-triage/src/lib.rs"
+edits = [
+  { old = "if is_among(&first.hash, answer, answer.len()) {", new = "if true {" },
+]
+caught_by = [
+  { program = "triage", test = "tests::every_small_batch_is_sorted_out", message = "left: 1 right: 0" },
+]
+
+[[bugs]]
+name = "an answer of the filter about other hashes counts"
+file = "crates/bitmagnet-triage/src/lib.rs"
+edits = [
+  { old = "if foreign > 0 {", new = "if foreign > self.firsts.len() {" },
+]
+caught_by = [
+  { program = "triage", test = "tests::every_small_batch_is_sorted_out", message = "left: 1 right: 0" },
+]
+
+# The rows.
+
+[[bugs]]
+name = "the first row of a hash counts instead of the last"
+file = "crates/bitmagnet-triage/src/lib.rs"
+edits = [
+  { old = "if rows[index].hash == *hash {", new = "if found.is_none() && rows[index].hash == *hash {" },
+]
+caught_by = [
+  { program = "triage", test = "tests::every_small_batch_is_sorted_out", message = "left: [(0, Known)] right: [(0, GoesOn(NewCounts))]" },
+]
+
+[[bugs]]
+name = "a torrent that lacks something is known because it has another hash too"
+file = "crates/bitmagnet-triage/src/lib.rs"
+edits = [
+  { old = "    match row_of(hash, rows) {\n        None => {", new = "    if is_among(hash, under_other_hash, under_other_hash.len()) {\n        return Becomes::KnownOtherName;\n    }\n    match row_of(hash, rows) {\n        None => {" },
+]
+caught_by = [
+  { program = "triage", test = "tests::every_small_batch_is_sorted_out", message = "left: [(0, KnownOtherName)] right: [(0, Known)]" },
+]
+
+[[bugs]]
+name = "a torrent that is there under its other hash is asked for again"
+file = "crates/bitmagnet-triage/src/lib.rs"
+edits = [
+  { old = "                Becomes::KnownOtherName\n", new = "                Becomes::GoesOn(Lacks::Torrent)\n" },
+]
+caught_by = [
+  { program = "triage", test = "tests::every_small_batch_is_sorted_out", message = "left: [(0, GoesOn(Torrent))] right: [(0, KnownOtherName)]" },
+]
+
+# What a row lacks.
+
+[[bugs]]
+name = "new counts are old, and old ones are new"
+file = "crates/bitmagnet-triage/src/lib.rs"
+edits = [
+  { old = "if moment < old_before {", new = "if moment > old_before {" },
+]
+caught_by = [
+  { program = "triage", test = "tests::what_a_torrent_lacks", message = "left: Known right: GoesOn(NewCounts)" },
+]
+
+[[bugs]]
+name = "counts are old one moment too early"
+file = "crates/bitmagnet-triage/src/lib.rs"
+edits = [
+  { old = "if moment < old_before {", new = "if moment <= old_before {" },
+]
+caught_by = [
+  { program = "triage", test = "tests::what_a_torrent_lacks", message = "left: GoesOn(NewCounts) right: Known" },
+]
+
+[[bugs]]
+name = "a torrent without files only gets its counts"
+file = "crates/bitmagnet-triage/src/lib.rs"
+edits = [
+  { old = "match lacks_of_files(row.files, row.number_of_files, rules.files_saved) {", new = "match lacks_of_counts(row.has_counts, row.counted_at, rules.old_before) {" },
+  { old = "None => lacks_of_counts(row.has_counts, row.counted_at, rules.old_before),", new = "None => lacks_of_files(row.files, row.number_of_files, rules.files_saved)," },
+]
+caught_by = [
+  { program = "triage", test = "tests::what_a_torrent_lacks", message = "left: GoesOn(Counts) right: GoesOn(Files)" },
+]
+
+[[bugs]]
+name = "a peer is asked for the counts"
+file = "crates/bitmagnet-triage/src/lib.rs"
+edits = [
+  { old = "Self::Counts | Self::NewCounts => false,", new = "Self::Counts | Self::NewCounts => true," },
+]
+caught_by = [
+  { program = "triage", test = "tests::only_counts_need_no_peer", message = "left: true right: false" },
+]

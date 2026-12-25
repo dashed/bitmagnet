@@ -11,6 +11,7 @@ compare them with the code. `BatchPlan` uses one of those definitions as its spe
 | `bitmagnet-routing-tree` | The tree is the set of the IDs that were admitted and not dropped, and answers like that set | [`RoutingTree`](RoutingTree) ([below](#the-routing-tree))                  |
 | `bitmagnet-stage-ledger` | The books of a crawler stage show what became of each item and each result                   | [`StageLedger`](StageLedger) ([below](#the-books-of-a-crawler-stage))      |
 | `bitmagnet-stage-places` | The places of the crawler's stages stay within a budget, and no split of it is faster        | [`StagePlaces`](StagePlaces) ([below](#the-places-of-the-crawlers-stages)) |
+| `bitmagnet-triage`       | Each hash of a batch goes on, or leaves for the one reason that fits what the database has   | [`Triage`](Triage) ([below](#what-triage-does-with-a-hash))                |
 
 Each folder has the same files:
 
@@ -318,3 +319,38 @@ down. For 7 places and `held` 1 : 2 : 4 that made 1, 2 and 3. The best is 1, 2 a
 `held` is 1 : 2 : 4, which is how Go divides its places. Nobody has measured it. So for the crawler this is the best
 split for Go's proportions, and no theorem says that it is a good one. Numbers for single stages are possible only
 without a budget.
+
+## What triage does with a hash
+
+Triage takes hashes in batches. It asks a filter which of them may be saved, and the database what it has of them.
+Then each hash goes on to be fetched, goes on only to be counted, or leaves. `Spec.lean` says which of these fits
+(`Fits`, `EndsAs`), from the batch and the two answers alone.
+
+`every_batch` is about all of it together. The batch is any list of hashes, with repeats. The answers are any lists
+too: rows in any order, for hashes that nobody asked about, or several for one hash. There is no panic, and each place
+of the batch ends in the one way that fits.
+
+| Promise                                                                                        | Theorems                                                              |
+| ---------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| 1. Each place of a batch ends in exactly one way, and what goes on was in the batch.           | `exactly_one_end`, `every_batch`                                      |
+| 2. A hash that is in a batch twice counts where it comes first.                                | `a_batch_has_each_hash_once`                                          |
+| 3. The filter is asked about each hash. If it answers with another one, its answer is refused. | `the_filter_is_asked_about_each`, `a_foreign_hash_refuses_the_answer` |
+| 4. What a hash becomes is what fits its row.                                                   | `a_hash_becomes_what_fits`, `a_new_hash_goes_on`                      |
+| 5. Only its own row matters, and not the order of the rows.                                    | `only_its_own_row_matters`                                            |
+| 6. The database is asked for the other names of exactly the hashes that have no row.           | `asked_about_those_without_a_row`                                     |
+| 7. A peer is asked unless only the counts are missing.                                         | `only_counts_need_no_peer`                                            |
+
+**Bounds and assumptions:**
+
+- A batch has at most `usize::MAX` hashes, like any list in Rust.
+- For `every_batch`, the answer of the filter has only hashes of the batch. If it has another one, the third promise
+  holds instead: the crate refuses the answer, and the stage counts the batch as failed.
+- If the database gives two rows for one hash, the last one counts. Its table has one row for each hash.
+
+**Left out:**
+
+- The stage around it, `info_hash_triage` in `bitmagnet-dht-crawler`: that it asks these questions, reads the clock
+  once for a batch, turns rows into `Row`, and sends each hash where `Becomes` says. Tests and the driver of
+  `crawler_stages.spock` are for that.
+- Whether the answers are true. The filter in front of the stage is a Bloom filter and may take a new hash for one
+  that it has seen. The contract of the crawler says what that means for a hash.

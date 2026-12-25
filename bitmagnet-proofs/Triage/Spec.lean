@@ -89,10 +89,6 @@ def Fits (rules : Rules) (row : Option (Row Hash)) (underOther : Prop) : Becomes
   | .known => ∃ r, row = some r ∧ r.HasFiles rules ∧ r.HasNewCounts rules
   | .knownOtherName => row = none ∧ underOther
 
-/-- The hash at this place is not in the batch before it. -/
-def IsFirst (batch : List Hash) (place : Nat) : Prop :=
-  ∃ hash, batch[place]? = some hash ∧ hash ∉ batch.take place
-
 /-- The hashes of a batch, each once, with the place where it comes first. -/
 def firsts [DecidableEq Hash] (batch : List Hash) : List (Hash × Nat) :=
   batch.zipIdx.filter fun (hash, place) => hash ∉ batch.take place
@@ -100,5 +96,21 @@ def firsts [DecidableEq Hash] (batch : List Hash) : List (Hash × Nat) :=
 /-- Those of them that somebody may save. -/
 def allowed [DecidableEq Hash] (batch answer : List Hash) : List (Hash × Nat) :=
   (firsts batch).filter (·.1 ∈ answer)
+
+/-- What becomes of one place of a batch. -/
+inductive End where
+  /-- The same hash stands further ahead. -/
+  | double
+  /-- Nobody may save it. -/
+  | blocked
+  | becomes (what : Becomes)
+
+/-- What has to become of a place, from what stands in the batch, which hashes somebody may save (`answer`), what the
+database has under these hashes (`rows`), and which of them it has under another one (`others`). -/
+def EndsAs [DecidableEq Hash] (batch answer others : List Hash) (rows : List (Row Hash)) (rules : Rules)
+    (place : Nat) (hash : Hash) : End → Prop
+  | .double => hash ∈ batch.take place
+  | .blocked => hash ∉ batch.take place ∧ hash ∉ answer
+  | .becomes what => hash ∉ batch.take place ∧ hash ∈ answer ∧ Fits rules (rowOf rows hash) (hash ∈ others) what
 
 end Triage

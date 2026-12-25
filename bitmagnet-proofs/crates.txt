@@ -4,3 +4,4 @@ bitmagnet-batch-plan        BatchPlan
 bitmagnet-routing-tree      RoutingTree
 bitmagnet-stage-ledger      StageLedger    Ledger::new=with_limit
 bitmagnet-stage-places      StagePlaces
+bitmagnet-triage            Triage

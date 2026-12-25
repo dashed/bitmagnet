@@ -295,6 +295,28 @@ needs = ["[#226](https://github.com/dashed/bitmagnet/issues/226)", "[#227](https
 'JoinSet::new\(' = ["bitmagnet-dht-crawler/src/stage.rs", "bitmagnet-dht-crawler/src/pipeline_supervisor.rs", "bitmagnet-dht-crawler/src/observe_only_supervisor.rs", "bitmagnet-program/src/http.rs", "bitmagnet-dht/src/dht_concurrent_supervisor.rs", "bitmagnet-dht/src/dht_crawler_maintenance_supervisor.rs", "bitmagnet-dht/src/dht_discovered_node_find_worker.rs", "bitmagnet-dht/src/dht_discovered_node_ping_worker.rs", "bitmagnet-dht/src/dht_sample_infohashes_worker.rs"]
 
 [[guarantee]]
+id = "crawler-triage"
+part = "DHT crawler"
+promise = "Triage decides about each place of a batch exactly once: the hash goes on for what the database lacks of it, or leaves because it is a double, blocked or known"
+owner = ["bitmagnet-rs/crates/bitmagnet-triage/src/lib.rs", "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/info_hash_triage.rs"]
+spec = ["bitmagnet-proofs/Triage/Spec.lean"]
+programs = ["bitmagnet-dht-crawler-app"]
+levels = [1]
+evidence = ["proof bitmagnet_triage.*"]
+controls = "The list [`triage`](spec/planted/triage.toml), started by hand, has bugs in the crate. A test has to notice each of them. That the proofs refuse them is not checked in CI yet, so they give no level 5."
+state = "The crate `bitmagnet-triage` has all decisions, and nothing else. CI checks theorems about its translation, for every batch, every answer of the filter and any rows, in any order: no panic, each place ends in the one way that the specification allows, and nothing goes on that was not in the batch. They rest on Charon and Aeneas, which nothing proves. **They give no level 5 yet**, because nothing in CI shows that they refuse a bug. The stage around it asks the filter and the database, and sends the hashes where the crate says. That is tested, and driven as a part of `crawler_stages.spock`."
+bounds = "The theorems have none but the length of a list in Rust. The test compares with maps and sets for all batches of three hashes, with up to two rows."
+missing = "For level 3, a driver that gives the stage rows in another order, a clock of its own and answers about other hashes. For level 5, that CI has the proofs refuse the planted bugs. How often the two Bloom filters are wrong about a hash is not said anywhere."
+change = "Done: the decisions are a crate of their own without dependencies."
+technique = "Aeneas on that crate."
+accept = "Official Lean accepts the proofs in CI, the translation is made again and compared there, and planted bugs in the crate each break a proof."
+priority = "P0"
+target = 5
+needs = ["[#226](https://github.com/dashed/bitmagnet/issues/226)"]
+[guarantee.only_in]
+'\bBecomes::' = ["bitmagnet-triage/src/lib.rs", "bitmagnet-dht-crawler/src/info_hash_triage.rs"]
+
+[[guarantee]]
 id = "stage-places"
 part = "DHT crawler"
 promise = "If a budget is set, the places of three stages stay within it, each stage has at least one, and no other split of it is faster for the proportions that the crawler assumes"

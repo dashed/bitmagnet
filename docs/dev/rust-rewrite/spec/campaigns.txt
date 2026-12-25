@@ -1321,6 +1321,16 @@ proof bitmagnet_stage_places.none_as_fast_costs_less                  Classical.
 proof bitmagnet_stage_places.places_has_an_answer_iff_there_is_one    Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_places.the_places_save_what_the_budget_allows   Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_places.the_places_stay_within_the_budget        Classical.choice, Quot.sound, propext
+proof bitmagnet_triage.a_batch_has_each_hash_once                           Classical.choice, Quot.sound, propext
+proof bitmagnet_triage.a_foreign_hash_refuses_the_answer                    Classical.choice, Quot.sound, propext
+proof bitmagnet_triage.a_hash_becomes_what_fits                             Classical.choice, Quot.sound, propext
+proof bitmagnet_triage.a_new_hash_goes_on                                   Classical.choice, Quot.sound, propext
+proof bitmagnet_triage.asked_about_those_without_a_row                      Classical.choice, Quot.sound, propext
+proof bitmagnet_triage.every_batch                                          Classical.choice, Quot.sound, propext
+proof bitmagnet_triage.exactly_one_end                                      Classical.choice, Quot.sound, propext
+proof bitmagnet_triage.only_counts_need_no_peer                             Classical.choice, Quot.sound, propext
+proof bitmagnet_triage.only_its_own_row_matters                             Classical.choice, Quot.sound, propext
+proof bitmagnet_triage.the_filter_is_asked_about_each                       Classical.choice, Quot.sound, propext
 
 [kani]
 
