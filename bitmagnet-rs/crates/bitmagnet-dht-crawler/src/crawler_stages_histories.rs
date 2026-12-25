@@ -329,7 +329,7 @@ impl Run {
             }
             Move::PassMinutes => {
                 let took = self.take("five_minutes_pass", &json!([]))?;
-                self.note(took, "peers that take too long");
+                self.seen.mark(took, "peers that take too long");
             }
             Move::Stop(trigger) => {
                 let questions = self.questions();
