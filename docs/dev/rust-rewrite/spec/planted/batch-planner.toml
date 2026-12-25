@@ -12,7 +12,7 @@ edits = [
   { old = "self.jobs.push(job_for(plan, &self.message)?);", new = "let _ = job_for(plan, &self.message)?;" },
 ]
 caught_by = [
-  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = "differs at wouldMake.jobs: fewer than in Lean" },
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", property = "batch_planner", message = "differs at wouldMake.jobs: fewer than in Lean" },
 ]
 
 [[bugs]]
@@ -22,7 +22,7 @@ edits = [
   { old = "self.jobs.push(job_for(plan, &self.message)?);", new = "self.jobs.insert(0, job_for(plan, &self.message)?);" },
 ]
 caught_by = [
-  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = "differs at wouldMake.jobs[0].payload.infoHashes" },
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", property = "batch_planner", message = "differs at wouldMake.jobs[0].payload.infoHashes" },
 ]
 
 [[bugs]]
@@ -34,7 +34,7 @@ self.jobs.push(job_for(plan, &self.message)?);
             self.jobs.push(job_for(plan, &self.message)?);''' },
 ]
 caught_by = [
-  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = "differs at wouldMake.jobs: more than in Lean" },
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", property = "batch_planner", message = "differs at wouldMake.jobs: more than in Lean" },
 ]
 
 [[bugs]]
@@ -46,7 +46,7 @@ edits = [
 ''', new = "" },
 ]
 caught_by = [
-  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = "differs at shouldQuery: true, and in Lean false" },
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", property = "batch_planner", message = "differs at shouldQuery: true, and in Lean false" },
 ]
 
 [[bugs]]
@@ -56,7 +56,7 @@ edits = [
   { old = "if !end.done {", new = "if false {" },
 ]
 caught_by = [
-  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = "differs at wouldMake.jobs: fewer than in Lean" },
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", property = "batch_planner", message = "differs at wouldMake.jobs: fewer than in Lean" },
 ]
 
 [[bugs]]
@@ -66,7 +66,7 @@ edits = [
   { old = "continuation.info_hash_greater_than = max_info_hash;", new = "" },
 ]
 caught_by = [
-  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = "differs at wouldMake.jobs[1].payload.infoHashGreaterThan: " },
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", property = "batch_planner", message = "differs at wouldMake.jobs[1].payload.infoHashGreaterThan: " },
 ]
 
 [[bugs]]
@@ -78,7 +78,7 @@ continuation.info_hash_greater_than = max_info_hash;
             continuation.orphans = false;''' },
 ]
 caught_by = [
-  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = "differs at wouldMake.jobs[0].payload.orphans: false, and in Lean true" },
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", property = "batch_planner", message = "differs at wouldMake.jobs[0].payload.orphans: false, and in Lean true" },
 ]
 
 [[bugs]]
@@ -88,7 +88,7 @@ edits = [
   { old = "done: end.done,", new = "done: !end.done," },
 ]
 caught_by = [
-  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = "differs at wouldMake.done: true, and in Lean false" },
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", property = "batch_planner", message = "differs at wouldMake.done: true, and in Lean false" },
 ]
 
 [[bugs]]
@@ -102,7 +102,7 @@ page_size: message.chunk_size,
                 chunk_size: message.batch_size,''' },
 ]
 caught_by = [
-  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = "differs at shouldQuery: " },
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", property = "batch_planner", message = "differs at shouldQuery: " },
 ]
 
 [[bugs]]
@@ -112,7 +112,7 @@ edits = [
   { old = "apis_disabled: message.apis_disabled(),", new = "apis_disabled: false," },
 ]
 caught_by = [
-  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = "differs at wouldMake.jobs[0].priority: 10, and in Lean 4" },
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", property = "batch_planner", message = "differs at wouldMake.jobs[0].priority: 10, and in Lean 4" },
 ]
 
 [[bugs]]
@@ -122,7 +122,7 @@ edits = [
   { old = "QueueJobOptions::default().with_priority(plan.priority()),", new = "QueueJobOptions::default()," },
 ]
 caught_by = [
-  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = "differs at wouldMake.jobs[0].priority: 0, and in Lean " },
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", property = "batch_planner", message = "differs at wouldMake.jobs[0].priority: 0, and in Lean " },
 ]
 
 [[bugs]]
@@ -132,7 +132,7 @@ edits = [
   { old = "classify_mode: batch.classify_mode,", new = "classify_mode: 0," },
 ]
 caught_by = [
-  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = "differs at wouldMake.jobs[0].payload.classifyMode: 0, and in Lean " },
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", property = "batch_planner", message = "differs at wouldMake.jobs[0].payload.classifyMode: 0, and in Lean " },
 ]
 
 [[bugs]]
@@ -142,7 +142,7 @@ edits = [
   { old = "classifier_flags: batch.classifier_flags.clone(),", new = "classifier_flags: None," },
 ]
 caught_by = [
-  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = "differs at wouldMake.jobs[0].payload.classifierFlags: null, and in Lean {" },
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", property = "batch_planner", message = "differs at wouldMake.jobs[0].payload.classifierFlags: null, and in Lean {" },
 ]
 
 [[bugs]]
@@ -152,7 +152,7 @@ edits = [
   { old = "plan.hashes().iter().copied();", new = "plan.hashes().iter().rev().copied();" },
 ]
 caught_by = [
-  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = "differs at wouldMake.jobs[0].payload.infoHashes[0]: " },
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", property = "batch_planner", message = "differs at wouldMake.jobs[0].payload.infoHashes[0]: " },
 ]
 
 [[bugs]]
@@ -162,7 +162,7 @@ edits = [
   { old = "after_exclusive: self.max_info_hash(),", new = "after_exclusive: self.message.info_hash_greater_than," },
 ]
 caught_by = [
-  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = "differs at selection.afterExclusive: " },
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", property = "batch_planner", message = "differs at selection.afterExclusive: " },
 ]
 
 [[bugs]]
@@ -172,7 +172,7 @@ edits = [
   { old = "limit: self.message.batch_size,", new = "limit: 0," },
 ]
 caught_by = [
-  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = "differs at selection.limit: 0, and in Lean " },
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", property = "batch_planner", message = "differs at selection.limit: 0, and in Lean " },
 ]
 
 [[bugs]]
@@ -186,7 +186,7 @@ edits = [
 ''' },
 ]
 caught_by = [
-  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = "differs at wouldMake.jobs[0].priority: 4, and in Lean 10" },
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", property = "batch_planner", message = "differs at wouldMake.jobs[0].priority: 4, and in Lean 10" },
 ]
 
 [[bugs]]
@@ -196,5 +196,5 @@ edits = [
   { old = "params.batch_size = 100;", new = "params.batch_size = 1000;" },
 ]
 caught_by = [
-  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = "differs at wouldMake.jobs[0].payload.batchSize: 1000, and in Lean 100" },
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", property = "batch_planner", message = "differs at wouldMake.jobs[0].payload.batchSize: 1000, and in Lean 100" },
 ]
