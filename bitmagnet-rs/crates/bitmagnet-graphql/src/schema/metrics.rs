@@ -237,18 +237,20 @@ fn push_queue_filters(query: &mut QueryBuilder<Postgres>, request: &QueueMetrics
     query.push(" WHERE (");
     let mut separator = "";
     if let Some(value) = request.start_time {
-        query.push("status::text != 'pending' OR created_at >= ");
+        query.push("(status::text != 'pending' OR created_at >= ");
         query.push_bind(value);
-        query.push(" AND status::text = 'pending' OR ran_at >= ");
+        query.push(") AND (status::text = 'pending' OR ran_at >= ");
         query.push_bind(value);
+        query.push(")");
         separator = " AND ";
     }
     if let Some(value) = request.end_time {
         query.push(separator);
-        query.push("status::text != 'pending' OR created_at <= ");
+        query.push("(status::text != 'pending' OR created_at <= ");
         query.push_bind(value);
-        query.push(" AND status::text = 'pending' OR ran_at <= ");
+        query.push(") AND (status::text = 'pending' OR ran_at <= ");
         query.push_bind(value);
+        query.push(")");
         separator = " AND ";
     }
     if let Some(values) = &request.queues {
