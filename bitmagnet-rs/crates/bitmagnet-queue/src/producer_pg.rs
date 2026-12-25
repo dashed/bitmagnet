@@ -418,11 +418,29 @@ pub async fn ensure_jobs_after_commit(
     transaction: &mut Transaction<'_, Postgres>,
     jobs: &[QueueJob],
 ) -> Result<(), QueuePgError> {
-    let statement = "SELECT public.ensure_process_torrent_jobs(\
-           $1::text[], $2::timestamptz[], $3::integer[], $4::integer[], $5::timestamptz\
-         )";
-    ensure(jobs, statement)?.execute(&mut **transaction).await?;
+    ensure_jobs_statement(jobs)?
+        .execute(&mut **transaction)
+        .await?;
     Ok(())
+}
+
+/// The one statement of [`ensure_jobs_after_commit`], for a transaction of another
+/// type, such as one with a time limit. All that is said there holds here too.
+///
+/// The jobs are due from the time of this call.
+///
+/// # Errors
+///
+/// An invalid job.
+pub fn ensure_jobs_statement(
+    jobs: &[QueueJob],
+) -> Result<Query<'_, Postgres, PgArguments>, QueuePgError> {
+    statement(
+        jobs,
+        "SELECT public.ensure_process_torrent_jobs(\
+           $1::text[], $2::timestamptz[], $3::integer[], $4::integer[], $5::timestamptz\
+         )",
+    )
 }
 
 /// The statement of [`ensure_jobs_after_commit`] for somebody who waits for the
@@ -461,7 +479,7 @@ pub fn ensure_jobs_due_now(
             "a job that is due now has no delay",
         ));
     }
-    ensure(
+    statement(
         jobs,
         "SELECT public.ensure_process_torrent_jobs(\
            $1::text[], $2::timestamptz[], $3::integer[], $4::integer[], $5::timestamptz, \
@@ -470,11 +488,10 @@ pub fn ensure_jobs_due_now(
     )
 }
 
-/// The statement with its arguments.
-fn ensure<'a>(
-    jobs: &'a [QueueJob],
-    statement: &'static str,
-) -> Result<Query<'a, Postgres, PgArguments>, QueuePgError> {
+fn statement<'q>(
+    jobs: &'q [QueueJob],
+    sql: &'static str,
+) -> Result<Query<'q, Postgres, PgArguments>, QueuePgError> {
     let now = Utc::now();
     // PostgreSQL counts microseconds, so no two of them are due at the same time.
     let order = (0..).map(|place| now + TimeDelta::microseconds(place));
@@ -494,7 +511,7 @@ fn ensure<'a>(
         priorities.push(job.priority);
         max_retries.push(values.max_retries);
     }
-    Ok(sqlx::query(statement)
+    Ok(sqlx::query(sql)
         .bind(payloads)
         .bind(run_afters)
         .bind(priorities)
