@@ -237,6 +237,11 @@ impl Pipe {
     }
 }
 
+/// Rust's driver writes `BEGIN`, and Go's writes `begin`. More statements can follow it.
+fn begins_with(sql: &[u8], words: &str) -> bool {
+    (sql.get(..words.len())).is_some_and(|start| start.eq_ignore_ascii_case(words.as_bytes()))
+}
+
 /// What the program has sent on one connection.
 #[derive(Default)]
 struct Session {
@@ -271,13 +276,15 @@ impl Session {
             b'S' if !self.in_transaction => {}
             b'Q' => {
                 let sql = text();
-                let undoes_all = sql.starts_with("ROLLBACK") && !sql.starts_with("ROLLBACK TO");
-                if sql.starts_with("BEGIN") || undoes_all {
-                    self.in_transaction = sql.starts_with("BEGIN");
+                let begins = begins_with(sql.as_bytes(), "BEGIN");
+                let undoes_all = begins_with(sql.as_bytes(), "ROLLBACK")
+                    && !begins_with(sql.as_bytes(), "ROLLBACK TO");
+                if begins || undoes_all {
+                    self.in_transaction = begins;
                     self.statements.clear();
                     return None;
                 }
-                if sql == "COMMIT" {
+                if sql.eq_ignore_ascii_case("COMMIT") {
                     self.in_transaction = false;
                 } else {
                     self.statements.push(sql);
@@ -337,7 +344,8 @@ async fn pass(
             } else {
                 None
             };
-            let begins = started && message.starts_with(b"Q") && message[5..].starts_with(b"BEGIN");
+            let begins =
+                started && message.starts_with(b"Q") && begins_with(&message[5..], "BEGIN");
             if let (true, Some(hold)) = (begins, &hold.begins) {
                 let (go, goes) = oneshot::channel();
                 let _ = hold.send(Begin(go));
