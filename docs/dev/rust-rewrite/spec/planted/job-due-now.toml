@@ -1,0 +1,42 @@
+# The Rust side of a job that is due now. planted-bugs.yml migrates the database before it plants anything, so
+# bugs in the function itself (migration 43) are not in this list.
+
+[programs.ensure_job]
+cargo = "-p bitmagnet-queue --test ensure_job"
+databases = { BITMAGNET_QUEUE_TEST_DATABASE_URL = "bitmagnet_queue_test" }
+
+[programs.model]
+spec = "job_due_now"
+databases = { BITMAGNET_QUEUE_TEST_DATABASE_URL = "bitmagnet_queue_test" }
+
+[[bugs]]
+name = "a user's call does not ask for a job that is due"
+file = "crates/bitmagnet-queue/src/producer_pg.rs"
+edits = [
+  { old = "due_now => true", new = "due_now => false" },
+]
+caught_by = [
+  { program = "ensure_job", test = "due_now::a_job_is_due_though_the_crawler_holds_one_that_waits", message = "left: [(1, Row { status: \"retry\", retries: 2, priority: 10, due_in: 6 })]" },
+  { program = "model", driver = "real_due_now", ends = "diverges", at = "looks" },
+]
+
+[[bugs]]
+name = "the crawler's call makes the job due"
+file = "crates/bitmagnet-queue/src/producer_pg.rs"
+edits = [
+  { old = "$4::integer[], $5::timestamptz\\\n", new = "$4::integer[], $5::timestamptz, true\\\n" },
+]
+caught_by = [
+  { program = "ensure_job", test = "due_now::the_crawler_leaves_a_job_as_it_is", message = "assertion `left == right` failed" },
+  { program = "model", driver = "real_due_now", ends = "diverges", at = "looks" },
+]
+
+[[bugs]]
+name = "a job that is due now may have a delay"
+file = "crates/bitmagnet-queue/src/producer_pg.rs"
+edits = [
+  { old = "jobs.iter().any(|job| !job.delay.is_zero())", new = "jobs.iter().any(|_| false)" },
+]
+caught_by = [
+  { program = "ensure_job", test = "due_now::a_delay_is_refused_before_the_first_statement", message = "Ok(())" },
+]
