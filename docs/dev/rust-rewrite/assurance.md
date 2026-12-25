@@ -237,13 +237,13 @@ The books of a stage count each hash and each result once, and what each of its 
 - **Programs:** `bitmagnet-dht-crawler-app`
 - **Choke points:** `\bLedger::new\(` only in `bitmagnet-dht-crawler/src/stage/books.rs`; `\bEntry \{` only in `bitmagnet-stage-ledger/src/lib.rs`
 - **Ways around it:** none known
-- **Now:** L1, L2, L3, L4. CI checks theorems about the translated code. For every limit and every history of calls: no call panics or overflows, each answers like the specification, and each number is how many hashes, results or places have that fate. So no more batches work than the limit. **They give no level 5 yet**, because nothing in CI shows that they refuse a bug.
+- **Now:** L1, L2, L3, L4. CI checks theorems about the translated code. For every limit and every history of calls: no call panics or overflows, each answers like the specification, and each number is how many hashes, results or places have that fate. So no more batches work than the limit. CI plants bugs in that code, and Lean refuses the proofs. **There is no level 5 yet**, because no test notices two of these bugs.
 - **Specification:** `docs/dev/rust-rewrite/spec/stage_ledger.spock`, `bitmagnet-proofs/StageLedger/Spec.lean`
 - **Evidence:** `model stage_ledger::*`, `inductive stage_ledger::*`, `driver stage_ledger::*`, `proof bitmagnet_stage_ledger.*`
-- **Refused:** L2: 17 in the same campaigns; L3: 1 in the same campaigns
-- **About the controls:** For the proofs, bugs planted in the Rust code by hand. CI plants none of them, so they give no level 5.
+- **Refused:** L2: 17 in the same campaigns; L3: 1 in the same campaigns; 14 bugs planted in the code by [`planted/stage-ledger.toml`](spec/planted/stage-ledger.toml), when somebody starts them
+- **About the controls:** CI plants bugs in the Rust code, translates it again, and Lean refuses the proofs. The drivers run against the same bugs and notice all but two: the items of a dropped batch in no counter, and books that are sure about a side effect that was dropped.
 - **Bounds:** Fewer than 2^64 calls. `Ledger::new` is not translated: it is one line that gives its `NonZeroU64` to `with_limit`. The translation by Charon and Aeneas is trusted.
-- **Missing:** For level 5, a list of planted bugs that CI translates and has the proofs refuse, and which theorem states which part of the promise. Inside `stage/books.rs`, whoever changes it has to keep the two together.
+- **Missing:** For level 5, a driver that notices these two bugs, and which theorem states which part of the promise. Inside `stage/books.rs`, whoever changes it has to keep the two together.
 - **Architecture:** None.
 - **Way to L5:** Aeneas translates the real code into Lean. The specification has each hash by itself, and the theorems say that the numbers of the code are the counts.
 - **Done when:** Official Lean accepts the proofs in CI, the translation is made again and compared there, and each planted bug in the Rust code breaks a proof.

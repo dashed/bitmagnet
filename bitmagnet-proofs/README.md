@@ -348,6 +348,10 @@ driver of `stage_ledger.spock` goes through `new`, with the limits 1 and 2. `cra
   reach either of them, and there `Held` keeps the two together.
 - The crawler's loop, which calls all this, is not translated. `crawler_stages.spock` drives it.
 
+The planted bugs are those of [`stage-ledger.toml`](../docs/dev/rust-rewrite/spec/planted/stage-ledger.toml), see
+[above](#planted-bugs). Its drivers don't notice two of them yet, which the proofs refuse: the items of a dropped batch
+are in no counter, and the books are sure about a side effect that was dropped.
+
 ## The places of the crawler's stages
 
 The crawler asks nodes for hashes, looks up peers, and fetches metadata. Each of these stages has a fixed number of
