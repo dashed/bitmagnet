@@ -24,6 +24,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `batch_queue.spock` | Does a `process_torrent_batch` job queue every torrent it selected, so that a job reads it after the request? | Yes, unless its insert fails three times in a row. See [below](#a-batch-that-meets-an-active-job) |
 | `job_due_now.spock` | If a user asks for a job, is one due after the commit, also if the crawler or a worker holds the one that waits for its next try? | Yes, with 2 users beside the crawler. In two statements, no. See [below](#a-job-that-is-due-now) |
 | `ensure_job.spock` | If a transaction changes a torrent and asks for a job, does a job read the change, also if one for the same torrents waits, runs or ends just then? | Yes, with 2 torrents, 2 transactions at a time and 3 in all. See [below](#a-job-for-a-change) |
+| `metadata_admission.spock` | A peer has sent metadata with the right hash. Is the torrent saved, left for another time, or is its hash blocked for good? | It is saved exactly if it keeps the rules, and blocked only if we don't want it. The crawler doesn't use this decision yet. See [below](#which-metadata-is-saved) |
 | `crawler_save.spock` | Are the torrents that the crawler takes saved with a job that reads them, whatever happens to the save, and does one that can't be saved cost no other? | Yes, with 2 crawlers and 2 torrents. See [below](#what-the-crawler-saves) |
 | `torrent_two_names.spock` | A torrent of versions 1 and 2 at once has two info hashes. Is it asked for again once we have it, and does it come back under one of them after somebody has deleted it under the other? | No, neither, since the crawler looks for both hashes. See [below](#a-torrent-with-two-info-hashes) |
 | `lost_replies.spock` | If a commit of a job fails, or its reply is lost, does each torrent end up written, deleted or named by a job? | Yes, with 3 torrents and up to 3 faults. See [below](#a-commit-whose-reply-is-lost) |
@@ -39,6 +40,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `index_follow.spock` | Does a search index have every change up to its follower's watermark, and catch up with a backlog of any size? | Yes, if no commit is later than the lag. See [below](#the-followers-of-the-search-indexes) |
 | `path_pages.spock` | Does a client that reads the path index page by page see each torrent once, although the index writes torrents again and merges its files in between? | Yes, as far as an offset can promise it. **Before #134 no.** See [below](#pages-of-the-path-index) |
 | `search_route.spock` | With an index that is behind, stalls or breaks, does each torrent search get one answer in time, and is an error never shown as "no results"? | Yes in Rust. An index that falls behind can still hide a new torrent until the next health check. See [below](#driving-the-real-torrent-search) |
+| `health.spock` | Does a server say `up` only if that was so a short time ago, and does it answer in time, whatever PostgreSQL and the other servers do? | Yes. **Before, neither.** See [below](#driving-the-real-health-check) |
 | `user_changes.spock` | A user deletes a torrent, tags it, has it classified again or purges the queue, while a worker is in the middle of its job. Is each answer true, and does a deleted torrent stay away? | Yes for the changes to come (#36). Today a purge waits for the worker. See [below](#what-a-user-changes) |
 | `parquet_publish.spock` | Is every Parquet file on disk before a name leads to it, and does the watermark only cover what is on disk? | Yes, since only one module names files. See [below](#the-files-of-the-parquet-store) |
 | `parquet_fold.spock` | Does a backlog of sealed segments shrink, although a fold that needs too much memory is killed? | Yes, since a fold takes only what fits. See [below](#the-files-of-the-parquet-store) |
@@ -192,6 +194,7 @@ in `late_because`. For the broken models in `campaigns.txt`, CI only shows which
 | What whole crawlers find and save | `internal/dhtcrawler`, `bitmagnet-dht-crawler-app` and all that they are made of | worlds of `bitmagnet-crawler-network` | `bitmagnet-dht-crawler-app/tests/whole_crawler/`, which starts both programs | `cargo test --test whole_crawler`, in the job `crawler-network` |
 | The books of one stage | `bitmagnet-stage-ledger` | `stage_ledger.spock` | `drive-stage-ledger.sh`, `bitmagnet-stage-ledger/src/drive.rs` | `campaigns.py models` and `drivers` |
 | How a torrent search picks its backend | `bitmagnet-service`, `bitmagnet-search-serve`, `bitmagnet-search-query` | `search_route.spock` | `drive-search.sh`, `bitmagnet-service/src/search_drive` | `campaigns.py drivers` |
+| What a server says about its health | `bitmagnet-service` | `health.spock` | `drive-health.sh`, `bitmagnet-service/src/health/drive.rs` | `campaigns.py drivers` |
 | What a user changes, beside a worker | the changes in `bitmagnet-graphql`, `bitmagnet-processor`, `bitmagnet-queue`, `bitmagnet-blocking` | `user_changes.spock` | `drive-changes.sh`, `bitmagnet-graphql/tests/changes_drive/` | `campaigns.py drivers`, and a step that looks for the evidence |
 | What a torrent search finds, over JSON and in Go | `bitmagnet-api`, `bitmagnet-service`, `bitmagnet-search-query`, `internal/gql` | `bitmagnet-api/tests/go_parity/` | `go_parity/main.rs`, which starts both servers | `cargo test --test go_parity` |
 | What the web app asks, and what it shows meanwhile | `webui-react/src/api` | `webui_question.spock` | `drive-webui-question.sh`, `webui-react/src/test/drive.tsx` | `campaigns.py drivers`, in the job `drive-webui` of `webui-react-client.yml` |
@@ -1320,6 +1323,29 @@ time into the watermark file: that costs a read and a commit per page. If deleti
 been pruned, or the watermark is lost, run the backfill into an empty directory. It also writes the
 watermark from which the server goes on.
 
+### Driving the real health check
+
+The `test` blocks in `health.spock` have Spock pick what happens, and the real health check answer:
+PostgreSQL or another server goes down, stalls or comes back; a check gets its reply; somebody asks how
+the server is; a second passes; the task that checks ends.
+
+Real are the check with its task, its HTTP client, and PostgreSQL. A relay stands between them and holds
+or cuts a statement. The two other servers are small HTTP servers that answer when Spock says so. The
+clock stands still but for the steps in which time passes. After each step the driver compares what the
+health check says, for how long, and who still waits.
+
+| Test | The task that checks | Must |
+| --- | --- | --- |
+| `the_real_health_check` | Can end | Agree at every step |
+| `the_real_health_check_without_an_end` | Goes on | Agree at every step |
+
+What the driver must catch is planted into the real code: [`planted/health.toml`](planted/health.toml).
+
+```sh
+export BITMAGNET_SEARCH_TEST_DATABASE_URL='postgres://postgres:postgres@localhost:5432/bitmagnet_search_follow_test?sslmode=disable'
+spock test docs/dev/rust-rewrite/spec/health.spock
+```
+
 ## Pages of the path index
 
 For page 3 the server asks the path index for the best three pages and shows the last. Many torrents
@@ -1767,6 +1793,34 @@ the histories are for the code around it, which reads the socket.
 ```sh
 spock test docs/dev/rust-rewrite/spec/metadata_exchange.spock     # needs no database
 ```
+
+## Which metadata is saved
+
+The hash says that metadata is the real one. It doesn't say that we want it, or that it can be saved. If we don't take
+it, no other peer has anything else to send, since the same bytes have the same hash. But it matters why:
+
+| Why                                                                                                                             | What becomes of the hash               |
+| ------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------- |
+| The peer or the connection failed                                                                                               | The next peer is asked                 |
+| Our parser can't read the metadata, or it is of a version that we don't know                                                    | The lookup ends. It may be found again |
+| We can read it, and it can't be saved: it has the hash of its other version, or more bytes or files than fit into their columns | The same. It is counted apart          |
+| We don't want it: the name has fewer than 8 bytes, the files have fewer than 1,024, or a text is no UTF-8 or has a zero byte    | It is blocked for good                 |
+
+So metadata that our parser can't read is asked for once, since every other peer has the same bytes, and a mistake in
+the parser loses no torrent for good. Only what Go blocks is blocked, and only if nothing else is wrong with it.
+
+`metadata_admission.spock` has one hash, metadata with any of these defects, and lookups with up to three peers that
+have the metadata or fail. The rules are that only what keeps all rules is saved, that nothing else is blocked than
+what we don't want, that nobody is asked for the same bytes again, that a failed peer isn't the end while others are
+left, and that each lookup is counted under what became of it. As long as the hash is found again and somebody has the
+metadata, a good torrent is saved at last, also if a later version of the parser has to mend a mistake first.
+
+Each `bug_` model breaks one of them, among them one that refuses everything, one that overlooks a name that is one
+byte too short, and one where one reason more blocks a hash.
+
+The decision is in a crate of its own, `bitmagnet-metadata-rules`, and
+[proven](../../../../bitmagnet-proofs/README.md#which-metadata-is-saved) for all facts. **The crawler doesn't use it
+yet,** so this says nothing about the crawler that runs. No driver takes these steps in the real code yet either.
 
 ## The loop that takes every datagram
 
@@ -2255,6 +2309,27 @@ Of the messages themselves, this much is proven, with any content in strings of 
   text.
 
 Messages with other keys or in another order are not proven yet.
+
+### The start and the stop of the crawler
+
+`course.rs` in `bitmagnet-dht-crawler`, for every history of what can happen, in any order and of any length:
+
+- It is ready if and only if all seven parts have started and nothing has ended it. It goes only forward: once it ends,
+  it is never ready again, and once it has ended, it stays so.
+- The first thing that ends it, from outside or inside, begins the stop. That starts the clock, ends the search and tells
+  the maintenance to end, once. Whatever comes later changes neither the reason nor the clock.
+- The first queue is closed exactly when the maintenance has ended, and the network is told to end exactly when all parts
+  have.
+- The stages are told to drop what they have only if the time is up, or if one of them has ended too early or badly. The
+  maintenance is dropped only if the time is up.
+- Whatever still runs has been told all that it needs to end. It is over exactly when everything has ended.
+
+A proof begins with any state that keeps an invariant. Two more say that the machine begins in such a state, and that
+each step leads to one. So nothing here has a bound.
+
+What this rests on: the supervisor says what has happened, and does what it is told. That is one loop in
+`pipeline_supervisor.rs`, and the driver of `crawler_stages.spock` and the tests there are about it. Time is not in the
+proofs. That a part ends once it was told to is a promise of its own, see `crawler-stop` in `assurance.md`.
 
 ### What the end of the maintenance says
 
