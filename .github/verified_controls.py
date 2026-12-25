@@ -412,7 +412,7 @@ def control_lists():
     skipped = [checks[0], check("with images", 10, "skipped")]
     again = [check("test", 12), checks[1]]
 
-    def missing(why="is not there", name="test"):
+    def missing(why="is not there, so look at why this job has uploaded none, and run it again", name="test"):
         return [("missing", f"rust.yml, {name}: the list of the tests that it has run {why}")]
 
     for what, checks, artifacts, expected in (
@@ -429,7 +429,8 @@ def control_lists():
             ("two lists of one attempt", checks, [*good, good[0]], (
                 {"docker-filesearch": both["docker-filesearch"]}, [], missing())),
             ("an old run", checks, [{**good[0], "expired": True}, good[1]], (
-                {"docker-filesearch": both["docker-filesearch"]}, [], missing("has expired")))):
+                {"docker-filesearch": both["docker-filesearch"]}, [], missing(
+                    "has expired, so all jobs of this run have to run again")))):
         if (found := verified.lists_of(checks, jobs, artifacts)) != expected:
             yield f"{what}: expected {expected}, found {found}"
 
@@ -439,7 +440,8 @@ def control_lists():
                 archive.writestr(f"{name}.txt", text)
         return packed.getvalue()
 
-    # With the real campaigns.py.
+    # With the real campaigns.py. In CI, git only knows the commit itself, and not the main line.
+    line, verified.line = verified.line, lambda: ["HEAD"]
     listed, ran = zipped(ignored="test a::x\ntest merge_memory::y\n"), zipped(a="test x ... ok\n")
     more = zipped(merge_memory="test y ... ok\n")
     for what, lists, left_out, expected in (
@@ -457,7 +459,7 @@ def control_lists():
     if verified.everywhere({"test": listed}, []) != [
             ("failed", "rust.yml: campaigns.py can't compare the lists of the tests")]:
         yield "campaigns.py has failed without a word, and that is not said"
-    verified.git = real
+    verified.git, verified.line = real, line
 
 
 def control_compare():
