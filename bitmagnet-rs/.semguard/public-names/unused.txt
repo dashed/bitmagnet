@@ -9,18 +9,6 @@ bitmagnet-bloom StableBloomGeometry::encoded_bytes
 bitmagnet-bloom StableBloomGeometry::hash_functions
 bitmagnet-bloom StableBloomGeometry::max_cell_value
 bitmagnet-bloom StableBloomGeometry::packed_bytes
-bitmagnet-classifier Classification::attach_content
-bitmagnet-classifier Classification::content_attached
-bitmagnet-classifier Classifier::run_with_action_entries
-bitmagnet-classifier ContentType::proto_i32
-bitmagnet-classifier Date::is_valid
-bitmagnet-classifier FlowError
-bitmagnet-classifier FlowError::is_delete
-bitmagnet-classifier FlowError::is_unmatched
-bitmagnet-classifier FlowError::runtime
-bitmagnet-classifier Source::load_core
-bitmagnet-classifier Source::load_core_with_tape_evidence
-bitmagnet-classifier external_source
 bitmagnet-commit-trace Image::apply
 bitmagnet-common Config
 bitmagnet-common LIVENESS_PATH
@@ -227,6 +215,7 @@ bitmagnet-graphql Version
 bitmagnet-graphql build_runtime_search_schema_with_tag_mutations
 bitmagnet-graphql build_search_schema
 bitmagnet-live-parity ORACLE_ENV
+bitmagnet-metadata-rules *  # 229
 bitmagnet-metainfo FileTree
 bitmagnet-metainfo FileTree::file
 bitmagnet-metainfo FileTree::properties_present
@@ -340,11 +329,6 @@ bitmagnet-search-serve paginate
 bitmagnet-search-serve poll_once_with_metrics
 bitmagnet-search-serve spawn_health_poller
 bitmagnet-search-serve torrent_matches
-bitmagnet-shadow Bind
-bitmagnet-shadow PgQuery
-bitmagnet-shadow SortField
-bitmagnet-shadow build
-bitmagnet-shadow resolved_sort
 bitmagnet-tape GoFormatter
 bitmagnet-tape OUTCOME_ERROR
 bitmagnet-tape Session::subject
