@@ -5,8 +5,9 @@
 //
 // A worker reads the torrents of its job, asks TMDB, and only then writes. It saves or deletes a
 // torrent only if nobody has written it since. The others go into a new job, and those that TMDB
-// failed or that are gone into another, both in the transaction that settles the old one. same_torrent.spock compares this with other ways to treat such a job, and has the
-// pair of Go and Rust. What a late flush deletes is in delete_jobs.spock.
+// failed or that are gone into another, both in the transaction that settles the old one.
+// same_torrent.spock compares this with other ways to treat such a job, and has the pair of Go and
+// Rust. What a late flush deletes is in delete_jobs.spock.
 //
 // The queue refuses a job if an identical one is active. If that one waits, it does the work. If a
 // worker has it, that worker may have read its torrents already. So whoever inserts a job then
