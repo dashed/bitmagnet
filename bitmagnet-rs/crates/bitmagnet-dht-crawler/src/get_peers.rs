@@ -314,7 +314,7 @@ impl DhtGetPeersWorkerCore {
         max_inflight: NonZeroUsize,
         stats: DhtGetPeersWorkerStatsHandle,
     ) -> Self {
-        stats.items.begin(max_inflight);
+        stats.items.begin(max_inflight, NonZeroUsize::MIN);
         Self {
             input,
             table,

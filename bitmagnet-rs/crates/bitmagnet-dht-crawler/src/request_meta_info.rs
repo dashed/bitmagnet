@@ -381,7 +381,7 @@ impl DhtRequestMetaInfoWorker {
         config: DhtRequestMetaInfoWorkerConfig,
     ) -> (Self, DhtRequestMetaInfoWorkerStatsHandle) {
         let stats = DhtRequestMetaInfoWorkerStatsHandle::default();
-        stats.items.begin(config.max_inflight);
+        stats.items.begin(config.max_inflight, NonZeroUsize::MIN);
         (
             Self {
                 input,

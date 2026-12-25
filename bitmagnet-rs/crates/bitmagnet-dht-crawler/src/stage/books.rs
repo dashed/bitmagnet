@@ -13,10 +13,10 @@ use std::ops::Deref;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
-use bitmagnet_stage_ledger::{Counts, Ending, Entry, Ledger};
+use bitmagnet_stage_ledger::{Counts, Ending, Entry, Ledger, Next};
 use tokio::time::Instant;
 
-use super::{as_usize, Reason, Stage, REASONS};
+use super::{as_usize, Reason, Stage};
 
 /// The places of a stage, each for one batch at work, and what they do.
 ///
@@ -71,54 +71,13 @@ impl<R> Default for Books<R> {
     }
 }
 
-/// Why the items that are worked are through. They add up to [`Counts::worked`].
-#[derive(Clone, Copy, Default)]
-struct Worked {
-    went_on: u64,
-    /// By the index of the [`Reason`].
-    left: [u64; REASONS],
-}
-
-#[derive(Clone, Copy)]
-enum Why {
-    WentOn,
-    /// They left, for the reason with this index.
-    Left(usize),
-}
-
-impl Worked {
-    fn count(&mut self, items: u64, why: Why) {
-        *match why {
-            Why::WentOn => &mut self.went_on,
-            Why::Left(reason) => &mut self.left[reason],
-        } += items;
-    }
-}
-
 /// The counts of a stage at one moment.
-pub(crate) struct ItemCounts<R> {
-    counts: Counts,
-    worked: Worked,
-    reasons: PhantomData<fn(R)>,
-}
+pub(crate) struct ItemCounts<R>(Counts, PhantomData<fn(R)>);
 
 impl<R: Reason> ItemCounts<R> {
     /// How many have left the crawler here for this reason.
     pub(crate) fn left(&self, reason: R) -> u64 {
-        self.worked.left[reason.index()]
-    }
-}
-
-#[cfg(test)]
-impl<R> ItemCounts<R> {
-    /// For how many something has gone to the next stage.
-    pub(crate) const fn went_on(&self) -> u64 {
-        self.worked.went_on
-    }
-
-    /// How many have left the crawler here for any reason.
-    pub(crate) fn all_left(&self) -> u64 {
-        self.worked.left.iter().sum()
+        self.0.left[reason.index()]
     }
 }
 
@@ -126,7 +85,7 @@ impl<R> Deref for ItemCounts<R> {
     type Target = Counts;
 
     fn deref(&self) -> &Counts {
-        &self.counts
+        &self.0
     }
 }
 
@@ -136,7 +95,6 @@ impl<R> Deref for ItemCounts<R> {
 /// what the ledger says of it, and that includes the batches that are dropped or panic.
 struct Timed {
     ledger: Ledger,
-    worked: Worked,
     /// The times are counted until here.
     until: Instant,
     work_time: Duration,
@@ -145,10 +103,9 @@ struct Timed {
 }
 
 impl Timed {
-    fn new(limit: NonZeroU64) -> Self {
+    fn new(ledger: Ledger) -> Self {
         Self {
-            ledger: Ledger::new(limit),
-            worked: Worked::default(),
+            ledger,
             until: Instant::now(),
             work_time: Duration::ZERO,
             held_back_time: Duration::ZERO,
@@ -199,11 +156,12 @@ impl DhtCrawlerStagePlaces {
 }
 
 impl<R> Books<R> {
-    /// For a stage that works on so many `at_once`. Without this it is one at a time.
-    /// This is for whoever makes the stage, once and before the stage runs.
-    pub(crate) fn begin(&self, at_once: NonZeroUsize) {
-        let limit = NonZeroU64::try_from(at_once).unwrap_or(NonZeroU64::MAX);
-        let is_new = self.0.set(Mutex::new(Timed::new(limit))).is_ok();
+    /// For a stage that works on so many batches `at_once`, of up to `size` items. This is for
+    /// whoever makes the stage, once and before the stage runs.
+    pub(crate) fn begin(&self, at_once: NonZeroUsize, size: NonZeroUsize) {
+        let number = |number| NonZeroU64::try_from(number).unwrap_or(NonZeroU64::MAX);
+        let ledger = Ledger::new(number(at_once), number(size));
+        let is_new = self.0.set(Mutex::new(Timed::new(ledger))).is_ok();
         assert!(
             is_new,
             "these books have begun, and may have batches at work"
@@ -216,33 +174,49 @@ impl<R> Books<R> {
     }
 
     pub(crate) fn counts(&self) -> ItemCounts<R> {
-        self.look(|timed| ItemCounts {
-            counts: timed.ledger.counts(),
-            worked: timed.worked,
-            reasons: PhantomData,
-        })
+        ItemCounts(self.look(|timed| timed.ledger.counts()), PhantomData)
     }
 
     pub(crate) fn places(&self) -> DhtCrawlerStagePlaces {
         self.look(Timed::places)
     }
 
-    /// Whoever only looks does not begin them.
-    fn look<T>(&self, look: impl FnOnce(&Timed) -> T) -> T {
+    /// Books that have not begun are empty, and have no place either.
+    fn look<T: Default>(&self, look: impl FnOnce(&Timed) -> T) -> T {
         if self.0.get().is_none() {
-            return look(&Timed::new(NonZeroU64::MIN));
+            return T::default();
         }
         look(&self.open())
     }
 
-    /// Whether one more batch may go to work.
-    pub(super) fn has_room(&self) -> bool {
-        self.open().ledger.has_room()
+    /// What the loop of the stage does next.
+    pub(super) fn next(&self) -> Next {
+        self.open().ledger.next()
     }
 
     /// An item comes out of the queue. `false`: the stage has ended, so drop it.
     pub(super) fn take(&self) -> bool {
         self.open().ledger.take()
+    }
+
+    /// The queue is closed and empty.
+    pub(super) fn nobody_sends(&self) {
+        self.open().ledger.nobody_sends();
+    }
+
+    /// The batch that fills up has waited long enough.
+    pub(super) fn is_due(&self) {
+        self.open().ledger.is_due();
+    }
+
+    pub(super) fn time_is_up(&self) {
+        self.open().ledger.time_is_up();
+    }
+
+    /// A task has been joined.
+    pub(super) fn task_ended(&self, has_panicked: bool) {
+        let had_one = self.open().ledger.task_ended(has_panicked);
+        debug_assert!(had_one, "the batches of all tasks are still at work");
     }
 
     /// The stage ends.
@@ -252,7 +226,10 @@ impl<R> Books<R> {
 
     /// The only way to the ledger. So no step is taken before the time until then is counted.
     fn open(&self) -> MutexGuard<'_, Timed> {
-        let timed = (self.0).get_or_init(|| Mutex::new(Timed::new(NonZeroU64::MIN)));
+        let timed = self
+            .0
+            .get()
+            .expect("whoever makes a stage begins its books");
         // Nothing can panic in between, so the books are right whatever the lock says.
         let mut timed = timed.lock().unwrap_or_else(PoisonError::into_inner);
         timed.count_until(Instant::now());
@@ -316,7 +293,9 @@ impl<S: Stage> Held<S> {
 
     /// So many of the items leave the crawler here and now, for this reason.
     pub(crate) fn leave(&mut self, items: usize, reason: S::Reason) {
-        self.is_through(items, Why::Left(reason.index()));
+        let reason = reason.index();
+        let was_there = self.step(|ledger, entry| ledger.leave(entry, items as u64, reason));
+        debug_assert_eq!(was_there, Some(true), "it has fewer than {items} items");
     }
 
     /// The same for all that are still at work. So a stop does not drop them while the
@@ -328,21 +307,9 @@ impl<S: Stage> Held<S> {
 
     /// The work on one of the items is through, and this goes to the next stage for it.
     pub(crate) fn goes_on(&mut self, result: S::Found) {
-        self.is_through(1, Why::WentOn);
+        let was_there = self.step(Ledger::pass);
+        debug_assert_eq!(was_there, Some(true), "it has no item left");
         self.found(result);
-    }
-
-    fn is_through(&mut self, items: usize, why: Why) {
-        let Some(entry) = &mut self.entry else {
-            return;
-        };
-        let mut books = self.books.open();
-        let was_there = books.ledger.done(entry, items as u64);
-        if was_there {
-            books.worked.count(items as u64, why);
-        }
-        drop(books);
-        debug_assert!(was_there, "it has fewer than {items} items");
     }
 
     /// Waits for a limit of the crawler. The place is held back as long as this lives, so
@@ -391,36 +358,27 @@ impl<S: Stage> Held<S> {
 
     /// Takes it out of the stage. Its place is free then.
     pub(super) fn end(&mut self, rest: Rest<S::Reason>) {
-        match rest {
-            Rest::Leave(reason) => {
-                self.back_into_the_books(Ending::Worked, Some(Why::Left(reason.index())));
-            }
-            Rest::GoOn(Found(())) => {
-                self.back_into_the_books(Ending::Worked, Some(Why::WentOn));
-            }
-            Rest::GivenUp => self.back_into_the_books(Ending::GaveUp, None),
-        }
+        self.back_into_the_books(match rest {
+            Rest::Leave(reason) => Ending::Left(reason.index()),
+            Rest::GoOn(Found(())) => Ending::WentOn,
+            Rest::GivenUp => Ending::GaveUp,
+        });
     }
 
-    fn back_into_the_books(&mut self, how: Ending, why: Option<Why>) {
+    fn back_into_the_books(&mut self, how: Ending) {
         if let Some(entry) = self.entry.take() {
-            let mut books = self.books.open();
-            if let Some(why) = why {
-                books.worked.count(entry.items(), why);
-            }
-            books.ledger.end(entry, how);
+            self.books.open().ledger.end(entry, how);
         }
     }
 }
 
 impl<S: Stage> Drop for Held<S> {
     fn drop(&mut self) {
-        let how = if std::thread::panicking() {
+        self.back_into_the_books(if std::thread::panicking() {
             Ending::Panicked
         } else {
             Ending::Dropped
-        };
-        self.back_into_the_books(how, None);
+        });
     }
 }
 
@@ -433,9 +391,9 @@ mod tests {
     fn whoever_looks_at_books_does_not_begin_them() {
         let books = Books::<Reason>::default();
         assert_eq!(books.counts().taken, 0);
-        assert_eq!(books.places().free, 1, "without a word it is one at a time");
+        assert_eq!(books.places().all(), 0);
         let two = NonZeroUsize::new(2).unwrap();
-        books.begin(two);
+        books.begin(two, NonZeroUsize::MIN);
         assert_eq!(books.at_once(), two);
     }
 
@@ -444,8 +402,9 @@ mod tests {
     #[should_panic = "these books have begun"]
     fn books_that_have_begun_keep_their_ledger() {
         let books = Books::default();
+        books.begin(NonZeroUsize::MIN, NonZeroUsize::MIN);
         assert!(books.take());
         let _held = Held::<Scripted>::start(&books).unwrap();
-        books.begin(NonZeroUsize::MIN);
+        books.begin(NonZeroUsize::MIN, NonZeroUsize::MIN);
     }
 }

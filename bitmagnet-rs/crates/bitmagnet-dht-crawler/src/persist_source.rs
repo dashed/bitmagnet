@@ -252,6 +252,7 @@ impl DhtPersistSourceWorker {
         config: DhtPersistSourceWorkerConfig,
     ) -> (Self, DhtPersistSourceWorkerStatsHandle) {
         let stats = DhtPersistSourceWorkerStatsHandle::default();
+        stats.items.begin(NonZeroUsize::MIN, config.batch_limit);
         (
             Self {
                 input,
@@ -273,7 +274,6 @@ impl DhtPersistSourceWorker {
             writes: Arc::clone(&self.stats.writes),
         };
         let batches = Batches {
-            size: self.config.batch_limit,
             within: self.config.batch_interval,
         };
         let books = &self.stats.items;

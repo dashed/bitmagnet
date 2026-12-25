@@ -23,6 +23,8 @@
 //! - **A panic** in a task closes the queue and drops the other tasks as if the
 //!   time were up. Then it goes on in the caller. The supervisor sees that and
 //!   tells the other stages that the time is up.
+//! - **What comes next** is up to the books too ([`bitmagnet_stage_ledger::Ledger::next`]).
+//!   [`run`] tells them what has happened, does what they say, and decides nothing by itself.
 //! - **The counts.** Every item and every result is counted once, whichever way it
 //!   leaves, also if the future of [`run`] is dropped. The sums are the business of
 //!   [`Books`], and the rules behind them of `bitmagnet-stage-ledger`. This file only
@@ -44,7 +46,8 @@ use std::time::Duration;
 use bitmagnet_dht::{
     DhtGetPeersReceiver, DhtInfoHashTriageReceiver, DhtInfoHashTriageRequest, DhtScrapeReceiver,
 };
-use bitmagnet_stage_ledger::HandedOn;
+use bitmagnet_stage_ledger::{Ended as HowItEnded, HandedOn, Next};
+use futures::FutureExt as _;
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::{sleep_until, Instant};
@@ -58,12 +61,9 @@ mod books;
 pub use books::DhtCrawlerStagePlaces;
 pub(crate) use books::{Books, Found, Held, Rest};
 
-/// How many reasons the books have room for.
-pub(crate) const REASONS: usize = 8;
-
 /// Why an item can leave the crawler in a stage. [`reasons`] makes the enum for it.
 pub(crate) trait Reason: Copy + Send + 'static {
-    /// Less than [`REASONS`].
+    /// Less than [`bitmagnet_stage_ledger::REASONS`].
     fn index(self) -> usize;
 }
 
@@ -77,7 +77,7 @@ macro_rules! reasons {
 
         impl $crate::stage::Reason for $name {
             fn index(self) -> usize {
-                const _: () = assert!([$($name::$reason),+].len() <= $crate::stage::REASONS);
+                const _: () = assert!([$($name::$reason),+].len() <= bitmagnet_stage_ledger::REASONS);
                 self as usize
             }
         }
@@ -115,7 +115,8 @@ pub(crate) trait Stage: Sized + Send + Sync + 'static {
 pub(crate) trait Takes<T> {
     type Input;
 
-    fn batches(self) -> Batches;
+    /// How long the first item of a batch waits for others.
+    fn within(&self) -> Duration;
     fn input(batch: Batch<T>) -> Self::Input;
 }
 
@@ -125,31 +126,29 @@ pub(crate) struct Singles;
 impl<T> Takes<T> for Singles {
     type Input = T;
 
-    fn batches(self) -> Batches {
-        Batches {
-            size: NonZeroUsize::MIN,
-            within: Duration::ZERO,
-        }
+    fn within(&self) -> Duration {
+        Duration::ZERO
     }
 
     fn input(batch: Batch<T>) -> T {
-        let mut items = batch.0.into_iter();
-        items.next().expect("a batch is not empty")
+        let one = <[T; 1]>::try_from(batch.0);
+        let [item] = one.unwrap_or_else(|items| panic!("{} items, and not one", items.len()));
+        item
     }
 }
 
-/// In batches of up to `size` items. The first one waits no longer than `within`.
+/// In batches. The first item of one waits no longer than `within`. How many a batch has at
+/// most is in the books.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Batches {
-    pub(crate) size: NonZeroUsize,
     pub(crate) within: Duration,
 }
 
 impl<T> Takes<T> for Batches {
     type Input = Batch<T>;
 
-    fn batches(self) -> Self {
-        self
+    fn within(&self) -> Duration {
+        self.within
     }
 
     fn input(batch: Batch<T>) -> Batch<T> {
@@ -157,7 +156,7 @@ impl<T> Takes<T> for Batches {
     }
 }
 
-/// Items that go to work together. It is never empty: only [`Intake::fill`] makes one.
+/// Items that go to work together. It is never empty: only [`Intake::start`] makes one.
 pub(crate) struct Batch<T>(Vec<T>);
 
 impl<T> Deref for Batch<T> {
@@ -268,7 +267,8 @@ pub(crate) fn as_usize(count: u64) -> usize {
 }
 
 /// Runs a stage until its queue closes or `time_is_up` resolves, as the module's
-/// documentation says. How much it works on at once is up to its `books`.
+/// documentation says. How much it works on at once, and what it does next, is up to its
+/// `books`.
 pub(crate) async fn run<S, Q, T>(
     stage: S,
     queue: &mut Q,
@@ -282,30 +282,43 @@ where
     T: Takes<Q::Item, Input = S::Input>,
 {
     let stage = Arc::new(stage);
-    let mut time_is_up = pin!(time_is_up);
-    let mut intake = Intake::new(queue, takes.batches(), books);
+    // The tasks are still waited for after it, so it is asked again then.
+    let mut time_is_up = pin!(time_is_up.fuse());
+    let mut intake = Intake::new(queue, takes.within(), books);
     let mut tasks = JoinSet::new();
-    while intake.is_open() || !tasks.is_empty() {
-        tokio::select! {
-            biased;
-            () = &mut time_is_up => {
-                intake.finish(tasks, None).await;
-                return Ended::TimeIsUp;
+    let mut first_panic = None;
+    loop {
+        match books.next() {
+            Next::Start => {
+                let (batch, held) = intake.start();
+                tasks.spawn(see_through(Arc::clone(&stage), T::input(batch), held));
             }
-            Some(ended) = tasks.join_next() => {
-                if let Err(error) = ended {
-                    intake.finish(tasks, Some(error)).await;
-                    unreachable!("a panic goes on");
-                }
+            Next::Close => {
+                intake.close();
+                tasks.abort_all();
             }
-            work = intake.fill(), if intake.is_open() && intake.has_room() => {
-                if let Some((batch, held)) = work {
-                    tasks.spawn(see_through(Arc::clone(&stage), T::input(batch), held));
+            Next::Wait(wait) => tokio::select! {
+                biased;
+                () = &mut time_is_up => books.time_is_up(),
+                Some(ended) = tasks.join_next(), if wait.is_for_a_task() => {
+                    let panic = ended.err().filter(JoinError::is_panic);
+                    books.task_ended(panic.is_some());
+                    first_panic = first_panic.or(panic);
                 }
+                () = sleep_until(intake.due), if wait.is_until_due() => books.is_due(),
+                item = intake.queue.recv(), if wait.is_for_an_item() => match item {
+                    Some(item) => intake.take(item),
+                    None => books.nobody_sends(),
+                },
+            },
+            Next::End(HowItEnded::Done) => return Ended::Done,
+            Next::End(HowItEnded::TimeIsUp) => return Ended::TimeIsUp,
+            Next::End(HowItEnded::Panicked) => {
+                let panic = first_panic.expect("the books were told of a panic");
+                resume_unwind(panic.into_panic());
             }
         }
     }
-    Ended::Done
 }
 
 /// One input, until its last result is handed on.
@@ -319,104 +332,48 @@ async fn see_through<S: Stage>(stage: Arc<S>, input: S::Input, mut held: Held<S>
 /// nobody can send any more, and what is left is counted.
 struct Intake<'a, Q: Queue, R> {
     queue: &'a mut Q,
-    takes: Batches,
+    within: Duration,
     books: &'a Books<R>,
     batch: Vec<Q::Item>,
     /// When the batch goes to work, even if it is not full.
     due: Instant,
-    is_open: bool,
 }
 
 impl<'a, Q: Queue, R> Intake<'a, Q, R> {
-    fn new(queue: &'a mut Q, takes: Batches, books: &'a Books<R>) -> Self {
+    fn new(queue: &'a mut Q, within: Duration, books: &'a Books<R>) -> Self {
         Self {
             queue,
-            takes,
+            within,
             books,
             batch: Vec::new(),
             due: Instant::now(),
-            is_open: true,
         }
-    }
-
-    /// Whether anybody can still send, as far as one can tell.
-    const fn is_open(&self) -> bool {
-        self.is_open
-    }
-
-    /// Whether one more batch may go to work.
-    fn has_room(&self) -> bool {
-        self.books.has_room()
-    }
-
-    /// Takes one more item, or waits until the batch is due. Gives the batch when it
-    /// is ready to go to work. So a caller can look at its stop before each item. It
-    /// loses nothing if it is dropped before it ends.
-    ///
-    /// The caller first makes sure that there is room for one more batch.
-    async fn fill<S>(&mut self) -> Option<(Batch<Q::Item>, Held<S>)>
-    where
-        S: Stage<Reason = R>,
-    {
-        if !self.is_open {
-            return None;
-        }
-        tokio::select! {
-            biased;
-            () = sleep_until(self.due), if !self.batch.is_empty() => {}
-            item = self.queue.recv() => match item {
-                Some(item) => {
-                    if self.batch.is_empty() {
-                        self.due = Instant::now() + self.takes.within;
-                    }
-                    self.take(item);
-                    if self.batch.len() < self.takes.size.get() {
-                        return None;
-                    }
-                }
-                None => self.is_open = false,
-            }
-        }
-        if self.batch.is_empty() {
-            return None;
-        }
-        let held = Held::start(self.books)?;
-        Some((Batch(std::mem::take(&mut self.batch)), held))
     }
 
     /// The one way from the queue into a batch. Once the stage has ended, it only
     /// counts the item and drops it.
     fn take(&mut self, item: Q::Item) {
         if self.books.take() {
+            if self.batch.is_empty() {
+                self.due = Instant::now() + self.within;
+            }
             self.batch.push(item);
         }
+    }
+
+    /// The batch goes to work. This is for [`Next::Start`] only.
+    fn start<S>(&mut self) -> (Batch<Q::Item>, Held<S>)
+    where
+        S: Stage<Reason = R>,
+    {
+        let held = Held::start(self.books).expect("the books said so");
+        (Batch(std::mem::take(&mut self.batch)), held)
     }
 
     fn close(&mut self) {
         self.queue.close();
         self.books.close();
-    }
-
-    /// Ends the stage at once: empties the queue, drops the tasks, and waits until
-    /// they are gone. A panic goes on, the first one if there are several.
-    async fn finish(mut self, mut tasks: JoinSet<()>, mut panic: Option<JoinError>) {
-        self.close();
-        tasks.abort_all();
-        // This also waits for a sender that has its place in the queue already.
-        while let Some(item) = self.queue.recv().await {
-            self.take(item);
-        }
-        while let Some(ended) = tasks.join_next().await {
-            match ended {
-                Err(error) if error.is_panic() => {
-                    panic.get_or_insert(error);
-                }
-                _ => {}
-            }
-        }
-        if let Some(error) = panic {
-            resume_unwind(error.into_panic());
-        }
+        self.batch.clear();
     }
 }
 
@@ -571,22 +528,21 @@ mod tests {
         /// Gives it as many items as it can take. The queues have room for ten items
         /// and one result.
         async fn start(at_once: usize, items: &[Item]) -> Self {
-            Self::start_with(Scripted, Singles, at_once, items).await
+            Self::start_with(Scripted, Singles, (at_once, 1), items).await
         }
 
         /// One batch after the other, of up to three, or of what comes within a second.
         async fn start_in_batches(items: &[Item]) -> Self {
             let batches = Batches {
-                size: NonZeroUsize::new(3).unwrap(),
                 within: Duration::from_secs(1),
             };
-            Self::start_with(|next| InBatches(Scripted(next)), batches, 1, items).await
+            Self::start_with(|next| InBatches(Scripted(next)), batches, (1, 3), items).await
         }
 
         async fn start_with<S, T>(
             stage: impl FnOnce(mpsc::Sender<()>) -> S,
             takes: T,
-            at_once: usize,
+            (at_once, size): (usize, usize),
             items: &[Item],
         ) -> Self
         where
@@ -597,7 +553,8 @@ mod tests {
             let (next, output) = mpsc::channel(1);
             let (time_is_up, ends) = oneshot::channel();
             let books = Books::default();
-            books.begin(NonZeroUsize::new(at_once).unwrap());
+            let number = |number| NonZeroUsize::new(number).unwrap();
+            books.begin(number(at_once), number(size));
             for item in items {
                 input.try_send(*item).unwrap();
             }
@@ -859,6 +816,7 @@ mod tests {
     #[should_panic(expected = "it has fewer than 2 items")]
     fn a_debug_build_stops_a_stage_that_is_done_with_more_than_it_has() {
         let books = Books::default();
+        books.begin(NonZeroUsize::MIN, NonZeroUsize::MIN);
         assert!(books.take());
         let mut held = Held::<Scripted>::start(&books).unwrap();
         held.leave(2, Why::NothingToDo);

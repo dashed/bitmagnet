@@ -308,6 +308,7 @@ impl DhtInfoHashTriageWorker {
         config: DhtInfoHashTriageConfig,
     ) -> (Self, DhtInfoHashTriageStatsHandle) {
         let stats = DhtInfoHashTriageStatsHandle::default();
+        stats.items.begin(NonZeroUsize::MIN, config.batch_limit);
         (
             Self {
                 input,
@@ -339,7 +340,6 @@ impl DhtInfoHashTriageWorker {
             items,
         } = self;
         let batches = Batches {
-            size: triage.config.batch_limit,
             within: triage.config.batch_interval,
         };
         let ended = stage::run(triage, &mut input, batches, &items, shutdown).await;

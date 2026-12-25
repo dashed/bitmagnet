@@ -297,7 +297,7 @@ impl DhtScrapeWorkerCore {
         max_inflight: NonZeroUsize,
         stats: DhtScrapeWorkerStatsHandle,
     ) -> Self {
-        stats.items.begin(max_inflight);
+        stats.items.begin(max_inflight, NonZeroUsize::MIN);
         Self {
             input,
             table,

@@ -282,6 +282,7 @@ impl DhtPersistTorrentWorker {
         config: DhtPersistTorrentWorkerConfig,
     ) -> (Self, DhtPersistTorrentWorkerStatsHandle) {
         let stats = DhtPersistTorrentWorkerStatsHandle::default();
+        stats.items.begin(NonZeroUsize::MIN, config.batch_limit);
         let stage = SaveTorrentStage {
             scrape,
             lookup,
@@ -308,7 +309,6 @@ impl DhtPersistTorrentWorker {
         F: Future<Output = ()>,
     {
         let batches = Batches {
-            size: self.config.batch_limit,
             within: self.config.batch_interval,
         };
         let books = &self.stats.items;
