@@ -93,7 +93,7 @@ fn an_answer_with_only_an_id_comes_out() {
 #[kani::proof]
 #[kani::unwind(24)]
 fn an_answer_with_nodes_comes_out() {
-    let accepted = an_answer_comes_out::<64>(|datagram, response| {
+    let accepted = an_answer_comes_out::<96>(|datagram, response| {
         datagram.write(b"5:nodes");
         response.nodes = Some(write_nodes(datagram, 26, 1));
     });
@@ -140,7 +140,9 @@ fn an_answer_with_peers_comes_out() {
 #[kani::stub(std::str::from_utf8, super::proofs::ascii_is_text)]
 fn an_answer_with_samples_comes_out() {
     let accepted = an_answer_comes_out::<160>(|datagram, response| {
-        datagram.write(b"8:intervali300e3:numi1234e7:samples");
+        datagram.write(b"8:intervali300e");
+        datagram.write(b"3:numi1234e");
+        datagram.write(b"7:samples");
         response.interval = Some(300);
         response.num = Some(1234);
         let place = datagram.write_any(40);
