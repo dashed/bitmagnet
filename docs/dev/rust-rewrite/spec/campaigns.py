@@ -74,6 +74,8 @@ REAL_TIME = {
     "drive-torznab-feed.sh": "a query has 3 s, and 8 s to end after that",
     "drive-two-rust-workers.sh": "a job has 1.5 s, and a lock 10 s",
 }
+# This many of them at once, of those that keep a processor busy. Those that wait don't count, as they take
+# little from the others.
 REAL_TIME_AT_ONCE = 3
 
 # How a driver spends its time, which its line says before the end: it keeps a processor busy, or it mostly
