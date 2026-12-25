@@ -1,0 +1,89 @@
+# The places of the crawler's three stages: what the split is called with, and who gets the answer. The bugs in the
+# split itself are in bitmagnet-proofs/README.md, because the proofs have to stop there too.
+
+[programs.crawler]
+cargo = "-p bitmagnet-dht-crawler --lib"
+
+[programs.dht]
+cargo = "-p bitmagnet-dht --lib"
+
+[[bugs]]
+name = "the first two stages swap their parts"
+file = "crates/bitmagnet-dht-crawler/src/stage_places.rs"
+edits = [
+  { old = "let [sample_infohashes, get_peers, request_meta_info] =", new = "let [get_peers, sample_infohashes, request_meta_info] =" },
+]
+caught_by = [
+  { program = "crawler", test = "stage_places::tests::without_a_budget_each_stage_gets_what_go_gives_it", message = "scaling factor 1 left: Some([20, 10, 40]) right: Some([10, 20, 40])" },
+]
+
+[[bugs]]
+name = "all three stages are held for equally long"
+file = "crates/bitmagnet-dht-crawler/src/stage_places.rs"
+edits = [
+  { old = "Stage { cost: 1, held: 2 },", new = "Stage { cost: 1, held: 1 }," },
+  { old = "Stage { cost: 1, held: 4 },", new = "Stage { cost: 1, held: 1 }," },
+]
+caught_by = [
+  { program = "crawler", test = "stage_places::tests::without_a_budget_each_stage_gets_what_go_gives_it", message = "scaling factor 1 left: Some([24, 24, 24]) right: Some([10, 20, 40])" },
+]
+
+[[bugs]]
+name = "without a budget it is the sum of Go's numbers, and the split rounds one place away"
+file = "crates/bitmagnet-dht-crawler/src/stage_places.rs"
+edits = [
+  { old = ".checked_add(2)?", new = ".checked_add(0)?" },
+]
+caught_by = [
+  { program = "crawler", test = "stage_places::tests::without_a_budget_each_stage_gets_what_go_gives_it", message = "scaling factor 1 left: Some([10, 20, 39]) right: Some([10, 20, 40])" },
+]
+
+[[bugs]]
+name = "a budget and a number for a stage are both accepted"
+file = "crates/bitmagnet-dht-crawler/src/app_config.rs"
+edits = [
+  { old = "let set_too = by_hand.iter().find(|(_, places)| places.is_some());", new = "let set_too = by_hand.iter().find(|_| false);" },
+]
+caught_by = [
+  { program = "crawler", test = "app_config::tests::a_budget_and_a_number_for_a_stage_exclude_each_other", message = "DHT_CRAWLER_SAMPLE_INFOHASHES_PLACES: DhtCrawlerAppProjection" },
+]
+
+[[bugs]]
+name = "the budget that somebody sets is not used"
+file = "crates/bitmagnet-dht-crawler/src/app_config.rs"
+edits = [
+  { old = "match (self.places, set_too) {", new = "match (None::<u64>, set_too) {" },
+]
+caught_by = [
+  { program = "crawler", test = "app_config::tests::a_budget_replaces_the_places_of_three_stages_and_nothing_else", message = "--dht-crawler-places 1000 left: ([100, 200, 400]" },
+]
+
+[[bugs]]
+name = "a number that somebody sets for the first stage is not used"
+file = "crates/bitmagnet-dht-crawler/src/stage_places.rs"
+edits = [
+  { old = "sample_infohashes.unwrap_or(go.sample_infohashes)", new = "sample_infohashes.and(None).unwrap_or(go.sample_infohashes)" },
+]
+caught_by = [
+  { program = "crawler", test = "app_config::tests::a_budget_replaces_the_places_of_three_stages_and_nothing_else", message = "--dht-crawler-sample-infohashes-places 7 left: ([100, 200, 400]" },
+]
+
+[[bugs]]
+name = "the lookup of peers still follows the scaling factor"
+file = "crates/bitmagnet-dht-crawler/src/app_config.rs"
+edits = [
+  { old = "worker_max_inflight: places.get_peers,", new = "worker_max_inflight: twenty_scaling," },
+]
+caught_by = [
+  { program = "crawler", test = "app_config::tests::a_budget_replaces_the_places_of_three_stages_and_nothing_else", message = "--dht-crawler-places 1000 left: ([143, 200, 570]" },
+]
+
+[[bugs]]
+name = "the first stage has as many places as its queue"
+file = "crates/bitmagnet-dht/src/dht_crawler_maintenance_supervisor.rs"
+edits = [
+  { old = "max_inflight: lane_config.sample_infohashes_places,", new = "max_inflight: lane_config.sample_infohashes_capacity," },
+]
+caught_by = [
+  { program = "dht", test = "dht_crawler_maintenance_supervisor::tests::default_and_custom_lane_capacities_reach_actual_owned_components", message = "left: 30 right: 40" },
+]

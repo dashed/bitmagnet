@@ -1,0 +1,7 @@
+% Only two owners have a filter: the store of blocked hashes, and the crawler's own of seen ones.
+%
+% The filter in the database is changed under a lock. A copy that is written back would lose what others added.
+door("bitmagnet_bloom::StableBloomFilter", "crates/bitmagnet-blocking/src/lib.rs").
+door("bitmagnet_bloom::StableBloomFilter", "crates/bitmagnet-blocking/src/pg.rs").
+door("bitmagnet_bloom::StableBloomFilter", "crates/bitmagnet-dht/src/dht_info_hash_deduper.rs").
+names(From, To, File, Line), door(To, _), !door(To, File), !at_home(To, File)
