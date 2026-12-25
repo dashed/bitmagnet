@@ -167,6 +167,18 @@ def from_spock_test(text):
         yield name, ended, f"{details}, {report['seconds']:.0f} s"
 
 
+def left_at(detail):
+    """The action at which a driver left its model, from the `detail` that `spock test` gives of one that
+    should fit. Nothing if it failed in another way, or before its first step."""
+    if refused := re.match(r"driver refused `([\w:]+)`", detail):
+        return refused[1]
+    line = re.match(r"error: .* line (\d+) of ", detail)
+    if not line or line[1] == "1":
+        return None
+    step = re.search(rf'^ *{line[1]} \| {{"action":"([\w:]+)"', detail, re.M)
+    return step and step[1]
+
+
 def from_ephyra(text):
     for report in map(json.loads, text.splitlines()):
         details = f"seed {report['seed']}"

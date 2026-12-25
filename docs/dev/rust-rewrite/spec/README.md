@@ -35,6 +35,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `parquet_fold.spock` | Does a backlog of sealed segments shrink, although a fold that needs too much memory is killed? | Yes, since a fold takes only what fits. See [below](#the-files-of-the-parquet-store) |
 | `torznab_feed.spock` | Is each page of the Torznab feed right or an error, and does a client that reads page by page see each torrent once? | Yes, as far as an offset can promise it. See [below](#the-torznab-feed) |
 | `dht_loop.spock` | Does the loop that takes every datagram of the DHT go on whatever a peer does, and end if its socket is gone? | Yes. See [below](#the-loop-that-takes-every-datagram) |
+| `dht_transactions.spock` | Does each query to another node end once, with that node's answer or error or because its time is up? | Yes, with one known limit. See [below](#the-open-queries-of-the-dht) |
 | `maintenance_stop.spock` | Does the crawler's maintenance tell a stop from a child that ended by itself, whoever hears the stop first? | Yes. See [below](#the-end-of-the-crawlers-maintenance) |
 | `crawler_stages.spock` | Does each hash get through the stages of the crawler, or leave for a reason that is counted, also at a stop? | Yes, also if the stop takes too long. See [below](#the-stages-of-the-crawler) |
 | `stage_ledger.spock` | Do the numbers of one stage add up after every step, whatever its limit and however many hashes it takes? | Yes. Proven for every size, but for what is [below](#the-books-of-one-stage) |
@@ -103,6 +104,16 @@ list, and an Ephyra property always does. When a branch changes a number, its li
 
 In these jobs, Cargo and Go start each test binary through `ran.sh`, which fails if no test ran.
 
+**To see whether the tests notice a bug,** write a list like `planted/worker-loop.toml`: for each bug the
+edit and what catches it, all of it before the first run. That is a test with a part of its message, a
+driver with how it ends and at which action, or the compiler with a part of its errors. The head of
+`planted_bugs.py` shows each. Plant a bug so that it happens each time. If it needs a certain moment, the
+test can pass, and nobody knows why. Push the list, start
+`gh workflow run planted-bugs.yml --ref BRANCH -f list=NAME`, and paste the table from the summary of that
+run into the pull request. Everybody can read both, so a list says nothing about a weakness that is still
+open. If a test starts a program that is not Rust, such as Go's server, the list asks for it by its name in
+`HELPERS` in `planted_bugs.py`.
+
 | Contract | Code it is about | Model or generator | Driver or reader | What runs it |
 | --- | --- | --- | --- | --- |
 | Go on standby | `internal/queue/server` | `queue_standby.spock` | `drive-go-queue.sh`, `spock_drive_integration_test.go` | `campaigns.py drivers` |
@@ -128,6 +139,7 @@ In these jobs, Cargo and Go start each test binary through `ran.sh`, which fails
 | The cells of the Bloom filter and of the scrape filter, compact addresses, nodes and IDs, and both waits after a failure, for every value | `bitmagnet-bloom`, `bitmagnet-common`, `bitmagnet-dht`, `bitmagnet-queue` | none: the harnesses in `proofs.rs` are about [the code itself](#proofs-about-the-rust-code-itself) | none: it is the code | `campaigns.py harnesses`, in `proofs.yml` |
 | An import stream | `internal/importer` | `import_stream.spock`, `import_close/`, streams in `importer_integration_test.go` | `drive-go-importer.sh`, `spock_drive_integration_test.go`, `importer_integration_test.go` | `campaigns.py drivers` and `charts`, `go test ./internal/importer/...` |
 | The followers of the search indexes | `bitmagnet-search`, `bitmagnet-db` | `index_follow.spock`, `index_follow/`, histories and schedules in `follow_pg/` | `drive-index-follower.sh`, `follow_drive.rs`, `follow_pg/` | `campaigns.py drivers` and `charts`, `cargo test --test follow_pg` |
+| The open queries of the DHT | `bitmagnet-dht` | `dht_transactions.spock` | `drive-dht-transactions.sh`, `bitmagnet-dht/src/transaction/drive.rs` | `campaigns.py drivers` |
 | The stages of the crawler | `bitmagnet-dht-crawler` | `crawler_stages.spock`, histories in `crawler_stages_histories.rs` | `drive-crawler-stages.sh`, `crawler_stages_drive.rs`, `crawler_stages_histories.rs` | `campaigns.py drivers`, `cargo test -p bitmagnet-dht-crawler --lib histories` |
 | The books of one stage | `bitmagnet-stage-ledger` | `stage_ledger.spock` | `drive-stage-ledger.sh`, `bitmagnet-stage-ledger/src/drive.rs` | `campaigns.py models` and `drivers` |
 | How a torrent search picks its backend | `bitmagnet-service`, `bitmagnet-search-serve`, `bitmagnet-search-query` | `search_route.spock` | `drive-search.sh`, `bitmagnet-service/src/search_drive` | `campaigns.py drivers` |
@@ -1421,6 +1433,40 @@ own: four failures in a row, then a query, and all of it once more; and exactly 
 spock test docs/dev/rust-rewrite/spec/dht_loop.spock     # needs no database
 ```
 
+## The open queries of the DHT
+
+A query to another node gets an ID of two bytes, and the answer brings it back. `TransactionRegistry` has the
+open queries by their ID. All that it knows of an answer is that ID and where it comes from.
+
+`dht_transactions.spock` is the model of that. A step is a call of the registry, or a look of the task that waits
+for an answer. Calls come from many tasks, so the model takes them in any order. These hold in all of the
+335,833 states of `transactions`, with 3 queries, 2 messages, 2 nodes and 2 free IDs:
+
+- A query ends once: with an answer or an error of the node that was asked, because its time is up, because
+  nobody waits for it any more, or because the registry was closed.
+- The first answer counts. A second one, one from another node and one after the end change nothing, but for the
+  limit below.
+- An answer in time is never overlooked. If it is there when the time is up, it still counts.
+- Nobody waits longer than the timeout.
+- No two open queries have the same ID. An ID is free as soon as its query has ended, however it ended. If
+  none is free, a new query gets none, and the others keep theirs.
+
+Each `bug_` model breaks one of these rules, and one of them overlooks every answer.
+
+**One limit is known.** An ID is free again as soon as its query has ended. If the same node is asked again and
+gets the same ID by chance, a late answer to the first query ends the second one. IDs are random, so a new query
+gets that ID in one of 65,536 cases. `known_limit_a_late_answer_ends_the_next_query` is that in the model, and
+`known_limit_a_late_answer_on_the_real_registry` shows it in the real registry, with a chosen ID.
+
+The `test` blocks run the real registry (`bitmagnet-dht/src/transaction/drive.rs`) on a clock that only a step
+moves. A step says which ID comes up next. In one of the blocks all other 65,534 IDs are taken, so that the
+registry really is full. The driver runs in one thread. So a message that arrives just between the end of a wait
+and the release of its ID is in no test here.
+
+```sh
+spock test docs/dev/rust-rewrite/spec/dht_transactions.spock     # needs no database
+```
+
 ## The end of the crawler's maintenance
 
 Nine tasks keep the DHT crawler's routing table fresh and find hashes. They share queues, and one that ends
@@ -1478,6 +1524,9 @@ A program such as the JSON API has no other work than its clients. After a stop 
 those that are under way get the time to finish that other work has. If one of them is cut then, the program
 does not say that all went well. A handler that panics costs only its own connection. The model
 `clients_are_the_work` has these rules, and a part of the driver's runs takes it.
+
+One end has a history of its own in the driver, as chance hardly ever finds it: a client that only asks how
+the work is gets cut, and all else is good. That is a good end.
 
 Each `bug_` model breaks one of these in one way, and is refused by the rule that it names. For example, in
 `bug_only_a_signal_starts_the_clock` a program whose work asks for a stop itself never ends.
@@ -1600,7 +1649,7 @@ The line of a harness in `campaigns.txt` ends with the number of its covers and 
 reach. Without one, an assumption that nothing satisfies would make every assertion hold. So these fail the job,
 whatever the list says: a harness without a cover, a cover that is not reached, an assertion of a harness that is not
 reached, and a run without one of Kani's checks. The list has names and not statements, so a proof can get weaker under
-its old name. For that there are the planted bugs: `kani_controls.py` changes the code in 101 places, one at a time, and
+its old name. For that there are the planted bugs: `kani_controls.py` changes the code in 104 places, one at a time, and
 names for each the proof and the check in it that has to fail. A proof that runs out of time or memory has not refused
 anything. CI runs them again if a proof or the code that it is about changes. It divides the modules with harnesses among
 several jobs, and a module that none of them names fails them. The planted bugs are divided too, and
@@ -1698,6 +1747,10 @@ today, because every producer allows two retries.
 failure waits the first wait, each further one twice as long, and none more than the longest. Nothing overflows. A loop
 never runs without a pause, and after a failure it waits for at most five minutes. That a loop counts its failures and
 sleeps that long is not part of this.
+
+`failed_receive.rs` in `bitmagnet-dht`, for every number of failures in a row: the loop that takes every datagram waits
+100 milliseconds after the first, then twice as long each time, and ends after the fifth. That is one and a half seconds
+after the first, if a receive itself takes no time.
 
 ### What is trusted
 
