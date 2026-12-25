@@ -195,27 +195,6 @@ pub(crate) enum DhtPeerWireMetaInfoRequesterError {
     Parse(#[source] ParseInfoError),
 }
 
-/// Why there was no memory for what a peer sent.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum NoMemory {
-    /// The others have it. That says nothing about the torrent.
-    Full,
-    /// Nobody gets this much for one torrent.
-    TooLarge,
-}
-
-impl DhtPeerWireMetaInfoRequesterError {
-    pub(crate) const fn no_memory(&self) -> Option<NoMemory> {
-        match self {
-            Self::Budget(BudgetError::NoRoom) => Some(NoMemory::Full),
-            Self::Budget(BudgetError::NeverFits) | Self::Parse(ParseInfoError::TooLarge) => {
-                Some(NoMemory::TooLarge)
-            }
-            _ => None,
-        }
-    }
-}
-
 /// Concrete IPv4 peer-wire implementation of [`DhtMetaInfoRequester`].
 ///
 /// What a peer sends counts against the budget as it arrives.

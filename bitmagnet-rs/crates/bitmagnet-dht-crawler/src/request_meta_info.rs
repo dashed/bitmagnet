@@ -14,8 +14,7 @@ use bitmagnet_metainfo::{check_default_banning, Info};
 use bitmagnet_stage_ledger::HandedOn;
 use tokio::time::{timeout_at, Instant};
 
-use crate::budget::DhtHeldInfo;
-use crate::peer_wire_meta_info_requester::{DhtPeerWireMetaInfoRequesterError, NoMemory};
+use crate::budget::{BudgetError, DhtHeldInfo};
 use crate::search::Search;
 use crate::stage::{
     self, as_usize, handed_on, Books, Counter, DhtCrawlerStagePlaces, Ended, Held, Singles, Stage,
@@ -531,13 +530,12 @@ impl RequestMetaInfoAttemptObserver for Attempts<'_> {
         self.is_running = false;
         self.left -= 1;
         self.counts.failed.one();
-        let error = error.downcast_ref::<DhtPeerWireMetaInfoRequesterError>();
-        match error.and_then(DhtPeerWireMetaInfoRequesterError::no_memory) {
-            Some(NoMemory::Full) => {
+        match BudgetError::behind(&*error) {
+            Some(BudgetError::NoRoom) => {
                 self.had_no_memory = true;
                 self.counts.no_memory.one();
             }
-            Some(NoMemory::TooLarge) => self.counts.too_large.one(),
+            Some(BudgetError::NeverFits) => self.counts.too_large.one(),
             None => {}
         }
     }
@@ -1046,6 +1044,7 @@ mod tests {
     #[tokio::test]
     async fn an_info_hash_gets_another_turn_if_there_was_no_memory_for_its_info() {
         use crate::budget::BudgetError::{NeverFits, NoRoom};
+        use crate::DhtPeerWireMetaInfoRequesterError;
         use bitmagnet_metainfo::ParseInfoError::TooLarge;
 
         let (input, worker, stats, mut output, _) = worker(
