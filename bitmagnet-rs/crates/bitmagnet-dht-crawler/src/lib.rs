@@ -84,8 +84,7 @@ pub use persist_source::{
 pub use persist_source_route::{dht_persist_source_channel, DhtPersistSourceRequest};
 pub use persist_torrent::{
     DhtTorrentFileSummaryWrite, DhtTorrentFileWrite, DhtTorrentPiecesWrite, DhtTorrentPlanConfig,
-    DhtTorrentSourceLinkWrite, DhtTorrentTransactionPlan, DhtTorrentWrite,
-    DHT_TORRENT_CLASSIFIER_BATCH_LIMIT,
+    DhtTorrentWrite, DHT_TORRENT_CLASSIFIER_BATCH_LIMIT,
 };
 pub use persist_torrent_route::{
     dht_persist_torrent_channel, DhtPersistTorrentInput, DhtPersistTorrentRequest,

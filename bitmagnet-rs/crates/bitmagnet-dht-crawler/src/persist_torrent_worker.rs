@@ -19,7 +19,7 @@ use crate::batch_write::{self, DhtBatchWriter, Writes};
 use crate::chunks::chunks;
 use crate::persist_torrent::{
     DhtResolvedExistingV2, DhtTorrentPersistPlan, DhtTorrentPlanConfig, DhtTorrentPlanDiagnostic,
-    DhtTorrentPlanner, DhtTorrentTransactionPlan,
+    DhtTorrentPlanner, DhtTorrentWrite,
 };
 use crate::persist_torrent_route::{DhtPersistTorrentReceiver, DhtPersistTorrentRequest};
 use crate::stage::{self, as_usize, handed_on, Batch, Batches, Books, Counter, Ended, Held, Stage};
@@ -59,7 +59,7 @@ pub trait DhtTorrentV2Lookup: Send + Sync {
 
 /// Saves a plan: the torrents, their files, summaries, sources and pieces, and the jobs that
 /// classify them. The jobs belong in the same transaction.
-pub type DhtTorrentBatchWriter = dyn DhtBatchWriter<DhtTorrentTransactionPlan>;
+pub type DhtTorrentBatchWriter = dyn DhtBatchWriter<Vec<DhtTorrentWrite>>;
 
 /// Owned batching, lookup, and planning policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,7 +95,6 @@ struct PlanCounts {
     primary_dropped: Counter,
     projection_failed: Counter,
     blob_diagnostics: Counter,
-    queue_diagnostics: Counter,
     lookup_failures: Counter,
 }
 
@@ -125,8 +124,6 @@ pub struct DhtPersistTorrentWorkerStats {
     pub planner_projection_failed: u64,
     /// Files that were saved as rows only. Go says nothing about that either.
     pub planner_blob_diagnostics: u64,
-    /// Jobs that could not be made.
-    pub planner_queue_diagnostics: u64,
     /// Lookups without a usable answer. The torrents that they were about count as new.
     pub lookup_failures: u64,
     /// Batches that the writer was asked to save.
@@ -179,7 +176,6 @@ impl DhtPersistTorrentWorkerStatsHandle {
             planner_primary_dropped: plans.primary_dropped.get(),
             planner_projection_failed: plans.projection_failed.get(),
             planner_blob_diagnostics: plans.blob_diagnostics.get(),
-            planner_queue_diagnostics: plans.queue_diagnostics.get(),
             lookup_failures: plans.lookup_failures.get(),
             writer_calls: writes.sent.batches,
             writer_halvings: writes.halved,
@@ -331,7 +327,7 @@ impl Stage for SaveTorrentStage {
         self.writes
             .run(
                 held,
-                plan.transaction,
+                plan.torrents,
                 &*self.writer,
                 self.pause,
                 |held, saved| {
@@ -399,19 +395,13 @@ impl SaveTorrentStage {
             );
         }
         for diagnostic in &plan.diagnostics {
-            match diagnostic {
-                DhtTorrentPlanDiagnostic::BlobEncodingFailed { .. } => {
-                    self.plans.blob_diagnostics.one();
-                }
-                DhtTorrentPlanDiagnostic::QueueConstructionFailed { group_index, error } => {
-                    self.plans.queue_diagnostics.one();
-                    tracing::warn!(
-                        group_index,
-                        error = %error,
-                        "DHT torrent classifier queue-job construction failed"
-                    );
-                }
-            }
+            let DhtTorrentPlanDiagnostic::BlobEncodingFailed {
+                input_index,
+                info_hash,
+                error,
+            } = diagnostic;
+            self.plans.blob_diagnostics.one();
+            tracing::warn!(input_index, %info_hash, %error, "the files of a torrent are only saved as rows");
         }
     }
 }
@@ -551,12 +541,12 @@ mod tests {
     }
 
     #[async_trait]
-    impl DhtBatchWriter<DhtTorrentTransactionPlan> for Database {
+    impl DhtBatchWriter<Vec<DhtTorrentWrite>> for Database {
         async fn write_batch(
             &self,
-            plan: &DhtTorrentTransactionPlan,
+            torrents: &Vec<DhtTorrentWrite>,
         ) -> Result<Vec<Id20>, DhtBatchWriteError> {
-            let torrents = plan.torrents.iter().map(|torrent| torrent.info_hash);
+            let torrents = torrents.iter().map(|torrent| torrent.info_hash);
             self.written.lock().unwrap().push(torrents.collect());
             let source = "no".into();
             Err(match self.writes.next().await {

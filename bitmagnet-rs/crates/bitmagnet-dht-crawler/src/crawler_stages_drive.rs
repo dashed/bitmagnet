@@ -48,8 +48,8 @@ use crate::{
     DhtMetaInfoBanningChecker, DhtMetaInfoRequester, DhtPersistSourceWorker,
     DhtPersistSourceWorkerConfig, DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig,
     DhtRequestMetaInfoWorker, DhtRequestMetaInfoWorkerConfig, DhtScrapeWorkerStatsHandle,
-    DhtSourceWrite, DhtTorrentTransactionPlan, DhtTorrentTriageLookup, DhtTorrentTriageRow,
-    DhtTorrentV2Lookup, SystemDhtInfoHashTriageClock,
+    DhtSourceWrite, DhtTorrentTriageLookup, DhtTorrentTriageRow, DhtTorrentV2Lookup,
+    DhtTorrentWrite, SystemDhtInfoHashTriageClock,
 };
 
 #[path = "crawler_stages_histories.rs"]
@@ -347,12 +347,12 @@ impl DhtTorrentV2Lookup for Database {
 }
 
 #[async_trait::async_trait]
-impl DhtBatchWriter<DhtTorrentTransactionPlan> for Database {
+impl DhtBatchWriter<Vec<DhtTorrentWrite>> for Database {
     async fn write_batch(
         &self,
-        plan: &DhtTorrentTransactionPlan,
+        torrents: &Vec<DhtTorrentWrite>,
     ) -> Result<Vec<Id20>, DhtBatchWriteError> {
-        let items = plan.torrents.iter().map(|row| self.items[&row.info_hash]);
+        let items = torrents.iter().map(|row| self.items[&row.info_hash]);
         self.torrent_writes.write(items.collect(), 3).await?;
         Ok(vec![])
     }
