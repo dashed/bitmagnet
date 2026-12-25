@@ -591,7 +591,7 @@ fn what_was_found_before_is_equal() {
             wrong.push(name);
         }
     }
-    assert!(wrong.is_empty(), "{wrong:?}");
+    assert!(wrong.is_empty(), "Go and Rust differ: {wrong:?}");
 }
 
 #[test]

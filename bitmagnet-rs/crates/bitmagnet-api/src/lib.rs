@@ -5,6 +5,7 @@
 //! without its description, and none has a way of its own around the size of a request, the time
 //! limit or the form of an error.
 
+mod change;
 mod endpoint;
 mod failure;
 mod health;
@@ -23,7 +24,9 @@ use std::time::Duration;
 
 use bitmagnet_service::catalog::Catalog;
 use bitmagnet_service::health::Health;
-use bitmagnet_service::TorrentSearch;
+use bitmagnet_service::{Changes, TorrentSearch};
+
+use change::Change;
 
 pub use endpoint::Api;
 
@@ -33,6 +36,8 @@ pub struct Server {
     pub torrents: Arc<dyn TorrentSearch>,
     /// Knows all about one torrent, the tags, the jobs of the queues, and how many there were.
     pub catalog: Catalog,
+    /// Makes what a user changes. Without it, the server refuses every change.
+    pub changes: Option<Changes>,
     /// Knows what works, here and on other servers.
     pub health: Health,
     /// Shown to people, for example `1.2.3`.
@@ -55,6 +60,11 @@ impl Api {
             .add::<metrics::GetQueueMetrics>()
             .add::<metrics::GetTorrentMetrics>()
             .add::<health::GetHealth>()
+            .add::<Change<change::ChangeTags>>()
+            .add::<Change<change::ReprocessTorrents>>()
+            .add::<Change<change::DeleteTorrents>>()
+            .add::<Change<change::PurgeQueue>>()
+            .add::<Change<change::ReprocessMany>>()
             .add::<version::GetVersion>()
             .build()
     }

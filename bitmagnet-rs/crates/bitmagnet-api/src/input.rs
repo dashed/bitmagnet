@@ -85,6 +85,12 @@ impl<const MAX: usize> JsonSchema for Text<MAX> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Hash(pub(crate) InfoHash);
 
+impl Hash {
+    pub(crate) fn all(Distinct(hashes): Distinct<1, Self>) -> Vec<InfoHash> {
+        hashes.into_iter().map(|Self(hash)| hash).collect()
+    }
+}
+
 impl<'de> Deserialize<'de> for Hash {
     fn deserialize<D: Deserializer<'de>>(json: D) -> Result<Self, D::Error> {
         let digits = String::deserialize(json)?;
@@ -146,6 +152,174 @@ impl<T: JsonSchema> JsonSchema for List<T> {
             "items": schemas.subschema_for::<T>(),
             "minItems": 1,
             "maxItems": MOST_VALUES,
+        })
+    }
+}
+
+/// From `MIN` to a hundred values, no two of them the same.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Distinct<const MIN: usize, T>(pub(crate) Vec<T>);
+
+impl<'de, const MIN: usize, T: Deserialize<'de> + PartialEq> Deserialize<'de> for Distinct<MIN, T> {
+    fn deserialize<D: Deserializer<'de>>(json: D) -> Result<Self, D::Error> {
+        let values: Vec<T> = Vec::deserialize(json)?;
+        if !(MIN..=MOST_VALUES).contains(&values.len()) {
+            let message = format!("{} values, not {MIN} to {MOST_VALUES}", values.len());
+            return Err(D::Error::custom(message));
+        }
+        let is_repeated = |at: &usize| values[..*at].contains(&values[*at]);
+        if let Some(at) = (0..values.len()).find(is_repeated) {
+            let message = format!("the value at {at} is there twice");
+            return Err(D::Error::custom(message));
+        }
+        Ok(Self(values))
+    }
+}
+
+impl<const MIN: usize, T: JsonSchema> JsonSchema for Distinct<MIN, T> {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> Cow<'static, str> {
+        format!("Distinct_{}", T::schema_name()).into()
+    }
+
+    fn json_schema(schemas: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "type": "array",
+            "items": schemas.subschema_for::<T>(),
+            "minItems": MIN,
+            "maxItems": MOST_VALUES,
+            "uniqueItems": true,
+        })
+    }
+}
+
+/// A value that can be `null`, and that a request has to have all the same.
+///
+/// An `Option` can be left out. That is no good where `null` asks for more than a value does.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct OrNull<T>(pub(crate) Option<T>);
+
+impl<T: JsonSchema> JsonSchema for OrNull<T> {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> Cow<'static, str> {
+        format!("OrNull_{}", T::schema_name()).into()
+    }
+
+    fn json_schema(schemas: &mut SchemaGenerator) -> Schema {
+        <Option<T>>::json_schema(schemas)
+    }
+}
+
+/// The name of a tag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Tag(pub(crate) bitmagnet_service::Tag);
+
+impl<'de> Deserialize<'de> for Tag {
+    fn deserialize<D: Deserializer<'de>>(json: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(json)?;
+        let refused = format!("{name:?} is not a tag");
+        let tag = bitmagnet_service::Tag::new(name);
+        tag.map(Self).ok_or_else(|| D::Error::custom(refused))
+    }
+}
+
+impl JsonSchema for Tag {
+    fn schema_name() -> Cow<'static, str> {
+        "Tag".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        use bitmagnet_service::Tag;
+
+        json_schema!({
+            "type": "string",
+            "minLength": 1,
+            "maxLength": Tag::LONGEST,
+            "pattern": Tag::PATTERN,
+            "description": "Letters from `a` to `z`, digits, and a `-` between them.",
+        })
+    }
+}
+
+/// A UUID in the usual form, with small letters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Uuid(pub(crate) String);
+
+impl<'de> Deserialize<'de> for Uuid {
+    fn deserialize<D: Deserializer<'de>>(json: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(json)?;
+        let is_uuid = value.len() == 36
+            && value.bytes().enumerate().all(|(at, byte)| match at {
+                8 | 13 | 18 | 23 => byte == b'-',
+                _ => matches!(byte, b'0'..=b'9' | b'a'..=b'f'),
+            });
+        if is_uuid {
+            Ok(Self(value))
+        } else {
+            Err(D::Error::custom("that is not a UUID with small letters"))
+        }
+    }
+}
+
+impl JsonSchema for Uuid {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> Cow<'static, str> {
+        "Uuid".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "type": "string",
+            "format": "uuid",
+            "minLength": 36,
+            "maxLength": 36,
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+            "examples": ["f81d4fae-7dec-41d0-a765-00a0c91e6bf6"],
+        })
+    }
+}
+
+/// A moment as an answer has it, to the microsecond.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Moment(pub(crate) DateTime<Utc>);
+
+impl<'de> Deserialize<'de> for Moment {
+    fn deserialize<D: Deserializer<'de>>(json: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(json)?;
+        let moment = DateTime::parse_from_rfc3339(&value).map_err(D::Error::custom)?;
+        // PostgreSQL would round it.
+        if !moment.timestamp_subsec_nanos().is_multiple_of(1_000) {
+            return Err(D::Error::custom("more digits than microseconds have"));
+        }
+        Ok(Self(moment.to_utc()))
+    }
+}
+
+impl JsonSchema for Moment {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> Cow<'static, str> {
+        "Moment".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "type": "string",
+            "format": "date-time",
+            "minLength": 20,
+            "maxLength": 32,
+            "examples": ["2024-01-31T12:00:00.123456Z"],
         })
     }
 }
