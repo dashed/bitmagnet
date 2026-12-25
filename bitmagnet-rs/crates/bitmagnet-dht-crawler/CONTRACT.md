@@ -1417,14 +1417,15 @@ If many places are held back, more places don't help much.
   it and tells the other stages to end. Before, a panic counted nothing. Only the
   request that the task worked on is in no public counter: the exit has the panic.
 
-**Triage** has two routes behind it. It says for each hash which of four ways it goes:
+**Triage** has two routes behind it. It says for each hash which of five ways it goes:
 
-| Route     | What becomes of the hash                                   |
-| --------- | ---------------------------------------------------------- |
-| `new`     | It goes to get-peers, for its torrent.                     |
-| `scraped` | It goes to scrape, for new counts.                         |
-| `known`   | It ends here: the database has all of it.                  |
-| `blocked` | It ends here: nobody may save it, and nobody is asked.     |
+| Route | What becomes of the hash |
+| --- | --- |
+| `new` | It goes to get-peers, for its torrent. |
+| `scraped` | It goes to scrape, for new counts. |
+| `known` | It ends here: the database has all of it. |
+| `known_other_name` | It ends here: the database has the torrent under its other hash. |
+| `blocked` | It ends here: nobody may save it, and nobody is asked. |
 
 A batch is sent on in order. So a hash that waits for room in one route holds up those
 behind it, also the ones for the other route.
