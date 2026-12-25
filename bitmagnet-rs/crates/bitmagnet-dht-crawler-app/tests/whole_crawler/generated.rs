@@ -1,14 +1,14 @@
 //! Generated worlds, with a little of everything that goes wrong on a network and in a database.
 //!
-//! A crawler waits for minutes until it saves a small batch. So one test runs several worlds at the
-//! same time, and there are only a few tests. Which kinds of trouble a crawler met is counted, and a
+//! A crawler waits for minutes until it saves a small batch. So one test runs all worlds at the same
+//! time. Which kinds of trouble a crawler met is counted, and a
 //! kind that it never met fails the campaign: then the run says nothing about that kind.
 
 use std::collections::BTreeSet;
 use std::time::Duration;
 
 use bitmagnet_crawler_network::{
-    At, Content, Info, PeerDoes, Shape, Speaks, Torrent, Version, World,
+    At, Content, HashOf, Info, PeerDoes, Shape, Speaks, Torrent, Version, World,
 };
 use ephyra::prelude::*;
 use ephyra::{gens, Source, TestResult};
@@ -19,7 +19,9 @@ use super::run::{self, is_welcome, Case, Outcome, Trouble};
 
 /// How many nodes hear of each hash.
 const COPIES: usize = 2;
-const WORLDS: usize = 4;
+const WORLDS: usize = 12;
+/// When a node is asked for hashes a second time.
+const AGAIN: Duration = Duration::from_secs(60);
 
 fn one_in(g: &mut Source, count: u32) -> bool {
     g.draw(&gens::int(1..=count)) == 1
@@ -144,14 +146,36 @@ fn world(g: &mut Source) -> World {
         node.is_plain = one_in(g, 8);
         node.asks_too = g.draw(&gens::bool());
     }
-    // All at once, or one after the other for a minute.
-    let appear_within = g.draw(&gens::pick_from(vec![0, 60]));
+    // All at once, or one after the other until the nodes are asked again.
+    world.interval = AGAIN;
+    let appear_within = g.draw(&gens::pick_from(vec![0, AGAIN.as_secs() - 10]));
     let count = g.draw(&gens::int(8..=16usize));
     world.torrents = (0..count)
         .map(|number| torrent(g, number, appear_within))
         .collect();
     world.spread(COPIES);
+    if appear_within > 0 {
+        welcome_gifts(&mut world);
+    }
     world
+}
+
+/// Gives each node a torrent that is there from the start and that no other node names. Both crawlers
+/// leave a node alone for five minutes if it names nothing new, and what appears later would come too
+/// late for this test.
+fn welcome_gifts(world: &mut World) {
+    for (number, node) in world.nodes.iter_mut().enumerate() {
+        let name = format!("First.Torrent.Of.Node.{number:04}");
+        node.names.push(HashOf::first(world.torrents.len()));
+        world.torrents.push(Torrent {
+            info: Info::new(&name, Version::One, Content::Single(5_000_000)),
+            at: At::New,
+            appears_at: Duration::ZERO,
+            peers: vec![PeerDoes::Gives],
+            seeders: 2,
+            leechers: 1,
+        });
+    }
 }
 
 fn case(g: &mut Source) -> Case {
@@ -167,7 +191,7 @@ fn case(g: &mut Source) -> Case {
 }
 
 /// Every kind of trouble. The campaign fails for each one that a program never met.
-const KINDS: [&str; 30] = [
+const KINDS: [&str; 31] = [
     "a node that never answers",
     "a node that answers late",
     "a node that says that something went wrong",
@@ -195,6 +219,7 @@ const KINDS: [&str; 30] = [
     "a hybrid under both hashes",
     "a hash from two nodes",
     "a sudden load",
+    "a torrent that appears later",
     "a slow database",
     "a commit that is rolled back",
     "a commit whose reply is lost",
@@ -273,8 +298,7 @@ fn met(case: &Case, outcome: &Outcome) -> BTreeSet<&'static str> {
     }
     for hash in &asked {
         let torrent = &world.torrents[hash.torrent];
-        if hash.is_second && asked.contains(&bitmagnet_crawler_network::HashOf::first(hash.torrent))
-        {
+        if hash.is_second && asked.contains(&HashOf::first(hash.torrent)) {
             add("a hybrid under both hashes");
         }
         // Nobody sees who isn't there. But if nobody gives it, the crawler tries all of them.
@@ -289,6 +313,9 @@ fn met(case: &Case, outcome: &Outcome) -> BTreeSet<&'static str> {
         }
     }
     for (hash, node) in &named_by {
+        if !world.torrents[hash.torrent].appears_at.is_zero() {
+            add("a torrent that appears later");
+        }
         match world.torrents[hash.torrent].at {
             At::New => {}
             At::Known => add("a torrent that is known"),
@@ -327,7 +354,7 @@ fn both_crawlers_save_the_same_of_generated_worlds() {
     let config = Config::default()
         .name("whole_crawler")
         .seed(20_261_225)
-        .tests(3)
+        .tests(1)
         // A smaller world takes as long as a large one: minutes.
         .no_shrink()
         .timeout(Duration::from_secs(1_800))
