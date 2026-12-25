@@ -64,6 +64,32 @@ impl Report {
     pub(crate) fn is_clean(&self) -> bool {
         self.is_clean
     }
+
+    /// The last line of the program in the log. If it stopped cleanly, there is little to say.
+    pub(crate) fn log(&self, name: &str, tasks_left: usize) {
+        let Self {
+            reason,
+            work,
+            work_is_gone,
+            judged,
+            http,
+            not_closed,
+            metrics_ended,
+            is_clean,
+        } = self;
+        if *http == HttpEnd::Cut {
+            tracing::warn!("a client did not end its request in time and was dropped");
+        }
+        if *is_clean {
+            tracing::info!(%reason, ?work, tasks_left, "{name} stopped cleanly");
+        } else {
+            let error = judged.as_ref().err().map(|error| format!("{error:#}"));
+            tracing::error!(
+                %reason, ?work, work_is_gone, error, ?http, ?not_closed, metrics_ended, tasks_left,
+                "{name} did not stop cleanly"
+            );
+        }
+    }
 }
 
 /// Runs a program from its start to its end, which comes in time whatever the rest does.
