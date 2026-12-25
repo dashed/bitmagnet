@@ -35,7 +35,6 @@
 //!   the stage. So a hash that ends without one does not compile.
 
 use std::future::Future;
-use std::num::NonZeroUsize;
 use std::ops::Deref;
 use std::panic::resume_unwind;
 use std::pin::pin;
@@ -396,6 +395,7 @@ impl<Q: Queue, R> Drop for Intake<'_, Q, R> {
 #[cfg(test)]
 mod tests {
     use std::future::{pending, poll_fn};
+    use std::num::NonZeroUsize;
     use std::task::Poll;
 
     use tokio::sync::{mpsc, oneshot};
