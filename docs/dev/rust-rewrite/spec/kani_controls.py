@@ -31,6 +31,7 @@ RECEIVE = "bitmagnet-dht", "src/failed_receive.rs", "failed_receive::proofs"
 TABLE = "bitmagnet-dht", "src/transaction/table.rs", "transaction::table::proofs"
 ENDS = "bitmagnet-dht", "src/dht_crawler_maintenance_supervisor/ends.rs", "dht_crawler_maintenance_supervisor::ends::proofs"
 WAIT = "bitmagnet-common", "src/backoff.rs", "backoff::proofs"
+PARSER = "bitmagnet-metainfo", "src/lib.rs", "proofs"
 VERIFIED = "bitmagnet-metainfo", "src/verified.rs", "verified::proofs"
 BACKOFF = "bitmagnet-queue", "src/backoff.rs", "backoff::proofs"
 SETTLEMENT = "bitmagnet-queue", "src/settlement.rs", "settlement::proofs"
@@ -311,6 +312,22 @@ CONTROLS = {
          "wait == expected", ("if in_a_row >= GONE_AFTER {", "if in_a_row == GONE_AFTER {")),
         ("the socket gets one more try", "the_socket_is_gone_one_and_a_half_seconds_after_the_first_failure",
          "waited == ", ("GONE_AFTER: u32 = 5;", "GONE_AFTER: u32 = 6;")),
+    ],
+    PARSER: [
+        ("the hash that was asked for is not compared", "metadata_is_parsed_exactly_if_it_has_the_hash_that_was_asked_for",
+         "parsed exactly if it has the hash that was asked for",
+         ("VerifiedInfo::new(requested, raw_info)", "VerifiedInfo::new([0; 20], raw_info)")),
+        ("the metadata says itself which hash was asked for",
+         "metadata_is_parsed_exactly_if_it_has_the_hash_that_was_asked_for",
+         "parsed exactly if it has the hash that was asked for",
+         ("VerifiedInfo::new(requested, raw_info)",
+          "VerifiedInfo::new(raw_info.first_chunk().copied().unwrap_or(requested), raw_info)")),
+        ("a wrong hash is taken for something else", "metadata_is_parsed_exactly_if_it_has_the_hash_that_was_asked_for",
+         "or else the hash is wrong", (".ok_or(ParseInfoError::WrongHash)?", ".ok_or(ParseInfoError::PathsTooLong)?")),
+        ("only the start of the metadata is compared", "metadata_is_parsed_exactly_if_it_has_the_hash_that_was_asked_for",
+         "a digest of all of it",
+         ("VerifiedInfo::new(requested, raw_info)",
+          "VerifiedInfo::new(requested, &raw_info[..raw_info.len().min(1 << 20)])")),
     ],
     VERIFIED: [
         ("any metadata is taken", "metadata_is_taken_exactly_if_it_has_the_hash_that_was_asked_for",

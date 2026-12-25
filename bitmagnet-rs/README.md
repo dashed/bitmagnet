@@ -38,6 +38,7 @@ cargo build --workspace          # compile everything
 cargo test --workspace           # run unit tests
 cargo fmt --all --check          # formatting
 cargo clippy --workspace --all-targets   # lints
+cargo clippy --workspace --lib --bins -- -D clippy::disallowed_methods   # each wait says why, see clippy.toml
 ```
 
 ## Wire compatibility

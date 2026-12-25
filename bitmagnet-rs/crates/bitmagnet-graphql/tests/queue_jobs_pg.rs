@@ -162,7 +162,7 @@ async fn assert_exact_select_only_reader(dsn: &str) {
         [
             ("goose_db_version".to_owned(), "SELECT".to_owned()),
             ("queue_jobs".to_owned(), "SELECT".to_owned()),
-            ("torrent_file_summary".to_owned(), "SELECT".to_owned()),
+            ("torrent_files".to_owned(), "SELECT".to_owned()),
             ("torrent_sources".to_owned(), "SELECT".to_owned()),
             ("torrent_tags".to_owned(), "SELECT".to_owned()),
             ("torrents".to_owned(), "SELECT".to_owned()),
