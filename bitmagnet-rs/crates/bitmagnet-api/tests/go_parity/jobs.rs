@@ -227,6 +227,10 @@ async fn go(sides: &Sides, input: Value) -> Result<Value> {
 
 /// The values of a facet with their counts, by value.
 fn counts(facet: &Value) -> Result<Value> {
+    if facet.is_null() {
+        // Go says that if it has none.
+        return Ok(json!({}));
+    }
     let values = facet.as_array().context("a facet")?.iter().map(|one| {
         let value = one["value"].as_str().context("a value")?;
         Ok((value.to_owned(), one["count"].clone()))
