@@ -16,10 +16,10 @@ pub const MAX_INBOUND_VALUES: usize = 32_768;
 impl KrpcMessage {
     /// Decode the permissive-but-bounded production inbound KRPC projection.
     ///
-    /// Unlike [`KrpcMessage::decode`], typed dictionaries accept unsorted and
-    /// duplicate fields like Go's struct decoder. Every occurrence is decoded
-    /// and the last successful one wins. Unknown values are validated and
-    /// discarded without constructing a generic value tree.
+    /// Typed dictionaries accept unsorted and duplicate fields like Go's struct
+    /// decoder. Every occurrence is decoded and the last successful one wins.
+    /// Unknown values are validated and discarded without constructing a
+    /// generic value tree.
     pub fn decode_inbound(input: &[u8]) -> Result<Self, InboundError> {
         Cursor::new(input)?.parse_message()
     }
@@ -85,8 +85,6 @@ pub enum InboundError {
         #[source]
         source: ScrapeBloomError,
     },
-    #[error("inbound KRPC field {field} is outside the admitted projection at byte {offset}")]
-    Unsupported { field: &'static str, offset: usize },
 }
 
 struct Cursor<'a> {
@@ -138,11 +136,8 @@ impl<'a> Cursor<'a> {
                 b"r" => message.response = Some(self.parse_return(2)?),
                 b"e" => message.error = Some(self.parse_error(2)?),
                 b"ip" => {
-                    let (offset, value) = self.parse_bytes("ip")?;
-                    message.observed_addr = Some(
-                        CompactAddr::decode(value)
-                            .map_err(|source| InboundError::Compact { offset, source })?,
-                    );
+                    // Some nodes leave out the port. We don't need it, so that doesn't cost the answer.
+                    message.observed_addr = CompactAddr::decode(self.parse_bytes("ip")?.1).ok();
                 }
                 b"ro" => message.read_only = self.parse_bool("ro", 2)?,
                 b"v" => message.client_id = ByteString::new(self.parse_scalar_bytes("v", 2)?.1),
@@ -202,7 +197,6 @@ impl<'a> Cursor<'a> {
                 b"k" | b"salt" | b"sig" => {
                     self.parse_bytes("BEP-44 byte string")?;
                 }
-                b"v" => self.reject_bep44_value("a.v", depth + 1, false)?,
                 _ => self.skip_generic(depth + 1)?,
             }
         }
@@ -287,7 +281,7 @@ impl<'a> Cursor<'a> {
                 b"k" | b"sig" => {
                     self.parse_bytes("BEP-44 byte string")?;
                 }
-                b"v" => self.reject_bep44_value("r.v", depth + 1, true)?,
+                b"v" => self.skip_raw(depth + 1)?,
                 _ => self.skip_generic(depth + 1)?,
             }
         }
@@ -379,21 +373,6 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    fn reject_bep44_value(
-        &mut self,
-        field: &'static str,
-        depth: usize,
-        raw: bool,
-    ) -> Result<(), InboundError> {
-        let offset = self.offset;
-        if raw {
-            self.skip_raw(depth)?;
-        } else {
-            self.skip_generic(depth)?;
-        }
-        Err(InboundError::Unsupported { field, offset })
-    }
-
     fn parse_byte_list(
         &mut self,
         field: &'static str,
@@ -413,11 +392,8 @@ impl<'a> Cursor<'a> {
         self.start_list("r.values", depth)?;
         let mut values = Vec::new();
         while !self.end_container()? {
-            let (offset, value) = self.parse_bytes("r.values entry")?;
-            values.push(
-                CompactAddr::decode(value)
-                    .map_err(|source| InboundError::Compact { offset, source })?,
-            );
+            // An odd entry doesn't cost the others.
+            values.extend(CompactAddr::decode(self.parse_bytes("r.values entry")?.1));
         }
         Ok(values)
     }
@@ -474,34 +450,40 @@ impl<'a> Cursor<'a> {
                     });
                 }
             }
-            b'l' => {
-                self.start_list("unknown value", depth)?;
-                while !self.end_container()? {
-                    self.skip_generic(depth + 1)?;
-                }
-            }
-            b'd' => {
-                self.start_dictionary("unknown value", depth)?;
-                let mut previous: Option<&[u8]> = None;
-                while !self.end_container()? {
-                    let (offset, key) = self.parse_bytes("unknown dictionary key")?;
-                    if previous.is_some_and(|last| last.cmp(key) != Ordering::Less) {
-                        return Err(InboundError::Syntax {
-                            kind: InboundSyntaxKind::NonCanonicalUnknownDictionary,
-                            offset,
-                        });
-                    }
-                    previous = Some(key);
-                    self.require_dictionary_value()?;
-                    self.skip_generic(depth + 1)?;
-                }
-            }
+            b'l' => self.skip_generic_list(depth)?,
+            b'd' => self.skip_generic_dictionary(depth)?,
             _ => {
                 return Err(InboundError::Syntax {
                     kind: InboundSyntaxKind::UnexpectedValueType,
                     offset: self.offset,
                 });
             }
+        }
+        Ok(())
+    }
+
+    fn skip_generic_list(&mut self, depth: usize) -> Result<(), InboundError> {
+        self.start_list("unknown value", depth)?;
+        while !self.end_container()? {
+            self.skip_generic(depth + 1)?;
+        }
+        Ok(())
+    }
+
+    fn skip_generic_dictionary(&mut self, depth: usize) -> Result<(), InboundError> {
+        self.start_dictionary("unknown value", depth)?;
+        let mut previous: Option<&[u8]> = None;
+        while !self.end_container()? {
+            let (offset, key) = self.parse_bytes("unknown dictionary key")?;
+            if previous.is_some_and(|last| last.cmp(key) != Ordering::Less) {
+                return Err(InboundError::Syntax {
+                    kind: InboundSyntaxKind::NonCanonicalUnknownDictionary,
+                    offset,
+                });
+            }
+            previous = Some(key);
+            self.require_dictionary_value()?;
+            self.skip_generic(depth + 1)?;
         }
         Ok(())
     }
@@ -530,28 +512,30 @@ impl<'a> Cursor<'a> {
                 }
                 self.offset += 1;
             }
-            b'l' | b'd' => {
-                let token = self.peek()?;
-                self.start_container(
-                    "raw BEP-44 value",
-                    if token == b'l' {
-                        InboundShapeKind::List
-                    } else {
-                        InboundShapeKind::Dictionary
-                    },
-                    token,
-                    depth,
-                )?;
-                while !self.end_container()? {
-                    self.skip_raw(depth + 1)?;
-                }
-            }
+            token @ (b'l' | b'd') => self.skip_raw_container(token, depth)?,
             _ => {
                 return Err(InboundError::Syntax {
                     kind: InboundSyntaxKind::UnexpectedValueType,
                     offset: self.offset,
                 });
             }
+        }
+        Ok(())
+    }
+
+    fn skip_raw_container(&mut self, token: u8, depth: usize) -> Result<(), InboundError> {
+        self.start_container(
+            "raw BEP-44 value",
+            if token == b'l' {
+                InboundShapeKind::List
+            } else {
+                InboundShapeKind::Dictionary
+            },
+            token,
+            depth,
+        )?;
+        while !self.end_container()? {
+            self.skip_raw(depth + 1)?;
         }
         Ok(())
     }
@@ -797,6 +781,15 @@ fn valid_generic_integer(raw: &[u8]) -> bool {
         && (digits.len() == 1 || digits[0] != b'0')
         && !(raw.starts_with(b"-") && digits == b"0")
 }
+
+#[cfg(kani)]
+mod answer_proofs;
+#[cfg(kani)]
+mod message_proofs;
+#[cfg(kani)]
+mod proofs;
+#[cfg(kani)]
+mod skip_proofs;
 
 #[cfg(test)]
 mod tests {

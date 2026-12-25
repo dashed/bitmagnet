@@ -1,111 +1,94 @@
 //! Atomic PostgreSQL persistence for one planned DHT torrent batch.
 
 use std::collections::HashMap;
-use std::error::Error;
-use std::fmt;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bitmagnet_db::PgPool;
 use bitmagnet_dht::Id20;
 use bitmagnet_model::InfoHash;
-use bitmagnet_queue::{prepare_pg_queue_job_values, PgQueueJobValues, QueuePgError};
 use sqlx::{Postgres, QueryBuilder};
 
+use crate::batch_write::DhtBatchWriteError;
+use crate::pg_save::{inserts, save_again, Insert};
 use crate::{
-    DhtTorrentBatchWriteError, DhtTorrentBatchWriter, DhtTorrentFileSummaryWrite,
-    DhtTorrentFileWrite, DhtTorrentPiecesWrite, DhtTorrentSourceLinkWrite,
-    DhtTorrentTransactionPlan, DhtTorrentWrite,
+    DhtTorrentBatchWriter, DhtTorrentFileSummaryWrite, DhtTorrentFileWrite, DhtTorrentPiecesWrite,
+    DhtTorrentSourceLinkWrite, DhtTorrentTransactionPlan, DhtTorrentWrite,
 };
 
 /// Maximum rows in one torrents/files/summaries/sources statement.
-pub const PG_DHT_TORRENT_WRITE_CHUNK_LIMIT: usize = 100;
-/// Maximum rows in one pieces or queue-jobs statement.
-pub const PG_DHT_TORRENT_SMALL_WRITE_CHUNK_LIMIT: usize = 10;
+pub(crate) const PG_DHT_TORRENT_WRITE_CHUNK_LIMIT: usize = 100;
+/// Maximum rows in one pieces statement.
+pub(crate) const PG_DHT_TORRENT_SMALL_WRITE_CHUNK_LIMIT: usize = 10;
 
-/// Ordered PostgreSQL stages in one torrent-plan transaction.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PgDhtTorrentBatchWriteStage {
-    Torrents,
-    Files,
-    FileSummaries,
-    Sources,
-    Pieces,
-    QueueJobs,
-}
+const TORRENTS: &str = "torrents";
+const FILES: &str = "torrent_files";
+const SUMMARIES: &str = "torrent_file_summary";
+const SOURCES: &str = "torrents_torrent_sources";
+const PIECES: &str = "torrent_pieces";
 
-impl PgDhtTorrentBatchWriteStage {
-    /// Stable table-family label used in error context.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Torrents => "torrents",
-            Self::Files => "torrent_files",
-            Self::FileSummaries => "torrent_file_summary",
-            Self::Sources => "torrents_torrent_sources",
-            Self::Pieces => "torrent_pieces",
-            Self::QueueJobs => "queue_jobs",
-        }
-    }
-}
-
-impl fmt::Display for PgDhtTorrentBatchWriteStage {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
-
-/// Validation or PostgreSQL error underlying one torrent writer outcome.
-///
-/// Execute variants carry the stage and zero-based chunk/row context. A
-/// rollback failure retains both errors because the database outcome is then
-/// unknowable. Validation and `BEGIN` errors happen before any eligible effect;
-/// commit errors are always outcome-unknown.
-#[derive(Debug)]
-pub enum PgDhtTorrentBatchWriterError {
+/// Why a batch is not saved, or may not be.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum PgDhtTorrentBatchWriterError {
+    #[error(
+        "duplicate torrent info hash {info_hash} at indexes {first_index} and {duplicate_index}"
+    )]
     DuplicateTorrentInfoHash {
         info_hash: Id20,
         first_index: usize,
         duplicate_index: usize,
     },
+    #[error("duplicate torrent summary info hash {info_hash} at indexes {first_index} and {duplicate_index}")]
     DuplicateSummaryInfoHash {
         info_hash: InfoHash,
         first_index: usize,
         duplicate_index: usize,
     },
+    #[error(
+        "{table} row {row_index} {field} value {value} exceeds its PostgreSQL signed integer type"
+    )]
     IntegerOutOfRange {
-        stage: PgDhtTorrentBatchWriteStage,
+        table: &'static str,
         row_index: usize,
         field: &'static str,
         value: u64,
     },
+    #[error("{table} row {row_index} {field} value {value} is negative")]
     NegativeInteger {
-        stage: PgDhtTorrentBatchWriteStage,
+        table: &'static str,
         row_index: usize,
         field: &'static str,
         value: i64,
     },
+    #[error("{table} row {row_index} {field}{} contains a PostgreSQL-incompatible NUL",
+        element_index.map(|index| format!(" element {index}")).unwrap_or_default())]
     TextContainsNul {
-        stage: PgDhtTorrentBatchWriteStage,
+        table: &'static str,
         row_index: usize,
         field: &'static str,
         element_index: Option<usize>,
     },
+    #[error("torrent {torrent_index} ({info_hash}) has mismatched files_data ({files_data_present}) and file_extensions ({file_extensions_present}) presence")]
     BlobExtensionPresenceMismatch {
         torrent_index: usize,
         info_hash: Id20,
         files_data_present: bool,
         file_extensions_present: bool,
     },
+    #[error(
+        "{table} row {row_index} {field} element {element_index} ({value:?}) is invalid: {reason}"
+    )]
     InvalidExtension {
-        stage: PgDhtTorrentBatchWriteStage,
+        table: &'static str,
         row_index: usize,
         field: &'static str,
         element_index: usize,
         value: String,
         reason: &'static str,
     },
+    #[error("{table} row {row_index} {field} is not strictly sorted and unique between elements {previous_index} ({previous:?}) and {element_index} ({value:?})")]
     ExtensionsNotStrictlySorted {
-        stage: PgDhtTorrentBatchWriteStage,
+        table: &'static str,
         row_index: usize,
         field: &'static str,
         previous_index: usize,
@@ -113,320 +96,53 @@ pub enum PgDhtTorrentBatchWriterError {
         previous: String,
         value: String,
     },
+    #[error("torrent {torrent_index} ({info_hash}) has unsupported meta version {meta_version}")]
     InvalidMetaVersion {
         torrent_index: usize,
         info_hash: Id20,
         meta_version: u16,
     },
+    #[error("torrent {torrent_index} ({info_hash}) has incoherent meta-version-{meta_version} identity: {reason}")]
     InvalidTorrentIdentity {
         torrent_index: usize,
         info_hash: Id20,
         meta_version: u16,
         reason: &'static str,
     },
-    QueuePreparation {
-        job_index: usize,
-        source: QueuePgError,
-    },
-    Begin {
-        source: Box<sqlx::Error>,
-    },
-    ExecuteRolledBack {
-        stage: PgDhtTorrentBatchWriteStage,
-        chunk_index: usize,
-        row_offset: usize,
-        row_count: usize,
-        source: Box<sqlx::Error>,
-    },
-    RollbackFailed {
-        stage: PgDhtTorrentBatchWriteStage,
-        chunk_index: usize,
-        row_offset: usize,
-        row_count: usize,
-        execute_error: Box<sqlx::Error>,
-        rollback_error: Box<sqlx::Error>,
-    },
-    Commit {
-        source: Box<sqlx::Error>,
-    },
 }
 
-impl fmt::Display for PgDhtTorrentBatchWriterError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::DuplicateTorrentInfoHash {
-                info_hash,
-                first_index,
-                duplicate_index,
-            } => write!(
-                formatter,
-                "duplicate torrent info hash {info_hash} at indexes {first_index} and {duplicate_index}"
-            ),
-            Self::DuplicateSummaryInfoHash {
-                info_hash,
-                first_index,
-                duplicate_index,
-            } => write!(
-                formatter,
-                "duplicate torrent summary info hash {info_hash} at indexes {first_index} and {duplicate_index}"
-            ),
-            Self::IntegerOutOfRange {
-                stage,
-                row_index,
-                field,
-                value,
-            } => write!(
-                formatter,
-                "{stage} row {row_index} {field} value {value} exceeds its PostgreSQL signed integer type"
-            ),
-            Self::NegativeInteger {
-                stage,
-                row_index,
-                field,
-                value,
-            } => write!(
-                formatter,
-                "{stage} row {row_index} {field} value {value} is negative"
-            ),
-            Self::TextContainsNul {
-                stage,
-                row_index,
-                field,
-                element_index,
-            } => {
-                write!(formatter, "{stage} row {row_index} {field}")?;
-                if let Some(element_index) = element_index {
-                    write!(formatter, " element {element_index}")?;
-                }
-                formatter.write_str(" contains a PostgreSQL-incompatible NUL")
-            }
-            Self::BlobExtensionPresenceMismatch {
-                torrent_index,
-                info_hash,
-                files_data_present,
-                file_extensions_present,
-            } => write!(
-                formatter,
-                "torrent {torrent_index} ({info_hash}) has mismatched files_data ({files_data_present}) and file_extensions ({file_extensions_present}) presence"
-            ),
-            Self::InvalidExtension {
-                stage,
-                row_index,
-                field,
-                element_index,
-                value,
-                reason,
-            } => write!(
-                formatter,
-                "{stage} row {row_index} {field} element {element_index} ({value:?}) is invalid: {reason}"
-            ),
-            Self::ExtensionsNotStrictlySorted {
-                stage,
-                row_index,
-                field,
-                previous_index,
-                element_index,
-                previous,
-                value,
-            } => write!(
-                formatter,
-                "{stage} row {row_index} {field} is not strictly sorted and unique between elements {previous_index} ({previous:?}) and {element_index} ({value:?})"
-            ),
-            Self::InvalidMetaVersion {
-                torrent_index,
-                info_hash,
-                meta_version,
-            } => write!(
-                formatter,
-                "torrent {torrent_index} ({info_hash}) has unsupported meta version {meta_version}"
-            ),
-            Self::InvalidTorrentIdentity {
-                torrent_index,
-                info_hash,
-                meta_version,
-                reason,
-            } => write!(
-                formatter,
-                "torrent {torrent_index} ({info_hash}) has incoherent meta-version-{meta_version} identity: {reason}"
-            ),
-            Self::QueuePreparation { job_index, source } => {
-                write!(formatter, "prepare queue job {job_index}: {source}")
-            }
-            Self::Begin { source } => write!(formatter, "begin DHT torrent transaction: {source}"),
-            Self::ExecuteRolledBack {
-                stage,
-                chunk_index,
-                row_offset,
-                row_count,
-                source,
-            } => write!(
-                formatter,
-                "execute {stage} chunk {chunk_index} at offset {row_offset} with {row_count} rows, then rolled back: {source}"
-            ),
-            Self::RollbackFailed {
-                stage,
-                chunk_index,
-                row_offset,
-                row_count,
-                execute_error,
-                rollback_error,
-            } => write!(
-                formatter,
-                "execute {stage} chunk {chunk_index} at offset {row_offset} with {row_count} rows failed ({execute_error}); rollback also failed ({rollback_error})"
-            ),
-            Self::Commit { source } => {
-                write!(formatter, "commit DHT torrent transaction: {source}")
-            }
-        }
-    }
-}
-
-impl Error for PgDhtTorrentBatchWriterError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::QueuePreparation { source, .. } => Some(source),
-            Self::Begin { source }
-            | Self::ExecuteRolledBack { source, .. }
-            | Self::Commit { source } => Some(source.as_ref()),
-            Self::RollbackFailed { rollback_error, .. } => Some(rollback_error.as_ref()),
-            Self::DuplicateTorrentInfoHash { .. }
-            | Self::DuplicateSummaryInfoHash { .. }
-            | Self::IntegerOutOfRange { .. }
-            | Self::NegativeInteger { .. }
-            | Self::TextContainsNul { .. }
-            | Self::BlobExtensionPresenceMismatch { .. }
-            | Self::InvalidExtension { .. }
-            | Self::ExtensionsNotStrictlySorted { .. }
-            | Self::InvalidMetaVersion { .. }
-            | Self::InvalidTorrentIdentity { .. } => None,
-        }
-    }
-}
-
-/// PostgreSQL-backed atomic writer for [`DhtTorrentTransactionPlan`].
+/// Saves each plan in one transaction of PostgreSQL, and makes sure that a job reads its torrents.
 ///
-/// The adapter clones an application-owned pool and never creates, closes, or
-/// retries it. It prevalidates all six collections before acquiring a
-/// connection, then always opens and commits one transaction, including for an
-/// empty plan. Dynamic statements execute in the fixed public stage order and
-/// are non-persistent because placeholder counts vary by chunk.
+/// - What PostgreSQL would refuse in the plan itself is an error before the transaction begins.
+/// - A plan is tried three times in all if the error may pass, such as a broken connection, with a pause
+///   in between. Saving a plan again changes nothing.
+/// - It is rejected if every try has ended without a `COMMIT`, and its outcome is unknown if one was not
+///   answered.
+/// - The torrents are written in the order of their info hashes. So two writers with the same torrents
+///   wait for each other and don't deadlock.
+/// - The rows get the time of PostgreSQL, where Go sends its own. Only the time at which a job may run
+///   comes from here.
 ///
-/// PostgreSQL's transaction-stable `CURRENT_TIMESTAMP` owns every row timestamp
-/// and queue delay calculation. Go instead binds application-clock timestamps;
-/// this is an intentional clock-authority delta. Hashes are bound directly as
-/// raw `bytea`, rather than Go's hexadecimal/decode construction. A successful
-/// call confirms the transaction decision, not affected-row counts. Offline
-/// tests do not claim live constraints, triggers, codecs, rollback behavior, or
-/// equality to Go clock instants. Dropped-future uncertainty remains owned by
-/// the worker contract.
+/// Go: `runPersistTorrents` and `persistBatch` in `internal/dhtcrawler/persist.go`.
 #[derive(Clone, Debug)]
 #[must_use = "the adapter must be installed as a DHT torrent batch writer"]
 pub struct PgDhtTorrentBatchWriter {
     pool: PgPool,
+    pause: Duration,
 }
 
 impl PgDhtTorrentBatchWriter {
     /// Wrap an already configured, application-owned pool.
     pub const fn new(pool: PgPool) -> Self {
-        Self { pool }
-    }
-
-    /// Access the shared application pool.
-    #[must_use]
-    pub const fn pool(&self) -> &PgPool {
-        &self.pool
-    }
-
-    async fn write_batch_db(
-        &self,
-        plan: &DhtTorrentTransactionPlan,
-    ) -> Result<(), DhtTorrentBatchWriteError> {
-        let prepared = prepare_plan(plan).map_err(DhtTorrentBatchWriteError::rejected)?;
-        let mut transaction = self.pool.begin().await.map_err(|source| {
-            DhtTorrentBatchWriteError::rejected(PgDhtTorrentBatchWriterError::Begin {
-                source: Box::new(source),
-            })
-        })?;
-
-        macro_rules! execute_chunks {
-            ($rows:expr, $limit:expr, $stage:expr, $builder:ident) => {
-                for (chunk_index, chunk) in $rows.chunks($limit).enumerate() {
-                    let row_offset = chunk_index * $limit;
-                    let mut query = $builder(chunk);
-                    if let Err(execute_error) = query
-                        .build()
-                        .persistent(false)
-                        .execute(&mut *transaction)
-                        .await
-                    {
-                        return match transaction.rollback().await {
-                            Ok(()) => Err(DhtTorrentBatchWriteError::rejected(
-                                PgDhtTorrentBatchWriterError::ExecuteRolledBack {
-                                    stage: $stage,
-                                    chunk_index,
-                                    row_offset,
-                                    row_count: chunk.len(),
-                                    source: Box::new(execute_error),
-                                },
-                            )),
-                            Err(rollback_error) => Err(DhtTorrentBatchWriteError::outcome_unknown(
-                                PgDhtTorrentBatchWriterError::RollbackFailed {
-                                    stage: $stage,
-                                    chunk_index,
-                                    row_offset,
-                                    row_count: chunk.len(),
-                                    execute_error: Box::new(execute_error),
-                                    rollback_error: Box::new(rollback_error),
-                                },
-                            )),
-                        };
-                    }
-                }
-            };
+        Self {
+            pool,
+            pause: Duration::from_secs(1),
         }
+    }
 
-        execute_chunks!(
-            prepared.torrents,
-            PG_DHT_TORRENT_WRITE_CHUNK_LIMIT,
-            PgDhtTorrentBatchWriteStage::Torrents,
-            build_torrents_query
-        );
-        execute_chunks!(
-            prepared.files,
-            PG_DHT_TORRENT_WRITE_CHUNK_LIMIT,
-            PgDhtTorrentBatchWriteStage::Files,
-            build_files_query
-        );
-        execute_chunks!(
-            prepared.file_summaries,
-            PG_DHT_TORRENT_WRITE_CHUNK_LIMIT,
-            PgDhtTorrentBatchWriteStage::FileSummaries,
-            build_summaries_query
-        );
-        execute_chunks!(
-            prepared.sources,
-            PG_DHT_TORRENT_WRITE_CHUNK_LIMIT,
-            PgDhtTorrentBatchWriteStage::Sources,
-            build_sources_query
-        );
-        execute_chunks!(
-            prepared.pieces,
-            PG_DHT_TORRENT_SMALL_WRITE_CHUNK_LIMIT,
-            PgDhtTorrentBatchWriteStage::Pieces,
-            build_pieces_query
-        );
-        execute_chunks!(
-            prepared.queue_jobs,
-            PG_DHT_TORRENT_SMALL_WRITE_CHUNK_LIMIT,
-            PgDhtTorrentBatchWriteStage::QueueJobs,
-            build_queue_query
-        );
-
-        transaction.commit().await.map_err(|source| {
-            DhtTorrentBatchWriteError::outcome_unknown(PgDhtTorrentBatchWriterError::Commit {
-                source: Box::new(source),
-            })
-        })
+    /// Waits this long before it tries again.
+    pub fn with_pause(self, pause: Duration) -> Self {
+        Self { pause, ..self }
     }
 }
 
@@ -435,8 +151,15 @@ impl DhtTorrentBatchWriter for PgDhtTorrentBatchWriter {
     async fn write_batch(
         &self,
         plan: &DhtTorrentTransactionPlan,
-    ) -> Result<(), DhtTorrentBatchWriteError> {
-        self.write_batch_db(plan).await
+    ) -> Result<(), DhtBatchWriteError> {
+        let prepared = prepare_plan(plan).map_err(DhtBatchWriteError::rejected)?;
+        let saved = save_again(
+            &self.pool,
+            || prepared.inserts(),
+            &plan.queue_jobs,
+            self.pause,
+        );
+        Ok(saved.await?)
     }
 }
 
@@ -446,7 +169,25 @@ struct PreparedPlan<'a> {
     file_summaries: Vec<PreparedSummary<'a>>,
     sources: Vec<PreparedSource<'a>>,
     pieces: Vec<PreparedPieces<'a>>,
-    queue_jobs: Vec<PreparedQueueJob<'a>>,
+}
+
+impl PreparedPlan<'_> {
+    fn inserts(&self) -> impl Iterator<Item = Insert> + use<'_> {
+        let (many, few) = (
+            PG_DHT_TORRENT_WRITE_CHUNK_LIMIT,
+            PG_DHT_TORRENT_SMALL_WRITE_CHUNK_LIMIT,
+        );
+        inserts(TORRENTS, &self.torrents, many, build_torrents_query)
+            .chain(inserts(FILES, &self.files, many, build_files_query))
+            .chain(inserts(
+                SUMMARIES,
+                &self.file_summaries,
+                many,
+                build_summaries_query,
+            ))
+            .chain(inserts(SOURCES, &self.sources, many, build_sources_query))
+            .chain(inserts(PIECES, &self.pieces, few, build_pieces_query))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -482,11 +223,6 @@ struct PreparedPieces<'a> {
     row: &'a DhtTorrentPiecesWrite,
 }
 
-#[derive(Clone, Copy)]
-struct PreparedQueueJob<'a> {
-    values: PgQueueJobValues<'a>,
-}
-
 fn prepare_plan(
     plan: &DhtTorrentTransactionPlan,
 ) -> Result<PreparedPlan<'_>, PgDhtTorrentBatchWriterError> {
@@ -496,14 +232,13 @@ fn prepare_plan(
         file_summaries: prepare_summaries(&plan.file_summaries)?,
         sources: prepare_sources(&plan.sources)?,
         pieces: prepare_pieces(&plan.pieces)?,
-        queue_jobs: prepare_queue_jobs(&plan.queue_jobs)?,
     })
 }
 
 fn prepare_torrents(
     rows: &[DhtTorrentWrite],
 ) -> Result<Vec<PreparedTorrent<'_>>, PgDhtTorrentBatchWriterError> {
-    let stage = PgDhtTorrentBatchWriteStage::Torrents;
+    let table = TORRENTS;
     let mut first_indexes = HashMap::with_capacity(rows.len());
     let mut prepared = Vec::with_capacity(rows.len());
     for (row_index, row) in rows.iter().enumerate() {
@@ -514,12 +249,12 @@ fn prepare_torrents(
                 duplicate_index: row_index,
             });
         }
-        require_no_nul(stage, row_index, "name", None, &row.name)?;
+        require_no_nul(table, row_index, "name", None, &row.name)?;
         let meta_version = validate_identity(row_index, row)?;
-        let size = checked_i64(stage, row_index, "size", row.size)?;
+        let size = checked_i64(table, row_index, "size", row.size)?;
         let files_count = row
             .files_count
-            .map(|value| checked_i32(stage, row_index, "files_count", value))
+            .map(|value| checked_i32(table, row_index, "files_count", value))
             .transpose()?;
         let files_data_present = row.files_data.is_some();
         let file_extensions_present = row.file_extensions.is_some();
@@ -534,7 +269,7 @@ fn prepare_torrents(
             );
         }
         let file_extensions = row.file_extensions.as_deref().unwrap_or(&[]);
-        validate_extensions(stage, row_index, "file_extensions", file_extensions)?;
+        validate_extensions(table, row_index, "file_extensions", file_extensions)?;
         prepared.push(PreparedTorrent {
             row,
             meta_version,
@@ -543,21 +278,22 @@ fn prepare_torrents(
             file_extensions,
         });
     }
+    prepared.sort_unstable_by_key(|torrent| torrent.row.info_hash);
     Ok(prepared)
 }
 
 fn prepare_files(
     rows: &[DhtTorrentFileWrite],
 ) -> Result<Vec<PreparedFile<'_>>, PgDhtTorrentBatchWriterError> {
-    let stage = PgDhtTorrentBatchWriteStage::Files;
+    let table = FILES;
     rows.iter()
         .enumerate()
         .map(|(row_index, row)| {
-            require_no_nul(stage, row_index, "path", None, &row.path)?;
+            require_no_nul(table, row_index, "path", None, &row.path)?;
             Ok(PreparedFile {
                 row,
-                index: checked_i32(stage, row_index, "index", row.index)?,
-                size: checked_i64(stage, row_index, "size", row.size)?,
+                index: checked_i32(table, row_index, "index", row.index)?,
+                size: checked_i64(table, row_index, "size", row.size)?,
             })
         })
         .collect()
@@ -566,7 +302,7 @@ fn prepare_files(
 fn prepare_summaries(
     rows: &[DhtTorrentFileSummaryWrite],
 ) -> Result<Vec<PreparedSummary<'_>>, PgDhtTorrentBatchWriterError> {
-    let stage = PgDhtTorrentBatchWriteStage::FileSummaries;
+    let table = SUMMARIES;
     let mut first_indexes = HashMap::with_capacity(rows.len());
     let mut prepared = Vec::with_capacity(rows.len());
     for (row_index, row) in rows.iter().enumerate() {
@@ -580,7 +316,7 @@ fn prepare_summaries(
         }
         if summary.total_size < 0 {
             return Err(PgDhtTorrentBatchWriterError::NegativeInteger {
-                stage,
+                table,
                 row_index,
                 field: "total_size",
                 value: summary.total_size,
@@ -588,19 +324,19 @@ fn prepare_summaries(
         }
         if summary.largest_file_size < 0 {
             return Err(PgDhtTorrentBatchWriterError::NegativeInteger {
-                stage,
+                table,
                 row_index,
                 field: "largest_file_size",
                 value: summary.largest_file_size,
             });
         }
-        validate_extensions(stage, row_index, "extensions", &summary.extensions)?;
+        validate_extensions(table, row_index, "extensions", &summary.extensions)?;
         prepared.push(PreparedSummary {
             row,
-            file_count: checked_i32(stage, row_index, "file_count", summary.file_count)?,
+            file_count: checked_i32(table, row_index, "file_count", summary.file_count)?,
             compressed_bytes: row
                 .compressed_bytes
-                .map(|value| checked_i64(stage, row_index, "compressed_bytes", value))
+                .map(|value| checked_i64(table, row_index, "compressed_bytes", value))
                 .transpose()?,
         });
     }
@@ -610,46 +346,32 @@ fn prepare_summaries(
 fn prepare_sources(
     rows: &[DhtTorrentSourceLinkWrite],
 ) -> Result<Vec<PreparedSource<'_>>, PgDhtTorrentBatchWriterError> {
-    let stage = PgDhtTorrentBatchWriteStage::Sources;
-    rows.iter()
-        .enumerate()
-        .map(|(row_index, row)| {
-            require_no_nul(stage, row_index, "source", None, &row.source)?;
-            Ok(PreparedSource { row })
-        })
-        .collect()
+    let mut prepared = Vec::with_capacity(rows.len());
+    for (row_index, row) in rows.iter().enumerate() {
+        require_no_nul(SOURCES, row_index, "source", None, &row.source)?;
+        prepared.push(PreparedSource { row });
+    }
+    // The other writer adds sources too, and holds no torrent.
+    prepared.sort_by_key(|source| source.row.info_hash);
+    Ok(prepared)
 }
 
 fn prepare_pieces(
     rows: &[DhtTorrentPiecesWrite],
 ) -> Result<Vec<PreparedPieces<'_>>, PgDhtTorrentBatchWriterError> {
-    let stage = PgDhtTorrentBatchWriteStage::Pieces;
+    let table = PIECES;
     rows.iter()
         .enumerate()
         .map(|(row_index, row)| {
             if row.piece_length < 0 {
                 return Err(PgDhtTorrentBatchWriterError::NegativeInteger {
-                    stage,
+                    table,
                     row_index,
                     field: "piece_length",
                     value: row.piece_length,
                 });
             }
             Ok(PreparedPieces { row })
-        })
-        .collect()
-}
-
-fn prepare_queue_jobs(
-    rows: &[bitmagnet_queue::QueueJob],
-) -> Result<Vec<PreparedQueueJob<'_>>, PgDhtTorrentBatchWriterError> {
-    rows.iter()
-        .enumerate()
-        .map(|(job_index, job)| {
-            let values = prepare_pg_queue_job_values(job).map_err(|source| {
-                PgDhtTorrentBatchWriterError::QueuePreparation { job_index, source }
-            })?;
-            Ok(PreparedQueueJob { values })
         })
         .collect()
 }
@@ -701,13 +423,13 @@ fn validate_identity(
 }
 
 fn checked_i32(
-    stage: PgDhtTorrentBatchWriteStage,
+    table: &'static str,
     row_index: usize,
     field: &'static str,
     value: u32,
 ) -> Result<i32, PgDhtTorrentBatchWriterError> {
     i32::try_from(value).map_err(|_| PgDhtTorrentBatchWriterError::IntegerOutOfRange {
-        stage,
+        table,
         row_index,
         field,
         value: u64::from(value),
@@ -715,13 +437,13 @@ fn checked_i32(
 }
 
 fn checked_i64(
-    stage: PgDhtTorrentBatchWriteStage,
+    table: &'static str,
     row_index: usize,
     field: &'static str,
     value: u64,
 ) -> Result<i64, PgDhtTorrentBatchWriterError> {
     i64::try_from(value).map_err(|_| PgDhtTorrentBatchWriterError::IntegerOutOfRange {
-        stage,
+        table,
         row_index,
         field,
         value,
@@ -729,7 +451,7 @@ fn checked_i64(
 }
 
 fn require_no_nul(
-    stage: PgDhtTorrentBatchWriteStage,
+    table: &'static str,
     row_index: usize,
     field: &'static str,
     element_index: Option<usize>,
@@ -737,7 +459,7 @@ fn require_no_nul(
 ) -> Result<(), PgDhtTorrentBatchWriterError> {
     if value.contains('\0') {
         Err(PgDhtTorrentBatchWriterError::TextContainsNul {
-            stage,
+            table,
             row_index,
             field,
             element_index,
@@ -748,16 +470,16 @@ fn require_no_nul(
 }
 
 fn validate_extensions(
-    stage: PgDhtTorrentBatchWriteStage,
+    table: &'static str,
     row_index: usize,
     field: &'static str,
     extensions: &[String],
 ) -> Result<(), PgDhtTorrentBatchWriterError> {
     for (element_index, extension) in extensions.iter().enumerate() {
-        require_no_nul(stage, row_index, field, Some(element_index), extension)?;
+        require_no_nul(table, row_index, field, Some(element_index), extension)?;
         if extension.is_empty() {
             return Err(PgDhtTorrentBatchWriterError::InvalidExtension {
-                stage,
+                table,
                 row_index,
                 field,
                 element_index,
@@ -770,7 +492,7 @@ fn validate_extensions(
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
         {
             return Err(PgDhtTorrentBatchWriterError::InvalidExtension {
-                stage,
+                table,
                 row_index,
                 field,
                 element_index,
@@ -782,7 +504,7 @@ fn validate_extensions(
     for (previous_index, pair) in extensions.windows(2).enumerate() {
         if pair[0] >= pair[1] {
             return Err(PgDhtTorrentBatchWriterError::ExtensionsNotStrictlySorted {
-                stage,
+                table,
                 row_index,
                 field,
                 previous_index,
@@ -913,33 +635,6 @@ fn build_pieces_query(rows: &[PreparedPieces<'_>]) -> QueryBuilder<Postgres> {
     query
 }
 
-fn build_queue_query(rows: &[PreparedQueueJob<'_>]) -> QueryBuilder<Postgres> {
-    debug_assert!(!rows.is_empty());
-    debug_assert!(rows.len() <= PG_DHT_TORRENT_SMALL_WRITE_CHUNK_LIMIT);
-    let mut query = QueryBuilder::<Postgres>::new(
-        "INSERT INTO queue_jobs (fingerprint, queue, status, payload, retries, max_retries, run_after, ran_at, error, deadline, archival_duration, created_at, priority) ",
-    );
-    query.push_values(rows, |mut values, row| {
-        values
-            .push_bind(&row.values.job.fingerprint)
-            .push_bind(&row.values.job.queue)
-            .push("'pending'::queue_job_status")
-            .push_bind(&row.values.job.payload)
-            .push_unseparated("::jsonb")
-            .push("0")
-            .push_bind(row.values.max_retries)
-            .push("CURRENT_TIMESTAMP + ")
-            .push_bind_unseparated(row.values.delay)
-            .push("NULL")
-            .push("NULL")
-            .push("NULL")
-            .push_bind(row.values.archival_duration)
-            .push("CURRENT_TIMESTAMP")
-            .push_bind(row.values.job.priority);
-    });
-    query
-}
-
 #[cfg(test)]
 mod tests {
     use std::future::Future;
@@ -947,14 +642,12 @@ mod tests {
     use std::time::Duration;
 
     use bitmagnet_model::{FilesStatus, TorrentFileSummary};
-    use bitmagnet_queue::{
-        fingerprint, process_torrent_job, ProcessTorrentParams, ProtocolId, QueueJob,
-        QueueJobOptions, QueueJobStatus, DEFAULT_ARCHIVAL_DURATION,
-    };
-    use sqlx::postgres::{types::PgInterval, PgPoolOptions};
+    use bitmagnet_queue::{process_torrent_job, ProcessTorrentParams, ProtocolId, QueueJobOptions};
+    use sqlx::postgres::PgPoolOptions;
     use sqlx::{Arguments, Execute, Type, TypeInfo};
 
     use super::*;
+    use crate::pg_save::PgSaveError;
 
     fn id(value: usize) -> Id20 {
         let mut bytes = [0_u8; 20];
@@ -1057,13 +750,13 @@ mod tests {
         (sql, arguments.len(), persistent)
     }
 
-    fn typed_source(error: &DhtTorrentBatchWriteError) -> &PgDhtTorrentBatchWriterError {
+    fn typed_source<E: std::error::Error + 'static>(error: &DhtBatchWriteError) -> &E {
         let source = match error {
-            DhtTorrentBatchWriteError::Rejected { source }
-            | DhtTorrentBatchWriteError::OutcomeUnknown { source } => source,
+            DhtBatchWriteError::Rejected { source }
+            | DhtBatchWriteError::OutcomeUnknown { source } => source,
         };
         source
-            .downcast_ref::<PgDhtTorrentBatchWriterError>()
+            .downcast_ref()
             .expect("adapter preserves its typed source")
     }
 
@@ -1074,28 +767,9 @@ mod tests {
     }
 
     #[test]
-    fn public_surface_defaults_stage_order_and_types_are_exact() {
+    fn the_limits_and_types_are_exact() {
         assert_eq!(PG_DHT_TORRENT_WRITE_CHUNK_LIMIT, 100);
         assert_eq!(PG_DHT_TORRENT_SMALL_WRITE_CHUNK_LIMIT, 10);
-        assert_eq!(
-            [
-                PgDhtTorrentBatchWriteStage::Torrents,
-                PgDhtTorrentBatchWriteStage::Files,
-                PgDhtTorrentBatchWriteStage::FileSummaries,
-                PgDhtTorrentBatchWriteStage::Sources,
-                PgDhtTorrentBatchWriteStage::Pieces,
-                PgDhtTorrentBatchWriteStage::QueueJobs,
-            ]
-            .map(PgDhtTorrentBatchWriteStage::as_str),
-            [
-                "torrents",
-                "torrent_files",
-                "torrent_file_summary",
-                "torrents_torrent_sources",
-                "torrent_pieces",
-                "queue_jobs",
-            ]
-        );
         assert_send_sync::<PgDhtTorrentBatchWriter>();
         assert_send_sync::<PgDhtTorrentBatchWriterError>();
         assert_eq!(<&str as Type<Postgres>>::type_info().name(), "TEXT");
@@ -1108,14 +782,10 @@ mod tests {
             <sqlx::types::Json<&[String]> as Type<Postgres>>::type_info().name(),
             "JSONB"
         );
-        assert_eq!(
-            <PgInterval as Type<Postgres>>::type_info().name(),
-            "INTERVAL"
-        );
     }
 
     #[test]
-    fn all_six_queries_have_exact_sql_bind_counts_conflicts_and_clock_shape() {
+    fn all_queries_have_exact_sql_bind_counts_conflicts_and_clock_shape() {
         let plan = valid_plan();
         let prepared = prepare_plan(&plan).unwrap();
         let queries = [
@@ -1124,11 +794,10 @@ mod tests {
             inspect_query(build_summaries_query(&prepared.file_summaries)),
             inspect_query(build_sources_query(&prepared.sources)),
             inspect_query(build_pieces_query(&prepared.pieces)),
-            inspect_query(build_queue_query(&prepared.queue_jobs)),
         ];
         assert_eq!(
             queries.iter().map(|query| query.1).collect::<Vec<_>>(),
-            [11, 4, 9, 2, 3, 7]
+            [11, 4, 9, 2, 3]
         );
         assert!(queries.iter().all(|query| !query.2));
 
@@ -1152,10 +821,6 @@ mod tests {
             queries[4].0,
             "INSERT INTO torrent_pieces (info_hash, piece_length, pieces, created_at) VALUES ($1, $2, $3, CURRENT_TIMESTAMP) ON CONFLICT DO NOTHING"
         );
-        assert_eq!(
-            queries[5].0,
-            "INSERT INTO queue_jobs (fingerprint, queue, status, payload, retries, max_retries, run_after, ran_at, error, deadline, archival_duration, created_at, priority) VALUES ($1, $2, 'pending'::queue_job_status, $3::jsonb, 0, $4, CURRENT_TIMESTAMP + $5, NULL, NULL, NULL, $6, CURRENT_TIMESTAMP, $7)"
-        );
 
         let torrent_updates = queries[0].0.split_once("DO UPDATE SET").unwrap().1;
         for preserved in [
@@ -1171,7 +836,6 @@ mod tests {
         let summary_updates = queries[2].0.split_once("DO UPDATE SET").unwrap().1;
         assert_eq!(summary_updates.matches(" = EXCLUDED.").count(), 9);
         assert!(!summary_updates.contains("created_at ="));
-        assert!(!queries[5].0.contains("ON CONFLICT"));
         assert!(!queries.iter().any(|query| query.0.contains("RETURNING")));
     }
 
@@ -1246,7 +910,7 @@ mod tests {
             assert!(matches!(
                 prepare_torrents(&[row]),
                 Err(PgDhtTorrentBatchWriterError::InvalidExtension {
-                    stage: PgDhtTorrentBatchWriteStage::Torrents,
+                    table: TORRENTS,
                     row_index: 0,
                     field: "file_extensions",
                     element_index: 0,
@@ -1261,7 +925,7 @@ mod tests {
         assert!(matches!(
             prepare_summaries(&[unsorted]),
             Err(PgDhtTorrentBatchWriterError::ExtensionsNotStrictlySorted {
-                stage: PgDhtTorrentBatchWriteStage::FileSummaries,
+                table: SUMMARIES,
                 row_index: 0,
                 field: "extensions",
                 previous_index: 0,
@@ -1276,7 +940,7 @@ mod tests {
         assert!(matches!(
             prepare_torrents(&[duplicate]),
             Err(PgDhtTorrentBatchWriterError::ExtensionsNotStrictlySorted {
-                stage: PgDhtTorrentBatchWriteStage::Torrents,
+                table: TORRENTS,
                 row_index: 0,
                 field: "file_extensions",
                 previous_index: 0,
@@ -1310,14 +974,13 @@ mod tests {
     }
 
     #[test]
-    fn prepared_values_preserve_input_order_and_every_checked_bind_projection() {
+    fn torrents_and_sources_are_sorted_and_every_checked_value_is_kept() {
         let mut first = valid_plan();
-        first.torrents.push(torrent(2));
+        first.torrents.insert(0, torrent(2));
         first.files.push(file(2));
         first.file_summaries.push(summary(2));
-        first.sources.push(source(2));
+        first.sources.insert(0, source(2));
         first.pieces.push(pieces(2));
-        first.queue_jobs.push(queue_job(2));
         let prepared = prepare_plan(&first).unwrap();
 
         assert_eq!(
@@ -1345,14 +1008,6 @@ mod tests {
         assert_eq!(prepared.sources[1].row.info_hash, id(2));
         assert_eq!(prepared.pieces[0].row.piece_length, 16_384);
         assert_eq!(prepared.pieces[1].row.info_hash, id(2));
-        assert_eq!(prepared.queue_jobs[0].values.max_retries, 2);
-        assert_eq!(prepared.queue_jobs[0].values.delay.microseconds, 60_000_000);
-        assert_eq!(
-            prepared.queue_jobs[0].values.archival_duration.microseconds,
-            604_800_000_000
-        );
-        assert_eq!(prepared.queue_jobs[0].values.job.priority, 10);
-        assert_eq!(prepared.queue_jobs[1].values.job, &first.queue_jobs[1]);
     }
 
     #[test]
@@ -1363,7 +1018,7 @@ mod tests {
             file_summaries: (0..101).map(summary).collect(),
             sources: (0..101).map(source).collect(),
             pieces: (0..11).map(pieces).collect(),
-            queue_jobs: (0..11).map(queue_job).collect(),
+            queue_jobs: Vec::new(),
         };
         let prepared = prepare_plan(&plan).unwrap();
 
@@ -1413,12 +1068,6 @@ mod tests {
             PG_DHT_TORRENT_SMALL_WRITE_CHUNK_LIMIT,
             3,
             build_pieces_query
-        );
-        assert_chunks!(
-            prepared.queue_jobs,
-            PG_DHT_TORRENT_SMALL_WRITE_CHUNK_LIMIT,
-            7,
-            build_queue_query
         );
     }
 
@@ -1531,43 +1180,31 @@ mod tests {
         let mut cases = Vec::new();
         let mut torrent_size = valid_plan();
         torrent_size.torrents[0].size = too_large_i64;
-        cases.push((torrent_size, PgDhtTorrentBatchWriteStage::Torrents, "size"));
+        cases.push((torrent_size, TORRENTS, "size"));
         let mut torrent_count = valid_plan();
         torrent_count.torrents[0].files_count = Some(too_large_i32);
-        cases.push((
-            torrent_count,
-            PgDhtTorrentBatchWriteStage::Torrents,
-            "files_count",
-        ));
+        cases.push((torrent_count, TORRENTS, "files_count"));
         let mut file_index = valid_plan();
         file_index.files[0].index = too_large_i32;
-        cases.push((file_index, PgDhtTorrentBatchWriteStage::Files, "index"));
+        cases.push((file_index, FILES, "index"));
         let mut file_size = valid_plan();
         file_size.files[0].size = too_large_i64;
-        cases.push((file_size, PgDhtTorrentBatchWriteStage::Files, "size"));
+        cases.push((file_size, FILES, "size"));
         let mut summary_count = valid_plan();
         summary_count.file_summaries[0].summary.file_count = too_large_i32;
-        cases.push((
-            summary_count,
-            PgDhtTorrentBatchWriteStage::FileSummaries,
-            "file_count",
-        ));
+        cases.push((summary_count, SUMMARIES, "file_count"));
         let mut compressed = valid_plan();
         compressed.file_summaries[0].compressed_bytes = Some(too_large_i64);
-        cases.push((
-            compressed,
-            PgDhtTorrentBatchWriteStage::FileSummaries,
-            "compressed_bytes",
-        ));
+        cases.push((compressed, SUMMARIES, "compressed_bytes"));
         for (plan, expected_stage, expected_field) in cases {
             assert!(matches!(
                 prepare_plan(&plan),
                 Err(PgDhtTorrentBatchWriterError::IntegerOutOfRange {
-                    stage,
+                    table,
                     row_index: 0,
                     field,
                     ..
-                }) if stage == expected_stage && field == expected_field
+                }) if table == expected_stage && field == expected_field
             ));
         }
 
@@ -1588,141 +1225,60 @@ mod tests {
     }
 
     #[test]
-    fn negative_text_and_queue_validation_cover_every_owned_value_family() {
+    fn negative_and_text_validation_cover_every_owned_value_family() {
         let mut negative_total = valid_plan();
         negative_total.file_summaries[0].summary.total_size = -1;
         let mut negative_largest = valid_plan();
         negative_largest.file_summaries[0].summary.largest_file_size = -2;
         let mut negative_pieces = valid_plan();
         negative_pieces.pieces[0].piece_length = -3;
-        for (plan, stage, field, value) in [
-            (
-                negative_total,
-                PgDhtTorrentBatchWriteStage::FileSummaries,
-                "total_size",
-                -1,
-            ),
-            (
-                negative_largest,
-                PgDhtTorrentBatchWriteStage::FileSummaries,
-                "largest_file_size",
-                -2,
-            ),
-            (
-                negative_pieces,
-                PgDhtTorrentBatchWriteStage::Pieces,
-                "piece_length",
-                -3,
-            ),
+        for (plan, table, field, value) in [
+            (negative_total, SUMMARIES, "total_size", -1),
+            (negative_largest, SUMMARIES, "largest_file_size", -2),
+            (negative_pieces, PIECES, "piece_length", -3),
         ] {
             assert!(matches!(
                 prepare_plan(&plan),
                 Err(PgDhtTorrentBatchWriterError::NegativeInteger {
-                    stage: actual_stage,
+                    table: actual_table,
                     row_index: 0,
                     field: actual_field,
                     value: actual_value,
-                }) if actual_stage == stage && actual_field == field && actual_value == value
+                }) if actual_table == table && actual_field == field && actual_value == value
             ));
         }
 
         let mut nul_cases = Vec::new();
         let mut name = valid_plan();
         name.torrents[0].name = "bad\0name".to_owned();
-        nul_cases.push((name, PgDhtTorrentBatchWriteStage::Torrents, "name", None));
+        nul_cases.push((name, TORRENTS, "name", None));
         let mut file_extension = valid_plan();
         file_extension.torrents[0].file_extensions = Some(vec!["mk\0v".to_owned()]);
-        nul_cases.push((
-            file_extension,
-            PgDhtTorrentBatchWriteStage::Torrents,
-            "file_extensions",
-            Some(0),
-        ));
+        nul_cases.push((file_extension, TORRENTS, "file_extensions", Some(0)));
         let mut path = valid_plan();
         path.files[0].path = "bad\0path".to_owned();
-        nul_cases.push((path, PgDhtTorrentBatchWriteStage::Files, "path", None));
+        nul_cases.push((path, FILES, "path", None));
         let mut summary_extension = valid_plan();
         summary_extension.file_summaries[0].summary.extensions = vec!["m\0kv".to_owned()];
-        nul_cases.push((
-            summary_extension,
-            PgDhtTorrentBatchWriteStage::FileSummaries,
-            "extensions",
-            Some(0),
-        ));
+        nul_cases.push((summary_extension, SUMMARIES, "extensions", Some(0)));
         let mut source_nul = valid_plan();
         source_nul.sources[0].source = "d\0ht".to_owned();
-        nul_cases.push((
-            source_nul,
-            PgDhtTorrentBatchWriteStage::Sources,
-            "source",
-            None,
-        ));
-        for (plan, stage, field, element_index) in nul_cases {
+        nul_cases.push((source_nul, SOURCES, "source", None));
+        for (plan, table, field, element_index) in nul_cases {
             assert!(matches!(
                 prepare_plan(&plan),
                 Err(PgDhtTorrentBatchWriterError::TextContainsNul {
-                    stage: actual_stage,
+                    table: actual_table,
                     row_index: 0,
                     field: actual_field,
                     element_index: actual_element,
-                }) if actual_stage == stage && actual_field == field && actual_element == element_index
+                }) if actual_table == table && actual_field == field && actual_element == element_index
             ));
         }
-
-        let mut invalid_queue = valid_plan();
-        invalid_queue.queue_jobs[0].status = QueueJobStatus::Retry;
-        assert!(matches!(
-            prepare_plan(&invalid_queue),
-            Err(PgDhtTorrentBatchWriterError::QueuePreparation {
-                job_index: 0,
-                source: QueuePgError::InvalidProducerJob("status must be pending"),
-            })
-        ));
-
-        let mut decoded_nul = valid_plan();
-        decoded_nul.queue_jobs[0].payload = r#"{"nested":"\u0000"}"#.to_owned();
-        decoded_nul.queue_jobs[0].fingerprint = fingerprint(
-            &decoded_nul.queue_jobs[0].queue,
-            &decoded_nul.queue_jobs[0].payload,
-        );
-        assert!(matches!(
-            prepare_plan(&decoded_nul),
-            Err(PgDhtTorrentBatchWriterError::QueuePreparation {
-                job_index: 0,
-                source: QueuePgError::InvalidProducerJob(
-                    "payload JSON contains a decoded NUL string"
-                ),
-            })
-        ));
-
-        let mut precise = valid_plan();
-        precise.queue_jobs[0].delay = Duration::from_nanos(1);
-        assert!(matches!(
-            prepare_plan(&precise),
-            Err(PgDhtTorrentBatchWriterError::QueuePreparation {
-                job_index: 0,
-                source: QueuePgError::InvalidProducerDurationPrecision {
-                    field: "delay",
-                    submicro_nanoseconds: 1,
-                },
-            })
-        ));
     }
 
     #[test]
     fn validation_deliberately_leaves_provenance_and_database_constraints_authoritative() {
-        let custom_queue = "custom_queue".to_owned();
-        let payload = r#"{"arbitrary":true}"#.to_owned();
-        let custom_job = QueueJob {
-            fingerprint: fingerprint(&custom_queue, &payload),
-            queue: custom_queue,
-            status: QueueJobStatus::Pending,
-            payload,
-            max_retries: 7,
-            priority: -42,
-            archival_duration: DEFAULT_ARCHIVAL_DURATION,
-            delay: Duration::from_secs(3),
-        };
         let duplicate_file = DhtTorrentFileWrite {
             info_hash: id(999),
             index: 0,
@@ -1735,75 +1291,13 @@ mod tests {
             file_summaries: Vec::new(),
             sources: vec![source(998), source(998)],
             pieces: vec![pieces(997), pieces(997)],
-            queue_jobs: vec![custom_job.clone(), custom_job],
+            queue_jobs: Vec::new(),
         };
         let prepared = prepare_plan(&plan).unwrap();
         assert_eq!(prepared.torrents.len(), 0);
         assert_eq!(prepared.files.len(), 2);
         assert_eq!(prepared.sources.len(), 2);
         assert_eq!(prepared.pieces.len(), 2);
-        assert_eq!(prepared.queue_jobs.len(), 2);
-        assert_eq!(prepared.queue_jobs[0].values.max_retries, 7);
-        assert_eq!(prepared.queue_jobs[0].values.job.priority, -42);
-        assert_eq!(prepared.queue_jobs[0].values.delay.microseconds, 3_000_000);
-    }
-
-    #[test]
-    fn typed_stage_errors_preserve_context_sources_and_outcome_classification() {
-        let rolled_back = PgDhtTorrentBatchWriterError::ExecuteRolledBack {
-            stage: PgDhtTorrentBatchWriteStage::FileSummaries,
-            chunk_index: 2,
-            row_offset: 200,
-            row_count: 17,
-            source: Box::new(sqlx::Error::PoolClosed),
-        };
-        assert!(rolled_back
-            .to_string()
-            .contains("torrent_file_summary chunk 2 at offset 200 with 17"));
-        assert!(matches!(
-            rolled_back.source(),
-            Some(source) if source.to_string() == "attempted to acquire a connection on a closed pool"
-        ));
-        let rejected = DhtTorrentBatchWriteError::rejected(rolled_back);
-        assert!(matches!(
-            rejected,
-            DhtTorrentBatchWriteError::Rejected { .. }
-        ));
-
-        let rollback_failed = PgDhtTorrentBatchWriterError::RollbackFailed {
-            stage: PgDhtTorrentBatchWriteStage::QueueJobs,
-            chunk_index: 1,
-            row_offset: 10,
-            row_count: 10,
-            execute_error: Box::new(sqlx::Error::PoolTimedOut),
-            rollback_error: Box::new(sqlx::Error::PoolClosed),
-        };
-        assert!(matches!(
-            &rollback_failed,
-            PgDhtTorrentBatchWriterError::RollbackFailed {
-                execute_error,
-                rollback_error,
-                ..
-            } if matches!(execute_error.as_ref(), sqlx::Error::PoolTimedOut)
-                && matches!(rollback_error.as_ref(), sqlx::Error::PoolClosed)
-        ));
-        assert!(matches!(
-            rollback_failed.source(),
-            Some(source) if source.to_string() == "attempted to acquire a connection on a closed pool"
-        ));
-        let unknown = DhtTorrentBatchWriteError::outcome_unknown(rollback_failed);
-        assert!(matches!(
-            unknown,
-            DhtTorrentBatchWriteError::OutcomeUnknown { .. }
-        ));
-
-        let commit = PgDhtTorrentBatchWriterError::Commit {
-            source: Box::new(sqlx::Error::PoolClosed),
-        };
-        assert!(matches!(
-            DhtTorrentBatchWriteError::outcome_unknown(commit),
-            DhtTorrentBatchWriteError::OutcomeUnknown { .. }
-        ));
     }
 
     #[tokio::test]
@@ -1811,24 +1305,20 @@ mod tests {
         let pool = PgPoolOptions::new()
             .connect_lazy("postgres://postgres@127.0.0.1:1/unused")
             .unwrap();
-        let adapter = PgDhtTorrentBatchWriter::new(pool);
-        let clone = adapter.clone();
-        assert!(!adapter.pool().is_closed());
-        assert!(!clone.pool().is_closed());
-        let object: Arc<dyn DhtTorrentBatchWriter> = Arc::new(clone);
+        let adapter = PgDhtTorrentBatchWriter::new(pool.clone());
+        let object: Arc<dyn DhtTorrentBatchWriter> = Arc::new(adapter.clone());
         let plan = valid_plan();
         assert_send_future(object.write_batch(&plan));
 
-        adapter.pool().close().await;
+        pool.close().await;
         for plan in [DhtTorrentTransactionPlan::default(), valid_plan()] {
             let error = DhtTorrentBatchWriter::write_batch(&adapter, &plan)
                 .await
                 .unwrap_err();
-            assert!(matches!(&error, DhtTorrentBatchWriteError::Rejected { .. }));
+            assert!(matches!(&error, DhtBatchWriteError::Rejected { .. }));
             assert!(matches!(
-                typed_source(&error),
-                PgDhtTorrentBatchWriterError::Begin { source }
-                    if matches!(source.as_ref(), sqlx::Error::PoolClosed)
+                typed_source::<PgSaveError>(&error),
+                PgSaveError::Begin(sqlx::Error::PoolClosed)
             ));
         }
 
@@ -1838,25 +1328,12 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(
-            typed_source(&error),
+            typed_source::<PgDhtTorrentBatchWriterError>(&error),
             PgDhtTorrentBatchWriterError::IntegerOutOfRange {
-                stage: PgDhtTorrentBatchWriteStage::Torrents,
+                table: TORRENTS,
                 row_index: 0,
                 field: "size",
                 ..
-            }
-        ));
-
-        let mut invalid_last_stage = valid_plan();
-        invalid_last_stage.queue_jobs[0].status = QueueJobStatus::Failed;
-        let error = DhtTorrentBatchWriter::write_batch(&adapter, &invalid_last_stage)
-            .await
-            .unwrap_err();
-        assert!(matches!(
-            typed_source(&error),
-            PgDhtTorrentBatchWriterError::QueuePreparation {
-                job_index: 0,
-                source: QueuePgError::InvalidProducerJob("status must be pending"),
             }
         ));
     }

@@ -284,6 +284,126 @@ async fn real_pg_torrent_reprocess_refuses_banned_deletions_before_any_write() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// A torrent that is written while the mutation classifies it is not saved. A
+/// job classifies it again, and the caller gets success. Go saves what it read.
+#[tokio::test]
+#[ignore = "requires the Go-verified disposable PostgreSQL torrent-reprocess database"]
+async fn real_pg_torrent_reprocess_queues_a_torrent_that_changed_meanwhile() {
+    const KEPT: &str = "1000000000000000000000000000000000000001";
+    const CHANGED: &str = "c00000000000000000000000000000000000000c";
+    let Some(admin_dsn) = test_dsn("BITMAGNET_GRAPHQL_TORRENT_REPROCESS_TEST_ADMIN_DATABASE_URL")
+    else {
+        eprintln!("torrent reprocess parity admin DSN is not set; skipping");
+        return;
+    };
+    let writer_dsn = test_dsn("BITMAGNET_GRAPHQL_TORRENT_REPROCESS_TEST_DATABASE_URL")
+        .expect("torrent reprocess parity writer DSN is required with the admin DSN");
+    let admin_pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&admin_dsn)
+        .await
+        .expect("connect torrent reprocess parity admin");
+    assert_eq!(postgres_identity(&admin_pool).await.0, DATABASE);
+    let writer_pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&writer_dsn)
+        .await
+        .expect("connect isolated torrent reprocess writer");
+    let schema = async_graphql::Schema::build(Query, Mutation, EmptySubscription)
+        .data(
+            TorrentReprocessMutationsRuntimeData::pg(writer_pool)
+                .expect("compile the core classifier"),
+        )
+        .finish();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(read_corpus_file("seed.sql")))
+        .execute(&admin_pool)
+        .await
+        .expect("seed");
+    sqlx::query(
+        "INSERT INTO torrents (info_hash, name, size, private, files_status, created_at, \
+         updated_at) VALUES (decode($1, 'hex'), 'Synthetic Story.m4b', 60000000, false, \
+         'single', '2015-10-01 00:00:00+00', '2015-10-02 00:00:00+00')",
+    )
+    .bind(CHANGED)
+    .execute(&admin_pool)
+    .await
+    .expect("seed a torrent");
+    let queued_before: i64 = sqlx::query_scalar("SELECT count(*) FROM queue_jobs")
+        .fetch_one(&admin_pool)
+        .await
+        .expect("count the jobs");
+
+    let request = Request::new(
+        "mutation TorrentReprocess($input: TorrentReprocessInput!) \
+         { torrent { reprocess(input: $input) } }",
+    )
+    .variables(Variables::from_json(json!({
+        "input": {
+            "infoHashes": [KEPT, CHANGED],
+            "classifierRematch": true,
+            "apisDisabled": true,
+            "localSearchDisabled": true,
+        }
+    })));
+    // The mutation has read the torrents when it waits for this lock.
+    let mut hold = admin_pool.begin().await.expect("begin the lock holder");
+    sqlx::query("LOCK TABLE torrent_hints IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *hold)
+        .await
+        .expect("lock torrent_hints");
+    let change = async {
+        let waits = "SELECT EXISTS (SELECT FROM pg_locks \
+                     WHERE relation = 'torrent_hints'::regclass AND NOT granted \
+                     AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))";
+        while !sqlx::query_scalar::<_, bool>(waits)
+            .fetch_one(&admin_pool)
+            .await
+            .expect("read the locks")
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        sqlx::query("UPDATE torrents SET updated_at = now() WHERE info_hash = decode($1, 'hex')")
+            .bind(CHANGED)
+            .execute(&mut *hold)
+            .await
+            .expect("write the torrent");
+        hold.commit().await.expect("commit the change");
+    };
+    let (response, ()) = tokio::join!(schema.execute(request), change);
+    let response = project_response(serde_json::to_value(response).expect("response JSON"));
+    assert_eq!(response["errors"], json!([]));
+
+    let saved: Vec<String> = sqlx::query_scalar(
+        "SELECT encode(info_hash, 'hex') FROM torrent_contents \
+         WHERE info_hash = ANY(ARRAY[decode($1, 'hex'), decode($2, 'hex')])",
+    )
+    .bind(KEPT)
+    .bind(CHANGED)
+    .fetch_all(&admin_pool)
+    .await
+    .expect("read what is saved");
+    assert_eq!(saved, [KEPT]);
+    let queued: Vec<String> =
+        sqlx::query_scalar("SELECT payload::text FROM queue_jobs ORDER BY created_at DESC")
+            .fetch_all(&admin_pool)
+            .await
+            .expect("read the jobs");
+    assert_eq!(
+        i64::try_from(queued.len()).expect("a count"),
+        queued_before + 1
+    );
+    let payload: Value = serde_json::from_str(&queued[0]).expect("a payload");
+    assert_eq!(
+        payload,
+        json!({
+            "ClassifyMode": 1,
+            "ClassifierWorkflow": "default",
+            "ClassifierFlags": { "apis_enabled": false, "local_search_enabled": false },
+            "InfoHashes": [CHANGED],
+        })
+    );
+}
+
 /// Keep only what the Go oracle records: `data` and the whole error objects.
 fn project_response(response: Value) -> Value {
     json!({

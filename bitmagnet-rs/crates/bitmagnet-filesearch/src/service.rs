@@ -284,13 +284,12 @@ impl<E: Engine + 'static> proto::file_search_service_server::FileSearchService
 
     async fn reload(
         &self,
-        request: Request<proto::ReloadRequest>,
+        // The version that it expects only ever saved a look at the files.
+        _request: Request<proto::ReloadRequest>,
     ) -> Result<Response<proto::ReloadResponse>, Status> {
-        let expect = request.into_inner().expect_version;
-        let expect = (!expect.is_empty()).then_some(expect);
         let (gen, reloaded) = self
             .gens
-            .reload(expect.as_deref())
+            .reload()
             .map_err(|e| Status::internal(e.to_string()))?;
         if reloaded {
             tracing::info!(
@@ -331,42 +330,11 @@ impl<E: Engine + 'static> proto::file_search_service_server::FileSearchService
 mod tests {
     use super::*;
     use crate::engine::{FacetBucketRow, FileHitRow, InMemoryEngine, PreviewRows};
+    use crate::generation::tests::{tree, Tree};
     use crate::query::{CountQuery, FileQuery, Filters};
-    use bitmagnet_parquet::generation::{artifact, Kind, Layout};
-
-    fn seed_layout(tag: &str) -> Layout {
-        let root = std::env::temp_dir().join(format!("bmfs-svc-{}-{tag}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let layout = Layout::new(root);
-        layout.ensure_dirs().unwrap();
-        layout.write_watermark(0).unwrap();
-        for (kind, files) in [
-            (
-                Kind::Base,
-                vec![artifact::FACT, artifact::AGG_TORRENT_EXT, artifact::AGG_EXT],
-            ),
-            (
-                Kind::Delta,
-                vec![
-                    artifact::FACT,
-                    artifact::AGG_TORRENT_EXT,
-                    artifact::AGG_EXT,
-                    artifact::TOMBSTONES,
-                ],
-            ),
-        ] {
-            let dir = layout.new_version_dir(kind, "1").unwrap();
-            for f in files {
-                std::fs::write(dir.join(f), b"").unwrap();
-            }
-            layout.publish(kind, &dir).unwrap();
-        }
-        layout
-    }
-
-    fn server(tag: &str) -> FileSearchServer<InMemoryEngine> {
-        let layout = seed_layout(tag);
-        let gens = Arc::new(GenerationManager::open(layout).unwrap());
+    fn server() -> (FileSearchServer<InMemoryEngine>, Tree) {
+        let layout = tree();
+        let gens = Arc::new(GenerationManager::open(layout.clone()).unwrap());
         let engine = Arc::new(InMemoryEngine::new(vec![
             FileHitRow {
                 info_hash: "aa".into(),
@@ -390,7 +358,8 @@ mod tests {
                 size: 1_500_000_000,
             },
         ]));
-        FileSearchServer::new(gens, engine, ServiceConfig::default())
+        let server = FileSearchServer::new(gens, engine, ServiceConfig::default());
+        (server, layout)
     }
 
     use proto::file_search_service_server::FileSearchService as _;
@@ -403,7 +372,7 @@ mod tests {
 
     #[tokio::test]
     async fn search_files_collapsed_default() {
-        let s = server("collapse");
+        let (s, _tree) = server();
         let req = proto::SearchFilesRequest {
             filters: Some(proto::FileFilters {
                 extensions: vec!["mkv".into()],
@@ -432,7 +401,7 @@ mod tests {
 
     #[tokio::test]
     async fn search_files_rows_overfetch_has_next() {
-        let s = server("rows");
+        let (s, _tree) = server();
         let req = proto::SearchFilesRequest {
             filters: Some(proto::FileFilters {
                 extensions: vec!["mkv".into()],
@@ -461,7 +430,7 @@ mod tests {
 
     #[tokio::test]
     async fn count_and_facets() {
-        let s = server("count");
+        let (s, _tree) = server();
         let c = s
             .count_files(Request::new(proto::CountFilesRequest {
                 filters: Some(proto::FileFilters {
@@ -489,7 +458,7 @@ mod tests {
 
     #[tokio::test]
     async fn health_reports_versions() {
-        let s = server("health");
+        let (s, _tree) = server();
         let h = s
             .health_check(Request::new(proto::FileHealthCheckRequest {}))
             .await
@@ -591,8 +560,8 @@ mod tests {
         let probe = Duration::from_millis(80);
         let query_deadline = Duration::from_millis(600);
 
-        let layout = seed_layout("budget");
-        let gens = Arc::new(GenerationManager::open(layout).unwrap());
+        let layout = tree();
+        let gens = Arc::new(GenerationManager::open(layout.clone()).unwrap());
         let engine = Arc::new(BudgetSpyEngine {
             probe,
             seen: std::sync::Mutex::new(Vec::new()),

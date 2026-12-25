@@ -54,27 +54,6 @@ impl DhtCrawlerWriterProcessTimeout {
     pub const fn duration(self) -> Duration {
         Duration::from_secs(self.seconds() as u64)
     }
-
-    /// When a stop has to end: whatever the crawler still has then, it drops and
-    /// counts.
-    #[must_use]
-    pub const fn time_to_finish(self) -> Duration {
-        self.duration().saturating_sub(self.reserve())
-    }
-
-    /// When a crawler that is still there is dropped as it is. Nobody knows then what
-    /// it still had.
-    #[must_use]
-    pub const fn time_to_end(self) -> Duration {
-        self.duration()
-            .saturating_sub(self.reserve().checked_div(2).unwrap())
-    }
-
-    /// What the stop of the crawler leaves for all that comes after it.
-    const fn reserve(self) -> Duration {
-        let quarter = self.seconds() / 4;
-        Duration::from_secs(if quarter < 5 { quarter as u64 } else { 5 })
-    }
 }
 
 impl Default for DhtCrawlerWriterProcessTimeout {
@@ -216,14 +195,8 @@ mod tests {
         DhtCrawlerWriterAppConfig::from_arg_matches(&matches)
     }
 
-    fn required_args() -> [&'static str; 5] {
-        [
-            "bitmagnet-dht-crawler",
-            "--expected-goose-version",
-            "33",
-            "--classifier-queue",
-            "shadow",
-        ]
+    fn required_args() -> [&'static str; 3] {
+        ["bitmagnet-dht-crawler", "--expected-goose-version", "33"]
     }
 
     #[test]
@@ -257,20 +230,8 @@ mod tests {
     }
 
     #[test]
-    fn mandatory_writer_mode_and_goose_pin_fail_closed() {
+    fn the_goose_pin_is_mandatory() {
         assert!(try_parse_without_ambient_env(["bitmagnet-dht-crawler"]).is_err());
-        assert!(try_parse_without_ambient_env([
-            "bitmagnet-dht-crawler",
-            "--expected-goose-version",
-            "33",
-        ])
-        .is_err());
-        assert!(try_parse_without_ambient_env([
-            "bitmagnet-dht-crawler",
-            "--classifier-queue",
-            "shadow",
-        ])
-        .is_err());
     }
 
     #[test]

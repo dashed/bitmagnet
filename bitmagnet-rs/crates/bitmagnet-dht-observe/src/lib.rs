@@ -3,10 +3,9 @@
 mod process;
 
 pub use process::{
-    supervise_observe_only_process, DhtObserveForcedStopReason, DhtObserveProcessExit,
-    DhtObserveProcessSignal, DhtObserveProcessTrigger, DhtObserveShutdownTimeout,
-    DhtObserveShutdownTimeoutError, DhtObserveSignalReceiver, DhtObserveTaskExit,
+    observe, DhtObserveShutdownTimeout, DhtObserveShutdownTimeoutError,
     DHT_OBSERVE_DEFAULT_SHUTDOWN_TIMEOUT_SECONDS, DHT_OBSERVE_MAX_SHUTDOWN_TIMEOUT_SECONDS,
+    DHT_OBSERVE_START_TIMEOUT,
 };
 
 use std::time::Duration;
@@ -18,7 +17,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use bitmagnet_common::metrics::register_computed_gauge;
-use bitmagnet_dht::{DhtRuntimeHealthFailure, DhtRuntimeHealthStatus};
+use bitmagnet_dht::{register_inbound_metrics, DhtRuntimeHealthFailure, DhtRuntimeHealthStatus};
 use serde::Serialize;
 
 use bitmagnet_dht_crawler::{
@@ -159,6 +158,7 @@ pub fn register_observe_only_metrics(handle: DhtCrawlerObserveOnlyObservabilityH
         "Info-hash occurrences counted and discarded by the observe-only sink.",
         |snapshot| snapshot.observation.observed as f64,
     );
+    register_inbound_metrics(move || handle.snapshot().runtime.inbound);
 }
 
 fn register_snapshot_gauge<F>(
@@ -297,9 +297,10 @@ mod tests {
             .await
             .expect("offline observe-only graph starts");
         let (stop, stop_rx) = oneshot::channel();
-        let run = tokio::spawn(supervisor.run(async move {
+        let told = async move {
             let _ = stop_rx.await;
-        }));
+        };
+        let run = tokio::spawn(supervisor.run(told, || {}));
         let mut lifecycle = handle.lifecycle();
         timeout(Duration::from_secs(5), async {
             while lifecycle.changed().await.is_some() {
@@ -391,7 +392,7 @@ mod tests {
 
         timeout(
             Duration::from_secs(5),
-            supervisor.run(std::future::ready(())),
+            supervisor.run(std::future::ready(()), || {}),
         )
         .await
         .expect("observe-only graph stops");
@@ -410,13 +411,14 @@ mod tests {
             "bitmagnet_dht_observe_inbound_admitted 0",
             "bitmagnet_dht_observe_sample_queries_succeeded 0",
             "bitmagnet_dht_observe_info_hashes_observed 0",
+            "bitmagnet_dht_inbound_total{outcome=\"reply_transport_failed\"} 0",
         ] {
             assert!(metrics.lines().any(|line| line == expected), "{expected}");
         }
 
         timeout(
             Duration::from_secs(5),
-            supervisor.run(std::future::ready(())),
+            supervisor.run(std::future::ready(()), || {}),
         )
         .await
         .expect("observe-only graph stops");

@@ -1,0 +1,30 @@
+name: protoc
+description: >-
+  Installs the compiler of Protocol Buffers, which the build script of bitmagnet-proto starts. Every
+  Rust job needs it, so one lost connection must not fail the job.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        VERSION: "23.4"
+        # Of the archive. A new version needs a new one.
+        SHA256: 0502f286ac9ed860b629a7965a14527b1f2dd131e4283fa23c2d7f184672aa9a
+      run: |
+        archive="$RUNNER_TEMP/protoc.zip"
+        # Also after a broken connection or a wrong status, and from the beginning each time.
+        for pause in 2 5 15 30 0; do
+          if curl --fail --silent --show-error --location --connect-timeout 10 --max-time 60 \
+            --output "$archive" \
+            "https://github.com/protocolbuffers/protobuf/releases/download/v$VERSION/protoc-$VERSION-linux-x86_64.zip" &&
+            sha256sum --check --quiet <<< "$SHA256  $archive"; then
+            unzip -q "$archive" -d "$RUNNER_TEMP/protoc"
+            echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
+            "$RUNNER_TEMP/protoc/bin/protoc" --version
+            exit 0
+          fi
+          echo "::warning::protoc $VERSION could not be downloaded, or is another file than expected"
+          sleep "$pause"
+        done
+        echo "::error::protoc $VERSION could not be downloaded in five attempts"
+        exit 1

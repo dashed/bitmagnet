@@ -10,6 +10,8 @@ use std::time::Duration;
 use prometheus::Encoder as _;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
+use crate::accept::Connections;
+
 const METRICS_ADDR_ENV: &str = "BITMAGNET_METRICS_ADDR";
 const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4";
 const REQUEST_BUFFER_SIZE: usize = 8 * 1024;
@@ -49,6 +51,36 @@ where
     fn collect(&self) -> Vec<prometheus::proto::MetricFamily> {
         self.gauge.set((self.value)());
         prometheus::core::Collector::collect(&self.gauge)
+    }
+}
+
+/// Counts that somebody else keeps, as one metric.
+struct ComputedCounters<F> {
+    /// For its description only.
+    empty: prometheus::IntCounterVec,
+    opts: prometheus::Opts,
+    label: &'static str,
+    counts: F,
+}
+
+impl<F, C> prometheus::core::Collector for ComputedCounters<F>
+where
+    F: Fn() -> C + Send + Sync,
+    C: IntoIterator<Item = (&'static str, u64)>,
+{
+    fn desc(&self) -> Vec<&prometheus::core::Desc> {
+        prometheus::core::Collector::desc(&self.empty)
+    }
+
+    fn collect(&self) -> Vec<prometheus::proto::MetricFamily> {
+        // New ones for each scrape, so that two scrapes at a time don't add up.
+        let Ok(counters) = prometheus::IntCounterVec::new(self.opts.clone(), &[self.label]) else {
+            unreachable!("`empty` was made in the same way");
+        };
+        for (value, count) in (self.counts)() {
+            counters.with_label_values(&[value]).inc_by(count);
+        }
+        prometheus::core::Collector::collect(&counters)
     }
 }
 
@@ -129,6 +161,33 @@ where
         .register(Box::new(ComputedGauge { gauge, value }))
         .unwrap_or_else(|error| {
             panic!("failed to register Prometheus computed gauge {name}: {error}")
+        });
+}
+
+/// Create and register one counter for each count that `counts` returns, with its name as the value
+/// of `label`. `counts` is called for each scrape, and no count may ever fall.
+///
+/// # Panics
+///
+/// Panics when the metric is invalid or conflicts with a registered collector.
+pub fn register_computed_counters<F, C>(name: &str, help: &str, label: &'static str, counts: F)
+where
+    F: Fn() -> C + Send + Sync + 'static,
+    C: IntoIterator<Item = (&'static str, u64)>,
+{
+    let opts = prometheus::Opts::new(name, help);
+    let empty = prometheus::IntCounterVec::new(opts.clone(), &[label]).unwrap_or_else(|error| {
+        panic!("failed to construct Prometheus computed counters {name}: {error}")
+    });
+    registry()
+        .register(Box::new(ComputedCounters {
+            empty,
+            opts,
+            label,
+            counts,
+        }))
+        .unwrap_or_else(|error| {
+            panic!("failed to register Prometheus computed counters {name}: {error}")
         });
 }
 
@@ -321,20 +380,15 @@ where
         timeouts,
     });
     tokio::spawn(async move {
+        let mut connections = Connections::new("metrics", listener);
         loop {
-            match listener.accept().await {
-                Ok((stream, _peer_addr)) => {
-                    let served = Arc::clone(&served);
-                    tokio::spawn(async move {
-                        if let Err(error) = serve_metrics_connection(stream, &served).await {
-                            tracing::warn!(%error, "failed to serve metrics connection");
-                        }
-                    });
+            let (stream, _peer_addr) = connections.next().await;
+            let served = Arc::clone(&served);
+            tokio::spawn(async move {
+                if let Err(error) = serve_metrics_connection(stream, &served).await {
+                    tracing::warn!(%error, "failed to serve metrics connection");
                 }
-                Err(error) => {
-                    tracing::warn!(%error, "failed to accept metrics connection");
-                }
-            }
+            });
         }
     })
 }
@@ -451,7 +505,7 @@ mod tests {
     };
     use prometheus::core::Collector as _;
     use std::ffi::OsString;
-    use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -760,6 +814,42 @@ mod tests {
         });
     }
 
+    #[test]
+    fn computed_counters_are_fresh_for_each_scrape_and_never_add_up() {
+        let scrapes = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&scrapes);
+        super::register_computed_counters(
+            "bitmagnet_common_computed_counters_test_total",
+            "Computed counters test.",
+            "outcome",
+            move || {
+                let scrape = counted.fetch_add(1, Ordering::Relaxed);
+                [("good", 10 + scrape), ("bad", 0)]
+            },
+        );
+        for _ in 0..3 {
+            // Other tests of this process may scrape the same registry in the meantime.
+            let first = 10 + scrapes.load(Ordering::Relaxed);
+            let text = gather_text();
+            let next = 10 + scrapes.load(Ordering::Relaxed);
+            let found = text
+                .lines()
+                .filter(|line| line.starts_with("bitmagnet_common_computed_counters_test_total"))
+                .collect::<Vec<_>>();
+            let shows = |good| {
+                found
+                    == [
+                        "bitmagnet_common_computed_counters_test_total{outcome=\"bad\"} 0"
+                            .to_owned(),
+                        format!(
+                            "bitmagnet_common_computed_counters_test_total{{outcome=\"good\"}} {good}"
+                        ),
+                    ]
+            };
+            assert!((first..next).any(shows), "{first}..{next}: {found:?}");
+        }
+    }
+
     /// A connection that sends nothing within the read timeout is closed
     /// unanswered.
     #[test]
@@ -798,6 +888,53 @@ mod tests {
             handle.abort();
             assert!(handle.await.unwrap_err().is_cancelled());
         });
+    }
+
+    /// For a while the process has no file descriptor for a connection. The
+    /// listener warns once, and answers as soon as there is one again.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_listener_outlasts_a_shortage_of_file_descriptors() {
+        use std::io::Write as _;
+
+        const NAME: &str = "metrics::tests::the_listener_outlasts_a_shortage_of_file_descriptors";
+        let Some(log) = crate::shortage::with_few_descriptors(NAME, || async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("ephemeral listener binds");
+            let addr = listener
+                .local_addr()
+                .expect("bound listener has an address");
+            let _server = spawn_metrics_listener(
+                listener,
+                || async { Ok::<_, std::convert::Infallible>(Vec::new()) },
+                None,
+                TIMEOUTS,
+            );
+            // Without an `await`, so the listener has not run yet. The kernel
+            // keeps the connection for it.
+            let mut client = std::net::TcpStream::connect(addr).expect("the kernel connects");
+            client
+                .write_all(b"GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n")
+                .expect("the kernel takes the request");
+            let hoard = crate::shortage::all_descriptors();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            drop(hoard);
+
+            client
+                .set_nonblocking(true)
+                .expect("the client has no blocking mode");
+            let mut client = tokio::net::TcpStream::from_std(client).expect("tokio takes it");
+            let mut response = Vec::new();
+            tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut response))
+                .await
+                .expect("the listener answers when it can again")
+                .expect("the response reads to its end");
+            assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
+        }) else {
+            return;
+        };
+        assert_eq!(log.matches("failed to accept").count(), 1);
     }
 
     /// Overlapping scrapes run the gatherer one at a time, and the check

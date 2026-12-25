@@ -6,21 +6,28 @@ import contextlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
 sys.dont_write_bytecode = True
 import campaigns
+import kani_controls
+import planted_bugs
 
 LIST = """
 [job]
 model queue_standby::standby  ok
 model queue_standby::bug_standby_ignores_the_lag  invariant State::standby_waits_for_the_lag
 model sole_settlement::traces  ok in only 0 states
+inductive stage_ledger::any_size  proved 154 obligations
+inductive stage_ledger::any_size~DropsUncounted  refused State::end preserves State::no_hash_is_lost
 chart worker_loop/WorkerLoop  ok
 chart worker_loop/known_limit_full_list_blocks_the_queue  liveness GoodJobsSettle
 driver queue_standby::go_queue_server  ok in 300 runs
@@ -39,6 +46,12 @@ SPOCK_CHECK = """\
 {"spec":"spec/queue_standby.spock","model":"standby","outcome":{"kind":"ok"},"distinct":35019,"seconds":3.4,"expected":"ok","passed":true}
 {"spec":"spec/queue_standby.spock","model":"bug_standby_ignores_the_lag","outcome":{"kind":"invariant","name":"State::standby_waits_for_the_lag"},"distinct":21,"seconds":0.1,"expected":"invariant(State::standby_waits_for_the_lag)","passed":true}
 {"spec":"spec/sole_settlement.spock","model":"traces","outcome":{"kind":"ok"},"distinct":0,"seconds":0.1,"expected":"ok","passed":true}
+"""
+SPOCK_PROVE = """\
+{"spec":"spec/stage_ledger.spock","model":"any_size","outcome":{"kind":"proved"},"obligations":154,"proved":154,"failed":0,"unknown":0,"seconds":68.3,"expected":"ok","passed":true}
+"""
+SPOCK_PROVE_FLAWED = """\
+{"spec":"/tmp/x/stage_ledger.spock","model":"any_size","outcome":{"kind":"failed"},"obligations":154,"proved":153,"failed":1,"unknown":0,"seconds":54.0,"failures":[{"label":"State::end preserves State::no_hash_is_lost"}]}
 """
 SPOCK_TEST = """[
 {"spec":"spec/queue_standby.spock","name":"go_queue_server","entry":"spec/drive-go-queue.sh","passed":true,"expected":"ok","actual":"ok","seeds_run":300,"failed_seed":null,"seconds":20.1,"actions_covered":7,"actions_total":7},
@@ -60,9 +73,21 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 """
 
 
+@contextlib.contextmanager
+def spock_that_says(report, code):
+    with tempfile.TemporaryDirectory() as scratch:
+        spock = Path(scratch) / "spock"
+        spock.write_text(f"#!/bin/sh\necho '{report.strip()}'\nexit {code}\n")
+        spock.chmod(0o755)
+        with mock.patch.object(campaigns, "SPOCK", spock):
+            yield
+
+
 def reports():
     return {
         "check": SPOCK_CHECK,
+        "prove": SPOCK_PROVE,
+        "prove flawed": SPOCK_PROVE_FLAWED,
         "test": SPOCK_TEST,
         "chart": EVERYSTATE,
         "chart liveness": EVERYSTATE_LIVENESS,
@@ -78,7 +103,8 @@ def verdict(reports, wanted=LIST):
     """The exit code and the output of `campaigns.py verdict` for a job that got these reports."""
 
     def results():
-        yield from campaigns.from_spock_check(reports["check"])
+        yield from campaigns.from_spock_check(reports["check"] + reports["prove"])
+        yield campaigns.from_spock_prove(json.loads(reports["prove flawed"]), "DropsUncounted")
         yield from campaigns.from_everystate("worker_loop/WorkerLoop", ["A", "B"], reports["chart"])
         limit = "worker_loop/known_limit_full_list_blocks_the_queue"
         yield from campaigns.from_everystate(limit, ["GoodJobsSettle"], reports["chart liveness"])
@@ -98,9 +124,10 @@ def verdict(reports, wanted=LIST):
         saved, broken = campaigns.collect(results())
         (kept / "all.json").write_text(json.dumps({"results": saved, "broken": broken}))
         if reports["ephyra"] is not None:
-            (kept / "ephyra.jsonl").write_text(reports["ephyra"])
+            (kept / "ephyra").mkdir()
+            (kept / "ephyra" / "worker_pg.jsonl").write_text(reports["ephyra"])
         (kept / "tests" / "worker_pg.txt").write_text(reports["worker_pg"])
-        with (mock.patch.object(campaigns, "LIST", listed),
+        with (mock.patch.multiple(campaigns, LIST=listed, of_no_job=lambda: []),
               contextlib.redirect_stdout(io.StringIO()) as printed):
             code = campaigns.verdict("job", kept)
         return code, printed.getvalue()
@@ -136,6 +163,19 @@ CASES = [
     ("a model does not compile", "check", '{"kind":"ok"},"distinct":0,"seconds":0.1,"expected":"ok","passed":true',
      '{"kind":"error","message":"no such field"},"distinct":0,"seconds":0.1,"expected":null,"passed":false', 2,
      "NO VERDICT  model sole_settlement::traces: error no such field"),
+    ("a proof has less to show", "prove", '"obligations":154,"proved":154', '"obligations":2,"proved":2', 1,
+     "inductive stage_ledger::any_size: `proved 2 obligations`, not `proved 154 obligations`"),
+    ("a proof has nothing to show", "prove", '"obligations":154,"proved":154', '"obligations":0,"proved":0', 2,
+     "NO VERDICT  inductive stage_ledger::any_size: error proved, 0 of 0 obligations have no answer"),
+    ("a proof fails", "prove", SPOCK_PROVE, SPOCK_PROVE_FLAWED.replace('"seconds"', '"passed":false,"expected":"ok","seconds"'), 1,
+     "`refused State::end preserves State::no_hash_is_lost, but its `expect` is ok`, not `proved 154"),
+    ("a proof ran out of time", "prove", '{"kind":"proved"},"obligations":154,"proved":154,"failed":0,"unknown":0',
+     '{"kind":"unknown"},"obligations":154,"proved":150,"failed":0,"unknown":4', 2,
+     "NO VERDICT  inductive stage_ledger::any_size: error unknown, 4 of 154 obligations have no answer"),
+    ("a flaw does not break its proof", "prove flawed", SPOCK_PROVE_FLAWED, SPOCK_PROVE, 1,
+     "inductive stage_ledger::any_size~DropsUncounted: `proved 154 obligations`, not `refused State::end"),
+    ("a flaw breaks another rule", "prove flawed", "State::no_hash_is_lost", "State::the_limit_holds", 1,
+     "`refused State::end preserves State::the_limit_holds`, not `refused State::end preserves State::no_hash"),
     ("a chart breaks another property", "chart liveness", '"liveness"', '"liveness","name":"StopsWhenTold"', 1,
      "`liveness StopsWhenTold`, not `liveness GoodJobsSettle`"),
     ("a recording was cut short", "trace", '"matched":6', '"matched":1', 1,
@@ -173,8 +213,8 @@ class Verdict(unittest.TestCase):
     def test_the_reports_as_they_are(self):
         code, printed = verdict(reports())
         self.assertEqual(code, 0, printed)
-        self.assertIn("Holds: 7\n", printed)
-        self.assertIn("Refused, as it must be: 4\n", printed)
+        self.assertIn("Holds: 8\n", printed)
+        self.assertIn("Refused, as it must be: 5\n", printed)
         self.assertIn("Known limits: 1\n  chart worker_loop/known_limit_", printed)
         self.assertNotIn("a_sole_worker_splits", printed)
 
@@ -198,6 +238,35 @@ class Verdict(unittest.TestCase):
         self.assertEqual((results, len(broken)), ([], 1))
         self.assertIn("did not start", broken[0])
 
+    def test_a_job_does_not_start_without_its_tools(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            campaigns_txt = Path(scratch) / "campaigns.txt"
+            campaigns_txt.write_text(LIST)
+            for name in ("spock", "everystate", "jq"):
+                (Path(scratch) / name).write_text("#!/bin/sh\n")
+                (Path(scratch) / name).chmod(0o755)
+            with (mock.patch.object(campaigns, "LIST", campaigns_txt),
+                  mock.patch.dict(os.environ, {"PATH": scratch, "GITHUB_JOB": "job"})):
+                self.assertEqual(
+                    campaigns.absent("job"),
+                    ["z3 is missing, which the `inductive` lines of job need"])
+                with self.assertRaises(SystemExit) as ended, contextlib.redirect_stderr(io.StringIO()):
+                    campaigns.start(Path(scratch) / "kept")
+                self.assertEqual(ended.exception.code, 2)
+                self.assertFalse((Path(scratch) / "kept").exists())
+                self.assertEqual(campaigns.absent("another job"), [])
+                (Path(scratch) / "z3").symlink_to("spock")
+                self.assertEqual(campaigns.absent("job"), [])
+                (Path(scratch) / "everystate").unlink()
+                self.assertIn("everystate is missing", campaigns.absent("job")[0])
+
+    def test_the_version_of_a_tool(self):
+        for said, line in (("spock 0.18.0", ("tool spock", "0.18.0", "")),
+                           ("Z3 version 4.8.12 - 64 bit", ("tool z3", "4.8.12", ""))):
+            with spock_that_says(said, 0):
+                self.assertEqual(list(campaigns.version(campaigns.SPOCK)), [line])
+        with spock_that_says("no idea", 0), self.assertRaises(campaigns.NoVerdict):
+            list(campaigns.version(campaigns.SPOCK))
 
     def test_an_altered_recording_is_one_field_away(self):
         lines = ['{"state":{"a":1,"b":1}}', '{"action":"x","state":{"a":1,"b":2}}']
@@ -208,6 +277,47 @@ class Verdict(unittest.TestCase):
             self.assertEqual([json.loads(line)["state"]["b"] for line in altered], [1, 1])
             with self.assertRaises(campaigns.NoVerdict):
                 campaigns.undone(recorded, "a")
+
+    def test_a_flaw_goes_into_its_own_model_only(self):
+        spec = "model a {\n    x;\n    const FLAWS = {};\n}\n\nmodel b {\n    const FLAWS = {};\n}\n"
+        self.assertEqual(campaigns.flawed(spec, "b", "Bad"),
+                         spec.replace("model b {\n    const FLAWS = {}", "model b {\n    const FLAWS = {Bad}"))
+        for missing in "c", "x":
+            with self.assertRaises(campaigns.NoVerdict):
+                campaigns.flawed(spec, missing, "Bad")
+        with self.assertRaises(campaigns.NoVerdict):
+            campaigns.flawed("model a {\n    ..b;\n}\n\n" + spec.partition("\n\n")[2], "a", "Bad")
+
+    def test_a_flawed_proof_is_a_verdict_whichever_rule_it_breaks(self):
+        # Spock has an exit code for an invariant, and another for a rule about steps.
+        for code in 12, 13:
+            with self.subTest(code), spock_that_says(SPOCK_PROVE_FLAWED, code):
+                name, ended, _ = campaigns.flawed_proof("stage_ledger::any_size~DropsUncounted")
+                self.assertEqual(name, "inductive stage_ledger::any_size~DropsUncounted")
+                self.assertEqual(ended, "refused State::end preserves State::no_hash_is_lost")
+
+    def test_the_solver_gets_more_time_only_if_it_was_too_slow(self):
+        proved = SPOCK_PROVE.strip()
+        slow = (proved.replace('"proved":154', '"proved":153').replace('"unknown":0', '"unknown":1')
+                .replace('{"kind":"proved"}', '{"kind":"failed"}'))
+        for first, then, want in [
+            (slow, proved, proved),
+            (slow, slow, slow),
+            (proved, slow, proved),
+            (SPOCK_PROVE_FLAWED.strip(), proved, SPOCK_PROVE_FLAWED.strip()),
+            (SPOCK_CHECK.splitlines()[0], proved, SPOCK_CHECK.splitlines()[0]),
+        ]:
+            log = io.StringIO()
+            with self.subTest(first=first, then=then), spock_that_says(then, 0), \
+                    contextlib.redirect_stderr(log):
+                self.assertEqual(campaigns.answered(first).strip(), want)
+                self.assertEqual("no answer for 1 of 154 steps" in log.getvalue(), first == slow)
+
+    def test_every_proof_is_tried_with_a_flaw(self):
+        lines = {line for line in campaigns.expected("inductive")}
+        for line in lines:
+            if "~" not in line:
+                self.assertTrue(any(other.startswith(f"{line}~") for other in lines), line)
 
     def test_every_model_for_recorded_runs_needs_a_line(self):
         names = [line.removeprefix("trace ") for line in campaigns.expected("trace")]
@@ -251,6 +361,180 @@ esac
                          [("tool spock", "0.18.0"), ("driver s::a", "ok in 300 runs")])
         self.assertIn("no `test` block starts drive-b.sh; ", broken[0])
         self.assertIn("s.spock --test b --json` gave no report (exit 150)", broken[0])
+
+    def test_a_line_can_say_where_a_driver_leaves_its_model(self):
+        spec = """test good {
+    model = m;
+}
+
+test waits {
+    ..good;
+    expect = refused_enabled;
+}
+
+test other {
+    ..good;
+    expect = diverges;
+}
+"""
+        ends = {"waits": "refused_enabled at State::commit", "other": "diverges at State::commit in contents",
+                "good": "ok in 300 runs"}
+        details = {"waits": 'driver refused `State::commit`(["b"]) which is enabled in every candidate model state',
+                   "other": "no behavior of m matches line 3\n  the spec's State::commit(a) gives contents = {}, "
+                            "running = {}, and the line says contents = {Unknown}, running = {1}"}
+        started = []
+
+        def drive(ends, details):
+            def run(_, command, *rest, **__):
+                if "--list" in rest:
+                    return json.dumps([{"spec": str(file), "name": name, "entry": "drive-a.sh"}
+                                       for name in ("good", "waits", "other")])
+                text, name = Path(rest[0]).read_text(), rest[2]
+                block = text.split(f"test {name} {{")[1].split("}")[0]
+                started.append((name, Path(rest[0]).name, text.count("expect"), "expect" in block))
+                report = json.loads(SPOCK_TEST)[0] | {"spec": rest[0], "name": name}
+                if name in details:
+                    kind = "diverges" if name == "other" else "refused_enabled"
+                    report |= {"passed": False, "actual": kind, "detail": details[name]}
+                return json.dumps([report])
+
+            with tempfile.TemporaryDirectory() as scratch:
+                file, lines = Path(scratch) / "s.spock", Path(scratch) / "campaigns.txt"
+                file.write_text(spec)
+                lines.write_text("[job]\n" + "".join(f"driver s::{name}  {end}\n" for name, end in ends.items()))
+                with mock.patch.multiple(campaigns, SPEC=Path(scratch), LIST=lines, run=run,
+                                         version=lambda _: ()):
+                    results, broken = campaigns.collect(campaigns.drivers())
+                self.assertEqual(sorted(os.listdir(scratch)), ["campaigns.txt", "s.spock"])
+            return {name.removeprefix("driver s::"): end for name, end, _ in results}, broken
+
+        self.assertEqual(drive(ends, details), (ends, []))
+        self.assertEqual(sorted(started), [
+            ("good", "s.spock", 2, False), ("other", "s_other_without_its_end.spock", 1, False),
+            ("waits", "s_waits_without_its_end.spock", 1, False)])
+
+        elsewhere = details | {"waits": details["waits"].replace("commit", "write"),
+                               "other": details["other"].replace("contents", "tagged")}
+        results, _ = drive(ends, elsewhere)
+        self.assertEqual((results["waits"], results["other"]),
+                         ("refused_enabled at State::write", "diverges at State::commit in tagged"))
+        fits, _ = drive(ends, {})
+        self.assertEqual((fits["waits"], fits["other"]), ("ok in 300 runs",) * 2)
+        _, broken = drive(ends, details | {"other": "it was the weather"})
+        self.assertIn("spock does not say where: it was the weather", broken[0])
+        _, broken = drive(ends | {"waits": "diverges at State::commit"}, details)
+        self.assertIn("the test waits does not say `expect = diverges;`", broken[0])
+
+    def test_few_drivers_run_at_once_if_they_depend_on_real_time(self):
+        for script in campaigns.REAL_TIME:
+            self.assertTrue((campaigns.SPEC / script).exists(), script)
+        entries = ["drive-go-queue.sh", "drive-queue-worker.sh", "drive-a.sh", "drive-b.sh"]
+        listed = [{"spec": "s.spock", "name": f"n{number}", "entry": entries[number % 4]}
+                  for number in range(24)]
+        passes = json.loads(SPOCK_TEST)[0] | {"spec": "s.spock"}
+        running, most, lock = set(), {}, threading.Lock()
+
+        def run(_, command, *rest, **__):
+            if "--list" in rest:
+                return json.dumps(listed)
+            name = rest[2]
+            kind = Path(entries[int(name[1:]) % 4]).name in campaigns.REAL_TIME
+            with lock:
+                running.add((kind, name))
+                most[kind] = max(most.get(kind, 0), sum(k == kind for k, _ in running))
+                most["all"] = max(most.get("all", 0), len(running))
+            time.sleep(0.02)
+            with lock:
+                running.remove((kind, name))
+            return json.dumps([passes | {"name": name}])
+
+        with (tempfile.TemporaryDirectory() as scratch,
+              mock.patch.multiple(campaigns, SPEC=Path(scratch), run=run, version=lambda _: ()),
+              mock.patch.object(os, "sched_getaffinity", lambda _: range(8))):
+            results, broken = campaigns.collect(campaigns.drivers())
+        self.assertEqual(broken, [])
+        self.assertEqual([name for name, *_ in results], [f"driver s::n{n}" for n in range(24)])
+        self.assertEqual((most[True], most["all"]), (campaigns.REAL_TIME_AT_ONCE, 8))
+
+    def test_everything_is_compiled_before_the_first_driver(self):
+        scripts = sorted(campaigns.SPEC.glob("drive-*.sh"))
+        with_cargo = [script for script in scripts if "cargo test" in script.read_text()]
+        self.assertGreater(len(with_cargo), 10)
+        self.assertEqual([script for script in scripts if campaigns.cargo_builds(script)],
+                         with_cargo)
+
+        did = []
+        passes = json.loads(SPOCK_TEST)[0] | {"spec": "s.spock"}
+        builds = {"a": "cargo test -p x --test y --no-run \\", "b": "cargo test -p x --lib --no-run |",
+                  "c": "(cd x && cargo test -p x --test y --no-run)", "d": "# Cargo: cargo\ngo test -c",
+                  "e": "cargo build -p x", "of-another-job": "cargo test -p z --lib --no-run"}
+
+        def run(_, command, *rest, **__):
+            if "--list" in rest:
+                return json.dumps([{"spec": "s.spock", "name": name, "entry": f"drive-{name}.sh"}
+                                   for name in builds])
+            did.append("drives")
+            return json.dumps([passes | {"name": rest[2]}])
+
+        def cargo(command, **_):
+            did.append(" ".join(command))
+            if "--lib" in command:
+                raise subprocess.CalledProcessError(101, command)
+
+        with tempfile.TemporaryDirectory() as scratch:
+            for name, build in builds.items():
+                (Path(scratch) / f"drive-{name}.sh").write_text(f"{build}\n")
+            lines = Path(scratch) / "campaigns.txt"
+            lines.write_text("[one]\ndriver s::a  ok\n[two]\ndriver s::of-another-job  ok\n")
+            with (mock.patch.multiple(campaigns, SPEC=Path(scratch), LIST=lines, run=run,
+                                      version=lambda _: ()),
+                  mock.patch.object(subprocess, "run", cargo),
+                  mock.patch.dict(os.environ, GITHUB_JOB="one")):
+                results, broken = campaigns.collect(campaigns.drivers())
+        self.assertEqual(did, ["cargo test -p x --lib --no-run", "cargo test -p x --test y --no-run",
+                               *["drives"] * 5])
+        self.assertEqual(len(results), 5)
+        self.assertIn("drive-e.sh calls cargo in another way", broken[0])
+        self.assertIn("`cargo test -p x --lib --no-run` failed", broken[0])
+
+    def test_a_job_runs_its_own_drivers_and_those_of_nobody(self):
+        listed = [{"spec": "s.spock", "name": name, "entry": "drive-a.sh"} for name in "abc"]
+        passes = json.loads(SPOCK_TEST)[0] | {"spec": "s.spock"}
+        with tempfile.TemporaryDirectory() as scratch:
+            spock, lines = Path(scratch) / "spock", Path(scratch) / "campaigns.txt"
+            lines.write_text("[one]\ndriver s::a  ok in 300 runs\n"
+                             "[two]\ndriver s::b  ok in 300 runs\n")
+            spock.write_text(f"""#!/bin/sh
+case "$*" in
+  --version) echo 'spock 0.18.0' ;;
+  *--list*) echo '{json.dumps(listed)}' ;;
+  *) echo '{json.dumps([passes])}' | sed "s/go_queue_server/$4/" ;;
+esac
+""")
+            spock.chmod(0o755)
+            for job, ran in ("one", "ac"), ("two", "bc"), ("other", "abc"), ("", "abc"):
+                with (mock.patch.multiple(campaigns, SPEC=Path(scratch), LIST=lines, SPOCK=spock),
+                      mock.patch.dict(os.environ, GITHUB_JOB=job)):
+                    results, _ = campaigns.collect(campaigns.drivers())
+                self.assertEqual([name for name, *_ in results[1:]],
+                                 [f"driver s::{name}" for name in ran])
+
+    def test_each_section_belongs_to_a_job_that_compares_it(self):
+        self.assertEqual(campaigns.of_no_job(), [])
+        with tempfile.TemporaryDirectory() as scratch:
+            scratch = Path(scratch)
+            (scratch / "rust.yml").write_text(
+                "jobs:\n  one:\n    steps:\n      - run: spec/campaigns.py verdict\n"
+                "  two:\n    steps:\n      - run: spec/campaigns.py start x\n")
+            (scratch / "list").write_text(
+                "[one]\nmodel a::a  ok\n[two]\nmodel b::b  ok\n[three]\nmodel c::c  ok\n")
+            with mock.patch.multiple(campaigns, WORKFLOWS=scratch, LIST=scratch / "list"):
+                self.assertEqual(campaigns.of_no_job(), ["two", "three"])
+                printed = io.StringIO()
+                with contextlib.redirect_stdout(printed):
+                    code = campaigns.verdict("one", scratch)
+        self.assertEqual(code, 2)
+        self.assertIn("NO VERDICT  [three] in list: no job of this name", printed.getvalue())
 
     def test_a_job_may_come_more_than_once(self):
         first, second = "generated worker_loop  passed 60 tests", "model a::b  ok"
@@ -383,6 +667,580 @@ class Theorems(unittest.TestCase):
         self.assertEqual(code, 2)
 
 
+class Proofs(unittest.TestCase):
+    """The same for bitmagnet-proofs, where only the promises have lines."""
+
+    PROMISE = ('{"name":"tree.ends","module":"Tree.Promises","theorem":true,"replaced":false,'
+               '"axioms":["propext"]}\n')
+    LEMMA = PROMISE.replace("ends", "helps").replace("Tree.Promises", "Tree.Proof.Bits")
+    CODE = LEMMA.replace("helps", "put").replace("Proof.Bits", "Translated").replace("true", "false")
+
+    def judge(self, text):
+        results, broken = campaigns.collect(campaigns.from_proofs(text))
+        with contextlib.redirect_stdout(io.StringIO()) as printed:
+            wanted = {"proof tree.ends": "propext"}
+            return campaigns.compare("proofs", wanted, results, broken), printed.getvalue()
+
+    def test_only_a_promise_needs_a_line(self):
+        code, printed = self.judge(self.PROMISE + self.LEMMA)
+        self.assertEqual(code, 0, printed)
+        self.assertIn("Holds: 1\n  proof tree.ends  propext\n", printed)
+
+    def test_one_thing_wrong(self):
+        for what, text, want in (
+            ("a promise is gone", self.LEMMA, "DID NOT RUN proof tree.ends"),
+            ("a promise is new", self.PROMISE + self.PROMISE.replace("ends", "starts"),
+             "under [proofs]:\nproof tree.starts  propext"),
+            ("a lemma is left out", self.PROMISE + self.LEMMA.replace("propext", "sorryAx"),
+             "NO VERDICT  lemma tree.helps: error: rests on sorryAx"),
+            ("a function has no translation", self.PROMISE + self.CODE.replace("propext", "tree.put"),
+             "NO VERDICT  definition tree.put: error: rests on tree.put"),
+        ):
+            with self.subTest(what):
+                code, printed = self.judge(text)
+                self.assertIn(want, printed)
+                self.assertEqual(code, 2, printed)
+
+
+class Harnesses(unittest.TestCase):
+    """Kani's report, against lines for the job that runs Kani."""
+
+    WANTED = {"tool kani": "0.69.0", "tool cbmc": "6.11.0",
+              "harness bloom::proofs::cells": "2 covers",
+              "harness bloom::proofs::entries": "1 covers, any_cell_of for bloom_index"}
+
+    def judge(self, change=lambda report, cells: None, wanted=WANTED):
+        def harness(name, covers, stubs):
+            return {
+                "name": f"proofs::{name}", "crate_name": "bloom",
+                "attributes": {"stubs": stubs, "verified_stubs": []},
+                "outcome": {"kind": "COMPLETED", "verdict": "SUCCESS"},
+                "failed_properties": [], "resources": {"verification_time_s": 1.5},
+                "checks": {"total": 40, "unreachable": ["alloc::free.assertion.1"]},
+                "covers": {"total": covers, "unsatisfiable": [], "unreachable": [],
+                           "undetermined": [],
+                           "satisfied": [f"proofs::{name}.cover.{n}" for n in range(covers)]}}
+        checks = ("memory_safety", "overflow", "unwinding", "undefined_function",
+                  "assertion_reach_checks")
+        report = {
+            "run_state": "COMPLETE",
+            "tools": {"kani": "0.69.0", "cbmc": "6.11.0 (cbmc-6.11.0)"},
+            "configuration": {"checks": dict.fromkeys(checks, True) | {"prove_safety_only": False}},
+            "harness_selection": {"requested_filters": []},
+            "harnesses": [
+                harness("cells", 2, []),
+                harness("entries", 1, [{"original": "bloom::bloom_index",
+                                        "replacement": "bloom::proofs::any_cell_of"}])]}
+        change(report, report["harnesses"][0])
+        results, broken = campaigns.collect(campaigns.from_kani(json.dumps(report)))
+        with contextlib.redirect_stdout(io.StringIO()) as printed:
+            return campaigns.compare("kani", wanted, results, broken), printed.getvalue()
+
+    def test_each_is_proven(self):
+        code, printed = self.judge()
+        self.assertEqual(code, 0, printed)
+        self.assertIn("  harness bloom::proofs::cells  2 covers  (40 checks, 2 s)\n", printed)
+
+    def test_one_thing_wrong(self):
+        def refuted(_, cells):
+            cells["outcome"]["verdict"] = "FAILURE"
+            cells["failed_properties"] = [{"description": "attempt to subtract with overflow"}]
+
+        def lost_cover(_, cells):
+            cells["covers"].update(total=1, satisfied=["proofs::cells.cover.0"])
+
+        def no_cover(_, cells):
+            cells["covers"].update(total=0, satisfied=[])
+
+        def missed_cover(_, cells):
+            cells["covers"].update(satisfied=["proofs::cells.cover.0"],
+                                   unsatisfiable=["proofs::cells.cover.1"])
+
+        for what, change, want_code, want in (
+            ("a proof fails", refuted, 1,
+             "WRONG END   harness bloom::proofs::cells: `refuted: attempt to subtract with overflow`"),
+            ("the solver gave up", lambda _, cells: cells["outcome"].update(verdict="FAILURE"), 2,
+             "cells: error: not every check has an answer"),
+            ("a cover is gone", lost_cover, 1, "`1 covers`, not `2 covers`"),
+            ("every cover is gone", no_cover, 2, "cells: error: it has no cover"),
+            ("a cover is not reached", missed_cover, 2,
+             "error: not every cover is reached: proofs::cells.cover.1"),
+            ("its assertion is not reached",
+             lambda _, cells: cells["checks"]["unreachable"].append("proofs::cells.assertion.1"), 2,
+             "error: never reached: proofs::cells.assertion.1"),
+            ("it ran out of time", lambda _, cells: cells.update(outcome={"kind": "TIMEOUT"}), 2,
+             "cells: error: TIMEOUT"),
+            ("a harness is gone", lambda report, _: report["harnesses"].pop(0), 2,
+             "DID NOT RUN harness bloom::proofs::cells"),
+            ("a harness replaces more", lambda _, cells: cells["attributes"]["stubs"].append(
+                {"original": "bloom::get_cell", "replacement": "bloom::proofs::zero"}), 1,
+             "`2 covers, zero for get_cell`, not `2 covers`"),
+            ("a harness trusts a contract",
+             lambda _, cells: cells["attributes"]["verified_stubs"].append("bloom::decrement"), 1,
+             "`2 covers, by the contract of decrement`, not `2 covers`"),
+            ("a check is off",
+             lambda report, _: report["configuration"]["checks"].update(overflow=False), 2,
+             "NO VERDICT  Kani ran without overflow"),
+            ("a filter leaves proofs out",
+             lambda report, _: report["harness_selection"].update(requested_filters=["cells"]), 2,
+             "NO VERDICT  Kani ran only a part"),
+            ("it was stopped", lambda report, _: report.update(run_state="INCOMPLETE"), 2,
+             "NO VERDICT  Kani did not finish: INCOMPLETE"),
+            ("another version", lambda report, _: report["tools"].update(kani="0.70.0"), 1,
+             "WRONG END   tool kani: `0.70.0`, not `0.69.0`"),
+        ):
+            with self.subTest(what):
+                code, printed = self.judge(change)
+                self.assertIn(want, printed)
+                self.assertEqual(code, want_code, printed)
+
+    def test_a_proof_need_not_use_all_of_what_stands_for_a_function(self):
+        code, printed = self.judge(lambda report, _: report["harnesses"][1]["checks"][
+            "unreachable"].append("proofs::any_cell_of.panic.6"))
+        self.assertEqual(code, 0, printed)
+
+    def test_each_module_is_in_a_job_and_a_job_misses_only_its_own(self):
+        def run(workflow, *parts):
+            with tempfile.TemporaryDirectory() as scratch:
+                (Path(scratch) / "proofs.yml").write_text(workflow)
+                (Path(scratch) / "list").write_text(
+                    "[kani]\nharness one_a::p::x  1 covers\nharness two::p::y  1 covers\n"
+                    "harness two::q::z  1 covers\n")
+                # This proof is not on the list.
+                file = Path(scratch) / "crates/two/src/new/proofs.rs"
+                file.parent.mkdir(parents=True)
+                file.write_text("#[kani::proof]")
+                results = [("harness one_a::p::x", "1 covers", "")]
+                with (mock.patch.multiple(campaigns, LIST=Path(scratch) / "list", WORKFLOWS=Path(scratch),
+                                          WORKSPACE=Path(scratch), kani=mock.DEFAULT,
+                                          from_kani=lambda *_: iter(results)) as patched,
+                      mock.patch.object(sys, "argv", ["campaigns.py", "harnesses", *parts]),
+                      mock.patch.dict(os.environ), contextlib.redirect_stdout(io.StringIO()) as printed):
+                    os.environ.pop("CAMPAIGNS", None)
+                    code = campaigns.main()
+            return code, printed.getvalue(), [[*call.args[0], *call.args[1:]] for call in patched["kani"].call_args_list]
+
+        split = "- campaigns.py harnesses one-a\n- campaigns.py harnesses two\n"
+        self.assertEqual(run(split, "one-a")[::2], (0, [["one-a"]]))
+        for workflow, parts in ((split, ()), ("- campaigns.py harnesses\n", ()), (split, ("one-a", "two"))):
+            code, printed, ran = run(workflow, *parts)
+            self.assertEqual((code, ran), (2, [["one-a", "two"]]))
+            self.assertIn("DID NOT RUN harness two::p::y", printed)
+        for workflow, left in (
+            ("- campaigns.py harnesses one-a\n", "two::new::proofs, two::p, two::q"),
+            ("- campaigns.py harnesses one-a\n- campaigns.py harnesses two::p two::q\n", "two::new::proofs"),
+            ("- campaigns.py harnesses one-a\n- campaigns.py harnesses two::ne two::p two::q\n",
+             "two::new::proofs"),
+        ):
+            code, printed, ran = run(workflow, "one-a")
+            self.assertEqual((code, ran), (2, []))
+            self.assertIn(f"NO VERDICT  no job runs the harnesses of {left}\n", printed)
+        modules = "- campaigns.py harnesses one-a\n- campaigns.py harnesses two::new two::p\n- campaigns.py harnesses two::q\n"
+        code, printed, ran = run(modules, "two::new", "two::p")
+        self.assertEqual((code, ran), (2, [["two", "--harness", "new::", "--harness", "p::"]]))
+        self.assertIn("DID NOT RUN harness two::p::y", printed)
+        self.assertNotIn("two::q::z", printed)
+        for parts in (("one-a", "two::q"), ("one-a::p", "two::q"), ("two", "two::q")):
+            code, printed, ran = run(modules, *parts)
+            self.assertEqual((code, ran), (2, []))
+            self.assertIn("NO VERDICT  modules can be named only of one crate", printed)
+
+    def test_the_list_cannot_allow_a_proof_without_a_cover(self):
+        def no_cover(_, cells):
+            cells["covers"].update(total=0, satisfied=[])
+
+        ended = "error: it has no cover, so nothing shows that it reaches anything"
+        wanted = self.WANTED | {"harness bloom::proofs::cells": ended}
+        self.assertEqual(self.judge(no_cover, wanted)[0], 2)
+
+
+class KaniControls(unittest.TestCase):
+    def test_each_fits_the_code_and_a_harness_that_runs(self):
+        lines = campaigns.expected("harness")
+        for (crate, file, module), controls in kani_controls.CONTROLS.items():
+            code = (campaigns.WORKSPACE / "crates" / crate / file).read_text()
+            for bug, harness, _, *edits in controls:
+                with self.subTest(bug):
+                    self.assertNotEqual(kani_controls.planted(code, edits), code)
+                    self.assertIn(f"harness {crate.replace('-', '_')}::{module}::{harness}", lines)
+
+    def test_the_jobs_plant_each_once(self):
+        planted = []
+
+        def refused(planting, _):
+            place, control = planting
+            planted.append((place, control[0]))
+            return True
+
+        def run(*arguments):
+            made = contextlib.nullcontext([Path("one"), Path("two")])
+            with (mock.patch.multiple(kani_controls, refused=refused, copies=lambda *_: made),
+                  mock.patch.object(sys, "argv", ["kani_controls.py", *arguments]),
+                  contextlib.redirect_stdout(io.StringIO())):
+                return kani_controls.main()
+
+        jobs = [job for file in campaigns.WORKFLOWS.glob("*.yml")
+                for job in re.findall(r"- kani_controls\.py(( [a-z0-9/-]+)*)$", file.read_text(), re.M)]
+        for job, _ in jobs:
+            self.assertEqual(run(*job.split()), 0)
+        self.assertCountEqual(planted, [(place, bug) for place, controls in kani_controls.CONTROLS.items()
+                                        for bug, *_ in controls])
+        self.assertRaises(SystemExit, run, "bitmagnet-queue", "99/99")
+
+    def test_each_is_planted_in_a_copy_and_nothing_else_is_there(self):
+        """With a stand-in for Kani: it looks at the code, and finds the second bug and no other."""
+        place = ("one", "src/lib.rs", "proofs")
+        report = json.dumps({"harnesses": [{"name": "proofs::x", "outcome": {"kind": "COMPLETED", "verdict": "FAILURE"},
+                                            "failed_properties": [{"description": "it is 2", "id": "f.1"}]}]})
+        proven = json.dumps({"harnesses": [{"name": "proofs::x",
+                                            "outcome": {"kind": "COMPLETED", "verdict": "SUCCESS"}}]})
+        seen = []
+
+        def kani(crates, *_, workspace):
+            code = (workspace / "crates/one/src/lib.rs").read_text()
+            seen.append(code)
+            self.assertNotEqual(workspace, campaigns.WORKSPACE)
+            self.assertEqual((workspace.parent / "beside").read_text(), "beside")
+            self.assertEqual([entry.name for entry in (workspace / "target").iterdir()], ["kani"])
+            if "3" in code:
+                raise campaigns.NoVerdict
+            return report if "2" in code else proven
+
+        with tempfile.TemporaryDirectory() as scratch:
+            workspace = Path(scratch) / "bitmagnet-rs"
+            for folder in ("crates/one/src", "target/kani", "target/debug"):
+                (workspace / folder).mkdir(parents=True)
+            (workspace / "crates/one/src/lib.rs").write_text("0 1")
+            (Path(scratch) / "beside").write_text("beside")
+            controls = {place: [("two", "x", "it is 2", ("1", "2")), ("none", "x", "it is 2", ("1", "4")),
+                                ("another", "x", "it is 5", ("0", "2")), ("broken", "x", "it is 2", ("1", "3"))]}
+            with (mock.patch.multiple(campaigns, WORKSPACE=workspace, kani=kani),
+                  mock.patch.object(kani_controls, "CONTROLS", controls),
+                  mock.patch.object(sys, "argv", ["kani_controls.py", "one"]),
+                  contextlib.redirect_stdout(io.StringIO()) as printed):
+                self.assertEqual(kani_controls.main(), 1)
+            self.assertEqual((workspace / "crates/one/src/lib.rs").read_text(), "0 1")
+        # One that runs out of time is not refused, and neither is one that another check refuses.
+        self.assertCountEqual(seen, ["0 2", "0 4", "2 1", "0 3"])
+        self.assertEqual(printed.getvalue().split("\nNot as predicted:\n")[1], "none\nanother\nbroken\n")
+
+
+class PlantedBugs(unittest.TestCase):
+    """With stand-ins for cargo, Spock, go and psql. The code that they get says how the only test ends, and
+    the only driver."""
+
+    CARGO = r"""#!/bin/sh
+program="$CARGO_TARGET_DIR/program" server="$CARGO_TARGET_DIR/server"
+case "$*" in
+*--no-run*)
+  code="$(cat crates/one/src/lib.rs)"
+  case "$code" in
+  *broken*) echo "error: it is broken" >&2; exit 101 ;;
+  *killed*) exit 137 ;;
+  *private*) printf 'error[E0451]: field `0` of `Saved` is private\n --> src/lib.rs:1:2\n\n' >&2 ;;
+  esac
+  case "$code" in
+  *private*typo*) printf 'error[E0425]: cannot find it\n --> src/lib.rs:1:9\n\n' >&2 ;;
+  esac
+  case "$code" in
+  *private*) echo 'error: could not compile `one` (lib test) due to 1 previous error' >&2; exit 101 ;;
+  *unnoticed*) ;;
+  *served*) echo "$code" > "$server"; echo fine > "$program" ;;
+  *) echo fine > "$server"; echo "$code" > "$program" ;;
+  esac
+  echo '{"reason":"compiler-artifact","executable":"'"$server"'","profile":{"test":false}}'
+  echo '{"reason":"compiler-artifact","executable":"'"$program"'","profile":{"test":true}}'
+  echo '{"reason":"build-finished","success":true}'
+  exit ;;
+esac
+echo "$DATABASE" >> "$CARGO_TARGET_DIR/databases"
+[ -z "$OTHER_SIDE" ] || "$OTHER_SIDE" >> "$CARGO_TARGET_DIR/helped"
+panicked() { printf "\nthread '%s' (7) panicked at src/lib.rs:1:2:\n%s\n" "$1" "$2"; }
+fails() {
+  printf 'test a::b ... FAILED\n\nfailures:\n\n---- a::b stdout ----\n'
+  "$@"
+  printf 'note: run with it\n\n\nfailures:\n    a::b\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored\n'
+  exit 101
+}
+elsewhere() { panicked worker "it is 2"; panicked a::b "it is 3"; }
+case "$(cat "$program" "$server")" in
+*two*) fails panicked a::b "it is 2, not 1" ;;
+*sides*) fails panicked a::b "the sides differ
+  left: 2
+ right: 1" ;;
+*three*) fails panicked a::b "it is 3" ;;
+*elsewhere*) fails elsewhere ;;
+*silent*) fails true ;;
+*hangs*) sleep 60 ;;
+*aborts*) echo "it is 2" ;;
+*nameless*) printf 'test result: ok. 0 passed; 0 failed; 0 ignored\n' ;;
+*) printf 'test a::b ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored\n' ;;
+esac
+"""
+
+    # It starts the script that it is told to, which prints the code beside it. The reports are Spock 0.18.0's,
+    # with the lines that say why.
+    SPOCK = r"""#!/usr/bin/env python3
+import json, subprocess, sys, time
+script = "docs/spec/drive-one.sh"
+if "--list" in sys.argv:
+    print(json.dumps([{"name": "t", "expect": "ok", "entry": script},
+                      {"name": "broken_on_purpose", "expect": "diverges", "entry": script}]))
+    sys.exit()
+entry, _, path = sys.argv[sys.argv.index("--entry-bin") + 1].partition("=")
+code = subprocess.run([path if entry == script else script], stdout=subprocess.PIPE, text=True).stdout.strip()
+code = code.replace("fine but ", "")
+STEP = '''error: no behavior of count matches line 12 of t#seed=0
+  --> t#seed=0:12:1
+   |
+12 | {"action":"State::up","args":[2],"state":{"m":0,"n":1}}
+   | ^^^
+the spec's State::up(2) gives n = 2, and the line says n = 1
+a behavior that matches lines 1 to 11, 11 states:
+  1  State::init  // line 1'''
+ends = {
+    "fine": ("ok", None),
+    "leaves": ("diverges", STEP),
+    "leaves elsewhere": ("diverges", STEP.replace("up", "down").replace(" gives n = 2, and the line says n = 1",
+        " differs from the line:\n  n: the line says 1, the spec gives 2\n  m: the line says 4, the spec gives 0")),
+    "starts elsewhere": ("diverges", '''error: no behavior of count matches line 1 of t#seed=0
+ --> t#seed=0:1:1
+  |
+1 | {"action":"State::init","state":{"m":0,"n":3}}
+  | ^^^
+the spec's State::init gives n = 0, and the line says n = 3'''),
+    "refuses": ("refused_enabled", "driver refused `State::up`([]) which is enabled in every candidate model state"),
+    "breaks a rule": ("invariant(State::few)", '''error: invariant State::few is violated at line 6 of t#seed=0
+ --> t#seed=0:6:1
+  |
+6 | {"action":"State::up","args":[1],"state":{"m":3,"n":1}}'''),
+    "dies": ("error", "driver exited before responding"),
+}
+if code == "hangs":
+    time.sleep(60)
+if code in ends:
+    ended, detail = ends[code]
+    print(json.dumps([{"actual": ended} | ({"detail": detail} if detail else {})]))
+sys.exit(code != "fine")
+"""
+    SCRIPT = """#!/bin/sh
+cd "$(dirname "$0")/../../bitmagnet-rs"
+driver="$(cargo test -p one --no-run)"
+cat crates/one/src/lib.rs
+"""
+    def plant(self, *bugs, code="fine", also="", command="run", catch=None, program="", first=None):
+        """The exit code, what was printed, the results, and the databases."""
+        listed = (f'{also if also.startswith("bugs_on") else ""}[programs.p]\ncargo = "-p one"\nlimit = 2\n'
+                  f'databases = {{ DATABASE = "some_test" }}\n{program}\n[programs.d]\nspec = "some"\nlimit = 2\n'
+                  f'{"" if also.startswith("bugs_on") else also}')
+        for bug in bugs:
+            message = "left: 2 right: 1" if bug == "sides" else "it is 2"
+            catches = catch or f'program = "p", test = "a::b", message = "{message}"'
+            listed += (f'[[bugs]]\nname = "{bug}"\nfile = "crates/one/src/lib.rs"\n'
+                       f'edits = [{{ old = "fine", new = "{bug}" }}]\ncaught_by = [{{ {catches} }}]\n')
+        with tempfile.TemporaryDirectory() as scratch:
+            scratch = Path(scratch)
+            source = scratch / "repository/bitmagnet-rs/crates/one/src/lib.rs"
+            spec = scratch / "repository/docs/spec"
+            for folder in (scratch / "bin", scratch / "target", source.parent, spec):
+                folder.mkdir(parents=True)
+            source.write_text(code)
+            (scratch / "some.toml").write_text(listed)
+            for file, does in ((scratch / "bin/cargo", self.CARGO), (scratch / "bin/spock", self.SPOCK),
+                               (spec / "drive-one.sh", self.SCRIPT),
+                               (scratch / "bin/psql", f'#!/bin/sh\necho "$*" >> {scratch}/sql\n')):
+                file.write_text(does)
+                file.chmod(0o755)
+            around = {"PATH": f"{scratch}/bin:{os.environ['PATH']}", "CARGO_TARGET_DIR": str(scratch / "target"),
+                      "POSTGRES_DSN": "postgres://me@localhost:5432/migrated?sslmode=disable",
+                      "HELPERS": str(scratch / "helpers"), "CI": "true"}
+            arguments = [command, "some", *(["1/1", str(scratch / "results")] if command == "run" else [])]
+            planted_bugs.driver.cache_clear()
+            with (mock.patch.multiple(campaigns, WORKSPACE=scratch / "repository/bitmagnet-rs", SPEC=spec),
+                  mock.patch.object(planted_bugs, "LISTS", scratch),
+                  mock.patch.dict(os.environ, around), mock.patch.object(sys, "argv", ["planted_bugs.py", *arguments]),
+                  contextlib.redirect_stdout(io.StringIO()) as printed):
+                try:
+                    if first:
+                        getattr(planted_bugs, first)("some", scratch / "helpers")
+                    ended = planted_bugs.main()
+                except SystemExit as error:
+                    ended = str(error.code)
+            self.assertEqual(source.read_text(), code)
+
+            def kept(name):
+                return (scratch / name).read_text() if (scratch / name).exists() else ""
+
+            self.helped = kept("target/helped")
+            return ended, printed.getvalue(), json.loads(kept("results") or "[]"), kept("target/databases"), kept("sql")
+
+    def test_only_the_predicted_failure_counts(self):
+        ended, printed, rows, databases, sql = self.plant(
+            "two", "three", "sides", "elsewhere", "broken", "well", "silent", "hangs", "aborts", "nameless",
+            "unnoticed")
+        self.assertEqual(ended, 1)
+        self.assertEqual({row["bug"]: row["said"] for row in rows}, {
+            "two": "it is 2, not 1",
+            "three": "the test says something else: it is 3",
+            "sides": "the sides differ … left: 2 right: 1",
+            # Its own thread said something else.
+            "elsewhere": "the test says something else: it is 3",
+            "broken": "it does not build: error: it is broken",
+            "well": "the test passes",
+            "silent": "it failed without a panic of its own",
+            "hangs": "it still ran after 2 s",
+            "aborts": "the test program gave no result",
+            "nameless": "no test has that name",
+            "unnoticed": "the program is the same as without this bug"})
+        self.assertEqual([row["bug"] for row in rows if row["caught"]], ["two", "sides"])
+        wrong = printed.split("\nNot as predicted:\n")[1].split("\n")
+        self.assertEqual(wrong, ["three", "elsewhere", "broken", "well", "silent", "hangs", "aborts", "nameless",
+                                 "unnoticed", ""])
+        # Each test has a new copy of the database, also the one without a bug.
+        self.assertEqual(databases, "postgres://me@localhost:5432/some_test?sslmode=disable\n" * 10)
+        self.assertEqual(sql.count('CREATE DATABASE "some_test" TEMPLATE "migrated"'), 10)
+
+    def test_a_driver_has_to_leave_its_model_as_predicted(self):
+        def plant(*bugs, ends="diverges", **more):
+            return self.plant(*bugs, catch=f'program = "d", driver = "t", ends = "{ends}", at = "up"', **more)
+
+        gives = "the spec's State::up(2) gives n = 2, and the line says n = 1"
+        refuses = "driver refused `State::up`([]) which is enabled in every candidate model state"
+        breaks = "error: invariant State::few is violated at line 6 of t#seed=0"
+        ended, _, rows, *_ = plant("leaves", "leaves elsewhere", "starts elsewhere", "refuses",
+                                   "breaks a rule", "dies", "hangs", "silent")
+        self.assertEqual((ended, {row["bug"]: row["said"] for row in rows}), (1, {
+            "leaves": f"diverges at up: {gives}",
+            "leaves elsewhere": "the driver ends in another way: diverges at down: the spec's State::down(2) differs "
+                                "from the line: n: the line says 1, the spec gives 2",
+            "starts elsewhere": "the driver ends in another way: diverges at no action: "
+                                "the spec's State::init gives n = 0, and the line says n = 3",
+            "refuses": f"the driver ends in another way: refused_enabled at up: {refuses}",
+            "breaks a rule": f"the driver ends in another way: invariant(State::few) at up: {breaks}",
+            "dies": "the driver ends in another way: error at no action: driver exited before responding",
+            "hangs": "it still ran after 2 s",
+            "silent": "Spock gave no report"}))
+        self.assertEqual([row["bug"] for row in rows if row["caught"]], ["leaves"])
+        for ends, bug in (("refused_enabled", "refuses"), ("invariant(State::few)", "breaks a rule")):
+            ended, _, rows, *_ = plant("leaves", "refuses", "breaks a rule", ends=ends)
+            self.assertEqual((ended, [row["bug"] for row in rows if row["caught"]]), (1, [bug]))
+        ended, _, rows, *_ = plant("leaves", code="fine but refuses")
+        self.assertEqual((ended, rows), (f"Without a bug, d d::t: it fails: refused_enabled up {refuses}", []))
+
+    def test_only_a_driver_that_fits_its_model_can_notice_a_bug(self):
+        for name in ("broken_on_purpose", "gone"):
+            ended, *_ = self.plant("leaves", catch=f'program = "d", driver = "{name}", ends = "diverges", at = "up"')
+            self.assertEqual(ended, f"some.spock has no driver {name} that fits its model")
+
+    def test_the_compiler_has_to_refuse_it_for_the_predicted_reason_only(self):
+        ended, _, rows, *_ = self.plant("private", "private and typo", "broken", "killed", "two",
+                                        catch='program = "p", refused = "is private"')
+        self.assertEqual((ended, {row["bug"]: (row["caught"], row["said"]) for row in rows}), (1, {
+            "private": (True, "error[E0451]: field `0` of `Saved` is private"),
+            "private and typo": (False, "the compiler says something else: error[E0425]: cannot find it"),
+            "broken": (False, "the compiler says something else: error: it is broken"),
+            "killed": (False, "the compiler says something else: it does not build: cargo says no more"),
+            "two": (False, "the compiler takes it")}))
+
+    def test_helpers(self):
+        builds = r'printf "#!/bin/sh\necho \"$PWD${CI-, no CI}\"" > "$OUT"'
+        with mock.patch.object(planted_bugs, "HELPERS", {"one": builds, "two": "exit 1"}):
+            def plant(helper, **more):
+                return self.plant("two", "sides", program=f'helpers = {{ OTHER_SIDE = "{helper}" }}', **more)
+
+            self.assertEqual(plant("one", command="helpers")[:2], (0, '["one"]\n'))
+            self.assertIn("p: three is not among the HELPERS", str(plant("three")[0]))
+            self.assertIn("one is not in HELPERS", str(plant("one")[0]))
+            # One run of the test without a bug, and one for each.
+            ended, *_ = plant("one", first="helpers")
+            self.assertEqual(ended, 0)
+            self.assertRegex(self.helped, r"\A(/.*/repository, no CI\n)\1\1\Z")
+
+    def test_all_caught(self):
+        # The last one is only in a server that the test starts.
+        ended, printed, rows, *_ = self.plant("two", "sides", "served two")
+        self.assertEqual((ended, [row["caught"] for row in rows]), (0, [True, True, True]))
+        self.assertIn("Each of the 3 was refused, for the reason that was predicted.", printed)
+
+    def test_each_test_of_a_bug_has_to_fail(self):
+        ended, _, rows, *_ = self.plant(also="""
+[[bugs]]
+name = "both"
+file = "crates/one/src/lib.rs"
+edits = [{ old = "fine", new = "two" }]
+caught_by = [{ program = "p", test = "a::b", message = "it is 2" }, { program = "p", test = "a::b", message = "it is 3" }]
+""")
+        self.assertEqual((ended, [row["caught"] for row in rows]), (1, [True, False]))
+
+    def test_nothing_is_planted_if_the_test_fails_without_a_bug(self):
+        for code, why in (("fine but three", "it fails: it is 3"), ("fine but broken", "it does not build"),
+                          ("fine but nameless", "no test has that name")):
+            with self.subTest(code):
+                ended, _, rows, *_ = self.plant("two", code=code)
+                self.assertIn(f"Without a bug, p a::b: {why}", str(ended))
+                self.assertEqual(rows, [])
+
+    def test_a_list_that_is_wrong_says_so_before_anything_is_built(self):
+        bug = '[[bugs]]\nname = "x"\nfile = "crates/one/src/lib.rs"\n'
+        edit = 'edits = [{ old = "fine", new = "x" }]\n'
+        caught = 'caught_by = [{ program = "p", test = "t", message = "m" }]\n'
+        leaves = 'caught_by = [{ program = "d", driver = "t", ends = "diverges", at = "up" }]\n'
+        for also, why in (
+            (bug + edit + caught.replace('"p"', '"q"'), "q is not among the programs"),
+            (bug + edit + caught.replace('"m"', '" "'), "say what t fails with"),
+            (bug + edit + "caught_by = []\n", "something that catches it"),
+            (bug + edit + leaves.replace('"d"', '"p"'), "is for drivers, and only for those"),
+            (bug + edit + caught.replace('"p"', '"d"'), "is for drivers, and only for those"),
+            (bug + edit + leaves.replace("diverges", "error"), "can't end with `error`"),
+            (bug + edit + leaves.replace("diverges", "ok"), "can't end with `ok`"),
+            (bug + edit + leaves.replace('at = "up"', 'at = ""'), "say what d::t fails with"),
+            ('[programs.x]\nlimit = 3\n' + bug + edit + caught, "x: it needs either `cargo` or `spec`"),
+            (bug + "edits = []\n" + caught, "it needs an edit"),
+            (bug + edit + caught + 'expect = "x"\n', "unexpected keyword argument 'expect'"),
+            (bug + edit, "KeyError: 'caught_by'"),
+            (bug + edit.replace("fine", "gone") + caught, "`gone` is 0 times in the code"),
+            (2 * (bug + edit + caught), "each with a name of its own"),
+        ):
+            for command in ("parts", "run"):
+                with self.subTest(why, command=command):
+                    ended, _, _, databases, _ = self.plant(also=also, command=command)
+                    self.assertIn(why, str(ended))
+                    self.assertEqual(databases, "")
+
+    def test_each_machine_gets_some(self):
+        self.assertEqual(self.plant(*map(str, range(6)), command="parts")[1], '["1/1"]\n')
+        self.assertEqual(self.plant(*map(str, range(7)), command="parts")[1], '["1/2", "2/2"]\n')
+        self.assertEqual(json.loads(self.plant(*map(str, range(99)), command="parts")[1])[-1], "6/6")
+        self.assertEqual(self.plant(*map(str, range(4)), also="bugs_on_a_machine = 2\n", command="parts")[1],
+                         '["1/2", "2/2"]\n')
+
+    def test_the_table_misses_what_did_not_run(self):
+        bugs = [planted_bugs.Bug(name, "f", [], [planted_bugs.Fails("p", "t", "m")]) for name in ("one", "two")]
+        ran = [{"bug": "one", "program": "p", "test": "t", "caught": True, "said": "a | b", "build": 8.6, "ran": 0.4},
+               {"bug": "two", "program": "p", "test": "t", "caught": False, "said": "the test passes", "ran": 1}]
+        for rows, code, line in (
+            (ran, 1, "| two | `t` | **not as predicted:** the test passes | 0 + 1 |"),
+            (ran[:1], 1, "| two | `t` | **not as predicted:** it did not run | 0 + 0 |"),
+            ([ran[0], ran[1] | {"caught": True}], 0, "| one | `t` | a \\| b | 9 + 0 |"),
+        ):
+            with (self.subTest(line), tempfile.NamedTemporaryFile("w+") as file,
+                  mock.patch.object(planted_bugs, "read", lambda _: planted_bugs.Listed({}, bugs, 6)),
+                  contextlib.redirect_stdout(io.StringIO()) as printed):
+                json.dump(rows, file)
+                file.flush()
+                self.assertEqual(planted_bugs.table("some", [file.name]), code)
+                self.assertIn(f"\n{line}\n", printed.getvalue())
+
+    def test_the_lists_can_be_read(self):
+        """Not whether they still fit the code: only a run asks that, and no change waits for it."""
+        lists = sorted(planted_bugs.LISTS.glob("*"))
+        self.assertTrue(lists)
+        for file in lists:
+            with self.subTest(file.name):
+                self.assertEqual(file.suffix, ".toml")
+                self.assertTrue(planted_bugs.read(file.stem)[1])
+
+
 class TestBinaries(unittest.TestCase):
     """ran.sh, on stand-ins that print what a test binary of Cargo or Go prints."""
 
@@ -412,6 +1270,19 @@ class TestBinaries(unittest.TestCase):
         ]:
             with self.subTest(prints):
                 self.assertEqual(self.ran(name, prints, code), want)
+
+    def test_each_binary_has_a_file_for_ephyra(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            for name in "worker_pg-7646659738e172a8", "job_parity-0123456789abcdef":
+                binary = Path(scratch) / name
+                binary.write_text("#!/bin/sh\necho $0 >> $EPHYRA_REPORT_JSON\n")
+                binary.chmod(0o755)
+                subprocess.run([campaigns.SPEC / "ran.sh", binary], check=True,
+                               env=os.environ | {"CAMPAIGNS": scratch})
+            self.assertEqual(
+                {file.name: len(file.read_text().splitlines())
+                 for file in Path(scratch).glob("ephyra/*")},
+                {"worker_pg.jsonl": 1, "job_parity.jsonl": 1})
 
 
 if __name__ == "__main__":

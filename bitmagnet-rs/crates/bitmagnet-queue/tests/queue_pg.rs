@@ -1,7 +1,7 @@
 //! Migration-backed PostgreSQL gate for the Lane Q runtime.
 //!
 //! This test truncates queue, torrent, and content tables. It requires the exact
-//! disposable, fully migrated database name `bitmagnet_processor_writer_load_test`
+//! disposable, fully migrated database name `bitmagnet_queue_test`
 //! and explicit invocation with `--ignored --test-threads=1`.
 
 use std::collections::VecDeque;
@@ -9,20 +9,28 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
+mod consume;
+
 use bitmagnet_queue::worker::{work, Event, Flush, Pace, QueueWork, Stopped, WorkerCounts};
 use bitmagnet_queue::{
-    fingerprint, new_queue_job, ActiveJobInsertReceipt, AdmittedConsumeOutcome, Claim,
+    fingerprint, new_queue_job, ActiveJobInsertReceipt, AdmittedConsumeOutcome, Claim, Cleanup,
     ConsumeOutcome, DequeuedJob, JobVerdict, PreparedQueueJob, ProcessTorrentAdmission, ProtocolId,
     QueueJobOptions, QueueJobStatus, QueuePgError, QueueStore, PROCESS_TORRENT,
     PROCESS_TORRENT_BATCH, PROCESS_TORRENT_SHADOW,
 };
 use chrono::Utc;
+use consume::{consume_one, consume_process_torrent};
 use prometheus::Encoder as _;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{PgPool, Row};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, Mutex};
 
-const TEST_DATABASE_NAME: &str = "bitmagnet_processor_writer_load_test";
+#[path = "queue_pg/rights.rs"]
+mod rights;
+
+const TEST_DATABASE_NAME: &str = "bitmagnet_queue_test";
 
 async fn reset(pool: &PgPool) {
     sqlx::query("TRUNCATE queue_jobs, queue_mirror_cursors, torrents, content CASCADE")
@@ -147,19 +155,14 @@ async fn every_kind_of_claim_gives_up_on_a_held_lock() {
         async move {
             if queue == PROCESS_TORRENT {
                 let admission = ProcessTorrentAdmission::Sole;
-                store
-                    .consume_admitted_process_torrent_with(admission, &[], |_| async {
-                        JobVerdict::Complete
-                    })
+                consume_process_torrent(&store, admission, &[], |_| async { JobVerdict::Complete })
                     .await
                     .map(|outcome| match outcome {
                         AdmittedConsumeOutcome::Settled(outcome) => outcome,
                         other => panic!("not settled: {other:?}"),
                     })
             } else {
-                store
-                    .consume_one(queue, |_| async { Ok::<(), String>(()) })
-                    .await
+                consume_one(&store, queue, |_| async { Ok::<(), String>(()) }).await
             }
         }
     };
@@ -200,9 +203,8 @@ async fn every_kind_of_claim_gives_up_on_a_held_lock() {
 
 /// One `process_torrent` job left over from an earlier batch, such as one that
 /// waits for its retry, must not keep the other pages of the next batch out of
-/// the queue. In Go it does:
-/// `TestKnownLimitALeftoverJobDropsTheRestOfABatch` is the same history, and
-/// `docs/dev/rust-rewrite/spec/batch_queue.spock` models both.
+/// the queue. `TestABatchThatMeetsActiveJobs` has the same history in Go, and
+/// `docs/dev/rust-rewrite/spec/batch_queue.spock` is the model.
 #[tokio::test]
 #[ignore = "requires BITMAGNET_QUEUE_TEST_DATABASE_URL pointing at a disposable, fully migrated PostgreSQL"]
 async fn a_leftover_job_does_not_stop_the_rest_of_a_batch() {
@@ -236,7 +238,7 @@ async fn a_leftover_job_does_not_stop_the_rest_of_a_batch() {
         .await;
     }
     let run_batch = || {
-        store.consume_one(PROCESS_TORRENT_BATCH, |job| {
+        consume_one(&store, PROCESS_TORRENT_BATCH, |job| {
             let store = store.clone();
             async move {
                 store
@@ -302,58 +304,6 @@ async fn a_leftover_job_does_not_stop_the_rest_of_a_batch() {
 async fn queue_runtime_matches_go_contract() {
     let pool = connect().await;
     let store = QueueStore::new(pool.clone());
-
-    // Terminal-row cleanup uses Go's strict status, cutoff, and null
-    // semantics across the shared queue table.
-    reset(&pool).await;
-    let gc_cutoff = chrono::DateTime::parse_from_rfc3339("2026-08-12T07:15:00Z")
-        .expect("fixed cleanup cutoff")
-        .with_timezone(&Utc);
-    sqlx::query(
-        "INSERT INTO queue_jobs \
-         (id, fingerprint, queue, status, payload, run_after, ran_at, \
-          archival_duration, created_at, priority) VALUES \
-         ('gc-processed-expired', 'gc-fp-1', 'gc-a', 'processed', '{}', $1, $1 - interval '2 hours', interval '1 hour', $1, 0), \
-         ('gc-failed-expired', 'gc-fp-2', 'gc-b', 'failed', '{}', $1, $1 - interval '61 minutes', interval '1 hour', $1, 0), \
-         ('gc-processed-boundary', 'gc-fp-3', 'gc-a', 'processed', '{}', $1, $1 - interval '1 hour', interval '1 hour', $1, 0), \
-         ('gc-failed-future', 'gc-fp-4', 'gc-b', 'failed', '{}', $1, $1 - interval '59 minutes', interval '1 hour', $1, 0), \
-         ('gc-pending-expired', 'gc-fp-5', 'gc-a', 'pending', '{}', $1, $1 - interval '2 hours', interval '1 hour', $1, 0), \
-         ('gc-retry-expired', 'gc-fp-6', 'gc-b', 'retry', '{}', $1, $1 - interval '2 hours', interval '1 hour', $1, 0), \
-         ('gc-processed-null', 'gc-fp-7', 'gc-a', 'processed', '{}', $1, NULL, interval '1 hour', $1, 0)",
-    )
-    .bind(gc_cutoff)
-    .execute(&pool)
-    .await
-    .expect("seed terminal cleanup contract");
-    assert_eq!(
-        store
-            .delete_expired_terminal_jobs(gc_cutoff)
-            .await
-            .expect("delete expired terminal jobs"),
-        2
-    );
-    assert_eq!(
-        sqlx::query_scalar::<_, Vec<String>>(
-            "SELECT array_agg(id ORDER BY id) FROM queue_jobs WHERE queue LIKE 'gc-%'",
-        )
-        .fetch_one(&pool)
-        .await
-        .expect("read retained cleanup rows"),
-        vec![
-            "gc-failed-future".to_owned(),
-            "gc-pending-expired".to_owned(),
-            "gc-processed-boundary".to_owned(),
-            "gc-processed-null".to_owned(),
-            "gc-retry-expired".to_owned(),
-        ]
-    );
-    assert_eq!(
-        store
-            .delete_expired_terminal_jobs(gc_cutoff)
-            .await
-            .expect("repeat terminal cleanup is empty"),
-        0
-    );
 
     // Batch-worker metric snapshots include only nonempty status groups for
     // their fixed queue. Other queues are invisible and zero-valued batch
@@ -1625,31 +1575,31 @@ async fn queue_runtime_matches_go_contract() {
     let batch_claimed_tx = Arc::new(Mutex::new(Some(batch_claimed_tx)));
     let first_batch_store = batch_store.clone();
     let first_batch = tokio::spawn(async move {
-        first_batch_store
-            .consume_one(PROCESS_TORRENT_BATCH, move |job| {
-                let batch_claimed_tx = Arc::clone(&batch_claimed_tx);
-                async move {
-                    batch_claimed_tx
-                        .lock()
-                        .await
-                        .take()
-                        .expect("batch claim notifier")
-                        .send(job.id)
-                        .expect("send claimed batch id");
-                    batch_release_rx.await.expect("release first batch handler");
-                    Ok::<(), String>(())
-                }
-            })
-            .await
+        consume_one(&first_batch_store, PROCESS_TORRENT_BATCH, move |job| {
+            let batch_claimed_tx = Arc::clone(&batch_claimed_tx);
+            async move {
+                batch_claimed_tx
+                    .lock()
+                    .await
+                    .take()
+                    .expect("batch claim notifier")
+                    .send(job.id)
+                    .expect("send claimed batch id");
+                batch_release_rx.await.expect("release first batch handler");
+                Ok::<(), String>(())
+            }
+        })
+        .await
     });
     assert_eq!(
         batch_claimed_rx.await.expect("first batch claim"),
         "batch-boundary-a"
     );
-    let second_batch = batch_store
-        .consume_one(PROCESS_TORRENT_BATCH, |_| async { Ok::<(), String>(()) })
-        .await
-        .expect("second capability-mediated batch consume");
+    let second_batch = consume_one(&batch_store, PROCESS_TORRENT_BATCH, |_| async {
+        Ok::<(), String>(())
+    })
+    .await
+    .expect("second capability-mediated batch consume");
     assert!(matches!(
         second_batch,
         ConsumeOutcome::Processed { ref job } if job.id == "batch-boundary-b"
@@ -1699,8 +1649,7 @@ async fn queue_runtime_matches_go_contract() {
     )
     .await;
     assert!(matches!(
-        batch_store
-            .consume_one(PROCESS_TORRENT_BATCH, |_| async {
+        consume_one(&batch_store, PROCESS_TORRENT_BATCH, |_| async {
                 Err::<(), _>("capability retry")
             })
             .await
@@ -1722,8 +1671,7 @@ async fn queue_runtime_matches_go_contract() {
     )
     .await;
     assert!(matches!(
-        batch_store
-            .consume_one(PROCESS_TORRENT_BATCH, |_| async {
+        consume_one(&batch_store, PROCESS_TORRENT_BATCH, |_| async {
                 Err::<(), _>("capability failed")
             })
             .await
@@ -1760,8 +1708,7 @@ async fn queue_runtime_matches_go_contract() {
     }
     let mut order = Vec::new();
     loop {
-        match store
-            .consume_one(PROCESS_TORRENT, |_| async { Ok::<(), String>(()) })
+        match consume_one(&store, PROCESS_TORRENT, |_| async { Ok::<(), String>(()) })
             .await
             .expect("consume ordered job")
         {
@@ -1804,26 +1751,24 @@ async fn queue_runtime_matches_go_contract() {
     let claimed_tx = Arc::new(Mutex::new(Some(claimed_tx)));
     let first_store = store.clone();
     let first = tokio::spawn(async move {
-        first_store
-            .consume_one(PROCESS_TORRENT, move |job| {
-                let claimed_tx = Arc::clone(&claimed_tx);
-                async move {
-                    claimed_tx
-                        .lock()
-                        .await
-                        .take()
-                        .expect("claim notifier")
-                        .send(job.id)
-                        .expect("send claimed id");
-                    release_rx.await.expect("release first handler");
-                    Ok::<(), String>(())
-                }
-            })
-            .await
+        consume_one(&first_store, PROCESS_TORRENT, move |job| {
+            let claimed_tx = Arc::clone(&claimed_tx);
+            async move {
+                claimed_tx
+                    .lock()
+                    .await
+                    .take()
+                    .expect("claim notifier")
+                    .send(job.id)
+                    .expect("send claimed id");
+                release_rx.await.expect("release first handler");
+                Ok::<(), String>(())
+            }
+        })
+        .await
     });
     assert_eq!(claimed_rx.await.expect("first claim"), "lock-a");
-    let second = store
-        .consume_one(PROCESS_TORRENT, |_| async { Ok::<(), String>(()) })
+    let second = consume_one(&store, PROCESS_TORRENT, |_| async { Ok::<(), String>(()) })
         .await
         .expect("second concurrent consume");
     assert!(matches!(
@@ -1851,8 +1796,7 @@ async fn queue_runtime_matches_go_contract() {
         "{}",
     )
     .await;
-    let first_failure = store
-        .consume_one(PROCESS_TORRENT, |_| async { Err::<(), _>("first") })
+    let first_failure = consume_one(&store, PROCESS_TORRENT, |_| async { Err::<(), _>("first") })
         .await
         .expect("settle first failure");
     assert!(matches!(
@@ -1861,10 +1805,11 @@ async fn queue_runtime_matches_go_contract() {
             if job.retries == 0 && delay == Duration::from_secs(16)
     ));
     make_ready(&pool, "retry").await;
-    let second_failure = store
-        .consume_one(PROCESS_TORRENT, |_| async { Err::<(), _>("second") })
-        .await
-        .expect("settle second failure");
+    let second_failure = consume_one(&store, PROCESS_TORRENT, |_| async {
+        Err::<(), _>("second")
+    })
+    .await
+    .expect("settle second failure");
     assert!(matches!(
         second_failure,
         ConsumeOutcome::RetryScheduled { ref job, delay }
@@ -1873,13 +1818,20 @@ async fn queue_runtime_matches_go_contract() {
     ));
     make_ready(&pool, "retry").await;
     assert!(matches!(
-        store
-            .consume_one(PROCESS_TORRENT, |_| async { Err::<(), _>("third") })
+        consume_one(&store, PROCESS_TORRENT, |_| async { Err::<(), _>("third") })
             .await
             .expect("settle terminal failure"),
         ConsumeOutcome::Failed { ref job, ref error }
             if job.retries == 2 && error == "third"
     ));
+    let stored: (String, i32, bool, String) = sqlx::query_as(
+        "SELECT status::text, retries, ran_at > clock_timestamp() - interval '1 minute', error \
+         FROM queue_jobs WHERE id = 'retry'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read the terminal failure");
+    assert_eq!(stored, ("failed".to_owned(), 2, true, "third".to_owned()));
 
     // Pin the Go deadline quirk: expiry is checked before a retry increment and
     // the handler is not called.
@@ -1900,8 +1852,7 @@ async fn queue_runtime_matches_go_contract() {
         .await
         .expect("expire deadline");
     assert!(matches!(
-        store
-            .consume_one(PROCESS_TORRENT, |_| async {
+        consume_one(&store, PROCESS_TORRENT, |_| async {
                 panic!("expired handler must not run");
                 #[allow(unreachable_code)]
                 Ok::<(), String>(())
@@ -1926,8 +1877,7 @@ async fn queue_runtime_matches_go_contract() {
     )
     .await;
     assert!(matches!(
-        store
-            .consume_one(PROCESS_TORRENT, |_| async {
+        consume_one(&store, PROCESS_TORRENT, |_| async {
                 panic!("poison payload");
                 #[allow(unreachable_code)]
                 Ok::<(), String>(())
@@ -2113,12 +2063,10 @@ async fn a_sole_worker_takes_a_job_at_every_priority() {
             }
         }
         loop {
-            let outcome = store
-                .consume_admitted_process_torrent_with(admission, &[], |_| async {
-                    JobVerdict::Complete
-                })
-                .await
-                .expect("claim");
+            let outcome =
+                consume_process_torrent(&store, admission, &[], |_| async { JobVerdict::Complete })
+                    .await
+                    .expect("claim");
             match outcome {
                 AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { .. }) => {}
                 AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty) => break,
@@ -2144,10 +2092,12 @@ enum Did {
     Claimed(String),
     Ended(String),
     Flushed(Flush),
+    CleansUp,
 }
 
 /// A queue whose handler is `handle`, and which writes down what the loop does.
 struct Recorded<H> {
+    queue: &'static str,
     handle: H,
     did: std::sync::Mutex<Vec<Did>>,
 }
@@ -2155,6 +2105,7 @@ struct Recorded<H> {
 impl<H> Recorded<H> {
     fn new(handle: H) -> Self {
         Self {
+            queue: LOOP_QUEUE,
             handle,
             did: std::sync::Mutex::default(),
         }
@@ -2177,7 +2128,7 @@ where
     type FlushError = std::convert::Infallible;
 
     fn claim(&self) -> Claim<'_> {
-        Claim::Next(LOOP_QUEUE)
+        Claim::Next(self.queue)
     }
 
     fn handle(&self, job: DequeuedJob) -> impl std::future::Future<Output = JobVerdict> + Send {
@@ -2198,8 +2149,10 @@ where
                     | ConsumeOutcome::RetryScheduled { job, .. }
                     | ConsumeOutcome::Failed { job, .. },
                 )
-                | AdmittedConsumeOutcome::Abstained { job, .. },
+                | AdmittedConsumeOutcome::Abstained { job, .. }
+                | AdmittedConsumeOutcome::Split { job, .. },
             )) => self.note(Did::Ended(job.id.clone())),
+            Event::CleansUp => self.note(Did::CleansUp),
             _ => {}
         }
     }
@@ -2229,10 +2182,43 @@ where
     Fut: std::future::Future<Output = JobVerdict> + Send,
 {
     let registry = prometheus::Registry::new();
-    let counts = WorkerCounts::register(&registry, LOOP_QUEUE).unwrap();
+    run_loop_with(pool, queue, pace, &registry, None, stop).await
+}
+
+/// The same, for a worker that cleans up too.
+async fn run_cleaning_loop<H, Fut>(
+    pool: &PgPool,
+    queue: &Recorded<H>,
+    pace: &Pace,
+    stop: impl std::future::Future<Output = ()>,
+) -> String
+where
+    H: Fn(DequeuedJob) -> Fut + Sync,
+    Fut: std::future::Future<Output = JobVerdict> + Send,
+{
+    let registry = prometheus::Registry::new();
+    let cleanup = Cleanup::register(&registry).unwrap();
+    run_loop_with(pool, queue, pace, &registry, Some(&cleanup), stop)
+        .await
+        .1
+}
+
+async fn run_loop_with<H, Fut>(
+    pool: &PgPool,
+    queue: &Recorded<H>,
+    pace: &Pace,
+    registry: &prometheus::Registry,
+    cleanup: Option<&Cleanup>,
+    stop: impl std::future::Future<Output = ()>,
+) -> (Stopped<std::convert::Infallible>, String)
+where
+    H: Fn(DequeuedJob) -> Fut + Sync,
+    Fut: std::future::Future<Output = JobVerdict> + Send,
+{
+    let counts = WorkerCounts::register(registry, LOOP_QUEUE).unwrap();
     let stopped = tokio::time::timeout(
         Duration::from_secs(60),
-        work(pool, queue, pace, &counts, stop),
+        work(pool, queue, pace, &counts, cleanup, stop),
     )
     .await
     .expect("a stop ends the loop");
@@ -2289,6 +2275,64 @@ async fn a_worker_that_is_told_to_stop_before_it_polls_takes_no_job() {
     );
 }
 
+/// A job can leave others for what it did not do. Only the next claim finds them,
+/// so the loop does not pause first.
+#[tokio::test]
+#[ignore = "requires the disposable migrated PostgreSQL database"]
+async fn a_job_that_another_leaves_is_taken_without_a_pause() {
+    let pool = connect().await;
+    reset(&pool).await;
+    // Only jobs of this queue can be left.
+    seed(
+        &pool,
+        "first",
+        PROCESS_TORRENT,
+        "pending",
+        0,
+        -1,
+        0,
+        2,
+        "{}",
+    )
+    .await;
+    let takes_the_other = tokio::sync::Notify::new();
+    let handle = |job: DequeuedJob| {
+        let verdict = if job.id == "first" {
+            let left = serde_json::json!({"left": "over"});
+            let left = new_queue_job(PROCESS_TORRENT, &left, QueueJobOptions::default());
+            JobVerdict::Split(vec![left.unwrap()])
+        } else {
+            takes_the_other.notify_one();
+            JobVerdict::Complete
+        };
+        std::future::ready(verdict)
+    };
+    let queue = Recorded {
+        queue: PROCESS_TORRENT,
+        ..Recorded::new(handle)
+    };
+    let pace = Pace {
+        check_interval: Duration::from_secs(3_600),
+        ..LOOP_PACE
+    };
+    let run = run_loop(&pool, &queue, &pace, takes_the_other.notified());
+    if tokio::time::timeout(Duration::from_secs(30), run)
+        .await
+        .is_err()
+    {
+        panic!("the loop pauses first, after {:?}", queue.did());
+    }
+    let did = queue.did();
+    assert_eq!(did[..2], [claimed("first"), ended("first")]);
+    assert!(
+        matches!(
+            &did[2..],
+            [Did::Claimed(other), Did::Ended(done), Did::Flushed(Flush::Last)] if other == done
+        ),
+        "{did:?}"
+    );
+}
+
 /// The job that runs at a stop ends, and the next one is left alone.
 #[tokio::test]
 #[ignore = "requires the disposable migrated PostgreSQL database"]
@@ -2341,16 +2385,108 @@ async fn a_job_that_outlives_the_grace_of_a_stop_is_dropped() {
     assert!(
         metrics.contains("bitmagnet_queue_worker_dropped_jobs_total{queue=\"worker_loop_test\"} 1")
     );
-    // The rollback is on its way when the loop returns.
+    is_given_back(&pool, "first").await;
+}
+
+/// A stop does not wait for a claim. PostgreSQL may have locked a job for it by
+/// then, and the worker not know yet. The job is free again, as it was, once the
+/// rollback gets through, or once the connection ends if nothing does.
+#[tokio::test]
+#[ignore = "requires the disposable migrated PostgreSQL database"]
+async fn a_stop_during_a_claim_gives_the_job_back() {
+    const JOB: &str = "claimed-unheard";
+    let pool = connect().await;
+    for rollback_gets_through in [true, false] {
+        seed_loop_jobs(&pool, &[JOB]).await;
+        let claim = UnheardClaim::of(JOB, rollback_gets_through).await;
+        let queue = Recorded::new(|_| std::future::ready(JobVerdict::Complete));
+        let stop = async {
+            claim.answered.notified().await;
+            assert!(!job_row(&pool, JOB).await.2, "the claim has the job");
+        };
+        let run = run_loop(&claim.pool, &queue, &LOOP_PACE, stop);
+        let (stopped, _) = tokio::time::timeout(Duration::from_secs(10), run)
+            .await
+            .expect("the stop does not wait for the claim");
+        assert_eq!(stopped.dropped, None);
+        assert_eq!(queue.did(), [Did::Flushed(Flush::Last)]);
+        if !rollback_gets_through {
+            assert!(!job_row(&pool, JOB).await.2, "PostgreSQL knows of no stop");
+            // As when the process ends.
+            claim.link.abort();
+        }
+        is_given_back(&pool, JOB).await;
+    }
+}
+
+/// A connection on which the worker never hears that it has claimed `job`, nor
+/// anything after that.
+struct UnheardClaim {
+    pool: PgPool,
+    /// PostgreSQL has locked the job, and said so.
+    answered: Arc<tokio::sync::Notify>,
+    link: tokio::task::JoinHandle<()>,
+}
+
+impl UnheardClaim {
+    /// `still_heard` is whether PostgreSQL gets what the worker says after that.
+    async fn of(job: &'static str, still_heard: bool) -> Self {
+        let options = PgConnectOptions::from_str(&database_url()).unwrap();
+        let server = (options.get_host().to_owned(), options.get_port());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let answered = Arc::new(tokio::sync::Notify::new());
+        let says = Arc::clone(&answered);
+        let link = tokio::spawn(async move {
+            let (mut worker, _) = listener.accept().await.unwrap();
+            let mut server = TcpStream::connect(server).await.unwrap();
+            let (mut answer, mut request) = (vec![0; 1 << 16], vec![0; 1 << 16]);
+            let mut claimed = false;
+            loop {
+                tokio::select! {
+                    size = server.read(&mut answer) => {
+                        let answer = &answer[..size.unwrap_or(0)];
+                        if answer.is_empty() {
+                            return;
+                        }
+                        if answer.windows(job.len()).any(|part| part == job.as_bytes()) {
+                            claimed = true;
+                            says.notify_one();
+                        }
+                        if !claimed && worker.write_all(answer).await.is_err() {
+                            return;
+                        }
+                    }
+                    size = worker.read(&mut request), if !claimed || still_heard => {
+                        let request = &request[..size.unwrap_or(0)];
+                        if request.is_empty() || server.write_all(request).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(options.host("127.0.0.1").port(port))
+            .await
+            .unwrap();
+        Self {
+            pool,
+            answered,
+            link,
+        }
+    }
+}
+
+/// The rollback may still be on its way when the loop returns.
+async fn is_given_back(pool: &PgPool, job: &str) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while !job_row(&pool, "first").await.2 {
+    while !job_row(pool, job).await.2 {
         assert!(tokio::time::Instant::now() < deadline, "the row is locked");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(
-        job_row(&pool, "first").await,
-        ("pending".to_owned(), 0, true)
-    );
+    assert_eq!(job_row(pool, job).await, ("pending".to_owned(), 0, true));
 }
 
 /// What a job committed before its timeout stays, and the job is tried again.
@@ -2462,4 +2598,267 @@ async fn a_flush_never_runs_beside_a_job() {
             .count(),
         1
     );
+}
+
+/// The clock stands still for both, as they are one transaction.
+#[tokio::test]
+#[ignore = "requires the disposable migrated PostgreSQL database"]
+async fn only_a_finished_job_past_its_time_is_deleted() {
+    let pool = connect().await;
+    reset(&pool).await;
+    let mut transaction = pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO queue_jobs (id, fingerprint, queue, status, payload, \
+           run_after, ran_at, archival_duration, created_at, priority) \
+         SELECT status || ' ' || age.name, status || ' ' || age.name, status, \
+           status::queue_job_status, '{}', now() - interval '3 hours', \
+           now() - interval '1 hour' - age.more::interval, '1 hour', \
+           now() - interval '2 hours', 0 \
+         FROM unnest(ARRAY['pending', 'retry', 'processed', 'failed']) AS status, \
+           (VALUES ('early', '-1 microsecond'), ('due', '0'), ('overdue', '1 microsecond'), \
+             ('undated', NULL)) AS age (name, more)",
+    )
+    .execute(&mut *transaction)
+    .await
+    .unwrap();
+    let batch = sqlx::query("SELECT * FROM public.queue_delete_overdue_jobs()")
+        .fetch_one(&mut *transaction)
+        .await
+        .unwrap();
+    assert_eq!(batch.get::<i64, _>("deleted"), 4);
+    assert!(!batch.get::<bool, _>("more"));
+    // Without a ran_at they count from when they were created here, two hours ago.
+    assert_eq!(batch.get::<f64, _>("oldest_overdue_seconds"), 3600.0);
+    let left: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM queue_jobs WHERE status IN ('processed', 'failed') ORDER BY id",
+    )
+    .fetch_all(&mut *transaction)
+    .await
+    .unwrap();
+    assert_eq!(
+        left,
+        [
+            "failed due",
+            "failed early",
+            "processed due",
+            "processed early"
+        ]
+    );
+    let waiting: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM queue_jobs WHERE status IN ('pending', 'retry')")
+            .fetch_one(&mut *transaction)
+            .await
+            .unwrap();
+    assert_eq!(waiting, 8);
+}
+
+async fn seed_overdue_jobs(pool: &PgPool, count: i32) {
+    sqlx::query(
+        "INSERT INTO queue_jobs (id, fingerprint, queue, status, payload, \
+           run_after, ran_at, archival_duration, created_at, priority) \
+         SELECT 'overdue-' || n, 'overdue-' || n, 'another queue', 'processed', '{}', \
+           now(), now() - interval '2 hours', '1 hour', now(), 0 \
+         FROM generate_series(1, $1) AS n",
+    )
+    .bind(count)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn overdue_jobs(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM queue_jobs WHERE id LIKE 'overdue-%'")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+fn metric(metrics: &str, name: &str) -> f64 {
+    let line = metrics
+        .lines()
+        .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
+        .unwrap_or_else(|| panic!("{name} in {metrics}"));
+    line.parse().unwrap()
+}
+
+/// The batch worker's role can delete overdue jobs with the function and in no
+/// other way, and only as long as it may call it. The roles go with the transaction.
+#[tokio::test]
+#[ignore = "requires the disposable migrated PostgreSQL database"]
+async fn a_cleanup_needs_no_right_on_the_table() {
+    async fn refused(transaction: &mut sqlx::PgConnection, statement: &'static str) {
+        sqlx::raw_sql("SAVEPOINT refused")
+            .execute(&mut *transaction)
+            .await
+            .unwrap();
+        let error = sqlx::query(statement)
+            .execute(&mut *transaction)
+            .await
+            .expect_err(statement);
+        let code = error.as_database_error().and_then(|error| error.code());
+        assert_eq!(code.as_deref(), Some("42501"), "{statement}: {error}");
+        sqlx::raw_sql("ROLLBACK TO refused")
+            .execute(transaction)
+            .await
+            .unwrap();
+    }
+
+    const SWEEP: &str = "SELECT * FROM public.queue_delete_overdue_jobs()";
+    let pool = connect().await;
+    reset(&pool).await;
+    seed_overdue_jobs(&pool, 3).await;
+    let rights = include_str!("../../../../testdata/roles/process_torrent_batch.sql")
+        .replace("{owner}", "cleanup_test_owner")
+        .replace("{runtime}", "cleanup_test_worker");
+    let mut transaction = pool.begin().await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(rights))
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+
+    sqlx::raw_sql("SET LOCAL ROLE cleanup_test_worker")
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+    refused(&mut transaction, "DELETE FROM public.queue_jobs").await;
+    refused(&mut transaction, "SELECT id FROM public.queue_jobs").await;
+    let batch = sqlx::query(SWEEP)
+        .fetch_one(&mut *transaction)
+        .await
+        .unwrap();
+    assert_eq!(batch.get::<i64, _>("deleted"), 3);
+
+    sqlx::raw_sql(
+        "RESET ROLE; \
+         REVOKE EXECUTE ON FUNCTION public.queue_delete_overdue_jobs() FROM cleanup_test_worker; \
+         SET LOCAL ROLE cleanup_test_worker",
+    )
+    .execute(&mut *transaction)
+    .await
+    .unwrap();
+    refused(&mut transaction, SWEEP).await;
+    transaction.rollback().await.unwrap();
+}
+
+/// A backlog of several batches does not keep the jobs waiting, nor the jobs it.
+#[tokio::test]
+#[ignore = "requires the disposable migrated PostgreSQL database"]
+async fn a_cleanup_takes_turns_with_the_jobs() {
+    let pool = connect().await;
+    seed_loop_jobs(&pool, &["first", "second"]).await;
+    seed_overdue_jobs(&pool, 2_500).await;
+    let queue = Recorded::new(|_| std::future::ready(JobVerdict::Complete));
+    let metrics = run_cleaning_loop(&pool, &queue, &LOOP_PACE, async {
+        while overdue_jobs(&pool).await > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Another batch, if there were one, would come at once.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    })
+    .await;
+    assert_eq!(
+        queue.did(),
+        [
+            Did::CleansUp,
+            claimed("first"),
+            ended("first"),
+            Did::CleansUp,
+            claimed("second"),
+            ended("second"),
+            Did::CleansUp,
+            Did::Flushed(Flush::Last)
+        ]
+    );
+    let metric = |name| metric(&metrics, name);
+    assert_eq!(
+        metric("bitmagnet_queue_cleanup_deleted_jobs_total"),
+        2_500.0
+    );
+    let oldest = metric("bitmagnet_queue_cleanup_oldest_overdue_seconds");
+    assert!((3600.0..3700.0).contains(&oldest), "{oldest}");
+    assert!(metric("bitmagnet_queue_cleanup_last_success_timestamp_seconds") > 1.7e9);
+}
+
+/// A sweep without a job to delete has succeeded, and one that has not been
+/// done has not.
+#[tokio::test]
+#[ignore = "requires the disposable migrated PostgreSQL database"]
+async fn nothing_to_delete_does_not_look_like_no_cleanup() {
+    let pool = connect().await;
+    reset(&pool).await;
+    let queue = Recorded::new(|_| std::future::ready(JobVerdict::Complete));
+    let success = "bitmagnet_queue_cleanup_last_success_timestamp_seconds";
+    let failures = |metrics: &str| {
+        ["rolled_back", "timed_out", "unknown"].map(|outcome| {
+            let name = format!("bitmagnet_queue_cleanup_failures_total{{outcome=\"{outcome}\"}}");
+            metric(metrics, &name)
+        })
+    };
+
+    let soon = tokio::time::sleep(Duration::from_millis(500));
+    let metrics = run_cleaning_loop(&pool, &queue, &LOOP_PACE, soon).await;
+    assert!(metric(&metrics, success) > 1.7e9);
+    assert_eq!(failures(&metrics), [0.0, 0.0, 0.0]);
+
+    // The table is locked for longer than a sweep may take. The next one is due
+    // only after the pause, and the worker goes on with its jobs.
+    seed_loop_jobs(&pool, &["first"]).await;
+    seed_overdue_jobs(&pool, 1).await;
+    let mut lock = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE queue_jobs IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let queue = Recorded::new(|_| std::future::ready(JobVerdict::Complete));
+    let pace = Pace {
+        stop_grace: Duration::from_secs(1),
+        ..LOOP_PACE
+    };
+    let metrics = run_cleaning_loop(&pool, &queue, &pace, async {
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        lock.rollback().await.unwrap();
+        while job_row(&pool, "first").await.0 != "processed" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert_eq!(metric(&metrics, success), 0.0);
+    assert_eq!(failures(&metrics), [0.0, 1.0, 0.0]);
+    assert_eq!(overdue_jobs(&pool).await, 1);
+    assert_eq!(
+        queue.did(),
+        [
+            Did::CleansUp,
+            claimed("first"),
+            ended("first"),
+            Did::Flushed(Flush::Last)
+        ]
+    );
+
+    // An administrator cancels one that still had time.
+    let mut lock = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE queue_jobs IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let queue = Recorded::new(|_| std::future::ready(JobVerdict::Complete));
+    let metrics = run_cleaning_loop(&pool, &queue, &LOOP_PACE, async {
+        let cancel = "SELECT count(*) FROM (SELECT pg_cancel_backend(pid) FROM pg_stat_activity \
+                      WHERE datname = current_database() AND wait_event_type = 'Lock' \
+                        AND query LIKE '%queue_delete_overdue_jobs()') AS canceled";
+        while sqlx::query_scalar::<_, i64>(cancel)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+            == 0
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        lock.rollback().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    })
+    .await;
+    assert_eq!(metric(&metrics, success), 0.0);
+    assert_eq!(failures(&metrics), [1.0, 0.0, 0.0]);
+    assert_eq!(overdue_jobs(&pool).await, 1);
 }

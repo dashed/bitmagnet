@@ -1,86 +1,24 @@
 //! Owned batching and persistence policy for BEP-33 scrape source observations.
 
 use std::collections::HashSet;
-use std::error::Error;
-use std::fmt;
 use std::future::Future;
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use bitmagnet_dht::Id20;
+use bitmagnet_stage_ledger::HandedOn;
 
+use crate::batch_write::{DhtBatchWriteError, Writes};
 use crate::persist_source_route::{DhtPersistSourceReceiver, DhtPersistSourceRequest};
+use crate::stage::{self, as_usize, Batch, Batches, Books, Counter, Ended, Held, Stage};
 
 /// Go production's maximum number of raw scrape observations in one batch.
-pub const DHT_PERSIST_SOURCE_BATCH_LIMIT: usize = 1_000;
+pub(crate) const DHT_PERSIST_SOURCE_BATCH_LIMIT: usize = 1_000;
 /// Rust's owned first-item-relative flush interval, equal to Go's configured
 /// persist-source batching interval.
-pub const DHT_PERSIST_SOURCE_BATCH_INTERVAL: Duration = Duration::from_secs(60);
-
-/// Error type returned by an injected source-batch writer.
-pub type PersistSourceCollaboratorError = Box<dyn Error + Send + Sync + 'static>;
-
-/// Typed completion error for one atomic source-batch write.
-///
-/// Both variants mean the worker must continue without retrying the batch. A
-/// rejection proves that none of the batch's eligible effects committed. An
-/// unknown outcome preserves the no-proper-subset guarantee but means the
-/// backend may have committed either none or all eligible effects, such as when
-/// a remote `COMMIT` succeeds before its acknowledgement is lost. Inputs
-/// skipped by a writer-owned predicate are logical no-ops, not rejections.
-#[derive(Debug)]
-pub enum DhtSourceBatchWriteError {
-    /// No eligible effect from the batch committed.
-    Rejected {
-        /// Underlying collaborator error.
-        source: PersistSourceCollaboratorError,
-    },
-    /// The collaborator cannot determine whether none or all eligible effects
-    /// committed.
-    OutcomeUnknown {
-        /// Underlying collaborator error.
-        source: PersistSourceCollaboratorError,
-    },
-}
-
-impl DhtSourceBatchWriteError {
-    /// Classify an error that proves no writer-eligible effect committed.
-    pub fn rejected(source: impl Error + Send + Sync + 'static) -> Self {
-        Self::Rejected {
-            source: Box::new(source),
-        }
-    }
-
-    /// Classify an error whose whole-batch acceptance outcome is unknowable.
-    pub fn outcome_unknown(source: impl Error + Send + Sync + 'static) -> Self {
-        Self::OutcomeUnknown {
-            source: Box::new(source),
-        }
-    }
-}
-
-impl fmt::Display for DhtSourceBatchWriteError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Rejected { source } => write!(formatter, "DHT source batch rejected: {source}"),
-            Self::OutcomeUnknown { source } => {
-                write!(formatter, "DHT source batch outcome unknown: {source}")
-            }
-        }
-    }
-}
-
-impl Error for DhtSourceBatchWriteError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        let source = match self {
-            Self::Rejected { source } | Self::OutcomeUnknown { source } => source,
-        };
-        Some(source.as_ref())
-    }
-}
+pub(crate) const DHT_PERSIST_SOURCE_BATCH_INTERVAL: Duration = Duration::from_secs(60);
 
 /// One DHT source observation projected for persistence.
 ///
@@ -119,8 +57,7 @@ pub struct DhtSourceWrite {
 #[async_trait]
 pub trait DhtSourceBatchWriter: Send + Sync {
     /// Persist one nonempty batch in slice order.
-    async fn write_batch(&self, sources: &[DhtSourceWrite])
-        -> Result<(), DhtSourceBatchWriteError>;
+    async fn write_batch(&self, sources: &[DhtSourceWrite]) -> Result<(), DhtBatchWriteError>;
 }
 
 /// Owned batching policy for source persistence.
@@ -141,32 +78,15 @@ impl Default for DhtPersistSourceWorkerConfig {
     }
 }
 
-#[derive(Default)]
-struct DhtPersistSourceWorkerStatsInner {
-    dequeued: AtomicU64,
-    batches: AtomicU64,
-    input_duplicates_dropped: AtomicU64,
-    writer_calls: AtomicU64,
-    writer_successes: AtomicU64,
-    writer_rejections: AtomicU64,
-    writer_outcomes_unknown: AtomicU64,
-    writer_sources_submitted: AtomicU64,
-    sources_persisted: AtomicU64,
-    writer_rejected_sources: AtomicU64,
-    writer_outcome_unknown_sources: AtomicU64,
-    shutdown_queued_dropped: AtomicU64,
-    shutdown_batch_dropped: AtomicU64,
-    shutdown_write_abandoned: AtomicU64,
-    shutdown_writer_calls_abandoned: AtomicU64,
-}
-
 /// Cloneable sender-free view of source-persistence counters.
 #[derive(Clone, Default)]
 pub struct DhtPersistSourceWorkerStatsHandle {
-    inner: Arc<DhtPersistSourceWorkerStatsInner>,
+    items: Books,
+    writes: Arc<Writes>,
+    duplicates: Arc<Counter>,
 }
 
-/// One independently read snapshot of saturating worker counters.
+/// One snapshot of the worker's counters.
 ///
 /// At a terminal snapshot, every dequeued occurrence is classified by exactly
 /// one of `input_duplicates_dropped`, `sources_persisted`,
@@ -218,30 +138,29 @@ pub struct DhtPersistSourceWorkerStats {
 }
 
 impl DhtPersistSourceWorkerStatsHandle {
-    /// Read every counter independently with relaxed ordering.
+    /// The counts of requests and results are of one moment, so their sums are right
+    /// then. The others are read one by one, and theirs are right once the worker has
+    /// ended.
     #[must_use]
     pub fn snapshot(&self) -> DhtPersistSourceWorkerStats {
-        let inner = &self.inner;
+        let items = self.items.counts();
+        let writes = self.writes.counts();
         DhtPersistSourceWorkerStats {
-            dequeued: inner.dequeued.load(Ordering::Relaxed),
-            batches: inner.batches.load(Ordering::Relaxed),
-            input_duplicates_dropped: inner.input_duplicates_dropped.load(Ordering::Relaxed),
-            writer_calls: inner.writer_calls.load(Ordering::Relaxed),
-            writer_successes: inner.writer_successes.load(Ordering::Relaxed),
-            writer_rejections: inner.writer_rejections.load(Ordering::Relaxed),
-            writer_outcomes_unknown: inner.writer_outcomes_unknown.load(Ordering::Relaxed),
-            writer_sources_submitted: inner.writer_sources_submitted.load(Ordering::Relaxed),
-            sources_persisted: inner.sources_persisted.load(Ordering::Relaxed),
-            writer_rejected_sources: inner.writer_rejected_sources.load(Ordering::Relaxed),
-            writer_outcome_unknown_sources: inner
-                .writer_outcome_unknown_sources
-                .load(Ordering::Relaxed),
-            shutdown_queued_dropped: inner.shutdown_queued_dropped.load(Ordering::Relaxed),
-            shutdown_batch_dropped: inner.shutdown_batch_dropped.load(Ordering::Relaxed),
-            shutdown_write_abandoned: inner.shutdown_write_abandoned.load(Ordering::Relaxed),
-            shutdown_writer_calls_abandoned: inner
-                .shutdown_writer_calls_abandoned
-                .load(Ordering::Relaxed),
+            dequeued: items.taken,
+            batches: writes.sent.batches,
+            input_duplicates_dropped: self.duplicates.get(),
+            writer_calls: writes.sent.batches,
+            writer_successes: writes.saved.batches,
+            writer_rejections: writes.rejected.batches,
+            writer_outcomes_unknown: writes.unknown.batches,
+            writer_sources_submitted: writes.sent.items,
+            sources_persisted: writes.saved.items,
+            writer_rejected_sources: writes.rejected.items,
+            writer_outcome_unknown_sources: writes.unknown.items,
+            shutdown_queued_dropped: items.queue_dropped,
+            shutdown_batch_dropped: items.dropped,
+            shutdown_write_abandoned: items.unsure,
+            shutdown_writer_calls_abandoned: items.acts_dropped,
         }
     }
 }
@@ -321,205 +240,75 @@ impl DhtPersistSourceWorker {
     where
         F: Future<Output = ()>,
     {
-        tokio::pin!(shutdown);
-
-        loop {
-            let first = tokio::select! {
-                biased;
-                () = &mut shutdown => return self.finish_shutdown(0, 0),
-                request = self.input.recv() => request,
-            };
-            let Some(first) = first else {
-                return DhtPersistSourceWorkerExit::InputClosed;
-            };
-            increment_saturating(&self.stats.inner.dequeued);
-
-            let mut batch = Vec::with_capacity(self.config.batch_limit.get().min(64));
-            batch.push(first);
-            let mut input_closed = false;
-            if batch.len() < self.config.batch_limit.get() {
-                let delay = tokio::time::sleep(self.config.batch_interval);
-                tokio::pin!(delay);
-                loop {
-                    if batch.len() >= self.config.batch_limit.get() || input_closed {
-                        break;
-                    }
-                    let next = tokio::select! {
-                        biased;
-                        () = &mut shutdown => return self.finish_shutdown(batch.len(), 0),
-                        () = &mut delay => break,
-                        request = self.input.recv() => request,
-                    };
-                    match next {
-                        Some(request) => {
-                            increment_saturating(&self.stats.inner.dequeued);
-                            batch.push(request);
-                        }
-                        None => {
-                            input_closed = true;
-                            break;
-                        }
-                    }
-                }
-            }
-
-            match self.process_batch(&batch, shutdown.as_mut()).await {
-                BatchResult::Complete => {}
-                BatchResult::Shutdown { write_abandoned } => {
-                    return self.finish_shutdown(0, write_abandoned);
-                }
-            }
-
-            if input_closed {
-                return tokio::select! {
-                    biased;
-                    () = &mut shutdown => self.finish_shutdown(0, 0),
-                    () = std::future::ready(()) => DhtPersistSourceWorkerExit::InputClosed,
-                };
-            }
+        let stage = SaveSourceStage {
+            writer: Arc::clone(&self.writer),
+            writes: Arc::clone(&self.stats.writes),
+            duplicates: Arc::clone(&self.stats.duplicates),
+        };
+        let batches = Batches {
+            size: self.config.batch_limit,
+            within: self.config.batch_interval,
+        };
+        let books = &self.stats.items;
+        let ended = stage::run(stage, &mut self.input, batches, books, shutdown).await;
+        let items = books.counts();
+        match ended {
+            Ended::Done => DhtPersistSourceWorkerExit::InputClosed,
+            Ended::TimeIsUp => DhtPersistSourceWorkerExit::Shutdown {
+                queued_dropped: as_usize(items.queue_dropped),
+                batch_dropped: as_usize(items.dropped),
+                write_abandoned: as_usize(items.unsure),
+            },
         }
     }
+}
 
-    async fn process_batch<F>(
-        &self,
-        batch: &[DhtPersistSourceRequest],
-        mut shutdown: std::pin::Pin<&mut F>,
-    ) -> BatchResult
-    where
-        F: Future<Output = ()>,
-    {
-        increment_saturating(&self.stats.inner.batches);
+struct SaveSourceStage {
+    writer: Arc<dyn DhtSourceBatchWriter>,
+    writes: Arc<Writes>,
+    duplicates: Arc<Counter>,
+}
 
+impl Stage for SaveSourceStage {
+    type Input = Batch<DhtPersistSourceRequest>;
+    /// It is the last stage.
+    type Found = std::convert::Infallible;
+
+    async fn work(&self, batch: Self::Input, held: &mut Held<Self::Found>) -> Option<()> {
         let mut seen = HashSet::with_capacity(batch.len());
-        let mut writes = Vec::with_capacity(batch.len());
+        let mut sources = Vec::with_capacity(batch.len());
         for request in batch {
             if !seen.insert(request.info_hash) {
-                increment_saturating(&self.stats.inner.input_duplicates_dropped);
+                self.duplicates.one();
+                held.done(1);
                 continue;
             }
-            writes.push(DhtSourceWrite {
+            sources.push(DhtSourceWrite {
                 info_hash: request.info_hash,
                 seeders: request.seeders_bloom.approximated_size(),
                 leechers: request.peers_bloom.approximated_size(),
             });
         }
 
-        increment_saturating(&self.stats.inner.writer_calls);
-        add_saturating(
-            &self.stats.inner.writer_sources_submitted,
-            count_u64(writes.len()),
-        );
-        let write = self.writer.write_batch(&writes);
-        tokio::pin!(write);
-        let result = tokio::select! {
-            biased;
-            () = shutdown.as_mut() => {
-                increment_saturating(&self.stats.inner.shutdown_writer_calls_abandoned);
-                return BatchResult::Shutdown {
-                    write_abandoned: writes.len(),
-                };
-            }
-            result = &mut write => result,
-        };
-
-        match result {
-            Ok(()) => {
-                increment_saturating(&self.stats.inner.writer_successes);
-                add_saturating(&self.stats.inner.sources_persisted, count_u64(writes.len()));
-            }
-            Err(DhtSourceBatchWriteError::Rejected { source }) => {
-                increment_saturating(&self.stats.inner.writer_rejections);
-                add_saturating(
-                    &self.stats.inner.writer_rejected_sources,
-                    count_u64(writes.len()),
-                );
-                tracing::warn!(
-                    %source,
-                    "DHT source batch writer rejected batch; not retrying"
-                );
-            }
-            Err(DhtSourceBatchWriteError::OutcomeUnknown { source }) => {
-                increment_saturating(&self.stats.inner.writer_outcomes_unknown);
-                add_saturating(
-                    &self.stats.inner.writer_outcome_unknown_sources,
-                    count_u64(writes.len()),
-                );
-                tracing::warn!(
-                    %source,
-                    "DHT source batch writer outcome unknown; not retrying"
-                );
-            }
-        }
-        BatchResult::Complete
+        let write = self.writer.write_batch(&sources);
+        self.writes.run(held, write).await;
+        Some(())
     }
 
-    fn finish_shutdown(
-        &mut self,
-        batch_dropped: usize,
-        write_abandoned: usize,
-    ) -> DhtPersistSourceWorkerExit {
-        let queued_dropped = self.close_and_drain_input();
-        add_saturating(
-            &self.stats.inner.shutdown_queued_dropped,
-            count_u64(queued_dropped),
-        );
-        add_saturating(
-            &self.stats.inner.shutdown_batch_dropped,
-            count_u64(batch_dropped),
-        );
-        add_saturating(
-            &self.stats.inner.shutdown_write_abandoned,
-            count_u64(write_abandoned),
-        );
-        DhtPersistSourceWorkerExit::Shutdown {
-            queued_dropped,
-            batch_dropped,
-            write_abandoned,
-        }
+    async fn hand_on(&self, found: Self::Found) -> HandedOn {
+        match found {}
     }
-
-    fn close_and_drain_input(&mut self) -> usize {
-        self.input.close();
-        let mut drained = 0_usize;
-        while self.input.try_recv().is_ok() {
-            drained = drained.saturating_add(1);
-        }
-        drained
-    }
-}
-
-enum BatchResult {
-    Complete,
-    Shutdown { write_abandoned: usize },
-}
-
-fn increment_saturating(counter: &AtomicU64) {
-    add_saturating(counter, 1);
-}
-
-fn add_saturating(counter: &AtomicU64, value: u64) {
-    let mut current = counter.load(Ordering::Relaxed);
-    loop {
-        let next = current.saturating_add(value);
-        match counter.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => return,
-            Err(observed) => current = observed,
-        }
-    }
-}
-
-fn count_u64(value: usize) -> u64 {
-    u64::try_from(value).unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
+    use std::error::Error;
     use std::future::{pending, ready, Future};
     use std::io;
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
     use std::pin::Pin;
-    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Mutex;
     use std::task::{Context, Poll};
 
@@ -556,10 +345,7 @@ mod tests {
 
     #[async_trait]
     impl DhtSourceBatchWriter for ScriptWriter {
-        async fn write_batch(
-            &self,
-            sources: &[DhtSourceWrite],
-        ) -> Result<(), DhtSourceBatchWriteError> {
+        async fn write_batch(&self, sources: &[DhtSourceWrite]) -> Result<(), DhtBatchWriteError> {
             self.calls.lock().unwrap().push(sources.to_vec());
             match self
                 .steps
@@ -569,10 +355,10 @@ mod tests {
                 .expect("scripted writer step")
             {
                 Step::Ok => Ok(()),
-                Step::Rejected(message) => Err(DhtSourceBatchWriteError::rejected(
-                    io::Error::other(message),
-                )),
-                Step::OutcomeUnknown(message) => Err(DhtSourceBatchWriteError::outcome_unknown(
+                Step::Rejected(message) => {
+                    Err(DhtBatchWriteError::rejected(io::Error::other(message)))
+                }
+                Step::OutcomeUnknown(message) => Err(DhtBatchWriteError::outcome_unknown(
                     io::Error::other(message),
                 )),
             }
@@ -595,10 +381,7 @@ mod tests {
 
     #[async_trait]
     impl DhtSourceBatchWriter for BlockingWriter {
-        async fn write_batch(
-            &self,
-            sources: &[DhtSourceWrite],
-        ) -> Result<(), DhtSourceBatchWriteError> {
+        async fn write_batch(&self, sources: &[DhtSourceWrite]) -> Result<(), DhtBatchWriteError> {
             self.calls.lock().unwrap().push(sources.to_vec());
             let _drop_flag = DropFlag(Arc::clone(&self.dropped));
             self.entered.notify_one();
@@ -613,10 +396,7 @@ mod tests {
 
     #[async_trait]
     impl DhtSourceBatchWriter for SignalingWriter {
-        async fn write_batch(
-            &self,
-            _sources: &[DhtSourceWrite],
-        ) -> Result<(), DhtSourceBatchWriteError> {
+        async fn write_batch(&self, _sources: &[DhtSourceWrite]) -> Result<(), DhtBatchWriteError> {
             self.calls.fetch_add(1, Ordering::Relaxed);
             if let Some(signal) = self.signal.lock().unwrap().take() {
                 let _ = signal.send(());
@@ -751,38 +531,28 @@ mod tests {
         assert_eq!(defaults.batch_limit.get(), 1_000);
         assert_eq!(defaults.batch_interval, Duration::from_secs(60));
         assert_send_sync::<DhtSourceWrite>();
-        assert_send_sync::<DhtSourceBatchWriteError>();
+        assert_send_sync::<DhtBatchWriteError>();
         assert_send_sync::<DhtPersistSourceWorkerStatsHandle>();
         assert_send_sync::<DhtPersistSourceWorkerStats>();
         assert_send::<DhtPersistSourceWorker>();
 
-        let rejected = DhtSourceBatchWriteError::rejected(io::Error::other("rejected"));
-        assert!(matches!(
-            &rejected,
-            DhtSourceBatchWriteError::Rejected { .. }
-        ));
-        assert_eq!(rejected.to_string(), "DHT source batch rejected: rejected");
+        let rejected = DhtBatchWriteError::rejected(io::Error::other("rejected"));
+        assert!(matches!(&rejected, DhtBatchWriteError::Rejected { .. }));
+        assert_eq!(rejected.to_string(), "the batch is not saved: rejected");
         assert_eq!(rejected.source().unwrap().to_string(), "rejected");
-        let unknown =
-            DhtSourceBatchWriteError::outcome_unknown(io::Error::other("acknowledgement lost"));
+        let unknown = DhtBatchWriteError::outcome_unknown(io::Error::other("acknowledgement lost"));
         assert!(matches!(
             &unknown,
-            DhtSourceBatchWriteError::OutcomeUnknown { .. }
+            DhtBatchWriteError::OutcomeUnknown { .. }
         ));
         assert_eq!(
             unknown.to_string(),
-            "DHT source batch outcome unknown: acknowledgement lost"
+            "unknown whether the batch is saved: acknowledgement lost"
         );
         assert_eq!(
             unknown.source().unwrap().to_string(),
             "acknowledgement lost"
         );
-
-        let counter = AtomicU64::new(u64::MAX - 1);
-        add_saturating(&counter, 10);
-        assert_eq!(counter.load(Ordering::Relaxed), u64::MAX);
-        increment_saturating(&counter);
-        assert_eq!(counter.load(Ordering::Relaxed), u64::MAX);
 
         let (input, receiver) = dht_persist_source_channel();
         let writer = ScriptWriter::new([]);

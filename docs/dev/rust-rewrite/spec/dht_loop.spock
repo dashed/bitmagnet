@@ -1,0 +1,631 @@
+// The loop that takes every datagram of the DHT: what may end it, and what may not.
+//
+// Code: DhtConcurrentSupervisor::run in bitmagnet-dht. Anybody can send a datagram, and has a say in
+// where the reply goes and how long it gets. So a reply that cannot be sent must cost nobody else
+// anything. A receive that fails says nothing about a peer, but may say that the socket is gone.
+//
+// A step is something that happens to the loop. The loop then does at once all that it can. So a state
+// is one in which it waits. A tick is the first wait after a failed receive.
+
+const PLACES: Nat;
+// Refusals that are being sent or wait for it.
+const REFUSALS: Nat;
+const QUERIES: Nat;
+// How often a receive fails although the socket is fine.
+const GLITCHES: Nat;
+// So many failed receives in a row mean that the socket is gone.
+const GONE_AFTER: Nat;
+// The waits between those, added up.
+const DEADLINE: Nat;
+
+type Flaw =
+    | EndsAtAFailedReply
+    | EndsAtAFailedRefusal
+    | EndsAtOneFailedReceive
+    | EndsAfterSomeFailuresInAll
+    | NeverGivesUp
+    | DoesNotPause
+    // Something else wakes the loop, and it tries again at once.
+    | ForgetsThePause
+    | StaysQuiet
+    | StopWaitsForThePause
+    | LosesTheCount
+    | KeepsThePlace
+    | DropsTheSiblings
+    | LeavesASendBehind
+
+const FLAWS: Set<Flaw>;
+
+// A reply to `Bad` cannot be sent.
+type Peer =
+    Good
+    | Bad
+
+type End =
+    Stopped
+    | SocketGone
+
+struct State {
+    // What waits in the socket for the loop.
+    socket: Seq<Peer>,
+    // Receives that fail before that.
+    failing: Nat,
+    glitches: 0..=GLITCHES,
+    // Ticks since the socket was gone.
+    gone: Option<Nat>,
+    // Failed receives since the last one that worked, in all, and since the last tick.
+    in_a_row: Nat,
+    in_all: Nat,
+    in_this_tick: Nat,
+    // Ticks since the last failed receive, while the loop does not try another one.
+    quiet: Option<Nat>,
+    // Replies that are being sent, and the places that are taken.
+    replies: Map<Peer, Nat>,
+    busy: Nat,
+    // The first one is being sent.
+    refusals: Seq<Peer>,
+    asked: 0..=QUERIES,
+    admitted: Nat,
+    sent: Nat,
+    failed: Nat,
+    refused: Nat,
+    refusals_sent: Nat,
+    refusals_failed: Nat,
+    // Not even refused.
+    dropped: Nat,
+    told: Bool,
+    over: Option<End>,
+}
+
+fn wait(failures: Nat) -> Nat {
+    match failures {
+        0 => 0,
+        1 => 1,
+        _ => 2 * wait(failures - 1),
+    }
+}
+
+impl State {
+    action init() -> State {
+        State {
+            socket: [],
+            failing: 0,
+            glitches: 0,
+            gone: None,
+            in_a_row: 0,
+            in_all: 0,
+            in_this_tick: 0,
+            quiet: None,
+            replies: {p -> 0 for p: Peer},
+            busy: 0,
+            refusals: [],
+            asked: 0,
+            admitted: 0,
+            sent: 0,
+            failed: 0,
+            refused: 0,
+            refusals_sent: 0,
+            refusals_failed: 0,
+            dropped: 0,
+            told: false,
+            over: None,
+        }
+    }
+
+    fn being_sent(self) -> Nat {
+        self.replies[Good] + self.replies[Bad]
+    }
+
+    // ---- What the loop does
+
+    fn end(self, how: End) -> State {
+        // With its place, or this would break another rule first.
+        let is_left = LeavesASendBehind in FLAWS;
+        Self {
+            ..self,
+            over: Some(how),
+            quiet: None,
+            replies: if is_left { self.replies } else { {p -> 0 for p: Peer} },
+            busy: if is_left { self.busy } else { 0 },
+            refusals: [],
+        }
+    }
+
+    // Goes on until there is nothing to receive, or a failure makes it wait.
+    fn go_on(self) -> State {
+        if self.over != None || self.quiet != None {
+            self
+        } else if self.gone != None || self.failing > 0 {
+            self.fail_to_receive().go_on()
+        } else if self.socket.len() > 0 {
+            self.take(self.socket.head()).go_on()
+        } else {
+            self
+        }
+    }
+
+    fn fail_to_receive(self) -> State {
+        let s = Self {
+            ..self,
+            failing: if self.gone != None { self.failing } else { self.failing - 1 },
+            in_a_row: self.in_a_row + 1,
+            in_all: self.in_all + 1,
+            in_this_tick: self.in_this_tick + 1,
+            quiet: if DoesNotPause in FLAWS { None } else { Some(0) },
+        };
+        let gives_up = if EndsAtOneFailedReceive in FLAWS {
+            true
+        } else if EndsAfterSomeFailuresInAll in FLAWS {
+            s.in_all >= GONE_AFTER
+        } else {
+            s.in_a_row >= GONE_AFTER && !(NeverGivesUp in FLAWS)
+        };
+        if gives_up { s.end(SocketGone) } else { s }
+    }
+
+    fn take(self, from: Peer) -> State {
+        let s = Self {
+            ..self,
+            socket: self.socket.tail(),
+            in_a_row: 0,
+        };
+        if s.busy < PLACES {
+            Self {
+                ..s,
+                busy: s.busy + 1,
+                admitted: s.admitted + 1,
+                replies: s.replies.update(from, s.replies[from] + 1),
+            }
+        } else if s.refusals.len() < REFUSALS {
+            Self {
+                ..s,
+                refused: s.refused + 1,
+                refusals: s.refusals.push(from),
+            }
+        } else {
+            Self {
+                ..s,
+                dropped: s.dropped + 1,
+            }
+        }
+    }
+
+    // Something else than a receive has happened.
+    fn wake(self) -> State {
+        if ForgetsThePause in FLAWS {
+            Self {
+                ..self,
+                quiet: None,
+            }.go_on()
+        } else {
+            self
+        }
+    }
+
+    // ---- What happens to it
+
+    action tick(self) -> State {
+        require self.over == None;
+        let s = Self {
+            ..self,
+            in_this_tick: 0,
+            gone: self.gone.map(fn(t) { t + 1 }),
+            quiet: self.quiet.map(fn(t) { t + 1 }),
+        };
+        match s.quiet {
+            Some(t) => if t >= wait(s.in_a_row) && !(StaysQuiet in FLAWS) {
+                if s.told {
+                    s.end(Stopped)
+                } else {
+                    Self {
+                        ..s,
+                        quiet: None,
+                    }.go_on()
+                }
+            } else {
+                s
+            },
+            None => s,
+        }
+    }
+
+    action query_arrives(self, from: Peer) -> State {
+        require self.over == None && self.gone == None && self.asked < QUERIES;
+        Self {
+            ..self,
+            asked: self.asked + 1,
+            socket: self.socket.push(from),
+        }.go_on()
+    }
+
+    action receive_fails(self) -> State {
+        require self.over == None && self.gone == None && self.glitches < GLITCHES;
+        Self {
+            ..self,
+            glitches: self.glitches + 1,
+            failing: self.failing + 1,
+        }.go_on()
+    }
+
+    action socket_goes(self) -> State {
+        require self.over == None && self.gone == None;
+        Self {
+            ..self,
+            gone: Some(0),
+        }.go_on()
+    }
+
+    action reply_ends(self, to: Peer) -> State {
+        require self.over == None && self.replies[to] > 0;
+        let fails = to == Bad;
+        let s = Self {
+            ..self,
+            replies: self.replies.update(to, self.replies[to] - 1),
+            busy: if fails && KeepsThePlace in FLAWS { self.busy } else { self.busy - 1 },
+            sent: self.sent + if fails { 0 } else { 1 },
+            failed: self.failed + if fails && !(LosesTheCount in FLAWS) { 1 } else { 0 },
+        };
+        if fails && EndsAtAFailedReply in FLAWS {
+            s.end(SocketGone)
+        } else if fails && DropsTheSiblings in FLAWS {
+            Self {
+                ..s,
+                replies: {p -> 0 for p: Peer},
+                busy: 0,
+            }.wake()
+        } else {
+            s.wake()
+        }
+    }
+
+    action refusal_ends(self) -> State {
+        require self.over == None && self.refusals.len() > 0;
+        let fails = self.refusals.head() == Bad;
+        let s = Self {
+            ..self,
+            refusals: self.refusals.tail(),
+            refusals_sent: self.refusals_sent + if fails { 0 } else { 1 },
+            refusals_failed: self.refusals_failed + if fails { 1 } else { 0 },
+        };
+        if fails && EndsAtAFailedRefusal in FLAWS { s.end(SocketGone) } else { s.wake() }
+    }
+
+    action stop(self) -> State {
+        require self.over == None && !self.told;
+        let s = Self {
+            ..self,
+            told: true,
+        };
+        if StopWaitsForThePause in FLAWS && s.quiet != None { s } else { s.end(Stopped) }
+    }
+
+    action next(self) -> State {
+        any {
+            self.tick(),
+            any from: Peer {
+                self.query_arrives(from)
+            },
+            self.receive_fails(),
+            self.socket_goes(),
+            any to: Peer {
+                self.reply_ends(to)
+            },
+            self.refusal_ends(),
+            self.stop(),
+        }
+    }
+
+    // Only the steps to one history, which chance hardly ever finds: all receives in a row fail, but for
+    // the last one that would end the loop. Then a query comes. And all of it once more.
+    action next_one_failure_less(self) -> State {
+        let failures = (GONE_AFTER - 1) * (self.asked + 1);
+        any {
+            self.tick_in_a_pause(),
+            {
+                require self.quiet == None && self.asked < 2 && self.glitches < failures;
+                self.receive_fails()
+            },
+            {
+                require self.asked < 2 && self.glitches == failures;
+                self.query_arrives(Good)
+            },
+            {
+                require self.quiet == None;
+                self.reply_ends(Good)
+            },
+        }
+    }
+
+    // And the history in which that last one fails too.
+    action next_exactly_the_limit(self) -> State {
+        any {
+            self.tick_in_a_pause(),
+            {
+                require self.quiet == None && self.glitches < GONE_AFTER;
+                self.receive_fails()
+            },
+        }
+    }
+
+    action tick_in_a_pause(self) -> State {
+        require self.quiet != None;
+        self.tick()
+    }
+
+    // For the model that is only there for the tests on the real loop. `spock check` then takes all
+    // states for one and stops, but a test doesn't.
+    fn is_only_for_tests(self) -> Bool {
+        true
+    }
+
+    // ---- Rules
+
+    // No reply, and no single failure.
+    fn only_a_socket_that_is_gone_ends_it(self) -> Bool {
+        self.over == Some(SocketGone) ==> self.in_a_row >= GONE_AFTER
+    }
+
+    fn a_socket_that_is_gone_ends_it(self) -> Bool {
+        match self.gone {
+            Some(t) => t >= DEADLINE ==> self.over != None,
+            None => true,
+        }
+    }
+
+    fn a_stop_ends_it_at_once(self) -> Bool {
+        self.told ==> self.over != None
+    }
+
+    fn it_never_spins(self) -> Bool {
+        self.in_this_tick <= 1
+    }
+
+    fn it_takes_what_comes(self) -> Bool {
+        self.over == None
+        && self.quiet == None
+        ==> self.socket.len() == 0 && self.failing == 0 && self.gone == None
+    }
+
+    fn it_tries_again_in_time(self) -> Bool {
+        match self.quiet {
+            Some(t) => t < wait(self.in_a_row),
+            None => true,
+        }
+    }
+
+    // A failed reply is counted, and takes no other with it.
+    fn every_query_is_accounted_for(self) -> Bool {
+        self.over == None
+        ==> self.asked == self.socket.len() + self.admitted + self.refused + self.dropped
+        && self.admitted == self.being_sent() + self.sent + self.failed
+        && self.refused == self.refusals.len() + self.refusals_sent + self.refusals_failed
+    }
+
+    fn a_place_is_taken_only_by_a_send(self) -> Bool {
+        self.busy == self.being_sent()
+    }
+
+    fn no_send_outlives_it(self) -> Bool {
+        self.over != None ==> self.being_sent() == 0 && self.refusals.len() == 0
+    }
+}
+
+model dht {
+    const PLACES = 2;
+    const REFUSALS = 2;
+    const QUERIES = 5;
+    const GLITCHES = 3;
+    const GONE_AFTER = 3;
+    const DEADLINE = 3;
+    const FLAWS = {};
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::only_a_socket_that_is_gone_ends_it,
+        State::a_socket_that_is_gone_ends_it,
+        State::a_stop_ends_it_at_once,
+        State::it_never_spins,
+        State::it_takes_what_comes,
+        State::it_tries_again_in_time,
+        State::every_query_is_accounted_for,
+        State::a_place_is_taken_only_by_a_send,
+        State::no_send_outlives_it,
+    ];
+    deadlock = false;
+}
+
+// ---- What the loop did until now: any reply that failed ended it, and so did any receive.
+
+model bug_ends_at_a_failed_reply {
+    ..dht;
+    const FLAWS = {EndsAtAFailedReply};
+    expect = invariant(State::only_a_socket_that_is_gone_ends_it);
+}
+
+model bug_ends_at_a_failed_refusal {
+    ..dht;
+    const FLAWS = {EndsAtAFailedRefusal};
+    expect = invariant(State::only_a_socket_that_is_gone_ends_it);
+}
+
+model bug_ends_at_one_failed_receive {
+    ..dht;
+    const FLAWS = {EndsAtOneFailedReceive};
+    expect = invariant(State::only_a_socket_that_is_gone_ends_it);
+}
+
+// ---- Other loops that are wrong, each in one way.
+
+model bug_ends_after_some_failures_in_all {
+    ..dht;
+    const FLAWS = {EndsAfterSomeFailuresInAll};
+    expect = invariant(State::only_a_socket_that_is_gone_ends_it);
+}
+
+model bug_never_gives_up {
+    ..dht;
+    const FLAWS = {NeverGivesUp};
+    expect = invariant(State::a_socket_that_is_gone_ends_it);
+}
+
+model bug_does_not_pause {
+    ..dht;
+    const FLAWS = {DoesNotPause};
+    expect = invariant(State::it_never_spins);
+}
+
+model bug_forgets_the_pause {
+    ..dht;
+    const FLAWS = {ForgetsThePause};
+    expect = invariant(State::it_never_spins);
+}
+
+model bug_stays_quiet {
+    ..dht;
+    const FLAWS = {StaysQuiet};
+    expect = invariant(State::it_tries_again_in_time);
+}
+
+model bug_stop_waits_for_the_pause {
+    ..dht;
+    const FLAWS = {StopWaitsForThePause};
+    expect = invariant(State::a_stop_ends_it_at_once);
+}
+
+model bug_loses_the_count {
+    ..dht;
+    const FLAWS = {LosesTheCount};
+    expect = invariant(State::every_query_is_accounted_for);
+}
+
+model bug_keeps_the_place {
+    ..dht;
+    const FLAWS = {KeepsThePlace};
+    expect = invariant(State::a_place_is_taken_only_by_a_send);
+}
+
+model bug_drops_the_siblings {
+    ..dht;
+    const FLAWS = {DropsTheSiblings};
+    expect = invariant(State::every_query_is_accounted_for);
+}
+
+model bug_leaves_a_send_behind {
+    ..dht;
+    const FLAWS = {LeavesASendBehind};
+    expect = invariant(State::no_send_outlives_it);
+}
+
+// ---- The real loop
+
+// With its real limit, which is five failures in a row and 1 + 2 + 4 + 8 ticks.
+model real_limit {
+    ..dht;
+    const PLACES = 1;
+    const REFUSALS = 1;
+    const QUERIES = 3;
+    const GLITCHES = 6;
+    const GONE_AFTER = 5;
+    const DEADLINE = 15;
+}
+
+// What the real loop is checked against below. `spock check` stops at the first state.
+model driven {
+    ..dht;
+    const QUERIES = 12;
+    const GLITCHES = 12;
+    const GONE_AFTER = 5;
+    const DEADLINE = 15;
+    view = State::is_only_for_tests;
+}
+
+model driven_one_failure_less {
+    ..driven;
+    next = State::next_one_failure_less;
+}
+
+model driven_exactly_the_limit {
+    ..driven;
+    next = State::next_exactly_the_limit;
+}
+
+test dht_loop {
+    model = driven;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-dht-loop.sh";
+    args = ["places=2", "refusals=2", "queries=12", "glitches=12", "gone_after=5"];
+    seeds = 150;
+    steps = 40;
+    strategy = random;
+    disabled_every = 8;
+}
+
+test dht_loop_to_every_corner {
+    ..dht_loop;
+    model = real_limit;
+    args = ["places=1", "refusals=1", "queries=3", "glitches=6", "gone_after=5"];
+    strategy = coverage;
+    seeds = 50;
+}
+
+// No step that the model refuses is tried here. These two refuse a query or a failure only to keep to their
+// history, and the real loop is right to take it.
+test dht_loop_one_failure_less_than_the_limit {
+    ..dht_loop;
+    model = driven_one_failure_less;
+    seeds = 5;
+    steps = 50;
+    disabled_every = 0;
+}
+
+test dht_loop_exactly_the_limit {
+    ..dht_loop;
+    model = driven_exactly_the_limit;
+    seeds = 2;
+    steps = 30;
+    disabled_every = 0;
+}
+
+// What the loop did until now, from the outside:
+test bug_dht_loop_stops_at_a_failed_reply {
+    ..dht_loop;
+    args = [
+        "places=2",
+        "refusals=2",
+        "queries=12",
+        "glitches=12",
+        "gone_after=5",
+        "bug=stops-at-a-failed-reply"
+    ];
+    shrink = false;
+    expect = diverges;
+}
+
+test bug_dht_loop_never_tries_again {
+    ..dht_loop;
+    args = [
+        "places=2",
+        "refusals=2",
+        "queries=12",
+        "glitches=12",
+        "gone_after=5",
+        "bug=the-clock-stands-still"
+    ];
+    shrink = false;
+    expect = diverges;
+}
+
+test bug_dht_loop_refuses_everything {
+    ..dht_loop;
+    args = [
+        "places=2",
+        "refusals=2",
+        "queries=12",
+        "glitches=12",
+        "gone_after=5",
+        "bug=refuses-everything"
+    ];
+    shrink = false;
+    expect = refused_enabled;
+}

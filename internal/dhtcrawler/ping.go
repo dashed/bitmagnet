@@ -31,7 +31,7 @@ func (c *crawler) runPing(ctx context.Context) {
 		}
 
 		if err != nil {
-			c.kTable.BatchCommand(ktable.DropNode{
+			c.dropUnanswered(err, ktable.DropNode{
 				ID:     nodeID,
 				Reason: fmt.Errorf("failed to respond to ping: %w", err),
 			})

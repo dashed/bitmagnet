@@ -37,6 +37,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use super::*;
+use crate::batch_write::DhtBatchWriteError;
 use crate::get_peers::DhtGetPeersWorkerCore;
 use crate::persist_source_route::dht_persist_source_channel_with_capacity;
 use crate::persist_torrent_route::dht_persist_torrent_channel_with_capacity;
@@ -47,10 +48,12 @@ use crate::{
     DhtMetaInfoBanningChecker, DhtMetaInfoRequester, DhtPersistSourceWorker,
     DhtPersistSourceWorkerConfig, DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig,
     DhtRequestMetaInfoWorker, DhtRequestMetaInfoWorkerConfig, DhtScrapeWorkerStatsHandle,
-    DhtSourceBatchWriteError, DhtSourceBatchWriter, DhtSourceWrite, DhtTorrentBatchWriteError,
-    DhtTorrentBatchWriter, DhtTorrentTransactionPlan, DhtTorrentTriageLookup, DhtTorrentTriageRow,
-    DhtTorrentV2Lookup, SystemDhtInfoHashTriageClock,
+    DhtSourceBatchWriter, DhtSourceWrite, DhtTorrentBatchWriter, DhtTorrentTransactionPlan,
+    DhtTorrentTriageLookup, DhtTorrentTriageRow, DhtTorrentV2Lookup, SystemDhtInfoHashTriageClock,
 };
+
+#[path = "crawler_stages_histories.rs"]
+mod histories;
 
 type AnyError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
@@ -241,8 +244,8 @@ fn failed(what: &str) -> AnyError {
 struct Database {
     items: BTreeMap<Id20, usize>,
     lookups: Desk<Vec<usize>, Result<Vec<DhtTorrentTriageRow>, AnyError>>,
-    torrent_writes: Desk<Vec<usize>, Result<(), DhtTorrentBatchWriteError>>,
-    source_writes: Desk<Vec<usize>, Result<(), DhtSourceBatchWriteError>>,
+    torrent_writes: Desk<Vec<usize>, Result<(), DhtBatchWriteError>>,
+    source_writes: Desk<Vec<usize>, Result<(), DhtBatchWriteError>>,
     torrents: Arc<Mutex<BTreeSet<usize>>>,
     sources: Arc<Mutex<BTreeSet<usize>>>,
 }
@@ -284,7 +287,7 @@ impl DhtTorrentBatchWriter for Database {
     async fn write_batch(
         &self,
         plan: &DhtTorrentTransactionPlan,
-    ) -> Result<(), DhtTorrentBatchWriteError> {
+    ) -> Result<(), DhtBatchWriteError> {
         let items = plan.torrents.iter().map(|row| self.items[&row.info_hash]);
         self.torrent_writes.ask(items.collect()).await
     }
@@ -292,7 +295,7 @@ impl DhtTorrentBatchWriter for Database {
 
 #[async_trait::async_trait]
 impl DhtSourceBatchWriter for Database {
-    async fn write_batch(&self, rows: &[DhtSourceWrite]) -> Result<(), DhtSourceBatchWriteError> {
+    async fn write_batch(&self, rows: &[DhtSourceWrite]) -> Result<(), DhtBatchWriteError> {
         let items = rows.iter().map(|row| self.items[&row.info_hash]);
         self.source_writes.ask(items.collect()).await
     }
@@ -558,6 +561,7 @@ impl Crawler {
                 let over = Arc::clone(&over);
                 let desk: Desk<usize, Result<GetPeersResult, ()>> = Desk::clone(&get_peers_desk);
                 let items = items.clone();
+                let panics = setup.has_bug("get-peers-panics");
                 move |stop| {
                     // As `DhtGetPeersWorker::run`, but for whom it asks.
                     noting(&over, STAGES[1], async move {
@@ -566,7 +570,11 @@ impl Crawler {
                                 wait_for_stop(stop),
                                 move |_, info_hash| {
                                     let (desk, item) = (desk.clone(), items[&info_hash]);
-                                    async move { desk.ask(item).await }
+                                    async move {
+                                        let answer = desk.ask(item).await;
+                                        assert!(!panics, "on purpose");
+                                        answer
+                                    }
                                 },
                                 || tokio::time::Instant::now() + Duration::from_secs(1),
                                 |_, _| std::future::ready(()),
@@ -699,6 +707,15 @@ impl Crawler {
 
     fn is_stopped(&self) -> bool {
         self.lifecycle.snapshot() != DhtCrawlerPipelineLifecycle::Ready
+    }
+
+    /// Takes the step if there is one to take, and lets the stages run.
+    fn attempt(&mut self, action: &str, args: &[Value]) -> bool {
+        let before = self.state();
+        let took = self.step(action, args);
+        self.settle();
+        // Where no timer runs, more time changes nothing.
+        took && (action != "time_passes" || self.state() != before)
     }
 
     /// Whether the crawler could take the step.
@@ -880,8 +897,8 @@ impl Crawler {
                     saves(&self.database.torrents, items);
                     match answer {
                         "Saved" => Ok(()),
-                        "Refused" => Err(DhtTorrentBatchWriteError::rejected(refused())),
-                        "Unheard" => Err(DhtTorrentBatchWriteError::outcome_unknown(refused())),
+                        "Refused" => Err(DhtBatchWriteError::rejected(refused())),
+                        "Unheard" => Err(DhtBatchWriteError::outcome_unknown(refused())),
                         _ => panic!("{answer} is no answer"),
                     }
                 },
@@ -892,8 +909,8 @@ impl Crawler {
                     saves(&self.database.sources, items);
                     match answer {
                         "Saved" => Ok(()),
-                        "Refused" => Err(DhtSourceBatchWriteError::rejected(refused())),
-                        "Unheard" => Err(DhtSourceBatchWriteError::outcome_unknown(refused())),
+                        "Refused" => Err(DhtBatchWriteError::rejected(refused())),
+                        "Unheard" => Err(DhtBatchWriteError::outcome_unknown(refused())),
                         _ => panic!("{answer} is no answer"),
                     }
                 },
@@ -1012,6 +1029,7 @@ impl Crawler {
                 ["SourceRefused", source.writer_rejected_sources],
                 ["SourceUnheard", source.writer_outcome_unknown_sources],
             ],
+            "saved": torrent.projected_persisted,
             "torrents": *self.database.torrents.lock().unwrap(),
             "sources": *self.database.sources.lock().unwrap(),
             "stopped": is_stopped,
@@ -1035,6 +1053,17 @@ impl Crawler {
 
     fn asks(&self, stage: &str) -> Value {
         by_name(&self.state()["asks"], stage)
+    }
+
+    fn snapshot(&self) -> DhtCrawlerPipelineDownstreamObservabilitySnapshot {
+        DhtCrawlerPipelineDownstreamObservabilitySnapshot {
+            triage: self.stats.triage.snapshot(),
+            get_peers: self.stats.get_peers.snapshot(),
+            request_meta_info: self.stats.request_meta_info.snapshot(),
+            persist_torrent: self.stats.persist_torrent.snapshot(),
+            scrape: self.stats.scrape.snapshot(),
+            persist_source: self.stats.persist_source.snapshot(),
+        }
     }
 }
 
@@ -1089,6 +1118,50 @@ fn a_stop_saves_a_torrent_that_a_peer_gave() {
     for (stage, dropped) in STAGES.into_iter().zip([0, 0, 1, 0, 1, 0]) {
         assert_eq!(by_name(&state["dropped"], stage), dropped, "{stage}");
     }
+}
+
+/// Two torrents are saved, and then the time is up. One of them is in the queue of
+/// the scrapes. The other waits for room there, as nothing gets through to the
+/// database any more. Both stay counted as saved, and only their scrapes are dropped.
+#[test]
+fn a_cut_does_not_count_a_saved_torrent_as_dropped() {
+    let mut crawler = Crawler::start(Setup::parse(
+        "items=6 rescrape=0,1,2,3 queue=1 back=1 inflight=1 batch=2 peers=1",
+    ));
+    for pair in [[0, 1], [2, 3], [4, 5]] {
+        for item in pair {
+            crawler.takes("offer", json!([item]));
+        }
+        crawler.takes("looked_up", json!([true]));
+        let stage = if pair[0] < 4 { "Scrape" } else { "GetPeers" };
+        for item in pair {
+            crawler.takes("answered", json!([stage, item, true, false]));
+        }
+    }
+    for item in [4, 5] {
+        crawler.takes("got_torrent", json!([item, false]));
+    }
+    assert_eq!(crawler.asks("SaveSource"), json!([0, 1]));
+    crawler.takes("wrote", json!(["SaveTorrent", "Saved"]));
+    assert_eq!(by_name(&crawler.state()["sent"], "Scrape"), 4 + 1);
+    crawler.takes("stop", json!(["Signal"]));
+    assert!(crawler.exit.is_none(), "it waits for the database");
+    crawler.takes("cut", json!([]));
+
+    let state = crawler.state();
+    assert_eq!(state["saved"], 2);
+    // The scrape of one is in the queue, and that of the other found no room there. The
+    // results of two others wait for SaveSource, which is writing the first two.
+    for (field, counts) in [
+        ("dropped", [0, 0, 0, 1, 2, 1]),
+        ("unsure", [0, 0, 0, 0, 0, 2]),
+    ] {
+        for (stage, count) in STAGES.into_iter().zip(counts) {
+            assert_eq!(by_name(&state[field], stage), count, "{field} {stage}");
+        }
+    }
+    let unsaved = crawler.snapshot().unsaved();
+    assert_eq!((unsaved.torrents, unsaved.torrents_unsure), (0, 0));
 }
 
 /// The maintenance gives the stages hashes, and they give it nodes. So this loop
@@ -1235,14 +1308,6 @@ fn a_stop_ends_when_the_time_is_up_and_counts_what_it_drops() {
     crawler.takes("cut", json!([]));
     assert!(matches!(crawler.exit, Some(Ok(_))), "{:?}", crawler.exit);
 
-    let end = DhtCrawlerPipelineDownstreamObservabilitySnapshot {
-        triage: crawler.stats.triage.snapshot(),
-        get_peers: crawler.stats.get_peers.snapshot(),
-        request_meta_info: crawler.stats.request_meta_info.snapshot(),
-        persist_torrent: crawler.stats.persist_torrent.snapshot(),
-        scrape: crawler.stats.scrape.snapshot(),
-        persist_source: crawler.stats.persist_source.snapshot(),
-    };
     // What the queue holds and what waits for room there. The rest is being written.
     let unsaved = DhtCrawlerUnsaved {
         torrents: 1_000 + 400,
@@ -1250,7 +1315,11 @@ fn a_stop_ends_when_the_time_is_up_and_counts_what_it_drops() {
         scrapes: 1_000 + 200,
         scrapes_unsure: 1_000,
     };
-    assert_eq!(end.unsaved(), unsaved, "what the process logs");
+    assert_eq!(
+        crawler.snapshot().unsaved(),
+        unsaved,
+        "what the process logs"
+    );
 
     let state = crawler.state();
     let sum = |field: &str| -> u64 {
@@ -1262,6 +1331,28 @@ fn a_stop_ends_when_the_time_is_up_and_counts_what_it_drops() {
         crawler.offered.len() as u64,
         sum("dropped") + sum("unsure") + sum("ended")
     );
+}
+
+/// Whatever the others work on is counted, and so is the rest of the stage. Only
+/// the hash that the stage panicked about is in no counter.
+#[test]
+fn a_stage_that_panics_ends_the_crawler() {
+    let mut crawler = Crawler::start(Setup::parse(
+        "items=3 queue=1 back=1 inflight=2 batch=1 peers=1 bug=get-peers-panics",
+    ));
+    for item in 0..3 {
+        crawler.takes("offer", json!([item]));
+        crawler.takes("looked_up", json!([true]));
+    }
+    assert_eq!(crawler.asks("GetPeers"), json!([0, 1]));
+    let stage = DhtCrawlerPipelineDownstreamChild::GetPeers;
+    crawler.trigger = Some(DhtCrawlerPipelineTrigger::Downstream(stage));
+    crawler.takes("no_answer", json!(["GetPeers", 0]));
+    let Some(Ok(DhtCrawlerPipelineExit::Completed(exit))) = &crawler.exit else {
+        panic!("{:?}", crawler.exit);
+    };
+    assert!(matches!(&exit.downstream.get_peers, Err(error) if error.is_panic()));
+    assert_eq!(by_name(&crawler.state()["dropped"], "GetPeers"), 2);
 }
 
 #[test]
@@ -1306,16 +1397,11 @@ fn drive() {
             }
             "step" => {
                 let crawler = crawler.as_mut().expect("a reset");
-                let before = crawler.state();
                 let action = request["action"].as_str().unwrap();
                 let action = action.rsplit("::").next().unwrap();
-                let took = crawler.step(action, request["args"].as_array().unwrap());
-                crawler.settle();
-                let state = crawler.state();
-                // Where no timer runs, more time changes nothing.
-                let took = took && (action != "time_passes" || state != before);
+                let took = crawler.attempt(action, request["args"].as_array().unwrap());
                 let outcome = if took { "took" } else { "refused" };
-                json!({ "outcome": outcome, "state": state })
+                json!({ "outcome": outcome, "state": crawler.state() })
             }
             "quit" => break,
             op => panic!("{op} is no request"),

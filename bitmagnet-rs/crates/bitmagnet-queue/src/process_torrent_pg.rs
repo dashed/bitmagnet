@@ -44,11 +44,8 @@
 //! there. A job it cannot process whole it may instead replace with one job
 //! per torrent ([`JobVerdict::Split`]).
 
-use std::future::Future;
-
-use crate::claim::{Claim, Claimed};
 use crate::pg::{ConsumeOutcome, DequeuedJob};
-use crate::{QueueJob, QueuePgError, QueueStore};
+use crate::QueueJob;
 
 /// Go's claim with the fixed supported-subset admission predicate.
 ///
@@ -300,64 +297,13 @@ pub enum JobVerdict {
 /// Result of one admitted claim attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdmittedConsumeOutcome {
-    /// The job was settled exactly as the generic consumer settles it.
+    /// The job was settled as a job of any other queue is.
     Settled(ConsumeOutcome),
     /// The handler abstained; the row was left untouched and unlocked.
     Abstained { job: DequeuedJob, reason: String },
     /// The handler split the job into `children` others ([`JobVerdict::Split`]),
     /// and it settled `processed`.
     Split { job: DequeuedJob, children: usize },
-}
-
-impl QueueStore {
-    /// Claim, execute, and settle one admitted `process_torrent` job.
-    ///
-    /// Deadline, retry-count, backoff, and settlement semantics are those of
-    /// [`QueueStore::consume_one`]. The handler's error text is stored verbatim,
-    /// so callers own Go's `job failed to process: ` wrapping. A panic is
-    /// recorded as a failure, never as an abstention, because the handler may
-    /// already have caused side effects. A failed replacement insert is a
-    /// database error: the claim rolls back with whatever was inserted.
-    ///
-    /// The claim transaction's statements wait at most 30 s for a lock: a
-    /// longer wait is a database error, and the claim rolls back.
-    pub async fn consume_admitted_process_torrent<H, Fut>(
-        &self,
-        excluded_ids: &[String],
-        handler: H,
-    ) -> Result<AdmittedConsumeOutcome, QueuePgError>
-    where
-        H: FnOnce(DequeuedJob) -> Fut,
-        Fut: Future<Output = JobVerdict>,
-    {
-        self.consume_admitted_process_torrent_with(
-            ProcessTorrentAdmission::FlagsOff,
-            excluded_ids,
-            handler,
-        )
-        .await
-    }
-
-    /// [`Self::consume_admitted_process_torrent`] with an explicit admission.
-    pub async fn consume_admitted_process_torrent_with<H, Fut>(
-        &self,
-        admission: ProcessTorrentAdmission,
-        excluded_ids: &[String],
-        handler: H,
-    ) -> Result<AdmittedConsumeOutcome, QueuePgError>
-    where
-        H: FnOnce(DequeuedJob) -> Fut,
-        Fut: Future<Output = JobVerdict>,
-    {
-        let claim = Claim::ProcessTorrent {
-            admission,
-            excluded_ids,
-        };
-        let Some(claimed) = Claimed::next(self.pool(), claim).await? else {
-            return Ok(AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty));
-        };
-        claimed.work(handler).await
-    }
 }
 
 #[cfg(test)]

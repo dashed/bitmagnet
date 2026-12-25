@@ -26,7 +26,6 @@ use std::net::SocketAddrV4;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Poll;
-use std::time::Duration;
 
 use bitmagnet_blocking::{BlockingError, BlockingFinalizeOutcome, BlockingFinalizer};
 use bitmagnet_db::{
@@ -103,7 +102,7 @@ pub struct DhtCrawlerPipelineDownstreamExits {
 ///
 /// The outer result is task panic/cancellation. The inner result is the exact
 /// blocking-manager transaction outcome.
-pub type DhtCrawlerPipelineBlockingResult =
+pub(crate) type DhtCrawlerPipelineBlockingResult =
     Result<Result<BlockingFinalizeOutcome, BlockingError>, JoinError>;
 
 #[derive(Debug, thiserror::Error)]
@@ -190,9 +189,7 @@ impl DhtCrawlerPipelineExit {
             }
             Self::Completed(exit) => {
                 exit.first_trigger == DhtCrawlerPipelineTrigger::ExternalShutdown
-                    && crate::observe_only_supervisor::maintenance_shutdown_is_clean(
-                        &exit.maintenance,
-                    )
+                    && matches!(&exit.maintenance, Ok(exit) if exit.is_clean_shutdown())
                     && matches!(
                         &exit.downstream.triage,
                         Ok(DhtInfoHashTriageWorkerExit::InputClosed)
@@ -806,9 +803,9 @@ impl DhtCrawlerPipelineSupervisor {
     /// Run until external shutdown or the first observed component terminal
     /// event, then perform the complete staged cleanup without early return.
     ///
-    /// The cleanup may take as long as `limit`, and that time starts with it, whatever
-    /// it comes from. When the time is up, each stage drops what it still has and
-    /// counts it, and the maintenance and the finalizer are dropped. The runtime is
+    /// `stop_clock` is called once, when the cleanup starts, whatever that comes from.
+    /// Its future says when the time for it is up. Then each stage drops what it still
+    /// has and counts it, and the maintenance and the finalizer are dropped. The runtime is
     /// told to stop last, and then ends without waiting for the network. So the caller
     /// gets an exit that says what was lost, which it does not if it drops this future
     /// instead.
@@ -828,11 +825,17 @@ impl DhtCrawlerPipelineSupervisor {
     /// finalizer handle remains retained, but must not be called without an
     /// independent proof that every blocking producer has quiesced; otherwise
     /// the caller must abandon it or apply a higher-level recovery policy.
-    pub async fn run<F>(self, shutdown: F, limit: Duration) -> DhtCrawlerPipelineExit
+    pub async fn run<F, C>(
+        self,
+        shutdown: F,
+        stop_clock: impl FnOnce() -> C + Send + 'static,
+    ) -> DhtCrawlerPipelineExit
     where
         F: Future<Output = ()>,
+        C: Future<Output = ()> + Send + 'static,
     {
-        let (factories, lifecycle) = PipelineFactories::from_supervisor(self, limit);
+        let stop_clock = Box::new(|| -> BoxFuture<()> { Box::pin(stop_clock()) });
+        let (factories, lifecycle) = PipelineFactories::from_supervisor(self, stop_clock);
         run_with_factories_and_lifecycle(shutdown, factories, lifecycle).await
     }
 }
@@ -884,7 +887,7 @@ struct PipelineFactories {
 impl PipelineFactories {
     fn from_supervisor(
         supervisor: DhtCrawlerPipelineSupervisor,
-        limit: Duration,
+        stop_clock: StopClockFactory,
     ) -> (Self, watch::Sender<DhtCrawlerPipelineLifecycle>) {
         let DhtCrawlerPipelineSupervisor {
             runtime,
@@ -924,7 +927,7 @@ impl PipelineFactories {
                 }),
                 root_drop: Box::new(move || drop(root_triage_input)),
                 search_end,
-                stop_clock: stop_clock(limit),
+                stop_clock,
                 triage: Box::new(move |stop| Box::pin(triage.run(wait_for_stop(stop)))),
                 get_peers: Box::new(move |stop| Box::pin(get_peers.run(wait_for_stop(stop)))),
                 request_meta_info: Box::new(move |stop| {
@@ -942,10 +945,6 @@ impl PipelineFactories {
             lifecycle,
         )
     }
-}
-
-fn stop_clock(limit: Duration) -> StopClockFactory {
-    Box::new(move || Box::pin(tokio::time::sleep(limit)))
 }
 
 /// What ends a stop that takes too long. Its clock runs from the start.
@@ -1595,6 +1594,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Mutex, MutexGuard};
     use std::task::{Context, Poll};
+    use std::time::Duration;
 
     use bitmagnet_dht::{
         dht_discovery_channel, DhtCrawlerMaintenanceSupervisor, DhtDiscoveryOffer,
@@ -1608,9 +1608,9 @@ mod tests {
 
     use super::*;
     use crate::{
-        DhtCrawlerAppConfig, DhtCrawlerAppProjection, DhtCrawlerClassifierQueue,
-        DhtGetPeersWorkerStats, DhtInfoHashTriageStats, DhtPersistSourceWorkerStats,
-        DhtPersistTorrentWorkerStats, DhtRequestMetaInfoWorkerStats, DhtScrapeWorkerStats,
+        DhtCrawlerAppConfig, DhtCrawlerAppProjection, DhtGetPeersWorkerStats,
+        DhtInfoHashTriageStats, DhtPersistSourceWorkerStats, DhtPersistTorrentWorkerStats,
+        DhtRequestMetaInfoWorkerStats, DhtScrapeWorkerStats,
     };
 
     enum TestGooseAdmission {
@@ -1809,13 +1809,12 @@ mod tests {
                         queued_dropped: 0,
                         preplan_dropped: 0,
                         write_abandoned: 1,
-                        write_scrapes_suppressed: 1,
                         scrape_abandoned: 0,
                     }
                 })
             });
             factories.finalizer = Box::new(|| Box::pin(std::future::pending()));
-            factories.stop_clock = stop_clock(Duration::from_secs(15));
+            factories.stop_clock = runs_for(Duration::from_secs(15));
 
             let (elapsed, exit) = run_for_a_day(std::future::pending(), factories).await;
             assert_eq!(elapsed.as_secs(), 15, "{trigger:?}");
@@ -1841,11 +1840,15 @@ mod tests {
         factories.maintenance = Box::new(|_stop| {
             scripted_maintenance_run(|_started, _stopping| std::future::pending())
         });
-        factories.stop_clock = stop_clock(Duration::from_secs(15));
+        factories.stop_clock = runs_for(Duration::from_secs(15));
 
         let (elapsed, exit) = run_for_a_day(PendingThenReady(false), factories).await;
         assert_eq!(elapsed.as_secs(), 15);
         assert!(matches!(&exit.maintenance, Err(error) if error.is_cancelled()));
+    }
+
+    fn runs_for(limit: Duration) -> StopClockFactory {
+        Box::new(move || Box::pin(tokio::time::sleep(limit)))
     }
 
     /// With a paused clock. Also says how long it took.
@@ -2137,7 +2140,6 @@ mod tests {
                                 queued_dropped: 0,
                                 preplan_dropped: 0,
                                 write_abandoned: 0,
-                                write_scrapes_suppressed: 0,
                                 scrape_abandoned: 0,
                             }
                         }
@@ -3001,8 +3003,6 @@ mod tests {
                 "bitmagnet-dht-crawler".to_owned(),
                 "--expected-goose-version".to_owned(),
                 "29".to_owned(),
-                "--classifier-queue".to_owned(),
-                "shadow".to_owned(),
                 "--dht-crawler-scaling-factor".to_owned(),
                 scaling_factor.to_string(),
             ])
@@ -3224,14 +3224,6 @@ mod tests {
             .await
             .expect("the admitted offline graph starts");
         let runtime_addr = supervisor.local_addr();
-        assert_eq!(
-            supervisor
-                .downstream
-                .persist_torrent
-                .config_for_test()
-                .classifier_queue,
-            DhtCrawlerClassifierQueue::Shadow
-        );
         assert_eq!(pool.size(), 0, "the injected admission and graph are lazy");
         assert_eq!(
             handles.downstream_stats.triage.snapshot(),
@@ -3240,7 +3232,7 @@ mod tests {
 
         let exit = timeout(
             Duration::from_secs(5),
-            supervisor.run(std::future::ready(()), Duration::from_secs(5)),
+            supervisor.run(std::future::ready(()), runs_for(Duration::from_secs(5))),
         )
         .await
         .expect("pre-ready shutdown is bounded");
@@ -3447,7 +3439,7 @@ mod tests {
             assert_eq!(pool.size(), 0, "construction must not acquire PostgreSQL");
             let exit = timeout(
                 Duration::from_secs(5),
-                supervisor.run(std::future::ready(()), Duration::from_secs(5)),
+                supervisor.run(std::future::ready(()), runs_for(Duration::from_secs(5))),
             )
             .await
             .expect("pre-ready shutdown must remain bounded");

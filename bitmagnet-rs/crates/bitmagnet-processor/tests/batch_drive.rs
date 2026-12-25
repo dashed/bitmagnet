@@ -9,24 +9,31 @@
 //! torrents, and the driver decides which job is due, so that the worker takes
 //! the one that spock named.
 //!
+//! The worker has the rights that it has in a deployment, and no others
+//! (`testdata/roles/process_torrent_batch.sql`).
+//!
 //! The worker is stopped between its insert and its settle by a trigger in the
 //! test database, which waits for a lock that the driver holds.
 //!
 //! Every reply is read back from the database. The driver keeps no copy of the
 //! model's state; it counts only the kills and the failures it caused.
 
+#[path = "../../bitmagnet-queue/tests/consume/mod.rs"]
+mod consume;
 mod drive;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context as _, Result};
 use bitmagnet_queue::{
-    new_queue_job, AdmittedConsumeOutcome, ConsumeOutcome, JobVerdict, ProcessTorrentAdmission,
-    ProcessTorrentBatchParams, QueueJobOptions, QueuePgError, QueueStore, PROCESS_TORRENT,
-    PROCESS_TORRENT_BATCH,
+    fingerprint, new_queue_job, process_torrent_job, AdmittedConsumeOutcome, ConsumeOutcome,
+    JobVerdict, ProcessTorrentAdmission, ProcessTorrentBatchParams, QueueJobOptions, QueuePgError,
+    QueueStore, PROCESS_TORRENT, PROCESS_TORRENT_BATCH,
 };
+use consume::consume_process_torrent;
 use drive::{Database, Drive};
 use serde_json::{json, Value};
 use sqlx::postgres::PgPoolOptions;
@@ -51,6 +58,10 @@ const WORKER_NAME: &str = "drive-batch-worker";
 const BARRIER: i64 = 0x00ba_7c40;
 const TIMEOUT: Duration = Duration::from_secs(30);
 
+/// A `process_torrent` job: its page, and a number. Two active jobs for one page
+/// differ in it.
+type PageJob = (u64, u64);
+
 fn main() -> Result<()> {
     // `cargo test` runs this too. Only spock talks to it.
     let Ok(settings) = std::env::var("SPOCK_DRIVE_BATCH") else {
@@ -65,21 +76,23 @@ fn main() -> Result<()> {
         .block_on(serve(&settings))
 }
 
-/// What a test in the spec passes: `kills=1 failures=1 [strict-insert | resets-active]`.
+/// What a test in the spec passes: `kills=1 failures=1 runners=2 [BUG]`.
 struct Settings {
     /// The model's bounds. The real worker has none, so the driver refuses what goes past them.
     kills: u64,
     failures: u64,
+    runners: usize,
     bug: Option<String>,
 }
 
 impl Settings {
     fn read(settings: &str) -> Result<Self> {
-        let (mut kills, mut failures, mut bug) = (None, None, None);
+        let (mut kills, mut failures, mut runners, mut bug) = (None, None, None, None);
         for setting in settings.split_whitespace() {
             match setting.split_once('=') {
                 Some(("kills", most)) => kills = Some(most.parse()?),
                 Some(("failures", most)) => failures = Some(most.parse()?),
+                Some(("runners", most)) => runners = Some(most.parse()?),
                 None => bug = Some(setting.to_owned()),
                 _ => bail!("unknown setting {setting:?}"),
             }
@@ -87,15 +100,16 @@ impl Settings {
         Ok(Self {
             kills: kills.context("kills=N not given")?,
             failures: failures.context("failures=N not given")?,
+            runners: runners.context("runners=N not given")?,
             bug,
         })
     }
 }
 
 async fn serve(settings: &Settings) -> Result<()> {
-    let database = Database::copy(TEMPLATE_URL, "bitmagnet_batch_drive").await?;
+    let mut database = Database::copy(TEMPLATE_URL, "bitmagnet_batch_drive").await?;
     let served = async {
-        let mut worker = Worker::new(settings, database.url.clone()).await?;
+        let mut worker = Worker::new(settings, &mut database).await?;
         let answered = drive::answer(&mut worker).await;
         worker.stop().await?;
         answered
@@ -114,32 +128,35 @@ struct Running {
 type Claim = JoinHandle<Result<AdmittedConsumeOutcome, QueuePgError>>;
 
 struct Worker {
-    url: String,
+    /// For the real worker, with its own role.
+    worker_url: String,
     pool: PgPool,
     store: QueueStore,
     /// Holds the barrier's lock.
     barrier: PgConnection,
     worker: Option<Child>,
-    running: BTreeMap<u64, Running>,
+    running: BTreeMap<PageJob, Running>,
     /// For each batch, the version of the torrents when it was requested.
     requested: BTreeMap<String, u64>,
     /// For each page, the newest version that one of its jobs has read.
     read: BTreeMap<u64, u64>,
-    disturbed: BTreeSet<u64>,
+    disturbed: BTreeSet<PageJob>,
     kills: u64,
     failures: u64,
     most_kills: u64,
     most_failures: u64,
+    most_running: usize,
 }
 
 impl Worker {
-    async fn new(settings: &Settings, url: String) -> Result<Self> {
+    async fn new(settings: &Settings, database: &mut Database) -> Result<Self> {
         let pool = PgPoolOptions::new()
             .max_connections(12)
-            .connect(&url)
+            .connect(&database.url)
             .await?;
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "CREATE TABLE public.drive_fault (); \
+             GRANT SELECT ON public.drive_fault TO PUBLIC; \
              CREATE FUNCTION public.drive_barrier() RETURNS trigger LANGUAGE plpgsql AS $$ \
              BEGIN \
                IF pg_catalog.current_setting('application_name') = '{WORKER_NAME}' THEN \
@@ -166,11 +183,11 @@ impl Worker {
         if let Some(bug) = &settings.bug {
             misconfigure(bug, &pool).await?;
         }
-        let mut barrier = PgConnection::connect(&url).await?;
+        let mut barrier = PgConnection::connect(&database.url).await?;
         lock(&mut barrier).await?;
         Ok(Self {
             store: QueueStore::new(pool.clone()),
-            url,
+            worker_url: database.roles("process_torrent_batch.sql").await?,
             pool,
             barrier,
             worker: None,
@@ -182,6 +199,7 @@ impl Worker {
             failures: 0,
             most_kills: settings.kills,
             most_failures: settings.failures,
+            most_running: settings.runners,
         })
     }
 }
@@ -230,8 +248,11 @@ impl Drive for Worker {
             "fail" => self.fail(row()?).await?,
             "settle" => self.settle().await?,
             "crash" => self.crash().await?,
-            "begin" => self.begin(args[0].as_u64().context("a page")?).await?,
-            "finish" => self.finish(args[0].as_u64().context("a page")?).await?,
+            "begin" => self.begin(serde_json::from_value(args[0].clone())?).await?,
+            "finish" => {
+                self.finish(serde_json::from_value(args[0].clone())?)
+                    .await?
+            }
             _ => return Ok("unsupported"),
         };
         Ok(if took { "took" } else { "refused" })
@@ -260,23 +281,18 @@ impl Drive for Worker {
 
         let mut pages = BTreeSet::new();
         for job in self.jobs(PROCESS_TORRENT).await? {
-            // The whole payload, from what was asked for and not from the planner.
-            let page = page_of(&job.payload)
-                .with_context(|| format!("not a page of the request: {}", job.payload))?;
+            let page_job = page_job(&job)?;
             ensure!(
                 job.priority == 4,
-                "priority {} on page {page}",
+                "priority {} on {page_job:?}",
                 job.priority
             );
             if job.active {
-                ensure!(pages.insert(page), "two active jobs for page {page}");
+                ensure!(pages.insert(page_job), "two active jobs {page_job:?}");
             }
         }
         let locked = self.locked(PROCESS_TORRENT).await?;
-        let running: Vec<_> = locked
-            .iter()
-            .filter_map(|job| page_of(&job.payload))
-            .collect();
+        let running = locked.iter().map(page_job).collect::<Result<Vec<_>>>()?;
 
         let phase = if self.at_barrier().await? {
             let claimed = self.locked(PROCESS_TORRENT_BATCH).await?;
@@ -353,7 +369,7 @@ impl Worker {
         };
         self.make_due(PROCESS_TORRENT_BATCH, Some(&job.id)).await?;
         if self.worker.is_none() {
-            self.worker = Some(spawn_worker(&self.url)?);
+            self.worker = Some(spawn_worker(&self.worker_url)?);
         }
         let deadline = Instant::now() + TIMEOUT;
         loop {
@@ -375,20 +391,20 @@ impl Worker {
     }
 
     async fn run(&mut self, row: (String, u64)) -> Result<bool> {
-        let before = self.waiting_pages().await?;
+        let before = self.active_page_jobs().await?;
         if !self.claim_batch(&row).await? {
             return Ok(false);
         }
-        let after = self.waiting_pages().await?;
-        for (page, job) in &before {
-            if after.get(page) != Some(job) {
-                self.disturbed.insert(*page);
+        let after = self.active_page_jobs().await?;
+        for (job, row) in &before {
+            if after.get(job) != Some(row) {
+                self.disturbed.insert(*job);
             }
         }
         // Some of the new jobs fail once and wait for their retry: the usual leftover.
-        for page in after.keys().filter(|page| !before.contains_key(page)) {
-            if page % 2 == 1 {
-                self.put_back(*page).await?;
+        for job in after.keys().filter(|job| !before.contains_key(job)) {
+            if job.0 % 2 == 1 {
+                self.put_back(*job).await?;
             }
         }
         Ok(true)
@@ -410,8 +426,11 @@ impl Worker {
         }
         self.failures += 1;
         if let Some(job) = self.batch_jobs().await?.get(&row) {
-            ensure!(!job.due, "a failed job is due again at once");
+            ensure!(!job.retry_is_early, "a failed job is due again too early");
         }
+        // Its retry is due in a few seconds, and the worker polls by itself: not before spock
+        // names it.
+        self.make_due(PROCESS_TORRENT_BATCH, None).await?;
         Ok(true)
     }
 
@@ -463,13 +482,16 @@ impl Worker {
         lock(&mut self.barrier).await
     }
 
-    /// A worker claims the page's job and reads its torrents.
-    async fn begin(&mut self, page: u64) -> Result<bool> {
+    /// A worker claims this job and reads its torrents.
+    async fn begin(&mut self, job: PageJob) -> Result<bool> {
+        if self.running.len() == self.most_running {
+            return Ok(false);
+        }
         let (read, mut reads) = mpsc::unbounded_channel();
         let (finish, finished) = oneshot::channel();
         let pool = self.pool.clone();
         let mut claim = self
-            .claim_page(page, move |payload| async move {
+            .claim_page_job(job, move |payload| async move {
                 match versions(&pool, &payload).await {
                     Ok(version) => {
                         let _ = read.send((page_of(&payload), version));
@@ -483,60 +505,58 @@ impl Worker {
         tokio::select! {
             biased;
             Some((claimed, version)) = reads.recv() => {
-                ensure!(claimed == Some(page), "claimed page {claimed:?}, not {page}");
-                let newest = self.read.entry(page).or_default();
+                ensure!(claimed == Some(job.0), "claimed page {claimed:?}, not {job:?}");
+                let newest = self.read.entry(job.0).or_default();
                 *newest = version.max(*newest);
-                self.running.insert(page, Running { finish, claim });
+                self.running.insert(job, Running { finish, claim });
                 Ok(true)
             }
             outcome = &mut claim => match outcome?? {
                 AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty) => Ok(false),
-                other => bail!("page {page} ended before it began: {other:?}"),
+                other => bail!("{job:?} ended before it began: {other:?}"),
             },
         }
     }
 
-    async fn finish(&mut self, page: u64) -> Result<bool> {
-        let Some(job) = self.running.remove(&page) else {
+    async fn finish(&mut self, job: PageJob) -> Result<bool> {
+        let Some(running) = self.running.remove(&job) else {
             return Ok(false);
         };
-        let _ = job.finish.send(());
-        match job.claim.await?? {
+        let _ = running.finish.send(());
+        match running.claim.await?? {
             AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { .. }) => Ok(true),
-            other => bail!("page {page} did not settle: {other:?}"),
+            other => bail!("{job:?} did not settle: {other:?}"),
         }
     }
 
-    /// The page's job fails before it reads anything, and waits for its retry.
-    async fn put_back(&self, page: u64) -> Result<()> {
+    /// The job fails before it reads anything, and waits for its retry.
+    async fn put_back(&self, job: PageJob) -> Result<()> {
         let claim = self
-            .claim_page(page, |_| async { JobVerdict::Fail("drive".to_owned()) })
+            .claim_page_job(job, |_| async { JobVerdict::Fail("drive".to_owned()) })
             .await?;
         match claim.await?? {
             AdmittedConsumeOutcome::Settled(ConsumeOutcome::RetryScheduled { .. }) => Ok(()),
-            other => bail!("page {page} was not put back: {other:?}"),
+            other => bail!("{job:?} was not put back: {other:?}"),
         }
     }
 
-    /// The queue's real claim, with no other page due.
-    async fn claim_page<H, Fut>(&self, page: u64, handler: H) -> Result<Claim>
+    /// The queue's real claim, with no other job due.
+    async fn claim_page_job<H, Fut>(&self, job: PageJob, handler: H) -> Result<Claim>
     where
         H: FnOnce(String) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = JobVerdict> + Send + 'static,
     {
-        let id = self
-            .jobs(PROCESS_TORRENT)
-            .await?
-            .into_iter()
-            .find(|job| job.active && page_of(&job.payload) == Some(page))
-            .map(|job| job.id);
+        let mut id = None;
+        for row in self.jobs(PROCESS_TORRENT).await? {
+            if row.active && page_job(&row)? == job {
+                id = Some(row.id);
+            }
+        }
         self.make_due(PROCESS_TORRENT, id.as_deref()).await?;
         let store = self.store.clone();
         Ok(tokio::spawn(async move {
             let admission = ProcessTorrentAdmission::Sole;
-            store
-                .consume_admitted_process_torrent_with(admission, &[], |job| handler(job.payload))
-                .await
+            consume_process_torrent(&store, admission, &[], |job| handler(job.payload)).await
         }))
     }
 
@@ -559,15 +579,14 @@ impl Worker {
         Ok(found)
     }
 
-    /// The whole row of each active `process_torrent` job, by page.
-    async fn waiting_pages(&self) -> Result<BTreeMap<u64, String>> {
-        Ok(self
-            .jobs(PROCESS_TORRENT)
+    /// The whole row of each active `process_torrent` job.
+    async fn active_page_jobs(&self) -> Result<BTreeMap<PageJob, String>> {
+        self.jobs(PROCESS_TORRENT)
             .await?
             .into_iter()
             .filter(|job| job.active)
-            .filter_map(|job| Some((page_of(&job.payload)?, job.whole)))
-            .collect())
+            .map(|job| Ok((page_job(&job)?, job.whole)))
+            .collect()
     }
 
     /// The active jobs of a queue that a worker has claimed.
@@ -681,20 +700,24 @@ impl Worker {
 /// What the driver reads of a `queue_jobs` row.
 struct Job {
     id: String,
+    fingerprint: String,
     status: String,
     payload: String,
     priority: i32,
     ran_at: Option<String>,
     whole: String,
     active: bool,
-    due: bool,
+    /// The first retry waits for 16 seconds. This asks the row and not the clock, which goes on
+    /// meanwhile. Only right after a failure: later the driver moves `run_after`.
+    retry_is_early: bool,
     /// The runs that failed so far. The table counts retries, and starts one after the first.
     failures: i64,
 }
 
 const JOBS: &str = "\
-SELECT id, status::text, payload::text, priority, ran_at::text, retries::bigint, \
-       to_jsonb(queue_jobs)::text AS whole, run_after <= clock_timestamp() AS due \
+SELECT id, fingerprint, status::text, payload::text, priority, ran_at::text, retries::bigint, \
+       to_jsonb(queue_jobs)::text AS whole, \
+       coalesce(run_after < ran_at + interval '10 seconds', true) AS retry_is_early \
 FROM queue_jobs WHERE queue = $1";
 
 impl Job {
@@ -703,11 +726,12 @@ impl Job {
         let retries: i64 = row.try_get("retries")?;
         Ok(Self {
             id: row.try_get("id")?,
+            fingerprint: row.try_get("fingerprint")?,
             payload: row.try_get("payload")?,
             priority: row.try_get("priority")?,
             ran_at: row.try_get("ran_at")?,
             whole: row.try_get("whole")?,
-            due: row.try_get("due")?,
+            retry_is_early: row.try_get("retry_is_early")?,
             active: status == "pending" || status == "retry",
             failures: if status == "retry" { retries + 1 } else { 0 },
             status,
@@ -747,15 +771,40 @@ fn row_of(payload: &str) -> Result<(String, u64)> {
 /// The page whose job has exactly this payload.
 fn page_of(payload: &str) -> Option<u64> {
     let payload: Value = serde_json::from_str(payload).ok()?;
-    (0..CHUNKS * CHUNK).find(|page| {
-        let torrents = page * PAGE_SIZE + 1..=((page + 1) * PAGE_SIZE).min(TORRENTS);
-        payload
-            == json!({
-                "ClassifierWorkflow": "driven",
-                "ClassifierFlags": { "apis_enabled": false },
-                "InfoHashes": torrents.map(hash).collect::<Vec<_>>(),
-            })
+    (0..CHUNKS * CHUNK).find(|page| payload == payload_of(*page))
+}
+
+/// From what was asked for, and not from the planner.
+fn payload_of(page: u64) -> Value {
+    let torrents = page * PAGE_SIZE + 1..=((page + 1) * PAGE_SIZE).min(TORRENTS);
+    json!({
+        "ClassifierWorkflow": "driven",
+        "ClassifierFlags": { "apis_enabled": false },
+        "InfoHashes": torrents.map(hash).collect::<Vec<_>>(),
     })
+}
+
+/// Which job this is, by its payload and its fingerprint.
+fn page_job(job: &Job) -> Result<PageJob> {
+    let page = page_of(&job.payload)
+        .with_context(|| format!("not a page of the request: {}", job.payload))?;
+    let first = process_torrent_job(
+        &serde_json::from_value(payload_of(page))?,
+        QueueJobOptions::default(),
+    )?;
+    // Each batch and each kill adds one at most.
+    let number = (0..8)
+        .find(|number| {
+            job.fingerprint
+                == match number {
+                    0 => first.fingerprint.clone(),
+                    more => {
+                        fingerprint(PROCESS_TORRENT, &format!("{}#{}", first.payload, more + 1))
+                    }
+                }
+        })
+        .with_context(|| format!("page {page} has the fingerprint {}", job.fingerprint))?;
+    Ok((page, number))
 }
 
 fn hash(torrent: u64) -> String {
@@ -798,25 +847,70 @@ fn spawn_worker(url: &str) -> Result<Child> {
         .context("start the batch worker")
 }
 
-/// The mistakes that the tests in the spec must catch, made in the function that inserts.
+/// The mistakes that the tests in the spec must catch, made in the functions
+/// that insert.
 async fn misconfigure(bug: &str, pool: &PgPool) -> Result<()> {
-    const SKIP: &str = "ON CONFLICT (fingerprint) WHERE status IN ('pending', 'retry') DO NOTHING";
-    let instead = match bug {
-        "strict-insert" => "",
+    let sql = match bug {
+        // As they were, from the migrations that changed them.
+        "strict-insert" => undo("process_torrent_batch_skip_active_jobs")?,
+        "skips-running" => undo("process_torrent_batch_read_again")?,
         "resets-active" => {
-            "ON CONFLICT (fingerprint) WHERE status IN ('pending', 'retry') \
-             DO UPDATE SET status = 'pending', retries = 0, run_after = EXCLUDED.run_after"
+            let insert = "ON CONFLICT (fingerprint) WHERE status IN ('pending', 'retry') DO";
+            replace(
+                pool,
+                "public.ensure_process_torrent_jobs",
+                &format!("{insert} NOTHING"),
+                &format!(
+                    "{insert} UPDATE SET status = 'pending', retries = 0, \
+                     run_after = EXCLUDED.run_after"
+                ),
+            )
+            .await?
+        }
+        "queues-nothing" => {
+            replace(
+                pool,
+                "public.process_torrent_batch_enqueue_plan",
+                "BEGIN\n",
+                "BEGIN\n  RETURN 0;\n",
+            )
+            .await?
         }
         _ => bail!("unknown bug {bug:?}"),
     };
-    let function: String = sqlx::query_scalar(
-        "SELECT pg_get_functiondef('public.process_torrent_batch_enqueue_plan'::regproc)",
-    )
-    .fetch_one(pool)
-    .await?;
-    ensure!(function.contains(SKIP), "the function no longer has {SKIP}");
-    sqlx::raw_sql(sqlx::AssertSqlSafe(function.replace(SKIP, instead)))
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
         .execute(pool)
-        .await?;
+        .await
+        .with_context(|| format!("plant {bug}"))?;
     Ok(())
+}
+
+/// The function with one part of it replaced.
+async fn replace(pool: &PgPool, function: &str, part: &str, instead: &str) -> Result<String> {
+    let text: String = sqlx::query_scalar("SELECT pg_get_functiondef($1::regproc)")
+        .bind(function)
+        .fetch_one(pool)
+        .await?;
+    ensure!(
+        text.matches(part).count() == 1,
+        "{function} no longer has one {part:?}"
+    );
+    Ok(text.replace(part, instead))
+}
+
+/// What the migration with this name runs to undo itself.
+fn undo(name: &str) -> Result<String> {
+    let migrations = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../migrations");
+    for entry in std::fs::read_dir(&migrations)? {
+        let path = entry?.path();
+        let file = path.file_name().unwrap_or_default().to_string_lossy();
+        if file.ends_with(&format!("_{name}.sql")) {
+            let text = std::fs::read_to_string(&path)?;
+            let (_, down) = text
+                .split_once("-- +goose Down")
+                .with_context(|| format!("{file} has no way back"))?;
+            return Ok(down.to_owned());
+        }
+    }
+    bail!("no migration {name}")
 }

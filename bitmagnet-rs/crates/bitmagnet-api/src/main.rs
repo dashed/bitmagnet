@@ -1,0 +1,99 @@
+//! The server of the JSON API.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{ensure, Context as _, Result};
+use bitmagnet_api::{Api, Server};
+use bitmagnet_common::go::parse_go_duration;
+use bitmagnet_db::DbConfig;
+use bitmagnet_program::{run, Ended, Program, Start, Work};
+use bitmagnet_service::{PathsearchMetrics, Service, Settings};
+use clap::{Parser, Subcommand};
+
+/// `bitmagnet-api` — the JSON API of the web app.
+#[derive(Debug, Parser)]
+#[command(name = "bitmagnet-api", about = "The JSON API of the web app")]
+struct Args {
+    #[command(subcommand)]
+    command: Option<Command>,
+
+    #[command(flatten)]
+    serve: Serve,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Print the OpenAPI description, and do nothing else.
+    Describe,
+}
+
+#[derive(Debug, clap::Args)]
+struct Serve {
+    /// Where to listen.
+    #[arg(long, env = "LISTEN_ADDR", default_value = "0.0.0.0:3338")]
+    listen_addr: SocketAddr,
+
+    /// The longest that any request may take. It must be longer than `SEARCH_TIME_LIMIT`.
+    #[arg(
+        long,
+        env = "BITMAGNET_API_TIME_LIMIT",
+        default_value = "30s",
+        value_parser = parse_go_duration
+    )]
+    time_limit: Duration,
+
+    #[command(flatten)]
+    search: Settings,
+}
+
+/// PostgreSQL has to answer in this time.
+const START_WITHIN: Duration = Duration::from_secs(30);
+/// Kubernetes kills a program 30 seconds after it has asked for its end. Of these 25, the requests
+/// that are under way have 20.
+const STOP_WITHIN: Duration = Duration::from_secs(25);
+
+fn main() -> Result<Ended> {
+    let Args { command, serve } = Args::parse();
+    let api = Api::new();
+    if let Some(Command::Describe) = command {
+        println!("{:#}", api.description());
+        // This is no run of the server, so there is no end that the frame could make.
+        std::process::exit(0);
+    }
+
+    bitmagnet_common::init_tracing();
+    let program = Program {
+        name: "bitmagnet-api",
+        http: serve.listen_addr,
+        start_within: START_WITHIN,
+        stop_within: STOP_WITHIN,
+    };
+    Ok(run(program, async |start| answer(api, serve, start).await))
+}
+
+/// Connects to PostgreSQL, and answers the web app from it.
+async fn answer(api: Api, serve: Serve, start: &mut Start) -> Result<Work> {
+    let database = DbConfig::from_compatible_env()?;
+    let pool = bitmagnet_db::connect(&database)
+        .await
+        .context("could not connect to PostgreSQL")?;
+    let closes = pool.clone();
+    start.close_at_the_end("the PostgreSQL pool", async move { closes.close().await });
+    let metrics = Arc::new(PathsearchMetrics::register());
+    let searches = Service::start(pool, &serve.search, metrics)?;
+    let search_limit = searches.time_limit();
+    ensure!(
+        serve.time_limit > search_limit,
+        "BITMAGNET_API_TIME_LIMIT ({:?}) must be longer than SEARCH_TIME_LIMIT ({search_limit:?})",
+        serve.time_limit,
+    );
+    let version =
+        std::env::var("BITMAGNET_VERSION").unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_owned());
+    Ok(Work::http_only(api.serve(Server {
+        torrents: Arc::new(searches),
+        version,
+        time_limit: serve.time_limit,
+    })))
+}

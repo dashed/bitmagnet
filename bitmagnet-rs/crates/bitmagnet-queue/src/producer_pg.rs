@@ -61,7 +61,7 @@ impl PreparedQueueJob {
 /// semantics. Callers can therefore validate a complete application plan
 /// before beginning their own transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PgQueueJobValues<'a> {
+pub(crate) struct PgQueueJobValues<'a> {
     /// The validated logical job. Its payload and text fields remain borrowed.
     pub job: &'a QueueJob,
     /// `max_retries` checked for PostgreSQL's signed `integer` type.
@@ -86,7 +86,9 @@ pub struct PgQueueJobValues<'a> {
 ///
 /// Returns [`QueuePgError`] when any logical value cannot be represented by the
 /// generic PostgreSQL insertion contract.
-pub fn prepare_pg_queue_job_values(job: &QueueJob) -> Result<PgQueueJobValues<'_>, QueuePgError> {
+pub(crate) fn prepare_pg_queue_job_values(
+    job: &QueueJob,
+) -> Result<PgQueueJobValues<'_>, QueuePgError> {
     let payload = validate_common_job(job)?;
     if job.queue.contains('\0') {
         return Err(QueuePgError::InvalidProducerJob(
@@ -181,7 +183,8 @@ impl QueueStore {
 
     /// Insert the closed output shape of one `process_torrent_batch` plan
     /// through migration 32's fixed-queue capability, and return how many jobs
-    /// it inserted. Since migration 37 it skips a job that is already active.
+    /// it inserted. Since migration 39 it inserts one for each page that has no
+    /// waiting job, also if one runs.
     pub(crate) async fn insert_process_torrent_batch_plan(
         &self,
         jobs: &[PreparedQueueJob],

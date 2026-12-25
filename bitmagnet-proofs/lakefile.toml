@@ -1,0 +1,30 @@
+name = "bitmagnet-proofs"
+defaultTargets = ["BatchPlan", "RoutingTree", "StageLedger"]
+
+[leanOptions]
+autoImplicit = false
+
+# Brings Mathlib along. tools.sh fetches both compiled.
+[[require]]
+name = "aeneas"
+git = "https://github.com/AeneasVerif/aeneas"
+rev = "nightly-2026.12.23-6aaefc2"
+subDir = "backends/lean"
+
+# The definitions that are written by hand. The specification of BatchPlan is there.
+[[require]]
+name = "bitmagnet"
+path = "../bitmagnet-lean"
+
+# One library for each crate in crates.txt.
+[[lean_lib]]
+name = "BatchPlan"
+globs = ["BatchPlan.+"]
+
+[[lean_lib]]
+name = "RoutingTree"
+globs = ["RoutingTree.+"]
+
+[[lean_lib]]
+name = "StageLedger"
+globs = ["StageLedger.+"]

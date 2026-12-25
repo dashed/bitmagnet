@@ -34,7 +34,8 @@ LEVELS = {
 }
 # What can establish a level: kinds of lines in campaigns.txt.
 KINDS = {
-    2: ("model", "chart", "theorem"),
+    # `inductive` is a proof by Spock that a model keeps its rules at every size.
+    2: ("model", "chart", "theorem", "inductive"),
     3: ("driver", "trace", "generated", "test"),
     5: ("harness", "proof"),
     6: ("refinement",),
@@ -49,31 +50,59 @@ def campaigns():
         if not line or line.startswith(("#", "[")):
             continue
         kind, name, ended = line.split(maxsplit=2)
-        holds = kind in ("theorem", "proof") or re.match(r"ok|matches|passed|\d", ended)
+        holds = kind in ("theorem", "proof") or re.match(r"ok|matches|passed|proved|\d", ended)
         lines[f"{kind} {name}"] = bool(holds) and "known_limit" not in name
     return lines
 
 
+def modules(text, after=""):
+    """The modules in files of their own that a file names, and the path if it gives one."""
+    for more, name in re.findall(after + r"((?:#\[[^\n]*\n)*)(?:pub(?:\([a-z]+\))? )?mod (\w+);", text):
+        path = re.search(r'path = "([^"]+)"', more)
+        yield name, path and path[1]
+
+
+def places(file, name, path):
+    """Where the module can be that `file` names."""
+    if path:
+        return {file.parent / path}
+    is_first = file.name in ("lib.rs", "main.rs", "mod.rs") or file.parent.name == "bin"
+    folder = file.parent if is_first else file.with_suffix("")
+    return {folder / f"{name}.rs", folder / name / "mod.rs"}
+
+
+# Up to the first line that is only a brace. If a string of a test has such a line, the rest of
+# the module counts as production code, so that is a false alarm and hides nothing.
+TESTS = re.compile(r"^#\[cfg\((?:all\()?(?:test|kani)\b[^\n]*\]\n(?:#\[[^\n]*\n)*"
+                   r"(?:pub(?:\([a-z]+\))? )?mod \w+ \{\n.*?^\}$", re.MULTILINE | re.DOTALL)
+
+
+def without_tests(text):
+    """A Rust file without its test modules and comments. What follows a module stays."""
+    return "\n".join(line for line in TESTS.sub("", text).splitlines()
+                     if not line.lstrip().startswith("//"))
+
+
 def production():
-    """The text of the Rust programs and libraries, without tests and comments."""
+    """The text of the Rust programs and libraries, without tests, proofs and comments."""
+    sources = {file: file.read_text() for file in CRATES.glob("*/src/**/*.rs")}
     only_in_tests = set()
-    sources = {}
-    for file in CRATES.glob("*/src/**/*.rs"):
-        text = file.read_text()
-        sources[file] = text
-        for more, name in re.findall(r"#\[cfg\((?:all\()?test\b[^\n]*\]\n((?:#\[[^\n]*\n)*)"
-                                     r"(?:pub(?:\([a-z]+\))? )?mod (\w+);", text):
-            path = re.search(r'path = "([^"]+)"', more)
-            for folder in (file.parent, file.with_suffix("")):
-                only_in_tests |= {folder / path[1]} if path else {
-                    folder / f"{name}.rs", folder / name / "mod.rs"}
+    for file, text in sources.items():
+        for name, path in modules(text, r"#\[cfg\((?:all\()?(?:test|kani)\b[^\n]*\]\n"):
+            only_in_tests |= places(file, name, path)
+    # The modules of such a module are for tests as well.
+    look_at = only_in_tests & sources.keys()
+    while look_at:
+        file = look_at.pop()
+        for name, path in modules(sources[file]):
+            more = places(file, name, path) & sources.keys() - only_in_tests
+            only_in_tests |= more
+            look_at |= more
     lines = {}
     for file, text in sources.items():
         if file in only_in_tests:
             continue
-        text = re.split(r"\n#\[cfg\((?:all\()?test\b[^\n]*\]\n(?:#\[[^\n]*\n)*mod \w+ \{", text)[0]
-        lines[str(file.relative_to(CRATES))] = "\n".join(
-            line for line in text.splitlines() if not line.lstrip().startswith("//"))
+        lines[str(file.relative_to(CRATES))] = without_tests(text)
     return lines
 
 
@@ -220,7 +249,8 @@ def page(guarantees, abstractions, spare):
                 "| Level | Means | Established by |", "| --- | --- | --- |",
                 "| L1 | Formal specification | a model that states the rule |",
                 "| L2 | Model verified | Spock, Everystate, or a theorem about a definition. It says "
-                "nothing about the code |",
+                "nothing about the code, also where the line is `inductive`: a proof for every size "
+                "of the model |",
                 "| L3 | Implementation conforms | the real code, driven by Spock, recorded and judged, "
                 "or run on generated input. It holds for the runs that were tried |",
                 "| L4 | Correct by construction | types, and one place in the code that can do it |",
@@ -277,7 +307,11 @@ def page(guarantees, abstractions, spare):
 def controls(file, lines, sources):
     """Yields what a planted fault should have been called and was not."""
     def first(at):
-        return next(one for one in at["guarantee"] if one["id"] == "dht-decoder")
+        one = next(one for one in at["guarantee"] if one["id"] == "dht-decoder")
+        # What the entry says today must not hide a fault.
+        for claim in ("levels", "evidence", "controls"):
+            one.pop(claim, None)
+        return one
 
     def claims(level):
         return lambda at: first(at).update(levels=[level])
@@ -289,15 +323,22 @@ def controls(file, lines, sources):
         "level 5 needs a line of campaigns.txt that holds": claims(5),
         "level 4 needs `by_construction`": claims(4),
         "level 3 needs a line of campaigns.txt that holds": evidence("model lost_replies::*"),
+        # A proof about a model, for every size, still says nothing about the code.
+        "level 3 needs a line of campaigns.txt that holds, one of driver": evidence(
+            "inductive stage_ledger::*"),
         "level 3 needs something that is refused": evidence("driver batch_queue::batch_worker"),
         "campaigns.txt has no `driver nobody::*`": evidence("driver nobody::*"),
         "is built without bitmagnet-parquet": lambda at: first(at).update(
             owner=["bitmagnet-rs/crates/bitmagnet-parquet/src/lib.rs"]),
-        "gc_pg.rs: no program uses this": lambda at: at["unused"].pop("bitmagnet-queue/src/gc_pg.rs"),
+        "no program uses this": lambda at: at["unused"].popitem(),
         "receive.rs: is on the list of unused": lambda at: at["unused"].update(
             {"bitmagnet-dht/src/receive.rs": ""}),
         "new.rs goes around the owner": lambda at: at["sources"].update(
             {"bitmagnet-dht/src/new.rs": "let message = KrpcMessage::decode_inbound(bytes);"}),
+        "after.rs goes around the owner": lambda at: at["sources"].update(
+            {"bitmagnet-dht/src/after.rs": without_tests(
+                "#[cfg(test)]\nmod tests {\n    fn test() {}\n}\n\n"
+                "fn after() {\n    KrpcMessage::decode_inbound(bytes);\n}\n")}),
         "receive.rs has no": lambda at: at["sources"].update({"bitmagnet-dht/src/receive.rs":
             sources["bitmagnet-dht/src/receive.rs"].replace("decode_inbound", "decode")}),
     }

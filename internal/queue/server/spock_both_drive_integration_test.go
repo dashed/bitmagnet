@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/bitmagnet-io/bitmagnet/internal/database/dao"
+	"github.com/bitmagnet-io/bitmagnet/internal/database/databasetest"
 	"github.com/bitmagnet-io/bitmagnet/internal/lazy"
 	"github.com/bitmagnet-io/bitmagnet/internal/model"
 	"github.com/bitmagnet-io/bitmagnet/internal/queue/handler"
@@ -108,7 +109,10 @@ func TestSpockDriveBoth(t *testing.T) {
 		mistake: mistake,
 		db:      query.QueueJob.UnderlyingDB(),
 		goSide:  &goSide{claims: openDriveQuery(t, driveDSN(t, name, bothGoClaims))},
-		rust:    &rustSide{mistake: mistake, dsn: driveDSN(t, name, bothRust)},
+		rust: &rustSide{
+			mistake: mistake,
+			dsn:     databasetest.Roles(t, driveDSN(t, name, bothRust), "process_torrent.sql"),
+		},
 	}
 	d.goSide.pausesAtTmdb = start == bothSameTorrent
 	d.goSide.work = NewProcessTorrent(t, driveDSN(t, name, "drive-go-work"), d.goSide.askedTmdb)
@@ -122,12 +126,12 @@ func TestSpockDriveBoth(t *testing.T) {
 	}()
 
 	if start == bothSameTorrent {
-		spockdrive.Serve(t, (&sameTorrentDrive{d}).answer)
+		serveQueue(t, d.db, &sameTorrentDrive{d})
 
 		return
 	}
 
-	spockdrive.Serve(t, d.answer)
+	serveQueue(t, d.db, d)
 }
 
 func driveDSN(t *testing.T, database, application string) string {
@@ -178,25 +182,6 @@ type bothDrive struct {
 
 	refused map[string]bool
 	settles map[string][]string
-}
-
-func (d *bothDrive) answer(request spockdrive.Request) (map[string]any, error) {
-	var err error
-
-	switch request.Op {
-	case spockdrive.Reset:
-		err = d.reset()
-	case spockdrive.Step:
-		err = d.step(request.Action, request.Args)
-	default:
-		err = fmt.Errorf("unknown op %q", request.Op)
-	}
-
-	if err != nil {
-		return nil, err
-	}
-
-	return d.state()
 }
 
 // reset keeps the Rust process when it can, since a new one compiles the classifier again.

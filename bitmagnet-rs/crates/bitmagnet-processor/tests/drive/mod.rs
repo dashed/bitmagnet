@@ -7,6 +7,10 @@ use anyhow::{bail, Context as _, Result};
 use serde_json::{json, Value};
 use sqlx::{Connection as _, PgConnection};
 
+mod roles;
+
+use roles::Roles;
+
 /// Real code whose steps spock picks.
 pub(crate) trait Drive {
     /// Starts a new run.
@@ -50,7 +54,9 @@ pub(crate) async fn answer(drive: &mut impl Drive) -> Result<()> {
 pub(crate) struct Database {
     server: String,
     name: String,
+    /// As a superuser. The program under test gets one from [`Database::roles`].
     pub(crate) url: String,
+    roles: Option<Roles>,
 }
 
 impl Database {
@@ -78,7 +84,16 @@ impl Database {
             server,
             name,
             url: url.to_string(),
+            roles: None,
         })
+    }
+
+    /// Makes the roles of `testdata/roles/FILE`, and returns the URL that the
+    /// deployed program connects with.
+    pub(crate) async fn roles(&mut self, file: &str) -> Result<String> {
+        let (roles, url) = Roles::make(&self.url, file).await?;
+        self.roles = Some(roles);
+        Ok(url)
     }
 
     pub(crate) async fn drop(self) -> Result<()> {
@@ -89,6 +104,9 @@ impl Database {
         )))
         .execute(&mut admin)
         .await?;
-        Ok(())
+        match self.roles {
+            Some(roles) => roles.drop(&mut admin).await,
+            None => Ok(()),
+        }
     }
 }

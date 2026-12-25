@@ -10,10 +10,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
+use bitmagnet_model::InfoHash;
 use bitmagnet_queue::{
-    process_torrent_job, ProcessTorrentAdmission, ProcessTorrentParams, ProtocolId, QueueJob,
-    QueueJobOptions, QueueStore,
+    process_torrent_job, JobError, ProcessTorrentAdmission, ProcessTorrentParams, ProtocolId,
+    QueueJob, QueueJobOptions, QueueStore,
 };
 use futures::future::BoxFuture;
 use sqlx::PgPool;
@@ -32,8 +34,6 @@ use crate::{
     TorrentContentPersistence, WriteSet, WriterLoadError, WriterLoadedTorrent,
     WriterProjectionError,
 };
-
-pub use bitmagnet_queue::ActiveJobInsertReceipt as RetryPublishReceipt;
 
 /// Why the queue's only consumer carved a loaded torrent out of its job.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -174,7 +174,7 @@ impl std::error::Error for WriterFailures {}
 /// private so callers cannot break that keyset after validation. Holding this
 /// value performs no database mutation. Complete attached content is keyed by
 /// its three-column identity in a separate, equally validated map. So is the
-/// version of each torrent to delete that the classifier read.
+/// version of each torrent to save or delete that the classifier read.
 ///
 /// Failed hashes remain canonical in the write-set for comparison. The plan also
 /// carries separate ordered retry intent, because queue payload order and missing-
@@ -186,7 +186,7 @@ pub struct WriterPlan {
     write_set: WriteSet,
     persistence: BTreeMap<String, TorrentContentPersistence>,
     content_persistence: BTreeMap<ContentPersistenceKey, ContentPersistence>,
-    delete_targets: BTreeMap<String, InputVersion>,
+    versions: BTreeMap<String, InputVersion>,
     retry_info_hashes: Vec<String>,
     retry_job: Option<QueueJob>,
     failures: WriterFailures,
@@ -246,23 +246,17 @@ impl WriterPlan {
 /// The coordinator supplies a Go-compatible [`QueueJob`]: its missing-hash prefix
 /// is exact, while its loaded-failure suffix is one valid Go completion order.
 /// Its fingerprint and max-retry value are derived by the shared queue contract.
-/// An implementation must return only after the job has either been inserted
-/// durably or an active-fingerprint conflict has been accepted as
-/// `ON CONFLICT DO NOTHING` success.
+/// An implementation must return only once it is certain that a job will read the
+/// torrents again: this one, or an identical one that waits already
+/// ([`QueueStore::ensure_jobs`]).
 pub trait RetryPublisher: Send + Sync {
-    fn publish_retry<'a>(
-        &'a self,
-        job: &'a QueueJob,
-    ) -> BoxFuture<'a, Result<RetryPublishReceipt, BoxError>>;
+    fn publish_retry<'a>(&'a self, job: &'a QueueJob) -> BoxFuture<'a, Result<(), BoxError>>;
 }
 
 impl RetryPublisher for QueueStore {
-    fn publish_retry<'a>(
-        &'a self,
-        job: &'a QueueJob,
-    ) -> BoxFuture<'a, Result<RetryPublishReceipt, BoxError>> {
+    fn publish_retry<'a>(&'a self, job: &'a QueueJob) -> BoxFuture<'a, Result<(), BoxError>> {
         Box::pin(async move {
-            self.insert_job_idempotent(job)
+            self.ensure_jobs(std::slice::from_ref(job))
                 .await
                 .map_err(|error| Box::new(error) as BoxError)
         })
@@ -272,8 +266,8 @@ impl RetryPublisher for QueueStore {
 /// Durable side-effect receipt from successful writer-plan coordination.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersistWriterPlanReceipt {
-    /// Present only for a partial-success plan that published retry intent.
-    pub retry: Option<RetryPublishReceipt>,
+    /// Whether a job for the torrents that failed was published.
+    pub retry: bool,
     /// False only for a plan with nothing to classify, delete or retry.
     pub persisted: bool,
 }
@@ -291,8 +285,17 @@ pub struct PersistWriterPlanReceipt {
 /// A deletion is work like a classification: it does not wait for another torrent
 /// of the job to succeed. Go differs. It ignores the deletions of a job in which
 /// no torrent is classified, and acknowledges or fails that job without them.
+///
+/// A torrent is written only if it is still what was classified. If it is not, or
+/// if someone is writing it, a new job classifies it again, as `request` asks. It
+/// is queued before this returns. Go differs in that too: it writes what it
+/// worked out, whatever has happened to the torrent meanwhile.
+///
+/// This is for a caller that is not a job itself. The worker queues the new job in
+/// the transaction that settles the old one.
 pub async fn persist_writer_plan<B, R>(
     pool: &PgPool,
+    request: &ProcessTorrentParams,
     plan: &WriterPlan,
     retry_publisher: &R,
     blocking_manager: &B,
@@ -301,11 +304,94 @@ where
     B: BlockingManager + ?Sized,
     R: RetryPublisher + ?Sized,
 {
+    let (receipt, put_back) =
+        persist_for_job(pool, request, 0, plan, retry_publisher, blocking_manager).await?;
+    if let Some(PutBack { torrents, job }) = put_back {
+        tracing::info!(
+            torrents,
+            "torrents changed while they were being classified; queueing a job for them"
+        );
+        QueueStore::new(pool.clone())
+            .ensure_jobs(&[job])
+            .await
+            .map_err(|source| PersistWriterPlanError::PutBack {
+                torrents,
+                source: source.into(),
+            })?;
+    }
+    Ok(receipt)
+}
+
+/// [`persist_writer_plan`] for a job of this `priority`, which has to queue the
+/// returned job when it settles. If the settle fails, the job runs again as a
+/// whole.
+pub(crate) async fn persist_for_job<B, R>(
+    pool: &PgPool,
+    request: &ProcessTorrentParams,
+    priority: i32,
+    plan: &WriterPlan,
+    retry_publisher: &R,
+    blocking_manager: &B,
+) -> Result<(PersistWriterPlanReceipt, Option<PutBack>), PersistWriterPlanError>
+where
+    B: BlockingManager + ?Sized,
+    R: RetryPublisher + ?Sized,
+{
     let persister = PgWriterPlanPersister {
         pool,
         blocking_manager,
     };
-    persist_writer_plan_with(plan, retry_publisher, &persister).await
+    let (receipt, changed) = persist_writer_plan_with(plan, retry_publisher, &persister).await?;
+    let put_back = PutBack::new(request, priority, &changed).map_err(|source| {
+        PersistWriterPlanError::PutBack {
+            torrents: changed.len(),
+            source: source.into(),
+        }
+    })?;
+    Ok((receipt, put_back))
+}
+
+/// How long a torrent that was put back is left alone. Whoever is writing it is
+/// done by then, so it is not put back time and again meanwhile.
+const PUT_BACK_PAUSE: Duration = Duration::from_secs(5);
+
+/// The torrents of a job that had changed, and the job that classifies them again.
+///
+/// That is no failure: it uses up no retry, and the other torrents of the job are
+/// not run again. It ends once the torrents are left alone, because only a write
+/// puts one back.
+#[derive(Debug, PartialEq)]
+#[must_use = "the job has to be queued"]
+pub(crate) struct PutBack {
+    pub(crate) torrents: usize,
+    pub(crate) job: QueueJob,
+}
+
+impl PutBack {
+    /// `None` if nothing has `changed`. The new job is `request` with only these
+    /// torrents, in the same order.
+    fn new(
+        request: &ProcessTorrentParams,
+        priority: i32,
+        changed: &BTreeSet<InfoHash>,
+    ) -> Result<Option<Self>, JobError> {
+        if changed.is_empty() {
+            return Ok(None);
+        }
+        let params = ProcessTorrentParams {
+            info_hashes: (request.info_hashes.iter().copied())
+                .filter(|id| changed.contains(&InfoHash::new(*id.as_bytes())))
+                .collect(),
+            ..request.clone()
+        };
+        let options = QueueJobOptions::default()
+            .with_priority(priority)
+            .with_delay(PUT_BACK_PAUSE);
+        Ok(Some(Self {
+            torrents: changed.len(),
+            job: process_torrent_job(&params, options)?,
+        }))
+    }
 }
 
 trait WriterPlanPersister: Send + Sync {
@@ -314,9 +400,9 @@ trait WriterPlanPersister: Send + Sync {
         write_set: &'a WriteSet,
         persistence: &'a BTreeMap<String, TorrentContentPersistence>,
         content_persistence: &'a BTreeMap<ContentPersistenceKey, ContentPersistence>,
-        delete_targets: &'a BTreeMap<String, InputVersion>,
+        versions: &'a BTreeMap<String, InputVersion>,
         empty_episode_objects: &'a BTreeSet<String>,
-    ) -> BoxFuture<'a, Result<(), PersistError>>;
+    ) -> BoxFuture<'a, Result<BTreeSet<InfoHash>, PersistError>>;
 }
 
 struct PgWriterPlanPersister<'a, B: ?Sized> {
@@ -333,15 +419,15 @@ where
         write_set: &'a WriteSet,
         persistence: &'a BTreeMap<String, TorrentContentPersistence>,
         content_persistence: &'a BTreeMap<ContentPersistenceKey, ContentPersistence>,
-        delete_targets: &'a BTreeMap<String, InputVersion>,
+        versions: &'a BTreeMap<String, InputVersion>,
         empty_episode_objects: &'a BTreeSet<String>,
-    ) -> BoxFuture<'a, Result<(), PersistError>> {
+    ) -> BoxFuture<'a, Result<BTreeSet<InfoHash>, PersistError>> {
         Box::pin(persist_write_set_with_episode_objects(
             self.pool,
             write_set,
             persistence,
             content_persistence,
-            delete_targets,
+            versions,
             empty_episode_objects,
             self.blocking_manager,
         ))
@@ -352,17 +438,18 @@ async fn persist_writer_plan_with<R, P>(
     plan: &WriterPlan,
     retry_publisher: &R,
     persister: &P,
-) -> Result<PersistWriterPlanReceipt, PersistWriterPlanError>
+) -> Result<(PersistWriterPlanReceipt, BTreeSet<InfoHash>), PersistWriterPlanError>
 where
     R: RetryPublisher + ?Sized,
     P: WriterPlanPersister + ?Sized,
 {
     if !plan.write_set.has_work() {
         return if plan.retry_info_hashes().is_empty() {
-            Ok(PersistWriterPlanReceipt {
-                retry: None,
+            let receipt = PersistWriterPlanReceipt {
+                retry: false,
                 persisted: false,
-            })
+            };
+            Ok((receipt, BTreeSet::new()))
         } else {
             Err(PersistWriterPlanError::AllFailed {
                 failures: plan.failures.clone(),
@@ -370,41 +457,41 @@ where
         };
     }
 
-    let retry = if !plan.retry_info_hashes().is_empty() {
+    let retry = !plan.retry_info_hashes().is_empty();
+    if retry {
         let retry_job =
             plan.retry_job()
                 .ok_or_else(|| PersistWriterPlanError::RetryJobMissing {
                     failures: plan.failures.clone(),
                 })?;
-        Some(
-            retry_publisher
-                .publish_retry(retry_job)
-                .await
-                .map_err(|source| PersistWriterPlanError::RetryPublish {
-                    failures: plan.failures.clone(),
-                    source,
-                })?,
-        )
-    } else {
-        None
-    };
+        retry_publisher
+            .publish_retry(retry_job)
+            .await
+            .map_err(|source| PersistWriterPlanError::RetryPublish {
+                failures: plan.failures.clone(),
+                source,
+            })?;
+    }
 
-    if let Err(source) = persister
+    let changed = persister
         .persist(
             &plan.write_set,
             &plan.persistence,
             &plan.content_persistence,
-            &plan.delete_targets,
+            &plan.versions,
             &plan.empty_episode_objects,
         )
-        .await
-    {
-        return Err(PersistWriterPlanError::Persist { retry, source });
+        .await;
+    match changed {
+        Ok(changed) => {
+            let receipt = PersistWriterPlanReceipt {
+                retry,
+                persisted: true,
+            };
+            Ok((receipt, changed))
+        }
+        Err(source) => Err(PersistWriterPlanError::Persist { retry, source }),
     }
-    Ok(PersistWriterPlanReceipt {
-        retry,
-        persisted: true,
-    })
 }
 
 /// Fail-closed errors from retry-before-persist coordination.
@@ -422,10 +509,17 @@ pub enum PersistWriterPlanError {
     },
     #[error("{source}")]
     Persist {
-        /// Durable retry side effect that preceded the failed persistence.
-        retry: Option<RetryPublishReceipt>,
+        /// Whether a job for the torrents that failed was published before that.
+        retry: bool,
         #[source]
         source: PersistError,
+    },
+    /// The other torrents are written.
+    #[error("no job could be queued for {torrents} torrents that changed meanwhile: {source}")]
+    PutBack {
+        torrents: usize,
+        #[source]
+        source: BoxError,
     },
 }
 
@@ -564,21 +658,16 @@ fn compose_writer_plan_in(
     let content_persistence = materialized.content_persistence;
     let empty_episode_objects = materialized.empty_episode_objects;
     let persistence = project_persistence(&write_set, &indexed, &content_persistence)?;
-    // The validation refuses a deletion that has no version here.
-    let delete_targets = write_set
-        .delete_info_hashes
-        .iter()
+    // The validation refuses a write that has no version here.
+    let versions = (write_set.torrent_contents.iter())
+        .map(|row| &row.info_hash)
+        .chain(&write_set.delete_info_hashes)
         .filter_map(|info_hash| {
             let torrent = indexed.get(info_hash.as_str())?;
             Some((info_hash.clone(), torrent.input_version.clone()))
         })
         .collect();
-    validate_persistence_input(
-        &write_set,
-        &persistence,
-        &content_persistence,
-        &delete_targets,
-    )?;
+    validate_persistence_input(&write_set, &persistence, &content_persistence, &versions)?;
     let carved = carved_causes(params, carved);
     if !carved.is_empty() {
         write_set
@@ -613,7 +702,7 @@ fn compose_writer_plan_in(
         write_set,
         persistence,
         content_persistence,
-        delete_targets,
+        versions,
         retry_info_hashes,
         retry_job,
         failures,
@@ -1114,6 +1203,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use bitmagnet_classifier::ClassifierInput;
+    use bitmagnet_model::InfoHash;
     use bitmagnet_queue::{
         ProcessTorrentAdmission, ProcessTorrentParams, ProtocolId, QueueJob, QueueJobStatus,
     };
@@ -1125,8 +1215,8 @@ mod tests {
         compose_retry_job, compose_writer_failures, compose_writer_plan, compose_writer_plan_in,
         index_loaded_torrents, index_or_carve_loaded_torrents, persist_writer_plan,
         persist_writer_plan_with, project_persistence, split_jobs, validate_supported_params,
-        CarveReason, PersistWriterPlanError, RetryPublishReceipt, RetryPublisher,
-        WriterFailureCause, WriterFailures, WriterPlan, WriterPlanError, WriterPlanPersister,
+        CarveReason, PersistWriterPlanError, RetryPublisher, WriterFailureCause, WriterFailures,
+        WriterPlan, WriterPlanError, WriterPlanPersister,
     };
     use crate::load::{ContentAmbiguity, HintAdmission};
     use crate::{
@@ -1220,9 +1310,9 @@ mod tests {
         let retry_info_hashes = write_set.failed_info_hashes.clone();
         let retry_job = compose_retry_job(params, &retry_info_hashes, write_set.has_work())
             .expect("compose retry fixture");
-        let delete_targets = write_set
-            .delete_info_hashes
-            .iter()
+        let versions = (write_set.torrent_contents.iter())
+            .map(|row| &row.info_hash)
+            .chain(&write_set.delete_info_hashes)
             .map(|info_hash| (info_hash.clone(), InputVersion::default()))
             .collect();
         let failures = if retry_info_hashes.is_empty() {
@@ -1238,7 +1328,7 @@ mod tests {
             write_set,
             persistence,
             content_persistence: BTreeMap::new(),
-            delete_targets,
+            versions,
             retry_info_hashes,
             retry_job,
             failures,
@@ -1278,7 +1368,6 @@ mod tests {
         events: Arc<Mutex<Vec<&'static str>>>,
         jobs: Mutex<Vec<QueueJob>>,
         fail: bool,
-        receipt: RetryPublishReceipt,
     }
 
     impl FakeRetryPublisher {
@@ -1287,37 +1376,19 @@ mod tests {
                 events,
                 jobs: Mutex::new(Vec::new()),
                 fail,
-                receipt: RetryPublishReceipt::Inserted {
-                    id: "fake-retry-id".to_owned(),
-                },
-            }
-        }
-
-        fn with_receipt(
-            events: Arc<Mutex<Vec<&'static str>>>,
-            receipt: RetryPublishReceipt,
-        ) -> Self {
-            Self {
-                events,
-                jobs: Mutex::new(Vec::new()),
-                fail: false,
-                receipt,
             }
         }
     }
 
     impl RetryPublisher for FakeRetryPublisher {
-        fn publish_retry<'a>(
-            &'a self,
-            job: &'a QueueJob,
-        ) -> BoxFuture<'a, Result<RetryPublishReceipt, BoxError>> {
+        fn publish_retry<'a>(&'a self, job: &'a QueueJob) -> BoxFuture<'a, Result<(), BoxError>> {
             Box::pin(async move {
                 self.events.lock().expect("events mutex").push("publish");
                 self.jobs.lock().expect("jobs mutex").push(job.clone());
                 if self.fail {
                     Err(Box::new(RetryFixtureError) as BoxError)
                 } else {
-                    Ok(self.receipt.clone())
+                    Ok(())
                 }
             })
         }
@@ -1334,15 +1405,15 @@ mod tests {
             _write_set: &'a WriteSet,
             _persistence: &'a BTreeMap<String, TorrentContentPersistence>,
             _content_persistence: &'a BTreeMap<ContentPersistenceKey, ContentPersistence>,
-            _delete_targets: &'a BTreeMap<String, InputVersion>,
+            _versions: &'a BTreeMap<String, InputVersion>,
             _empty_episode_objects: &'a BTreeSet<String>,
-        ) -> BoxFuture<'a, Result<(), PersistError>> {
+        ) -> BoxFuture<'a, Result<BTreeSet<InfoHash>, PersistError>> {
             Box::pin(async move {
                 self.events.lock().expect("events mutex").push("persist");
                 if self.fail {
                     Err(PersistError::Database(sqlx::Error::PoolClosed))
                 } else {
-                    Ok(())
+                    Ok(BTreeSet::new())
                 }
             })
         }
@@ -1369,7 +1440,7 @@ mod tests {
             fail: false,
         };
 
-        let receipt = persist_writer_plan_with(&plan, &publisher, &persister)
+        let (receipt, _) = persist_writer_plan_with(&plan, &publisher, &persister)
             .await
             .expect("partial failure publishes then persists");
 
@@ -1377,13 +1448,7 @@ mod tests {
             events.lock().expect("events mutex").as_slice(),
             ["publish", "persist"]
         );
-        assert_eq!(
-            receipt.retry,
-            Some(RetryPublishReceipt::Inserted {
-                id: "fake-retry-id".to_owned()
-            })
-        );
-        assert!(receipt.persisted);
+        assert!(receipt.retry && receipt.persisted);
         let jobs = publisher.jobs.lock().expect("jobs mutex");
         assert_eq!(jobs.len(), 1);
         let job = &jobs[0];
@@ -1404,34 +1469,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             [HASH_B, HASH_C]
         );
-    }
-
-    #[tokio::test]
-    async fn active_fingerprint_receipt_proceeds_to_persistence_and_is_exposed() {
-        let plan = partial_failure_plan();
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let publisher = FakeRetryPublisher::with_receipt(
-            Arc::clone(&events),
-            RetryPublishReceipt::ExistingActiveFingerprint,
-        );
-        let persister = FakePersister {
-            events: Arc::clone(&events),
-            fail: false,
-        };
-
-        let receipt = persist_writer_plan_with(&plan, &publisher, &persister)
-            .await
-            .expect("active retry fingerprint is Go-compatible success");
-
-        assert_eq!(
-            events.lock().expect("events mutex").as_slice(),
-            ["publish", "persist"]
-        );
-        assert_eq!(
-            receipt.retry,
-            Some(RetryPublishReceipt::ExistingActiveFingerprint)
-        );
-        assert!(receipt.persisted);
     }
 
     #[test]
@@ -1600,38 +1637,7 @@ mod tests {
         assert!(matches!(
             error,
             PersistWriterPlanError::Persist {
-                retry: Some(RetryPublishReceipt::Inserted { ref id }),
-                source: PersistError::Database(sqlx::Error::PoolClosed),
-            } if id == "fake-retry-id"
-        ));
-        assert_eq!(
-            events.lock().expect("events mutex").as_slice(),
-            ["publish", "persist"]
-        );
-        assert_eq!(publisher.jobs.lock().expect("jobs mutex").len(), 1);
-    }
-
-    #[tokio::test]
-    async fn persistence_failure_retains_active_fingerprint_receipt() {
-        let plan = partial_failure_plan();
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let publisher = FakeRetryPublisher::with_receipt(
-            Arc::clone(&events),
-            RetryPublishReceipt::ExistingActiveFingerprint,
-        );
-        let persister = FakePersister {
-            events: Arc::clone(&events),
-            fail: true,
-        };
-
-        let error = persist_writer_plan_with(&plan, &publisher, &persister)
-            .await
-            .expect_err("late persistence failure retains conflict receipt");
-
-        assert!(matches!(
-            error,
-            PersistWriterPlanError::Persist {
-                retry: Some(RetryPublishReceipt::ExistingActiveFingerprint),
+                retry: true,
                 source: PersistError::Database(sqlx::Error::PoolClosed),
             }
         ));
@@ -1639,6 +1645,7 @@ mod tests {
             events.lock().expect("events mutex").as_slice(),
             ["publish", "persist"]
         );
+        assert_eq!(publisher.jobs.lock().expect("jobs mutex").len(), 1);
     }
 
     #[tokio::test]
@@ -1658,12 +1665,11 @@ mod tests {
             fail: false,
         };
 
-        let receipt = persist_writer_plan_with(&plan, &publisher, &persister)
+        let (receipt, _) = persist_writer_plan_with(&plan, &publisher, &persister)
             .await
             .expect("all-success plan persists without retry");
 
-        assert_eq!(receipt.retry, None);
-        assert!(receipt.persisted);
+        assert!(!receipt.retry && receipt.persisted);
         assert_eq!(events.lock().expect("events mutex").as_slice(), ["persist"]);
         assert!(publisher.jobs.lock().expect("jobs mutex").is_empty());
     }
@@ -1765,7 +1771,7 @@ mod tests {
             let name = case.name;
             assert_eq!(outcome.is_ok(), case.ok, "{name}");
             assert_eq!(
-                outcome.is_ok_and(|receipt| receipt.persisted),
+                outcome.is_ok_and(|(receipt, _)| receipt.persisted),
                 case.events.contains(&"persist"),
                 "{name}"
             );
@@ -1804,7 +1810,7 @@ mod tests {
             .expect("parse lazy test pool URL");
         pool.close().await;
 
-        let error = persist_writer_plan(&pool, &plan, &publisher, &PanicBlocker)
+        let error = persist_writer_plan(&pool, &params, &plan, &publisher, &PanicBlocker)
             .await
             .expect_err("publish failure must precede blocker and closed pool access");
 

@@ -1,6 +1,6 @@
 //! The loop of a worker that takes jobs from `queue_jobs`, one at a time.
 //!
-//! [`work`] decides when to claim, wait, flush and stop. A queue decides which
+//! [`work`] decides when to claim, wait, flush, clean up and stop. A queue decides which
 //! job it takes, what a job does and what is worth a log line ([`QueueWork`]).
 //! It cannot change what follows here, whatever it answers:
 //!
@@ -14,13 +14,18 @@
 //!   its handler and its settle. Then it is dropped, and the claim rolls back.
 //! - **No flush beside a job.** A timed flush runs between jobs or during a
 //!   pause. After a stop only the last flush starts.
+//! - **No cleanup beside a job either**, if this worker has the [`Cleanup`] of
+//!   finished jobs. A batch that is due runs before the next poll, or during a
+//!   pause, so it needs neither a job nor the lack of one. The worker polls
+//!   between two batches. A stop drops a batch, which PostgreSQL rolls back.
 //!
 //! So a stop takes at most the longer of the grace and [`Pace::flush_timeout`],
 //! for a timed flush that was running, and then the last flush, which has the
 //! same timeout.
 //!
 //! `docs/dev/rust-rewrite/spec/queue_worker.spock` is the model of this, and
-//! `spock test` drives the real programs through it.
+//! `spock test` drives the real programs through it. The cleanup is in
+//! `cleanup_owner.spock`.
 
 use std::future::Future;
 use std::pin::{pin, Pin};
@@ -32,6 +37,7 @@ use sqlx::PgPool;
 use tokio::time::Instant;
 
 use crate::claim::{Claim, Claimed};
+use crate::cleanup::{Cleanup, Sweeper};
 use crate::{AdmittedConsumeOutcome, ConsumeOutcome, DequeuedJob, JobVerdict, QueuePgError};
 
 /// What a queue supplies. [`work`] calls these one at a time, never two at once.
@@ -123,9 +129,15 @@ pub enum Event<'a, E: std::error::Error + 'static> {
     Pauses { until: Instant },
     /// It flushes, for [`Pace::flush_timeout`] at most.
     Flushes,
+    /// It deletes a batch of finished jobs, for half of [`Pace::stop_grace`] at
+    /// most, or a second if that is longer.
+    CleansUp,
     /// A timed flush failed. [`Stopped`] has the error of the last one.
     TimedFlushFailed(&'a FlushFailure<E>),
 }
+
+/// For a worker that is stopped without a grace: a batch needs some time.
+const SHORTEST_CLEANUP: Duration = Duration::from_secs(1);
 
 /// How long the loop waits for each thing.
 #[derive(Debug, Clone)]
@@ -154,6 +166,30 @@ pub struct WorkerCounts {
 }
 
 impl WorkerCounts {
+    /// Counters with the label `queue` that no registry has, so `/metrics` does
+    /// not show them.
+    ///
+    /// # Panics
+    ///
+    /// Never: Prometheus takes these names.
+    #[must_use]
+    pub fn new(queue: &str) -> Self {
+        let counter = |name: &str, help: &str| {
+            IntCounter::with_opts(Opts::new(name, help).const_label("queue", queue))
+                .expect("a valid name")
+        };
+        Self {
+            database_errors: counter(
+                "bitmagnet_queue_worker_database_errors_total",
+                "Polls of a Rust queue worker that failed with a database error, in the claim or in the settle; the worker polls again after its check interval",
+            ),
+            dropped_jobs: counter(
+                "bitmagnet_queue_worker_dropped_jobs_total",
+                "Jobs that a Rust queue worker dropped because they were still running when its shutdown grace was over",
+            ),
+        }
+    }
+
     /// Counters with the label `queue`, in `registry` from zero on:
     ///
     /// - `bitmagnet_queue_worker_database_errors_total`: polls that failed, in
@@ -167,21 +203,10 @@ impl WorkerCounts {
     ///
     /// The registry has these for the same queue already.
     pub fn register(registry: &Registry, queue: &str) -> Result<Self, prometheus::Error> {
-        let counter = |name: &str, help: &str| {
-            let counter = IntCounter::with_opts(Opts::new(name, help).const_label("queue", queue))?;
-            registry.register(Box::new(counter.clone()))?;
-            Ok::<_, prometheus::Error>(counter)
-        };
-        Ok(Self {
-            database_errors: counter(
-                "bitmagnet_queue_worker_database_errors_total",
-                "Polls of a Rust queue worker that failed with a database error, in the claim or in the settle; the worker polls again after its check interval",
-            )?,
-            dropped_jobs: counter(
-                "bitmagnet_queue_worker_dropped_jobs_total",
-                "Jobs that a Rust queue worker dropped because they were still running when its shutdown grace was over",
-            )?,
-        })
+        let counts = Self::new(queue);
+        registry.register(Box::new(counts.database_errors.clone()))?;
+        registry.register(Box::new(counts.dropped_jobs.clone()))?;
+        Ok(counts)
     }
 }
 
@@ -195,12 +220,14 @@ pub struct Stopped<E: std::error::Error + 'static> {
     pub flushed: Result<(), FlushFailure<E>>,
 }
 
-/// Takes jobs until `stop` resolves, as the module's documentation says.
+/// Takes jobs until `stop` resolves, as the module's documentation says. With
+/// `cleanup` it also deletes the finished jobs of all queues.
 pub async fn work<Q: QueueWork>(
     pool: &PgPool,
     queue: &Q,
     pace: &Pace,
     counts: &WorkerCounts,
+    cleanup: Option<&Cleanup>,
     stop: impl Future<Output = ()>,
 ) -> Stopped<Q::FlushError> {
     let mut stop = Stop {
@@ -213,11 +240,13 @@ pub async fn work<Q: QueueWork>(
         pace,
         counts,
         flush_at: pace.flush_every.map(|every| Instant::now() + every),
+        sweeper: cleanup.map(Sweeper::new),
         rng: fastrand::Rng::new(),
     };
     let mut dropped = None;
     while !stop.is_given() {
         worker.flush_if_due().await;
+        worker.clean_up_if_due(&mut stop).await;
         match worker.turn(&mut stop).await {
             Turn::GoOn => tokio::task::yield_now().await,
             Turn::Pause => worker.pause(&mut stop).await,
@@ -228,6 +257,40 @@ pub async fn work<Q: QueueWork>(
     Stopped {
         dropped,
         flushed: worker.flush(Flush::Last).await,
+    }
+}
+
+/// One poll, without the loop: takes a job if there is one, and sees it to its end.
+/// For a caller that decides itself when to poll, such as a test.
+///
+/// # Errors
+///
+/// The claim or the settle failed. It is logged and counted, as in the loop.
+pub async fn poll_once<Q: QueueWork>(
+    pool: &PgPool,
+    queue: &Q,
+    pace: &Pace,
+    counts: &WorkerCounts,
+) -> Result<AdmittedConsumeOutcome, QueuePgError> {
+    let mut never = Stop {
+        order: pin!(std::future::pending()),
+        given: false,
+    };
+    let worker = Worker {
+        pool,
+        queue,
+        pace,
+        counts,
+        flush_at: None,
+        sweeper: None,
+        rng: fastrand::Rng::new(),
+    };
+    match worker.poll(&mut never).await {
+        Ok(outcome) => {
+            worker.after(&outcome);
+            outcome
+        }
+        Err(_) => unreachable!("only a stop cuts a poll short"),
     }
 }
 
@@ -257,6 +320,8 @@ struct Worker<'a, Q> {
     counts: &'a WorkerCounts,
     /// When the next timed flush is due.
     flush_at: Option<Instant>,
+    /// Only the worker that cleans up has one.
+    sweeper: Option<Sweeper<'a>>,
     rng: fastrand::Rng,
 }
 
@@ -273,14 +338,26 @@ enum Turn {
 }
 
 impl<Q: QueueWork> Worker<'_, Q> {
-    /// Takes one job, if there is one and no stop, and sees it to its end.
+    /// Polls once, and decides how the loop goes on.
     async fn turn<S: Future<Output = ()>>(&self, stop: &mut Stop<'_, S>) -> Turn {
+        match self.poll(stop).await {
+            Ok(outcome) => self.after(&outcome),
+            Err(cut_short) => cut_short,
+        }
+    }
+
+    /// Takes one job, if there is one and no stop, and sees it to its end. The
+    /// error is how a stop cut it short.
+    async fn poll<S: Future<Output = ()>>(
+        &self,
+        stop: &mut Stop<'_, S>,
+    ) -> Result<Result<AdmittedConsumeOutcome, QueuePgError>, Turn> {
         self.queue.seen(Event::Polls);
         let claim = self.queue.claim();
         let queue = claim.queue();
         let claimed = tokio::select! {
             biased;
-            () = stop.given() => return Turn::Stopped,
+            () = stop.given() => return Err(Turn::Stopped),
             claimed = Claimed::next(self.pool, claim) => claimed,
         };
         let outcome = match claimed {
@@ -288,13 +365,22 @@ impl<Q: QueueWork> Worker<'_, Q> {
                 let job_id = claimed.job().id.clone();
                 match self.finish(claimed, stop).await {
                     Some(outcome) => outcome,
-                    None => return self.dropped(queue, job_id),
+                    None => return Err(self.dropped(queue, job_id)),
                 }
             }
             Ok(None) => Ok(AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty)),
             Err(error) => Err(error),
         };
-        let turn = match &outcome {
+        if let Err(error) = &outcome {
+            tracing::error!(queue, %error, "error handling {queue} job");
+            self.counts.database_errors.inc();
+        }
+        Ok(outcome)
+    }
+
+    /// What comes after a poll that ended so.
+    fn after(&self, outcome: &Result<AdmittedConsumeOutcome, QueuePgError>) -> Turn {
+        let turn = match outcome {
             Ok(AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty)) => Turn::Pause,
             Ok(AdmittedConsumeOutcome::Abstained { job, .. }) => match self.queue.refused(job) {
                 Refused::Remembered => Turn::GoOn,
@@ -303,13 +389,9 @@ impl<Q: QueueWork> Worker<'_, Q> {
             Ok(AdmittedConsumeOutcome::Settled(_) | AdmittedConsumeOutcome::Split { .. }) => {
                 Turn::GoOn
             }
-            Err(error) => {
-                tracing::error!(queue, %error, "error handling {queue} job");
-                self.counts.database_errors.inc();
-                Turn::Pause
-            }
+            Err(_) => Turn::Pause,
         };
-        self.queue.seen(Event::Polled(&outcome));
+        self.queue.seen(Event::Polled(outcome));
         turn
     }
 
@@ -344,8 +426,8 @@ impl<Q: QueueWork> Worker<'_, Q> {
         Turn::Dropped { job_id }
     }
 
-    /// Waits for the next poll or a stop. A flush that falls due does not move
-    /// the poll, unless it takes longer than the rest of the pause.
+    /// Waits for the next poll or a stop. A flush or a cleanup that falls due does
+    /// not move the poll, unless it takes longer than the rest of the pause.
     async fn pause<S: Future<Output = ()>>(&mut self, stop: &mut Stop<'_, S>) {
         let until = Instant::now()
             + jittered(
@@ -359,13 +441,14 @@ impl<Q: QueueWork> Worker<'_, Q> {
                 biased;
                 () = stop.given() => return,
                 () = tokio::time::sleep_until(until) => return,
-                () = sleep_until_some(self.flush_at) => {
-                    self.flush_if_due().await;
-                    self.queue.seen(Event::Pauses {
-                        until: until.max(Instant::now()),
-                    });
+                () = sleep_until_some(self.flush_at) => self.flush_if_due().await,
+                () = sleep_until_some(self.sweeper.as_ref().map(Sweeper::due)) => {
+                    self.clean_up_if_due(stop).await;
                 }
             }
+            self.queue.seen(Event::Pauses {
+                until: until.max(Instant::now()),
+            });
         }
     }
 
@@ -380,6 +463,26 @@ impl<Q: QueueWork> Worker<'_, Q> {
             self.queue.seen(Event::TimedFlushFailed(&failure));
         }
         self.flush_at = Some(Instant::now() + every);
+    }
+
+    /// Deletes one batch. A connection that never answers holds up the jobs for
+    /// as long as a batch may take, and a stop not at all.
+    async fn clean_up_if_due<S: Future<Output = ()>>(&mut self, stop: &mut Stop<'_, S>) {
+        let Some(sweeper) = &mut self.sweeper else {
+            return;
+        };
+        if Instant::now() < sweeper.due() {
+            return;
+        }
+        self.queue.seen(Event::CleansUp);
+        // PostgreSQL notices a dropped batch only after a while. It has to be over
+        // before the grace is, whoever changes that.
+        let limit = (self.pace.stop_grace / 2).max(SHORTEST_CLEANUP);
+        tokio::select! {
+            biased;
+            () = stop.given() => {}
+            () = sweeper.batch(self.pool, limit) => {}
+        }
     }
 
     async fn flush(&self, when: Flush) -> Result<(), FlushFailure<Q::FlushError>> {
@@ -498,7 +601,7 @@ mod tests {
             .connect_lazy("postgres://postgres@127.0.0.1:1/unreachable")
             .expect("lazy pool");
         let counts = WorkerCounts::register(&Registry::new(), "unreachable").unwrap();
-        let looped = work(&pool, queue, &pace, &counts, stop);
+        let looped = work(&pool, queue, &pace, &counts, None, stop);
         let stopped = tokio::time::timeout(Duration::from_secs(20), looped)
             .await
             .expect("a stop ends the loop");

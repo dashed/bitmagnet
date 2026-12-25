@@ -1,9 +1,8 @@
 //! What the real sole worker committed, transaction by transaction, against
 //! `docs/dev/rust-rewrite/spec/sole_settlement.spock`.
 //!
-//! `SpecTrace` looks at the database after each poll, and leaves out processed rows. Here
-//! every commit is a line, every row of the queue is accounted for, and the last line is
-//! compared with what a new connection reads.
+//! `SpecTrace` looks at the database after each poll. Here every commit is a line, every row of
+//! the queue is accounted for, and the last line is compared with what a new connection reads.
 //!
 //! With `SPOCK_TRACE_DIR` set, `campaigns.py traces` gives the same runs to the `spock` binary.
 
@@ -519,13 +518,14 @@ async fn a_stop_during_a_split_leaves_all_of_it_or_nothing() {
         };
         let (capture, logs) = capture_logs();
         if gives_up {
-            stopped.run_until(stop).await;
+            stopped.run_until(stop).await.unwrap();
             release.await;
         } else {
-            tokio::join!(stopped.run_until(stop), async {
+            let (ended, ()) = tokio::join!(stopped.run_until(stop), async {
                 was_told.await.expect("the stop");
                 release.await;
             });
+            ended.unwrap();
         }
         drop(logs);
         let gave_up = capture.text().contains("abandoning the in-flight");

@@ -1,0 +1,1031 @@
+// How a program starts, runs and ends: its signals, its one clock for a stop, its HTTP server, what
+// it closes at the end, and its metrics server.
+//
+// Code: bitmagnet-program. A step is something that happens to the frame. The frame then does at once
+// all that it has to do, up to the next thing it waits for. So a state is one in which it waits.
+//
+// What the work does until it ends is not in here: see crawler_stages.spock.
+
+// All times are in ticks. How long the start may take:
+const START: Nat;
+// From the reason to stop to the moment when the time to finish is up.
+const FINISH: Nat;
+// From then until the work is dropped as it is. It counts in that time what it cannot finish.
+const COUNT: Nat;
+// From then to the end of the program, whatever is left.
+const LAST: Nat;
+// How long a client may hold up the end once the work is over. It is a part of LAST.
+const HTTP: Nat;
+const HORIZON: Nat;
+const CLOSERS: Nat;
+const SIGNALS: Nat;
+// How often the work asks for a stop by itself.
+const ASKS: Nat;
+// The program does nothing but answer its clients. So they get the time that the work would have.
+const CLIENTS_ARE_THE_WORK: Bool;
+
+type Flaw =
+    | NeverRunsTheWork
+    | MissesASignalDuringTheStart
+    | MissesTheSecondSignal
+    // A signal after a stop that the work began is taken for a second one.
+    | TakesTheFirstSignalForASecond
+    // The clock starts when the work has ended.
+    | ClockStartsLate
+    | OnlyASignalStartsTheClock
+    | StartsTheClockAgain
+    // The clock runs from the start of the program.
+    | TimeIsUpBeforeAStop
+    // The work is dropped at the moment when it is told that its time is up.
+    | LeavesNoTimeToCount
+    | WaitsForTheWork
+    | WaitsForClients
+    | CutsClientsAtOnce
+    | ClosesHttpFirst
+    | ClosesBesideTheWork
+    | ClosesInOrder
+    | StopsMetricsFirst
+    | WaitsForMetrics
+    | SaysCleanWhateverWasDropped
+    | FailsForAClient
+    // Clients that are the work get no more time than others.
+    | HurriesClients
+    // Or a frame says that all went well although it has cut them.
+    | SaysCleanForWorkThatItCut
+    // Or one of them ends all others.
+    | OneRequestEndsAll
+    // A handler that panicked is taken for one that still runs.
+    | ClosesNothingAfterHttpBroke
+
+const FLAWS: Set<Flaw>;
+
+type Time = 0..=HORIZON;
+
+type Closer = 0..CLOSERS;
+
+// The first reason to stop.
+type Reason =
+    | Signal
+    | StartFailed
+    | StartTooLong
+    // The work asks for it, because a part of it has ended.
+    | WorkAsked
+    // The work has ended, and nobody had asked for that.
+    | WorkEnded
+    | HttpEnded
+    | MetricsEnded
+
+type Work =
+// The program starts. It connects to what the work needs.
+    | NotYet
+    // The start was given up.
+    | Never
+    | Runs
+    // It says whether it ended as it should.
+    | Ended { ok: Bool }
+    // The frame has dropped it, but it may be in the middle of something that nobody can interrupt.
+    | Dropped
+    | Gone
+
+type Http =
+// It has its address, and takes no request yet.
+    | Bound
+    | Open
+    // It takes no new request, and one is under way.
+    | Draining { since: Time }
+    | Closed
+    // The frame has dropped the last clients.
+    | Cut
+    // It ended by itself.
+    | Broken
+
+type Closing =
+    | Unknown
+    | Waits
+    | Closes
+    | Done
+    | Left
+
+type Metrics =
+    | Serves
+    | Told
+    | Over
+    | Abandoned
+
+struct State {
+    now: Time,
+    signals: 0..=SIGNALS,
+    asks: 0..=ASKS,
+    work: Work,
+    http: Http,
+    // A client has sent a part of a request.
+    client: Bool,
+    closers: Map<Closer, Closing>,
+    metrics: Metrics,
+    stop: Option<Reason>,
+    // When the clock of the stop began.
+    clock: Option<Time>,
+    // When the work heard that its time is up.
+    up: Option<Time>,
+    // The program has ended, and says whether that was clean.
+    over: Option<Bool>,
+    // The start came to its end, and gave the work to the frame.
+    started: Bool,
+    // The first moment with a reason to stop, whatever the frame made of it.
+    since: Option<Time>,
+    // When a second signal came.
+    hurried: Option<Time>,
+    dropped: Option<Time>,
+}
+
+fn at_least(now: Time, from: Option<Time>, ticks: Nat) -> Bool {
+    match from {
+        Some(t) => now >= t + ticks,
+        None => false,
+    }
+}
+
+impl State {
+    action init() -> State {
+        State {
+            now: 0,
+            signals: 0,
+            asks: 0,
+            work: NotYet,
+            http: Bound,
+            client: false,
+            closers: {c -> Unknown for c: Closer},
+            metrics: Serves,
+            stop: None,
+            clock: None,
+            up: None,
+            over: None,
+            started: false,
+            since: None,
+            hurried: None,
+            dropped: None,
+        }
+    }
+
+    fn work_is_over(self) -> Bool {
+        match self.work {
+            Never => true,
+            Ended { ok } => true,
+            Gone => true,
+            _ => false,
+        }
+    }
+
+    fn http_is_over(self) -> Bool {
+        self.http in {Closed, Cut, Broken}
+    }
+
+    fn closers_are_over(self) -> Bool {
+        all c: Closer {
+            self.closers[c] in {Unknown, Done, Left}
+        }
+    }
+
+    fn waiting_closers(self) -> Set<Closer> {
+        {c for c: Closer if self.closers[c] == Waits}
+    }
+
+    // The end that nothing can put off.
+    fn is_late(self) -> Bool {
+        at_least(self.now, self.up, COUNT + LAST)
+        || at_least(self.now, self.clock, FINISH + COUNT + LAST)
+    }
+
+    // ---- What the frame does
+
+    // There is a reason to stop. The first one counts, and starts the only clock.
+    fn begin(self, reason: Reason) -> State {
+        let is_first = self.stop == None;
+        let waits = ClockStartsLate in FLAWS
+        && self.work == Runs
+        || OnlyASignalStartsTheClock in FLAWS && reason != Signal;
+        let starts = !waits
+        && (
+            is_first || StartsTheClockAgain in FLAWS
+            || OnlyASignalStartsTheClock in FLAWS && self.clock == None
+        );
+        Self {
+            ..self,
+            stop: if is_first { Some(reason) } else { self.stop },
+            clock: if starts { Some(self.now) } else { self.clock },
+            since: if self.since == None { Some(self.now) } else { self.since },
+        }
+    }
+
+    fn react(self) -> State {
+        self.give_up_the_start().end_the_wait().tell_the_time().drop_the_work().stop_http().close().stop_metrics().end()
+    }
+
+    fn give_up_the_start(self) -> State {
+        if self.work != NotYet {
+            self
+        } else if self.stop != None {
+            Self {
+                ..self,
+                work: Never,
+            }
+        } else if self.now >= START {
+            Self {
+                ..self.begin(StartTooLong),
+                work: Never,
+            }
+        } else {
+            self
+        }
+    }
+
+    // The work of a program that only answers clients is to wait for the stop.
+    fn end_the_wait(self) -> State {
+        if CLIENTS_ARE_THE_WORK && self.work == Runs && self.stop != None {
+            Self {
+                ..self,
+                work: Ended { ok: true },
+            }
+        } else {
+            self
+        }
+    }
+
+    // How long a client may hold up the end.
+    fn clients_have_no_time(self, since: Time) -> Bool {
+        if CLIENTS_ARE_THE_WORK { self.up != None } else { self.now >= since + HTTP }
+    }
+
+    fn is_hurried(self) -> Bool {
+        if MissesTheSecondSignal in FLAWS {
+            false
+        } else if TakesTheFirstSignalForASecond in FLAWS && self.stop != Some(Signal) {
+            self.signals >= 1
+        } else {
+            self.signals >= 2
+        }
+    }
+
+    fn tell_the_time(self) -> State {
+        let s = if ClockStartsLate in FLAWS
+        && self.stop != None
+        && self.clock == None
+        && self.work_is_over() {
+            Self {
+                ..self,
+                clock: Some(self.now),
+            }
+        } else {
+            self
+        };
+        let is_up = s.stop != None
+        && (s.is_hurried() || at_least(s.now, s.clock, FINISH))
+        || TimeIsUpBeforeAStop in FLAWS && s.now >= FINISH;
+        if s.up == None && is_up {
+            Self {
+                ..s,
+                up: Some(s.now),
+            }
+        } else {
+            s
+        }
+    }
+
+    fn drop_the_work(self) -> State {
+        let count = if LeavesNoTimeToCount in FLAWS { 0 } else { COUNT };
+        if self.work == Runs && at_least(self.now, self.up, count) && !(WaitsForTheWork in FLAWS) {
+            Self {
+                ..self,
+                work: Dropped,
+                dropped: Some(self.now),
+            }
+        } else {
+            self
+        }
+    }
+
+    // It answers for as long as the work runs. So a check of the program's health sees the stop.
+    fn stop_http(self) -> State {
+        let may = self.stop != None
+        && (self.work_is_over() || self.work == Dropped || ClosesHttpFirst in FLAWS);
+        let http = if !may {
+            self.http
+        } else {
+            match self.http {
+                Bound => Closed,
+                Open => if self.client { Draining { since: self.now } } else { Closed },
+                Draining { since } => if self.client { self.http } else { Closed },
+                _ => self.http,
+            }
+        };
+        let is_cut = match http {
+            Draining { since } => CutsClientsAtOnce in FLAWS
+            || HurriesClients in FLAWS && self.now >= since + HTTP
+            || self.clients_have_no_time(since) && !(WaitsForClients in FLAWS),
+            _ => false,
+        };
+        Self {
+            ..self,
+            http: if is_cut { Cut } else { http },
+            client: if is_cut { false } else { self.client },
+        }
+    }
+
+    // One after the other, and what was opened last first.
+    fn close(self) -> State {
+        let gives_up = ClosesNothingAfterHttpBroke in FLAWS
+        && self.http == Broken
+        && self.work_is_over();
+        if self.stop == None {
+            self
+        } else if self.is_late() || gives_up {
+            Self {
+                ..self,
+                closers:
+                    {
+                        c -> if self.closers[c] in {Waits, Closes} {
+                            Left
+                        } else {
+                            self.closers[c]
+                        } for c: Closer
+                    },
+            }
+        } else if (self.work_is_over() && self.http_is_over() || ClosesBesideTheWork in FLAWS)
+        && self.waiting_closers() != {}
+        && !(
+            exists c: Closer {
+                self.closers[c] == Closes
+            }
+        ) {
+            let next = if ClosesInOrder in FLAWS {
+                self.waiting_closers().min()
+            } else {
+                self.waiting_closers().max()
+            };
+            Self {
+                ..self,
+                closers: self.closers.update(next, Closes),
+            }
+        } else {
+            self
+        }
+    }
+
+    fn stop_metrics(self) -> State {
+        let is_time = self.work_is_over()
+        && self.http_is_over()
+        && self.closers_are_over()
+        || StopsMetricsFirst in FLAWS;
+        if self.metrics == Serves && self.stop != None && is_time {
+            Self {
+                ..self,
+                metrics: Told,
+            }
+        } else {
+            self
+        }
+    }
+
+    fn end(self) -> State {
+        let is_done = self.work_is_over()
+        && self.http_is_over()
+        && self.closers_are_over()
+        && self.metrics == Over;
+        let is_late = self.is_late() && !(WaitsForMetrics in FLAWS && self.metrics != Over);
+        if self.stop == None || !(is_done || is_late) {
+            self
+        } else {
+            Self {
+                ..self,
+                metrics: if self.metrics == Over { Over } else { Abandoned },
+                over: Some(self.verdict()),
+            }
+        }
+    }
+
+    // Nothing was dropped or left, except for a client that would not end its request, if it only asked
+    // how the work is.
+    fn ended_well(self) -> Bool {
+        self.stop == Some(Signal)
+        && self.work in {Never, Ended { ok: true }}
+        && self.http != Broken
+        && !(CLIENTS_ARE_THE_WORK && self.http == Cut)
+        && (
+            all c: Closer {
+                self.closers[c] in {Unknown, Done}
+            }
+        )
+        && self.metrics == Over
+    }
+
+    fn verdict(self) -> Bool {
+        if SaysCleanWhateverWasDropped in FLAWS {
+            self.stop == Some(Signal)
+        } else if SaysCleanForWorkThatItCut in FLAWS && self.http == Cut {
+            true
+        } else {
+            self.ended_well() && !(FailsForAClient in FLAWS && self.http == Cut)
+        }
+    }
+
+    // ---- What happens to it
+
+    action tick(self) -> State {
+        require self.over == None && self.now < HORIZON;
+        Self {
+            ..self,
+            now: self.now + 1,
+        }.react()
+    }
+
+    action signal(self) -> State {
+        require self.over == None && self.signals < SIGNALS;
+        let is_missed = MissesASignalDuringTheStart in FLAWS && self.work == NotYet;
+        let heard = Self {
+            ..self,
+            signals: self.signals + 1,
+            since: if self.since == None { Some(self.now) } else { self.since },
+            hurried: if self.signals == 1 { Some(self.now) } else { self.hurried },
+        };
+        if is_missed { heard } else { heard.begin(Signal).react() }
+    }
+
+    // The start has opened something that must be closed at the end.
+    action open(self) -> State {
+        require self.work == NotYet;
+        let unknown = {c for c: Closer if self.closers[c] == Unknown};
+        require unknown != {};
+        Self {
+            ..self,
+            closers: self.closers.update(unknown.min(), Waits),
+        }
+    }
+
+    action start_works(self) -> State {
+        require self.work == NotYet;
+        Self {
+            ..self,
+            started: true,
+            work: if NeverRunsTheWork in FLAWS { Never } else { Runs },
+            http: Open,
+        }.react()
+    }
+
+    action start_fails(self) -> State {
+        require self.work == NotYet;
+        self.begin(StartFailed).react()
+    }
+
+    // A part of the work has ended, and the rest must follow. The work may say so more than once.
+    action work_asks_for_a_stop(self) -> State {
+        require self.work == Runs && self.asks < ASKS && !CLIENTS_ARE_THE_WORK;
+        Self {
+            ..self,
+            asks: self.asks + 1,
+        }.begin(WorkAsked).react()
+    }
+
+    action work_ends(self, ok: Bool) -> State {
+        require self.work == Runs && !CLIENTS_ARE_THE_WORK;
+        Self {
+            ..self.begin(WorkEnded),
+            work: Ended { ok },
+        }.react()
+    }
+
+    action dropped_work_goes(self) -> State {
+        require self.work == Dropped && self.over == None;
+        Self {
+            ..self,
+            work: Gone,
+        }.react()
+    }
+
+    action client_begins(self) -> State {
+        require self.http == Open && !self.client && self.over == None;
+        Self {
+            ..self,
+            client: true,
+        }
+    }
+
+    action client_ends(self) -> State {
+        require self.client && self.over == None;
+        Self {
+            ..self,
+            client: false,
+        }.react()
+    }
+
+    // A server that only says how the work is should never do that, so it ends the program. Where the
+    // requests are the work, this one gets no answer, and nothing else happens.
+    action a_handler_panics(self) -> State {
+        require self.http == Open && self.over == None;
+        if CLIENTS_ARE_THE_WORK && !(OneRequestEndsAll in FLAWS) {
+            self
+        } else {
+            Self {
+                ..self.begin(HttpEnded),
+                http: Broken,
+                client: false,
+            }.react()
+        }
+    }
+
+    action closer_ends(self) -> State {
+        require self.over == None;
+        let running = {c for c: Closer if self.closers[c] == Closes};
+        require running != {};
+        Self {
+            ..self,
+            closers: self.closers.update(running.min(), Done),
+        }.react()
+    }
+
+    // It was told to, or it ends by itself.
+    action metrics_end(self) -> State {
+        require self.metrics in {Serves, Told} && self.over == None;
+        Self {
+            ..self.begin(MetricsEnded),
+            metrics: Over,
+        }.react()
+    }
+
+    action next(self) -> State {
+        any {
+            self.tick(),
+            self.signal(),
+            self.open(),
+            self.start_works(),
+            self.start_fails(),
+            self.work_asks_for_a_stop(),
+            any ok in {true, false} {
+                self.work_ends(ok)
+            },
+            self.dropped_work_goes(),
+            self.client_begins(),
+            self.client_ends(),
+            self.a_handler_panics(),
+            self.closer_ends(),
+            self.metrics_end(),
+        }
+    }
+
+    // Only the steps to one end, which chance hardly ever finds: a client is cut, and all else is good.
+    action next_cuts_a_client(self) -> State {
+        any {
+            self.start_works(),
+            {
+                require self.stop == None;
+                self.client_begins()
+            },
+            {
+                require self.client && self.stop == None;
+                self.signal()
+            },
+            {
+                require self.stop != None;
+                self.work_ends(true)
+            },
+            {
+                require self.work == Ended { ok: true } && self.http != Cut;
+                self.tick()
+            },
+            {
+                require self.http == Cut;
+                self.metrics_end()
+            },
+        }
+    }
+
+    // ---- Rules
+
+    // A frame that refuses every work would keep all other rules.
+    fn it_runs_the_work(self) -> Bool {
+        self.started && self.since == None ==> self.work == Runs && self.http == Open
+    }
+
+    fn hears_every_reason_to_stop(self) -> Bool {
+        self.since != None ==> self.stop != None
+    }
+
+    fn ends_in_time(self) -> Bool {
+        at_least(self.now, self.since, FINISH + COUNT + LAST) ==> self.over != None
+    }
+
+    fn a_second_signal_ends_it_sooner(self) -> Bool {
+        at_least(self.now, self.hurried, COUNT + LAST) ==> self.over != None
+    }
+
+    fn time_is_up_at_a_second_signal(self) -> Bool {
+        self.hurried != None ==> self.up != None
+    }
+
+    // Not before a stop, and before the end of its time only after a second signal.
+    fn time_is_not_up_early(self) -> Bool {
+        self.up != None
+        ==> self.stop != None && (self.hurried != None || at_least(self.now, self.since, FINISH))
+    }
+
+    // Whatever it does. What it leaves of the time is for clients and closers.
+    fn the_work_is_dropped_in_time(self) -> Bool {
+        at_least(self.now, self.up, COUNT) ==> self.work != Runs
+    }
+
+    fn there_is_time_to_count(self) -> Bool {
+        match self.dropped {
+            None => true,
+            Some(at) => match self.up {
+                None => false,
+                Some(up) => at >= up + COUNT,
+            },
+        }
+    }
+
+    fn the_clock_starts_once(self, next: State) -> Bool {
+        self.clock != None ==> next.clock == self.clock
+    }
+
+    fn http_answers_while_the_work_runs(self) -> Bool {
+        self.work == Runs ==> self.http in {Open, Broken}
+    }
+
+    fn a_client_has_time(self, next: State) -> Bool {
+        next.http == Cut
+        && self.http != Cut
+        ==> match self.http {
+            Draining { since } => next.clients_have_no_time(since),
+            _ => false,
+        }
+    }
+
+    fn one_request_ends_no_other(self) -> Bool {
+        CLIENTS_ARE_THE_WORK ==> self.http != Broken
+    }
+
+    fn a_client_holds_nothing_up_for_long(self) -> Bool {
+        match self.http {
+            Draining { since } => !self.clients_have_no_time(since),
+            _ => true,
+        }
+    }
+
+    // The work may still use what they close.
+    fn nothing_closes_beside_the_work(self) -> Bool {
+        (
+            exists c: Closer {
+                self.closers[c] in {Closes, Done}
+            }
+        )
+        ==> self.work_is_over()
+    }
+
+    fn what_was_opened_last_closes_first(self) -> Bool {
+        all c: Closer,
+        d: Closer {
+            c < d && self.closers[d] in {Waits, Closes} ==> self.closers[c] in {Unknown, Waits}
+        }
+    }
+
+    fn metrics_go_last(self) -> Bool {
+        self.metrics == Told
+        ==> self.work_is_over() && self.http_is_over() && self.closers_are_over()
+    }
+
+    // The end of the time is the only excuse, whatever has gone wrong before.
+    fn nothing_is_left_while_there_is_time(self) -> Bool {
+        self.metrics == Abandoned
+        || (
+            exists c: Closer {
+                self.closers[c] == Left
+            }
+        )
+        ==> at_least(self.now, self.since, FINISH + COUNT + LAST)
+        || at_least(self.now, self.hurried, COUNT + LAST)
+    }
+
+    fn a_clean_report_is_true(self) -> Bool {
+        self.over == Some(true) ==> self.ended_well()
+    }
+
+    fn a_good_end_is_reported_as_clean(self) -> Bool {
+        self.over == Some(false) ==> !self.ended_well()
+    }
+}
+
+model program {
+    const START = 2;
+    const FINISH = 2;
+    const COUNT = 1;
+    const LAST = 2;
+    const HTTP = 1;
+    const HORIZON = 8;
+    const CLOSERS = 2;
+    const SIGNALS = 3;
+    const ASKS = 2;
+    const CLIENTS_ARE_THE_WORK = false;
+    const FLAWS = {};
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::it_runs_the_work,
+        State::hears_every_reason_to_stop,
+        State::ends_in_time,
+        State::a_second_signal_ends_it_sooner,
+        State::time_is_up_at_a_second_signal,
+        State::time_is_not_up_early,
+        State::there_is_time_to_count,
+        State::the_work_is_dropped_in_time,
+        State::http_answers_while_the_work_runs,
+        State::a_client_holds_nothing_up_for_long,
+        State::one_request_ends_no_other,
+        State::nothing_closes_beside_the_work,
+        State::what_was_opened_last_closes_first,
+        State::metrics_go_last,
+        State::nothing_is_left_while_there_is_time,
+        State::a_clean_report_is_true,
+        State::a_good_end_is_reported_as_clean,
+    ];
+    step_properties = [
+        State::the_clock_starts_once,
+        State::a_client_has_time,
+    ];
+    deadlock = false;
+}
+
+// Such as an API.
+model clients_are_the_work {
+    ..program;
+    const ASKS = 0;
+    const CLIENTS_ARE_THE_WORK = true;
+}
+
+// ---- Frames that are wrong, each in one way.
+
+model bug_never_runs_the_work {
+    ..program;
+    const FLAWS = {NeverRunsTheWork};
+    expect = invariant(State::it_runs_the_work);
+}
+
+model bug_misses_a_signal_during_the_start {
+    ..program;
+    const FLAWS = {MissesASignalDuringTheStart};
+    expect = invariant(State::hears_every_reason_to_stop);
+}
+
+model bug_misses_the_second_signal {
+    ..program;
+    const FLAWS = {MissesTheSecondSignal};
+    expect = invariant(State::time_is_up_at_a_second_signal);
+}
+
+model bug_takes_the_first_signal_for_a_second {
+    ..program;
+    const FLAWS = {TakesTheFirstSignalForASecond};
+    expect = invariant(State::time_is_not_up_early);
+}
+
+model bug_clock_starts_late {
+    ..program;
+    const FLAWS = {ClockStartsLate};
+    expect = invariant(State::ends_in_time);
+}
+
+model bug_only_a_signal_starts_the_clock {
+    ..program;
+    const FLAWS = {OnlyASignalStartsTheClock};
+    expect = invariant(State::ends_in_time);
+}
+
+model bug_starts_the_clock_again {
+    ..program;
+    const FLAWS = {StartsTheClockAgain};
+    expect = step_property(State::the_clock_starts_once);
+}
+
+model bug_time_is_up_before_a_stop {
+    ..program;
+    const FLAWS = {TimeIsUpBeforeAStop};
+    expect = invariant(State::time_is_not_up_early);
+}
+
+model bug_leaves_no_time_to_count {
+    ..program;
+    const FLAWS = {LeavesNoTimeToCount};
+    expect = invariant(State::there_is_time_to_count);
+}
+
+model bug_waits_for_the_work {
+    ..program;
+    const FLAWS = {WaitsForTheWork};
+    expect = invariant(State::the_work_is_dropped_in_time);
+}
+
+model bug_waits_for_clients {
+    ..program;
+    const FLAWS = {WaitsForClients};
+    expect = invariant(State::a_client_holds_nothing_up_for_long);
+}
+
+model bug_cuts_clients_at_once {
+    ..program;
+    const FLAWS = {CutsClientsAtOnce};
+    expect = step_property(State::a_client_has_time);
+}
+
+model bug_closes_http_first {
+    ..program;
+    const FLAWS = {ClosesHttpFirst};
+    expect = invariant(State::http_answers_while_the_work_runs);
+}
+
+model bug_closes_beside_the_work {
+    ..program;
+    const FLAWS = {ClosesBesideTheWork};
+    expect = invariant(State::nothing_closes_beside_the_work);
+}
+
+model bug_closes_in_order {
+    ..program;
+    const FLAWS = {ClosesInOrder};
+    expect = invariant(State::what_was_opened_last_closes_first);
+}
+
+model bug_stops_metrics_first {
+    ..program;
+    const FLAWS = {StopsMetricsFirst};
+    expect = invariant(State::metrics_go_last);
+}
+
+model bug_waits_for_metrics {
+    ..program;
+    const SIGNALS = 1;
+    const FLAWS = {WaitsForMetrics};
+    expect = invariant(State::ends_in_time);
+}
+
+model bug_says_clean_whatever_was_dropped {
+    ..program;
+    const FLAWS = {SaysCleanWhateverWasDropped};
+    expect = invariant(State::a_clean_report_is_true);
+}
+
+model bug_fails_for_a_client {
+    ..program;
+    const FLAWS = {FailsForAClient};
+    expect = invariant(State::a_good_end_is_reported_as_clean);
+}
+
+model bug_closes_nothing_after_http_broke {
+    ..program;
+    const FLAWS = {ClosesNothingAfterHttpBroke};
+    expect = invariant(State::nothing_is_left_while_there_is_time);
+}
+
+model bug_hurries_clients_that_are_the_work {
+    ..clients_are_the_work;
+    const FLAWS = {HurriesClients};
+    expect = step_property(State::a_client_has_time);
+}
+
+model bug_waits_for_clients_that_are_the_work {
+    ..clients_are_the_work;
+    const FLAWS = {WaitsForClients};
+    expect = invariant(State::a_client_holds_nothing_up_for_long);
+}
+
+model bug_says_clean_for_work_that_it_cut {
+    ..clients_are_the_work;
+    const FLAWS = {SaysCleanForWorkThatItCut};
+    expect = invariant(State::a_clean_report_is_true);
+}
+
+model bug_one_request_ends_all {
+    ..clients_are_the_work;
+    const FLAWS = {OneRequestEndsAll};
+    expect = invariant(State::one_request_ends_no_other);
+}
+
+// ---- The real frame
+
+model cuts_a_client {
+    ..program;
+    next = State::next_cuts_a_client;
+}
+
+test frame {
+    model = program;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-program-frame.sh";
+    args = [
+        "start=2",
+        "finish=2",
+        "count=1",
+        "last=2",
+        "http=1",
+        "horizon=8",
+        "closers=2",
+        "signals=3",
+        "asks=2"
+    ];
+    seeds = 150;
+    steps = 30;
+    strategy = random;
+    disabled_every = 8;
+}
+
+// It refuses other steps only to keep to its path, and the real frame is right to take them.
+test frame_cuts_a_client {
+    ..frame;
+    model = cuts_a_client;
+    seeds = 1;
+    steps = 10;
+    disabled_every = 0;
+}
+
+// It looks for new states. In 75 runs it never took `dropped_work_goes`. The runs above have to take every
+// step.
+test frame_to_every_corner {
+    ..frame;
+    strategy = coverage;
+    coverage = partial;
+    seeds = 50;
+}
+
+// The work ends as soon as there is a stop, so three steps that are the work's can never be taken.
+test clients_are_the_work_of_the_frame {
+    ..frame;
+    model = clients_are_the_work;
+    args = [
+        "start=2",
+        "finish=2",
+        "count=1",
+        "last=2",
+        "http=1",
+        "horizon=8",
+        "closers=2",
+        "signals=3",
+        "asks=0",
+        "clients-are-the-work=1"
+    ];
+    coverage = partial;
+    seeds = 100;
+}
+
+// Somebody else hears the second signal:
+test bug_frame_misses_the_second_signal {
+    ..frame;
+    args = [
+        "start=2",
+        "finish=2",
+        "count=1",
+        "last=2",
+        "http=1",
+        "horizon=8",
+        "closers=2",
+        "signals=3",
+        "asks=2",
+        "bug=misses-the-second-signal"
+    ];
+    shrink = false;
+    expect = diverges;
+}
+
+// It misses one only after something was opened, so that at least one step is the same before:
+test bug_frame_misses_a_signal_during_the_start {
+    ..frame;
+    args = [
+        "start=2",
+        "finish=2",
+        "count=1",
+        "last=2",
+        "http=1",
+        "horizon=8",
+        "closers=2",
+        "signals=3",
+        "asks=2",
+        "bug=misses-a-signal-during-the-start"
+    ];
+    shrink = false;
+    expect = diverges;
+}
+
+test bug_frame_refuses_everything {
+    ..frame;
+    args = [
+        "start=2",
+        "finish=2",
+        "count=1",
+        "last=2",
+        "http=1",
+        "horizon=8",
+        "closers=2",
+        "signals=3",
+        "asks=2",
+        "bug=refuses-everything"
+    ];
+    shrink = false;
+    expect = refused_enabled;
+}

@@ -2,10 +2,17 @@
 //! and [`Result`] alias, runtime [`Config`], tracing, metrics, and server
 //! bootstrap helpers.
 
+pub mod accept;
+pub mod backoff;
 pub mod config;
 pub mod go;
 pub mod metrics;
+pub mod on_disk;
+pub mod seldom;
 pub mod serve;
+#[cfg(all(test, target_os = "linux"))]
+mod shortage;
+pub mod signals;
 pub mod strcase;
 
 use std::net::SocketAddr;
