@@ -6,7 +6,6 @@
 //! the writer answers that of [`crate::batch_write`].
 
 use std::error::Error;
-use std::future::Future;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;

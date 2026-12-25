@@ -1,6 +1,5 @@
 //! Owned batching and persistence policy for BEP-33 scrape source observations.
 
-use std::future::Future;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;

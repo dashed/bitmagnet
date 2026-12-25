@@ -91,26 +91,29 @@ mod tests {
         assert_eq!(left.is_up().now_or_never(), Some(()));
     }
 
+    /// The feature may be there, and tests may turn it on.
     #[test]
-    fn only_tests_of_this_crate_make_one_from_a_future() {
+    fn no_program_has_what_is_only_for_tests() {
         let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        let mut with_it = Vec::new();
+        let mut found = 0;
         for folder in crates.read_dir().unwrap() {
             let manifest = folder.unwrap().path().join("Cargo.toml");
             let Ok(text) = std::fs::read_to_string(&manifest) else {
                 continue;
             };
-            let mut section = String::new();
+            let mut section = "";
             for line in text.lines().map(str::trim) {
                 if line.starts_with('[') {
-                    line.clone_into(&mut section);
+                    section = line;
                 }
-                if line.contains("bitmagnet-dht-crawler\"") && line.contains("test-support") {
-                    with_it.push((manifest.clone(), section.clone()));
+                if line.contains("test-support") && !line.starts_with('#') {
+                    let is_there = section == "[features]" && line == "test-support = []";
+                    let is_for_tests = section == "[dev-dependencies]";
+                    assert!(is_there || is_for_tests, "{}: {line}", manifest.display());
+                    found += 1;
                 }
             }
         }
-        let own = crates.join("bitmagnet-dht-crawler/Cargo.toml");
-        assert_eq!(with_it, [(own, "[dev-dependencies]".to_owned())]);
+        assert!(found >= 4, "the test looks for the wrong words");
     }
 }
