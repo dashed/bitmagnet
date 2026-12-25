@@ -17,7 +17,6 @@ import (
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol/untrusted"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 )
 
