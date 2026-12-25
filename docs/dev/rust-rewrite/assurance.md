@@ -85,14 +85,14 @@ Addresses, nodes and IDs are read from and written to exactly the bytes that BEP
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-dht/src/compact.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`, `bitmagnet-dht-observe`
 - **Ways around it:** none known
-- **Now:** L5. Proven for every single value, and a string of any other length is an error. In every list that fits in a datagram, each entry is read from its place. Lists as a whole, read or written, are proven for up to 8 entries.
+- **Now:** L5. Proven for every single value, and a string of any other length is an error. In every list that fits in a datagram, each entry is read from its place. Lists of up to 8 entries, of 40 nodes and of 20 IDs are proven as a whole, read or written. For every other length that fits in a datagram, each step of the loop is.
 - **Evidence:** `harness bitmagnet_dht::compact::proofs::*`
-- **Controls:** 15 bugs planted in the Rust code, one at a time, in CI: `kani_controls.py bitmagnet-dht`
-- **Bounds:** Level 5 is not for every list as a whole. That the loops which read and write 8 entries treat more in the same way is not proven. The text of an ID is proven as an array of digits, and not as a `String`. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself).
-- **Missing:** For level 5 of all lists: reading and writing one of any length. A responder writes up to 40 nodes and 20 IDs. One attempt with a loop contract failed: Kani 0.69's contracts don't know `ChunksExact`, their slice iterator hands out values where Rust hands out references, and over a range of numbers there was no verdict after ten minutes.
-- **Architecture:** Done: both kinds of lists are read through one function.
+- **Controls:** 25 bugs planted in the Rust code, one at a time, in CI: `kani_controls.py bitmagnet-dht`
+- **Bounds:** Between 8 and 40 entries, and beyond, a list is proven one step at a time: that right steps make a right list is by hand. The text of an ID is proven as an array of digits, and not as a `String`. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself).
+- **Missing:** Nothing for level 5.
+- **Architecture:** Done: both kinds of lists are read through one function, and each loop takes one step that is a function of its own.
 - **Way to L5:** Kani, for every value.
-- **Done when:** The harnesses run in CI, and a wrong width, a wrong order and a lost entry are each refused.
+- **Done when:** The harnesses run in CI, and a wrong width, a wrong order, a lost entry and a byte too many are each refused, also behind the eighth entry.
 
 ### dht-loop
 
