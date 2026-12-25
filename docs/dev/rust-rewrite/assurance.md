@@ -29,6 +29,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | DHT messages | [The routing tree is exactly the set of IDs that were admitted and not dropped, each with its own value, and its counts are true](#dht-routing-tree) | L1 | L5 | P0 |
 | DHT messages | [After every change, what the map by address names is there, and a hash has at most 50 peers, the ones that were named last](#dht-table) | L1, L2, L3 | L5 | P1 |
 | DHT messages | [Each query ends exactly once: with the answer of the node that was asked, with its error, or with the timeout](#dht-transactions) | L1, L2, L3 | L5 | P1 |
+| DHT messages | [Queries and connections of our own go only to addresses that somebody on the public network can have. Whoever asks us gets a reply, wherever the query came from](#dht-addresses) | L1, L2, L3 | L5 | P1 |
 | DHT crawler | [Each hash gets through the stages, or leaves for a reason that is counted](#crawler-stages) | L1, L2, L3 | L5 | P0 |
 | DHT crawler | [If a budget is set, the places of three stages stay within it, each stage has at least one, and no other split of it is faster for the proportions that the crawler assumes](#stage-places) | L1 | L5 | P2 |
 | DHT crawler | [The books of a stage count each hash and each result once, and what each of its places does](#stage-books) | L1, L2, L3, L4 | L5 | P0 |
@@ -187,6 +188,24 @@ Each query ends exactly once: with the answer of the node that was asked, with i
 - **Way to L5:** Spock for the protocol, driven on the real registry. Kani for the table.
 - **Done when:** An answer from another address, a second answer and an answer after the timeout are each shown to be ignored, and planted bugs for all three are refused.
 - **Depends on:** [#220](https://github.com/dashed/bitmagnet/issues/220), [#38](https://github.com/dashed/bitmagnet/issues/38)
+
+### dht-addresses
+
+Queries and connections of our own go only to addresses that somebody on the public network can have. Whoever asks us gets a reply, wherever the query came from.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-dht/src/outbound.rs`
+- **Programs:** `bitmagnet-dht-crawler-app`, `bitmagnet-dht-observe`
+- **Choke points:** `QueryWayOut::new\(` only in `bitmagnet-dht/src/dht_runtime.rs`; `Reach::Public\.connect\(` only in `bitmagnet-dht-crawler/src/peer_wire_meta_info_requester.rs`
+- **Ways around it:** none known
+- **Now:** L1, L2, L3. There are two ways out, both in one file: the sender for a query comes with the address that has passed, and connections are opened there. A Semguard rule finds whoever goes around them. Unit tests go through both edges of each range that isn't public, and compare the list with a recording of Go's. The planted bugs have not run yet.
+- **Specification:** `docs/dev/rust-rewrite/spec/dht_addresses.spock`
+- **Evidence:** `model dht_addresses::*`, `driver dht_addresses::*`
+- **Refused:** L2: 7 in the same campaigns; L3: 4 in the same campaigns; 2 bugs planted in the code by [`planted/dht-addresses.toml`](spec/planted/dht-addresses.toml), when somebody starts them
+- **Bounds:** 2 nodes and 5 kinds of addresses. In the driver, 12 queries and connections of our own and 4 queries of others in a run, one after another.
+- **Missing:** A proof about the list of ranges, for every address. The rule doesn't see the sockets of the standard library. Go counts the refused addresses, and Rust doesn't yet.
+- **Architecture:** Done: `QueryWayOut` and `Reach::connect`.
+- **Way to L5:** Kani for `Reach::pass`: every address and port gets the answer of a definition that is written another way.
+- **Done when:** The harness runs in CI, and a range that ends one address too early is refused.
 
 ## DHT crawler
 

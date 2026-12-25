@@ -32,7 +32,7 @@ const FIXTURE_BYTES: &[u8] = include_bytes!(concat!(
     "/../../../testdata/parity/dht/metainfo_requester.jsonl"
 ));
 const FIXTURE_SHA256: &str = "266239c65cb9b3c0920ce7922dda82dfb612fb35ad89d578f3af9a300d5a0c8c";
-const FIXTURE_BYTE_LENGTH: usize = 35_519;
+const FIXTURE_BYTE_LENGTH: usize = 35_830;
 
 const IDS: [&str; 7] = [
     "source_contract",
@@ -765,7 +765,7 @@ fn fixture_envelope_source_and_execution_partition_are_exact() {
     assert_eq!(source.advertised_extensions, ["DHT", "LTEP"]);
     assert_eq!(source.source_sha256.len(), 5);
     assert_eq!(source.dependency_sha256.len(), 2);
-    assert_eq!(source.normalized_ast_sha256.len(), 12);
+    assert_eq!(source.normalized_ast_sha256.len(), 11);
     assert_eq!(
         source.source_sha256.keys().collect::<Vec<_>>(),
         [

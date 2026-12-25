@@ -1022,9 +1022,10 @@ request cancels its pending reservation as far as later reservations permit,
 and lazy expiry owns no cleanup task.
 
 The requester accepts only `SocketAddr::V4`; IPv6 is rejected before socket
-construction. It creates `TcpSocket::new_v4`, enables `TCP_NODELAY`, enables
-zero linger with `set_zero_linger`, and only then starts the timed connect. It
-does not resolve DNS. Every wire write uses `write_all`, so partial writes are
+construction. `Reach::Public.connect` in `bitmagnet-dht` opens the connection.
+It refuses an address that isn't public, enables `TCP_NODELAY` and zero linger,
+and only then connects, within the time for that. The requester does not
+resolve DNS. Every wire write uses `write_all`, so partial writes are
 completed and actual I/O failure is typed without reproducing Go's controlled
 short-writer panic.
 
@@ -1052,16 +1053,16 @@ Extension and metadata headers use Bendy with a nesting limit of 64. Canonical
 dictionary ordering, duplicate keys, integer syntax and type, missing fields,
 bounds, and trailing extension-handshake objects fail closed. Unknown values
 are completely consumed and must themselves be valid bounded bencode. After
-exact assembly, `bitmagnet_metainfo::parse_info_bytes` verifies the requested
-identity against the raw dictionary before returning `ParsedInfo`.
+exact assembly, `bitmagnet_metainfo::CheckedInfo` verifies the requested
+identity against the raw dictionary before anything of it is decoded.
 
-The strict test-only consumer pins the seven-row, 35,519-byte LF JSONL oracle
+The strict test-only consumer pins the seven-row, 35,830-byte LF JSONL oracle
 at SHA-256
 `266239c65cb9b3c0920ce7922dda82dfb612fb35ad89d578f3af9a300d5a0c8c`.
 It recursively rejects unknown fields, rejects duplicate structural and map
 keys, requires explicit nullable branch keys, and pins the seven IDs,
 classifications, executions, five source digests, two dependency digests,
-twelve normalized AST digests, dependency lines, wire patterns, and ordered
+eleven normalized AST digests, dependency lines, wire patterns, and ordered
 nonclaims. Runtime replay covers exact handshakes and validation precedence,
 metadata-size and extension-ID bounds, peer-ID-254 outbound requests versus
 local-ID-1 inbound responses, one/16,384/16,385-byte request grouping, the

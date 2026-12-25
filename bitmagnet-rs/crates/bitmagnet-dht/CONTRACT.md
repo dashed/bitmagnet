@@ -920,10 +920,12 @@ runtime client without changing its existing convenience surface:
   `sample_infohashes_with_admission` methods. Each accepts the existing typed
   query arguments followed by an optional Tokio admission deadline and an
   arbitrary `Future<Output = ()>` admission cancellation. The original five
-  methods, their unbounded production admission, and the
-  `DhtRuntimeClientError` alias are unchanged;
+  methods call these without a deadline or a cancellation, and return the same
+  error;
 - controlled calls return the exhaustive
-  `DhtRuntimeControlledQueryError::{Admission, Query}` boundary.
+  `DhtRuntimeControlledQueryError::{Admission, Refused, Query}` boundary.
+  `Refused` means that nothing was sent, because the address isn't public, see
+  `outbound.rs`;
   `Admission` retains the exact typed `DhtRateLimitWaitError`; `Query` retains
   the existing concrete `DhtRuntimeClientError`, including registration,
   encode, weak-transport, remote-envelope, semantic, timeout, and registry-close

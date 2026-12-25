@@ -39,9 +39,12 @@ type server struct {
 	responder        responder.Responder
 	responderTimeout time.Duration
 	idIssuer         IDIssuer
-	responseDropped  *prometheus.CounterVec
-	unreadable       prometheus.Counter
-	logger           *zap.SugaredLogger
+	// pass is asked about each address before a query is sent there. Only a test has another than outbound.Door.
+	// Replies to queries go back to where those came from.
+	pass            func(netip.AddrPort) (netip.AddrPort, error)
+	responseDropped *prometheus.CounterVec
+	unreadable      prometheus.Counter
+	logger          *zap.SugaredLogger
 }
 
 // addrMatches reports whether two addresses refer to the same node. Both sides
@@ -213,6 +216,11 @@ func (s *server) Query(
 	q string,
 	args dht.MsgArgs,
 ) (r dht.RecvMsg, err error) {
+	addr, err = s.pass(addr)
+	if err != nil {
+		return
+	}
+
 	ch := make(chan dht.RecvMsg, 1)
 
 	// Issue the transaction ID and register the pending query atomically, with a

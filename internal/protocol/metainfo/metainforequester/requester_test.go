@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -84,6 +85,7 @@ func requestWithin(
 		timeout: timeout,
 		dialer:  &net.Dialer{},
 		budget:  budget,
+		pass:    func(addr netip.AddrPort) (netip.AddrPort, error) { return addr, nil },
 	}.Request(context.Background(), infoHash, listener.Addr().(*net.TCPAddr).AddrPort())
 
 	_ = listener.Close()

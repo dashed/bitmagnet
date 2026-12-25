@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol/dht"
+	"github.com/bitmagnet-io/bitmagnet/internal/protocol/outbound"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -61,8 +62,10 @@ func readPackets(t *testing.T, packets ...string) []error {
 		queries:          map[string]pendingQuery{},
 		responder:        emptyResponder{},
 		responderTimeout: time.Second,
-		unreadable:       newPrometheusCollector().unreadableTotal,
-		logger:           zap.New(core).Sugar(),
+		// The queries come from this machine. They are answered all the same.
+		pass:       outbound.NewDoor(namespace, subsystem).Pass,
+		unreadable: newPrometheusCollector().unreadableTotal,
+		logger:     zap.New(core).Sugar(),
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
