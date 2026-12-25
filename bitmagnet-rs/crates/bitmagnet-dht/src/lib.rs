@@ -31,6 +31,7 @@ mod krpc;
 mod ktable;
 mod ktable_core;
 mod node_table;
+mod outbound;
 mod query_send;
 mod rate_limit;
 mod receive;
@@ -157,6 +158,7 @@ pub use ktable_core::{
     HASH_TABLE_CAPACITY,
 };
 pub use node_table::{NodeTable, RoutingNode, NODE_TABLE_CAPACITY, NODE_TABLE_CLOSEST_LIMIT};
+pub use outbound::{ConnectError, NotPublic, Reach};
 pub use query_send::{register_and_send_query, QuerySendError};
 pub use rate_limit::{
     DhtInboundRateLimitDenial, DhtInboundRateLimiter, DhtOutboundRateLimiter,
