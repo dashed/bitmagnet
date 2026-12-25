@@ -29,7 +29,7 @@ var updateDHTCrawlerCompositionParity = flag.Bool(
 	"rewrite the Rust DHT crawler composition source fixture",
 )
 
-const crawlerCompositionFixtureSHA256 = "d13e8bb763c4987a5a65a5254110cf272840ada7aeb4438f207d1999e196e415"
+const crawlerCompositionFixtureSHA256 = "68b27b9d73b3f19c56c0dbfe7980b33b5f1ce04ae9a4f45ead02594a8d8d46ab"
 
 const crawlerCompositionFixtureID = "production_construction_and_lifecycle_source_contract"
 
@@ -475,15 +475,15 @@ func crawlerCompositionSourceDigests(t *testing.T) map[string]string {
 func crawlerCompositionPrerequisiteDigests(t *testing.T) map[string]string {
 	t.Helper()
 	want := map[string]string{
-		"testdata/parity/dht/dht_crawler_info_hash_triage.jsonl":  "75cb4e88f58d26f44c58b5f8ce62fd52b10b3714d09616241663a8d686e418e6",
-		"testdata/parity/dht/dht_crawler_get_peers.jsonl":         "353266239805b932abb55dc5cd1c8e6a4abf0b750fe2c00c53862af5002f2d14",
-		"testdata/parity/dht/dht_crawler_scrape.jsonl":            "a17d135e6e32ba265fb075dabc1a5537c8b4b1cdf1e1a90834202ddb69179cdd",
-		"testdata/parity/dht/dht_crawler_request_meta_info.jsonl": "1f076ab16fc1f01e2846e1f390bf406eaf176644a30f01001b1f51ade725e0aa",
-		"testdata/parity/dht/dht_crawler_persist_sources.jsonl":   "456d51e46e46be84619503544d918425134ef50b69fc3f99fbf9dc36e9370cf0",
-		"testdata/parity/dht/dht_crawler_persist_torrents.jsonl":  "f2fa948ef593ba4c5c58f9abccbfb61ea58e1252a417b8f07a061ebee23cf324",
-		"testdata/parity/dht/metainfo_requester.jsonl":            "6c517c2d64b4b91849a94b68f4643df458865179312d57bf1b82fd7492f54bd2",
+		"testdata/parity/dht/dht_crawler_info_hash_triage.jsonl":  "2013b41b7013cd4ed6327ed1a75f89b858eac81e1f3b6c5c32b2a46a83074950",
+		"testdata/parity/dht/dht_crawler_get_peers.jsonl":         "ec1668f0d23d674b508f45ee387efbed59e32c0ae7e4e22ec98ef462f4751fde",
+		"testdata/parity/dht/dht_crawler_scrape.jsonl":            "6bf245b3cd84f2a686f464c12ceaf95a96eb26ab6df87952989f324da681ef7c",
+		"testdata/parity/dht/dht_crawler_request_meta_info.jsonl": "81bfe6c1869f3d048affd17bfd347a2701b2921d65ec15b39b5fd337cbef9a02",
+		"testdata/parity/dht/dht_crawler_persist_sources.jsonl":   "910608dc85de641f568564c8dbb40af134556d0d36296d7f504bc8e3a92cdbde",
+		"testdata/parity/dht/dht_crawler_persist_torrents.jsonl":  "25188b969bb1d476405e0380c9be94abe553e98893849351f78e066594b56726",
+		"testdata/parity/dht/metainfo_requester.jsonl":            "7e90724fae4c01b89ca70cd6f0be8f995cef6215cdff5ffb77785862e1c703a7",
 		"testdata/parity/dht/keyed_limiter.jsonl":                 "53787bb82f1b4c51519a4e412848ead5d9e03a316bc8403a928004f2446bfac8",
-		"testdata/parity/dht/dht_info_hash_block_filter.jsonl":    "9c9fe0ccae23fbfec3602d4701f7472fbf8383687d09b95140401a2a6024e3f2",
+		"testdata/parity/dht/dht_info_hash_block_filter.jsonl":    "4521cfa57b4c5492a872997fe4a522aa8741a2c0c6eccb50852e35e904865695",
 	}
 	for path, expected := range want {
 		contents, err := os.ReadFile(filepath.Join(crawlerCompositionRoot(t), path))

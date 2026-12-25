@@ -1,14 +1,14 @@
-name: Go's pool (trial)
+name: Go's flush (trial)
 on:
   push:
     branches: [try/go-pool]
 permissions:
   contents: read
 jobs:
-  pool:
-    name: the pool keeps places for whoever asks it directly
+  flush:
+    name: a flush without a connection ends
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     services:
       postgres:
         image: postgres:16
@@ -24,30 +24,35 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: "1.23.6"
-      - name: With the repair
-        run: go test -tags integration -count=1 -v ./internal/database/postgres ./internal/blocking
-      - name: Without it, the test has to fail
+      - name: The fixtures
+        run: go test -count=1 ./internal/blocking ./internal/dhtcrawler
+      - name: With the limit
+        if: ${{ !cancelled() }}
+        run: go test -tags integration -count=1 -v ./internal/blocking
+      - name: Without it, the test has to hang
         if: ${{ !cancelled() }}
         run: |
-          sed -i 's/^\(\t*\)db.SetMaxOpenConns(int(p.Config.PoolMaxConns))$/&\n\1db.SetMaxIdleConns(int(p.Config.PoolMaxConns))/' internal/database/postgres/postgres.go
-          git diff --exit-code && exit 1
-          if go test -tags integration -count=1 -v ./internal/database/postgres | tee out; then exit 1; fi
-          grep 'there is no connection left' out
-      - name: Without the time limit, the flush has to hang
-        if: ${{ !cancelled() }}
-        run: |
-          git checkout internal
           sed -i 's/context.WithTimeout(ctx, m.maxFlushTime)/context.WithCancel(ctx)/' internal/blocking/manager.go
           git diff --exit-code && exit 1
           if go test -tags integration -count=1 -timeout 60s -run AFlushWithoutAConnection ./internal/blocking > out 2>&1; then exit 1; fi
           grep -m1 'test timed out' out
-      - name: Vet and lint
-        if: ${{ !cancelled() }}
-        run: |
           git checkout internal
-          go vet ./... && go vet -tags integration ./internal/database/postgres ./internal/blocking
       - uses: golangci/golangci-lint-action@v8
         if: ${{ !cancelled() }}
         with:
           version: v2.1.6
           args: --timeout=10m
+  rust:
+    name: the same fixtures in Rust
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: ./.github/actions/protoc
+      - uses: ./.github/actions/optimised-dependencies
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bitmagnet-rs
+      - working-directory: bitmagnet-rs
+        run: cargo test --locked -p bitmagnet-bloom -p bitmagnet-dht-crawler --lib parity
