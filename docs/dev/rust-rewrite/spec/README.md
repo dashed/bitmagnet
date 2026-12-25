@@ -52,6 +52,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `dht_transactions.spock` | Does each query to another node end once, with that node's answer or error or because its time is up? | Yes, with two known limits. See [below](#the-open-queries-of-the-dht) |
 | `dht_addresses.spock` | Do our own queries and connections go to public addresses only, whatever others name, and does whoever asks us get a reply? | Yes. See [below](#whom-the-dht-programs-send-something-to) |
 | `dht_table.spock` | Is every node and hash that the map by address names there, after every change, and does a hash keep the last 50 peers? | Yes. See [below](#the-table-of-the-dht) |
+| `hash_rest.spock` | Does a hash that wasn't found rest before the next lookup, never too long, and no other hash? | Yes, if the crawler is set so. See [below](#a-hash-that-wasnt-found-rests) |
 | `maintenance_stop.spock` | Does the crawler's maintenance tell a stop from a child that ended by itself, whoever hears the stop first? | Yes. See [below](#the-end-of-the-crawlers-maintenance) |
 | `crawler_stages.spock` | Does each hash get through the stages of the crawler, or leave for a reason that is counted, also at a stop? | Yes, also if the stop takes too long. See [below](#the-stages-of-the-crawler) |
 | `metadata_exchange.spock` | Does the crawler take metadata from a peer only if it is what it asked for, and does it hear every peer that has it? | Yes. The code between the greeting and the comparison is proven for every size, the rest is driven. See [below](#metadata-from-one-peer) |
@@ -204,6 +205,7 @@ in `late_because`. For the broken models in `campaigns.txt`, CI only shows which
 | The memory for what peers send | `internal/protocol/untrusted`, `bitmagnet-dht-crawler` | `dht_memory_budget.spock` | `drive-memory-budget.sh`, `spock_budget_drive_integration_test.go`; `drive-memory-budget-rust.sh`, `bitmagnet-dht-crawler/src/budget/drive.rs` | `campaigns.py drivers` |
 | Whom the DHT programs send something to | `bitmagnet-dht` | `dht_addresses.spock` | `drive-dht-addresses.sh`, `bitmagnet-dht/src/outbound_drive.rs` | `campaigns.py drivers`, and Semguard for the ways around it |
 | The table of the DHT | `bitmagnet-dht` | `dht_table.spock` | `drive-dht-table.sh`, `bitmagnet-dht/src/ktable_core_drive.rs` | `campaigns.py drivers` |
+| Hashes that rest | `bitmagnet-hash-rest`, `bitmagnet-dht` | `hash_rest.spock` | `drive-hash-rest-rust.sh`, `bitmagnet-dht/src/dht_tried_info_hashes_drive.rs` | `campaigns.py models` and `drivers` |
 | The stages of the crawler | `bitmagnet-dht-crawler` | `crawler_stages.spock`, histories in `crawler_stages_histories.rs` | `drive-crawler-stages.sh`, `crawler_stages_drive.rs`, `crawler_stages_histories.rs` | `campaigns.py drivers`, `cargo test -p bitmagnet-dht-crawler --lib histories` |
 | Metadata from one peer | `bitmagnet-metadata-exchange`, `bitmagnet-dht-crawler` | `metadata_exchange.spock`, histories in `peer_wire_meta_info_requester/histories.rs` | `drive-metadata-exchange.sh`, `peer_wire_meta_info_requester/drive.rs` | `campaigns.py drivers`, `cargo test -p bitmagnet-dht-crawler --lib histories` |
 | What whole crawlers find and save | `internal/dhtcrawler`, `bitmagnet-dht-crawler-app` and all that they are made of | worlds of `bitmagnet-crawler-network` | `bitmagnet-dht-crawler-app/tests/whole_crawler/`, which starts both programs | `cargo test --test whole_crawler`, in the job `crawler-network` |
@@ -2153,6 +2155,38 @@ lists to the real core, and compares each result with putting one peer after the
 
 ```sh
 spock test docs/dev/rust-rewrite/spec/dht_table.spock     # needs no database
+```
+
+## A hash that wasn't found rests
+
+Nodes name the same hashes again and again. If a lookup of one fails, the next one at once would hardly do
+better. With `DHT_CRAWLER_REST_FAILED_HASHES` such a hash rests: 1 hour after the first failure, then 2, 4 and
+6 hours, and 6 hours at once if its metadata can't be read. It is off by default. `half` rests only half of the
+hashes, chosen by their last two bits, to compare them with the others.
+
+`hash_rest.spock` is the model of that, with the memory of failures, the filter of hashes that went on lately,
+and the time at which a node is asked again. These hold after every step:
+
+- Only a hash that a lookup has failed for rests, and nobody rests for longer than the longest rest.
+- Only the end of a lookup changes what is remembered. Another sample of a hash that rests doesn't.
+- Each end counts as it should. If a node doesn't answer, that says nothing about the hash.
+- The memory has a fixed size. If it is full, the hash whose rest is over first makes room.
+- As many hashes of a sample go on as may. One that rests takes no place of another.
+
+A hash that keeps turning up is looked up again and again, until it is found. Each `bug_` model breaks one of
+these.
+
+The `test` blocks run the real `DhtTriedInfoHashes`, and the code that goes through a sample, with a clock that
+the driver sets (`bitmagnet-dht/src/dht_tried_info_hashes_drive.rs`). The filter in it forgets after a time and
+not at random, and the memory has two places. How long a hash rests, and what is remembered of it, is also
+[proven](../../../../bitmagnet-proofs/README.md) for the real code. What calls it in the stages of the crawler
+has tests alone.
+
+One thing differs from the model on purpose: the Rust crawler asks a node again soon if any of its hashes goes
+on, also one that failed before. In the model that is the flaw `SoonForTheSame`, and the driven model has it.
+
+```sh
+spock test docs/dev/rust-rewrite/spec/hash_rest.spock     # needs no database
 ```
 
 ## The end of the crawler's maintenance

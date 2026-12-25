@@ -260,6 +260,32 @@ model dht_table::bug_a_peer_too_many_stays                     invariant State::
 model dht_table::bug_a_hash_is_still_known_where_its_peer_was  invariant State::a_hash_known_at_an_address_has_a_peer_there
 model dht_table::bug_an_empty_address_stays                    invariant State::each_known_address_has_a_node_or_a_peer
 
+model hash_rest::rests                           ok
+model hash_rest::full                            ok
+model hash_rest::groups                          ok
+model hash_rest::progress                        ok
+model hash_rest::bug_never_rests                 step_property State::a_sample_is_used
+model hash_rest::bug_filter_renews               property State::who_keeps_coming_is_looked_up_again
+model hash_rest::bug_soon_for_the_same           step_property State::a_node_is_asked_soon_for_new_hashes_only
+model hash_rest::bug_rests_for_ever              invariant State::nobody_rests_longer_than_the_limit
+model hash_rest::bug_never_looks_again           property State::who_keeps_coming_is_looked_up_again
+model hash_rest::bug_skips_renew_the_rest        invariant State::nobody_rests_longer_than_the_limit
+model hash_rest::bug_asking_is_remembered        step_property State::only_the_end_of_a_lookup_is_remembered
+model hash_rest::bug_rests_double_without_limit  invariant State::nobody_rests_longer_than_the_limit
+model hash_rest::bug_failure_in_a_rest_counts    invariant State::nobody_rests_longer_than_the_limit
+model hash_rest::bug_busy_is_a_failure           step_property State::each_end_counts_as_it_should
+model hash_rest::bug_unreadable_is_a_failure     step_property State::each_end_counts_as_it_should
+model hash_rest::bug_silence_is_a_failure        step_property State::each_end_counts_as_it_should
+model hash_rest::bug_full_forgets_the_new        step_property State::each_end_counts_as_it_should
+model hash_rest::bug_full_says_all_rest          invariant State::who_rests_was_tried
+model hash_rest::bug_the_longest_makes_room      step_property State::who_makes_room_ends_first
+model hash_rest::bug_resting_take_a_slot         step_property State::a_sample_is_used
+model hash_rest::bug_refuses_everything          step_property State::a_sample_is_used
+model hash_rest::bug_never_soon                  step_property State::a_node_is_asked_soon_for_new_hashes_only
+model hash_rest::bug_nodes_speak_for_others      invariant State::a_node_speaks_for_itself
+model hash_rest::driven                          ok
+model hash_rest::driven_rust                     ok
+
 model maintenance_stop::maintenance                              ok
 model maintenance_stop::bug_takes_a_closed_queue_for_an_own_end  invariant State::a_stop_from_outside_is_a_good_end
 model maintenance_stop::bug_is_clean_after_every_signal          invariant State::a_good_end_is_true
@@ -911,6 +937,17 @@ driver dht_table::bug_real_dht_table_keeps_a_peer_too_many       works  diverges
 driver dht_table::bug_real_dht_table_has_one_more_place          works  diverges
 driver dht_table::bug_real_dht_table_refuses_everything          works  diverges before its first step
 
+driver hash_rest::rust_crawler                              works  ok in 100 runs
+driver hash_rest::bug_rust_crawler_never_rests              works  diverges
+driver hash_rest::bug_rust_crawler_refuses_everything       works  diverges
+driver hash_rest::bug_rust_crawler_busy_is_a_failure        works  diverges
+driver hash_rest::bug_rust_crawler_unreadable_is_a_failure  works  diverges
+driver hash_rest::bug_rust_crawler_silence_is_a_failure     works  diverges
+driver hash_rest::bug_rust_crawler_skips_renew_the_rest     works  diverges
+driver hash_rest::bug_rust_crawler_filter_renews            works  diverges
+driver hash_rest::bug_rust_crawler_full_forgets_the_new     works  diverges
+driver hash_rest::bug_rust_crawler_soon_for_the_same        works  diverges
+
 driver maintenance_stop::maintenance_stop                                          works  ok in 300 runs
 driver maintenance_stop::maintenance_stop_to_every_corner                          works  ok in 50 runs
 driver maintenance_stop::bug_maintenance_stop_takes_a_closed_queue_for_an_own_end  works  diverges
@@ -1556,6 +1593,12 @@ proof bitmagnet_batch_plan.next_chunk_starts_after_the_last_torrent  Classical.c
 proof bitmagnet_batch_plan.page_becomes_one_plan                     Classical.choice, Quot.sound, propext
 proof bitmagnet_batch_plan.page_is_taken_iff                         Classical.choice, Quot.sound, propext
 proof bitmagnet_batch_plan.the_first_different_byte_decides          Classical.choice, Quot.sound, propext
+
+proof bitmagnet_hash_rest.a_rest_has_a_reason                              Classical.choice, Quot.sound, propext
+proof bitmagnet_hash_rest.no_rest_is_longer_than_six_hours                 Classical.choice, Quot.sound, propext
+proof bitmagnet_hash_rest.the_last_two_bits_decide                         Classical.choice, Quot.sound, propext
+proof bitmagnet_hash_rest.whose_rest_is_over_first_makes_room              Classical.choice, Quot.sound, propext
+proof bitmagnet_hash_rest.with_a_place_for_each_hash_nothing_is_forgotten  Classical.choice, Quot.sound, propext
 
 proof Bitmagnet.Import.every_text_has_one_cut                    Quot.sound, propext
 proof bitmagnet_import_lines.a_line_comes_out_with_its_newline   Classical.choice, Quot.sound, propext
