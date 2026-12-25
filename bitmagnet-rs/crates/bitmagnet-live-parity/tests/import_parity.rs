@@ -107,97 +107,95 @@ fn only_rust_refuses(refusal: &Refusal) -> bool {
     }
 }
 
-/// The value of a field: most often one that fits.
+/// A field with a value that fits, or now and then one that may not.
 fn field(g: &mut Source) -> String {
+    /// For any field.
     const ODD: &[&str] = &[
         "null",
         "true",
-        "\"\"",
+        r#""""#,
         "[1]",
         "{}",
         "1.5",
         "1e3",
-        "\"a\\u0000b\"",
-        "\"\\ud83d\"",
-        "\"\\ud83c\\udfac\"",
-        "\"tt1\"",
-        "{\"a\":{}}",
-        "[{\"a\":[null]}]",
+        r#""a\u0000b""#,
+        r#""\ud83d""#,
+        r#""\ud83c\udfac""#,
+        r#"{"a":{}}"#,
+        r#"[{"a":[null]}]"#,
         "nul",
-        "\"a",
+        r#""a"#,
     ];
-    const FIELDS: &[(&str, &[&str])] = &[
-        ("name", &["\"n\"", "\"\\u00e9\\n\\\"\""]),
-        ("source", &["\"rarbg\"", "\"\""]),
+    /// The name, values that fit, and some that don't.
+    const FIELDS: &[(&str, &[&str], &[&str])] = &[
+        ("name", &[r#""n""#, r#""\u00e9\n\"""#], &[]),
+        ("source", &[r#""rarbg""#, r#""""#], &[]),
         (
             "size",
-            &[
-                "0",
-                "-1",
-                "123",
-                "9223372036854775807",
-                "9223372036854775808",
-                "18446744073709551616",
-            ],
+            &["0", "123", "9223372036854775807"],
+            &["-1", "9223372036854775808", "18446744073709551616"],
         ),
-        ("private", &["true", "false"]),
+        ("private", &["true", "false"], &["1"]),
         (
             "publishedAt",
             &[
-                "\"2020-01-02T03:04:05Z\"",
-                "\"2020-01-02T03:04:05.123456789+01:30\"",
-                "\"0001-01-01T00:00:00Z\"",
-                "\"2020-01-02\"",
-                "\"2020-02-30T03:04:05Z\"",
+                r#""2020-01-02T03:04:05Z""#,
+                r#""2020-01-02T03:04:05.123456789+01:30""#,
+                r#""0001-01-01T00:00:00Z""#,
             ],
+            &[r#""2020-01-02""#, r#""2020-02-30T03:04:05Z""#],
         ),
         (
             "contentType",
-            &[
-                "\"movie\"",
-                "\"TV_show\"",
-                "\"xxx\"",
-                "\"film\"",
-                "\"audiobook\"",
-            ],
+            &[r#""movie""#, r#""TV_show""#, r#""xxx""#, r#""audiobook""#],
+            &[r#""film""#],
         ),
         (
             "contentSource",
-            &["\"imdb\"", "\"tmdb\"", "\"tvdb\"", "\"IMDB\""],
+            &[r#""imdb""#, r#""tmdb""#, r#""tvdb""#],
+            &[r#""IMDB""#],
         ),
-        ("contentId", &["\"tt0123456\"", "\"603\"", "\"a/b\""]),
-        ("title", &["\"A Film\""]),
-        ("releaseYear", &["1999", "0", "-1", "65535", "65536"]),
+        ("contentId", &[r#""tt0123456""#, r#""603""#], &[r#""a/b""#]),
+        ("title", &[r#""A Film""#], &[]),
+        ("releaseYear", &["1999", "0", "65535"], &["-1", "65536"]),
         (
             "episodes",
             &[
-                "{\"1\":{\"2\":{},\"10\":{}},\"3\":{}}",
-                "{\"01\":null,\"2\":{\"3\":null}}",
-                "{\"-1\":{}}",
-                "{\"1\":{\"2\":3}}",
-                "{\"70000\":{}}",
+                r#"{"1":{"2":{},"10":{}},"3":{}}"#,
+                r#"{"01":null,"2":{"3":null}}"#,
             ],
+            &[r#"{"-1":{}}"#, r#"{"1":{"2":3}}"#, r#"{"70000":{}}"#],
         ),
-        ("videoResolution", &["\"V1080p\"", "\"v720P\"", "\"1080p\""]),
-        ("videoSource", &["\"BluRay\"", "\"webdl\""]),
-        ("videoCodec", &["\"x264\"", "\"X265\"", "\"h264\""]),
-        ("video3D", &["\"V3D\"", "\"v3dsbs\"", "\"3D\""]),
-        ("videoModifier", &["\"REMUX\"", "\"remux\""]),
-        ("releaseGroup", &["\"GROUP\""]),
-        ("other", &["12", "{\"infoHash\":1}"]),
+        (
+            "videoResolution",
+            &[r#""V1080p""#, r#""v720P""#],
+            &[r#""1080p""#],
+        ),
+        (
+            "videoSource",
+            &[r#""BluRay""#, r#""webdl""#],
+            &[r#""blu-ray""#],
+        ),
+        ("videoCodec", &[r#""x264""#, r#""X265""#], &[r#""h.264""#]),
+        ("video3D", &[r#""V3D""#, r#""v3dsbs""#], &[r#""3D""#]),
+        (
+            "videoModifier",
+            &[r#""REMUX""#, r#""remux""#],
+            &[r#""remuxed""#],
+        ),
+        ("releaseGroup", &[r#""GROUP""#], &[]),
+        ("other", &["12", r#"{"infoHash":1}"#], &[]),
         (
             "infoHash",
-            &[
-                "\"0x00000000000000000000000000000000000000ff\"",
-                "\"00\"",
-                "null",
-            ],
+            &[r#""0x00000000000000000000000000000000000000ff""#],
+            &[r#""00""#, "null"],
         ),
     ];
-    let (name, values) = *g.pick(FIELDS);
-    let value = match g.int(0..=19) {
-        0..=16 => (*g.pick(values)).to_owned(),
-        _ => (*g.pick(ODD)).to_owned(),
+    let (name, fitting, others) = *g.pick(FIELDS);
+    let value = match g.int(0..=29) {
+        0 => *g.pick(ODD),
+        1 if !others.is_empty() => *g.pick(others),
+        _ => *g.pick(fitting),
     };
     let name = match g.int(0..=9) {
         0 => name.to_ascii_uppercase(),
@@ -207,8 +205,8 @@ fn field(g: &mut Source) -> String {
     format!("\"{name}\":{value}")
 }
 
-/// Fields, a name, and where a byte is changed and to what: most often nowhere.
-type Input = (Vec<String>, Vec<String>, Option<(usize, u8)>);
+/// Fields, a name, whether there is a hint, and where a byte is changed and to what: most often nowhere.
+type Input = (Vec<String>, Vec<String>, bool, Option<(usize, u8)>);
 
 fn input() -> BoxGen<Input> {
     let damage = (gens::int(0..=400usize), gens::int(0..=255u8));
@@ -217,10 +215,11 @@ fn input() -> BoxGen<Input> {
         (1, gens::option(damage).boxed()),
     ]);
     let field = field.with_shrink(|_: &String, _| std::ops::ControlFlow::Continue(()));
-    (gens::vec(field).len(0..=9), release_name(), damage).boxed()
+    let fields = gens::vec(field).len(0..=9);
+    (fields, release_name(), gens::bool(), damage).boxed()
 }
 
-fn line((mut fields, name, damage): Input) -> Vec<u8> {
+fn line((mut fields, name, has_hint, damage): Input) -> Vec<u8> {
     let mut has_episodes = false;
     fields.retain(|field| {
         let is_episodes = field.to_ascii_lowercase().starts_with("\"episodes\"");
@@ -231,6 +230,9 @@ fn line((mut fields, name, damage): Input) -> Vec<u8> {
         format!("\"infoHash\":\"{hash}\""),
         format!("\"name\":{}", json!(name.concat())),
     ];
+    if has_hint {
+        all.push(r#""contentType":"tv_show""#.to_owned());
+    }
     all.append(&mut fields);
     let mut line = format!("{{{}}}", all.join(",")).into_bytes();
     if let Some((at, byte)) = damage {

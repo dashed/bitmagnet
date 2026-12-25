@@ -54,7 +54,7 @@ fn a_whole_line() {
     let episodes = r#"{"1":{"2":{},"10":{}},"3":{}}"#;
     assert_eq!(hint.episodes.as_deref(), Some(episodes));
     assert_eq!(hint.video_resolution, Some(VideoResolution::V1080p));
-    assert_eq!(hint.video_source, Some(VideoSource::BluRay));
+    assert_eq!(hint.video_source, Some(VideoSource::Bluray));
     assert_eq!(hint.video_codec, Some(VideoCodec::X264));
     assert_eq!(hint.video_3d, Some(Video3D::V3D));
     assert_eq!(hint.video_modifier, Some(VideoModifier::Remux));
