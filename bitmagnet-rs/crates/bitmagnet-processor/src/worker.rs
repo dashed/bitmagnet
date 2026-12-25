@@ -116,7 +116,6 @@
 //! ([`ProcessTorrentWorker::liveness`]): each wait arms a deadline from its own
 //! bound, so the check goes stale only when the loop is stuck outside them.
 
-use std::collections::{BTreeSet, VecDeque};
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
