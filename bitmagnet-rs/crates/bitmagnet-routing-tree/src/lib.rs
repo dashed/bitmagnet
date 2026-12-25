@@ -1,4 +1,5 @@
-//! The routing tree of the DHT: a set of IDs, and the rule that says which ID may join it.
+//! The routing tree of the DHT: a set of IDs, the rule that says which ID may join it, and a value
+//! that belongs to each member.
 //!
 //! It has no dependencies, no I/O and no clock, so that it can be translated into Lean and proven.
 //! `bitmagnet-dht` wraps it with its own type for an ID.
@@ -9,6 +10,7 @@
 extern crate alloc;
 
 use alloc::{boxed::Box, vec::Vec};
+use core::mem;
 
 /// 20 bytes, first byte first. Bit 0 is the highest bit of the first byte.
 pub type Id = [u8; 20];
@@ -27,16 +29,18 @@ pub enum RoutingPutResult {
 /// Storage is an empty/leaf/branch trie over `id XOR origin`. Admission is a
 /// separate leading-zero bucket rule, matching the production Go tree rather
 /// than imposing a conventional fixed-capacity trie node.
+///
+/// A value is stored with its ID and nowhere else, so that no second map has to be kept in step.
 #[derive(Debug)]
-pub struct RoutingTree {
+pub struct RoutingTree<V> {
     origin: Id,
     bucket_capacity: usize,
     splitting_enabled: bool,
-    root: TrieNode,
+    root: TrieNode<V>,
     bucket_counts: [usize; ROUTING_ID_BITS],
 }
 
-impl RoutingTree {
+impl<V> RoutingTree<V> {
     #[must_use]
     pub fn new(origin: Id, bucket_capacity: usize, splitting_enabled: bool) -> Self {
         Self {
@@ -58,7 +62,17 @@ impl RoutingTree {
         self.root.contains(xor(id, self.origin), 0)
     }
 
-    pub fn put(&mut self, id: Id) -> RoutingPutResult {
+    #[must_use]
+    pub fn get(&self, id: Id) -> Option<&V> {
+        self.root.get(xor(id, self.origin), 0)
+    }
+
+    pub fn get_mut(&mut self, id: Id) -> Option<&mut V> {
+        self.root.get_mut(xor(id, self.origin), 0)
+    }
+
+    /// A member keeps the value that it has. `get_mut` changes it.
+    pub fn put(&mut self, id: Id, value: V) -> RoutingPutResult {
         if id == self.origin {
             return RoutingPutResult::Rejected;
         }
@@ -76,30 +90,35 @@ impl RoutingTree {
             return RoutingPutResult::Rejected;
         }
 
-        self.root.insert_unique(distance, 0);
+        self.root.insert_unique(distance, Box::new(value), 0);
         self.bucket_counts[bucket] += 1;
         RoutingPutResult::Accepted
     }
 
-    pub fn drop(&mut self, id: Id) -> bool {
+    /// The value of the ID that is no member any more, or nothing if it was none.
+    pub fn drop(&mut self, id: Id) -> Option<V> {
         let distance = xor(id, self.origin);
-        if !self.root.remove(distance, 0) {
-            return false;
+        match self.root.remove(distance, 0) {
+            Some(value) => {
+                let bucket = leading_zeros(distance);
+                self.bucket_counts[bucket] -= 1;
+                Some(*value)
+            }
+            None => None,
         }
-        let bucket = leading_zeros(distance);
-        self.bucket_counts[bucket] -= 1;
-        true
+    }
+
+    /// All members, in the order of their distance to the origin.
+    #[must_use]
+    pub fn all(&self) -> Vec<(Id, &V)> {
+        self.closest(self.origin, usize::MAX)
     }
 
     #[must_use]
-    pub fn closest(&self, id: Id, limit: usize) -> Vec<Id> {
-        let target = xor(id, self.origin);
-        let mut found = self.root.closest_to_subpath(target, 0, limit);
-        let mut index = 0;
-        while index < found.len() {
-            found[index] = xor(found[index], self.origin);
-            index += 1;
-        }
+    pub fn closest(&self, id: Id, limit: usize) -> Vec<(Id, &V)> {
+        let mut found = Vec::new();
+        self.root
+            .closest_to_subpath(xor(id, self.origin), 0, self.origin, limit, &mut found);
         found
     }
 
@@ -126,20 +145,21 @@ impl RoutingTree {
 }
 
 #[derive(Debug)]
-enum TrieNode {
+enum TrieNode<V> {
     Empty,
-    Leaf(Id),
+    /// The value has a box of its own, as each node is as large as the largest kind of node.
+    Leaf(Id, Box<V>),
     Branch {
-        children: [Box<TrieNode>; 2],
+        children: [Box<TrieNode<V>>; 2],
         counts: [usize; 2],
     },
 }
 
-impl TrieNode {
+impl<V> TrieNode<V> {
     fn contains(&self, id: Id, depth: usize) -> bool {
         match self {
             Self::Empty => false,
-            Self::Leaf(existing) => *existing == id,
+            Self::Leaf(existing, _) => *existing == id,
             Self::Branch { children, .. } => {
                 let branch = usize::from(bit(id, depth));
                 children[branch].contains(id, depth + 1)
@@ -147,62 +167,92 @@ impl TrieNode {
         }
     }
 
-    fn insert_unique(&mut self, id: Id, depth: usize) {
+    fn get(&self, id: Id, depth: usize) -> Option<&V> {
         match self {
-            Self::Empty => *self = Self::Leaf(id),
-            Self::Leaf(existing) => {
-                let previous = *existing;
-                debug_assert_ne!(previous, id);
-                *self = Self::Branch {
+            Self::Empty => None,
+            Self::Leaf(existing, value) => {
+                if *existing == id {
+                    Some(value)
+                } else {
+                    None
+                }
+            }
+            Self::Branch { children, .. } => {
+                let branch = usize::from(bit(id, depth));
+                children[branch].get(id, depth + 1)
+            }
+        }
+    }
+
+    fn get_mut(&mut self, id: Id, depth: usize) -> Option<&mut V> {
+        match self {
+            Self::Empty => None,
+            Self::Leaf(existing, value) => {
+                if *existing == id {
+                    Some(value)
+                } else {
+                    None
+                }
+            }
+            Self::Branch { children, .. } => {
+                let branch = usize::from(bit(id, depth));
+                children[branch].get_mut(id, depth + 1)
+            }
+        }
+    }
+
+    fn insert_unique(&mut self, id: Id, value: Box<V>, depth: usize) {
+        match self {
+            Self::Empty => *self = Self::Leaf(id, value),
+            Self::Leaf(..) => {
+                let branch = Self::Branch {
                     children: [Box::new(Self::Empty), Box::new(Self::Empty)],
                     counts: [0, 0],
                 };
-                self.insert_unique(previous, depth);
-                self.insert_unique(id, depth);
+                if let Self::Leaf(existing, its_value) = mem::replace(self, branch) {
+                    self.insert_unique(existing, its_value, depth);
+                }
+                self.insert_unique(id, value, depth);
             }
             Self::Branch { children, counts } => {
                 let branch = usize::from(bit(id, depth));
-                children[branch].insert_unique(id, depth + 1);
+                children[branch].insert_unique(id, value, depth + 1);
                 counts[branch] = children[branch].count();
             }
         }
     }
 
-    fn remove(&mut self, id: Id, depth: usize) -> bool {
+    #[allow(clippy::question_mark)] // `?` is a call of a trait, which would have to be translated.
+    fn remove(&mut self, id: Id, depth: usize) -> Option<Box<V>> {
         match self {
-            Self::Empty => false,
-            Self::Leaf(existing) if *existing == id => {
-                *self = Self::Empty;
-                true
+            Self::Empty => None,
+            Self::Leaf(existing, _) => {
+                if *existing == id {
+                    match mem::replace(self, Self::Empty) {
+                        Self::Leaf(_, value) => Some(value),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
             }
-            Self::Leaf(_) => false,
             Self::Branch { children, counts } => {
                 let branch = usize::from(bit(id, depth));
-                if !children[branch].remove(id, depth + 1) {
-                    return false;
+                let removed = children[branch].remove(id, depth + 1);
+                if removed.is_none() {
+                    return None;
                 }
                 counts[branch] = children[branch].count();
                 let total = counts[0] + counts[1];
                 if total == 0 {
                     *self = Self::Empty;
                 } else if total == 1 {
-                    *self = Self::Leaf(
-                        self.only_id()
-                            .expect("a one-item branch has exactly one leaf"),
-                    );
+                    // The child with one member is a leaf, and takes the place of the branch.
+                    let only = usize::from(counts[0] == 0);
+                    let only = mem::replace(&mut *children[only], Self::Empty);
+                    *self = only;
                 }
-                true
-            }
-        }
-    }
-
-    fn only_id(&self) -> Option<Id> {
-        match self {
-            Self::Empty => None,
-            Self::Leaf(id) => Some(*id),
-            Self::Branch { children, counts } => {
-                debug_assert_eq!(counts[0] + counts[1], 1);
-                children[usize::from(counts[0] == 0)].only_id()
+                removed
             }
         }
     }
@@ -210,7 +260,7 @@ impl TrieNode {
     fn count(&self) -> usize {
         match self {
             Self::Empty => 0,
-            Self::Leaf(_) => 1,
+            Self::Leaf(..) => 1,
             Self::Branch { counts, .. } => counts[0] + counts[1],
         }
     }
@@ -220,7 +270,7 @@ impl TrieNode {
     fn count_closer_than_subpath(&self, path: Id, depth: usize) -> usize {
         match self {
             Self::Empty => 0,
-            Self::Leaf(id) => {
+            Self::Leaf(id, _) => {
                 for index in depth..ROUTING_ID_BITS {
                     if bit(path, index) && !bit(*id, index) {
                         return 0;
@@ -250,44 +300,40 @@ impl TrieNode {
         }
     }
 
-    fn closest_to_subpath(&self, path: Id, depth: usize, limit: usize) -> Vec<Id> {
-        if limit == 0 {
-            return Vec::new();
+    /// Adds members to `found` until it has `limit`, first those on the side of `path`. In the tree is an
+    /// ID's distance to the origin, and in `found` the ID itself.
+    fn closest_to_subpath<'a>(
+        &'a self,
+        path: Id,
+        depth: usize,
+        origin: Id,
+        limit: usize,
+        found: &mut Vec<(Id, &'a V)>,
+    ) {
+        if found.len() >= limit {
+            return;
         }
         match self {
-            Self::Empty => Vec::new(),
-            Self::Leaf(id) => [*id].to_vec(),
+            Self::Empty => {}
+            Self::Leaf(id, value) => found.push((xor(*id, origin), value)),
             Self::Branch { children, .. } => {
-                let branch = if depth == ROUTING_ID_BITS {
-                    0
-                } else {
-                    usize::from(bit(path, depth))
-                };
-                let next_depth = (depth + 1).min(ROUTING_ID_BITS);
-                let mut result = children[branch].closest_to_subpath(path, next_depth, limit);
-                if result.len() < limit {
-                    let more = children[1 - branch].closest_without_path(limit - result.len());
-                    result.extend_from_slice(&more);
-                }
-                result
+                let branch = usize::from(bit(path, depth));
+                children[branch].closest_to_subpath(path, depth + 1, origin, limit, found);
+                children[1 - branch].closest_without_path(origin, limit, found);
             }
         }
     }
 
-    fn closest_without_path(&self, limit: usize) -> Vec<Id> {
-        if limit == 0 {
-            return Vec::new();
+    fn closest_without_path<'a>(&'a self, origin: Id, limit: usize, found: &mut Vec<(Id, &'a V)>) {
+        if found.len() >= limit {
+            return;
         }
         match self {
-            Self::Empty => Vec::new(),
-            Self::Leaf(id) => [*id].to_vec(),
+            Self::Empty => {}
+            Self::Leaf(id, value) => found.push((xor(*id, origin), value)),
             Self::Branch { children, .. } => {
-                let mut result = children[0].closest_without_path(limit);
-                if result.len() < limit {
-                    let more = children[1].closest_without_path(limit - result.len());
-                    result.extend_from_slice(&more);
-                }
-                result
+                children[0].closest_without_path(origin, limit, found);
+                children[1].closest_without_path(origin, limit, found);
             }
         }
     }
@@ -296,7 +342,7 @@ impl TrieNode {
     fn assert_invariants(&self, depth: usize, leaves: &mut Vec<Id>) -> usize {
         match self {
             Self::Empty => 0,
-            Self::Leaf(id) => {
+            Self::Leaf(id, _) => {
                 assert!(depth <= ROUTING_ID_BITS);
                 leaves.push(*id);
                 1
@@ -342,6 +388,16 @@ mod tests {
         std::array::from_fn(|index| u8::from_str_radix(&value[2 * index..][..2], 16).unwrap())
     }
 
+    /// Something else for each ID.
+    fn value_of(id: Id) -> String {
+        format!("{id:?}")
+    }
+
+    fn ids(found: Vec<(Id, &String)>) -> Vec<Id> {
+        assert!(found.iter().all(|(id, value)| value_of(*id) == **value));
+        found.into_iter().map(|(id, _)| id).collect()
+    }
+
     #[test]
     fn leaf_split_predicate_preserves_the_go_asymmetry() {
         let zero = ZERO;
@@ -349,12 +405,24 @@ mod tests {
         let twelve = id("c000000000000000000000000000000000000000");
 
         let mut forward = RoutingTree::new(zero, 1, true);
-        assert_eq!(forward.put(eight), RoutingPutResult::Accepted);
-        assert_eq!(forward.put(twelve), RoutingPutResult::Accepted);
+        assert_eq!(
+            forward.put(eight, value_of(eight)),
+            RoutingPutResult::Accepted
+        );
+        assert_eq!(
+            forward.put(twelve, value_of(twelve)),
+            RoutingPutResult::Accepted
+        );
 
         let mut reverse = RoutingTree::new(zero, 1, true);
-        assert_eq!(reverse.put(twelve), RoutingPutResult::Accepted);
-        assert_eq!(reverse.put(eight), RoutingPutResult::Rejected);
+        assert_eq!(
+            reverse.put(twelve, value_of(twelve)),
+            RoutingPutResult::Accepted
+        );
+        assert_eq!(
+            reverse.put(eight, value_of(eight)),
+            RoutingPutResult::Rejected
+        );
     }
 
     #[test]
@@ -363,18 +431,21 @@ mod tests {
         let near = id("0000000000000000000000000000000000000001");
         let middle = id("4000000000000000000000000000000000000000");
         let far = id("8000000000000000000000000000000000000000");
-        assert_eq!(tree.put(near), RoutingPutResult::Accepted);
+        assert_eq!(tree.put(near, value_of(near)), RoutingPutResult::Accepted);
         tree.assert_invariants();
-        assert_eq!(tree.put(middle), RoutingPutResult::Accepted);
+        assert_eq!(
+            tree.put(middle, value_of(middle)),
+            RoutingPutResult::Accepted
+        );
         tree.assert_invariants();
-        assert_eq!(tree.put(far), RoutingPutResult::Accepted);
+        assert_eq!(tree.put(far, value_of(far)), RoutingPutResult::Accepted);
         tree.assert_invariants();
-        assert!(tree.drop(middle));
+        assert_eq!(tree.drop(middle), Some(value_of(middle)));
         tree.assert_invariants();
-        assert!(tree.drop(far));
+        assert_eq!(tree.drop(far), Some(value_of(far)));
         tree.assert_invariants();
-        assert_eq!(tree.closest(ZERO, 80), vec![near]);
-        assert!(tree.drop(near));
+        assert_eq!(ids(tree.closest(ZERO, 80)), vec![near]);
+        assert_eq!(tree.drop(near), Some(value_of(near)));
         tree.assert_invariants();
         assert_eq!(tree.count(), 0);
     }
@@ -391,17 +462,17 @@ mod tests {
             id("c000000000000000000000000000000000000000"),
         ];
         for candidate in ids {
-            let _ = tree.put(candidate);
+            let _ = tree.put(candidate, value_of(candidate));
             tree.assert_invariants();
-            let _ = tree.put(candidate);
+            let _ = tree.put(candidate, value_of(candidate));
             tree.assert_invariants();
         }
         for candidate in ids.into_iter().rev() {
-            assert!(tree.drop(candidate));
+            assert_eq!(tree.drop(candidate), Some(value_of(candidate)));
             tree.assert_invariants();
-            assert!(!tree.drop(candidate));
+            assert_eq!(tree.drop(candidate), None);
             tree.assert_invariants();
-            let _ = tree.put(candidate);
+            let _ = tree.put(candidate, value_of(candidate));
             tree.assert_invariants();
         }
     }
@@ -418,10 +489,10 @@ mod tests {
         ];
         let mut tree = RoutingTree::new(ZERO, 80, true);
         for value in values.into_iter().rev() {
-            assert_eq!(tree.put(value), RoutingPutResult::Accepted);
+            assert_eq!(tree.put(value, value_of(value)), RoutingPutResult::Accepted);
         }
         assert_eq!(
-            tree.closest(target, usize::MAX),
+            ids(tree.closest(target, usize::MAX)),
             vec![values[4], values[1], values[0], values[2], values[3]]
         );
         tree.assert_invariants();
