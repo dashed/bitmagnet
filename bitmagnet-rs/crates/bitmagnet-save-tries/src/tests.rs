@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use super::*;
 
 const ANSWERS: [Answer; 6] = [
@@ -43,56 +45,57 @@ fn real(items: u64, twice: bool, script: &[Said]) -> Vec<Does> {
 }
 
 /// The same, by the rules as they are written above. It looks at all answers that a part has had, and keeps
-/// nothing else.
+/// nothing else but whether it is a half of something that may be saved.
 fn by_the_rules(items: u64, twice: bool, script: &[Said]) -> Vec<Does> {
     let mut does = vec![];
-    let mut parts = vec![(items, 0)];
+    let mut parts = vec![(items, 0, false)];
     for end in 1..=script.len() {
-        let Some(&(items, start)) = parts.last() else {
+        let Some(&(items, start, was_maybe_saved)) = parts.last() else {
             break;
         };
         let part = &script[start..end];
         let (answer, can_save) = script[end - 1];
-        let maybe_saved = part.iter().any(|said| said.0 == Answer::Unknown);
-        let is_clear = |said: &Said| {
-            matches!(said.0, Answer::Rejected | Answer::TooMuch) && !maybe_saved && items > 1
-                || said.0 == Answer::Rejected && !maybe_saved
-        };
+        let maybe_saved = was_maybe_saved || part.iter().any(|said| said.0 == Answer::Unknown);
+        let is_clear = answer == Answer::Rejected || answer == Answer::TooMuch && items > 1;
+        // A clear answer is the last one of its part.
         let failed = part
             .iter()
-            .filter(|said| said.0 != Answer::Busy && said.1 && !is_clear(said))
+            .filter(|said| said.0 != Answer::Busy && said.1)
             .count();
-        let is_busy = answer == Answer::Busy || !can_save && !is_clear(&(answer, can_save));
-        let what = if answer == Answer::Saved {
-            Err(End::Saved)
-        } else if maybe_saved && !twice {
-            Err(End::Unknown)
-        } else if is_busy {
-            Ok(true)
-        } else if answer == Answer::TooMuch && !maybe_saved && items <= 1 {
-            Err(End::TooSlow)
-        } else if !is_clear(&(answer, can_save)) && failed < 3 {
-            Ok(false)
-        } else if maybe_saved {
-            Err(End::Unknown)
+        let is_too_slow = answer == Answer::TooMuch && can_save;
+        let mut next = vec![];
+        if answer == Answer::Saved || maybe_saved && !twice {
+            let is_saved = answer == Answer::Saved;
+            let end = if is_saved { End::Saved } else { End::Unknown };
+            does.push(Does::Ends { items, end });
+        } else if !is_clear && (answer == Answer::Busy || !can_save) {
+            does.push(Does::Again {
+                items,
+                is_busy: true,
+            });
+            continue;
+        } else if !is_clear && !is_too_slow && failed < 3 {
+            does.push(Does::Again {
+                items,
+                is_busy: false,
+            });
+            continue;
+        } else if items > 1 {
+            let first = items / 2;
+            does.push(Does::Halves { items, first });
+            next = vec![items - first, first];
         } else {
-            Err(End::Rejected)
-        };
-        match what {
-            Ok(is_busy) => does.push(Does::Again { items, is_busy }),
-            Err(End::Rejected) if items > 1 => {
-                let first = items / 2;
-                does.push(Does::Halves { items, first });
-                parts.pop();
-                parts.extend([(items - first, end), (first, end)]);
-            }
-            Err(what) => {
-                does.push(Does::Ends { items, end: what });
-                parts.pop();
-            }
+            let end = match (maybe_saved, is_too_slow) {
+                (true, _) => End::Unknown,
+                (false, true) => End::TooSlow,
+                (false, false) => End::Rejected,
+            };
+            does.push(Does::Ends { items, end });
         }
+        parts.pop();
+        parts.extend(next.into_iter().map(|items| (items, end, maybe_saved)));
         // The next part begins now.
-        if let Some(part) = parts.last_mut().filter(|_| what.is_err()) {
+        if let Some(part) = parts.last_mut() {
             part.1 = end;
         }
     }
@@ -132,7 +135,9 @@ fn every_short_history_goes_by_the_rules() {
 
 /// The most answers that a batch gets, if the database is never busy.
 fn most(items: u64, twice: bool) -> u32 {
-    fn after(step: Step) -> u32 {
+    /// What was found out about a batch in this state.
+    type Seen = HashMap<String, u32>;
+    fn after(step: Step, seen: &mut Seen) -> u32 {
         let next = match step {
             Step::Ask(asking) => asking.answered(true),
             Step::Go(next) => next,
@@ -143,29 +148,39 @@ fn most(items: u64, twice: bool) -> u32 {
                 next: Some(trying), ..
             }
             | Next::Halve { trying, .. }
-            | Next::Again { trying, .. } => tries(&trying),
+            | Next::Again { trying, .. } => tries(&trying, seen),
         }
     }
-    fn tries(trying: &Trying) -> u32 {
+    fn tries(trying: &Trying, seen: &mut Seen) -> u32 {
+        let state = format!(
+            "{:?}, {:?}",
+            trying.current,
+            &trying.open[..trying.are_open]
+        );
+        if let Some(most) = seen.get(&state) {
+            return *most;
+        }
         let again = || Trying {
             current: Current { ..trying.current },
             ..*trying
         };
-        ANSWERS
+        let most = ANSWERS
             .into_iter()
             .filter(|answer| *answer != Answer::Busy)
-            .map(|answer| 1 + after(again().answered(answer)))
+            .map(|answer| 1 + after(again().answered(answer), seen))
             .max()
-            .unwrap()
+            .unwrap();
+        seen.insert(state, most);
+        most
     }
-    tries(&Trying::new(items, twice))
+    tries(&Trying::new(items, twice), &mut Seen::new())
 }
 
 #[test]
 fn the_most_answers_are_reached_and_not_passed() {
     for twice in [false, true] {
         assert_eq!(most(0, twice), TRIES);
-        for items in 1..=3 {
+        for items in 1..=8 {
             assert_eq!(most(items, twice), TRIES * (2 * items as u32 - 1));
         }
     }

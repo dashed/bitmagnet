@@ -10,8 +10,11 @@
 //! - **Nobody knows:** the same part again. After three such answers the part is to blame.
 //!
 //! Before an item is given up that the database has not refused, the database has to save something else.
-//! If it can't, that was the reason, and the item stays. A part that may be saved already is not halved,
-//! and is never said to be not saved.
+//! If it can't, that was the reason, and the item stays.
+//!
+//! **A part that may be saved already is never said to be not saved**, nor is any half of it: they end as
+//! saved, or nobody knows. If it makes a difference whether something is saved twice, such a part ends at
+//! once. If it doesn't, the part is tried again like any other.
 //!
 //! A try is a value. It can be answered once:
 //!
@@ -85,22 +88,24 @@ pub enum End {
     Unknown,
 }
 
+/// Some items that are saved together.
+#[derive(Clone, Copy, Debug)]
+struct Part {
+    items: u64,
+    maybe_saved: MaybeSaved,
+}
+
 /// The part that is tried now.
 #[derive(Debug)]
 struct Current {
-    items: u64,
-    maybe_saved: MaybeSaved,
+    part: Part,
     /// The tries that have failed while the database could save something else.
     failed: u32,
 }
 
 impl Current {
-    fn new(items: u64) -> Self {
-        Self {
-            items,
-            maybe_saved: MaybeSaved::no(),
-            failed: 0,
-        }
+    const fn new(part: Part) -> Self {
+        Self { part, failed: 0 }
     }
 }
 
@@ -109,8 +114,8 @@ impl Current {
 #[must_use]
 pub struct Trying {
     current: Current,
-    /// The sizes of the parts that come after it, the next one last. What follows them is not used.
-    open: [u64; OPEN],
+    /// The parts that come after it, the next one last. What follows them is not used.
+    open: [Part; OPEN],
     are_open: usize,
     may_be_saved_twice: bool,
 }
@@ -150,9 +155,13 @@ impl Trying {
     /// A batch of so many items, before its first try, and whether it makes no difference if it is saved
     /// twice.
     pub fn new(items: u64, may_be_saved_twice: bool) -> Self {
+        let part = |items| Part {
+            items,
+            maybe_saved: MaybeSaved::no(),
+        };
         Self {
-            current: Current::new(items),
-            open: [0; OPEN],
+            current: Current::new(part(items)),
+            open: [part(0); OPEN],
             are_open: 0,
             may_be_saved_twice,
         }
@@ -160,53 +169,26 @@ impl Trying {
 
     /// The items of the current part.
     pub const fn items(&self) -> u64 {
-        self.current.items
+        self.current.part.items
     }
 
     /// Whether the current part may be saved already.
     const fn maybe_saved(&self) -> bool {
-        self.current.maybe_saved.get()
+        self.current.part.maybe_saved.get()
     }
 
     /// How the try of the current part went.
     pub fn answered(mut self, answer: Answer) -> Step {
-        self.current.maybe_saved = self.current.maybe_saved.after(answer);
-        if self.maybe_saved() {
-            self.answered_in_doubt(answer)
-        } else {
-            self.answered_for_sure(answer)
-        }
-    }
-
-    /// This try may have saved the part, or an earlier one.
-    fn answered_in_doubt(self, answer: Answer) -> Step {
+        let part = &mut self.current.part;
+        part.maybe_saved = part.maybe_saved.after(answer);
+        let is_enough = self.maybe_saved() && !self.may_be_saved_twice;
         match answer {
             Answer::Saved => Step::Go(self.ended(End::Saved)),
-            Answer::Busy => {
-                if self.may_be_saved_twice {
-                    Step::Go(self.waits())
-                } else {
-                    Step::Go(self.ended(End::Unknown))
-                }
-            }
-            Answer::Rejected | Answer::TooMuch | Answer::Failed | Answer::Unknown => {
-                if self.may_be_saved_twice {
-                    self.asks(false)
-                } else {
-                    Step::Go(self.ended(End::Unknown))
-                }
-            }
-        }
-    }
-
-    /// If this try has not saved the part, no other one has.
-    fn answered_for_sure(self, answer: Answer) -> Step {
-        match answer {
-            Answer::Saved => Step::Go(self.ended(End::Saved)),
+            _ if is_enough => Step::Go(self.ended(End::Unknown)),
             Answer::Busy => Step::Go(self.waits()),
             Answer::Rejected => Step::Go(self.blamed()),
             Answer::TooMuch => {
-                if self.current.items > 1 {
+                if self.current.part.items > 1 {
                     Step::Go(self.blamed())
                 } else {
                     self.asks(true)
@@ -230,20 +212,36 @@ impl Trying {
         })
     }
 
-    /// Nothing of the current part is saved, and that is its own fault.
+    /// The current part can't be saved, and that is its own fault.
     fn blamed(mut self) -> Next {
-        let items = self.current.items;
+        let Part { items, maybe_saved } = self.current.part;
         if items <= 1 {
-            return self.ended(End::Rejected);
+            return self.given_up(End::Rejected);
         }
         let first = items / 2;
-        self.open[self.are_open] = items - first;
+        self.open[self.are_open] = Part {
+            items: items - first,
+            maybe_saved,
+        };
         self.are_open += 1;
-        self.current = Current::new(first);
+        self.current = Current::new(Part {
+            items: first,
+            maybe_saved,
+        });
         Next::Halve {
             trying: self,
             first,
         }
+    }
+
+    /// It ends like that if no try has saved it.
+    fn given_up(self, end: End) -> Next {
+        let end = if self.maybe_saved() {
+            End::Unknown
+        } else {
+            end
+        };
+        self.ended(end)
     }
 
     fn ended(mut self, end: End) -> Next {
@@ -270,7 +268,7 @@ impl Asking {
             return trying.waits();
         }
         if was_too_much {
-            return trying.ended(End::TooSlow);
+            return trying.given_up(End::TooSlow);
         }
         trying.current.failed += 1;
         if trying.current.failed < TRIES {
@@ -279,10 +277,6 @@ impl Asking {
                 is_busy: false,
             };
         }
-        if trying.maybe_saved() {
-            trying.ended(End::Unknown)
-        } else {
-            trying.blamed()
-        }
+        trying.blamed()
     }
 }
