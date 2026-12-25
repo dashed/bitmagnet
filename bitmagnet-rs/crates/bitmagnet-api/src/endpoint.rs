@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, FromRequest as _, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodFilter, MethodRouter};
@@ -193,12 +193,19 @@ impl Builder {
 }
 
 /// Reads a request, calls its endpoint and writes the answer. No endpoint has another way.
+///
+/// The time limit holds for all of it, as a client can be slow to send its request.
 async fn answer<E: Endpoint>(
     State(server): State<Arc<Server>>,
-    headers: HeaderMap,
-    body: Result<Bytes, BytesRejection>,
+    request: axum::extract::Request,
 ) -> Response {
-    match try_answer::<E>(&server, &headers, body).await {
+    let answer = async {
+        let headers = request.headers().clone();
+        let body = Bytes::from_request(request, &()).await;
+        try_answer::<E>(&server, &headers, body).await
+    };
+    let answer = tokio::time::timeout(server.time_limit, answer).await;
+    match answer.unwrap_or_else(|_| Err(Failure::timed_out())) {
         Ok(json) => {
             let headers = [
                 (header::CONTENT_TYPE, "application/json"),
@@ -224,9 +231,7 @@ async fn try_answer<E: Endpoint>(
         }
     })?;
     let request = E::Request::read(headers, &body)?;
-    let answer = tokio::time::timeout(server.time_limit, E::call(server, request))
-        .await
-        .unwrap_or_else(|_| Err(Failure::timed_out()))?;
+    let answer = E::call(server, request).await?;
     serde_json::to_vec(&answer).map_err(|error| {
         tracing::error!(%error, path = E::PATH, "an answer is not JSON");
         Failure::new(Code::Internal, "The server made a mistake.")

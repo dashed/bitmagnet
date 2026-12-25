@@ -5,7 +5,7 @@ use std::net::{SocketAddr, TcpListener};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use bitmagnet_program::{run, Ended, Program, Work};
+use bitmagnet_program::{run, Ended, Program, StopLimit, Work};
 
 const KIND: &str = "BITMAGNET_TEST_PROGRAM";
 const HTTP: &str = "BITMAGNET_TEST_PROGRAM_HTTP";
@@ -55,7 +55,7 @@ fn program(kind: &str) -> anyhow::Result<Ended> {
         name: "a program",
         http: std::env::var(HTTP)?.parse()?,
         start_within: LIMIT,
-        stop_within: LIMIT,
+        stop: StopLimit::Whole(LIMIT),
     };
     Ok(run(program, async |_| {
         println!("starting");
