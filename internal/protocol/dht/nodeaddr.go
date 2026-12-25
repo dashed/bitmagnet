@@ -8,7 +8,7 @@ import (
 	"net/netip"
 	"strconv"
 
-	"github.com/anacrolix/torrent/bencode"
+	"github.com/bitmagnet-io/bitmagnet/internal/protocol/untrusted"
 )
 
 type NodeAddr struct {
@@ -51,7 +51,7 @@ func (a *NodeAddr) UnmarshalBinary(b []byte) error {
 func (a *NodeAddr) UnmarshalBencode(b []byte) (err error) {
 	var _b []byte
 
-	err = bencode.Unmarshal(b, &_b)
+	err = untrusted.Unmarshal(b, &_b)
 	if err != nil {
 		return
 	}

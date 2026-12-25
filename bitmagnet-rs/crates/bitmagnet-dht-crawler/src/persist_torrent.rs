@@ -11,7 +11,7 @@ use std::fmt;
 use std::time::Duration;
 
 use bitmagnet_dht::{DhtInfoHashTriageRequest, Id20};
-use bitmagnet_metainfo::{InfoFilesError, ParsedInfo};
+use bitmagnet_metainfo::ParsedInfo;
 use bitmagnet_model::{
     file_extension_from_path, serialize_files, BlobFile, FileType, FilesStatus, InfoHash,
     TorrentFileSummary,
@@ -203,7 +203,6 @@ pub(crate) enum DhtTorrentProjectionError {
     PathContainsNul {
         file_index: u64,
     },
-    InvalidFiles(InfoFilesError),
     FileCountOutOfRange(usize),
     FileIndexOutOfRange(usize),
     SummaryFileCountOutOfRange(usize),
@@ -239,7 +238,6 @@ impl fmt::Display for DhtTorrentProjectionError {
                 formatter,
                 "torrent file {file_index} joined path contains a PostgreSQL-incompatible NUL"
             ),
-            Self::InvalidFiles(error) => write!(formatter, "invalid torrent files: {error}"),
             Self::FileCountOutOfRange(count) => {
                 write!(formatter, "torrent file count {count} exceeds PostgreSQL integer range")
             }
@@ -260,14 +258,7 @@ impl fmt::Display for DhtTorrentProjectionError {
     }
 }
 
-impl Error for DhtTorrentProjectionError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::InvalidFiles(error) => Some(error),
-            _ => None,
-        }
-    }
-}
+impl Error for DhtTorrentProjectionError {}
 
 /// Exact planner conservation counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -554,49 +545,42 @@ fn project_request(
     });
     let v2 = parsed.info_hash_v2();
     let info = parsed.info();
-    let name = std::str::from_utf8(info.best_name())
+    let name = std::str::from_utf8(info.name())
         .map_err(|_| DhtTorrentProjectionError::InvalidNameUtf8)?
         .to_owned();
     if name.contains('\0') {
         return Err(DhtTorrentProjectionError::NameContainsNul);
     }
-    let size = u64::try_from(
-        info.total_length()
-            .map_err(DhtTorrentProjectionError::InvalidFiles)?,
-    )
-    .expect("Info::total_length rejects negative lengths");
+    let size = info.total_length();
 
     let mut files_status = FilesStatus::Single;
     let mut files_count = None;
     let mut file_writes = Vec::new();
     let mut blob_files = Vec::new();
     if info.is_dir() {
-        let normalized = info
-            .upverted_files()
-            .map_err(DhtTorrentProjectionError::InvalidFiles)?;
-        let v2_single =
-            v2.is_some() && normalized.len() == 1 && normalized[0].best_path().len() <= 1;
+        // They are not kept in a list, which could need more memory than the info itself.
+        let count = info.files().count();
+        let v2_single = v2.is_some() && count == 1 && info.files().all(|file| file.path.len() <= 1);
         if !v2_single {
-            if normalized.len() > i32::MAX as usize {
-                return Err(DhtTorrentProjectionError::FileCountOutOfRange(
-                    normalized.len(),
-                ));
+            if count > i32::MAX as usize {
+                return Err(DhtTorrentProjectionError::FileCountOutOfRange(count));
             }
-            files_count = Some(normalized.len() as u32);
-            let has_list = keeps_file_list(normalized.len() as u64, config.save_files_threshold);
+            files_count = Some(count as u32);
+            let has_list = keeps_file_list(count as u64, config.save_files_threshold);
             files_status = if has_list {
                 FilesStatus::Multi
             } else {
                 FilesStatus::OverThreshold
             };
-            let listed = if has_list { &normalized[..] } else { &[] };
-            for (index, file) in listed.iter().enumerate() {
+            let listed = if has_list { count } else { 0 };
+            for (index, file) in info.files().take(listed).enumerate() {
                 let index_u64 = u64::try_from(index).expect("usize fits in u64");
                 if index > i32::MAX as usize {
                     return Err(DhtTorrentProjectionError::FileIndexOutOfRange(index));
                 }
-                let mut components = Vec::with_capacity(file.best_path().len());
-                for (component_index, component) in file.best_path().iter().enumerate() {
+                let text: usize = file.path.iter().map(|component| component.len() + 1).sum();
+                let mut path = String::with_capacity(text);
+                for (component_index, component) in file.path.iter().enumerate() {
                     let component_index =
                         u64::try_from(component_index).expect("usize fits in u64");
                     let component = std::str::from_utf8(component).map_err(|_| {
@@ -611,32 +595,28 @@ fn project_request(
                             component_index,
                         });
                     }
-                    components.push(component);
+                    if component_index > 0 {
+                        path.push('/');
+                    }
+                    path.push_str(component);
                 }
-                let path = components.join("/");
                 if path.contains('\0') {
                     return Err(DhtTorrentProjectionError::PathContainsNul {
                         file_index: index_u64,
                     });
                 }
-                let file_size = u64::try_from(file.length()).map_err(|_| {
-                    DhtTorrentProjectionError::InvalidFiles(InfoFilesError::NegativeFileLength {
-                        path: file.best_path().to_vec(),
-                        length: file.length(),
-                    })
-                })?;
                 let index = index as u32;
                 file_writes.push(DhtTorrentFileWrite {
                     info_hash: primary,
                     index,
                     path: path.clone(),
-                    size: file_size,
+                    size: file.length,
                 });
                 blob_files.push(BlobFile {
                     index,
                     extension: file_extension_from_path(&path).unwrap_or_default(),
                     path,
-                    size: file_size,
+                    size: file.length,
                 });
             }
         }
@@ -771,6 +751,10 @@ fn build_classifier_job(hashes: &[Id20]) -> Result<QueueJob, String> {
 }
 
 #[cfg(test)]
+#[path = "persist_torrent_cost.rs"]
+mod cost;
+
+#[cfg(test)]
 mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
     use std::sync::Arc;
@@ -845,7 +829,7 @@ mod tests {
         DhtPersistTorrentRequest {
             info_hash,
             source_node_addr,
-            meta_info: Arc::new(parsed),
+            meta_info: Arc::new(parsed.into()),
         }
     }
 
@@ -1162,7 +1146,11 @@ mod tests {
         DhtPersistTorrentRequest {
             info_hash: Id20::from_slice(&info_hash).unwrap(),
             source_node_addr: source,
-            meta_info: Arc::new(parse_info_bytes(info_hash, &raw).expect("metainfo parses")),
+            meta_info: Arc::new(
+                parse_info_bytes(info_hash, &raw)
+                    .expect("metainfo parses")
+                    .into(),
+            ),
         }
     }
 
@@ -1172,7 +1160,7 @@ mod tests {
         DhtPersistTorrentRequest {
             info_hash: Id20::from_slice(&requested).unwrap(),
             source_node_addr,
-            meta_info: Arc::new(parsed),
+            meta_info: Arc::new(parsed.into()),
         }
     }
 
@@ -1238,11 +1226,7 @@ mod tests {
         assert_eq!(keys.len(), 2);
         assert!(keys.windows(2).all(|pair| pair[0] < pair[1]));
 
-        let pure_v2_files = requests[0].meta_info.info().upverted_files().unwrap();
-        assert_eq!(pure_v2_files.len(), 1);
-        assert_eq!(pure_v2_files[0].pieces_root(), Some([0x11; 32]));
-        // The frozen case proves structural parser/projection behavior, not
-        // content-Merkle correctness for the synthetic payload.
+        assert_eq!(requests[0].meta_info.info().files().count(), 1);
     }
 
     #[test]

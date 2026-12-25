@@ -38,6 +38,7 @@ use tokio::task::JoinHandle;
 
 use super::*;
 use crate::batch_write::{DhtBatchWriteError, DhtBatchWriter};
+use crate::budget::{Budget, DhtHeldInfo, HELD_LIMIT};
 use crate::get_peers::DhtGetPeersWorkerCore;
 use crate::persist_source_route::dht_persist_source_channel_with_capacity;
 use crate::persist_torrent_route::dht_persist_torrent_channel_with_capacity;
@@ -409,9 +410,10 @@ struct Peers {
 
 #[async_trait::async_trait]
 impl DhtMetaInfoRequester for Peers {
-    async fn request(&self, info_hash: Id20, peer: SocketAddr) -> Result<ParsedInfo, AnyError> {
+    async fn request(&self, info_hash: Id20, peer: SocketAddr) -> Result<DhtHeldInfo, AnyError> {
         let index = usize::from(peer.port()) - 1;
-        self.requests.ask((self.items[&info_hash], index)).await
+        let answer = self.requests.ask((self.items[&info_hash], index)).await;
+        answer.map(DhtHeldInfo::from)
     }
 }
 
@@ -746,6 +748,7 @@ impl Crawler {
                 scrape: scrape_stats,
                 persist_torrent: torrent_stats,
                 persist_source: source_stats,
+                budget: Budget::new(HELD_LIMIT),
             },
             over,
             lifecycle,
@@ -1181,6 +1184,7 @@ impl Crawler {
             persist_torrent: self.stats.persist_torrent.snapshot(),
             scrape: self.stats.scrape.snapshot(),
             persist_source: self.stats.persist_source.snapshot(),
+            budget: self.stats.budget.stats(),
             places: self.stats.places(),
         }
     }
