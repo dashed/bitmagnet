@@ -13,7 +13,8 @@ JOBS has the paths that a job does not read. Any other path makes it run, a new 
 
 The proofs are about a few files, so there it is the other way round: they run if one of these has
 changed. That also holds on the main line, where a push is compared with what was there before it.
-The answer only takes runs away. Without an answer, proofs.yml runs all of them.
+The answer only takes runs away. Without an answer, proofs.yml runs all of them. Of campaigns.py,
+which also runs all models and drivers, only the part counts that a proof uses.
 
 What an image is made of stands in its Dockerfile: the packages behind `cargo build -p`, and what
 `COPY` takes from outside of `bitmagnet-rs`. Of the files that all images share, only the part
@@ -23,6 +24,7 @@ the job that builds it. That the lock file fits to all manifests is checked by t
 Each answer also goes into a notice, and verified.py takes no other reason for a skipped job.
 """
 
+import ast
 import json
 import os
 import re
@@ -251,11 +253,73 @@ def jobs_to_run(workflow):
 SPEC = "docs/dev/rust-rewrite/spec"
 PROOFS = ".github/workflows/proofs.yml"
 # This script is not one of these: its controls say whether it decides well, and no proof does.
+CAMPAIGNS = f"{SPEC}/campaigns.py"
 ABOUT_LEAN = ["bitmagnet-proofs/*", "bitmagnet-lean/Theorems.lean", "bitmagnet-lean/Bitmagnet/*",
-              "bitmagnet-lean/lakefile.toml", MANIFEST, f"{SPEC}/campaigns.py", PROOFS]
-ABOUT_KANI = [f"{SPEC}/campaigns.py", PROOFS]
-ABOUT_HARNESSES = [MANIFEST]
-ABOUT_PLANTED_BUGS = [f"{SPEC}/kani_controls.py", f"{SPEC}/controls.py"]
+              "bitmagnet-lean/lakefile.toml", MANIFEST, CAMPAIGNS, f"{CAMPAIGNS} proofs", PROOFS]
+ABOUT_KANI = [CAMPAIGNS, PROOFS]
+ABOUT_HARNESSES = [MANIFEST, f"{CAMPAIGNS} harnesses"]
+PLANTED_BUGS = [f"{SPEC}/kani_controls.py", f"{SPEC}/controls.py"]
+ABOUT_PLANTED_BUGS = [*PLANTED_BUGS, f"{CAMPAIGNS} planted bugs"]
+# What campaigns.py does for other commands. proofs.yml uses none of these.
+OTHER_COMMANDS = {"start", "ignored", "everywhere", "verdict", "no_longer_expected"}
+
+
+def part_for(text, wanted, runs):
+    """What these names of a Python file need of it, by name. `runs`: it is a program, and `wanted` its commands.
+
+    A comment or a docstring is no part of anything. A statement that makes no name belongs to all."""
+    made, todo, found = {}, list(wanted), {"": []}
+    for node in ast.parse(text).body:
+        targets = [name for target in getattr(node, "targets", None) or [getattr(node, "target", None)]
+                   for name in (target.elts if isinstance(target, ast.Tuple) else [target])]
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+            made.setdefault(node.name, []).append(node)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for name in node.names:
+                one = ast.Import([name]) if isinstance(node, ast.Import) else ast.ImportFrom(
+                    node.module, [name], node.level)
+                made.setdefault((name.asname or name.name).partition(".")[0], []).append(one)
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)) and all(isinstance(it, ast.Name) for it in targets):
+            for target in targets:
+                made.setdefault(target.id, []).append(node)
+        elif isinstance(node, ast.If) and ast.unparse(node.test) == "__name__ == '__main__'":
+            if runs:
+                found[""].append(node)
+        elif not (isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)):
+            found[""].append(node)
+
+    def named_in(nodes):
+        return [it.id for node in nodes for it in ast.walk(node) if isinstance(it, ast.Name)]
+
+    todo += named_in(found[""])
+    while todo:
+        name = todo.pop()
+        if name in found or name not in made or runs and name in OTHER_COMMANDS:
+            continue
+        found[name] = made[name]
+        if name == "KINDS":
+            # Of the commands only those that are asked for.
+            table = made[name][0].value
+            found[name] = [ast.Tuple([key, value]) for key, value in zip(table.keys, table.values)
+                           if ast.literal_eval(key) in wanted]
+        todo += named_in(found[name])
+
+    def told(node):
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and ast.get_docstring(node) is not None:
+            node.body = node.body[1:]
+        return ast.dump(node)
+
+    return {name: [told(node) for node in nodes] for name, nodes in found.items()}
+
+
+def parts_of_campaigns(before, after, planted_bugs):
+    """What of campaigns.py has changed for proofs.yml, out of these two texts. `planted_bugs` are those of the scripts
+    that import it."""
+    used = {name for text in planted_bugs for name in re.findall(r"\bcampaigns\.(\w+)", text)}
+    for what, wanted, runs in (("proofs", {"proofs"}, True), ("harnesses", {"harnesses"}, True),
+                               ("planted bugs", used, False)):
+        if part_for(before, wanted, runs) != part_for(after, wanted, runs):
+            yield f"{CAMPAIGNS} {what}"
 
 
 def lean_has_to_run(files, sections):
@@ -336,13 +400,19 @@ def proofs_to_run():
         record(PROOFS)
         return
     files = git("diff", "--name-only", "--no-renames", "-z", base, "HEAD").split("\0")[:-1]
+    how_many = len(files)
+    if CAMPAIGNS in files:
+        # What stands there for models and drivers says nothing about a proof.
+        files.remove(CAMPAIGNS)
+        files += parts_of_campaigns(git("show", f"{base}:{CAMPAIGNS}"), git("show", f"HEAD:{CAMPAIGNS}"),
+                                    [git("show", f"HEAD:{file}") for file in PLANTED_BUGS])
     campaigns = [git("show", f"{commit}:{SPEC}/campaigns.txt") for commit in (base, "HEAD")]
     sections = {name for name in ("proofs", "kani")
                 if section(campaigns[0], name) != section(campaigns[1], name)}
     proven, workspace = with_harness(base) | with_harness("HEAD"), crates()
     runs = kani_runs()
     without = [run for run in runs if not kani_has_to_run(run, files, sections, proven, workspace)]
-    print(f"{len(files)} files have changed, and {len(without)} of {len(runs)} runs of Kani are left out",
+    print(f"{how_many} files have changed, and {len(without)} of {len(runs)} runs of Kani are left out",
           file=sys.stderr)
     left = []
     if not lean_has_to_run(files, sections):
@@ -433,7 +503,10 @@ PROOF_PATHS = [
     ([], ["proofs"], True, []),
     ([], ["kani"], False, ["bitmagnet"]),
     ([PROOFS], [], True, ["bitmagnet"]),
-    ([f"{SPEC}/campaigns.py"], [], True, ["bitmagnet"]),
+    ([CAMPAIGNS], [], True, ["bitmagnet"]),
+    ([f"{CAMPAIGNS} proofs"], [], True, []),
+    ([f"{CAMPAIGNS} harnesses"], [], False, ["harnesses"]),
+    ([f"{CAMPAIGNS} planted bugs"], [], False, ["kani_controls.py"]),
     ([MANIFEST], [], True, ["harnesses"]),
     ([f"{SPEC}/kani_controls.py"], [], False, ["kani_controls.py"]),
     ([f"{SPEC}/controls.py"], [], False, ["kani_controls.py"]),
@@ -447,6 +520,27 @@ PROOF_PATHS = [
     ([f"{CRATES}/bitmagnet-routing-tree/src/lib.rs"], [], True, []),
     (["bitmagnet-proofs/Theorems.lean"], [], True, []),
     (["bitmagnet-lean/README.md"], [], False, []),
+]
+# What is replaced in campaigns.py, and which of its parts for proofs.yml that changes.
+PARTS = [
+    ("def drivers():\n", 'def drivers():\n    print("")\n', []),
+    ("def from_spock_test(", "def from_spock_tests(", []),
+    ("def start(directory):\n", 'def start(directory):\n    print("")\n', []),
+    ("def main():\n", "# A comment.\ndef main():\n", []),
+    ('    """Kani\'s report on', '    """The report on', []),
+    ('    "models": (models, ', '    "others": (models, "other"),\n    "models": (models, ', []),
+    ("import shutil\n", "import shutil\nimport calendar\n", []),
+    ("def from_proofs(text):\n", 'def from_proofs(text):\n    print("")\n', ["proofs"]),
+    ('    "proofs": (proofs, ', '    "proofs": (theorems, ', ["proofs"]),
+    ("def from_kani(text, modules=()):\n", 'def from_kani(text, modules=()):\n    print("")\n', ["harnesses"]),
+    ('"--harness-timeout", "4m"', '"--harness-timeout", "5m"', ["harnesses", "planted bugs"]),
+    ("WORKS, WAITS = ", "WAITS, WORKS = ", ["proofs", "harnesses"]),
+    ("import resource\n", "import other as resource\n", ["harnesses", "planted bugs"]),
+    ('SPEC.parents[3] / "bitmagnet-rs"', 'SPEC.parents[3] / "rust"', ["harnesses", "planted bugs"]),
+    # Both compare what ran with the list.
+    ("def compare(", "def compare(more, ", ["proofs", "harnesses"]),
+    ("def main():\n", 'def main():\n    print("")\n', ["proofs", "harnesses"]),
+    ("def main():\n", 'print("")\n\n\ndef main():\n', ["proofs", "harnesses", "planted bugs"]),
 ]
 # What each language of CodeQL is written in, and every such file has to make it run.
 WRITTEN_IN = {
@@ -508,7 +602,23 @@ def control_proofs():
     if not kani_has_to_run("campaigns.py harnesses bitmagnet-gone", [], [], set(), workspace):
         yield "a crate that is gone starts nothing"
 
+    campaigns = (ROOT / CAMPAIGNS).read_text()
+    planted_bugs = [(ROOT / file).read_text() for file in PLANTED_BUGS]
+    for old, new, expected in PARTS:
+        if campaigns.count(old) != 1:
+            yield f"campaigns.py has not one {old!r}"
+        found = list(parts_of_campaigns(campaigns, campaigns.replace(old, new), planted_bugs))
+        if found != [f"{CAMPAIGNS} {part}" for part in expected]:
+            yield f"campaigns.py with {new!r}: expected {expected}, found {found}"
+
+    # Only `campaigns.name` shows what they need of it.
+    for file, text in zip(PLANTED_BUGS, planted_bugs):
+        if re.findall(r"(?m)^.*\bimport\b.*\bcampaigns\b.*$|^.*\bcampaigns import\b.*$", text) != ["import campaigns"]:
+            yield f"{file} imports campaigns.py in another way"
+
     text = (ROOT / PROOFS).read_text()
+    if called := OTHER_COMMANDS & set(re.findall(r"campaigns\.py (\w+)", text)):
+        yield f"proofs.yml calls {called}, and a change of that starts nothing"
     # An output is empty if the first job has failed, and a job that needs that one then only runs with
     # `!cancelled()`.
     for asks in ("if: ${{ !cancelled() && needs.changes.outputs.lean != 'unchanged' }}\n",
@@ -561,7 +671,7 @@ def controls():
         if found != expected:
             wrong += 1
             print(f"{file} {change or ''}: expected {expected}, found {found}")
-    print(f"{len(CONTROLS) + len(PATHS) + len(PROOF_PATHS) + len(STARTS_RUST)} controls, {wrong} wrong")
+    print(f"{len(CONTROLS) + len(PATHS) + len(PROOF_PATHS) + len(PARTS) + len(STARTS_RUST)} controls, {wrong} wrong")
     return wrong
 
 
