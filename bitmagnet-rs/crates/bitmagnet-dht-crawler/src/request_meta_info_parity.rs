@@ -1103,10 +1103,13 @@ fn assert_normal_conservation(stats: DhtRequestMetaInfoWorkerStats) {
         stats.request_attempts_failed
             + stats.request_attempts_succeeded
             + stats.peer_occurrences_skipped
+            + stats.peer_occurrences_busy
     );
     assert_eq!(
         stats.request_attempts_started,
-        stats.request_attempts_failed + stats.request_attempts_succeeded
+        stats.request_attempts_failed
+            + stats.request_attempts_succeeded
+            + stats.request_attempts_busy
     );
     assert_eq!(
         stats.request_attempts_succeeded,
@@ -1331,6 +1334,10 @@ impl RequestMetaInfoAttemptObserver for AttemptObserver {
 
     fn request_failed(&mut self) {
         self.failed += 1;
+    }
+
+    fn request_busy(&mut self, _is_over: bool) {
+        unreachable!("nobody is busy");
     }
 
     fn request_succeeded(&mut self) {
