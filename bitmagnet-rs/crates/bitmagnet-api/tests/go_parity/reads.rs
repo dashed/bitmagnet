@@ -16,7 +16,7 @@ use bitmagnet_campaign::{assert_seen, run, Refusal, Seen};
 use serde_json::{json, Map, Value};
 
 use crate::library::{hash, library, page, suggest, Library, Page, Suggest};
-use crate::{differences, Differences, Sides};
+use crate::{differences, reached, Differences, Sides};
 
 /// What the React app selects, and the `id`.
 const DETAIL: &str = "query($input: TorrentContentSearchQueryInput!) {
@@ -467,7 +467,7 @@ fn both_know_the_same_about_a_torrent() {
             .block_on(asked.compare())
             .expect("both servers answer");
         let found = asked.found.into_iter();
-        Refusal::of(found.map(|(part, both)| Refusal::new(part, both)))?;
+        Refusal::of(found.map(|(part, both)| Refusal::new(format!("{part}:"), both)))?;
         Ok(asked.seen)
     });
     assert_seen(&report, AT_LEAST.iter().copied());

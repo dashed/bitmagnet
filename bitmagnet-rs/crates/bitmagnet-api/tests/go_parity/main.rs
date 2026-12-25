@@ -11,7 +11,8 @@
 //! A difference doesn't end the test. It goes on with the other parts of the answers, and gives for
 //! each part that differs the shortest search that shows it.
 //!
-//! `reads` does the same for what is known about one torrent, its files and the tags.
+//! `reads` does the same for what is known about one torrent, its files and the tags, and `jobs` for
+//! the jobs of the queues.
 //!
 //! The web app's tests get their answers from here as well, see [`recorded`].
 //!
@@ -26,6 +27,8 @@
 #[path = "../../../bitmagnet-common/tests/support/address.rs"]
 mod address;
 mod database;
+mod health;
+mod jobs;
 mod library;
 mod lists;
 mod reads;
