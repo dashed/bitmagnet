@@ -851,6 +851,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum",
+ "bitmagnet-blocking",
  "bitmagnet-common",
  "bitmagnet-db",
  "bitmagnet-fts",
@@ -858,6 +859,7 @@ dependencies = [
  "bitmagnet-program",
  "bitmagnet-queue",
  "bitmagnet-service",
+ "chrono",
  "clap",
  "ephyra",
  "futures",
@@ -885,6 +887,7 @@ dependencies = [
  "bitmagnet-bloom",
  "bitmagnet-db",
  "bitmagnet-model",
+ "chrono",
  "ephyra",
  "futures",
  "reqwest",
@@ -1159,6 +1162,7 @@ dependencies = [
  "async-graphql-parser",
  "async-trait",
  "axum",
+ "bitmagnet-api",
  "bitmagnet-blocking",
  "bitmagnet-classifier",
  "bitmagnet-common",
@@ -1181,6 +1185,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tonic",
+ "tower",
  "tracing",
 ]
 
@@ -1255,6 +1260,7 @@ name = "bitmagnet-metainfo"
 version = "0.1.0"
 dependencies = [
  "bendy",
+ "ephyra",
  "sha1 0.10.7",
  "sha2 0.10.9",
  "thiserror 2.0.18",
@@ -1492,6 +1498,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "bitmagnet-blocking",
  "bitmagnet-classifier",
  "bitmagnet-common",
  "bitmagnet-db",

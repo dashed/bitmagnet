@@ -14,7 +14,10 @@
 mod app_config;
 mod batch_write;
 mod blocked_torrents;
+mod budget;
 mod chunks;
+#[cfg(test)]
+mod counted_memory;
 mod course;
 mod downstream_composition;
 mod get_peers;
@@ -68,6 +71,7 @@ pub use app_config::{
     DhtCrawlerObserveOnlyAppConfig,
 };
 pub use blocked_torrents::PgBlockedTorrents;
+pub use budget::{DhtBudgetStats, DhtHeldInfo};
 pub use course::DhtCrawlerPipelineLifecycle;
 pub use info_hash_triage::{
     DhtInfoHashBlockFilter, DhtInfoHashTriageClock, DhtInfoHashTriageConfig,

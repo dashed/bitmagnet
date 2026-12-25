@@ -13,6 +13,7 @@ import (
 	"github.com/anacrolix/missinggo/v2/slices"
 	"github.com/anacrolix/torrent/bencode"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol"
+	"github.com/bitmagnet-io/bitmagnet/internal/protocol/untrusted"
 )
 
 type NodeInfo struct {
@@ -95,7 +96,7 @@ func (ni *CompactIPv4NodeInfo) UnmarshalBencode(b []byte) error {
 func unmarshalBencodedBinary(u encoding.BinaryUnmarshaler, b []byte) (err error) {
 	var ub string
 
-	err = bencode.Unmarshal(b, &ub)
+	err = untrusted.Unmarshal(b, &ub)
 	if err != nil {
 		return
 	}
