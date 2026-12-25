@@ -99,7 +99,9 @@ mod held {
             };
             // Not every worker may call the function for it.
             if !children.is_empty() {
-                ensure_jobs_beside_claim(&mut self.claim, children, id).await?;
+                ensure_jobs_beside_claim(children, id)?
+                    .execute(&mut *self.claim)
+                    .await?;
             }
             statement.execute(&mut *self.claim).await?;
             Ok(self.claim.commit().await?)

@@ -67,15 +67,14 @@ name = "the locks are gone before anything is written"
 file = "crates/bitmagnet-blocking/src/versions.rs"
 edits = [
   { old = """
-        let deletes = hold_unchanged(&mut transaction, delete, Hold::Delete)
-            .await
-            .map_err(BlockError::Hold)?;
+            let deletes = hold_unchanged(&mut transaction, delete, Hold::Delete)
+                .await
+                .map_err(BlockError::Hold)?;
 """, new = """
-        let deletes = hold_unchanged(&mut transaction, delete, Hold::Delete)
-            .await
-            .map_err(BlockError::Hold)?;
-        transaction.commit().await.map_err(BlockError::Commit)?;
-        let transaction = pool.begin_with(BEGIN_SQL).await.map_err(BlockError::Begin)?;
+            let deletes = hold_unchanged(&mut transaction, delete, Hold::Delete)
+                .await
+                .map_err(BlockError::Hold)?;
+            sqlx::raw_sql("COMMIT; BEGIN").execute(&mut *transaction).await.map_err(BlockError::Hold)?;
 """ },
 ]
 caught_by = [
@@ -122,14 +121,18 @@ edits = [
   { old = """
             // Not every worker may call the function for it.
             if !children.is_empty() {
-                ensure_jobs_beside_claim(&mut self.claim, children, id).await?;
+                ensure_jobs_beside_claim(children, id)?
+                    .execute(&mut *self.claim)
+                    .await?;
             }
             statement.execute(&mut *self.claim).await?;
 """, new = """
             statement.execute(&mut *self.claim).await?;
             sqlx::raw_sql("COMMIT; BEGIN").execute(&mut *self.claim).await?;
             if !children.is_empty() {
-                ensure_jobs_beside_claim(&mut self.claim, children, id).await?;
+                ensure_jobs_beside_claim(children, id)?
+                    .execute(&mut *self.claim)
+                    .await?;
             }
 """ },
 ]
@@ -141,7 +144,11 @@ caught_by = [
 name = "an identical job that runs takes the place of the new one"
 file = "crates/bitmagnet-queue/src/claim.rs"
 edits = [
-  { old = "                ensure_jobs_beside_claim(&mut self.claim, children, id).await?;\n", new = """
+  { old = """
+                ensure_jobs_beside_claim(children, id)?
+                    .execute(&mut *self.claim)
+                    .await?;
+""", new = """
                 for child in children {
                     crate::insert_job_idempotent_with_executor(&mut *self.claim, child).await?;
                 }
@@ -250,16 +257,16 @@ name = "one torrent that has changed keeps the others of its job from being save
 file = "crates/bitmagnet-blocking/src/versions.rs"
 edits = [
   { old = """
-        let saves = hold_unchanged(&mut transaction, save, Hold::Save)
-            .await
-            .map_err(BlockError::Hold)?;
+            let saves = hold_unchanged(&mut transaction, save, Hold::Save)
+                .await
+                .map_err(BlockError::Hold)?;
 """, new = """
-        let mut saves = hold_unchanged(&mut transaction, save, Hold::Save)
-            .await
-            .map_err(BlockError::Hold)?;
-        if !saves.changed.is_empty() {
-            saves.changed.append(&mut saves.unchanged);
-        }
+            let mut saves = hold_unchanged(&mut transaction, save, Hold::Save)
+                .await
+                .map_err(BlockError::Hold)?;
+            if !saves.changed.is_empty() {
+                saves.changed.append(&mut saves.unchanged);
+            }
 """ },
 ]
 caught_by = [
@@ -271,14 +278,14 @@ name = "every torrent to save counts as changed, each time"
 file = "crates/bitmagnet-blocking/src/versions.rs"
 edits = [
   { old = """
-        let saves = hold_unchanged(&mut transaction, save, Hold::Save)
-            .await
-            .map_err(BlockError::Hold)?;
+            let saves = hold_unchanged(&mut transaction, save, Hold::Save)
+                .await
+                .map_err(BlockError::Hold)?;
 """, new = """
-        let mut saves = hold_unchanged(&mut transaction, save, Hold::Save)
-            .await
-            .map_err(BlockError::Hold)?;
-        saves.changed.append(&mut saves.unchanged);
+            let mut saves = hold_unchanged(&mut transaction, save, Hold::Save)
+                .await
+                .map_err(BlockError::Hold)?;
+            saves.changed.append(&mut saves.unchanged);
 """ },
 ]
 caught_by = [
