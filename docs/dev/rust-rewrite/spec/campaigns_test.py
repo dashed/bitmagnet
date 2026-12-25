@@ -971,6 +971,16 @@ esac
         self.assertEqual((ended, [row["caught"] for row in rows]), (0, [True, True]))
         self.assertIn("Each of the 2 was refused, for the reason that was predicted.", printed)
 
+    def test_each_test_of_a_bug_has_to_fail(self):
+        ended, _, rows, *_ = self.plant(also="""
+[[bugs]]
+name = "both"
+file = "crates/one/src/lib.rs"
+edits = [{ old = "fine", new = "two" }]
+caught_by = [{ program = "p", test = "a::b", message = "it is 2" }, { program = "p", test = "a::b", message = "it is 3" }]
+""")
+        self.assertEqual((ended, [row["caught"] for row in rows]), (1, [True, False]))
+
     def test_nothing_is_planted_if_the_test_fails_without_a_bug(self):
         for code, why in (("fine but three", "it fails: it is 3"), ("fine but broken", "it does not build"),
                           ("fine but nameless", "no test has that name")):

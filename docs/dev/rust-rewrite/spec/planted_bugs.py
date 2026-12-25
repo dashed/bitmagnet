@@ -228,7 +228,7 @@ def run(name, part="1/1", file=None):
                 rows.append(row)
                 print(f"{'caught' if row['caught'] else 'NOT AS PREDICTED'}: {bug.name}\n  {catch.test}: "
                       f"{row['said']}", flush=True)
-        return all(row["caught"] for row in rows[before:])
+        return [row["caught"] for row in rows[before:]] == [True] * len(bug.caught_by)
 
     with copies(1) as made:
         without_a_bug(made[0])
