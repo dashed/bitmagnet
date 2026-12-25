@@ -1,6 +1,6 @@
 name: Crawler network (trial)
 
-# Only for the branch on which the namespace is tried out. It is never merged.
+# Only for the branch on which the whole crawlers are tried out. It is never merged.
 on:
   push:
     branches: [try/crawler-network]
@@ -8,62 +8,54 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: crawler-network-trial
+  cancel-in-progress: true
+
 jobs:
-  namespace:
-    name: a namespace without a way out
+  network:
+    name: whole crawlers in a namespace without a way out
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: "1.99.1"
+      BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/bitmagnet
     steps:
-      - name: Look at the machine
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23.6"
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: clippy, rustfmt
+      - uses: ./.github/actions/protoc
+      - uses: ./.github/actions/optimised-dependencies
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bitmagnet-rs
+          cache-on-failure: true
+      - name: Lints
+        working-directory: bitmagnet-rs
         run: |
-          uname -r; nproc; free -g | head -2; ls /usr/lib/postgresql/*/bin | head -5; ip -V; sudo iptables --version
-      - name: Make the namespace
+          cargo fmt --all --check
+          cargo clippy --locked -p bitmagnet-crawler-network -p bitmagnet-dht-crawler-app --all-targets -- -D warnings
+      - name: The network alone
+        if: ${{ !cancelled() }}
+        working-directory: bitmagnet-rs
         run: |
-          sudo ip netns add net
-          sudo ip -n net link set lo up
-          sudo ip -n net address add 45.0.0.1/32 dev lo
-          sudo ip -n net route add local 45.0.0.0/8 dev lo src 45.0.0.1
-          sudo ip netns exec net iptables -A INPUT -d 45.200.0.0/16 -j DROP
-          echo '--- links'; sudo ip -n net link
-          echo '--- routes'; sudo ip -n net route show table all
-      - name: Try it from the inside
+          cargo test --locked -p bitmagnet-crawler-network
+          cargo test --locked -p bitmagnet-dht-crawler-app --test whole_crawler
+      - uses: ./.github/actions/enclosed-network
+      - name: Go's program and the migrations
+        env:
+          CGO_ENABLED: "0"
         run: |
-          cat > "$RUNNER_TEMP/probe.py" <<'P'
-          import errno, os, socket, time
-          def unreachable(kind, to):
-              s = socket.socket(socket.AF_INET, kind)
-              try:
-                  s.sendto(b'x', to) if kind == socket.SOCK_DGRAM else s.connect(to)
-              except OSError as e:
-                  print(to, kind.name, errno.errorcode[e.errno], os.strerror(e.errno))
-                  assert e.errno == errno.ENETUNREACH
-              else:
-                  raise SystemExit(f'reached {to}')
-          for to in [('1.1.1.1', 53), ('192.0.2.1', 9), ('10.0.0.1', 9)]:
-              unreachable(socket.SOCK_DGRAM, to); unreachable(socket.SOCK_STREAM, to)
-          print('uid', os.getuid())
-          node = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); node.bind(('45.1.2.3', 6881)); node.settimeout(5)
-          crawler = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); crawler.bind(('0.0.0.0', 3334)); crawler.settimeout(5)
-          crawler.sendto(b'ask', ('45.1.2.3', 6881))
-          what, who = node.recvfrom(100); print('the node hears', what, who)
-          node.sendto(b'answer', who)
-          print('the crawler hears', crawler.recvfrom(100))
-          peer = socket.socket(); peer.bind(('0.0.0.0', 7000)); peer.listen()
-          c = socket.create_connection(('45.2.0.9', 7000), 5); s, a = peer.accept()
-          print('the peer is', s.getsockname(), 'and hears', a)
-          for to in [('45.2.0.9', 7001), ('45.200.0.1', 7000)]:
-              began = time.time()
-              try: socket.create_connection(to, 3); print('connected', to)
-              except OSError as e: print(to, repr(e), round(time.time() - began, 2), 's')
-          P
-          sudo ip netns exec net sudo -u "$USER" python3 -I "$RUNNER_TEMP/probe.py"
-      - name: PostgreSQL inside
+          go build -o "$RUNNER_TEMP/bitmagnet" .
+          go install github.com/pressly/goose/v3/cmd/goose@v3.24.1
+          enclosed "$(go env GOPATH)/bin/goose" -dir migrations postgres \
+            "$BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL?sslmode=disable" up
+      - name: Whole crawlers
+        working-directory: bitmagnet-rs
         run: |
-          bin="$(ls -d /usr/lib/postgresql/*/bin | tail -1)"
-          in_net() { sudo ip netns exec net sudo -u "$USER" "$@"; }
-          "$bin/initdb" -D "$RUNNER_TEMP/pg" -U postgres -A trust --locale=C.UTF-8 -E UTF8 | tail -1
-          in_net "$bin/pg_ctl" -D "$RUNNER_TEMP/pg" -l "$RUNNER_TEMP/pg.log" -w \
-            -o "-c listen_addresses=127.0.0.1 -c unix_socket_directories=$RUNNER_TEMP -c fsync=off" start
-          in_net psql -h 127.0.0.1 -U postgres -Atc 'select version()'
-          echo 'from the outside, through the socket:'
-          psql -h "$RUNNER_TEMP" -U postgres -Atc 'select 1'
+          BITMAGNET_GO_PROGRAM="$RUNNER_TEMP/bitmagnet" enclosed \
+            cargo test --offline --locked -p bitmagnet-dht-crawler-app --test whole_crawler -- --ignored --nocapture
