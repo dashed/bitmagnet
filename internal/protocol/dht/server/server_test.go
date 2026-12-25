@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol/dht"
+	"github.com/bitmagnet-io/bitmagnet/internal/protocol/outbound"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"go.uber.org/zap"
 )
@@ -84,6 +85,7 @@ func newTestServer(issuer IDIssuer) (*server, *fakeSocket, prometheusCollector) 
 		queries:          make(map[string]pendingQuery),
 		responderTimeout: time.Second,
 		idIssuer:         issuer,
+		pass:             outbound.NewDoor(namespace, subsystem).Pass,
 		responseDropped:  coll.responseDroppedTotal,
 		logger:           zap.NewNop().Sugar(),
 	}
