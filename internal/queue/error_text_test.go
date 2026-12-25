@@ -35,6 +35,12 @@ func TestWithoutURLQueries(t *testing.T) {
 		{`"http://a.b/c?y=SECR`, `"http://a.b/c?…`},
 		{"é://ü?SECRET.", "é://ü?…."},
 		{"://", "://"},
+		{"at postgres://user:SECRET@host:5432/db: refused", "at postgres://…@host:5432/db: refused"},
+		{
+			`Get "https://SECRET:S@CRET@a.b?x=SECRET": timeout`,
+			`Get "https://…@a.b?…": timeout`,
+		},
+		{"at https://a.b/@c/d@e: refused", "at https://a.b/@c/d@e: refused"},
 	} {
 		require.Equal(t, tc.shown, WithoutURLQueries(tc.text))
 	}
