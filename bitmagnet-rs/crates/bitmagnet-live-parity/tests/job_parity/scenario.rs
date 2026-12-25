@@ -3,9 +3,9 @@
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
+use bitmagnet_campaign::prelude::*;
 use bitmagnet_live_parity::names::{release_name_with, Pieces};
 use bitmagnet_model::ContentType;
-use ephyra::prelude::*;
 use serde_json::{json, Map, Value};
 
 /// A movie, show or adult movie that the database, TMDB or both know.
