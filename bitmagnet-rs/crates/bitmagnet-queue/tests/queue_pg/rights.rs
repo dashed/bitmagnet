@@ -255,7 +255,10 @@ async fn queue_twice(
     for _ in 0..2 {
         if queued.is_ok() {
             queued = if due_now {
-                ensure_jobs_due_now(&mut transaction, &jobs).await
+                let statement = ensure_jobs_due_now(&jobs).expect("a statement");
+                (statement.execute(&mut *transaction).await)
+                    .map(|_| ())
+                    .map_err(QueuePgError::Database)
             } else {
                 ensure_jobs_after_commit(&mut transaction, &jobs).await
             };
