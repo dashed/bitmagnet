@@ -1,8 +1,8 @@
 # Bugs in the real program that show only when a whole crawler is killed, loses its database, or runs out of
 # places. The predictions are from before the first run.
 
-# Two of the tests take several minutes each, and each machine runs them once without a bug.
-bugs_on_a_machine = 2
+# The tests take several minutes, with a bug and without. Two bugs could be too much for a machine's 45 minutes.
+bugs_on_a_machine = 1
 
 [programs.whole_crawler]
 cargo = "-p bitmagnet-dht-crawler-app --test whole_crawler"
