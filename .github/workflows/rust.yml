@@ -845,6 +845,11 @@ jobs:
           docker run --rm --network none --read-only --cap-drop ALL \
             --security-opt no-new-privileges --user 65532:65532 "$image" --help \
             | grep -F 'Usage: bitmagnet-process-torrent-worker'
+      # The largest jobs that the worker takes have to fit into the memory that it gets.
+      - name: Measure the memory of the largest jobs
+        working-directory: ${{ github.workspace }}
+        timeout-minutes: 15
+        run: bitmagnet-rs/docker/process-torrent-worker-memory.py bitmagnet-process-torrent-worker:ci
 
   docker-dht-observe:
     name: docker build and smoke (DHT observer)
