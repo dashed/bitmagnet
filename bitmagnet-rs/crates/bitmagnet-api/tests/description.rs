@@ -15,13 +15,11 @@ fn describe(output: Stdio) -> Output {
 }
 
 #[test]
-fn the_program_prints_the_file() {
+fn the_program_prints_the_description() {
     let printed = describe(Stdio::piped());
     assert!(printed.status.success(), "{printed:?}");
-    assert_eq!(
-        String::from_utf8(printed.stdout).unwrap(),
-        include_str!("../openapi.json")
-    );
+    let printed: Value = serde_json::from_slice(&printed.stdout).unwrap();
+    assert!(&printed == Api::new().description());
 }
 
 /// Such as `describe | head`, or a full disk. The file is then not whole.

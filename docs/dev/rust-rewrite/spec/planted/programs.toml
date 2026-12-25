@@ -195,3 +195,13 @@ edits = [
 caught_by = [
   { program = "api_description", test = "a_description_that_nobody_gets_is_a_failure", message = "right: Some(1)" },
 ]
+
+[[bugs]]
+name = "a client that was cut hides a part that is still there"
+file = "crates/bitmagnet-program/src/frame.rs"
+edits = [
+  { old = "HttpEnd::Cut) if !work.may_still_run() =>", new = "HttpEnd::Cut) =>" },
+]
+caught_by = [
+  { program = "frame", test = "tests::a_client_that_is_cut_does_not_hide_a_part_that_is_still_there", message = "work: Dropped" },
+]
