@@ -177,11 +177,19 @@ def from_spock_trace(name, text):
 
 def without_end(text, name, end):
     """A spec in which the test `name` no longer says that it ends so. Only then spock tells where."""
-    test = re.search(rf"^test {name} \{{\n.*?^\}}", text, re.M | re.S)
-    without, found = re.subn(rf"^ *expect = {end};\n", "", test[0] if test else "", flags=re.M)
-    if found != 1:
-        raise NoVerdict(f"the test {name} does not say `expect = {end};`")
-    return text.replace(test[0], without)
+    asked = name
+    while test := re.search(rf"^test {name} \{{\n.*?^\}}", text, re.M | re.S):
+        without, found = re.subn(rf"^ *expect = {end};\n", "", test[0], flags=re.M)
+        if found == 1 and name == asked:
+            return text.replace(test[0], without)
+        if found == 1:
+            # It has this from a test that it builds on. `ok` is what a test expects that says nothing.
+            return re.sub(rf"^(test {asked} \{{\n.*?)^\}}", r"\1    expect = ok;\n}", text, flags=re.M | re.S)
+        built_on = re.search(r"^ *\.\.(\w+);", test[0], re.M)
+        if not built_on or re.search(r"^ *expect = ", test[0], re.M):
+            break
+        name = built_on[1]
+    raise NoVerdict(f"the test {asked} does not say `expect = {end};`")
 
 
 def place(detail):

@@ -459,19 +459,25 @@ test other {
     ..good;
     expect = diverges;
 }
+
+test same {
+    ..waits;
+    model = n;
+}
 """
-        ends = {"waits": "refused_enabled at State::commit", "other": "diverges at State::commit in contents",
+        ends = {"waits": "refused_enabled at State::commit", "same": "refused_enabled at State::commit", "other": "diverges at State::commit in contents",
                 "good": "ok in 300 runs, 6 of 7 actions\nnever State::stop"}
         details = {"waits": 'driver refused `State::commit`(["b"]) which is enabled in every candidate model state',
                    "other": "no behavior of m matches line 3\n  the spec's State::commit(a) gives contents = {}, "
                             "running = {}, and the line says contents = {Unknown}, running = {1}"}
+        details["same"] = details["waits"]
         started = []
 
         def drive(ends, details):
             def run(_, command, *rest, **__):
                 if "--list" in rest:
                     return json.dumps([{"spec": str(file), "name": name, "seeds": 300, "entry": "docs/drive-a.sh"}
-                                       for name in ("good", "waits", "other")])
+                                       for name in ("good", "waits", "other", "same")])
                 text, name = Path(rest[0]).read_text(), rest[2]
                 block = text.split(f"test {name} {{")[1].split("}")[0]
                 started.append((name, Path(rest[0]) == file, rest[4:], text.count("expect"), "expect" in block))
@@ -498,7 +504,8 @@ test other {
         self.assertEqual(drive(ends, details), (ends, []))
         script = "--entry-bin", f"docs/drive-a.sh={campaigns.WORKSPACE.parent}/docs/drive-a.sh"
         self.assertEqual(sorted(started), [
-            ("good", True, (), 2, False), ("other", False, script, 1, False), ("waits", False, script, 1, False)])
+            ("good", True, (), 2, False), ("other", False, script, 1, False),
+            ("same", False, script, 3, True), ("waits", False, script, 1, False)])
 
         elsewhere = details | {"waits": details["waits"].replace("commit", "write"),
                                "other": details["other"].replace("contents", "tagged")}
@@ -511,6 +518,8 @@ test other {
         self.assertIn("spock does not say where: it was the weather", broken[0])
         _, broken = drive(ends | {"waits": "diverges at State::commit"}, details)
         self.assertIn("the test waits does not say `expect = diverges;`", broken[0])
+        _, broken = drive(ends | {"same": "diverges at State::commit"}, details)
+        self.assertIn("the test same does not say `expect = diverges;`", broken[0])
 
     def test_a_driver_that_can_not_work_refuses_nothing(self):
         """With what spock 0.18.0 says of a driver without its database, of a script that ends at once, of

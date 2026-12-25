@@ -830,8 +830,8 @@ driver stale_results::a_job_that_runs_out_of_time                 waits  ok in 3
 driver stale_results::a_job_that_fails_runs_again                 works  ok in 30 runs, 8 of 14 actions
     never State::crashes_before_it_ends, State::reads_and_is_slow, State::runs_out_of_time, State::source_comes, State::source_is_there, State::splits: a retry is all that this model adds
 driver stale_results::a_job_beside_a_running_one                  works  ok in 3 runs, 5 of 5 actions
-driver stale_results::a_torrent_that_fails_twice                  works  ok in 1 runs
-driver stale_results::a_changed_torrent_beside_a_good_one         works  ok in 1 runs
+driver stale_results::a_torrent_that_fails_twice                  works  ok in 1 runs, 6 of 6 actions
+driver stale_results::a_changed_torrent_beside_a_good_one         works  ok in 1 runs, 6 of 6 actions
 driver stale_results::compares                                    works  diverges at State::commits in rows
 driver stale_results::is_not_refused_in_silence                   works  diverges
 driver stale_results::puts_back_only_what_changed                 works  diverges at State::compares in step
@@ -855,16 +855,16 @@ driver dht_transactions::bug_dht_transactions_takes_answers_of_other_nodes  work
 driver dht_transactions::bug_dht_transactions_never_times_out               works  diverges
 driver dht_transactions::bug_dht_transactions_refuses_everything            works  refused_enabled at State::ask
 
-driver dht_addresses::real_dht_addresses                           works  ok in 60 runs
+driver dht_addresses::real_dht_addresses                           works  ok in 60 runs, 4 of 4 actions
 driver dht_addresses::bug_real_dht_addresses_asks_anybody          works  diverges
 driver dht_addresses::bug_real_dht_addresses_connects_to_anybody   works  diverges
 driver dht_addresses::bug_real_dht_addresses_keeps_who_is_refused  works  diverges
 driver dht_addresses::bug_real_dht_addresses_refuses_everybody     works  diverges
 driver dht_addresses::bug_real_dht_addresses_answers_nobody        works  diverges before its first step
 
-driver dht_table::real_dht_table                                 works  ok in 200 runs
-driver dht_table::real_dht_table_more_hashes                     works  ok in 200 runs
-driver dht_table::real_dht_table_more_peers                      works  ok in 200 runs
+driver dht_table::real_dht_table                                 works  ok in 200 runs, 4 of 4 actions
+driver dht_table::real_dht_table_more_hashes                     works  ok in 200 runs, 4 of 4 actions
+driver dht_table::real_dht_table_more_peers                      works  ok in 200 runs, 4 of 4 actions
 driver dht_table::bug_real_dht_table_still_knows_a_dropped_node  works  diverges
 driver dht_table::bug_real_dht_table_takes_one_peer              works  diverges
 driver dht_table::bug_real_dht_table_loses_the_newest_peer       works  diverges
@@ -923,12 +923,13 @@ driver crawler_stages::bug_the_real_maintenance_waits_for_the_way_back  works  d
 driver crawler_stages::before_the_real_crawler_was_dropped              works  diverges
 driver crawler_stages::before_the_real_crawler_waited_for_a_signal      works  diverges
 
-driver metadata_exchange::metadata_exchange                                       works  ok in 150 runs
-driver metadata_exchange::metadata_exchange_with_who_has_it                       works  ok in 60 runs
-driver metadata_exchange::metadata_exchange_with_a_liar                           works  ok in 150 runs
-driver metadata_exchange::metadata_exchange_to_every_corner                       works  ok in 60 runs
-driver metadata_exchange::metadata_exchange_of_one_full_piece                     works  ok in 20 runs
-driver metadata_exchange::metadata_exchange_of_three_full_pieces                  works  ok in 60 runs
+driver metadata_exchange::metadata_exchange                                       works  ok in 150 runs, 4 of 5 actions
+    never State::rejects: 150 runs of random steps do not get there, and those with a peer that has the metadata do
+driver metadata_exchange::metadata_exchange_with_who_has_it                       works  ok in 60 runs, 5 of 5 actions
+driver metadata_exchange::metadata_exchange_with_a_liar                           works  ok in 150 runs, 5 of 5 actions
+driver metadata_exchange::metadata_exchange_to_every_corner                       works  ok in 60 runs, 5 of 5 actions
+driver metadata_exchange::metadata_exchange_of_one_full_piece                     works  ok in 20 runs, 5 of 5 actions
+driver metadata_exchange::metadata_exchange_of_three_full_pieces                  works  ok in 60 runs, 5 of 5 actions
 driver metadata_exchange::bug_metadata_exchange_gives_each_piece_the_next_number  works  diverges
 driver metadata_exchange::bug_metadata_exchange_overlooks_a_rejection             works  diverges
 driver metadata_exchange::bug_metadata_exchange_refuses_everything                works  refused_enabled before its first step
@@ -1009,7 +1010,7 @@ driver import_stream::bug_drops_the_last_group                    works  diverge
 
 driver delete_jobs::delete_worker                                 works  ok in 27 runs, 8 of 8 actions
 driver delete_jobs::a_change                                      works  ok in 27 runs, 8 of 8 actions
-driver delete_jobs::a_second_run                                  works  ok in 1 runs
+driver delete_jobs::a_second_run                                  works  ok in 1 runs, 5 of 5 actions
 driver delete_jobs::bug_deletes_nothing                           works  diverges
 driver delete_jobs::bug_needs_a_neighbour                         works  diverges
 driver delete_jobs::is_not_as_before                              works  diverges
@@ -1038,8 +1039,8 @@ driver lost_replies::believes_a_reply                             works  diverge
 driver index_follow::main_follower                                works  ok in 40 runs, 9 of 9 actions
 driver index_follow::main_follower_longer                         works  ok in 40 runs, 9 of 9 actions
 driver index_follow::path_follower                                works  ok in 40 runs, 9 of 9 actions
-driver index_follow::main_follower_prunes                             works  ok in 40 runs
-driver index_follow::path_follower_prunes                             works  ok in 40 runs
+driver index_follow::main_follower_prunes                             works  ok in 40 runs, 11 of 11 actions
+driver index_follow::path_follower_prunes                             works  ok in 40 runs, 11 of 11 actions
 driver index_follow::main_follower_power_cuts                     works  ok in 40 runs, 10 of 10 actions
 driver index_follow::path_follower_power_cuts                     works  ok in 40 runs, 10 of 10 actions
 driver index_follow::before_a_large_window_is_refused             works  refused_enabled
@@ -1053,12 +1054,12 @@ driver index_follow::bug_keeps_dead_documents                     works  diverge
 driver index_follow::bug_short_lag                                works  diverges
 driver index_follow::known_limit_a_late_commit_for_real           works  invariant(State::the_watermark_is_true)
 
-driver path_pages::by_relevance                   works  ok in 40 runs
-driver path_pages::by_relevance_two_at_a_time     works  ok in 40 runs
-driver path_pages::by_a_word_that_all_have        works  ok in 40 runs
-driver path_pages::by_seeders                     works  ok in 40 runs
-driver path_pages::by_size                        works  ok in 40 runs
-driver path_pages::by_time                        works  ok in 40 runs
+driver path_pages::by_relevance                   works  ok in 40 runs, 4 of 4 actions
+driver path_pages::by_relevance_two_at_a_time     works  ok in 40 runs, 4 of 4 actions
+driver path_pages::by_a_word_that_all_have        works  ok in 40 runs, 4 of 4 actions
+driver path_pages::by_seeders                     works  ok in 40 runs, 4 of 4 actions
+driver path_pages::by_size                        works  ok in 40 runs, 4 of 4 actions
+driver path_pages::by_time                        works  ok in 40 runs, 4 of 4 actions
 driver path_pages::before_by_place                works  diverges at State::write_again in order
 driver path_pages::bug_real_index_by_last_update  works  diverges at State::write_again in order
 
