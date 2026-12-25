@@ -93,7 +93,7 @@ func coveredCollectors(t *testing.T) []prometheus.Collector {
 	})
 	cs = append(cs,
 		mr.RequestDuration, mr.RequestSuccessTotal,
-		mr.RequestErrorTotal, mr.RequestConcurrency, mr.RefusedAddresses,
+		mr.RequestErrorTotal, mr.RequestConcurrency, mr.RefusedAddresses, mr.Limiter,
 	)
 
 	// dht server: the collectors are built eagerly; the Responder + socket live
@@ -104,7 +104,7 @@ func coveredCollectors(t *testing.T) []prometheus.Collector {
 	})
 	cs = append(cs,
 		sv.QueryDuration, sv.QuerySuccessTotal, sv.QueryErrorTotal,
-		sv.QueryConcurrency, sv.ResponseDroppedTotal, sv.RefusedAddresses,
+		sv.QueryConcurrency, sv.ResponseDroppedTotal, sv.RefusedAddresses, sv.Limiter,
 	)
 
 	// queue server: both collectors are built eagerly; the query and the
