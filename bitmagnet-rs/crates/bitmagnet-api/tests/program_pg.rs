@@ -106,7 +106,10 @@ async fn a_stop_waits_for_a_request_that_takes_nearly_its_whole_limit() {
         .execute("BEGIN; LOCK TABLE torrent_contents IN ACCESS EXCLUSIVE MODE")
         .await
         .unwrap();
-    let client = std::thread::spawn(move || ask(http, "POST /api/torrents/search", "{}"));
+    let client = std::thread::spawn(move || {
+        let answer = ask(http, "POST /api/torrents/search", "{}");
+        (answer, Instant::now())
+    });
     let waits = "SELECT EXISTS (SELECT FROM pg_locks \
                  WHERE NOT granted AND relation = 'torrent_contents'::regclass)";
     let is_asked = async {
@@ -124,17 +127,19 @@ async fn a_stop_waits_for_a_request_that_takes_nearly_its_whole_limit() {
 
     let stopped = Instant::now();
     api.terminate();
+    // Only while the search has to wait. Who asks at the program's very end gets no answer.
     let mut page = String::new();
-    while !client.is_finished() {
-        if let Some((200, now)) = get(metrics, "/metrics") {
-            page = now;
-        }
+    while stopped.elapsed() < Duration::from_secs(19) {
+        let (status, now) = get(metrics, "/metrics").expect("it still runs");
+        assert_eq!(status, 200, "{now}");
+        page = now;
         std::thread::sleep(Duration::from_millis(50));
     }
-    let (status, answer) = client.join().unwrap().unwrap();
+    let (answer, answered) = client.join().unwrap();
+    let (status, answer) = answer.unwrap();
     assert_eq!(status, 504, "{answer}");
     assert!(answer.contains("timed_out"), "{answer}");
-    let waited = stopped.elapsed();
+    let waited = answered.duration_since(stopped);
     assert!(waited > Duration::from_secs(19), "{waited:?}");
     assert!(
         page.contains(r#"_duration_seconds_count{path="/api/version",status="200"}"#),
