@@ -21,10 +21,8 @@ pub enum QuerySendError<E> {
 
 /// Atomically register, fully encode, and send one KRPC query.
 ///
-/// The registration exists before the sender is invoked and remains owned by
-/// this future until the exact send succeeds. Any error, cancellation, unwind,
-/// or dropped future therefore removes the generation-specific registration
-/// through `RegisteredQuery`'s guard. This helper owns no timeout or retry.
+/// A query is registered before its datagram leaves, and if the send fails or
+/// is dropped, its ID is free at once. This helper owns no timeout or retry.
 pub async fn register_and_send_query<S, I>(
     registry: &TransactionRegistry<I>,
     sender: &mut S,

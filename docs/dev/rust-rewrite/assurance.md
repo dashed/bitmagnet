@@ -153,17 +153,17 @@ The node table, the hash table and the map by address agree with each other afte
 
 Each query ends exactly once: with the answer of the node that was asked, with its error, or with the timeout.
 
-- **Owner:** `bitmagnet-rs/crates/bitmagnet-dht/src/transaction.rs`
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-dht/src/transaction.rs`, `bitmagnet-rs/crates/bitmagnet-dht/src/transaction/table.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`
 - **Choke points:** `TransactionRegistry::(new|default)\(` only in `bitmagnet-dht/src/dht_runtime.rs`
-- **Ways around it:** An ID is free again as soon as its query has ended. If the same node is asked again and gets the same ID by chance, a late answer to the first query ends the second one.
-- **Now:** L1, L2, L3. One table by ID has the open queries, and whoever waits takes its entry out at the end, however the wait ends.
+- **Ways around it:** An answer that takes twice the timeout or longer, or one whose ID was given out early since none was free, ends the next query to the same node, if that has the same ID by chance.
+- **Now:** L1, L2, L3. The table has one slot for each ID: free, open or resting. Each of its steps is proven for every table of 3 IDs. The ID of a query that was sent rests until twice the timeout after that, so a late answer ends no other query.
 - **Specification:** `docs/dev/rust-rewrite/spec/dht_transactions.spock`
-- **Evidence:** `model dht_transactions::*`, `driver dht_transactions::*`
-- **Controls:** in the same campaigns
-- **Bounds:** 3 queries, 2 messages, 2 nodes and 2 free IDs in the model, and 12 queries and 16 messages with the real registry, on a paused clock and in one thread.
-- **Missing:** A rest for the ID of a query that has ended, and a proof of the table. An answer in the moment between the end of a wait and the release of its ID is in no test.
-- **Architecture:** Take the table of open queries out of the lock and the channels, so that it can be proven by itself.
+- **Evidence:** `model dht_transactions::*`, `driver dht_transactions::*`, `harness bitmagnet_dht::transaction::table::proofs::*`
+- **Controls:** 12 bugs planted in the table, one at a time, in CI: `kani_controls.py bitmagnet-dht`. More in the registry: `planted/dht-transactions.toml`.
+- **Bounds:** 2 queries and 2 messages, or 3 queries and 1 message, with 2 nodes and 2 IDs in the model. 12 queries and 16 messages with the real registry, on a paused clock and in one thread. The proofs are about any table of 3 IDs. An ID rests for up to 8 seconds, so 1,000 to 2,000 queries a second keep 8,000 to 16,000 of the 65,536 IDs at rest. If only a few were free, a new query would draw up to 65,535 times while it holds the lock. So a much higher rate needs another way to find a free ID.
+- **Missing:** The step from the table to the registry is only driven: the lock, the channels and the clock around it. An answer in the moment between the end of a wait and the end of its query in the table is in no test.
+- **Architecture:** Done: the table has no lock, no channel and no clock in it.
 - **Way to L5:** Spock for the protocol, driven on the real registry. Kani for the table.
 - **Done when:** An answer from another address, a second answer and an answer after the timeout are each shown to be ignored, and planted bugs for all three are refused.
 - **Depends on:** [#38](https://github.com/dashed/bitmagnet/issues/38)
@@ -543,13 +543,13 @@ A torrent that the classifier deletes goes away, and no other, nor one that chan
 - **Choke points:** `DELETE FROM (public\.)?torrents\b` only in `bitmagnet-blocking/src/pg.rs`, `bitmagnet-blocking/src/versions.rs`
 - **Ways around it:** none known
 - **Now:** L1, L2, L3.
-- **Specification:** `docs/dev/rust-rewrite/spec/delete_jobs.spock`
-- **Evidence:** `model delete_jobs::*`, `driver delete_jobs::*`, `generated deletes`, `test worker_pg::deletes::*`
-- **Controls:** In the same campaigns, and bugs planted in the Rust code, one at a time and started by hand: 11 of [`delete-jobs`](spec/planted/delete-jobs.toml), and those of `stale-results` that delete
-- **Bounds:** Three torrents and one job at a time in the model, 27 histories for each setup, 80 generated ones. A deletion waits for whoever is updating a source of the torrent. The two could deadlock, and then PostgreSQL ends one of them: read, not reproduced.
-- **Missing:** Types that keep a deletion apart that a user asked for (no version) from one that the classifier decided (with a version).
+- **Specification:** `docs/dev/rust-rewrite/spec/delete_jobs.spock`, `bitmagnet-lean/Bitmagnet/Blocking/Versions.lean`
+- **Evidence:** `model delete_jobs::*`, `driver delete_jobs::*`, `generated deletes`, `test worker_pg::deletes::*`, `theorem Bitmagnet.Blocking.Versions.*`, `generated versions`, `test bitmagnet_blocking::versions::beside_lean::*`
+- **Controls:** In the same campaigns, and bugs planted in the Rust code, one at a time and started by hand: 11 of [`delete-jobs`](spec/planted/delete-jobs.toml), those of `stale-results` that delete, and 21 of [`versioned-mutation`](spec/planted/versioned-mutation.toml), in `hold_unchanged` and in the loader that reads the versions
+- **Bounds:** None for the theorems, but they take it that the versions come from the same snapshot as the rows that are classified, and that no transaction number comes back between a read and its comparison, for which 2^32 transactions would have to begin. Three torrents and one job at a time in the model, 27 histories for each setup, 80 generated ones, and 1,500 generated histories of other transactions beside `hold_unchanged`. A deletion waits for whoever is updating a source of the torrent. The two could deadlock, and then PostgreSQL ends one of them: read, not reproduced.
+- **Missing:** A proof about the SQL itself: the theorems are about a definition in Lean that says what the statements do, and a comparison tries some orders of steps. Types that keep a deletion apart that a user asked for (no version) from one that the classifier decided (with a version).
 - **Architecture:** One statement, whose parameter says who decided.
-- **Way to L4:** Lean for the rule of versions, for any number of writers. Types for the parameter.
+- **Way to L4:** Lean proves the rule of versions for any number of writers, about a definition that is compared with the code. Types for the parameter.
 - **Done when:** `DELETE FROM torrents` is left in one file, and a classifier's deletion without a version does not compile.
 - **Depends on:** [#47](https://github.com/dashed/bitmagnet/issues/47), [#101](https://github.com/dashed/bitmagnet/issues/101)
 
@@ -560,16 +560,16 @@ A result is saved only for the version of the torrent that it was made from, and
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-blocking/src/versions.rs`, `bitmagnet-rs/crates/bitmagnet-processor/src/persist.rs`
 - **Programs:** `bitmagnet-processor`
 - **Choke points:** `(INSERT INTO|UPDATE|DELETE FROM) (public\.)?torrent_contents\b` only in `bitmagnet-processor/src/persist.rs`
-- **Ways around it:** Go's worker, for as long as it runs: `known_limit_go_leaves_two_rows`. Two Rust workers leave one row.
+- **Ways around it:** Go's worker, for as long as it runs. It adds a row to `torrent_contents` without a lock on the torrent, so if both workers classify a torrent at the same time, both rows can stay: `known_limit_go_leaves_two_rows` shows it with the real workers, and `known_limit_go_adds_an_association` in Lean. Two Rust workers leave one row.
 - **Now:** L1, L2, L3.
-- **Specification:** `docs/dev/rust-rewrite/spec/stale_results.spock`, `docs/dev/rust-rewrite/spec/same_torrent.spock`
-- **Evidence:** `model stale_results::*`, `driver stale_results::*`, `test worker_pg::stale::*`, `model same_torrent::*`, `driver same_torrent::*`
-- **Controls:** In the same campaigns, and 26 bugs planted in the Rust code, one at a time and started by hand: [`stale-results`](spec/planted/stale-results.toml)
-- **Bounds:** Two workers, two torrents and up to three requests in the model. 30 histories for each setup on PostgreSQL.
-- **Missing:** Anything that holds for more writers, and a save without a comparison that does not compile.
+- **Specification:** `docs/dev/rust-rewrite/spec/stale_results.spock`, `docs/dev/rust-rewrite/spec/same_torrent.spock`, `bitmagnet-lean/Bitmagnet/Blocking/Versions.lean`
+- **Evidence:** `model stale_results::*`, `driver stale_results::*`, `test worker_pg::stale::*`, `model same_torrent::*`, `driver same_torrent::*`, `theorem Bitmagnet.Blocking.Versions.*`, `generated versions`, `test bitmagnet_blocking::versions::beside_lean::*`, `test writer_load_pg::the_version_is_that_of_the_rows_that_were_loaded`
+- **Controls:** In the same campaigns, and bugs planted in the Rust code, one at a time and started by hand: 26 of [`stale-results`](spec/planted/stale-results.toml), and 21 of [`versioned-mutation`](spec/planted/versioned-mutation.toml), in `hold_unchanged` and in the loader that reads the versions
+- **Bounds:** None for the theorems, but they take it that whoever adds a row to `torrent_contents` has locked the torrent, that the versions come from the same snapshot as the rows that are classified, and that no transaction number comes back between a read and its comparison, for which 2^32 transactions would have to begin. Two workers, two torrents and up to three requests in the model. 30 histories for each setup on PostgreSQL, and 1,500 generated ones of other transactions beside `hold_unchanged`.
+- **Missing:** A proof about the SQL itself, and a save without a comparison that does not compile.
 - **Architecture:** None for this level. The save and the deletion share one comparison, `UnchangedTorrents`.
-- **Way to L3:** Lean for the rule of versions, for any number of writers.
-- **Done when:** `known_limit_go_leaves_two_rows` is gone from campaigns.txt, together with Go's worker.
+- **Way to L3:** Lean proves the rule of versions for any number of writers, about a definition that is compared with the code.
+- **Done when:** `known_limit_go_leaves_two_rows` is gone from campaigns.txt, together with Go's worker. Then the theorems' assumption about writers of `torrent_contents` is true: only `persist.rs` is left, and CI looks for others.
 - **Depends on:** queue-covers-change, [#48](https://github.com/dashed/bitmagnet/issues/48), [#85](https://github.com/dashed/bitmagnet/pull/85)
 
 ### user-changes

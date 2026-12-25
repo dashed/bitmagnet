@@ -201,6 +201,7 @@ func newPersistingCrawler(db *gorm.DB, batch int) (*crawler, *observer.ObservedL
 	return &crawler{
 		persistTorrents:    concurrency.NewBatchingChannel[infoHashWithMetaInfo](batch, batch, time.Hour),
 		scrape:             concurrency.NewBufferedConcurrentChannel[nodeHasPeersForHash](2*batch, 1),
+		blockingManager:    &blockedHashes{},
 		saveFilesThreshold: 1000,
 		dao:                dao.Use(db),
 		persistedTotal:     counter("persisted_total", "entity"),

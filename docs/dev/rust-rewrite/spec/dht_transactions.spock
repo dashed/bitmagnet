@@ -5,6 +5,11 @@
 // and its answer brings that ID back. All that the registry knows of an answer is its ID and where it
 // comes from. So one from another node, a second one and one that comes too late must change nothing.
 //
+// A late answer still has the ID of its query. So the ID of a query that was sent rests after its end,
+// until twice the timeout has passed since the query was sent: how late an answer can be depends on that, and
+// not on when its query ended. Only if no ID is free, a new query gets one that still rests, the one whose
+// rest ends first.
+//
 // A step is one call of the registry, or one look of the task that waits for an answer. Calls come from
 // many tasks, so anything can happen between two of them. A tick is a part of the time that a query has.
 
@@ -14,6 +19,10 @@ const QUERIES: Nat;
 const MESSAGES: Nat;
 // In ticks.
 const TIMEOUT: Nat;
+// Every answer takes less than this, in ticks since the query was sent. That is up to the network.
+const SLOWEST: Nat;
+// So long after a query was sent, its ID is free again.
+const REST: Nat = 2 * TIMEOUT;
 
 type Flaw =
     | TakesAnswersOfOtherNodes
@@ -23,12 +32,18 @@ type Flaw =
     | OverlooksErrors
     | OverlooksEveryAnswer
     | WaitsForEver
-    // The ID of a query stays in the table after its end.
+    // The ID of a query that has ended is free at once.
+    | FreesTheIdAtOnce
+    | FreesTheIdOfWhoGaveUp
+    // Its rest has no end.
     | KeepsTheId
-    | KeepsTheIdOfWhoGaveUp
     | TakesAnIdThatIsInUse
-    // Only if no other is free.
+    // Only if every other one is in use too.
     | ThrowsAnotherOut
+    // Although another one is free.
+    | TakesAnIdThatRests
+    | TakesTheOneThatRestsLongest
+    | RefusesWhileEveryIdRests
 
 const FLAWS: Set<Flaw>;
 
@@ -63,7 +78,7 @@ type End =
 struct Query {
     to: Node,
     id: Id,
-    // Ticks since it was sent, as long as it is open.
+    // Ticks since it was sent, for as long as that matters to anybody.
     age: Option<Nat>,
     // Its answer, if that is here and who waits for it has not looked yet.
     holds: Option<Message>,
@@ -72,7 +87,15 @@ struct Query {
     // this query has ended.
     first: Option<Message>,
     ends: Nat,
+    // Its ID still rested, since none was free.
+    is_early: Bool,
 }
+
+type Slot =
+    Free
+    | Open { query: Nat }
+    // That query has ended, and its answer can still come.
+    | Resting { query: Nat }
 
 // What the registry says to whoever calls it.
 type Said =
@@ -81,6 +104,7 @@ type Said =
     | NoIdIsFree
     | Taken
     | Second
+    | Late
     | Unknown
     | WrongNode
     | NoAnswer
@@ -89,8 +113,7 @@ type Said =
 struct State {
     // In the order in which they got their ID.
     queries: Seq<Query>,
-    // Which query has this ID.
-    table: Map<Id, Option<Nat>>,
+    table: Map<Id, Slot>,
     arrived: 0..=MESSAGES,
     is_closed: Bool,
     said: Said,
@@ -100,7 +123,7 @@ impl State {
     action init() -> State {
         State {
             queries: [],
-            table: {id -> None for id: Id},
+            table: {id -> Free for id: Id},
             arrived: 0,
             is_closed: false,
             said: Nothing,
@@ -126,21 +149,22 @@ impl State {
 
     fn finish(self, n: Nat, how: End) -> State {
         let query = self.queries[n];
-        let stays = KeepsTheId in FLAWS || (how == GivenUp && KeepsTheIdOfWhoGaveUp in FLAWS);
+        let is_free = query.age == None
+        || FreesTheIdAtOnce in FLAWS
+        || (how == GivenUp && FreesTheIdOfWhoGaveUp in FLAWS);
         Self {
             ..self.with(
                 n,
                 Query {
                     ..query,
-                    age: None,
                     holds: None,
                     end: Some(how),
                     ends: query.ends + 1,
                 }
             ),
             table:
-                if self.table[query.id] == Some(n) && !stays {
-                    self.table.update(query.id, None)
+                if self.table[query.id] == (Open { query: n }) {
+                    self.table.update(query.id, if is_free { Free } else { Resting { query: n } })
                 } else {
                     self.table
                 },
@@ -169,12 +193,16 @@ impl State {
             says(IsClosed)
         } else {
             match self.table[message.id] {
-                None => if TakesALateAnswer in FLAWS && self.missed(message).len() > 0 {
+                Free => says(Unknown),
+                Resting { query } => if TakesALateAnswer in FLAWS
+                && self.missed(message).len() > 0 {
                     self.finish(self.missed(message).max(), Answered { with: message })
+                } else if self.queries[query].to == message.from {
+                    says(Late)
                 } else {
                     says(Unknown)
                 },
-                Some(n) => if self.queries[n].to != message.from
+                Open { query: n } => if self.queries[n].to != message.from
                 && !(TakesAnswersOfOtherNodes in FLAWS) {
                     says(WrongNode)
                 } else if self.queries[n].holds != None && !(TakesTheSecondAnswer in FLAWS) {
@@ -200,18 +228,41 @@ impl State {
 
     // ---- What happens to it
 
-    fn is_full(self) -> Bool {
-        all id: Id {
-            self.table[id] != None
+    fn is_taken(self, id: Id) -> Bool {
+        match self.table[id] {
+            Open { query } => true,
+            _ => false,
         }
     }
 
-    // The registry gets this ID from its source, after all that somebody has.
-    action ask(self, to: Node, id: Id) -> State {
-        require self.queries.len() < QUERIES && !self.is_closed;
-        require self.table[id] == None
-        || TakesAnIdThatIsInUse in FLAWS
-        || (ThrowsAnotherOut in FLAWS && self.is_full());
+    // How long ago the query of this ID was sent, if the ID rests.
+    fn rested(self, id: Id) -> Option<Nat> {
+        match self.table[id] {
+            Resting { query } => self.queries[query].age,
+            _ => None,
+        }
+    }
+
+    // Whether this ID rests, and no other one has rested for longer.
+    fn wakes_first(self, id: Id) -> Bool {
+        match self.rested(id) {
+            Some(longest) => all other: Id {
+                match self.rested(other) {
+                    Some(age) => age <= longest,
+                    None => true,
+                }
+            },
+            None => false,
+        }
+    }
+
+    fn one_is_free(self) -> Bool {
+        exists id: Id {
+            self.table[id] == Free
+        }
+    }
+
+    fn begin(self, to: Node, id: Id) -> State {
         Self {
             ..self,
             queries:
@@ -223,14 +274,49 @@ impl State {
                     end: None,
                     first: None,
                     ends: 0,
+                    is_early: self.rested(id) != None,
                 }),
-            table: self.table.update(id, Some(self.queries.len().to_nat())),
+            table: self.table.update(id, Open { query: self.queries.len().to_nat() }),
             said: Begun,
         }
     }
 
+    // The registry gets this ID from its source, after all that aren't free.
+    action ask(self, to: Node, id: Id) -> State {
+        require self.queries.len() < QUERIES && !self.is_closed;
+        require self.table[id] == Free
+        || TakesAnIdThatIsInUse in FLAWS
+        || (TakesAnIdThatRests in FLAWS && self.rested(id) != None);
+        self.begin(to, id)
+    }
+
+    action ask_while_none_is_free(self, to: Node) -> State {
+        require self.queries.len() < QUERIES && !self.is_closed && !self.one_is_free();
+        require !(RefusesWhileEveryIdRests in FLAWS);
+        any id: Id {
+            {
+                require if TakesTheOneThatRestsLongest in FLAWS {
+                    self.rested(id) != None
+                } else {
+                    self.wakes_first(id)
+                };
+                self.begin(to, id)
+            },
+            {
+                require ThrowsAnotherOut in FLAWS && self.all_are_taken();
+                self.begin(to, id)
+            },
+        }
+    }
+
+    fn all_are_taken(self) -> Bool {
+        all id: Id {
+            self.is_taken(id)
+        }
+    }
+
     action asks_in_vain(self, to: Node) -> State {
-        require self.is_closed || (self.is_full() && !(ThrowsAnotherOut in FLAWS));
+        require self.is_closed || (self.all_are_taken() && !(ThrowsAnotherOut in FLAWS));
         Self {
             ..self,
             said: if self.is_closed { IsClosed } else { NoIdIsFree },
@@ -288,6 +374,11 @@ impl State {
     // one, or one that comes after the end of the query.
     action answer_arrives(self, n: Nat, what: What) -> State {
         require self.arrived < MESSAGES;
+        // Nobody was asked if it ended before it was sent.
+        require match self.queries[n].age {
+            Some(age) => age < SLOWEST,
+            None => self.is_open(n),
+        };
         self.arrive(self.queries[n].to, self.queries[n].id, what, Some(n))
     }
 
@@ -301,12 +392,12 @@ impl State {
     }
 
     fn is_waiting(self, n: Nat) -> Bool {
-        self.queries[n].age != None
+        self.is_open(n) && self.queries[n].age != None
     }
 
     fn time_is_up(self, n: Nat) -> Bool {
         match self.queries[n].age {
-            Some(age) => age >= TIMEOUT,
+            Some(age) => self.is_open(n) && age >= TIMEOUT,
             None => false,
         }
     }
@@ -328,10 +419,26 @@ impl State {
         self.finish(n, GivenUp)
     }
 
+    // Whether an ID still has to rest after this query, if that has ended.
+    fn is_young(self, n: Nat) -> Bool {
+        match self.queries[n].age {
+            Some(age) => age < REST,
+            None => false,
+        }
+    }
+
+    // Whether it still matters how long ago a query was sent.
+    fn grows(self, query: Query) -> Bool {
+        match query.age {
+            Some(age) => age < REST || age < SLOWEST || query.end == None,
+            None => false,
+        }
+    }
+
     // Whoever waits has looked before the next one.
     action tick(self) -> State {
         require exists n in self.numbers() {
-            self.is_waiting(n)
+            self.grows(self.queries[n])
         };
         require WaitsForEver in FLAWS
         || !(
@@ -339,21 +446,38 @@ impl State {
                 self.time_is_up(n)
             }
         );
-        Self {
+        let s = Self {
             ..self,
             queries:
                 self.queries.map(
                     fn(query) {
-                        if query.end == None {
-                            Query {
-                                ..query,
-                                age: query.age.map(fn(age) { age + 1 }),
-                            }
-                        } else {
-                            query
+                        match query.age {
+                            Some(age) => if self.grows(query) {
+                                Query {
+                                    ..query,
+                                    age: Some(age + 1),
+                                }
+                            } else {
+                                query
+                            },
+                            None => query,
                         }
                     }
                 ),
+        };
+        Self {
+            ..s,
+            table:
+                {
+                    id -> match s.rested(id) {
+                        Some(age) => if age >= REST && !(KeepsTheId in FLAWS) {
+                            Free
+                        } else {
+                            s.table[id]
+                        },
+                        None => s.table[id],
+                    } for id: Id
+                },
         }
     }
 
@@ -362,7 +486,7 @@ impl State {
         Self {
             ..self,
             is_closed: true,
-            table: {id -> None for id: Id},
+            table: {id -> Free for id: Id},
         }
     }
 
@@ -370,6 +494,7 @@ impl State {
         any {
             any to: Node {
                 self.asks_in_vain(to),
+                self.ask_while_none_is_free(to),
                 any id: Id {
                     self.ask(to, id)
                 },
@@ -391,8 +516,8 @@ impl State {
         }
     }
 
-    // Only the steps to one history: a query times out, the same node is asked again with the same ID, and
-    // then the first answer comes.
+    // Only the steps to one history: a query times out, the same node is asked again with the same ID as
+    // soon as that is free, and then the first answer comes.
     action next_asks_the_same_node_again(self) -> State {
         let last = self.queries.len() - 1;
         any {
@@ -411,11 +536,11 @@ impl State {
             },
             any n in self.numbers() { self.is_sent(n), self.looks(n), },
             {
-                require last == 0;
+                require last == 0 && (self.is_open(0) || self.is_young(0));
                 self.tick()
             },
             {
-                require last == 1 && self.queries[1].age != None && self.arrived == 0;
+                require last == 1 && self.is_waiting(1) && self.arrived == 0;
                 self.answer_arrives(0, Reply)
             },
         }
@@ -470,22 +595,34 @@ impl State {
     fn nobody_waits_longer(self) -> Bool {
         all n in self.numbers() {
             match self.queries[n].age {
-                Some(age) => age <= TIMEOUT,
+                Some(age) => self.is_open(n) ==> age <= TIMEOUT,
                 None => true,
             }
         }
     }
 
-    // So an ID is free as soon as its query has ended, and no two open queries have the same.
-    fn the_table_has_the_open_queries(self) -> Bool {
-        if self.is_closed {
-            all id: Id {
-                self.table[id] == None
-            }
-        } else {
+    // So no two open queries have the same ID, and an ID rests no longer than it has to.
+    fn the_table_is_true(self) -> Bool {
+        self.is_closed
+        || (
             all n in self.numbers() {
-                self.is_open(n) == (self.table[self.queries[n].id] == Some(n))
+                self.is_open(n) == (self.table[self.queries[n].id] == (Open { query: n }))
             }
+            && all id: Id {
+                match self.table[id] {
+                    Resting { query } => !self.is_open(query) && self.is_young(query),
+                    _ => true,
+                }
+            }
+        )
+    }
+
+    // Of every step: a query gets an ID that still rests only if none is free.
+    fn an_id_rests(self, next: State) -> Bool {
+        all id: Id {
+            self.rested(id) != None
+            && next.is_taken(id)
+            ==> !self.one_is_free() && self.wakes_first(id)
         }
     }
 
@@ -501,16 +638,27 @@ impl State {
         )
     }
 
-    // Only in the model with a known limit.
+    // Unless its ID was given out early, since none was free.
     fn an_answer_ends_only_its_own_query(self) -> Bool {
-        self.each_answered(fn(n, answer) { answer.about == Some(n) })
+        self.each_answered(fn(n, answer) { answer.about == Some(n) || self.queries[n].is_early })
+    }
+
+    // Only in a model with a known limit.
+    fn every_answer_ends_its_own_query(self) -> Bool {
+        all n in self.numbers() {
+            match self.queries[n].end {
+                Some(Answered { with }) => with.about == Some(n),
+                _ => true,
+            }
+        }
     }
 }
 
 model transactions {
-    const QUERIES = 3;
+    const QUERIES = 2;
     const MESSAGES = 2;
     const TIMEOUT = 2;
+    const SLOWEST = 4;
     const FLAWS = {};
     type Node = {ann, ben};
     type Id = {one, two};
@@ -523,9 +671,11 @@ model transactions {
         State::no_answer_in_time_is_overlooked,
         State::each_query_ends_once,
         State::nobody_waits_longer,
-        State::the_table_has_the_open_queries,
+        State::the_table_is_true,
         State::an_answer_ends_no_query_to_another_node,
+        State::an_answer_ends_only_its_own_query,
     ];
+    step_properties = [State::an_id_rests];
     symmetry = [
         Node,
         Id,
@@ -533,12 +683,56 @@ model transactions {
     deadlock = false;
 }
 
-// An ID is free again as soon as its query has ended. If the same node is asked again and gets the same ID
-// by chance, a late answer to the first query ends the second one.
-model known_limit_a_late_answer_ends_the_next_query {
+// With a query more than IDs, and so none that is free.
+model none_is_free {
     ..transactions;
+    const QUERIES = 3;
+    const MESSAGES = 1;
+    const TIMEOUT = 1;
+    const SLOWEST = 2;
+}
+
+fn each_id_rests(s: State) -> Bool {
+    all id: Id {
+        s.rested(id) != None
+    }
+}
+
+fn one_was_given_out_early(s: State) -> Bool {
+    exists n in s.numbers() {
+        s.queries[n].is_early
+    }
+}
+
+// It can be that every ID rests, and none has rested for long enough. A new query isn't refused then.
+fn one_is_given_out_while_every_id_rests() -> Temporal {
+    possibly(each_id_rests && possibly_next(one_was_given_out_early))
+}
+
+model every_id_rests {
+    ..none_is_free;
+    const MESSAGES = 0;
+    symmetry = [];
+    properties = [one_is_given_out_while_every_id_rests];
+}
+
+// The network has the last word on how long an answer takes. One that takes twice the timeout or longer can
+// end the next query to the same node, if that gets the same ID by chance.
+model known_limit_a_slower_answer_ends_the_next_query {
+    ..transactions;
+    const TIMEOUT = 1;
+    const SLOWEST = 3;
     invariants = [State::an_answer_ends_only_its_own_query];
+    step_properties = [];
     expect = invariant(State::an_answer_ends_only_its_own_query);
+}
+
+// If no ID is free, one is given out early. The same can happen then.
+model known_limit_no_id_is_free {
+    ..none_is_free;
+    invariants = [State::every_answer_ends_its_own_query];
+    step_properties = [];
+    expect = invariant(State::every_answer_ends_its_own_query);
 }
 
 // ---- Registries that are wrong, each in one way
@@ -587,28 +781,53 @@ model bug_waits_for_ever {
     expect = invariant(State::nobody_waits_longer);
 }
 
+// What the registry did before.
+model bug_frees_the_id_at_once {
+    ..transactions;
+    const FLAWS = {FreesTheIdAtOnce};
+    expect = invariant(State::an_answer_ends_only_its_own_query);
+}
+
+model bug_frees_the_id_of_who_gave_up {
+    ..transactions;
+    const FLAWS = {FreesTheIdOfWhoGaveUp};
+    expect = invariant(State::an_answer_ends_only_its_own_query);
+}
+
 model bug_keeps_the_id {
     ..transactions;
     const FLAWS = {KeepsTheId};
-    expect = invariant(State::the_table_has_the_open_queries);
-}
-
-model bug_keeps_the_id_of_who_gave_up {
-    ..transactions;
-    const FLAWS = {KeepsTheIdOfWhoGaveUp};
-    expect = invariant(State::the_table_has_the_open_queries);
+    expect = invariant(State::the_table_is_true);
 }
 
 model bug_takes_an_id_that_is_in_use {
     ..transactions;
     const FLAWS = {TakesAnIdThatIsInUse};
-    expect = invariant(State::the_table_has_the_open_queries);
+    expect = invariant(State::the_table_is_true);
 }
 
 model bug_throws_another_out {
-    ..transactions;
+    ..none_is_free;
     const FLAWS = {ThrowsAnotherOut};
-    expect = invariant(State::the_table_has_the_open_queries);
+    expect = invariant(State::the_table_is_true);
+}
+
+model bug_takes_an_id_that_rests {
+    ..transactions;
+    const FLAWS = {TakesAnIdThatRests};
+    expect = step_property(State::an_id_rests);
+}
+
+model bug_refuses_while_every_id_rests {
+    ..every_id_rests;
+    const FLAWS = {RefusesWhileEveryIdRests};
+    expect = property(one_is_given_out_while_every_id_rests);
+}
+
+model bug_takes_the_one_that_rests_longest {
+    ..none_is_free;
+    const FLAWS = {TakesTheOneThatRestsLongest};
+    expect = step_property(State::an_id_rests);
 }
 
 // ---- The real registry
@@ -623,9 +842,11 @@ model driven {
 
 // The only history of this one ends with the known limit.
 model known_limit_the_same_node_is_asked_again {
-    ..known_limit_a_late_answer_ends_the_next_query;
+    ..known_limit_a_slower_answer_ends_the_next_query;
     const QUERIES = 12;
     const MESSAGES = 16;
+    const TIMEOUT = 2;
+    const SLOWEST = 5;
     next = State::next_asks_the_same_node_again;
 }
 
@@ -634,7 +855,7 @@ test dht_transactions {
     mode = drive;
     runtime = exec;
     entry = "docs/dev/rust-rewrite/spec/drive-dht-transactions.sh";
-    args = ["queries=12", "messages=16", "timeout=2"];
+    args = ["queries=12", "messages=16", "timeout=2", "ids=2"];
     seeds = 150;
     steps = 40;
     strategy = random;
@@ -643,8 +864,8 @@ test dht_transactions {
 
 test dht_transactions_to_every_corner {
     ..dht_transactions;
-    model = transactions;
-    args = ["queries=3", "messages=2", "timeout=2"];
+    model = none_is_free;
+    args = ["queries=3", "messages=1", "timeout=1", "ids=2"];
     strategy = coverage;
     seeds = 50;
 }
@@ -652,17 +873,18 @@ test dht_transactions_to_every_corner {
 // All other 65,534 IDs are taken, so the registry is full with two more.
 test dht_transactions_in_a_full_table {
     ..dht_transactions;
-    args = ["queries=12", "messages=16", "timeout=2", "others=65534"];
+    args = ["queries=12", "messages=16", "timeout=2", "ids=65536"];
     seeds = 10;
 }
 
 // The known limit on the real registry, with a chosen ID instead of a random one. No step that the model
 // refuses is tried: it refuses them only to keep to this history.
-test known_limit_a_late_answer_on_the_real_registry {
+test known_limit_a_slower_answer_on_the_real_registry {
     ..dht_transactions;
     model = known_limit_the_same_node_is_asked_again;
+    args = ["queries=12", "messages=16", "timeout=2", "slowest=5", "ids=2"];
     seeds = 1;
-    steps = 9;
+    steps = 11;
     disabled_every = 0;
     shrink = false;
     expect = invariant(State::an_answer_ends_only_its_own_query);
@@ -674,6 +896,7 @@ test bug_dht_transactions_takes_answers_of_other_nodes {
         "queries=12",
         "messages=16",
         "timeout=2",
+        "ids=2",
         "bug=every-answer-seems-to-come-from-the-right-node"
     ];
     shrink = false;
@@ -682,14 +905,14 @@ test bug_dht_transactions_takes_answers_of_other_nodes {
 
 test bug_dht_transactions_never_times_out {
     ..dht_transactions;
-    args = ["queries=12", "messages=16", "timeout=2", "bug=the-clock-stands-still"];
+    args = ["queries=12", "messages=16", "timeout=2", "ids=2", "bug=the-clock-stands-still"];
     shrink = false;
     expect = diverges;
 }
 
 test bug_dht_transactions_refuses_everything {
     ..dht_transactions;
-    args = ["queries=12", "messages=16", "timeout=2", "bug=refuses-everything"];
+    args = ["queries=12", "messages=16", "timeout=2", "ids=2", "bug=refuses-everything"];
     shrink = false;
     expect = refused_enabled;
 }

@@ -1,0 +1,5 @@
+% Only KTable has the core of the node table.
+%
+% It takes the lock. Whoever has the core without it can see half of a change.
+door("bitmagnet_dht::ktable_core::KTableCore", "crates/bitmagnet-dht/src/ktable.rs").
+names(From, To, File, Line), door(To, _), !door(To, File), !at_home(To, File)
