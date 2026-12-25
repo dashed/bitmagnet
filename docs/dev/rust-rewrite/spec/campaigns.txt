@@ -255,9 +255,11 @@ model stage_tuner::bug_changes_in_a_stop     step_property Decision::a_stop_chan
 model stage_tuner::bug_follows_full_places   step_property Decision::a_change_needs_work_that_waits
 model stage_tuner::bug_never_changes         property Decision::a_good_split_comes
 
-inductive stage_tuner::any_size                  proved 212 obligations
-inductive stage_tuner::any_size~ForgetsAFailure  refused Decision::propose satisfies Decision::a_failure_is_not_tried_again_at_once
-inductive stage_tuner::any_size~NoWarmUp         refused Decision::measure preserves Decision::what_it_knows_is_right#5
+inductive stage_tuner::any_size                    proved 212 obligations
+inductive stage_tuner::any_size~FollowsFullPlaces  refused Decision::propose satisfies Decision::a_change_needs_work_that_waits
+inductive stage_tuner::any_size~ForgetsAFailure    refused Decision::propose satisfies Decision::a_failure_is_not_tried_again_at_once
+inductive stage_tuner::any_size~KeepsAnEqualSplit  refused Decision::keep satisfies Decision::only_a_better_split_is_kept
+inductive stage_tuner::any_size~NoWarmUp           refused Decision::measure preserves Decision::what_it_knows_is_right#5
 
 model program_frame::program                                              ok
 model program_frame::cuts_a_client                                        ok in only 7 states
