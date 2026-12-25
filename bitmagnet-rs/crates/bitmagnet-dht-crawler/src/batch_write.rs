@@ -274,11 +274,19 @@ impl Writes {
             tries += 1;
             let longest = first.saturating_mul(LONGEST_PAUSE);
             let pause = Duration::from_millis(doubled(first, tries, longest));
-            if !pause.is_zero() {
-                #[expect(clippy::disallowed_methods, reason = "the shared wait after a failure")]
-                let pause = tokio::time::sleep(pause);
-                Self::wait(held, maybe_saved, pause).await;
-            }
+            let pause = async {
+                if pause.is_zero() {
+                    // A task that never waits can't be dropped, and then the stage could not end.
+                    tokio::task::yield_now().await;
+                } else {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "the shared wait after a failure"
+                    )]
+                    tokio::time::sleep(pause).await;
+                }
+            };
+            Self::wait(held, maybe_saved, pause).await;
         }
     }
 

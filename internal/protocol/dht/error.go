@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/anacrolix/torrent/bencode"
+	"github.com/bitmagnet-io/bitmagnet/internal/protocol/untrusted"
 )
 
 const (
@@ -35,7 +36,7 @@ var (
 func (e *Error) UnmarshalBencode(_b []byte) (err error) {
 	var _v interface{}
 
-	err = bencode.Unmarshal(_b, &_v)
+	err = untrusted.Unmarshal(_b, &_v)
 	if err != nil {
 		return
 	}
