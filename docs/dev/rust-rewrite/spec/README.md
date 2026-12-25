@@ -72,12 +72,14 @@ with `campaigns.txt`. It fails if
 - nothing shows that such a check can fail. That takes a campaign that must be refused, or a list of planted
   bugs. A sentence, a known limit and a skipped test show nothing
 - another file does what only the owner may do, for example `INSERT INTO queue_jobs`
+- a guarantee names a rule of [Semguard](../../../../bitmagnet-rs/.semguard/README.md) that doesn't exist, or no guarantee names one that does
 - a module is used by no program and isn't on the list of those
 
 **To move a guarantee up, or to close a way around its owner, change its block in `assurance.toml` and
-run `assurance.py write`.** These are searches in the text of the code: they find a new way around that
-looks like the old ones, not every one that can be written. The fields are explained at the top of that file,
-and `evidence.py` says what a campaign is about.
+run `assurance.py write`.** Guard the place with a rule of Semguard if you can: that resolves names, so it
+also finds a way around under another name. The patterns under `only_in` are searches in the text of the
+code: they find a new way around that looks like the old ones, not every one that can be written. The fields
+are explained at the top of that file, and `evidence.py` says what a campaign is about.
 
 **What it can't see:** whether a theorem or a model says what the promise means, and whether a driver gets to
 the owner's code or only has it built in. For level 5 a row says in words what each proof states, so that a
