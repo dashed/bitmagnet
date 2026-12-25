@@ -23,7 +23,7 @@ use super::database::{Database, Everything, Saved};
 use super::door::Door;
 use super::enclosed::Enclosed;
 use super::network::{Event, Network};
-use super::run::{is_a_save, is_welcome, missing, name, names, SCALING_FACTOR};
+use super::run::{is_a_save, is_welcome, missing, name, names, story, SCALING_FACTOR};
 use super::{in_the_namespace, runtime};
 
 const BETWEEN_LOOKS: Duration = Duration::from_millis(500);
@@ -248,11 +248,18 @@ fn live(
                 }
                 _ => {}
             }
-            assert!(
-                began.elapsed() < PATIENCE,
-                "{program:?} has not come to {end:?}, and has not saved {:?}",
-                missing(world, &all)
-            );
+            if began.elapsed() >= PATIENCE {
+                let (missing, seen) = (missing(world, &all), network.seen());
+                let stories: String = (missing.iter().take(5))
+                    .map(|(number, what)| format!("\n{what}{}", story(&seen, world, *number)))
+                    .collect();
+                panic!(
+                    "{program:?} has not come to {end:?} in the life that began after {} s. \
+                     It has not saved {} torrents:{stories}",
+                    born.as_secs(),
+                    missing.len()
+                );
+            }
         }
         let all = books.look(None);
         println!(
@@ -324,8 +331,7 @@ fn what_a_crawler_says_it_saved_outlives_it() {
     let report = check(&config, lives, |(shape, lives): (Shape, Vec<Vec<End>>)| {
         println!("{lives:?} in {shape:?}");
         let (enclosed, runtime, mut world) = (Enclosed::check(), runtime(), shape.world());
-        // A node that names nothing new is left alone for five minutes, so there is something from the
-        // start.
+        // The first life has to find some before it ends.
         for torrent in world.torrents.iter_mut().step_by(3) {
             torrent.appears_at = Duration::ZERO;
         }

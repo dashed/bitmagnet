@@ -1987,22 +1987,23 @@ hashes, so the same seed gives the same network:
 - a database whose commits take seconds, one that rolls the first save back, and one whose reply to it
   gets lost
 
-What a crawler must do with each torrent follows from the world. If it depends on luck, such as on which of two
-nodes is asked first, only what doesn't is compared. The campaign fails for each of the kinds of trouble
+What a crawler must do with each torrent follows from the world. Some of it is luck, such as which of
+two nodes is asked first. Then only the rest is compared. The campaign fails for each kind of trouble
 that one of the programs never met.
 
-Both leave a node alone for five minutes if it named no new hash. So in a world where torrents appear
-one after the other, each node also has one that is there from the start.
+Both leave a node alone for more than five minutes after an answer without a new hash. They often ask
+twice before the first answer is there, and then the second one has nothing new. So a node that has
+room for more names in its answer adds one that it made up, and that no peer has.
 
 `crowded.rs` is a world with more silent peers than a crawler has places. The good ones appear after
 those, so a crawler that doesn't get its places back saves none of them.
 
 ### Crawlers that are stopped and killed
 
-A crawler says in its metrics how many torrents it has saved. In the campaign `crawler_lives` the test reads
-that all the time, and then the rows in a new session. The database must never have fewer than all its lives
-together said, and each torrent must have its job. Saves take two seconds here, so one that is
-counted before its commit is noticed. The database stays the same for all lives of a crawler:
+A crawler says in its metrics how many torrents it has saved. In the campaign `crawler_lives` the test
+reads that all the time, and then the rows in a new session. The database must never have fewer than
+all lives together said, and each torrent must have its job. Saves take two seconds here, so one that
+is counted before its commit is noticed. All lives of a crawler have the same database:
 
 - It is asked to stop. Ours must save all that peers gave it. Go gives that up.
 - It is killed while it has torrents that are not saved.
