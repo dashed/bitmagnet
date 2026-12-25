@@ -972,6 +972,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "bitmagnet-crawler-network"
+version = "0.1.0"
+dependencies = [
+ "fastrand",
+ "sha1 0.10.7",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "bitmagnet-db"
 version = "0.1.0"
 dependencies = [
@@ -993,6 +1002,7 @@ dependencies = [
  "bitmagnet-bloom",
  "bitmagnet-common",
  "bitmagnet-routing-tree",
+ "fastrand",
  "getrandom 0.3.4",
  "hex",
  "md-5",
@@ -1043,13 +1053,16 @@ dependencies = [
  "anyhow",
  "axum",
  "bitmagnet-common",
+ "bitmagnet-crawler-network",
  "bitmagnet-db",
  "bitmagnet-dht",
  "bitmagnet-dht-crawler",
+ "bitmagnet-model",
  "bitmagnet-program",
  "clap",
  "serde",
  "serde_json",
+ "sqlx",
  "thiserror 2.0.18",
  "tokio",
  "tower",
@@ -1432,11 +1445,13 @@ dependencies = [
  "bitmagnet-search-serve",
  "chrono",
  "clap",
+ "serde",
  "serde_json",
  "sqlx",
  "thiserror 2.0.18",
  "tokio",
  "tonic",
+ "tracing",
 ]
 
 [[package]]

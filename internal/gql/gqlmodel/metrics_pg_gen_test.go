@@ -101,9 +101,7 @@ type graphqlMetricsTorrentBucket struct {
 // TestGenerateGraphQLMetricsParityPg seeds only fixed oracle rows into an
 // already-migrated disposable database. It intentionally does not recreate the
 // public schema, so it can run after the Phase-2 Go search seeder. It does own
-// and clear the disposable queue_jobs table: the legacy unparenthesized queue
-// time predicate can leak unrelated non-pending rows through otherwise
-// selective filters, making an additive queue fixture nondeterministic.
+// and clear the disposable queue_jobs table, so that no other job is counted.
 func TestGenerateGraphQLMetricsParityPg(t *testing.T) {
 	dsn := os.Getenv("POSTGRES_DSN")
 	if dsn == "" {
@@ -196,14 +194,14 @@ func graphqlMetricsOracleCases() []graphqlMetricsOracleCase {
 			Input:   json.RawMessage(`{"bucketDuration":"minute","queues":["graphql_metrics_other"],"statuses":["processed"]}`),
 		},
 		{
-			ID:      "queue-start-only-legacy-precedence",
+			ID:      "queue-start-only",
 			Surface: "queue",
 			Input:   json.RawMessage(`{"bucketDuration":"hour","queues":["graphql_metrics_oracle"],"startTime":"2099-06-01T01:00:00Z"}`),
 		},
 		{
-			ID:      "queue-window-and-filters-legacy-precedence",
+			ID:      "queue-window-and-filters",
 			Surface: "queue",
-			Input:   json.RawMessage(`{"bucketDuration":"hour","queues":["graphql_metrics_oracle"],"statuses":["failed"],"startTime":"2099-06-01T01:00:00Z","endTime":"2099-06-01T01:30:00Z"}`),
+			Input:   json.RawMessage(`{"bucketDuration":"hour","queues":["graphql_metrics_oracle"],"statuses":["failed","processed"],"startTime":"2099-06-01T00:20:00Z","endTime":"2099-06-01T00:30:00Z"}`),
 		},
 		{
 			ID:      "queue-omitted-queues-empty-statuses",

@@ -2,6 +2,7 @@ package search
 
 import (
 	"context"
+	"strings"
 
 	"github.com/bitmagnet-io/bitmagnet/internal/database/dao"
 	"github.com/bitmagnet-io/bitmagnet/internal/database/query"
@@ -95,6 +96,11 @@ type TorrentSuggestTagsResult struct {
 	Suggestions []SuggestedTag
 }
 
+// likeEscaper makes a text stand for itself in a LIKE pattern.
+var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+
+// TorrentSuggestTags finds the ten tags that most torrents have, of those that
+// start with the prefix. Tags with the same count are ordered by name.
 func (s search) TorrentSuggestTags(
 	ctx context.Context,
 	q SuggestTagsQuery,
@@ -105,7 +111,7 @@ func (s search) TorrentSuggestTags(
 		criteria = append(criteria, query.DaoCriteria{
 			Conditions: func(dbCtx query.DBContext) ([]field.Expr, error) {
 				return []field.Expr{
-					dbCtx.Query().TorrentTag.Name.Like(q.Prefix + "%"),
+					dbCtx.Query().TorrentTag.Name.Like(likeEscaper.Replace(q.Prefix) + "%"),
 				}, nil
 			},
 		})
@@ -130,7 +136,7 @@ func (s search) TorrentSuggestTags(
 					SQL: "torrent_tags.name AS name",
 				},
 				clause.Expr{
-					SQL: "count(torrent_tags.*) AS total_count",
+					SQL: "count(torrent_tags.*) AS count",
 				},
 			),
 			query.Where(criteria...),
@@ -143,8 +149,9 @@ func (s search) TorrentSuggestTags(
 				query.OrderByColumn{
 					OrderByColumn: clause.OrderByColumn{
 						Column: clause.Column{
-							Alias: "total_count",
+							Alias: "count",
 						},
+						Desc: true,
 					},
 				},
 				query.OrderByColumn{

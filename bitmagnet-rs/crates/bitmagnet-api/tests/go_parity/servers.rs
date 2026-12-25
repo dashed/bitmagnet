@@ -22,7 +22,7 @@ const QUERY: &str = "query($input: TorrentContentSearchQueryInput!) {
     totalCount totalCountIsEstimate hasNextPage
     items {
       id infoHash title contentType seeders leechers dhtSeenCount dhtFirstSeenAt dhtLastSeenAt
-      publishedAt torrent { fileExtensions filesCount magnetUri name singleFile size }
+      publishedAt torrent { createdAt fileExtensions filesCount magnetUri name singleFile size }
     }
     aggregations {
       contentType { value label count isEstimate }
@@ -88,19 +88,22 @@ impl Drop for Server {
 }
 
 impl Servers {
-    pub(crate) async fn start(database: &str) -> Result<Self> {
+    /// Both work on the same database. The address for Rust can name another role.
+    pub(crate) async fn start(for_go: &str, for_rust: &str) -> Result<Self> {
         let go = std::env::var_os(GO)
             .with_context(|| format!("set {GO} to the output of `go build -o PATH .`"))?;
         let mut go = Command::new(go);
         go.args(["worker", "run", "--keys=http_server"])
             // Days begin at the same time in both.
             .env("TZ", "UTC")
-            .env("POSTGRES_DSN", database)
+            .env("POSTGRES_DSN", for_go)
             .env("TMDB_ENABLED", "false")
+            // Its files are the list that is stored with a torrent, as in production.
+            .env("SEARCH_FEATURES_FILE_BROWSER_FROM_BLOB", "true")
             // Each test has another database under the same name.
             .env("GORM_CACHE_CACHE_ENABLED", "false");
         let mut rust = Command::new(env!("CARGO_BIN_EXE_bitmagnet-api"));
-        rust.env("BITMAGNET_POSTGRES_DSN", database)
+        rust.env("BITMAGNET_POSTGRES_DSN", for_rust)
             // Go's is empty, as nobody gives this build a tag.
             .env("BITMAGNET_VERSION", "v0-rust");
         let mut servers = Self {
@@ -153,22 +156,49 @@ impl Servers {
 
     /// Go's answer to a search, or its errors.
     pub(crate) async fn go(&self, input: &Value) -> Result<Result<Value, Value>> {
-        let request = json!({ "query": QUERY, "variables": { "input": input } });
+        let answer = self.ask_go(QUERY, json!({ "input": input })).await?;
+        Ok(match answer {
+            Ok(mut data) => {
+                let answer = data["torrentContent"]["search"].take();
+                ensure!(answer.is_object(), "no answer to {input}");
+                Ok(answer)
+            }
+            Err(errors) => Err(errors),
+        })
+    }
+
+    pub(crate) async fn rust(&self, body: &Value) -> Result<(StatusCode, Value)> {
+        self.ask_rust("/api/torrents/search", body).await
+    }
+
+    /// The data that Go has for a query, or its errors.
+    pub(crate) async fn ask_go(
+        &self,
+        query: &str,
+        variables: Value,
+    ) -> Result<Result<Value, Value>> {
+        let request = json!({ "query": query, "variables": variables });
         let url = format!("http://{}/graphql", self.go.address);
         let answer = self.http.post(url).json(&request).send().await?;
         let mut answer: Value = answer.json().await?;
         let errors = answer["errors"].take();
-        if !errors.is_null() {
-            return Ok(Err(errors));
-        }
-        let answer = answer["data"]["torrentContent"]["search"].take();
-        ensure!(answer.is_object(), "no answer to {input}");
-        Ok(Ok(answer))
+        Ok(if errors.is_null() {
+            Ok(answer["data"].take())
+        } else {
+            Err(errors)
+        })
     }
 
-    pub(crate) async fn rust(&self, body: &Value) -> Result<(StatusCode, Value)> {
-        let url = format!("http://{}/api/torrents/search", self.rust.address);
+    pub(crate) async fn ask_rust(&self, path: &str, body: &Value) -> Result<(StatusCode, Value)> {
+        let url = format!("http://{}{path}", self.rust.address);
         let answer = self.http.post(url).json(body).send().await?;
-        Ok((answer.status(), answer.json().await?))
+        let status = answer.status();
+        let answer = answer.json().await?;
+        ensure!(
+            !status.is_server_error(),
+            "{path} {body}: {status} {answer}\n{}",
+            self.rust.last_words()
+        );
+        Ok((status, answer))
     }
 }
