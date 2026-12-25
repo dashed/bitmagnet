@@ -1753,8 +1753,6 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: "1.99.1"
       BITMAGNET_QUEUE_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet?sslmode=disable
-      LEAN_ARCHIVE: lean-4.36.0-linux.tar.zst
-      LEAN_SHA256: 2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -1771,21 +1769,7 @@ jobs:
         with:
           workspaces: bitmagnet-rs
           save-if: ${{ github.event_name == 'push' }}
-      - name: Keep the download of Lean
-        uses: actions/cache@v4
-        with:
-          path: ~/lean-download
-          key: lean-${{ env.LEAN_SHA256 }}
-      - name: Install Lean
-        run: |
-          mkdir -p ~/lean-download "$RUNNER_TEMP/lean"
-          cd ~/lean-download
-          [ -f "$LEAN_ARCHIVE" ] || curl --fail --silent --show-error --location --retry 3 \
-            --output "$LEAN_ARCHIVE" \
-            "https://github.com/leanprover/lean4/releases/download/v4.36.0/$LEAN_ARCHIVE"
-          echo "$LEAN_SHA256  $LEAN_ARCHIVE" | sha256sum --check
-          tar --zstd --extract --file "$LEAN_ARCHIVE" --directory "$RUNNER_TEMP/lean" --strip-components 1
-          echo "$RUNNER_TEMP/lean/bin" >> "$GITHUB_PATH"
+      - uses: ./.github/actions/lean
       - name: Start the record of what runs
         run: ../docs/dev/rust-rewrite/spec/campaigns.py start "$RUNNER_TEMP/campaigns" >> "$GITHUB_ENV"
       - name: Build the proofs, and check which theorems there are and what they rest on
