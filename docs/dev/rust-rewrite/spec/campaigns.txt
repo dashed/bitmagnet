@@ -1056,7 +1056,8 @@ test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories
 [stores-pg]
 
 generated index_follow_histories  passed 80 tests, seed 20261223
-    reached a deletion takes several pages; a failed page; a lost answer; killed in a tick
+    reached a deletion takes several pages; a failed page; a lost answer
+    reached a power cut takes back a commit; killed in a tick
 generated index_follow_loop       passed 60 tests, seed 20261223
     reached a page fails; a page's answer is lost; a rewind; a save fails; a window is done
 generated parquet_publish_histories  passed 100 tests, seed 20261224
@@ -1251,7 +1252,15 @@ generated ensure_job     passed 3000 tests, seed 20261224
     reached one waits beyond the limit; one waits, and another runs; several wait
     reached the limit of copies is reached; the limit of rounds is reached
     reached three copies in one call
-generated versions       passed 1500 tests
+generated versions       passed 1500 tests, seed 20261224
+    reached a hint gets into a save
+    reached a source is written while its torrent is held to delete it
+    reached a step has to wait before anything is held; a torrent has changed
+    reached a torrent is deleted; a torrent is gone; a torrent is saved; all are held
+    reached an association gets into a save; another round, without the one that has changed
+    reached none is held; somebody acts between two statements
+    reached somebody commits between the snapshot of a statement and its locks
+    reached somebody has to wait while a torrent is held
 
 # Each weaker rule's run, against the real code, and what a vacuum does to the versions.
 test bitmagnet_blocking::versions::beside_lean::each_step_is_as_in_the_lean_definition  ok
