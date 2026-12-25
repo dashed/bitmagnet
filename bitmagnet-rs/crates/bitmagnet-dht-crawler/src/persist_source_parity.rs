@@ -11,12 +11,12 @@ use bitmagnet_dht::{Id20, ScrapeBloomFilter};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use crate::batch_write::DhtBatchWriteError;
+use crate::batch_write::{DhtBatchWriteError, DhtBatchWriter};
 
 use super::{
     dht_persist_source_channel, DhtPersistSourceRequest, DhtPersistSourceWorker,
     DhtPersistSourceWorkerConfig, DhtPersistSourceWorkerExit, DhtPersistSourceWorkerStats,
-    DhtSourceBatchWriter, DhtSourceWrite,
+    DhtSourceWrite,
 };
 
 const FIXTURE_TEXT: &str = include_str!(concat!(
@@ -519,10 +519,17 @@ impl ScriptWriter {
 }
 
 #[async_trait]
-impl DhtSourceBatchWriter for ScriptWriter {
-    async fn write_batch(&self, sources: &[DhtSourceWrite]) -> Result<(), DhtBatchWriteError> {
-        self.calls.lock().unwrap().push(sources.to_vec());
-        Ok(())
+impl DhtBatchWriter<Vec<DhtSourceWrite>> for ScriptWriter {
+    async fn write_batch(
+        &self,
+        sources: &Vec<DhtSourceWrite>,
+    ) -> Result<Vec<Id20>, DhtBatchWriteError> {
+        self.calls.lock().unwrap().push(sources.clone());
+        Ok(vec![])
+    }
+
+    async fn can_save(&self) -> bool {
+        true
     }
 }
 
@@ -1021,6 +1028,7 @@ async fn replay_runtime_row(row: &Fixture) {
         DhtPersistSourceWorkerConfig {
             batch_limit: NonZeroUsize::new(raw).unwrap(),
             batch_interval: Duration::from_secs(60),
+            ..DhtPersistSourceWorkerConfig::default()
         },
     );
 
