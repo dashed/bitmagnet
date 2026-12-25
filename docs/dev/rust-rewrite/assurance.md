@@ -629,7 +629,7 @@ The cleanup deletes a finished job once its time is up and never another one, an
 - **Runs too, and counts for no level:** `generated cleanup_parity`
 - **Refused:** L2: 11 in the same campaigns; L3: 4 in the same campaigns
 - **Bounds:** Two jobs, and in the model four switches, a kill and an error. The drivers take 120 runs of 40 steps, the comparison 600 generated tables.
-- **Missing:** Which jobs go is SQL, so no proof covers it. The generated tables and the drivers do. Somebody has to do the switch in the order that the contract says. Nothing in the programs keeps both cleaners from being off.
+- **Missing:** Which jobs go is decided in SQL, so no proof covers it. It stays there: to decide it in Rust, the worker's role would need `DELETE` on `queue_jobs`, and then a mistake in the worker could delete a job that still waits. Somebody has to do the switch in the order that the contract says. Nothing in the programs keeps both cleaners from being off.
 - **Architecture:** None.
 - **Way to L3:** Spock drives both real cleaners through the switch. Ephyra compares them.
 - **Done when:** Go's queue server is off, and the metric shows a sweep every ten minutes.
