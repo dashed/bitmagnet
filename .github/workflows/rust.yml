@@ -2086,7 +2086,7 @@ jobs:
           BITMAGNET_GO_PROGRAM: ${{ runner.temp }}/bitmagnet
         run: >-
           enclosed cargo test --locked --offline -p bitmagnet-dht-crawler-app --test whole_crawler
-          -- --ignored --nocapture --test-threads=1
+          -- --ignored --nocapture
       - name: Compare what ran with campaigns.txt
         if: ${{ !cancelled() }}
         working-directory: ${{ github.workspace }}
