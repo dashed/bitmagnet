@@ -132,29 +132,16 @@ describe("SearchPage", () => {
   it("does not select or submit a path suggestion while Enter confirms IME composition", async () => {
     const router = await renderAt("/app/?mode=paths");
     const input = await screen.findByRole("combobox", { name: "Browse paths" });
+    fireEvent.change(input, { target: { value: "mov" } });
 
-    vi.useFakeTimers();
+    const suggestion = await screen.findByRole("option", { name: "movies/action" });
+    fireEvent.keyDown(input, { key: "ArrowDown" });
 
-    try {
-      fireEvent.change(input, { target: { value: "mov" } });
-
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(PATH_TYPEAHEAD_DEBOUNCE_MS);
-      });
-
-      vi.useRealTimers();
-
-      const suggestion = await screen.findByRole("option", { name: "movies/action" });
-      fireEvent.keyDown(input, { key: "ArrowDown" });
-
-      expect(input.getAttribute("aria-activedescendant")).toBe(suggestion.id);
-      expect(fireEvent.keyDown(input, { isComposing: true, key: "Enter" })).toBe(true);
-      expect((input as HTMLInputElement).value).toBe("mov");
-      expect(router.latestLocation.search).toEqual({ mode: "paths" });
-      expect(screen.getByRole("option", { name: "movies/action" })).toBe(suggestion);
-    } finally {
-      vi.useRealTimers();
-    }
+    expect(input.getAttribute("aria-activedescendant")).toBe(suggestion.id);
+    expect(fireEvent.keyDown(input, { isComposing: true, key: "Enter" })).toBe(true);
+    expect((input as HTMLInputElement).value).toBe("mov");
+    expect(router.latestLocation.search).toEqual({ mode: "paths" });
+    expect(screen.getByRole("option", { name: "movies/action" })).toBe(suggestion);
   });
 
   it("writes custom published ranges and torrent page size to URL search params", async () => {
@@ -247,9 +234,7 @@ describe("SearchPage", () => {
 
     expect(await screen.findByRole("group", { name: "Filters applied" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Remove Movie filter" })).toBeTruthy();
-    expect(
-      screen.getByRole("button", { name: "Remove 700 MiB – 2 GiB filter" }),
-    ).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Remove 700 MiB – 2 GiB filter" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Remove Last week filter" })).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "Remove Genre: action filter" }));
@@ -268,40 +253,37 @@ describe("SearchPage", () => {
     });
   });
 
-  it(
-    "offers filter recovery and a simplified query when constrained results are empty",
-    async () => {
-      const router = await renderAt(
-        "/app/?content_type=movie&query=%22The.Matrix-Reloaded%21%21%21%22",
-      );
+  it("offers filter recovery and a simplified query when constrained results are empty", async () => {
+    const router = await renderAt(
+      "/app/?content_type=movie&query=%22The.Matrix-Reloaded%21%21%21%22",
+    );
 
-      expect(
-        await screen.findByRole("heading", { level: 1, name: "No matching torrents" }),
-      ).toBeTruthy();
-      expect(screen.getByRole("button", { name: "Clear filters and retry" })).toBeTruthy();
-      expect(
-        screen.getByRole("button", {
-          name: "Search instead for “The Matrix Reloaded”",
-        }),
-      ).toBeTruthy();
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "No matching torrents" }),
+    ).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Clear filters and retry" })).toBeTruthy();
+    expect(
+      screen.getByRole("button", {
+        name: "Search instead for “The Matrix Reloaded”",
+      }),
+    ).toBeTruthy();
 
-      fireEvent.click(screen.getByRole("button", { name: "Clear filters and retry" }));
+    fireEvent.click(screen.getByRole("button", { name: "Clear filters and retry" }));
 
-      await waitFor(() => {
-        expect(router.latestLocation.search).toEqual({ query: "The.Matrix-Reloaded!!!" });
-      });
+    await waitFor(() => {
+      expect(router.latestLocation.search).toEqual({ query: "The.Matrix-Reloaded!!!" });
+    });
 
-      fireEvent.click(
-        screen.getByRole("button", {
-          name: "Search instead for “The Matrix Reloaded”",
-        }),
-      );
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Search instead for “The Matrix Reloaded”",
+      }),
+    );
 
-      await waitFor(() => {
-        expect(router.latestLocation.search).toEqual({ query: "The Matrix Reloaded" });
-      });
-    },
-  );
+    await waitFor(() => {
+      expect(router.latestLocation.search).toEqual({ query: "The Matrix Reloaded" });
+    });
+  });
 
   it("records a submitted query and shows it in Recent after reloading", async () => {
     const router = await renderAt("/app/");
