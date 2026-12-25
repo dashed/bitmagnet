@@ -21,6 +21,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `same_torrent.spock` | With two jobs for one torrent, one in each worker, does the torrent keep one content row? And with both in Rust? | **No,** as long as Go runs. With both in Rust, yes. See [below](#two-jobs-for-one-torrent) |
 | `stale_results.spock` | Two Rust workers have jobs that share torrents. Does each torrent end with the row for what it is now, without running the others again? | Yes, with 2 torrents, up to 3 jobs from outside and a crash. See [below](#two-jobs-for-one-torrent). |
 | `batch_queue.spock` | Does a `process_torrent_batch` job queue every torrent it selected, so that a job reads it after the request? | Yes, unless its insert fails three times in a row. See [below](#a-batch-that-meets-an-active-job) |
+| `job_due_now.spock` | If a user asks for a job, is one due after the commit, also if the crawler or a worker holds the one that waits for its next try? | Yes, with 2 users beside the crawler. In two statements, no. See [below](#a-job-that-is-due-now) |
 | `ensure_job.spock` | If a transaction changes a torrent and asks for a job, does a job read the change, also if one for the same torrents waits, runs or ends just then? | Yes, with 2 torrents, 2 transactions at a time and 3 in all. See [below](#a-job-for-a-change) |
 | `crawler_save.spock` | Are the torrents that the crawler takes saved with a job that reads them, or counted as lost, whatever happens to the save? | Yes, with 2 crawlers and 2 torrents. See [below](#what-the-crawler-saves) |
 | `torrent_two_names.spock` | A torrent of versions 1 and 2 at once has two info hashes. Is it asked for again once we have it, and does it come back under one of them after somebody has deleted it under the other? | No, neither, since the crawler looks for both hashes. See [below](#a-torrent-with-two-info-hashes) |
@@ -153,6 +154,7 @@ in `late_because`. For the broken models in `campaigns.txt`, CI only shows which
 | The cleanup of finished jobs, and its switch from Go to Rust | `internal/queue/server`, `bitmagnet-queue`, `queue_delete_overdue_jobs()` | `queue_cleanup.spock`, `cleanup_owner.spock`, jobs in `cleanup_parity.rs` | `drive-queue-cleanup.sh`, `spock_cleanup_drive_integration_test.go`, `cleanup_drive.rs`, `cleanup_parity.rs`, `queue_pg.rs` | `campaigns.py drivers`, `cargo test --test cleanup_parity`, `--test queue_pg` |
 | Batches | `bitmagnet-queue`, migrations 37 to 39, and `internal/processor/batch/queue` | `batch_queue.spock` | `drive-batch-worker.sh`, `batch_drive.rs`, `handler_integration_test.go` | `campaigns.py drivers`, `go test` |
 | A job for each change | `bitmagnet-queue` and migration 38, beside itself and beside `internal/queue/server` | `ensure_job.spock` | `drive-ensure-job.sh`, `bitmagnet-queue/tests/ensure_job/`, `ensure_job_worker_integration_test.go` | `campaigns.py drivers`, `cargo test --test ensure_job` |
+| A job that is due now | `bitmagnet-queue` and migration 43, beside the crawler's call in Rust or Go | `job_due_now.spock` | `drive-job-due-now.sh`, `bitmagnet-queue/tests/ensure_job/due_now.rs`, `ensure_jobs_integration_test.go` | `campaigns.py drivers`, `cargo test --test ensure_job` |
 | A job for each change, with any number of callers and workers | migration 38 | theorems in Lean, see [`bitmagnet-lean`](../../../../bitmagnet-lean/README.md) | `lean_ensure_job.rs`, for a call that nobody disturbs; for the steps in between, `drive-ensure-job.sh` | `campaigns.py theorems`, `cargo test --test lean_ensure_job`, in the job `lean` |
 | What the crawler saves | `bitmagnet-dht-crawler`, beside itself and beside the worker of `bitmagnet-queue` | `crawler_save.spock`, histories and rows in `save_pg/` | `drive-crawler-save.sh`, `save_pg/`, `persist_rows_integration_test.go` | `campaigns.py drivers`, `cargo test --test save_pg` |
 | Torrents with two info hashes | `internal/dhtcrawler`, `internal/blocking` | `torrent_two_names.spock` | `drive-two-names.sh`, `spock_two_names_drive_integration_test.go`, `other_hash_integration_test.go` | `campaigns.py drivers`, `go test` |
@@ -533,6 +535,26 @@ workers. It must fail.
 export BITMAGNET_QUEUE_TEST_DATABASE_URL=...   # migrated, and used by nothing else
 spock test docs/dev/rust-rewrite/spec/ensure_job.spock
 ```
+
+### A job that is due now
+
+A job that has failed waits for its next try, for hours in the end. That is enough for the crawler,
+and not for a user who asks for a new classification. With its last argument, `due_now`, the function
+makes the job that it finds due (migration 43, and `ensure_jobs_due_now` in Rust).
+
+The obvious way is a statement of its own that makes the job due, before the function or after it.
+`bug_a_pull_before_the_look` and `bug_a_pull_after_the_look` show why that isn't enough. The crawler
+holds the job, the statement passes over it, and the function takes it, as it can share the crawler's
+lock. The user hears that it is done, and nothing is due for hours. So it is one step: the lock that
+finds the job is the one under which it changes, and if somebody else holds the job, there is a copy.
+
+That has a price, which `limit_one_copy_for_a_lock` shows: the lock of a transaction can cost a copy,
+and not only a job that runs.
+
+`drive-job-due-now.sh` has the real functions and the real worker take the steps. Three transactions
+are open at once, two users and the crawler, in Rust or in Go. The worker claims a job only if it is
+due, so the driver doesn't have to believe the row. A call that has to wait for another is taken back,
+because the model doesn't take that step then. The two ways above are driven too, and must fail.
 
 ## What the crawler saves
 
@@ -1930,6 +1952,9 @@ time or memory.
   waits, however long that takes. When a job puts torrents back, that and its end are one step, with
   the look in it. The limits of 100 copies and 1,000 rounds are not in the model, but in the cases of
   `tests/ensure_job`.
+- `job_due_now.spock` has one torrent, one crawler, two users and one failure. A look is one step. Due
+  is yes or no, so priorities and the order of the claims are not in it, but in a case of
+  `tests/ensure_job/due_now.rs`.
 - `queue_worker.spock` has two jobs, two stops, one kill, two errors and one claim that hangs. A pause
   is a step without a length, and the driver measures the real one. The driven programs run one at a
   time. The timed flush, the last flush and the health check are not in it, and the programs are not
