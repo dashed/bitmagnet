@@ -74,7 +74,15 @@ REAL_TIME = {
     "drive-torznab-feed.sh": "a query has 3 s, and 8 s to end after that",
     "drive-two-rust-workers.sh": "a job has 1.5 s, and a lock 10 s",
 }
+# This many of them at once, of those that keep a processor busy. Those that wait don't count, as they take
+# little from the others.
 REAL_TIME_AT_ONCE = 3
+
+# How a driver spends its time, which its line says before the end: it keeps a processor busy, or it mostly
+# waits until time has passed, as for a program that polls once a second. This many of those that wait run
+# beside the others.
+WORKS, WAITS = "works", "waits"
+WAITING_AT_ONCE = 2
 
 
 class NoVerdict(Exception):
@@ -157,12 +165,20 @@ def without_end(text, name, end):
 
 
 def place(detail):
-    """The step at which a run left its model, and the first field that differs."""
+    """The step at which a driver left its model, and the first field that differs, from the `detail` that
+    spock gives of a test that should end in another way. Nothing if it failed otherwise, such as before
+    its first step, and no field if there is none."""
     if refused := re.match(r"driver refused `([\w:]+)`", detail):
-        return f" at {refused[1]}"
-    if left := re.search(r"the spec's ([\w:]+).*? gives .*?, and the line says (\w+) = ", detail):
-        return f" at {left[1]} in {left[2]}"
-    raise NoVerdict(f"spock does not say where: {detail}")
+        return refused[1], None
+    line = re.search(r"^.* line (\d+)\b", detail)
+    if not line or line[1] == "1":
+        return None, None
+    if left := re.search(r"^ *the spec's ([\w:]+)", detail, re.M):
+        field = re.search(r"and the line says (\w+) = |differs from the line:\n *(\w+): ", detail)
+        return left[1], field and (field[1] or field[2])
+    # A rule that is broken. Then spock shows only the line.
+    step = re.search(rf'^ *{line[1]} \| {{"action":"([\w:]+)"', detail, re.M)
+    return step and step[1], None
 
 
 def driver(test):
@@ -178,7 +194,10 @@ def from_spock_test(text, placed=None):
         elif ended != "error" and not report["actions_covered"]:
             ended += " before its first step"
         if placed and ended in ("diverges", "refused_enabled"):
-            ended += place(report["detail"])
+            step, field = place(report["detail"])
+            if not step:
+                raise NoVerdict(f"spock does not say where: {report['detail']}")
+            ended += f" at {step} in {field}" if field else f" at {step}"
         elif not report["passed"]:
             ended += f"{UNLIKE_SPEC} {report['expected']}: {report.get('detail')}"
             if report.get("replay"):
@@ -189,18 +208,6 @@ def from_spock_test(text, placed=None):
         if report.get("shrunk_steps"):
             details += f", {report['shrunk_steps']} steps"
         yield placed or driver(report), ended, f"{details}, {report['seconds']:.0f} s"
-
-
-def left_at(detail):
-    """The action at which a driver left its model, from the `detail` that `spock test` gives of one that
-    should fit. Nothing if it failed in another way, or before its first step."""
-    if refused := re.match(r"driver refused `([\w:]+)`", detail):
-        return refused[1]
-    line = re.match(r"error: .* line (\d+) of ", detail)
-    if not line or line[1] == "1":
-        return None
-    step = re.search(rf'^ *{line[1]} \| {{"action":"([\w:]+)"', detail, re.M)
-    return step and step[1]
 
 
 def from_ephyra(text):
@@ -466,15 +473,16 @@ def drive_one(test, end):
     if " at " not in end:
         return (run(SPOCK, "test", test["spec"], *run_test, verdicts=(1,)),)
     spec = SPEC / test["spec"]
-    copy = spec.with_name(f"{spec.stem}_{test['name']}_without_its_end.spock")
-    try:
+    with tempfile.TemporaryDirectory() as scratch:
+        copy = Path(scratch) / spec.name
         copy.write_text(without_end(spec.read_text(), test["name"], end.split()[0]))
-        return run(SPOCK, "test", str(copy), *run_test, verdicts=(1,)), driver(test)
-    finally:
-        copy.unlink(missing_ok=True)
+        # Spock looks for the script from where the spec is.
+        script = f"{test['entry']}={WORKSPACE.parent / test['entry']}"
+        return run(SPOCK, "test", str(copy), *run_test, "--entry-bin", script, verdicts=(1,)), driver(test)
 
 
 def drivers():
+    time_of = time_of_drivers()
     yield from version(SPOCK)
     tests = json.loads(run(SPOCK, "test", "--list", "--json", str(SPEC)))
     started = {Path(test["entry"]).name for test in tests}
@@ -488,9 +496,12 @@ def drivers():
 
     # Each driver has a database of its own, so they can run at once.
     reports = [None] * len(tests)
-    in_real_time, others = deque(), deque()
-    for test in enumerate(tests):
-        (in_real_time if Path(test[1]["entry"]).name in REAL_TIME else others).append(test)
+    in_real_time, others, waiting = deque(), deque(), deque()
+    for number, test in enumerate(tests):
+        # One without a line counts as work, and the job fails in the end.
+        waits = time_of.get(f"driver {Path(test['spec']).stem}::{test['name']}") == WAITS
+        is_in_real_time = Path(test["entry"]).name in REAL_TIME
+        (waiting if waits else in_real_time if is_in_real_time else others).append((number, test))
 
     def drive(*queues):
         for queue in queues:
@@ -505,9 +516,11 @@ def drivers():
                     broken.append(str(error))
 
     at_once = len(os.sched_getaffinity(0))
-    takes = [(in_real_time, others)] * REAL_TIME_AT_ONCE + [(others,)] * at_once
-    with ThreadPoolExecutor(at_once) as pool:
-        for thread in [pool.submit(drive, *queues) for queues in takes[:at_once]]:
+    # Whoever has no more work helps with those that wait.
+    takes = [(in_real_time, others, waiting)] * REAL_TIME_AT_ONCE + [(others, waiting)] * at_once
+    takes = takes[:at_once] + [(waiting,)] * WAITING_AT_ONCE
+    with ThreadPoolExecutor(len(takes)) as pool:
+        for thread in [pool.submit(drive, *queues) for queues in takes]:
             thread.result()
     for report in reports:
         try:
@@ -605,6 +618,15 @@ def harnesses():
 # The list, and the comparison.
 
 
+def split(line):
+    """The campaign, how it must end, and for a driver how it spends its time, if the line says so."""
+    kind, name, ended = line.split(None, 2)
+    first, _, rest = ended.partition(" ")
+    if kind == "driver" and first in (WORKS, WAITS):
+        return f"{kind} {name}", rest.strip(), first
+    return f"{kind} {name}", ended, None
+
+
 def sections(text):
     """{job: {campaign: how it must end}}"""
     jobs, current = {}, None
@@ -613,11 +635,23 @@ def sections(text):
         if line.startswith("["):
             current = jobs.setdefault(line.strip("[]"), {})
         elif line:
-            kind, name, ended = line.split(None, 2)
-            if current is None or f"{kind} {name}" in current:
+            campaign, ended, _ = split(line)
+            if current is None or campaign in current:
                 raise NoVerdict(f"{LIST.name}: a line outside a job, or a second one: {line}")
-            current[f"{kind} {name}"] = ended
+            current[campaign] = ended
     return jobs
+
+
+def time_of_drivers():
+    """{driver: WORKS or WAITS}. Each line has to say it, so that whoever adds one thinks of it."""
+    lines = [line.partition("#")[0].strip() for line in LIST.read_text().splitlines()]
+    drivers = [split(line) for line in lines if line.startswith("driver ")]
+    if silent := [f"{driver}  {WORKS}  {ended}" for driver, ended, time in drivers if not time]:
+        raise NoVerdict("\n".join((
+            f"{LIST.name} has to say of each driver whether it {WORKS} or {WAITS}. Write these lines "
+            f"like this, but with `{WAITS}` for one that uses less than half a processor, because it "
+            "waits until time has passed:", *silent)))
+    return {driver: time for driver, _, time in drivers}
 
 
 def this_job():
@@ -646,7 +680,8 @@ def compare(job, wanted, results, broken=()):
         elif campaign not in wanted and UNLIKE_SPEC in ended:
             missing.append(f"NO LINE     {campaign}: `{ended}`")
         elif campaign not in wanted:
-            unlisted.append(f"{campaign}  {ended}")
+            time = f"{WORKS}  " if campaign.startswith("driver ") else ""
+            unlisted.append(f"{campaign}  {time}{ended}")
         elif ended != wanted[campaign]:
             other.append(f"WRONG END   {campaign}: `{ended}`, not `{wanted[campaign]}`")
         else:
@@ -663,7 +698,9 @@ def compare(job, wanted, results, broken=()):
             print(f"{group}: {len(lines)}", *lines, sep="\n")
     if unlisted:
         missing.append("NO LINE     If it ended as it should, add each of these to "
-                       f"docs/dev/rust-rewrite/spec/{LIST.name}, under [{job}]:")
+                       f"docs/dev/rust-rewrite/spec/{LIST.name}, under [{job}]"
+                       + (f", with `{WAITS}` instead if it uses less than half a processor:"
+                          if any(line.startswith("driver ") for line in unlisted) else ":"))
         missing += unlisted
     wrong = [*other, *missing]
     print(*(wrong or [f"All {len(ran)} ran, and ended as {LIST.name} says."]), sep="\n")
@@ -713,6 +750,12 @@ def start(directory):
     if missing := absent(os.environ.get("GITHUB_JOB")):
         print(*missing, sep="\n", file=sys.stderr)
         sys.exit(2)
+    if expected("driver", job=os.environ.get("GITHUB_JOB")):
+        try:  # Now, and not when all is built.
+            time_of_drivers()
+        except NoVerdict as error:
+            print(error, file=sys.stderr)
+            sys.exit(2)
     directory = Path(directory).resolve()
     if directory.exists():
         sys.exit(f"{directory} exists: it may hold the results of another run")

@@ -1,0 +1,325 @@
+# A torrent is saved or deleted only if it is still what was classified. Otherwise a new job
+# classifies it again. ../stale_results.spock models that.
+
+[programs.worker_pg]
+cargo = "-p bitmagnet-processor --test worker_pg"
+databases = { BITMAGNET_PROCESSOR_TEST_DATABASE_URL = "bitmagnet_processor_writer_load_test" }
+
+[programs.stale_results]
+spec = "stale_results"
+databases = { BITMAGNET_PROCESSOR_TEST_DATABASE_URL = "bitmagnet_stale_results" }
+
+# Those that delete or keep the wrong thing.
+
+[[bugs]]
+name = "a torrent is deleted although it has changed since it was read"
+file = "crates/bitmagnet-blocking/src/versions.rs"
+edits = [
+  { old = "if current == *read && current == locked {", new = "if (sql.hints.is_some() || current == *read) && current == locked {" },
+]
+caught_by = [
+  { program = "worker_pg", test = "deletes::a_torrent_that_changed_after_the_last_look_is_not_deleted", message = "another name, which is not banned left: Left { torrent: false, associations: 0, audited: true, blocked: false }" },
+]
+
+[[bugs]]
+name = "nobody compares a torrent with what was read"
+file = "crates/bitmagnet-blocking/src/versions.rs"
+edits = [
+  { old = "if current == *read && current == locked {", new = "if current == locked {" },
+]
+caught_by = [
+  { program = "worker_pg", test = "deletes::a_torrent_that_changed_after_the_last_look_is_not_deleted", message = "another name, which is not banned left: Left { torrent: false, associations: 0, audited: true, blocked: false }" },
+  { program = "worker_pg", test = "stale::a_torrent_that_changed_since_it_was_read_is_classified_again", message = "another name, which is not banned: []" },
+]
+
+[[bugs]]
+name = "a torrent is saved although it has changed since it was read"
+file = "crates/bitmagnet-blocking/src/versions.rs"
+edits = [
+  { old = "if current == *read && current == locked {", new = "if (sql.hints.is_none() || current == *read) && current == locked {" },
+]
+caught_by = [
+  { program = "worker_pg", test = "stale::a_torrent_that_changed_since_it_was_read_is_classified_again", message = "another name, which is not banned: []" },
+]
+
+[[bugs]]
+name = "a torrent that has changed gets no new job"
+file = "crates/bitmagnet-processor/src/writer_plan.rs"
+edits = [
+  { old = ".chain(put_back_job(request, priority, &changed)?)", new = ".chain(put_back_job(request, priority, &changed)?.filter(|_| false))" },
+]
+caught_by = [
+  { program = "worker_pg", test = "stale::a_torrent_that_changed_since_it_was_read_is_classified_again", message = "another name, which is not banned: []" },
+]
+
+[[bugs]]
+name = "a torrent is written although someone else is writing it"
+file = "crates/bitmagnet-blocking/src/versions.rs"
+edits = [
+  { old = "if current == *read && current == locked {", new = "if current == *read {" },
+]
+caught_by = [
+  { program = "worker_pg", test = "stale::a_busy_torrent_is_left_alone_for_a_while", message = "left: 1 right: 2" },
+]
+
+[[bugs]]
+name = "what came in while the locks were taken is not seen"
+file = "crates/bitmagnet-blocking/src/versions.rs"
+edits = [
+  { old = "if current == *read && current == locked {", new = "if locked == *read {" },
+]
+caught_by = [
+  { program = "worker_pg", test = "deletes::a_flush_looks_at_what_was_committed_while_it_ran", message = "another worker's classification as something else, Overtakes: Left { torrent: false, associations: 0, audited: true, blocked: true }" },
+]
+
+[[bugs]]
+name = "the locks are gone before anything is written"
+file = "crates/bitmagnet-blocking/src/versions.rs"
+edits = [
+  { old = "        let deletes = hold_unchanged(&mut transaction, delete, Hold::Delete).await?;\n", new = """
+        let deletes = hold_unchanged(&mut transaction, delete, Hold::Delete).await?;
+        transaction.commit().await?;
+        let transaction = pool.begin_with(BEGIN_SQL).await?;
+""" },
+]
+caught_by = [
+  { program = "worker_pg", test = "stale::only_what_is_written_is_locked_and_no_more_than_it_takes", message = "saves=true: another name of a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1 gets in" },
+]
+
+[[bugs]]
+name = "only the row of the torrent itself is compared"
+file = "crates/bitmagnet-blocking/src/versions.rs"
+edits = [
+  { old = "if current == *read && current == locked {", new = "if current.torrent == read.torrent && current.torrent == locked.torrent {" },
+]
+caught_by = [
+  { program = "worker_pg", test = "deletes::a_torrent_that_changed_after_the_last_look_is_not_deleted", message = "an importer's first hint left: Left { torrent: false, associations: 0, audited: true, blocked: false }" },
+  { program = "worker_pg", test = "stale::a_torrent_that_changed_since_it_was_read_is_classified_again", message = "an importer's first hint: []" },
+]
+
+[[bugs]]
+name = "a new hint does not count as a change"
+file = "crates/bitmagnet-blocking/src/versions.rs"
+edits = [
+  { old = "if current == *read && current == locked {", new = "if (&current.torrent, &current.contents) == (&read.torrent, &read.contents) && current == locked {" },
+]
+caught_by = [
+  { program = "worker_pg", test = "deletes::a_torrent_that_changed_after_the_last_look_is_not_deleted", message = "an importer's first hint left: Left { torrent: false, associations: 0, audited: true, blocked: false }" },
+  { program = "worker_pg", test = "stale::a_torrent_that_changed_since_it_was_read_is_classified_again", message = "an importer's first hint: []" },
+]
+
+[[bugs]]
+name = "another worker's classification does not count as a change"
+file = "crates/bitmagnet-blocking/src/versions.rs"
+edits = [
+  { old = "if current == *read && current == locked {", new = "if (&current.torrent, &current.hint) == (&read.torrent, &read.hint) && current == locked {" },
+]
+caught_by = [
+  { program = "worker_pg", test = "deletes::a_torrent_that_changed_after_the_last_look_is_not_deleted", message = "another worker's classification left: Left { torrent: false, associations: 0, audited: true, blocked: false }" },
+  { program = "worker_pg", test = "stale::a_torrent_that_changed_since_it_was_read_is_classified_again", message = "another worker's classification: []" },
+]
+
+[[bugs]]
+name = "a job is done before the job for the rest is there"
+file = "crates/bitmagnet-queue/src/claim.rs"
+edits = [
+  { old = "        ensure_jobs_after_commit(&mut tx, children).await?;\n", new = """
+        sqlx::raw_sql("COMMIT; BEGIN").execute(&mut *tx).await?;
+        ensure_jobs_after_commit(&mut tx, children).await?;
+""" },
+]
+caught_by = [
+  { program = "worker_pg", test = "a_split_commits_with_its_settle_or_not_at_all", message = 'left: JobRow { status: "processed", retries: 0' },
+]
+
+[[bugs]]
+name = "a job takes itself for the new one, which is identical"
+file = "crates/bitmagnet-queue/src/claim.rs"
+edits = [
+  { old = "pub(super) struct Held(Transaction<'static, Postgres>);", new = "pub(super) struct Held(pub(super) Transaction<'static, Postgres>);" },
+  { old = """
+        let (mut tx, _) = self.mark(End::Processed).await?;
+        ensure_jobs_after_commit(&mut tx, children).await?;
+""", new = """
+        let mut unmarked = self;
+        ensure_jobs_after_commit(&mut unmarked.held.0, children).await?;
+        let (tx, _) = unmarked.mark(End::Processed).await?;
+""" },
+]
+caught_by = [
+  { program = "worker_pg", test = "deletes::a_torrent_that_changed_since_it_was_read_is_not_deleted", message = "another name, which is not banned beside []: [] left: 0 right: 1" },
+]
+
+[[bugs]]
+name = "an identical job that runs takes the place of the new one"
+file = "crates/bitmagnet-queue/src/claim.rs"
+edits = [
+  { old = "        ensure_jobs_after_commit(&mut tx, children).await?;\n", new = """
+        for child in children {
+            crate::insert_job_idempotent_with_executor(&mut *tx, child).await?;
+        }
+""" },
+]
+caught_by = [
+  { program = "stale_results", driver = "a_job_beside_a_running_one", ends = "diverges", at = "ends" },
+]
+
+# Those that hold up others, or run a job for nothing.
+
+[[bugs]]
+name = "a job waits for whoever writes the classification of a torrent that it saves"
+file = "crates/bitmagnet-blocking/src/versions.rs"
+edits = [
+  { old = """
+            Self::Save => LockSql {
+                contents: lock_contents!("FOR UPDATE SKIP LOCKED"),
+""", new = """
+            Self::Save => LockSql {
+                contents: lock_contents!("FOR UPDATE"),
+""" },
+]
+caught_by = [
+  { program = "worker_pg", test = "stale::a_job_does_not_wait_for_whoever_writes_one_of_its_torrents", message = "deleted, and back with another name, deletes=false: the job waits for the writer" },
+]
+
+[[bugs]]
+name = "a job waits for whoever writes a torrent that it saves"
+file = "crates/bitmagnet-blocking/src/versions.rs"
+edits = [
+  { old = '"FOR NO KEY UPDATE SKIP LOCKED"', new = '"FOR NO KEY UPDATE"' },
+]
+caught_by = [
+  { program = "worker_pg", test = "stale::a_job_does_not_wait_for_whoever_writes_one_of_its_torrents", message = "another name, which is not banned, deletes=false: the job waits for the writer" },
+]
+
+[[bugs]]
+name = "a job waits for whoever writes the classification of a torrent that it deletes"
+file = "crates/bitmagnet-blocking/src/versions.rs"
+edits = [
+  { old = """
+            Self::Delete => LockSql {
+                contents: lock_contents!("FOR UPDATE SKIP LOCKED"),
+""", new = """
+            Self::Delete => LockSql {
+                contents: lock_contents!("FOR UPDATE"),
+""" },
+]
+caught_by = [
+  { program = "worker_pg", test = "stale::a_job_does_not_wait_for_whoever_writes_one_of_its_torrents", message = "deleted, and back with another name, deletes=true: the job waits for the writer" },
+]
+
+[[bugs]]
+name = "a job waits for whoever writes the hint of a torrent that it deletes"
+file = "crates/bitmagnet-blocking/src/versions.rs"
+edits = [
+  { old = '"torrent_hints", "FOR UPDATE SKIP LOCKED"', new = '"torrent_hints", "FOR UPDATE"' },
+]
+caught_by = [
+  { program = "worker_pg", test = "stale::a_job_does_not_wait_for_whoever_writes_one_of_its_torrents", message = "an importer's next hint, deletes=true: the job waits for the writer" },
+]
+
+[[bugs]]
+name = "a job waits for whoever writes a torrent that it deletes"
+file = "crates/bitmagnet-blocking/src/versions.rs"
+edits = [
+  { old = '"torrents", "FOR UPDATE SKIP LOCKED"', new = '"torrents", "FOR UPDATE"' },
+]
+caught_by = [
+  { program = "worker_pg", test = "stale::a_job_does_not_wait_for_whoever_writes_one_of_its_torrents", message = "another name, which is not banned, deletes=true: the job waits for the writer" },
+]
+
+[[bugs]]
+name = "whoever adds a hint waits for the job that saves the torrent"
+file = "crates/bitmagnet-blocking/src/versions.rs"
+edits = [
+  { old = '"FOR NO KEY UPDATE SKIP LOCKED"', new = '"FOR UPDATE SKIP LOCKED"' },
+]
+caught_by = [
+  { program = "worker_pg", test = "stale::only_what_is_written_is_locked_and_no_more_than_it_takes", message = "saves=true: its first hint of a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1 has to wait" },
+]
+
+[[bugs]]
+name = "a torrent that is left alone stays locked"
+file = "crates/bitmagnet-blocking/src/versions.rs"
+edits = [
+  { old = "attempt.rollback().await?;", new = "attempt.commit().await?;" },
+]
+caught_by = [
+  { program = "worker_pg", test = "stale::only_what_is_written_is_locked_and_no_more_than_it_takes", message = "saves=true: another name of b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2 has to wait" },
+]
+
+[[bugs]]
+name = "a job with a torrent that has changed fails, and is tried again"
+file = "crates/bitmagnet-processor/src/worker.rs"
+edits = [
+  { old = "let _ = notes.put_back.set(put_back);", new = 'return Ok(JobVerdict::Fail(format!("{put_back} torrents have changed")));' },
+]
+caught_by = [
+  { program = "worker_pg", test = "stale::a_torrent_that_changed_since_it_was_read_is_classified_again", message = 'another name, which is not banned left: "retry" right: "processed"' },
+]
+
+[[bugs]]
+name = "one torrent that has changed keeps the others of its job from being saved"
+file = "crates/bitmagnet-blocking/src/versions.rs"
+edits = [
+  { old = "        let saves = hold_unchanged(&mut transaction, save, Hold::Save).await?;\n", new = """
+        let mut saves = hold_unchanged(&mut transaction, save, Hold::Save).await?;
+        if !saves.changed.is_empty() {
+            saves.changed.append(&mut saves.unchanged);
+        }
+""" },
+]
+caught_by = [
+  { program = "worker_pg", test = "stale::a_torrent_that_changed_since_it_was_read_is_classified_again", message = "another name, which is not banned left: 0 right: 1" },
+]
+
+[[bugs]]
+name = "every torrent to save counts as changed, each time"
+file = "crates/bitmagnet-blocking/src/versions.rs"
+edits = [
+  { old = "        let saves = hold_unchanged(&mut transaction, save, Hold::Save).await?;\n", new = """
+        let mut saves = hold_unchanged(&mut transaction, save, Hold::Save).await?;
+        saves.changed.append(&mut saves.unchanged);
+""" },
+]
+caught_by = [
+  { program = "worker_pg", test = "stale::a_busy_torrent_is_left_alone_for_a_while", message = "the torrent does not settle" },
+]
+
+# Those that lose what was asked for.
+
+[[bugs]]
+name = "the new job forgets the mode, the workflow and the flags"
+file = "crates/bitmagnet-processor/src/writer_plan.rs"
+edits = [
+  { old = "..request.clone()", new = "..ProcessTorrentParams::default()" },
+]
+caught_by = [
+  { program = "worker_pg", test = "stale::the_new_job_keeps_the_request", message = 'payload: Object {"InfoHashes": Array [String("d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4"), String("e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5")]}, status: "pending"' },
+]
+
+[[bugs]]
+name = "the new job has the default priority"
+file = "crates/bitmagnet-processor/src/writer_plan.rs"
+edits = [
+  { old = """
+        .with_priority(priority)
+        .with_delay(PUT_BACK_PAUSE);
+""", new = """
+        .with_priority(priority * 0)
+        .with_delay(PUT_BACK_PAUSE);
+""" },
+]
+caught_by = [
+  { program = "worker_pg", test = "stale::the_new_job_keeps_the_request", message = "priority: 0, pause: 5 }" },
+]
+
+[[bugs]]
+name = "the new job runs at once, while the torrent may still be written"
+file = "crates/bitmagnet-processor/src/writer_plan.rs"
+edits = [
+  { old = ".with_delay(PUT_BACK_PAUSE)", new = ".with_delay(PUT_BACK_PAUSE * 0)" },
+]
+caught_by = [
+  { program = "worker_pg", test = "stale::the_new_job_keeps_the_request", message = "priority: 7, pause: 0 }" },
+]
