@@ -2,8 +2,9 @@
 """Checks assurance.toml, which says how well each guarantee of the Rust port is established.
 
   assurance.py check     Fails if a guarantee claims a level without the evidence for it, if there is
-                         a way around an owner that the file does not name, if a crate's clippy.toml
-                         lacks a line of the one for all, or if ../assurance.md is out of date.
+                         a way around an owner that the file does not name, if a guarantee names a
+                         rule of Semguard that does not exist, if none names one that does, if a crate's
+                         clippy.toml lacks a line of the one for all, or if ../assurance.md is out of date.
   assurance.py write     Writes ../assurance.md.
   assurance.py controls  Plants one wrong thing of each kind, and fails if one of them gets through.
 
@@ -24,6 +25,7 @@ import evidence
 from campaigns import entries
 from evidence import CRATES, ROOT, SPEC, built_from
 
+RULES = ROOT / "bitmagnet-rs" / ".semguard" / "rules"
 PAGE = SPEC.parent / "assurance.md"
 
 LEVELS = {
@@ -167,6 +169,11 @@ def only_in(name, pattern, wanted, sources):
         yield f"{name}: {file} has no `{pattern}` any more, so take it off the list"
 
 
+def semguard():
+    """Semguard's rules about guarded places. .semguard/check.py plants a way around each of these places."""
+    return {rule.stem for rule in RULES.glob("*.dl") if "\ndoor(" in rule.read_text()}
+
+
 def vague(text):
     return len(re.findall(r"\w+", text)) < 4
 
@@ -258,9 +265,9 @@ def without_evidence(guarantee, counted):
     for level in now:
         if level == 1 and not any(path.endswith((".spock", ".tla", ".lean")) for path in guarantee.get("spec", [])):
             yield "level 1 needs a `spec`"
-        if level == 4 and not (guarantee.get("by_construction") and guarantee.get("only_in")
-                               and not guarantee.get("bypasses")):
-            yield "level 4 needs `by_construction` and `only_in`, and no `bypasses`"
+        if level == 4 and not (guarantee.get("by_construction") and not guarantee.get("bypasses")
+                               and (guarantee.get("rules") or guarantee.get("only_in"))):
+            yield "level 4 needs `by_construction`, `rules` or `only_in`, and no `bypasses`"
         if level not in KINDS:
             continue
         good = [line for line, _, holds in counted if holds and line.split()[0] in KINDS[level]]
@@ -295,7 +302,7 @@ def forbidden():
             for path in [CRATES.parent / "clippy.toml", *CRATES.glob("*/*clippy.toml")]}
 
 
-def problems(guarantees, abstractions, lines, sources, spare, calls):
+def problems(guarantees, abstractions, lines, sources, spare, calls, rules):
     for crate, own in sorted(calls.items()):
         for call in sorted(calls[CRATES.parent.name] - own):
             yield f"{crate}: its clippy.toml takes the place of the one for all crates, and lacks {call}"
@@ -303,6 +310,10 @@ def problems(guarantees, abstractions, lines, sources, spare, calls):
         yield f"{file}: " + ("is on the list of unused modules, but it is used or gone"
                              if file in spare else "no program uses this. Wire it up, delete it, or "
                              "say under [unused] why it is there")
+    named = {rule for guarantee in guarantees for rule in guarantee.get("rules", [])}
+    for rule in sorted(named ^ rules):
+        yield f"Semguard's rule {rule}: " + ("is named by no guarantee" if rule in rules else
+                                             "is named by a guarantee, and does not exist")
     names = [guarantee.get("id") for guarantee in guarantees]
     for abstraction in abstractions:
         name = abstraction["name"]
@@ -403,8 +414,10 @@ def page(guarantees, abstractions, spare, lines):
             ("Owner", ", ".join(f"`{path}`" for path in guarantee["owner"])),
             ("Programs", ", ".join(f"`{program}`" for program in guarantee["programs"])),
             ("Choke points", "; ".join(
-                f"`{pattern}` only in " + (", ".join(f"`{file}`" for file in files) or "tests")
-                for pattern, files in guarantee.get("only_in", {}).items())),
+                [f"Semguard's rule [`{rule}`](../../../bitmagnet-rs/.semguard/rules/{rule}.dl)"
+                 for rule in guarantee.get("rules", [])] +
+                [f"`{pattern}` only in " + (", ".join(f"`{file}`" for file in files) or "tests")
+                 for pattern, files in guarantee.get("only_in", {}).items()])),
             ("Ways around it", guarantee.get("bypasses", "none known")),
             ("Now", short(guarantee.get("levels", [])) + ". " + guarantee.get("state", "")),
             ("Specification", ", ".join(f"`{path}`" for path in guarantee.get("spec", []))),
@@ -573,14 +586,17 @@ def faults(lines, sources):
     yield "is built without bitmagnet-parquet", decoder(owner=["bitmagnet-rs/crates/bitmagnet-parquet/src/lib.rs"])
     yield "no program uses this", lambda at: at["unused"].popitem()
     yield "receive.rs: is on the list of unused", lambda at: at["unused"].update({"bitmagnet-dht/src/receive.rs": ""})
+    yield "rule stage-books: is named by no guarantee", lambda at: [
+        one.pop("rules") for one in at["guarantee"] if "stage-books" in one.get("rules", [])]
+    yield "rule nothing: is named by a guarantee, and does not exist", decoder(rules=["dht-decoder", "nothing"])
     yield "new.rs goes around the owner", lambda at: at["sources"].update(
-        {"bitmagnet-dht/src/new.rs": "let message = KrpcMessage::decode_inbound(bytes);"})
+        {"bitmagnet-queue/src/new.rs": 'query("DELETE FROM torrent_contents");'})
     yield "after.rs goes around the owner", lambda at: at["sources"].update(
-        {"bitmagnet-dht/src/after.rs": without_tests(
+        {"bitmagnet-queue/src/after.rs": without_tests(
             "#[cfg(test)]\nmod tests {\n    fn test() {}\n}\n\n"
-            "fn after() {\n    KrpcMessage::decode_inbound(bytes);\n}\n")})
-    yield "receive.rs has no", lambda at: at["sources"].update({"bitmagnet-dht/src/receive.rs":
-        sources["bitmagnet-dht/src/receive.rs"].replace("decode_inbound", "decode")})
+            "fn after() {\n    query(\"DELETE FROM torrent_contents\");\n}\n")})
+    yield "persist.rs has no", lambda at: at["sources"].update({"bitmagnet-processor/src/persist.rs":
+        sources["bitmagnet-processor/src/persist.rs"].replace("torrent_contents", "nothing")})
     yield "and lacks tokio::time::sleep", lambda at: at["calls"]["bitmagnet-parquet"].remove("tokio::time::sleep")
     # Each way to write that a transaction begins. The search once saw only the first.
     for number, code in enumerate(("pool.begin().await", "self.pool().begin().await", "connection.begin().await",
@@ -595,7 +611,7 @@ def controls(file, lines, sources):
     """Yields what a planted fault should have been called and was not."""
     def found(at):
         return list(problems(at["guarantee"], at["abstraction"], at["lines"], at["sources"], at["unused"],
-                             at["calls"]))
+                             at["calls"], semguard()))
 
     before = found({**file, "sources": sources, "lines": lines, "calls": forbidden()})
     yield from (f"Without a planted fault: {one}" for one in before)
@@ -625,7 +641,7 @@ def main():
         count = len(SAY_NOTHING) + len(NOT_THE_WEB_APP) + len(list(faults(lines, sources)))
         print(*(missed or [f"Each of the {count} planted faults was found, for its own reason."]), sep="\n")
         return 1 if missed else 0
-    wrong = list(problems(guarantees, abstractions, lines, sources, spare, forbidden()))
+    wrong = list(problems(guarantees, abstractions, lines, sources, spare, forbidden(), semguard()))
     if not wrong:
         text = "\n".join(page(guarantees, abstractions, spare, lines))
         if command == "write":
