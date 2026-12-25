@@ -178,6 +178,7 @@ in `late_because`. For the broken models in `campaigns.txt`, CI only shows which
 | The Torznab feed, read page by page | `bitmagnet-torznab`, `bitmagnet-search-query`, `Snapshot` in `bitmagnet-db` | `torznab_feed.spock` | `drive-torznab-feed.sh`, `feed_drive.rs` | `campaigns.py drivers` |
 | Torznab requests | `internal/torznab`, `bitmagnet-torznab` | `feed_parity/request.rs`, `feed_parity/store.rs` | `feed_parity/main.rs`, `feed_oracle_test.go` | `cargo test --test feed_parity` |
 | Parsers and classifier | `internal/classifier`, `bitmagnet-classifier` | `bitmagnet-live-parity/src` | `live_parity.rs` | `cargo test --test live_parity`, in the job `live-go-parity` |
+| Two limits of the crawler: the peers of a reply, and the wait for a turn | `internal/dhtcrawler`, `bitmagnet-dht` | `crawler_limits.rs` | `crawler_limits.rs`, `limits_oracle_test.go` | `cargo test --test crawler_limits`, in the job `live-go-parity` |
 | A line of an import | `internal/importer`, `bitmagnet-importer` | `import_parity.rs` | `import_parity.rs`, `live_import_test.go` | `cargo test --test import_parity`, in the job `live-go-parity` |
 | Deletions | `bitmagnet-processor` | `delete_jobs.spock`, jobs in `worker_pg/deletes.rs` | `drive-delete-worker.sh`, `delete_drive.rs`, `worker_pg/deletes.rs` | `campaigns.py drivers`, `cargo test --test worker_pg` |
 | Blocked hashes | `bitmagnet-blocking`, `bitmagnet-bloom`, and Go's `internal/blocking` | `shared_filter.spock`, filters in `bitmagnet-bloom` | `drive-shared-filter.sh`, `shared_filter_drive.rs`, `filter_pg.rs`, `partial.rs` | `campaigns.py drivers`, `cargo test --test filter_pg`, `cargo test -p bitmagnet-bloom` |
@@ -1692,6 +1693,9 @@ of its own moves makes no difference.
 | `before_a_stop_from_inside_had_no_clock` | The process started that clock when it told the crawler to stop. If the network or the maintenance ended by itself and the database was silent, nobody did. The crawler stayed there, without a network, and `/livez` said that all was well |
 
 Go loses all of that at once: it cancels everything when it stops.
+
+A hash has five minutes for all its peers, as in Go. In the model that is the step `five_minutes_pass`,
+and the driver lets as much time pass at once.
 
 ### Driving the real stages
 

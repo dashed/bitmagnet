@@ -687,9 +687,11 @@ client, responder, driver, supervisor, or socket runtime:
   global token;
 - `DhtOutboundRateLimiter::new` and `Default` construct initially full
   per-IP one-token-per-second buckets with burst four and the same 1,000-key,
-  fixed-20-second bound. `wait(SocketAddr)` is the no-deadline/no-cancellation
-  convenience. `wait_until(SocketAddr, Instant)` and `wait_with(SocketAddr,
-  Option<Instant>, Future<Output = ()>)` return the exhaustive
+  fixed-20-second bound. No turn may take longer than the longest wait that the
+  limiter was built with, 20 seconds here as in Go. `wait(SocketAddr)` refuses such
+  a turn with `DhtAddressBusy`, without a place in the line. A deadline can only
+  shorten the longest wait. `wait_until(SocketAddr, Instant)` and
+  `wait_with(SocketAddr, Option<Instant>, Future<Output = ()>)` return the exhaustive
   `DhtRateLimitWaitError::{Cancelled, WouldExceedDeadline}` boundary. All three
   reserve in bucket lock-acquisition order and await the exact action time
   without holding either cache or bucket mutex. Clones share the same cache,
@@ -919,9 +921,10 @@ runtime client without changing its existing convenience surface:
   `get_peers_scrape_with_admission`, and
   `sample_infohashes_with_admission` methods. Each accepts the existing typed
   query arguments followed by an optional Tokio admission deadline and an
-  arbitrary `Future<Output = ()>` admission cancellation. The original five
-  methods call these without a deadline or a cancellation, and return the same
-  error;
+  arbitrary `Future<Output = ()>` admission cancellation. The five methods
+  without a deadline wait for their turn as long as anybody may, and return
+  `DhtAsked`: an answer, no answer, or that the query was not sent. So nobody can
+  take a refused turn for the silence of a node;
 - controlled calls return the exhaustive
   `DhtRuntimeControlledQueryError::{Admission, Refused, Query}` boundary.
   `Refused` means that nothing was sent, because the address isn't public, see

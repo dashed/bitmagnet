@@ -1276,9 +1276,9 @@ generated crawler_histories::refuses-everything              failed 0 tests
 generated crawler_histories::knows-everything                failed 0 tests
 generated crawler_histories::one-too-many                    failed 0 tests
 generated crawler_histories::asks-on                         failed 0 tests
-generated crawler_histories::maintenance-waits               failed 0 tests
-generated crawler_histories::drops-the-crawler               failed 23 tests
-generated crawler_histories::only-a-signal-starts-the-clock  failed 0 tests
+generated crawler_histories::maintenance-waits               failed 1 tests
+generated crawler_histories::drops-the-crawler               failed 0 tests
+generated crawler_histories::only-a-signal-starts-the-clock  failed 2 tests
 generated metadata_exchange                                  passed 1000 tests
 
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::every_history_of_the_crawler_is_one_of_the_model  ok
@@ -1397,6 +1397,10 @@ generated title_distance       passed 20000 tests
 generated best_title_match     passed 20000 tests
 generated classification       passed 20000 tests
 generated import_line          passed 20000 tests
+
+# Limits of the crawler.
+generated peers_of_a_reply     passed 1000 tests
+generated turns_to_ask         passed 1000 tests
 
 [lean]
 

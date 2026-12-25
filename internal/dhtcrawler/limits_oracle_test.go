@@ -1,0 +1,123 @@
+package dhtcrawler
+
+import (
+	"bufio"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/netip"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"golang.org/x/time/rate"
+)
+
+// limitsOracleEnv makes the test binary answer questions instead of testing.
+const limitsOracleEnv = "BITMAGNET_LIMITS_ORACLE_SERVE"
+
+// TestLimitsOracle answers the questions of the Rust port, one JSON request per input line and one JSON
+// answer per output line, until the end of input. See
+// bitmagnet-rs/crates/bitmagnet-live-parity/tests/crawler_limits.rs.
+func TestLimitsOracle(t *testing.T) {
+	t.Parallel()
+
+	if os.Getenv(limitsOracleEnv) == "" {
+		t.Skipf("set %s to serve", limitsOracleEnv)
+	}
+
+	require.NoError(t, serveLimitsOracle(os.Stdin, os.Stdout))
+}
+
+type limitsRequest struct {
+	// Peers are those of one reply. The answer is the ones that the crawler takes.
+	Peers []netip.AddrPort `json:"peers"`
+	// AsksAt has the times, in milliseconds, at which somebody wants to ask the same address. The answer has
+	// how long each waits for its turn, or null if it is refused.
+	AsksAt []int64 `json:"asks_at"`
+	// The policy for that: one turn each Interval, Burst at once, and nobody waits longer than LongestWait.
+	Interval    int64 `json:"interval"`
+	Burst       int   `json:"burst"`
+	LongestWait int64 `json:"longest_wait"`
+}
+
+var errLimitsOracle = errors.New("neither peers nor times")
+
+func serveLimitsOracle(in io.Reader, out io.Writer) error {
+	lines := bufio.NewScanner(in)
+	lines.Buffer(nil, 1<<24)
+
+	answers := json.NewEncoder(out)
+
+	for lines.Scan() {
+		var request limitsRequest
+		if err := json.Unmarshal(lines.Bytes(), &request); err != nil {
+			return fmt.Errorf("decode the request: %w", err)
+		}
+
+		var answer any
+
+		switch {
+		case request.Peers != nil:
+			answer = somePeers(request.Peers)
+		case request.AsksAt != nil:
+			answer = turns(request)
+		default:
+			return errLimitsOracle
+		}
+
+		if err := answers.Encode(answer); err != nil {
+			return fmt.Errorf("encode the answer: %w", err)
+		}
+	}
+
+	return lines.Err()
+}
+
+// turns asks the library that the server's query limiter uses. Limiter.Wait has the same decision inside,
+// but only for the present.
+func turns(request limitsRequest) []*int64 {
+	limiter := rate.NewLimiter(rate.Every(time.Duration(request.Interval)*time.Millisecond), request.Burst)
+	start := time.Unix(1_000_000, 0)
+	waits := make([]*int64, len(request.AsksAt))
+
+	for i, at := range request.AsksAt {
+		now := start.Add(time.Duration(at) * time.Millisecond)
+		turn := limiter.ReserveN(now, 1)
+		wait := turn.DelayFrom(now)
+
+		if wait > time.Duration(request.LongestWait)*time.Millisecond {
+			turn.CancelAt(now)
+			continue
+		}
+
+		nanos := wait.Nanoseconds()
+		waits[i] = &nanos
+	}
+
+	return waits
+}
+
+func TestLimitsOracleAnswers(t *testing.T) {
+	t.Parallel()
+
+	for request, want := range map[string]string{
+		`{"peers":[]}`:              `[]`,
+		`{"peers":["192.0.2.1:1"]}`: `["192.0.2.1:1"]`,
+		`{"asks_at":[0,0,0,500],"interval":1000,"burst":1,"longest_wait":1000}`:     `[0,1000000000,null,null]`,
+		`{"asks_at":[0,0,0,1000],"interval":1000,"burst":1,"longest_wait":1000}`:    `[0,1000000000,null,1000000000]`,
+		`{"asks_at":[0,0,0,0,0],"interval":1000,"burst":4,"longest_wait":999}`:      `[0,0,0,0,null]`,
+		`{"asks_at":[0,0,0,0,0,500],"interval":1000,"burst":4,"longest_wait":1500}`: `[0,0,0,0,1000000000,1500000000]`,
+	} {
+		var out strings.Builder
+
+		require.NoError(t, serveLimitsOracle(strings.NewReader(request), &out), request)
+		assert.JSONEq(t, want, out.String(), request)
+	}
+
+	require.ErrorIs(t, serveLimitsOracle(strings.NewReader(`{}`), io.Discard), errLimitsOracle)
+}
