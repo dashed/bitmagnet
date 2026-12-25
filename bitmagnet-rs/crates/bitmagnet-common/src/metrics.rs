@@ -505,7 +505,7 @@ mod tests {
     };
     use prometheus::core::Collector as _;
     use std::ffi::OsString;
-    use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -816,31 +816,37 @@ mod tests {
 
     #[test]
     fn computed_counters_are_fresh_for_each_scrape_and_never_add_up() {
-        let scrapes = std::sync::atomic::AtomicU64::new(0);
+        let scrapes = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&scrapes);
         super::register_computed_counters(
             "bitmagnet_common_computed_counters_test_total",
             "Computed counters test.",
             "outcome",
             move || {
-                let scrape = scrapes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let scrape = counted.fetch_add(1, Ordering::Relaxed);
                 [("good", 10 + scrape), ("bad", 0)]
             },
         );
-        for good in [10, 11, 12] {
+        for _ in 0..3 {
+            // Other tests of this process may scrape the same registry in the meantime.
+            let first = 10 + scrapes.load(Ordering::Relaxed);
             let text = gather_text();
+            let next = 10 + scrapes.load(Ordering::Relaxed);
             let found = text
                 .lines()
                 .filter(|line| line.starts_with("bitmagnet_common_computed_counters_test_total"))
                 .collect::<Vec<_>>();
-            assert_eq!(
-                found,
-                [
-                    "bitmagnet_common_computed_counters_test_total{outcome=\"bad\"} 0".to_owned(),
-                    format!(
-                        "bitmagnet_common_computed_counters_test_total{{outcome=\"good\"}} {good}"
-                    ),
-                ]
-            );
+            let shows = |good| {
+                found
+                    == [
+                        "bitmagnet_common_computed_counters_test_total{outcome=\"bad\"} 0"
+                            .to_owned(),
+                        format!(
+                            "bitmagnet_common_computed_counters_test_total{{outcome=\"good\"}} {good}"
+                        ),
+                    ]
+            };
+            assert!((first..next).any(shows), "{first}..{next}: {found:?}");
         }
     }
 
@@ -885,36 +891,14 @@ mod tests {
     }
 
     /// For a while the process has no file descriptor for a connection. The
-    /// listener warns once, and answers as soon as there is one again. In a
-    /// process of its own, with 64 descriptors.
+    /// listener warns once, and answers as soon as there is one again.
     #[cfg(target_os = "linux")]
     #[test]
     fn the_listener_outlasts_a_shortage_of_file_descriptors() {
-        const NAME: &str = "metrics::tests::the_listener_outlasts_a_shortage_of_file_descriptors";
-        const CHILD: &str = "BITMAGNET_TEST_SHORTAGE";
-        if std::env::var_os(CHILD).is_some() {
-            return answer_after_a_shortage();
-        }
-        let child = std::process::Command::new("sh")
-            .args(["-c", "ulimit -n 64 && exec \"$0\" \"$@\""])
-            .arg(std::env::current_exe().expect("the test has a path"))
-            .args([NAME, "--exact", "--nocapture"])
-            .env(CHILD, "1")
-            .output()
-            .expect("the test starts itself again");
-        let log = String::from_utf8_lossy(&child.stderr);
-        assert!(child.status.success(), "{log}");
-        assert_eq!(log.matches("failed to accept").count(), 1, "{log}");
-    }
-
-    #[cfg(target_os = "linux")]
-    fn answer_after_a_shortage() {
         use std::io::Write as _;
 
-        tracing_subscriber::fmt()
-            .with_writer(std::io::stderr)
-            .init();
-        test_runtime().block_on(async {
+        const NAME: &str = "metrics::tests::the_listener_outlasts_a_shortage_of_file_descriptors";
+        let Some(log) = crate::shortage::with_few_descriptors(NAME, || async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
                 .await
                 .expect("ephemeral listener binds");
@@ -933,12 +917,7 @@ mod tests {
             client
                 .write_all(b"GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n")
                 .expect("the kernel takes the request");
-            let mut hoard = Vec::new();
-            while let Ok(file) = std::fs::File::open("/dev/null") {
-                hoard.push(file);
-            }
-            assert!(!hoard.is_empty() && hoard.len() < 64, "{}", hoard.len());
-
+            let hoard = crate::shortage::all_descriptors();
             tokio::time::sleep(Duration::from_secs(1)).await;
             drop(hoard);
 
@@ -952,7 +931,10 @@ mod tests {
                 .expect("the listener answers when it can again")
                 .expect("the response reads to its end");
             assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
-        });
+        }) else {
+            return;
+        };
+        assert_eq!(log.matches("failed to accept").count(), 1);
     }
 
     /// Overlapping scrapes run the gatherer one at a time, and the check
