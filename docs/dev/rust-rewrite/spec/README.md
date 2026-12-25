@@ -1994,9 +1994,9 @@ that one of the programs never met.
 A rollback or a lost reply must hit a batch with torrents. The first trial runs also took a batch of
 counts for one. So they prove nothing about these two kinds for our crawler.
 
-Both leave a node alone for more than five minutes after an answer without a new hash. They often ask
-twice before the first answer is there, and then the second one has nothing new. So a node that has
-room for more names in its answer adds one that it made up, and that no peer has.
+Both crawlers leave a node alone for more than five minutes after an answer without a new hash, and
+what appears then would be found after the end of the test. So a node that has room for more names in
+its answer adds one that it made up, and that no peer has.
 
 `crowded.rs` is a world with more silent peers than a crawler has places. The good ones appear after
 those, so a crawler that doesn't get its places back saves none of them.
