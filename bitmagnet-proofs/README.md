@@ -5,13 +5,15 @@ a crate of `bitmagnet-rs` into Lean, and official Lean checks what is proven abo
 [`bitmagnet-lean`](../bitmagnet-lean) it is different: there the definitions are written by hand, and tests
 compare them with the code. `BatchPlan` uses one of those definitions as its specification.
 
-| Crate                         | Promise                                                                                          | Folder                                                                     |
-| ----------------------------- | ------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------- |
-| `bitmagnet-batch-plan`        | Each torrent of a batch is planned once, a chunk is bounded, and a batch ends                    | [`BatchPlan`](BatchPlan) ([below](#the-batch-planner))                     |
-| `bitmagnet-metadata-exchange` | Metadata from a peer is the pieces that it sent, in order, for the torrent that it was asked for | [`MetadataExchange`](MetadataExchange) ([below](#metadata-from-a-peer))    |
-| `bitmagnet-routing-tree`      | The tree is the set of the IDs that were admitted and not dropped, and answers like that set     | [`RoutingTree`](RoutingTree) ([below](#the-routing-tree))                  |
-| `bitmagnet-stage-ledger`      | The books of a crawler stage show what became of each item and each result                       | [`StageLedger`](StageLedger) ([below](#the-books-of-a-crawler-stage))      |
-| `bitmagnet-stage-places`      | The places of the crawler's stages stay within a budget, and no split of it is faster            | [`StagePlaces`](StagePlaces) ([below](#the-places-of-the-crawlers-stages)) |
+| Crate                         | Promise                                                                                                    | Folder                                                                     |
+| ----------------------------- | ---------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
+| `bitmagnet-batch-plan`        | Each torrent of a batch is planned once, a chunk is bounded, and a batch ends                              | [`BatchPlan`](BatchPlan) ([below](#the-batch-planner))                     |
+| `bitmagnet-import-lines`      | The bytes of an import become its lines, however they arrive, and no more is held than the limit of a line | [`ImportLines`](ImportLines) ([below](#the-lines-of-an-import))            |
+| `bitmagnet-metadata-exchange` | Metadata from a peer is the pieces that it sent, in order, for the torrent that it was asked for           | [`MetadataExchange`](MetadataExchange) ([below](#metadata-from-a-peer))    |
+| `bitmagnet-metadata-rules`    | A torrent is saved exactly if it keeps the rules, and a hash is blocked only for what blocks it in Go      | [`MetadataRules`](MetadataRules) ([below](#which-metadata-is-saved))       |
+| `bitmagnet-routing-tree`      | The tree is the set of the IDs that were admitted and not dropped, and answers like that set               | [`RoutingTree`](RoutingTree) ([below](#the-routing-tree))                  |
+| `bitmagnet-stage-ledger`      | The books of a crawler stage show what became of each item and each result                                 | [`StageLedger`](StageLedger) ([below](#the-books-of-a-crawler-stage))      |
+| `bitmagnet-stage-places`      | The places of the crawler's stages stay within a budget, and no split of it is faster                      | [`StagePlaces`](StagePlaces) ([below](#the-places-of-the-crawlers-stages)) |
 
 Each folder has the same files:
 
@@ -53,6 +55,39 @@ name and not translate.
 5. Each theorem of `Promises.lean` that is not `private` gets a line in `campaigns.txt`, under `[proofs]`.
    `campaigns.py proofs` prints the lines that are missing.
 6. The section below, for the new crate: what is promised, what is left out, and every bound.
+7. Planted bugs, or the proofs count for nothing in the [matrix](../docs/dev/rust-rewrite/assurance.md).
+
+## Planted bugs
+
+Proofs that accept any code would be worth nothing. So CI plants bugs in the Rust code, one at a time, translates the
+crate again, and Lean has to refuse the proofs about it. The crate as it is goes the same way first, and there every
+proof has to go through.
+
+```sh
+../docs/dev/rust-rewrite/spec/proof_controls.py            # all, after `campaigns.py proofs` has built them
+../docs/dev/rust-rewrite/spec/proof_controls.py BatchPlan  # those of one folder
+```
+
+The bugs are in the lists in [`planted`](../docs/dev/rust-rewrite/spec/planted), such as `routing-tree.toml`. Each says,
+from before the first run, at which theorem Lean stops first, and which promises have no proof then:
+
+```toml
+caught_by = [
+  { proof = "remove_spec", loses = ["every_history", "drop_removes_exactly"] },
+  { program = "specification", test = "each_answer_is_that_of_the_specification", message = "not as count_is_true says" },
+]
+```
+
+- **Each bug needs a test too, and that test has to notice it.** A proof also stops at right code that is written in
+  another way, because its steps no longer fit there. So a stop shows that a change doesn't get past the proofs. It
+  doesn't show that the change is a bug: only a wrong answer does. Without this rule, a list of harmless changes would
+  look like a list of bugs that were caught. `planted-bugs.yml` runs the tests.
+- **Only a refused proof counts.** These don't: no translation, the same translation as without the bug, a translation
+  that Lean itself refuses, a name that is gone, and a proof that runs out of time or memory. If a planted bug makes a
+  function disappear, plant it in another way.
+- **More promises lose their proof than are false.** They rest on the same lemmas and fall together.
+
+CI does this for the crates whose code, proofs or list has changed, and for all of them if the tools have.
 
 ## What is trusted
 
@@ -111,12 +146,12 @@ it.
 
 ### Planted bugs in the batch planner
 
-Each of these bugs was put into `src/lib.rs` of the crate, one at a time. The crate was translated again, and Lean
-checked the proofs against that translation. An unmodified copy went the same way, and all of it passes.
+These are the bugs of [`batch-plan.toml`](../docs/dev/rust-rewrite/spec/planted/batch-plan.toml), see
+[above](#planted-bugs). For most of them the comparison of the planner with the definition is the test.
 
-A proof that stops doesn't say that a promise is false. So each copy also ran in two programs, which have the rules
-written out in Rust. One gives 20,000 random histories to a chunk and prints the first wrong answer. The other checks
-each promise by itself, 20,000 times. The numbers are those of the promises above.
+Before they were a list, each also ran by hand in two programs, which have the rules written out in Rust. One gives
+20,000 random histories to a chunk and prints the first wrong answer. The other checks each promise by itself, 20,000
+times. The last two columns are from there, and the numbers are those of the promises above.
 
 | Bug in the Rust code                                              | Proof that stops      | Promises that are false | First wrong answer                                 |
 | ----------------------------------------------------------------- | --------------------- | ----------------------- | -------------------------------------------------- |
@@ -161,7 +196,28 @@ stop. The other two are those near 2<sup>64</sup>.
 Three mistakes in the definition, with the right code, stop a proof too: it takes a hash that is equal to the last
 one (`ascend_spec`), it ends a chunk at a full page (`page_spec`), it wants a page too many (`wants_a_page_spec`).
 
-CI doesn't run any of this again.
+CI doesn't run these three.
+
+## The lines of an import
+
+`Spec.lean` says what the lines of a text are, for a text of any length: `IsCut` holds if the text is these lines,
+each with a newline after it, and then a rest without one. The code gets the text one byte at a time.
+
+| Promise                                                                                                                                  | Theorems                                                    |
+| ---------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
+| 1. Each line comes out once and in order: as it is, or as too long. What comes after the last newline is a line too, unless it is empty. | `the_lines_are_those_of_the_text`, `every_text_has_one_cut` |
+| 2. A line comes out with its newline, not later and not before.                                                                          | `a_line_comes_out_with_its_newline`                         |
+| 3. No more bytes are held than the limit of a line, even while a longer one comes in.                                                    | `no_more_is_held_than_the_limit`                            |
+| 4. Where a piece of the text ends makes no difference.                                                                                   | `where_a_piece_ends_does_not_matter`                        |
+
+**Left out of the translation:** the derived `Debug`.
+
+**Bounds and assumptions:**
+
+- None for the text, for its lines or for the limit.
+- `pushAll` and `cutAll`, the loop over the bytes, are written by hand in Lean. In Rust that loop is around the
+  crate, with the read of the next piece in it. A test starts the real command for that.
+- The `Vec` may take more memory than it holds bytes: up to twice as much, as it grows.
 
 ## Metadata from a peer
 
@@ -200,6 +256,35 @@ other.
 - **Whether a peer that breaks a rule should be given up** is no question for a proof. The specification says that it
   is: after a piece that comes twice, for example.
 
+## Which metadata is saved
+
+A peer has sent the metadata of a torrent, and it has the hash that was asked for. The crate decides from eight facts
+about it whether the torrent is saved, and what becomes of the hash if it isn't. `Spec.lean` says when a torrent can be
+saved and when we want it. It doesn't mention the order in which the code asks, or the names of its reasons.
+
+`outcome` in `Promises.lean` is the check and then, if there is a reason against the torrent, what follows from it.
+
+| Promise                                                                                                               | Theorems                                       |
+| --------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------- |
+| 1. For any facts, nothing panics or overflows, and the hash ends as the specification says.                           | `every_metadata_ends_as_it_should`             |
+| 2. A torrent is saved if and only if it can be saved and we want it.                                                  | `saved_iff`                                    |
+| 3. A hash is blocked only because we don't want its torrent, whatever the reason is and wherever it comes from.       | `blocked_iff`                                  |
+| 4. Then the name has fewer than 8 bytes, or the files have fewer than 1,024, or a text is none that PostgreSQL takes. | `a_blocked_hash_breaks_one_of_the_three_rules` |
+| 5. Another peer is asked only if we have no metadata with this hash.                                                  | `asks_another_iff`                             |
+
+2 is there so that code that refuses everything would not pass. `Spec.lean` also shows that the specification itself
+gives each torrent exactly one end, and that some torrent of each version is saved.
+
+**Left out of the translation:** the derived `Debug`.
+
+**Bounds and assumptions:**
+
+- **That the facts are true of the metadata** is not proven here: its version, the length of the name, whether all names
+  are UTF-8 without a zero byte, the size of all files and their number.
+- **What the crawler does with the answer** is not in the crate: that it saves, asks the next peer or writes the block.
+  **It doesn't ask the crate yet.**
+- **That these are the right rules** is no question for a proof. The three that block a hash are those of the Go app.
+
 ## The routing tree
 
 `Spec.lean` has a finite set of IDs with a value for each, the rule that says which ID may join it, and the order
@@ -228,16 +313,11 @@ something that is missing.
 - `bitmagnet-dht` wraps the crate and converts its own type for an ID. That is not translated. Tests with the
   recorded answers of Go go through it.
 
-### Planted bugs
+### Planted bugs in the routing tree
 
-Proofs that accept any code would be worth nothing. So each of these bugs was put into `src/lib.rs`, one at a
-time. The crate was translated again, and Lean checked all proofs against that translation. An unmodified copy
-went the same way, and all of it passes. **That was before the tree kept a value for each ID.** None of it has run
-again since.
-
-A proof that breaks says where, and not which promise is false: another way to write the same function can
-break a proof too. So each crate also ran 20,000 random histories against `Spec.lean` written out in Rust. The
-unmodified copy gave no wrong answer. Of the others, the last column has the first one.
+These are the bugs of [`routing-tree.toml`](../docs/dev/rust-rewrite/spec/planted/routing-tree.toml), see
+[above](#planted-bugs). Their test is `tests/specification.rs` of the crate: random histories against `Spec.lean`,
+written out in Rust. The last column has the first wrong answer.
 
 | Bug in the Rust code                                             | Proof that stops, at the changed step | Promises without a proof      | First wrong answer                    |
 | ---------------------------------------------------------------- | ------------------------------------- | ----------------------------- | ------------------------------------- |
@@ -254,6 +334,8 @@ unmodified copy gave no wrong answer. Of the others, the last column has the fir
 | `contains` stays one level behind after the first branch         | `contains_spec`                       | put, `contains_is_membership` | a member is not found                 |
 | `closest` asks the second child for the whole limit              | `closest_spec`                        | `closest`                     | more than the limit                   |
 | `closest` starts with the branch away from the target            | `closest_spec`                        | `closest`                     | not the first ones                    |
+| `get` gives the value of whatever leaf it ends at                | `get_spec`                            | `get_is_the_value`            | the value of another ID               |
+| `closest` gives the distance to the origin in place of the ID    | `closest_spec`                        | `closest`                     | an ID that is no member               |
 
 - **put** stands for `every_history`, `put_adds_or_changes_nothing`, `admission_rule`, `origin_never_gets_in` and
   `gets_in_while_there_is_room`. All five rest on one lemma, `put_spec`, and fall together. Only the histories
@@ -261,15 +343,11 @@ unmodified copy gave no wrong answer. Of the others, the last column has the fir
 - **drop** stands for `every_history` and `drop_removes_exactly`. `count_is_true` keeps its proof even if a drop
   leaves a wrong count: it speaks of a tree that stands for a set, and after such a drop nothing says any more
   that the tree does.
-- **`closest`** stands for `closest_is_distinct_members` and `closest_is_the_first`.
-
-A call of the derived `Debug` in `put` tests no promise: Aeneas already refuses to translate it.
+- **`closest`** stands for `closest_is_distinct_members` and `closest_is_the_first`, and for
+  `all_is_every_member` where the answer names a wrong ID.
 
 Two mistakes in `Spec.lean`, with the right code, stop `put_spec` too: a bucket that never has room, and one with
-room for one more than its capacity.
-
-CI doesn't run these again. For another crate do both, the proofs and the histories. If a planted bug makes a
-function disappear, Lean only complains about a missing name. Plant it in another way then.
+room for one more than its capacity. CI doesn't run these two.
 
 ## The books of a crawler stage
 
@@ -299,6 +377,10 @@ driver of `stage_ledger.spock` goes through `new`, with the limits 1 and 2. `cra
   cloned or made elsewhere, and `end` takes it. In the crawler nobody outside `stage/books.rs` can
   reach either of them, and there `Held` keeps the two together.
 - The crawler's loop, which calls all this, is not translated. `crawler_stages.spock` drives it.
+
+The planted bugs are those of [`stage-ledger.toml`](../docs/dev/rust-rewrite/spec/planted/stage-ledger.toml), see
+[above](#planted-bugs). Its drivers don't notice two of them yet, which the proofs refuse: the items of a dropped batch
+are in no counter, and the books are sure about a side effect that was dropped.
 
 ## The places of the crawler's stages
 

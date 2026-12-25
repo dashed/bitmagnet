@@ -276,8 +276,7 @@ pub enum OrderDirection { Ascending, Descending }
 
 // query.rs — the entry point + execution
 pub fn build_query(params: &TorznabSearchParams) -> Result<SearchQuery, SearchQueryError>;
-pub struct SearchQuery { /* sql(): &str ; binds(): &[Bind] */ }
-pub enum Bind { Bytea(Vec<u8>), Text(String), Tsquery(Tsquery) }
+pub struct SearchQuery { /* its SQL and its values stay in the crate: each search is planned for them */ }
 impl SearchQuery {
     pub async fn fetch_info_hashes(&self, pool: &PgPool) -> Result<Vec<InfoHash>>; // Q3 parity output
     pub async fn fetch(&self, pool: &PgPool) -> Result<Vec<SearchResultItem>>;     // rows for XML
