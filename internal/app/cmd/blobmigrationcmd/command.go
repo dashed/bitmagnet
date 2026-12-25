@@ -12,6 +12,7 @@ import (
 	"github.com/bitmagnet-io/bitmagnet/internal/blobmigration/extfix"
 	"github.com/bitmagnet-io/bitmagnet/internal/blobmigration/queue"
 	"github.com/bitmagnet-io/bitmagnet/internal/database/dao"
+	"github.com/bitmagnet-io/bitmagnet/internal/database/postgres"
 	"github.com/bitmagnet-io/bitmagnet/internal/database/search"
 	"github.com/bitmagnet-io/bitmagnet/internal/lazy"
 	"github.com/bitmagnet-io/bitmagnet/internal/model"
@@ -53,6 +54,11 @@ func New(p Params) (Result, error) {
 	cmd := &cli.Command{
 		Name:  "blob-migration",
 		Usage: "Manage the torrent_files to blob migration",
+		// It looks through whole tables, and its clean-up runs a VACUUM.
+		Before: func(ctx *cli.Context) error {
+			ctx.Context = postgres.WithoutLimit(ctx.Context)
+			return nil
+		},
 		Subcommands: []*cli.Command{
 			p.startCmd(),
 			p.statusCmd(),
