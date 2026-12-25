@@ -571,7 +571,80 @@ impl State {
         }
     }
 
-    // Only the steps to one end, which chance hardly ever finds: a client is cut, and all else is good.
+    // Each of the next four has only the steps to one end, which chance finds seldom or never.
+
+    // The work does not go when it is dropped. What it uses is closed after it has gone.
+    action next_drops_the_work(self) -> State {
+        any {
+            self.open(),
+            {
+                require self.waiting_closers() == {c for c: Closer};
+                self.start_works()
+            },
+            {
+                require self.work == Runs && self.stop == None;
+                self.signal()
+            },
+            {
+                require self.work == Runs && self.stop != None;
+                self.tick()
+            },
+            self.dropped_work_goes(),
+            self.closer_ends(),
+            {
+                require self.metrics == Told;
+                self.metrics_end()
+            },
+        }
+    }
+
+    // A handler panics, and nothing else goes wrong.
+    action next_loses_its_http_server(self) -> State {
+        any {
+            {
+                require self.waiting_closers() == {};
+                self.open()
+            },
+            {
+                require self.waiting_closers() != {};
+                self.start_works()
+            },
+            {
+                require self.stop == None;
+                self.a_handler_panics()
+            },
+            {
+                require self.stop != None;
+                self.work_ends(true)
+            },
+            self.closer_ends(),
+            {
+                require self.metrics == Told;
+                self.metrics_end()
+            },
+        }
+    }
+
+    // The work asks for a stop. Then all is over but the server of the metrics, which never ends.
+    action next_leaves_the_metrics(self) -> State {
+        any {
+            self.start_works(),
+            {
+                require self.stop == None;
+                self.work_asks_for_a_stop()
+            },
+            {
+                require self.stop != None;
+                self.work_ends(true)
+            },
+            {
+                require self.metrics == Told;
+                self.tick()
+            },
+        }
+    }
+
+    // A client is cut, and all else is good.
     action next_cuts_a_client(self) -> State {
         any {
             self.start_works(),
@@ -914,6 +987,21 @@ model cuts_a_client {
     next = State::next_cuts_a_client;
 }
 
+model drops_the_work {
+    ..program;
+    next = State::next_drops_the_work;
+}
+
+model loses_its_http_server {
+    ..program;
+    next = State::next_loses_its_http_server;
+}
+
+model leaves_the_metrics {
+    ..program;
+    next = State::next_leaves_the_metrics;
+}
+
 test frame {
     model = program;
     mode = drive;
@@ -936,13 +1024,29 @@ test frame {
     disabled_every = 8;
 }
 
-// It refuses other steps only to keep to its path, and the real frame is right to take them.
+// These four refuse other steps only to keep to their path, and the real frame is right to take them.
 test frame_cuts_a_client {
     ..frame;
     model = cuts_a_client;
     seeds = 1;
     steps = 10;
     disabled_every = 0;
+}
+
+test frame_drops_the_work {
+    ..frame_cuts_a_client;
+    model = drops_the_work;
+    steps = 20;
+}
+
+test frame_loses_its_http_server {
+    ..frame_cuts_a_client;
+    model = loses_its_http_server;
+}
+
+test frame_leaves_the_metrics {
+    ..frame_cuts_a_client;
+    model = leaves_the_metrics;
 }
 
 // It looks for new states. In 75 runs it never took `dropped_work_goes`. The runs above have to take every

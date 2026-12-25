@@ -119,6 +119,7 @@ model dht_loop::real_limit                           ok
 model dht_loop::driven                               ok in only 1 states
 model dht_loop::driven_one_failure_less              ok in only 1 states
 model dht_loop::driven_exactly_the_limit             ok in only 1 states
+model dht_loop::driven_replies_fail                  ok in only 1 states
 
 model dht_transactions::transactions                                   ok
 model dht_transactions::known_limit_a_late_answer_ends_the_next_query  invariant State::an_answer_ends_only_its_own_query
@@ -192,6 +193,9 @@ inductive stage_ledger::any_size~StartsWhenClosed                 refused State:
 
 model program_frame::program                                              ok
 model program_frame::cuts_a_client                                        ok in only 7 states
+model program_frame::drops_the_work                                       ok in only 12 states
+model program_frame::loses_its_http_server                                ok in only 7 states
+model program_frame::leaves_the_metrics                                   ok in only 9 states
 model program_frame::clients_are_the_work                                 ok
 model program_frame::bug_never_runs_the_work                              invariant State::it_runs_the_work
 model program_frame::bug_misses_a_signal_during_the_start                 invariant State::hears_every_reason_to_stop
@@ -513,6 +517,7 @@ driver dht_loop::dht_loop                                  ok in 150 runs
 driver dht_loop::dht_loop_to_every_corner                  ok in 50 runs
 driver dht_loop::dht_loop_one_failure_less_than_the_limit  ok in 5 runs
 driver dht_loop::dht_loop_exactly_the_limit                ok in 2 runs
+driver dht_loop::dht_loop_replies_fail                     ok in 1 runs
 driver dht_loop::bug_dht_loop_stops_at_a_failed_reply      diverges
 driver dht_loop::bug_dht_loop_never_tries_again            diverges
 driver dht_loop::bug_dht_loop_refuses_everything           refused_enabled before its first step
@@ -568,6 +573,9 @@ driver stage_ledger::bug_has_a_lower_limit                        refused_enable
 
 driver program_frame::frame                                               ok in 150 runs
 driver program_frame::frame_cuts_a_client                                 ok in 1 runs
+driver program_frame::frame_drops_the_work                                ok in 1 runs
+driver program_frame::frame_loses_its_http_server                         ok in 1 runs
+driver program_frame::frame_leaves_the_metrics                            ok in 1 runs
 driver program_frame::frame_to_every_corner                               ok in 50 runs
 driver program_frame::clients_are_the_work_of_the_frame                   ok in 100 runs
 driver program_frame::bug_frame_misses_the_second_signal                  diverges

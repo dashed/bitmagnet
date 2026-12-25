@@ -1425,8 +1425,9 @@ clock that only a step moves. The driver reads the state from what the loop asks
 counters and from its free places. The real socket is not in here; the tests in
 `bitmagnet-dht/tests/no_peer_ends_the_loop.rs` have that.
 
-Five failed receives in a row hardly ever come up by chance. So two of the blocks have a history of their
-own: four failures in a row, then a query, and all of it once more; and exactly five.
+Five failed receives in a row hardly ever come up by chance, and a second refusal after one that failed
+seldom does. So three of the blocks have a history of their own: four failures in a row, then a query, and
+all of it once more; exactly five; and one reply and one refusal that fail beside one that does not.
 
 ```sh
 spock test docs/dev/rust-rewrite/spec/dht_loop.spock     # needs no database
@@ -1527,8 +1528,14 @@ does not say that all went well. A handler that panics costs only its own connec
 Such a program says how long a request may take, and the frame doesn't start it if a stop leaves less.
 The model leaves that out. The crate's tests have it.
 
-One end has a history of its own in the driver, as chance hardly ever finds it: a client that only asks how
-the work is gets cut, and all else is good. That is a good end.
+Chance finds some ends seldom or never. So the driver has a path of its own to each of these four:
+
+| Test | The end |
+| --- | --- |
+| `frame_cuts_a_client` | A client that only asks how the work is gets cut, and all else is good. That is a good end |
+| `frame_drops_the_work` | The time is up, and the work is dropped. Two closers wait until it has gone |
+| `frame_loses_its_http_server` | A handler panics. What was opened is closed all the same |
+| `frame_leaves_the_metrics` | The work asks for a stop, and the metrics server never ends |
 
 Each `bug_` model breaks one of these in one way, and is refused by the rule that it names. For example, in
 `bug_only_a_signal_starts_the_clock` a program whose work asks for a stop itself never ends.

@@ -347,6 +347,34 @@ impl State {
         }
     }
 
+    // All places are taken, and two queries are refused. Then each send ends, and those to `Bad` fail first.
+    // At last another query gets a place.
+    action next_replies_fail(self) -> State {
+        let all_have_come = self.asked >= 4;
+        any {
+            {
+                require self.asked in {0, 2};
+                self.query_arrives(Bad)
+            },
+            {
+                require self.asked in {1, 3} || self.asked == 4 && self.being_sent() == 0;
+                self.query_arrives(Good)
+            },
+            {
+                require all_have_come;
+                self.refusal_ends()
+            },
+            {
+                require all_have_come && self.refusals.len() == 0;
+                self.reply_ends(Bad)
+            },
+            {
+                require all_have_come && self.refusals.len() == 0 && self.replies[Bad] == 0;
+                self.reply_ends(Good)
+            },
+        }
+    }
+
     action tick_in_a_pause(self) -> State {
         require self.quiet != None;
         self.tick()
@@ -549,6 +577,11 @@ model driven_exactly_the_limit {
     next = State::next_exactly_the_limit;
 }
 
+model driven_replies_fail {
+    ..driven;
+    next = State::next_replies_fail;
+}
+
 test dht_loop {
     model = driven;
     mode = drive;
@@ -569,8 +602,8 @@ test dht_loop_to_every_corner {
     seeds = 50;
 }
 
-// No step that the model refuses is tried here. These two refuse a query or a failure only to keep to their
-// history, and the real loop is right to take it.
+// No step that the model refuses is tried here. These three refuse a query or a failure only to keep to
+// their history, and the real loop is right to take it.
 test dht_loop_one_failure_less_than_the_limit {
     ..dht_loop;
     model = driven_one_failure_less;
@@ -584,6 +617,14 @@ test dht_loop_exactly_the_limit {
     model = driven_exactly_the_limit;
     seeds = 2;
     steps = 30;
+    disabled_every = 0;
+}
+
+test dht_loop_replies_fail {
+    ..dht_loop;
+    model = driven_replies_fail;
+    seeds = 1;
+    steps = 20;
     disabled_every = 0;
 }
 
