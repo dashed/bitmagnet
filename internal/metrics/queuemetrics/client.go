@@ -43,14 +43,14 @@ func (c client) Request(ctx context.Context, req Request) ([]Bucket, error) {
 
 	var conditions []string
 	if !req.StartTime.IsZero() {
-		conditions = append(conditions, "status != 'pending' OR created_at >= ?")
-		conditions = append(conditions, "status = 'pending' OR ran_at >= ?")
+		conditions = append(conditions, "(status != 'pending' OR created_at >= ?)")
+		conditions = append(conditions, "(status = 'pending' OR ran_at >= ?)")
 		params = append(params, req.StartTime, req.StartTime)
 	}
 
 	if !req.EndTime.IsZero() {
-		conditions = append(conditions, "status != 'pending' OR created_at <= ?")
-		conditions = append(conditions, "status = 'pending' OR ran_at <= ?")
+		conditions = append(conditions, "(status != 'pending' OR created_at <= ?)")
+		conditions = append(conditions, "(status = 'pending' OR ran_at <= ?)")
 		params = append(params, req.EndTime, req.EndTime)
 	}
 

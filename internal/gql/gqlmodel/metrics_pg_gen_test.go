@@ -196,14 +196,14 @@ func graphqlMetricsOracleCases() []graphqlMetricsOracleCase {
 			Input:   json.RawMessage(`{"bucketDuration":"minute","queues":["graphql_metrics_other"],"statuses":["processed"]}`),
 		},
 		{
-			ID:      "queue-start-only-legacy-precedence",
+			ID:      "queue-start-only",
 			Surface: "queue",
 			Input:   json.RawMessage(`{"bucketDuration":"hour","queues":["graphql_metrics_oracle"],"startTime":"2099-06-01T01:00:00Z"}`),
 		},
 		{
-			ID:      "queue-window-and-filters-legacy-precedence",
+			ID:      "queue-window-and-filters",
 			Surface: "queue",
-			Input:   json.RawMessage(`{"bucketDuration":"hour","queues":["graphql_metrics_oracle"],"statuses":["failed"],"startTime":"2099-06-01T01:00:00Z","endTime":"2099-06-01T01:30:00Z"}`),
+			Input:   json.RawMessage(`{"bucketDuration":"hour","queues":["graphql_metrics_oracle"],"statuses":["failed","processed"],"startTime":"2099-06-01T00:20:00Z","endTime":"2099-06-01T00:30:00Z"}`),
 		},
 		{
 			ID:      "queue-omitted-queues-empty-statuses",
