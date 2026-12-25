@@ -690,11 +690,11 @@ client, responder, driver, supervisor, or socket runtime:
   query that is refused uses up nothing. `admit` says which limit refused it;
 - `DhtOutboundRateLimiter::new` and `Default` admit four queries at once and one a
   second for each IP. Nobody waits for longer than twenty seconds, the longest wait
-  of the limiter: whoever would have to is refused at once with `Busy`, and uses up
-  nothing. `wait(SocketAddr)` is the no-deadline/no-cancellation
-  convenience. `wait_until(SocketAddr, Instant)` and `wait_with(SocketAddr,
+  of the limiter: whoever would have to is refused at once, and uses up nothing.
+  `wait(SocketAddr)` says so with `DhtAddressBusy`. A deadline can only shorten the
+  longest wait. `wait_until(SocketAddr, Instant)` and `wait_with(SocketAddr,
   Option<Instant>, Future<Output = ()>)` return the exhaustive
-  `DhtRateLimitWaitError::{Cancelled, Busy}` boundary. All three
+  `DhtRateLimitWaitError::{Cancelled, WouldExceedDeadline}` boundary. All three
   reserve in lock-acquisition order and await the exact action time without
   holding the mutex. Clones share the same buckets;
 - keys discard the socket port and IPv6 flow information. IPv4, IPv4-mapped
@@ -902,9 +902,10 @@ runtime client without changing its existing convenience surface:
   `get_peers_scrape_with_admission`, and
   `sample_infohashes_with_admission` methods. Each accepts the existing typed
   query arguments followed by an optional Tokio admission deadline and an
-  arbitrary `Future<Output = ()>` admission cancellation. The original five
-  methods call these without a deadline or a cancellation, and return the same
-  error;
+  arbitrary `Future<Output = ()>` admission cancellation. The five methods
+  without a deadline wait for their turn as long as anybody may, and return
+  `DhtAsked`: an answer, no answer, or that the query was not sent. So nobody can
+  take a refused turn for the silence of a node;
 - controlled calls return the exhaustive
   `DhtRuntimeControlledQueryError::{Admission, Refused, Query}` boundary.
   `Refused` means that nothing was sent, because the address isn't public, see

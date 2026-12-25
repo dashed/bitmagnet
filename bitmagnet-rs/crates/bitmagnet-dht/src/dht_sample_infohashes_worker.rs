@@ -9,11 +9,12 @@ use std::time::{Duration, Instant};
 use tokio::task::{JoinError, JoinSet};
 
 use crate::dht_discovered_node_scheduler::DhtDiscoveredNodeSampleInfoHashesWork;
+use crate::dht_runtime::DhtQuestionOutcome;
 use crate::{
-    DhtCrawlerTarget, DhtDiscoveredNodeSampleInfoHashesReceiver, DhtDiscoveryOffer,
+    DhtAsked, DhtCrawlerTarget, DhtDiscoveredNodeSampleInfoHashesReceiver, DhtDiscoveryOffer,
     DhtDiscoverySender, DhtInfoHashDeduper, DhtInfoHashTriageInput, DhtInfoHashTriageRequest,
     DhtRuntimeClient, Id20, KTable, KTableCommand, KTableNodeOption, RoutingNode,
-    SampleInfoHashesResult, Unanswered,
+    SampleInfoHashesResult,
 };
 
 const DEFAULT_MAX_INFLIGHT: NonZeroUsize = NonZeroUsize::new(100).unwrap();
@@ -65,6 +66,7 @@ struct DhtSampleInfoHashesWorkerStatsInner {
     tasks_completed: AtomicU64,
     queries_succeeded: AtomicU64,
     queries_failed: AtomicU64,
+    queries_not_sent: AtomicU64,
     sample_hashes_returned: AtomicU64,
     sample_hashes_suppressed: AtomicU64,
     sample_hashes_novel: AtomicU64,
@@ -92,9 +94,9 @@ pub struct DhtSampleInfoHashesWorkerStatsHandle {
 /// One non-transactional snapshot of monotonic worker counters.
 ///
 /// After normal EOF, `dequeued = candidate_skipped + queries_started =
-/// tasks_completed`, `queries_started = queries_succeeded + queries_failed`,
-/// `sample_hashes_returned = sample_hashes_suppressed + sample_hashes_novel +
-/// sample_hashes_left_out`, and
+/// tasks_completed`, `queries_started = queries_succeeded + queries_failed +
+/// queries_not_sent`, `sample_hashes_returned = sample_hashes_suppressed +
+/// sample_hashes_novel + sample_hashes_left_out`, and
 /// `sample_hashes_novel = triage_queued + triage_closed_dropped`.
 /// Recursive nodes are classified as queued, receiver-closed, or timed out.
 /// On shutdown, completed plus cancelled tasks account for every dequeued item,
@@ -108,6 +110,9 @@ pub struct DhtSampleInfoHashesWorkerStats {
     pub tasks_completed: u64,
     pub queries_succeeded: u64,
     pub queries_failed: u64,
+    /// Not sent, because too many waited already for their turn to ask the same address.
+    /// The table is not told, since the node was not asked.
+    pub queries_not_sent: u64,
     pub sample_hashes_returned: u64,
     pub sample_hashes_suppressed: u64,
     pub sample_hashes_novel: u64,
@@ -143,6 +148,7 @@ impl DhtSampleInfoHashesWorkerStatsHandle {
             tasks_completed: inner.tasks_completed.load(Ordering::Relaxed),
             queries_succeeded: inner.queries_succeeded.load(Ordering::Relaxed),
             queries_failed: inner.queries_failed.load(Ordering::Relaxed),
+            queries_not_sent: inner.queries_not_sent.load(Ordering::Relaxed),
             sample_hashes_returned: inner.sample_hashes_returned.load(Ordering::Relaxed),
             sample_hashes_suppressed: inner.sample_hashes_suppressed.load(Ordering::Relaxed),
             sample_hashes_novel: inner.sample_hashes_novel.load(Ordering::Relaxed),
@@ -314,7 +320,7 @@ impl DhtSampleInfoHashesWorkerCore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn run_with<F, T, Q, QF, E, D, N, FD, BT, BR>(
+    async fn run_with<F, T, Q, QF, D, N, FD, BT, BR>(
         &mut self,
         shutdown: F,
         target_snapshot: T,
@@ -329,8 +335,7 @@ impl DhtSampleInfoHashesWorkerCore {
         F: Future<Output = ()>,
         T: Fn() -> Id20 + Clone + Send + Sync + 'static,
         Q: Fn(SocketAddr, Id20) -> QF + Clone + Send + Sync + 'static,
-        QF: Future<Output = Result<SampleInfoHashesResult, E>> + Send + 'static,
-        E: Unanswered + Send + 'static,
+        QF: Future<Output: DhtQuestionOutcome<Answer = SampleInfoHashesResult>> + Send + 'static,
         D: Fn(Id20) -> bool + Clone + Send + Sync + 'static,
         N: Fn() -> Instant + Clone + Send + Sync + 'static,
         FD: Fn() -> tokio::time::Instant + Clone + Send + Sync + 'static,
@@ -567,7 +572,7 @@ impl Drop for RecursiveFanoutGuard {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn finish_sample_work<T, Q, QF, E, D, N, FD, BT, BR>(
+async fn finish_sample_work<T, Q, QF, D, N, FD, BT, BR>(
     work: DhtDiscoveredNodeSampleInfoHashesWork,
     table: &KTable,
     triage: &DhtInfoHashTriageInput,
@@ -586,8 +591,7 @@ async fn finish_sample_work<T, Q, QF, E, D, N, FD, BT, BR>(
 ) where
     T: Fn() -> Id20,
     Q: Fn(SocketAddr, Id20) -> QF,
-    QF: Future<Output = Result<SampleInfoHashesResult, E>>,
-    E: Unanswered,
+    QF: Future<Output: DhtQuestionOutcome<Answer = SampleInfoHashesResult>>,
     D: Fn(Id20) -> bool,
     N: Fn() -> Instant,
     FD: Fn() -> tokio::time::Instant,
@@ -603,26 +607,29 @@ async fn finish_sample_work<T, Q, QF, E, D, N, FD, BT, BR>(
     let remote = work.sample_addr();
     let target = target_snapshot();
     increment_saturating(&stats.inner.queries_started);
-    let result = query(remote, target).await;
+    let outcome = query(remote, target).await.asked();
     let SampleInfoHashesResult {
         id: _,
         samples,
         nodes,
         num,
         interval,
-    } = match result {
-        Ok(result) => {
+    } = match outcome {
+        DhtAsked::Answer(result) => {
             increment_saturating(&stats.inner.queries_succeeded);
             result
         }
-        Err(error) => {
+        DhtAsked::NoAnswer(()) => {
             increment_saturating(&stats.inner.queries_failed);
-            if error.is_about_the_node() {
-                table.batch_command(&[KTableCommand::DropNode {
-                    id: work.sample_id(),
-                }]);
-                increment_saturating(&stats.inner.drop_commands);
-            }
+            table.batch_command(&[KTableCommand::DropNode {
+                id: work.sample_id(),
+            }]);
+            increment_saturating(&stats.inner.drop_commands);
+            increment_saturating(&stats.inner.tasks_completed);
+            return;
+        }
+        DhtAsked::NotSent => {
+            increment_saturating(&stats.inner.queries_not_sent);
             increment_saturating(&stats.inner.tasks_completed);
             return;
         }
@@ -1032,6 +1039,7 @@ mod tests {
             &stats.inner.tasks_completed,
             &stats.inner.queries_succeeded,
             &stats.inner.queries_failed,
+            &stats.inner.queries_not_sent,
             &stats.inner.sample_hashes_returned,
             &stats.inner.sample_hashes_suppressed,
             &stats.inner.sample_hashes_novel,
@@ -1183,16 +1191,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_node_that_was_not_asked_stays() {
+    async fn a_node_that_was_not_asked_stays_as_it_is() {
         let table = KTable::new(Id20::ZERO);
-        let advertised = node(4, 1004);
-        table.put_node(advertised);
+        let handle = retained(&table, 3, 1_003);
+        let busy = RoutingNode {
+            id: id(3),
+            addr: handle.addr(),
+        };
         let (triage, _triage_receiver) = dht_info_hash_triage_channel(NonZeroUsize::MIN);
         let (discovery, _discovery_receiver) = dht_discovery_channel(NonZeroUsize::MIN);
         let stats = DhtSampleInfoHashesWorkerStatsHandle::default();
 
         finish_sample_work(
-            DhtDiscoveredNodeSampleInfoHashesWork::Discovered(advertised),
+            DhtDiscoveredNodeSampleInfoHashesWork::Discovered(busy),
             &table,
             &triage,
             &discovery,
@@ -1201,18 +1212,25 @@ mod tests {
             Arc::new(AtomicUsize::new(0)),
             Arc::new(AtomicBool::new(false)),
             || id(44),
-            |_, _| ready(Err::<SampleInfoHashesResult, _>("not asked")),
-            |_| false,
+            |_, _| ready(DhtAsked::<SampleInfoHashesResult>::NotSent),
+            |_| panic!("there is no sample"),
             Instant::now,
-            tokio::time::Instant::now,
+            || tokio::time::Instant::now() + Duration::from_secs(60),
             |_, _| {},
             |_, _| {},
         )
         .await;
 
-        assert!(table.node_handle(advertised.id).is_some());
-        assert_eq!(stats.snapshot().queries_failed, 1);
-        assert_eq!(stats.snapshot().drop_commands, 0);
+        assert!(!handle.dropped());
+        assert_eq!(
+            stats.snapshot(),
+            DhtSampleInfoHashesWorkerStats {
+                queries_started: 1,
+                queries_not_sent: 1,
+                tasks_completed: 1,
+                ..Default::default()
+            }
+        );
     }
 
     #[tokio::test]
@@ -1247,6 +1265,7 @@ mod tests {
                 dht_info_hash_triage_channel(NonZeroUsize::new(300).unwrap());
             let (discovery, _discovery_receiver) = dht_discovery_channel(NonZeroUsize::MIN);
             let stats = DhtSampleInfoHashesWorkerStatsHandle::default();
+            let answer = response(sample.clone(), [], 1_000, 60);
             let asked = Arc::new(AtomicUsize::new(0));
             let asks = Arc::clone(&asked);
             finish_sample_work(
@@ -1259,7 +1278,7 @@ mod tests {
                 Arc::new(AtomicUsize::new(0)),
                 Arc::new(AtomicBool::new(false)),
                 || id(90),
-                move |_, _| ready(Ok::<_, ()>(response(sample.clone(), [], 1_000, 60))),
+                move |_, _| ready(DhtAsked::<_, ()>::Answer(answer.clone())),
                 move |info_hash| {
                     asks.fetch_add(1, Ordering::SeqCst);
                     is_known(info_hash)

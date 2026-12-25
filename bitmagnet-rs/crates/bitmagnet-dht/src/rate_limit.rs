@@ -103,16 +103,22 @@ pub struct DhtOutboundRateLimiter {
     longest_wait: Duration,
 }
 
+/// Too many wait already for their turn to ask this address. That says nothing about the node
+/// there, because it was not asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("too many wait for their turn to ask the same address")]
+pub struct DhtAddressBusy;
+
 /// A caller-controlled outbound DHT wait did not produce an admission.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum DhtRateLimitWaitError {
     /// The caller's cancellation future completed before admission.
     #[error("DHT rate-limit wait cancelled")]
     Cancelled,
-    /// Too many others wait for the same address. So nobody was asked, and this says nothing about
-    /// whoever has the address.
-    #[error("too many wait for the same address")]
-    Busy,
+    /// The next admission would occur after the caller's deadline, or later than the limiter
+    /// lets anybody wait.
+    #[error("DHT rate-limit reservation would exceed deadline")]
+    WouldExceedDeadline,
 }
 
 /// Invalid configurable refill interval for an outbound keyed limiter.
@@ -167,8 +173,12 @@ impl DhtOutboundRateLimiter {
 
     /// Waits until `addr` may be asked. If that would take too long, it fails at once and uses
     /// nothing. Dropping this future gives the place back.
-    pub async fn wait(&self, addr: SocketAddr) -> Result<(), DhtRateLimitWaitError> {
-        self.wait_with(addr, None, pending()).await
+    pub async fn wait(&self, addr: SocketAddr) -> Result<(), DhtAddressBusy> {
+        let turn = self.wait_with(addr, None, pending()).await;
+        turn.map_err(|error| match error {
+            DhtRateLimitWaitError::WouldExceedDeadline => DhtAddressBusy,
+            DhtRateLimitWaitError::Cancelled => unreachable!("nobody cancels this wait"),
+        })
     }
 
     /// Waits as [`Self::wait`] does, if that is not after the deadline.
@@ -224,7 +234,7 @@ impl DhtOutboundRateLimiter {
         let token = buckets.next(addr, now);
         let too_long = token.ready - now > self.longest_wait;
         if too_long || deadline.is_some_and(|deadline| token.ready > deadline) {
-            return Err(DhtRateLimitWaitError::Busy);
+            return Err(DhtRateLimitWaitError::WouldExceedDeadline);
         }
         buckets.take(addr, token, now);
         Ok(Place {
@@ -371,7 +381,7 @@ mod tests {
         let soon = Instant::now() + Duration::from_millis(999);
         assert_eq!(
             limiter.wait_until(busy, soon).await,
-            Err(DhtRateLimitWaitError::Busy)
+            Err(DhtRateLimitWaitError::WouldExceedDeadline)
         );
     }
 
@@ -431,7 +441,7 @@ mod tests {
             let mut wait = Box::pin(limiter.wait(address(1)));
             match now(&mut wait).await {
                 None => waiting.push(wait),
-                Some(answer) => refused += usize::from(answer == Err(DhtRateLimitWaitError::Busy)),
+                Some(answer) => refused += usize::from(answer == Err(DhtAddressBusy)),
             }
         }
         assert_eq!((refused, waiting.len()), (94, 2));
@@ -443,6 +453,73 @@ mod tests {
         }
         assert_eq!(start.elapsed(), 2 * half);
         assert_eq!(limiter.wait(address(1)).await, Ok(()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn who_would_wait_longer_than_anybody_may_is_refused_at_once() {
+        let limiter = DhtOutboundRateLimiter::new();
+        let started = Instant::now();
+        let mut waits = tokio::task::JoinSet::new();
+        for number in 0..30 {
+            let limiter = limiter.clone();
+            waits.spawn(async move {
+                let turn = limiter.wait(address(1)).await;
+                (number, turn, started.elapsed().as_secs())
+            });
+        }
+        let mut turns = waits.join_all().await;
+        turns.sort_unstable_by_key(|(number, ..)| *number);
+        for (number, turn, waited) in turns {
+            let expected = match number {
+                0..4 => (Ok(()), 0),
+                4..24 => (Ok(()), number - 3),
+                _ => (Err(DhtAddressBusy), 0),
+            };
+            assert_eq!((turn, waited), expected, "wait {number}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_turn_costs_nobody_a_turn() {
+        let limiter = DhtOutboundRateLimiter::new();
+        let started = Instant::now();
+        let mut waits = tokio::task::JoinSet::new();
+        for _ in 0..24 {
+            let limiter = limiter.clone();
+            waits.spawn(async move { limiter.wait(address(1)).await });
+        }
+        tokio::task::yield_now().await;
+        for _ in 0..100 {
+            assert_eq!(limiter.wait(address(1)).await, Err(DhtAddressBusy));
+        }
+        assert_eq!(limiter.wait(address(2)).await, Ok(()));
+        let almost = Duration::from_millis(999);
+        tokio::time::advance(almost).await;
+        assert_eq!(limiter.wait(address(1)).await, Err(DhtAddressBusy));
+        tokio::time::advance(Duration::from_secs(1) - almost).await;
+        assert_eq!(limiter.wait(address(1)).await, Ok(()));
+        assert_eq!(started.elapsed(), Duration::from_secs(21));
+        assert!(waits.join_all().await.iter().all(Result::is_ok));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_later_deadline_does_not_make_the_longest_wait_longer() {
+        let second = Duration::from_secs(1);
+        let limiter = DhtOutboundRateLimiter::try_with_interval(second, second).unwrap();
+        for _ in 0..4 {
+            limiter.wait(address(1)).await.unwrap();
+        }
+        let next = tokio::spawn({
+            let limiter = limiter.clone();
+            async move { limiter.wait(address(1)).await }
+        });
+        tokio::task::yield_now().await;
+        let much_later = Instant::now() + 60 * second;
+        assert_eq!(
+            limiter.wait_until(address(1), much_later).await,
+            Err(DhtRateLimitWaitError::WouldExceedDeadline)
+        );
+        assert_eq!(next.await.unwrap(), Ok(()));
     }
 
     /// What it says now, if it does.

@@ -36,6 +36,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | DHT crawler | [If a budget is set, the places of three stages stay within it, each stage has at least one, and no other split of it is faster for the proportions that the crawler assumes](#stage-places) | L1 | L5 | P2 |
 | DHT crawler | [The books of a stage count each hash and each result once, and what each of its places does](#stage-books) | L1, L2, L3, L4 | L5 | P0 |
 | DHT crawler | [A stop ends the crawler in time, from outside or inside, also with a silent database, and says what it cut off](#crawler-stop) | L1, L2, L3 | L5 | P1 |
+| DHT crawler | [One reply gives no more than 200 peers, and a sample no more than 20 new hashes, both chosen at random. A query waits for its turn no longer than 20 seconds, and a node that was not asked stays in the table. The peers of one hash have five minutes together](#crawler-limits) | L3 | L4 | P1 |
 | DHT crawler | [The crawler is ready only while all its parts run. What ends it first starts the one clock of its stop, nothing is closed while a part may need it, and whatever still runs has been told to end](#crawler-order) | L1, L2, L3, L5 | L5 | P0 |
 | DHT crawler | [A stop from outside is a good end for the crawler's maintenance, in whatever order its tasks hear it. A task that had ended by itself, failed or panicked is reported](#maintenance-end) | L1, L2, L3, L5 | L5 | P2 |
 | DHT crawler | [A program hears every signal, closes what it opened in order, ends within its limit whatever its work or a client does, and says that all went well only if that is true. A stop leaves each request the time that it may take](#program-end) | L1, L2, L3 | L5 | P1 |
@@ -221,7 +222,7 @@ One address gets no more than its share of our answers and of our queries, and a
 - **Evidence:** `model dht_limits::*`, `driver dht_limits::*`
 - **Refused:** L2: 4 in the same campaigns; L3: 4 in the same campaigns
 - **Bounds:** 2 addresses, a few tokens each, and a paused clock. A share is for one address.
-- **Missing:** Anything about any number of addresses. Rust has no counter yet, so nobody would see that an address is refused all the time.
+- **Missing:** Anything about any number of addresses. Rust counts the queries that it did not send, but no metric shows them yet, so nobody would see that an address is refused all the time.
 - **Architecture:** None yet. Both limiters are one table of buckets with different numbers.
 - **Way to L5:** A proof about one bucket, for every rate and every moment. `spock prove` for every number of addresses.
 - **Done when:** Both run in CI, and a table that forgets a busy address and a refusal that costs something are refused.
@@ -324,6 +325,25 @@ A stop ends the crawler in time, from outside or inside, also with a silent data
 - **Way to L5:** Types, as in crawler-stages. Aeneas and Lean for `Ledger::next`. Kani for how the time of a stop is shared out, see [#205](https://github.com/dashed/bitmagnet/pull/205). That a task ends when it is dropped, and that the clock is heard, is up to Tokio and stays at level 3.
 - **Done when:** A stage can't be started without the stop and its clock. A theorem for every history: once a stage is closed nothing starts, and its loop ends when nobody can send any more and each batch at work has ended or was dropped. A proof for every limit that the parts of a stop add up to it.
 - **Depends on:** crawler-stages, crawler-order
+
+### crawler-limits
+
+One reply gives no more than 200 peers, and a sample no more than 20 new hashes, both chosen at random. A query waits for its turn no longer than 20 seconds, and a node that was not asked stays in the table. The peers of one hash have five minutes together.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-dht/src/dht_client.rs`, `bitmagnet-rs/crates/bitmagnet-dht/src/rate_limit.rs`, `bitmagnet-rs/crates/bitmagnet-dht/src/dht_sample_infohashes_worker.rs`, `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/request_meta_info.rs`
+- **Programs:** `bitmagnet-dht-crawler-app`
+- **Choke points:** `Ok\(GetPeersResult \{` only in `bitmagnet-dht/src/dht_client.rs`
+- **Ways around it:** none known
+- **Now:** L3. The limits are Go's. Each belongs to what it limits: the client cuts the reply, a limiter can't be built without its longest wait, and the time of a hash starts where its first peer is asked. A refused turn is an answer of its own, and the workers of the crawler don't accept one that lacks it.
+- **Specification:** `docs/dev/rust-rewrite/spec/crawler_stages.spock`
+- **Evidence:** `driver crawler_stages::real_crawler*`
+- **Runs too, and counts for no level:** `generated peers_of_a_reply`, `generated turns_to_ask`
+- **Refused:** 2 bugs planted in the code by [`planted/crawler-limits.toml`](spec/planted/crawler-limits.toml), when somebody starts them
+- **Bounds:** 1,000 replies of up to 8,000 peers and 1,000 rows of up to 60 queries to one address within a minute, each compared with Go. The five minutes run on Go's real clock, so they are only in the drivers and in tests of their own.
+- **Missing:** For level 2, a model of the line for an address. For level 4, a query that can't be sent without a turn: inside of `bitmagnet-dht` the client can still be called directly.
+- **Architecture:** The client gives its queries out only through `admit`, so that no other code can send one.
+- **Way to L4:** None beyond this.
+- **Done when:** No worker of the crawler can ask a node without `DhtRuntimeClient::admit`.
 
 ### crawler-order
 

@@ -8,8 +8,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bitmagnet_dht::{DhtOutboundRateLimiter, Id20};
+use tokio::time::Instant;
 
-use crate::request_meta_info::DhtMetaInfoAnswer;
+use crate::request_meta_info::{DhtMetaInfoAnswer, TIME_FOR_ONE_HASH};
 use crate::{DhtMetaInfoRequester, RequestMetaInfoCollaboratorError};
 
 pub(crate) const METAINFO_RATE_LIMIT_INTERVAL: Duration = Duration::from_millis(500);
@@ -55,10 +56,11 @@ where
         &'a self,
         info_hash: Id20,
         peer: std::net::SocketAddr,
+        until: Instant,
     ) -> DhtMetaInfoAnswer<'a> {
-        match self.limiter.wait(peer).await {
-            Ok(()) => self.requester.its_turn(info_hash, peer).await,
-            Err(busy) => Box::pin(ready(Err(busy.into()))),
+        match self.limiter.wait_until(peer, until).await {
+            Ok(()) => self.requester.its_turn(info_hash, peer, until).await,
+            Err(too_late) => Box::pin(ready(Err(too_late.into()))),
         }
     }
 
@@ -67,7 +69,8 @@ where
         info_hash: Id20,
         peer: std::net::SocketAddr,
     ) -> Result<bitmagnet_metainfo::ParsedInfo, RequestMetaInfoCollaboratorError> {
-        self.its_turn(info_hash, peer).await.await
+        let until = Instant::now() + TIME_FOR_ONE_HASH;
+        self.its_turn(info_hash, peer, until).await.await
     }
 }
 
@@ -154,6 +157,31 @@ mod tests {
             .expect("fifth task")
             .expect_err("the delegate is reached at 500ms");
         assert_eq!(delegate.calls().len(), 6);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_whose_turn_would_come_too_late_fails_at_once() {
+        let delegate = RecordingRequester::default();
+        let requester = DhtRateLimitedMetaInfoRequester::new(delegate.clone());
+        let peer = peer(Ipv4Addr::new(192, 0, 2, 1), 1);
+        for _ in 0..4 {
+            request_error(&requester, peer).await;
+        }
+
+        let started = Instant::now();
+        let turn = started + Duration::from_millis(500);
+        let just_before = turn - Duration::from_millis(1);
+        let answer = requester.its_turn(id(1), peer, just_before).await.await;
+        let error = answer.expect_err("this is no answer of the peer");
+        assert!(error.is::<bitmagnet_dht::DhtRateLimitWaitError>());
+        assert_eq!(
+            (started.elapsed(), delegate.calls().len()),
+            (Duration::ZERO, 4)
+        );
+
+        let answer = requester.its_turn(id(1), peer, turn).await.await;
+        answer.expect_err("the test delegate always fails");
+        assert_eq!((Instant::now(), delegate.calls().len()), (turn, 5));
     }
 
     #[tokio::test(start_paused = true)]

@@ -100,27 +100,6 @@ pub enum DhtClientError<E> {
     RegistryClosed,
 }
 
-/// Why a question has no answer.
-pub trait Unanswered {
-    /// Whether it says something about the node that was asked. If not, the node
-    /// stays in the table.
-    fn is_about_the_node(&self) -> bool;
-}
-
-#[cfg(test)]
-impl Unanswered for () {
-    fn is_about_the_node(&self) -> bool {
-        true
-    }
-}
-
-#[cfg(test)]
-impl Unanswered for &'static str {
-    fn is_about_the_node(&self) -> bool {
-        *self != "not asked"
-    }
-}
-
 struct AcceptedQueryResponse {
     response_source: SocketAddr,
     message: Box<KrpcMessage>,

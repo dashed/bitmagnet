@@ -6,8 +6,9 @@ use std::sync::Arc;
 
 use tokio::task::{JoinError, JoinSet};
 
+use crate::dht_runtime::DhtQuestionOutcome;
 use crate::{
-    DhtDiscoveredNodeRouteReceiver, DhtRuntimeClient, Id20, KTable, KTableCommand,
+    DhtAsked, DhtDiscoveredNodeRouteReceiver, DhtRuntimeClient, Id20, KTable, KTableCommand,
     KTableNodeOption, PingResult, RoutingNode,
 };
 
@@ -47,6 +48,7 @@ struct DhtDiscoveredNodePingStatsInner {
     queries_started: AtomicU64,
     queries_succeeded: AtomicU64,
     queries_failed: AtomicU64,
+    queries_not_sent: AtomicU64,
     id_mismatches: AtomicU64,
     put_commands: AtomicU64,
     drop_commands: AtomicU64,
@@ -71,6 +73,9 @@ pub struct DhtDiscoveredNodePingStats {
     pub queries_succeeded: u64,
     /// Client futures that returned an error before a table command.
     pub queries_failed: u64,
+    /// Not sent, because too many waited already for their turn to ask the same address.
+    /// The table is not told, since the node was not asked.
+    pub queries_not_sent: u64,
     pub id_mismatches: u64,
     /// Attempted Go-compatible table commands, including rejected/no-op puts.
     pub put_commands: u64,
@@ -93,6 +98,7 @@ impl DhtDiscoveredNodePingStatsHandle {
             queries_started: self.inner.queries_started.load(Ordering::Relaxed),
             queries_succeeded: self.inner.queries_succeeded.load(Ordering::Relaxed),
             queries_failed: self.inner.queries_failed.load(Ordering::Relaxed),
+            queries_not_sent: self.inner.queries_not_sent.load(Ordering::Relaxed),
             id_mismatches: self.inner.id_mismatches.load(Ordering::Relaxed),
             put_commands: self.inner.put_commands.load(Ordering::Relaxed),
             drop_commands: self.inner.drop_commands.load(Ordering::Relaxed),
@@ -211,7 +217,7 @@ impl DhtDiscoveredNodePingWorkerCore {
         }
     }
 
-    async fn run_with_query<F, Q, QF, E>(
+    async fn run_with_query<F, Q, QF>(
         &mut self,
         shutdown: F,
         mut query: Q,
@@ -219,8 +225,7 @@ impl DhtDiscoveredNodePingWorkerCore {
     where
         F: Future<Output = ()>,
         Q: FnMut(std::net::SocketAddr) -> QF,
-        QF: Future<Output = Result<PingResult, E>> + Send + 'static,
-        E: Send + 'static,
+        QF: Future<Output: DhtQuestionOutcome<Answer = PingResult>> + Send + 'static,
     {
         tokio::pin!(shutdown);
         let mut input_closed = false;
@@ -346,21 +351,22 @@ fn ping_decision(input_id: Id20, response: Result<Id20, ()>) -> PingDecision {
     }
 }
 
-fn finish_ping_query<E>(
+fn finish_ping_query(
     input: RoutingNode,
-    result: Result<PingResult, E>,
+    outcome: impl DhtQuestionOutcome<Answer = PingResult>,
     table: &KTable,
     stats: &DhtDiscoveredNodePingStatsHandle,
 ) {
-    let response = match result {
-        Ok(response) => {
+    let response = match outcome.asked() {
+        DhtAsked::Answer(response) => {
             increment_saturating(&stats.inner.queries_succeeded);
             Ok(response.id)
         }
-        Err(_) => {
+        DhtAsked::NoAnswer(()) => {
             increment_saturating(&stats.inner.queries_failed);
             Err(())
         }
+        DhtAsked::NotSent => return increment_saturating(&stats.inner.queries_not_sent),
     };
 
     match ping_decision(input.id, response) {
@@ -562,6 +568,29 @@ mod tests {
         assert_eq!(snapshot.put_commands, 2);
         assert_eq!(snapshot.drop_commands, 2);
         assert_input_closed_conservation(snapshot);
+    }
+
+    #[tokio::test]
+    async fn a_node_that_was_not_asked_stays_as_it_is() {
+        let (sender, mut core, stats, table) = core(1, 1);
+        let busy = node(5, 6_885);
+        assert_ne!(table.put_node(busy), crate::RoutingPutResult::Rejected);
+        sender.send(busy).await.unwrap();
+        drop(sender);
+
+        let not_sent = |_| std::future::ready(DhtAsked::<PingResult>::NotSent);
+        let exit = core.run_with_query(pending(), not_sent).await;
+        assert_eq!(exit, DhtDiscoveredNodePingWorkerExit::InputClosed);
+        assert!(!table.node_handle(busy.id).unwrap().dropped());
+        assert_eq!(
+            stats.snapshot(),
+            DhtDiscoveredNodePingStats {
+                dequeued: 1,
+                queries_started: 1,
+                queries_not_sent: 1,
+                ..Default::default()
+            }
+        );
     }
 
     #[tokio::test]

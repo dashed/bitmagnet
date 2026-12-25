@@ -10,7 +10,8 @@ use std::thread;
 use std::time::Duration;
 
 use bitmagnet_dht::{
-    DhtInboundRateLimitDenial, DhtInboundRateLimiter, DhtOutboundRateLimiter, DhtRateLimitWaitError,
+    DhtAddressBusy, DhtInboundRateLimitDenial, DhtInboundRateLimiter, DhtOutboundRateLimiter,
+    DhtRateLimitWaitError,
 };
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -948,7 +949,7 @@ async fn dropped_and_aborted_latest_waits_restore_only_eligible_reservations() {
 fn wait_error_class(error: DhtRateLimitWaitError) -> &'static str {
     match error {
         DhtRateLimitWaitError::Cancelled => "cancelled",
-        DhtRateLimitWaitError::Busy => "busy",
+        DhtRateLimitWaitError::WouldExceedDeadline => "would_exceed_deadline",
     }
 }
 
@@ -974,9 +975,12 @@ async fn typed_cancellation_and_deadlines_fail_before_or_rollback_exact_reservat
         .wait_until(ADDR_A, expired)
         .await
         .expect_err("expired deadline is rejected");
-    assert_eq!(error, DhtRateLimitWaitError::Busy);
-    assert_eq!(wait_error_class(error), "busy");
-    assert_eq!(error.to_string(), "too many wait for the same address");
+    assert_eq!(error, DhtRateLimitWaitError::WouldExceedDeadline);
+    assert_eq!(wait_error_class(error), "would_exceed_deadline");
+    assert_eq!(
+        error.to_string(),
+        "DHT rate-limit reservation would exceed deadline"
+    );
     assert!(error.source().is_none());
     wait_exactly(&expired_deadline, ADDR_A, 4).await;
 
@@ -987,7 +991,7 @@ async fn typed_cancellation_and_deadlines_fail_before_or_rollback_exact_reservat
         insufficient
             .wait_until(ADDR_A, scheduled_from + Duration::from_millis(999))
             .await,
-        Err(DhtRateLimitWaitError::Busy)
+        Err(DhtRateLimitWaitError::WouldExceedDeadline)
     );
     let exact = tokio::spawn({
         let limiter = insufficient.clone();
@@ -1070,7 +1074,7 @@ async fn typed_cancellation_and_deadlines_fail_before_or_rollback_exact_reservat
     }
     assert_eq!(
         poll_once(waits[20].as_mut()).await,
-        Poll::Ready(Err(DhtRateLimitWaitError::Busy))
+        Poll::Ready(Err(DhtAddressBusy))
     );
 
     let exact_now = DhtOutboundRateLimiter::new();
