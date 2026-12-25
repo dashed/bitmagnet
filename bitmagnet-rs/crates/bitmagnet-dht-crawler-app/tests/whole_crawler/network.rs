@@ -246,9 +246,12 @@ impl Played {
                 } = question;
                 self.note(Event::Asked(asks, node, about));
                 let reply = self.answer(node, nth, asks, about, &target);
-                let reply =
-                    Value::dictionary([("r", reply), ("t", transaction), ("y", Value::bytes("r"))]);
-                Some((asks, reply))
+                let y = Value::bytes("r");
+                Some(Value::dictionary([
+                    ("r", reply),
+                    ("t", transaction),
+                    ("y", y),
+                ]))
             }
             Err(what) => {
                 let text = String::from_utf8_lossy(datagram);
