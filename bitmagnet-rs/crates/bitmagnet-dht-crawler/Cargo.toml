@@ -18,6 +18,7 @@ bitmagnet-dht = { path = "../bitmagnet-dht" }
 bitmagnet-metadata-exchange = { path = "../bitmagnet-metadata-exchange" }
 bitmagnet-metainfo = { path = "../bitmagnet-metainfo" }
 bitmagnet-model = { path = "../bitmagnet-model" }
+bitmagnet-program = { path = "../bitmagnet-program" }
 bitmagnet-queue = { path = "../bitmagnet-queue" }
 bitmagnet-save-plan = { path = "../bitmagnet-save-plan" }
 bitmagnet-stage-ledger = { path = "../bitmagnet-stage-ledger" }
@@ -35,6 +36,7 @@ tracing.workspace = true
 anyhow.workspace = true
 bitmagnet-commit-trace = { path = "../bitmagnet-commit-trace" }
 bitmagnet-dht-crawler = { path = "../bitmagnet-dht-crawler", features = ["test-support"] }
+bitmagnet-program = { path = "../bitmagnet-program", features = ["test-support"] }
 ephyra = "=0.0.1"
 futures.workspace = true
 serde.workspace = true

@@ -41,6 +41,7 @@ use bitmagnet_dht::{
     DhtRuntimeExit, DhtRuntimeHealthHandle, DhtRuntimeHealthSnapshot, DhtRuntimeHealthStatus,
     DhtRuntimeStartError, DhtSampleInfoHashesProducerStats, DhtSampleInfoHashesWorkerStats, KTable,
 };
+use bitmagnet_program::Stop;
 use tokio::sync::{mpsc, watch};
 use tokio::task::{AbortHandle, Id, JoinError, JoinSet};
 
@@ -759,11 +760,12 @@ impl DhtCrawlerPipelineSupervisor {
         self.observability.clone()
     }
 
-    /// Run until external shutdown or the first observed component terminal
+    /// Run until the program stops or the first observed component terminal
     /// event, then perform the complete staged cleanup without early return.
     ///
-    /// `stop_clock` is called once, when the cleanup starts, whatever that comes from.
-    /// Its future says when the time for it is up. Then each stage drops what it still
+    /// The cleanup has the time that `stop` leaves. If a part of the crawler has ended by
+    /// itself, the whole program is asked to stop, and so that time begins too. When it is up,
+    /// each stage drops what it still
     /// has and counts it, and the maintenance is dropped. The runtime is
     /// told to stop last, and then ends without waiting for the network. So the caller
     /// gets an exit that says what was lost, which it does not if it drops this future
@@ -781,16 +783,11 @@ impl DhtCrawlerPipelineSupervisor {
     /// continue until its next yield, and maintenance blocking DNS has the
     /// additional qualification documented at module level. Cancellation
     /// returns no terminal accounting or quiescence proof.
-    pub async fn run<F, C>(
-        self,
-        shutdown: F,
-        stop_clock: impl FnOnce() -> C + Send + 'static,
-    ) -> DhtCrawlerPipelineExit
-    where
-        F: Future<Output = ()>,
-        C: Future<Output = ()> + Send + 'static,
-    {
-        let stop_clock = Box::new(|| -> BoxFuture<()> { Box::pin(stop_clock()) });
+    pub async fn run(self, stop: Stop) -> DhtCrawlerPipelineExit {
+        let shutdown = stop.asked();
+        let stop_clock = Box::new(move || -> BoxFuture<()> {
+            Box::pin(stop.begin("a part of the crawler has ended"))
+        });
         let (factories, lifecycle) = PipelineFactories::from_supervisor(self, stop_clock);
         run_with_factories_and_lifecycle(shutdown, factories, lifecycle).await
     }
@@ -1573,6 +1570,12 @@ mod tests {
 
         completed(run_bounded(PendingThenReady(false), factories).await);
         assert_eq!(answered.await.unwrap(), None, "nobody is asked any more");
+    }
+
+    fn a_stop_that_has_begun() -> Stop {
+        let stop = Stop::for_a_test(Duration::from_secs(5));
+        let _ = stop.begin("the test");
+        stop
     }
 
     fn runs_for(limit: Duration) -> StopClockFactory {
@@ -2825,7 +2828,7 @@ mod tests {
 
         let exit = timeout(
             Duration::from_secs(5),
-            supervisor.run(std::future::ready(()), runs_for(Duration::from_secs(5))),
+            supervisor.run(a_stop_that_has_begun()),
         )
         .await
         .expect("pre-ready shutdown is bounded");
@@ -3040,7 +3043,7 @@ mod tests {
             assert_eq!(pool.size(), 0, "construction must not acquire PostgreSQL");
             let exit = timeout(
                 Duration::from_secs(5),
-                supervisor.run(std::future::ready(()), runs_for(Duration::from_secs(5))),
+                supervisor.run(a_stop_that_has_begun()),
             )
             .await
             .expect("pre-ready shutdown must remain bounded");

@@ -147,6 +147,13 @@ impl Stop {
         Self { asked, times }
     }
 
+    /// For a test of some work without its program. The time to finish is as long as the test says.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn for_a_test(finish: Duration) -> Self {
+        Self::new(Times::new(finish, StopLimit::OfTheWork(finish)))
+    }
+
     /// Resolves when the program has to stop: at a signal, because a part of the program has ended,
     /// or because somebody called [`Self::begin`]. From then on the work takes nothing new and
     /// finishes what it has.
