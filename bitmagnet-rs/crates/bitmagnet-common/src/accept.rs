@@ -102,6 +102,10 @@ impl Trouble {
     {
         loop {
             if let Some(until) = self.pause_until {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "the same pause after each failure"
+                )]
                 tokio::time::sleep_until(until).await;
                 self.pause_until = None;
             }

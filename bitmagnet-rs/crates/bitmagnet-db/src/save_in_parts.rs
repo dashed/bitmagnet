@@ -173,6 +173,10 @@ impl SavesInParts {
                         waits.get_or_insert_with(|| self.waits());
                     }
                     pauses += 1;
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "the shared wait after a failure"
+                    )]
                     sleep(self.pause(pauses)).await;
                     trying
                 }
