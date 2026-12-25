@@ -1,0 +1,74 @@
+# Which finds of a batch are saved, and which rows go together. No test here needs a database.
+
+[programs.plan]
+cargo = "-p bitmagnet-save-plan --lib"
+
+[[bugs]]
+name = "another name in the database doesn't count"
+file = "crates/bitmagnet-save-plan/src/lib.rs"
+edits = [
+  { old = "if is_another(&found.stored, &found.name) {", new = "if false && is_another(&found.stored, &found.name) {" },
+]
+caught_by = [
+  { program = "plan", test = "tests::every_small_batch_is_decided_as_with_maps", message = "left: Save right: HasAnotherName" },
+]
+
+[[bugs]]
+name = "the same torrent is saved under both of its names"
+file = "crates/bitmagnet-save-plan/src/lib.rs"
+edits = [
+  { old = "                self.full.push((v2, found.name));\n", new = "" },
+]
+caught_by = [
+  { program = "plan", test = "tests::every_small_batch_is_decided_as_with_maps", message = "left: Save right: HasAnotherName" },
+]
+
+[[bugs]]
+name = "metadata of another hash is saved"
+file = "crates/bitmagnet-save-plan/src/lib.rs"
+edits = [
+  { old = "        if is_its_metadata {\n            Verdict::Save\n", new = "        if is_its_metadata || found.v1.is_none() {\n            Verdict::Save\n" },
+]
+caught_by = [
+  { program = "plan", test = "tests::every_small_batch_is_decided_as_with_maps", message = "left: Save right: WrongMetadata" },
+]
+
+[[bugs]]
+name = "a name that comes twice is saved twice"
+file = "crates/bitmagnet-save-plan/src/names.rs"
+edits = [
+  { old = "        self.0.push(*name);\n", new = "" },
+]
+caught_by = [
+  { program = "plan", test = "tests::every_small_batch_is_decided_as_with_maps", message = "left: WrongMetadata right: Again" },
+]
+
+[[bugs]]
+name = "two hashes of version 2 with the same beginning count as one"
+file = "crates/bitmagnet-save-plan/src/names.rs"
+edits = [
+  { old = "    while index < 32 {", new = "    while index < 20 {" },
+]
+caught_by = [
+  { program = "plan", test = "tests::every_small_batch_is_decided_as_with_maps", message = "left: HasAnotherName right: Again" },
+]
+
+[[bugs]]
+name = "the last chunk is left out if it isn't full"
+file = "crates/bitmagnet-save-plan/src/chunks.rs"
+edits = [
+  { old = "    if first >= all {", new = "    if first >= all || (first > 0 && all - first < at_most) {" },
+]
+caught_by = [
+  { program = "plan", test = "tests::chunks_have_each_row_once_and_in_order", message = "left: None right: Some(1)" },
+]
+
+[[bugs]]
+name = "a chunk has one row more than allowed"
+file = "crates/bitmagnet-save-plan/src/chunks.rs"
+edits = [
+  { old = "    } else if left < at_most {\n        left\n", new = "    } else if left <= at_most + 1 {\n        left\n" },
+]
+caught_by = [
+  { program = "plan", test = "tests::chunks_have_each_row_once_and_in_order", message = "(1..=at_most.max(1)).contains(&chunk.rows)" },
+]

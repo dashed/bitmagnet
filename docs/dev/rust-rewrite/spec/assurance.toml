@@ -49,7 +49,7 @@ owner = "bitmagnet-rs/crates/bitmagnet-queue/src/worker.rs"
 rules_out = "A claim after a stop, a retry without a pause, a worker that ends on its first error"
 state = "The batch worker and the `process_torrent` worker use it. The cleanup is a step of it."
 next = "Every new queue worker starts on it."
-guarantees = ["worker-loop", "queue-cleanup", "queue-one-owner"]
+guarantees = ["worker-loop", "queue-cleanup", "cleanup-sweep", "queue-one-owner"]
 
 [[abstraction]]
 name = "One stage of the crawler"
@@ -152,17 +152,16 @@ promise = "Addresses, nodes and IDs are read from and written to exactly the byt
 owner = ["bitmagnet-rs/crates/bitmagnet-dht/src/compact.rs"]
 programs = ["bitmagnet-dht-crawler-app", "bitmagnet-dht-observe"]
 levels = [5]
-state = "Proven for every single value, and a string of any other length is an error. In every list that fits in a datagram, each entry is read from its place. Lists as a whole, read or written, are proven for up to 8 entries."
+state = "Proven for every single value, and a string of any other length is an error. In every list that fits in a datagram, each entry is read from its place. Lists of up to 8 entries and of 20 IDs are proven as a whole, read or written, and lists of 40 nodes with IPv4 as they are read. For every other length that fits in a datagram, each step of the loops is."
 evidence = ["harness bitmagnet_dht::compact::proofs::*"]
 planted = ["kani_controls.py"]
-bounds = "Level 5 is not for every list as a whole. That the loops which read and write 8 entries treat more in the same way is not proven. The text of an ID is proven as an array of digits, and not as a `String`. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself)."
-missing = "For level 5 of all lists: reading and writing one of any length. A responder writes up to 40 nodes and 20 IDs. One attempt with a loop contract failed: Kani 0.69's contracts don't know `ChunksExact`, their slice iterator hands out values where Rust hands out references, and over a range of numbers there was no verdict after ten minutes."
-change = "Done: both kinds of lists are read through one function."
+bounds = "Any other list is proven one step at a time, among them the 40 nodes that this node writes. By hand is that right steps make a right list, and for longer lists that a node of IPv6 is its ID and then its address. The text of an ID is proven as an array of digits, and not as a `String`. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself)."
+missing = "Nothing for level 5."
+change = "Done: both kinds of lists are read through one function, and each loop takes one step that is a function of its own."
 technique = "Kani, for every value."
-accept = "The harnesses run in CI, and a wrong width, a wrong order and a lost entry are each refused."
+accept = "The harnesses run in CI, and a wrong width, a wrong order, a lost entry and a byte too many are each refused, also behind the eighth entry."
 priority = "P0"
 target = 5
-needs = ["[#217](https://github.com/dashed/bitmagnet/issues/217)"]
 [guarantee.states]
 "harness bitmagnet_dht::compact::proofs::an_ipv4_address_is_written_as_specified_and_read_back" = "Each address and port of IPv4 is written as specified, and read back"
 "harness bitmagnet_dht::compact::proofs::an_ipv6_address_is_written_as_specified_and_read_back" = "Each address and port of IPv6 is written as specified, and read back"
@@ -180,26 +179,36 @@ needs = ["[#217](https://github.com/dashed/bitmagnet/issues/217)"]
 "harness bitmagnet_dht::compact::proofs::up_to_8_ipv4_nodes_are_written_as_specified" = "A list of up to 8 nodes with IPv4 is written as specified"
 "harness bitmagnet_dht::compact::proofs::up_to_8_ipv6_nodes_are_written_as_specified" = "A list of up to 8 nodes with IPv6 is written as specified"
 "harness bitmagnet_dht::compact::proofs::up_to_8_ids_are_written_as_specified" = "A list of up to 8 IDs is written as specified"
+"harness bitmagnet_dht::compact::proofs::forty_ipv4_nodes_are_read_one_by_one" = "A list of 40 nodes with IPv4 is read as 40 nodes in their order, each as if it stood alone"
+"harness bitmagnet_dht::compact::proofs::twenty_ids_are_read_as_specified" = "A list of 20 IDs is read as specified"
+"harness bitmagnet_dht::compact::proofs::twenty_ids_are_written_as_specified" = "A list of 20 IDs is written as specified"
+"harness bitmagnet_dht::compact::proofs::the_next_ipv4_node_is_read_behind_the_others" = "In each list that fits in a datagram, a step reads the next node with IPv4, puts it behind the others and leaves those as they are"
+"harness bitmagnet_dht::compact::proofs::the_next_ipv6_node_is_read_behind_the_others" = "In each list that fits in a datagram, a step reads the next node with IPv6, puts it behind the others and leaves those as they are"
+"harness bitmagnet_dht::compact::proofs::the_next_id_is_read_behind_the_others" = "In each list that fits in a datagram, a step reads the next ID, puts it behind the others and leaves those as they are"
+"harness bitmagnet_dht::compact::proofs::an_ipv4_node_is_written_behind_the_others" = "In each list that fits in a datagram, a step writes the 26 bytes of a node with IPv4 behind the others as specified, and changes nothing before them"
+"harness bitmagnet_dht::compact::proofs::an_ipv6_address_is_written_behind_the_others" = "In each list that fits in a datagram, the address of a node with IPv6 is written behind the others as specified, and nothing before it changes"
+"harness bitmagnet_dht::compact::proofs::an_id_is_written_behind_the_others" = "In each list that fits in a datagram, a step writes the 20 bytes of an ID behind the others as specified, and changes nothing before them"
+"harness bitmagnet_dht::compact::proofs::a_list_with_a_part_of_an_entry_is_an_error" = "One entry with a byte too few or too many, or a single byte, is an error"
 
 [[guarantee]]
 id = "dht-loop"
 part = "DHT messages"
 promise = "No packet ends the loop that takes every datagram, and a reply that cannot be sent costs no other peer its answer. A socket that is gone ends the loop"
-owner = ["bitmagnet-rs/crates/bitmagnet-dht/src/dht_concurrent_supervisor.rs", "bitmagnet-rs/crates/bitmagnet-dht/src/failed_receive.rs"]
+owner = ["bitmagnet-rs/crates/bitmagnet-dht/src/dht_concurrent_supervisor.rs", "bitmagnet-rs/crates/bitmagnet-dht/src/dht_concurrent_supervisor/step.rs", "bitmagnet-rs/crates/bitmagnet-dht/src/failed_receive.rs"]
 spec = ["docs/dev/rust-rewrite/spec/dht_loop.spock"]
 programs = ["bitmagnet-dht-crawler-app", "bitmagnet-dht-observe"]
 levels = [1, 2, 3]
-evidence = ["model dht_loop::*", "driver dht_loop::*", "harness bitmagnet_dht::failed_receive::proofs::*"]
+evidence = ["model dht_loop::*", "driver dht_loop::*", "harness bitmagnet_dht::dht_concurrent_supervisor::step::proofs::*", "harness bitmagnet_dht::failed_receive::proofs::*"]
 bounds = "12 queries, 12 failed receives, 2 replies and 2 refusals at a time, with a scripted socket and a paused clock. Real sockets have a few fixed cases."
 bypasses = "A panic in the loop or in the responder ends it, on purpose."
-state = "A failed reply has no way to the end of the loop: the one function that sends replies returns nothing. How long the loop waits after a failed receive, and that it ends after the fifth in a row, is proven for every number of failures."
-missing = "A proof that the responder and the decoder never panic."
-change = "None for the waits: `failed_receive.rs` has no clock and no error in it."
-technique = "Kani. The waits are done. The panics belong to `dht-decoder` and to the responder."
-accept = "The harness runs in CI, and a wait of nothing and a loop that never gives up are refused."
+state = "A failed reply has no way to the end of the loop: the one function that sends replies returns nothing. What ends the loop, how long it waits after a failed receive, and who gets one of its places is proven, for everything that can happen."
+missing = "Proofs that the responder and the decoder never panic."
+change = "Done: `step.rs` decides what the loop does next, without a socket, a task or a clock."
+technique = "Kani. The steps and the waits are done. The panics belong to `dht-decoder` and to the responder."
+accept = "The harnesses run in CI. A loop that ends at a datagram, one that never gives up, a wait of nothing and a place that is never free again are each refused."
 priority = "P1"
 target = 5
-needs = ["[#222](https://github.com/dashed/bitmagnet/issues/222)", "dht-decoder"]
+needs = ["[#221](https://github.com/dashed/bitmagnet/issues/221)", "dht-decoder"]
 [guarantee.only_in]
 'send_dht_reply\(' = ["bitmagnet-dht/src/dht_concurrent_supervisor.rs"]
 'DhtConcurrentSupervisor::new\(' = ["bitmagnet-dht/src/dht_runtime.rs"]
@@ -712,7 +721,7 @@ target = 3
 [[guarantee]]
 id = "queue-cleanup"
 part = "Queue"
-promise = "A finished job is deleted once its time is up, no other job ever is, and somebody does it in every step of the switch from Go to Rust and back"
+promise = "The cleanup deletes a finished job once its time is up and never another one, and somebody does it in every step of the switch from Go to Rust and back"
 owner = ["bitmagnet-rs/crates/bitmagnet-queue/src/cleanup.rs"]
 spec = ["docs/dev/rust-rewrite/spec/queue_cleanup.spock", "docs/dev/rust-rewrite/spec/cleanup_owner.spock"]
 programs = ["bitmagnet-processor"]
@@ -720,8 +729,8 @@ levels = [1, 2, 3]
 state = "The batch worker does it if `--cleanup` is on, which it is not by default. The database chooses the jobs."
 evidence = ["model queue_cleanup::*", "model cleanup_owner::*", "driver queue_cleanup::*", "generated cleanup_parity"]
 bounds = "Two jobs, and in the model four switches, a kill and an error. The drivers take 120 runs of 40 steps, the comparison 600 generated tables."
-bypasses = "A user can delete jobs over GraphQL."
-missing = "Somebody has to do the switch in the order that the contract says. Nothing in the programs keeps both cleaners from being off."
+bypasses = "A user can delete jobs over GraphQL. That is no cleanup: it takes the queues and statuses that the user names, also jobs that still wait, and without a choice it empties the table. So does a reprocessing with `purge`."
+missing = "Which jobs go is SQL, so no proof covers it. The generated tables and the drivers do. Somebody has to do the switch in the order that the contract says. Nothing in the programs keeps both cleaners from being off."
 change = "None."
 technique = "Spock drives both real cleaners through the switch. Ephyra compares them."
 accept = "Go's queue server is off, and the metric shows a sweep every ten minutes."
@@ -730,7 +739,35 @@ target = 3
 needs = ["[#33](https://github.com/dashed/bitmagnet/issues/33)"]
 [guarantee.only_in]
 'DELETE FROM (public\.)?queue_jobs' = ["bitmagnet-graphql/src/schema/queue_mutations.rs"]
+'TRUNCATE (TABLE )?(public\.)?queue_jobs' = ["bitmagnet-graphql/src/schema/queue_mutations.rs"]
 'FROM public\.queue_delete_overdue_jobs' = ["bitmagnet-queue/src/cleanup.rs"]
+
+[[guarantee]]
+id = "cleanup-sweep"
+part = "Queue"
+promise = "A sweep of the cleanup is said to have got through only if it did, the next batch follows without a pause only after one that deleted something, and an error is reported as what it was"
+owner = ["bitmagnet-rs/crates/bitmagnet-queue/src/cleanup/sweep.rs", "bitmagnet-rs/crates/bitmagnet-queue/src/cleanup.rs"]
+programs = ["bitmagnet-processor"]
+levels = [5]
+state = "Proven for every state of a sweep, every answer of the database and every kind of failure. Which jobs go is `queue-cleanup`."
+evidence = ["harness bitmagnet_queue::cleanup::sweep::proofs::*", "harness bitmagnet_queue::cleanup::proofs::*"]
+planted = ["kani_controls.py"]
+bounds = "One batch at a time, from any state. The clock, the loop that waits, the transaction and the metrics are outside. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself)."
+missing = "Nothing for level 5."
+change = "Done: the decision is a module of its own, without a clock and a database. An answer of the database that contradicts itself is an error. Before, a full batch without a job would have been repeated without a pause. The function never answers that, but nothing in Rust said so."
+technique = "Kani, for every value."
+accept = "The harness runs in CI, and each planted bug is refused."
+priority = "P1"
+target = 5
+needs = ["[#254](https://github.com/dashed/bitmagnet/issues/254)"]
+[guarantee.states]
+"harness bitmagnet_queue::cleanup::sweep::proofs::a_sweep_got_through_if_and_only_if_its_last_batch_is_committed_and_not_full" = "A sweep is said to have got through if and only if its last batch was committed and was not a full one"
+"harness bitmagnet_queue::cleanup::sweep::proofs::the_next_batch_follows_at_once_only_if_this_one_was_full_and_deleted_something" = "The next batch follows without a pause only after one that was full and deleted something, and otherwise after ten minutes"
+"harness bitmagnet_queue::cleanup::sweep::proofs::an_answer_is_taken_as_it_is_unless_it_contradicts_itself" = "An answer of fewer than no jobs, or of a full batch without a job, is an error, and any other is taken as it is"
+"harness bitmagnet_queue::cleanup::proofs::a_failure_is_unknown_if_and_only_if_the_batch_can_have_been_committed" = "Each kind of error is called unknown if and only if the batch can have been committed, and timed out only if its time was up"
+"harness bitmagnet_queue::cleanup::sweep::proofs::a_failure_is_reported_as_what_it_was" = "Each failure ends the sweep, and is reported as the kind that it was"
+"harness bitmagnet_queue::cleanup::sweep::proofs::the_most_overdue_job_is_that_of_all_batches_of_this_sweep_and_of_no_other" = "How overdue a job was is said for all batches of this sweep, and for no earlier one"
+"harness bitmagnet_queue::cleanup::sweep::proofs::a_batch_is_over_before_the_grace_is_if_that_is_two_seconds_or_more" = "A batch has at least a second, and at most half of the time that a stop leaves if that is two seconds or more"
 
 [[guarantee]]
 id = "backoff"
