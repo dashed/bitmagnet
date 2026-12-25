@@ -1796,7 +1796,7 @@ jobs:
         run: |
           cargo test -p bitmagnet-queue --test lean_batch_planner --test lean_ensure_job -- \
             --ignored --nocapture
-          cargo test -p bitmagnet-blocking beside_lean -- --ignored --nocapture
+          cargo test -p bitmagnet-blocking --lib beside_lean -- --ignored --nocapture
       - name: Compare what ran with campaigns.txt
         if: ${{ !cancelled() }}
         run: ../docs/dev/rust-rewrite/spec/campaigns.py verdict

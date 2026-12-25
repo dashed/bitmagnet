@@ -31,7 +31,7 @@ BITMAGNET_QUEUE_TEST_DATABASE_URL=postgres://... \
   cargo test -p bitmagnet-queue --test lean_ensure_job -- --ignored   # copies that database, which must be migrated
 BITMAGNET_LEAN_VERSIONS=$PWD/../bitmagnet-lean/.lake/build/bin/versions \
 BITMAGNET_BLOCKING_TEST_DATABASE_URL=postgres://... \
-  cargo test -p bitmagnet-blocking beside_lean -- --ignored           # the same
+  cargo test -p bitmagnet-blocking --lib beside_lean -- --ignored     # the same
 ```
 
 Every theorem that is not `private` is a promise and has a line in
