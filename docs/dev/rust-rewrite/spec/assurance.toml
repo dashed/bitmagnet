@@ -166,13 +166,13 @@ owner = ["bitmagnet-rs/crates/bitmagnet-dht/src/dht_concurrent_supervisor.rs"]
 spec = ["docs/dev/rust-rewrite/spec/dht_loop.spock"]
 programs = ["bitmagnet-dht-crawler-app", "bitmagnet-dht-observe"]
 levels = [1, 2, 3]
-evidence = ["model dht_loop::*", "driver dht_loop::*"]
+evidence = ["model dht_loop::*", "driver dht_loop::*", "harness bitmagnet_dht::failed_receive::proofs::*"]
 bounds = "12 queries, 12 failed receives, 2 replies and 2 refusals at a time, with a scripted socket and a paused clock. Real sockets have a few fixed cases."
 bypasses = "A panic in the loop or in the responder ends it, on purpose."
-state = "A failed reply has no way to the end of the loop: the one function that sends replies returns nothing."
-missing = "A proof of the waits, and one that the responder and the decoder never panic."
+state = "A failed reply has no way to the end of the loop: the one function that sends replies returns nothing. How long the loop waits after a failed receive, and that it ends after the fifth in a row, is proven for every number of failures."
+missing = "A proof that the responder and the decoder never panic."
 change = "None for the waits: `failed_receive.rs` has no clock and no error in it."
-technique = "Kani on `wait_after` for every number of failures. The panics belong to `dht-decoder` and to the responder."
+technique = "Kani. The waits are done. The panics belong to `dht-decoder` and to the responder."
 accept = "The harness runs in CI, and a wait of nothing and a loop that never gives up are refused."
 priority = "P1"
 target = 5
@@ -225,9 +225,14 @@ id = "dht-transactions"
 part = "DHT messages"
 promise = "Each query ends exactly once: with the answer of the node that was asked, with its error, or with the timeout"
 owner = ["bitmagnet-rs/crates/bitmagnet-dht/src/transaction.rs"]
+spec = ["docs/dev/rust-rewrite/spec/dht_transactions.spock"]
 programs = ["bitmagnet-dht-crawler-app"]
-state = "Fixed cases."
-missing = "A model with late, repeated and forged answers, and a driver of the real registry."
+levels = [1, 2, 3]
+evidence = ["model dht_transactions::*", "driver dht_transactions::*"]
+bounds = "3 queries, 2 messages, 2 nodes and 2 free IDs in the model, and 12 queries and 16 messages with the real registry, on a paused clock and in one thread."
+bypasses = "An ID is free again as soon as its query has ended. If the same node is asked again and gets the same ID by chance, a late answer to the first query ends the second one."
+state = "One table by ID has the open queries, and whoever waits takes its entry out at the end, however the wait ends."
+missing = "A rest for the ID of a query that has ended, and a proof of the table. An answer in the moment between the end of a wait and the release of its ID is in no test."
 change = "Take the table of open queries out of the lock and the channels, so that it can be proven by itself."
 technique = "Spock for the protocol, driven on the real registry. Kani for the table."
 accept = "An answer from another address, a second answer and an answer after the timeout are each shown to be ignored, and planted bugs for all three are refused."
@@ -351,6 +356,8 @@ target = 4
 [guarantee.only_in]
 'SignalKind::terminate|signal::ctrl_c\(' = ["bitmagnet-common/src/signals.rs"]
 'hyper(_util)?::server|serve_connection\(' = ["bitmagnet-program/src/http.rs"]
+# Whoever accepts by itself can forget to pause after a failure. `axum::serve` pauses for a second too.
+'\.accept\(\)|TcpListenerStream|UnixListenerStream|TcpIncoming|\.serve_with_shutdown\(' = ["bitmagnet-common/src/accept.rs"]
 
 [[guarantee]]
 id = "crawler-save"
@@ -686,6 +693,30 @@ target = 3
 needs = ["queue-covers-change", "[#48](https://github.com/dashed/bitmagnet/issues/48)", "[#85](https://github.com/dashed/bitmagnet/pull/85)"]
 [guarantee.only_in]
 '(INSERT INTO|UPDATE|DELETE FROM) (public\.)?torrent_contents\b' = ["bitmagnet-processor/src/persist.rs"]
+
+[[guarantee]]
+id = "user-changes"
+part = "Classification and deletion"
+promise = "What a user is told of a deletion, a tag, a reprocess or a purge is true, a refused request changed nothing, and only an import brings a deleted torrent back"
+owner = [
+  "bitmagnet-rs/crates/bitmagnet-graphql/src/schema/queue_mutations.rs",
+  "bitmagnet-rs/crates/bitmagnet-graphql/src/schema/torrent_delete_mutations.rs",
+  "bitmagnet-rs/crates/bitmagnet-graphql/src/schema/torrent_reprocess_mutations.rs",
+  "bitmagnet-rs/crates/bitmagnet-graphql/src/schema/torrent_tag_mutations.rs",
+]
+spec = ["docs/dev/rust-rewrite/spec/user_changes.spock"]
+programs = ["bitmagnet-graphql"]
+levels = [1, 2, 3]
+evidence = ["model user_changes::*", "driver user_changes::*"]
+bounds = "One torrent, two requests, one worker, and up to one import and one failure of the worker. 30 histories on PostgreSQL. The crawler is only in the model, and a rematch is not driven."
+bypasses = "Go's server, for as long as it runs: nothing drives its changes beside a worker."
+missing = "One path for all changes. Today a purge waits for the worker, and a deletion that is sent again hits a torrent that was imported since."
+change = "Each change is one type with an answer, and one function opens the transaction, makes the change, commits and answers."
+technique = "The same driver, with the new functions and without the exceptions of today's."
+accept = "`driven` replaces `driven_as_before` in the tests, and a change that answers before its commit does not compile."
+priority = "P1"
+target = 4
+needs = ["blocked-stays-blocked", "[#36](https://github.com/dashed/bitmagnet/issues/36)"]
 
 [[guarantee]]
 id = "blocked-stays-blocked"

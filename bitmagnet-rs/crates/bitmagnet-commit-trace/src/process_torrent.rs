@@ -662,7 +662,10 @@ impl Effects {
         }
         match (author, &*self.ended, &*self.added, self.filed) {
             (PRODUCER, [], [job], false) => Some(("enqueue", json!([job.torrents]))),
-            (WORKER, [(job, _)], [_, ..], false) => Some(("split_or_fail", json!([job.torrents]))),
+            // One or two new jobs can also be what a carve leaves, or a settle.
+            (WORKER, [(job, _)], [_, _, _, ..], false) => {
+                Some(("split_or_fail", json!([job.torrents])))
+            }
             // A failed job was refused whole, or could not be classified.
             (WORKER, [(_, false)], [], false) => Some(("settle", json!([]))),
             (WORKER, [], [_], false) => Some(("publish", json!([]))),
@@ -675,6 +678,26 @@ impl Effects {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_commit_that_two_steps_could_make_has_no_name() {
+        let job = |torrents: &[&str]| Job {
+            id: torrents.concat(),
+            torrents: torrents.iter().map(|&label| label.to_owned()).collect(),
+        };
+        let name = |added: &[&[&str]]| {
+            let effects = Effects {
+                added: added.iter().map(|torrents| job(torrents)).collect(),
+                ended: vec![(job(&["a", "b", "c"]), false)],
+                ..Effects::default()
+            };
+            effects.step(WORKER).map(|(name, _)| name)
+        };
+        assert_eq!(name(&[]), Some("settle"));
+        assert_eq!(name(&[&["a"]]), None);
+        assert_eq!(name(&[&["a"], &["b", "c"]]), None);
+        assert_eq!(name(&[&["a"], &["b"], &["c"]]), Some("split_or_fail"));
+    }
 
     #[test]
     fn no_run_replaces_another() {

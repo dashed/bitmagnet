@@ -571,6 +571,33 @@ impl State {
         }
     }
 
+    // Only the steps to one end, which chance hardly ever finds: a client is cut, and all else is good.
+    action next_cuts_a_client(self) -> State {
+        any {
+            self.start_works(),
+            {
+                require self.stop == None;
+                self.client_begins()
+            },
+            {
+                require self.client && self.stop == None;
+                self.signal()
+            },
+            {
+                require self.stop != None;
+                self.work_ends(true)
+            },
+            {
+                require self.work == Ended { ok: true } && self.http != Cut;
+                self.tick()
+            },
+            {
+                require self.http == Cut;
+                self.metrics_end()
+            },
+        }
+    }
+
     // ---- Rules
 
     // A frame that refuses every work would keep all other rules.
@@ -882,6 +909,11 @@ model bug_one_request_ends_all {
 
 // ---- The real frame
 
+model cuts_a_client {
+    ..program;
+    next = State::next_cuts_a_client;
+}
+
 test frame {
     model = program;
     mode = drive;
@@ -902,6 +934,15 @@ test frame {
     steps = 30;
     strategy = random;
     disabled_every = 8;
+}
+
+// It refuses other steps only to keep to its path, and the real frame is right to take them.
+test frame_cuts_a_client {
+    ..frame;
+    model = cuts_a_client;
+    seeds = 1;
+    steps = 10;
+    disabled_every = 0;
 }
 
 // It looks for new states. In 75 runs it never took `dropped_work_goes`. The runs above have to take every
