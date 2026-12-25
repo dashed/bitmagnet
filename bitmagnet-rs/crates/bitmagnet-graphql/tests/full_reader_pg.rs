@@ -17,7 +17,8 @@ use std::sync::Arc;
 
 use async_graphql::{Request, Variables};
 use bitmagnet_db::{GooseHeadMismatch, PgPool};
-use bitmagnet_graphql::{admit_pg, build_runtime_search_schema, PgAdmissionError, RuntimeConfig};
+use bitmagnet_graphql::{admit_pg, build_runtime_search_schema, PgAdmissionError};
+use bitmagnet_service::health::HealthConfig;
 use bitmagnet_service::{PathsearchMetrics, Service, Settings};
 use clap::Parser as _;
 use serde_json::Value;
@@ -86,7 +87,7 @@ async fn full_router_uses_one_exact_reader_without_mutation() {
     let schema = build_runtime_search_schema(
         "full-reader-pg".to_owned(),
         pool.clone(),
-        RuntimeConfig::default(),
+        HealthConfig::default(),
         Arc::new(search),
     );
 

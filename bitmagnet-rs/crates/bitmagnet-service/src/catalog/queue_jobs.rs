@@ -1,0 +1,249 @@
+//! The jobs of the queues.
+
+use std::collections::BTreeMap;
+
+use bitmagnet_db::Reader;
+use bitmagnet_queue::QueueJobStatus;
+use chrono::{DateTime, Utc};
+use sqlx::FromRow;
+
+use crate::torrents::{Error, Result};
+
+/// Which jobs to read, and in which order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JobsQuery {
+    /// One of these. Nothing means any.
+    pub queues: Option<Vec<String>>,
+    pub statuses: Option<Vec<QueueJobStatus>>,
+    /// Jobs that are level in all of it are in the order in which they were made, turned round if
+    /// the last of these is.
+    pub order: Vec<JobOrder>,
+    pub offset: u32,
+    pub limit: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JobOrder {
+    pub by: JobOrderBy,
+    pub descending: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobOrderBy {
+    CreatedAt,
+    /// A job that has not run yet counts as the latest.
+    RanAt,
+    Priority,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueJob {
+    pub id: String,
+    pub queue: String,
+    pub status: QueueJobStatus,
+    /// JSON.
+    pub payload: String,
+    pub priority: i32,
+    pub retries: u32,
+    pub max_retries: u32,
+    pub run_after: DateTime<Utc>,
+    pub ran_at: Option<DateTime<Utc>>,
+    pub error: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Some of the jobs that match, and how many there are, all from one moment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobPage {
+    pub jobs: Vec<QueueJob>,
+    pub has_next: bool,
+    /// How many match.
+    pub total: u64,
+    /// How many would match with any queue, by name. Those that were asked for are always there.
+    pub by_queue: Vec<(String, u64)>,
+    /// The same with any status, in the order of [`STATUSES`].
+    pub by_status: Vec<(QueueJobStatus, u64)>,
+}
+
+/// In the order in which a job can have them.
+const STATUSES: [QueueJobStatus; 4] = [
+    QueueJobStatus::Pending,
+    QueueJobStatus::Retry,
+    QueueJobStatus::Failed,
+    QueueJobStatus::Processed,
+];
+
+/// All numbers come from this, so that PostgreSQL goes through the table once and not three times.
+const COUNTS: &str = "\
+SELECT queue, status::text AS status, count(*) AS count FROM queue_jobs GROUP BY queue, status";
+
+#[derive(FromRow)]
+struct CountRow {
+    queue: String,
+    status: String,
+    #[sqlx(try_from = "i64")]
+    count: u64,
+}
+
+#[derive(FromRow)]
+struct JobRow {
+    id: String,
+    queue: String,
+    status: String,
+    payload: String,
+    priority: i32,
+    retries: i32,
+    max_retries: i32,
+    run_after: DateTime<Utc>,
+    ran_at: Option<DateTime<Utc>>,
+    error: Option<String>,
+    created_at: DateTime<Utc>,
+}
+
+impl JobsQuery {
+    fn has_queue(&self, queue: &str) -> bool {
+        let named = |names: &Vec<String>| names.iter().any(|name| name == queue);
+        self.queues.as_ref().is_none_or(named)
+    }
+
+    fn has_status(&self, status: QueueJobStatus) -> bool {
+        let named = |names: &Vec<QueueJobStatus>| names.contains(&status);
+        self.statuses.as_ref().is_none_or(named)
+    }
+
+    fn order_by(&self) -> String {
+        let direction = |descending| if descending { "DESC" } else { "ASC" };
+        let keys = self.order.iter().map(|order| {
+            let column = match order.by {
+                JobOrderBy::CreatedAt => "created_at",
+                JobOrderBy::RanAt => "ran_at",
+                JobOrderBy::Priority => "priority",
+            };
+            format!("{column} {}, ", direction(order.descending))
+        });
+        let last = direction(self.order.last().is_some_and(|order| order.descending));
+        format!("{}created_at {last}, id {last}", keys.collect::<String>())
+    }
+
+    /// Finds the jobs of the page first. Their payloads are read after that, so that PostgreSQL does
+    /// not write those of all others as text to sort them.
+    fn page(&self) -> String {
+        let order = self.order_by();
+        format!(
+            "SELECT id, queue, status::text AS status, payload::text AS payload, priority, retries, \
+             max_retries, run_after, ran_at, error, created_at \
+             FROM queue_jobs WHERE id IN ( \
+               SELECT id FROM queue_jobs \
+               WHERE ($1::text[] IS NULL OR queue = ANY($1)) \
+                 AND ($2::text[] IS NULL OR status::text = ANY($2)) \
+               ORDER BY {order} OFFSET $3 LIMIT $4) \
+             ORDER BY {order}"
+        )
+    }
+}
+
+pub(super) async fn read(reader: Reader<'_>, query: &JobsQuery) -> Result<JobPage> {
+    let snapshot = reader.snapshot().await?;
+    let (rows, snapshot) = snapshot.fetch_all(sqlx::query(COUNTS)).await?;
+    let counts = rows.iter().map(CountRow::from_row);
+    let counts = counted(counts.collect::<sqlx::Result<_>>()?)?;
+
+    let statuses = query.statuses.as_ref();
+    let statuses = statuses.map(|all| all.iter().map(|it| it.as_str()).collect::<Vec<_>>());
+    let sql = query.page();
+    let page = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(&query.queues)
+        .bind(statuses)
+        .bind(i64::from(query.offset))
+        // One more shows whether there is another page.
+        .bind(i64::from(query.limit) + 1);
+    let (rows, snapshot) = snapshot.fetch_all(page).await?;
+    snapshot.end().await?;
+
+    let jobs = rows.iter().map(|row| job(JobRow::from_row(row)?));
+    let mut jobs = jobs.collect::<Result<Vec<_>>>()?;
+    let limit = usize::try_from(query.limit).unwrap_or(usize::MAX);
+    let has_next = jobs.len() > limit;
+    jobs.truncate(limit);
+    Ok(page_of(query, &counts, jobs, has_next))
+}
+
+type Counts = BTreeMap<String, Vec<(QueueJobStatus, u64)>>;
+
+fn counted(rows: Vec<CountRow>) -> Result<Counts> {
+    let mut counts = Counts::new();
+    for row in rows {
+        let status = status(&row.status)?;
+        counts
+            .entry(row.queue)
+            .or_default()
+            .push((status, row.count));
+    }
+    Ok(counts)
+}
+
+fn page_of(query: &JobsQuery, counts: &Counts, jobs: Vec<QueueJob>, has_next: bool) -> JobPage {
+    let mut total = 0;
+    let named = query.queues.iter().flatten();
+    let mut by_queue: BTreeMap<&str, u64> = named.map(|name| (name.as_str(), 0)).collect();
+    let mut by_status = STATUSES.map(|status| (status, 0));
+    for (queue, counts) in counts {
+        for (status, count) in counts {
+            if query.has_status(*status) {
+                *by_queue.entry(queue).or_default() += count;
+            }
+            if query.has_queue(queue) {
+                let of_status = by_status.iter_mut().filter(|(one, _)| one == status);
+                of_status.for_each(|(_, sum)| *sum += count);
+            }
+            if query.has_status(*status) && query.has_queue(queue) {
+                total += count;
+            }
+        }
+    }
+    let asked = |status| query.statuses.is_some() && query.has_status(status);
+    let by_status = by_status.into_iter();
+    JobPage {
+        jobs,
+        has_next,
+        total,
+        by_queue: by_queue
+            .into_iter()
+            .map(|(name, count)| (name.to_owned(), count))
+            .collect(),
+        by_status: by_status
+            .filter(|(status, count)| *count > 0 || asked(*status))
+            .collect(),
+    }
+}
+
+fn status(name: &str) -> Result<QueueJobStatus> {
+    let known = STATUSES.into_iter().find(|status| status.as_str() == name);
+    known.ok_or_else(|| {
+        tracing::error!(status = name, "a job has a status that nobody knows");
+        Error::Damaged
+    })
+}
+
+fn job(row: JobRow) -> Result<QueueJob> {
+    let number = |value: i32| {
+        u32::try_from(value).map_err(|_| {
+            tracing::error!(job = row.id, "a job has a number of tries below 0");
+            Error::Damaged
+        })
+    };
+    let (retries, max_retries) = (number(row.retries)?, number(row.max_retries)?);
+    Ok(QueueJob {
+        status: status(&row.status)?,
+        retries,
+        max_retries,
+        id: row.id,
+        queue: row.queue,
+        payload: row.payload,
+        priority: row.priority,
+        run_after: row.run_after,
+        ran_at: row.ran_at,
+        error: row.error,
+        created_at: row.created_at,
+    })
+}

@@ -14,9 +14,8 @@ use std::process::Output;
 
 use async_graphql::{Request, Variables};
 use bitmagnet_db::{GooseHeadMismatch, PgPool};
-use bitmagnet_graphql::{
-    admit_pg, build_runtime_schema, PgAdmissionError, RuntimeConfig, MAX_QUEUE_JOBS_LIMIT,
-};
+use bitmagnet_graphql::{admit_pg, build_runtime_schema, PgAdmissionError};
+use bitmagnet_service::health::HealthConfig;
 use serde::Deserialize;
 use serde_json::Value;
 use sqlx::postgres::PgPoolOptions;
@@ -58,7 +57,7 @@ async fn real_pg_queue_jobs_matches_go_without_mutation() {
     let schema = build_runtime_schema(
         "queue-pg-parity".to_owned(),
         pool.clone(),
-        RuntimeConfig::default(),
+        HealthConfig::default(),
     );
     for case in load_cases(&parity_dir().join("corpus.jsonl")) {
         let response = schema
@@ -195,7 +194,7 @@ async fn assert_input_bounds_fail_closed(schema: &bitmagnet_graphql::Schema) {
     let oversized = schema
         .execute(format!(
             "{{ queue {{ jobs(input: {{ limit: {} }}) {{ totalCount }} }} }}",
-            MAX_QUEUE_JOBS_LIMIT + 1
+            101
         ))
         .await;
     assert_eq!(oversized.errors.len(), 1);
