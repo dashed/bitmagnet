@@ -8,6 +8,9 @@
 // one request at most. Until that has an answer, the page still shows the answer to the question
 // before, and says that it is busy. The server and the network can take any time, answer in another
 // order, or not at all.
+//
+// A change is sent once. If its answer is lost, nobody knows whether the server has done it, or still
+// will. The app says just that, and asks for everything again, as it does after a yes and after a no.
 
 type Question;
 
@@ -23,8 +26,18 @@ type Flaw =
     | KeepsTheOldRequest
     // A request has no time limit.
     | WaitsForever
+    // Only a change that was answered with yes makes the pages ask again.
+    | AsksOnlyAfterAYes
+    // A change without an answer counts as not done.
+    | TakesSilenceForANo
 
 const FLAWS: Set<Flaw>;
+
+// What the app says about the last change.
+type End =
+    Done
+    | NotDone
+    | Unknown;
 
 // `nr`: the number of the request that brought it.
 struct Answer {
@@ -56,7 +69,13 @@ struct State {
     // The server was only busy. The app waits a moment, and then tries once more.
     pauses: Bool,
     tried: Bool,
-    // How many requests the server had got when something was changed.
+    // The app waits for the answer to a change.
+    is_changing: Bool,
+    // The server has it, and hasn't done it or said no yet. It can do it after the app has given up.
+    at_server: Bool,
+    is_done: Bool,
+    told: Option<End>,
+    // How many requests the server had got when the app stopped waiting for the last change.
     changed_at: Int,
 }
 
@@ -77,6 +96,10 @@ impl State {
             before: None,
             pauses: false,
             tried: false,
+            is_changing: false,
+            at_server: false,
+            is_done: false,
+            told: None,
             changed_at: 0,
         }
     }
@@ -100,18 +123,15 @@ impl State {
         self.asked_again()
     }
 
-    // The person deletes a torrent, for example, and the server says that it is done.
+    // The person deletes a torrent, for example.
     action change(self) -> State {
-        require let Some(q) = self.page;
-        let s = Self {
+        require self.page != None && !self.is_changing;
+        Self {
             ..self,
-            stale: {k for k: Question if self.known[k] != 0},
-            changed_at: self.sent,
-        };
-        if KeepsTheOldRequest in FLAWS && self.is_busy && self.known[q] == 0 {
-            s
-        } else {
-            s.given_up().asked_again()
+            is_changing: true,
+            at_server: true,
+            is_done: false,
+            told: None,
         }
     }
 
@@ -220,7 +240,58 @@ impl State {
         }.failed()
     }
 
+    action do_change(self) -> State {
+        require self.at_server;
+        Self {
+            ..self,
+            at_server: false,
+            is_done: true,
+        }
+    }
+
+    action say_done(self) -> State {
+        require self.is_changing && self.is_done;
+        self.change_ended(Done)
+    }
+
+    action say_no(self) -> State {
+        require self.is_changing && self.at_server;
+        Self {
+            ..self,
+            at_server: false,
+        }.change_ended(NotDone)
+    }
+
+    // The connection breaks, something else answers, or the app has waited long enough.
+    action lose_the_end(self) -> State {
+        require self.is_changing;
+        self.change_ended(if TakesSilenceForANo in FLAWS { NotDone } else { Unknown })
+    }
+
     // ---- What they have in common
+
+    // The app asks for everything again, also after a no: the server can have done a part of it.
+    fn change_ended(self, end: End) -> State {
+        let s = Self {
+            ..self,
+            is_changing: false,
+            told: Some(end),
+            changed_at: self.sent,
+        };
+        if AsksOnlyAfterAYes in FLAWS && end != Done { s } else { s.all_asked_again() }
+    }
+
+    fn all_asked_again(self) -> State {
+        let s = Self {
+            ..self,
+            stale: {k for k: Question if self.known[k] != 0},
+        };
+        if KeepsTheOldRequest in FLAWS && self.is_busy && !self.has_an_answer() {
+            s
+        } else {
+            s.given_up().asked_again()
+        }
+    }
 
     // Nobody waits for the request any more, nor for another try.
     fn given_up(self) -> State {
@@ -306,6 +377,10 @@ impl State {
             },
             self.again(),
             self.change(),
+            self.do_change(),
+            self.say_done(),
+            self.say_no(),
+            self.lose_the_end(),
             self.leave(),
             any nr in 1..=self.sent { self.answer(nr), self.deny(nr), self.fail(nr) },
             self.pause_ends(),
@@ -326,13 +401,23 @@ impl State {
     }
 
     // Unless the page says that it is busy or has an error, it shows the answer to its own question,
-    // and one that knows of the last change.
+    // and has asked for it after the last change had ended.
     fn nothing_old_looks_new(self) -> Bool {
         !self.is_busy
         && !self.has_error
         ==> match self.shown {
             Some(answer) => self.page == Some(answer.of) && answer.nr > self.changed_at,
             None => self.page == None,
+        }
+    }
+
+    // The app says yes or no only if that is so. No comes with the server's promise that it won't be.
+    fn says_what_is_so(self) -> Bool {
+        match self.told {
+            Some(Done) => self.is_done,
+            Some(NotDone) => !self.is_done && !self.at_server,
+            Some(Unknown) => true,
+            None => true,
         }
     }
 
@@ -367,6 +452,10 @@ impl State {
         leads_to(fn(s: State) { s.is_busy }, fn(s: State) { !s.is_busy })
     }
 
+    fn every_change_ends() -> Temporal {
+        leads_to(fn(s: State) { s.is_changing }, fn(s: State) { s.told != None })
+    }
+
     fn is_short(self) -> Bool {
         self.sent <= REQUESTS
     }
@@ -380,7 +469,7 @@ impl State {
 
 model question {
     type Question = {A, B, C};
-    const REQUESTS = 5;
+    const REQUESTS = 4;
     const FLAWS = {};
     init = State::init;
     next = State::next;
@@ -389,6 +478,7 @@ model question {
         State::waits_for_one_request,
         State::only_asks_what_the_page_wants,
         State::nothing_old_looks_new,
+        State::says_what_is_so,
         State::waits_for_something,
     ];
     step_properties = [
@@ -406,10 +496,14 @@ model every_question_ends {
     invariants = [];
     step_properties = [];
     symmetry = [];
-    properties = [State::every_question_ends];
+    properties = [
+        State::every_question_ends,
+        State::every_change_ends,
+    ];
     fairness = [
         weakly_fair(fn(s: State) { s.time_is_up() }),
         weakly_fair(fn(s: State) { s.pause_ends() }),
+        weakly_fair(fn(s: State) { s.lose_the_end() }),
     ];
 }
 
@@ -431,6 +525,19 @@ model before_a_change_keeps_the_old_request {
     ..question;
     const FLAWS = {KeepsTheOldRequest};
     expect = invariant(State::nothing_old_looks_new);
+}
+
+// As it was before a change had an unknown end.
+model before_only_a_yes_asks_again {
+    ..question;
+    const FLAWS = {AsksOnlyAfterAYes};
+    expect = invariant(State::nothing_old_looks_new);
+}
+
+model before_silence_was_a_no {
+    ..question;
+    const FLAWS = {TakesSilenceForANo};
+    expect = invariant(State::says_what_is_so);
 }
 
 model bug_waits_forever {
@@ -470,6 +577,18 @@ test bug_never_cancels_a_request {
 test before_an_old_answer_counts_after_a_change {
     ..real_client;
     args = ["keeps-the-old-request"];
+    expect = diverges;
+}
+
+test before_only_a_yes_asks_again_for_real {
+    ..real_client;
+    args = ["asks-only-after-a-yes"];
+    expect = diverges;
+}
+
+test before_silence_was_a_no_for_real {
+    ..real_client;
+    args = ["takes-silence-for-a-no"];
     expect = diverges;
 }
 

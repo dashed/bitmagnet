@@ -7,21 +7,18 @@ use std::future::Future;
 use std::path::PathBuf;
 
 use anyhow::Context;
-use bitmagnet_common::metrics::{maybe_spawn_metrics_server, register_computed_gauge};
-use bitmagnet_common::serve::{health, serve_router, shutdown_signal, Listen};
+use bitmagnet_common::metrics::register_computed_gauge;
+use bitmagnet_common::serve::Listen;
+use bitmagnet_program::{run, Ended, Program, Start, StopLimit, Work};
 use bitmagnet_search::follow::{
-    resolve_watermark_file, spawn_follow_loop, FollowConfig, DEFAULT_CARVE_LAG_SECS,
+    resolve_watermark_file, FollowConfig, Follower, DEFAULT_CARVE_LAG_SECS,
     DEFAULT_FOLLOW_BATCH_SIZE, DEFAULT_FOLLOW_INTERVAL_SECS, DEFAULT_FOLLOW_MAX_WINDOW_SECS,
     DEFAULT_KEY_PAGE_SIZE,
 };
 use bitmagnet_search::pathsearch::watermark::current_epoch;
 use bitmagnet_search::proto::search_service_server::SearchServiceServer;
-use bitmagnet_search::SearchServer;
+use bitmagnet_search::{SearchServer, START_WITHIN, TIME_FOR_CLIENTS};
 use clap::Parser;
-use tonic::server::NamedService;
-use tonic::transport::Server;
-use tonic_health::server::HealthReporter;
-use tonic_health::ServingStatus;
 use tracing::info;
 
 /// `bitmagnet-search` — the Tantivy-backed search sidecar.
@@ -100,84 +97,66 @@ struct Args {
     watermark_file: Option<PathBuf>,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> Ended {
     bitmagnet_common::init_tracing();
     let args = Args::parse();
-    let watermark_file = resolve_watermark_file(&args.index_path, args.watermark_file.as_deref());
+    let program = Program {
+        name: "bitmagnet-search",
+        http: (),
+        start_within: START_WITHIN,
+        stop: StopLimit::OfTheWork(TIME_FOR_CLIENTS),
+    };
+    run(program, async |start| start_search(args, start).await)
+}
 
-    let (health_reporter, health_service) = health();
-    set_health_status(&health_reporter, ServingStatus::NotServing).await;
-
-    let server = SearchServer::open(&args.index_path)
-        .with_context(|| format!("opening search index at {}", args.index_path.display()))?;
-    set_health_status(&health_reporter, ServingStatus::Serving).await;
-
-    let metrics_server = maybe_start_metrics().await?;
-
-    let follow_task = if args.follow {
-        Some(
-            spawn_follow_loop(
-                FollowConfig {
-                    postgres_dsn: args.postgres_dsn.clone(),
-                    interval_secs: args.follow_interval_secs,
-                    carve_lag_secs: args.carve_lag_secs,
-                    max_window_secs: args.follow_max_window_secs,
-                    batch_size: args.follow_batch_size,
-                    key_page_size: args.deleted_limit,
-                    watermark_file: watermark_file.clone(),
-                },
-                server.clone(),
-            )
-            .await?,
-        )
+async fn start_search(args: Args, start: &mut Start) -> anyhow::Result<Work<()>> {
+    let index_path = args.index_path.clone();
+    let server = start
+        .blocking(move || {
+            SearchServer::open(&index_path)
+                .with_context(|| format!("opening search index at {}", index_path.display()))
+        })
+        .await?;
+    register_search_metrics(&server);
+    let follower = if args.follow {
+        let config = FollowConfig {
+            postgres_dsn: args.postgres_dsn,
+            interval_secs: args.follow_interval_secs,
+            carve_lag_secs: args.carve_lag_secs,
+            max_window_secs: args.follow_max_window_secs,
+            batch_size: args.follow_batch_size,
+            key_page_size: args.deleted_limit,
+            watermark_file: resolve_watermark_file(
+                &args.index_path,
+                args.watermark_file.as_deref(),
+            ),
+        };
+        Some(Follower::connect(config, server.clone()).await?)
     } else {
         None
     };
+    info!(index_path = %args.index_path.display(), follow = args.follow, "the index is open");
 
-    register_search_metrics(metrics_server.is_some(), &server);
-
-    let service = SearchServiceServer::new(server);
-    info!(
-        index_path = %args.index_path.display(),
-        follow = args.follow,
-        "bitmagnet-search starting (Tantivy read/write path and gRPC health services live)"
-    );
-
-    let listen = Listen::parse(&args.addr);
-    let termination_context = match &listen {
-        Listen::Tcp(_) => "gRPC server (TCP) terminated with an error",
-        Listen::Unix(_) => "gRPC server (unix) terminated with an error",
-    };
-    let router = Server::builder()
-        .add_service(health_service)
-        .add_service(service);
-    let serve = async move {
-        serve_router(router, listen, shutdown_signal())
-            .await
-            .context(termination_context)
-    };
-    supervise_server(serve, follow_task).await?;
-
-    info!("bitmagnet-search stopped");
-    Ok(())
+    let follows = follower.map(Follower::run);
+    serve(server, follows, &Listen::parse(&args.addr)).await
 }
 
-async fn maybe_start_metrics(
-) -> anyhow::Result<Option<(tokio::task::JoinHandle<()>, std::net::SocketAddr)>> {
-    maybe_spawn_metrics_server()
-        .await
-        .context("starting Prometheus metrics listener")
+/// An index that nobody follows any more looks healthy from outside, so the follower's end is the end
+/// of the service.
+async fn serve(
+    server: SearchServer,
+    follows: Option<impl Future<Output = ()> + Send + 'static>,
+    listen: &Listen,
+) -> anyhow::Result<Work<()>> {
+    let work = Work::grpc(SearchServiceServer::new(server), listen).await?;
+    Ok(work.beside("the follower", follows))
 }
 
 fn watermark_age_seconds(now_epoch: i64, watermark_epoch: i64) -> f64 {
     now_epoch.saturating_sub(watermark_epoch).max(0) as f64
 }
 
-fn register_search_metrics(metrics_enabled: bool, server: &SearchServer) {
-    if !metrics_enabled {
-        return;
-    }
+fn register_search_metrics(server: &SearchServer) {
     let followed = server.clone();
     register_computed_gauge(
         "search_follow_watermark_age_seconds",
@@ -192,73 +171,18 @@ fn register_search_metrics(metrics_enabled: bool, server: &SearchServer) {
     );
 }
 
-async fn supervise_server<F>(
-    server: F,
-    follow_task: Option<tokio::task::JoinHandle<()>>,
-) -> anyhow::Result<()>
-where
-    F: Future<Output = anyhow::Result<()>>,
-{
-    let Some(mut follow_task) = follow_task else {
-        return server.await;
-    };
-    tokio::pin!(server);
-
-    tokio::select! {
-        biased;
-        server_result = &mut server => server_result,
-        follow_result = &mut follow_task => {
-            let cause = match follow_result {
-                Ok(()) => "follow task returned unexpectedly".to_owned(),
-                Err(error) => format!("follow task failed: {error}"),
-            };
-            tracing::error!(%cause, "search follow task terminated; stopping server");
-            Err(anyhow::anyhow!(cause))
-        }
-    }
-}
-
-async fn set_health_status(reporter: &HealthReporter, status: ServingStatus) {
-    reporter.set_service_status("", status).await;
-    reporter
-        .set_service_status(
-            <SearchServiceServer<SearchServer> as NamedService>::NAME,
-            status,
-        )
-        .await;
-}
+#[cfg(test)]
+#[path = "../../bitmagnet-program/tests/support/parts.rs"]
+mod parts;
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        maybe_start_metrics, register_search_metrics, supervise_server, watermark_age_seconds, Args,
-    };
+    use super::{parts, register_search_metrics, serve, watermark_age_seconds, Args};
     use bitmagnet_common::metrics::gather_text;
     use bitmagnet_search::follow::resolve_watermark_file;
     use bitmagnet_search::SearchServer;
     use clap::Parser;
-    use std::ffi::OsString;
-    use std::future;
     use std::path::{Path, PathBuf};
-
-    struct MetricsAddrRestore(Option<OsString>);
-
-    impl MetricsAddrRestore {
-        fn clear() -> Self {
-            let original = std::env::var_os("BITMAGNET_METRICS_ADDR");
-            std::env::remove_var("BITMAGNET_METRICS_ADDR");
-            Self(original)
-        }
-    }
-
-    impl Drop for MetricsAddrRestore {
-        fn drop(&mut self) {
-            match self.0.take() {
-                Some(value) => std::env::set_var("BITMAGNET_METRICS_ADDR", value),
-                None => std::env::remove_var("BITMAGNET_METRICS_ADDR"),
-            }
-        }
-    }
 
     #[test]
     fn computed_default_watermark_path_follows_index_path_and_explicit_flag_wins() {
@@ -282,16 +206,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn metrics_listener_is_disabled_by_default() {
-        let _restore = MetricsAddrRestore::clear();
-        let server = maybe_start_metrics()
-            .await
-            .expect("an unset metrics address is valid");
-
-        assert!(server.is_none(), "no metrics listener should be created");
-    }
-
     #[test]
     fn watermark_age_is_saturating_and_never_negative() {
         assert_eq!(watermark_age_seconds(120, 100), 20.0);
@@ -300,17 +214,12 @@ mod tests {
     }
 
     #[test]
-    fn watermark_metric_is_gated_and_reads_the_shared_atomic() {
+    fn watermark_metric_reads_the_shared_atomic() {
         const METRIC_NAME: &str = "search_follow_watermark_age_seconds";
 
         let server = SearchServer::in_ram().expect("in-memory search server");
-        register_search_metrics(false, &server);
-        assert!(!gather_text()
-            .lines()
-            .any(|line| line.starts_with(METRIC_NAME)));
-
         server.set_watermark_epoch(i64::MAX);
-        register_search_metrics(true, &server);
+        register_search_metrics(&server);
         let first = metric_value(&gather_text(), METRIC_NAME);
         assert_eq!(first, 0.0, "a future watermark clamps the age to zero");
 
@@ -329,27 +238,11 @@ mod tests {
             .expect("metric value is numeric")
     }
 
-    #[tokio::test]
-    async fn panicking_follow_task_fails_the_combined_server_future() {
-        let follow_task = tokio::spawn(async {
-            panic!("first follow tick panicked");
+    #[test]
+    fn the_end_of_the_follower_is_the_end_of_the_service() {
+        parts::the_program_ends_with("the follower", |part, listen| async move {
+            let server = SearchServer::in_ram().expect("an index in memory");
+            serve(server, Some(part), &listen).await
         });
-        let error = supervise_server(future::pending::<anyhow::Result<()>>(), Some(follow_task))
-            .await
-            .expect_err("a follow panic must stop the server");
-
-        let message = format!("{error:#}");
-        assert!(message.contains("follow task failed"));
-        assert!(message.contains("first follow tick panicked"));
-    }
-
-    #[tokio::test]
-    async fn clean_follow_return_is_also_fatal() {
-        let follow_task = tokio::spawn(async {});
-        let error = supervise_server(future::pending::<anyhow::Result<()>>(), Some(follow_task))
-            .await
-            .expect_err("an unexpected clean return must stop the server");
-
-        assert!(format!("{error:#}").contains("follow task returned unexpectedly"));
     }
 }

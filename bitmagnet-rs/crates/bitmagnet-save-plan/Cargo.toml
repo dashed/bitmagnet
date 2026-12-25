@@ -1,0 +1,15 @@
+[package]
+name = "bitmagnet-save-plan"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+description = "Which finds of a batch the crawler saves, and in which chunks. The decision only."
+
+# None, so that a proof tool has only this crate to read.
+[dependencies]
+
+[lints]
+workspace = true

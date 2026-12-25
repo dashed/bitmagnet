@@ -42,8 +42,8 @@ pub enum Error {
     /// A backend failed.
     #[error("{0}")]
     Unavailable(String),
-    /// Too many searches at once. This one was not tried.
-    #[error("too many searches at once")]
+    /// Others need the memory at the moment. This one was not tried.
+    #[error("too many large requests at once")]
     Busy,
     /// The time was over, and there is nothing to show for it. The same search needs as long again,
     /// so only one that asks for less can help.

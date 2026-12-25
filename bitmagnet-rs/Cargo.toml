@@ -42,9 +42,13 @@ members = [
     "crates/bitmagnet-metainfo",
     "crates/bitmagnet-routing-tree",
     "crates/bitmagnet-dht",
+    # Which finds of a batch the crawler saves. Without I/O, so that it can be proven.
+    "crates/bitmagnet-save-plan",
     # What a crawler stage holds, in numbers. Without I/O, so that it can be proven.
     "crates/bitmagnet-stage-ledger",
     "crates/bitmagnet-stage-places",
+    # What a peer sends for a torrent. Without I/O too, for the same reason.
+    "crates/bitmagnet-metadata-exchange",
     # Test support: a made-up DHT for whole crawlers; see its lib.rs.
     "crates/bitmagnet-crawler-network",
     "crates/bitmagnet-dht-crawler",
