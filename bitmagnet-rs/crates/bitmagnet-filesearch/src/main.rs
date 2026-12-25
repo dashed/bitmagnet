@@ -80,6 +80,10 @@ fn spawn_reload_loop(gens: Arc<GenerationManager>, reload_secs: u64) {
         return;
     }
     tokio::spawn(async move {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a steady beat, also after a failure"
+        )]
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(reload_secs));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {

@@ -1,9 +1,10 @@
-//! What the database has about a torrent, and its tags.
+//! What the database has about a torrent, the tags, and the jobs of the queues.
 //!
 //! Each read sees the database at one moment, changes nothing, and ends at a time limit, in
 //! PostgreSQL too.
 
 mod detail;
+mod queue_jobs;
 mod stored_files;
 
 use std::time::Duration;
@@ -16,6 +17,7 @@ use tokio::time::Instant;
 use crate::torrents::{Error, Result};
 
 pub use detail::{Classified, ExternalLink, TorrentDetail};
+pub use queue_jobs::{JobOrder, JobOrderBy, JobPage, JobsQuery, QueueJob};
 pub use stored_files::{FileOrder, FileOrderBy, FilePage, StoredFiles};
 
 /// Reads from the database what no index is needed for.
@@ -80,6 +82,15 @@ impl Catalog {
         let rows = self.reader().fetch_all(query).await?;
         let tags = rows.iter().map(TagCount::from_row);
         Ok(tags.collect::<sqlx::Result<_>>()?)
+    }
+
+    /// Some of the jobs of the queues, and how many there are of each kind.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::torrent`].
+    pub async fn jobs(&self, query: &JobsQuery) -> Result<JobPage> {
+        queue_jobs::read(self.reader(), query).await
     }
 
     fn reader(&self) -> Reader<'_> {

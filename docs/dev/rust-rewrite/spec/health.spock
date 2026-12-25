@@ -1,0 +1,479 @@
+// What `GET /api/health` says while PostgreSQL and the other servers are slow, down, or back again.
+//
+// Code: health.rs in bitmagnet-service. A task asks PostgreSQL at intervals, and an answer says what
+// it heard last. The other servers are asked for each answer, all at once, and each has a limit.
+//
+// Time is counted in units. What is up answers before a unit is over. A check begins as soon as it is
+// due, and an answer goes out as soon as the last server has replied or had its time, so neither is a
+// step of its own. If both a server and a check run out of time in the same unit, the answer goes out
+// first. drive-health.sh takes the steps with the real code.
+
+type Peer;
+
+// A check of PostgreSQL starts every EVERY units, or when the one before it is over. It is given up
+// after LIMIT.
+const EVERY: Nat;
+const LIMIT: Nat;
+// What is this old is not known any more. The code has EVERY + 2 * LIMIT.
+const OLD: Nat;
+// How long the other servers have for an answer.
+const PEER_LIMIT: Nat;
+const FAULTS: Nat;
+// The task that checks can end, by a panic or a bug.
+const CAN_END: Bool;
+// A counter that nothing asks about above this.
+const MOST: Nat;
+const BUG: Bug;
+
+type Bug =
+    | NoBug
+    // One server after the other, each with the whole limit.
+    | AsksInTurn
+    | NoLimitForACheck
+    // What was heard last counts for ever.
+    | NeverOld
+    // A server that does not answer is left out.
+    | HidesTheSilent
+    | UpBeforeTheFirstCheck
+    // A failed check keeps what the last one said.
+    | KeepsTheLast
+
+type Condition =
+    | Up
+    | Down
+    // It takes a question and does not answer.
+    | Stalled
+
+type Status =
+    | IsUp
+    | IsDown
+    | Unknown
+
+type Question =
+    | Nobody
+    // Somebody waits. These servers have answered so far, or refused.
+    | Open { age: 0..=MOST, heard: Map<Peer, Status> }
+    | Answered { database: Status, peers: Map<Peer, Status> }
+
+struct State {
+    // Facts: what the world does.
+    database: Condition,
+    peers: Map<Peer, Condition>,
+    faults: 0..=FAULTS,
+    // The task that checks PostgreSQL. `check` is the age of the question that is open.
+    runs: Bool,
+    next_check: 0..=EVERY,
+    check: Option<0..=MOST>,
+    // What it heard last, and how long ago.
+    last: Status,
+    age: 0..=MOST,
+    question: Question,
+    // For how long the database has been up, or not up, without a break.
+    #same_for: 0..=MOST,
+    // How long ago PostgreSQL answered a check. MOST if it never did.
+    #answered_ago: 0..=MOST,
+}
+
+fn more(units: Nat) -> Nat {
+    if units < MOST { units + 1 } else { MOST }
+}
+
+impl State {
+    // The first check is due at once.
+    action init() -> State {
+        State {
+            database: Up,
+            peers: {p -> Up for p: Peer},
+            faults: 0,
+            runs: true,
+            next_check: EVERY,
+            check: Some(0),
+            last: if BUG == UpBeforeTheFirstCheck { IsUp } else { Unknown },
+            age: 0,
+            question: Nobody,
+            #same_for: 0,
+            #answered_ago: MOST,
+        }
+    }
+
+    // ---- The world
+
+    action database_becomes(self, condition: Condition) -> State {
+        require condition != self.database;
+        require condition == Up || self.faults < FAULTS;
+        Self {
+            ..self,
+            database: condition,
+            faults: if condition == Up { self.faults } else { self.faults + 1 },
+            #same_for: if (condition == Up) == (self.database == Up) { self.#same_for } else { 0 },
+        }
+    }
+
+    action peer_becomes(self, p: Peer, condition: Condition) -> State {
+        require condition != self.peers[p];
+        require condition == Up || self.faults < FAULTS;
+        Self {
+            ..self,
+            peers: self.peers.update(p, condition),
+            faults: if condition == Up { self.faults } else { self.faults + 1 },
+        }
+    }
+
+    action task_ends(self) -> State {
+        require CAN_END && self.runs;
+        Self {
+            ..self,
+            runs: false,
+            check: None,
+        }
+    }
+
+    // ---- The task
+
+    fn hears(self, status: Status) -> State {
+        let keeps = BUG == KeepsTheLast && status != IsUp;
+        Self {
+            ..self,
+            check: None,
+            last: if keeps { self.last } else { status },
+            age: if keeps { self.age } else { 0 },
+        }
+    }
+
+    action database_answers(self) -> State {
+        require self.check != None && self.database != Stalled;
+        if self.database == Up {
+            Self {
+                ..self.hears(IsUp),
+                #answered_ago: 0,
+            }
+        } else {
+            self.hears(IsDown)
+        }
+    }
+
+    // ---- An answer
+
+    action ask(self) -> State {
+        require self.question == Nobody;
+        Self {
+            ..self,
+            question: Open { age: 0, heard: {} },
+        }
+    }
+
+    fn may_ask(self, p: Peer) -> Bool {
+        match self.question {
+            Open { age, heard } => !(p in heard.keys())
+            && (BUG != AsksInTurn || self.is_next(p, age, heard)),
+            _ => false,
+        }
+    }
+
+    // In turn: each of those before it has answered, or has had its time.
+    fn is_next(self, p: Peer, age: Nat, heard: Map<Peer, Status>) -> Bool {
+        let silent = {q for q: Peer if !(q in heard.keys()) && self.peers[q] == Stalled};
+        self.peers[p] == Stalled || age >= silent.len() * PEER_LIMIT || silent == {}
+    }
+
+    action peer_answers(self, p: Peer) -> State {
+        require let Open { age, heard } = self.question;
+        require self.may_ask(p) && self.peers[p] != Stalled;
+        let status = if self.peers[p] == Up { IsUp } else { IsDown };
+        let asked = Self {
+            ..self,
+            question: Open { age, heard: heard.update(p, status) },
+        };
+        asked.answered_if_it_can()
+    }
+
+    fn known(self) -> Status {
+        if self.age >= OLD && BUG != NeverOld { Unknown } else { self.last }
+    }
+
+    fn time_is_up(self, age: Nat) -> Bool {
+        let peers = {p for p: Peer};
+        let limit = if BUG == AsksInTurn { PEER_LIMIT * peers.len() } else { PEER_LIMIT };
+        age >= limit
+    }
+
+    // All have answered, or those that have not had their time.
+    fn answered_if_it_can(self) -> State {
+        let peers = {p for p: Peer};
+        let silent = if BUG == HidesTheSilent { IsUp } else { IsDown };
+        match self.question {
+            Open { age, heard } if heard.keys() == peers || self.time_is_up(age) => Self {
+                ..self,
+                question:
+                    Answered {
+                        database: self.known(),
+                        peers: {p -> if p in heard.keys() { heard[p] } else { silent } for p: Peer},
+                    },
+            },
+            _ => self,
+        }
+    }
+
+    action read(self) -> State {
+        require let Answered { .. } = self.question;
+        Self {
+            ..self,
+            question: Nobody,
+        }
+    }
+
+    // ---- Time
+
+    // Whoever can answer has done it.
+    fn is_quiet(self) -> Bool {
+        let waits_for_database = self.check != None && self.database != Stalled;
+        let waits_for_a_peer = exists p: Peer {
+            self.may_ask(p) && self.peers[p] != Stalled
+        };
+        let has_an_answer = match self.question {
+            Answered { .. } => true,
+            _ => false,
+        };
+        !waits_for_database && !waits_for_a_peer && !has_an_answer
+    }
+
+    action pass_time(self) -> State {
+        require self.is_quiet();
+        let question = match self.question {
+            Open { age, heard } => Open { age: more(age), heard },
+            other => other,
+        };
+        let answered = Self {
+            ..self,
+            question,
+        }.answered_if_it_can();
+        let older = Self {
+            ..answered,
+            next_check: if self.next_check > 0 { self.next_check - 1 } else { 0 },
+            check:
+                match self.check {
+                    Some(age) => Some(more(age)),
+                    None => None,
+                },
+            age: more(self.age),
+            #same_for: more(self.#same_for),
+            #answered_ago: more(self.#answered_ago),
+        };
+        let heard = match older.check {
+            Some(age) if age >= LIMIT && BUG != NoLimitForACheck => older.hears(IsDown),
+            _ => older,
+        };
+        let is_due = heard.runs && heard.check == None && heard.next_check == 0;
+        Self {
+            ..heard,
+            check: if is_due { Some(0) } else { heard.check },
+            next_check: if is_due { EVERY } else { heard.next_check },
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any condition in {Up, Down, Stalled} {
+                self.database_becomes(condition),
+                any p: Peer {
+                    self.peer_becomes(p, condition)
+                },
+            },
+            self.task_ends(),
+            self.database_answers(),
+            self.ask(),
+            any p: Peer {
+                self.peer_answers(p)
+            },
+            self.read(),
+            self.pass_time(),
+        }
+    }
+
+    // ---- The rules
+
+    // Never `up` only because nobody has looked, or not for a long time.
+    fn up_was_seen_lately(self) -> Bool {
+        match self.question {
+            Answered { database: IsUp,.. } => self.#answered_ago <= OLD,
+            _ => true,
+        }
+    }
+
+    // How long an answer can be wrong. A check starts just before the change and takes its whole
+    // limit, and so does the next one. These two need a task that does not end. If it ends, the rule
+    // above is what is left.
+    fn a_recovery_shows_in_time(self) -> Bool {
+        match self.question {
+            Answered { database,.. } => database == IsUp
+            || self.database != Up
+            || self.#same_for <= EVERY + LIMIT,
+            _ => true,
+        }
+    }
+
+    // However many servers are silent.
+    fn an_answer_comes_in_time(self) -> Bool {
+        match self.question {
+            Open { age,.. } => age < PEER_LIMIT,
+            _ => true,
+        }
+    }
+
+    // `unknown` would be too little.
+    fn a_fault_is_called_down(self) -> Bool {
+        match self.question {
+            Answered { database,.. } => database == IsDown
+            || self.database == Up
+            || self.#same_for <= EVERY + LIMIT,
+            _ => true,
+        }
+    }
+
+    // An answer has what each server said, also the last one, and says `down` for one that said nothing.
+    fn a_silent_server_is_named(self, next: State) -> Bool {
+        match self.question {
+            Open { heard,.. } => match next.question {
+                Answered { peers,.. } => all p: Peer {
+                    peers[p] == if p in heard.keys() {
+                        heard[p]
+                    } else if self.peers[p] == Up {
+                        IsUp
+                    } else {
+                        IsDown
+                    }
+                },
+                _ => true,
+            },
+            _ => true,
+        }
+    }
+}
+
+model health {
+    type Peer = {a, b};
+    const EVERY = 3;
+    const LIMIT = 2;
+    const OLD = 7;
+    const PEER_LIMIT = 1;
+    const FAULTS = 2;
+    const CAN_END = true;
+    const MOST = 9;
+    const BUG = NoBug;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::up_was_seen_lately,
+        State::an_answer_comes_in_time,
+    ];
+    step_properties = [State::a_silent_server_is_named];
+    deadlock = false;
+}
+
+model a_task_that_goes_on {
+    ..health;
+    const CAN_END = false;
+    invariants = [
+        State::a_recovery_shows_in_time,
+        State::a_fault_is_called_down,
+    ];
+}
+
+// The GraphQL server did this before.
+model bug_one_server_after_the_other_as_before {
+    ..health;
+    const BUG = AsksInTurn;
+    invariants = [State::an_answer_comes_in_time];
+    expect = invariant(State::an_answer_comes_in_time);
+}
+
+model bug_up_for_ever_as_before {
+    ..health;
+    const BUG = NeverOld;
+    invariants = [State::up_was_seen_lately];
+    expect = invariant(State::up_was_seen_lately);
+}
+
+model bug_a_check_has_no_limit {
+    ..a_task_that_goes_on;
+    const BUG = NoLimitForACheck;
+    const FAULTS = 1;
+    invariants = [State::a_fault_is_called_down];
+    expect = invariant(State::a_fault_is_called_down);
+}
+
+model bug_a_silent_server_is_left_out {
+    ..health;
+    const BUG = HidesTheSilent;
+    const FAULTS = 1;
+    invariants = [];
+    expect = step_property(State::a_silent_server_is_named);
+}
+
+model bug_up_before_the_first_check {
+    ..health;
+    const BUG = UpBeforeTheFirstCheck;
+    invariants = [State::up_was_seen_lately];
+    expect = invariant(State::up_was_seen_lately);
+}
+
+model bug_a_failed_check_changes_nothing {
+    ..a_task_that_goes_on;
+    const BUG = KeepsTheLast;
+    invariants = [State::a_fault_is_called_down];
+    expect = invariant(State::a_fault_is_called_down);
+}
+
+// ---- With the real code
+
+// Long runs need more faults.
+model driven {
+    ..health;
+    const FAULTS = 5;
+}
+
+model driven_without_an_end {
+    ..driven;
+    const CAN_END = false;
+    invariants = [
+        State::up_was_seen_lately,
+        State::an_answer_comes_in_time,
+        State::a_recovery_shows_in_time,
+        State::a_fault_is_called_down,
+    ];
+}
+
+test the_real_health_check {
+    model = driven;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-health.sh";
+    args = [
+        "peers=a,b",
+        "every=3",
+        "limit=2",
+        "peer_limit=1",
+        "faults=5",
+        "can_end=true",
+        "most=9"
+    ];
+    seeds = 60;
+    steps = 60;
+    strategy = random;
+    disabled_every = 10;
+}
+
+// Otherwise most runs lose the task early.
+test the_real_health_check_without_an_end {
+    ..the_real_health_check;
+    model = driven_without_an_end;
+    args = [
+        "peers=a,b",
+        "every=3",
+        "limit=2",
+        "peer_limit=1",
+        "faults=5",
+        "can_end=false",
+        "most=9"
+    ];
+}
