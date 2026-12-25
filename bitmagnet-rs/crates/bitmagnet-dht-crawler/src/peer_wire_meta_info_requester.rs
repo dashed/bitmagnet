@@ -12,7 +12,8 @@ use bitmagnet_dht::Id20;
 use bitmagnet_metadata_exchange::{
     Asked, Assembly, Complete, Greeted, Header, Next, Refused, HELLO_SIZE, TOO_LARGE,
 };
-use bitmagnet_metainfo::{CheckedInfo, ParseInfoError, ParsedInfo};
+use bitmagnet_metadata_rules::{Reason, Unreadable};
+use bitmagnet_metainfo::{Admitted, CheckedInfo, ParseInfoError};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::time::{timeout, timeout_at, Instant};
@@ -201,27 +202,44 @@ pub(crate) enum DhtPeerWireMetaInfoRequesterError {
     },
     #[error("metadata response total_size {actual} does not match negotiated size {expected}")]
     MetadataTotalSizeMismatch { actual: i64, expected: usize },
-    #[error("verified metainfo parsing failed: {0}")]
+    #[error("metadata with the right hash is not taken: {0}")]
     Parse(#[source] ParseInfoError),
 }
 
-/// Why there was no memory for what a peer sent.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum NoMemory {
-    /// The others have it. That says nothing about the torrent.
-    Full,
-    /// Nobody gets this much for one torrent.
-    TooLarge,
-}
-
 impl DhtPeerWireMetaInfoRequesterError {
-    pub(crate) const fn no_memory(&self) -> Option<NoMemory> {
+    /// What the rules make of it. A new error has to be answered here, or this doesn't compile.
+    pub(crate) const fn reason(&self) -> Reason {
         match self {
-            Self::Budget(BudgetError::NoRoom) => Some(NoMemory::Full),
-            Self::Budget(BudgetError::NeverFits) | Self::Parse(ParseInfoError::TooLarge) => {
-                Some(NoMemory::TooLarge)
-            }
-            _ => None,
+            Self::Parse(error) => error.reason(),
+            Self::Budget(BudgetError::NoRoom) => Reason::NoRoom,
+            // The bytes themselves always fit, so this is about what they become.
+            Self::Budget(BudgetError::NeverFits) => Reason::Unreadable(Unreadable::TooLarge),
+            Self::UnsupportedAddressFamily(_)
+            | Self::RequestTimeout { .. }
+            | Self::ConnectTimeout { .. }
+            | Self::Connect { .. }
+            | Self::SetNoDelay { .. }
+            | Self::SetLinger { .. }
+            | Self::Io { .. }
+            | Self::InvalidHandshakeProtocol
+            | Self::ExtensionProtocolUnsupported
+            | Self::InfoHashMismatch
+            | Self::FirstExtensionMessageNotHandshake { .. }
+            | Self::Bencode(_)
+            | Self::ProtocolBencode(_)
+            | Self::MissingExtensionHandshakeField { .. }
+            | Self::InvalidIntegerType { .. }
+            | Self::InvalidIntegerValue { .. }
+            | Self::InvalidMetadataSize(_)
+            | Self::InvalidRemoteUtMetadataId(_)
+            | Self::MessageTooLong { .. }
+            | Self::ExtensionMessageTooLong { .. }
+            | Self::MissingMetadataMessageField { .. }
+            | Self::MetadataRejected { .. }
+            | Self::InvalidPieceIndex { .. }
+            | Self::DuplicatePiece { .. }
+            | Self::InvalidPieceLength { .. }
+            | Self::MetadataTotalSizeMismatch { .. } => Reason::Peer,
         }
     }
 }
@@ -336,7 +354,7 @@ async fn request_over_stream<S>(
     peer_id: Id20,
     share: &mut Share,
     until: Instant,
-) -> Result<ParsedInfo, DhtPeerWireMetaInfoRequesterError>
+) -> Result<Admitted, DhtPeerWireMetaInfoRequesterError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -351,7 +369,7 @@ where
         .map_err(DhtPeerWireMetaInfoRequesterError::Parse)?;
     share.resize(checked.cost(), until).await?;
     checked
-        .decode()
+        .admit()
         .map_err(DhtPeerWireMetaInfoRequesterError::Parse)
 }
 

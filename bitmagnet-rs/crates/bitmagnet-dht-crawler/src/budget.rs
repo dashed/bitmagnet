@@ -3,7 +3,7 @@
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use bitmagnet_metainfo::ParsedInfo;
+use bitmagnet_metainfo::Admitted;
 use thiserror::Error;
 use tokio::sync::Notify;
 use tokio::time::{timeout_at, Instant};
@@ -239,15 +239,16 @@ impl Drop for Share {
     }
 }
 
-/// An info that a peer has sent, with its share of the memory. That goes back when this is dropped.
+/// An info that a peer has sent and that may be saved, with its share of the memory. That goes back when this is
+/// dropped.
 #[derive(Debug)]
 pub struct DhtHeldInfo {
-    info: ParsedInfo,
+    info: Admitted,
     _share: Option<Share>,
 }
 
 impl DhtHeldInfo {
-    pub(crate) const fn new(info: ParsedInfo, share: Share) -> Self {
+    pub(crate) const fn new(info: Admitted, share: Share) -> Self {
         Self {
             info,
             _share: Some(share),
@@ -256,14 +257,14 @@ impl DhtHeldInfo {
 }
 
 /// For an info that did not come from a peer. It counts for nothing.
-impl From<ParsedInfo> for DhtHeldInfo {
-    fn from(info: ParsedInfo) -> Self {
+impl From<Admitted> for DhtHeldInfo {
+    fn from(info: Admitted) -> Self {
         Self { info, _share: None }
     }
 }
 
 impl Deref for DhtHeldInfo {
-    type Target = ParsedInfo;
+    type Target = Admitted;
 
     fn deref(&self) -> &Self::Target {
         &self.info

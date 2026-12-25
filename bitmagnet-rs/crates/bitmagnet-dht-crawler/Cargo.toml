@@ -12,6 +12,7 @@ bitmagnet-blocking = { path = "../bitmagnet-blocking" }
 bitmagnet-db = { path = "../bitmagnet-db" }
 bitmagnet-dht = { path = "../bitmagnet-dht" }
 bitmagnet-metadata-exchange = { path = "../bitmagnet-metadata-exchange" }
+bitmagnet-metadata-rules = { path = "../bitmagnet-metadata-rules" }
 bitmagnet-metainfo = { path = "../bitmagnet-metainfo" }
 bitmagnet-model = { path = "../bitmagnet-model" }
 bitmagnet-queue = { path = "../bitmagnet-queue" }
