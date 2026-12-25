@@ -2,7 +2,8 @@ name: Planted bugs, tonight's lists
 
 # Whether the tests still notice what they once noticed. Each night it starts planted-bugs.yml for the lists
 # whose last run on the main line is the longest ago, a sixth of all lists at most. A test checks that each one has
-# its turn before it is late. The runs themselves are in planted-bugs.yml.
+# its turn before it is late. The runs themselves are in planted-bugs.yml. If many jobs wait for a machine, it starts
+# none that night.
 #
 # It is red if a list has had no good run in 14 days. Nothing else says that by itself: the matrix's job in
 # rust.yml only warns.

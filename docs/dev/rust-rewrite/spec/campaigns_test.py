@@ -1653,11 +1653,16 @@ class PlantedRuns(unittest.TestCase):
             with self.subTest(len(names)):
                 self.each_has_its_turn(names)
 
-    def each_has_its_turn(self, names):
+    def test_a_few_busy_evenings_make_no_list_late(self):
+        for busy in (range(20, 25), range(1, 60, 7), range(0, 60, 3)):
+            with self.subTest(busy):
+                self.each_has_its_turn(planted_runs.lists(), busy, range(6, 11))
+
+    def each_has_its_turn(self, names, busy=(), times=(8, 9, 10)):
         found, started = {}, []
         for day in range(60):
             now = self.NOW + timedelta(days=day)
-            tonight = planted_runs.tonight(names, found, now)
+            tonight = [] if day in busy else planted_runs.tonight(names, found, now)
             started.append(len(tonight))
             # Those of yesterday have ended. Tonight's have only been started when the workflow looks.
             found = {name: [(at, "success") for at, _ in each] for name, each in found.items()}
@@ -1666,16 +1671,27 @@ class PlantedRuns(unittest.TestCase):
             with mock.patch.object(planted_runs, "new_ones", lambda names, now: names if day < 14 else ()):
                 self.assertEqual(planted_runs.standing(names, found, now)[1], [])
         self.assertLessEqual(max(started), len(names) / 6 + 1)
-        self.assertEqual({len(each) for each in found.values()} - {8, 9, 10}, set())
+        self.assertEqual({len(each) for each in found.values()} - set(times), set())
 
-    def ends(self, command, pages, before=0):
-        """`before` is how many commits have changed a list more than 14 days ago."""
+    def ends(self, command, pages, before=0, wait=()):
+        """`before` is how many commits have changed a list more than 14 days ago, and `wait` how many jobs wait in
+        each of the runs that haven't ended."""
         def gh(arguments, **_):
             if pages is None:
                 return subprocess.CompletedProcess(arguments, 1, "", "HTTP 403: rate limit exceeded")
             asked.append(arguments[-1] if arguments[2] == "graphql" else arguments[2])
-            counts = {f"list{number}": {"totalCount": before} for number in range(asked[-1].count("history("))}
-            answer = {"data": {"repository": {"object": counts}}} if arguments[2] == "graphql" else pages
+            if arguments[2] == "graphql":
+                counts = {f"list{number}": {"totalCount": before} for number in range(asked[-1].count("history("))}
+                answer = {"data": {"repository": {"object": counts}}}
+            elif found := re.search(r"/runs/(\d+)/jobs", asked[-1]):
+                # On two pages, and one job of the run works.
+                jobs = [{"status": "in_progress"}] + wait[int(found[1])] * [{"status": "queued"}]
+                answer = [{"jobs": jobs[:20]}, {"jobs": jobs[20:]}]
+            elif found := re.search(r"/actions/runs\?status=(\w+)", asked[-1]):
+                answer = [{"workflow_runs": [{"id": number} for number in range(len(wait))
+                                             if (number % 2 == 0) == (found[1] == "queued")]}]
+            else:
+                answer = pages
             return subprocess.CompletedProcess(arguments, 0, json.dumps(answer), "")
 
         asked = []
@@ -1683,7 +1699,8 @@ class PlantedRuns(unittest.TestCase):
                 mock.patch.object(planted_runs, "lists", lambda: ["a", "b"]), \
                 mock.patch.object(planted_runs.subprocess, "run", gh), \
                 mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": f"{scratch}/summary"}), \
-                mock.patch.object(sys, "argv", ["planted_runs.py", command]):
+                mock.patch.object(sys, "argv", ["planted_runs.py", command]), \
+                contextlib.redirect_stderr(io.StringIO()) as self.beside:
             try:
                 ended = planted_runs.main()
             except SystemExit as why:
@@ -1723,6 +1740,18 @@ class PlantedRuns(unittest.TestCase):
             self.assertNotIn("/a.toml", asked[1])
         # However many there are, that is one question.
         self.assertEqual(len(self.ends("fail", [{"workflow_runs": []}])[3]), 2)
+
+    def test_no_list_runs_while_many_jobs_wait(self):
+        never = [{"workflow_runs": []}]
+        for wait, lists in (((), "a\n"), ((40,), "a\n"), ((20, 20), "a\n"), ((41,), ""), ((0, 41), ""), ((30, 11), "")):
+            with self.subTest(wait):
+                self.assertEqual(self.ends("next", never, wait=wait)[:2], (0, lists))
+                self.assertEqual("More than 40 jobs wait" in self.beside.getvalue(), not lists)
+        # Once it's too many it asks no more, and it doesn't ask at all if no list is due.
+        self.assertEqual(len(self.ends("next", never, wait=(1, 41, 1, 1, 1))[3]), 3)
+        ran = [{"display_title": f"Planted bugs, {name}", "conclusion": "success",
+                "created_at": datetime.now(timezone.utc).isoformat()} for name in "ab"]
+        self.assertEqual(len(self.ends("next", [{"workflow_runs": ran}], wait=(41,))[3]), 1)
 
     def test_without_an_answer_from_github(self):
         self.assertEqual(self.ends("late", None)[:2], (0, "::warning title=Planted bugs::GitHub gives no answer: "

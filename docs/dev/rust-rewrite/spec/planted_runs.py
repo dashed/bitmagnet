@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """When each list of planted bugs last ran on the main line, from what GitHub knows of planted-bugs.yml.
 
-    planted_runs.py next     the lists whose turn it is tonight, at most a sixth of all
+    planted_runs.py next     the lists whose turn it is tonight, at most a sixth of all, and none if many jobs wait
     planted_runs.py late     says which lists have had no good run in the last 14 days
     planted_runs.py fail     the same, and fails if there is one, or if GitHub gives no answer
 
@@ -25,6 +25,8 @@ MAIN, WORKFLOW, TITLE = "alberto/my-fork", "planted-bugs.yml", "Planted bugs, "
 NIGHTS = 6
 # No list runs again before a week is over, and each has two chances before it is late.
 AGAIN, LATE = timedelta(days=6, hours=12), timedelta(days=14)
+# If more jobs than this wait for a machine, no list runs tonight. They wait for people, and a list can wait a day.
+MANY = 40
 
 
 def asked(*what):
@@ -53,6 +55,19 @@ def runs(now):
             found.setdefault(run["display_title"].removeprefix(TITLE), []).append(
                 (when(run["created_at"]), run["conclusion"]))
     return {name: sorted(each, reverse=True) for name, each in found.items()}
+
+
+def waiting():
+    """How many jobs of the repository wait for a machine. It stops counting when it's too many."""
+    count = 0
+    for status in ("in_progress", "queued"):
+        for page in asked(f"repos/{REPOSITORY}/actions/runs?status={status}&per_page=100", "--paginate", "--slurp"):
+            for run in page["workflow_runs"]:
+                jobs = asked(f"repos/{REPOSITORY}/actions/runs/{run['id']}/jobs?per_page=100", "--paginate", "--slurp")
+                count += sum(job["status"] == "queued" for one in jobs for job in one["jobs"])
+                if count > MANY:
+                    return count
+    return count
 
 
 def tonight(names, found, now):
@@ -107,7 +122,13 @@ def main():
     try:
         found = runs(now)
         if command == "next":
-            print(*tonight(lists(), found, now), sep="\n")
+            due = tonight(lists(), found, now)
+            if due and waiting() > MANY:
+                # Whoever reads the lists from here gets none.
+                print(f"::notice title=Planted bugs::More than {MANY} jobs wait for a machine, so no list runs "
+                      "tonight.", file=sys.stderr)
+                return 0
+            print(*due, sep="\n")
             return 0
         rows, late = standing(lists(), found, now)
     except SystemExit as why:
