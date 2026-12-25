@@ -445,9 +445,10 @@ adapter projections:
   `target`. Zero info-hash and target values reach the codec and are omitted
   there exactly like Go rather than being rejected by the client;
 - peer lookup projects only responder ID, at most 200 peer values in a random
-  order, and ordered IPv4 `nodes`. Scrape projects those fields and maps `BFpe` to the peer filter
-  and `BFsd` to the seeder filter. Sampling projects responder ID, signed
-  64-bit `num` and `interval`, ordered samples, and ordered IPv4 `nodes`.
+  order, and ordered IPv4 `nodes`. Scrape projects those fields and maps `BFpe`
+  to the peer filter and `BFsd` to the seeder filter. Sampling projects responder
+  ID, signed 64-bit `num` and `interval`, samples in a random order, and ordered
+  IPv4 `nodes`.
   Duplicates and port boundaries are retained. `nodes6`, token, and all valid
   unrelated extension fields are ignored after the complete return dictionary
   has passed the existing inbound validation boundary;
@@ -3322,8 +3323,8 @@ call placement; sequential triage; signed interval and option ordering;
 detached fanout; channel capacities and batching defaults; dequeue-before-
 semaphore retention; closed-input behavior; and start/cancellation lifecycle.
 It is source evidence rather than a whole-worker Rust runtime replay. Go takes
-the samples in a random order, and stops after 20 new hashes; this worker takes
-all of them, in the order of the reply. The recorder seeds the random order so
+the samples in a random order, and stops after 20 new hashes. This worker stops
+there too, and `DhtClient` puts the samples in a random order. The recorder seeds the random order so
 that it keeps the order of the reply. The
 consumer verifies these seventeen embedded repository sources:
 

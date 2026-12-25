@@ -480,6 +480,7 @@ fn assert_shutdown_conservation(stats: DhtSampleInfoHashesWorkerStats) {
         stats
             .sample_hashes_suppressed
             .saturating_add(stats.sample_hashes_novel)
+            .saturating_add(stats.sample_hashes_left_out)
     );
     assert_eq!(
         stats.sample_hashes_novel,
@@ -687,8 +688,8 @@ fn assert_source_contract(source: &Source) {
     assert!(source.response_id_ignored);
     assert!(source.error_drops_advertised_id);
     assert!(source.error_reason_wraps_cause);
-    // Go takes at most 20 new hashes of a reply, in a random order. This port takes all of them, in the
-    // order of the reply.
+    // Go takes at most 20 new hashes of a reply, in a random order. In this port the client puts them in
+    // that order, before the worker sees them.
     assert!(!source.samples_processed_in_response_order);
     assert!(!source.deduper_called_for_every_sample);
     assert!(source.deduper_completes_before_triage);
