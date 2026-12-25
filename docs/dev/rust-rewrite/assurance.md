@@ -519,13 +519,13 @@ A torrent that the classifier deletes goes away, and no other, nor one that chan
 - **Choke points:** `DELETE FROM (public\.)?torrents\b` only in `bitmagnet-blocking/src/pg.rs`, `bitmagnet-blocking/src/versions.rs`
 - **Ways around it:** none known
 - **Now:** L1, L2, L3.
-- **Specification:** `docs/dev/rust-rewrite/spec/delete_jobs.spock`
-- **Evidence:** `model delete_jobs::*`, `driver delete_jobs::*`, `generated deletes`, `test worker_pg::deletes::*`
+- **Specification:** `docs/dev/rust-rewrite/spec/delete_jobs.spock`, `bitmagnet-lean/Bitmagnet/Blocking/Versions.lean`
+- **Evidence:** `model delete_jobs::*`, `driver delete_jobs::*`, `generated deletes`, `test worker_pg::deletes::*`, `theorem Bitmagnet.Blocking.Versions.*`
 - **Controls:** in the same campaigns
-- **Bounds:** Three torrents and one job at a time in the model, 27 histories for each setup, 80 generated ones.
-- **Missing:** Types that keep a deletion apart that a user asked for (no version) from one that the classifier decided (with a version).
+- **Bounds:** None for the theorems, but they take it that the versions come from the same snapshot as the rows that are classified, and that no transaction number comes back between a read and its comparison, for which 2^32 transactions would have to begin. Three torrents and one job at a time in the model, 27 histories for each setup, 80 generated ones.
+- **Missing:** A proof about the SQL itself: the theorems are about a definition in Lean that says what the statements do. Types that keep a deletion apart that a user asked for (no version) from one that the classifier decided (with a version).
 - **Architecture:** One statement, whose parameter says who decided.
-- **Way to L4:** Lean for the rule of versions, for any number of writers. Types for the parameter.
+- **Way to L4:** Lean proves the rule of versions for any number of writers, about a definition of it. Types for the parameter.
 - **Done when:** `DELETE FROM torrents` is left in one file, and a classifier's deletion without a version does not compile.
 - **Depends on:** [#47](https://github.com/dashed/bitmagnet/issues/47), [#101](https://github.com/dashed/bitmagnet/issues/101)
 
@@ -536,16 +536,16 @@ A result is saved only for the version of the torrent that it was made from, and
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-blocking/src/versions.rs`, `bitmagnet-rs/crates/bitmagnet-processor/src/persist.rs`
 - **Programs:** `bitmagnet-processor`
 - **Choke points:** `(INSERT INTO|UPDATE|DELETE FROM) (public\.)?torrent_contents\b` only in `bitmagnet-processor/src/persist.rs`
-- **Ways around it:** Go's worker, for as long as it runs: `known_limit_go_leaves_two_rows`. Two Rust workers leave one row.
+- **Ways around it:** Go's worker, for as long as it runs. It adds a row to `torrent_contents` without a lock on the torrent, so if both workers classify a torrent at the same time, both rows can stay: `known_limit_go_leaves_two_rows` shows it with the real workers, and `known_limit_go_adds_an_association` in Lean. Two Rust workers leave one row.
 - **Now:** L1, L2, L3.
-- **Specification:** `docs/dev/rust-rewrite/spec/stale_results.spock`, `docs/dev/rust-rewrite/spec/same_torrent.spock`
-- **Evidence:** `model stale_results::*`, `driver stale_results::*`, `test worker_pg::stale::*`, `model same_torrent::*`, `driver same_torrent::*`
+- **Specification:** `docs/dev/rust-rewrite/spec/stale_results.spock`, `docs/dev/rust-rewrite/spec/same_torrent.spock`, `bitmagnet-lean/Bitmagnet/Blocking/Versions.lean`
+- **Evidence:** `model stale_results::*`, `driver stale_results::*`, `test worker_pg::stale::*`, `model same_torrent::*`, `driver same_torrent::*`, `theorem Bitmagnet.Blocking.Versions.*`
 - **Controls:** in the same campaigns
-- **Bounds:** Two workers, two torrents and up to three requests in the model. 30 histories for each setup on PostgreSQL.
-- **Missing:** Anything that holds for more writers, and a save without a comparison that does not compile.
+- **Bounds:** None for the theorems, but they take it that whoever adds a row to `torrent_contents` has locked the torrent, that the versions come from the same snapshot as the rows that are classified, and that no transaction number comes back between a read and its comparison, for which 2^32 transactions would have to begin. Two workers, two torrents and up to three requests in the model. 30 histories for each setup on PostgreSQL.
+- **Missing:** A proof about the SQL itself, and a save without a comparison that does not compile.
 - **Architecture:** None for this level. The save and the deletion share one comparison, `UnchangedTorrents`.
-- **Way to L3:** Lean for the rule of versions, for any number of writers.
-- **Done when:** `known_limit_go_leaves_two_rows` is gone from campaigns.txt, together with Go's worker.
+- **Way to L3:** Lean proves the rule of versions for any number of writers, about a definition of it.
+- **Done when:** `known_limit_go_leaves_two_rows` is gone from campaigns.txt, together with Go's worker. Then the theorems' assumption about writers of `torrent_contents` is true: only `persist.rs` is left, and CI looks for others.
 - **Depends on:** queue-covers-change, [#48](https://github.com/dashed/bitmagnet/issues/48), [#85](https://github.com/dashed/bitmagnet/pull/85)
 
 ### blocked-stays-blocked

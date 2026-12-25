@@ -701,6 +701,8 @@ generated feed_text               passed 5000 tests
 # Tests with a verdict of their own. Every test in the module or the Go package of one that is listed
 # needs a line. A skipped one ran no test.
 test queue_pg::rights::the_batch_worker_needs_all_its_rights_and_no_more  ok
+test writer_load_pg::the_version_is_that_of_the_rows_that_were_loaded              ok
+test writer_load_pg::raw_snapshots_share_the_loaded_keyset_and_preserve_database_values  ok
 test worker_pg::worker_loop::the_hard_cases_follow_the_model     ok
 test worker_pg::worker_loop::an_altered_run_is_refused           ok
 test worker_pg::worker_loop::the_workers_loop_follows_its_model  ok
@@ -934,6 +936,12 @@ theorem Bitmagnet.Blocking.Versions.without_the_locks_first_a_change_is_missed  
 generated batch_planner  passed 10000 tests
 generated batch_runs     passed 10000 tests
 generated ensure_job     passed 3000 tests
+generated versions       passed 1500 tests
+
+# Each weaker rule's run, against the real code, and what a vacuum does to the versions.
+test bitmagnet_blocking::versions::beside_lean::each_step_is_as_in_the_lean_definition  ok
+test bitmagnet_blocking::versions::beside_lean::the_runs_that_a_weaker_rule_misses      ok
+test bitmagnet_blocking::versions::beside_lean::a_freeze_is_no_change_and_every_update_is  ok
 
 [proofs]
 

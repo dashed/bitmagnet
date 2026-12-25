@@ -14,7 +14,7 @@ code does the same on the inputs that it tried. Where nothing compares the two, 
 | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------- |
 | The batch planner                        | [`BatchPlan.lean`](Bitmagnet/Queue/BatchPlan.lean), [`BatchPlanner.lean`](Bitmagnet/Queue/BatchPlanner.lean) | `bitmagnet-batch-plan`. In `bitmagnet-queue`: `batch.rs`, parts of `batch_handler.rs`, `message.rs`    | [`Conformance/BatchPlanner.lean`](Conformance/BatchPlanner.lean) beside `tests/lean_batch_planner.rs`                         |
 | A job reads each change                  | [`Bitmagnet/Queue/EnsureJob.lean`](Bitmagnet/Queue/EnsureJob.lean)                                           | `ensure_process_torrent_jobs` of migration 38, and what `claim.rs` and Go's queue server do with a job | [`Conformance/EnsureJob.lean`](Conformance/EnsureJob.lean) beside `tests/lean_ensure_job.rs`, for a call that nobody disturbs |
-| A torrent is written only as it was read | [`Bitmagnet/Blocking/Versions.lean`](Bitmagnet/Blocking/Versions.lean)                                       | `hold_unchanged` in `versions.rs` of `bitmagnet-blocking`, beside any other transactions               | none yet                                                                                                                      |
+| A torrent is written only as it was read | [`Bitmagnet/Blocking/Versions.lean`](Bitmagnet/Blocking/Versions.lean)                                       | `hold_unchanged` in `versions.rs` of `bitmagnet-blocking`, beside any other transactions               | [`Conformance/Versions.lean`](Conformance/Versions.lean) beside `versions/beside_lean.rs`, step by step                       |
 
 ## Running it
 
@@ -29,6 +29,9 @@ BITMAGNET_LEAN_BATCH_PLANNER=$PWD/../bitmagnet-lean/.lake/build/bin/batch-planne
 BITMAGNET_LEAN_ENSURE_JOB=$PWD/../bitmagnet-lean/.lake/build/bin/ensure-job \
 BITMAGNET_QUEUE_TEST_DATABASE_URL=postgres://... \
   cargo test -p bitmagnet-queue --test lean_ensure_job -- --ignored   # copies that database, which must be migrated
+BITMAGNET_LEAN_VERSIONS=$PWD/../bitmagnet-lean/.lake/build/bin/versions \
+BITMAGNET_BLOCKING_TEST_DATABASE_URL=postgres://... \
+  cargo test -p bitmagnet-blocking beside_lean -- --ignored           # the same
 ```
 
 Every theorem that is not `private` is a promise and has a line in
@@ -270,9 +273,12 @@ importer, the other workers and a user.
 **Not true**, each shown by a `known_limit_` theorem:
 
 - **Go's worker can add an association to a torrent that we hold to save it.** Its insert takes only the lock of the
-  foreign key, `FOR KEY SHARE`. So all of the above needs a rule for everybody else: whoever adds a row to
-  `torrent_contents` has locked the torrent, at least `FOR NO KEY UPDATE`. Among the Rust programs only
-  `persist.rs` writes that table, and it holds the torrent. Once Go's worker is retired, the rule is true of all.
+  foreign key, `FOR KEY SHARE`. So the theorems need a rule for everybody else: whoever adds a row to
+  `torrent_contents` has locked the torrent, at least `FOR NO KEY UPDATE`. **That is false today.** Until Go's worker
+  is retired, a torrent that both workers classify at the same time can keep both rows, which
+  `known_limit_go_leaves_two_rows` in [`same_torrent.spock`](../docs/dev/rust-rewrite/spec/same_torrent.spock) shows
+  with the real workers. A torrent that is held to delete it is not concerned, because `FOR UPDATE` makes Go wait.
+  Among the Rust programs only `persist.rs` writes that table, and it holds the torrent, so then the rule is true.
 - A hint can get into a save. Whoever adds one asks for a job that reads it.
 - A row that refers to a torrent and was there already, such as a source, can still be written before the torrent is
   deleted.
@@ -282,6 +288,12 @@ importer, the other workers and a user.
 change.
 
 ### What this one assumes
+
+| Of the code around it                                                    | Who holds it                                                                                                                                                                                            |
+| ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The versions come from the same snapshot as the rows that are classified | `load_writer_torrents`, in a `REPEATABLE READ` transaction. `the_version_is_that_of_the_rows_that_were_loaded` in `writer_load_pg.rs` lets somebody add an association and commit between the two reads |
+| Whoever adds an association has locked the torrent                       | Only `persist.rs`, among the Rust programs. False as long as Go's worker runs, see above                                                                                                                |
+| Fewer than 2^32 transactions begin between the read and the comparison   | Nobody, see below                                                                                                                                                                                       |
 
 | Of PostgreSQL                                                                                                                              | From                                                                                                          |
 | ------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------- |
@@ -297,3 +309,25 @@ rules that out.
 
 A step that would have to wait can't be taken, so nothing is said about how long anybody waits, or about deadlocks.
 An association that moves from one torrent to another is one that is deleted and one that is added.
+
+### Beside the real code
+
+`Conformance/Versions.lean` takes histories with `World.step`, the step that the theorems are about.
+`versions/beside_lean.rs` takes the same histories with the real `UnchangedTorrents::begin` and `hold_unchanged` on
+PostgreSQL. Between the code and the server stands a gate, which stops each statement that locks or reads. Then other
+connections do what the history says, and the statement goes on. A policy on the tables can also stop a statement
+after its snapshot and before its first lock.
+
+After each step both must agree whether it could be done or had to wait, which statement comes next, how many rows the
+last one has locked, and which transaction wrote each committed row, as a connection of its own reads them. In the end
+they must agree which torrents are held, changed and gone.
+
+- **1,500 generated histories**, with three torrents and up to three open transactions beside ours. Each kind of step
+  and each answer has to come up in at least one of a hundred, or the test fails. In four of ten, others may add
+  associations without a lock on the torrent, as Go does.
+- **The runs of the theorems about weaker rules**, one by one, with the answer that the real rule has to give.
+- **A freeze is no change.** `VACUUM FREEZE` and `VACUUM FULL` leave `xmin` as it was, and an `UPDATE` that changes no
+  value gives a new one.
+
+What it doesn't try: somebody who acts between two row locks of one statement. And the versions are read by the test,
+not by the worker. For that there is the loader's test, see the assumptions below.
