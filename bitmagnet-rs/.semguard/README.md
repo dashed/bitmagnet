@@ -47,3 +47,16 @@ violations.
 - SQL. The matrix still looks for these with patterns over the text.
 
 [Semguard]: https://github.com/leostera/semguard
+
+## Public names
+
+Whoever reads a public name has to expect that somebody relies on it.
+[`public-names/check.py`](public-names/check.py) finds the public names of our libraries that nobody outside of their
+crate uses, and fails if there is one that isn't on the list of old ones, `unused.txt`. That list only gets shorter.
+What counts as a use is in [`needed.dl`](public-names/needed.dl), and if in doubt a name counts as used.
+
+```sh
+.semguard/public-names/check.py                         # is there a new one?
+.semguard/public-names/check.py show bitmagnet-search   # which are there in this crate, and what do only tests use?
+.semguard/public-names/check.py write                   # take those off the list that are used now, or gone
+```
