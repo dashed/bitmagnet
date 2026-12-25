@@ -21,6 +21,7 @@ use bitmagnet_search_query::{Reader, TorznabSearchParams};
 use serde_json::Value;
 use sqlx::PgPool;
 use tokio::runtime::Handle;
+use tokio::time::{Duration, Instant};
 
 struct SearchQueryDriver {
     pool: PgPool,
@@ -36,7 +37,8 @@ impl Driver for SearchQueryDriver {
         let params: TorznabSearchParams = serde_json::from_value(input.clone())?;
         let query = bitmagnet_search_query::build_query(&params)?;
         let items = self.handle.block_on(async {
-            let snapshot = Reader::without_limit(&self.pool).snapshot().await?;
+            let until = Instant::now() + Duration::from_secs(60);
+            let snapshot = Reader::until(&self.pool, until).snapshot().await?;
             query.fetch(snapshot).await
         })?;
 
