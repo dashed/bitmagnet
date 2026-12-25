@@ -1086,7 +1086,7 @@ test go_parity::what_was_found_before_is_equal  ok
 
 # Go's crawler and ours, as whole programs, on the same made-up DHT.
 test whole_crawler::both_crawlers_save_the_same_torrents  ok
-generated whole_crawler  passed 3 tests
+generated whole_crawler  passed 1 tests
 generated crawler_lives  passed 1 tests
 
 [live-go-parity]

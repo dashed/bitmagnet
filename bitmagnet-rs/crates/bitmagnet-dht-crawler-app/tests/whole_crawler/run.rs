@@ -1,6 +1,7 @@
 //! Lets both programs crawl the same worlds, and compares what they have saved.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -11,11 +12,12 @@ use super::commit_proxy::{CommitProxy, Fate as Ending};
 use super::crawlers::{Crawler, Program};
 use super::database::{Database, Everything, Saved};
 use super::enclosed::Enclosed;
-use super::network::{Asks, Network, Seen};
+use super::network::{Asks, Event, Network, Seen};
 use super::{in_the_namespace, runtime};
 
 /// The longest wait of a crawler for a full batch is 60 seconds. After that, nothing more comes.
 const QUIET: Duration = Duration::from_secs(70);
+const BETWEEN_LOOKS: Duration = Duration::from_secs(3);
 /// It waits for three batches, one after the other: 20, 60 and 60 seconds.
 const PATIENCE: Duration = Duration::from_secs(300);
 
@@ -31,10 +33,48 @@ pub(crate) enum Trouble {
     LosesReply,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct Case {
     pub(crate) world: World,
     pub(crate) trouble: Trouble,
+}
+
+/// A line for each node and torrent. The IDs and the files follow from the seed.
+impl fmt::Debug for Case {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "a world with {:?} trouble in the database", self.trouble)?;
+        for (number, node) in self.world.nodes.iter().enumerate() {
+            write!(f, "  node {number} answers {:?}", node.speaks)?;
+            let habits = [
+                (node.is_forgetful, "forgets the peers"),
+                (node.is_plain, "has no counts"),
+                (node.asks_too, "asks too"),
+            ];
+            for (_, habit) in habits.iter().filter(|(is_so, _)| *is_so) {
+                write!(f, ", {habit}")?;
+            }
+            if let Some(at) = node.leaves_at {
+                write!(f, ", leaves after {at:?}")?;
+            }
+            let names = (node.names.iter())
+                .map(|hash| format!("{}{}", hash.torrent, if hash.is_second { "b" } else { "" }));
+            writeln!(f, ", names {:?}", names.collect::<Vec<_>>())?;
+        }
+        for (number, torrent) in self.world.torrents.iter().enumerate() {
+            writeln!(
+                f,
+                "  torrent {number} is {:?}, {:?}, of {} bytes, appears after {:?}, has {} and {} peers: {:?}",
+                torrent.at,
+                torrent.info.version,
+                torrent.info.size(),
+                torrent.appears_at,
+                torrent.seeders,
+                torrent.leechers,
+                torrent.peers,
+            )?;
+        }
+        Ok(())
+    }
 }
 
 /// What one program made of one world.
@@ -43,6 +83,33 @@ pub(crate) struct Outcome {
     pub(crate) troubled: usize,
     pub(crate) saved: Everything,
     pub(crate) seen: Seen,
+    /// Its log.
+    pub(crate) said: String,
+}
+
+impl Outcome {
+    /// What the network saw of a torrent, to explain what is wrong with it.
+    fn story(&self, torrent: usize) -> String {
+        let is_about = |event: &Event| match *event {
+            Event::Asked(_, _, about) => about.is_some_and(|hash| hash.torrent == torrent),
+            Event::Answers(_) => false,
+            Event::Connects(this, _) | Event::Gave(this, _) => this == torrent,
+        };
+        let events = self.seen.events.iter().filter(|(_, event)| is_about(event));
+        events
+            .map(|(at, event)| format!("\n    after {:.1} s: {event:?}", at.as_secs_f64()))
+            .collect()
+    }
+
+    /// The first warnings and errors of its log.
+    fn complaints(&self) -> String {
+        let is_one = |line: &&str| {
+            let line = line.to_ascii_lowercase();
+            line.contains("warn") || line.contains("error")
+        };
+        let lines = self.said.lines().filter(is_one).take(20);
+        lines.map(|line| format!("\n    {line}")).collect()
+    }
 }
 
 struct Run {
@@ -115,9 +182,9 @@ pub(crate) fn crawl(cases: &[Case]) -> Vec<[Outcome; 2]> {
     let began = Instant::now();
     let (mut saved, mut quiet_since) = (Vec::new(), Instant::now());
     loop {
-        let next = Instant::now() + Duration::from_secs(1);
+        let next = Instant::now() + BETWEEN_LOOKS;
         for (_, run) in &mut runs {
-            (run.crawler.running).runs_until("a second is over", || Instant::now() >= next);
+            (run.crawler.running).runs_until("it is time to look", || Instant::now() >= next);
         }
         let now: Vec<_> = (runs.iter())
             .map(|(_, run)| runtime.block_on(run.database.everything(&run.names)))
@@ -139,12 +206,13 @@ pub(crate) fn crawl(cases: &[Case]) -> Vec<[Outcome; 2]> {
     let mut outcomes = (runs.into_iter().zip(saved)).map(|((_, run), saved)| {
         let seen = run.network.seen();
         run.crawler.running.terminate();
-        run.crawler.running.ends_with(0);
+        let said = run.crawler.running.ends_with(0);
         runtime.block_on(run.database.drop());
         Outcome {
             troubled: run.troubled.load(Ordering::Relaxed),
             saved,
             seen,
+            said,
         }
     });
     let mut pairs = Vec::new();
@@ -177,15 +245,15 @@ async fn end_commits(mut proxy: CommitProxy, trouble: Trouble, troubled: Arc<Ato
     }
 }
 
-/// What a crawler still has to do.
-pub(crate) fn missing(world: &World, saved: &Everything) -> BTreeSet<String> {
-    let mut missing = BTreeSet::new();
+/// What a crawler still has to do, for each torrent.
+pub(crate) fn missing(world: &World, saved: &Everything) -> BTreeMap<usize, String> {
+    let mut missing = BTreeMap::new();
     for number in 0..world.torrents.len() {
         let name = name(number);
         let is = saved.get(&name);
         let is_saved = wanted(world, number) == Wanted::Saved;
         if is_saved && !is.is_some_and(Saved::is_there) {
-            missing.insert(name);
+            missing.insert(number, name);
             continue;
         }
         let is_old = world.torrents[number].at == At::Old;
@@ -197,53 +265,37 @@ pub(crate) fn missing(world: &World, saved: &Everything) -> BTreeSet<String> {
             if !counts.is_some_and(|(seeders, leechers)| {
                 is_near(seeders, torrent.seeders) && is_near(leechers, torrent.leechers)
             }) {
-                missing.insert(format!("the counts of {name}, which has {counts:?}"));
+                missing.insert(
+                    number,
+                    format!("the counts of {name}, which has {counts:?}"),
+                );
             }
         }
     }
     missing
 }
 
-/// Whether both programs did what this world wants of them, and the same.
+/// Whether both programs did what this world wants of them, and the same. If not, everything that is
+/// wrong, with what the network saw of it.
 pub(crate) fn compare(Case { world, .. }: &Case, outcomes: &[Outcome; 2]) -> Result<(), String> {
-    for (program, Outcome { saved, seen, .. }) in Program::BOTH.iter().zip(outcomes) {
-        let missing = missing(world, saved);
-        if !missing.is_empty() {
-            return Err(format!("{program:?} has not saved {missing:?}"));
+    let mut wrong = Vec::new();
+    for (program, outcome) in Program::BOTH.iter().zip(outcomes) {
+        let before = wrong.len();
+        for (number, what) in missing(world, &outcome.saved) {
+            let story = outcome.story(number);
+            wrong.push(format!("{program:?} has not saved {what}{story}"));
         }
-        if !seen.strange.is_empty() {
-            return Err(format!("{program:?} has sent {:?}", seen.strange));
+        for what in &outcome.seen.strange {
+            wrong.push(format!("{program:?} has sent {what}"));
         }
-        for (number, torrent) in world.torrents.iter().enumerate() {
-            let name = name(number);
-            let Some(saved) = saved.get(&name) else {
-                continue;
-            };
-            // Only what the crawler saves gets a job.
-            let is_before = matches!(torrent.at, At::Known | At::Old);
-            if !saved.is_there() || saved.jobs.len() != usize::from(!is_before) {
-                return Err(format!("{program:?} has {name} like this: {saved:?}"));
-            }
-            if wanted(world, number) == Wanted::Never && !is_before {
-                return Err(format!("{program:?} has saved {name}"));
-            }
-            let asks = [Asks::GetPeers, Asks::Scrape].map(|asks| seen.asked_about(number, asks));
-            let is_needless = match torrent.at {
-                At::Known => asks != [0, 0],
-                At::Old => asks[0] > 0,
-                At::New | At::Blocked => false,
-            };
-            if is_needless {
-                return Err(format!("{program:?} has asked for {name}, which it has"));
+        for number in 0..world.torrents.len() {
+            if let Some(what) = misdeed(world, outcome, number) {
+                let story = outcome.story(number);
+                wrong.push(format!("{program:?} has {what}{story}"));
             }
         }
-        for (number, torrent) in world.torrents.iter().enumerate() {
-            if torrent.at == At::Blocked && seen.asked_about(number, Asks::GetPeers) > 0 {
-                return Err(format!(
-                    "{program:?} has asked for {}, which is blocked",
-                    name(number)
-                ));
-            }
+        if wrong.len() > before {
+            wrong.push(format!("{program:?} said{}", outcome.complaints()));
         }
     }
     let [go, rust] = outcomes;
@@ -253,25 +305,54 @@ pub(crate) fn compare(Case { world, .. }: &Case, outcomes: &[Outcome; 2]) -> Res
         let (Some(go), Some(rust)) = (go.saved.get(&name), rust.saved.get(&name)) else {
             continue;
         };
-        let (mut go, mut rust) = (go.clone(), rust.clone());
-        if world.fate_of_counts(number) == Fate::Either {
-            for saved in [&mut go, &mut rust] {
-                for row in saved
-                    .rows
-                    .get_mut("torrents_torrent_sources")
-                    .into_iter()
-                    .flatten()
-                {
-                    row["seeders"].take();
-                    row["leechers"].take();
-                }
-            }
-        }
+        let by_luck = world.fate_of_counts(number) == Fate::Either;
+        let (go, rust) = (comparable(go, by_luck), comparable(rust, by_luck));
         if go != rust {
-            return Err(format!("{name}\nGo:   {go:?}\nRust: {rust:?}"));
+            wrong.push(format!("{name}\nGo:   {go:?}\nRust: {rust:?}"));
         }
     }
-    Ok(())
+    if wrong.is_empty() {
+        Ok(())
+    } else {
+        Err(wrong.join("\n"))
+    }
+}
+
+/// What no crawler may do with a torrent, if this one did it.
+fn misdeed(world: &World, Outcome { saved, seen, .. }: &Outcome, number: usize) -> Option<String> {
+    let (torrent, name) = (&world.torrents[number], name(number));
+    let asks = [Asks::GetPeers, Asks::Scrape].map(|asks| seen.asked_about(number, asks));
+    if torrent.at == At::Blocked && asks[0] > 0 {
+        return Some(format!("asked for {name}, which is blocked"));
+    }
+    let saved = saved.get(&name)?;
+    // Only what the crawler saves gets a job.
+    let is_before = matches!(torrent.at, At::Known | At::Old);
+    if !saved.is_there() || saved.jobs.len() != usize::from(!is_before) {
+        return Some(format!("{name} like this: {saved:?}"));
+    }
+    if wanted(world, number) == Wanted::Never && !is_before {
+        return Some(format!("saved {name}"));
+    }
+    let is_needless = match torrent.at {
+        At::Known => asks != [0, 0],
+        At::Old => asks[0] > 0,
+        At::New | At::Blocked => false,
+    };
+    is_needless.then(|| format!("asked for {name}, which it has"))
+}
+
+/// Without the counts, if it depends on luck whether a crawler gets them.
+fn comparable(saved: &Saved, by_luck: bool) -> Saved {
+    let mut saved = saved.clone();
+    if by_luck {
+        let rows = saved.rows.get_mut("torrents_torrent_sources");
+        for row in rows.into_iter().flatten() {
+            row["seeders"].take();
+            row["leechers"].take();
+        }
+    }
+    saved
 }
 
 /// What to call each hash of a world, in the way that the database writes it.

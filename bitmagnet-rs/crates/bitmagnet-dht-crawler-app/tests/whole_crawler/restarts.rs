@@ -17,6 +17,7 @@ use tokio::sync::oneshot;
 use super::commit_proxy::{CommitProxy, Fate, Held};
 use super::crawlers::{Crawler, Program};
 use super::database::{Database, Everything, Saved};
+use super::door::Door;
 use super::enclosed::Enclosed;
 use super::network::{Event, Network};
 use super::run::{is_welcome, missing, name, names};
@@ -24,6 +25,9 @@ use super::{in_the_namespace, runtime};
 
 const BETWEEN_LOOKS: Duration = Duration::from_millis(500);
 const A_SAVE_TAKES: Duration = Duration::from_secs(2);
+/// For how long the database goes away. Both crawlers try a save three times within a few seconds, so
+/// what they want to save in this time is lost to them.
+const AWAY: Duration = Duration::from_secs(25);
 /// A crawler waits for three batches, one after the other: 20, 60 and 60 seconds.
 const PATIENCE: Duration = Duration::from_secs(300);
 
@@ -37,6 +41,9 @@ enum End {
     KilledBeforeCommit,
     /// The server commits, and nobody is left who could hear that.
     KilledAfterCommit,
+    /// After this time the database goes away for a while. The crawler has to save something again once
+    /// it is back, and is killed then.
+    LosesDatabase(Duration),
 }
 
 /// What a crawler has said, beside what the database has.
@@ -80,12 +87,13 @@ impl Books<'_> {
     }
 }
 
-/// The torrents that a crawler must save, of those that somebody gave it more than a second ago.
-fn given(network: &Network, world: &World) -> Vec<String> {
+/// The torrents that a crawler must save, of those that somebody has given it since then, but more than
+/// a second ago.
+fn given(network: &Network, world: &World, since: Duration) -> Vec<String> {
     let seen = network.seen();
     let before = network.age().saturating_sub(Duration::from_secs(1));
     let mut given: Vec<_> = (seen.events.iter())
-        .filter(|(at, _)| *at < before)
+        .filter(|(at, _)| (since..before).contains(at))
         .filter_map(|(_, event)| match event {
             Event::Gave(torrent, _) if is_welcome(&world.torrents[*torrent].info) => {
                 Some(name(*torrent))
@@ -130,27 +138,30 @@ fn live(enclosed: &Enclosed, runtime: &Runtime, program: Program, world: &World,
     for end in ends.iter().copied().map(Some).chain([None]) {
         let (sender, mut first_save) = oneshot::channel();
         let wants_it = matches!(end, Some(End::KilledBeforeCommit | End::KilledAfterCommit));
-        let address = runtime.block_on(async {
+        let door = runtime.block_on(async {
             let proxy = CommitProxy::before(books.database.server()).await;
-            let address = books.database.address(proxy.address);
+            let door = Door::before(proxy.address).await;
             tokio::spawn(slow_saves(proxy, wants_it.then_some(sender)));
-            address
+            door
         });
-        let began = Instant::now();
+        let address = books.database.address(door.address);
+        // How many torrents there were when the database came back.
+        let mut had = None;
+        let (began, born) = (Instant::now(), network.age());
         let mut crawler = program.start(enclosed, &address, network.first_node(), 3_334 + number);
         loop {
             let next = Instant::now() + BETWEEN_LOOKS;
             (crawler.running).runs_until("it is time to look", || Instant::now() >= next);
             let all = books.look(Some(&crawler));
             let is_missing = |torrent: &String| !all.get(torrent).is_some_and(Saved::is_there);
-            let at_stake = given(&network, world)
+            let at_stake = given(&network, world, born)
                 .iter()
                 .filter(|torrent| is_missing(torrent))
                 .count();
             match end {
                 Some(End::Stops(after)) if began.elapsed() >= after => {
                     assert_ne!(at_stake, 0, "{program:?} stops with nothing to lose");
-                    let given = given(&network, world);
+                    let given = given(&network, world, born);
                     crawler.running.terminate();
                     crawler.running.ends_with(0);
                     // Go gives up what it has. Ours saves all that it was given.
@@ -187,6 +198,18 @@ fn live(enclosed: &Enclosed, runtime: &Runtime, program: Program, world: &World,
                         break;
                     }
                 }
+                Some(End::LosesDatabase(after)) if began.elapsed() >= after + AWAY => match had {
+                    None => {
+                        door.open();
+                        had = Some(all.len());
+                    }
+                    Some(had) if all.len() > had => {
+                        drop(crawler);
+                        break;
+                    }
+                    Some(_) => {}
+                },
+                Some(End::LosesDatabase(after)) if began.elapsed() >= after => door.shut(),
                 None if missing(world, &all).is_empty() => {
                     crawler.running.terminate();
                     crawler.running.ends_with(0);
@@ -233,20 +256,23 @@ fn what_a_crawler_says_it_saved_outlives_it() {
         let shape = Shape {
             seed: g.draw(&gens::int(0..=u64::MAX)),
             nodes: 14,
-            torrents: 40,
+            torrents: 60,
             hybrids: 200,
             asking_nodes: 300,
             // As long as the lives take together, so that there is something new in each.
             appear_within: Duration::from_secs(300),
+            interval: Duration::from_secs(60),
             ..Shape::default()
         };
-        // By then a crawler has found some torrents, and waits for more before it saves them.
-        let after = Duration::from_secs(g.draw(&gens::int(45..=70)));
+        // By then a crawler has found some torrents, and waits for more before it saves them. Go does
+        // that every 60 seconds.
+        let after = Duration::from_secs(g.draw(&gens::int(43..=54)));
         let mut left = vec![
             End::Stops(after),
             End::Killed(after),
             End::KilledBeforeCommit,
             End::KilledAfterCommit,
+            End::LosesDatabase(after),
         ];
         let mut ends = Vec::new();
         while !left.is_empty() {
@@ -256,7 +282,12 @@ fn what_a_crawler_says_it_saved_outlives_it() {
     };
     let report = check(&config, lives, |(shape, ends): (Shape, Vec<End>)| {
         println!("{ends:?} in {shape:?}");
-        let (enclosed, runtime, world) = (Enclosed::check(), runtime(), shape.world());
+        let (enclosed, runtime, mut world) = (Enclosed::check(), runtime(), shape.world());
+        // A node that names nothing new is left alone for five minutes, so there is something from the
+        // start.
+        for torrent in world.torrents.iter_mut().step_by(3) {
+            torrent.appears_at = Duration::ZERO;
+        }
         std::thread::scope(|scope| {
             for program in Program::BOTH {
                 let (enclosed, runtime, world, ends) = (&enclosed, &runtime, &world, &ends);

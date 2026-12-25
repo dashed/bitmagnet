@@ -394,12 +394,15 @@ async fn pass(
                 }
                 assert!(server.fill().await, "the server left during a commit");
             }
+            // Told at the latest when the connection ends, also if the program has gone by now.
+            *last = Some(done);
             if fate == Fate::ReplyLost {
-                *last = Some(done);
                 return Ok(());
             }
             client.write(&reply).await?;
-            let _ = done.send(());
+            if let Some(done) = last.take() {
+                let _ = done.send(());
+            }
         }
     }
 }
