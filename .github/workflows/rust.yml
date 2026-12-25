@@ -1030,6 +1030,7 @@ jobs:
       - uses: arduino/setup-protoc@v3
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/optimised-dependencies
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: bitmagnet-rs
@@ -1131,6 +1132,7 @@ jobs:
       - uses: arduino/setup-protoc@v3
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/optimised-dependencies
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: bitmagnet-rs
@@ -1161,7 +1163,9 @@ jobs:
           git worktree add "$RUNNER_TEMP/before" FETCH_HEAD
           # In a folder of its own. In a shared one, both versions of bitmagnet-fts have one file name, and
           # Cargo takes the one built last for the other.
-          cargo build --manifest-path "$RUNNER_TEMP/before/bitmagnet-rs/Cargo.toml" -p bitmagnet-parquet
+          # From there Cargo also does not see that this job optimises its dependencies: there is no cache
+          # for these.
+          (cd "$RUNNER_TEMP/before/bitmagnet-rs" && cargo build -p bitmagnet-parquet)
           echo "BITMAGNET_PARQUET_BEFORE=$RUNNER_TEMP/before/bitmagnet-rs/target/debug/bitmagnet-parquet" \
             >> "$GITHUB_ENV"
       # The real program, on a disk that loses what was not synced.
@@ -1339,6 +1343,7 @@ jobs:
       - uses: arduino/setup-protoc@v3
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/optimised-dependencies
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: bitmagnet-rs
