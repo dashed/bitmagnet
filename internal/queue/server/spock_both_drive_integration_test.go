@@ -38,6 +38,8 @@ const (
 	// Names the claims' connections, so that the driver can break them.
 	bothGoClaims = "drive-go-claims"
 	bothRust     = "drive-rust"
+	// A step of each model whose jobs come one by one.
+	stepEnqueue = "enqueue"
 	// Starts each line that the Rust worker's driver writes.
 	bothRustReply = "@beside-go "
 	bothTimeout   = 30 * time.Second
@@ -46,10 +48,12 @@ const (
 )
 
 const (
-	// Where a run starts: the worker beside Go, or alone. Or with the steps of same_torrent.spock.
+	// Where a run starts: the worker beside Go, or alone. Or whose steps it takes: those of
+	// same_torrent.spock or expired_jobs.spock.
 	bothBesideGo    = "beside-go"
 	bothSole        = "sole"
 	bothSameTorrent = "same-torrent"
+	bothExpired     = "expired"
 	// Ways to misconfigure a worker on purpose, for the tests that must fail.
 	bothShortLag          = "short-lag"
 	bothHighPriorityBound = "high-priority-bound"
@@ -86,7 +90,7 @@ func TestSpockDriveBoth(t *testing.T) {
 	switch start {
 	case "":
 		t.Skip("SPOCK_DRIVE_BOTH not set, run by spock test")
-	case bothBesideGo, bothSole, bothSameTorrent:
+	case bothBesideGo, bothSole, bothSameTorrent, bothExpired:
 	default:
 		t.Fatalf("unknown SPOCK_DRIVE_BOTH %q", start)
 	}
@@ -125,13 +129,14 @@ func TestSpockDriveBoth(t *testing.T) {
 		d.rust.kill()
 	}()
 
-	if start == bothSameTorrent {
+	switch start {
+	case bothSameTorrent:
 		serveQueue(t, d.db, &sameTorrentDrive{d})
-
-		return
+	case bothExpired:
+		serveQueue(t, d.db, &expiredDrive{bothDrive: d})
+	default:
+		serveQueue(t, d.db, d)
 	}
-
-	serveQueue(t, d.db, d)
 }
 
 func driveDSN(t *testing.T, database, application string) string {
@@ -200,10 +205,16 @@ func (d *bothDrive) reset() error {
 
 	d.moves = 0
 
-	if d.start == bothSole {
+	switch d.start {
+	case bothSole:
 		d.rustRestarts(bothAdmissionSole)
 
 		return d.goRestarts(bothModeOff)
+	case bothExpired:
+		// Beside Go, the worker leaves a job to Go when TMDB is down, instead of failing it.
+		d.rustRestarts(bothAdmissionSole)
+
+		return d.goRestarts(bothModeActive)
 	}
 
 	d.rustRestarts(bothAdmissionBesideGo)
@@ -232,7 +243,7 @@ func (d *bothDrive) stop() error {
 
 func (d *bothDrive) step(action string, args []json.RawMessage) error {
 	switch strings.TrimPrefix(action, "State::") {
-	case "enqueue":
+	case stepEnqueue:
 		var (
 			job             string
 			priority        int

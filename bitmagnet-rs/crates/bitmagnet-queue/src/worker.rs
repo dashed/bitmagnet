@@ -36,7 +36,7 @@ use sqlx::PgPool;
 use tokio::time::Instant;
 
 use crate::claim::{Claim, Claimed};
-use crate::cleanup::{Cleanup, Sweeper};
+use crate::cleanup::{batch_limit, Cleanup, Sweeper};
 use crate::{AdmittedConsumeOutcome, ConsumeOutcome, DequeuedJob, JobVerdict, QueuePgError};
 
 /// What a queue supplies. [`work`] calls these one at a time, never two at once.
@@ -94,9 +94,6 @@ pub enum Event<'a> {
     /// most, or a second if that is longer.
     CleansUp,
 }
-
-/// For a worker that is stopped without a grace: a batch needs some time.
-const SHORTEST_CLEANUP: Duration = Duration::from_secs(1);
 
 /// How long the loop waits for each thing.
 #[derive(Debug, Clone)]
@@ -175,6 +172,7 @@ pub async fn work<Q: QueueWork>(
     cleanup: Option<&Cleanup>,
     stop: impl Future<Output = ()>,
 ) -> Option<String> {
+    #[expect(clippy::disallowed_methods, reason = "a time limit")]
     let stop = stop.map(|()| tokio::time::sleep(pace.stop_grace));
     work_until(pool, queue, pace, counts, cleanup, stop).await
 }
@@ -396,10 +394,15 @@ impl<Q: QueueWork> Worker<'_, Q> {
             );
         self.queue.seen(Event::Pauses { until });
         loop {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the interval of the polls, also after a failure"
+            )]
+            let next_poll = tokio::time::sleep_until(until);
             tokio::select! {
                 biased;
                 () = stop.given() => return,
-                () = tokio::time::sleep_until(until) => return,
+                () = next_poll => return,
                 () = sleep_until_some(self.sweeper.as_ref().map(Sweeper::due)) => {
                     self.clean_up_if_due(stop).await;
                 }
@@ -423,9 +426,7 @@ impl<Q: QueueWork> Worker<'_, Q> {
             return;
         }
         self.queue.seen(Event::CleansUp);
-        // PostgreSQL notices a dropped batch only after a while. It has to be over
-        // before the grace is, whoever changes that.
-        let limit = (self.pace.stop_grace / 2).max(SHORTEST_CLEANUP);
+        let limit = batch_limit(self.pace.stop_grace);
         tokio::select! {
             biased;
             () = stop.given() => {}
@@ -445,6 +446,10 @@ fn jittered(interval: Duration, jitter: Duration, rng: &mut fastrand::Rng) -> Du
 }
 
 /// Sleeps until `at`, or for ever without one.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the next clean-up, when it is due"
+)]
 async fn sleep_until_some(at: Option<Instant>) {
     match at {
         Some(at) => tokio::time::sleep_until(at).await,
