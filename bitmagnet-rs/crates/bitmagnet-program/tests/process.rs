@@ -215,7 +215,7 @@ fn a_server_that_only_says(answer: &'static [u8]) -> SocketAddr {
     std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         // The request comes in one piece.
-        let _ = stream.read(&mut [0; 1024]).unwrap();
+        assert!(stream.read(&mut [0; 1024]).unwrap() > 0);
         stream.write_all(answer).unwrap();
     });
     address

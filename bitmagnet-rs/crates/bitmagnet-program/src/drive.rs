@@ -48,7 +48,10 @@ static LONG: LazyLock<Vec<u8>> = LazyLock::new(|| {
     let most = |name: &str| -> usize {
         let limits = std::fs::read_to_string(format!("/proc/sys/net/ipv4/{name}"));
         let limits = limits.expect("the kernel says how much it takes");
-        let most = limits.split_whitespace().last().expect("three numbers");
+        let most = limits
+            .split_whitespace()
+            .next_back()
+            .expect("three numbers");
         most.parse().expect("a number")
     };
     vec![b'x'; most("tcp_wmem") + most("tcp_rmem") + (1 << 20)]
