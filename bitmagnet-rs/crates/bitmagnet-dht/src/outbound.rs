@@ -121,6 +121,10 @@ fn is_public(addr: SocketAddrV4) -> bool {
 }
 
 #[cfg(test)]
+#[path = "outbound_drive.rs"]
+mod drive;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
