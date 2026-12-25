@@ -224,18 +224,52 @@ PROOFS = ".github/workflows/proofs.yml"
 # This script is not one of these: its controls say whether it decides well, and no proof does.
 ABOUT_LEAN = ["bitmagnet-proofs/*", "bitmagnet-lean/Theorems.lean", "bitmagnet-lean/Bitmagnet/*",
               "bitmagnet-lean/lakefile.toml", MANIFEST, f"{SPEC}/campaigns.py", PROOFS]
+# Their planted bugs also need these.
+ABOUT_LEAN_BUGS = [f"{SPEC}/proof_controls.py", f"{SPEC}/planted_bugs.py", f"{SPEC}/controls.py"]
 ABOUT_KANI = [f"{SPEC}/campaigns.py", PROOFS]
 ABOUT_HARNESSES = [MANIFEST]
 ABOUT_PLANTED_BUGS = [f"{SPEC}/kani_controls.py", f"{SPEC}/controls.py"]
 
 
+def translated():
+    """{the folder in bitmagnet-proofs: the crate} of the crates that Lean has proofs about."""
+    return {line.split()[1]: line.split()[0]
+            for line in (ROOT / "bitmagnet-proofs/crates.txt").read_text().splitlines()
+            if line.strip() and not line.startswith("#")}
+
+
+def refuse_again(files):
+    """The folders whose planted bugs have to be refused again.
+
+    Those are the ones with a change in the crate, in the proofs or in a list with bugs for them. A change in
+    what all proofs are made with is one for all of them."""
+    folders, found = translated(), set()
+    for file in files:
+        name = file.removeprefix("bitmagnet-proofs/").partition("/")[0]
+        if file.endswith(".md"):
+            continue
+        if file.startswith("bitmagnet-lean/Bitmagnet/"):
+            found |= {folder for folder in folders if any(
+                re.search(r"(?m)^(?:public )?import Bitmagnet\.", path.read_text())
+                for path in (ROOT / "bitmagnet-proofs" / folder).rglob("*.lean"))}
+        elif name in folders and file.startswith("bitmagnet-proofs/"):
+            found.add(name)
+        elif file.startswith(f"{SPEC}/planted/") and (ROOT / file).exists():
+            bugs = tomllib.loads((ROOT / file).read_text())["bugs"]
+            found |= {folder for folder, crate in folders.items() for bug in bugs
+                      if bug["file"].startswith(f"crates/{crate}/")
+                      and any("proof" in catch for catch in bug["caught_by"])}
+        elif any(fnmatchcase(file, pattern) for pattern in ABOUT_LEAN + ABOUT_LEAN_BUGS):
+            return sorted(folders)
+        found |= {folder for folder, crate in folders.items() if file.startswith(f"bitmagnet-rs/crates/{crate}/")}
+    return sorted(found)
+
+
 def lean_has_to_run(files, sections):
     """`files` have changed, and so have these `sections` of campaigns.txt."""
-    translated = [f"bitmagnet-rs/crates/{line.split()[0]}/*"
-                  for line in (ROOT / "bitmagnet-proofs/crates.txt").read_text().splitlines()
-                  if line.strip() and not line.startswith("#")]
-    return "proofs" in sections or any(
-        fnmatchcase(file, pattern) for file in files for pattern in ABOUT_LEAN + translated)
+    crates_of_proofs = [f"bitmagnet-rs/crates/{crate}/*" for crate in translated().values()]
+    return "proofs" in sections or bool(refuse_again(files)) or any(
+        fnmatchcase(file, pattern) for file in files for pattern in ABOUT_LEAN + crates_of_proofs)
 
 
 def kani_runs():
@@ -315,6 +349,8 @@ def proofs_to_run():
           file=sys.stderr)
     if not lean_has_to_run(files, sections):
         yield "lean=unchanged"
+    # Without a name it plants for all of them.
+    yield "refuse=" + (" ".join(refuse_again(files)) or "nothing")
     if runs and without == runs:
         yield "kani=unchanged"
     yield "without=" + json.dumps([{"run": run} for run in without])
@@ -413,6 +449,21 @@ PROOF_PATHS = [
     (["bitmagnet-proofs/Theorems.lean"], [], True, []),
     (["bitmagnet-lean/README.md"], [], False, []),
 ]
+# Changed files, and the proofs that have to refuse their planted bugs again. "all" is each of them.
+REFUSED_AGAIN = [
+    ([f"{CRATES}/bitmagnet-routing-tree/src/lib.rs"], ["RoutingTree"]),
+    ([f"{CRATES}/bitmagnet-batch-plan/Cargo.toml", "bitmagnet-proofs/StageLedger/Proof/Stage.lean"],
+     ["BatchPlan", "StageLedger"]),
+    ([f"{SPEC}/planted/routing-tree.toml"], ["RoutingTree"]),
+    # The bugs of this one are in another crate.
+    ([f"{SPEC}/planted/batch-planner.toml", f"{SPEC}/kani_controls.py", "bitmagnet-proofs/README.md"], []),
+    # The specification of one is there.
+    (["bitmagnet-lean/Bitmagnet/Queue/BatchPlan.lean"], ["BatchPlan"]),
+    (["bitmagnet-lean/Conformance/Versions.lean", f"{CRATES}/bitmagnet-queue/src/batch.rs"], []),
+    ([f"{SPEC}/proof_controls.py"], "all"),
+    (["bitmagnet-proofs/tools.sh"], "all"),
+    ([PROOFS], "all"),
+]
 # What each language of CodeQL is written in, and every such file has to make it run.
 WRITTEN_IN = {
     "go": ("*.go",),
@@ -466,6 +517,9 @@ def control_proofs():
         found = [run for run in runs if kani_has_to_run(run, files, sections, proven, workspace)]
         if found != expected or words and not found:
             yield f"{files} {sections}: expected {expected}, found {found}"
+    for files, expected in REFUSED_AGAIN:
+        if (found := refuse_again(files)) != (sorted(translated()) if expected == "all" else expected):
+            yield f"{files}: expected the planted bugs of {expected}, found {found}"
     # A harness that is gone, and a crate that is.
     gone = f"{CRATES}/bitmagnet-bloom/src/old.rs"
     if not kani_has_to_run("campaigns.py harnesses bitmagnet-dht", [gone], [], {gone}, workspace):
@@ -478,6 +532,7 @@ def control_proofs():
     # `!cancelled()`.
     for asks in ("if: ${{ !cancelled() && needs.changes.outputs.lean != 'unchanged' }}\n",
                  "if: ${{ !cancelled() && needs.changes.outputs.kani != 'unchanged' }}\n",
+                 "if: ${{ needs.changes.outputs.refuse != 'nothing' }}\n",
                  "exclude: ${{ fromJSON(needs.changes.outputs.without || '[]') }}\n"):
         if text.count(asks) != 1:
             yield f"proofs.yml has no line {asks!r}"

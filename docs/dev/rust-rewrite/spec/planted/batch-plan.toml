@@ -1,0 +1,309 @@
+# The crate `bitmagnet-batch-plan`. Lean has to refuse the proofs about each of these, and a test finds the wrong
+# answer: a proof alone would also stop at right code that is written in another way. The bugs in the planner
+# around the crate are in batch-planner.toml.
+
+[programs.planner]
+cargo = "-p bitmagnet-queue --test lean_batch_planner"
+helpers = { BITMAGNET_LEAN_BATCH_PLANNER = "lean-batch-planner" }
+
+# Nobody can give a planner 2^64 torrents.
+[programs.sum]
+cargo = "-p bitmagnet-batch-plan --lib"
+
+[[bugs]]
+name = "a hash counts as above an equal one"
+file = "crates/bitmagnet-batch-plan/src/lib.rs"
+edits = [
+  { old = '''
+    false
+}''', new = '''
+    true
+}''' },
+]
+caught_by = [
+  { proof = "is_below_spec", loses = ["every_history", "page_is_taken_iff", "chunk_ascends", "the_first_different_byte_decides"] },
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = 'differs at error: null, and in Lean "invalidPage"' },
+]
+
+[[bugs]]
+name = "bytes are compared as signed numbers"
+file = "crates/bitmagnet-batch-plan/src/lib.rs"
+edits = [
+  { old = "return low[index] < high[index];", new = "return (low[index] as i8) < (high[index] as i8);" },
+]
+caught_by = [
+  { proof = "is_below_spec", loses = ["every_history", "page_is_taken_iff", "chunk_ascends", "batch_goes_through", "the_first_different_byte_decides"] },
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = 'differs at error: "invalidPage", and in Lean null' },
+]
+
+[[bugs]]
+name = "the last byte that differs decides"
+file = "crates/bitmagnet-batch-plan/src/lib.rs"
+edits = [
+  { old = '''
+if low[index] != high[index] {
+            return low[index] < high[index];''', new = '''
+if low[19 - index] != high[19 - index] {
+            return low[19 - index] < high[19 - index];''' },
+]
+caught_by = [
+  { proof = "is_below_spec", loses = ["every_history", "page_is_taken_iff", "chunk_ascends", "batch_goes_through", "the_first_different_byte_decides"] },
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = 'differs at error: "invalidPage", and in Lean null' },
+]
+
+[[bugs]]
+name = "the last byte is not compared"
+file = "crates/bitmagnet-batch-plan/src/lib.rs"
+edits = [
+  { old = "while index < 20 {", new = "while index < 19 {" },
+]
+caught_by = [
+  { proof = "is_below_spec", loses = ["every_history", "page_is_taken_iff", "batch_goes_through", "the_first_different_byte_decides"] },
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = 'differs at error: "invalidPage", and in Lean null' },
+]
+
+[[bugs]]
+name = "each hash is compared with the cursor, not with the one before it"
+file = "crates/bitmagnet-batch-plan/src/lib.rs"
+edits = [
+  { old = '''
+        previous = hashes[index];
+''', new = '''
+        previous = *after;
+''' },
+]
+caught_by = [
+  { proof = "ascend_spec", loses = ["every_history", "page_is_taken_iff", "chunk_ascends"] },
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = 'differs at error: null, and in Lean "invalidPage"' },
+]
+
+[[bugs]]
+name = "the first hash of a page is not checked"
+file = "crates/bitmagnet-batch-plan/src/lib.rs"
+edits = [
+  { old = '''
+let mut index = 0;
+    while index < hashes.len() {''', new = '''
+let mut index = 1;
+    while index < hashes.len() {''' },
+]
+caught_by = [
+  { proof = "ascend_spec", loses = ["every_history", "page_is_taken_iff", "chunk_ascends"] },
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = 'differs at error: null, and in Lean "invalidPage"' },
+]
+
+[[bugs]]
+name = "a page may have one torrent more than its size"
+file = "crates/bitmagnet-batch-plan/src/lib.rs"
+edits = [
+  { old = "count > self.request.page_size {", new = "count - 1 > self.request.page_size {" },
+]
+caught_by = [
+  { proof = "page_spec", loses = ["every_history", "page_is_taken_iff", "chunk_is_bounded"] },
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = 'differs at error: null, and in Lean "invalidPage"' },
+]
+
+[[bugs]]
+name = "a full page is refused"
+file = "crates/bitmagnet-batch-plan/src/lib.rs"
+edits = [
+  { old = "count > self.request.page_size {", new = "count >= self.request.page_size {" },
+]
+caught_by = [
+  { proof = "page_spec", loses = ["every_history", "page_is_taken_iff", "batch_goes_through"] },
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = 'differs at error: "invalidPage", and in Lean null' },
+]
+
+[[bugs]]
+name = "with a page size of 0, every page with torrents is refused"
+file = "crates/bitmagnet-batch-plan/src/lib.rs"
+edits = [
+  { old = "self.request.page_size > 0 && count", new = "self.request.page_size < u64::MAX && count" },
+]
+caught_by = [
+  { proof = "page_spec", loses = ["every_history", "page_is_taken_iff"] },
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = 'differs at error: "invalidPage", and in Lean null' },
+]
+
+[[bugs]]
+name = "the next page starts after the first torrent of this one"
+file = "crates/bitmagnet-batch-plan/src/lib.rs"
+edits = [
+  { old = "hashes[hashes.len() - 1]", new = "hashes[0]" },
+]
+caught_by = [
+  { proof = "page_spec", loses = ["every_history", "page_becomes_one_plan", "chunk_ascends", "next_chunk_starts_after_the_last_torrent", "batch_goes_through"] },
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = "differs at maxInfoHash: " },
+]
+
+[[bugs]]
+name = "a full page ends the batch"
+file = "crates/bitmagnet-batch-plan/src/lib.rs"
+edits = [
+  { old = '''
+|| count < self.request.page_size
+''', new = '''
+|| count <= self.request.page_size
+''' },
+]
+caught_by = [
+  { proof = "ends_after_spec", loses = ["every_history", "page_becomes_one_plan", "batch_goes_through"] },
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = "differs at shouldQuery: false, and in Lean true" },
+]
+
+[[bugs]]
+name = "a page that is not full does not end the batch"
+file = "crates/bitmagnet-batch-plan/src/lib.rs"
+edits = [
+  { old = '''
+self.ended || count < self.request.page_size
+''', new = '''
+self.ended
+''' },
+]
+caught_by = [
+  { proof = "ends_after_spec", loses = ["every_history", "page_becomes_one_plan"] },
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = "differs at shouldQuery: true, and in Lean false" },
+]
+
+[[bugs]]
+name = "an empty page does not end the batch"
+file = "crates/bitmagnet-batch-plan/src/lib.rs"
+edits = [
+  { old = '''
+                ended: true,
+''', new = '''
+                ended: self.ended,
+''' },
+]
+caught_by = [
+  { proof = "page_spec", loses = ["every_history", "page_becomes_one_plan", "chunk_ends", "batch_goes_through"] },
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = "differs at shouldQuery: true, and in Lean false" },
+]
+
+[[bugs]]
+name = "a full page after the end starts the batch again"
+file = "crates/bitmagnet-batch-plan/src/lib.rs"
+edits = [
+  { old = '''
+self.ended || count < self.request.page_size
+''', new = '''
+count < self.request.page_size
+''' },
+]
+caught_by = [
+  { proof = "ends_after_spec", loses = ["page_becomes_one_plan"] },
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = "differs at shouldQuery: true, and in Lean false" },
+]
+
+[[bugs]]
+name = "the count starts again at 0 after 2^64 torrents"
+file = "crates/bitmagnet-batch-plan/src/lib.rs"
+edits = [
+  { old = '''
+    if more > u64::MAX - count {
+        u64::MAX
+    } else {
+        count + more
+    }
+''', new = '''
+    if more > u64::MAX - count {
+        count - (u64::MAX - more) - 1
+    } else {
+        count + more
+    }
+''' },
+]
+caught_by = [
+  { proof = "add_spec", loses = ["every_history"] },
+  { program = "sum", test = "tests::add_stops_at_the_largest_number", message = "1 + 18446744073709551615" },
+]
+
+[[bugs]]
+name = "the count overflows after 2^64 torrents"
+file = "crates/bitmagnet-batch-plan/src/lib.rs"
+edits = [
+  { old = '''
+    if more > u64::MAX - count {
+        u64::MAX
+    } else {
+        count + more
+    }
+''', new = '''
+    if more > u64::MAX - count {
+        count + more
+    } else {
+        count + more
+    }
+''' },
+]
+caught_by = [
+  { proof = "add_spec", loses = ["every_history"] },
+  { program = "sum", test = "tests::add_stops_at_the_largest_number", message = "attempt to add with overflow" },
+]
+
+[[bugs]]
+name = "a chunk counts its pages, not its torrents"
+file = "crates/bitmagnet-batch-plan/src/lib.rs"
+edits = [
+  { old = "add(self.selected, count)", new = "add(self.selected, 1)" },
+]
+caught_by = [
+  { proof = "page_spec", loses = ["every_history", "chunk_is_bounded", "chunk_counts_its_torrents"] },
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = "differs at wouldMake.chunkSize: 1, and in Lean 2" },
+]
+
+[[bugs]]
+name = "a chunk that has reached its size asks for one page more"
+file = "crates/bitmagnet-batch-plan/src/lib.rs"
+edits = [
+  { old = "self.selected < self.request.chunk_size)", new = "self.selected <= self.request.chunk_size)" },
+]
+caught_by = [
+  { proof = "wants_a_page_spec", loses = ["every_history", "chunk_ends", "chunk_is_bounded", "batch_goes_through"] },
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = "differs at shouldQuery: true, and in Lean false" },
+]
+
+[[bugs]]
+name = "with a chunk size of 0 no page is asked for"
+file = "crates/bitmagnet-batch-plan/src/lib.rs"
+edits = [
+  { old = "(self.selected == 0 || self.selected < self.request.chunk_size)", new = "(self.selected < self.request.chunk_size)" },
+]
+caught_by = [
+  { proof = "wants_a_page_spec", loses = ["every_history"] },
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = "differs at shouldQuery: false, and in Lean true" },
+]
+
+[[bugs]]
+name = "the two priorities are swapped"
+file = "crates/bitmagnet-batch-plan/src/lib.rs"
+edits = [
+  { old = "{ 4 } else { 10 }", new = "{ 10 } else { 4 }" },
+]
+caught_by = [
+  { proof = "page_spec", loses = ["every_history", "page_becomes_one_plan"] },
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = "differs at wouldMake.jobs[0].priority: " },
+]
+
+[[bugs]]
+name = "every page with torrents is refused"
+file = "crates/bitmagnet-batch-plan/src/lib.rs"
+edits = [
+  { old = "if !ascend(&self.after, &hashes) {", new = "if !ascend(&self.after, &hashes) || count > 0 {" },
+]
+caught_by = [
+  { proof = "page_spec", loses = ["every_history", "page_is_taken_iff", "batch_goes_through"] },
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = 'differs at error: "invalidPage", and in Lean null' },
+]
+
+[[bugs]]
+name = "the plan of a page has no torrents"
+file = "crates/bitmagnet-batch-plan/src/lib.rs"
+edits = [
+  { old = "Some(Plan { hashes, priority })", new = "Some(Plan { hashes: Vec::new(), priority })" },
+]
+caught_by = [
+  { proof = "page_spec", loses = ["every_history", "page_becomes_one_plan", "chunk_ascends", "chunk_counts_its_torrents", "batch_goes_through"] },
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", message = "differs at wouldMake.jobs[0].payload.infoHashes: fewer than in Lean" },
+]
