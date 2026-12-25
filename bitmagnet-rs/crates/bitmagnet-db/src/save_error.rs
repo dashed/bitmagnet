@@ -32,11 +32,11 @@ pub enum SaveError {
 }
 
 /// What an error means. The argument is that error, or one that says more, such as in which statement.
-pub type Means = fn(Source) -> SaveError;
+pub(crate) type Means = fn(Source) -> SaveError;
 
 impl SaveError {
     /// What it means that a statement before the `COMMIT` has failed like this.
-    pub fn of_statement(error: &BoundedError) -> Means {
+    pub(crate) fn of_statement(error: &BoundedError) -> Means {
         match error {
             BoundedError::TooLong => Self::TooMuch,
             BoundedError::Database(sqlx::Error::Database(error)) => {
@@ -49,7 +49,7 @@ impl SaveError {
     }
 
     /// What it means that the `COMMIT` has failed like this.
-    pub fn of_commit(error: &CommitError) -> Means {
+    pub(crate) fn of_commit(error: &CommitError) -> Means {
         match error {
             CommitError::RolledBack(error) => Self::of_statement(error),
             CommitError::Unknown(_) => Self::Unknown,

@@ -234,7 +234,7 @@ mod tests {
     use tokio::time::timeout;
 
     use super::*;
-    use crate::Means;
+    use crate::save_error::Means;
 
     /// A database with its troubles, and whoever saves numbers in it.
     #[derive(Default)]

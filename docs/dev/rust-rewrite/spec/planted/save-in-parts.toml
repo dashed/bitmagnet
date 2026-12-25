@@ -239,7 +239,7 @@ caught_by = [
 name = "one failure is enough to blame the part"
 file = "crates/bitmagnet-save-tries/src/lib.rs"
 edits = [
-  { old = "pub const TRIES: u32 = 3;", new = "pub const TRIES: u32 = 1;" },
+  { old = "const TRIES: u32 = 3;", new = "const TRIES: u32 = 1;" },
 ]
 caught_by = [
   { program = "tries", test = "tests::every_short_history_goes_by_the_rules", message = "Failed, true" },
@@ -249,7 +249,7 @@ caught_by = [
 name = "it takes four failures to blame the part"
 file = "crates/bitmagnet-save-tries/src/lib.rs"
 edits = [
-  { old = "pub const TRIES: u32 = 3;", new = "pub const TRIES: u32 = 4;" },
+  { old = "const TRIES: u32 = 3;", new = "const TRIES: u32 = 4;" },
 ]
 caught_by = [
   { program = "tries", test = "tests::every_short_history_goes_by_the_rules", message = "[(Unknown, true), (Rejected, true), (Rejected, true)" },

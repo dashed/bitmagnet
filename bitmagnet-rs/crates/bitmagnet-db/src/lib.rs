@@ -53,7 +53,7 @@ pub use goose::{
 };
 pub use pool::{connect, ping};
 pub use reader::{Reader, Snapshot};
-pub use save_error::{Means, SaveError};
+pub use save_error::SaveError;
 pub use save_in_parts::{CanSave, Ended, InTheWay, SaveInParts, SavesInParts};
 pub use stream::{
     read_torrents_with_files, stream_changed_torrents, stream_torrents_for_index,

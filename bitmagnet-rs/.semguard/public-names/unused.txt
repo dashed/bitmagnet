@@ -33,6 +33,10 @@ bitmagnet-common register_gauge
 bitmagnet-common register_int_gauge
 bitmagnet-db DbConfig::from_compatible_lookup
 bitmagnet-db GOOSE_VERSION_HISTORY_SQL
+bitmagnet-db InTheWay
+bitmagnet-db SavesInParts
+bitmagnet-db SavesInParts::in_the_way
+bitmagnet-db SavesInParts::new
 bitmagnet-dht DHT_DISCOVERY_QUEUE_CAPACITY
 bitmagnet-dht DHT_RUNTIME_HEALTH_INITIAL_GRACE
 bitmagnet-dht DHT_RUNTIME_HEALTH_SUCCESS_FRESHNESS
