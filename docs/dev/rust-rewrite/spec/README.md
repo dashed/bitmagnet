@@ -165,6 +165,7 @@ in `late_because`. For the broken models in `campaigns.txt`, CI only shows which
 | The Torznab feed, read page by page | `bitmagnet-torznab`, `bitmagnet-search-query`, `Snapshot` in `bitmagnet-db` | `torznab_feed.spock` | `drive-torznab-feed.sh`, `feed_drive.rs` | `campaigns.py drivers` |
 | Torznab requests | `internal/torznab`, `bitmagnet-torznab` | `feed_parity/request.rs`, `feed_parity/store.rs` | `feed_parity/main.rs`, `feed_oracle_test.go` | `cargo test --test feed_parity` |
 | Parsers and classifier | `internal/classifier`, `bitmagnet-classifier` | `bitmagnet-live-parity/src` | `live_parity.rs` | `cargo test --test live_parity`, in the job `live-go-parity` |
+| A line of an import | `internal/importer`, `bitmagnet-importer` | `import_parity.rs` | `import_parity.rs`, `live_import_test.go` | `cargo test --test import_parity`, in the job `live-go-parity` |
 | Deletions | `bitmagnet-processor` | `delete_jobs.spock`, jobs in `worker_pg/deletes.rs` | `drive-delete-worker.sh`, `delete_drive.rs`, `worker_pg/deletes.rs` | `campaigns.py drivers`, `cargo test --test worker_pg` |
 | Blocked hashes | `bitmagnet-blocking`, `bitmagnet-bloom`, and Go's `internal/blocking` | `shared_filter.spock`, filters in `bitmagnet-bloom` | `drive-shared-filter.sh`, `shared_filter_drive.rs`, `filter_pg.rs`, `partial.rs` | `campaigns.py drivers`, `cargo test --test filter_pg`, `cargo test -p bitmagnet-bloom` |
 | When a queue worker claims, waits and stops | `bitmagnet-queue`, `bitmagnet-processor` and its two programs | `queue_worker.spock` | `drive-queue-worker.sh`, `queue_worker_drive.rs` | `campaigns.py drivers` |
@@ -2329,6 +2330,21 @@ is called timed out only if its time was up.
 
 Which jobs are deleted is decided in SQL, so [the drivers](#cleaning-up-finished-jobs) show that and no proof. That the
 loop waits as long as this says, and that a batch without a commit has deleted nothing, is outside too.
+
+### What becomes of a claimed job
+
+`settlement.rs` in `bitmagnet-queue`, for every row that a claim can read, every answer of a handler and every draw:
+
+- A job runs, unless its deadline has passed, or a count in its row is negative or can't be counted up. Those fail
+  without a run, and their count stays.
+- A job that is done is processed, one that can never succeed fails, and one that is given back keeps its row. One that
+  failed is tried again if it has tries left, and waits as `backoff.rs` says. Each count that is written fits into its
+  column.
+- Each new try leaves one less. So a job that always fails comes to its end.
+
+That `claim.rs` reads the right row, and writes what comes out, is not part of this. The drivers of `both_workers.spock`
+and `expired_jobs.spock` check that, and so do the tests on PostgreSQL. Nor is it proven that the commit arrives, or that
+a handler ends: a job whose worker dies keeps its row, and no try is counted.
 
 ### The IDs of the open queries
 
