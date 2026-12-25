@@ -1,0 +1,55 @@
+# The prune of deleted_torrents: it waits for nobody, and if it can't prune, somebody hears of it.
+
+[programs.db]
+cargo = "-p bitmagnet-db --test prune_pg"
+databases = { BITMAGNET_POSTGRES_DSN = "bitmagnet_db_prune_test" }
+
+[programs.parquet]
+cargo = "-p bitmagnet-parquet --test publish_pg"
+databases = { BITMAGNET_PARQUET_TEST_DATABASE_URL = "bitmagnet_parquet_prune_test" }
+
+[[bugs]]
+name = "the prune waits for a deletion"
+file = "crates/bitmagnet-db/src/deleted.rs"
+edits = [
+  { old = "  FOR UPDATE SKIP LOCKED\\\n", new = "  FOR UPDATE\\\n" },
+]
+caught_by = [
+  { program = "db", test = "a_prune_and_a_deletion_never_wait_in_a_circle", message = "deadlock detected" },
+]
+
+[[bugs]]
+name = "a refused prune is no failure"
+file = "crates/bitmagnet-parquet/src/bin/bitmagnet-parquet.rs"
+edits = [
+  { old = """
+                prune_deleted_torrents_behind_base(dsn, manifest.base.cut, prune_margin_secs)
+                    .await?;
+""", new = """
+                let pruned =
+                    prune_deleted_torrents_behind_base(dsn, manifest.base.cut, prune_margin_secs)
+                        .await;
+                if let Err(error) = pruned {
+                    error!(%error, "not pruned");
+                }
+""" },
+]
+caught_by = [
+  { program = "parquet", test = "cases::a_prune_without_its_right_fails_until_somebody_grants_it", message = "it went on without its right" },
+]
+
+[[bugs]]
+name = "only a merge prunes"
+file = "crates/bitmagnet-parquet/src/bin/bitmagnet-parquet.rs"
+edits = [
+  { old = """                None => println!("merge-base: acted=false"),
+""", new = """
+                None => {
+                    println!("merge-base: acted=false");
+                    return Ok(());
+                }
+""" },
+]
+caught_by = [
+  { program = "parquet", test = "cases::a_prune_without_its_right_fails_until_somebody_grants_it", message = "with nothing to merge, it did not prune" },
+]

@@ -28,9 +28,18 @@ use crate::error::{DbError, Result};
 
 /// SQL for [`prune_deleted_torrents`]. A merge-base cut is inclusive: every
 /// deletion at or before it has been folded into the new base.
+///
+/// Whoever deletes such a torrent again writes the same rows, in an order of its own. A prune that
+/// waits for them can deadlock with it. So it leaves out every row that is locked: that one gets
+/// the time of the new deletion, or is still there for the next prune.
 const PRUNE_DELETED_SQL: &str = "\
-DELETE FROM deleted_torrents \
-WHERE deleted_at <= to_timestamp($1)";
+WITH old AS (\
+  SELECT info_hash FROM deleted_torrents \
+  WHERE deleted_at <= to_timestamp($1) \
+  FOR UPDATE SKIP LOCKED\
+) \
+DELETE FROM deleted_torrents USING old \
+WHERE deleted_torrents.info_hash = old.info_hash";
 
 /// What PostgreSQL still knows of the deletions after a time.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,6 +123,9 @@ pub async fn read_deleted_torrents(
 /// Delete audit tombstones at or before `cutoff_epoch`, returning the number of
 /// rows removed. Callers must derive the cutoff from a successfully published
 /// merge-base cut (normally with an additional safety margin).
+///
+/// It waits for nobody, and leaves out the rows that somebody else is writing. The role needs
+/// `SELECT`, `DELETE`, and `UPDATE` on one of the columns, which PostgreSQL wants for the lock.
 ///
 /// A trigger remembers how far that was, for whoever reads them later ([`deletions_after`]).
 pub async fn prune_deleted_torrents(
