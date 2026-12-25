@@ -1,0 +1,460 @@
+//! What the changes of the web app do in PostgreSQL, from the request to the answer. The server has the
+//! role of `testdata/roles/api_changes.sql`, so a right that it lacks fails here. Needs a migrated
+//! database that nothing uses at the moment, as each test works in a copy of it:
+//!
+//! ```sh
+//! BITMAGNET_PROCESSOR_TEST_DATABASE_URL=postgres://... \
+//!     cargo test -p bitmagnet-api --test changes_pg -- --ignored
+//! ```
+//!
+//! `user_changes.spock` has the same requests beside a worker.
+
+#[path = "../../bitmagnet-processor/tests/drive/mod.rs"]
+#[allow(dead_code, reason = "only a program that spock starts needs all of it")]
+mod drive;
+
+use std::panic::{resume_unwind, AssertUnwindSafe};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Result;
+use async_trait::async_trait;
+use axum::http::{header, Request, StatusCode};
+use axum::Router;
+use bitmagnet_api::{Api, Server};
+use bitmagnet_service::{Changes, TorrentAnswer, TorrentQuery, TorrentSearch};
+use drive::Database;
+use futures::FutureExt as _;
+use serde_json::{json, Value};
+use sqlx::postgres::PgPoolOptions;
+use sqlx::PgPool;
+use tower::ServiceExt as _;
+
+const TEMPLATE_URL: &str = "BITMAGNET_PROCESSOR_TEST_DATABASE_URL";
+/// Longer than PostgreSQL takes to find a deadlock.
+const TIME_LIMIT: Duration = Duration::from_secs(4);
+/// A hash with this at its end is of no torrent.
+const GONE: u32 = 999;
+
+struct NoSearch;
+
+#[async_trait]
+impl TorrentSearch for NoSearch {
+    async fn search(&self, _: TorrentQuery) -> bitmagnet_service::Result<TorrentAnswer> {
+        unreachable!("only changes are sent")
+    }
+}
+
+struct World {
+    api: Router,
+    /// The way of a superuser.
+    admin: PgPool,
+}
+
+impl World {
+    async fn ask(&self, path: &str, body: &Value) -> (StatusCode, Value) {
+        let request = Request::post(path)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body.to_string().into())
+            .expect("a request");
+        let answer = self.api.clone().oneshot(request).await.expect("an answer");
+        let status = answer.status();
+        let body = axum::body::to_bytes(answer.into_body(), usize::MAX).await;
+        let body = serde_json::from_slice(&body.expect("a body")).expect("JSON");
+        (status, body)
+    }
+
+    /// The answer to a request that has to work.
+    async fn done(&self, path: &str, body: &Value) -> Value {
+        let (status, answer) = self.ask(path, body).await;
+        assert_eq!(status, StatusCode::OK, "{path} {body}: {answer}");
+        answer
+    }
+
+    async fn sql(&self, sql: &'static str) {
+        let done = sqlx::raw_sql(sql).execute(&self.admin).await;
+        done.unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+
+    /// One text for each row.
+    async fn rows(&self, sql: &'static str) -> Vec<String> {
+        let rows = sqlx::query_scalar(sql).fetch_all(&self.admin).await;
+        rows.unwrap_or_else(|error| panic!("{sql}: {error}"))
+    }
+
+    async fn tags(&self) -> Vec<String> {
+        let tags = "SELECT right(encode(info_hash, 'hex'), 1) || ' ' || name \
+                    FROM torrent_tags ORDER BY 1";
+        self.rows(tags).await
+    }
+}
+
+fn hash(number: u32) -> String {
+    format!("{number:040}")
+}
+
+fn hashes(numbers: &[u32]) -> Vec<String> {
+    numbers.iter().copied().map(hash).collect()
+}
+
+/// Runs `test` in a database with the torrents 1 to 3, no tag and no job.
+async fn with_a_database(name: &str, test: impl AsyncFnOnce(&World)) -> Result<()> {
+    let mut database = Database::copy(TEMPLATE_URL, name).await?;
+    let role = database.roles("api_changes.sql").await?;
+    let world = World {
+        api: Api::new().serve(Server {
+            torrents: Arc::new(NoSearch),
+            changes: Some(Changes::new(PgPool::connect(&role).await?, TIME_LIMIT)),
+            version: String::new(),
+            time_limit: 2 * TIME_LIMIT,
+        }),
+        admin: PgPool::connect(&database.url).await?,
+    };
+    world
+        .sql(
+            "TRUNCATE queue_jobs, torrents CASCADE; \
+             INSERT INTO torrents (info_hash, name, size, private, created_at, updated_at) \
+             SELECT decode(lpad(n::text, 40, '0'), 'hex'), 'torrent ' || n, 1, false, now(), now() \
+             FROM generate_series(1, 3) AS n",
+        )
+        .await;
+    let ended = AssertUnwindSafe(test(&world)).catch_unwind().await;
+    database.drop().await?;
+    if let Err(panic) = ended {
+        resume_unwind(panic);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_PROCESSOR_TEST_DATABASE_URL)"]
+async fn tags_change_on_all_torrents_or_on_none() -> Result<()> {
+    with_a_database("api_tags", async |world| {
+        let change = async |torrents: &[u32], change: Value| {
+            let body = json!({ "infoHashes": hashes(torrents), "change": change });
+            world.ask("/api/torrents/tags", &body).await
+        };
+        let changed = async |torrents: &[u32], what: Value| {
+            let (status, answer) = change(torrents, what).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            answer["changed"].as_u64().expect("a number")
+        };
+
+        // The first number is how many torrents changed. The same request again changes none.
+        let add = json!({ "add": ["seen", "good"] });
+        assert_eq!(changed(&[2, 1], add.clone()).await, 2);
+        assert_eq!(changed(&[2, 1], add.clone()).await, 0);
+        assert_eq!(world.tags().await, ["1 good", "1 seen", "2 good", "2 seen"]);
+        assert_eq!(changed(&[1, 2, 3], json!({ "add": ["good"] })).await, 1);
+
+        assert_eq!(changed(&[1, 3], json!({ "set": ["good", "new"] })).await, 2);
+        assert_eq!(changed(&[1, 3], json!({ "set": ["good", "new"] })).await, 0);
+        let all = ["1 good", "1 new", "2 good", "2 seen", "3 good", "3 new"];
+        assert_eq!(world.tags().await, all);
+
+        // One of them is not there.
+        for what in [json!({ "add": ["other"] }), json!({ "set": [] })] {
+            let (status, answer) = change(&[1, GONE, 2], what).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            assert_eq!(answer["error"]["code"], "torrents_not_found");
+            assert_eq!(answer["error"]["infoHashes"], json!([hash(GONE)]));
+            assert_eq!(world.tags().await, all);
+        }
+
+        assert_eq!(changed(&[1, GONE, 2], json!({ "remove": ["good"] })).await, 2);
+        assert_eq!(world.tags().await, ["1 new", "2 seen", "3 good", "3 new"]);
+        assert_eq!(changed(&[1, 2, 3], json!({ "set": [] })).await, 3);
+        assert!(world.tags().await.is_empty());
+    })
+    .await
+}
+
+/// Each of the two sees none of the other's tags in its own snapshot, and would leave both.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_PROCESSOR_TEST_DATABASE_URL)"]
+async fn two_that_set_the_tags_leave_those_of_one() -> Result<()> {
+    with_a_database("api_two_sets", async |world| {
+        let set = |tag: &str| json!({ "infoHashes": [hash(1)], "change": { "set": [tag] } });
+        for _ in 0..10 {
+            world.sql("TRUNCATE torrent_tags").await;
+            // Both come as far as they can without a tag, and go on together.
+            let mut holds = world.admin.begin().await.expect("begin");
+            sqlx::raw_sql("LOCK TABLE torrent_tags IN SHARE MODE")
+                .execute(&mut *holds)
+                .await
+                .expect("lock");
+            let let_go = async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                holds.rollback().await.expect("let go");
+            };
+            let (a, b) = (set("a"), set("b"));
+            tokio::join!(
+                world.done("/api/torrents/tags", &a),
+                world.done("/api/torrents/tags", &b),
+                let_go,
+            );
+            let tags = world.tags().await;
+            assert!(tags == ["1 a"] || tags == ["1 b"], "{tags:?}");
+        }
+    })
+    .await
+}
+
+const JOBS: &str = "SELECT concat_ws(' ', queue, status, priority, retries, \
+        CASE WHEN run_after <= now() THEN 'due' ELSE 'later' END, payload) \
+    FROM queue_jobs ORDER BY run_after, id";
+
+fn job(torrent: u32) -> String {
+    let hash = hash(torrent);
+    format!(r#"process_torrent pending 0 0 due {{"InfoHashes": ["{hash}"], "ClassifyMode": 0}}"#)
+}
+
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_PROCESSOR_TEST_DATABASE_URL)"]
+async fn a_reprocess_leaves_a_job_that_is_due_for_each_torrent() -> Result<()> {
+    with_a_database("api_reprocess", async |world| {
+        let path = "/api/torrents/reprocess";
+        let request = |torrents: &[u32]| json!({ "infoHashes": hashes(torrents), "search": "apis" });
+
+        let (status, answer) = world.ask(path, &request(&[1, GONE])).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(answer["error"]["infoHashes"], json!([hash(GONE)]));
+        assert!(world.rows(JOBS).await.is_empty());
+
+        // In the order of the request. Sent again, it finds its jobs.
+        for _ in 0..2 {
+            let answer = world.done(path, &request(&[3, 1, 2])).await;
+            assert_eq!(answer, json!({ "queued": 3 }));
+            assert_eq!(world.rows(JOBS).await, [job(3), job(1), job(2)]);
+        }
+
+        // One that failed waits for its next try, behind the jobs of the crawler.
+        world
+            .sql(
+                "UPDATE queue_jobs SET status = 'retry', retries = 2, priority = 10, \
+                 run_after = now() + interval '1 day' WHERE payload::text LIKE '%01\"%'",
+            )
+            .await;
+        world.done(path, &request(&[1])).await;
+        assert_eq!(world.rows(JOBS).await, [job(3), job(2), job(1)]);
+
+        // A worker has this one, and has read the torrent already.
+        let mut worker = world.admin.begin().await.expect("begin");
+        sqlx::query("SELECT FROM queue_jobs WHERE payload::text LIKE '%01\"%' FOR UPDATE")
+            .execute(&mut *worker)
+            .await
+            .expect("claim");
+        world.done(path, &request(&[1])).await;
+        worker.rollback().await.expect("the worker is gone");
+        assert_eq!(world.rows(JOBS).await, [job(3), job(2), job(1), job(1)]);
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_PROCESSOR_TEST_DATABASE_URL)"]
+async fn a_job_says_where_to_look() -> Result<()> {
+    with_a_database("api_reprocess_how", async |world| {
+        let cases = [
+            (
+                json!({ "search": "none" }),
+                json!({ "ClassifyMode": 0, "ClassifierFlags":
+                        { "apis_enabled": false, "local_search_enabled": false } }),
+            ),
+            (
+                json!({ "search": "local", "rematch": false }),
+                json!({ "ClassifyMode": 0, "ClassifierFlags": { "apis_enabled": false } }),
+            ),
+            (
+                json!({ "search": "apis", "rematch": true }),
+                json!({ "ClassifyMode": 1 }),
+            ),
+        ];
+        for (how, mut expected) in cases {
+            world.sql("TRUNCATE queue_jobs").await;
+            let mut request = how;
+            request["infoHashes"] = json!(hashes(&[2]));
+            world.done("/api/torrents/reprocess", &request).await;
+            expected["InfoHashes"] = json!(hashes(&[2]));
+            let payloads = world.rows("SELECT payload::text FROM queue_jobs").await;
+            let [payload] = &payloads[..] else {
+                panic!("{payloads:?}");
+            };
+            let payload: Value = serde_json::from_str(payload).expect("JSON");
+            assert_eq!(payload, expected, "{request}");
+        }
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_PROCESSOR_TEST_DATABASE_URL)"]
+async fn a_repeated_request_queues_one_batch() -> Result<()> {
+    with_a_database("api_reprocess_many", async |world| {
+        let path = "/api/queue/reprocess";
+        let id = |number: u32| format!("00000000-0000-4000-8000-{number:012}");
+        let payload = async |number: u32, torrents: Value| {
+            let request = json!({
+                "requestId": id(number), "torrents": torrents, "search": "local", "rematch": true,
+            });
+            // The second one can come before the first has ended.
+            let (a, b) = tokio::join!(world.ask(path, &request), world.ask(path, &request));
+            let mut queued = [a.1["queued"] == true, b.1["queued"] == true];
+            queued.sort_unstable();
+            assert_eq!(queued, [false, true], "{a:?} {b:?}");
+            // Also after the job is done.
+            world.sql("UPDATE queue_jobs SET status = 'processed'").await;
+            assert_eq!(world.done(path, &request).await, json!({ "queued": false }));
+
+            let sql = "SELECT concat_ws(' ', id, queue, priority) || payload::text \
+                       FROM queue_jobs ORDER BY id DESC";
+            let rows = world.rows(sql).await;
+            assert_eq!(rows.len(), number as usize);
+            let named = format!("{} process_torrent_batch 0", id(number));
+            let payload = rows[0].strip_prefix(&named).expect(&rows[0]);
+            let mut payload: Value = serde_json::from_str(payload).expect("JSON");
+            let before = payload["UpdatedBefore"].take();
+            assert!(before.as_str().is_some_and(|time| time.ends_with('Z')), "{before}");
+            payload.as_object_mut().expect("an object").remove("UpdatedBefore");
+            payload
+        };
+        let expected = |more: Value| {
+            let mut all = json!({
+                "InfoHashGreaterThan": hash(0),
+                "ClassifyMode": 1,
+                "ClassifierFlags": { "apis_enabled": false },
+                "ChunkSize": 10_000,
+                "BatchSize": 100,
+            });
+            let (all_of, more) = (all.as_object_mut().expect("an object"), more);
+            all_of.extend(more.as_object().expect("an object").clone());
+            all
+        };
+        assert_eq!(payload(1, json!("all")).await, expected(json!({})));
+        let orphans = json!({ "Orphans": true });
+        assert_eq!(payload(2, json!("orphans")).await, expected(orphans));
+        let types = json!({ "ContentTypes": ["tv_show", null] });
+        let asked = json!({ "contentTypes": ["tv_show", null] });
+        assert_eq!(payload(3, asked).await, expected(types));
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_PROCESSOR_TEST_DATABASE_URL)"]
+async fn a_purge_deletes_what_matches_and_nobody_has() -> Result<()> {
+    with_a_database("api_purge", async |world| {
+        let path = "/api/queue/purge";
+        let left = async || {
+            let left = "SELECT concat_ws(' ', queue, status, count(*)) FROM queue_jobs \
+                        GROUP BY queue, status ORDER BY 1";
+            world.rows(left).await
+        };
+        // One more than a request deletes, and three others.
+        world
+            .sql(
+                "INSERT INTO queue_jobs (fingerprint, queue, status, payload, run_after, \
+                   archival_duration, created_at) \
+                 SELECT fingerprint, queue, status::queue_job_status, '{}', now(), '7 days', now() \
+                 FROM (SELECT n::text, 'a', 'processed' FROM generate_series(1, 10001) AS n \
+                   UNION ALL VALUES ('x', 'a', 'failed'), ('y', 'b', 'processed'), \
+                     ('z', 'b', 'pending')) AS jobs(fingerprint, queue, status)",
+            )
+            .await;
+        let ended = json!({ "queues": ["a", "c"], "statuses": ["processed", "retry"] });
+        let answer = world.done(path, &ended).await;
+        let some = json!({ "deleted": 10_000, "left": 1, "done": false });
+        assert_eq!(answer, some);
+        let answer = world.done(path, &ended).await;
+        assert_eq!(answer, json!({ "deleted": 1, "left": 0, "done": true }));
+        let answer = world.done(path, &ended).await;
+        assert_eq!(answer, json!({ "deleted": 0, "left": 0, "done": true }));
+        assert_eq!(left().await, ["a failed 1", "b pending 1", "b processed 1"]);
+
+        // A worker has one.
+        let mut worker = world.admin.begin().await.expect("begin");
+        sqlx::query("SELECT FROM queue_jobs WHERE status = 'pending' FOR UPDATE")
+            .execute(&mut *worker)
+            .await
+            .expect("claim");
+        let all = json!({ "queues": null, "statuses": null });
+        let answer = world.done(path, &all).await;
+        assert_eq!(answer, json!({ "deleted": 2, "left": 1, "done": true }));
+        worker.rollback().await.expect("the worker is gone");
+        assert_eq!(left().await, ["b pending 1"]);
+        let answer = world.done(path, &all).await;
+        assert_eq!(answer, json!({ "deleted": 1, "left": 0, "done": true }));
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_PROCESSOR_TEST_DATABASE_URL)"]
+async fn a_change_that_has_to_wait_too_long_changes_nothing() -> Result<()> {
+    with_a_database("api_too_late", async |world| {
+        let mut holds = world.admin.begin().await.expect("begin");
+        sqlx::raw_sql("LOCK TABLE queue_jobs IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *holds)
+            .await
+            .expect("lock");
+        let since = std::time::Instant::now();
+        let request = json!({ "infoHashes": [hash(1)], "search": "apis" });
+        let (status, answer) = world.ask("/api/torrents/reprocess", &request).await;
+        let took = since.elapsed();
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(answer["error"]["code"], "timed_out");
+        assert_eq!(answer["error"]["temporary"], true);
+        assert!(took >= TIME_LIMIT && took < 2 * TIME_LIMIT, "{took:?}");
+        holds.rollback().await.expect("let go");
+        assert!(world.rows(JOBS).await.is_empty());
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_PROCESSOR_TEST_DATABASE_URL)"]
+async fn a_change_that_loses_a_deadlock_starts_again() -> Result<()> {
+    with_a_database("api_deadlock", async |world| {
+        // Somebody has added the job, and wants the torrent afterwards. The change has the torrent, and
+        // wants the job. PostgreSQL ends whoever looks first, and this one never looks.
+        let mut other = world.admin.begin().await.expect("begin");
+        sqlx::raw_sql("SET LOCAL deadlock_timeout = '1min'")
+            .execute(&mut *other)
+            .await
+            .expect("a superuser");
+        sqlx::query(
+            "SELECT ensure_process_torrent_jobs( \
+               ARRAY[$1::text], ARRAY[now()], ARRAY[10], ARRAY[2], now())",
+        )
+        .bind(format!(r#"{{"ClassifyMode":0,"InfoHashes":["{}"]}}"#, hash(1)))
+        .execute(&mut *other)
+        .await
+        .expect("a job");
+        let waits = async {
+            let waits = "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() \
+                         AND wait_event_type = 'Lock'";
+            loop {
+                let count: i64 = sqlx::query_scalar(waits)
+                    .fetch_one(&world.admin)
+                    .await
+                    .expect("pg_stat_activity");
+                if count > 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            sqlx::raw_sql("DELETE FROM torrents WHERE name = 'torrent 2'")
+                .execute(&mut *other)
+                .await
+                .expect("it is not the one that PostgreSQL ends");
+            other.commit().await.expect("commit");
+        };
+        let request = json!({ "infoHashes": [hash(1), hash(2)], "search": "apis" });
+        let (answer, ()) = tokio::join!(world.ask("/api/torrents/reprocess", &request), waits);
+        // It started again, as it sees what the other one has done.
+        assert_eq!(answer.0, StatusCode::NOT_FOUND, "{}", answer.1);
+        assert_eq!(answer.1["error"]["infoHashes"], json!([hash(2)]));
+        assert_eq!(world.rows(JOBS).await.len(), 1);
+    })
+    .await
+}

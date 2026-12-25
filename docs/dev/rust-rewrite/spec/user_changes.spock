@@ -338,6 +338,20 @@ impl State {
         }
     }
 
+    // Of the jobs that wait, the one that is due first is enough. If that one waits for its next try,
+    // it does not any more. The tries of several come in the order of their numbers.
+    fn pulled(self) -> Set<Nat> {
+        if self.waiting == self.delayed {
+            {
+                n for n in self.delayed if all m in self.delayed {
+                    n <= m
+                }
+            }
+        } else {
+            {}
+        }
+    }
+
     fn reprocessed(self) -> State {
         let asked = Self {
             ..self,
@@ -347,7 +361,7 @@ impl State {
             IsHeldOrFollowed => Self {
                 ..asked,
                 waiting: self.with_a_job(),
-                delayed: if PULLS_FORWARD { {} } else { self.delayed },
+                delayed: if PULLS_FORWARD { self.delayed - self.pulled() } else { self.delayed },
             },
             IsEnough => Self {
                 ..asked,
@@ -730,6 +744,24 @@ model driven {
     const FINDS = 0;
 }
 
+// The endpoints of the JSON API. They cannot delete yet, so a deletion is still the one of GraphQL. One
+// request deletes more jobs than there are here. changes_pg.rs has the purge in parts.
+model endpoints {
+    ..driven;
+    const PART = 3;
+    const DELETES_WHAT_WAS_SEEN = false;
+    invariants = [
+        State::a_deleted_torrent_stays_away,
+        State::a_job_is_recorded_whole,
+        State::answers_are_true,
+        State::one_content,
+        State::few_jobs_wait,
+        State::a_reprocess_has_its_job,
+        State::a_reprocess_runs_soon,
+        State::nobody_waits_for_a_worker,
+    ];
+}
+
 // The seven changes as they were written after Go. The invariants that are left hold for them.
 model driven_as_before {
     ..driven;
@@ -883,5 +915,20 @@ test a_server_classifies {
     ..as_before;
     args = [];
     model = reprocess_queues;
+    expect = diverges;
+}
+
+// The same with the endpoints of the JSON API in place of the mutations.
+test real_endpoints {
+    ..as_before;
+    args = ["--endpoints", "--each-happens"];
+    model = endpoints;
+}
+
+// A server without a role for changes says no to each. Its answer is the difference.
+test bug_real_endpoints_only_read {
+    ..as_before;
+    args = ["--endpoints", "--read-only"];
+    model = endpoints;
     expect = diverges;
 }

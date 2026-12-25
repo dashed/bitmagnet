@@ -27,6 +27,9 @@ pub(crate) struct Failure {
     /// The part of the request that is wrong, for example `filters.size.min`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) field: Option<String>,
+    /// The torrents that the code is about.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) info_hashes: Option<Vec<String>>,
 }
 
 /// The kinds of failure.
@@ -50,6 +53,14 @@ pub(crate) enum Code {
     Unavailable,
     /// The answer took too long.
     TimedOut,
+    /// This server never changes anything, so no request to change something works. `/api/health` says
+    /// so before.
+    ReadOnly,
+    /// Some of the torrents are not there, and `infoHashes` names them. Nothing has changed.
+    TorrentsNotFound,
+    /// Nobody knows whether the change was made. Send the same request again: that is safe for each
+    /// of them, and its answer is certain.
+    OutcomeUnknown,
     /// A mistake in the server.
     Internal,
 }
@@ -58,12 +69,13 @@ impl Code {
     const fn status(self) -> StatusCode {
         match self {
             Self::InvalidRequest => StatusCode::BAD_REQUEST,
-            Self::NotFound => StatusCode::NOT_FOUND,
+            Self::ReadOnly => StatusCode::FORBIDDEN,
+            Self::NotFound | Self::TorrentsNotFound => StatusCode::NOT_FOUND,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             Self::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::NotJson => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             Self::Busy | Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
-            Self::TimedOut => StatusCode::GATEWAY_TIMEOUT,
+            Self::TimedOut | Self::OutcomeUnknown => StatusCode::GATEWAY_TIMEOUT,
             Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -76,6 +88,7 @@ impl Failure {
             message: message.into(),
             temporary: false,
             field: None,
+            info_hashes: None,
         }
     }
 

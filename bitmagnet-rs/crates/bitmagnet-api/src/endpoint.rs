@@ -34,6 +34,11 @@ pub(crate) trait Endpoint: 'static {
     /// What it answers.
     type Answer: Serialize + JsonSchema;
 
+    /// What to say if the answer does not come in time.
+    fn too_late() -> Failure {
+        Failure::timed_out()
+    }
+
     /// Answers one request that makes sense, or says why not.
     fn call(
         server: &Server,
@@ -205,7 +210,7 @@ async fn answer<E: Endpoint>(
         try_answer::<E>(&server, &headers, body).await
     };
     let answer = tokio::time::timeout(server.time_limit, answer).await;
-    match answer.unwrap_or_else(|_| Err(Failure::timed_out())) {
+    match answer.unwrap_or_else(|_| Err(E::too_late())) {
         Ok(json) => {
             let headers = [
                 (header::CONTENT_TYPE, "application/json"),

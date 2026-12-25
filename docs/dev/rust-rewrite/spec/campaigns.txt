@@ -397,6 +397,7 @@ model user_changes::changes                                      ok
 model user_changes::every_change_gets_done                       ok
 model user_changes::driven                                       ok
 model user_changes::driven_as_before                             ok
+model user_changes::endpoints                                    ok
 model user_changes::purge_skips                                  ok
 model user_changes::reprocess_queues                             ok
 model user_changes::bug_a_worker_writes_blindly                  invariant State::a_deleted_torrent_stays_away
@@ -968,6 +969,18 @@ driver search_route::bug_hides_lost_facets                        works  diverge
 driver user_changes::as_before            works  ok in 30 runs
 driver user_changes::a_purge_waits        works  refused_enabled at State::commit
 driver user_changes::a_server_classifies  works  diverges at State::commit in contents
+driver user_changes::real_endpoints       works  ok in 30 runs
+driver user_changes::bug_real_endpoints_only_read  works  diverges at State::send in requests
+
+# What one change of the web app does alone.
+test changes_pg::tags_change_on_all_torrents_or_on_none                 ok
+test changes_pg::two_that_set_the_tags_leave_those_of_one               ok
+test changes_pg::a_reprocess_leaves_a_job_that_is_due_for_each_torrent  ok
+test changes_pg::a_job_says_where_to_look                               ok
+test changes_pg::a_repeated_request_queues_one_batch                    ok
+test changes_pg::a_purge_deletes_what_matches_and_nobody_has            ok
+test changes_pg::a_change_that_has_to_wait_too_long_changes_nothing     ok
+test changes_pg::a_change_that_loses_a_deadlock_starts_again            ok
 
 # Ephyra, with the JSON API beside Go's GraphQL server.
 generated search_parity  passed 500 tests

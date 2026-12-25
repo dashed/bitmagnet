@@ -6,7 +6,7 @@ use bitmagnet_db::BoundedTransaction;
 use bitmagnet_model::InfoHash;
 use sqlx::Row as _;
 
-use super::{bytes, lock, steps::Steps, ChangeError, Lock};
+use super::{bytes, lock, Change, ChangeError, Lock};
 
 /// A name that a torrent can have as a tag: letters from `a` to `z`, digits, and a `-` between them.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -51,7 +51,7 @@ pub enum TagChange {
     Set(Vec<Tag>),
 }
 
-impl Steps for ChangeTags {
+impl Change for ChangeTags {
     type Answer = usize;
 
     async fn take(

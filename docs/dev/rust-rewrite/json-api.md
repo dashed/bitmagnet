@@ -33,8 +33,8 @@ Not in the Rust answer to `TorrentDetail`: `releaseDate`, `attributes`, `collect
 
 ## What the React app changes
 
-The app has 7 mutations, in the same folder. None has an endpoint yet (#36). This table was read from the
-code at `efd879b3`. The Rust server has all of them behind settings that are off by default.
+The app has 7 mutations, in the same folder. [Six have an endpoint](#how-the-api-changes-something), and
+`TorrentDelete` has none yet (#36). This table was read from the code at `efd879b3`. The Rust server has all of them behind settings that are off by default.
 
 | Mutation                             | Used by                    | What Go does, and Rust's GraphQL server too                                                                                                                                   | Planned endpoint, and what it does differently                                                                                           |
 | ------------------------------------ | -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
@@ -102,6 +102,57 @@ cargo run -p bitmagnet-api -- describe > crates/bitmagnet-api/openapi.json
 
 A request to change something can only be JSON with its content type. A browser does not send that to
 another site without asking it first, and the API never agrees.
+
+## How the API changes something
+
+| Endpoint                     | What it does                                                                    | In place of                                           |
+| ---------------------------- | ------------------------------------------------------------------------------- | ----------------------------------------------------- |
+| `POST /api/torrents/tags`      | adds tags to torrents, takes some away, or replaces them                        | `TorrentPutTags`, `TorrentDeleteTags`, `TorrentSetTags` |
+| `POST /api/torrents/reprocess` | queues a job for each torrent, due now                                          | `TorrentReprocess`                                      |
+| `POST /api/queue/purge`        | deletes up to 10,000 jobs, and says whether there are more                      | `QueuePurgeJobs`                                        |
+| `POST /api/queue/reprocess`    | queues one job that goes through all torrents of some kind                      | `QueueEnqueueReprocessTorrentsBatch`                    |
+
+All of them go one way. An endpoint in `bitmagnet-api/src/change/` turns its request into a change of
+`bitmagnet-service`, and that is all that it can do. `Change` in `change.rs` hands it to
+`Changes::make`, which opens a transaction with a time limit, has the change take its steps, commits and
+only then has an answer. So:
+
+- Each change is there as a whole, or not at all. If one of the torrents is gone, none gets its tag or its
+  job, and the error `torrents_not_found` names it. To take a tag away from a torrent that is gone is no
+  error: it does not have the tag.
+- An answer that says "done" comes after the commit. If the answer to the commit is lost, the error is
+  `outcome_unknown`. Every other error says that nothing has changed.
+- The same request can be sent again after any of them, and does nothing twice. That needs something from
+  two of them. A reprocess finds the job that waits already. If the job has run in the meantime, the torrent
+  is classified once more, with the same result. And for the job that goes through many torrents the
+  client makes an ID, `requestId`, which becomes the ID of the job.
+- A change that PostgreSQL ends because it and another transaction wait for each other starts again,
+  within the same time limit.
+
+A server changes something only if `BITMAGNET_API_CHANGES_POSTGRES_DSN` names a role for it. That role
+needs the rights in `testdata/roles/api_changes.sql`, and the tests run with these and no others.
+Without the setting, the server says so once as it starts, `readOnly` in `/api/health` is true, and
+every change is refused with `read_only`. There is one place for that, and no endpoint can pass it by: a
+server that only reads has nothing that could write.
+
+`BITMAGNET_API_CHANGE_TIME_LIMIT` is 10 seconds by default.
+
+### Where this differs from Go
+
+- **A reprocess only queues.** Go classifies the torrents while the request waits, beside the worker, and
+  then both write their content. Here the worker stays the only one that writes it. A job of a user is
+  pulled forward: one that failed and waits for its next try is due now, with all its tries
+  ([migration 43](spec/README.md)). So the answer is how many torrents have a job, not what was found.
+- **A purge leaves the job that a worker has,** and does not wait for it. Go's waits until the job is over,
+  or, if it takes all queues, nobody else gets at the queue meanwhile. It also deletes a part with each
+  request, since a request has little time and a queue can have millions of jobs. The client asks again
+  until `done` is true.
+- **A purge needs both of its fields.** `null` means all queues, or all statuses. In Go a list that is left
+  out means all, so a client that forgets a name empties the queue.
+- **There is no option to purge the queue before a reprocess of many torrents.** Those are two changes, and
+  the client can ask for both.
+- **Tags** have the same form as in Go, from 1 to 30 letters, digits and dashes. Go answers a tag for a
+  torrent that is gone with what PostgreSQL said about a foreign key.
 
 ## How a torrent search picks its backend
 

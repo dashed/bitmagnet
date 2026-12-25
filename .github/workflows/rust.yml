@@ -1216,16 +1216,21 @@ jobs:
         run: |
           npm install --global spock-cli@0.18.0
           docs/dev/rust-rewrite/spec/campaigns.py start "$RUNNER_TEMP/campaigns" >> "$GITHUB_ENV"
-      # A driver's own failure at its end does not count for spock. So user_changes leaves a file if
-      # everything came up that it is about.
+      # A driver's own failure at its end does not count for spock. So user_changes leaves a file for the
+      # mutations and one for the endpoints if everything came up that it is about.
       - name: Drive the real search and the web app's changes through their Spock models
         working-directory: ${{ github.workspace }}
         env:
           SPOCK_DRIVE_HAPPENED: ${{ runner.temp }}/changes-happened
         run: |
-          rm -f "$SPOCK_DRIVE_HAPPENED"
+          rm -f "$SPOCK_DRIVE_HAPPENED".*
           docs/dev/rust-rewrite/spec/campaigns.py drivers
-          cat "$SPOCK_DRIVE_HAPPENED"
+          cat "$SPOCK_DRIVE_HAPPENED".Mutations "$SPOCK_DRIVE_HAPPENED".Endpoints
+      - name: Make the web app's changes on PostgreSQL, with the role of a deployment
+        working-directory: ${{ github.workspace }}
+        run: |
+          cargo test --manifest-path bitmagnet-rs/Cargo.toml \
+            -p bitmagnet-api --test changes_pg -- --ignored
       - name: Send generated searches to the JSON API and to Go's server
         working-directory: ${{ github.workspace }}
         env:

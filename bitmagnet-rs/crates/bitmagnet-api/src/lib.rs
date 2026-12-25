@@ -5,6 +5,7 @@
 //! without its description, and none has a way of its own around the size of a request, the time
 //! limit or the form of an error.
 
+mod change;
 mod endpoint;
 mod failure;
 mod health;
@@ -19,7 +20,9 @@ mod version;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bitmagnet_service::TorrentSearch;
+use bitmagnet_service::{Changes, TorrentSearch};
+
+use change::Change;
 
 pub use endpoint::Api;
 
@@ -27,11 +30,20 @@ pub use endpoint::Api;
 pub struct Server {
     /// Finds torrents.
     pub torrents: Arc<dyn TorrentSearch>,
+    /// Makes what a user changes. Without it, the server refuses every change.
+    pub changes: Option<Changes>,
     /// Shown to people, for example `1.2.3`.
     pub version: String,
     /// The longest that any request may take, with the time in which its body arrives. What an endpoint
     /// works with should have a shorter limit of its own, as this one only says that the time is over.
     pub time_limit: Duration,
+}
+
+impl Server {
+    /// Whether this server refuses every change.
+    pub(crate) const fn is_read_only(&self) -> bool {
+        self.changes.is_none()
+    }
 }
 
 impl Api {
@@ -44,6 +56,10 @@ impl Api {
             .add::<torrent::ListTorrentFiles>()
             .add::<tags::SuggestTags>()
             .add::<queue::ListQueueJobs>()
+            .add::<Change<change::ChangeTags>>()
+            .add::<Change<change::ReprocessTorrents>>()
+            .add::<Change<change::PurgeQueue>>()
+            .add::<Change<change::ReprocessMany>>()
             .add::<health::GetHealth>()
             .add::<version::GetVersion>()
             .build()

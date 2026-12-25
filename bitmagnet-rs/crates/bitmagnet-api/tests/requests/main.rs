@@ -47,6 +47,7 @@ fn server(answer: Option<Answer>) -> (Router, Arc<Scripted>) {
     });
     let router = Api::new().serve(Server {
         torrents: torrents.clone(),
+        changes: None,
         version: "1.2.3".to_owned(),
         time_limit: Duration::from_secs(30),
     });
@@ -311,6 +312,40 @@ async fn a_request_that_is_not_one_is_refused() {
         assert_eq!(got.as_u16(), status, "{at}: {answer}");
         assert_eq!(answer["error"]["code"], code, "{at}");
         assert!(torrents.queries.lock().unwrap().is_empty(), "{at}");
+    }
+}
+
+#[tokio::test]
+async fn a_server_that_only_reads_refuses_every_change() {
+    let hashes = json!(["0123456789abcdef0123456789abcdef01234567"]);
+    for (path, request) in [
+        (
+            "/api/torrents/tags",
+            json!({ "infoHashes": hashes, "change": { "add": ["a"] } }),
+        ),
+        (
+            "/api/torrents/reprocess",
+            json!({ "infoHashes": hashes, "search": "none" }),
+        ),
+        (
+            "/api/queue/purge",
+            json!({ "queues": null, "statuses": null }),
+        ),
+        (
+            "/api/queue/reprocess",
+            json!({
+                "requestId": "f81d4fae-7dec-41d0-a765-00a0c91e6bf6",
+                "torrents": "all",
+                "search": "none",
+            }),
+        ),
+    ] {
+        let post = Request::post(path).header(header::CONTENT_TYPE, "application/json");
+        let post = post.body(Body::from(request.to_string())).unwrap();
+        let (status, _, answer) = send(server(None).0, post).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {answer}");
+        assert_eq!(answer["error"]["code"], "read_only");
+        assert_eq!(answer["error"]["temporary"], false);
     }
 }
 

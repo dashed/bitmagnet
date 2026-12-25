@@ -49,7 +49,7 @@ impl<'a> Schema<'a> {
         Self::new(self.description, schema)
     }
 
-    /// The names that it takes, if it takes only some.
+    /// The names that it takes, if it takes only some. One with a value is in [`Self::objects`].
     fn names(&self) -> Option<Vec<&'a Value>> {
         if let Some(names) = self.schema.get("enum") {
             return Some(names.as_array().expect("names").iter().collect());
@@ -57,7 +57,7 @@ impl<'a> Schema<'a> {
         // Names with a comment each.
         let choices = self.schema.get("oneOf")?.as_array().expect("choices");
         let mut names = Vec::new();
-        for choice in choices {
+        for choice in choices.iter().filter(|choice| choice["type"] != "object") {
             match choice.get("const") {
                 Some(name) => names.push(name),
                 None => names.extend(choice["enum"].as_array().expect("names")),
@@ -66,10 +66,29 @@ impl<'a> Schema<'a> {
         Some(names)
     }
 
+    /// The names with a value, and what each value can be.
+    fn objects(&self) -> Vec<(&'a str, Self)> {
+        let choices = self.schema.get("oneOf").and_then(Value::as_array);
+        let objects = choices.into_iter().flatten();
+        let fields = objects.filter_map(|choice| choice["properties"].as_object());
+        let of = |fields: &'a Map<String, Value>| {
+            assert_eq!(fields.len(), 1, "one name with a value: {fields:?}");
+            fields.iter().next()
+        };
+        let fields = fields.filter_map(of);
+        fields
+            .map(|(name, value)| (name.as_str(), self.part(value)))
+            .collect()
+    }
+
     /// The smallest value that it takes.
     fn smallest(&self) -> Value {
         if let Some(names) = self.names() {
-            return names[0].clone();
+            return match (names.first(), &self.objects()[..]) {
+                (Some(name), _) => (*name).clone(),
+                (None, [(name, value), ..]) => json!({ *name: value.smallest() }),
+                (None, []) => panic!("nothing to choose: {}", self.schema),
+            };
         }
         if self.is("object") {
             let required = self.schema["required"].as_array();
@@ -112,9 +131,26 @@ pub(crate) fn find(
     if let Some(names) = schema.names() {
         wrong(json!("no such name"));
         wrong(json!(5));
-        wrong(json!([names[0]]));
-        let object = Map::from_iter([(names[0].as_str().expect("a name").to_owned(), Value::Null)]);
-        return wrong(Value::Object(object));
+        wrong(json!({}));
+        wrong(json!({ "no such name": 1 }));
+        wrong(json!([schema.smallest()]));
+        let objects = schema.objects();
+        let all = objects.iter().map(|(name, value)| ((*name).to_owned(), value.smallest()));
+        let all = Map::from_iter(all);
+        if all.len() > 1 {
+            wrong(Value::Object(all));
+        }
+        // A name without a value has none, and one with a value needs it.
+        for name in names {
+            let name = name.as_str().expect("a name");
+            found.push((around(json!({ name: null })), format!("{path}.{name}")));
+        }
+        for (name, value) in objects {
+            let path = format!("{path}.{name}");
+            found.push((around(json!(name)), path.clone()));
+            find(&value, &path, &|value| around(json!({ name: value })), found);
+        }
+        return;
     }
     if schema.is("object") {
         wrong(json!([]));
@@ -130,6 +166,12 @@ pub(crate) fn find(
             around(object)
         };
         found.push((with("no such field", json!(1)), at("no such field")));
+        for name in schema.schema["required"].as_array().into_iter().flatten() {
+            let mut object = schema.smallest();
+            let fields = object.as_object_mut().expect("an object");
+            fields.remove(name.as_str().expect("a name"));
+            found.push((around(object), path.to_owned()));
+        }
         let properties = schema.schema["properties"].as_object().expect("properties");
         for (name, property) in properties {
             let part = schema.part(property);
@@ -145,6 +187,9 @@ pub(crate) fn find(
         wrong(Value::Array(vec![item.smallest(); most + 1]));
         if schema.number("minItems") == Some(1) {
             wrong(json!([]));
+        }
+        if schema.schema["uniqueItems"] == true {
+            wrong(json!([item.smallest(), item.smallest()]));
         }
         let first = |value: Value| around(json!([value]));
         return find(&item, &format!("{path}[0]"), &first, found);

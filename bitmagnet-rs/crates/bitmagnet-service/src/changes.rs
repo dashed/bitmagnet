@@ -13,6 +13,7 @@ use bitmagnet_model::InfoHash;
 use sqlx::Row as _;
 use tokio::time::Instant;
 
+pub use bitmagnet_queue::{JobScope, QueueJobStatus};
 pub use queue::{PurgeQueue, Purged};
 pub use reprocess::{Classify, ContentSearch, ReprocessMany, ReprocessTorrents, Which};
 pub use tags::{ChangeTags, Tag, TagChange};
@@ -23,36 +24,39 @@ pub enum ChangeError {
     /// These torrents are not there. Nothing has changed.
     #[error("{} torrents are not there", .0.len())]
     NotFound(Vec<InfoHash>),
-    /// PostgreSQL refused, failed or took too long. Nothing has changed.
+    /// It took too long. Nothing has changed.
+    #[error("it took too long")]
+    TimedOut,
+    /// PostgreSQL, or the way to it, failed. Nothing has changed.
     #[error("nothing has changed: {0}")]
-    Failed(#[from] BoundedError),
+    Failed(#[source] sqlx::Error),
     /// Nobody knows whether everything has changed, or nothing.
     #[error("the commit has no answer: {0}")]
     Unknown(#[source] BoundedError),
+}
+
+impl From<BoundedError> for ChangeError {
+    fn from(error: BoundedError) -> Self {
+        match error {
+            BoundedError::TimedOut => Self::TimedOut,
+            BoundedError::Database(error) => Self::Failed(error),
+        }
+    }
 }
 
 /// Something that [`Changes::make`] can make.
 ///
 /// The same change can be made again, for example by whoever has lost the answer: it does nothing
 /// twice.
-pub trait Change: steps::Steps {}
+pub trait Change: Send + Sync {
+    /// What whoever asked for it is told.
+    type Answer: Send;
 
-impl<C: steps::Steps> Change for C {}
-
-/// A trait that nobody outside can name, so nobody can take the steps without their commit.
-mod steps {
-    use super::{BoundedTransaction, ChangeError, Future};
-
-    pub trait Steps: Sync {
-        /// What whoever asked for it is told.
-        type Answer: Send;
-
-        /// Does all of it, and leaves the answer with the transaction. Only a commit gives that out.
-        fn take(
-            &self,
-            transaction: BoundedTransaction,
-        ) -> impl Future<Output = Result<BoundedTransaction<Self::Answer>, ChangeError>> + Send;
-    }
+    /// Does all of it, and leaves the answer with the transaction. Only the commit gives that out.
+    fn take(
+        &self,
+        transaction: BoundedTransaction,
+    ) -> impl Future<Output = Result<BoundedTransaction<Self::Answer>, ChangeError>> + Send;
 }
 
 /// Makes changes, each as a whole or not at all.
@@ -69,7 +73,7 @@ impl Changes {
         Self { pool, time_limit }
     }
 
-    /// Makes one change, and answers when it is committed. There is no other way to one.
+    /// Makes one change, and answers when it is committed.
     ///
     /// # Errors
     ///
@@ -80,7 +84,7 @@ impl Changes {
             match self.try_once(change, until).await {
                 // It has met another transaction, such as one of the crawler. PostgreSQL has ended one
                 // of the two, and this one was it.
-                Err(ChangeError::Failed(BoundedError::Database(error))) if is_collision(&error) => {
+                Err(ChangeError::Failed(error)) if is_collision(&error) => {
                     tracing::debug!(%error, "a change starts again");
                 }
                 made => return made,
@@ -96,7 +100,7 @@ impl Changes {
         let transaction = BoundedTransaction::begin(&self.pool, until).await?;
         let made = change.take(transaction).await?;
         made.commit().await.map_err(|error| match error {
-            CommitError::RolledBack(error) => ChangeError::Failed(error),
+            CommitError::RolledBack(error) => error.into(),
             CommitError::Unknown(error) => ChangeError::Unknown(error),
         })
     }

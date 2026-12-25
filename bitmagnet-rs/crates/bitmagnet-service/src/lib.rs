@@ -21,9 +21,10 @@ pub mod present;
 pub mod query;
 
 pub use bitmagnet_search_serve::{Missing, PathsearchMetrics, Reason};
+pub use bitmagnet_model::ContentType;
 pub use changes::{
-    Change, ChangeError, ChangeTags, Changes, Classify, ContentSearch, PurgeQueue, Purged,
-    ReprocessMany, ReprocessTorrents, Tag, TagChange, Which,
+    Change, ChangeError, ChangeTags, Changes, Classify, ContentSearch, JobScope, PurgeQueue,
+    Purged, QueueJobStatus, ReprocessMany, ReprocessTorrents, Tag, TagChange, Which,
 };
 pub use service::{Service, StartError};
 pub use settings::Settings;

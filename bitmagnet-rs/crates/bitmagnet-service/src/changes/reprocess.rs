@@ -14,7 +14,7 @@ use bitmagnet_model::ContentType;
 use chrono::Utc;
 use serde_json::Value;
 
-use super::{lock, steps::Steps, ChangeError, Lock};
+use super::{lock, Change, ChangeError, Lock};
 
 /// How a torrent is classified.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,7 +70,7 @@ pub struct ReprocessTorrents {
     pub how: Classify,
 }
 
-impl Steps for ReprocessTorrents {
+impl Change for ReprocessTorrents {
     type Answer = usize;
 
     async fn take(
@@ -119,7 +119,7 @@ pub enum Which {
     Types(Vec<Option<ContentType>>),
 }
 
-impl Steps for ReprocessMany {
+impl Change for ReprocessMany {
     type Answer = bool;
 
     async fn take(
