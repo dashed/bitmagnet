@@ -12,8 +12,9 @@
 //!   ([`DhtCrawlerStagePlaces`]), so a stage that is held up does not look like one
 //!   that has too much to do.
 //! - **A batch** goes to work when it is full, when its first item has waited long
-//!   enough, or when nobody can send any more. While all places are taken, the
-//!   stage takes nothing from its queue.
+//!   enough, or when nobody can send any more. It also does if its items hold much
+//!   memory ([`Batches::early`]). While all places are taken, the stage takes
+//!   nothing from its queue.
 //! - **The queue.** The stage takes items until nobody can send it any more, also
 //!   while the crawler stops. So no sender waits for a stage that no longer
 //!   receives.
@@ -35,6 +36,7 @@
 //!   the stage. So a hash that ends without one does not compile.
 
 use std::future::Future;
+use std::marker::PhantomData;
 use std::ops::Deref;
 use std::panic::resume_unwind;
 use std::pin::pin;
@@ -42,18 +44,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use bitmagnet_dht::{
-    DhtGetPeersReceiver, DhtInfoHashTriageReceiver, DhtInfoHashTriageRequest, DhtScrapeReceiver,
-};
+use bitmagnet_dht::queue::{At, QueueInput, QueueReceiver};
 use bitmagnet_stage_ledger::{Ended as HowItEnded, HandedOn, Next};
-use tokio::sync::mpsc::error::TryRecvError;
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::{sleep_until, Instant};
 
-use crate::{
-    DhtMetaInfoRequest, DhtPersistSourceReceiver, DhtPersistSourceRequest,
-    DhtPersistTorrentReceiver, DhtPersistTorrentRequest, DhtRequestMetaInfoReceiver,
-};
+use crate::budget::Budget;
 
 mod books;
 pub use books::DhtCrawlerStagePlaces;
@@ -85,6 +81,9 @@ pub(crate) use reasons;
 
 /// What a stage does with what it takes. [`run`] does the rest.
 pub(crate) trait Stage: Sized + Send + Sync + 'static {
+    /// Where it stands. So it takes only from its own queue, and hands on only to a stage
+    /// after it.
+    type At: At;
     /// An item, or a [`Batch`] of them.
     type Input: Send + 'static;
     /// What goes to the next stage.
@@ -105,16 +104,41 @@ pub(crate) trait Stage: Sized + Send + Sync + 'static {
         held: &mut Held<Self>,
     ) -> impl Future<Output = Rest<Self::Reason>> + Send;
 
-    /// Puts a result into the next queue, and waits for room there.
-    fn hand_on(&self, found: Self::Found) -> impl Future<Output = HandedOn> + Send;
+    /// Puts a result into the next queue ([`Handed::to`]), and waits for room there.
+    fn hand_on(&self, found: Self::Found) -> impl Future<Output = Handed<Self::At>> + Send;
+}
+
+/// What became of a result that a stage at `From` handed on. Only [`Self::to`] makes one, so a
+/// stage can't put a result anywhere else and say that it is handed on.
+pub(crate) struct Handed<From> {
+    how: HandedOn,
+    from: PhantomData<fn() -> From>,
+}
+
+impl<From> Handed<From> {
+    /// A queue refuses a request only when its receiver is closed.
+    pub(crate) async fn to<To, T>(next: &QueueInput<To, T, From>, request: T) -> Self {
+        let how = match next.send(request).await {
+            Ok(()) => HandedOn::Taken,
+            Err(_) => HandedOn::Refused,
+        };
+        Self {
+            how,
+            from: PhantomData,
+        }
+    }
+
+    pub(crate) const fn how(&self) -> HandedOn {
+        self.how
+    }
 }
 
 /// How a stage takes its items, and so what it works on.
 pub(crate) trait Takes<T> {
     type Input;
 
-    /// How long the first item of a batch waits for others.
-    fn within(&self) -> Duration;
+    /// When a batch goes to work that is not full.
+    fn batches(self) -> Batches;
     fn input(batch: Batch<T>) -> Self::Input;
 }
 
@@ -124,8 +148,11 @@ pub(crate) struct Singles;
 impl<T> Takes<T> for Singles {
     type Input = T;
 
-    fn within(&self) -> Duration {
-        Duration::ZERO
+    fn batches(self) -> Batches {
+        Batches {
+            within: Duration::ZERO,
+            early: None,
+        }
     }
 
     fn input(batch: Batch<T>) -> T {
@@ -135,18 +162,24 @@ impl<T> Takes<T> for Singles {
     }
 }
 
+/// How often a stage looks whether a batch has to go to work early. More often, the
+/// batches would get too small.
+const LOOK_INTERVAL: Duration = Duration::from_secs(1);
+
 /// In batches. The first item of one waits no longer than `within`. How many a batch has at
 /// most is in the books.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Batches {
     pub(crate) within: Duration,
+    /// The items have shares of this. While it fills up, they don't wait for more.
+    pub(crate) early: Option<Budget>,
 }
 
 impl<T> Takes<T> for Batches {
     type Input = Batch<T>;
 
-    fn within(&self) -> Duration {
-        self.within
+    fn batches(self) -> Self {
+        self
     }
 
     fn input(batch: Batch<T>) -> Batch<T> {
@@ -174,56 +207,6 @@ impl<T> IntoIterator for Batch<T> {
     }
 }
 
-/// A route refuses a request only when its receiver has closed it.
-pub(crate) fn handed_on<E>(sent: Result<(), E>) -> HandedOn {
-    match sent {
-        Ok(()) => HandedOn::Taken,
-        Err(_) => HandedOn::Refused,
-    }
-}
-
-/// The queue of a stage.
-///
-/// Whoever sends to it takes a place and fills it in one step. The inputs of the routes
-/// have only `send`, so nobody can keep a place while waiting for something else. That
-/// matters: a stage that ends waits for each place that is taken already, and a sender
-/// that keeps one would hold up the stop until the time is up.
-pub(crate) trait Queue {
-    type Item;
-
-    fn recv(&mut self) -> impl Future<Output = Option<Self::Item>> + Send;
-    fn try_recv(&mut self) -> Result<Self::Item, TryRecvError>;
-    fn close(&mut self);
-}
-
-macro_rules! queues {
-    ($($receiver:ty => $item:ty,)*) => {$(
-        impl Queue for $receiver {
-            type Item = $item;
-
-            async fn recv(&mut self) -> Option<Self::Item> {
-                self.recv().await
-            }
-
-            fn try_recv(&mut self) -> Result<Self::Item, TryRecvError> {
-                self.try_recv()
-            }
-
-            fn close(&mut self) {
-                self.close();
-            }
-        }
-    )*};
-}
-queues! {
-    DhtInfoHashTriageReceiver => DhtInfoHashTriageRequest,
-    DhtGetPeersReceiver => DhtInfoHashTriageRequest,
-    DhtScrapeReceiver => DhtInfoHashTriageRequest,
-    DhtRequestMetaInfoReceiver => DhtMetaInfoRequest,
-    DhtPersistTorrentReceiver => DhtPersistTorrentRequest,
-    DhtPersistSourceReceiver => DhtPersistSourceRequest,
-}
-
 /// How a stage ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Ended {
@@ -238,7 +221,7 @@ pub(crate) struct Counter(AtomicU64);
 
 impl Counter {
     pub(crate) fn add(&self, amount: usize) {
-        let amount = u64::try_from(amount).unwrap_or(u64::MAX);
+        let amount = as_u64(amount);
         let _ = self
             .0
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
@@ -260,6 +243,10 @@ impl Counter {
     }
 }
 
+fn as_u64(count: usize) -> u64 {
+    u64::try_from(count).unwrap_or(u64::MAX)
+}
+
 pub(crate) fn as_usize(count: u64) -> usize {
     usize::try_from(count).unwrap_or(usize::MAX)
 }
@@ -267,23 +254,24 @@ pub(crate) fn as_usize(count: u64) -> usize {
 /// Runs a stage until its queue closes or `time_is_up` resolves, as the module's
 /// documentation says. How much it works on at once, and what it does next, is up to its
 /// `books`.
-pub(crate) async fn run<S, Q, T>(
+pub(crate) async fn run<S, I, T>(
     stage: S,
-    queue: &mut Q,
+    queue: &mut QueueReceiver<S::At, I>,
     takes: T,
     books: &Books<S::Reason>,
     time_is_up: impl Future<Output = ()>,
 ) -> Ended
 where
     S: Stage,
-    Q: Queue,
-    T: Takes<Q::Item, Input = S::Input>,
+    I: Send + 'static,
+    T: Takes<I, Input = S::Input>,
 {
+    books.takes_from(queue.length());
     let stage = Arc::new(stage);
     let mut time_is_up = pin!(time_is_up);
     // It comes once, and the tasks are still waited for after it.
     let mut has_time = true;
-    let mut intake = Intake::new(queue, takes.within(), books);
+    let mut intake = Intake::new(queue, takes.batches(), books);
     let mut tasks = JoinSet::new();
     let mut first_panic = None;
     loop {
@@ -297,8 +285,6 @@ where
                 tasks.abort_all();
             }
             Next::Wait(wait) => {
-                #[expect(clippy::disallowed_methods, reason = "a time limit for the batch")]
-                let batch_is_due = sleep_until(intake.due);
                 tokio::select! {
                     biased;
                     () = &mut time_is_up, if has_time => {
@@ -310,7 +296,7 @@ where
                         books.task_ended(panic.is_some());
                         first_panic = first_panic.or(panic);
                     }
-                    () = batch_is_due, if wait.is_until_due() => books.is_due(),
+                    () = intake.due.comes(), if wait.is_until_due() => books.is_due(),
                     item = intake.queue.recv(), if wait.is_for_an_item() => match item {
                         Some(item) => intake.take(item),
                         None => books.nobody_sends(),
@@ -334,41 +320,83 @@ async fn see_through<S: Stage>(stage: Arc<S>, input: S::Input, mut held: Held<S>
     held.end(rest);
 }
 
-/// The receiving end: the queue, and the batch that fills up. When it is dropped,
-/// nobody can send any more, and what is left is counted.
-struct Intake<'a, Q: Queue, R> {
-    queue: &'a mut Q,
-    within: Duration,
-    books: &'a Books<R>,
-    batch: Vec<Q::Item>,
-    /// When the batch goes to work, even if it is not full.
-    due: Instant,
+/// When the batch that fills up goes to work, even if it is not full.
+struct Due {
+    batches: Batches,
+    at: Instant,
+    /// When to look the next time whether it has to go early.
+    look: Instant,
 }
 
-impl<'a, Q: Queue, R> Intake<'a, Q, R> {
-    fn new(queue: &'a mut Q, within: Duration, books: &'a Books<R>) -> Self {
+impl Due {
+    fn new(batches: Batches) -> Self {
+        let now = Instant::now();
+        Self {
+            batches,
+            at: now,
+            look: now,
+        }
+    }
+
+    fn first_item_came(&mut self) {
+        self.at = Instant::now() + self.batches.within;
+    }
+
+    /// Ends when it goes. Nothing is lost if this is dropped before.
+    async fn comes(&mut self) {
+        #[expect(clippy::disallowed_methods, reason = "a time limit for the batch")]
+        let mut has_waited = pin!(sleep_until(self.at));
+        let Some(budget) = &self.batches.early else {
+            return has_waited.await;
+        };
+        loop {
+            #[expect(clippy::disallowed_methods, reason = "looks again and again")]
+            let next_look = sleep_until(self.look);
+            tokio::select! {
+                biased;
+                () = &mut has_waited => return,
+                () = next_look => {}
+            }
+            self.look = Instant::now() + LOOK_INTERVAL;
+            if budget.is_filling() {
+                return;
+            }
+        }
+    }
+}
+
+/// The receiving end: the queue, and the batch that fills up. When it is dropped,
+/// nobody can send any more, and what is left is counted.
+struct Intake<'a, P, I, R> {
+    queue: &'a mut QueueReceiver<P, I>,
+    books: &'a Books<R>,
+    batch: Vec<I>,
+    due: Due,
+}
+
+impl<'a, P, I, R> Intake<'a, P, I, R> {
+    fn new(queue: &'a mut QueueReceiver<P, I>, batches: Batches, books: &'a Books<R>) -> Self {
         Self {
             queue,
-            within,
             books,
             batch: Vec::new(),
-            due: Instant::now(),
+            due: Due::new(batches),
         }
     }
 
     /// The one way from the queue into a batch. Once the stage has ended, it only
     /// counts the item and drops it.
-    fn take(&mut self, item: Q::Item) {
+    fn take(&mut self, item: I) {
         if self.books.take() {
             if self.batch.is_empty() {
-                self.due = Instant::now() + self.within;
+                self.due.first_item_came();
             }
             self.batch.push(item);
         }
     }
 
     /// The batch goes to work. This is for [`Next::Start`] only.
-    fn start<S>(&mut self) -> (Batch<Q::Item>, Held<S>)
+    fn start<S>(&mut self) -> (Batch<I>, Held<S>)
     where
         S: Stage<Reason = R>,
     {
@@ -383,7 +411,7 @@ impl<'a, Q: Queue, R> Intake<'a, Q, R> {
     }
 }
 
-impl<Q: Queue, R> Drop for Intake<'_, Q, R> {
+impl<P, I, R> Drop for Intake<'_, P, I, R> {
     fn drop(&mut self) {
         self.close();
         while let Ok(item) = self.queue.try_recv() {
@@ -396,10 +424,12 @@ impl<Q: Queue, R> Drop for Intake<'_, Q, R> {
 mod tests {
     use std::future::{pending, poll_fn};
     use std::num::NonZeroUsize;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Mutex;
     use std::task::Poll;
 
-    use tokio::sync::{mpsc, oneshot};
+    use bitmagnet_dht::queue::{queue, GetPeers, Triage};
+    use tokio::sync::{oneshot, Barrier};
     use tokio::task::{yield_now, JoinHandle};
     use tokio::time::sleep;
 
@@ -445,9 +475,10 @@ mod tests {
     }
 
     /// Hands a unit to the next stage for each result.
-    pub(super) struct Scripted(mpsc::Sender<()>);
+    pub(super) struct Scripted(QueueInput<GetPeers, (), Triage>);
 
     impl Stage for Scripted {
+        type At = Triage;
         type Input = Item;
         type Found = ();
         type Reason = Why;
@@ -456,8 +487,8 @@ mod tests {
             work(item, held).await
         }
 
-        async fn hand_on(&self, found: ()) -> HandedOn {
-            handed_on(self.0.send(found).await)
+        async fn hand_on(&self, found: ()) -> Handed<Triage> {
+            Handed::to(&self.0, found).await
         }
     }
 
@@ -504,6 +535,7 @@ mod tests {
     struct InBatches(Scripted);
 
     impl Stage for InBatches {
+        type At = Triage;
         type Input = Batch<Item>;
         type Found = ();
         type Reason = Why;
@@ -512,19 +544,39 @@ mod tests {
             work(batch[0], held).await
         }
 
-        async fn hand_on(&self, found: ()) -> HandedOn {
+        async fn hand_on(&self, found: ()) -> Handed<Triage> {
             self.0.hand_on(found).await
         }
     }
 
-    queues! {
-        mpsc::Receiver<Item> => Item,
+    /// Notes when each batch came, and how many items it had.
+    struct NotesSizes(Instant, Arc<Mutex<Vec<(u64, usize)>>>);
+
+    impl Stage for NotesSizes {
+        type At = Triage;
+        type Input = Batch<Item>;
+        type Found = ();
+        type Reason = Why;
+
+        async fn work(&self, batch: Batch<Item>, _: &mut Held<Self>) -> Rest<Why> {
+            let size = (self.0.elapsed().as_secs(), batch.len());
+            self.1.lock().unwrap().push(size);
+            Rest::Leave(Why::NothingToDo)
+        }
+
+        async fn hand_on(&self, (): ()) -> Handed<Triage> {
+            unreachable!("it finds nothing")
+        }
+    }
+
+    fn room_for<To: At, T>(limit: usize) -> (QueueInput<To, T>, QueueReceiver<To, T>) {
+        queue(NonZeroUsize::new(limit).unwrap())
     }
 
     /// A stage, and what is before and after it.
     struct Running {
-        input: Option<mpsc::Sender<Item>>,
-        output: mpsc::Receiver<()>,
+        input: Option<QueueInput<Triage, Item>>,
+        output: QueueReceiver<GetPeers, ()>,
         books: Books<Why>,
         at_once: usize,
         started: Instant,
@@ -543,32 +595,33 @@ mod tests {
         async fn start_in_batches(items: &[Item]) -> Self {
             let batches = Batches {
                 within: Duration::from_secs(1),
+                early: None,
             };
             Self::start_with(|next| InBatches(Scripted(next)), batches, (1, 3), items).await
         }
 
         async fn start_with<S, T>(
-            stage: impl FnOnce(mpsc::Sender<()>) -> S,
+            stage: impl FnOnce(QueueInput<GetPeers, (), Triage>) -> S,
             takes: T,
             (at_once, size): (usize, usize),
             items: &[Item],
         ) -> Self
         where
-            S: Stage<Reason = Why>,
+            S: Stage<At = Triage, Reason = Why>,
             T: Takes<Item, Input = S::Input> + Send + 'static,
         {
-            let (input, mut queue) = mpsc::channel(10);
-            let (next, output) = mpsc::channel(1);
+            let (input, mut queue) = room_for(10);
+            let (next, output) = room_for(1);
             let (time_is_up, ends) = oneshot::channel();
             let books = Books::default();
             let number = |number| NonZeroUsize::new(number).unwrap();
             books.begin(number(at_once), number(size));
             for item in items {
-                input.try_send(*item).unwrap();
+                input.send(*item).await.unwrap();
             }
             let run = tokio::spawn({
                 let books = books.clone();
-                let stage = stage(next);
+                let stage = stage(next.sent_by());
                 async move {
                     let ends = async {
                         let _ = ends.await;
@@ -795,7 +848,7 @@ mod tests {
 
     /// Its tasks work for ever, and take a while to go away when they are dropped.
     struct Lingers {
-        is_at_work: mpsc::Sender<()>,
+        all_are_at_work: Arc<Barrier>,
         gone: Arc<AtomicUsize>,
     }
 
@@ -809,18 +862,19 @@ mod tests {
     }
 
     impl Stage for Lingers {
+        type At = Triage;
         type Input = Item;
-        type Found = ();
+        type Found = std::convert::Infallible;
         type Reason = Why;
 
         async fn work(&self, _: Item, _: &mut Held<Self>) -> Rest<Why> {
             let _lingering = Lingering(Arc::clone(&self.gone));
-            self.is_at_work.send(()).await.unwrap();
+            self.all_are_at_work.wait().await;
             pending().await
         }
 
-        async fn hand_on(&self, (): ()) -> HandedOn {
-            HandedOn::Taken
+        async fn hand_on(&self, found: Self::Found) -> Handed<Triage> {
+            match found {}
         }
     }
 
@@ -828,24 +882,22 @@ mod tests {
     /// ended. The books stop the program if that is not so. On one thread nothing could go wrong here.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn it_hears_that_a_task_has_ended_only_when_all_of_it_is_gone() {
-        let (input, mut queue) = mpsc::channel(3);
+        let (input, mut queue) = room_for(3);
         for _ in 0..3 {
-            input.try_send(Finds(0)).unwrap();
+            input.send(Finds(0)).await.unwrap();
         }
-        let (is_at_work, mut at_work) = mpsc::channel(3);
+        let all_are_at_work = Arc::new(Barrier::new(4));
         let gone = Arc::new(AtomicUsize::new(0));
         let stage = Lingers {
-            is_at_work,
+            all_are_at_work: Arc::clone(&all_are_at_work),
             gone: Arc::clone(&gone),
         };
         let books = Books::default();
         books.begin(NonZeroUsize::new(3).unwrap(), NonZeroUsize::MIN);
-        let all_are_at_work = async {
-            for _ in 0..3 {
-                at_work.recv().await.unwrap();
-            }
+        let time_is_up = async {
+            all_are_at_work.wait().await;
         };
-        let ended = run(stage, &mut queue, Singles, &books, all_are_at_work).await;
+        let ended = run(stage, &mut queue, Singles, &books, time_is_up).await;
         assert_eq!(ended, Ended::TimeIsUp);
         assert_eq!(gone.load(Ordering::SeqCst), 3);
         let counts = books.counts();
@@ -945,14 +997,15 @@ mod tests {
 
     #[tokio::test]
     async fn it_looks_at_its_stop_before_each_item() {
-        let (input, mut queue) = mpsc::channel(10);
+        let (input, mut queue) = room_for(10);
         for _ in 0..3 {
-            input.try_send(Finds(0)).unwrap();
+            input.send(Finds(0)).await.unwrap();
         }
         let batches = Batches {
             within: Duration::from_secs(1),
+            early: None,
         };
-        let stage = InBatches(Scripted(mpsc::channel(1).0));
+        let stage = InBatches(Scripted(room_for(1).0.sent_by()));
         let books = Books::default();
         books.begin(NonZeroUsize::MIN, NonZeroUsize::new(3).unwrap());
         let mut polls = 0;
@@ -972,10 +1025,57 @@ mod tests {
         assert_eq!(counts.queue_dropped, 2);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_goes_to_work_early_while_memory_fills_up() {
+        let budget = Budget::new(1024);
+        let mut share = budget.share();
+        let (input, mut queue) = room_for::<Triage, _>(10);
+        let books = Books::default();
+        books.begin(NonZeroUsize::MIN, NonZeroUsize::new(100).unwrap());
+        let batches = Batches {
+            within: Duration::from_secs(60),
+            early: Some(budget),
+        };
+        let began = Instant::now();
+        // There is an item every 100 ms, and the memory fills up after 5 s.
+        let sender = tokio::spawn(async move {
+            for number in 0.. {
+                if number == 50 {
+                    share.resize(256, Instant::now()).await.unwrap();
+                }
+                if input.send(Finds(0)).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        });
+        let sizes = Arc::default();
+        let stage = NotesSizes(began, Arc::clone(&sizes));
+        run(
+            stage,
+            &mut queue,
+            batches,
+            &books,
+            sleep(Duration::from_secs(9)),
+        )
+        .await;
+        sender.abort();
+        let sizes = sizes.lock().unwrap();
+        // Not at once for each item, but once a second.
+        let [(first, _), (second, few), (third, _), ..] = sizes[..] else {
+            panic!("{sizes:?}");
+        };
+        assert!((5..=6).contains(&first), "{sizes:?}");
+        assert_eq!([second, third], [first + 1, first + 2], "{sizes:?}");
+        assert!((9..=11).contains(&few), "{sizes:?}");
+    }
+
     #[tokio::test]
     async fn while_it_works_on_a_batch_the_rest_stays_in_the_queue() {
         let items = [FindsAndNeverEnds(0), Finds(0), Finds(0), Finds(0), Finds(0)];
         let stage = Running::start_in_batches(&items).await;
         assert_eq!(stage.items(), [3, 0, 0, 0, 0, 0]);
+        let places = stage.books.places();
+        assert_eq!((places.in_queue, places.queue_limit), (2, 10));
     }
 }

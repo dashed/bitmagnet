@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"math"
 
-	"github.com/anacrolix/torrent/bencode"
 	mi "github.com/anacrolix/torrent/metainfo"
 	infohashv2 "github.com/anacrolix/torrent/types/infohash-v2"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol"
@@ -34,6 +33,16 @@ type ParsedInfo struct {
 // anti-poisoning property while no longer silently dropping BitTorrent v2 /
 // hybrid (BEP 52) torrents, which previously failed the SHA-1-only check.
 func ParseMetaInfoBytes(infoHash protocol.ID, metaInfoBytes []byte) (ParsedInfo, error) {
+	return ParseMetaInfoWithin(infoHash, metaInfoBytes, func(int) error { return nil })
+}
+
+// ParseMetaInfoWithin is ParseMetaInfoBytes for bytes that count against a budget. Before anything is
+// decoded, it calls reserve with about how much memory the info will take until it is saved.
+func ParseMetaInfoWithin(
+	infoHash protocol.ID,
+	metaInfoBytes []byte,
+	reserve func(size int) error,
+) (ParsedInfo, error) {
 	// Hash the raw received bytes (never a re-marshal) under both schemes and
 	// require a match against the requested hash BEFORE trusting the contents.
 	v1 := protocol.ID(mi.HashBytes(metaInfoBytes))
@@ -47,13 +56,27 @@ func ParseMetaInfoBytes(infoHash protocol.ID, metaInfoBytes []byte) (ParsedInfo,
 		return ParsedInfo{}, errors.New("info bytes have wrong hash")
 	}
 
-	if checkErr := untrusted.Check(metaInfoBytes); checkErr != nil {
+	checked, rest, checkErr := untrusted.Check(metaInfoBytes)
+	if checkErr != nil {
 		return ParsedInfo{}, fmt.Errorf("error checking info bytes: %w", checkErr)
 	}
 
-	var info Info
-	if unmarshalErr := bencode.Unmarshal(metaInfoBytes, &info); unmarshalErr != nil {
-		return ParsedInfo{}, fmt.Errorf("error unmarshaling info bytes: %w", unmarshalErr)
+	if len(rest) > 0 {
+		return ParsedInfo{}, untrusted.ErrTrailing
+	}
+
+	cost, costErr := infoCost(checked)
+	if costErr != nil {
+		return ParsedInfo{}, costErr
+	}
+
+	if reserveErr := reserve(cost); reserveErr != nil {
+		return ParsedInfo{}, reserveErr
+	}
+
+	info, decodeErr := decodeInfo(checked)
+	if decodeErr != nil {
+		return ParsedInfo{}, fmt.Errorf("error unmarshaling info bytes: %w", decodeErr)
 	}
 
 	if lengthErr := checkLengths(&info); lengthErr != nil {
@@ -71,8 +94,9 @@ func ParseMetaInfoBytes(infoHash protocol.ID, metaInfoBytes []byte) (ParsedInfo,
 	}
 
 	if info.HasV2() {
-		if v2Err := checkV2(&info, len(metaInfoBytes)); v2Err != nil {
-			return ParsedInfo{}, v2Err
+		// The methods of Info that list the files divide by it.
+		if info.PieceLength < 1 {
+			return ParsedInfo{}, errors.New("info has no piece length")
 		}
 
 		hashV2 := protocol.InfoHashV2(v2)
@@ -109,49 +133,4 @@ func checkLengths(info *Info) error {
 	}
 
 	return nil
-}
-
-const (
-	// maxPathsPerByte and freePaths limit the text of all paths of a file tree by the size of its info.
-	// The files of a directory share its name there, and each of them gets a copy later. An entry has
-	// over 30 bytes besides its name, and 44 more if the file is not empty, so the paths of a real tree
-	// are about as long as its info.
-	maxPathsPerByte = 8
-	freePaths       = 4 * 1024 * 1024
-	// pathPartSize is what each part of a path takes besides its text: a separator, and the header of
-	// a string.
-	pathPartSize = 1 + 16
-)
-
-// checkV2 finds the values for which the methods of Info that list the files panic, or need far more
-// room than the info has.
-func checkV2(info *Info, infoSize int) (err error) {
-	if info.PieceLength < 1 {
-		return errors.New("info has no piece length")
-	}
-
-	paths, maxPaths := 0, freePaths+maxPathsPerByte*infoSize
-
-	info.FileTree.Walk(nil, func(path []string, entry *mi.FileTree) {
-		if size := len(entry.File.PiecesRoot); size != 0 && size != 32 {
-			err = errors.New("info has a pieces root of the wrong size")
-		}
-
-		if entry.IsDir() {
-			return
-		}
-
-		for _, part := range path {
-			// It never gets further above the limit than one part, so it can't overflow.
-			if paths <= maxPaths {
-				paths += len(part) + pathPartSize
-			}
-		}
-	})
-
-	if paths > maxPaths {
-		return errors.New("the paths of the files are much longer than the info")
-	}
-
-	return err
 }
