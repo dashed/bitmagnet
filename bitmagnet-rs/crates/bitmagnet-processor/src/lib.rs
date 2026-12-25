@@ -65,8 +65,8 @@ pub use supported_subset::{
 };
 pub use tmdb_requests::{register_tmdb_request_metrics, CountingTransport};
 pub use worker::{
-    register_already_blocked_metric, register_progress_metrics, register_put_back_metric,
-    register_sole_metrics, register_worker_metrics, ProcessTorrentWorker,
+    register_already_blocked_metric, register_blocking_failure_metrics, register_progress_metrics,
+    register_put_back_metric, register_sole_metrics, register_worker_metrics, ProcessTorrentWorker,
     ProcessTorrentWorkerConfig, ProgressMetrics, SoleMetrics, DEFAULT_LIVENESS_SLACK,
 };
 pub use writer_load::{load_writer_torrents, WriterLoadError, WriterLoadedTorrent};

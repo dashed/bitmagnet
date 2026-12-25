@@ -1945,8 +1945,7 @@ A filter is 25 MB, and a hash touches about six of its pages of 2 kB. The result
 Go's `Add` makes of the whole filter, for the same random numbers. A first filter is created whole.
 
 **What went away:** the buffer, its limits, the timed flush and the one at the end, `flush_timeout`,
-the liveness phase `flushing`, the exit code for a failed last flush, and the metric
-`bitmagnet_process_torrent_worker_blocking_failures_total`.
+the liveness phase `flushing`, and the exit code for a failed last flush.
 
 **A torrent that is gone.** A job that does not find a torrent asks the filter about it. If the hash is
 blocked, an earlier run or another job has deleted the torrent, and there is nothing left to do. The
@@ -1972,6 +1971,20 @@ retried like any other. The job's error and one log line name the cause, and `jo
 the reason `deletion`. A filter that is damaged, has no object or has the wrong length is such an error.
 Nothing is deleted then, and the worker never replaces a filter that it can't read.
 
+**Which step failed** is in `bitmagnet_process_torrent_worker_blocking_failures_total{op,sqlstate_class}`,
+once for each attempt. All its series are there from the start.
+
+| `op` | What failed |
+| --- | --- |
+| `transaction` | To begin or commit it. After a commit that failed without an answer the torrents may be gone all the same. The next attempt then finds them blocked |
+| `delete_torrents` | To lock the torrents or to delete them, with the audit trigger. For the locks a role needs `UPDATE` on a column of `torrents`, `torrent_hints` and `torrent_contents` |
+| `bloom_filter` | To lock, read or write the filter, also when a job only asks about a missing torrent |
+
+`sqlstate_class` is `42501` for a missing right, `42` for the rest of that class, `08`, `40`, `53` or `57`,
+`none` without an answer from PostgreSQL, and `other`. A lock that was not free in time is counted too, as
+`other`: nothing was deleted, though the job has not failed. The `op` of a flush that ran out of time,
+which was `other`, is gone with the flush.
+
 **Limits.**
 
 - The filter forgets. It has a fixed size, and each new hash lowers a few cells of others. Go's has the
@@ -1986,5 +1999,7 @@ Nothing is deleted then, and the worker never replaces a filter that it can't re
 - `delete_jobs.spock`, `lost_replies.spock` and `stale_results.spock` drive the real worker. In each it
   must not fit a model that misses what it has deleted.
 - `WorkerLoop.tla` has a filter that someone else has locked. The real loop is compared with it.
+- `a_failed_deletion_names_its_cause` in `worker_pg.rs` takes away each right that only a deletion needs,
+  one at a time, and `queue_worker_drive.rs` looks for the counter in the program's `/metrics`.
 - `filter_pg.rs` has the first filter, a damaged one, many writers at once and a lock that stays taken.
   `partial.rs` in `bitmagnet-bloom` compares the parts with the whole filter.

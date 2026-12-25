@@ -76,10 +76,17 @@ impl UnchangedTorrents {
         pool: &PgPool,
         save: &BTreeMap<InfoHash, InputVersion>,
         delete: &BTreeMap<InfoHash, InputVersion>,
-    ) -> Result<Self, sqlx::Error> {
-        let mut transaction = pool.begin_with(BEGIN_SQL).await?;
-        let saves = hold_unchanged(&mut transaction, save, Hold::Save).await?;
-        let deletes = hold_unchanged(&mut transaction, delete, Hold::Delete).await?;
+    ) -> Result<Self, BlockError> {
+        let mut transaction = pool
+            .begin_with(BEGIN_SQL)
+            .await
+            .map_err(BlockError::Begin)?;
+        let saves = hold_unchanged(&mut transaction, save, Hold::Save)
+            .await
+            .map_err(BlockError::Hold)?;
+        let deletes = hold_unchanged(&mut transaction, delete, Hold::Delete)
+            .await
+            .map_err(BlockError::Hold)?;
         Ok(Self {
             transaction,
             saves: saves.unchanged,

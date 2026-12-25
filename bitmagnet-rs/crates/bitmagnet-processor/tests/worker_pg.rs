@@ -1904,58 +1904,42 @@ async fn probe_role_pool(pool: &PgPool, grants: &[&'static str]) -> PgPool {
         .expect("connect as the probe role")
 }
 
+/// The deletions that failed, as `/metrics` counts them. All its series are there from
+/// the start, so that the first failure is an increase.
+fn failures_counted(registry: &prometheus::Registry) -> BTreeMap<String, u64> {
+    let page = prometheus::TextEncoder::new()
+        .encode_to_string(&registry.gather())
+        .expect("encode the metrics");
+    let series: Vec<_> = page
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("bitmagnet_process_torrent_worker_blocking_failures_total{")
+        })
+        .map(|series| series.split_once("} ").expect("a series and its value"))
+        .collect();
+    assert_eq!(series.len(), 3 * 8, "{page}");
+    (series.into_iter())
+        .map(|(labels, count)| (labels.to_owned(), count.parse().expect("a count")))
+        .filter(|(_, count)| *count > 0)
+        .collect()
+}
+
+/// A right that a deletion needs, and what the worker says without it.
+struct Right {
+    take: String,
+    give: String,
+    op: &'static str,
+    cause: String,
+}
+
+/// Every right that only a deletion needs, taken away one at a time. The job is tried
+/// again, and its error, the log and the counter all say which step failed and why.
 #[tokio::test]
 #[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
 async fn a_failed_deletion_names_its_cause() {
     let pool = connect().await;
     reset(&pool).await;
     let id = enqueue_blocking_job(&pool, HASH_A, HASH_B).await;
-    // A worker's role that lacks both grants for a deletion.
-    let grants = [
-        "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public \
-         TO bitmagnet_blocking_probe",
-        "GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO bitmagnet_blocking_probe",
-        "REVOKE ALL ON deleted_torrents FROM bitmagnet_blocking_probe",
-    ];
-    let probe = probe_role_pool(&pool, &grants).await;
-    let registry = prometheus::Registry::new();
-    let metrics = bitmagnet_processor::register_worker_metrics(&registry).unwrap();
-    let (capture, _logs) = capture_logs();
-    let probe_worker = worker(&probe, fast_config()).with_metrics(metrics.clone());
-    let failed = |retries: u64| metrics.with_label_values(&["retry", "deletion"]).get() == retries;
-    let line = |cause: &str| {
-        format!(
-            "ERROR bitmagnet_processor::worker: blocking whole-torrent deletes failed: {cause} \
-             job_id={id} sqlstate=\"42501\""
-        )
-    };
-    let job_error = |cause: &str| {
-        Some(format!(
-            "job failed to process: blocking whole-torrent deletes failed: {cause}"
-        ))
-    };
-
-    // Without a grant on deleted_torrents, its audit trigger refuses the delete.
-    let outcome = probe_worker.run_once().await.unwrap();
-    assert!(
-        matches!(
-            outcome,
-            AdmittedConsumeOutcome::Settled(ConsumeOutcome::RetryScheduled { .. })
-        ),
-        "{outcome:?}"
-    );
-    // The server's message, without the source line SQLx's text appends.
-    let no_delete =
-        "failed to delete blocked torrents: permission denied for table deleted_torrents";
-    assert_eq!(job_row(&pool, &id).await.error, job_error(no_delete));
-    assert_eq!(capture.failed_deletions(), [line(no_delete)]);
-    assert!(failed(1));
-
-    // With it, the filter is a large object another role owns.
-    sqlx::query("GRANT SELECT, INSERT, UPDATE ON deleted_torrents TO bitmagnet_blocking_probe")
-        .execute(&pool)
-        .await
-        .expect("grant deleted_torrents");
     delete_and_block(&pool, &[HASH_MISSING.parse().unwrap()])
         .await
         .expect("the owner makes the filter");
@@ -1964,28 +1948,119 @@ async fn a_failed_deletion_names_its_cause() {
             .fetch_one(&pool)
             .await
             .expect("read the filter's large object");
-    make_ready(&pool, &id).await;
-    let outcome = probe_worker.run_once().await.unwrap();
-    assert!(
-        matches!(
-            outcome,
-            AdmittedConsumeOutcome::Settled(ConsumeOutcome::RetryScheduled { .. })
-        ),
-        "{outcome:?}"
-    );
-    let no_filter = format!(
-        "failed to read the filter of blocked torrents: permission denied for large object {oid}"
-    );
-    assert_eq!(job_row(&pool, &id).await.error, job_error(&no_filter));
-    assert_eq!(
-        capture.failed_deletions(),
-        [line(no_delete), line(&no_filter)]
-    );
-    assert!(failed(2));
-    assert!(torrent_exists(&pool, HASH_A).await);
-
-    // With both grants the same job deletes the torrent and blocks it.
+    let grants = [
+        "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public \
+         TO bitmagnet_blocking_probe",
+        "GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO bitmagnet_blocking_probe",
+    ];
+    let probe = probe_role_pool(&pool, &grants).await;
     grant_the_filter(&pool).await;
+    let registry = prometheus::Registry::new();
+    let metrics = bitmagnet_processor::register_worker_metrics(&registry).unwrap();
+    let failures = bitmagnet_processor::register_blocking_failure_metrics(&registry).unwrap();
+    let (capture, _logs) = capture_logs();
+    let probe_worker = worker(&probe, fast_config())
+        .with_metrics(metrics.clone())
+        .with_blocking_failure_metrics(failures);
+    let mut counted = failures_counted(&registry);
+    assert_eq!(counted, BTreeMap::new());
+
+    let role = PROBE_ROLE;
+    let on_table = |rights: &str, table: &str, op, step: &str| Right {
+        take: format!("REVOKE {rights} ON {table} FROM {role}"),
+        give: format!("GRANT {rights} ON {table} TO {role}"),
+        op,
+        cause: format!("{step}: permission denied for table {table}"),
+    };
+    let read = "failed to read the filter of blocked torrents";
+    let mut rights = vec![
+        on_table(
+            "UPDATE",
+            "torrent_hints",
+            "delete_torrents",
+            "failed to lock the torrents",
+        ),
+        on_table(
+            "INSERT",
+            "deleted_torrents",
+            "delete_torrents",
+            "failed to delete blocked torrents",
+        ),
+        on_table("SELECT", "bloom_filters", "bloom_filter", read),
+    ];
+    for (right, step) in [
+        ("SELECT", read),
+        ("UPDATE", "failed to write the filter of blocked torrents"),
+    ] {
+        rights.push(Right {
+            take: format!("REVOKE {right} ON LARGE OBJECT {oid} FROM {role}"),
+            give: format!("GRANT {right} ON LARGE OBJECT {oid} TO {role}"),
+            op: "bloom_filter",
+            cause: format!("{step}: permission denied for large object {oid}"),
+        });
+    }
+    // It has nothing to do with rights, but fails last: the deletion is checked when
+    // the transaction is committed.
+    rights.push(Right {
+        take: "CREATE FUNCTION refuse_at_commit() RETURNS trigger LANGUAGE plpgsql AS $$ \
+               BEGIN RAISE EXCEPTION 'refused at the commit' USING ERRCODE = '42501'; END $$; \
+               CREATE CONSTRAINT TRIGGER refuse_at_commit AFTER DELETE ON torrents \
+               DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION refuse_at_commit()"
+            .to_owned(),
+        give: "DROP FUNCTION refuse_at_commit CASCADE".to_owned(),
+        op: "transaction",
+        cause: "failed to commit blocked torrents: refused at the commit".to_owned(),
+    });
+
+    let owner = async |sql: &str| {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned()))
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|error| panic!("`{sql}`: {error}"));
+    };
+    owner("DROP FUNCTION IF EXISTS refuse_at_commit CASCADE").await; // A failed test may have left it.
+    let mut lines = Vec::new();
+    for Right {
+        take,
+        give,
+        op,
+        cause,
+    } in rights
+    {
+        owner(&take).await;
+        // The retries are not what this is about.
+        owner("UPDATE queue_jobs SET retries = 0").await;
+        make_ready(&pool, &id).await;
+        let outcome = probe_worker.run_once().await.unwrap();
+        owner(&give).await;
+        assert!(
+            matches!(
+                outcome,
+                AdmittedConsumeOutcome::Settled(ConsumeOutcome::RetryScheduled { .. })
+            ),
+            "{take}: {outcome:?}"
+        );
+        // The server's message, without the source line SQLx's text appends.
+        assert_eq!(
+            job_row(&pool, &id).await.error,
+            Some(format!(
+                "job failed to process: blocking whole-torrent deletes failed: {cause}"
+            ))
+        );
+        lines.push(format!(
+            "ERROR bitmagnet_processor::worker: blocking whole-torrent deletes failed \
+             job_id={id} op=\"{op}\" sqlstate=\"42501\" error={cause}"
+        ));
+        assert_eq!(capture.failed_deletions(), lines);
+        *(counted.entry(format!("op=\"{op}\",sqlstate_class=\"42501\""))).or_default() += 1;
+        assert_eq!(failures_counted(&registry), counted, "{take}");
+        assert!(torrent_exists(&pool, HASH_A).await, "{take}");
+        assert_eq!(blocked_now(&[HASH_A]).await, [""; 0], "{take}");
+    }
+    let failed = metrics.with_label_values(&["retry", "deletion"]).get();
+    assert_eq!(failed, u64::try_from(lines.len()).unwrap());
+
+    // With all of them the same job deletes the torrent and blocks it.
     make_ready(&pool, &id).await;
     let outcome = probe_worker.run_once().await.unwrap();
     assert!(
@@ -1998,8 +2073,27 @@ async fn a_failed_deletion_names_its_cause() {
     assert!(!torrent_exists(&pool, HASH_A).await);
     assert!(torrent_exists(&pool, HASH_B).await);
     assert_eq!(blocked_now(&[HASH_A, HASH_B]).await, [HASH_A]);
-    assert_eq!(capture.failed_deletions().len(), 2);
-    assert!(failed(2));
+    assert_eq!(capture.failed_deletions().len(), lines.len());
+    assert_eq!(failures_counted(&registry), counted);
+
+    // A job whose torrent is gone asks the filter, and has to be able to.
+    let gone = enqueue(&QueueStore::new(pool.clone()), &supported_params(&[HASH_A])).await;
+    owner(&format!("REVOKE SELECT ON bloom_filters FROM {role}")).await;
+    probe_worker.run_once().await.unwrap();
+    let cause = format!("{read}: permission denied for table bloom_filters");
+    assert_eq!(
+        job_row(&pool, &gone).await.error,
+        Some(format!("job failed to process: {cause}"))
+    );
+    assert!(
+        capture.text().contains(&format!(
+            "blocked failed job_id={gone} op=\"bloom_filter\" sqlstate=\"42501\" error={cause}"
+        )),
+        "{}",
+        capture.text()
+    );
+    *(counted.get_mut("op=\"bloom_filter\",sqlstate_class=\"42501\"")).expect("counted") += 1;
+    assert_eq!(failures_counted(&registry), counted);
 
     probe.close().await;
     drop_probe_role(&pool).await;

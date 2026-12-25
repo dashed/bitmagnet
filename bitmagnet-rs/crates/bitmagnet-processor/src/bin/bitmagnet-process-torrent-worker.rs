@@ -35,10 +35,10 @@ use anyhow::{Context, Result};
 use bitmagnet_classifier::core_config_digest;
 use bitmagnet_content_search::PgContentSearch;
 use bitmagnet_processor::{
-    install_redacting_panic_hook, register_already_blocked_metric, register_progress_metrics,
-    register_put_back_metric, register_sole_metrics, register_tmdb_request_metrics,
-    register_worker_metrics, CountingTransport, Materializer, ProcessTorrentWorker,
-    ProcessTorrentWorkerConfig, SoleMetrics,
+    install_redacting_panic_hook, register_already_blocked_metric,
+    register_blocking_failure_metrics, register_progress_metrics, register_put_back_metric,
+    register_sole_metrics, register_tmdb_request_metrics, register_worker_metrics,
+    CountingTransport, Materializer, ProcessTorrentWorker, ProcessTorrentWorkerConfig, SoleMetrics,
 };
 use bitmagnet_queue::{worker::WorkerCounts, QueueStore, PROCESS_TORRENT};
 use bitmagnet_resolver::LiveContentResolver;
@@ -221,6 +221,9 @@ async fn run() -> Result<()> {
         .context("registering worker metrics")?;
     let already_blocked = register_already_blocked_metric(bitmagnet_common::metrics::registry())
         .context("registering the metric of blocked torrents")?;
+    let blocking_failures =
+        register_blocking_failure_metrics(bitmagnet_common::metrics::registry())
+            .context("registering the blocking-failure metric")?;
     let put_back = register_put_back_metric(bitmagnet_common::metrics::registry())
         .context("registering the put-back metric")?;
     let progress = register_progress_metrics(bitmagnet_common::metrics::registry())
@@ -237,6 +240,7 @@ async fn run() -> Result<()> {
     )
     .with_metrics(metrics)
     .with_already_blocked_metric(already_blocked)
+    .with_blocking_failure_metrics(blocking_failures)
     .with_put_back_metric(put_back)
     .with_progress_metrics(progress)
     .with_queue_counts(counts);

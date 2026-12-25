@@ -159,7 +159,10 @@ pub(crate) async fn persist_write_set_with_episode_objects(
         return Ok(BTreeSet::new());
     }
 
-    let mut unchanged = UnchangedTorrents::begin(pool, &prepared.saves, &prepared.deletes).await?;
+    let deletes = !prepared.deletes.is_empty();
+    let mut unchanged = UnchangedTorrents::begin(pool, &prepared.saves, &prepared.deletes)
+        .await
+        .map_err(|error| PersistError::of(error, deletes))?;
     prepared.keep_only(unchanged.to_save());
     let saved: Vec<_> = (unchanged.to_save().iter())
         .map(|info_hash| info_hash.as_slice().to_vec())
@@ -189,7 +192,11 @@ pub(crate) async fn persist_write_set_with_episode_objects(
         insert_tags(tx, chunk).await?;
     }
 
-    Ok(unchanged.commit().await?.into_iter().collect())
+    let changed = unchanged
+        .commit()
+        .await
+        .map_err(|error| PersistError::of(error, deletes))?;
+    Ok(changed.into_iter().collect())
 }
 
 /// Run every pure persistence-input check without touching the DB.
@@ -246,7 +253,8 @@ pub enum PersistError {
     },
     #[error("the torrents to write do not match the versions that were classified")]
     VersionMismatch,
-    /// No torrent was deleted, and nothing was written. The text is Go's.
+    /// The job was to delete torrents, and failed at that. Nothing was written, unless
+    /// it was the commit that failed. The text is Go's.
     #[error("blocking whole-torrent deletes failed")]
     Blocking(#[source] BlockError),
     #[error(transparent)]
@@ -255,17 +263,21 @@ pub enum PersistError {
     InvalidInfoHash(#[from] super::MaterializeError),
 }
 
-impl From<BlockError> for PersistError {
-    fn from(error: BlockError) -> Self {
+impl PersistError {
+    /// What failed when a job was written, which `deletes` torrents or doesn't. Both
+    /// kinds go through the same transaction, and one that deletes nothing has not
+    /// failed to delete.
+    fn of(error: BlockError, deletes: bool) -> Self {
         match error {
-            // This commits the whole job, whether it deletes something or not.
-            BlockError::Commit(source) => Self::Database(source),
+            BlockError::Begin(source) | BlockError::Hold(source) | BlockError::Commit(source)
+                if !deletes =>
+            {
+                Self::Database(source)
+            }
             error => Self::Blocking(error),
         }
     }
-}
 
-impl PersistError {
     /// Whether this is about what was to be written, so that a retry meets it again.
     /// PostgreSQL doesn't say which torrent it was.
     pub(crate) fn is_about_the_data(&self) -> bool {
@@ -1038,6 +1050,7 @@ fn parse_number(raw: &str, image: &str) -> Result<u16, PersistError> {
 mod tests {
     use std::collections::BTreeMap;
 
+    use bitmagnet_blocking::{BlockError, BlockStep};
     use bitmagnet_model::{Content, ContentAttribute, ContentCollection, ContentType};
     use serde_json::json;
 
@@ -1049,6 +1062,24 @@ mod tests {
     };
 
     const INFO_HASH: &str = "1111111111111111111111111111111111111111";
+
+    /// A job that deletes nothing can't have failed to delete.
+    #[test]
+    fn only_a_job_that_deletes_fails_to_delete() {
+        type Fails = fn(sqlx::Error) -> BlockError;
+        for (fails, step) in [
+            (BlockError::Begin as Fails, BlockStep::Transaction),
+            (BlockError::Hold, BlockStep::DeleteTorrents),
+            (BlockError::Commit, BlockStep::Transaction),
+        ] {
+            let error = fails(sqlx::Error::PoolTimedOut);
+            assert_eq!(error.step(), step);
+            let error = PersistError::of(error, false);
+            assert!(matches!(error, PersistError::Database(_)), "{error:?}");
+            let error = PersistError::of(fails(sqlx::Error::PoolTimedOut), true);
+            assert!(matches!(error, PersistError::Blocking(_)), "{error:?}");
+        }
+    }
 
     fn content(created_at: Option<i64>) -> Content {
         Content {

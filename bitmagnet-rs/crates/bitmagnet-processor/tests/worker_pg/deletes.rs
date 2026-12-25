@@ -4,7 +4,7 @@
 //! reports success. The worker deletes the torrent whatever its neighbours do.
 //! What a job did is read back over a connection of the test's own.
 
-use bitmagnet_blocking::{input_versions, InputVersion, UnchangedTorrents};
+use bitmagnet_blocking::{input_versions, BlockError, BlockStep, InputVersion, UnchangedTorrents};
 use ephyra::prelude::*;
 use ephyra::{gens, TestResult};
 use sqlx::PgConnection;
@@ -644,6 +644,10 @@ async fn a_deletion_needs_update_on_one_column_of_torrents_and_of_their_hints() 
         sqlx::query(revoke).execute(&pool).await.expect("revoke it");
         let error = begin().await.expect_err("a deletion without it");
         sqlx::query(grant).execute(&pool).await.expect("grant it");
+        assert_eq!(error.step(), BlockStep::DeleteTorrents);
+        let BlockError::Hold(error) = error else {
+            panic!("{error:?}");
+        };
         let error = error.as_database_error().expect("the server's error");
         assert_eq!(error.code().as_deref(), Some("42501"), "{error}");
         assert_eq!(

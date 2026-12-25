@@ -123,7 +123,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
-use bitmagnet_blocking::{blocked, BlockError};
+use bitmagnet_blocking::{blocked, BlockError, BlockStep};
 use bitmagnet_queue::worker::{poll_once, work, Event, Pace, QueueWork, Refused, WorkerCounts};
 use bitmagnet_queue::{
     AdmittedConsumeOutcome, Claim, ConsumeOutcome, DequeuedJob, JobVerdict,
@@ -375,6 +375,7 @@ pub struct ProcessTorrentWorker {
     sole: Option<SoleMetrics>,
     put_back: Option<IntCounter>,
     already_blocked: Option<IntCounter>,
+    blocking_failures: Option<IntCounterVec>,
     progress: Option<ProgressMetrics>,
     counts: WorkerCounts,
     liveness: Arc<WorkerLiveness>,
@@ -433,6 +434,7 @@ impl ProcessTorrentWorker {
             sole: None,
             put_back: None,
             already_blocked: None,
+            blocking_failures: None,
             progress: None,
             counts: WorkerCounts::new(PROCESS_TORRENT),
             liveness,
@@ -484,6 +486,14 @@ impl ProcessTorrentWorker {
     #[must_use]
     pub fn with_already_blocked_metric(mut self, already_blocked: IntCounter) -> Self {
         self.already_blocked = Some(already_blocked);
+        self
+    }
+
+    /// Count the deletions that failed, by `op` and `sqlstate_class` (see
+    /// [`register_blocking_failure_metrics`]).
+    #[must_use]
+    pub fn with_blocking_failure_metrics(mut self, blocking_failures: IntCounterVec) -> Self {
+        self.blocking_failures = Some(blocking_failures);
         self
     }
 
@@ -664,7 +674,16 @@ impl ProcessTorrentWorker {
             }
         };
         if let Err(error) = self.finish_blocked(job, &mut plan).await {
-            return Ok(go_handler_failure(&blocking_cause(&error).0));
+            let (cause, sqlstate) = blocking_cause(&error);
+            let op = self.count_blocking_failure(&error, sqlstate.as_deref());
+            tracing::error!(
+                job_id = %job.id,
+                op,
+                sqlstate = sqlstate.as_deref(),
+                error = %cause,
+                "asking whether the missing torrents of a process_torrent job are blocked failed"
+            );
+            return Ok(go_handler_failure(&cause));
         }
         match persist_for_job(pool, &params, job.priority, &plan).await {
             Ok(Persisted {
@@ -752,18 +771,38 @@ impl ProcessTorrentWorker {
         notes: &JobNotes,
     ) -> Result<JobVerdict, Refusal> {
         let (cause, sqlstate) = blocking_cause(error);
-        if matches!(error, BlockError::Locked(_)) {
+        let op = self.count_blocking_failure(error, sqlstate.as_deref());
+        if matches!(error, BlockError::Locked { .. }) {
             tracing::warn!(
                 job_id = %job_id,
+                op,
                 error = %cause,
                 "abstaining from a process_torrent job whose deletion has waited too long for a lock"
             );
             return Err(Refusal::Abstain(AbstainReason::Filter, cause));
         }
-        let text = format!("blocking whole-torrent deletes failed: {cause}");
-        tracing::error!(job_id = %job_id, sqlstate = sqlstate.as_deref(), "{text}");
+        tracing::error!(
+            job_id = %job_id,
+            op,
+            sqlstate = sqlstate.as_deref(),
+            error = %cause,
+            "blocking whole-torrent deletes failed"
+        );
         let _ = notes.deletion_failed.set(());
-        Ok(go_handler_failure(&text))
+        Ok(go_handler_failure(&format!(
+            "blocking whole-torrent deletes failed: {cause}"
+        )))
+    }
+
+    /// Count `error` by its step and SQLSTATE class. Returns its `op` label.
+    fn count_blocking_failure(&self, error: &BlockError, sqlstate: Option<&str>) -> &'static str {
+        let op = error.step().label();
+        if let Some(blocking_failures) = &self.blocking_failures {
+            blocking_failures
+                .with_label_values(&[op, sqlstate_class(sqlstate)])
+                .inc();
+        }
+        op
     }
 
     /// The ids this worker's next claim skips.
@@ -1071,6 +1110,55 @@ pub fn register_already_blocked_metric(
         "bitmagnet_process_torrent_worker_already_blocked_torrents_total",
         "torrents of process_torrent jobs that were missing because they had been deleted and blocked, for example by an earlier attempt of the job",
     )?;
+    registry.register(Box::new(counter.clone()))?;
+    Ok(counter)
+}
+
+/// The `sqlstate_class` of a class that is not one of those below.
+const OTHER_LABEL: &str = "other";
+/// The `sqlstate_class` of a missing grant (insufficient_privilege), kept
+/// apart from the rest of class `42`, which is schema drift (`42P01`,
+/// `42703`, ...).
+const INSUFFICIENT_PRIVILEGE: &str = "42501";
+/// The SQLSTATE classes the blocking-failure counter names: connection,
+/// transaction rollback, access rule, resources, and operator intervention.
+/// Any other class is `other`.
+const SQLSTATE_CLASSES: [&str; 5] = ["08", "40", "42", "53", "57"];
+/// The `sqlstate_class` of a failure without a SQLSTATE.
+const NO_SQLSTATE_LABEL: &str = "none";
+
+fn sqlstate_class(sqlstate: Option<&str>) -> &'static str {
+    match sqlstate {
+        None => NO_SQLSTATE_LABEL,
+        Some(INSUFFICIENT_PRIVILEGE) => INSUFFICIENT_PRIVILEGE,
+        Some(sqlstate) => SQLSTATE_CLASSES
+            .into_iter()
+            .find(|class| sqlstate.starts_with(class))
+            .unwrap_or(OTHER_LABEL),
+    }
+}
+
+/// Register the counter of deletions that failed in `registry`, with every label
+/// pair at zero, so that the first failure is an increase.
+pub fn register_blocking_failure_metrics(
+    registry: &prometheus::Registry,
+) -> Result<IntCounterVec, prometheus::Error> {
+    let counter = IntCounterVec::new(
+        prometheus::Opts::new(
+            "bitmagnet_process_torrent_worker_blocking_failures_total",
+            "attempts of process_torrent jobs that could not delete a torrent and block its hash, or not ask whether it is blocked, by failed step (transaction, delete_torrents, bloom_filter) and SQLSTATE class (08, 40, 42501 = missing grant, 42 = rest of class 42, 53, 57, other = for example a lock that stays taken, none)",
+        ),
+        &["op", "sqlstate_class"],
+    )?;
+    for op in BlockStep::ALL {
+        for class in [INSUFFICIENT_PRIVILEGE]
+            .into_iter()
+            .chain(SQLSTATE_CLASSES)
+            .chain([OTHER_LABEL, NO_SQLSTATE_LABEL])
+        {
+            counter.with_label_values(&[op.label(), class]);
+        }
+    }
     registry.register(Box::new(counter.clone()))?;
     Ok(counter)
 }
@@ -2032,14 +2120,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn sqlstates_count_by_named_class() {
+        for (sqlstate, class) in [
+            (Some("08006"), "08"),
+            (Some("40001"), "40"),
+            (Some("42501"), "42501"),
+            (Some("42P01"), "42"),
+            (Some("42703"), "42"),
+            (Some("53100"), "53"),
+            (Some("57014"), "57"),
+            (Some("23505"), "other"),
+            (None, "none"),
+        ] {
+            assert_eq!(sqlstate_class(sqlstate), class, "{sqlstate:?}");
+        }
+    }
+
     /// A filter that stays locked is no failure of the job. Any other cause is, with
-    /// Go's text, and shows in the counter. `worker_pg` has the causes that only
+    /// Go's text, and shows in the counter. Neither deletes the torrents, so both count
+    /// as deletions that failed. `worker_pg` has the causes that only
     /// PostgreSQL gives.
     #[tokio::test]
     async fn only_a_locked_filter_does_not_fail_the_job() {
         let registry = prometheus::Registry::new();
         let jobs = register_worker_metrics(&registry).unwrap();
-        let worker = idle_worker(Duration::from_secs(1)).with_metrics(jobs.clone());
+        let failures = register_blocking_failure_metrics(&registry).unwrap();
+        let worker = idle_worker(Duration::from_secs(1))
+            .with_metrics(jobs.clone())
+            .with_blocking_failure_metrics(failures.clone());
         let buffer = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&buffer);
         let subscriber = tracing_subscriber::fmt()
@@ -2052,7 +2161,10 @@ mod tests {
             // A callsite's interest cached before this subscriber existed, on
             // another test's thread, would hide its lines.
             tracing::callsite::rebuild_interest_cache();
-            let locked = BlockError::Locked(sqlx::Error::PoolTimedOut);
+            let locked = BlockError::Locked {
+                step: BlockStep::BloomFilter,
+                source: sqlx::Error::PoolTimedOut,
+            };
             let locked = worker.deletion_failure("job-1", &locked, &notes);
             assert!(notes.deletion_failed.get().is_none());
             let broken = BlockError::Filter {
@@ -2066,17 +2178,26 @@ mod tests {
             matches!(locked, Err(Refusal::Abstain(AbstainReason::Filter, _))),
             "{locked:?}"
         );
-        let text = format!(
-            "blocking whole-torrent deletes failed: failed to read the filter of blocked torrents: {}",
+        let cause = format!(
+            "failed to read the filter of blocked torrents: {}",
             sqlx::Error::PoolClosed
         );
-        let failure = format!("job failed to process: {text}");
+        let text = "blocking whole-torrent deletes failed";
+        let failure = format!("job failed to process: {text}: {cause}");
         assert_eq!(broken.unwrap(), JobVerdict::Fail(failure.clone()));
         let log = String::from_utf8(buffer.lock().expect("capture lock").clone()).unwrap();
         let lines: Vec<_> = log.lines().map(str::trim_start).collect();
         assert_eq!(lines.len(), 2, "{log}");
         assert!(lines[0].starts_with("WARN ") && lines[0].contains("job_id=job-1"));
-        assert!(lines[1].starts_with("ERROR ") && lines[1].contains(&text));
+        let line = format!("{text} job_id=job-2 op=\"bloom_filter\" error={cause}");
+        assert!(
+            lines[1].starts_with("ERROR ") && lines[1].ends_with(&line),
+            "{log}"
+        );
+        assert_eq!(
+            failures.with_label_values(&["bloom_filter", "none"]).get(),
+            2
+        );
 
         let outcome = AdmittedConsumeOutcome::Settled(ConsumeOutcome::Failed {
             job: a_job("job-2"),

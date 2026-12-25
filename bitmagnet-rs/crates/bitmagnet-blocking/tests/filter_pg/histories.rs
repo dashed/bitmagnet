@@ -250,9 +250,7 @@ async fn delete(
             .await
             .map(|()| BTreeSet::new()),
         Who::Job => {
-            let held = UnchangedTorrents::begin(&pool, &BTreeMap::new(), &read)
-                .await
-                .map_err(BlockError::Begin)?;
+            let held = UnchangedTorrents::begin(&pool, &BTreeMap::new(), &read).await?;
             held.commit().await.map(|left| left.into_iter().collect())
         }
     }
@@ -397,7 +395,9 @@ async fn take(
                     wrong.push(format!("{at} fails: {error:?}"));
                 }
                 seen.insert(match deletion.fate {
-                    Fate::GivesUp if matches!(error, BlockError::Locked(_)) => "gave up its wait",
+                    Fate::GivesUp if matches!(error, BlockError::Locked { .. }) => {
+                        "gave up its wait"
+                    }
                     Fate::Refused if matches!(error, BlockError::Delete(_)) => "refused",
                     _ if matches!(error, BlockError::Damaged(_)) => "a damaged filter",
                     _ => "another error",

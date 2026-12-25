@@ -56,16 +56,53 @@ const UPDATE_SQL: &str = "UPDATE public.bloom_filters SET oid = $2::oid, updated
 /// `lock_not_available`: the wait for a lock ran out.
 const LOCK_NOT_AVAILABLE: &str = "55P03";
 
+/// The part of a deletion that failed.
+///
+/// A role needs other rights for each. The delete fires the `deleted_torrents` audit
+/// trigger as the role that deletes, and the filter is a large object, which has
+/// rights of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockStep {
+    /// Beginning or committing the transaction.
+    Transaction,
+    /// Locking the torrents and deleting them, with the audit trigger. To lock them
+    /// takes `UPDATE` on at least one column of `torrents`, `torrent_hints` and
+    /// `torrent_contents`.
+    DeleteTorrents,
+    /// Locking, reading or writing the filter: its `bloom_filters` row and its large
+    /// object.
+    BloomFilter,
+}
+
+impl BlockStep {
+    pub const ALL: [Self; 3] = [Self::Transaction, Self::DeleteTorrents, Self::BloomFilter];
+
+    /// The step in logs and metrics.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Transaction => "transaction",
+            Self::DeleteTorrents => "delete_torrents",
+            Self::BloomFilter => "bloom_filter",
+        }
+    }
+}
+
 /// Why nothing was deleted, and no hash blocked.
 #[derive(Debug, Error)]
 pub enum BlockError {
     #[error("failed to begin the transaction that blocks torrents")]
     Begin(#[source] sqlx::Error),
+    #[error("failed to lock the torrents")]
+    Hold(#[source] sqlx::Error),
     #[error("failed to delete blocked torrents")]
     Delete(#[source] sqlx::Error),
     /// Someone has held a torrent, or the filter, for too long. It is worth another try.
     #[error("a torrent or the filter of blocked torrents stays locked")]
-    Locked(#[source] sqlx::Error),
+    Locked {
+        step: BlockStep,
+        source: sqlx::Error,
+    },
     #[error("failed to {step} the filter of blocked torrents")]
     Filter {
         step: &'static str,
@@ -79,9 +116,20 @@ pub enum BlockError {
 }
 
 impl BlockError {
+    #[must_use]
+    pub const fn step(&self) -> BlockStep {
+        match self {
+            Self::Begin(_) | Self::Commit(_) => BlockStep::Transaction,
+            Self::Hold(_) | Self::Delete(_) => BlockStep::DeleteTorrents,
+            Self::Filter { .. } | Self::Damaged(_) => BlockStep::BloomFilter,
+            Self::Locked { step, .. } => *step,
+        }
+    }
+
     pub(crate) fn delete(source: sqlx::Error) -> Self {
         if is_locked(&source) {
-            return Self::Locked(source);
+            let step = BlockStep::DeleteTorrents;
+            return Self::Locked { step, source };
         }
         Self::Delete(source)
     }
@@ -89,7 +137,8 @@ impl BlockError {
     fn filter(step: &'static str) -> impl FnOnce(sqlx::Error) -> Self {
         move |source| {
             if is_locked(&source) {
-                return Self::Locked(source);
+                let step = BlockStep::BloomFilter;
+                return Self::Locked { step, source };
             }
             Self::Filter { step, source }
         }

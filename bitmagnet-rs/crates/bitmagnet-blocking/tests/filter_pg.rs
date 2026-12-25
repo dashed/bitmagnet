@@ -8,7 +8,7 @@ use std::future::Future;
 use std::str::FromStr as _;
 use std::time::{Duration, Instant};
 
-use bitmagnet_blocking::{blocked, delete_and_block, BlockError};
+use bitmagnet_blocking::{blocked, delete_and_block, BlockError, BlockStep};
 use bitmagnet_bloom::{StableBloomCodecError, StableBloomFilter, StableBloomGeometry};
 use bitmagnet_model::InfoHash;
 use sqlx::postgres::types::Oid;
@@ -338,7 +338,16 @@ async fn a_lock_that_stays_taken_ends_the_wait() {
 
         let started = Instant::now();
         let error = delete_and_block(&pool, &[hash(1)]).await.unwrap_err();
-        assert!(matches!(error, BlockError::Locked(_)), "{error:?}");
+        assert!(
+            matches!(
+                error,
+                BlockError::Locked {
+                    step: BlockStep::BloomFilter,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
         assert!(started.elapsed() >= Duration::from_secs(5));
         assert_eq!(torrents(&pool).await, 1);
         // Whoever asks does not wait.
