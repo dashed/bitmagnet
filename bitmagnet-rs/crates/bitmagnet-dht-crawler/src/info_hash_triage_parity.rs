@@ -384,6 +384,13 @@ impl DhtTorrentTriageLookup for ScriptLookup {
             Step::Err(message) => Err(Box::new(io::Error::other(message))),
         }
     }
+
+    async fn saved_under_other_hash(
+        &self,
+        _: &[Id20],
+    ) -> Result<HashSet<Id20>, TriageCollaboratorError> {
+        Ok(HashSet::new())
+    }
 }
 
 struct FixedClock {

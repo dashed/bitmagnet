@@ -453,11 +453,11 @@ name = "a hash is refused because the one before it had to wait in another route
 file = "crates/bitmagnet-dht-crawler/src/info_hash_triage.rs"
 edits = [
   { old = """
-    scraped: Counter,
+    other_hash_lookup_failures: Counter,
 }
 
 impl TriageCounts""", new = """
-    scraped: Counter,
+    other_hash_lookup_failures: Counter,
     was_full: std::sync::atomic::AtomicBool,
 }
 

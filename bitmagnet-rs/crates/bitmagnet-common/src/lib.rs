@@ -3,6 +3,9 @@
 //! bootstrap helpers.
 
 pub mod accept;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../tests/support/address.rs"]
+mod address;
 pub mod backoff;
 pub mod config;
 pub mod go;

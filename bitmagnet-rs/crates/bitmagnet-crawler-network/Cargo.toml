@@ -1,0 +1,19 @@
+[package]
+name = "bitmagnet-crawler-network"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+description = "Test support: a made-up DHT with nodes, peers and torrents, for whole crawlers."
+
+# Only tests may depend on this crate, as a dev-dependency. It doesn't use the crates of the crawler: a
+# mistake in how those read or write a message would otherwise be on both sides.
+[dependencies]
+fastrand.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+
+[lints]
+workspace = true

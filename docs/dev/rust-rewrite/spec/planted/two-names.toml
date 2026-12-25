@@ -1,0 +1,104 @@
+# A torrent with two info hashes: the triage and the save of the Rust crawler know it by both.
+
+[programs.crawler]
+cargo = "-p bitmagnet-dht-crawler --lib"
+
+[programs.save_pg]
+cargo = "-p bitmagnet-dht-crawler --test save_pg"
+databases = { BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL = "bitmagnet_dht_crawler_test" }
+
+[[bugs]]
+name = "the triage does not look for the other hash"
+file = "crates/bitmagnet-dht-crawler/src/info_hash_triage.rs"
+edits = [
+  { old = "        if unknown.is_empty() {\n            return HashSet::new();", new = "        if unknown.len() < 1_000_000 {\n            return HashSet::new();" },
+]
+caught_by = [
+  { program = "crawler", test = "info_hash_triage::tests::a_torrent_saved_under_its_other_hash_is_not_asked_for", message = "left: [] right: [[" },
+]
+
+[[bugs]]
+name = "a failed search drops the hashes"
+file = "crates/bitmagnet-dht-crawler/src/info_hash_triage.rs"
+edits = [
+  { old = """
+                tracing::warn!(%error, "the lookup of torrents under their other hash failed");
+                HashSet::new()
+""", new = """
+                tracing::warn!(%error, "the lookup of torrents under their other hash failed");
+                unknown.iter().copied().collect()
+""" },
+]
+caught_by = [
+  { program = "crawler", test = "info_hash_triage::tests::a_torrent_saved_under_its_other_hash_is_not_asked_for", message = "right: [DhtInfoHashTriageRequest {" },
+]
+
+[[bugs]]
+name = "only the hash of version 1 is looked up"
+file = "crates/bitmagnet-dht-crawler/src/pg_torrent_triage_lookup.rs"
+edits = [
+  { old = "OR substring((SELECT info_hash_v2", new = "OR false AND substring((SELECT info_hash_v2" },
+]
+caught_by = [
+  { program = "save_pg", test = "two_names::the_triage_finds_the_other_hash_with_the_indexes", message = "assertion `left == right` failed left: {" },
+]
+
+[[bugs]]
+name = "the next hash is taken for this one"
+file = "crates/bitmagnet-dht-crawler/src/pg_torrent_triage_lookup.rs"
+edits = [
+  { old = "FROM 1 FOR 20) = asked.hash\";", new = "FROM 1 FOR 20) >= asked.hash\";" },
+]
+caught_by = [
+  { program = "save_pg", test = "two_names::the_triage_finds_the_other_hash_with_the_indexes", message = "assertion `left == right` failed left: {" },
+]
+
+[[bugs]]
+name = "the triage reads the whole table"
+file = "crates/bitmagnet-dht-crawler/src/pg_torrent_triage_lookup.rs"
+edits = [
+  { old = "WHERE info_hash_v1 = asked.hash LIMIT 1)", new = "WHERE info_hash_v1 || info_hash = asked.hash || info_hash LIMIT 1)" },
+]
+caught_by = [
+  { program = "save_pg", test = "two_names::the_triage_finds_the_other_hash_with_the_indexes", message = "it has read the whole table" },
+]
+
+[[bugs]]
+name = "one allowed hash is enough"
+file = "crates/bitmagnet-dht-crawler/src/save_filter.rs"
+edits = [
+  { old = "info_hashes(torrent).all(|hash| allowed", new = "info_hashes(torrent).any(|hash| allowed" },
+]
+caught_by = [
+  { program = "crawler", test = "save_filter::tests::a_torrent_is_blocked_under_all_its_hashes", message = "assertion `left == right` failed left: [" },
+]
+
+[[bugs]]
+name = "a torrent that we have is blocked, and so deleted"
+file = "crates/bitmagnet-dht-crawler/src/save_filter.rs"
+edits = [
+  { old = "            .filter(|torrent| !info_hashes(torrent).any(|hash| saved.contains(&hash)))\n", new = "            .filter(|torrent| info_hashes(torrent).all(|hash| saved.len() < 1_000_000 || saved.contains(&hash)))\n" },
+]
+caught_by = [
+  { program = "crawler", test = "save_filter::tests::a_torrent_is_blocked_under_all_its_hashes", message = "assertion `left == right` failed left: [" },
+]
+
+[[bugs]]
+name = "the hash that we have asked for is not blocked"
+file = "crates/bitmagnet-dht-crawler/src/save_filter.rs"
+edits = [
+  { old = "for info_hash in to_block {", new = "for info_hash in to_block.into_iter().skip(1_000_000) {" },
+]
+caught_by = [
+  { program = "crawler", test = "save_filter::tests::a_torrent_is_blocked_under_all_its_hashes", message = "assertion `left == right` failed left: [" },
+]
+
+[[bugs]]
+name = "a blocked torrent is not counted"
+file = "crates/bitmagnet-dht-crawler/src/persist_torrent_worker.rs"
+edits = [
+  { old = "        held.leave(taken - batch.len(), Why::Blocked);\n", new = "" },
+]
+caught_by = [
+  { program = "crawler", test = "persist_torrent_worker::tests::a_blocked_torrent_is_not_saved_and_not_scraped", message = "left: 0 right: 1" },
+]
