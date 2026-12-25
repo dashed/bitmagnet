@@ -32,11 +32,11 @@ use crate::{
     DhtPersistSourceWorkerStatsHandle, DhtPersistTorrentInput, DhtPersistTorrentReceiver,
     DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig, DhtPersistTorrentWorkerStatsHandle,
     DhtRequestMetaInfoInput, DhtRequestMetaInfoReceiver, DhtRequestMetaInfoWorker,
-    DhtRequestMetaInfoWorkerConfig, DhtRequestMetaInfoWorkerStatsHandle, DhtScrapeWorker,
-    DhtScrapeWorkerConfig, DhtScrapeWorkerStatsHandle, DhtSourceBatchWriter, DhtTorrentBatchWriter,
-    DhtTorrentTriageLookup, DhtTorrentV2Lookup, PgBlockedTorrents, PgDhtSourceBatchWriter,
-    PgDhtTorrentBatchWriter, PgDhtTorrentTriageLookup, PgDhtTorrentV2Lookup,
-    SystemDhtInfoHashTriageClock, DHT_REQUEST_META_INFO_ROUTE_CAPACITY,
+    DhtRequestMetaInfoWorkerConfig, DhtRequestMetaInfoWorkerStatsHandle, DhtSaveFilter,
+    DhtScrapeWorker, DhtScrapeWorkerConfig, DhtScrapeWorkerStatsHandle, DhtSourceBatchWriter,
+    DhtTorrentBatchWriter, DhtTorrentTriageLookup, DhtTorrentV2Lookup, PgBlockedTorrents,
+    PgDhtSourceBatchWriter, PgDhtTorrentBatchWriter, PgDhtTorrentTriageLookup,
+    PgDhtTorrentV2Lookup, SystemDhtInfoHashTriageClock, DHT_REQUEST_META_INFO_ROUTE_CAPACITY,
 };
 
 /// One downstream route budget and its matching owned worker concurrency.
@@ -393,6 +393,8 @@ impl DhtCrawlerDownstreamComposition {
         let checker: Arc<dyn DhtMetaInfoBanningChecker> =
             Arc::new(DefaultDhtMetaInfoBanningChecker);
 
+        let save_filter =
+            DhtSaveFilter::new(block_filter.clone(), blocker.clone(), triage_lookup.clone());
         let (triage, triage_stats) = DhtInfoHashTriageWorker::with_config(
             triage_receiver,
             get_peers_input,
@@ -425,6 +427,7 @@ impl DhtCrawlerDownstreamComposition {
         let (persist_torrent, persist_torrent_stats) = DhtPersistTorrentWorker::with_config(
             persist_torrent_receiver,
             persist_torrent_scrape_input,
+            save_filter,
             torrent_lookup,
             torrent_writer,
             config.persist_torrent,

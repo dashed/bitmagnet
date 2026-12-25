@@ -14,7 +14,7 @@
 //! knows it from what was sent and taken, and a hash that is lost there is
 //! missed where it should have come out.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::future::poll_fn;
 use std::io::{BufRead as _, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -47,9 +47,10 @@ use crate::{
     DhtInfoHashBlockFilter, DhtInfoHashBlocker, DhtInfoHashTriageConfig, DhtInfoHashTriageWorker,
     DhtMetaInfoBanningChecker, DhtMetaInfoRequester, DhtPersistSourceWorker,
     DhtPersistSourceWorkerConfig, DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig,
-    DhtRequestMetaInfoWorker, DhtRequestMetaInfoWorkerConfig, DhtScrapeWorkerStatsHandle,
-    DhtSourceBatchWriter, DhtSourceWrite, DhtTorrentBatchWriter, DhtTorrentTransactionPlan,
-    DhtTorrentTriageLookup, DhtTorrentTriageRow, DhtTorrentV2Lookup, SystemDhtInfoHashTriageClock,
+    DhtRequestMetaInfoWorker, DhtRequestMetaInfoWorkerConfig, DhtSaveFilter,
+    DhtScrapeWorkerStatsHandle, DhtSourceBatchWriter, DhtSourceWrite, DhtTorrentBatchWriter,
+    DhtTorrentTransactionPlan, DhtTorrentTriageLookup, DhtTorrentTriageRow, DhtTorrentV2Lookup,
+    SystemDhtInfoHashTriageClock,
 };
 
 #[path = "crawler_stages_histories.rs"]
@@ -272,6 +273,10 @@ impl DhtTorrentTriageLookup for Database {
         let items = info_hashes.iter().map(|hash| self.items[hash]).collect();
         self.lookups.ask(items).await
     }
+
+    async fn saved_under_other_hash(&self, _: &[Id20]) -> Result<HashSet<Id20>, AnyError> {
+        Ok(HashSet::new())
+    }
 }
 
 #[async_trait::async_trait]
@@ -478,6 +483,7 @@ impl Crawler {
         let (persist_torrent, torrent_stats) = DhtPersistTorrentWorker::with_config(
             torrent_receiver,
             scrape_input,
+            DhtSaveFilter::new(shared.clone(), shared.clone(), shared.clone()),
             shared.clone(),
             shared.clone(),
             DhtPersistTorrentWorkerConfig {

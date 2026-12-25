@@ -35,6 +35,7 @@ mod pipeline_supervisor;
 mod rate_limited_meta_info_requester;
 mod request_meta_info;
 mod request_meta_info_route;
+mod save_filter;
 mod scrape;
 mod search;
 mod stage;
@@ -104,6 +105,7 @@ pub use pipeline_supervisor::{
     DhtCrawlerPipelineRuntimeObservabilitySnapshot, DhtCrawlerPipelineStartError,
     DhtCrawlerPipelineSupervisor,
 };
+pub use save_filter::DhtSaveFilter;
 
 pub(crate) use app_config::DhtCrawlerAppProjectionError;
 pub(crate) use downstream_composition::{
