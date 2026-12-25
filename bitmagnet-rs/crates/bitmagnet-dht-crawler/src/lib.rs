@@ -16,6 +16,8 @@ mod batch_write;
 mod blocked_torrents;
 mod budget;
 mod chunks;
+#[cfg(test)]
+mod counted_memory;
 mod course;
 mod downstream_composition;
 mod get_peers;

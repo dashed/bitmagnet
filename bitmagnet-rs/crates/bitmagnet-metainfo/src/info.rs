@@ -5,7 +5,7 @@ use std::iter::once;
 
 use bendy::decoding::{DictDecoder, Object};
 
-use crate::{bencode_error, parse_integer, skip, ParseInfoError};
+use crate::{bencode_error, parse_integer, skip, ParseInfoError, ShortText};
 
 /// The parts of an info that we read. Texts stay bytes here, since they need not be UTF-8.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -281,7 +281,7 @@ fn decode_files(
     let mut files = Vec::new();
     while let Some(value) = list.next_object().map_err(bencode_error)? {
         let file = decode_file(value, lengths)
-            .map_err(|error| error.inside(&format!("info.files[{}]", files.len())))?;
+            .map_err(|error| error.inside(format_args!("info.files[{}]", files.len())))?;
         files.push(file);
     }
     files.shrink_to_fit();
@@ -338,7 +338,7 @@ fn decode_file_tree(
                 decode_properties(value, lengths).map_err(|error| error.inside(".<properties>"))?;
         } else {
             let child = decode_file_tree(value, lengths)
-                .map_err(|error| error.inside(&format!(".{}", String::from_utf8_lossy(name))))?;
+                .map_err(|error| error.inside(format_args!(".{}", name.escape_ascii())))?;
             tree.children.insert(name.into(), child);
         }
     }
@@ -373,8 +373,8 @@ fn decode_path(value: Object<'_, '_>) -> Result<Path, ParseInfoError> {
     };
     let (mut text, mut ends) = (Vec::new(), Vec::new());
     while let Some(value) = list.next_object().map_err(bencode_error)? {
-        let part =
-            into_bytes(value, "").map_err(|error| error.inside(&format!("[{}]", ends.len())))?;
+        let part = into_bytes(value, "")
+            .map_err(|error| error.inside(format_args!("[{}]", ends.len())))?;
         text.extend_from_slice(part);
         ends.push(text.len());
     }
@@ -410,7 +410,7 @@ fn into_integer(value: Object<'_, '_>, field: &str) -> Result<i64, ParseInfoErro
 
 fn invalid_field(field: &str, expected: &'static str) -> ParseInfoError {
     ParseInfoError::InvalidField {
-        field: field.to_owned(),
+        field: ShortText::of(field),
         expected,
     }
 }

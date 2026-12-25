@@ -2,7 +2,8 @@
 //! requester. `drive-metadata-exchange.sh` starts it.
 //!
 //! What is real: the requester, from the connection to the parsed metadata, and TCP. What is not: the peer. It
-//! listens on 127.0.0.1 and sends what the steps say.
+//! listens on 127.0.0.1 and sends what the steps say. The requester refuses such an address, so the driver opens the
+//! connection. `dht_addresses.spock` is about whom it connects to.
 //!
 //! Each step plays the whole conversation again, with a new connection, and then the peer closes its side. A
 //! requester that wants to hear more finds the end of the stream, and so nobody has to guess how long to wait for it.
@@ -11,7 +12,7 @@ use std::io::{BufRead as _, ErrorKind, Write as _};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
-use bitmagnet_dht::Id20;
+use bitmagnet_dht::{Id20, Reach};
 use bitmagnet_metadata_exchange::PIECE_SIZE;
 use bitmagnet_metainfo::ParseInfoError;
 use serde_json::{json, Value};
@@ -27,7 +28,6 @@ use super::{
     EXTENSION_HANDSHAKE_REQUEST, HANDSHAKE_SIZE,
 };
 use crate::budget::{Budget, HELD_LIMIT};
-use crate::DhtMetaInfoRequester as _;
 
 const US: [u8; 20] = *b"-XX0001-us0123456789";
 const PEER: [u8; 20] = *b"-YY0001-peer01234567";
@@ -152,10 +152,17 @@ pub(super) async fn request(
             request_timeout,
         },
     );
+    let SocketAddr::V4(peer) = address else {
+        panic!("{address} is not an IPv4 address");
+    };
+    let connection = async {
+        let opened = Reach::Anybody.connect(address).await;
+        opened.map_err(|source| Error::Connect { peer, source })
+    };
+    let hash_to_ask = Id20::from_slice(&hash).unwrap();
     let result = requester
-        .request(Id20::from_slice(&hash).unwrap(), address)
-        .await
-        .map_err(|error| *error.downcast::<Error>().expect("its own error"));
+        .request_ipv4_with_connector(hash_to_ask, peer, connection)
+        .await;
     match result {
         Ok(info) if info.info_hash_v1() == Some(hash) => "Got",
         Ok(_) => "it has got the metadata of another torrent",

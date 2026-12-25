@@ -1274,6 +1274,7 @@ mod tests {
     async fn test_runtime() -> DhtRuntime {
         DhtRuntime::start(DhtRuntimeConfig {
             bind_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            reach: crate::Reach::Anybody,
             ..DhtRuntimeConfig::default()
         })
         .await
@@ -1514,6 +1515,7 @@ mod tests {
     async fn real_constructor_routes_oldest_ping_directly_to_the_ping_worker() {
         let runtime = DhtRuntime::start(DhtRuntimeConfig {
             bind_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            reach: crate::Reach::Anybody,
             query_timeout: Duration::from_secs(60),
             ..DhtRuntimeConfig::default()
         })
@@ -1589,6 +1591,7 @@ mod tests {
     async fn periodic_sample_candidate_routes_directly_to_the_sample_worker() {
         let runtime = DhtRuntime::start(DhtRuntimeConfig {
             bind_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            reach: crate::Reach::Anybody,
             query_timeout: Duration::from_secs(60),
             ..DhtRuntimeConfig::default()
         })
@@ -1659,6 +1662,7 @@ mod tests {
     async fn numeric_bootstrap_ping_routes_directly_to_the_shared_ping_worker() {
         let runtime = DhtRuntime::start(DhtRuntimeConfig {
             bind_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            reach: crate::Reach::Anybody,
             query_timeout: Duration::from_secs(60),
             ..DhtRuntimeConfig::default()
         })

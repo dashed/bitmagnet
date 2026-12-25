@@ -67,10 +67,10 @@ func TestCostIsAboveTheMemory(t *testing.T) {
 			// higher, so one run that stays below is enough.
 			for try := 1; ; try++ {
 				cost, peak := costAndPeak(t, []byte(raw))
-				t.Logf("info %d, cost %d, at the peak %d", len(raw), cost, peak)
+				t.Logf("info %d, cost %d, at the peak %d, left %d", len(raw), cost, peak, cost-peak)
 
-				if limit := cost + 2*1024*1024; peak < limit || try == 10 {
-					assert.Less(t, peak, limit)
+				if peak < cost || try == 30 {
+					assert.Less(t, peak, cost)
 					return
 				}
 			}

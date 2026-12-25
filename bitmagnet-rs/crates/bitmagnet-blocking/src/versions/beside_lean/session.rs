@@ -387,34 +387,33 @@ impl Session {
             }
             self.next().await?;
         }
-        let Ours::Holds(mut held) = std::mem::replace(&mut self.ours, Ours::Nothing) else {
+        let Ours::Holds(held) = std::mem::replace(&mut self.ours, Ours::Nothing) else {
             return Ok(Answers::default());
         };
-        let mut answers = Answers {
-            saves: torrents_of(held.to_save()),
-            deletes: torrents_of(&held.deletes),
-            changed: Vec::new(),
-            gone: Vec::new(),
-        };
-        let write = async {
-            for torrent in &answers.saves {
+        let saved = held.save(async |mut transaction, saves| {
+            for torrent in torrents_of(saves) {
                 for id in [1, 2] {
                     let key = Key {
-                        torrent: *torrent,
+                        torrent,
                         part: Part::Content(id),
                     };
                     let upsert = format!(
                         "{} ON CONFLICT (id) DO UPDATE SET updated_at = now()",
                         key.insert()
                     );
-                    run(held.transaction(), upsert).await?;
+                    run(&mut transaction, upsert).await?;
                 }
             }
             Ok(())
+        });
+        let saved = (saved.await).map_err(|error: sqlx::Error| error.to_string())?;
+        let written = saved.commit().await.map_err(|error| with_cause(&error))?;
+        let mut answers = Answers {
+            saves: torrents_of(&written.saved),
+            deletes: torrents_of(&written.deleted),
+            changed: torrents_of(&written.changed),
+            gone: Vec::new(),
         };
-        (write.await).map_err(|error: sqlx::Error| error.to_string())?;
-        let changed = held.commit().await.map_err(|error| with_cause(&error))?;
-        answers.changed = torrents_of(&changed);
         let known: BTreeSet<_> = [&answers.saves, &answers.deletes, &answers.changed]
             .into_iter()
             .flatten()

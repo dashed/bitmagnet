@@ -490,7 +490,7 @@ fn bounds_depth_and_rejects_known_fields_with_wrong_types() {
     assert!(matches!(
         parse_info_bytes(sha1(wrong_type), wrong_type),
         Err(ParseInfoError::InvalidField { field, expected })
-            if field == "info.name" && expected == "a byte string"
+            if field.as_str() == "info.name" && expected == "a byte string"
     ));
 
     let mut deep = b"d1:x".to_vec();
@@ -759,8 +759,35 @@ fn an_invalid_field_in_a_file_tree_is_named_with_its_path() {
     let raw = b"d9:file treed1:ad1:bd0:d6:length1:xeeee12:meta versioni2ee";
     match parse_info_bytes(sha1(raw), raw) {
         Err(ParseInfoError::InvalidField { field, .. }) => {
-            assert_eq!(field, "info.file tree.a.b.<properties>.length");
+            assert_eq!(field.as_str(), "info.file tree.a.b.<properties>.length");
         }
         other => panic!("{other:?}"),
+    }
+}
+
+/// Whoever keeps the error, or logs it, gets no more than a line of what a peer has sent.
+#[test]
+fn an_error_is_short_whatever_the_names_are() {
+    for name in ["x", "\n", "\u{1b}[2J", "é", "🖖"] {
+        let name = name.repeat(1_000_000 / name.len());
+        let raw = format!(
+            "d9:file treed{}:{name}d0:d6:length1:xeee12:meta versioni2ee",
+            name.len()
+        );
+        let error = parse_info_bytes(sha1(raw.as_bytes()), raw.as_bytes()).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ParseInfoError::InvalidField {
+                    expected: "an integer",
+                    ..
+                }
+            ),
+            "{error}"
+        );
+        for text in [error.to_string(), format!("{error:?}")] {
+            assert!(text.len() < 200, "{text}");
+            assert!(!text.contains(char::is_control), "{text}");
+        }
     }
 }

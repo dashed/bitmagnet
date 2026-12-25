@@ -1,7 +1,5 @@
 //! What an info costs is more than the memory that it takes until it is saved.
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
 use std::fmt::Write as _;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -12,50 +10,11 @@ use sha1::{Digest as _, Sha1};
 use sha2::Sha256;
 
 use super::*;
+use crate::counted_memory::peak_of;
 
-/// Counts the memory of each thread for itself, so other tests don't disturb this one.
-struct Counted;
-
-#[global_allocator]
-static COUNTED: Counted = Counted;
-
-thread_local! {
-    static HELD: Cell<isize> = const { Cell::new(0) };
-    static PEAK: Cell<isize> = const { Cell::new(0) };
-}
-
-fn count(change: isize) {
-    // A thread that ends still frees things.
-    let _ = HELD.try_with(|held| {
-        held.set(held.get() + change);
-        let _ = PEAK.try_with(|peak| peak.set(peak.get().max(held.get())));
-    });
-}
-
-// SAFETY: this is the system's allocator, and counting neither allocates nor panics.
-unsafe impl GlobalAlloc for Counted {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        count(layout.size() as isize);
-        // SAFETY: the caller keeps the rules of this function.
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
-        count(-(layout.size() as isize));
-        // SAFETY: as above.
-        unsafe { System.dealloc(at, layout) }
-    }
-
-    unsafe fn realloc(&self, at: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        // Both can be there for a moment.
-        count(size as isize);
-        count(-(layout.size() as isize));
-        // SAFETY: as above.
-        unsafe { System.realloc(at, layout, size) }
-    }
-}
-
-const SIZE: usize = 1_000_000;
+const SIZE: usize = 4_000_000;
+/// For what doesn't grow with the info.
+const SLACK: isize = 256 * 1024;
 
 /// As many of them as fit into this many bytes.
 fn numbered(size: usize, mut write: impl FnMut(&mut String, usize)) -> String {
@@ -163,13 +122,14 @@ fn infos() -> Vec<(&'static str, String)> {
         (
             "v2, small dirs",
             v2(&many!(
-                SIZE / 2,
-                "7:dir{n:04}d1:ad0:d6:lengthi123456eee1:bd0:d6:lengthi1234eeee"
+                SIZE,
+                "8:dir{n:05}d1:ad0:d6:lengthi123456eee1:bd0:d6:lengthi1234eeee"
             )),
         ),
         (
             "v2, nested dirs",
-            v2(&numbered(SIZE / 2, |text, n| {
+            // Its many directories cost much for its size, and a larger one is refused.
+            v2(&numbered(500_000, |text, n| {
                 write!(
                     text,
                     "6:{n:06}d1:ad1:bd1:cd1:dd0:d6:lengthi123456e{ROOT}eeeeee"
@@ -195,28 +155,29 @@ fn the_cost_is_above_the_memory() {
         });
         let existing = DhtResolvedExistingV2::new();
 
-        let before = HELD.get();
-        PEAK.set(before);
-        // The bytes that arrived are there twice while they are put together, and once after that.
-        let (pieces, arrived) = (raw.to_vec(), raw.to_vec());
-        drop(pieces);
-        let checked = CheckedInfo::new(hash, &arrived).expect(name);
-        let cost = checked.cost() as isize;
-        let parsed = checked.decode().expect(name);
-        drop(arrived);
-        assert!(check_default_banning(parsed.info()).is_ok(), "{name}");
-        let request = DhtPersistTorrentRequest {
-            info_hash: Id20::from_slice(&hash).unwrap(),
-            source_node_addr: SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 6_881)),
-            meta_info: Arc::new(parsed.into()),
-        };
-        let plan = planner.plan(std::slice::from_ref(&request), &existing);
-        let (peak, end) = (PEAK.get() - before, HELD.get() - before);
+        let ((cost, _request, plan), peak) = peak_of(|| {
+            // The bytes that arrived are there twice while they are put together, and once after that.
+            let (pieces, arrived) = (raw.to_vec(), raw.to_vec());
+            drop(pieces);
+            let checked = CheckedInfo::new(hash, &arrived).expect(name);
+            let cost = checked.cost() as isize;
+            let parsed = checked.decode().expect(name);
+            drop(arrived);
+            assert!(check_default_banning(parsed.info()).is_ok(), "{name}");
+            let request = DhtPersistTorrentRequest {
+                info_hash: Id20::from_slice(&hash).unwrap(),
+                source_node_addr: SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 6_881)),
+                meta_info: Arc::new(parsed.into()),
+            };
+            let plan = planner.plan(std::slice::from_ref(&request), &existing);
+            (cost, request, plan)
+        });
         println!(
-            "{name}: info {}, cost {cost}, at the peak {peak}, at the end {end}",
-            raw.len()
+            "{name}: info {}, cost {cost}, at the peak {peak}, left {}",
+            raw.len(),
+            cost - peak
         );
-        assert!(peak < cost + 1024 * 1024, "{name}");
+        assert!(peak < cost + SLACK, "{name}");
         assert_eq!(plan.transaction.torrents.len(), 1, "{name}");
     }
 }

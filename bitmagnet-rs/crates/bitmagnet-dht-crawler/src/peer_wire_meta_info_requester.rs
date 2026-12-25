@@ -8,13 +8,12 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bendy::decoding::{Decoder, Object};
-use bitmagnet_dht::Id20;
+use bitmagnet_dht::{ConnectError, Id20, Reach};
 use bitmagnet_metadata_exchange::{
     Asked, Assembly, Complete, Greeted, Header, Next, Refused, HELLO_SIZE, TOO_LARGE,
 };
-use bitmagnet_metainfo::{CheckedInfo, ParseInfoError, ParsedInfo};
+use bitmagnet_metainfo::{CheckedInfo, ParseInfoError, ParsedInfo, ShortText};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpSocket, TcpStream};
 use tokio::time::{timeout, timeout_at, Instant};
 
 use crate::budget::{Budget, BudgetError, DhtHeldInfo, Share};
@@ -117,7 +116,7 @@ impl fmt::Display for DhtPeerWireMetaInfoRequesterStage {
     }
 }
 
-/// Typed failure returned by [`DhtPeerWireMetaInfoRequester`].
+/// Typed failure returned by [`DhtPeerWireMetaInfoRequester`]. What a peer has sent is only in it as a [`ShortText`].
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum DhtPeerWireMetaInfoRequesterError {
     #[error("peer-wire metainfo requester supports IPv4 peers only, got {0}")]
@@ -136,19 +135,7 @@ pub(crate) enum DhtPeerWireMetaInfoRequesterError {
     Connect {
         peer: SocketAddrV4,
         #[source]
-        source: io::Error,
-    },
-    #[error("setting TCP_NODELAY for {peer} failed: {source}")]
-    SetNoDelay {
-        peer: SocketAddrV4,
-        #[source]
-        source: io::Error,
-    },
-    #[error("setting zero TCP linger for {peer} failed: {source}")]
-    SetLinger {
-        peer: SocketAddrV4,
-        #[source]
-        source: io::Error,
+        source: ConnectError,
     },
     #[error("{stage} for {peer} failed: {source}")]
     Io {
@@ -168,13 +155,16 @@ pub(crate) enum DhtPeerWireMetaInfoRequesterError {
     #[error("invalid bencode: {0}")]
     Bencode(#[source] bendy::decoding::Error),
     #[error("invalid peer-wire bencode structure: {0}")]
-    ProtocolBencode(String),
+    ProtocolBencode(&'static str),
     #[error("extension handshake is missing {field}")]
     MissingExtensionHandshakeField { field: &'static str },
     #[error("extension handshake field {field} must be an integer")]
     InvalidIntegerType { field: &'static str },
     #[error("extension handshake field {field} has invalid integer {value:?}")]
-    InvalidIntegerValue { field: &'static str, value: String },
+    InvalidIntegerValue {
+        field: &'static str,
+        value: ShortText,
+    },
     #[error("metadata size {0} is outside 1..{DHT_PEER_WIRE_MAX_METADATA_SIZE}")]
     InvalidMetadataSize(i64),
     #[error("peer ut_metadata ID {0} is outside 1..=254")]
@@ -203,27 +193,6 @@ pub(crate) enum DhtPeerWireMetaInfoRequesterError {
     MetadataTotalSizeMismatch { actual: i64, expected: usize },
     #[error("verified metainfo parsing failed: {0}")]
     Parse(#[source] ParseInfoError),
-}
-
-/// Why there was no memory for what a peer sent.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum NoMemory {
-    /// The others have it. That says nothing about the torrent.
-    Full,
-    /// Nobody gets this much for one torrent.
-    TooLarge,
-}
-
-impl DhtPeerWireMetaInfoRequesterError {
-    pub(crate) const fn no_memory(&self) -> Option<NoMemory> {
-        match self {
-            Self::Budget(BudgetError::NoRoom) => Some(NoMemory::Full),
-            Self::Budget(BudgetError::NeverFits) | Self::Parse(ParseInfoError::TooLarge) => {
-                Some(NoMemory::TooLarge)
-            }
-            _ => None,
-        }
-    }
 }
 
 /// Concrete IPv4 peer-wire implementation of [`DhtMetaInfoRequester`].
@@ -291,21 +260,6 @@ impl DhtPeerWireMetaInfoRequester {
     }
 }
 
-async fn connect_ipv4(peer: SocketAddrV4) -> Result<TcpStream, DhtPeerWireMetaInfoRequesterError> {
-    let socket = TcpSocket::new_v4()
-        .map_err(|source| DhtPeerWireMetaInfoRequesterError::Connect { peer, source })?;
-    socket
-        .set_nodelay(true)
-        .map_err(|source| DhtPeerWireMetaInfoRequesterError::SetNoDelay { peer, source })?;
-    socket
-        .set_zero_linger()
-        .map_err(|source| DhtPeerWireMetaInfoRequesterError::SetLinger { peer, source })?;
-    socket
-        .connect(peer.into())
-        .await
-        .map_err(|source| DhtPeerWireMetaInfoRequesterError::Connect { peer, source })
-}
-
 #[async_trait]
 impl DhtMetaInfoRequester for DhtPeerWireMetaInfoRequester {
     #[cfg(test)]
@@ -323,7 +277,11 @@ impl DhtMetaInfoRequester for DhtPeerWireMetaInfoRequester {
                 DhtPeerWireMetaInfoRequesterError::UnsupportedAddressFamily(peer),
             ));
         };
-        self.request_ipv4_with_connector(info_hash, peer, connect_ipv4(peer))
+        let connection = async {
+            let opened = Reach::Public.connect(peer.into()).await;
+            opened.map_err(|source| DhtPeerWireMetaInfoRequesterError::Connect { peer, source })
+        };
+        self.request_ipv4_with_connector(info_hash, peer, connection)
             .await
             .map_err(|error| Box::new(error) as RequestMetaInfoCollaboratorError)
     }
@@ -678,7 +636,7 @@ fn parse_integer(
         .parse()
         .map_err(|_| DhtPeerWireMetaInfoRequesterError::InvalidIntegerValue {
             field,
-            value: value.to_owned(),
+            value: ShortText::of(value),
         })
 }
 
@@ -686,8 +644,8 @@ fn bencode_error(error: bendy::decoding::Error) -> DhtPeerWireMetaInfoRequesterE
     DhtPeerWireMetaInfoRequesterError::Bencode(error)
 }
 
-fn bencode_message(message: impl Into<String>) -> DhtPeerWireMetaInfoRequesterError {
-    DhtPeerWireMetaInfoRequesterError::ProtocolBencode(message.into())
+const fn bencode_message(message: &'static str) -> DhtPeerWireMetaInfoRequesterError {
+    DhtPeerWireMetaInfoRequesterError::ProtocolBencode(message)
 }
 
 #[cfg(test)]
@@ -696,7 +654,7 @@ mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
     use std::pin::Pin;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use std::task::{Context, Poll};
 
     use sha1::{Digest, Sha1};
@@ -704,6 +662,18 @@ mod tests {
 
     use super::*;
     use crate::budget::HELD_LIMIT;
+    use crate::counted_memory::held;
+    use crate::DhtInfoHashBlocker;
+
+    /// Nothing gets as far as this.
+    struct NoBlocker;
+
+    #[async_trait]
+    impl DhtInfoHashBlocker for NoBlocker {
+        async fn block(&self, info_hash: Id20) -> Result<(), RequestMetaInfoCollaboratorError> {
+            panic!("{info_hash:?} must not be blocked");
+        }
+    }
 
     impl DhtPeerWireMetaInfoRequester {
         pub(crate) fn new(peer_id: Id20) -> Self {
@@ -806,6 +776,131 @@ mod tests {
                 error,
                 DhtPeerWireMetaInfoRequesterError::UnsupportedAddressFamily(_)
             )));
+    }
+
+    /// This machine stands for all addresses that nobody on the public network has.
+    #[tokio::test]
+    async fn no_connection_goes_to_an_address_that_is_not_public() {
+        #[expect(clippy::disallowed_types, reason = "the address stays taken")]
+        let here = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        here.set_nonblocking(true).unwrap();
+        let requester = DhtPeerWireMetaInfoRequester::new(peer_id(0x20));
+
+        let error = requester
+            .request(id(0), here.local_addr().unwrap())
+            .await
+            .expect_err("this machine must be refused");
+        assert!(error
+            .downcast_ref::<DhtPeerWireMetaInfoRequesterError>()
+            .is_some_and(|error| matches!(
+                error,
+                DhtPeerWireMetaInfoRequesterError::Connect {
+                    source: ConnectError::Refused(_),
+                    ..
+                }
+            )));
+        assert_eq!(here.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    }
+
+    /// Answers each request with the same bytes, and notes how much memory is held when it comes.
+    struct SameBytes {
+        requester: DhtPeerWireMetaInfoRequester,
+        bytes: Arc<[u8]>,
+        held: Arc<Mutex<Vec<isize>>>,
+    }
+
+    #[async_trait]
+    impl DhtMetaInfoRequester for SameBytes {
+        async fn request(
+            &self,
+            info_hash: Id20,
+            _: SocketAddr,
+        ) -> Result<DhtHeldInfo, RequestMetaInfoCollaboratorError> {
+            self.held.lock().unwrap().push(held());
+            let bytes = io::Cursor::new(Arc::clone(&self.bytes));
+            let stream = tokio::io::join(bytes, tokio::io::sink());
+            (self.requester)
+                .request_ipv4_with_connector(info_hash, test_peer(), async { Ok(stream) })
+                .await
+                .map_err(|error| Box::new(error) as RequestMetaInfoCollaboratorError)
+        }
+    }
+
+    /// Its share of the budget goes back when a request fails, so nothing of what the peer has sent may stay in the
+    /// error until the others were asked.
+    #[tokio::test]
+    async fn nothing_that_a_peer_has_sent_is_held_while_the_next_one_is_asked() {
+        const PEERS: usize = 20;
+        let long = 1_000_000;
+        let digits = "9".repeat(60_000);
+        let offer = |size: &str| {
+            let body = format!("\x14\0d1:md11:ut_metadatai1ee13:metadata_sizei{size}ee");
+            frame(body.as_bytes())
+        };
+        let with_info = |info: String| {
+            let pieces = info.as_bytes().chunks(16 * 1024).enumerate();
+            let pieces = pieces.flat_map(|(at, piece)| metadata_frame(1, at, piece));
+            let hash = Id20::from_slice(&Sha1::digest(info.as_bytes())).unwrap();
+            let offer = offer(&info.len().to_string());
+            (hash, offer.into_iter().chain(pieces).collect())
+        };
+        let cases: [(Id20, Vec<u8>, &str); 3] = {
+            let (tree, tree_bytes) = with_info(format!(
+                "d9:file treed{long}:{}d0:d6:length1:xeee12:meta versioni2ee",
+                "x".repeat(long)
+            ));
+            let (number, number_bytes) = with_info(format!("d6:lengthi{}ee", "9".repeat(long)));
+            [
+                (tree, tree_bytes, "info.file tree.xxx"),
+                (number, number_bytes, "number too large"),
+                (id(0), offer(&digits), "metadata_size has invalid integer"),
+            ]
+        };
+
+        for (info_hash, messages, expected) in cases {
+            let mut bytes = handshake_request(info_hash, peer_id(0x40)).to_vec();
+            bytes.extend(messages);
+            let seen = Arc::new(Mutex::new(Vec::with_capacity(PEERS + 1)));
+            let requester = Arc::new(SameBytes {
+                requester: DhtPeerWireMetaInfoRequester::new(peer_id(0x20)),
+                bytes: bytes.into(),
+                held: Arc::clone(&seen),
+            });
+            // The first request leaves things behind that are used again.
+            for warm in [false, true] {
+                let before = held();
+                let request = requester.request(info_hash, test_peer().into());
+                let error = request.await.unwrap_err();
+                let of_the_error = held() - before;
+                assert!(!warm || of_the_error < 1_000, "{of_the_error}: {error}");
+                assert!(error.to_string().contains(expected), "{error}");
+            }
+            seen.lock().unwrap().clear();
+
+            let (input, receiver) = crate::dht_request_meta_info_channel();
+            let (persist, _persisted) = crate::dht_persist_torrent_channel();
+            let (worker, stats) = crate::DhtRequestMetaInfoWorker::new(
+                receiver,
+                persist,
+                requester,
+                Arc::new(crate::request_meta_info::DefaultDhtMetaInfoBanningChecker),
+                Arc::new(NoBlocker),
+            );
+            let request = crate::DhtMetaInfoRequest {
+                info_hash,
+                source_node_addr: test_peer().into(),
+                peers: vec![test_peer().into(); PEERS],
+            };
+            input.send(request).await.unwrap();
+            drop(input);
+            worker.run(pending()).await;
+
+            assert_eq!(stats.snapshot().request_attempts_failed, PEERS as u64);
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), PEERS);
+            let most = seen.iter().map(|held| held - seen[0]).max().unwrap();
+            assert!(most < 1_000, "{expected}: {seen:?}");
+        }
     }
 
     #[tokio::test]

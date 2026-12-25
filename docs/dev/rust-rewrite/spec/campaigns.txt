@@ -91,6 +91,12 @@ model cleanup_owner::bug_sweeps_only_in_a_pause                           proper
 model cleanup_owner::bug_deletes_everything_first                         property Owner::every_job_is_taken
 model cleanup_owner::bug_tries_again_at_once                              invariant Owner::waits_after_an_error
 
+model test_lists::lists                                                   ok
+model test_lists::a_yes_is_possible                                       invariant Run::nobody_says_yes_to_a_second_attempt
+model test_lists::bug_nobody_compares                                     invariant Run::a_yes_means_that_every_test_ran
+model test_lists::bug_a_list_of_an_older_attempt                          invariant Run::a_yes_means_that_every_test_ran
+model test_lists::bug_a_list_that_is_not_there                            invariant Run::a_yes_means_that_every_test_ran
+
 model job_due_now::due_now                                                ok
 model job_due_now::every_user_gets_a_worker                               ok
 model job_due_now::bug_a_pull_before_the_look                             invariant State::an_answer_means_now
@@ -234,6 +240,16 @@ model dht_transactions::bug_takes_the_one_that_rests_longest             step_pr
 model dht_transactions::driven                                           ok in only 1 states
 model dht_transactions::known_limit_the_same_node_is_asked_again         invariant State::an_answer_ends_only_its_own_query
 
+model dht_addresses::dht_addresses                           ok
+model dht_addresses::bug_checks_an_address_when_it_is_named  invariant State::only_public_addresses_get_something
+model dht_addresses::bug_connects_to_anybody                 invariant State::only_public_addresses_get_something
+model dht_addresses::bug_takes_the_long_form                 invariant State::only_public_addresses_get_something
+model dht_addresses::bug_takes_no_port                       invariant State::only_public_addresses_get_something
+model dht_addresses::bug_refuses_everybody                   invariant State::who_is_public_is_asked
+model dht_addresses::bug_keeps_who_is_refused                invariant State::who_is_refused_leaves_the_table
+model dht_addresses::bug_checks_replies                      invariant State::who_asks_gets_a_reply
+model dht_addresses::driven                                  ok
+
 model dht_table::dht_table                                     ok
 model dht_table::more_hashes                                   ok
 model dht_table::more_peers                                    ok
@@ -341,6 +357,30 @@ inductive stage_ledger::any_size~IgnoresTheLimit                  refused State:
 inductive stage_ledger::any_size~KeepsItsPlace                    refused State::end preserves State::each_place_does_one_thing#2
 inductive stage_ledger::any_size~ForgetsItsWork                   refused State::end preserves State::no_work_is_lost
 inductive stage_ledger::any_size~StartsWhenClosed                 refused State::start satisfies State::nothing_starts_once_closed
+
+model stage_gate::places                     ok
+model stage_gate::places_of_three_stages     ok
+model stage_gate::bug_gives_a_place_twice    invariant Places::no_place_is_promised_twice
+model stage_gate::bug_checks_then_starts     invariant Places::the_budget_holds
+model stage_gate::bug_cuts_work              step_property Places::no_work_is_cut
+model stage_gate::bug_raises_in_a_stop       step_property Places::a_stop_changes_nothing
+model stage_tuner::decision                  ok
+model stage_tuner::a_good_split_comes        ok
+model stage_tuner::bug_no_warm_up            invariant Decision::numbers_are_fresh
+model stage_tuner::bug_short_window          invariant Decision::numbers_are_enough
+model stage_tuner::bug_no_least_time         step_property Decision::a_change_waits_its_time
+model stage_tuner::bug_forgets_a_failure     step_property Decision::a_failure_is_not_tried_again_at_once
+model stage_tuner::bug_keeps_any_split       step_property Decision::only_a_better_split_is_kept
+model stage_tuner::bug_keeps_an_equal_split  step_property Decision::only_a_better_split_is_kept
+model stage_tuner::bug_changes_in_a_stop     step_property Decision::a_stop_changes_nothing
+model stage_tuner::bug_follows_full_places   step_property Decision::a_change_needs_work_that_waits
+model stage_tuner::bug_never_changes         property Decision::a_good_split_comes
+
+inductive stage_tuner::any_size                    proved 212 obligations
+inductive stage_tuner::any_size~FollowsFullPlaces  refused Decision::propose satisfies Decision::a_change_needs_work_that_waits
+inductive stage_tuner::any_size~ForgetsAFailure    refused Decision::propose satisfies Decision::a_failure_is_not_tried_again_at_once
+inductive stage_tuner::any_size~KeepsAnEqualSplit  refused Decision::keep satisfies Decision::only_a_better_split_is_kept
+inductive stage_tuner::any_size~NoWarmUp           refused Decision::measure preserves Decision::what_it_knows_is_right#5
 
 model program_frame::program                                              ok
 model program_frame::cuts_a_client                                        ok in only 7 states
@@ -554,6 +594,17 @@ model deletion_locks::bug_rows_in_any_order                               deadlo
 model deletion_locks::bug_the_filter_before_a_torrent                     deadlock
 model deletion_locks::bug_the_filter_before_a_torrent_beside_go           deadlock
 
+model lock_order::ordered                             ok
+model lock_order::ordered_three_kinds                 ok
+model lock_order::ordered_with_claims                 ok
+model lock_order::bug_no_order_of_the_kinds           invariant State::nobody_waits_in_a_circle
+model lock_order::bug_one_kind_in_two_goes            invariant State::nobody_waits_in_a_circle
+model lock_order::bug_the_keys_are_not_sorted         invariant State::nobody_waits_in_a_circle
+model lock_order::bug_what_did_not_wait_is_forgotten  invariant State::nobody_waits_in_a_circle
+model lock_order::bug_the_claim_is_forgotten          invariant State::nobody_waits_in_a_circle
+model lock_order::driven                              ok
+model lock_order::driven_by_three                     ok
+
 model stable_filter::stable_filter                                        ok
 model stable_filter::known_limit_a_hash_that_was_added_is_forgotten       invariant State::a_hash_that_was_added_is_found
 model stable_filter::bug_a_writer_undoes_another                          invariant State::everyones_additions_are_there
@@ -736,6 +787,33 @@ chart index_follow/bug_saves_first                              invariant Waterm
 chart index_follow/bug_skips_a_spoiled_watermark                invariant WatermarkIsTrue
 chart index_follow/one_large_window                             ok
 
+chart stage_tuner/StageTuner                           ok
+chart stage_tuner/places                               ok
+chart stage_tuner/places_of_different_cost             ok
+chart stage_tuner/three_stages                         ok
+chart stage_tuner/gets_there                           ok
+chart stage_tuner/today                                ok
+chart stage_tuner/before_a_fixed_split                 liveness GetsThere
+chart stage_tuner/bug_checks_then_starts               invariant WithinTheBudget
+chart stage_tuner/bug_cuts_work                        action-property NoWorkIsCut
+chart stage_tuner/bug_raises_at_once                   action-property OnlyFreePlacesAreGiven
+chart stage_tuner/bug_no_warm_up                       invariant NumbersAreFresh
+chart stage_tuner/bug_forgets_old_work                 invariant NumbersAreFresh
+chart stage_tuner/bug_short_window                     invariant NumbersAreEnough
+chart stage_tuner/bug_no_least_time                    action-property TimeBetweenChanges
+chart stage_tuner/bug_keeps_any_split                  action-property SlowerIsTakenBack
+chart stage_tuner/bug_forgets_a_failure                action-property NotAgainAtOnce
+chart stage_tuner/bug_keeps_an_equal_split             action-property NoSwinging
+chart stage_tuner/bug_raises_in_a_stop                 action-property NothingChangesInAStop
+chart stage_tuner/bug_waits_for_the_window             invariant StopDoesNotWait
+chart stage_tuner/bug_follows_full_places              action-property OnlyForWantOfPlaces
+chart stage_tuner/bug_raises_only_when_idle            liveness GetsThere
+chart stage_tuner/bug_never_changes                    liveness GetsThere
+chart stage_tuner/reaches_a_change_that_stays          invariant NeverKeepsAChange
+chart stage_tuner/reaches_a_change_that_is_taken_back  invariant NeverTakesOneBack
+chart stage_tuner/reaches_a_wait_for_old_work          invariant NeverWaitsForOldWork
+chart stage_tuner/reaches_a_stop_in_a_change           invariant NeverStopsInAChange
+
 [drive-pg]
 
 tool spock  0.18.0
@@ -812,6 +890,13 @@ driver dht_memory_budget::bug_rust_budget_goes_on_without_room            works 
 driver dht_memory_budget::bug_rust_budget_large_ones_may_take_all         works  diverges
 driver dht_memory_budget::bug_rust_budget_one_may_take_all                works  diverges
 driver dht_memory_budget::bug_rust_budget_nobody_is_small                 works  diverges
+
+driver dht_addresses::real_dht_addresses                           works  ok in 60 runs
+driver dht_addresses::bug_real_dht_addresses_asks_anybody          works  diverges
+driver dht_addresses::bug_real_dht_addresses_connects_to_anybody   works  diverges
+driver dht_addresses::bug_real_dht_addresses_keeps_who_is_refused  works  diverges
+driver dht_addresses::bug_real_dht_addresses_refuses_everybody     works  diverges
+driver dht_addresses::bug_real_dht_addresses_answers_nobody        works  diverges before its first step
 
 driver dht_table::real_dht_table                                 works  ok in 200 runs
 driver dht_table::real_dht_table_more_hashes                     works  ok in 200 runs
@@ -965,6 +1050,11 @@ driver shared_filter::bug_takes_the_filter_first                  works  diverge
 driver shared_filter::bug_keeps_what_failed                       works  diverges
 driver shared_filter::bug_refuses_everything                      works  refused_enabled before its first step
 
+driver lock_order::transactions_in_order                   works  ok in 40 runs
+driver lock_order::three_transactions_in_order             works  ok in 40 runs
+driver lock_order::bug_real_statement_sorts_the_other_way  works  diverges
+driver lock_order::bug_real_claim_is_forgotten             works  diverges
+
 driver lost_replies::real_worker                                  works  ok in 54 runs
 driver lost_replies::real_worker_after_a_deletion                     works  ok in 54 runs
 driver lost_replies::bug_real_worker_takes_silence_for_success    works  diverges
@@ -1115,7 +1205,8 @@ test worker_pg::deletes::a_failed_deletion_is_tried_again_and_then_reported  ok
 test worker_pg::deletes::a_torrent_that_changed_since_it_was_read_is_not_deleted  ok
 test worker_pg::deletes::a_torrent_that_comes_back_never_has_a_version_from_before  ok
 test worker_pg::deletes::a_torrent_that_someone_is_writing_is_not_deleted  ok
-test worker_pg::deletes::a_deletion_needs_update_on_one_column_of_torrents_and_of_their_hints  ok
+test worker_pg::deletes::a_deletion_and_a_scrape_never_wait_for_each_other  ok
+test worker_pg::deletes::a_deletion_needs_update_on_one_column_of_each_table_that_it_locks  ok
 test worker_pg::deletes::deletions_follow_the_model_of_sole_mode  ok
 test worker_pg::deletes::a_torrent_ends_the_same_in_any_grouping_of_jobs  ok
 test worker_pg::stale::a_torrent_that_changed_since_it_was_read_is_classified_again  ok
@@ -1140,6 +1231,10 @@ test bounded_pg::a_commit_gives_out_what_it_has_written                         
 test bounded_pg::a_commit_that_fails_gives_out_the_error                              ok
 test bounded_pg::without_a_commit_nothing_is_written                                  ok
 test bounded_pg::a_commit_without_an_answer_is_unknown                                ok
+test bounded_pg::work_is_there_as_a_whole_or_not_at_all                               ok
+test bounded_pg::a_write_says_what_became_of_it                                       ok
+test bounded_pg::a_part_of_a_step_can_be_taken_back                                   ok
+test bounded_pg::a_part_can_have_parts_of_its_own                                     ok
 
 # reader_pg is bitmagnet-db's, and has nothing to do with the module `reader` above.
 test reader_pg::after_the_limit_the_query_is_gone                                     ok
@@ -1215,9 +1310,9 @@ generated crawler_histories::refuses-everything              failed 0 tests
 generated crawler_histories::knows-everything                failed 0 tests
 generated crawler_histories::one-too-many                    failed 0 tests
 generated crawler_histories::asks-on                         failed 0 tests
-generated crawler_histories::maintenance-waits               failed 0 tests
-generated crawler_histories::drops-the-crawler               failed 23 tests
-generated crawler_histories::only-a-signal-starts-the-clock  failed 0 tests
+generated crawler_histories::maintenance-waits               failed 1 tests
+generated crawler_histories::drops-the-crawler               failed 0 tests
+generated crawler_histories::only-a-signal-starts-the-clock  failed 2 tests
 generated metadata_exchange                                  passed 1000 tests
 
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::every_history_of_the_crawler_is_one_of_the_model  ok
@@ -1337,6 +1432,10 @@ generated best_title_match     passed 20000 tests
 generated classification       passed 20000 tests
 generated import_line          passed 20000 tests
 
+# Limits of the crawler.
+generated peers_of_a_reply     passed 1000 tests
+generated turns_to_ask         passed 1000 tests
+
 [lean]
 
 tool lean        4.36.0
@@ -1436,6 +1535,13 @@ proof bitmagnet_import_lines.a_line_comes_out_with_its_newline   Classical.choic
 proof bitmagnet_import_lines.no_more_is_held_than_the_limit      Classical.choice, Quot.sound, propext
 proof bitmagnet_import_lines.the_lines_are_those_of_the_text     Classical.choice, Quot.sound, propext
 proof bitmagnet_import_lines.where_a_piece_ends_does_not_matter  Classical.choice, Quot.sound, propext
+
+proof bitmagnet_lock_order.all_is_the_order           Classical.choice, Quot.sound, propext
+proof bitmagnet_lock_order.may_wait_for_answers       Classical.choice, Quot.sound, propext
+proof bitmagnet_lock_order.no_circle                  Classical.choice, Quot.sound, propext
+proof bitmagnet_lock_order.one_comes_first            Classical.choice, Quot.sound, propext
+proof bitmagnet_lock_order.somebody_can_wait          Classical.choice, Quot.sound, propext
+proof bitmagnet_lock_order.somebody_waits_for_nobody  Classical.choice, Quot.sound, propext
 
 proof bitmagnet_metadata_exchange.a_peer_that_has_the_metadata_is_heard        Classical.choice, Quot.sound, propext
 proof bitmagnet_metadata_exchange.an_offer_begins_with_nothing                 Classical.choice, Quot.sound, propext

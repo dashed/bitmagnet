@@ -852,7 +852,7 @@ fn allow_exactly(limiter: &DhtInboundRateLimiter, addr: SocketAddr, count: usize
 
 async fn wait_exactly(limiter: &DhtOutboundRateLimiter, addr: SocketAddr, count: usize) {
     for _ in 0..count {
-        limiter.wait(addr).await;
+        limiter.wait(addr).await.unwrap();
     }
 }
 
@@ -1003,7 +1003,7 @@ async fn concurrent_outbound_waiters_complete_in_reservation_order() {
         let handle = tokio::spawn(async move {
             start_rx.await.expect("start owner remains alive");
             entered_tx.send(()).expect("test awaits entry");
-            limiter.wait(ADDR_A).await;
+            limiter.wait(ADDR_A).await.unwrap();
             done_tx.send(id).expect("test retains completion receiver");
         });
         start_tx.send(()).expect("worker retains start receiver");
@@ -1048,7 +1048,7 @@ async fn dropped_and_aborted_latest_waits_restore_only_eligible_reservations() {
         let limiter = abort_limiter.clone();
         async move {
             entered_tx.send(()).expect("test awaits entry");
-            limiter.wait(ADDR_A).await;
+            limiter.wait(ADDR_A).await.unwrap();
         }
     });
     entered_rx.await.expect("task reaches the wait call");
@@ -1176,7 +1176,10 @@ async fn typed_cancellation_and_deadlines_fail_before_or_rollback_exact_reservat
     tokio::task::yield_now().await;
     assert!(!replacement.is_finished());
     tokio::time::advance(Duration::from_secs(1)).await;
-    replacement.await.expect("replacement wait does not panic");
+    replacement
+        .await
+        .expect("replacement wait does not panic")
+        .unwrap();
 
     let tied = DhtOutboundRateLimiter::new();
     wait_exactly(&tied, ADDR_A, 4).await;
@@ -1237,12 +1240,12 @@ async fn fixed_capacity_uses_access_recency_and_evicts_the_oldest_key() {
     let outbound = DhtOutboundRateLimiter::new();
     wait_exactly(&outbound, ADDR_A, 4).await;
     for index in 0..999 {
-        outbound.wait(generated_addr(index)).await;
+        outbound.wait(generated_addr(index)).await.unwrap();
     }
     let mut touch = Box::pin(outbound.wait(ADDR_A));
     assert!(poll_once(touch.as_mut()).await.is_pending());
     drop(touch);
-    outbound.wait(generated_addr(999)).await;
+    outbound.wait(generated_addr(999)).await.unwrap();
     let mut still_retained = Box::pin(outbound.wait(ADDR_A));
     assert!(poll_once(still_retained.as_mut()).await.is_pending());
     drop(still_retained);
@@ -1250,7 +1253,7 @@ async fn fixed_capacity_uses_access_recency_and_evicts_the_oldest_key() {
     let outbound_evicted = DhtOutboundRateLimiter::new();
     wait_exactly(&outbound_evicted, ADDR_A, 4).await;
     for index in 0..1_000 {
-        outbound_evicted.wait(generated_addr(index)).await;
+        outbound_evicted.wait(generated_addr(index)).await.unwrap();
     }
     let mut fresh = Box::pin(outbound_evicted.wait(ADDR_A));
     assert!(poll_once(fresh.as_mut()).await.is_ready());
@@ -1277,7 +1280,7 @@ async fn fixed_ttl_keeps_the_deadline_entry_and_resets_strictly_after_twenty_sec
     tokio::time::advance(Duration::from_secs(19)).await;
     wait_exactly(&outbound, ADDR_B, 4).await;
     tokio::time::advance(Duration::from_secs(1)).await;
-    outbound.wait(ADDR_B).await;
+    outbound.wait(ADDR_B).await.unwrap();
     let mut at_deadline = Box::pin(outbound.wait(ADDR_B));
     assert!(poll_once(at_deadline.as_mut()).await.is_pending());
     drop(at_deadline);

@@ -34,7 +34,7 @@ const FIXTURE_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../testdata/parity/dht/dht_crawler_request_meta_info.jsonl"
 ));
-const FIXTURE_SHA256: &str = "038d90165af3ab0bd7a5867e804858f3170597d8b06c39a752a5f9b39efd3a22";
+const FIXTURE_SHA256: &str = "c67245fec06bf02811e892808e271c398ef866cf462d54ace796f61962e94a26";
 
 const HYBRID_TORRENT: &[u8] = include_bytes!(
     "../../../../internal/protocol/metainfo/testdata/bittorrent-v2-hybrid-test.torrent"
@@ -203,7 +203,7 @@ const NORMALIZED_AST: [(&str, &str); 20] = [
     ),
     (
         "requestmeta.doRequestMetaInfo",
-        "2363d3395823c4d03a469a6a9e99c2ed1240a328b5a392f443b9ca5453de565e",
+        "82dbf87bd2d86b303c608c59c481f16d47de1c047ad9312665bdae462a36cfcd",
     ),
     (
         "requestmeta.runRequestMetaInfo",
@@ -250,7 +250,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 16] = [
     (
         "internal/dhtcrawler/request_meta_info.go",
         include_bytes!("../../../../internal/dhtcrawler/request_meta_info.go"),
-        "dce842b3bdf2cea7fbd4d41a661886d01a955a4eb282bc9c8e6b9c56bf91e63d",
+        "ed705652500d7133e9dd7934d479d21851017e39cad0bc2b5c71ae86e2529409",
     ),
     (
         "internal/protocol/id.go",
@@ -285,7 +285,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 16] = [
     (
         "internal/protocol/metainfo/metainforequester/requester.go",
         include_bytes!("../../../../internal/protocol/metainfo/metainforequester/requester.go"),
-        "d86e2b95c7438f41569d655852908a50464ba672bda205835824e3fe863246d9",
+        "27f0d3585f9aa0b8718e0c9ff0ac9d818049d6916fdb68ff9593db18f880852f",
     ),
     (
         "internal/protocol/metainfo/parse.go",
@@ -1321,7 +1321,7 @@ async fn ordered_duplicate_hybrid_success_replays_through_actual_worker() {
 #[derive(Default)]
 struct AttemptObserver {
     started: usize,
-    failed: usize,
+    errors: Vec<RequestMetaInfoCollaboratorError>,
     succeeded: usize,
 }
 
@@ -1330,8 +1330,8 @@ impl RequestMetaInfoAttemptObserver for AttemptObserver {
         self.started += 1;
     }
 
-    fn request_failed(&mut self, _: &RequestMetaInfoCollaboratorError) {
-        self.failed += 1;
+    fn request_failed(&mut self, error: RequestMetaInfoCollaboratorError) {
+        self.errors.push(error);
     }
 
     fn request_succeeded(&mut self) {
@@ -1362,18 +1362,20 @@ async fn all_failures_replay_ordered_display_cause_identity_and_worker_drop() {
         Box::pin(ready(Err(fixture_error(index, message))))
     });
     let mut observer = AttemptObserver::default();
-    let failures = request_first_meta_info(
+    let found = request_first_meta_info(
         helper_requester.as_ref(),
         request.info_hash,
         &request.peers,
         &mut observer,
     )
-    .await
-    .unwrap_err();
-    assert_eq!(failures.to_string(), row.expected.do_error);
+    .await;
+    assert!(found.is_none());
+    // Go joins the errors, and nobody reads them.
+    let texts: Vec<_> = observer.errors.iter().map(ToString::to_string).collect();
+    assert_eq!(texts.join("\n"), row.expected.do_error);
     assert_eq!(
-        failures
-            .errors()
+        observer
+            .errors
             .iter()
             .enumerate()
             .map(|(index, error)| {
@@ -1384,10 +1386,7 @@ async fn all_failures_replay_ordered_display_cause_identity_and_worker_drop() {
             .collect::<Vec<_>>(),
         row.expected.do_error_identities.clone().unwrap()
     );
-    assert_eq!(
-        (observer.started, observer.failed, observer.succeeded),
-        (3, 3, 0)
-    );
+    assert_eq!((observer.started, observer.succeeded), (3, 0));
     let actual_calls = lock(&calls)
         .iter()
         .map(|(hash, peer)| RequesterCall {
