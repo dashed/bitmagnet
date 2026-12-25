@@ -793,12 +793,12 @@ trace sole_settlement/commits-lost-reply::commits                            mat
 trace sole_settlement/commits-stop-at-commit::commits                        matches all 13 lines
 trace sole_settlement/commits-stop-at-insert::commits                        matches all 15 lines
 trace sole_settlement/commits-stop-in-time::commits                          matches all 13 lines
-trace sole_settlement/commits-deletes-alone::commits                         matches all 4 lines
-trace sole_settlement/commits-deletes-beside-good::commits                   matches all 4 lines
+trace sole_settlement/commits-deletes-alone::commits                         matches all 5 lines
+trace sole_settlement/commits-deletes-beside-good::commits                   matches all 5 lines
 trace sole_settlement/commits-missing-parent::commits                        diverges at line 3
 trace sole_settlement/commits-missing-child::commits                         diverges at line 3
 trace sole_settlement/commits-wrong-association::commits                     diverges at line 10
-trace sole_settlement/commits-skips-a-delete-alone::commits                  diverges at line 4
+trace sole_settlement/commits-skips-a-delete-alone::commits                  diverges at line 3
 trace sole_settlement/commits-skips-a-delete-beside-good::commits            diverges at line 3
 
 # The fixed jobs of job_parity, commit by commit. The models of the last two are of the other mode.
@@ -929,6 +929,8 @@ test httpserver.test::TestNoLineOfALongImportIsLost                             
 test httpserver.test::TestAnImportThatIsCutOffIsNotComplete                           ok
 
 [test-long]
+
+generated shared_bloom_pages  passed 100 tests
 
 # The broken crawlers have to be found: the number of histories before that is always the same.
 generated crawler_histories                                  passed 1000 tests
