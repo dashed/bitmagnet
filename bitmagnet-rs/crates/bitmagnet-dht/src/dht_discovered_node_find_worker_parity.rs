@@ -17,7 +17,7 @@ const FIXTURE_TEXT: &str =
     include_str!("../../../../testdata/parity/dht/dht_crawler_find_node_worker.jsonl");
 const FIXTURE_BYTES: &[u8] =
     include_bytes!("../../../../testdata/parity/dht/dht_crawler_find_node_worker.jsonl");
-const FIXTURE_SHA256: &str = "bd643d50808cfa588d2dbc3554f5dd8995c61fffc41f4b8eb05e177b4c53b168";
+const FIXTURE_SHA256: &str = "3e65ae81958595b7eaf780c7ac1efe10824994fe43ce76ae04eab3cd63c7f847";
 const FIXTURE_IDS: [&str; 8] = [
     "production_factory_producer_and_source_contract",
     "find_error_drops_advertised_id",
@@ -113,7 +113,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 13] = [
     (
         "internal/protocol/dht/ktable/node.go",
         include_bytes!("../../../../internal/protocol/dht/ktable/node.go"),
-        "93ed9a76a7cd0f50ee3ad255c6e77a8d19e5fe17081edc6238c5efab4983b3c3",
+        "2d70d938c88d4338c89fa01dd63e4b64be52e49feca3c395d66e947bc85dae81",
     ),
     (
         "internal/protocol/dht/ktable/query.go",

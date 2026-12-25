@@ -78,7 +78,7 @@ pub use options::{FacetRequest, SearchBuildConfig, SearchOptions, TorrentContent
 pub use order::{OrderDirection, TorrentContentOrder, TorrentContentOrderField};
 pub use params::TorznabSearchParams;
 pub use query::{
-    build_query, check_time_frame, file_type_extensions, Bind, HydrateOptions, Result, SearchQuery,
+    build_query, check_time_frame, file_type_extensions, HydrateOptions, Result, SearchQuery,
     SearchQueryError,
 };
 pub use result::{
