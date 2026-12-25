@@ -34,7 +34,7 @@ async fn a_stop_waits_for_a_feed_that_is_under_way() {
     let waits = "SELECT EXISTS (SELECT FROM pg_locks \
                  WHERE NOT granted AND relation = 'torrent_contents'::regclass)";
     let is_asked = async {
-        while !sqlx::query_scalar(waits)
+        while !sqlx::query_scalar::<_, bool>(waits)
             .fetch_one(&mut owner)
             .await
             .unwrap()
