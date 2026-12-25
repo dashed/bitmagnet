@@ -1032,14 +1032,23 @@ test go_parity::what_was_found_before_is_equal  ok
 
 [live-go-parity]
 
-generated video_content        passed 20000 tests
-generated search_tokens        passed 20000 tests
-generated search_query         passed 20000 tests
-generated title_normalization  passed 20000 tests
-generated file_extension       passed 20000 tests
-generated title_distance       passed 20000 tests
-generated best_title_match     passed 20000 tests
-generated classification       passed 20000 tests
+generated video_content        passed 20000 tests, seed 20261223
+    reached codec; episodes; languages; matched; release group; year
+generated search_tokens        passed 20000 tests, seed 20261223
+    reached an answer that is not empty
+generated search_query         passed 20000 tests, seed 20261223
+    reached an answer that is not empty
+generated title_normalization  passed 20000 tests, seed 20261223
+    reached an answer that is not empty
+generated file_extension       passed 20000 tests, seed 20261223
+    reached an answer that is not empty
+generated title_distance       passed 20000 tests, seed 20261223
+    reached no distance; some distance
+generated best_title_match     passed 20000 tests, seed 20261223
+    reached matched
+generated classification       passed 20000 tests, seed 20261223
+    reached classified; date; deleted; no type; type audiobook; type comic; type ebook
+    reached type movie; type music; type software; type tv_show; type xxx
 
 [lean]
 

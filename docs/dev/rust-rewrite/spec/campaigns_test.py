@@ -221,7 +221,7 @@ CASES = [
     ("Ephyra did not get to a label", "ephyra", '"a flush, and a stop":3,', "", 1,
      "WRONG END   generated worker_loop: its line has `reached a flush, and a stop`, and the run has not"),
     ("Ephyra got to nothing", "ephyra", '"labels":{"a flush, and a stop":3,"a job settles":58,"the list is full":9}',
-     '"labels":{}', 1, "its line has `reached the list is full`, and the run has not"),
+     '"labels":{}', 1, "its line has `reached a flush, and a stop; a job settles; the list is full`, and the run has not"),
     ("Ephyra got to something new", "ephyra", '"the list is full":9', '"the list is full":9,"a retry":1', 1,
      "WRONG END   generated worker_loop: the run has `reached a retry`, and its line has not"),
     ("a label does not fit into the list", "ephyra", '"the list is full":9', '"the list; is full":9', 2,
@@ -230,7 +230,8 @@ CASES = [
      "NO VERDICT  generated worker_loop: error TimedOut after 53 tests"),
     ("Ephyra found a failure", "ephyra", EPHYRA, ephyra_failed("it hangs\n[3, 4]; # and so on"), 1,
      "WRONG END   generated worker_loop: `failed 7 tests, seed 20261223`, not `passed 60 tests, seed 20261223`; "
-     "its line has `reached a flush, and a stop`, and the run has not; "),
+     "its line has `reached a flush, and a stop; a job settles; the list is full`, and the run has not; "
+     "the run has `because it hangs`, and its line has not"),
     ("Ephyra found a failure without a message", "ephyra", EPHYRA, ephyra_failed(None), 1,
      "WRONG END   generated worker_loop: `failed 7 tests, seed 20261223`, not `passed 60 tests"),
     ("Ephyra found a failure with an odd reason", "ephyra", EPHYRA, ephyra_failed("it; hangs\n"), 2,

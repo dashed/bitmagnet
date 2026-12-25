@@ -360,7 +360,7 @@ fn the_runs_that_a_weaker_rule_misses() {
         match beside.follow(&case) {
             Ok(went) if went.steps[case.steps.len() - 1].1 == last && went.answers == expected => {}
             Ok(went) => wrong.push(format!("{words}: not {last}, {answer}, but {went:?}")),
-            Err(error) => wrong.push(format!("{words}: {error}")),
+            Err(refusal) => wrong.push(format!("{words}: {}", refusal.shown())),
         }
     }
     beside.end();

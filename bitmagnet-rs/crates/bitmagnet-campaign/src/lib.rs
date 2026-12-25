@@ -87,6 +87,11 @@ impl Refusal {
         &self.reason
     }
 
+    /// The rest, for a test of one fixed case. The lists in `spec/planted` name parts of it.
+    pub fn shown(&self) -> &str {
+        &self.shown
+    }
+
     /// Everything that is wrong with one run, if anything is. The first gives the reason, so whoever
     /// looks at a run has to look in the same order each time.
     pub fn of(wrong: impl IntoIterator<Item = Self>) -> Result<(), Self> {
@@ -141,6 +146,34 @@ impl Display for Refusal {
 pub fn run<G>(
     config: &Config,
     inputs: G,
+    judge: impl FnMut(G::Value) -> Result<Seen, Refusal>,
+) -> Report
+where
+    G: Gen,
+    G::Value: Clone + Debug,
+{
+    search(config, inputs, None, judge)
+}
+
+/// The same for a program that is broken on purpose: looks for the first run that is refused for this
+/// reason. One bug can have several, depending on the case, and those that come up before count as passed.
+pub fn run_for<G>(
+    reason: &str,
+    config: &Config,
+    inputs: G,
+    judge: impl FnMut(G::Value) -> Result<Seen, Refusal>,
+) -> Report
+where
+    G: Gen,
+    G::Value: Clone + Debug,
+{
+    search(config, inputs, Some(reason.to_owned()), judge)
+}
+
+fn search<G>(
+    config: &Config,
+    inputs: G,
+    mut wanted: Option<String>,
     mut judge: impl FnMut(G::Value) -> Result<Seen, Refusal>,
 ) -> Report
 where
@@ -151,7 +184,6 @@ where
         config.failures, 1,
         "after the first failure all runs shrink it"
     );
-    let mut first: Option<String> = None;
     check(config, inputs, |input| match judge(input) {
         Ok(seen) => {
             for (what, times) in &seen.0 {
@@ -160,7 +192,7 @@ where
             TestResult::Pass
         }
         Err(refusal) => {
-            if *first.get_or_insert_with(|| refusal.reason.clone()) == refusal.reason {
+            if *wanted.get_or_insert_with(|| refusal.reason.clone()) == refusal.reason {
                 TestResult::fail(refusal.to_string())
             } else {
                 TestResult::Pass
@@ -260,6 +292,20 @@ mod tests {
             turned > 10,
             "{turned} rare failures turned into the common one"
         );
+    }
+
+    #[test]
+    fn a_control_looks_for_its_own_reason() {
+        let config = seeds().next().expect("a seed that fails with the rare bug");
+        let look_for = |reason| run_for(reason, &config, numbers(), |numbers| two_bugs(&numbers));
+        assert_eq!(message(&look_for(RARE)), format!("{RARE}\n[201]"));
+        let common = look_for(COMMON);
+        assert_eq!(message(&common), format!("{COMMON}\n[0]"));
+        assert!(
+            common.tests > 0,
+            "the first case has the other bug: {common}"
+        );
+        assert_eq!(look_for("nothing gives this").status, Status::Passed);
     }
 
     #[test]

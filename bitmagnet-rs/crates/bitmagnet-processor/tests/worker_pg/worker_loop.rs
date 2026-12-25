@@ -777,8 +777,8 @@ fn the_hard_cases_follow_the_model() {
             reached(&run, &actions(&run)),
             "not reached: {name}: {run:#?}"
         );
-        if let Err(why) = conforms(&schedule, &run) {
-            panic!("{name}: {why}");
+        if let Err(refusal) = conforms(&schedule, &run) {
+            panic!("{name}: {}", refusal.shown());
         }
     }
 }
