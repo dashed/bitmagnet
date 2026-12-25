@@ -22,7 +22,7 @@ Go's behaviour is no specification of a guarantee. Only the parsers and the clas
 | DHT messages | [Every packet from the network becomes a message that keeps the rules, or an error](#dht-decoder) | none | L5 | P0 |
 | DHT messages | [Addresses, nodes and IDs are read from and written to exactly the bytes that BEP 5 and BEP 32 name](#compact-values) | L5 | L5 | P0 |
 | DHT messages | [No packet ends the loop that takes every datagram, and a reply that cannot be sent costs no other peer its answer. A socket that is gone ends the loop](#dht-loop) | L1, L2, L3 | L5 | P1 |
-| DHT messages | [The routing tree is exactly the set of IDs that were admitted and not dropped, and its counts are true](#dht-routing-tree) | L1, L5 | L5 | P0 |
+| DHT messages | [The routing tree is exactly the set of IDs that were admitted and not dropped, each with its own value, and its counts are true](#dht-routing-tree) | L1, L5 | L5 | P0 |
 | DHT messages | [The node table, the hash table and the map by address agree with each other after every change](#dht-table) | none | L5 | P1 |
 | DHT messages | [Each query ends exactly once: with the answer of the node that was asked, with its error, or with the timeout](#dht-transactions) | L1, L2, L3 | L5 | P1 |
 | DHT crawler | [Each hash gets through the stages, or leaves for a reason that is counted](#crawler-stages) | L1, L2, L3 | L5 | P0 |
@@ -117,7 +117,7 @@ No packet ends the loop that takes every datagram, and a reply that cannot be se
 
 ### dht-routing-tree
 
-The routing tree is exactly the set of IDs that were admitted and not dropped, and its counts are true.
+The routing tree is exactly the set of IDs that were admitted and not dropped, each with its own value, and its counts are true.
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-routing-tree/src/lib.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`
@@ -126,7 +126,7 @@ The routing tree is exactly the set of IDs that were admitted and not dropped, a
 - **Now:** L1, L5. Theorems about the translated code, for every history, see [`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md). They rest on Charon and Aeneas for the translation, which nothing proves.
 - **Specification:** `bitmagnet-proofs/RoutingTree/Spec.lean`
 - **Evidence:** `proof bitmagnet_routing_tree.*`
-- **Controls:** 13 bugs planted in the Rust code, one at a time. Each stops a proof, see [`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md#planted-bugs)
+- **Controls:** 13 bugs planted in the Rust code, one at a time. Each stopped a proof, see [`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md#planted-bugs). That was before the tree kept values, and has not run again since.
 - **Bounds:** At most `usize::MAX` calls after `new`.
 - **Missing:** Nothing for level 5. Outside of the proof: `bitmagnet-dht` converts its own type for an ID, which only tests cover, and the lock and the network around the table.
 - **Architecture:** Done: a crate of its own without dependencies. `bitmagnet-dht` only converts its type for an ID.
@@ -142,10 +142,10 @@ The node table, the hash table and the map by address agree with each other afte
 - **Programs:** `bitmagnet-dht-crawler-app`
 - **Choke points:** `KTableCore::new\(` only in `bitmagnet-dht/src/ktable.rs`
 - **Ways around it:** none known
-- **Now:** none. Fixed cases, and recorded answers of Go.
+- **Now:** none. Fixed cases, and recorded answers of Go. Each tree keeps what belongs to its IDs, so there is no map beside it that could miss a node or a hash.
 - **Evidence:** none that gives a level
 - **Controls:** none yet
-- **Missing:** A model of the three together.
+- **Missing:** A model of the two tables and the map by address together.
 - **Architecture:** None yet. All three are private to one type already.
 - **Way to L5:** Spock drives the real `KTableCore`. The model takes the theorems about the tree as its rules. Then `spock prove` for every size.
 - **Done when:** The driver runs in CI, a table that refuses everything is refused, and so are planted bugs in each of the three maps.

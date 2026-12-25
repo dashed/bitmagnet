@@ -1188,6 +1188,7 @@ proof bitmagnet_batch_plan.page_is_taken_iff                         Classical.c
 proof bitmagnet_batch_plan.the_first_different_byte_decides          Classical.choice, Quot.sound, propext
 
 proof bitmagnet_routing_tree.admission_rule               Classical.choice, Quot.sound, propext
+proof bitmagnet_routing_tree.all_is_every_member          Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.at_most_160_levels           Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.branch_counts_are_true       Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.bucket_counts_are_true       Classical.choice, Quot.sound, propext
@@ -1198,6 +1199,8 @@ proof bitmagnet_routing_tree.count_is_true                Classical.choice, Quot
 proof bitmagnet_routing_tree.drop_removes_exactly         Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.each_id_has_its_bytes        Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.every_history                Classical.choice, Quot.sound, propext
+proof bitmagnet_routing_tree.get_is_the_value             Classical.choice, Quot.sound, propext
+proof bitmagnet_routing_tree.get_mut_changes_one_value    Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.gets_in_while_there_is_room  Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.origin_never_gets_in         Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.put_adds_or_changes_nothing  Classical.choice, Quot.sound, propext
