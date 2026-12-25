@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Finds the places that hand a pool of connections to sqlx themselves, and lets their number only go down.
+"""Finds the calls to PostgreSQL that can wait for ever, and lets their number only go down.
 
     pool_calls.py         fails if there is one that isn't in pool_calls.txt
     pool_calls.py write   takes those off pool_calls.txt that are gone
@@ -7,16 +7,16 @@
 
 sqlx waits for an answer as long as it takes. If PostgreSQL falls silent, that is for ever, and a `statement_timeout`
 doesn't help, because the silent server is the one that keeps it. So a program asks through `Reader` or
-`BoundedTransaction` of bitmagnet-db, which wait until a given time. pool_calls.txt has the places from before this
-check, and nobody adds one.
+`BoundedTransaction` of bitmagnet-db, which wait until a given time. It neither hands a pool of connections to sqlx
+itself, nor opens a connection without a pool. pool_calls.txt has the places from before this check, and nobody adds one.
 
 The compiler says what each call gets: cargo builds the libraries and the programs with `--emit=mir`, and there
 `fetch_one::<&Pool<Postgres>>` stands for a pool under any name, also behind a field, an alias or a function that takes
-any executor. The example `pool_calls` of bitmagnet-db has one of each kind, and the check wants to find exactly those,
-because the compiler may write this in another way one day.
+any executor. The compiler doesn't promise to write it like that for ever. So bitmagnet-db has an example with one call
+of each kind, `pool_calls`, and in every run the check has to recognise exactly those.
 
-It doesn't see code behind a feature that is off, connections that a program opens without a pool, and what somebody
-does with a connection from `PoolConnection::detach`. Tests may ask as they like.
+It doesn't see what somebody does with a connection from `PoolConnection::detach`, but it sees where that one comes
+from. Tests may ask as they like.
 """
 
 import json
@@ -38,11 +38,25 @@ LIMITED = ("bitmagnet-db", "bounded::")
 POOL = r"(?:\w+::)*Pool<(?:\w+::)*Postgres>"
 # What a pool can do without asking PostgreSQL. A program that ends closes it, and has a limit for that.
 HARMLESS = {"clone", "close", "close_event", "connect_options", "is_closed", "num_idle", "options", "size"}
+# What opens a connection without a pool. A pool has a limit for that, `acquire_timeout`.
+ALONE = re.compile(r"<?\b(Pg(?:Connection|ConnectOptions|Listener))(?: as [^(]*?>)?::(connect\w*)")
 OWN = re.compile(r"\bPool::<(?:\w+::)*Postgres>::(\w+)")
 AS_TRAIT = re.compile(rf"<&(?:'\w+ )?{POOL} as (?:\w+::)*(?:Executor|Acquire)\b.*?>::(\w+)")
 A_POOL = re.compile(rf"&(?:'\w+ )?{POOL}")
 # These take any type, and don't know what a pool is.
 ANY_TYPE = {"std", "core", "alloc", "Option", "Result", "Arc", "Box", "Vec", "Pin"}
+
+
+# Cargo builds without these. Their code asks DuckDB, and never PostgreSQL.
+FEATURES = {"bitmagnet-filesearch/duckdb-engine", "bitmagnet-parquet/duckdb-sort"}
+
+
+def unseen_features():
+    """Features that this check doesn't know, so it can't say whether it misses their code."""
+    done = subprocess.run(["cargo", "metadata", "--locked", "--no-deps", "--format-version=1"],
+                          cwd=ROOT, capture_output=True, text=True, check=True)
+    return {f"{package['name']}/{feature}" for package in json.loads(done.stdout)["packages"]
+            for feature in package["features"] if feature != "default"} - FEATURES
 
 
 def compiled():
@@ -108,6 +122,8 @@ def calls(text):
             pass
         yield from ((inside, name) for name in OWN.findall(line)
                     if name not in HARMLESS and not name.startswith("connect"))
+        # On the right of `=` is the call, and on its left what comes back.
+        yield from ((inside, "::".join(alone)) for alone in ALONE.findall(line.partition(" = ")[2]))
         yield from ((inside, name) for name in [*AS_TRAIT.findall(line), *given_a_pool(line)])
 
 
@@ -117,21 +133,21 @@ def ask():
     for package, target, kind, text in compiled():
         for inside, called in calls(text):
             if kind == "example":
-                example[inside] += 1
+                example[f"{inside} {called}"] += 1
             elif not (package == LIMITED[0] and inside.startswith(LIMITED[1])):
                 found[package][f"{target}::{inside} {called}" if kind == "bin" else f"{inside} {called}"] += 1
     return found, example
 
 
-def blind(example):
+def misread(example):
     """What the check doesn't see in the example, or sees there and shouldn't."""
     text = (ROOT / "crates/bitmagnet-db/examples" / f"{EXAMPLE}.rs").read_text()
-    functions = set(re.findall(r"\bfn (\w+)", text))
-    wanted = {name for name in functions if name.startswith("past_")}
-    if not wanted or not functions - wanted:
-        yield "the example has nothing to find"
-    for name in sorted(wanted ^ set(example)):
-        yield f"{'misses' if name in wanted else 'has'} {name} of the example"
+    wanted = {f"{function} {called}" for finds, function in re.findall(r"// finds: (.*)\n.*\bfn (\w+)", text)
+              for called in finds.split(", ")}
+    if not wanted:
+        yield "it has nothing to find"
+    for call in sorted(wanted ^ set(example)):
+        yield f"{'misses' if call in wanted else 'also finds'} {call}"
 
 
 def compare(known, found):
@@ -151,9 +167,17 @@ def main():
     command = sys.argv[1] if len(sys.argv) > 1 else "check"
     if command not in ("check", "write", "show") or len(sys.argv) > 2:
         sys.exit(__doc__)
+    if features := unseen_features():
+        sys.exit(f"New features: {', '.join(sorted(features))}. If their code asks PostgreSQL, this check has to build it "
+                 "with them. Otherwise add them to FEATURES.")
     found, example = ask()
-    if wrong := list(blind(example)):
-        sys.exit("\n".join(wrong))
+    if wrong := list(misread(example)):
+        rust = subprocess.run(["rustc", "--version"], cwd=ROOT, capture_output=True, text=True, check=False).stdout
+        sys.exit("This check no longer recognises the calls in its own example, so it says nothing about the code.\n"
+                 f"  {EXAMPLE}.rs: {', '.join(wrong)}\n"
+                 f"If the example is as it was, look for no mistake there: {rust.strip()} writes a call in another way "
+                 "than the one before. See what it writes with `cargo rustc -p bitmagnet-db --example pool_calls -- "
+                 "--emit=mir`, and change the patterns in pool_calls.py.")
     if command == "show":
         for crate, names in sorted(found.items()):
             print("\n".join(f"{crate} {name}" for name in sorted(names.elements())))
@@ -161,8 +185,8 @@ def main():
     known = old_list.read(LIST)
     new, kept = compare(known, found)
     if new:
-        print("New calls that hand a pool to sqlx. If PostgreSQL falls silent, they wait for ever. Use `Reader` or "
-              "`BoundedTransaction` of bitmagnet-db.")
+        print("New calls that hand a pool to sqlx, or open a connection without one. If PostgreSQL falls silent, they wait "
+              "for ever. Use `Reader` or `BoundedTransaction` of bitmagnet-db.")
         sys.exit("\n".join(f"  {crate} {name}" for crate in sorted(new) for name in sorted(new[crate].elements())))
     left = sum(names.total() for names in kept.values())
     if command == "write":

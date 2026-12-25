@@ -1,5 +1,5 @@
-# Calls that hand a pool of connections to sqlx, from before pool_calls.py. If PostgreSQL falls silent, they wait for
-# ever, see https://github.com/dashed/bitmagnet/issues/304. A line has the crate, the function and what it calls.
-# `pool_calls.py write` takes a line off once its call is gone.
+# Calls to PostgreSQL from before pool_calls.py, that hand a pool of connections to sqlx or open a connection without
+# one. If PostgreSQL falls silent, they wait for ever, see https://github.com/dashed/bitmagnet/issues/304. A line has
+# the crate, the function and what it calls. `pool_calls.py write` takes a line off once its call is gone.
 
 bitmagnet-graphql *  # goes away with https://github.com/dashed/bitmagnet/issues/44
