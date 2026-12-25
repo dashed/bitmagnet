@@ -202,6 +202,12 @@ jobs:
           cargo test --release -p bitmagnet-classifier --lib -- --ignored
       - name: Classify 119,991 real names as Go did
         run: cargo test --release -p bitmagnet-diff --test classifier_replay -- --ignored --nocapture
+      - name: Run generated histories of the crawler, and check each against its Spock model
+        run: cargo test --release -p bitmagnet-dht-crawler --lib histories -- --include-ignored --nocapture
+      - name: Compare what ran with campaigns.txt
+        if: ${{ !cancelled() }}
+        working-directory: ${{ github.workspace }}
+        run: docs/dev/rust-rewrite/spec/campaigns.py verdict
       - name: Keep the record for every-test-ran
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -1044,20 +1050,6 @@ jobs:
           go test -tags integration -count=1 ./internal/queue ./internal/queue/server \
             ./internal/processor/batch/queue ./internal/dhtcrawler
           docs/dev/rust-rewrite/spec/campaigns.py drivers
-      # Needs no database, and the drivers have built its binary already.
-      - name: Run generated histories of the crawler, and check each against its Spock model
-        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
-        run: |
-          cargo test -p bitmagnet-dht-crawler --lib -- --nocapture \
-            --exact pipeline_supervisor::crawler_stages_drive::histories::every_history_of_the_crawler_is_one_of_the_model
-      # The job `test` runs this too, but shows nothing of a test that passes. Not recorded, as
-      # each broken crawler would be a campaign of its own.
-      - name: Show the shortest history that finds each broken crawler
-        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
-        run: |
-          env -u CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER \
-            cargo test -p bitmagnet-dht-crawler --lib -- --nocapture \
-            --exact pipeline_supervisor::crawler_stages_drive::histories::histories_find_each_broken_crawler
       - name: Compare what ran with campaigns.txt
         if: ${{ !cancelled() }}
         working-directory: ${{ github.workspace }}
