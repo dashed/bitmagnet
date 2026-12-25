@@ -27,10 +27,17 @@ real servers. Its job in CI keeps the new `answers.json` as `answers-of-today`, 
 
 ## Which API the app uses
 
-The page says it, in `<meta name="bitmagnet-api" content="graphql" />` in [`index.html`](index.html). Go
-delivers the page as it was built. **A server with the JSON API has to replace `graphql` with `json`
-there.** The app reads the tag once, when it starts. Without the tag, or with another value, it uses
-GraphQL. So does a production build that is told `json` while something is still missing in `json.ts`.
+The page says it, in `<meta name="bitmagnet-api" content="graphql" />` in [`index.html`](index.html). The app
+reads the tag once, when it starts. Without the tag, or with another value, it uses GraphQL. So does a
+production build that is told `json` while something is still missing in `json.ts`.
+
+- **A server with only the JSON API** has to replace `graphql` with `json`.
+- **Go** can name single operations, for the time when the JSON API runs beside it under the same host. With
+  `WEBUI_JSON_OPERATIONS=version,searchTorrents`, or `webui.json_operations` in its configuration, the
+  content is `graphql json=version,searchTorrents`. The names are those in [`types.ts`](src/api/types.ts).
+  Go doesn't start with a list that has an empty name, a name twice, or anything but letters in one. Without
+  the setting, the page stays as it was built. **The app doesn't read this list yet** and goes on asking
+  everything over GraphQL.
 
 The page must not come from a cache after the server has changed. So for every path that gives
 `index.html`, the server has to send `Cache-Control: no-cache`. If it sends an `ETag`, that has to cover the
