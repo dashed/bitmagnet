@@ -12,9 +12,7 @@ variable {n : Nat}
 /-- `needs` is the least number of places that is enough. All else here rests on that. -/
 theorem Stages.needs_le_iff (c : Stages n) {saved ticks : Nat} (pos : 0 < ticks) {i : Fin n} {places : Nat} :
     c.needs saved ticks i ≤ places ↔ 1 ≤ places ∧ saved * c.held i ≤ places * ticks := by
-  unfold Stages.needs
-  rw [Nat.max_le, Nat.div_le_iff_le_mul_add_pred pos, Nat.mul_comm ticks places]
-  omega
+  rw [Stages.needs, Nat.max_le, ceilDiv_le_iff_le_mul pos, Nat.mul_comm ticks places]
 
 theorem Stages.one_le_needs (c : Stages n) (saved ticks : Nat) (i : Fin n) : 1 ≤ c.needs saved ticks i :=
   Nat.le_max_left _ _

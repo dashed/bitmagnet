@@ -1,6 +1,7 @@
 module
 public import Mathlib.Algebra.BigOperators.Ring.Finset
 public import Mathlib.Algebra.Order.BigOperators.Group.Finset
+public import Mathlib.Algebra.Order.Floor.Div
 public import Mathlib.Data.Fintype.BigOperators
 /-!
 # Stages with a fixed number of places
@@ -80,6 +81,6 @@ def IsAsTight (held places : Fin n → Nat) (i j : Fin n) : Prop := places i * h
 
 /-- As few places as the rate `saved / ticks` needs: `saved * held i / ticks`, rounded up, and at least one. -/
 def Stages.needs (c : Stages n) (saved ticks : Nat) (i : Fin n) : Nat :=
-  max 1 ((saved * c.held i + (ticks - 1)) / ticks)
+  max 1 (saved * c.held i ⌈/⌉ ticks)
 
 end StagePlaces
