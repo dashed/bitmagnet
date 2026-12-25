@@ -21,8 +21,7 @@ set_option maxRecDepth 2048
 namespace bitmagnet_save_tries
 
 /-- [bitmagnet_save_tries::TRIES]
-    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 55:0-55:25
-    Visibility: public -/
+    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 55:0-55:21 -/
 @[global_simps, irreducible] def TRIES : Std.U32 := 3#u32
 
 /-- [bitmagnet_save_tries::Answer]
@@ -155,8 +154,7 @@ def maybe_saved.MaybeSaved.get
   ok self
 
 /-- [bitmagnet_save_tries::{bitmagnet_save_tries::Trying}::maybe_saved]:
-    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 167:4-169:5
-    Visibility: public -/
+    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 167:4-169:5 -/
 def Trying.maybe_saved (self : Trying) : Result Bool := do
   maybe_saved.MaybeSaved.get self.current.maybe_saved
 
@@ -278,14 +276,8 @@ def Trying.answered (self : Trying) (answer : Answer) : Result Step := do
     Trying.answered_for_sure
       { self with current := { self.current with maybe_saved := ms } } answer
 
-/-- [bitmagnet_save_tries::{bitmagnet_save_tries::Asking}::maybe_saved]:
-    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 264:4-266:5
-    Visibility: public -/
-def Asking.maybe_saved (self : Asking) : Result Bool := do
-  Trying.maybe_saved self.trying
-
 /-- [bitmagnet_save_tries::{bitmagnet_save_tries::Asking}::answered]:
-    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 269:4-292:5
+    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 264:4-287:5
     Visibility: public -/
 def Asking.answered (self : Asking) (can_save : Bool) : Result Next := do
   if can_save
