@@ -222,13 +222,17 @@ pub fn reason_of(report: &Report) -> Option<&str> {
     message.lines().next().filter(|_| is_refused)
 }
 
-/// Prints the report, and panics unless all runs passed and enough of them got each label.
+/// Prints the report, and panics unless all runs passed and enough of them got each label. Without a
+/// label, or with one that no run needs, the campaign would hold even if the code did nothing.
 pub fn assert_seen<L: AsRef<str>>(report: &Report, wanted: impl IntoIterator<Item = (L, u64)>) {
     println!("{report}");
     report.assert_passed();
     let mut too_few = Vec::new();
+    let mut wanted = wanted.into_iter().peekable();
+    assert!(wanted.peek().is_some(), "no label is wanted");
     for (label, at_least) in wanted {
         let label = label.as_ref();
+        assert!(at_least > 0, "no run needs {label:?}");
         let runs = report.labels.get(label).copied().unwrap_or_default();
         println!(
             "{runs:6} of {} runs, at least {at_least}: {label}",
@@ -362,11 +366,24 @@ mod tests {
         assert_seen(&report, [("more than a byte", 50)]);
         assert_eq!(report.labels.len(), 1, "{:?}", report.labels);
 
-        let missing = std::panic::catch_unwind(|| {
-            assert_seen(&report, [("more than there can be", 1)]);
-        });
-        let why = missing.expect_err("no run has it");
-        let why = why.downcast_ref::<String>().expect("a text");
-        assert_eq!(why, r#"too few runs with ["more than there can be"]"#);
+        let refused = |wanted: &[(&str, u64)]| {
+            let seen = || assert_seen(&report, wanted.iter().copied());
+            let why = std::panic::catch_unwind(seen).expect_err("that is no evidence");
+            let text = why.downcast_ref::<String>().cloned();
+            text.or_else(|| why.downcast_ref::<&str>().map(ToString::to_string))
+        };
+        for (wanted, why) in [
+            (
+                &[("more than there can be", 1)][..],
+                r#"too few runs with ["more than there can be"]"#,
+            ),
+            (&[], "no label is wanted"),
+            (
+                &[("more than a byte", 50), ("more than there can be", 0)],
+                r#"no run needs "more than there can be""#,
+            ),
+        ] {
+            assert_eq!(refused(wanted).as_deref(), Some(why));
+        }
     }
 }

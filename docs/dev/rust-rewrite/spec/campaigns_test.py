@@ -222,7 +222,7 @@ CASES = [
     ("Ephyra did not get to a label", "ephyra", '"a flush, and a stop":3,', "", 1,
      "WRONG END   generated worker_loop: its line has `reached a flush, and a stop`, and the run has not"),
     ("Ephyra got to nothing", "ephyra", '"labels":{"a flush, and a stop":3,"a job settles":58,"the list is full":9}',
-     '"labels":{}', 1, "its line has `reached a flush, and a stop; a job settles; the list is full`, and the run has not"),
+     '"labels":{}', 2, "NO VERDICT  generated worker_loop: error: passed 60 tests, seed 20261223, and says no label"),
     ("Ephyra got to something new", "ephyra", '"the list is full":9', '"the list is full":9,"a retry":1', 1,
      "WRONG END   generated worker_loop: the run has `reached a retry`, and its line has not"),
     ("a label does not fit into the list", "ephyra", '"the list is full":9', '"the list; is full":9', 2,
@@ -233,8 +233,8 @@ CASES = [
      "WRONG END   generated worker_loop: `failed 7 tests, seed 20261223`, not `passed 60 tests, seed 20261223`; "
      "its line has `reached a flush, and a stop; a job settles; the list is full`, and the run has not; "
      "the run has `because it hangs`, and its line has not"),
-    ("Ephyra found a failure without a message", "ephyra", EPHYRA, ephyra_failed(None), 1,
-     "WRONG END   generated worker_loop: `failed 7 tests, seed 20261223`, not `passed 60 tests"),
+    ("Ephyra found a failure without a message", "ephyra", EPHYRA, ephyra_failed(None), 2,
+     "NO VERDICT  generated worker_loop: error: failed 7 tests, seed 20261223, and says no reason"),
     ("Ephyra found a failure with an odd reason", "ephyra", EPHYRA, ephyra_failed("it; hangs\n"), 2,
      "error: the list can't have ['it; hangs'], of a run that failed 7 tests"),
     ("Ephyra ran twice", "ephyra", EPHYRA, EPHYRA * 2, 2, "RAN TWICE   generated worker_loop"),
@@ -573,6 +573,22 @@ model m  ok
                 list(campaigns.entries(f"[job]\n{wrong}\n"))
         with self.assertRaisesRegex(campaigns.NoVerdict, "without a campaign above it"):
             list(campaigns.entries("[a]\nmodel m  ok\n[b]\n    reached a label\n"))
+
+    def test_a_line_without_labels_or_a_reason_is_no_way_around_them(self):
+        line = "generated worker_loop  passed 60 tests, seed 20261223"
+        labels = "\n    reached a flush, and a stop; a job settles\n    reached the list is full"
+        self.assertIn(line + labels, LIST)
+        no_labels = EPHYRA.replace('"labels":{"a flush, and a stop":3,"a job settles":58,"the list is full":9}', '"labels":{}')
+        self.assertNotEqual(no_labels, EPHYRA)
+        for ran, ended, missing in ((no_labels, "passed 60 tests", "label"),
+                                    (ephyra_failed(None), "failed 7 tests", "reason"),
+                                    (ephyra_failed(""), "failed 7 tests", "reason")):
+            with self.subTest(ended, ran=ran):
+                wanted = LIST.replace(line + labels, line.replace("passed 60 tests", ended))
+                code, printed = verdict(reports() | {"ephyra": ran}, wanted)
+                self.assertEqual(code, 2, printed)
+                self.assertIn(f"NO VERDICT  generated worker_loop: error: {ended}, seed 20261223, "
+                              f"and says no {missing}", printed)
 
     def test_no_generated_job_is_left_out_of_the_replay(self):
         """`job_parity` says of a job whether Spock replayed it, or why not. Today it replays each."""

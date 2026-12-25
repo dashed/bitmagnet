@@ -245,7 +245,8 @@ def from_spock_test(text, placed=None, seeds=None):
 
 def from_ephyra(text):
     """A campaign ends with its seed, which decides what is generated, and with the labels that it got,
-    or with the reason of its failure. `bitmagnet-campaign` puts that on the first line."""
+    or with the reason of its failure. `bitmagnet-campaign` puts that on the first line. One without
+    either shows nothing of what the code did, so it is no verdict, whatever its line says."""
     for report in map(json.loads, text.splitlines()):
         ended = f"{report['status'].lower()} {report['tests']} tests, seed {report['seed']}"
         said, names = REACHED, report.get("labels", ())
@@ -255,6 +256,8 @@ def from_ephyra(text):
             ended = f"error {report['status']} after {report['tests']} tests"
         if odd := [name for name in names if ";" in name or "#" in name or name != name.strip() or not name]:
             ended, names = f"error: the list can't have {odd}, of a run that {ended}", ()
+        elif not names and report["status"] in ("Passed", "Failed"):
+            ended = f"error: {ended}, and says no {'reason' if said == BECAUSE else 'label'}"
         yield f"generated {report['name']}", with_more(ended, said, names), ""
 
 

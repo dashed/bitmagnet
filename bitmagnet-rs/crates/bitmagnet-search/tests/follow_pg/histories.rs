@@ -236,6 +236,13 @@ impl Lanes {
     }
 }
 
+fn pages(events: &[Event]) -> impl Iterator<Item = &Vec<InfoHash>> {
+    events.iter().filter_map(|event| match event {
+        Event::Page(page) | Event::PageUnanswered(page) => Some(page),
+        _ => None,
+    })
+}
+
 /// Runs a history, and returns what the followers did.
 async fn run(history: &History) -> Result<Seen, Refusal> {
     let pool = empty_database().await;
@@ -250,6 +257,7 @@ async fn run(history: &History) -> Result<Seen, Refusal> {
         path: Lane::new(&pool, BEGIN, config),
     };
     let mut events = Vec::new();
+    // What each deletion took away and nobody has put back.
     let mut deletions: Vec<Vec<InfoHash>> = Vec::new();
     let mut seen = Seen::nothing();
     let mut now = BEGIN + 1;
@@ -268,6 +276,9 @@ async fn run(history: &History) -> Result<Seen, Refusal> {
                 put_torrent(&pool, *number, &format!("ver{version}x"), now).await;
                 live.insert(*number);
                 changed.insert(*number, now);
+                for gone in &mut deletions {
+                    gone.retain(|back| back.as_slice() != hash(*number));
+                }
             }
             Op::Classify(number, kind) => {
                 if live.contains(number) {
@@ -304,6 +315,16 @@ async fn run(history: &History) -> Result<Seen, Refusal> {
                     lanes.main.tick(now, *trouble).await,
                     lanes.path.tick(now, *trouble).await,
                 ] {
+                    let in_several = |gone: &Vec<InfoHash>| {
+                        let has_some =
+                            |page: &&Vec<InfoHash>| gone.iter().any(|hash| page.contains(hash));
+                        gone.len() > history.batch_size
+                            && pages(&events_of_tick).filter(has_some).count() > 1
+                    };
+                    seen.mark(
+                        deletions.iter().any(in_several),
+                        "a deletion takes several pages",
+                    );
                     events.append(&mut events_of_tick);
                 }
                 lanes.main.start_if_down();
@@ -335,19 +356,7 @@ async fn run(history: &History) -> Result<Seen, Refusal> {
     seen.mark(main || path, "an index that missed a deletion");
 
     // Memory is bounded by a page, whatever the window holds.
-    let pages = events.iter().filter_map(|event| match event {
-        Event::Page(page) | Event::PageUnanswered(page) => Some(page),
-        _ => None,
-    });
-    let pages: Vec<&Vec<InfoHash>> = pages.collect();
-    assert!(pages.iter().all(|page| page.len() <= history.batch_size));
-    let has_some = |page: &[InfoHash], of: &[InfoHash]| of.iter().any(|hash| page.contains(hash));
-    let takes_pages =
-        |gone: &Vec<InfoHash>| pages.iter().filter(|page| has_some(page, gone)).count() > 1;
-    seen.mark(
-        deletions.iter().any(takes_pages),
-        "a deletion takes several pages",
-    );
+    assert!(pages(&events).all(|page| page.len() <= history.batch_size));
     let saw = |wanted: fn(&Event) -> bool| events.iter().any(wanted);
     seen.mark(saw(|event| *event == Event::Killed), "killed in a tick");
     seen.mark(saw(|event| *event == Event::PageFailed), "a failed page");
