@@ -1325,6 +1325,11 @@ harness bitmagnet_dht::transaction::table::proofs::an_answer_ends_only_the_wait_
 harness bitmagnet_dht::transaction::table::proofs::the_count_is_that_of_the_open_queries                                          2 covers
 harness bitmagnet_dht::transaction::table::proofs::the_id_rests_after_a_query_that_was_sent_and_is_free_after_another             2 covers
 
+harness bitmagnet_program::order::proofs::a_program_is_clean_exactly_if_nothing_was_lost                 3 covers
+harness bitmagnet_program::order::proofs::a_start_that_fails_closes_what_it_has_opened                   1 covers
+harness bitmagnet_program::order::proofs::each_closer_comes_after_the_one_that_was_registered_behind_it  3 covers
+harness bitmagnet_program::order::proofs::nothing_is_closed_while_somebody_may_use_it                    3 covers
+
 harness bitmagnet_queue::backoff::proofs::every_draw_is_below_its_limit                   2 covers
 harness bitmagnet_queue::backoff::proofs::every_wait_lies_within_its_envelope             2 covers
 harness bitmagnet_queue::backoff::proofs::the_wait_is_the_formula_up_to_the_longest_wait  4 covers
