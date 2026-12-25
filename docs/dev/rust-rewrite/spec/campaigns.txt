@@ -226,11 +226,34 @@ model crawler_stages::driven_with_room_for_two                   ok in only 1 st
 model crawler_stages::busy                                       ok in only 1 states
 model crawler_stages::busy_with_room_for_two                     ok in only 1 states
 
+model metadata_exchange::two_pieces                            ok
+model metadata_exchange::one_piece                             ok
+model metadata_exchange::three_pieces                          ok
+model metadata_exchange::bug_takes_any_greeting                invariant State::it_asks_only_for_what_it_can_take
+model metadata_exchange::bug_takes_metadata_that_is_too_large  invariant State::it_asks_only_for_what_it_can_take
+model metadata_exchange::bug_refuses_the_largest               invariant State::who_sends_all_pieces_once_is_heard
+model metadata_exchange::bug_passes_over_a_rejection           invariant State::what_is_wrong_ends_it_at_once
+model metadata_exchange::bug_takes_a_piece_twice               invariant State::what_is_wrong_ends_it_at_once
+model metadata_exchange::bug_takes_any_length                  invariant State::what_is_wrong_ends_it_at_once
+model metadata_exchange::bug_takes_the_short_piece_only_last   invariant State::who_sends_all_pieces_once_is_heard
+model metadata_exchange::bug_writes_at_the_next_place          invariant State::who_sends_all_pieces_once_is_heard
+model metadata_exchange::bug_stops_one_piece_early             invariant State::who_sends_all_pieces_once_is_heard
+model metadata_exchange::bug_compares_nothing                  invariant State::metadata_is_what_was_asked_for
+model metadata_exchange::bug_goes_on_after_its_end             step_property State::an_end_is_an_end
+model metadata_exchange::bug_refuses_everything                invariant State::who_sends_all_pieces_once_is_heard
+model metadata_exchange::driven                                ok in only 1 states
+model metadata_exchange::driven_by_a_liar                      ok in only 1 states
+model metadata_exchange::driven_by_one_who_has_it              ok in only 1 states
+model metadata_exchange::driven_with_one_piece                 ok in only 1 states
+model metadata_exchange::driven_with_three_pieces              ok in only 1 states
+
 model webui_question::question                                ok
 model webui_question::every_question_ends                     ok
 model webui_question::bug_never_cancels                       invariant State::waits_for_one_request
 model webui_question::bug_shows_whatever_comes                invariant State::nothing_old_looks_new
 model webui_question::before_a_change_keeps_the_old_request   invariant State::nothing_old_looks_new
+model webui_question::before_only_a_yes_asks_again            invariant State::nothing_old_looks_new
+model webui_question::before_silence_was_a_no                 invariant State::says_what_is_so
 model webui_question::bug_waits_forever                       property State::every_question_ends
 model webui_question::driven                                  ok in only 1 states
 
@@ -240,16 +263,23 @@ model stage_ledger::a_closed_stage_ends                           ok
 model stage_ledger::bug_drops_uncounted                           invariant State::no_hash_is_lost
 model stage_ledger::bug_forgets_results                           invariant State::no_result_is_lost
 model stage_ledger::bug_ends_twice                                invariant State::sums_are_right
-model stage_ledger::bug_ignores_the_limit                         invariant State::the_limit_holds
+model stage_ledger::bug_ignores_the_limit                         invariant State::each_place_does_one_thing
 model stage_ledger::bug_takes_when_closed                         step_property State::nothing_starts_once_closed
 model stage_ledger::bug_starts_when_closed                        step_property State::nothing_starts_once_closed
 model stage_ledger::bug_is_too_sure                               step_property State::is_not_too_sure
+model stage_ledger::bug_keeps_its_place                           invariant State::each_place_does_one_thing
+model stage_ledger::bug_forgets_its_work                          invariant State::no_work_is_lost
+model stage_ledger::bug_forgets_what_it_did                       invariant State::sums_are_right
+model stage_ledger::bug_waits_as_work                             invariant State::sums_are_right
+model stage_ledger::bug_hands_on_twice                            invariant State::sums_are_right
 model stage_ledger::driven                                        ok in only 1 states
 model stage_ledger::driven_one_at_a_time                          ok in only 1 states
 # spock prove, for every size. `~FLAW` puts that flaw into the model, and its proof has to fail.
-inductive stage_ledger::any_size                                  proved 144 obligations
+inductive stage_ledger::any_size                                  proved 253 obligations
 inductive stage_ledger::any_size~DropsUncounted                   refused State::end preserves State::no_hash_is_lost
-inductive stage_ledger::any_size~IgnoresTheLimit                  refused State::start preserves State::the_limit_holds
+inductive stage_ledger::any_size~IgnoresTheLimit                  refused State::start preserves State::each_place_does_one_thing#1
+inductive stage_ledger::any_size~KeepsItsPlace                    refused State::end preserves State::each_place_does_one_thing#2
+inductive stage_ledger::any_size~ForgetsItsWork                   refused State::end preserves State::no_work_is_lost
 inductive stage_ledger::any_size~StartsWhenClosed                 refused State::start satisfies State::nothing_starts_once_closed
 
 model program_frame::program                                              ok
@@ -485,13 +515,23 @@ model index_follow::bug_one_batch                                         invari
 model index_follow::bug_moves_first                                       invariant State::the_watermark_is_true
 model index_follow::bug_ignores_the_classification                        invariant State::the_watermark_is_true
 model index_follow::known_limit_a_commit_later_than_the_lag               invariant State::the_watermark_is_true
-model index_follow::known_limit_pruned_before_it_is_read                  invariant State::the_watermark_is_true
+model index_follow::a_prune                                               ok
+model index_follow::a_prune_and_a_new_index                               ok
+model index_follow::a_prune_and_a_power_cut                               ok
+model index_follow::bug_ignores_prunes                                    invariant State::the_watermark_is_true
+model index_follow::bug_looks_only_first                                  invariant State::the_watermark_is_true
+model index_follow::bug_a_new_index_ignores_prunes                        invariant State::the_watermark_is_true
+model index_follow::bug_marks_outside_the_transaction                     invariant State::it_is_stuck_for_a_reason
+model index_follow::bug_trusts_the_oldest_deletion                        invariant State::the_watermark_is_true
+model index_follow::bug_refuses_the_first_deletion                        invariant State::it_is_stuck_for_a_reason
 model index_follow::path_index                                            ok
 model index_follow::driven                                                ok
 model index_follow::driven_longer                                         ok
 model index_follow::driven_path                                           ok
 model index_follow::driven_cuts                                           ok
 model index_follow::driven_path_cuts                                      ok
+model index_follow::driven_prunes                                         ok
+model index_follow::driven_path_prunes                                    ok
 model index_follow::driven_late                                           invariant State::the_watermark_is_true
 
 model path_pages::pages                     ok in only 24 states
@@ -745,12 +785,22 @@ driver crawler_stages::bug_the_real_maintenance_waits_for_the_way_back  works  d
 driver crawler_stages::before_the_real_crawler_was_dropped              works  diverges
 driver crawler_stages::before_the_real_crawler_waited_for_a_signal      works  diverges
 
+driver metadata_exchange::metadata_exchange                                       works  ok in 150 runs
+driver metadata_exchange::metadata_exchange_with_who_has_it                       works  ok in 60 runs
+driver metadata_exchange::metadata_exchange_with_a_liar                           works  ok in 150 runs
+driver metadata_exchange::metadata_exchange_to_every_corner                       works  ok in 60 runs
+driver metadata_exchange::metadata_exchange_of_one_full_piece                     works  ok in 20 runs
+driver metadata_exchange::metadata_exchange_of_three_full_pieces                  works  ok in 60 runs
+driver metadata_exchange::bug_metadata_exchange_gives_each_piece_the_next_number  works  diverges
+driver metadata_exchange::bug_metadata_exchange_overlooks_a_rejection             works  diverges
+driver metadata_exchange::bug_metadata_exchange_refuses_everything                works  refused_enabled before its first step
+
 driver stage_ledger::real_ledger                                  works  ok in 200 runs
 driver stage_ledger::real_ledger_one_at_a_time                    works  ok in 200 runs
 driver stage_ledger::bug_refuses_everything                       works  refused_enabled before its first step
 driver stage_ledger::bug_forgets_a_batch                          works  diverges
-driver stage_ledger::bug_has_a_higher_limit                       works  diverges
-driver stage_ledger::bug_has_a_lower_limit                        works  refused_enabled
+driver stage_ledger::bug_has_a_higher_limit                       works  diverges before its first step
+driver stage_ledger::bug_has_a_lower_limit                        works  diverges before its first step
 
 driver program_frame::frame                                               works  ok in 150 runs
 driver program_frame::frame_cuts_a_client                                 works  ok in 1 runs
@@ -840,11 +890,16 @@ driver lost_replies::believes_a_reply                             works  diverge
 driver index_follow::main_follower                                works  ok in 40 runs
 driver index_follow::main_follower_longer                         works  ok in 40 runs
 driver index_follow::path_follower                                works  ok in 40 runs
+driver index_follow::main_follower_prunes                             works  ok in 40 runs
+driver index_follow::path_follower_prunes                             works  ok in 40 runs
 driver index_follow::main_follower_power_cuts                     works  ok in 40 runs
 driver index_follow::path_follower_power_cuts                     works  ok in 40 runs
 driver index_follow::before_a_large_window_is_refused             works  refused_enabled
 driver index_follow::before_a_classification_is_ignored           works  diverges
 driver index_follow::before_the_sync_is_skipped                   works  diverges
+driver index_follow::before_prunes_are_noticed                        works  diverges
+driver index_follow::bug_trusts_the_oldest                            works  diverges
+driver index_follow::bug_marks_what_was_rolled_back                   works  diverges
 driver index_follow::bug_saves_first                              works  diverges
 driver index_follow::bug_keeps_dead_documents                     works  diverges
 driver index_follow::bug_short_lag                                works  diverges
@@ -1074,9 +1129,11 @@ generated crawler_histories::asks-on                         failed 0 tests
 generated crawler_histories::maintenance-waits               failed 0 tests
 generated crawler_histories::drops-the-crawler               failed 23 tests
 generated crawler_histories::only-a-signal-starts-the-clock  failed 0 tests
+generated metadata_exchange                                  passed 1000 tests
 
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::every_history_of_the_crawler_is_one_of_the_model  ok
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::histories_find_each_broken_crawler                ok
+test bitmagnet_dht_crawler::peer_wire_meta_info_requester::histories::every_conversation_ends_as_it_should                             ok
 
 [stores-pg]
 
@@ -1089,6 +1146,10 @@ test follow_pg::cases::the_path_index_passes_as_many_deletions_as_its_limit_and_
 test follow_pg::cases::a_torrent_that_is_written_again_keeps_its_place_in_the_path_index  ok
 test follow_pg::cases::a_commit_later_than_the_lag_is_missed_until_a_rewind           ok
 test follow_pg::cases::a_deletion_pruned_before_it_is_read_needs_a_new_index          ok
+test follow_pg::cases::a_prune_of_what_was_read_stops_nobody                          ok
+test follow_pg::cases::without_the_right_to_look_the_follower_stays_where_it_is       ok
+test follow_pg::cases::without_the_table_the_follower_goes_on_and_cannot_tell         ok
+test follow_pg::cases::every_prune_that_is_committed_leaves_its_time                  ok
 test follow_pg::cases::a_failed_sync_is_a_failed_commit                               ok
 test follow_pg::cases::a_power_cut_takes_back_nothing_that_the_watermark_covers       ok
 test follow_pg::cases::interrupted_commits_do_not_stop_the_follower                   ok
@@ -1103,6 +1164,7 @@ test follow_pg::loop_pg::a_window_without_changes                               
 test follow_pg::loop_pg::deleted_added_again_and_deleted                              ok
 test follow_pg::loop_pg::classified_long_after_the_torrent_was_added                  ok
 test follow_pg::loop_pg::a_deleted_v2_torrent                                         ok
+test follow_pg::merge_base::merge_base_stops_only_a_follower_that_has_missed_a_deletion  ok
 
 test publish_pg::cases::what_a_command_named_survives_a_power_cut                ok
 test publish_pg::cases::a_rename_that_the_disk_kept_leads_to_whole_files         ok
@@ -1152,8 +1214,14 @@ generated search_parity   passed 500 tests
 generated torrent_parity  passed 300 tests
 test go_parity::both_find_the_same_torrents  ok
 test go_parity::reads::both_know_the_same_about_a_torrent  ok
+test go_parity::lists::many_large_lists_at_once_do_not_fill_the_memory  ok
+test go_parity::lists::rows_have_the_limit_in_bytes_as_well  ok
 test go_parity::the_web_app_has_recorded_answers_of_today  ok
 test go_parity::what_was_found_before_is_equal  ok
+
+# The program of the JSON API, from its start to its end.
+test program_pg::a_server_for_another_schema_does_not_start  ok
+test program_pg::a_stop_waits_for_a_request_that_takes_nearly_its_whole_limit  ok
 
 [crawler-network]
 
@@ -1265,6 +1333,16 @@ proof bitmagnet_batch_plan.page_becomes_one_plan                     Classical.c
 proof bitmagnet_batch_plan.page_is_taken_iff                         Classical.choice, Quot.sound, propext
 proof bitmagnet_batch_plan.the_first_different_byte_decides          Classical.choice, Quot.sound, propext
 
+proof bitmagnet_metadata_exchange.a_peer_that_has_the_metadata_is_heard        Classical.choice, Quot.sound, propext
+proof bitmagnet_metadata_exchange.an_offer_begins_with_nothing                 Classical.choice, Quot.sound, propext
+proof bitmagnet_metadata_exchange.every_exchange                               Classical.choice, Quot.sound, propext
+proof bitmagnet_metadata_exchange.every_message                                Classical.choice, Quot.sound, propext
+proof bitmagnet_metadata_exchange.it_waits_only_while_a_piece_is_missing       Classical.choice, Quot.sound, propext
+proof bitmagnet_metadata_exchange.metadata_is_for_the_hash_that_was_asked_for  Classical.choice, Quot.sound, propext
+proof bitmagnet_metadata_exchange.metadata_is_the_pieces_in_order              Classical.choice, Quot.sound, propext
+proof bitmagnet_metadata_exchange.never_more_than_the_metadata                 Classical.choice, Quot.sound, propext
+proof bitmagnet_metadata_exchange.we_greet_as_the_protocol_says                Classical.choice, Quot.sound, propext
+
 proof bitmagnet_routing_tree.admission_rule               Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.all_is_every_member          Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.at_most_160_levels           Classical.choice, Quot.sound, propext
@@ -1283,15 +1361,17 @@ proof bitmagnet_routing_tree.gets_in_while_there_is_room  Classical.choice, Quot
 proof bitmagnet_routing_tree.origin_never_gets_in         Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.put_adds_or_changes_nothing  Classical.choice, Quot.sound, propext
 
+proof bitmagnet_stage_ledger.each_place_does_one_thing    Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_ledger.every_history                 Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_ledger.every_place_is_free           propext
 proof bitmagnet_stage_ledger.has_room_is_true              Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_ledger.items_is_what_is_left         Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_ledger.no_item_is_lost               Quot.sound, propext
 proof bitmagnet_stage_ledger.no_result_is_lost             Quot.sound, propext
+proof bitmagnet_stage_ledger.no_work_is_lost               Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_ledger.nothing_is_left               Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_ledger.nothing_starts_after_the_end  Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_ledger.starts_while_there_is_room    Classical.choice, Quot.sound, propext
-proof bitmagnet_stage_ledger.the_limit_holds               propext
 
 proof StagePlaces.a_rate_limit_is_a_number_of_places                  Classical.choice, Quot.sound, propext
 proof StagePlaces.more_places_change_nothing_iff_another_is_as_tight  Classical.choice, Quot.sound, propext
@@ -1348,21 +1428,34 @@ harness bitmagnet_dht::compact::proofs::a_node_of_ipv6_in_a_list_of_ipv4_is_an_e
 harness bitmagnet_dht::compact::proofs::a_node_with_ipv4_is_written_as_specified_and_read_back  1 covers
 harness bitmagnet_dht::compact::proofs::a_node_with_ipv6_is_written_as_specified_and_read_back  1 covers
 harness bitmagnet_dht::compact::proofs::an_id_is_40_lowercase_hexadecimal_digits_and_read_back  1 covers
+harness bitmagnet_dht::compact::proofs::an_id_is_written_behind_the_others                      3 covers
 harness bitmagnet_dht::compact::proofs::an_ipv4_address_is_written_as_specified_and_read_back   1 covers
+harness bitmagnet_dht::compact::proofs::an_ipv4_node_is_written_behind_the_others               3 covers
 harness bitmagnet_dht::compact::proofs::an_ipv6_address_is_written_as_specified_and_read_back   1 covers
+harness bitmagnet_dht::compact::proofs::an_ipv6_address_is_written_behind_the_others            3 covers
 harness bitmagnet_dht::compact::proofs::each_id_of_a_list_is_read_from_its_place                3 covers
 harness bitmagnet_dht::compact::proofs::each_ipv4_node_of_a_list_is_read_from_its_place         3 covers
 harness bitmagnet_dht::compact::proofs::each_ipv6_node_of_a_list_is_read_from_its_place         3 covers
+harness bitmagnet_dht::compact::proofs::forty_ipv4_nodes_are_read_one_by_one                    1 covers
 harness bitmagnet_dht::compact::proofs::only_40_lowercase_hexadecimal_digits_are_an_id          3 covers
 harness bitmagnet_dht::compact::proofs::only_strings_of_20_bytes_are_ids                        3 covers
 harness bitmagnet_dht::compact::proofs::only_strings_of_26_or_38_bytes_are_nodes                3 covers
 harness bitmagnet_dht::compact::proofs::only_strings_of_6_or_18_bytes_are_addresses             4 covers
-harness bitmagnet_dht::compact::proofs::up_to_8_ids_are_read_as_specified                       2 covers
-harness bitmagnet_dht::compact::proofs::up_to_8_ids_are_written_as_specified                    2 covers
-harness bitmagnet_dht::compact::proofs::up_to_8_ipv4_nodes_are_read_as_specified                2 covers
-harness bitmagnet_dht::compact::proofs::up_to_8_ipv4_nodes_are_written_as_specified             2 covers
-harness bitmagnet_dht::compact::proofs::up_to_8_ipv6_nodes_are_read_as_specified                2 covers
-harness bitmagnet_dht::compact::proofs::up_to_8_ipv6_nodes_are_written_as_specified             2 covers
+harness bitmagnet_dht::compact::proofs::the_next_id_is_read_behind_the_others                   5 covers
+harness bitmagnet_dht::compact::proofs::the_next_ipv4_node_is_read_behind_the_others            5 covers
+harness bitmagnet_dht::compact::proofs::the_next_ipv6_node_is_read_behind_the_others            5 covers
+harness bitmagnet_dht::compact::proofs::twenty_ids_are_read_as_specified                        1 covers
+harness bitmagnet_dht::compact::proofs::twenty_ids_are_written_as_specified                     1 covers
+harness bitmagnet_dht::compact::proofs::up_to_8_ids_are_read_as_specified                       1 covers
+harness bitmagnet_dht::compact::proofs::up_to_8_ids_are_written_as_specified                    1 covers
+harness bitmagnet_dht::compact::proofs::up_to_8_ipv4_nodes_are_read_as_specified                1 covers
+harness bitmagnet_dht::compact::proofs::up_to_8_ipv4_nodes_are_written_as_specified             1 covers
+harness bitmagnet_dht::compact::proofs::up_to_8_ipv6_nodes_are_read_as_specified                1 covers
+harness bitmagnet_dht::compact::proofs::up_to_8_ipv6_nodes_are_written_as_specified             1 covers
+
+harness bitmagnet_dht::dht_concurrent_supervisor::step::proofs::each_place_is_for_one_answer_or_given_back_at_once               3 covers
+harness bitmagnet_dht::dht_concurrent_supervisor::step::proofs::neither_a_datagram_nor_a_reply_ends_the_loop                     4 covers
+harness bitmagnet_dht::dht_concurrent_supervisor::step::proofs::only_five_failed_receives_in_a_row_mean_that_the_socket_is_gone  2 covers
 
 harness bitmagnet_dht::dht_crawler_maintenance_supervisor::ends::proofs::an_end_is_good_exactly_if_a_stop_from_outside_ended_every_task  4 covers
 harness bitmagnet_dht::dht_crawler_maintenance_supervisor::ends::proofs::an_end_names_who_ended_by_itself_and_who_was_first              2 covers
@@ -1438,6 +1531,14 @@ harness bitmagnet_queue::backoff::proofs::every_draw_is_below_its_limit         
 harness bitmagnet_queue::backoff::proofs::every_wait_lies_within_its_envelope             2 covers
 harness bitmagnet_queue::backoff::proofs::the_wait_is_the_formula_up_to_the_longest_wait  4 covers
 
+harness bitmagnet_queue::cleanup::proofs::a_failure_is_unknown_if_and_only_if_the_batch_can_have_been_committed  3 covers
+harness bitmagnet_queue::cleanup::sweep::proofs::a_batch_is_over_before_the_grace_is_if_that_is_two_seconds_or_more              2 covers
+harness bitmagnet_queue::cleanup::sweep::proofs::a_failure_is_reported_as_what_it_was                                            1 covers
+harness bitmagnet_queue::cleanup::sweep::proofs::a_sweep_got_through_if_and_only_if_its_last_batch_is_committed_and_not_full     2 covers
+harness bitmagnet_queue::cleanup::sweep::proofs::an_answer_is_taken_as_it_is_unless_it_contradicts_itself                        2 covers
+harness bitmagnet_queue::cleanup::sweep::proofs::the_most_overdue_job_is_that_of_all_batches_of_this_sweep_and_of_no_other       2 covers
+harness bitmagnet_queue::cleanup::sweep::proofs::the_next_batch_follows_at_once_only_if_this_one_was_full_and_deleted_something  2 covers
+
 # In webui-react-client.yml.
 [drive-webui]
 
@@ -1446,6 +1547,8 @@ tool spock  0.18.0
 driver webui_question::real_client                                  works  ok in 100 runs
 driver webui_question::bug_never_cancels_a_request                  works  diverges
 driver webui_question::before_an_old_answer_counts_after_a_change   works  diverges
+driver webui_question::before_only_a_yes_asks_again_for_real        works  diverges
+driver webui_question::before_silence_was_a_no_for_real             works  diverges
 driver webui_question::bug_has_no_time_limit                        works  refused_enabled
 driver webui_question::bug_the_last_answer_wins                     works  diverges
 driver webui_question::bug_refuses_everything                       works  refused_enabled before its first step
