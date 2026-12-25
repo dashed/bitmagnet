@@ -242,6 +242,7 @@ items or results have that fate. The other theorems are about books that are tho
 | ------------------------------------------------------------------------ | ------------------------------------------------------------------- |
 | 1. No item and no result is lost or counted twice.                       | `no_item_is_lost`, `no_result_is_lost`                              |
 | 2. No more batches work than the limit, and one starts if there is room. | `the_limit_holds`, `starts_while_there_is_room`, `has_room_is_true` |
+| 2. A batch can say how many of its items are not done yet.               | `items_is_what_is_left`                                             |
 | 3. After the end nothing starts, and in the end nothing is left.         | `nothing_starts_after_the_end`, `nothing_is_left`                   |
 
 **Left out of the translation:** the derived `Debug`, and `Ledger::new`. It is one line, which gives the number in
