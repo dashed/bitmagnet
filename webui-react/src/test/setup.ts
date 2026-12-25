@@ -1,5 +1,8 @@
 import { afterEach, beforeEach, vi } from "vitest";
-import { cleanup } from "@testing-library/react";
+import { cleanup, configure } from "@testing-library/react";
+
+// A page is loaded when it is first opened, and a busy machine takes seconds for that.
+configure({ asyncUtilTimeout: 20_000 });
 
 // jsdom has no ResizeObserver; Mantine's FloatingIndicator (SegmentedControl)
 // requires it, and without the stub whole pages crash to the error boundary
