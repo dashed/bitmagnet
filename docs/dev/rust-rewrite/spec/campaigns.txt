@@ -973,6 +973,17 @@ proof bitmagnet_stage_ledger.nothing_starts_after_the_end  Classical.choice, Quo
 proof bitmagnet_stage_ledger.starts_while_there_is_room    Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_ledger.the_limit_holds               propext
 
+proof StagePlaces.more_places_change_nothing_iff_another_is_as_tight  Classical.choice, Quot.sound, propext
+proof StagePlaces.more_places_for_the_tightest_help                   Classical.choice, Quot.sound, propext
+proof StagePlaces.more_places_help_only_up_to_the_second              Classical.choice, Quot.sound, propext
+proof StagePlaces.no_run_saves_more_than_a_stage_lets_through         Classical.choice, Quot.sound, propext
+proof StagePlaces.no_split_saves_more_than_the_budget_allows          Classical.choice, Quot.sound, propext
+proof StagePlaces.places_in_proportion_are_the_best                   Classical.choice, Quot.sound, propext
+proof StagePlaces.what_the_places_let_through_is_reached              Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_places.places_has_an_answer_iff_there_is_one    Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_places.the_places_save_what_the_budget_allows   Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_places.the_places_stay_within_the_budget        Classical.choice, Quot.sound, propext
+
 [kani]
 
 tool kani  0.69.0
