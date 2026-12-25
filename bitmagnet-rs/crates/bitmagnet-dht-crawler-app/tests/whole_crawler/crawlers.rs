@@ -25,13 +25,23 @@ pub(crate) struct Crawler {
 impl Crawler {
     /// How many torrents it has saved, by its own words. Nothing before it can be asked.
     pub(crate) fn says_it_saved(&self) -> Option<u64> {
+        self.metric(match self.program {
+            Program::Go => r#"bitmagnet_dht_crawler_persisted_total{entity="Torrent"}"#,
+            Program::Rust => "bitmagnet_dht_crawler_torrents_persisted",
+        })
+    }
+
+    /// How many batches may be saved or not, because no reply came to their commit. Only ours counts
+    /// them.
+    pub(crate) fn says_it_does_not_know(&self) -> Option<u64> {
+        assert_eq!(self.program, Program::Rust);
+        self.metric("bitmagnet_dht_crawler_torrent_writer_outcomes_unknown")
+    }
+
+    fn metric(&self, name: &str) -> Option<u64> {
         let (status, metrics) = get(self.metrics, "/metrics")?;
         assert_eq!(status, 200, "{metrics}");
-        let name = match self.program {
-            Program::Go => r#"bitmagnet_dht_crawler_persisted_total{entity="Torrent"} "#,
-            Program::Rust => "bitmagnet_dht_crawler_torrents_persisted ",
-        };
-        let count = metrics.lines().find_map(|line| line.strip_prefix(name));
+        let count = (metrics.lines()).find_map(|line| line.strip_prefix(name)?.strip_prefix(' '));
         // Go names it only once there is one.
         Some(count.map_or(0, |count| count.parse().expect(count)))
     }

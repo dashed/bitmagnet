@@ -20,6 +20,7 @@ mod network;
 mod peer;
 mod restarts;
 mod run;
+mod silence;
 mod small;
 #[allow(dead_code)] // Other programs' tests ask over HTTP.
 #[path = "../../../bitmagnet-program/tests/support/mod.rs"]

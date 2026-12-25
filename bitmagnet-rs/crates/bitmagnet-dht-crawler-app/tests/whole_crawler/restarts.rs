@@ -34,13 +34,10 @@ const SHORT: Duration = Duration::from_secs(75);
 /// Ours has given up as well: after a minute, 30 seconds for a look at the database, and three times 30
 /// seconds for the save.
 const LONG: Duration = Duration::from_secs(190);
-/// So long that ours has given up a statement and the answer to it: it gives a batch 300 seconds, and
-/// its answer 30. The batch itself is 85 seconds old by then.
-const SILENCE: Duration = Duration::from_secs(450);
 /// Something may be on its way for so long.
 const JUST_NOW: Duration = Duration::from_secs(1);
-/// A crawler waits for three batches, one after the other: 20, 60 and 60 seconds. The rest is for a
-/// database that comes back late.
+/// A crawler waits for three batches, one after the other: 20, 60 and 60 seconds. The longest wait is
+/// that for a database that comes back late.
 const PATIENCE: Duration = Duration::from_secs(420);
 
 /// How a life of a crawler ends. The last one ends when all is saved.
@@ -60,21 +57,6 @@ enum End {
         after: Duration,
         overdue: Duration,
     },
-    /// The same with a database that no longer answers. No connection ends. Once the database is back
-    /// it answers on new ones, and never on the old ones.
-    MissesAnswers {
-        after: Duration,
-        overdue: Duration,
-    },
-}
-
-impl End {
-    fn patience(self) -> Duration {
-        match self {
-            Self::MissesAnswers { .. } => PATIENCE + SILENCE,
-            _ => PATIENCE,
-        }
-    }
 }
 
 /// What a crawler has said, beside what the database has.
@@ -184,7 +166,6 @@ fn live(
         let address = books.database.address(door.address);
         // What the crawler has to save once the database is back, and how many torrents there were.
         let mut owes = None;
-        let mut is_silent = false;
         let (began, born) = (Instant::now(), network.age());
         let mut crawler = program.start(
             enclosed,
@@ -196,9 +177,7 @@ fn live(
         loop {
             let next = Instant::now() + BETWEEN_LOOKS;
             (crawler.running).runs_until("it is time to look", || Instant::now() >= next);
-            // Go asks the database for its metrics, and has no limit for that. So nobody asks Go now.
-            let answers = program == Program::Rust || !is_silent;
-            let all = books.look(answers.then_some(&crawler));
+            let all = books.look(Some(&crawler));
             let is_missing = |torrent: &String| !all.get(torrent).is_some_and(Saved::is_there);
             let lacks = |ago| given(&network, world, born, ago).iter().any(is_missing);
             match end {
@@ -244,25 +223,18 @@ fn live(
                         break;
                     }
                 }
-                Some(
-                    End::LosesDatabase { after, overdue } | End::MissesAnswers { after, overdue },
-                ) if began.elapsed() >= after => {
+                Some(End::LosesDatabase { after, overdue }) if began.elapsed() >= after => {
                     match &owes {
                         None if lacks(overdue) => {
                             // Only ours keeps what it could not save, and not for ever.
                             let keeps = program == Program::Rust && overdue == SHORT;
                             let given = given(&network, world, born, JUST_NOW);
                             door.open();
-                            is_silent = false;
                             println!(
                                 "{program:?} has its database back after {} seconds.",
                                 began.elapsed().as_secs()
                             );
                             owes = Some((if keeps { given } else { Vec::new() }, all.len()));
-                        }
-                        None if matches!(end, Some(End::MissesAnswers { .. })) => {
-                            door.fall_silent();
-                            is_silent = true;
                         }
                         None => door.shut(),
                         Some((owes, had)) => {
@@ -280,7 +252,7 @@ fn live(
                 }
                 _ => {}
             }
-            if began.elapsed() >= end.map_or(PATIENCE, End::patience) {
+            if began.elapsed() >= PATIENCE {
                 let (missing, seen) = (missing(world, &all), network.seen());
                 let stories: String = (missing.iter().take(5))
                     .map(|(number, what)| format!("\n{what}{}", story(&seen, world, *number)))
@@ -357,21 +329,7 @@ fn what_a_crawler_says_it_saved_outlives_it() {
         while !left.is_empty() {
             ends.push(left.remove(g.draw(&gens::int(0..=left.len() - 1))));
         }
-        let outages = [
-            End::LosesDatabase {
-                after,
-                overdue: SHORT,
-            },
-            End::LosesDatabase {
-                after,
-                overdue: LONG,
-            },
-            End::MissesAnswers {
-                after,
-                overdue: SILENCE,
-            },
-        ];
-        let outages = outages.map(|end| vec![end]);
+        let outages = [SHORT, LONG].map(|overdue| vec![End::LosesDatabase { after, overdue }]);
         (shape, [vec![ends], outages.to_vec()].concat())
     };
     let report = check(&config, lives, |(shape, lives): (Shape, Vec<Vec<End>>)| {
@@ -381,18 +339,10 @@ fn what_a_crawler_says_it_saved_outlives_it() {
         for torrent in world.torrents.iter_mut().step_by(3) {
             torrent.appears_at = Duration::ZERO;
         }
-        // After the long silence there has to be something new as well.
-        let mut slower = world.clone();
-        for torrent in &mut slower.torrents {
-            torrent.appears_at *= 2;
-        }
         std::thread::scope(|scope| {
-            let (enclosed, runtime) = (&enclosed, &runtime);
-            let (world, slower) = (&world, &slower);
+            let (enclosed, runtime, world) = (&enclosed, &runtime, &world);
             let all = (lives.iter()).flat_map(|ends| Program::BOTH.map(|program| (program, ends)));
             for (number, (program, ends)) in (0..).zip(all) {
-                let is_long = (ends.iter()).any(|end| matches!(end, End::MissesAnswers { .. }));
-                let world = if is_long { slower } else { world };
                 scope.spawn(move || live(enclosed, runtime, number, program, world, ends));
             }
         });

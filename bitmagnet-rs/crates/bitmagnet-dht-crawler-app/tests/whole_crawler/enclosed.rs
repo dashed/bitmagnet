@@ -4,9 +4,11 @@
 //! strangers. So none is started before it is clear that the test runs in a network namespace that
 //! has the loopback device and no other, and that has no route to anywhere else.
 
+use std::collections::BTreeSet;
 use std::fs::read_to_string;
 use std::io::ErrorKind;
 use std::net::{SocketAddr, TcpStream, UdpSocket};
+use std::process::Command;
 
 /// Public addresses, and private ones. A socket that is only connected sends nothing with UDP, so
 /// this harms nobody if the test runs in the wrong place.
@@ -95,6 +97,15 @@ impl Enclosed {
         Self { before: after }
     }
 
+    /// From now on, all packets from and to this port get lost, as if a cable were cut. Whoever has a
+    /// connection hears nothing of it. It needs `sudo` without a password, as on GitHub's machines. The
+    /// rule belongs to this namespace and changes nothing elsewhere.
+    pub(crate) fn cut(&self, port: u16) -> Cut {
+        let cut = Cut { port };
+        assert!(cut.rules("--insert"), "sudo iptables");
+        cut
+    }
+
     /// Each datagram of the crawlers went to somebody of the made-up network, and they never tried to
     /// reach anybody else. For as long as they run: what is sent to one that has ended counts too.
     pub(crate) fn nobody_tried_to_leave(&self) {
@@ -105,6 +116,49 @@ impl Enclosed {
     /// so this says nothing about datagrams within the made-up network.
     pub(crate) fn nobody_had_a_way_out(&self) {
         assert_eq!(Counts::now().without_a_way, self.before.without_a_way);
+    }
+}
+
+/// The ports from which somebody has a connection to this one, as the kernel of that side sees it. It
+/// has none any more once it has closed it, whether the other side knows or not.
+pub(crate) fn connected_to(port: u16) -> BTreeSet<u16> {
+    let port_of = |address: &str| {
+        let (_, port) = address.split_once(':').expect("an address and a port");
+        u16::from_str_radix(port, 16).expect("a port")
+    };
+    let table = read_to_string("/proc/self/net/tcp").unwrap();
+    let lines = table.lines().skip(1).map(|line| {
+        let mut fields = line.split_whitespace().skip(1);
+        let mut field = || fields.next().expect("an address, another, and the state");
+        (field(), field(), field())
+    });
+    lines
+        .filter(|(_, to, state)| port_of(to) == port && *state == "01")
+        .map(|(from, ..)| port_of(from))
+        .collect()
+}
+
+/// It is mended when this is dropped.
+pub(crate) struct Cut {
+    port: u16,
+}
+
+impl Cut {
+    fn rules(&self, change: &str) -> bool {
+        ["--source-port", "--destination-port"].iter().all(|side| {
+            let status = Command::new("sudo")
+                .args(["--non-interactive", "iptables", change, "INPUT"])
+                .args(["--protocol", "tcp", side, &self.port.to_string()])
+                .args(["--jump", "DROP"])
+                .status();
+            status.is_ok_and(|status| status.success())
+        })
+    }
+}
+
+impl Drop for Cut {
+    fn drop(&mut self) {
+        self.rules("--delete");
     }
 }
 
