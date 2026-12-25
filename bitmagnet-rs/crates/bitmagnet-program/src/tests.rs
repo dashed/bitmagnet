@@ -1,5 +1,10 @@
 //! What the model leaves out: a real runtime with threads, panics, and the numbers of the limit.
 
+#![expect(
+    clippy::disallowed_types,
+    reason = "the frame gets the listener itself"
+)]
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};

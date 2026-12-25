@@ -370,6 +370,28 @@ impl State {
         }
     }
 
+    // One history: a job deletes its torrent, and the settle fails. So the job runs again, and finds
+    // nothing.
+    action next_to_a_second_run(self) -> State {
+        any {
+            any t: Torrent {
+                {
+                    require self.wanted == {} && self.torrent[t] == Banned;
+                    self.enqueue({t})
+                }
+            },
+            any job in self.jobs.keys() {
+                self.read_job(job)
+            },
+            self.write(),
+            self.fail_to_settle(),
+            {
+                require self.failed_settles == 1;
+                self.settle()
+            },
+        }
+    }
+
     // A torrent that a job named is classified, gone, named by a failed job, or still in a job.
     fn nothing_is_skipped(self) -> Bool {
         all t in self.wanted {
@@ -476,6 +498,11 @@ model a_change {
     next = State::next_to_a_change;
 }
 
+model a_second_run {
+    ..driven;
+    next = State::next_to_a_second_run;
+}
+
 // Go, and the worker before #47: a job that only deletes ends as processed with nothing done.
 model bug_delete_needs_a_neighbour {
     ..driven;
@@ -521,9 +548,15 @@ model bug_misses_what_it_deleted {
     expect = invariant(State::only_failures_fail);
 }
 
-// For the test below. Without the rule, so that only the real worker can refuse it.
+// For the tests below. Without the rules, so that only the real worker can refuse them.
+model blocks_nothing {
+    ..a_second_run;
+    const BLOCKS = Nothing;
+    invariants = [];
+}
+
 model misses_what_it_deleted {
-    ..a_change;
+    ..a_second_run;
     const KNOWS_THE_BLOCKED = false;
     invariants = [];
 }
@@ -546,6 +579,13 @@ test a_change {
     ..delete_worker;
     model = a_change;
     disabled_every = 0;
+}
+
+// There is only one way through this, so one run is enough. In the first run all torrents are banned.
+test a_second_run {
+    ..a_change;
+    model = a_second_run;
+    seeds = 1;
 }
 
 // Broken on purpose, so the tests must fail. A worker that deletes nothing and reports success:
@@ -589,13 +629,13 @@ test blocks_only_what_is_gone {
 }
 
 test does_block {
-    ..a_change;
-    model = bug_blocks_nothing;
+    ..a_second_run;
+    model = blocks_nothing;
     expect = diverges;
 }
 
 test knows_what_it_deleted {
-    ..a_change;
+    ..a_second_run;
     model = misses_what_it_deleted;
     expect = diverges;
 }

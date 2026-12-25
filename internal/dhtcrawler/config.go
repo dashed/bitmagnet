@@ -12,7 +12,8 @@ type Config struct {
 	ScalingFactor                uint
 	BootstrapNodes               []string
 	ReseedBootstrapNodesInterval time.Duration
-	// SaveFilesThreshold specifies a maximum number of files in a torrent before file information is discarded.
+	// SaveFilesThreshold is the largest number of files with which a torrent keeps its list of files. One with
+	// more is saved without the list.
 	// Some torrents contain thousands of files which can severely impact performance and uses a lot of disk space.
 	SaveFilesThreshold uint
 	// SavePieces when true, torrent pieces will be persisted to the database.

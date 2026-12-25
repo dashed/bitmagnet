@@ -111,6 +111,7 @@ impl DhtSampleInfoHashesProducer {
     /// On normal terminal return, `selected` equals the saturating sum of
     /// `queued`, `input_closed_dropped`, and `shutdown_dropped`. Dropping this
     /// future is not a terminal return and carries no cross-counter promise.
+    #[expect(clippy::disallowed_methods, reason = "the same interval each time")]
     pub async fn run<F>(self, shutdown: F) -> DhtSampleInfoHashesProducerExit
     where
         F: Future<Output = ()>,

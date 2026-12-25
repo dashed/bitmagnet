@@ -313,6 +313,10 @@ impl<I: FollowedIndex> Follower<I> {
         );
         loop {
             let pause = self.step(current_epoch()).await;
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the interval, or the shared wait after a failure"
+            )]
             tokio::time::sleep(pause).await;
         }
     }
