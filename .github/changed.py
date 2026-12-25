@@ -355,7 +355,7 @@ def proofs_to_run():
     yield "without=" + json.dumps([{"run": run} for run in without])
 
 
-ALL = ["search", "filesearch", "graphql", "process-torrent-batch", "process-torrent-worker",
+ALL = ["search", "filesearch", "api", "graphql", "process-torrent-batch", "process-torrent-worker",
        "dht-observe"]
 WORKERS = ["process-torrent-batch", "process-torrent-worker"]
 RELEASED = '[profile.release]\nlto = "thin"\n'
@@ -367,6 +367,8 @@ CONTROLS = [
     # The GraphQL API reprocesses torrents with it.
     ("bitmagnet-rs/crates/bitmagnet-processor/src/persist.rs", None, ["graphql", *WORKERS]),
     ("bitmagnet-rs/crates/bitmagnet-dht-observe/src/main.rs", None, ["dht-observe"]),
+    # The GraphQL API searches with it, too.
+    ("bitmagnet-rs/crates/bitmagnet-service/src/lib.rs", None, ["api", "graphql"]),
     ("bitmagnet-rs/crates/bitmagnet-live-parity/Cargo.toml", None, []),
     ("bitmagnet-rs/proto/any.proto", None, ALL),
     ("bitmagnet-rs/rust-toolchain.toml", None, ALL),
