@@ -430,7 +430,7 @@ mod tests {
 
     /// What becomes of an item.
     #[derive(Clone, Copy, Debug)]
-    enum Item {
+    pub(super) enum Item {
         /// It has so many results.
         Finds(usize),
         FindsAndGivesUp(usize),
