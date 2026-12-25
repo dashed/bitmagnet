@@ -33,6 +33,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | DHT crawler | [Each hash gets through the stages, or leaves for a reason that is counted](#crawler-stages) | L1, L2, L3, L4 | L5 | P0 |
 | DHT crawler | [If a budget is set, the places of three stages stay within it, each stage has at least one, and no other split of it is faster for the proportions that the crawler assumes](#stage-places) | L1 | L5 | P2 |
 | DHT crawler | [The books of a stage count each hash and each result once, and what each of its places does](#stage-books) | L1, L2, L3, L4 | L5 | P0 |
+| DHT crawler | [The loop of a stage ends once nobody can send any more or its time is up, if every batch at work ends or is dropped. It hears of all that can happen meanwhile, and at the end it holds nothing](#stage-loop) | L1, L2, L3 | L5 | P0 |
 | DHT crawler | [A stop ends the crawler in time, from outside or inside, also with a silent database, and says what it cut off](#crawler-stop) | L1, L2, L3 | L5 | P1 |
 | DHT crawler | [One reply gives no more than 200 peers, and a sample no more than 20 new hashes, both chosen at random. A query waits for its turn no longer than 20 seconds, and a node that was not asked stays in the table. The peers of one hash have five minutes together](#crawler-limits) | L3 | L4 | P1 |
 | DHT crawler | [The crawler is ready only while all its parts run. What ends it first starts the one clock of its stop, nothing is closed while a part may need it, and whatever still runs has been told to end](#crawler-order) | L1, L2, L3, L5 | L5 | P0 |
@@ -224,12 +225,12 @@ Each hash gets through the stages, or leaves for a reason that is counted.
 - **Evidence:** `model crawler_stages::*`, `driver crawler_stages::*`, `model stage_ledger::*`, `inductive stage_ledger::*`, `driver stage_ledger::*`
 - **Runs too, and counts for no level:** `generated crawler_histories`, `generated crawler_histories::*`
 - **Refused:** L2: 39 in the same campaigns; L3: 7 in the same campaigns
-- **Bounds:** That the reason is the right one, only tests and the driver show. The six stages together: a few hashes and small queues in the model, 60 histories for each setup of the driver, and 1,000 generated ones with eight hashes. One stage alone: its books at every size, see `stage-books`, and its loop only in these histories.
-- **Missing:** For level 5, anything about the code of the loop: only that of the books is proven.
+- **Bounds:** That the reason is the right one, only tests and the driver show. The six stages together: a few hashes and small queues in the model, 60 histories for each setup of the driver, and 1,000 generated ones with eight hashes. One stage alone: its books and its loop at every size, see `stage-books` and `stage-loop`.
+- **Missing:** For level 5, proofs that each of the six stages gives back the right reason: triage with [#226](https://github.com/dashed/bitmagnet/issues/226), the two that ask nodes with [#227](https://github.com/dashed/bitmagnet/issues/227), and the others. The books and the loop are proven, see `stage-books` and `stage-loop`.
 - **Architecture:** The books say what the loop does next, so that a proof can be about it.
-- **Way to L5:** The books are proven, see `stage-books`. For the loop, a kernel that decides what comes next, without tokio.
+- **Way to L5:** The books and the loop are proven, see `stage-books` and `stage-loop`. For each stage, what it decides becomes a crate without tokio.
 - **Done when:** Each stage uses the module, no stage has a queue or a set of tasks of its own, and a hash that is dropped without a reason does not compile or is counted.
-- **Depends on:** [#226](https://github.com/dashed/bitmagnet/issues/226), [#227](https://github.com/dashed/bitmagnet/issues/227), stage-books, [#38](https://github.com/dashed/bitmagnet/issues/38)
+- **Depends on:** [#226](https://github.com/dashed/bitmagnet/issues/226), [#227](https://github.com/dashed/bitmagnet/issues/227), stage-books, stage-loop, [#38](https://github.com/dashed/bitmagnet/issues/38)
 
 ### stage-places
 
@@ -259,17 +260,40 @@ The books of a stage count each hash and each result once, and what each of its 
 - **Programs:** `bitmagnet-dht-crawler-app`
 - **Choke points:** Semguard's rule [`stage-books`](../../../bitmagnet-rs/.semguard/rules/stage-books.dl)
 - **Ways around it:** none known
-- **Now:** L1, L2, L3, L4. CI checks theorems about the translated code. For every limit and every history of calls: no call panics or overflows, each answers like the specification, and each number is how many hashes, results or places have that fate. So no more batches work than the limit. CI plants bugs in that code, and Lean refuses the proofs. **There is no level 5 yet**, because no test notices two of these bugs.
+- **Now:** L1, L2, L3, L4. CI checks theorems about the translated code. For every limit and every history of calls: no call panics or overflows, each answers like the specification, and each number is how many hashes, results or places have that fate, or how many left for which reason. So no more batches work than the limit. CI plants bugs in that code, and Lean refuses the proofs. **There is no level 5 yet**, because no test notices two of these bugs.
 - **Specification:** `docs/dev/rust-rewrite/spec/stage_ledger.spock`, `bitmagnet-proofs/StageLedger/Spec.lean`
 - **Evidence:** `model stage_ledger::*`, `inductive stage_ledger::*`, `driver stage_ledger::*`, `proof bitmagnet_stage_ledger.*`
+- **Proven:** No call panics or overflows, each answers like the specification, and each number is the true one, after any calls (`proof bitmagnet_stage_ledger.every_history`); Each hash that was taken has one fate (`proof bitmagnet_stage_ledger.no_item_is_lost`); Each result that was found has one fate (`proof bitmagnet_stage_ledger.no_result_is_lost`); What was worked on went on, or left for one reason (`proof bitmagnet_stage_ledger.each_item_has_one_reason`); Each number of a reason is how many hashes left for it (`proof bitmagnet_stage_ledger.each_reason_is_true`); Each place does one thing at a time, and there are as many as the limit (`proof bitmagnet_stage_ledger.each_place_does_one_thing`); The work on each batch goes on, or it has ended once (`proof bitmagnet_stage_ledger.no_work_is_lost`); Without a batch at work, all places are free (`proof bitmagnet_stage_ledger.every_place_is_free`)
 - **Refused:** L2: 22 in the same campaigns; L3: 1 in the same campaigns; 30 bugs planted in the code by [`planted/stage-ledger.toml`](spec/planted/stage-ledger.toml), when somebody starts them
 - **About the controls:** CI plants bugs in the Rust code, translates it again, and Lean refuses the proofs. The drivers run against the same bugs and notice all but two: the items of a dropped batch in no counter, and books that are sure about a side effect that was dropped.
 - **Bounds:** Fewer than 2^64 calls. `Ledger::new` is not translated: it is one line that gives its `NonZeroU64` to `with_limit`. The translation by Charon and Aeneas is trusted.
-- **Missing:** For level 5, a driver that notices these two bugs, and which theorem states which part of the promise. Inside `stage/books.rs`, whoever changes it has to keep the two together.
+- **Missing:** For level 5, a driver that notices these two bugs. Inside `stage/books.rs`, whoever changes it has to keep the two together.
 - **Architecture:** None.
 - **Way to L5:** Aeneas translates the real code into Lean. The specification has each hash by itself, and the theorems say that the numbers of the code are the counts.
 - **Done when:** Official Lean accepts the proofs in CI, the translation is made again and compared there, and each planted bug in the Rust code breaks a proof.
 - **Depends on:** [#226](https://github.com/dashed/bitmagnet/issues/226), [#38](https://github.com/dashed/bitmagnet/issues/38)
+
+### stage-loop
+
+The loop of a stage ends once nobody can send any more or its time is up, if every batch at work ends or is dropped. It hears of all that can happen meanwhile, and at the end it holds nothing.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-stage-ledger/src/lib.rs`, `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs`
+- **Programs:** `bitmagnet-dht-crawler-app`
+- **Choke points:** Semguard's rule [`crawler-stages`](../../../bitmagnet-rs/.semguard/rules/crawler-stages.dl)
+- **Ways around it:** none known
+- **Now:** L1, L2, L3. `Ledger::next` decides what the loop does. CI checks theorems about its translation, for every limit, every size of a batch and every history of a loop that does what `next` says, see [`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md). They rest on Charon and Aeneas for the translation, which nothing proves. **There is no level 5 yet**, because no test notices two of the bugs that CI plants in this code.
+- **Specification:** `docs/dev/rust-rewrite/spec/stage_ledger.spock`, `docs/dev/rust-rewrite/spec/crawler_stages.spock`, `bitmagnet-proofs/StageLedger/Spec.lean`
+- **Evidence:** `model stage_ledger::*`, `inductive stage_ledger::*`, `driver stage_ledger::*`, `driver crawler_stages::*`, `proof bitmagnet_stage_ledger.*`
+- **Proven:** `next` always has an answer, and the books agree to the call that belongs to it (`proof bitmagnet_stage_ledger.nothing_panics`); Until the end, the loop can go on at once, or it waits for something that is still to come (`proof bitmagnet_stage_ledger.it_is_never_stuck`); While it waits, it hears of each task that is left, and of the queue exactly while a place is free or after its end (`proof bitmagnet_stage_ledger.it_waits_for_all_that_can_happen`); There is a way to the end from everywhere, without a new hash (`proof bitmagnet_stage_ledger.there_is_a_way_to_the_end`); For the hashes that it took, it needs a bounded number of turns, whatever the tasks do (`proof bitmagnet_stage_ledger.it_ends`); Once its time is up or a task has panicked, no batch goes to work any more, and the number of its turns is bounded (`proof bitmagnet_stage_ledger.it_stops_soon`); At the end no batch is at work, all places are free, and each hash and each result is in one counter (`proof bitmagnet_stage_ledger.nothing_is_left_at_the_end`); It says truly whether it is done, its time was up or a task has panicked (`proof bitmagnet_stage_ledger.it_says_how_it_ended`); No batch has more hashes than it may have (`proof bitmagnet_stage_ledger.no_batch_is_too_large`); A batch goes to work exactly if it is ready, there is room, and nothing has told the stage to end (`proof bitmagnet_stage_ledger.starts_while_there_is_room`); `next` says so before (`proof bitmagnet_stage_ledger.next_is_true`); After its end the stage takes nothing and starts nothing (`proof bitmagnet_stage_ledger.nothing_starts_after_the_end`)
+- **Assumed:** The loop makes the one call that belongs to the answer of `next`, and while it waits, the one for what has happened (`bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs::run`, watched by `driver crawler_stages::real_crawler`, `rule crawler-stages`, `planted/crawler-stages.toml: a stage ends as soon as its queue is empty`, `planted/crawler-stages.toml: the loop takes items although no place is free`); The loop hears that a task has ended only after the batch of that task has gone back into the books. When a task is dropped, that rests on Tokio, which drops all of it before it says so (`bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs::see_through`, watched by `planted/crawler-stages.toml: the loop hears of the end of a task that is still going away`); The loop hears only once that its time is up (`bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs::run`, watched by `planted/crawler-stages.toml: the loop hears again that its time is up`)
+- **Refused:** L2: 22 in the same campaigns; L3: 7 in the same campaigns; 30 bugs planted in the code by [`planted/stage-ledger.toml`](spec/planted/stage-ledger.toml), when somebody starts them
+- **About the controls:** CI plants bugs in the ledger, translates it again, and Lean refuses the proofs.
+- **Bounds:** Fewer than 2^64 calls. How long a batch takes is not bounded here. A loop that is dropped before its end closes the books and counts what is left, and only `stage-books` is about that.
+- **Missing:** For level 5, a driver that notices these two bugs.
+- **Architecture:** Done: the ledger says what comes next, without tokio and without a clock. The loop has a `match` on that, and only `stage.rs` and `stage/books.rs` can name the answer.
+- **Way to L5:** Aeneas translates the ledger into Lean. The theorems are about every order in which the loop, the tasks and whoever sends can go on.
+- **Done when:** Official Lean accepts the proofs in CI, the translation is made again and compared there, each planted bug in the Rust code breaks a proof, and each assumption about the loop has something that watches over it.
+- **Depends on:** stage-books, [#226](https://github.com/dashed/bitmagnet/issues/226), [#38](https://github.com/dashed/bitmagnet/issues/38)
 
 ### crawler-stop
 

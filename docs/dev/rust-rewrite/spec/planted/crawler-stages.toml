@@ -198,6 +198,16 @@ caught_by = [
 ]
 
 [[bugs]]
+name = "the loop hears again that its time is up"
+file = "crates/bitmagnet-dht-crawler/src/stage.rs"
+edits = [
+  { old = "                        has_time = false;\n", new = "" },
+]
+caught_by = [
+  { program = "crawler", test = "stage::tests::it_waits_for_all_tasks_after_the_time_is_up", message = "`async fn` resumed after completion" },
+]
+
+[[bugs]]
 name = "the loop hears of the end of a task that is still going away"
 file = "crates/bitmagnet-dht-crawler/src/stage.rs"
 edits = [

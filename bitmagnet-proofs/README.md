@@ -449,8 +449,11 @@ says how long a batch takes.
 
 - It makes the call that belongs to the answer, and no other. While it waits, it makes the call for what has happened.
 - It hears that a task has ended only after the batch of that task has gone back to `end`. If a task panics or is
-  aborted, that happens when its future is dropped. That Tokio drops it before `join_next` answers is not shown here.
+  aborted, that happens when its future is dropped, and Tokio has to drop it before `join_next` answers. No proof shows
+  that. A test on several threads checks it, with futures that take a while to go away.
 - It hears only once that its time is up.
+
+What watches over each of the three stands under `stage-loop` in [the matrix](../docs/dev/rust-rewrite/assurance.md#stage-loop).
 
 A loop that is dropped before its end closes the books and counts what is still in the queue. That is no history of a
 loop which does what `next` says, so only the promises 1 to 3 are about it.
