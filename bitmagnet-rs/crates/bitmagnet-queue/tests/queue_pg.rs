@@ -29,6 +29,8 @@ use tokio::sync::{oneshot, Mutex};
 
 #[path = "queue_pg/rights.rs"]
 mod rights;
+#[path = "rights/mod.rs"]
+mod rights_of;
 
 const TEST_DATABASE_NAME: &str = "bitmagnet_queue_test";
 
