@@ -45,20 +45,27 @@ pub struct Facts<'a> {
     pub roots_are_whole: bool,
 }
 
-/// Why metadata isn't taken. At least one of these is true. All of them are said, not only the first.
+/// Why metadata can't be saved, although we have read it. At least one of these is true, and all that are true are said.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Broken {
-    /// A torrent of this version has another hash, and is found there.
+pub struct Odd {
+    /// A torrent of this version has another hash.
     pub hash: bool,
-    pub name: bool,
-    pub text: bool,
     /// A size is negative, or all of them together are more than a number can say.
     pub sizes: bool,
-    /// All files together are too small. If a size is broken, nobody knows.
-    pub small: bool,
     pub count: bool,
     pub piece_length: bool,
     pub roots: bool,
+}
+
+/// Why we don't want a torrent that could be saved. At least one of these is true, and all that are true are said.
+///
+/// These block a hash for good, so there is one for each check that blocks it in the Go app, and no other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unwanted {
+    pub name: bool,
+    /// All files together are too small.
+    pub small: bool,
+    pub text: bool,
 }
 
 /// How many bytes the files of a torrent have, which keeps all rules. Only [`check`] makes one.
@@ -77,8 +84,10 @@ impl Kept {
 
 /// Takes the metadata, or says why not.
 ///
+/// What can't be saved is not asked if we want it. So a block never rests on something that we may have read wrongly.
+///
 /// # Errors
-/// If it is of no version that we know, or breaks a rule.
+/// If it is of no version that we know, can't be saved, or isn't wanted.
 pub fn check(facts: Facts) -> Result<Kept, Reason> {
     if !facts.has_v1 && !facts.has_v2 {
         return Err(Reason::Unreadable(Unreadable::Version));
@@ -93,20 +102,26 @@ pub fn check(facts: Facts) -> Result<Kept, Reason> {
     } else {
         (list, facts.list.len())
     };
-    let broken = Broken {
+    let odd = Odd {
         hash: !is_its_hash(&facts),
-        name: facts.name < SHORTEST_NAME,
-        text: !facts.is_text,
         sizes: facts.length < 0 || is_none(list) || is_none(tree),
-        small: is_small(size),
         count: count > MOST_FILES,
         piece_length: facts.has_v2 && facts.piece_length < 1,
         roots: facts.has_v2 && !facts.roots_are_whole,
     };
-    match size {
-        Some(size) if !is_any(broken) => Ok(Kept { size }),
-        _ => Err(Reason::Breaks(broken)),
+    let size = match size {
+        Some(size) if !is_odd(odd) => size,
+        _ => return Err(Reason::Odd(odd)),
+    };
+    let unwanted = Unwanted {
+        name: facts.name < SHORTEST_NAME,
+        small: size < SMALLEST_TORRENT,
+        text: !facts.is_text,
+    };
+    if unwanted.name || unwanted.small || unwanted.text {
+        return Err(Reason::Unwanted(unwanted));
     }
+    Ok(Kept { size })
 }
 
 /// All sizes together. Nothing if one is negative, or if they are too much for a number.
@@ -135,22 +150,8 @@ const fn is_none(sum: Option<i64>) -> bool {
     }
 }
 
-const fn is_small(size: Option<i64>) -> bool {
-    match size {
-        Some(size) => size < SMALLEST_TORRENT,
-        None => false,
-    }
-}
-
-const fn is_any(broken: Broken) -> bool {
-    broken.hash
-        || broken.name
-        || broken.text
-        || broken.sizes
-        || broken.small
-        || broken.count
-        || broken.piece_length
-        || broken.roots
+const fn is_odd(odd: Odd) -> bool {
+    odd.hash || odd.sizes || odd.count || odd.piece_length || odd.roots
 }
 
 /// Why bytes with the right hash can't be read. These are the labels of a counter too: many of one kind are a sign of a
@@ -176,8 +177,10 @@ pub enum Reason {
     Peer,
     /// The bytes have the hash, and our parser can't read them.
     Unreadable(Unreadable),
-    /// The bytes have the hash, and what we read breaks a rule.
-    Breaks(Broken),
+    /// We have read them, and what they say can't be saved.
+    Odd(Odd),
+    /// It could be saved, and we don't want it.
+    Unwanted(Unwanted),
 }
 
 /// What becomes of the hash.
@@ -185,7 +188,7 @@ pub enum Reason {
 pub enum Then {
     /// Another peer may have what we want.
     AskAnother,
-    /// Every other peer has the same bytes, so nobody else is asked. It isn't for good: a later parser may read them.
+    /// Every other peer has the same bytes, so nobody else is asked. It isn't for good: the mistake may be ours.
     Rest,
     /// Never again.
     Block,
@@ -196,8 +199,8 @@ pub enum Then {
 pub const fn then(reason: Reason) -> Then {
     match reason {
         Reason::Peer => Then::AskAnother,
-        Reason::Unreadable(_) => Then::Rest,
-        Reason::Breaks(_) => Then::Block,
+        Reason::Unreadable(_) | Reason::Odd(_) => Then::Rest,
+        Reason::Unwanted(_) => Then::Block,
     }
 }
 
@@ -228,15 +231,17 @@ mod tests {
         piece_length: 1,
         ..GOOD
     };
-    const NOTHING: Broken = Broken {
+    const FITS: Odd = Odd {
         hash: false,
-        name: false,
-        text: false,
         sizes: false,
-        small: false,
         count: false,
         piece_length: false,
         roots: false,
+    };
+    const WANTED: Unwanted = Unwanted {
+        name: false,
+        small: false,
+        text: false,
     };
 
     #[test]
@@ -303,20 +308,13 @@ mod tests {
     }
 
     #[test]
-    fn each_broken_rule_is_said_and_no_other() {
-        let hash = Broken {
-            hash: true,
-            ..NOTHING
-        };
-        let small = Broken {
-            small: true,
-            ..NOTHING
-        };
-        let sizes = Broken {
+    fn what_cannot_be_saved_is_odd_whatever_else_is_wrong() {
+        let hash = Odd { hash: true, ..FITS };
+        let sizes = Odd {
             sizes: true,
-            ..NOTHING
+            ..FITS
         };
-        for (facts, broken) in [
+        for (facts, odd) in [
             (
                 Facts {
                     is_sha1: false,
@@ -332,39 +330,6 @@ mod tests {
                     ..GOOD_V2
                 },
                 hash,
-            ),
-            (
-                Facts { name: 7, ..GOOD },
-                Broken {
-                    name: true,
-                    ..NOTHING
-                },
-            ),
-            (
-                Facts {
-                    is_text: false,
-                    ..GOOD
-                },
-                Broken {
-                    text: true,
-                    ..NOTHING
-                },
-            ),
-            (
-                Facts {
-                    list: &[1_023],
-                    ..GOOD
-                },
-                small,
-            ),
-            (Facts { list: &[], ..GOOD }, small),
-            (
-                Facts {
-                    length: 2_000,
-                    tree: &[],
-                    ..GOOD_V2
-                },
-                small,
             ),
             (
                 Facts {
@@ -394,9 +359,9 @@ mod tests {
                     piece_length: 0,
                     ..GOOD_V2
                 },
-                Broken {
+                Odd {
                     piece_length: true,
-                    ..NOTHING
+                    ..FITS
                 },
             ),
             (
@@ -404,10 +369,72 @@ mod tests {
                     roots_are_whole: false,
                     ..GOOD_V2
                 },
-                Broken {
+                Odd {
                     roots: true,
-                    ..NOTHING
+                    ..FITS
                 },
+            ),
+            (
+                Facts {
+                    is_sha1: false,
+                    length: -1,
+                    ..GOOD
+                },
+                Odd {
+                    sizes: true,
+                    ..hash
+                },
+            ),
+        ] {
+            assert_eq!(check(facts), Err(Reason::Odd(odd)));
+            let unwanted = Facts {
+                name: 0,
+                is_text: false,
+                ..facts
+            };
+            assert_eq!(check(unwanted), Err(Reason::Odd(odd)));
+        }
+    }
+
+    #[test]
+    fn all_reasons_not_to_want_it_are_said() {
+        let small = Unwanted {
+            small: true,
+            ..WANTED
+        };
+        for (facts, unwanted) in [
+            (
+                Facts { name: 7, ..GOOD },
+                Unwanted {
+                    name: true,
+                    ..WANTED
+                },
+            ),
+            (
+                Facts {
+                    is_text: false,
+                    ..GOOD
+                },
+                Unwanted {
+                    text: true,
+                    ..WANTED
+                },
+            ),
+            (
+                Facts {
+                    list: &[1_023],
+                    ..GOOD
+                },
+                small,
+            ),
+            (Facts { list: &[], ..GOOD }, small),
+            (
+                Facts {
+                    length: 2_000,
+                    tree: &[],
+                    ..GOOD_V2
+                },
+                small,
             ),
             (
                 Facts {
@@ -416,20 +443,19 @@ mod tests {
                     list: &[0],
                     ..GOOD
                 },
-                Broken {
+                Unwanted {
                     name: true,
-                    text: true,
                     small: true,
-                    ..NOTHING
+                    text: true,
                 },
             ),
         ] {
-            assert_eq!(check(facts), Err(Reason::Breaks(broken)));
+            assert_eq!(check(facts), Err(Reason::Unwanted(unwanted)));
         }
     }
 
     #[test]
-    fn an_unknown_version_is_not_a_broken_rule() {
+    fn an_unknown_version_is_unreadable() {
         let facts = Facts {
             has_v1: false,
             name: 0,
@@ -439,16 +465,19 @@ mod tests {
     }
 
     #[test]
-    fn only_a_peer_that_failed_leaves_the_hash_open_and_only_a_rule_blocks_it() {
+    fn only_a_peer_leaves_the_hash_open_and_only_what_we_do_not_want_is_blocked() {
         use Unreadable::{Bencode, Empty, Field, Paths, Trailing, Version};
         assert_eq!(then(Reason::Peer), Then::AskAnother);
         for why in [Empty, Bencode, Trailing, Field, Paths, Version] {
             assert_eq!(then(Reason::Unreadable(why)), Then::Rest);
         }
-        let broken = Broken {
-            name: true,
-            ..NOTHING
-        };
-        assert_eq!(then(Reason::Breaks(broken)), Then::Block);
+        assert_eq!(then(Reason::Odd(Odd { hash: true, ..FITS })), Then::Rest);
+        assert_eq!(
+            then(Reason::Unwanted(Unwanted {
+                name: true,
+                ..WANTED
+            })),
+            Then::Block
+        );
     }
 }

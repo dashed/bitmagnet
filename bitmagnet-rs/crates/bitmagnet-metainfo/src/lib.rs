@@ -16,7 +16,7 @@ mod admitted;
 mod verified;
 
 pub use admitted::Admitted;
-pub use bitmagnet_metadata_rules::{Broken, Reason, Then, Unreadable};
+pub use bitmagnet_metadata_rules::{then, Odd, Reason, Then, Unreadable, Unwanted};
 use verified::VerifiedInfo;
 
 /// Maximum nested list/dictionary depth accepted from an untrusted peer.

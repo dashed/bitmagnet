@@ -20,7 +20,7 @@ impl Admitted {
     /// Takes the metadata that was found for this hash, or says why not.
     ///
     /// # Errors
-    /// If it breaks a rule, or is of a version that we don't know.
+    /// If it is of a version that we don't know, can't be saved, or isn't wanted.
     pub fn new(requested: [u8; 20], parsed: ParsedInfo) -> Result<Self, Reason> {
         let kept = check_info(requested, &parsed)?;
         Ok(Self {

@@ -1,15 +1,14 @@
 //! Which metadata may be saved, asked with the bytes that a peer would send.
 
-use bitmagnet_metainfo::{parse_info_bytes, Admitted, Broken, ParseInfoError, Reason, Unreadable};
+use bitmagnet_metainfo::{
+    parse_info_bytes, then, Admitted, Odd, ParseInfoError, Reason, Then, Unreadable, Unwanted,
+};
 use sha1::{Digest as _, Sha1};
 use sha2::Sha256;
 
-const NOTHING: Broken = Broken {
+const FITS: Odd = Odd {
     hash: false,
-    name: false,
-    text: false,
     sizes: false,
-    small: false,
     count: false,
     piece_length: false,
     roots: false,
@@ -83,8 +82,11 @@ fn admit(hash: [u8; 20], raw: &[u8]) -> Result<i64, Reason> {
     Ok(admitted.size())
 }
 
-fn broken(broken: Broken) -> Result<i64, Reason> {
-    Err(Reason::Breaks(broken))
+/// It isn't saved, and nobody else is asked for it. But it isn't blocked either.
+fn rests(odd: Odd) -> Result<i64, Reason> {
+    let reason = Reason::Odd(odd);
+    assert_eq!(then(reason), Then::Rest);
+    Err(reason)
 }
 
 #[test]
@@ -94,41 +96,40 @@ fn a_torrent_of_each_version_is_taken_under_its_own_hash() {
 
     let raw = v2(in_a_tree(b"dir", b"file", 1_024, &[1; 32]), 16_384);
     assert_eq!(admit(short_sha256(&raw), &raw), Ok(1_024));
-    // It has no hash of the first version. Whoever announces it under one means another torrent.
-    let hash = Broken {
-        hash: true,
-        ..NOTHING
-    };
-    assert_eq!(admit(sha1(&raw), &raw), broken(hash));
+    // Its SHA-1 is not its hash, whoever announces it so.
+    let hash = Odd { hash: true, ..FITS };
+    assert_eq!(admit(sha1(&raw), &raw), rests(hash));
 }
 
 #[test]
 fn names_in_a_tree_are_checked_as_those_in_a_list() {
-    let no_text = Broken {
+    let no_text = Reason::Unwanted(Unwanted {
+        name: false,
+        small: false,
         text: true,
-        ..NOTHING
-    };
+    });
+    assert_eq!(then(no_text), Then::Block);
     for name in [&b"\xff"[..], b"a\0b"] {
         for tree in [
             in_a_tree(name, b"file", 2_000, &[1; 32]),
             in_a_tree(b"dir", name, 2_000, &[1; 32]),
         ] {
             let raw = v2(tree, 16_384);
-            assert_eq!(admit(short_sha256(&raw), &raw), broken(no_text));
+            assert_eq!(admit(short_sha256(&raw), &raw), Err(no_text));
         }
         let raw = dict(&[
             ("files", in_a_list(&[2_000], name)),
             ("name", text(b"some name")),
         ]);
-        assert_eq!(admit(sha1(&raw), &raw), broken(no_text));
+        assert_eq!(admit(sha1(&raw), &raw), Err(no_text));
     }
 }
 
 #[test]
 fn a_wrong_size_is_refused_wherever_it_is() {
-    let sizes = Broken {
+    let sizes = Odd {
         sizes: true,
-        ..NOTHING
+        ..FITS
     };
     let name = || ("name", text(b"some name"));
     for raw in [
@@ -140,25 +141,25 @@ fn a_wrong_size_is_refused_wherever_it_is() {
             name(),
         ]),
     ] {
-        assert_eq!(admit(sha1(&raw), &raw), broken(sizes));
+        assert_eq!(admit(sha1(&raw), &raw), rests(sizes));
     }
 }
 
 #[test]
 fn only_a_tree_needs_a_piece_length_and_whole_roots() {
     let raw = v2(in_a_tree(b"dir", b"file", 2_000, &[1; 32]), 0);
-    let piece_length = Broken {
+    let piece_length = Odd {
         piece_length: true,
-        ..NOTHING
+        ..FITS
     };
-    assert_eq!(admit(short_sha256(&raw), &raw), broken(piece_length));
+    assert_eq!(admit(short_sha256(&raw), &raw), rests(piece_length));
 
     let raw = v2(in_a_tree(b"dir", b"file", 2_000, &[1; 31]), 16_384);
-    let roots = Broken {
+    let roots = Odd {
         roots: true,
-        ..NOTHING
+        ..FITS
     };
-    assert_eq!(admit(short_sha256(&raw), &raw), broken(roots));
+    assert_eq!(admit(short_sha256(&raw), &raw), rests(roots));
 
     let raw = dict(&[
         ("length", number(2_000)),
@@ -169,7 +170,7 @@ fn only_a_tree_needs_a_piece_length_and_whole_roots() {
 }
 
 #[test]
-fn what_we_cannot_read_is_no_broken_rule() {
+fn what_we_cannot_read_rests() {
     for (raw, why) in [
         (&b""[..], Unreadable::Empty),
         (b"d4:name", Unreadable::Bencode),
