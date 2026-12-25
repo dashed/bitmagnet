@@ -173,6 +173,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # Whoever changes the line of a planted bug changes its list too. This doesn't say whether it is still caught.
+      - run: ../docs/dev/rust-rewrite/spec/planted_bugs.py fit
       - run: ../docs/dev/rust-rewrite/spec/assurance.py check
       - run: ../docs/dev/rust-rewrite/spec/assurance.py controls
 
@@ -1272,7 +1274,8 @@ jobs:
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
         run: |
-          go test -tags integration -count=1 ./internal/database/postgres ./internal/queue ./internal/queue/server \
+          go test -tags integration -count=1 ./internal/database/postgres ./internal/queue ./internal/queue/manager \
+            ./internal/queue/server \
             ./internal/processor/batch/queue ./internal/dhtcrawler ./internal/metrics/...
           docs/dev/rust-rewrite/spec/campaigns.py drivers
       - name: Compare what ran with campaigns.txt

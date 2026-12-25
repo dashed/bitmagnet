@@ -286,17 +286,6 @@ func sharedDirs(dirs []string, files int) []byte {
 	return b.Bytes()
 }
 
-// pathSizes returns how much text the paths have once each file has its own.
-func pathSizes(info metainfo.Info) (size int) {
-	for _, file := range info.UpvertedFiles() {
-		for _, part := range file.BestPath() {
-			size += len(part) + len("/")
-		}
-	}
-
-	return size
-}
-
 func TestParseMetaInfoBytesSharedDirs(t *testing.T) {
 	t.Parallel()
 
@@ -306,20 +295,23 @@ func TestParseMetaInfoBytesSharedDirs(t *testing.T) {
 	info := func(dir int) []byte {
 		return sharedDirs([]string{strings.Repeat("x", dir)}, files)
 	}
+	cost := func(dir int) int {
+		return 2*len(info(dir)) + 2*1024 + files*(700+2*32+3*(dir+1+len("000000.jpg")+1))
+	}
 	refused := sort.Search(5_000, func(dir int) bool {
-		return files*(dir+1+16+len("000000.jpg")+1+16) > 8*len(info(dir))+4*1024*1024
+		return cost(dir) > 48*len(info(dir))+4*1024*1024
 	})
 
 	// The Rust port has the same number.
-	require.Equal(t, 657, refused)
+	require.Equal(t, 411, refused)
 
-	parsed, err := metainfo.ParseMetaInfoBytes(v2Short(info(refused-1)), info(refused-1))
+	parsed, reserved, err := parse(info(refused - 1))
 	require.NoError(t, err)
 	assert.Len(t, parsed.Info.UpvertedFiles(), files)
-	assert.Less(t, pathSizes(parsed.Info), 8*len(info(refused-1))+4*1024*1024)
+	assert.Equal(t, cost(refused-1), reserved)
 
-	_, err = metainfo.ParseMetaInfoBytes(v2Short(info(refused)), info(refused))
-	require.ErrorContains(t, err, "paths")
+	_, _, err = parse(info(refused))
+	require.ErrorContains(t, err, "more room")
 }
 
 // The largest infos that a peer can send have 10 MiB.
@@ -366,6 +358,6 @@ func TestParseMetaInfoBytesRefusesSharedDirsInLittleMemory(t *testing.T) {
 	_, err := metainfo.ParseMetaInfoBytes(hash, info)
 
 	runtime.ReadMemStats(&after)
-	require.ErrorContains(t, err, "paths")
+	require.ErrorContains(t, err, "more room")
 	assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(150<<20))
 }
