@@ -1738,8 +1738,8 @@ torrent that was deleted and imported again has another version, even if every c
 timestamp is as it was. Vacuuming keeps it. It could only repeat after 2^32 transactions,
 or if the server lost commits, as after a failover or a restore, while a job runs.
 
-`bitmagnet-blocking`'s `hold_unchanged` compares the versions. Nothing has a way to delete a
-classified torrent without one.
+`bitmagnet-blocking`'s `hold_unchanged` reads the versions again, and the crate
+`bitmagnet-unchanged` compares them. Nothing has a way to delete a classified torrent without one.
 
 It first locks the torrent's associations, its hint and the torrent itself, each in a
 statement of its own. A `DELETE` sees nothing that was committed after it started, and a

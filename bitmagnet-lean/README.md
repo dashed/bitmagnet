@@ -240,6 +240,10 @@ A torrent is classified from rows that were read earlier. Whoever saves or delet
 `hold_unchanged` with the versions that were read, and writes only the torrents that it says are unchanged. The
 promise is that these are still what was read, until the transaction ends, whatever others do meanwhile.
 
+Which torrents a round keeps is decided by the crate `bitmagnet-unchanged`, and
+[`bitmagnet-proofs`](../bitmagnet-proofs/README.md#torrents-that-are-still-what-was-read) has the proofs about that Rust
+code. Here it is a part of the definition, next to the statements and the other transactions.
+
 `World.step` is one step of any transaction: of ours, or of any number of others, which lock, write, add and delete
 rows, commit and roll back whenever they like. Nothing says who they are, so they stand for the crawler, the
 importer, the other workers and a user.
