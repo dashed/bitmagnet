@@ -55,7 +55,6 @@ bitmagnet-dht DhtRuntimeClient::get_peers_scrape_with_admission
 bitmagnet-dht DhtRuntimeClient::get_peers_with_admission
 bitmagnet-dht DhtRuntimeClient::ping_with_admission
 bitmagnet-dht DhtRuntimeClient::sample_infohashes_with_admission
-bitmagnet-dht DhtRuntimeControlledQueryError
 bitmagnet-dht DhtSampleInfoHashesProducer::new
 bitmagnet-dht DhtSampleInfoHashesWorker::new
 bitmagnet-dht DhtSampleInfoHashesWorker::with_config
@@ -113,9 +112,6 @@ bitmagnet-dht-crawler-app DhtCrawlerWriterWriteStatus
 bitmagnet-dht-crawler-app register_writer_metrics
 bitmagnet-dht-crawler-app writer_http_router
 bitmagnet-filesearch EngineError
-bitmagnet-graphql MAX_QUEUE_JOBS_FILTER_VALUES
-bitmagnet-graphql MAX_QUEUE_JOBS_OFFSET
-bitmagnet-graphql MAX_QUEUE_NAME_CHARS
 bitmagnet-graphql MAX_TAG_MUTATION_INFO_HASHES
 bitmagnet-graphql MAX_TAG_MUTATION_ROWS
 bitmagnet-graphql MAX_TAG_MUTATION_TAG_NAMES
@@ -130,13 +126,9 @@ bitmagnet-graphql MetricsRuntimeData::new
 bitmagnet-graphql MetricsRuntimeData::pg
 bitmagnet-graphql PgMetricsRuntime
 bitmagnet-graphql PgMetricsRuntime::new
-bitmagnet-graphql PgQueueJobsRuntime
-bitmagnet-graphql PgQueueJobsRuntime::new
 bitmagnet-graphql PgQueueMutationsRuntime::fixed
 bitmagnet-graphql PgTorrentSourcesRuntime
 bitmagnet-graphql PgTorrentSourcesRuntime::new
-bitmagnet-graphql QueueJobsRuntimeData::disabled
-bitmagnet-graphql QueueJobsRuntimeData::pg
 bitmagnet-graphql QueueMetricsRecord
 bitmagnet-graphql QueueMetricsRequest
 bitmagnet-graphql QueueMutationsRuntimeData::new
@@ -183,7 +175,6 @@ bitmagnet-queue MAX_BACKOFF_SECONDS
 bitmagnet-queue ProcessTorrentBatchParams::apis_disabled
 bitmagnet-queue deterministic_seconds
 bitmagnet-search-query AggregationGroup::sorted_items
-bitmagnet-search-query Bind
 bitmagnet-search-query Criteria::content_collection
 bitmagnet-search-query Criteria::content_genre
 bitmagnet-search-query Criteria::file_extension_in
@@ -196,8 +187,6 @@ bitmagnet-search-query Criteria::video_codec_in
 bitmagnet-search-query Criteria::video_modifier_in
 bitmagnet-search-query Criteria::video_source_in
 bitmagnet-search-query OrderDirection::is_desc
-bitmagnet-search-query SearchQuery::binds
 bitmagnet-search-query SearchQuery::fetch_info_hashes
 bitmagnet-search-query SearchQuery::fetch_with
-bitmagnet-search-query SearchQuery::new
 bitmagnet-search-query build_search_query
