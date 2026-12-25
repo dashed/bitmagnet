@@ -107,7 +107,7 @@ type Phase =
 type Content =
 // By the worker, which asks for films.
     | Film
-    // By a server that classifies without asking anybody.
+    // By a server that classifies without asking anybody, if nothing was found before.
     | Unknown
 
 type Worker =
@@ -357,10 +357,12 @@ impl State {
                 ..asked,
                 waiting: self.waiting | self.next_job(),
             },
-            // It takes the place of the rows that it has read, as a worker does.
+            // It takes the place of the rows that it has read, as a worker does. It keeps a film that
+            // was found before: that is a hint for it, unless the user asks for a rematch, which is not
+            // here.
             ClassifiesItself => Self {
                 ..asked,
-                contents: {Unknown},
+                contents: if Film in self.contents { {Film} } else { {Unknown} },
                 worker: self.after_a_change(),
                 wanted: false,
             },
