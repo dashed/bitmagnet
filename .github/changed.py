@@ -118,6 +118,8 @@ class Image:
         parts = file.split("/")
         if parts[0] != "bitmagnet-rs" or file.endswith(".md"):
             return False
+        if parts[1] in (".semguard", "semguard.toml"):
+            return False
         if parts[1] == "docker":
             return parts[2] in (f"Dockerfile.{self.name}", f"Dockerfile.{self.name}.dockerignore")
         if parts[1] == "crates":
@@ -230,6 +232,8 @@ CONTROLS = [
     ("bitmagnet-rs/docker/Dockerfile.search", None, ["search"]),
     ("bitmagnet-rs/docker/Dockerfile.graphql.dockerignore", None, ["graphql"]),
     ("bitmagnet-rs/README.md", None, []),
+    ("bitmagnet-rs/semguard.toml", None, []),
+    ("bitmagnet-rs/.semguard/check.py", None, []),
     ("internal/classifier/classifier.core.yml", None, ["graphql", *WORKERS]),
     ("internal/importer/importer.go", None, []),
     ("docs/dev/rust-rewrite/spec/batch_queue.spock", None, []),

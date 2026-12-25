@@ -1776,6 +1776,7 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: "1.99.1"
       BITMAGNET_QUEUE_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet?sslmode=disable
+      BITMAGNET_BLOCKING_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet?sslmode=disable
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -1801,9 +1802,11 @@ jobs:
         env:
           BITMAGNET_LEAN_BATCH_PLANNER: ${{ github.workspace }}/bitmagnet-lean/.lake/build/bin/batch-planner
           BITMAGNET_LEAN_ENSURE_JOB: ${{ github.workspace }}/bitmagnet-lean/.lake/build/bin/ensure-job
+          BITMAGNET_LEAN_VERSIONS: ${{ github.workspace }}/bitmagnet-lean/.lake/build/bin/versions
         run: |
           cargo test -p bitmagnet-queue --test lean_batch_planner --test lean_ensure_job -- \
             --ignored --nocapture
+          cargo test -p bitmagnet-blocking beside_lean -- --ignored --nocapture
       - name: Compare what ran with campaigns.txt
         if: ${{ !cancelled() }}
         run: ../docs/dev/rust-rewrite/spec/campaigns.py verdict
