@@ -19,6 +19,7 @@ anyhow = { workspace = true }
 chrono = { version = "0.4", default-features = false, features = ["alloc", "clock"] }
 axum = "0.8"
 clap = { workspace = true, features = ["derive", "env"] }
+prometheus = { workspace = true }
 # Describes the Rust types as JSON Schema, which is what OpenAPI 3.1 uses for them.
 schemars = { version = "1", features = ["derive"] }
 serde = { workspace = true, features = ["derive"] }

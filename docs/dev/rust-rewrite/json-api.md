@@ -101,6 +101,14 @@ it is not up to date, or if a list, text or number of a request has no bound:
 cargo run -p bitmagnet-api -- describe > crates/bitmagnet-api/openapi.json
 ```
 
+The server starts only if its database has the schema that `BITMAGNET_API_EXPECTED_GOOSE_VERSION`
+names, as the number of the newest migration, and it answers nothing before that. So `/api/version`
+says that a server is ready, and it asks no database for that. It never migrates one.
+
+With `BITMAGNET_METRICS_ADDR`, `/metrics` there has `bitmagnet_api_request_duration_seconds`: how many
+requests each path had, how long they took, and the status of their answers. `gone` stands for a
+client that did not wait for its answer.
+
 The login of the web app is a cookie, which a browser adds to a request from any page. So the function that
 all requests go through also looks who asks:
 
@@ -177,9 +185,10 @@ only then has an answer. So:
   again, within the same time limit.
 
 A server changes something only if `BITMAGNET_API_CHANGES_POSTGRES_DSN` names a role for it. That role
-needs the rights in `testdata/roles/api_changes.sql`, and the tests run with these and no others.
-Without the setting, the server says so once as it starts, and every change is refused with `read_only`. There is one place for that, and no endpoint can pass it by: a
-server that only reads has nothing that could write.
+needs the rights in `testdata/roles/api_changes.sql`, and the tests run with these and no others. The
+database behind it must have the expected schema as well, or the server doesn't start. Without the
+setting, the server says so once as it starts, and every change is refused with `read_only`. There is one
+place for that, and no endpoint can pass it by: a server that only reads has nothing that could write.
 
 `BITMAGNET_API_CHANGE_TIME_LIMIT` is 10 seconds by default.
 

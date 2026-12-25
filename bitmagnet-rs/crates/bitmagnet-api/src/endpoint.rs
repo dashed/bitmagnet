@@ -19,6 +19,7 @@ use serde_json::{json, Map, Value};
 
 use crate::failure::{Code, ErrorAnswer, Failure};
 use crate::json::Json;
+use crate::measure::Measured;
 use crate::Server;
 
 /// Larger than any request that makes sense: three lists of a hundred names each, and a query.
@@ -228,11 +229,13 @@ fn refuse_foreign_page(request: &axum::extract::Request) -> Result<(), Failure> 
 
 /// Reads a request, calls its endpoint and writes the answer. No endpoint has another way.
 ///
-/// The time limit holds for all of it, as a client can be slow to send its request.
+/// The time limit holds for all of it, as a client can be slow to send its request. Each request is
+/// measured here.
 async fn answer<E: Endpoint>(
     State(server): State<Arc<Server>>,
     request: axum::extract::Request,
 ) -> Response {
+    let measured = Measured::begins(E::PATH);
     let answer = async {
         refuse_foreign_page(&request)?;
         let headers = request.headers().clone();
@@ -240,7 +243,7 @@ async fn answer<E: Endpoint>(
         try_answer::<E>(&server, &headers, body).await
     };
     let answer = tokio::time::timeout(server.time_limit, answer).await;
-    match answer.unwrap_or_else(|_| Err(E::too_late())) {
+    measured.ends_with(match answer.unwrap_or_else(|_| Err(E::too_late())) {
         Ok(json) => {
             let headers = [
                 (header::CONTENT_TYPE, "application/json"),
@@ -249,7 +252,7 @@ async fn answer<E: Endpoint>(
             (headers, json).into_response()
         }
         Err(failure) => failure.into_response(),
-    }
+    })
 }
 
 async fn try_answer<E: Endpoint>(

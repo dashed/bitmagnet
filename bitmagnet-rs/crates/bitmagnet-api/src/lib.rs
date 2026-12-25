@@ -10,6 +10,7 @@ mod endpoint;
 mod failure;
 mod input;
 mod json;
+mod measure;
 mod queue;
 mod search;
 mod tags;

@@ -8,6 +8,9 @@ CREATE ROLE {runtime} LOGIN PASSWORD 'test' NOSUPERUSER NOCREATEDB NOCREATEROLE 
 
 GRANT USAGE ON SCHEMA public TO {runtime};
 
+-- The server starts only if the schema is the one that it was told to expect.
+GRANT SELECT ON public.goose_db_version TO {runtime};
+
 -- A change locks its torrents, so that nobody deletes them meanwhile. For that PostgreSQL wants UPDATE
 -- of one column.
 GRANT SELECT (info_hash, created_at), UPDATE (updated_at), DELETE ON public.torrents TO {runtime};
