@@ -1455,7 +1455,7 @@ jobs:
           GRANT USAGE ON SCHEMA public TO bitmagnet_graphql_reader_ci;
           -- Current direct-reader union for the one runtime pool. Search-reader
           -- activation remains blocked on its later, separately reviewed expansion.
-          GRANT SELECT ON goose_db_version, queue_jobs, torrents, torrent_file_summary, torrent_sources, torrent_tags
+          GRANT SELECT ON goose_db_version, queue_jobs, torrents, torrent_files, torrent_sources, torrent_tags
             TO bitmagnet_graphql_reader_ci;
           SQL
           cargo test --manifest-path bitmagnet-rs/Cargo.toml \

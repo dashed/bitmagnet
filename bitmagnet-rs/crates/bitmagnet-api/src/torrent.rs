@@ -1,11 +1,14 @@
 //! One torrent, and its files.
 
 use bitmagnet_model as model;
+use bitmagnet_service::catalog;
+use bitmagnet_service::present::{language_name, rfc3339_micros};
+use bitmagnet_service::query::TorrentSourceInfo;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::endpoint::{Body, Endpoint};
-use crate::failure::{Code, Failure};
+use crate::failure::Failure;
 use crate::input::{ContentType, FileType, Hash, ValueOf, Whole};
 use crate::Server;
 
@@ -17,8 +20,15 @@ impl Endpoint for GetTorrent {
     type Request = Body<TorrentDetailRequest>;
     type Answer = TorrentDetailAnswer;
 
-    async fn call(_: &Server, _: Self::Request) -> Result<TorrentDetailAnswer, Failure> {
-        Err(Failure::new(Code::Unavailable, "Not there yet."))
+    async fn call(
+        server: &Server,
+        Body(request): Self::Request,
+    ) -> Result<TorrentDetailAnswer, Failure> {
+        let Hash(info_hash) = request.info_hash;
+        let torrent = server.catalog.torrent(info_hash).await?;
+        Ok(TorrentDetailAnswer {
+            torrent: torrent.map(TorrentDetail::from),
+        })
     }
 }
 
@@ -48,7 +58,7 @@ struct TorrentDetail {
     published_at: Option<String>,
     seeders: Option<u32>,
     leechers: Option<u32>,
-    dht_seen_count: i32,
+    dht_seen_count: u32,
     dht_first_seen_at: Option<String>,
     dht_last_seen_at: Option<String>,
     files_status: FilesStatus,
@@ -98,8 +108,8 @@ struct TorrentSource {
     key: String,
     name: String,
     seen_count: u32,
-    first_seen_at: String,
-    last_seen_at: String,
+    first_seen_at: Option<String>,
+    last_seen_at: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Serialize, JsonSchema)]
@@ -171,8 +181,15 @@ impl Endpoint for ListTorrentFiles {
     type Request = Body<TorrentFilesRequest>;
     type Answer = TorrentFilesAnswer;
 
-    async fn call(_: &Server, _: Self::Request) -> Result<TorrentFilesAnswer, Failure> {
-        Err(Failure::new(Code::Unavailable, "Not there yet."))
+    async fn call(
+        server: &Server,
+        Body(request): Self::Request,
+    ) -> Result<TorrentFilesAnswer, Failure> {
+        let Hash(info_hash) = request.info_hash;
+        let files = server.catalog.files(info_hash).await?;
+        Ok(TorrentFilesAnswer {
+            files: files.map(|files| TorrentFiles::page(files, &request)),
+        })
     }
 }
 
@@ -248,6 +265,151 @@ impl From<model::FilesStatus> for FilesStatus {
             model::FilesStatus::Single => Self::Single,
             model::FilesStatus::Multi => Self::Multi,
             model::FilesStatus::OverThreshold => Self::OverThreshold,
+        }
+    }
+}
+
+impl From<catalog::TorrentDetail> for TorrentDetail {
+    fn from(torrent: catalog::TorrentDetail) -> Self {
+        let dht = torrent.sources.iter().find(|source| source.key == "dht");
+        Self {
+            info_hash: torrent.info_hash.to_string(),
+            size: torrent.size,
+            created_at: rfc3339_micros(torrent.created_at),
+            published_at: rfc3339_micros(torrent.published_at),
+            seeders: torrent.seeders,
+            leechers: torrent.leechers,
+            dht_seen_count: dht.map_or(0, |dht| dht.seen_count),
+            dht_first_seen_at: dht.and_then(|dht| rfc3339_micros(dht.first_seen_at)),
+            dht_last_seen_at: dht.and_then(|dht| rfc3339_micros(dht.last_seen_at)),
+            files_status: torrent.files_status.into(),
+            files_count: torrent.files_count,
+            file_type: torrent.file_type.map(ValueOf::from),
+            magnet_uri: torrent.magnet_uri,
+            sources: torrent.sources.into_iter().map(Into::into).collect(),
+            classified: torrent.classified.map(Into::into),
+            name: torrent.name,
+        }
+    }
+}
+
+impl From<TorrentSourceInfo> for TorrentSource {
+    fn from(source: TorrentSourceInfo) -> Self {
+        Self {
+            seen_count: source.seen_count,
+            first_seen_at: rfc3339_micros(source.first_seen_at),
+            last_seen_at: rfc3339_micros(source.last_seen_at),
+            key: source.key,
+            name: source.name,
+        }
+    }
+}
+
+impl From<catalog::Classified> for Classified {
+    fn from(classified: catalog::Classified) -> Self {
+        let catalog::Classified {
+            title,
+            content_type,
+            languages,
+            episodes,
+            content,
+            links,
+        } = classified;
+        let languages = languages.into_iter();
+        Self {
+            title,
+            content_type: content_type.map(ValueOf::from),
+            languages: languages.map(|(id, name)| Language { id, name }).collect(),
+            episodes,
+            content: content.map(|content| Content::new(content, links)),
+        }
+    }
+}
+
+impl Content {
+    fn new(content: model::Content, links: Vec<catalog::ExternalLink>) -> Self {
+        let date = content.release_date;
+        let language = |id: String| Language {
+            name: language_name(&id).unwrap_or(&id).to_owned(),
+            id,
+        };
+        let attributes = content.attributes.into_iter();
+        let collections = content.collections.into_iter();
+        Self {
+            title: content.title,
+            original_title: content.original_title,
+            original_language: content.original_language.map(language),
+            release_date: date
+                .map(|date| format!("{:04}-{:02}-{:02}", date.year, date.month, date.day)),
+            release_year: content.release_year,
+            overview: content.overview,
+            vote_average: content.vote_average,
+            vote_count: content.vote_count,
+            attributes: attributes
+                .map(|attribute| ContentAttribute {
+                    source: attribute.source,
+                    key: attribute.key,
+                    value: attribute.value,
+                })
+                .collect(),
+            collections: collections
+                .map(|collection| ContentCollection {
+                    kind: collection.collection_type,
+                    name: collection.name,
+                })
+                .collect(),
+            external_links: links
+                .into_iter()
+                .map(|catalog::ExternalLink { key, name, url }| ExternalLink { key, name, url })
+                .collect(),
+        }
+    }
+}
+
+impl TorrentFiles {
+    fn page(stored: catalog::StoredFiles, request: &TorrentFilesRequest) -> Self {
+        let Whole(page) = request.page.unwrap_or(Whole(1));
+        let Whole(limit) = request.limit.unwrap_or(Whole(100));
+        let small = |number: u64| usize::try_from(number).expect("a page is small enough");
+        let order = request.order.map_or(
+            catalog::FileOrder {
+                by: catalog::FileOrderBy::Index,
+                descending: false,
+            },
+            Into::into,
+        );
+        let page = stored.page(order, small((page - 1) * limit), small(limit));
+        Self {
+            status: page.status.into(),
+            total: page.total,
+            listed: u32::try_from(page.listed).expect("a list is small enough"),
+            items: page.files.into_iter().map(Into::into).collect(),
+            has_next_page: page.has_next,
+        }
+    }
+}
+
+impl From<FileOrder> for catalog::FileOrder {
+    fn from(FileOrder { by, descending }: FileOrder) -> Self {
+        Self {
+            by: match by {
+                FileOrderBy::Index => catalog::FileOrderBy::Index,
+                FileOrderBy::Path => catalog::FileOrderBy::Path,
+                FileOrderBy::Extension => catalog::FileOrderBy::Extension,
+                FileOrderBy::Size => catalog::FileOrderBy::Size,
+            },
+            descending: descending.unwrap_or(false),
+        }
+    }
+}
+
+impl From<model::BlobFile> for TorrentFile {
+    fn from(file: model::BlobFile) -> Self {
+        Self {
+            index: file.index,
+            file_type: model::FileType::from_extension(&file.extension).map(ValueOf::from),
+            size: file.size,
+            path: file.path,
         }
     }
 }

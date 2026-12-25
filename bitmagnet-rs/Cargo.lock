@@ -1420,11 +1420,13 @@ dependencies = [
  "bitmagnet-search-serve",
  "chrono",
  "clap",
+ "serde",
  "serde_json",
  "sqlx",
  "thiserror 2.0.18",
  "tokio",
  "tonic",
+ "tracing",
 ]
 
 [[package]]
