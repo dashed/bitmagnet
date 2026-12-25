@@ -850,7 +850,7 @@ impl Workers {
         }
         let grace = if self.settings.told_twice {
             // Two signals that come at once may count as one.
-            sleep(Duration::from_secs(1)).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
             self.signal_term().await?;
             Duration::ZERO
         } else {

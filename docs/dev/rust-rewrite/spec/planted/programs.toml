@@ -12,6 +12,10 @@ cargo = "-p bitmagnet-api --test requests"
 [programs.torznab]
 cargo = "-p bitmagnet-torznab --test process"
 
+[programs.torznab_pg]
+cargo = "-p bitmagnet-torznab --test stop_pg"
+databases = { BITMAGNET_TORZNAB_TEST_DATABASE_URL = "bitmagnet_torznab_stop", POSTGRES_DSN = "bitmagnet_torznab_stop" }
+
 [programs.search]
 cargo = "-p bitmagnet-search --bin bitmagnet-search"
 
@@ -117,6 +121,16 @@ edits = [
 ]
 caught_by = [
   { program = "queue_worker", driver = "batch_worker_told_twice", ends = "refused_enabled", at = "grace_ends" },
+]
+
+[[bugs]]
+name = "clients that are the work have no more time than others"
+file = "crates/bitmagnet-program/src/frame.rs"
+edits = [
+  { old = "Clients::AreTheWork { .. } => Box::pin(stop.time_is_up()),", new = "Clients::AreTheWork { .. } => Box::pin(tokio::time::sleep(stop.times().http))," },
+]
+caught_by = [
+  { program = "torznab_pg", test = "a_stop_waits_for_a_feed_that_is_under_way", message = "PostgreSQL has not answered yet" },
 ]
 
 [[bugs]]
