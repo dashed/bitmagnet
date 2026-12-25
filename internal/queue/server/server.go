@@ -328,7 +328,8 @@ func (h *serverHandler) handleJob(
 		job.RanAt = sql.NullTime{Time: time.Now(), Valid: true}
 
 		if jobErr != nil {
-			h.logger.Errorw("job failed", "error", jobErr)
+			errorText := queue.WithoutURLQueries(jobErr.Error())
+			h.logger.Errorw("job failed", "error", errorText)
 
 			if job.Retries < job.MaxRetries {
 				job.Status = model.QueueJobStatusRetry
@@ -337,7 +338,7 @@ func (h *serverHandler) handleJob(
 				job.Status = model.QueueJobStatusFailed
 			}
 
-			job.Error = model.NewNullString(jobErr.Error())
+			job.Error = model.NewNullString(errorText)
 		} else {
 			job.Status = model.QueueJobStatusProcessed
 			processed = true
