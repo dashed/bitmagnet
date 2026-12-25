@@ -84,7 +84,7 @@ func TestSilentConnectionsInThePoolAreNoticedQuickly(t *testing.T) {
 				return nil, err
 			}
 
-			return throughProxy(conn, silent.Load()), nil
+			return throughProxy(t, conn, silent.Load()), nil
 		}
 	})
 
@@ -115,12 +115,61 @@ func TestSilentConnectionsInThePoolAreNoticedQuickly(t *testing.T) {
 	require.Equal(t, int64(connections+1), pool.Stat().NewConnsCount())
 }
 
-// throughProxy stands for a proxy that takes everything, and passes on nothing once it is silent.
-func throughProxy(server net.Conn, silent *atomic.Bool) net.Conn {
+// If the server isn't told that we have given up, it must not keep our locks for ever.
+func TestASilentTransactionLosesItsLocks(t *testing.T) {
+	var silent atomic.Bool
+
+	limits := patience{atWork: time.Second, atRest: time.Second, inTransaction: 2 * time.Second}
+	pool := newLimitedPool(t, limits, func(config *pgxpool.Config) {
+		dial := config.ConnConfig.DialFunc
+		config.ConnConfig.DialFunc = func(ctx context.Context, network, address string) (net.Conn, error) {
+			conn, err := dial(ctx, network, address)
+			if err != nil || silent.Load() {
+				return conn, err
+			}
+
+			return throughProxy(t, conn, &silent), nil
+		}
+	})
+	ctx := context.Background()
+
+	tx, err := pool.Begin(ctx)
+	require.NoError(t, err)
+	_, err = tx.Exec(ctx, "SELECT pg_advisory_xact_lock(1)")
+	require.NoError(t, err)
+
+	silent.Store(true)
+
+	_, err = tx.Exec(ctx, "SELECT 1")
+	require.ErrorIs(t, err, errSilent)
+
+	isFree := func() (free bool) {
+		require.NoError(t, pool.QueryRow(ctx, "SELECT pg_try_advisory_xact_lock(1)").Scan(&free))
+		return free
+	}
+
+	require.False(t, isFree(), "the server knows that the client has gone, so this shows nothing")
+	require.Eventually(t, isFree, 15*time.Second, 100*time.Millisecond)
+}
+
+// throughProxy stands for a proxy that takes everything, and passes on nothing once it is silent, not even that somebody
+// has gone.
+func throughProxy(t *testing.T, server net.Conn, silent *atomic.Bool) net.Conn {
+	t.Helper()
+
 	ours, proxy := net.Pipe()
 
+	t.Cleanup(func() {
+		_ = server.Close()
+		_ = proxy.Close()
+	})
+
 	pass := func(to, from net.Conn) {
-		defer func() { _ = to.Close() }()
+		defer func() {
+			if !silent.Load() {
+				_ = to.Close()
+			}
+		}()
 
 		buffer := make([]byte, 64*1024)
 
@@ -171,6 +220,24 @@ func TestTheAppsPoolHasTheLimits(t *testing.T) {
 	}
 
 	require.Equal(t, defaultPatience.atWork, limit())
+	database := conn.Conn().Config().Database
+
 	conn.Release()
 	require.Eventually(t, func() bool { return limit() == defaultPatience.atRest }, 5*time.Second, 10*time.Millisecond)
+
+	// PostgreSQL keeps the third one, unless it has a shorter one of its own.
+	shown := func() (limit string) {
+		require.NoError(t, pool.QueryRow(context.Background(), "SHOW idle_in_transaction_session_timeout").Scan(&limit))
+		return limit
+	}
+
+	require.Equal(t, "15min", shown())
+
+	for own, want := range map[string]string{"7s": "7s", "1h": "15min"} {
+		_, err = pool.Exec(context.Background(),
+			"ALTER DATABASE "+database+" SET idle_in_transaction_session_timeout = '"+own+"'")
+		require.NoError(t, err)
+		pool.Reset()
+		require.Equal(t, want, shown(), own)
+	}
 }
