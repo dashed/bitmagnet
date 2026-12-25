@@ -2,11 +2,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr as _;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{AssertSqlSafe, Connection as _, PgConnection, PgPool};
 
 const TEMPLATE_URL: &str = "BITMAGNET_QUEUE_TEST_DATABASE_URL";
+
+/// How many copies this process has made.
+static COPIES: AtomicU32 = AtomicU32::new(0);
 
 /// `test_changes` has a line for each change of a torrent that somebody has to
 /// read. It locks nothing, so only the jobs can hold up a transaction.
@@ -107,7 +111,9 @@ impl Database {
             .unwrap_or_else(|_| panic!("{TEMPLATE_URL} must name a migrated database"));
         let options = PgConnectOptions::from_str(&template).expect("its URL");
         let from = options.get_database().expect("a database").to_owned();
-        let name = format!("bitmagnet_ensure_{purpose}_{}", std::process::id());
+        // Two tests with one purpose would drop each other's database.
+        let copy = COPIES.fetch_add(1, Ordering::Relaxed);
+        let name = format!("bitmagnet_ensure_{purpose}_{}_{copy}", std::process::id());
         let server = options.clone().database("postgres");
         let mut admin = PgConnection::connect_with(&server)
             .await
