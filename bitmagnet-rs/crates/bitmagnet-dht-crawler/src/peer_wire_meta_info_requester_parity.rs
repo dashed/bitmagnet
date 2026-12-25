@@ -28,8 +28,8 @@ const FIXTURE_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../testdata/parity/dht/metainfo_requester.jsonl"
 ));
-const FIXTURE_SHA256: &str = "78efc87f8d4ada4bfe392af61eab7544b96f7d48473764c779c2ad60c2fde851";
-const FIXTURE_BYTE_LENGTH: usize = 35_222;
+const FIXTURE_SHA256: &str = "8acdb319278d581e3d46252087df2b714966df8e09680a400a3b209b40c0711c";
+const FIXTURE_BYTE_LENGTH: usize = 34_876;
 
 const IDS: [&str; 7] = [
     "source_contract",
@@ -43,7 +43,7 @@ const IDS: [&str; 7] = [
 const CLASSIFICATIONS: [&str; 7] = [
     "SOURCE_ONLY",
     "RUNTIME_EXACT",
-    "RUNTIME_EXACT_WITH_CONTROLLED_GO_HAZARD",
+    "RUNTIME_EXACT",
     "RUNTIME_EXACT",
     "RUNTIME_EXACT",
     "RUNTIME_EXACT",
@@ -52,7 +52,7 @@ const CLASSIFICATIONS: [&str; 7] = [
 const EXECUTIONS: [&str; 7] = [
     "SOURCE_INSPECTION_ONLY",
     "ACTUAL_EXTENSION_BIT_AND_BT_HANDSHAKE_HELPERS",
-    "ACTUAL_EXTENSION_HANDSHAKE_HELPERS_AND_IGNORED_WRITE_ERROR",
+    "ACTUAL_EXTENSION_HANDSHAKE_HELPERS_AND_WRITE_ERROR",
     "ACTUAL_REQUEST_ALL_PIECES_AND_READ_MESSAGE_HELPERS",
     "ACTUAL_READ_ALL_PIECES_MESSAGE_FILTER_AND_ERROR_HELPERS",
     "ACTUAL_PARSE_META_INFO_BYTES_REQUESTED_HASH_VERIFICATION",
@@ -264,7 +264,6 @@ struct ExtensionHandshakeRow {
     metadata_size: u64,
     ut_metadata: u64,
     write_error_injected: bool,
-    write_error_ignored: bool,
     error: String,
 }
 
@@ -799,17 +798,11 @@ fn fixture_envelope_source_and_execution_partition_are_exact() {
     ]);
     assert_eq!(
         source.controlled_go_hazards,
-        [
-            "extension_handshake_write_error_is_ignored_due_to_named_error_check",
-            "short_bt_handshake_write_panics",
-        ]
+        ["short_bt_handshake_write_panics",]
     );
     assert_eq!(
         source.rust_hardening_allowed,
-        [
-            "propagate_extension_handshake_write_error",
-            "complete_partial_writes_without_panicking_and_type_actual_write_failures",
-        ]
+        ["complete_partial_writes_without_panicking_and_type_actual_write_failures",]
     );
     let ast_keys = [
         "metainfo.ParseMetaInfoBytes",
@@ -1197,13 +1190,7 @@ async fn handshake_and_extension_handshake_rows_replay_exact_wire_and_boundaries
             row.reported_written_bytes,
             if row.write_error_injected { 0 } else { 30 }
         );
-        if row.write_error_injected {
-            assert_eq!(row.replay_disposition, "GO_HAZARD_RUST_HARDENING");
-            assert!(row.write_error_ignored);
-        } else {
-            assert_eq!(row.replay_disposition, "MUST_MATCH");
-            assert!(!row.write_error_ignored);
-        }
+        assert_eq!(row.replay_disposition, "MUST_MATCH");
         let wire = hex_bytes(&row.response_wire_hex);
         let ignored = row
             .ignored_frame_hex
@@ -1217,13 +1204,14 @@ async fn handshake_and_extension_handshake_rows_replay_exact_wire_and_boundaries
         assert_eq!(body_length + 4, final_frame.len());
         let final_extension_id = final_frame[5];
         if row.write_error_injected {
-            assert_eq!(row.label, "write_error_is_ignored");
-            assert!(row.error.is_empty());
+            assert_eq!(row.label, "write_error");
+            assert_eq!(row.error, "extension handshake write sentinel");
+            assert_eq!((row.metadata_size, row.ut_metadata), (0, 0));
             let (mut stream, identity, attempted) =
                 failing_write_stream("extension handshake write sentinel");
             let error = perform_extension_handshake(&mut stream, test_peer())
                 .await
-                .expect_err("Rust hardening propagates extension write error");
+                .expect_err("both give up when the handshake can't be sent");
             assert_write_error(
                 error,
                 DhtPeerWireMetaInfoRequesterStage::ExtensionHandshakeWrite,
@@ -1239,9 +1227,7 @@ async fn handshake_and_extension_handshake_rows_replay_exact_wire_and_boundaries
         let (actual, advertised) = replay_extension_handshake(wire).await;
         assert_eq!(advertised, EXTENSION_HANDSHAKE_REQUEST);
         match row.label.as_str() {
-            "minimum_values_with_ignored_nonextension_frames"
-            | "maximum_accepted_values"
-            | "write_error_is_ignored" => {
+            "minimum_values_with_ignored_nonextension_frames" | "maximum_accepted_values" => {
                 let actual = actual.expect("accepted extension handshake");
                 assert_eq!(actual.metadata_size as u64, row.metadata_size);
                 assert_eq!(actual.remote_ut_metadata_id as u64, row.ut_metadata);

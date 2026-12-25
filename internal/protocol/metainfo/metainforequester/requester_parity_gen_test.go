@@ -38,7 +38,7 @@ var updateMetaInfoRequesterParity = flag.Bool(
 const (
 	metaInfoRequesterSubsystem     = "metainfo_requester"
 	metaInfoRequesterPieceSize     = 16 * 1024
-	metaInfoRequesterFixtureSHA256 = "78efc87f8d4ada4bfe392af61eab7544b96f7d48473764c779c2ad60c2fde851"
+	metaInfoRequesterFixtureSHA256 = "8acdb319278d581e3d46252087df2b714966df8e09680a400a3b209b40c0711c"
 )
 
 var metaInfoRequesterFixtureIDs = [...]string{
@@ -152,7 +152,6 @@ type metaInfoRequesterExHandshake struct {
 	MetadataSize                  uint64   `json:"metadataSize"`
 	UTMetadata                    uint64   `json:"utMetadata"`
 	WriteErrorInjected            bool     `json:"writeErrorInjected"`
-	WriteErrorIgnored             bool     `json:"writeErrorIgnored"`
 	Error                         string   `json:"error"`
 }
 
@@ -293,7 +292,7 @@ func TestGenerateMetaInfoRequesterParity(t *testing.T) {
 	wantClassifications := [...]string{
 		"SOURCE_ONLY",
 		"RUNTIME_EXACT",
-		"RUNTIME_EXACT_WITH_CONTROLLED_GO_HAZARD",
+		"RUNTIME_EXACT",
 		"RUNTIME_EXACT",
 		"RUNTIME_EXACT",
 		"RUNTIME_EXACT",
@@ -302,7 +301,7 @@ func TestGenerateMetaInfoRequesterParity(t *testing.T) {
 	wantExecutions := [...]string{
 		"SOURCE_INSPECTION_ONLY",
 		"ACTUAL_EXTENSION_BIT_AND_BT_HANDSHAKE_HELPERS",
-		"ACTUAL_EXTENSION_HANDSHAKE_HELPERS_AND_IGNORED_WRITE_ERROR",
+		"ACTUAL_EXTENSION_HANDSHAKE_HELPERS_AND_WRITE_ERROR",
 		"ACTUAL_REQUEST_ALL_PIECES_AND_READ_MESSAGE_HELPERS",
 		"ACTUAL_READ_ALL_PIECES_MESSAGE_FILTER_AND_ERROR_HELPERS",
 		"ACTUAL_PARSE_META_INFO_BYTES_REQUESTED_HASH_VERIFICATION",
@@ -421,11 +420,9 @@ func metaInfoRequesterSourceFixture(t *testing.T) metaInfoRequesterFixture {
 		},
 		NormalizedASTSHA256: metaInfoRequesterNormalizedASTDigests(t),
 		ControlledGoHazards: []string{
-			"extension_handshake_write_error_is_ignored_due_to_named_error_check",
 			"short_bt_handshake_write_panics",
 		},
 		RustHardeningAllowed: []string{
-			"propagate_extension_handshake_write_error",
 			"complete_partial_writes_without_panicking_and_type_actual_write_failures",
 		},
 	}
@@ -526,8 +523,8 @@ func metaInfoRequesterExtensionHandshakeFixture(
 ) metaInfoRequesterFixture {
 	t.Helper()
 	fixture := metaInfoRequesterBaseFixture(
-		metaInfoRequesterFixtureIDs[2], "RUNTIME_EXACT_WITH_CONTROLLED_GO_HAZARD",
-		"ACTUAL_EXTENSION_HANDSHAKE_HELPERS_AND_IGNORED_WRITE_ERROR", "extension_handshake_boundaries",
+		metaInfoRequesterFixtureIDs[2], "RUNTIME_EXACT",
+		"ACTUAL_EXTENSION_HANDSHAKE_HELPERS_AND_WRITE_ERROR", "extension_handshake_boundaries",
 		infoHash, clientID, peerID, []string{"exHandshake", "readExMessage", "readMessage"},
 	)
 	keepalive := metaInfoRequesterMessageWire(nil)
@@ -541,10 +538,8 @@ func metaInfoRequesterExtensionHandshakeFixture(
 		metaInfoRequesterRunExHandshake("ut_metadata_255_is_exclusive", 1, 255, nil, nil),
 	)
 	writeSentinel := errors.New("extension handshake write sentinel")
-	ignoredWrite := metaInfoRequesterRunExHandshake("write_error_is_ignored", 1, 1, nil, writeSentinel)
-	ignoredWrite.ReplayDisposition = "GO_HAZARD_RUST_HARDENING"
-	ignoredWrite.WriteErrorIgnored = ignoredWrite.Error == "" && ignoredWrite.MetadataSize == 1 && ignoredWrite.UTMetadata == 1
-	fixture.Expected.ExtensionHandshakes = append(fixture.Expected.ExtensionHandshakes, ignoredWrite)
+	fixture.Expected.ExtensionHandshakes = append(fixture.Expected.ExtensionHandshakes,
+		metaInfoRequesterRunExHandshake("write_error", 1, 1, nil, writeSentinel))
 
 	notHandshake := metaInfoRequesterMessageWire([]byte{byte(peer_protocol.Extended), 1})
 	rw := &metaInfoRequesterScriptedReadWriter{reader: bytes.NewReader(notHandshake), shortWriteAt: -1}
@@ -1379,7 +1374,7 @@ func metaInfoRequesterValidateExactOutcomes(t *testing.T, fixture metaInfoReques
 		wantErrors := []string{
 			"", "", "metadata too big or its size is less than or equal zero",
 			"metadata too big or its size is less than or equal zero",
-			"ut_metadata is not an uint8", "ut_metadata is not an uint8", "",
+			"ut_metadata is not an uint8", "ut_metadata is not an uint8", "extension handshake write sentinel",
 			"first extension message is not an extension handshake",
 		}
 		if len(fixture.Expected.ExtensionHandshakes) != len(wantErrors) {
@@ -1390,11 +1385,10 @@ func metaInfoRequesterValidateExactOutcomes(t *testing.T, fixture metaInfoReques
 				t.Fatalf("extension handshake %d error = %q, want %q", index, fixture.Expected.ExtensionHandshakes[index].Error, want)
 			}
 		}
-		ignoredWrite := fixture.Expected.ExtensionHandshakes[6]
-		if ignoredWrite.ReplayDisposition != "GO_HAZARD_RUST_HARDENING" ||
-			!ignoredWrite.WriteErrorInjected || !ignoredWrite.WriteErrorIgnored || ignoredWrite.ReportedWrittenBytes != 0 ||
-			ignoredWrite.MetadataSize != 1 || ignoredWrite.UTMetadata != 1 {
-			t.Fatal("ignored extension-handshake write error drift")
+		failedWrite := fixture.Expected.ExtensionHandshakes[6]
+		if !failedWrite.WriteErrorInjected || failedWrite.ReportedWrittenBytes != 0 ||
+			failedWrite.MetadataSize != 0 || failedWrite.UTMetadata != 0 {
+			t.Fatal("extension-handshake write error drift")
 		}
 	case "piece_request_and_message_boundaries":
 		wantSizes := []uint64{1, 16384, 16385}
@@ -1485,7 +1479,7 @@ func metaInfoRequesterValidateSource(t *testing.T, source metaInfoRequesterSourc
 	for key, digest := range source.NormalizedASTSHA256 {
 		metaInfoRequesterRequireHex(t, digest, 32, key+" normalized AST SHA-256", false)
 	}
-	if len(source.DependencyLines) != 3 || len(source.ControlledGoHazards) != 2 || len(source.RustHardeningAllowed) != 2 {
+	if len(source.DependencyLines) != 3 || len(source.ControlledGoHazards) != 1 || len(source.RustHardeningAllowed) != 1 {
 		t.Fatal("source dependency or hazard inventory cardinality drift")
 	}
 	if source.LocallyAdvertisedUTMetadataID != 1 || source.IncomingResponseUTMetadataID != 1 ||
