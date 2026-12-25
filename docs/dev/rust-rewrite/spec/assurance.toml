@@ -404,7 +404,7 @@ target = 5
 id = "crawler-save"
 part = "DHT crawler"
 promise = "A torrent is saved together with a job that will read it, or not at all, and one that can't be saved costs no other"
-owner = ["bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs", "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/batch_write.rs"]
+owner = ["bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs", "bitmagnet-rs/crates/bitmagnet-db/src/save_in_parts.rs", "bitmagnet-rs/crates/bitmagnet-db/src/save_error.rs", "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/batch_write.rs"]
 spec = ["docs/dev/rust-rewrite/spec/crawler_save.spock"]
 programs = ["bitmagnet-dht-crawler-app"]
 levels = [1, 2, 3]
@@ -419,8 +419,7 @@ target = 3
 needs = ["queue-covers-change", "[#39](https://github.com/dashed/bitmagnet/issues/39)"]
 [guarantee.only_in]
 'INSERT INTO (public\.)?torrents\b' = ["bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs"]
-# One place decides which answers are unknown, and one what a stage does then. A scrape needs a `Saved`.
-'\bOutcomeUnknown\b|::outcome_unknown\(' = ["bitmagnet-dht-crawler/src/batch_write.rs", "bitmagnet-dht-crawler/src/pg_save.rs"]
+# A scrape needs a `Saved`. Semguard sees to it that only a lost commit is an unknown outcome.
 '(?<!:)\bSaved\(' = ["bitmagnet-dht-crawler/src/batch_write.rs"]
 
 [[guarantee]]

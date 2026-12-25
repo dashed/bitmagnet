@@ -59,7 +59,7 @@ pub trait DhtTorrentV2Lookup: Send + Sync {
 
 /// Saves a plan: the torrents, their files, summaries, sources and pieces, and the jobs that
 /// classify them. The jobs belong in the same transaction.
-pub type DhtTorrentBatchWriter = dyn DhtBatchWriter<Vec<DhtTorrentWrite>>;
+pub type DhtTorrentBatchWriter = dyn DhtBatchWriter<DhtTorrentWrite>;
 
 /// Owned batching, lookup, and planning policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,7 +99,7 @@ struct PlanCounts {
 }
 
 /// The stage's counters, to read them while it runs.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct DhtPersistTorrentWorkerStatsHandle {
     items: Books,
     writes: Arc<Writes>,
@@ -257,14 +257,17 @@ impl DhtPersistTorrentWorker {
         writer: Arc<DhtTorrentBatchWriter>,
         config: DhtPersistTorrentWorkerConfig,
     ) -> (Self, DhtPersistTorrentWorkerStatsHandle) {
-        let stats = DhtPersistTorrentWorkerStatsHandle::default();
+        let stats = DhtPersistTorrentWorkerStatsHandle {
+            items: Books::default(),
+            writes: Arc::new(Writes::new(config.pause)),
+            plans: Arc::default(),
+        };
         let stage = SaveTorrentStage {
             scrape,
             lookup,
             lookup_chunk_limit: config.lookup_chunk_limit,
             planner: DhtTorrentPlanner::new(config.plan_config),
             writer,
-            pause: config.pause,
             writes: Arc::clone(&stats.writes),
             plans: Arc::clone(&stats.plans),
         };
@@ -309,7 +312,6 @@ struct SaveTorrentStage {
     lookup_chunk_limit: NonZeroUsize,
     planner: DhtTorrentPlanner,
     writer: Arc<DhtTorrentBatchWriter>,
-    pause: Duration,
     writes: Arc<Writes>,
     plans: Arc<PlanCounts>,
 }
@@ -325,17 +327,11 @@ impl Stage for SaveTorrentStage {
         held.done(as_usize(plan.counts.left_out()));
         let mut scrapes = plan.scrapes;
         self.writes
-            .run(
-                held,
-                plan.torrents,
-                &*self.writer,
-                self.pause,
-                |held, saved| {
-                    for scrape in scrapes.of(saved) {
-                        held.found(scrape);
-                    }
-                },
-            )
+            .run(held, plan.torrents, &*self.writer, |held, saved| {
+                for scrape in scrapes.of(saved) {
+                    held.found(scrape);
+                }
+            })
             .await;
         Some(())
     }
@@ -413,13 +409,13 @@ mod tests {
     use std::net::{Ipv4Addr, SocketAddr};
     use std::sync::Mutex;
 
+    use bitmagnet_db::SaveError;
     use bitmagnet_dht::dht_scrape_channel_with_capacity;
     use bitmagnet_metainfo::parse_info_bytes;
     use sha1::Sha1;
     use sha2::{Digest, Sha256};
     use tokio::sync::oneshot;
 
-    use crate::batch_write::DhtBatchWriteError;
     use crate::persist_torrent_route::dht_persist_torrent_channel;
 
     use super::*;
@@ -541,21 +537,18 @@ mod tests {
     }
 
     #[async_trait]
-    impl DhtBatchWriter<Vec<DhtTorrentWrite>> for Database {
-        async fn write_batch(
-            &self,
-            torrents: &Vec<DhtTorrentWrite>,
-        ) -> Result<Vec<Id20>, DhtBatchWriteError> {
+    impl DhtBatchWriter<DhtTorrentWrite> for Database {
+        async fn write_batch(&self, torrents: &[DhtTorrentWrite]) -> Result<Vec<Id20>, SaveError> {
             let torrents = torrents.iter().map(|torrent| torrent.info_hash);
             self.written.lock().unwrap().push(torrents.collect());
             let source = "no".into();
             Err(match self.writes.next().await {
                 Gives(()) => return Ok(vec![]),
-                Fails(why) => DhtBatchWriteError::rejected(why),
-                Busy => DhtBatchWriteError::Busy { source },
-                TooMuch => DhtBatchWriteError::TooMuch { source },
-                Breaks => DhtBatchWriteError::Failed { source },
-                Unheard => DhtBatchWriteError::OutcomeUnknown { source },
+                Fails(why) => SaveError::Rejected(why.into()),
+                Busy => SaveError::Busy(source),
+                TooMuch => SaveError::TooMuch(source),
+                Breaks => SaveError::Failed(source),
+                Unheard => SaveError::Unknown(source),
                 Never => unreachable!(),
             })
         }
@@ -572,6 +565,8 @@ mod tests {
     struct End {
         exit: DhtPersistTorrentWorkerExit,
         stats: DhtPersistTorrentWorkerStats,
+        /// For how long nothing could be saved, just before the time was up.
+        not_saving_for: Option<Duration>,
         scrapes: Vec<Id20>,
     }
 
@@ -611,11 +606,13 @@ mod tests {
         }));
         // The clock is paused, so this only waits until nothing else has anything to do.
         tokio::time::sleep(HOUR).await;
+        let not_saving_for = stats.snapshot().not_saving_for;
         let _ = time.send(());
         let exit = worker.await.unwrap();
         let mut end = End {
             exit,
             stats: stats.snapshot(),
+            not_saving_for,
             scrapes: Vec::new(),
         };
         while let Ok(scrape) = scrapes.try_recv() {
@@ -935,7 +932,8 @@ mod tests {
                 "{:?}",
                 end.stats
             );
-            let waits = end.stats.not_saving_for.expect("a batch waits");
+            assert_eq!(end.stats.not_saving_for, None, "nothing waits any more");
+            let waits = end.not_saving_for.expect("a batch waits");
             assert!((HOUR - Duration::from_secs(1)..=HOUR).contains(&waits));
         }
     }

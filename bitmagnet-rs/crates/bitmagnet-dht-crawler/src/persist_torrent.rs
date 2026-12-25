@@ -18,7 +18,7 @@ use bitmagnet_queue::{
 };
 use bitmagnet_save_plan::{is_a_name_of, Batch, Found, Verdict};
 
-use crate::batch_write::{Saved, SavedTogether};
+use crate::batch_write::{OfTorrent, Saved};
 use crate::chunks::chunks;
 use crate::DhtPersistTorrentRequest;
 
@@ -292,17 +292,12 @@ impl DhtTorrentPlanCounts {
     }
 }
 
-impl SavedTogether for Vec<DhtTorrentWrite> {
+impl OfTorrent for DhtTorrentWrite {
     /// The rows are the same, and a job that waits already is not added once more.
-    const MAY_BE_SAVED_TWICE: bool = true;
+    const TWICE_IS_THE_SAME: bool = true;
 
-    fn torrents(&self) -> Vec<Id20> {
-        self.iter().map(|torrent| torrent.info_hash).collect()
-    }
-
-    fn cut(mut self, first: usize) -> (Self, Self) {
-        let others = self.split_off(first);
-        (self, others)
+    fn torrent(&self) -> Id20 {
+        self.info_hash
     }
 }
 
@@ -1344,7 +1339,7 @@ mod tests {
     }
 
     #[test]
-    fn each_torrent_is_in_one_job_and_a_batch_keeps_its_order() {
+    fn each_torrent_is_in_one_job_and_they_keep_their_order() {
         for count in [0, 1, 99, 100, 101, 205] {
             let torrents: Vec<_> = (0..count).map(id_from_number).map(torrent).collect();
             let hashes = |torrents: &[DhtTorrentWrite]| -> Vec<_> {
@@ -1356,12 +1351,6 @@ mod tests {
                 jobs.iter().flat_map(hashes_of).collect()
             };
             assert_eq!(read(&torrents), hashes(&torrents), "{count}");
-
-            let all = hashes(&torrents);
-            let first = count as usize / 2;
-            let (part, others) = torrents.cut(first);
-            assert_eq!(read(&part), all[..first], "the first half of {count}");
-            assert_eq!(read(&others), all[first..], "the second half of {count}");
         }
     }
 

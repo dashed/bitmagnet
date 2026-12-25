@@ -339,8 +339,10 @@ The stage itself has three steps:
    saved. If the next stage has ended, that is counted, and the batches after it
    are saved all the same.
 
-`batch_write.rs` has what the writer's answer means, for this stage and the one
-that saves sources. The writer tries once, and says why that has failed:
+Whether a batch is saved again, halved or given up is the business of
+`SavesInParts` in `bitmagnet-db`. `batch_write.rs` has the crawler's side of it, for
+this stage and the one that saves sources: the books and the counters. The writer
+tries once, and says why that has failed (`SaveError`):
 
 | Answer           | What it means                             | What the stage does                                                                            |
 | ---------------- | ----------------------------------------- | ---------------------------------------------------------------------------------------------- |
@@ -348,7 +350,7 @@ that saves sources. The writer tries once, and says why that has failed:
 | `Rejected`       | it has something that can't be saved      | halves it. One item by itself is rejected                                                      |
 | `TooMuch`        | it needs more time or memory than it gets | halves it. One item by itself is given up                                                      |
 | `Failed`         | says little about the batch               | tries the same again. After the third time it is halved, or rejected if it is one item         |
-| `OutcomeUnknown` | all of it is saved, or nothing            | as after `Failed`, but the batch stays whole and ends as unknown, whatever a later answer says |
+| `Unknown`        | all of it is saved, or nothing            | as after `Failed`, but the batch stays whole and ends as unknown, whatever a later answer says |
 
 - **Before a torrent is given up that the database hasn't refused, the database
   has to save something else** (`can_save`). If it can't, the failure doesn't
@@ -356,7 +358,7 @@ that saves sources. The writer tries once, and says why that has failed:
   database that has just got stuck is noticed.
 - **Meanwhile the stage takes no new batch.** Its queue fills up, and
   `not_saving_for` says for how long nothing could be saved.
-- **Sources are not saved again after `OutcomeUnknown`.** Each time counts as
+- **Sources are not saved again after `Unknown`.** Each time counts as
   one more time that the torrent was seen.
 - The pause before the next try is one second, then twice as long each time, up to
   30 seconds.
@@ -364,7 +366,7 @@ that saves sources. The writer tries once, and says why that has failed:
 A stage can't scrape without a confirmed save, as the plan gives out its scrapes
 only for a `Saved`, which only that module makes. It can't count wrong either: the
 number of torrents comes from the books of the stage. PostgreSQL's answers become
-the five above in one place, `pg_save.rs`.
+the five above in one place, `save_error.rs` in `bitmagnet-db`.
 
 When the time is up, everything is dropped where it waits, and counted by what was
 known by then:
@@ -455,7 +457,7 @@ until the commit, and one that runs gets a copy.
 - `lock`, for each lock that somebody else has. The answer is `Busy`.
 - `answer`, for how much later than it should an answer may come. Then the
   connection is closed, not used again. After a statement that is `Failed`, and
-  after the `COMMIT` it is `OutcomeUnknown`.
+  after the `COMMIT` it is `Unknown`.
 
 **What PostgreSQL's code says about the batch:**
 
@@ -619,8 +621,8 @@ cancels that future and classifies its unique projected records as
 writer that completed with an explicitly unknown outcome because dropping a
 future cannot establish what a remote backend did.
 
-`DhtBatchWriteError::Rejected` proves that no writer-eligible effect from the
-batch committed. `OutcomeUnknown` preserves atomic no-proper-subset
+`SaveError::Rejected` proves that no writer-eligible effect from the
+batch committed. `Unknown` preserves atomic no-proper-subset
 semantics but means none or all eligible effects may have committed, for
 example when a remote `COMMIT` succeeds before its acknowledgement is lost.
 `Ok` confirms the transaction, and names the torrents whose sources were left out
@@ -721,7 +723,7 @@ PostgreSQL may also write the rows in the order of `torrents`, where two scrapes
 deadlock. The torrents are locked in the order in which the adapter sends them, which
 is that of the info hashes too.
 
-The transaction and its limits are the same as for torrents. After `OutcomeUnknown`
+The transaction and its limits are the same as for torrents. After `Unknown`
 the sources are not saved again, since each time counts `seen_count` up, and the next
 scrape brings the numbers anyway.
 

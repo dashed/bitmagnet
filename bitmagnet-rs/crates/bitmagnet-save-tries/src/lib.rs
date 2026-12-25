@@ -1,7 +1,7 @@
-//! What becomes of a batch that the crawler has the database save: the decision alone.
+//! What becomes of a batch that somebody has the database save: the decision alone.
 //!
 //! This has no batch, no database and no clock, and as it does without the standard library, it can't
-//! have them. Whoever has those (`batch_write.rs` in `bitmagnet-dht-crawler`) makes one try at a time, says
+//! have them. Whoever has those (`save_in_parts.rs` in `bitmagnet-db`) makes one try at a time, says
 //! how it went, and does what the answer says.
 //!
 //! - **The database is busy:** the same part again, for as long as that takes.

@@ -66,7 +66,7 @@ pub use app_config::{
     DhtCrawlerAppConfig, DhtCrawlerAppConfigError, DhtCrawlerAppProjection,
     DhtCrawlerObserveOnlyAppConfig,
 };
-pub use batch_write::{DhtBatchWriteError, DhtBatchWriter};
+pub use batch_write::DhtBatchWriter;
 pub use blocked_torrents::PgBlockedTorrents;
 pub use info_hash_triage::{
     DhtInfoHashBlockFilter, DhtInfoHashTriageStats, DhtInfoHashTriageWorker,

@@ -3,11 +3,11 @@
 use std::collections::HashMap;
 
 use async_trait::async_trait;
-use bitmagnet_db::PgPool;
+use bitmagnet_db::{PgPool, SaveError};
 use bitmagnet_dht::Id20;
 use sqlx::{Postgres, QueryBuilder};
 
-use crate::batch_write::{DhtBatchWriteError, DhtBatchWriter};
+use crate::batch_write::DhtBatchWriter;
 use crate::persist_torrent::{classifier_jobs, DHT_TORRENT_SOURCE};
 use crate::pg_save::{inserts, Insert, PgSaveLimits, PgSaver};
 use crate::{
@@ -136,13 +136,10 @@ impl PgDhtTorrentBatchWriter {
 }
 
 #[async_trait]
-impl DhtBatchWriter<Vec<DhtTorrentWrite>> for PgDhtTorrentBatchWriter {
-    async fn write_batch(
-        &self,
-        torrents: &Vec<DhtTorrentWrite>,
-    ) -> Result<Vec<Id20>, DhtBatchWriteError> {
-        let jobs = classifier_jobs(torrents).map_err(DhtBatchWriteError::rejected)?;
-        let rows = Rows::of(torrents).map_err(DhtBatchWriteError::rejected)?;
+impl DhtBatchWriter<DhtTorrentWrite> for PgDhtTorrentBatchWriter {
+    async fn write_batch(&self, torrents: &[DhtTorrentWrite]) -> Result<Vec<Id20>, SaveError> {
+        let jobs = classifier_jobs(torrents).map_err(|error| SaveError::Rejected(error.into()))?;
+        let rows = Rows::of(torrents).map_err(|error| SaveError::Rejected(error.into()))?;
         self.saver.save(rows.inserts(), &jobs).await?;
         // It brings each torrent along.
         Ok(vec![])
@@ -705,12 +702,12 @@ mod tests {
         (sql, arguments.len(), persistent)
     }
 
-    fn typed_source<E: std::error::Error + 'static>(error: &DhtBatchWriteError) -> &E {
-        let (DhtBatchWriteError::Busy { source }
-        | DhtBatchWriteError::Rejected { source }
-        | DhtBatchWriteError::TooMuch { source }
-        | DhtBatchWriteError::Failed { source }
-        | DhtBatchWriteError::OutcomeUnknown { source }) = error;
+    fn typed_source<E: std::error::Error + 'static>(error: &SaveError) -> &E {
+        let (SaveError::Busy(source)
+        | SaveError::Rejected(source)
+        | SaveError::TooMuch(source)
+        | SaveError::Failed(source)
+        | SaveError::Unknown(source)) = error;
         source
             .downcast_ref()
             .expect("adapter preserves its typed source")
@@ -1201,7 +1198,7 @@ mod tests {
         pool.close().await;
         for batch in [vec![], batch] {
             let error = adapter.write_batch(&batch).await.unwrap_err();
-            assert!(matches!(&error, DhtBatchWriteError::Busy { .. }));
+            assert!(matches!(&error, SaveError::Busy(_)));
             assert!(matches!(
                 typed_source::<PgSaveError>(&error),
                 PgSaveError::Begin(BoundedError::Database(sqlx::Error::PoolClosed))
@@ -1211,7 +1208,7 @@ mod tests {
         let mut invalid = torrent(1);
         invalid.size = i64::MAX as u64 + 1;
         let error = adapter.write_batch(&vec![invalid]).await.unwrap_err();
-        assert!(matches!(&error, DhtBatchWriteError::Rejected { .. }));
+        assert!(matches!(&error, SaveError::Rejected(_)));
         assert!(matches!(
             typed_source::<PgDhtTorrentBatchWriterError>(&error),
             PgDhtTorrentBatchWriterError::IntegerOutOfRange {
