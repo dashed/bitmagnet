@@ -15,6 +15,8 @@ use crate::Sides;
 
 const MIB: u64 = 1024 * 1024;
 const AT_ONCE: usize = 20;
+/// How long they wait for room, counted in the time that one list takes alone.
+const WAIT: u32 = 4;
 /// What the server may need above what it has when it is idle, for the lists that it has room for.
 const MOST_MEMORY: u64 = 700 * MIB;
 /// As many as one torrent may have.
@@ -74,8 +76,10 @@ async fn small_question(http: &Client, server: &Server) -> Result<Duration> {
     Ok(began.elapsed())
 }
 
-/// On two processors, so that two lists could keep all threads from answering.
-async fn on_two_processors(sides: &Sides, http: &Client) -> Result<Server> {
+/// On two processors, so that two lists could keep all threads from answering. A request waits for
+/// room for as long as `wait`, which is a quarter of what a search may take.
+async fn on_two_processors(sides: &Sides, http: &Client, wait: Duration) -> Result<Server> {
+    let limit = wait.as_millis() * 4;
     let mut command = Command::new("taskset");
     command
         .args(["--cpu-list", "0,1", env!("CARGO_BIN_EXE_bitmagnet-api")])
@@ -83,7 +87,13 @@ async fn on_two_processors(sides: &Sides, http: &Client) -> Result<Server> {
         .env(
             "BITMAGNET_API_EXPECTED_GOOSE_VERSION",
             bitmagnet_db::NEWEST_MIGRATION.to_string(),
-        );
+        )
+        .env("SEARCH_TIME_LIMIT", format!("{limit}ms"))
+        .env(
+            "SEARCH_PATHSEARCH_ROUTE_TIMEOUT",
+            format!("{}ms", limit / 2),
+        )
+        .env("BITMAGNET_API_TIME_LIMIT", format!("{}ms", limit + 2000));
     let server = Server::start(&mut command, "LISTEN_ADDR")?;
     for _ in 0..300 {
         if small_question(http, &server).await.is_ok() {
@@ -103,8 +113,10 @@ async fn many_at_once(sides: &Sides) -> Result<()> {
     );
     save(sides, hash, Some(&list)).await?;
     drop(list);
-    let http = Client::builder().timeout(Duration::from_secs(60)).build()?;
-    let server = on_two_processors(sides, &http).await?;
+    let http = Client::builder()
+        .timeout(Duration::from_secs(600))
+        .build()?;
+    let server = on_two_processors(sides, &http, Duration::from_secs(60)).await?;
     let idle = server.peak_memory()?;
     println!("an idle server has {} MiB", idle / MIB);
 
@@ -118,7 +130,11 @@ async fn many_at_once(sides: &Sides) -> Result<()> {
     );
     let more = (server.peak_memory()? - idle) / MIB;
     println!("one request takes {alone:?} and {more} MiB more");
+    drop(server);
 
+    // Enough for some of the others to get the room, and not for all, on a slow machine as on a fast one.
+    let server = on_two_processors(sides, &http, alone * WAIT).await?;
+    let idle = server.peak_memory()?;
     let mut slowest = Duration::ZERO;
     let mut requests = pin!(join_all(
         (0..AT_ONCE).map(|_| ask(&http, &server, &request))
