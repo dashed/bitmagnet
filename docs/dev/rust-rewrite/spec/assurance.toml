@@ -282,19 +282,30 @@ promise = "Each query ends exactly once: with the answer of the node that was as
 owner = ["bitmagnet-rs/crates/bitmagnet-dht/src/transaction.rs", "bitmagnet-rs/crates/bitmagnet-query-ids/src/lib.rs"]
 spec = ["docs/dev/rust-rewrite/spec/dht_transactions.spock", "bitmagnet-proofs/QueryIds/Spec.lean"]
 programs = ["bitmagnet-dht-crawler-app"]
-levels = [1, 2, 3]
+levels = [1, 2, 3, 5]
 evidence = ["model dht_transactions::*", "driver dht_transactions::*", "proof bitmagnet_query_ids.*"]
-controls = "In the same campaigns: a broken model for each rule, and three broken registries. Bugs planted in the Rust code, one at a time and started by hand: [`dht-transactions`](spec/planted/dht-transactions.toml)."
+planted = ["planted/query-ids.toml"]
+controls = "In the same campaigns: a broken model for each rule, and three broken registries. CI plants 15 bugs in the crate, translates it again, and Lean refuses the proofs about each. A test has to notice each of them too, and that run is started by hand, as is the one for the registry: [`dht-transactions`](spec/planted/dht-transactions.toml)."
 bounds = "The proofs hold for any number of IDs up to 65,536 and any history, if `now` never goes back and comparing two addresses says whether they are the same. The model has 2 queries and 2 messages, or 3 queries and 1 message, with 2 nodes and 2 IDs. 12 queries and 16 messages with the real registry, on a paused clock and in one thread. An ID is in use for about 8 seconds, so more than 8,192 queries a second for that long are refused in part."
 bypasses = "An answer that takes twice the timeout or longer ends the next query to the same node, if that has the same ID by chance."
 state = "Which open query has which ID is decided in the crate `bitmagnet-query-ids`. CI checks theorems about its translation, see [`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md#the-ids-of-the-open-queries): for every history, no two open queries have the same ID, only the first answer of the node that was asked counts, and a query is refused only if each ID is open or rests. They rest on Charon and Aeneas, which nothing proves. The ID of a query that was sent rests until twice the timeout after that, so a late answer ends no other query. An answer that comes after the time is up and before the end counts."
-missing = "For level 5, a list of planted bugs that the proofs refuse, and which theorem states which part of the promise. The step from the crate to the registry is only driven: the lock, the channels and the clock around it, in one thread."
+missing = "Nothing for level 5. Outside of the proof: the lock, the channels and the clock of the registry around the crate, which are driven in one thread, and one test lets an answer and the end of a query meet on two."
 change = "Done: a crate of its own without dependencies, which has no lock, no channel and no clock in it."
 technique = "Aeneas translates the real code into Lean. The specification has each query by itself, and the theorems say that one slot for each ID is enough. Spock for the protocol, driven on the real registry."
 accept = "An answer from another address, a second answer and an answer after the end are each shown to be ignored, and planted bugs for all three are refused. Official Lean accepts the proofs in CI, and planted bugs in the crate each break one."
 priority = "P1"
 target = 5
 needs = ["[#220](https://github.com/dashed/bitmagnet/issues/220)", "[#38](https://github.com/dashed/bitmagnet/issues/38)"]
+[guarantee.states]
+"proof bitmagnet_query_ids.every_history" = "Whatever calls come after each other, none panics or overflows, and each gets a reply that the specification allows"
+"proof bitmagnet_query_ids.the_first_answer_reaches_its_own_query" = "An answer goes to a query if and only if that is open, has this ID, asked this node and has no answer yet"
+"proof bitmagnet_query_ids.no_query_is_answered_twice" = "In any history, the answers that went to a query went to different ones"
+"proof bitmagnet_query_ids.no_two_open_queries_share_an_id" = "Two open queries never have the same ID"
+"proof bitmagnet_query_ids.an_id_is_given_out_again_only_after_its_rest" = "Whoever had an ID before a new query has ended, and its rest is over, if `now` never goes back"
+"proof bitmagnet_query_ids.a_query_is_refused_only_if_each_id_is_taken" = "A new query is refused if and only if each ID belongs to an open one or rests"
+"proof bitmagnet_query_ids.an_id_is_free_after_its_rest" = "When a query ends, its ID is taken for exactly as long as it rests"
+[guarantee.unproven]
+"bitmagnet-rs/crates/bitmagnet-dht/src/transaction.rs" = "It has the lock, the clock and the channel to whoever waits, and ends a query in any case, also if nobody waits any more. The model and the drivers of `dht_transactions.spock` cover that."
 
 [[guarantee]]
 id = "dht-addresses"
