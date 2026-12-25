@@ -85,7 +85,7 @@ pub type Result<T> = std::result::Result<T, SearchQueryError>;
 /// SQL. Go binds the pre-tokenised tsquery string the same way — see
 /// `internal/database/query/query.go` `applyPre`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Bind {
+pub(crate) enum Bind {
     /// A `bytea` value (info hash / content id bytes).
     Bytea(Vec<u8>),
     /// A `text` value (content type, resolution, source, id, tag ...).
@@ -99,11 +99,9 @@ pub enum Bind {
 }
 
 /// A parameterised SQL statement ready to run: the `$N`-placeholder SQL text
-/// plus its positional [`Bind`]s.
+/// plus its positional binds.
 ///
-/// Exposing the SQL and binds (rather than only executing) lets Q2's unit tests
-/// assert SQL *shape* without a database, and lets Lane G's shadow harness log
-/// the exact query.
+/// Neither gets out of this crate, so that no search can be run in another way than here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchQuery {
     sql: String,
@@ -162,7 +160,7 @@ struct DbTorrentSourceInfo {
 
 impl SearchQuery {
     /// Construct from raw parts (used by [`build_query`] and by shape tests).
-    pub fn new(sql: impl Into<String>, binds: Vec<Bind>) -> Self {
+    pub(crate) fn new(sql: impl Into<String>, binds: Vec<Bind>) -> Self {
         Self {
             sql: sql.into(),
             binds,
@@ -170,12 +168,13 @@ impl SearchQuery {
     }
 
     /// The `$N`-placeholder SQL text.
-    pub fn sql(&self) -> &str {
+    #[cfg(test)]
+    pub(crate) fn sql(&self) -> &str {
         &self.sql
     }
 
     /// The positional binds, in `$1..$N` order.
-    pub fn binds(&self) -> &[Bind] {
+    pub(crate) fn binds(&self) -> &[Bind] {
         &self.binds
     }
 
@@ -345,8 +344,11 @@ impl SearchQuery {
 
     /// `sql` with the binds of this query. The builder binds every string of a user, and writes
     /// only integers and fixed text into the SQL.
+    ///
+    /// PostgreSQL plans it for these values each time. If it kept the statement, it would soon take one
+    /// plan for a word in three torrents and one in a million. This costs one more round trip.
     fn bound(&self, sql: String) -> Query<'_, Postgres, PgArguments> {
-        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).persistent(false);
         for bind in self.binds() {
             query = match bind {
                 Bind::Bytea(value) => query.bind(value),
