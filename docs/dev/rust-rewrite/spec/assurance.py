@@ -516,6 +516,9 @@ def faults(lines, sources):
         levels=[3], evidence=["driver batch_queue::batch_worker", skipped])
     # It drives Go's program only.
     yield "none of its owner's crates is in", on("queue-one-owner", levels=[3], evidence=["driver queue_standby::*"])
+    # So does this one, although the same model has drivers of the owner too.
+    yield "`driver torrent_two_names::real_crawler` is not about it: none of its owner's crates is in", on(
+        "torrent-two-names", levels=[3], evidence=["driver torrent_two_names::real_*"])
     # It drives the web app only.
     yield "none of its owner's crates is in", on(
         "webui-answers", levels=[3], evidence=["driver webui_question::*"],

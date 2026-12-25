@@ -1386,6 +1386,79 @@ caught_by = [{ program = "p", test = "a::b", message = "it is 2" }, { program = 
                 self.assertTrue(planted_bugs.read(file.stem)[1])
 
 
+class Evidence(unittest.TestCase):
+    """What a line of campaigns.txt is about. `assurance.py controls` plants faults in the matrix itself."""
+
+    def repository(self, **files):
+        """The checker looks at these files, for the length of a test."""
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        root = Path(scratch.name)
+        for name, text in files.items():
+            file = root / name.replace("__", "/").replace("_rs", ".rs").replace("_sh", ".sh").replace("_spock", ".spock")
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(text)
+        patched = mock.patch.multiple(evidence, ROOT=root, CRATES=root / "bitmagnet-rs/crates", SPEC=root / "spec")
+        cached = evidence.is_in, evidence.module_of, evidence.driven, evidence.built_from
+        for one in cached:
+            one.cache_clear()
+            self.addCleanup(one.cache_clear)
+        patched.start()
+        self.addCleanup(patched.stop)
+
+    def test_proofs_in_a_file_of_their_own_belong_to_the_file_that_has_them_for_tests_only(self):
+        for says, belongs in {
+                "#[cfg(kani)]\nmod proofs;\n": True,
+                "#[cfg(kani)]\npub(super) mod proofs;\n": True,
+                "#[cfg(any(test, kani))]\n#[allow(dead_code)]\npub(crate) mod proofs;\n": True,
+                "mod proofs;\n": False,
+                "pub(super) mod proofs;\n": False,
+                "#[cfg(unix)]\npub(super) mod proofs;\n": False}.items():
+            self.repository(**{"bitmagnet-rs__crates__one__src__lib_rs": says,
+                               "bitmagnet-rs__crates__one__src__proofs_rs": "fn holds() {}\n"})
+            self.assertEqual(evidence.is_in("one::proofs::holds", "bitmagnet-rs/crates/one/src/lib.rs"), belongs, says)
+
+    def test_each_driver_says_something_about_the_crates_that_it_starts_itself(self):
+        manifest = "[dependencies]\n"
+        self.repository(**{
+            "bitmagnet-rs__crates__one__Cargo.toml": manifest, "bitmagnet-rs__crates__two__Cargo.toml": manifest,
+            "drive-one_sh": "cargo test -p one --no-run\n", "drive-two_sh": "cargo test -p two --no-run\n",
+            "drive-go_sh": "go test -c ./internal\n",
+            "spec__some_spock": """
+test real {
+    entry = "drive-one.sh";
+    seeds = 3;
+}
+
+test bug_real {
+    ..real;
+    expect = diverges;
+}
+
+test bug_real_again {
+    ..bug_real;
+    // As in Go: entry = "drive-go.sh";
+}
+
+test other {
+    ..real;
+    entry = "drive-two.sh";
+}
+
+test go {
+    entry = "drive-go.sh";
+}
+
+model lonely {
+    seeds = 3;
+}
+"""})
+        self.assertEqual({name: evidence.driven(f"some::{name}") for name in
+                          ("real", "bug_real", "bug_real_again", "other", "go", "lonely", "gone")},
+                         {"real": {"one"}, "bug_real": {"one"}, "bug_real_again": {"one"}, "other": {"two"},
+                          "go": set(), "lonely": set(), "gone": set()})
+
+
 class ProofControls(unittest.TestCase):
     """With stand-ins for Lean and for the translator, whose translation is the code itself. A line `-- says WHAT`
     in the code makes Lean say that."""
