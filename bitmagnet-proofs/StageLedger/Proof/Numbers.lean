@@ -83,6 +83,17 @@ theorem reasons_sum (s : Stage) : s.numbers.worked = s.numbers.wentOn
     simp only [numbers]; congr 1
   rw [e, ← u]; exact h
 
+/-- Each of them is a part of those that were worked on, so none overflows before that one does. -/
+theorem reasons_le (s : Stage) : s.numbers.wentOn ≤ s.numbers.worked ∧
+    s.numbers.unexplained ≤ s.numbers.worked ∧ ∀ r, s.numbers.left r ≤ s.numbers.worked := by
+  refine ⟨?_, ?_, fun r => ?_⟩
+  · exact List.countP_mono_left fun x _ h => by simp only [beq_iff_eq] at h; subst h; rfl
+  · exact List.countP_mono_left fun x _ h => by cases x <;> first | rfl | cases h
+  · simp only [numbers]
+    split
+    · exact List.countP_mono_left fun x _ h => by simp only [beq_iff_eq] at h; subst h; rfl
+    · exact Nat.zero_le _
+
 /-- The place of each batch at work does one thing, and the work on each one that ever started goes on, waits
 or is through. -/
 theorem places_sum {limit : Nat} {s : Stage} (h : Sound limit s) :
