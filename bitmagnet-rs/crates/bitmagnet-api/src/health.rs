@@ -30,6 +30,8 @@ pub(crate) struct Health {
     checks: Vec<HealthCheck>,
     /// By key.
     workers: Vec<Worker>,
+    /// Whether this server refuses every change, with the error `read_only`.
+    read_only: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]

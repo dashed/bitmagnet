@@ -65,7 +65,7 @@ struct JobFilters {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-enum JobStatus {
+pub(crate) enum JobStatus {
     /// It has not run yet.
     Pending,
     /// It failed, and will run again.

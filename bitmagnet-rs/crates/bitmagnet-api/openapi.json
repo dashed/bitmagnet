@@ -16,6 +16,54 @@
           }
         ]
       },
+      "Classified": {
+        "description": "What the classifier took the torrent for. It can have taken it for two things, one after the\nother, and then this is the one that was saved last. A search finds both.",
+        "properties": {
+          "content": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Content"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The film, the series or the like, if the classifier found one."
+          },
+          "contentType": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ContentType"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "`null` is \"unknown\"."
+          },
+          "episodes": {
+            "description": "For example `S01-03, S05E01-02`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "languages": {
+            "items": {
+              "$ref": "#/components/schemas/LanguageName"
+            },
+            "type": "array"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "title",
+          "languages"
+        ],
+        "type": "object"
+      },
       "Content": {
         "description": "What a source such as TMDB says about a film or a series.",
         "properties": {
@@ -496,6 +544,10 @@
             },
             "type": "array"
           },
+          "readOnly": {
+            "description": "Whether this server refuses every change, with the error `read_only`.",
+            "type": "boolean"
+          },
           "status": {
             "$ref": "#/components/schemas/HealthStatus",
             "description": "`down` if one check is, otherwise `unknown` if one is, otherwise `up`."
@@ -511,7 +563,8 @@
         "required": [
           "status",
           "checks",
-          "workers"
+          "workers",
+          "readOnly"
         ],
         "type": "object"
       },
@@ -1111,6 +1164,13 @@
       },
       "Torrent": {
         "properties": {
+          "createdAt": {
+            "description": "When this database got the torrent, to the microsecond. `null` as for `publishedAt`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "fileExtensions": {
             "items": {
               "type": "string"
@@ -1151,27 +1211,23 @@
         "type": "object"
       },
       "TorrentDetail": {
-        "description": "A torrent, and what the classifier took it for.",
         "properties": {
-          "content": {
+          "classified": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/Content"
+                "$ref": "#/components/schemas/Classified"
               },
               {
                 "type": "null"
               }
             ],
-            "description": "The film, the series or the like, if the classifier found one."
+            "description": "`null` if the classifier has not looked at the torrent yet."
           },
-          "contentType": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/ContentType"
-              },
-              {
-                "type": "null"
-              }
+          "createdAt": {
+            "description": "When this database got the torrent, to the microsecond. `null` as for `publishedAt`.",
+            "type": [
+              "string",
+              "null"
             ]
           },
           "dhtFirstSeenAt": {
@@ -1190,25 +1246,30 @@
             "format": "int32",
             "type": "integer"
           },
-          "episodes": {
-            "description": "For example `S01-03, S05E01-02`.",
+          "fileType": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FileType"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Only for a torrent that is a file."
+          },
+          "filesCount": {
+            "format": "uint32",
+            "minimum": 0,
             "type": [
-              "string",
+              "integer",
               "null"
             ]
           },
-          "id": {
-            "description": "The same as in a search.",
-            "type": "string"
+          "filesStatus": {
+            "$ref": "#/components/schemas/FilesStatus"
           },
           "infoHash": {
             "type": "string"
-          },
-          "languages": {
-            "items": {
-              "$ref": "#/components/schemas/LanguageName"
-            },
-            "type": "array"
           },
           "leechers": {
             "format": "uint32",
@@ -1217,6 +1278,12 @@
               "integer",
               "null"
             ]
+          },
+          "magnetUri": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
           },
           "publishedAt": {
             "description": "`null` for a time that has no year of four digits.",
@@ -1233,36 +1300,44 @@
               "null"
             ]
           },
-          "title": {
-            "type": "string"
+          "size": {
+            "description": "Bytes.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
           },
-          "torrent": {
-            "$ref": "#/components/schemas/TorrentFacts"
-          }
-        },
-        "required": [
-          "id",
-          "infoHash",
-          "title",
-          "languages",
-          "dhtSeenCount",
-          "torrent"
-        ],
-        "type": "object"
-      },
-      "TorrentDetailAnswer": {
-        "properties": {
-          "items": {
-            "description": "Nearly always one. A torrent that was taken for several contents is there once for each, the\nnewest first, and 100 times at most. Empty if there is no such torrent, or if it is so new\nthat nobody has looked at its content yet.",
+          "sources": {
             "items": {
-              "$ref": "#/components/schemas/TorrentDetail"
+              "$ref": "#/components/schemas/TorrentSource"
             },
             "type": "array"
           }
         },
         "required": [
-          "items"
+          "infoHash",
+          "name",
+          "size",
+          "dhtSeenCount",
+          "filesStatus",
+          "magnetUri",
+          "sources"
         ],
+        "type": "object"
+      },
+      "TorrentDetailAnswer": {
+        "properties": {
+          "torrent": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TorrentDetail"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "`null` if there is no such torrent."
+          }
+        },
         "type": "object"
       },
       "TorrentDetailRequest": {
@@ -1290,58 +1365,6 @@
           "videoSource"
         ],
         "type": "string"
-      },
-      "TorrentFacts": {
-        "properties": {
-          "fileType": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/FileType"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Only for a torrent that is a file."
-          },
-          "filesCount": {
-            "format": "uint32",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "filesStatus": {
-            "$ref": "#/components/schemas/FilesStatus"
-          },
-          "magnetUri": {
-            "type": "string"
-          },
-          "name": {
-            "type": "string"
-          },
-          "size": {
-            "description": "Bytes.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "sources": {
-            "items": {
-              "$ref": "#/components/schemas/TorrentSource"
-            },
-            "type": "array"
-          }
-        },
-        "required": [
-          "name",
-          "size",
-          "filesStatus",
-          "magnetUri",
-          "sources"
-        ],
-        "type": "object"
       },
       "TorrentFile": {
         "properties": {

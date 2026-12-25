@@ -31,48 +31,49 @@ pub(crate) struct TorrentDetailRequest {
 #[derive(Debug, PartialEq, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TorrentDetailAnswer {
-    /// Nearly always one. A torrent that was taken for several contents is there once for each, the
-    /// newest first, and 100 times at most. Empty if there is no such torrent, or if it is so new
-    /// that nobody has looked at its content yet.
-    items: Vec<TorrentDetail>,
+    /// `null` if there is no such torrent.
+    torrent: Option<TorrentDetail>,
 }
 
-/// A torrent, and what the classifier took it for.
 #[derive(Debug, PartialEq, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct TorrentDetail {
-    /// The same as in a search.
-    id: String,
     info_hash: String,
-    title: String,
-    content_type: Option<ValueOf<ContentType>>,
-    languages: Vec<Language>,
-    /// For example `S01-03, S05E01-02`.
-    episodes: Option<String>,
+    name: String,
+    /// Bytes.
+    size: u64,
+    /// When this database got the torrent, to the microsecond. `null` as for `publishedAt`.
+    created_at: Option<String>,
+    /// `null` for a time that has no year of four digits.
+    published_at: Option<String>,
     seeders: Option<u32>,
     leechers: Option<u32>,
     dht_seen_count: i32,
     dht_first_seen_at: Option<String>,
     dht_last_seen_at: Option<String>,
-    /// `null` for a time that has no year of four digits.
-    published_at: Option<String>,
-    torrent: TorrentFacts,
-    /// The film, the series or the like, if the classifier found one.
-    content: Option<Content>,
-}
-
-#[derive(Debug, PartialEq, Serialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-struct TorrentFacts {
-    name: String,
-    /// Bytes.
-    size: u64,
     files_status: FilesStatus,
     files_count: Option<u32>,
     /// Only for a torrent that is a file.
     file_type: Option<ValueOf<FileType>>,
     magnet_uri: String,
     sources: Vec<TorrentSource>,
+    /// `null` if the classifier has not looked at the torrent yet.
+    classified: Option<Classified>,
+}
+
+/// What the classifier took the torrent for. It can have taken it for two things, one after the
+/// other, and then this is the one that was saved last. A search finds both.
+#[derive(Debug, PartialEq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct Classified {
+    title: String,
+    /// `null` is "unknown".
+    content_type: Option<ValueOf<ContentType>>,
+    languages: Vec<Language>,
+    /// For example `S01-03, S05E01-02`.
+    episodes: Option<String>,
+    /// The film, the series or the like, if the classifier found one.
+    content: Option<Content>,
 }
 
 /// What is known about the files of a torrent.

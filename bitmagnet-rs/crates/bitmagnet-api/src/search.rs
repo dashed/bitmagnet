@@ -327,6 +327,8 @@ struct Torrent {
     name: String,
     /// Bytes.
     size: u64,
+    /// When this database got the torrent, to the microsecond. `null` as for `publishedAt`.
+    created_at: Option<String>,
     single_file: bool,
     files_count: Option<u32>,
     file_extensions: Vec<String>,
@@ -445,6 +447,7 @@ impl From<SearchResultItem> for TorrentItem {
             torrent: Torrent {
                 magnet_uri: magnet_uri(&item),
                 size: item.torrent.size,
+                created_at: rfc3339_micros(item.torrent_created_at),
                 single_file: item.torrent.files_status == FilesStatus::Single,
                 files_count: item.torrent.files_count,
                 file_extensions: file_extensions(&item.torrent),
