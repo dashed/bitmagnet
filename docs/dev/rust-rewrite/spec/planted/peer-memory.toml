@@ -1,0 +1,199 @@
+# The budget for what peers send in the Rust crawler: how it is shared out, who may wait, when it goes back, and what
+# is held beside it. Then what a failed request means for the next peer, and for the hash.
+# No test here needs a database.
+
+[programs.crawler]
+cargo = "-p bitmagnet-dht-crawler --lib"
+
+[programs.metainfo]
+cargo = "-p bitmagnet-metainfo --test parse"
+
+[programs.budget]
+spec = "dht_memory_budget"
+
+# The limits.
+
+[[bugs]]
+name = "large shares may take all of the budget"
+file = "crates/bitmagnet-dht-crawler/src/budget.rs"
+edits = [
+  { old = "(limits.growing, 1)", new = "(limits.all, 1)" },
+]
+caught_by = [
+  { program = "crawler", test = "budget::tests::large_ones_leave_half_of_it_to_the_small_ones", message = "left: Some(Ok(())) right: None" },
+]
+
+[[bugs]]
+name = "one share may take all of the budget"
+file = "crates/bitmagnet-dht-crawler/src/budget.rs"
+edits = [
+  { old = "if size > limits.share {", new = "if size > limits.all {" },
+]
+caught_by = [
+  { program = "crawler", test = "budget::tests::one_share_gets_a_quarter_at_most", message = "right: Some(Err(NeverFits))" },
+]
+
+[[bugs]]
+name = "what a share has already counts twice"
+file = "crates/bitmagnet-dht-crawler/src/budget.rs"
+edits = [
+  { old = "let held = self.held - has + size;", new = "let held = self.held + size;" },
+]
+caught_by = [
+  { program = "crawler", test = "budget::tests::a_share_gives_back_what_it_has", message = "left: 270 right: 70" },
+]
+
+# What goes back.
+
+[[bugs]]
+name = "a dropped share gives nothing back"
+file = "crates/bitmagnet-dht-crawler/src/budget.rs"
+edits = [
+  { old = "        let _ = self.take(&Arc::clone(&self.budget), 0);\n", new = "" },
+]
+caught_by = [
+  { program = "crawler", test = "budget::tests::a_share_gives_back_what_it_has", message = "left: 70 right: 50" },
+]
+
+[[bugs]]
+name = "nobody hears that there is room again"
+file = "crates/bitmagnet-dht-crawler/src/budget.rs"
+edits = [
+  { old = "            budget.freed.notify_waiters();\n", new = "" },
+]
+caught_by = [
+  { program = "crawler", test = "budget::tests::a_share_waits_until_there_is_room_or_its_time_is_up", message = "left: Err(NoRoom) right: Ok(())" },
+]
+
+[[bugs]]
+name = "an info goes on without its share"
+file = "crates/bitmagnet-dht-crawler/src/budget.rs"
+edits = [
+  { old = "            _share: Some(share),\n", new = """
+            _share: {
+                drop(share);
+                None
+            },
+""" },
+  { old = "pub(crate) const fn new(info: ParsedInfo, share: Share)", new = "pub(crate) fn new(info: ParsedInfo, share: Share)" },
+]
+caught_by = [
+  { program = "crawler", test = "peer_wire_meta_info_requester::tests::an_info_has_its_part_of_the_memory_until_it_is_dropped", message = "TODO" },
+]
+
+# Who may wait.
+
+[[bugs]]
+name = "everybody waits with what they have"
+file = "crates/bitmagnet-dht-crawler/src/budget.rs"
+edits = [
+  { old = "if self.waiting[kind].is_some_and(|other| other != id) {", new = "if false {" },
+]
+caught_by = [
+  { program = "crawler", test = "budget::tests::one_small_and_one_large_share_wait_with_what_they_have", message = "left: None right: Some(Err(NoRoom))" },
+]
+
+[[bugs]]
+name = "whoever went away still waits"
+file = "crates/bitmagnet-dht-crawler/src/budget.rs"
+edits = [
+  { old = "        self.budget.lock().forget(self.id);\n", new = "" },
+]
+caught_by = [
+  { program = "crawler", test = "budget::tests::one_small_and_one_large_share_wait_with_what_they_have", message = "left: Some(Err(NoRoom)) right: None" },
+]
+
+[[bugs]]
+name = "a share with nothing counts as the one that waits"
+file = "crates/bitmagnet-dht-crawler/src/budget.rs"
+edits = [
+  { old = "        if has > 0 {\n", new = "        {\n" },
+]
+caught_by = [
+  { program = "budget", driver = "rust_budget_in_a_jam", ends = "diverges", at = "piece_comes" },
+]
+
+# The requester.
+
+[[bugs]]
+name = "the pieces count once"
+file = "crates/bitmagnet-dht-crawler/src/peer_wire_meta_info_requester.rs"
+edits = [
+  { old = "share.resize(2 * received, until).await?;", new = "share.resize(received, until).await?;" },
+]
+caught_by = [
+  { program = "crawler", test = "peer_wire_meta_info_requester::tests::an_info_has_its_part_of_the_memory_until_it_is_dropped", message = "TODO" },
+]
+
+[[bugs]]
+name = "an info is decoded before there is room for it"
+file = "crates/bitmagnet-dht-crawler/src/peer_wire_meta_info_requester.rs"
+edits = [
+  { old = "    share.resize(checked.cost(), until).await?;\n", new = "" },
+]
+caught_by = [
+  { program = "crawler", test = "peer_wire_meta_info_requester::tests::an_info_has_its_part_of_the_memory_until_it_is_dropped", message = "TODO" },
+]
+
+[[bugs]]
+name = "a peer's digits are in the error, however many they are"
+file = "crates/bitmagnet-dht-crawler/src/peer_wire_meta_info_requester.rs"
+edits = [
+  { old = "        value: ShortText,\n", new = "        value: String,\n" },
+  { old = "            value: ShortText::of(value),\n", new = "            value: value.to_owned(),\n" },
+]
+caught_by = [
+  { program = "crawler", test = "peer_wire_meta_info_requester::tests::nothing_that_a_peer_has_sent_is_held_while_the_next_one_is_asked", message = "extension handshake field metadata_size has invalid integer" },
+]
+
+[[bugs]]
+name = "a banned torrent has its memory until it is blocked"
+file = "crates/bitmagnet-dht-crawler/src/request_meta_info.rs"
+edits = [
+  { old = "            drop(meta_info);\n", new = "" },
+]
+caught_by = [
+  { program = "crawler", test = "request_meta_info::tests::a_banned_torrent_has_no_memory_when_it_is_blocked", message = "left: [50] right: [0]" },
+]
+
+# What a failure means.
+
+[[bugs]]
+name = "the peers after a refused torrent are asked too"
+file = "crates/bitmagnet-dht-crawler/src/request_meta_info.rs"
+edits = [
+  { old = "if matches!(failure, Failure::OfTheTorrent { .. }) {", new = "if false {" },
+]
+caught_by = [
+  { program = "crawler", test = "request_meta_info::tests::a_failure_ends_the_peer_or_the_torrent_or_gives_the_hash_another_turn", message = "[23, 26] left: 2 right: 1" },
+]
+
+[[bugs]]
+name = "metadata with another hash refuses the torrent"
+file = "crates/bitmagnet-dht-crawler/src/failure.rs"
+edits = [
+  { old = "                ParseInfoError::WrongHash => Self::OfThePeer,\n", new = "" },
+]
+caught_by = [
+  { program = "crawler", test = "request_meta_info::tests::a_failure_ends_the_peer_or_the_torrent_or_gives_the_hash_another_turn", message = "[20, 21, 20] left: 2 right: 3" },
+]
+
+[[bugs]]
+name = "no memory refuses the torrent"
+file = "crates/bitmagnet-dht-crawler/src/failure.rs"
+edits = [
+  { old = "BudgetError::NoRoom => Self::NoMemory,", new = "BudgetError::NoRoom => Self::OfTheTorrent { too_large: true }," },
+]
+caught_by = [
+  { program = "crawler", test = "request_meta_info::tests::a_failure_ends_the_peer_or_the_torrent_or_gives_the_hash_another_turn", message = "[22, 20] left: 1 right: 2" },
+]
+
+[[bugs]]
+name = "a refused torrent gets another turn"
+file = "crates/bitmagnet-dht-crawler/src/request_meta_info.rs"
+edits = [
+  { old = "self.had_no_memory && why != NoInfo::Refused", new = "self.had_no_memory" },
+]
+caught_by = [
+  { program = "crawler", test = "request_meta_info::tests::a_failure_ends_the_peer_or_the_torrent_or_gives_the_hash_another_turn", message = "[22, 25, 20] left: false right: true" },
+]

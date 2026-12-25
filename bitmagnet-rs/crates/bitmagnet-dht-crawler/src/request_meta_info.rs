@@ -436,7 +436,7 @@ impl Stage for MetaInfoStage {
             self.peers.empty.one();
             return Some(());
         }
-        let (answer, had_no_memory) = {
+        let meta_info = {
             let mut attempts = Attempts {
                 left: request.peers.len(),
                 is_running: false,
@@ -450,24 +450,19 @@ impl Stage for MetaInfoStage {
                 &request.peers,
                 &mut attempts,
             );
-            let Some(answer) = self.search.ask(question).await else {
-                attempts.stopped();
-                return None;
-            };
-            if let Err(why) = &answer {
-                attempts.ended_without(*why);
-            }
-            (answer, attempts.had_no_memory)
-        };
-        let meta_info = match answer {
-            Ok(meta_info) => meta_info,
-            Err(why) => {
-                if let (true, true, Some(tried)) =
-                    (had_no_memory, why != NoInfo::Refused, &self.tried)
-                {
-                    tried.take_again(request.info_hash);
+            match self.search.ask(question).await {
+                Some(Ok(meta_info)) => meta_info,
+                Some(Err(why)) => {
+                    let gets_another_turn = attempts.ended_without(why);
+                    if let (true, Some(tried)) = (gets_another_turn, &self.tried) {
+                        tried.take_again(request.info_hash);
+                    }
+                    return Some(());
                 }
-                return Some(());
+                None => {
+                    attempts.stopped();
+                    return None;
+                }
             }
         };
         if self.checker.check(meta_info.info()).is_err() {
@@ -563,7 +558,8 @@ impl RequestMetaInfoAttemptObserver for Attempts<'_> {
 }
 
 impl Attempts<'_> {
-    fn ended_without(&mut self, why: NoInfo) {
+    /// Returns whether the hash gets another turn, because a peer could have had it.
+    fn ended_without(&mut self, why: NoInfo) -> bool {
         let left = std::mem::take(&mut self.left);
         match why {
             NoInfo::AllFailed => self.counts.all_failed.one(),
@@ -576,6 +572,7 @@ impl Attempts<'_> {
                 self.counts.too_late.add(left);
             }
         }
+        self.had_no_memory && why != NoInfo::Refused
     }
 
     fn stopped(mut self) {
