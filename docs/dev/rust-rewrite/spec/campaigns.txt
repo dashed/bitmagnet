@@ -43,6 +43,18 @@ model both_workers::bug_unguarded_handoff                                 invari
 model both_workers::driven_alone                                          ok
 model both_workers::driven_handoff                                        ok
 
+model expired_jobs::an_expired_job_fails_for_good                          ok
+model expired_jobs::every_job_ends                                        ok
+model expired_jobs::bug_an_expired_job_is_tried_again                     invariant State::claims_are_bounded
+model expired_jobs::bug_an_expired_job_is_tried_for_ever                  property State::every_job_ends
+model expired_jobs::bug_an_expired_job_runs                               step_property State::an_expired_job_does_not_run
+model expired_jobs::bug_every_job_fails                                   invariant State::a_job_fails_for_a_reason
+model expired_jobs::every_job_ends_beside_an_old_go                       ok
+model expired_jobs::driven                                                ok
+model expired_jobs::driven_with_an_old_go                                 ok
+model expired_jobs::driven_with_an_old_rust                               ok
+model expired_jobs::driven_with_failures_only                             ok in only 25 states
+
 model queue_cleanup::cleanup                                              ok
 model queue_cleanup::cleanup_of_two_asks                                  ok
 model queue_cleanup::every_overdue_job_goes                               ok
@@ -654,6 +666,11 @@ driver both_workers::bug_not_sole                                 works  diverge
 driver both_workers::handoff                                      works  ok in 100 runs
 driver both_workers::bug_worker_ignores_sole                      works  diverges
 driver both_workers::bug_go_ignores_off                           works  diverges
+
+driver expired_jobs::expired_jobs_in_both_workers                 works  ok in 50 runs
+driver expired_jobs::go_does_not_try_again                        works  diverges
+driver expired_jobs::rust_does_not_try_again                      works  diverges
+driver expired_jobs::a_job_in_time_runs                           works  diverges
 
 driver queue_standby::go_queue_server                             works  ok in 300 runs
 driver queue_standby::bug_short_lag                               works  diverges
@@ -1271,6 +1288,7 @@ proof bitmagnet_batch_plan.page_is_taken_iff                         Classical.c
 proof bitmagnet_batch_plan.the_first_different_byte_decides          Classical.choice, Quot.sound, propext
 
 proof bitmagnet_routing_tree.admission_rule               Classical.choice, Quot.sound, propext
+proof bitmagnet_routing_tree.all_is_every_member          Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.at_most_160_levels           Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.branch_counts_are_true       Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.bucket_counts_are_true       Classical.choice, Quot.sound, propext
@@ -1281,6 +1299,8 @@ proof bitmagnet_routing_tree.count_is_true                Classical.choice, Quot
 proof bitmagnet_routing_tree.drop_removes_exactly         Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.each_id_has_its_bytes        Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.every_history                Classical.choice, Quot.sound, propext
+proof bitmagnet_routing_tree.get_is_the_value             Classical.choice, Quot.sound, propext
+proof bitmagnet_routing_tree.get_mut_changes_one_value    Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.gets_in_while_there_is_room  Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.origin_never_gets_in         Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.put_adds_or_changes_nothing  Classical.choice, Quot.sound, propext

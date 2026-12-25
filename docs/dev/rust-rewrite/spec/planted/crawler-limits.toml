@@ -1,5 +1,5 @@
-# Three limits that Go's crawler has too: 200 peers of one reply, 20 seconds for a turn to ask a node, and
-# five minutes for all peers of a hash together.
+# Four limits that Go's crawler has too: 200 peers of one reply, 20 new hashes of a sample, 20 seconds for a
+# turn to ask a node, and five minutes for all peers of a hash together.
 
 [programs.dht]
 cargo = "-p bitmagnet-dht --lib"
@@ -41,6 +41,38 @@ edits = [
 ]
 caught_by = [
   { program = "dht", test = "dht_client::tests::no_order_of_a_response_decides_which_peers_are_taken", message = "0 of 4000 are from the second half" },
+]
+
+# The hashes of a sample.
+
+[[bugs]]
+name = "a sample gives 21 new hashes"
+file = "crates/bitmagnet-dht/src/dht_sample_infohashes_worker.rs"
+edits = [
+  { old = "const MOST_NEW_HASHES: usize = 20;", new = "const MOST_NEW_HASHES: usize = 21;" },
+]
+caught_by = [
+  { program = "dht", test = "dht_sample_infohashes_worker::tests::a_sample_gives_20_new_hashes_at_most", message = "21 hashes, 1 of 256 known" },
+]
+
+[[bugs]]
+name = "the first 20 hashes of a sample are taken, new or not"
+file = "crates/bitmagnet-dht/src/dht_sample_infohashes_worker.rs"
+edits = [
+  { old = "for info_hash in samples.by_ref() {", new = "for info_hash in samples.by_ref().take(MOST_NEW_HASHES) {" },
+]
+caught_by = [
+  { program = "dht", test = "dht_sample_infohashes_worker::tests::a_sample_gives_20_new_hashes_at_most", message = "30 hashes, 1 of 2 known" },
+]
+
+[[bugs]]
+name = "the hashes of a sample keep their order"
+file = "crates/bitmagnet-dht/src/dht_client.rs"
+edits = [
+  { old = "            fastrand::shuffle(samples);\n", new = "            let _ = samples;\n" },
+]
+caught_by = [
+  { program = "dht", test = "dht_client::tests::samples_come_in_a_random_order", message = "assertion `left != right` failed" },
 ]
 
 # The turn to ask a node.

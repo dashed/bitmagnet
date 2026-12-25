@@ -1,5 +1,5 @@
 # The loop that the crawler's stages share, the books behind it, the order of a stop, and triage with its
-# four routes. No test here needs a database or `spock`.
+# routes. No test here needs a database or `spock`.
 
 [programs.crawler]
 cargo = "-p bitmagnet-dht-crawler --lib"
@@ -473,15 +473,11 @@ name = "a hash is refused because the one before it had to wait in another route
 file = "crates/bitmagnet-dht-crawler/src/info_hash_triage.rs"
 edits = [
   { old = """
-    other_hash_lookup_failures: Counter,
-}
-
-impl TriageCounts""", new = """
-    other_hash_lookup_failures: Counter,
+struct TriageCounts {
+""", new = """
+struct TriageCounts {
     was_full: std::sync::atomic::AtomicBool,
-}
-
-impl TriageCounts""" },
+""" },
   { old = """
             Route::New => handed_on(self.get_peers.send(request).await),
             Route::Scraped => handed_on(self.scrape.send(request).await),

@@ -281,7 +281,7 @@ pub struct DhtCrawlerDownstreamStatsHandle {
 impl DhtCrawlerDownstreamStatsHandle {
     /// What the places of each stage do now. Each stage is looked at by itself.
     #[must_use]
-    pub fn places(&self) -> DhtCrawlerPipelinePlaces {
+    pub(crate) fn places(&self) -> DhtCrawlerPipelinePlaces {
         DhtCrawlerPipelinePlaces {
             triage: self.triage.places(),
             get_peers: self.get_peers.places(),

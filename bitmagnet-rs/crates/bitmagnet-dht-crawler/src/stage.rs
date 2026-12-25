@@ -297,20 +297,24 @@ where
                 intake.close();
                 tasks.abort_all();
             }
-            Next::Wait(wait) => tokio::select! {
-                biased;
-                () = &mut time_is_up => books.time_is_up(),
-                Some(ended) = tasks.join_next(), if wait.is_for_a_task() => {
-                    let panic = ended.err().filter(JoinError::is_panic);
-                    books.task_ended(panic.is_some());
-                    first_panic = first_panic.or(panic);
+            Next::Wait(wait) => {
+                #[expect(clippy::disallowed_methods, reason = "a time limit for the batch")]
+                let batch_is_due = sleep_until(intake.due);
+                tokio::select! {
+                    biased;
+                    () = &mut time_is_up => books.time_is_up(),
+                    Some(ended) = tasks.join_next(), if wait.is_for_a_task() => {
+                        let panic = ended.err().filter(JoinError::is_panic);
+                        books.task_ended(panic.is_some());
+                        first_panic = first_panic.or(panic);
+                    }
+                    () = batch_is_due, if wait.is_until_due() => books.is_due(),
+                    item = intake.queue.recv(), if wait.is_for_an_item() => match item {
+                        Some(item) => intake.take(item),
+                        None => books.nobody_sends(),
+                    },
                 }
-                () = sleep_until(intake.due), if wait.is_until_due() => books.is_due(),
-                item = intake.queue.recv(), if wait.is_for_an_item() => match item {
-                    Some(item) => intake.take(item),
-                    None => books.nobody_sends(),
-                },
-            },
+            }
             Next::End(HowItEnded::Done) => return Ended::Done,
             Next::End(HowItEnded::TimeIsUp) => return Ended::TimeIsUp,
             Next::End(HowItEnded::Panicked) => {

@@ -40,11 +40,12 @@ pub struct GetPeersScrapeResult {
     pub seeders_bloom: ScrapeBloomFilter,
 }
 
-/// The Go-compatible projection of a successful `sample_infohashes` response.
+/// The projection of a successful `sample_infohashes` response.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SampleInfoHashesResult {
     pub id: Id20,
-    /// `None` is an absent `samples` field; `Some(empty)` advertises BEP-51.
+    /// `None` is an absent `samples` field; `Some(empty)` advertises BEP-51. They are in a random
+    /// order, so that whoever takes only some of them takes others each time.
     pub samples: Option<Vec<Id20>>,
     pub nodes: Vec<RoutingNode>,
     pub num: i64,
@@ -185,7 +186,7 @@ where
         })
     }
 
-    /// Send one `get_peers` query and preserve ordered peer/node entries.
+    /// Send one `get_peers` query, and take some of the peers and all nodes of the response.
     pub async fn get_peers<S>(
         &self,
         sender: &mut S,
@@ -272,9 +273,13 @@ where
             )
             .await?;
         let response = *accepted.response;
+        let mut samples = response.samples;
+        if let Some(samples) = &mut samples {
+            fastrand::shuffle(samples);
+        }
         Ok(SampleInfoHashesResult {
             id: response.id,
-            samples: response.samples,
+            samples,
             nodes: project_nodes(response.nodes),
             num: response.num.unwrap_or_default(),
             interval: response.interval.unwrap_or_default(),
@@ -439,6 +444,22 @@ mod tests {
         assert!(times < 20, "it comes first in {times} of 200");
     }
 
+    #[test]
+    fn the_same_seed_takes_the_same_peers_in_the_same_order() {
+        let peers: Vec<_> = (0..300).map(numbered).collect();
+        let with_seed = |seed| {
+            fastrand::seed(seed);
+            some_peers(peers.clone())
+        };
+        let taken = with_seed(1);
+        assert_eq!(taken.len(), 200);
+        assert_eq!(taken, with_seed(1));
+        assert_ne!(taken, with_seed(2));
+        let first_200 = peers[..200].iter();
+        let first_200: Vec<_> = first_200.map(|p| SocketAddr::new(p.ip, p.port)).collect();
+        assert_ne!(taken, first_200, "that is the order of the response");
+    }
+
     struct NonCloneIssuer(u16);
 
     impl TransactionIdIssuer for NonCloneIssuer {
@@ -598,6 +619,25 @@ mod tests {
         assert_eq!(args.want, None);
         assert_eq!(args.no_seed, 0);
         assert_eq!(args.scrape, 0);
+    }
+
+    #[tokio::test]
+    async fn samples_come_in_a_random_order() {
+        let sent: Vec<_> = (0..100).map(id).collect();
+        let mut sample_response = response(id(200));
+        sample_response.samples = Some(sent.clone());
+        let (client, mut sender, remote) = harness(sample_response);
+        let mut with_seed = async |seed| {
+            fastrand::seed(seed);
+            let result = client.sample_infohashes(&mut sender, remote, id(7)).await;
+            result.expect("a sample").samples.expect("hashes")
+        };
+        let mut samples = with_seed(1).await;
+        assert_eq!(samples, with_seed(1).await);
+        assert_ne!(samples, with_seed(2).await);
+        assert_ne!(samples, sent);
+        samples.sort_unstable();
+        assert_eq!(samples, sent);
     }
 
     #[tokio::test]

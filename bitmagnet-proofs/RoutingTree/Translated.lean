@@ -21,12 +21,12 @@ set_option maxRecDepth 2048
 namespace bitmagnet_routing_tree
 
 /-- [bitmagnet_routing_tree::ROUTING_ID_BITS]
-    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 16:0-16:39
+    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 18:0-18:39
     Visibility: public -/
 @[global_simps, irreducible] def ROUTING_ID_BITS : Std.Usize := 160#usize
 
 /-- [bitmagnet_routing_tree::RoutingPutResult]
-    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 19:0-23:1
+    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 21:0-25:1
     Visibility: public -/
 @[discriminant isize]
 inductive RoutingPutResult where
@@ -35,14 +35,14 @@ inductive RoutingPutResult where
 | AlreadyExists : RoutingPutResult
 
 /-- [bitmagnet_routing_tree::{impl core::clone::Clone for bitmagnet_routing_tree::RoutingPutResult}::clone]:
-    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 18:9-18:14
+    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 20:9-20:14
     Visibility: public -/
 def RoutingPutResult.Insts.CoreCloneClone.clone
   (self : RoutingPutResult) : Result RoutingPutResult := do
   ok self
 
 /-- [bitmagnet_routing_tree::{impl core::cmp::PartialEq<bitmagnet_routing_tree::RoutingPutResult> for bitmagnet_routing_tree::RoutingPutResult}::eq]:
-    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 18:29-18:38
+    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 20:29-20:38
     Visibility: public -/
 def RoutingPutResult.Insts.CoreCmpPartialEqRoutingPutResult.eq
   (self : RoutingPutResult) (other : RoutingPutResult) : Result Bool := do
@@ -51,30 +51,33 @@ def RoutingPutResult.Insts.CoreCmpPartialEqRoutingPutResult.eq
   ok (self1 = other1)
 
 /-- [bitmagnet_routing_tree::TrieNode]
-    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 129:0-136:1 -/
+    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 148:0-156:1 -/
 @[discriminant isize]
-inductive TrieNode where
-| Empty : TrieNode
-| Leaf : Array Std.U8 20#usize → TrieNode
-| Branch : Array TrieNode 2#usize → Array Std.Usize 2#usize → TrieNode
+inductive TrieNode (V : Type _) where
+| Empty : TrieNode V
+| Leaf : Array Std.U8 20#usize → V → TrieNode V
+| Branch :
+  Array (TrieNode V) 2#usize →
+  Array Std.Usize 2#usize →
+  TrieNode V
 
 /-- [bitmagnet_routing_tree::RoutingTree]
-    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 31:0-37:1
+    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 35:0-41:1
     Visibility: public -/
-structure RoutingTree where
+structure RoutingTree (V : Type _) where
   origin : Array Std.U8 20#usize
   bucket_capacity : Std.Usize
   splitting_enabled : Bool
-  root : TrieNode
+  root : TrieNode V
   bucket_counts : Array Std.Usize 160#usize
 
-/-- [bitmagnet_routing_tree::{bitmagnet_routing_tree::RoutingTree}::new]:
-    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 41:4-49:5
+/-- [bitmagnet_routing_tree::{bitmagnet_routing_tree::RoutingTree<V>}::new]:
+    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 45:4-53:5
     Visibility: public -/
 def RoutingTree.new
-  (origin : Array Std.U8 20#usize) (bucket_capacity : Std.Usize)
+  (V : Type _) (origin : Array Std.U8 20#usize) (bucket_capacity : Std.Usize)
   (splitting_enabled : Bool) :
-  Result RoutingTree
+  Result (RoutingTree V)
   := do
   let a := Array.repeat 160#usize 0#usize
   ok
@@ -86,29 +89,30 @@ def RoutingTree.new
       bucket_counts := a
     }
 
-/-- [bitmagnet_routing_tree::{bitmagnet_routing_tree::TrieNode}::count]:
-    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 210:4-216:5 -/
-def TrieNode.count (self : TrieNode) : Result Std.Usize := do
+/-- [bitmagnet_routing_tree::{bitmagnet_routing_tree::TrieNode<V>}::count]:
+    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 260:4-266:5 -/
+def TrieNode.count {V : Type _} (self : TrieNode V) : Result Std.Usize := do
   match self with
   | TrieNode.Empty => ok 0#usize
-  | TrieNode.Leaf _ => ok 1#usize
+  | TrieNode.Leaf _ _ => ok 1#usize
   | TrieNode.Branch _ counts =>
     let i ← Array.index_usize counts 0#usize
     let i1 ← Array.index_usize counts 1#usize
     i + i1
 
-/-- [bitmagnet_routing_tree::{bitmagnet_routing_tree::RoutingTree}::count]:
-    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 52:4-54:5
+/-- [bitmagnet_routing_tree::{bitmagnet_routing_tree::RoutingTree<V>}::count]:
+    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 56:4-58:5
     Visibility: public -/
-def RoutingTree.count (self : RoutingTree) : Result Std.Usize := do
+def RoutingTree.count
+  {V : Type _} (self : RoutingTree V) : Result Std.Usize := do
   TrieNode.count self.root
 
 /-- [bitmagnet_routing_tree::xor::{closure}]
-    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 319:25-319:59 -/
+    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 365:25-365:59 -/
 def xor.closure := Array Std.U8 20#usize × Array Std.U8 20#usize
 
 /-- [bitmagnet_routing_tree::xor::{impl core::ops::function::FnMut<(usize,), u8> for bitmagnet_routing_tree::xor::{closure}<'_0, '_1>}::call_mut]:
-    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 319:25-319:59 -/
+    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 365:25-365:59 -/
 def xor.closure.Insts.CoreOpsFunctionFnMutTupleUsizeU8.call_mut
   (c : xor.closure) (tupled_args : Std.Usize) :
   Result (Std.U8 × xor.closure)
@@ -120,7 +124,7 @@ def xor.closure.Insts.CoreOpsFunctionFnMutTupleUsizeU8.call_mut
   ok (i2, c)
 
 /-- [bitmagnet_routing_tree::xor::{impl core::ops::function::FnOnce<(usize,), u8> for bitmagnet_routing_tree::xor::{closure}<'_0, '_1>}::call_once]:
-    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 319:25-319:59 -/
+    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 365:25-365:59 -/
 def xor.closure.Insts.CoreOpsFunctionFnOnceTupleUsizeU8.call_once
   (c : xor.closure) (i : Std.Usize) : Result Std.U8 := do
   let (i1, _) ←
@@ -128,7 +132,7 @@ def xor.closure.Insts.CoreOpsFunctionFnOnceTupleUsizeU8.call_once
   ok i1
 
 /-- Trait implementation: [bitmagnet_routing_tree::xor::{impl core::ops::function::FnOnce<(usize,), u8> for bitmagnet_routing_tree::xor::{closure}<'_0, '_1>}]
-    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 319:25-319:59 -/
+    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 365:25-365:59 -/
 @[reducible]
 def xor.closure.Insts.CoreOpsFunctionFnOnceTupleUsizeU8 :
   core.ops.function.FnOnce xor.closure Std.Usize Std.U8 := {
@@ -136,7 +140,7 @@ def xor.closure.Insts.CoreOpsFunctionFnOnceTupleUsizeU8 :
 }
 
 /-- Trait implementation: [bitmagnet_routing_tree::xor::{impl core::ops::function::FnMut<(usize,), u8> for bitmagnet_routing_tree::xor::{closure}<'_0, '_1>}]
-    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 319:25-319:59 -/
+    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 365:25-365:59 -/
 @[reducible]
 def xor.closure.Insts.CoreOpsFunctionFnMutTupleUsizeU8 :
   core.ops.function.FnMut xor.closure Std.Usize Std.U8 := {
@@ -145,7 +149,7 @@ def xor.closure.Insts.CoreOpsFunctionFnMutTupleUsizeU8 :
 }
 
 /-- [bitmagnet_routing_tree::xor]:
-    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 318:0-320:1 -/
+    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 364:0-366:1 -/
 def xor
   (left : Array Std.U8 20#usize) (right : Array Std.U8 20#usize) :
   Result (Array Std.U8 20#usize)
@@ -154,7 +158,7 @@ def xor
     xor.closure.Insts.CoreOpsFunctionFnMutTupleUsizeU8 (left, right)
 
 /-- [bitmagnet_routing_tree::bit]:
-    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 322:0-324:1 -/
+    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 368:0-370:1 -/
 def bit (id : Array Std.U8 20#usize) (index : Std.Usize) : Result Bool := do
   let i ← index / 8#usize
   let i1 ← Array.index_usize id i
@@ -164,15 +168,16 @@ def bit (id : Array Std.U8 20#usize) (index : Std.Usize) : Result Bool := do
   let i5 ← lift (i1 &&& i4)
   ok (i5 != 0#u8)
 
-/-- [bitmagnet_routing_tree::{bitmagnet_routing_tree::TrieNode}::contains]:
-    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 139:4-148:5 -/
+/-- [bitmagnet_routing_tree::{bitmagnet_routing_tree::TrieNode<V>}::contains]:
+    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 159:4-168:5 -/
 def TrieNode.contains
-  (self : TrieNode) (id : Array Std.U8 20#usize) (depth : Std.Usize) :
+  {V : Type _} (self : TrieNode V) (id : Array Std.U8 20#usize)
+  (depth : Std.Usize) :
   Result Bool
   := do
   match self with
   | TrieNode.Empty => ok false
-  | TrieNode.Leaf existing =>
+  | TrieNode.Leaf existing _ =>
     core.array.equality.PartialEqArray.eq core.cmp.PartialEqU8 existing id
   | TrieNode.Branch children _ =>
     let b ← bit id depth
@@ -182,16 +187,102 @@ def TrieNode.contains
     TrieNode.contains tn id i
 partial_fixpoint
 
-/-- [bitmagnet_routing_tree::{bitmagnet_routing_tree::RoutingTree}::contains]:
-    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 57:4-59:5
+/-- [bitmagnet_routing_tree::{bitmagnet_routing_tree::RoutingTree<V>}::contains]:
+    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 61:4-63:5
     Visibility: public -/
 def RoutingTree.contains
-  (self : RoutingTree) (id : Array Std.U8 20#usize) : Result Bool := do
+  {V : Type _} (self : RoutingTree V) (id : Array Std.U8 20#usize) :
+  Result Bool
+  := do
   let a ← xor id self.origin
   TrieNode.contains self.root a 0#usize
 
+/-- [bitmagnet_routing_tree::{bitmagnet_routing_tree::TrieNode<V>}::get]:
+    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 170:4-185:5 -/
+def TrieNode.get
+  {V : Type _} (self : TrieNode V) (id : Array Std.U8 20#usize)
+  (depth : Std.Usize) :
+  Result (Option V)
+  := do
+  match self with
+  | TrieNode.Empty => ok none
+  | TrieNode.Leaf existing value =>
+    let b ←
+      core.array.equality.PartialEqArray.eq core.cmp.PartialEqU8 existing id
+    if b
+    then ok (some value)
+    else ok none
+  | TrieNode.Branch children _ =>
+    let b ← bit id depth
+    let branch ← lift (core.convert.num.FromUsizeBool.from b)
+    let tn ← Array.index_usize children branch
+    let i ← depth + 1#usize
+    TrieNode.get tn id i
+partial_fixpoint
+
+/-- [bitmagnet_routing_tree::{bitmagnet_routing_tree::RoutingTree<V>}::get]:
+    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 66:4-68:5
+    Visibility: public -/
+def RoutingTree.get
+  {V : Type _} (self : RoutingTree V) (id : Array Std.U8 20#usize) :
+  Result (Option V)
+  := do
+  let a ← xor id self.origin
+  TrieNode.get self.root a 0#usize
+
+/-- [bitmagnet_routing_tree::{bitmagnet_routing_tree::TrieNode<V>}::get_mut]:
+    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 187:4-202:5 -/
+def TrieNode.get_mut
+  {V : Type _} (self : TrieNode V) (id : Array Std.U8 20#usize)
+  (depth : Std.Usize) :
+  Result ((Option V) × (Option V → TrieNode V))
+  := do
+  match self with
+  | TrieNode.Empty => let back := fun o => TrieNode.Empty
+                      ok (none, back)
+  | TrieNode.Leaf existing value =>
+    let b ←
+      core.array.equality.PartialEqArray.eq core.cmp.PartialEqU8 existing id
+    if b
+    then
+      let back :=
+        fun o =>
+          let t := match o with
+                   | some t1 => t1
+                   | _ => value
+          TrieNode.Leaf existing t
+      ok (some value, back)
+    else let back := fun o => self
+         ok (none, back)
+  | TrieNode.Branch children a =>
+    let b ← bit id depth
+    let branch ← lift (core.convert.num.FromUsizeBool.from b)
+    let (tn, index_mut_back) ← Array.index_mut_usize children branch
+    let i ← depth + 1#usize
+    let (o, get_mut_back) ← TrieNode.get_mut tn id i
+    let back :=
+      fun o1 =>
+        let tn1 := get_mut_back o1
+        let children1 := index_mut_back tn1
+        TrieNode.Branch children1 a
+    ok (o, back)
+partial_fixpoint
+
+/-- [bitmagnet_routing_tree::{bitmagnet_routing_tree::RoutingTree<V>}::get_mut]:
+    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 70:4-72:5
+    Visibility: public -/
+def RoutingTree.get_mut
+  {V : Type _} (self : RoutingTree V) (id : Array Std.U8 20#usize) :
+  Result ((Option V) × (Option V → RoutingTree V))
+  := do
+  let a ← xor id self.origin
+  let (o, get_mut_back) ← TrieNode.get_mut self.root a 0#usize
+  let back := fun o1 => let tn := get_mut_back o1
+                        { self with root := tn }
+  ok (o, back)
+
 /-- [bitmagnet_routing_tree::leading_zeros]: loop body 0:
-    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 327:4-333:1 -/
+    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 373:4-379:1 -/
 @[rust_loop_body]
 def leading_zeros_loop.body
   (id : Array Std.U8 20#usize) (iter : core.ops.range.Range Std.Usize) :
@@ -208,7 +299,7 @@ def leading_zeros_loop.body
     else ok (cont iter1)
 
 /-- [bitmagnet_routing_tree::leading_zeros]: loop 0:
-    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 327:4-333:1 -/
+    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 373:4-379:1 -/
 @[rust_loop]
 def leading_zeros_loop
   (iter : core.ops.range.Range Std.Usize) (id : Array Std.U8 20#usize) :
@@ -219,13 +310,13 @@ def leading_zeros_loop
     iter
 
 /-- [bitmagnet_routing_tree::leading_zeros]:
-    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 326:0-333:1 -/
+    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 372:0-379:1 -/
 @[reducible]
 def leading_zeros (id : Array Std.U8 20#usize) : Result Std.Usize := do
   leading_zeros_loop { start := 0#usize, «end» := ROUTING_ID_BITS } id
 
-/-- [bitmagnet_routing_tree::{bitmagnet_routing_tree::TrieNode}::count_closer_than_subpath]: loop body 0:
-    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 1:0-251:5 -/
+/-- [bitmagnet_routing_tree::{bitmagnet_routing_tree::TrieNode<V>}::count_closer_than_subpath]: loop body 0:
+    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 1:0-301:5 -/
 @[rust_loop_body]
 def TrieNode.count_closer_than_subpath_loop.body
   (id : Array Std.U8 20#usize) (path : Array Std.U8 20#usize)
@@ -246,8 +337,8 @@ def TrieNode.count_closer_than_subpath_loop.body
       else ok (done 0#usize)
     else ok (cont iter1)
 
-/-- [bitmagnet_routing_tree::{bitmagnet_routing_tree::TrieNode}::count_closer_than_subpath]: loop 0:
-    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 1:0-251:5 -/
+/-- [bitmagnet_routing_tree::{bitmagnet_routing_tree::TrieNode<V>}::count_closer_than_subpath]: loop 0:
+    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 1:0-301:5 -/
 @[rust_loop]
 def TrieNode.count_closer_than_subpath_loop
   (iter : core.ops.range.Range Std.Usize) (id : Array Std.U8 20#usize)
@@ -258,15 +349,16 @@ def TrieNode.count_closer_than_subpath_loop
     (fun iter1 => TrieNode.count_closer_than_subpath_loop.body id path iter1)
     iter
 
-/-- [bitmagnet_routing_tree::{bitmagnet_routing_tree::TrieNode}::count_closer_than_subpath]:
-    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 220:4-251:5 -/
+/-- [bitmagnet_routing_tree::{bitmagnet_routing_tree::TrieNode<V>}::count_closer_than_subpath]:
+    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 270:4-301:5 -/
 def TrieNode.count_closer_than_subpath
-  (self : TrieNode) (path : Array Std.U8 20#usize) (depth : Std.Usize) :
+  {V : Type _} (self : TrieNode V) (path : Array Std.U8 20#usize)
+  (depth : Std.Usize) :
   Result Std.Usize
   := do
   match self with
   | TrieNode.Empty => ok 0#usize
-  | TrieNode.Leaf id =>
+  | TrieNode.Leaf id _ =>
     TrieNode.count_closer_than_subpath_loop
       { start := depth, «end» := ROUTING_ID_BITS } id path
   | TrieNode.Branch children counts =>
@@ -298,30 +390,33 @@ def TrieNode.count_closer_than_subpath
           i + i2
 partial_fixpoint
 
-/-- [bitmagnet_routing_tree::{bitmagnet_routing_tree::TrieNode}::insert_unique]:
-    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 150:4-169:5 -/
+/-- [bitmagnet_routing_tree::{bitmagnet_routing_tree::TrieNode<V>}::insert_unique]:
+    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 204:4-223:5 -/
 def TrieNode.insert_unique
-  (self : TrieNode) (id : Array Std.U8 20#usize) (depth : Std.Usize) :
-  Result TrieNode
+  {V : Type _} (self : TrieNode V) (id : Array Std.U8 20#usize) (value : V)
+  (depth : Std.Usize) :
+  Result (TrieNode V)
   := do
   match self with
-  | TrieNode.Empty => ok (TrieNode.Leaf id)
-  | TrieNode.Leaf existing =>
-    let b ←
-      core.array.equality.PartialEqArray.eq core.cmp.PartialEqU8 existing id
-    massert (¬ b)
+  | TrieNode.Empty => ok (TrieNode.Leaf id value)
+  | TrieNode.Leaf _ _ =>
     let a := Array.repeat 2#usize 0#usize
-    let self1 ←
-      TrieNode.insert_unique (TrieNode.Branch
-        (Array.make 2#usize [ TrieNode.Empty, TrieNode.Empty ]) a) existing
-        depth
-    TrieNode.insert_unique self1 id depth
+    let (tn, self1) :=
+      core.mem.replace self (TrieNode.Branch
+        (Array.make 2#usize [ TrieNode.Empty, TrieNode.Empty ]) a)
+    let self2 ←
+      match tn with
+      | TrieNode.Empty => ok self1
+      | TrieNode.Leaf existing its_value =>
+        TrieNode.insert_unique self1 existing its_value depth
+      | TrieNode.Branch _ _ => ok self1
+    TrieNode.insert_unique self2 id value depth
   | TrieNode.Branch children counts =>
     let b ← bit id depth
     let branch ← lift (core.convert.num.FromUsizeBool.from b)
     let (tn, index_mut_back) ← Array.index_mut_usize children branch
     let i ← depth + 1#usize
-    let tn1 ← TrieNode.insert_unique tn id i
+    let tn1 ← TrieNode.insert_unique tn id value i
     let children1 := index_mut_back tn1
     let tn2 ← Array.index_usize children1 branch
     let i1 ← TrieNode.count tn2
@@ -329,12 +424,13 @@ def TrieNode.insert_unique
     ok (TrieNode.Branch children1 counts1)
 partial_fixpoint
 
-/-- [bitmagnet_routing_tree::{bitmagnet_routing_tree::RoutingTree}::put]:
-    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 61:4-82:5
+/-- [bitmagnet_routing_tree::{bitmagnet_routing_tree::RoutingTree<V>}::put]:
+    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 75:4-96:5
     Visibility: public -/
 def RoutingTree.put
-  (self : RoutingTree) (id : Array Std.U8 20#usize) :
-  Result (RoutingPutResult × RoutingTree)
+  {V : Type _} (self : RoutingTree V) (id : Array Std.U8 20#usize) (value : V)
+  :
+  Result (RoutingPutResult × (RoutingTree V))
   := do
   let b ←
     core.array.equality.PartialEqArray.eq core.cmp.PartialEqU8 id self.origin
@@ -357,58 +453,51 @@ def RoutingTree.put
           if i1 >= self.bucket_capacity
           then ok (RoutingPutResult.Rejected, self)
           else
-            let tn ← TrieNode.insert_unique self.root distance 0#usize
+            let tn ← TrieNode.insert_unique self.root distance value 0#usize
             let i2 ← i + 1#usize
             let a ← Array.update self.bucket_counts bucket i2
             ok (RoutingPutResult.Accepted,
               { self with root := tn, bucket_counts := a })
         else ok (RoutingPutResult.Rejected, self)
       else
-        let tn ← TrieNode.insert_unique self.root distance 0#usize
+        let tn ← TrieNode.insert_unique self.root distance value 0#usize
         let i1 ← i + 1#usize
         let a ← Array.update self.bucket_counts bucket i1
         ok (RoutingPutResult.Accepted,
           { self with root := tn, bucket_counts := a })
 
-/-- [bitmagnet_routing_tree::{bitmagnet_routing_tree::TrieNode}::only_id]:
-    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 199:4-208:5 -/
-def TrieNode.only_id
-  (self : TrieNode) : Result (Option (Array Std.U8 20#usize)) := do
-  match self with
-  | TrieNode.Empty => ok none
-  | TrieNode.Leaf id => ok (some id)
-  | TrieNode.Branch children counts =>
-    let i ← Array.index_usize counts 0#usize
-    let i1 ← Array.index_usize counts 1#usize
-    let left_val ← i + i1
-    massert (left_val = 1#usize)
-    let i2 ← lift (core.convert.num.FromUsizeBool.from (i = 0#usize))
-    let tn ← Array.index_usize children i2
-    TrieNode.only_id tn
-partial_fixpoint
-
-/-- [bitmagnet_routing_tree::{bitmagnet_routing_tree::TrieNode}::remove]:
-    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 171:4-197:5 -/
+/-- [bitmagnet_routing_tree::{bitmagnet_routing_tree::TrieNode<V>}::remove]:
+    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 226:4-258:5 -/
 def TrieNode.remove
-  (self : TrieNode) (id : Array Std.U8 20#usize) (depth : Std.Usize) :
-  Result (Bool × TrieNode)
+  {V : Type _} (self : TrieNode V) (id : Array Std.U8 20#usize)
+  (depth : Std.Usize) :
+  Result ((Option V) × (TrieNode V))
   := do
   match self with
-  | TrieNode.Empty => ok (false, TrieNode.Empty)
-  | TrieNode.Leaf existing =>
+  | TrieNode.Empty => ok (none, TrieNode.Empty)
+  | TrieNode.Leaf existing _ =>
     let b ←
       core.array.equality.PartialEqArray.eq core.cmp.PartialEqU8 existing id
     if b
-    then ok (true, TrieNode.Empty)
-    else ok (false, self)
+    then
+      let (tn, self1) := core.mem.replace self TrieNode.Empty
+      match tn with
+      | TrieNode.Empty => ok (none, self1)
+      | TrieNode.Leaf _ value => ok (some value, self1)
+      | TrieNode.Branch _ _ => ok (none, self1)
+    else ok (none, self)
   | TrieNode.Branch children counts =>
     let b ← bit id depth
     let branch ← lift (core.convert.num.FromUsizeBool.from b)
     let (tn, index_mut_back) ← Array.index_mut_usize children branch
     let i ← depth + 1#usize
-    let (b1, tn1) ← TrieNode.remove tn id i
+    let (removed, tn1) ← TrieNode.remove tn id i
+    let b1 := core.option.Option.is_none removed
     if b1
     then
+      let children1 := index_mut_back tn1
+      ok (none, TrieNode.Branch children1 counts)
+    else
       let children1 := index_mut_back tn1
       let tn2 ← Array.index_usize children1 branch
       let i1 ← TrieNode.count tn2
@@ -417,159 +506,106 @@ def TrieNode.remove
       let i3 ← Array.index_usize counts1 1#usize
       let total ← i2 + i3
       if total = 0#usize
-      then ok (true, TrieNode.Empty)
+      then ok (removed, TrieNode.Empty)
       else
         if total = 1#usize
         then
-          let o ← TrieNode.only_id (TrieNode.Branch children1 counts1)
-          let a ←
-            core.option.Option.expect o (toStr
-              "a one-item branch has exactly one leaf")
-          ok (true, TrieNode.Leaf a)
-        else ok (true, TrieNode.Branch children1 counts1)
-    else
-      let children1 := index_mut_back tn1
-      ok (false, TrieNode.Branch children1 counts)
+          let «only» ←
+            lift (core.convert.num.FromUsizeBool.from (i2 = 0#usize))
+          let (tn3, _) ← Array.index_mut_usize children1 «only»
+          let (only1, _) := core.mem.replace tn3 TrieNode.Empty
+          ok (removed, only1)
+        else ok (removed, TrieNode.Branch children1 counts1)
 partial_fixpoint
 
-/-- [bitmagnet_routing_tree::{bitmagnet_routing_tree::RoutingTree}::drop]:
-    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 84:4-92:5
+/-- [bitmagnet_routing_tree::{bitmagnet_routing_tree::RoutingTree<V>}::drop]:
+    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 99:4-109:5
     Visibility: public -/
 def RoutingTree.drop
-  (self : RoutingTree) (id : Array Std.U8 20#usize) :
-  Result (Bool × RoutingTree)
+  {V : Type _} (self : RoutingTree V) (id : Array Std.U8 20#usize) :
+  Result ((Option V) × (RoutingTree V))
   := do
   let distance ← xor id self.origin
-  let (b, tn) ← TrieNode.remove self.root distance 0#usize
-  if b
-  then
+  let (o, tn) ← TrieNode.remove self.root distance 0#usize
+  match o with
+  | none => ok (none, { self with root := tn })
+  | some _ =>
     let bucket ← leading_zeros distance
     let i ← Array.index_usize self.bucket_counts bucket
     let i1 ← i - 1#usize
     let a ← Array.update self.bucket_counts bucket i1
-    ok (true, { self with root := tn, bucket_counts := a })
-  else ok (false, { self with root := tn })
+    ok (o, { self with root := tn, bucket_counts := a })
 
-/-- [bitmagnet_routing_tree::{bitmagnet_routing_tree::TrieNode}::closest_without_path]:
-    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 277:4-293:5 -/
+/-- [bitmagnet_routing_tree::{bitmagnet_routing_tree::TrieNode<V>}::closest_without_path]:
+    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 327:4-339:5 -/
 def TrieNode.closest_without_path
-  (self : TrieNode) (limit : Std.Usize) :
-  Result (alloc.vec.Vec (Array Std.U8 20#usize))
-  := do
-  if limit = 0#usize
-  then ok (alloc.vec.Vec.new (Array Std.U8 20#usize))
-  else
-    match self with
-    | TrieNode.Empty => ok (alloc.vec.Vec.new (Array Std.U8 20#usize))
-    | TrieNode.Leaf id =>
-      let s ← lift (Array.to_slice (Array.make 1#usize [ id ]))
-      alloc.slice.Slice.to_vec (core.clone.CloneArray 20#usize
-        core.clone.CloneU8) s
-    | TrieNode.Branch children _ =>
-      let tn ← Array.index_usize children 0#usize
-      let result ← TrieNode.closest_without_path tn limit
-      let i := alloc.vec.Vec.len result
-      if i < limit
-      then
-        let tn1 ← Array.index_usize children 1#usize
-        let i1 := alloc.vec.Vec.len result
-        let i2 ← limit - i1
-        let more ← TrieNode.closest_without_path tn1 i2
-        let s := alloc.vec.Vec.deref more
-        alloc.vec.Vec.extend_from_slice (core.clone.CloneArray 20#usize
-          core.clone.CloneU8) result s
-      else ok result
-partial_fixpoint
-
-/-- [bitmagnet_routing_tree::{bitmagnet_routing_tree::TrieNode}::closest_to_subpath]:
-    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 253:4-275:5 -/
-def TrieNode.closest_to_subpath
-  (self : TrieNode) (path : Array Std.U8 20#usize) (depth : Std.Usize)
-  (limit : Std.Usize) :
-  Result (alloc.vec.Vec (Array Std.U8 20#usize))
-  := do
-  if limit = 0#usize
-  then ok (alloc.vec.Vec.new (Array Std.U8 20#usize))
-  else
-    match self with
-    | TrieNode.Empty => ok (alloc.vec.Vec.new (Array Std.U8 20#usize))
-    | TrieNode.Leaf id =>
-      let s ← lift (Array.to_slice (Array.make 1#usize [ id ]))
-      alloc.slice.Slice.to_vec (core.clone.CloneArray 20#usize
-        core.clone.CloneU8) s
-    | TrieNode.Branch children _ =>
-      let branch ←
-        if depth = ROUTING_ID_BITS
-        then ok 0#usize
-        else
-          do
-          let b ← bit path depth
-          ok (core.convert.num.FromUsizeBool.from b)
-      let i ← depth + 1#usize
-      let next_depth ← lift (core.cmp.impls.OrdUsize.min i ROUTING_ID_BITS)
-      let tn ← Array.index_usize children branch
-      let result ← TrieNode.closest_to_subpath tn path next_depth limit
-      let i1 := alloc.vec.Vec.len result
-      if i1 < limit
-      then
-        let i2 ← 1#usize - branch
-        let tn1 ← Array.index_usize children i2
-        let i3 := alloc.vec.Vec.len result
-        let i4 ← limit - i3
-        let more ← TrieNode.closest_without_path tn1 i4
-        let s := alloc.vec.Vec.deref more
-        alloc.vec.Vec.extend_from_slice (core.clone.CloneArray 20#usize
-          core.clone.CloneU8) result s
-      else ok result
-partial_fixpoint
-
-/-- [bitmagnet_routing_tree::{bitmagnet_routing_tree::RoutingTree}::closest]: loop body 0:
-    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 99:8-102:9
-    Visibility: public -/
-@[rust_loop_body]
-def RoutingTree.closest_loop.body
-  (a : Array Std.U8 20#usize) (found : alloc.vec.Vec (Array Std.U8 20#usize))
-  (index : Std.Usize) :
-  Result (ControlFlow ((alloc.vec.Vec (Array Std.U8 20#usize)) × Std.Usize)
-    (alloc.vec.Vec (Array Std.U8 20#usize)))
+  {V : Type _} (self : TrieNode V) (origin : Array Std.U8 20#usize)
+  (limit : Std.Usize) (found : alloc.vec.Vec ((Array Std.U8 20#usize) × V)) :
+  Result (alloc.vec.Vec ((Array Std.U8 20#usize) × V))
   := do
   let i := alloc.vec.Vec.len found
-  if index < i
-  then
-    let a1 ←
-      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice (Array Std.U8
-        20#usize)) found index
-    let a2 ← xor a1 a
-    let (_, index_mut_back) ←
-      alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice (Array
-        Std.U8 20#usize)) found index
-    let index1 ← index + 1#usize
-    let found1 := index_mut_back a2
-    ok (cont (found1, index1))
-  else ok (done found)
+  if i >= limit
+  then ok found
+  else
+    match self with
+    | TrieNode.Empty => ok found
+    | TrieNode.Leaf id value =>
+      let a ← xor id origin
+      alloc.vec.Vec.push found (a, value)
+    | TrieNode.Branch children _ =>
+      let tn ← Array.index_usize children 0#usize
+      let found1 ← TrieNode.closest_without_path tn origin limit found
+      let tn1 ← Array.index_usize children 1#usize
+      TrieNode.closest_without_path tn1 origin limit found1
+partial_fixpoint
 
-/-- [bitmagnet_routing_tree::{bitmagnet_routing_tree::RoutingTree}::closest]: loop 0:
-    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 99:8-102:9
-    Visibility: public -/
-@[rust_loop]
-def RoutingTree.closest_loop
-  (a : Array Std.U8 20#usize) (found : alloc.vec.Vec (Array Std.U8 20#usize))
-  (index : Std.Usize) :
-  Result (alloc.vec.Vec (Array Std.U8 20#usize))
+/-- [bitmagnet_routing_tree::{bitmagnet_routing_tree::TrieNode<V>}::closest_to_subpath]:
+    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 305:4-325:5 -/
+def TrieNode.closest_to_subpath
+  {V : Type _} (self : TrieNode V) (path : Array Std.U8 20#usize)
+  (depth : Std.Usize) (origin : Array Std.U8 20#usize) (limit : Std.Usize)
+  (found : alloc.vec.Vec ((Array Std.U8 20#usize) × V)) :
+  Result (alloc.vec.Vec ((Array Std.U8 20#usize) × V))
   := do
-  loop
-    (fun (found1, index1) => RoutingTree.closest_loop.body a found1 index1)
-    (found, index)
+  let i := alloc.vec.Vec.len found
+  if i >= limit
+  then ok found
+  else
+    match self with
+    | TrieNode.Empty => ok found
+    | TrieNode.Leaf id value =>
+      let a ← xor id origin
+      alloc.vec.Vec.push found (a, value)
+    | TrieNode.Branch children _ =>
+      let b ← bit path depth
+      let branch ← lift (core.convert.num.FromUsizeBool.from b)
+      let tn ← Array.index_usize children branch
+      let i1 ← depth + 1#usize
+      let found1 ← TrieNode.closest_to_subpath tn path i1 origin limit found
+      let i2 ← 1#usize - branch
+      let tn1 ← Array.index_usize children i2
+      TrieNode.closest_without_path tn1 origin limit found1
+partial_fixpoint
 
-/-- [bitmagnet_routing_tree::{bitmagnet_routing_tree::RoutingTree}::closest]:
-    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 95:4-104:5
+/-- [bitmagnet_routing_tree::{bitmagnet_routing_tree::RoutingTree<V>}::closest]:
+    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 118:4-123:5
     Visibility: public -/
 def RoutingTree.closest
-  (self : RoutingTree) (id : Array Std.U8 20#usize) (limit : Std.Usize) :
-  Result (alloc.vec.Vec (Array Std.U8 20#usize))
+  {V : Type _} (self : RoutingTree V) (id : Array Std.U8 20#usize)
+  (limit : Std.Usize) :
+  Result (alloc.vec.Vec ((Array Std.U8 20#usize) × V))
   := do
-  let target ← xor id self.origin
-  let found ← TrieNode.closest_to_subpath self.root target 0#usize limit
-  RoutingTree.closest_loop self.origin found 0#usize
+  let a ← xor id self.origin
+  TrieNode.closest_to_subpath self.root a 0#usize self.origin limit
+    (alloc.vec.Vec.new ((Array Std.U8 20#usize) × V))
+
+/-- [bitmagnet_routing_tree::{bitmagnet_routing_tree::RoutingTree<V>}::all]:
+    Source: 'crates/bitmagnet-routing-tree/src/lib.rs', lines 113:4-115:5
+    Visibility: public -/
+def RoutingTree.all
+  {V : Type _} (self : RoutingTree V) :
+  Result (alloc.vec.Vec ((Array Std.U8 20#usize) × V))
+  := do
+  RoutingTree.closest self self.origin core.num.Usize.MAX
 
 end bitmagnet_routing_tree
