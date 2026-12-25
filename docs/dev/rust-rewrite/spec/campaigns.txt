@@ -614,8 +614,8 @@ driver stage_ledger::real_ledger                                  works  ok in 2
 driver stage_ledger::real_ledger_one_at_a_time                    works  ok in 200 runs
 driver stage_ledger::bug_refuses_everything                       works  refused_enabled before its first step
 driver stage_ledger::bug_forgets_a_batch                          works  diverges
-driver stage_ledger::bug_has_a_higher_limit                       works  diverges
-driver stage_ledger::bug_has_a_lower_limit                        works  diverges
+driver stage_ledger::bug_has_a_higher_limit                       works  diverges before its first step
+driver stage_ledger::bug_has_a_lower_limit                        works  diverges before its first step
 
 driver program_frame::frame                                               works  ok in 150 runs
 driver program_frame::frame_cuts_a_client                                 works  ok in 1 runs
