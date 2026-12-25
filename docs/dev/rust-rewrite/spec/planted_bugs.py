@@ -187,7 +187,7 @@ def read(name):
                 wrong.append(f"{bug.name}: say what {catch.test} fails with")
             if isinstance(catch, Leaves) and not re.fullmatch(ENDS, catch.ends):
                 wrong.append(f"{bug.name}: a driver can't end with `{catch.ends}` because of a bug")
-    if not any(bug.caught_by for bug in bugs):
+    if bugs and not any(bug.caught_by for bug in bugs):
         wrong.append("it needs a bug that a test notices")
     if wrong:
         sys.exit("\n".join(f"{path.name}: {one}" for one in wrong))
