@@ -78,6 +78,13 @@ impl Running {
         self.said()
     }
 
+    /// Ends it at once, and returns what it said.
+    pub(crate) fn killed(mut self) -> String {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.said()
+    }
+
     /// Only for a program that has ended.
     fn said(&mut self) -> String {
         let said = self.said.take().and_then(|said| said.join().ok());
