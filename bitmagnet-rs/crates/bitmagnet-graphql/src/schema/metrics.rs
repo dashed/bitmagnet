@@ -1,9 +1,7 @@
 //! SELECT-only implementation of `queue.metrics` and `torrent.metrics`.
 //!
-//! The SQL and ordering intentionally mirror the Go clients in
-//! `internal/metrics/{queue,torrent}metrics/client.go`, including the legacy
-//! queue time-filter boolean expression. That keeps dark-reader comparisons
-//! meaningful while mutations remain unavailable in the Rust service.
+//! The SQL and ordering mirror the Go clients in
+//! `internal/metrics/{queue,torrent}metrics/client.go`.
 
 use std::sync::Arc;
 
