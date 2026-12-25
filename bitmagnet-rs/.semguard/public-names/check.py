@@ -6,8 +6,9 @@
     check.py show [CRATE] prints all of them with their places, and those that only tests use
 
 Whoever reads a public name has to expect that somebody relies on it. So a name is private, or `pub(crate)`, until
-another crate needs it. unused.txt has the names from before this check, and nobody adds to it. A name on it is without
-its module, so a move changes nothing.
+another crate needs it. unused.txt has the names from before this check, and nobody adds one. A name on it is without
+its module, so a move changes nothing. The one exception is a crate whose user comes later. It gets a line with the
+issue that brings the user, `bitmagnet-new-crate *  # 123`, which counts until a program uses anything of the crate.
 
 needed.dl says what counts as a use. If in doubt it says "used": a method counts as used wherever one of that name is
 called. Fields, variants and modules aren't counted. The check runs over a copy of the code with two more crates,
@@ -27,10 +28,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 LIST = HERE / "unused.txt"
-HEAD = """\
-# Public names that nobody outside of their crate uses, from before check.py. The list only gets shorter: make a name
-# private, or delete it, and run `check.py write`.
-"""
+NO_USER_YET = "*"
 RULES = {
     "public": "public_in(Name, Crate, File, Line)",
     "unused": "public_in(Name, Crate, File, Line), !needed(Name, _)",
@@ -64,6 +62,20 @@ pub mod open {
         type Err = Failure;
         fn from_str(_: &str) -> Result<Self, Failure> { todo!() }
     }
+    pub struct Defaulted<T = ShownByADefault>(T);
+    pub struct ShownByADefault;
+    pub fn converts<T: Into<ShownByABound>, U>(_: T, _: U) where U: From<ShownByAWhere> {}
+    pub struct ShownByABound;
+    pub struct ShownByAWhere;
+    /// ```no_run
+    /// use bitmagnet_planted::open::{in_an_example};
+    /// in_an_example();
+    /// ```
+    /// ```text
+    /// bitmagnet_planted::open::in_a_picture()
+    /// ```
+    pub fn in_an_example() {}
+    pub fn in_a_picture() {}
     pub fn in_an_attribute() -> u32 { 1 }
     pub fn in_a_macro_rules() {}
     #[cfg(unix)]
@@ -93,7 +105,7 @@ mod closed {
 pub use closed::{Kind, NobodyNamesIt};
 """
 PROGRAM = """
-use bitmagnet_planted::open::{bounded, by_another_name as other, in_two_versions, Holder, Parsed};
+use bitmagnet_planted::open::{bounded, by_another_name as other, converts, in_two_versions, Defaulted, Holder, Parsed};
 use bitmagnet_planted::Kind as Sort;
 macro_rules! calls { () => { bitmagnet_planted::open::in_a_macro_rules() }; }
 #[derive(clap::Parser)]
@@ -106,6 +118,8 @@ struct Args {
 fn main() {
     other();
     in_two_versions();
+    converts(1, 2);
+    let _: Defaulted;
     calls!();
     let _ = (bitmagnet_planted::open::by_its_path(), "".parse::<Parsed>(), bounded(1), Holder::of(1));
     let _ = matches!(Some(Sort::new()), Some(kind) if kind.in_a_guard());
@@ -113,11 +127,11 @@ fn main() {
 """
 TEST = "#[test]\nfn uses() { bitmagnet_planted::Kind::new().by_a_test(); }\n"
 UNUSED = {"nobody", "only_inside", "in_a_comment", "NOBODY", "InABody", "Kind::nobody_calls_it",
-          "Kind::in_a_macro_rules", "NobodyNamesIt", "nobody_in_two_versions"}
-ONLY_TESTS = {"Kind::by_a_test"}
+          "Kind::in_a_macro_rules", "NobodyNamesIt", "nobody_in_two_versions", "in_a_picture"}
+ONLY_TESTS = {"Kind::by_a_test", "in_an_example"}
 USED = {"by_another_name", "by_its_path", "Shown", "ShownByAField", "Bound", "bounded", "BoundOfAnImpl", "Holder",
         "Holder::of", "Failure", "ShownByAVariant", "Parsed", "in_an_attribute", "in_a_macro_rules",
-        "in_two_versions", "Kind",
+        "in_two_versions", "Defaulted", "ShownByADefault", "converts", "ShownByABound", "ShownByAWhere", "Kind",
         "Kind::IN_AN_ATTRIBUTE", "Kind::new", "Kind::in_a_guard"}
 
 
@@ -144,17 +158,51 @@ def plant(copy):
     (copy / "Cargo.toml").write_text(workspace.replace("members = [\n", f'members = [\n    "crates/{PLANTED}",\n'))
 
 
+def examples(text):
+    """The code in comments that `cargo test` compiles. It sees its crate from outside."""
+    comments = "\n".join(re.findall(r"^\s*//[/!] ?(.*)$", text, flags=re.M))
+    for kind, code in re.findall(r"^ *```([^\n]*)\n(.*?)^ *```", comments, flags=re.M | re.S):
+        if re.fullmatch(r"(rust|no_run|should_panic|compile_fail|edition\d+|E\d+|,)*", kind.strip()):
+            yield code
+
+
+def headers(text):
+    """Each item with what is written before its body, without the fields of a struct: (item, that)."""
+    for item in re.finditer(r"\b(fn|struct|enum|union|trait|type)\s+(\w+)", text):
+        depth, header = 0, ""
+        for at in range(item.end(), len(text)):
+            depth -= text[at] in ")]"
+            if text[at] in "{;" and not depth:
+                break
+            if not depth or item[1] != "struct":
+                header += text[at]
+            depth += text[at] in "(["
+        yield item[2], header
+
+
+def said(file, text):
+    for method in re.findall(r"\.\s*([a-z_]\w*)\s*(?:::\s*<|\()", text):
+        yield f'called("{file}", "{method}").'
+    for names in re.findall(r"\w+(?:::\w+)+", text):
+        first, *rest = names.split("::")
+        for pair in [*zip([first, *rest], rest), *((first, name) for name in rest)]:
+            yield f'said("{file}", "{pair[0]}", "{pair[1]}").'
+
+
 def facts(copy):
-    """What the text says, for the places that Semguard doesn't resolve: every `.method(` and every `Before::Name`."""
+    """What the text says, for the places that Semguard doesn't resolve or doesn't tell apart. See needed.dl."""
     for path in copy.glob("crates/*/**/*.rs"):
         file = path.relative_to(copy).as_posix()
-        text = re.sub(r"^\s*//.*$", "", path.read_text(), flags=re.M)
-        for method in re.findall(r"\.\s*([a-z_]\w*)\s*(?:::\s*<|\()", text):
-            yield f'called("{file}", "{method}").'
-        for names in re.findall(r"\w+(?:::\w+)+", text):
-            first, *rest = names.split("::")
-            for pair in [*zip([first, *rest], rest), *((first, name) for name in rest)]:
-                yield f'said("{file}", "{pair[0]}", "{pair[1]}").'
+        text = path.read_text()
+        for code in examples(text):
+            yield f'example("example in {file}").'
+            yield from said(f"example in {file}", code)
+            for crate, names in re.findall(r"\buse (\w+)::([^;]*);", code):
+                yield from (f'said("example in {file}", "{crate}", "{name}").' for name in re.findall(r"\w+", names))
+        text = re.sub(r"^\s*//.*$", "", text, flags=re.M)
+        yield from said(file, text)
+        for item, header in headers(text):
+            yield from (f'header("{file}", "{item}", "{name}").' for name in re.findall(r"\b[A-Z]\w+", header))
 
 
 def add_rules(copy):
@@ -192,34 +240,54 @@ def ask(semguard):
     return found
 
 
+def entry(line):
+    """What a line of the list names: a crate and a name, or None."""
+    return tuple(line.split("#")[0].split()) or None
+
+
 def read_list():
     known = defaultdict(Counter)
-    for line in LIST.read_text().splitlines() if LIST.exists() else ():
-        if line and not line.startswith("#"):
-            crate, name = line.split()
-            known[crate][name] += 1
+    for crate, name in filter(None, map(entry, LIST.read_text().splitlines())):
+        known[crate][name] += 1
     return known
 
 
-def write_list(names):
-    lines = [f"{crate} {name}\n" for crate in sorted(names) for name in sorted(names[crate].elements())]
-    LIST.write_text(HEAD + "".join(lines))
+def write_list(kept):
+    left = Counter((crate, name) for crate, names in kept.items() for name in names.elements())
+    lines = []
+    for line in LIST.read_text().splitlines(keepends=True):
+        named = entry(line)
+        if named is None or left[named] > 0:
+            lines.append(line)
+            left[named] -= 1
+    LIST.write_text("".join(lines))
 
 
-def compare(known, unused):
-    """The names that aren't on the list, and the list without the names that needn't be on it any more."""
-    now = {crate: Counter({name: len(places) for name, places in names.items()}) for crate, names in unused.items()}
-    new = {crate: names - known.get(crate, Counter()) for crate, names in now.items()}
-    kept = {crate: names & now.get(crate, Counter()) for crate, names in known.items()}
-    return {crate: names for crate, names in new.items() if names}, kept
+def compare(known, found):
+    """The names that aren't on the list, and the list without the lines that needn't be on it any more."""
+    new, kept = {}, {}
+    for crate in {*known, *found["unused"]}:
+        listed = known.get(crate, Counter())
+        now = Counter({name: len(places) for name, places in found["unused"].get(crate, {}).items()})
+        by_no_program = {*now, *found["only-tests"].get(crate, {})}
+        kept[crate] = listed & now
+        if listed[NO_USER_YET] and now and by_no_program >= set(found["public"][crate]):
+            kept[crate][NO_USER_YET] = 1
+        elif now - listed:
+            new[crate] = now - listed
+    return new, kept
 
 
 def blind(found, known):
     """What the check doesn't see in the planted crate, or sees there and shouldn't. Takes that crate out."""
     planted = {rule: crates.pop(PLANTED, {}) for rule, crates in found.items()}
-    planted["not on the list"] = compare(known, {PLANTED: planted["unused"]})[0].get(PLANTED, {})
+    waits = {**known, PLANTED: Counter([NO_USER_YET])}
+    alone = {**planted, "public": planted["unused"] | planted["only-tests"]}
+    for case, listed, names in (("not on the list", known, planted), ("has a user", waits, planted),
+                                ("has no user yet", waits, alone)):
+        planted[case] = compare(listed, {rule: {PLANTED: found} for rule, found in names.items()})[0].get(PLANTED, {})
     wanted = {"public": UNUSED | ONLY_TESTS | USED, "unused": UNUSED, "only-tests": ONLY_TESTS,
-              "not on the list": UNUSED}
+              "not on the list": UNUSED, "has a user": UNUSED, "has no user yet": set()}
     for rule, names in wanted.items():
         for name in sorted(names ^ set(planted[rule])):
             yield f"{rule}: {'misses' if name in names else 'has'} {name} of the planted crate"
@@ -267,16 +335,19 @@ def main():
         sys.exit("\n".join(wrong))
     if command == "show":
         return show(found, only)
-    new, kept = compare(known, found["unused"])
+    new, kept = compare(known, found)
     if new:
         fail(new, known, found["unused"])
     left = sum(names.total() for names in kept.values())
     gone = sum(names.total() for names in known.values()) - left
+    waiting = sorted(crate for crate, names in kept.items() if names[NO_USER_YET])
     if command == "write":
         write_list(kept)
     elif gone:
         print(f"{gone} names on the list are used now, or gone. `check.py write` takes them off.")
-    print(f"No new public name without a user. {left} old ones are left, of "
+    if waiting:
+        print(f"No program uses anything of {', '.join(waiting)} yet.")
+    print(f"No new public name without a user. {left - len(waiting)} old ones are left, of "
           f"{sum(map(count, found['public'].values()))} public names.")
 
 
