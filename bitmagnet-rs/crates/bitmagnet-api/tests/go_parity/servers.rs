@@ -10,6 +10,8 @@ use anyhow::{bail, ensure, Context as _, Result};
 use reqwest::{Client, StatusCode};
 use serde_json::{json, Value};
 
+use crate::recorded::{Answer, Request};
+
 const GO: &str = "BITMAGNET_GO_SERVER";
 
 /// What the React app selects.
@@ -97,7 +99,9 @@ impl Servers {
             // Each test has another database under the same name.
             .env("GORM_CACHE_CACHE_ENABLED", "false");
         let mut rust = Command::new(env!("CARGO_BIN_EXE_bitmagnet-api"));
-        rust.env("BITMAGNET_POSTGRES_DSN", database);
+        rust.env("BITMAGNET_POSTGRES_DSN", database)
+            // Go's is empty, as nobody gives this build a tag.
+            .env("BITMAGNET_VERSION", "v0-rust");
         let mut servers = Self {
             http: Client::builder().timeout(Duration::from_secs(30)).build()?,
             go: Server::start(&mut go, "HTTP_SERVER_LOCAL_ADDRESS")?,
@@ -122,6 +126,28 @@ impl Servers {
         }
         let (go, rust) = (self.go.last_words(), self.rust.last_words());
         bail!("a server does not answer. Go:\n{go}\nRust:\n{rust}");
+    }
+
+    pub(crate) async fn send_to_go(&self, request: &Request) -> Result<Answer> {
+        self.send(&self.go, request).await
+    }
+
+    pub(crate) async fn send_to_rust(&self, request: &Request) -> Result<Answer> {
+        self.send(&self.rust, request).await
+    }
+
+    /// Sends exactly this, and keeps whatever comes back.
+    async fn send(&self, server: &Server, request: &Request) -> Result<Answer> {
+        let url = format!("http://{}{}", server.address, request.path);
+        let mut sending = self.http.request(request.method.parse()?, url);
+        if let Some(body) = &request.body {
+            sending = sending.json(body);
+        }
+        let answer = sending.send().await?;
+        let status = answer.status().as_u16();
+        let text = answer.text().await?;
+        let body = serde_json::from_str(&text).unwrap_or(Value::String(text));
+        Ok(Answer { status, body })
     }
 
     /// Go's answer to a search, or its errors.

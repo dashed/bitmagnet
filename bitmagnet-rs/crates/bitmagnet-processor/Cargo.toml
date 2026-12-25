@@ -15,6 +15,7 @@ bitmagnet-common = { path = "../bitmagnet-common" }
 bitmagnet-db = { path = "../bitmagnet-db" }
 bitmagnet-fts = { path = "../bitmagnet-fts" }
 bitmagnet-model = { path = "../bitmagnet-model" }
+bitmagnet-program = { path = "../bitmagnet-program" }
 bitmagnet-queue = { path = "../bitmagnet-queue" }
 anyhow.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock"] }

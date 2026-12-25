@@ -68,6 +68,13 @@ model cleanup_owner::bug_sweeps_only_in_a_pause                           proper
 model cleanup_owner::bug_deletes_everything_first                         property Owner::every_job_is_taken
 model cleanup_owner::bug_tries_again_at_once                              invariant Owner::waits_after_an_error
 
+model job_due_now::due_now                                                ok
+model job_due_now::every_user_gets_a_worker                               ok
+model job_due_now::bug_a_pull_before_the_look                             invariant State::an_answer_means_now
+model job_due_now::bug_a_pull_after_the_look                              invariant State::an_answer_means_now
+model job_due_now::before_the_next_try_is_soon_enough                     invariant State::an_answer_means_now
+model job_due_now::limit_one_copy_for_a_lock                              invariant State::a_number_needs_a_worker
+
 model ensure_job::ensure_job                                              ok
 model ensure_job::a_job_for_each_torrent                                  ok
 model ensure_job::everything_is_read_once_the_calls_stop                  ok
@@ -204,6 +211,14 @@ model crawler_stages::driven_with_room_for_two                   ok in only 1 st
 model crawler_stages::busy                                       ok in only 1 states
 model crawler_stages::busy_with_room_for_two                     ok in only 1 states
 
+model webui_question::question                                ok
+model webui_question::every_question_ends                     ok
+model webui_question::bug_never_cancels                       invariant State::waits_for_one_request
+model webui_question::bug_shows_whatever_comes                invariant State::nothing_old_looks_new
+model webui_question::before_a_change_keeps_the_old_request   invariant State::nothing_old_looks_new
+model webui_question::bug_waits_forever                       property State::every_question_ends
+model webui_question::driven                                  ok in only 1 states
+
 model stage_ledger::small                                         ok
 model stage_ledger::small_one_at_a_time                           ok
 model stage_ledger::a_closed_stage_ends                           ok
@@ -279,6 +294,7 @@ model queue_worker::one_loop_gets_everything_done                         ok
 model queue_worker::one_loop_with_errors                                  ok
 model queue_worker::one_loop_with_stops                                   ok
 model queue_worker::one_loop_with_a_stalled_claim                         ok in only 74 states
+model queue_worker::keeps_its_job                                         ok in only 11 states
 model queue_worker::one_loop_with_hanging_commits                         ok
 model queue_worker::bug_ends_on_an_error                                  invariant State::no_error_ends_it
 model queue_worker::bug_waits_for_its_job                                 property State::a_stop_ends
@@ -716,10 +732,18 @@ driver ensure_job::bug_real_ensure_job_only_inserts            works  diverges
 driver ensure_job::bug_real_ensure_job_only_inserts_beside_go  works  diverges
 driver ensure_job::bug_real_ensure_job_does_nothing            works  diverges before its first step
 
+driver job_due_now::real_due_now                           works  ok in 60 runs
+driver job_due_now::real_due_now_beside_go                 works  ok in 60 runs
+driver job_due_now::bug_real_pull_before_the_look          works  diverges at State::looks in caller
+driver job_due_now::bug_real_pull_after_the_look           works  diverges at State::looks in caller
+driver job_due_now::bug_real_call_without_due_now          works  diverges before its first step
+driver job_due_now::bug_real_refuses_everything            works  refused_enabled before its first step
+
 driver queue_worker::batch_worker                                   waits  ok in 4 runs
 driver queue_worker::batch_worker_with_errors                       waits  ok in 2 runs
 driver queue_worker::batch_worker_with_stops                        waits  ok in 4 runs
 driver queue_worker::batch_worker_with_hanging_commits              waits  ok in 1 runs
+driver queue_worker::batch_worker_told_twice                        waits  ok in 1 runs
 driver queue_worker::bug_batch_waits_for_its_job                    waits  refused_enabled
 driver queue_worker::bug_batch_is_restarted_at_once                 waits  diverges
 driver queue_worker::process_torrent_worker                         waits  ok in 4 runs
@@ -922,6 +946,11 @@ test reader::a_model_that_is_not_there_is_no_verdict                            
 test reader::a_campaign_without_runs_fails                                            ok
 test reader::a_campaign_that_misses_a_step_fails                                      ok
 
+test bounded_pg::a_commit_gives_out_what_it_has_written                               ok
+test bounded_pg::a_commit_that_fails_gives_out_the_error                              ok
+test bounded_pg::without_a_commit_nothing_is_written                                  ok
+test bounded_pg::a_commit_without_an_answer_is_unknown                                ok
+
 # reader_pg is bitmagnet-db's, and has nothing to do with the module `reader` above.
 test reader_pg::after_the_limit_the_query_is_gone                                     ok
 test reader_pg::postgresql_keeps_the_limit_by_itself                                  ok
@@ -929,6 +958,8 @@ test reader_pg::after_the_caller_left_the_query_is_gone                         
 test reader_pg::a_read_leaves_no_settings_and_no_transaction                          ok
 test reader_pg::a_snapshot_sees_one_moment                                            ok
 test reader_pg::the_limit_is_for_the_whole_snapshot                                   ok
+test reader_pg::a_read_cannot_write                                                   ok
+test reader_pg::a_commit_that_fails_is_an_error                                       ok
 
 test recorded::the_reader_agrees_with_the_binary_on_the_recorded_runs                 ok
 
@@ -1066,6 +1097,7 @@ driver user_changes::a_server_classifies  works  diverges at State::commit in co
 # Ephyra, with the JSON API beside Go's GraphQL server.
 generated search_parity  passed 500 tests
 test go_parity::both_find_the_same_torrents  ok
+test go_parity::the_web_app_has_recorded_answers_of_today  ok
 test go_parity::what_was_found_before_is_equal  ok
 
 [live-go-parity]
@@ -1198,6 +1230,22 @@ proof bitmagnet_stage_ledger.nothing_starts_after_the_end  Classical.choice, Quo
 proof bitmagnet_stage_ledger.starts_while_there_is_room    Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_ledger.the_limit_holds               propext
 
+proof StagePlaces.a_rate_limit_is_a_number_of_places                  Classical.choice, Quot.sound, propext
+proof StagePlaces.more_places_change_nothing_iff_another_is_as_tight  Classical.choice, Quot.sound, propext
+proof StagePlaces.more_places_for_the_tightest_help                   propext
+proof StagePlaces.more_places_help_only_up_to_the_second              Classical.choice, Quot.sound, propext
+proof StagePlaces.no_run_saves_more_than_a_stage_lets_through         Classical.choice, Quot.sound, propext
+proof StagePlaces.no_split_saves_more_than_the_budget_allows          Classical.choice, Quot.sound, propext
+proof StagePlaces.places_in_proportion_are_the_best                   Classical.choice, Quot.sound, propext
+proof StagePlaces.what_the_places_let_through_is_reached              Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_places.a_larger_budget_is_never_worse           Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_places.a_rate_limit_caps_the_best_rate          Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_places.no_split_within_the_budget_is_faster     Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_places.none_as_fast_costs_less                  Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_places.places_has_an_answer_iff_there_is_one    Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_places.the_places_save_what_the_budget_allows   Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_places.the_places_stay_within_the_budget        Classical.choice, Quot.sound, propext
+
 [kani]
 
 tool kani  0.69.0
@@ -1252,6 +1300,9 @@ harness bitmagnet_dht::compact::proofs::up_to_8_ipv4_nodes_are_read_as_specified
 harness bitmagnet_dht::compact::proofs::up_to_8_ipv4_nodes_are_written_as_specified             2 covers
 harness bitmagnet_dht::compact::proofs::up_to_8_ipv6_nodes_are_read_as_specified                2 covers
 harness bitmagnet_dht::compact::proofs::up_to_8_ipv6_nodes_are_written_as_specified             2 covers
+
+harness bitmagnet_dht::dht_crawler_maintenance_supervisor::ends::proofs::an_end_is_good_exactly_if_a_stop_from_outside_ended_every_task  4 covers
+harness bitmagnet_dht::dht_crawler_maintenance_supervisor::ends::proofs::an_end_names_who_ended_by_itself_and_who_was_first              2 covers
 
 harness bitmagnet_dht::failed_receive::proofs::each_failure_in_a_row_waits_twice_as_long_and_the_fifth_is_the_last  3 covers
 harness bitmagnet_dht::failed_receive::proofs::the_socket_is_gone_one_and_a_half_seconds_after_the_first_failure    1 covers
@@ -1309,6 +1360,27 @@ harness bitmagnet_dht::transaction::table::proofs::an_answer_ends_only_the_wait_
 harness bitmagnet_dht::transaction::table::proofs::the_count_is_that_of_the_open_queries                                          2 covers
 harness bitmagnet_dht::transaction::table::proofs::the_id_rests_after_a_query_that_was_sent_and_is_free_after_another             2 covers
 
+harness bitmagnet_metainfo::verified::proofs::metadata_is_taken_exactly_if_it_has_the_hash_that_was_asked_for  3 covers, any_sha1 for sha1, any_sha256 for sha256
+
+harness bitmagnet_program::stop::proofs::a_second_signal_can_only_shorten_the_time_to_finish             2 covers
+harness bitmagnet_program::stop::proofs::a_stop_leaves_a_request_its_time_if_that_is_less_than_a_day     2 covers
+harness bitmagnet_program::stop::proofs::a_stop_takes_its_whole_limit_and_the_work_has_the_greater_part  3 covers
+harness bitmagnet_program::stop::proofs::each_part_of_the_end_has_its_share                              1 covers
+harness bitmagnet_program::stop::proofs::the_grace_period_is_the_shortest_that_is_enough                 2 covers
+harness bitmagnet_program::stop::proofs::the_work_can_have_a_time_of_its_own                             1 covers
+
 harness bitmagnet_queue::backoff::proofs::every_draw_is_below_its_limit                   2 covers
 harness bitmagnet_queue::backoff::proofs::every_wait_lies_within_its_envelope             2 covers
 harness bitmagnet_queue::backoff::proofs::the_wait_is_the_formula_up_to_the_longest_wait  4 covers
+
+# In webui-react.yml.
+[drive-webui]
+
+tool spock  0.18.0
+
+driver webui_question::real_client                                  works  ok in 100 runs
+driver webui_question::bug_never_cancels_a_request                  works  diverges
+driver webui_question::before_an_old_answer_counts_after_a_change   works  diverges
+driver webui_question::bug_has_no_time_limit                        works  refused_enabled
+driver webui_question::bug_the_last_answer_wins                     works  diverges
+driver webui_question::bug_refuses_everything                       works  refused_enabled before its first step
