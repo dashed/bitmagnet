@@ -94,48 +94,6 @@ pub(crate) struct Outcome {
 }
 
 impl Outcome {
-    /// What the network saw of a torrent, to explain what is wrong with it.
-    fn story(&self, world: &World, torrent: usize) -> String {
-        let is_about = |event: &Event| match *event {
-            Event::Asked(_, _, about) => about.is_some_and(|hash| hash.torrent == torrent),
-            Event::Answers(_) => false,
-            Event::Connects(this, _) | Event::Gave(this, _) => this == torrent,
-        };
-        let events = self.seen.events.iter().filter(|(_, event)| is_about(event));
-        let mut story: String = events
-            .map(|(at, event)| format!("\n    after {:.1} s: {event:?}", at.as_secs_f64()))
-            .collect();
-        for (number, node) in world.nodes.iter().enumerate() {
-            if node.names.iter().any(|hash| hash.torrent == torrent) {
-                story += &self.about_node(number);
-            }
-        }
-        story
-    }
-
-    /// When a node was asked for its hashes, and how busy it was. A crawler asks each address once a
-    /// second, and gives up what would have to wait for more than 20 seconds.
-    fn about_node(&self, number: usize) -> String {
-        let asked: Vec<_> = (self.seen.events.iter())
-            .filter_map(|(at, event)| match event {
-                Event::Asked(asks, node, _) if *node == number => Some((*at, *asks)),
-                _ => None,
-            })
-            .collect();
-        let within = |from: Duration| {
-            let window = from..from + Duration::from_secs(20);
-            asked.iter().filter(|(at, _)| window.contains(at)).count()
-        };
-        let busiest = asked.iter().map(|(at, _)| (within(*at), *at)).max();
-        let samples = asked.iter().filter(|(_, asks)| *asks == Asks::Sample);
-        let samples: Vec<_> = samples.map(|(at, _)| at.as_secs()).collect();
-        format!(
-            "\n    node {number} names it. It was asked for hashes after {samples:?} seconds, and {} \
-             questions in all. The most in 20 seconds, and since when: {busiest:?}",
-            asked.len()
-        )
-    }
-
     /// The first warnings and errors of its log.
     fn complaints(&self) -> String {
         let is_one = |line: &&str| {
@@ -145,6 +103,48 @@ impl Outcome {
         let lines = self.said.lines().filter(is_one).take(20);
         lines.map(|line| format!("\n    {line}")).collect()
     }
+}
+
+/// What the network saw of a torrent, to explain what is wrong with it.
+pub(crate) fn story(seen: &Seen, world: &World, torrent: usize) -> String {
+    let is_about = |event: &Event| match *event {
+        Event::Asked(_, _, about) => about.is_some_and(|hash| hash.torrent == torrent),
+        Event::Answers(_) => false,
+        Event::Connects(this, _) | Event::Gave(this, _) => this == torrent,
+    };
+    let events = seen.events.iter().filter(|(_, event)| is_about(event));
+    let mut story: String = events
+        .map(|(at, event)| format!("\n    after {:.1} s: {event:?}", at.as_secs_f64()))
+        .collect();
+    for (number, node) in world.nodes.iter().enumerate() {
+        if node.names.iter().any(|hash| hash.torrent == torrent) {
+            story += &about_node(seen, number);
+        }
+    }
+    story
+}
+
+/// When a node was asked for its hashes, and how busy it was. A crawler asks each address once a
+/// second, and gives up what would have to wait for more than 20 seconds.
+fn about_node(seen: &Seen, number: usize) -> String {
+    let asked: Vec<_> = (seen.events.iter())
+        .filter_map(|(at, event)| match event {
+            Event::Asked(asks, node, _) if *node == number => Some((*at, *asks)),
+            _ => None,
+        })
+        .collect();
+    let within = |from: Duration| {
+        let window = from..from + Duration::from_secs(20);
+        asked.iter().filter(|(at, _)| window.contains(at)).count()
+    };
+    let busiest = asked.iter().map(|(at, _)| (within(*at), *at)).max();
+    let samples = asked.iter().filter(|(_, asks)| *asks == Asks::Sample);
+    let samples: Vec<_> = samples.map(|(at, _)| at.as_secs()).collect();
+    format!(
+        "\n    node {number} names it. It was asked for hashes after {samples:?} seconds, and {} \
+         questions in all. The most in 20 seconds, and since when: {busiest:?}",
+        asked.len()
+    )
 }
 
 struct Run {
@@ -269,10 +269,29 @@ pub(crate) fn crawl(cases: &[Case]) -> Vec<[Outcome; 2]> {
     pairs
 }
 
-/// Whether a transaction saves torrents. Both programs ask for the jobs of a batch with this function.
+/// Whether a transaction saves torrents. Ours asks for jobs also when it saves only counts, and then
+/// for none. So that says nothing.
 pub(crate) fn is_a_save(statements: &[String]) -> bool {
-    let is_one = |sql: &String| sql.contains("ensure_process_torrent_jobs");
+    // Go puts the names in quotes.
+    let is_one = |sql: &String| sql.replace('"', "").contains("INSERT INTO torrents (");
     statements.iter().any(is_one)
+}
+
+#[test]
+fn only_a_batch_with_torrents_is_a_save() {
+    let is_one = |sql: &str| is_a_save(&[sql.to_owned()]);
+    assert!(is_one(
+        r#"INSERT INTO "torrents" ("info_hash","name") VALUES ($1,$2)"#
+    ));
+    assert!(is_one(
+        "INSERT INTO torrents (info_hash, name) VALUES ($1, $2)"
+    ));
+    assert!(!is_one(
+        "INSERT INTO torrents_torrent_sources (source) SELECT 1 FROM torrents"
+    ));
+    assert!(!is_one(
+        "SELECT public.ensure_process_torrent_jobs($1::text[])"
+    ));
 }
 
 /// Lets the commits of a crawler end as the case says.
@@ -335,7 +354,7 @@ pub(crate) fn compare(Case { world, .. }: &Case, outcomes: &[Outcome; 2]) -> Res
     for (program, outcome) in Program::BOTH.iter().zip(outcomes) {
         let before = wrong.len();
         for (number, what) in missing(world, &outcome.saved) {
-            let story = outcome.story(world, number);
+            let story = story(&outcome.seen, world, number);
             wrong.push(format!("{program:?} has not saved {what}{story}"));
         }
         for what in &outcome.seen.strange {
@@ -343,7 +362,7 @@ pub(crate) fn compare(Case { world, .. }: &Case, outcomes: &[Outcome; 2]) -> Res
         }
         for number in 0..world.torrents.len() {
             if let Some(what) = misdeed(world, outcome, number) {
-                let story = outcome.story(world, number);
+                let story = story(&outcome.seen, world, number);
                 wrong.push(format!("{program:?} has {what}{story}"));
             }
         }

@@ -1991,8 +1991,9 @@ What a crawler must do with each torrent follows from the world. Some of it is l
 two nodes is asked first. Then only the rest is compared. The campaign fails for each kind of trouble
 that one of the programs never met.
 
-Both leave a node alone for five minutes if it named no new hash. So in a world where torrents appear
-one after the other, each node also has one that is there from the start.
+Both leave a node alone for more than five minutes after an answer without a new hash. They often ask
+twice before the first answer is there, and then the second one has nothing new. So a node that has
+room for more names in its answer adds one that it made up, and that no peer has.
 
 `crowded.rs` is a world with more silent peers than a crawler has places. The good ones appear after
 those, so a crawler that doesn't get its places back saves none of them.

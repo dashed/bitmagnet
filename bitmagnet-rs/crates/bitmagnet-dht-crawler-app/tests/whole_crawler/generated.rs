@@ -154,28 +154,7 @@ fn world(g: &mut Source) -> World {
         .map(|number| torrent(g, number, appear_within))
         .collect();
     world.spread(COPIES);
-    if appear_within > 0 {
-        welcome_gifts(&mut world);
-    }
     world
-}
-
-/// Gives each node a torrent that is there from the start and that no other node names. Both crawlers
-/// leave a node alone for five minutes if it names nothing new, and what appears later would come too
-/// late for this test.
-fn welcome_gifts(world: &mut World) {
-    for (number, node) in world.nodes.iter_mut().enumerate() {
-        let name = format!("First.Torrent.Of.Node.{number:04}");
-        node.names.push(HashOf::first(world.torrents.len()));
-        world.torrents.push(Torrent {
-            info: Info::new(&name, Version::One, Content::Single(5_000_000)),
-            at: At::New,
-            appears_at: Duration::ZERO,
-            peers: vec![PeerDoes::Gives],
-            seeders: 2,
-            leechers: 1,
-        });
-    }
 }
 
 fn case(g: &mut Source) -> Case {
