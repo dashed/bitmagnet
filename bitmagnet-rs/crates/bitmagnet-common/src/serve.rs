@@ -283,6 +283,10 @@ mod tests {
             .unwrap();
         assert_eq!(frame[3], 4, "settings: {frame:?}");
         stop.send(()).unwrap();
-        server.await.unwrap().expect("the server stops");
+        tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("a stop ends it")
+            .unwrap()
+            .expect("the server stops");
     }
 }

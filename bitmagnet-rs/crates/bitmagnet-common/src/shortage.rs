@@ -8,7 +8,7 @@ const CHILD: &str = "BITMAGNET_TEST_SHORTAGE";
 
 /// Runs `body` in a process of its own, with 64 descriptors, and returns what that process wrote to
 /// its log. `test` is the whole name of the test that calls this. In that process it returns nothing.
-pub fn with_few_descriptors<F>(test: &str, body: impl FnOnce() -> F) -> Option<String>
+pub(crate) fn with_few_descriptors<F>(test: &str, body: impl FnOnce() -> F) -> Option<String>
 where
     F: Future<Output = ()>,
 {
@@ -41,7 +41,7 @@ where
 }
 
 /// Takes all that are left. Dropping them ends the shortage.
-pub fn all_descriptors() -> Vec<File> {
+pub(crate) fn all_descriptors() -> Vec<File> {
     let mut hoard = Vec::new();
     while let Ok(file) = File::open("/dev/null") {
         hoard.push(file);
