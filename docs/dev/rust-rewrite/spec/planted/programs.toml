@@ -12,6 +12,18 @@ cargo = "-p bitmagnet-api --test requests"
 [programs.torznab]
 cargo = "-p bitmagnet-torznab --test process"
 
+[programs.search]
+cargo = "-p bitmagnet-search --bin bitmagnet-search"
+
+[programs.pathsearch]
+cargo = "-p bitmagnet-search --bin bitmagnet-pathsearch"
+
+[programs.search_services]
+cargo = "-p bitmagnet-search --test process"
+
+[programs.filesearch]
+cargo = "-p bitmagnet-filesearch --lib"
+
 [programs.queue_worker]
 spec = "queue_worker"
 databases = { BITMAGNET_QUEUE_TEST_DATABASE_URL = "bitmagnet_queue_test" }
@@ -105,4 +117,54 @@ edits = [
 ]
 caught_by = [
   { program = "queue_worker", driver = "batch_worker_told_twice", ends = "refused_enabled", at = "grace_ends" },
+]
+
+[[bugs]]
+name = "the main search goes on without its follower"
+file = "crates/bitmagnet-search/src/main.rs"
+edits = [
+  { old = 'Ok(work.beside("the follower", follows))', new = "drop(follows.map(tokio::spawn)); Ok(work)" },
+]
+caught_by = [
+  { program = "search", test = "tests::the_end_of_the_follower_is_the_end_of_the_service", message = "the program does not go on without its part: Timeout" },
+]
+
+[[bugs]]
+name = "the path search goes on without its follower"
+file = "crates/bitmagnet-search/src/bin/bitmagnet-pathsearch.rs"
+edits = [
+  { old = 'Ok(work.beside("the follower", follows))', new = "drop(follows.map(tokio::spawn)); Ok(work)" },
+]
+caught_by = [
+  { program = "pathsearch", test = "tests::the_end_of_the_follower_is_the_end_of_the_service", message = "the program does not go on without its part: Timeout" },
+]
+
+[[bugs]]
+name = "the file search goes on without its reload loop"
+file = "crates/bitmagnet-filesearch/src/service.rs"
+edits = [
+  { old = 'Ok(work.beside("the reload loop", reloads))', new = "drop(reloads.map(tokio::spawn)); Ok(work)" },
+]
+caught_by = [
+  { program = "filesearch", test = "service::tests::the_end_of_the_reload_loop_is_the_end_of_the_service", message = "the program does not go on without its part: Timeout" },
+]
+
+[[bugs]]
+name = "a stop waits for whoever watches the health"
+file = "crates/bitmagnet-program/src/grpc.rs"
+edits = [
+  { old = "        health.clear_service_status(service).await;\n", new = "" },
+]
+caught_by = [
+  { program = "search_services", test = "a_client_that_never_goes_does_not_keep_the_search_from_ending", message = "it ends: JoinError" },
+]
+
+[[bugs]]
+name = "a part that is still there counts as gone"
+file = "crates/bitmagnet-program/src/frame.rs"
+edits = [
+  { old = "if part.ends_before(stop.end()).await.is_none() {", new = "if false {" },
+]
+caught_by = [
+  { program = "frame", test = "tests::a_part_that_blocks_its_thread_is_not_gone", message = "work: Ended(Ok(()))" },
 ]
