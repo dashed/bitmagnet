@@ -103,6 +103,12 @@ list, and an Ephyra property always does. When a branch changes a number, its li
 
 In these jobs, Cargo and Go start each test binary through `ran.sh`, which fails if no test ran.
 
+**To see whether the tests notice a bug,** write a list like `planted/worker-loop.toml`: for each bug the
+edit, the test that has to fail and a part of its message, all of it before the first run. Push it, start
+`gh workflow run planted-bugs.yml --ref BRANCH -f list=NAME`, and paste the table from the summary of that
+run into the pull request. Everybody can read both, so a list says nothing about a weakness that is still
+open, and it is only for Rust tests that need no more than PostgreSQL and everystate.
+
 | Contract | Code it is about | Model or generator | Driver or reader | What runs it |
 | --- | --- | --- | --- | --- |
 | Go on standby | `internal/queue/server` | `queue_standby.spock` | `drive-go-queue.sh`, `spock_drive_integration_test.go` | `campaigns.py drivers` |
