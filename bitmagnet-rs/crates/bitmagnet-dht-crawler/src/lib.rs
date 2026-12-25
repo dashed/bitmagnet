@@ -4,7 +4,7 @@
 //! This crate consumes typed DHT discovery products and makes database- and
 //! policy-dependent routing decisions. The core worker still receives injected
 //! collaborators, while this crate supplies concrete adapters for PostgreSQL
-//! triage lookup and the persistent blocking manager. A staged pipeline
+//! triage lookup and the blocked torrents. A staged pipeline
 //! supervisor owns the constructed crawler lifecycle. The separate
 //! `bitmagnet-dht-crawler-app` crate supplies secret-free CLI configuration,
 //! environment-only database loading, process supervision, health endpoints,
@@ -13,7 +13,7 @@
 
 mod app_config;
 mod batch_write;
-mod blocking_manager_filter;
+mod blocked_torrents;
 mod downstream_composition;
 mod get_peers;
 mod info_hash_triage;
@@ -65,6 +65,7 @@ pub use app_config::{
     DhtCrawlerAppConfig, DhtCrawlerAppConfigError, DhtCrawlerAppProjection,
     DhtCrawlerObserveOnlyAppConfig,
 };
+pub use blocked_torrents::PgBlockedTorrents;
 pub use info_hash_triage::{
     DhtInfoHashBlockFilter, DhtInfoHashTriageStats, DhtInfoHashTriageWorker,
     DhtInfoHashTriageWorkerExit, DhtTorrentTriageLookup,
@@ -110,8 +111,7 @@ pub(crate) use downstream_composition::{
     DhtCrawlerDownstreamLaneConfig, DhtCrawlerDownstreamStatsHandle, DhtCrawlerDownstreamWorkers,
 };
 pub(crate) use get_peers::{
-    DhtGetPeersWorker, DhtGetPeersWorkerConfig, DhtGetPeersWorkerExit, DhtGetPeersWorkerStats,
-    DhtGetPeersWorkerStatsHandle,
+    DhtGetPeersWorker, DhtGetPeersWorkerExit, DhtGetPeersWorkerStats, DhtGetPeersWorkerStatsHandle,
 };
 pub(crate) use info_hash_triage::{
     DhtInfoHashTriageConfig, DhtInfoHashTriageStatsHandle, DhtTorrentTriageRow,
@@ -134,9 +134,9 @@ pub(crate) use persist_torrent_worker::{
 pub(crate) use pipeline_supervisor::DhtCrawlerPipelineLifecycleHandle;
 pub(crate) use request_meta_info::{
     DefaultDhtMetaInfoBanningChecker, DhtInfoHashBlocker, DhtMetaInfoBanningChecker,
-    DhtMetaInfoRequester, DhtRequestMetaInfoWorker, DhtRequestMetaInfoWorkerConfig,
-    DhtRequestMetaInfoWorkerExit, DhtRequestMetaInfoWorkerStats,
-    DhtRequestMetaInfoWorkerStatsHandle, RequestMetaInfoCollaboratorError,
+    DhtMetaInfoRequester, DhtRequestMetaInfoWorker, DhtRequestMetaInfoWorkerExit,
+    DhtRequestMetaInfoWorkerStats, DhtRequestMetaInfoWorkerStatsHandle,
+    RequestMetaInfoCollaboratorError,
 };
 pub(crate) use request_meta_info_route::{
     dht_request_meta_info_channel_with_capacity, DhtMetaInfoRequest, DhtRequestMetaInfoInput,

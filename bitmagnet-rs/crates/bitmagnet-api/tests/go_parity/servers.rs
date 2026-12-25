@@ -1,7 +1,7 @@
 //! The two real servers, on one database.
 
 use std::fs::File;
-use std::net::TcpListener;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -9,6 +9,10 @@ use std::time::Duration;
 use anyhow::{bail, ensure, Context as _, Result};
 use reqwest::{Client, StatusCode};
 use serde_json::{json, Value};
+
+use crate::address::a_free_address;
+
+use crate::recorded::{Answer, Request};
 
 const GO: &str = "BITMAGNET_GO_SERVER";
 
@@ -41,20 +45,19 @@ pub(crate) struct Servers {
 
 struct Server {
     process: Child,
-    address: String,
+    address: SocketAddr,
     /// What it writes, for the case that it fails.
     log: PathBuf,
 }
 
 impl Server {
     fn start(command: &mut Command, listen: &str) -> Result<Self> {
-        // Free now, and nobody else asks for it before the server does.
-        let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
-        let address = format!("127.0.0.1:{port}");
-        let log = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("go_parity_{port}.log"));
+        let address = a_free_address();
+        let log = format!("go_parity_{}.log", address.port());
+        let log = Path::new(env!("CARGO_TARGET_TMPDIR")).join(log);
         let output = File::create(&log)?;
         let process = command
-            .env(listen, &address)
+            .env(listen, address.to_string())
             .stdin(Stdio::null())
             .stdout(output.try_clone()?)
             .stderr(output)
@@ -97,7 +100,9 @@ impl Servers {
             // Each test has another database under the same name.
             .env("GORM_CACHE_CACHE_ENABLED", "false");
         let mut rust = Command::new(env!("CARGO_BIN_EXE_bitmagnet-api"));
-        rust.env("BITMAGNET_POSTGRES_DSN", database);
+        rust.env("BITMAGNET_POSTGRES_DSN", database)
+            // Go's is empty, as nobody gives this build a tag.
+            .env("BITMAGNET_VERSION", "v0-rust");
         let mut servers = Self {
             http: Client::builder().timeout(Duration::from_secs(30)).build()?,
             go: Server::start(&mut go, "HTTP_SERVER_LOCAL_ADDRESS")?,
@@ -122,6 +127,28 @@ impl Servers {
         }
         let (go, rust) = (self.go.last_words(), self.rust.last_words());
         bail!("a server does not answer. Go:\n{go}\nRust:\n{rust}");
+    }
+
+    pub(crate) async fn send_to_go(&self, request: &Request) -> Result<Answer> {
+        self.send(&self.go, request).await
+    }
+
+    pub(crate) async fn send_to_rust(&self, request: &Request) -> Result<Answer> {
+        self.send(&self.rust, request).await
+    }
+
+    /// Sends exactly this, and keeps whatever comes back.
+    async fn send(&self, server: &Server, request: &Request) -> Result<Answer> {
+        let url = format!("http://{}{}", server.address, request.path);
+        let mut sending = self.http.request(request.method.parse()?, url);
+        if let Some(body) = &request.body {
+            sending = sending.json(body);
+        }
+        let answer = sending.send().await?;
+        let status = answer.status().as_u16();
+        let text = answer.text().await?;
+        let body = serde_json::from_str(&text).unwrap_or(Value::String(text));
+        Ok(Answer { status, body })
     }
 
     /// Go's answer to a search, or its errors.

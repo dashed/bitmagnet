@@ -26,6 +26,7 @@ use tokio::task::{JoinHandle, LocalSet};
 use tokio::time::Instant;
 
 use crate::frame::{self, Ears, Outside, Report};
+use crate::measures::Measures;
 use crate::stop::{Reason, Stop, Times};
 use crate::{Start, Work};
 
@@ -252,6 +253,7 @@ impl Frame {
 
         let inside = runtime.enter();
         shared.see().epoch = Some(Instant::now());
+        #[expect(clippy::disallowed_types, reason = "the frame gets this listener")]
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let http = listener.local_addr().unwrap();
@@ -277,8 +279,9 @@ impl Frame {
                 count: 0,
                 loses,
             },
-            http: Connections::new("http", listener),
+            http: Some(Connections::new("http", listener)),
             metrics: Some(metrics_server(shared.clone(), metrics_end)),
+            measures: Measures::default(),
         };
         let observer = stop.time_is_up();
         let observed = shared.clone();

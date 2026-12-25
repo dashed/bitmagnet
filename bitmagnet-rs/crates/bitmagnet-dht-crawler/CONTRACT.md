@@ -8,7 +8,7 @@ get-peers, scrape, request-metainfo, and scraped-source-persistence workers;
 strict differential consumers for all five stages; concrete PostgreSQL triage
 and torrent full-v2 lookup adapters; one concrete PostgreSQL scraped-source
 writer; one concrete atomic six-collection PostgreSQL torrent writer; and a
-thin adapter for the persistent blocking manager, plus one offline concrete
+thin adapter for the filter of blocked torrents, plus one offline concrete
 triage composition test and taskless typed metainfo-request, scraped-source,
 and torrent-persistence handoffs, a pure torrent-persistence planner, and an
 owned torrent-persistence worker behind injected lookup and atomic-writer
@@ -22,7 +22,7 @@ projection, reads and asserts its exact already-applied Goose head, generates
 one process-stable peer-wire identity, binds the DHT runtime, and constructs the
 maintenance supervisor plus all six downstream workers around a caller-owned
 PostgreSQL pool. That graph includes the bounded peer-wire requester, one shared
-`BlockingManager`, and the concrete lookup and writer adapters. Construction
+`PgBlockedTorrents`, and the concrete lookup and writer adapters. Construction
 starts only the already-owned DHT runtime task; downstream workers remain
 taskless until `run` owns them.
 
@@ -43,9 +43,8 @@ program, `bitmagnet-program`, which has a model and a driver of its own. The
 executable brings its start and its work to it. A signal during the start ends the
 program, and a crawler that gets one before its first poll starts no worker. The
 pool is closed after the work and the HTTP server are over. If the crawler had to be
-dropped, or did not end in order, the program fails. Nobody finalizes the list of
-blocked torrents a second time: after an error the first try may have been committed
-all the same. The compatible DSN boundary rejects unknown query keys
+dropped, or did not end in order, the program fails. The compatible DSN boundary
+rejects unknown query keys
 before SQLx parsing can log their values and redacts all remaining parse
 failures.
 
@@ -58,16 +57,15 @@ side-effect-free banning policy. This crate owns the higher-level batching and
 routing decision, the owned get-peers, scrape, request-metainfo, and
 scraped-source-persistence stages, their taskless downstream handoffs, the
 blocking-policy and database-projection seams, and the concrete SQLx lookup,
-scraped-source writer, atomic torrent writer, and triage blocking-manager
+scraped-source writer, atomic torrent writer, and blocked-torrents
 adapters. It does not make the protocol or metainfo crate depend on PostgreSQL,
-the persistent blocking manager, crawler application state, or deployment
+the filter of blocked torrents, crawler application state, or deployment
 configuration.
 
 The implementation checkpoint is
 `102f290e9d50d779c4b5ad05adf0f02f7d825d45`. The strict-consumer checkpoint is
 `3099790291597d4aed4888601d5b184f173f9bdf`. The PostgreSQL lookup checkpoint is
-`18cc4ac47cb4b6186494dde2c244884d105ab749`. The blocking-manager adapter
-checkpoint is `c8e22493e03850d5a61712476dc000459b414438`. The offline concrete
+`18cc4ac47cb4b6186494dde2c244884d105ab749`. The offline concrete
 composition checkpoint is `846c4c0f813da949db02a34ce20a78d73eb72a3b`.
 The Go get-peers oracle checkpoint is
 `19f568e01c637a8ae1b94f38e3db2c9f95734d8c`, and the request-metainfo route
@@ -77,20 +75,20 @@ Rust-consumer checkpoint is `7c49c4be0a5d8465d234b4c63d2ac5bf190572ca`.
 The scraped-source route checkpoint is
 `a76591e92430ceb65fc7eb62af4ffbbaa791dad7`. The frozen Go scrape-oracle
 checkpoint is `c6b365ab0a62000351baf76ec78cfca38506b5ee`, and its fixture SHA-256
-is `4b798adf530cca0ecb0741979065d79e0b5291b5f7699ac6c5f535e9606af2da`.
+is `9d73e2963a33aaa66e5f31d0695e27b04f0d5938e5298e244cefc1e6bbb5224f`.
 The owned scrape-worker checkpoint is
 `c9921be38a9d68a9812d4647bf1c33b74812ad5f`, and its strict Rust-consumer
 checkpoint is `6f45f7b6eeb29b0c3d41c327246d9a27df0f5ac5`.
 The frozen Go request-metainfo oracle checkpoint is
 `2f1f7c7292b749b8ef8af3aae6bf1214d2d26651`, and its fixture SHA-256 is
-`f2dc1b37509b2e14695b7752fe7e9ee92d1115597be27ae7beba7bcaecf73d82`.
+`c67e0b551db381b8506df8747a5d15348f0ba693cd4a6f3224245f26e5f3f2cf`.
 The executable Go peer-wire requester oracle checkpoint is
 `7fa9c4ad6da0aa2188b185a0f02c2501b73facee`, and
 `testdata/parity/dht/metainfo_requester.jsonl` has SHA-256
 `6c517c2d64b4b91849a94b68f4643df458865179312d57bf1b82fd7492f54bd2`.
 The frozen Go source-persistence oracle checkpoint is
 `445385c62be25e221dfb8b8f3efe9a25abd0b364`, and its fixture SHA-256 is
-`77b5244caf5a0395b8cf76057f29bde7e74fe6622a00233a3689d09cc738d92f`.
+`a55760226f9e9998040e8d5be42cf3ab9bf37a428ceb3ba8709f98f6fe9cbb14`.
 Its recorded contract checkpoint is
 `ad4b62c4d699fb6cd601f69fe289d00c2574f2da`. The owned source-persistence
 worker checkpoint is `600e8e7e4eeff4c8427130c8bd1f1566834ad883`, and its strict
@@ -154,41 +152,32 @@ that reaches the timestamp-staleness predicate. The system implementation
 projects wall time into a signed Unix-microsecond value; deterministic callers
 can inject an alternate clock.
 
-### Persistent blocking-manager adapter
+### Blocked torrents
 
-`BlockingManager` directly implements both `DhtInfoHashBlockFilter` and
-`DhtInfoHashBlocker`. A public wrapper would add no ownership or lifecycle
-semantics because this crate owns both collaborator traits, so the direct
-implementations are the smallest public surface. An application can share one
-manager through both trait objects while retaining a typed clone for final
-flush operations.
+`PgBlockedTorrents` implements `DhtInfoHashBlockFilter` and `DhtInfoHashBlocker`
+on the filter that Go and the `process_torrent` worker write
+([#34](https://github.com/dashed/bitmagnet/issues/34)). It keeps nothing in
+memory.
 
-The adapter converts `Id20` to `InfoHash` byte-for-byte, delegates exactly once
-to `BlockingManager::filter`, boxes `BlockingError` behind
-`TriageCollaboratorError`, and converts the result byte-for-byte back to
-`Id20`. The blocker projection converts the ordered hash slice byte-for-byte,
-forwards the exact `flush` flag once to `BlockingManager::block`, and boxes its
-error behind `RequestMetaInfoCollaboratorError`. Neither projection retries or
-adds a flush. The filter does not sort, deduplicate, or validate against the
-input; returned order and duplicates are preserved for the worker's existing
-contract validation. Deterministic tests use private single-use delegate seams
-and a lazy pool solely for construction, without polling a manager operation or
-acquiring a PostgreSQL connection.
+- To filter a batch it asks PostgreSQL each time (`bitmagnet_blocking::blocked`),
+  and returns the hashes that are not blocked, in their order. So it knows a hash
+  as soon as the transaction that blocked it is committed. Go's crawler reads the
+  whole filter every five minutes and learns of it then.
+- To block a torrent whose metadata is banned, it calls `delete_and_block`, which
+  has committed when it returns. Go hands the hash to its manager, which keeps it
+  in memory until the next flush. So a stop has nothing to save, and a kill loses
+  nothing.
 
-The current adapter module has six focused tests covering both trait surfaces.
-At its initial filter checkpoint, all four focused adapter tests and all 34 crawler
-release tests passed. Release all-target checking, Clippy with warnings denied,
-rustdoc with warnings denied, formatting, and diff checks also passed. These
-are offline source and compile gates, not live PostgreSQL evidence.
+An error of either goes to the worker as the collaborator's error.
 
 ### Offline concrete composition proof
 
 The integration test at the concrete-composition checkpoint uses only public
 APIs to construct a lazy caller-owned `PgPool`, one
-`Arc<BlockingManager>` shared through `Arc<dyn DhtInfoHashBlockFilter>`, one
+`Arc<PgBlockedTorrents>` shared through `Arc<dyn DhtInfoHashBlockFilter>`, one
 `Arc<PgDhtTorrentTriageLookup>` shared through
 `Arc<dyn DhtTorrentTriageLookup>`, the concrete triage/get-peers/scrape routes,
-and one real `DhtInfoHashTriageWorker`. The route, manager, lookup, and worker
+and one real `DhtInfoHashTriageWorker`. The route, filter, lookup, and worker
 constructors start no application worker, and the lazy pool opens no
 connection. SQLx may own an internal pool-maintenance task.
 
@@ -201,10 +190,8 @@ the worker drops its sole output capabilities, closes and drains the unique
 triage receiver, and releases its collaborator clones. A subsequent input send
 recovers its exact rejected request.
 
-The retained typed manager then performs an empty `flush` while the lazy pool
-is still open and has size zero. The test drops the remaining collaborators,
-closes the pool last, and observes the closed state. This is a bounded ownership
-and shutdown-order proof only: the empty flush is a no-op, and the test does not
+The test drops the remaining collaborators, closes the pool last, and observes
+the closed state. This is a bounded ownership and shutdown-order proof only: it does not
 exercise PostgreSQL, a nonempty persistent Bloom write, UDP, an application
 pipeline task, downstream processing, a supervisor, or a production
 application.
@@ -296,11 +283,25 @@ Planning preserves Go's v2-cross-primary filter before exact-primary
 first-wins collapse. An identity-invalid request is never allowed to reserve a
 full-v2 key, but it still reserves its exact requested primary and scrape
 candidate before its typed projection failure. Successful projections preserve
-the default 100-file threshold, optional pieces policy, nullable blob and file
+the default limit of 100 files, optional pieces policy, nullable blob and file
 extension semantics, DHT source association, and 100-hash classifier jobs with
 a 60-second delay. Blob encoding failure retains the relational projection and
 classifier group while leaving blob, file extensions, and compressed byte
 count null.
+
+A list of files is saved whole or not at all. A torrent with more files than
+`save_files_threshold` has the status `over_threshold` and its number of files, but
+no rows in `torrent_files`, no blob, no extensions and no summary. The search and the
+classifier take a torrent with this status to have no list. It gets its job and its
+scrape like any other. `keeps_file_list` is the rule, for the triage as well: it asks
+for the torrent again only if the limit is at least its number of files.
+
+A list that is saved already stays. If a torrent has the status `multi` and the
+crawler now finds it over the limit, the update keeps `files_status`, `files_data`
+and `file_extensions`, and only fills in a missing `files_count`. The status decides,
+as for whoever reads the torrent: a list from before `files_data` is in
+`torrent_files` alone. So a torrent that says `multi` and has no list anywhere stays
+like that.
 
 The classifier jobs go to `process_torrent`, as Go's do. There was a second queue
 for a comparison with Go. The program that took its jobs is gone, and so is the
@@ -443,7 +444,8 @@ worker and this writer.
 The SQL conflict policy is source-derived from Go:
 
 - `torrents` conflicts on `info_hash` and updates only `name`, `files_status`,
-  `files_count`, `updated_at`, `files_data`, and `file_extensions`;
+  `files_count`, `updated_at`, `files_data`, and `file_extensions`. Those about files
+  stay where a torrent over the limit has its list already;
 - `torrent_files`, `torrents_torrent_sources`, and `torrent_pieces` use
   targetless `ON CONFLICT DO NOTHING`;
 - `torrent_file_summary` conflicts on `info_hash` and updates exactly
@@ -615,7 +617,7 @@ state.
 
 The strict consumer pins
 `testdata/parity/dht/dht_crawler_persist_sources.jsonl` at SHA-256
-`77b5244caf5a0395b8cf76057f29bde7e74fe6622a00233a3689d09cc738d92f`,
+`a55760226f9e9998040e8d5be42cf3ab9bf37a428ceb3ba8709f98f6fe9cbb14`,
 requires exactly four LF-terminated rows in order, and recursively denies
 unknown fields across all twenty fixture schema shapes. Its execution
 partition is one `SOURCE_ONLY` row, two `RUNTIME_EXACT` rows, and one
@@ -881,17 +883,12 @@ or any live service.
 `Arc<dyn DhtInfoHashBlocker>`. It returns the unstarted worker and a cloneable,
 sender-free `DhtRequestMetaInfoWorkerStatsHandle`. The requester returns one
 already verified `ParsedInfo`; the checker is synchronous and side-effect-free;
-the blocker receives an ordered hash slice and explicit flush flag.
+the blocker receives one hash.
 `DefaultDhtMetaInfoBanningChecker` adapts the default policy from
 `bitmagnet-metainfo` without blocking as a side effect. The separate
 `DhtPeerWireMetaInfoRequester` now concretely implements the requester seam;
-tests may continue to inject other implementations. Separately, the existing
-direct `BlockingManager` implementation supplies `DhtInfoHashBlocker`;
-the library start seam constructs and shares it, and the pipeline run owns its
-finalization. The source writer executable invokes the graph and retains the
-external finalizer only long enough to classify the run result; it never retries
-an ambiguous or unproven finalization. Nonempty live finalization evidence and
-deployed operator failure policy remain deferred.
+tests may continue to inject other implementations. `PgBlockedTorrents` supplies
+`DhtInfoHashBlocker`.
 
 `with_config` accepts a `DhtRequestMetaInfoWorkerConfig`; its nonzero
 `max_inflight` defaults to 400, matching Go's configured callback concurrency
@@ -913,7 +910,7 @@ ordered failure display and cause identity within the worker's private parity
 seam. Neither condition emits a zero-valued `ParsedInfo`.
 
 Successful metainfo is checked once. A rejection invokes one block call on the
-exact original requested hash with `flush = false`, ignores and counts that
+exact original requested hash, ignores and counts that
 call's error, emits no persistence request, and never tries the suffix. An
 allowed result emits one `DhtPersistTorrentRequest` with the original hash,
 source address, and `Arc<ParsedInfo>`. Normal torrent-route closure is local to
@@ -1197,7 +1194,7 @@ retains the whole vector.
 
 The eight-line fixture is
 `testdata/parity/dht/dht_crawler_get_peers.jsonl`, with SHA-256
-`e034b1eb6ddcc03dca492a04ae8106f69bd72440bf1c34b524735192f756963f`.
+`90e786046c6b0d62a2d03e9c8c6d54cf7b12eb5869b2feb6f3a4e8f112c1f99e`.
 It fixes one source-only row, three exact runtime rows, three deliberate
 Rust-owned-shutdown-delta rows, and one Go-only lane-error row. Runtime rows
 execute the actual `runGetPeers` and `requestPeersForHash` through a manual
@@ -1273,20 +1270,33 @@ these limits is reached.
 
 Three stages do most of the waiting: asking nodes for hashes, looking up peers, and
 fetching metadata. They get their places out of one budget, `DHT_CRAWLER_PLACES`.
-`src/stage_places.rs` divides it with `bitmagnet-stage-places`, in the proportions
-1 : 2 : 4. Those are the proportions of Go's numbers, not measured ones.
+`src/stage_places.rs` divides it with `bitmagnet-stage-places`, for stages that need
+places in the proportions 1 : 2 : 4. Those are the proportions of Go's numbers, not
+measured ones. The answer is the split in whole places with the fastest brake, and the
+smallest of those. So a place that would not help stays unused.
 
 Without a budget each stage gets what Go gives it, which is 10, 20 and 40 places for
-each unit of `DHT_CRAWLER_SCALING_FACTOR`. The queues and all other stages follow the
-scaling factor in any case.
+each unit of `DHT_CRAWLER_SCALING_FACTOR`.
 
 A number for one stage replaces Go's, and the other stages keep theirs:
 `DHT_CRAWLER_SAMPLE_INFOHASHES_PLACES`, `DHT_CRAWLER_GET_PEERS_PLACES` and
 `DHT_CRAWLER_REQUEST_META_INFO_PLACES`.
 
 The program refuses to start with a budget and one of these numbers, so the three never
-take more than a budget that is set. It also refuses a budget of fewer than three. The
-budget counts places, not sockets or memory.
+take more than a budget that is set. It also refuses a budget of fewer than three.
+
+The number of a stage is a `DhtStagePlaces` of that stage. It doesn't fit another one, and
+only `src/stage_places.rs` makes it, besides the defaults of the two configurations.
+
+The budget counts places, not sockets or memory. A place is taken from the moment an item
+leaves the queue until its last result is handed on, so results that wait for room in the
+next queue are in it. **Not in the budget:**
+
+- the queues before the stages, and the places for pings, for finding nodes and for
+  scraping. They follow the scaling factor in any case.
+- the two queues before the database, with room for 1,000 each, and the batch that each of
+  the two stages behind them is saving.
+- what one place holds: a connection to a peer, and the metadata that it has sent so far.
 
 ### How the pipeline stops
 
@@ -1315,7 +1325,7 @@ if the database is silent too.
 
 **When the time is up**, the supervisor tells every stage to drop what it has, and
 to count it. A batch that the database is writing counts as abandoned: it may be
-saved or not. The maintenance and the blocking finalizer are dropped, if they are
+saved or not. The maintenance is dropped, if it is
 still there. The runtime is told to stop after the stages, and has no limit of its
 own: it aborts its tasks then, and does not wait for the network. The clock is
 that of the program. Of 20 seconds for its stop the crawler has 15, or less if a
@@ -1324,9 +1334,9 @@ second signal comes. The program logs how many torrents and scrapes were not sav
 after its time was up.
 
 **How long a stop takes** is how long the database takes for the answers that it
-gives one after the other. With every queue full that is 4 batches, and at most 7
-answers if it is as slow with the v2 lookups before the batches and the last flush
-of the blocking manager (4 is measured, 7 is counted). So with a database that
+gives one after the other. With every queue full that is 4 batches, and at most 6
+answers if it is as slow with the v2 lookups before the batches (4 is measured, 6
+is counted). So with a database that
 takes longer than about 2 seconds for an answer the time can be up first. Then the
 torrents and scrapes that were still queued are lost. The crawler asks for them
 again when it comes across their hashes again.
@@ -1406,7 +1416,7 @@ hashes that it took.
 Go oracle commit `6aece7ac7605507aaf5ccdcc9adf2497170b071d` generated
 `testdata/parity/dht/dht_crawler_info_hash_triage.jsonl`. The checked fixture's
 SHA-256 is
-`1077af64bffa40d79e5c2276d91b29928268a51aaed7b33aeb2c3de940278cb1`.
+`75cb4e88f58d26f44c58b5f8ce62fd52b10b3714d09616241663a8d686e418e6`.
 It contains exactly seven ordered rows:
 
 1. `production_source_factory_and_lifecycle_contract` (`SOURCE_ONLY`);
@@ -1430,13 +1440,13 @@ The source row binds exact SHA-256 values for fifteen live Go files:
 - `internal/database/dao/torrents_torrent_sources.gen.go`:
   `8efbb42ea9fa9aee021ef41528d0821600ebf703db8c76a4dc706a22e64ca31a`;
 - `internal/dhtcrawler/config.go`:
-  `b3cac15378cdca0f21c5f21f37aeb0679815d5bacd16bfa0c3bac2af56db87ef`;
+  `a3a40dac688addedf02bcceda6f085e314cf2ad90d83a9fef6773aff7f4e34a3`;
 - `internal/dhtcrawler/crawler.go`:
   `4165213d40d4cf8fe84c20b763fff8d271781229ff7270e57a6056aacbe446e7`;
 - `internal/dhtcrawler/factory.go`:
   `7cae22f53c257ab06dc34ea22a02917c2bee881be7d00a13d0006cb56f51d4ef`;
 - `internal/dhtcrawler/infohash_triage.go`:
-  `7950da30f12ec9d54ba830c7465a749d4625ad0fd7e0aa2bebbdc4cef2027f02`;
+  `ba3c83e0715de79b360a6680410f9330ac39a0b056a2b227f14a424cbc103d66`;
 - `internal/dhtcrawler/sample_infohashes.go`:
   `3bf0715b5c4d377a9044a474b9d5ef80425abba4967ec2f33ae14713d846b86e`;
 - `internal/model/files_status_enum.go`:
@@ -1508,7 +1518,7 @@ whitespace checks. Those gates use no live PostgreSQL instance.
 
 Go oracle checkpoint `c6b365ab0a62000351baf76ec78cfca38506b5ee`
 generated `testdata/parity/dht/dht_crawler_scrape.jsonl` with SHA-256
-`4b798adf530cca0ecb0741979065d79e0b5291b5f7699ac6c5f535e9606af2da`.
+`9d73e2963a33aaa66e5f31d0695e27b04f0d5938e5298e244cefc1e6bbb5224f`.
 It contains exactly eight ordered rows:
 
 1. `production_source_factory_and_lifecycle_contract` (`SOURCE_ONLY`) pins the
@@ -1587,7 +1597,7 @@ the oracle checkpoint.
 Go oracle checkpoint `445385c62be25e221dfb8b8f3efe9a25abd0b364`
 generated `testdata/parity/dht/dht_crawler_persist_sources.jsonl` with
 SHA-256
-`77b5244caf5a0395b8cf76057f29bde7e74fe6622a00233a3689d09cc738d92f`.
+`a55760226f9e9998040e8d5be42cf3ab9bf37a428ceb3ba8709f98f6fe9cbb14`.
 It contains exactly four ordered, recursively strict-ready rows:
 
 1. `production_source_factory_batcher_lifecycle_model_sql_and_schema_contract`
@@ -1686,7 +1696,7 @@ documented above. They do not retroactively execute Go `runPersistSources`.
 Go oracle checkpoint `2f1f7c7292b749b8ef8af3aae6bf1214d2d26651`
 generated `testdata/parity/dht/dht_crawler_request_meta_info.jsonl` with
 SHA-256
-`f2dc1b37509b2e14695b7752fe7e9ee92d1115597be27ae7beba7bcaecf73d82`.
+`c67e0b551db381b8506df8747a5d15348f0ba693cd4a6f3224245f26e5f3f2cf`.
 It contains exactly eight ordered rows:
 
 1. `production_source_factory_and_lifecycle_contract` (`SOURCE_ONLY`) pins the
@@ -1811,9 +1821,8 @@ The banned row's scripted parsed v1 hash
 requested hash ending in `00cc`. It proves worker routing and blocking identity,
 not end-to-end requester hash verification. Go's `U+FFFD` is only the lossy
 JSON display projection; Rust retains the original raw `0xff` name byte.
-Passing `flush = false` proves the worker argument and the existing direct
-blocking-manager adapter's exact forwarding, not a production final-flush or
-failure policy.
+Go passes `flush = false` there. Rust has no such argument: a block is committed
+when it returns.
 
 The nine focused strict-consumer tests passed in 100 consecutive runs. The
 current Go generator freshness test regenerated the same fixture SHA, and the
@@ -1836,14 +1845,14 @@ external-service behavior; upstream proof that the responding node has peers
 for a sampled hash; ignore-hash provenance; or any Rust API, stats,
 supervision, application, deployment, or production-readiness fact.
 
-The Rust consumers, workers, PostgreSQL adapters, blocking-manager adapter, and
+The Rust consumers, workers, PostgreSQL adapters, blocked-torrents adapter, and
 offline composition test do not claim exact Go map, SQL-result, or delivery
 order; exact Go SQL text or bind cardinality where a documented Rust adapter
 delta applies; exact Go wall-clock values or per-item `time.Now()` schedule;
 live PostgreSQL array encoding, schema compatibility, indexes, query plans,
 server-side cancellation, transaction or rollback execution, retries,
 statement timeouts, or pool configuration; a live persistent production
-blocking Bloom state or nonempty flush durability; Go's detached batcher
+blocking Bloom state; Go's detached batcher
 timing, output boundary, or close behavior; production scraped-source
 persistence or metainfo processing; Go select ties, eager lane operands, or
 fairness; Go logging; cross-route retention or waiter fairness; closed Go
@@ -1992,11 +2001,7 @@ The following remain deliberately outside this checkpoint:
 - live process validation for the source executable's environment-only database
   loading, eager pool creation, signal and bounded-timeout policy, HTTP
   liveness/readiness/diagnostics, metrics, pool-close ownership, and abnormal
-  worker, runtime, finalizer, or cancelled-start outcomes;
-- nonempty blocking-manager finalization evidence after the graph has run. The
-  source process records completed, ambiguous, or unproven-quiescence
-  dispositions and performs zero automatic retries because an acknowledged
-  commit can be ambiguous and stable Bloom replay is not idempotent;
+  worker, runtime, or cancelled-start outcomes;
 - live peer-wire, DNS, UDP, throughput, backpressure, and shutdown-soak
   validation of the complete constructed graph;
 - a producer-side `closed()` waiter on the typed triage input route;
@@ -2007,7 +2012,7 @@ The following remain deliberately outside this checkpoint:
 The library start seam now transfers the runtime's unique discovery receiver,
 one recovered discovery sender, the original root-triage input, its unique
 receiver, every internal route capability, all six workers, and one shared
-blocking manager into the existing staged supervisor. On success no route
+`PgBlockedTorrents` into the existing staged supervisor. On success no route
 producer clone escapes through its sender-free stats and lifecycle handles.
 The supervisor still does no worker work until `run` is polled. The separate
 application crate now provides one source-level writer executable, but there is
