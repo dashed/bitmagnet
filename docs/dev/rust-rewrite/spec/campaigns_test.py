@@ -1401,10 +1401,12 @@ class Evidence(unittest.TestCase):
         root = Path(scratch.name)
         for name, text in files.items():
             file = root / name.replace("__", "/").replace("_rs", ".rs").replace("_sh", ".sh").replace("_spock", ".spock")
+            file = file.with_name(file.name.replace("_json", ".json"))
             file.parent.mkdir(parents=True, exist_ok=True)
             file.write_text(text)
         patched = mock.patch.multiple(evidence, ROOT=root, CRATES=root / "bitmagnet-rs/crates", SPEC=root / "spec")
-        cached = evidence.is_in, evidence.module_of, evidence.driven, evidence.built_from
+        cached = (evidence.is_in, evidence.module_of, evidence.driven, evidence.built_from, evidence.behind,
+                  evidence.routes, evidence.test_programs)
         for one in cached:
             one.cache_clear()
             self.addCleanup(one.cache_clear)
@@ -1422,6 +1424,30 @@ class Evidence(unittest.TestCase):
             self.repository(**{"bitmagnet-rs__crates__one__src__lib_rs": says,
                                "bitmagnet-rs__crates__one__src__proofs_rs": "fn holds() {}\n"})
             self.assertEqual(evidence.is_in("one::proofs::holds", "bitmagnet-rs/crates/one/src/lib.rs"), belongs, says)
+
+    def test_a_request_counts_only_if_this_test_sends_it_to_the_real_server(self):
+        starts, asks = 'env!("CARGO_BIN_EXE_one");\n', 'ask("/api/jobs");\n'
+        for main, jobs, why in (
+                (starts, asks, None),
+                (starts, 'format!("http://{address}/api/jobs");\n', None),
+                ("", asks, "does not start"),
+                (f"// {starts}", asks, "does not start"),
+                ('env!("CARGO_BIN_EXE_other");\n', asks, "does not start"),
+                # Only another test asks for it.
+                (starts + asks, "", "does not ask"),
+                (starts, f"// {asks}", "does not ask"),
+                (starts, f"other(); // {asks}", "does not ask"),
+                (starts, f"/* It was\n{asks}*/\n", "does not ask"),
+                (starts, 'ask("/api/jobs/old");\n', "does not ask"),
+                (starts, 'ask("/old/api/jobs");\n', "does not ask")):
+            self.repository(**{
+                "bitmagnet-rs__crates__one__openapi_json": '{"paths": {"/api/jobs": {"post": {}}}}',
+                "bitmagnet-rs__crates__one__tests__go__main_rs": f"mod jobs;\n{main}",
+                "bitmagnet-rs__crates__one__tests__go__jobs_rs": f'config("jobs_parity");\n{jobs}'})
+            for line in "generated jobs_parity", "test go::jobs::both":
+                with self.subTest(line=line, main=main, jobs=jobs), mock.patch.object(evidence, "noticed", return_value=1):
+                    said = evidence.not_asked(line, "POST /api/jobs", {"owner": [], "planted": ["planted/jobs.toml"]})
+                    self.assertTrue(said is None if why is None else said and why in said, said)
 
     def test_each_driver_says_something_about_the_crates_that_it_starts_itself(self):
         manifest = "[dependencies]\n"

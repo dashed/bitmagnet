@@ -184,7 +184,7 @@ def vague(text):
 
 def sorted_out(guarantee, lines):
     """The lines that count for the guarantee, as (line, what it is about, whether it holds), those that do
-    not and why, and what is wrong with `evidence`, `elsewhere` and `runs`."""
+    not and why, and what is wrong with `evidence`, `elsewhere`, `runs` and `asks`."""
     counted, others, wrong = [], {}, []
     patterns, elsewhere = guarantee.get("evidence", []), guarantee.get("elsewhere", {})
     for pattern in patterns:
@@ -212,10 +212,11 @@ def sorted_out(guarantee, lines):
             wrong.append(f"`{pattern}` is in `elsewhere`, but not in `evidence`, or it is about this")
         if vague(why):
             wrong.append(f"`elsewhere` has to say why `{pattern}` counts here")
-    for pattern in guarantee.get("runs", {}):
-        why = "it is in `runs`, but not in `evidence`" if pattern not in patterns else others.get(pattern)
-        if why:
-            wrong.append(f"`{pattern}` does not count: {why}")
+    for field in ("runs", "asks"):
+        for pattern in guarantee.get(field, {}):
+            why = f"it is in `{field}`, but not in `evidence`" if pattern not in patterns else others.get(pattern)
+            if why:
+                wrong.append(f"`{pattern}` does not count: {why}")
     return counted, others, wrong
 
 
@@ -428,6 +429,7 @@ def page(guarantees, abstractions, spare, lines):
             ("Specification", ", ".join(f"`{path}`" for path in guarantee.get("spec", []))),
             ("Evidence", named(line for line in guarantee.get("evidence", [])
                                if line not in others and line not in elsewhere) or "none that gives a level"),
+            ("Asks the real server for", named(dict.fromkeys(guarantee.get("asks", {}).values()))),
             ("Evidence from elsewhere", "; ".join(f"`{line}`: {why}" for line, why in elsewhere.items())),
             ("Runs too, and counts for no level", named(others)),
             ("Proven", "; ".join(f"{says} (`{line}`)" for line, says in guarantee.get("states", {}).items())),
@@ -546,6 +548,29 @@ def faults(lines, sources):
                       "PgDhtTorrentBatchWriter": "does not use `PgDhtTorrentBatchWriter`"}.items():
         yield why, on("crawler-save", levels=[3], evidence=["generated crawler_histories"],
                       runs={"generated crawler_histories": item})
+
+    # A comparison over HTTP that says nothing about its owner.
+    listed, real = "generated queue_jobs_parity", "POST /api/queue/jobs"
+
+    def over_http(route=real, line=listed, **claims):
+        def plant(at):
+            at["lines"].setdefault(line, True)
+            on("queue-job-list", **{"levels": [3], "evidence": [line], "asks": {line: route}, **claims})(at)
+        return plant
+    # No route table has the path, or it has it for another method.
+    for route in "POST /api/queue/nothing", "GET /api/queue/jobs":
+        yield f"bitmagnet-api has no `{route}`", over_http(route)
+    # Another test of the same program asks for this one.
+    yield "the file with this test does not ask for `/api/torrents/files`", over_http("POST /api/torrents/files")
+    # It has the routes of the crate, but the answers are made up.
+    yield "`requests` does not start the program bitmagnet-api", over_http(
+        line="test requests::an_empty_request_is_for_the_newest_torrents")
+    # No bug, one in another file, and those that only another test has noticed.
+    unnoticed = "that this very line notices"
+    yield unnoticed, over_http(planted=[])
+    yield unnoticed, over_http(planted=["planted/health.toml"])
+    yield unnoticed, over_http(line="test go_parity::jobs::a_job_that_is_kept_for_days_hides_no_other")
+    yield "it is in `asks`, but not in `evidence`", over_http(evidence=[])
 
     # Reasons that are none.
     borrowed = "driver lost_replies::real_worker"
