@@ -21,7 +21,7 @@ set_option maxRecDepth 2048
 namespace bitmagnet_query_ids
 
 /-- [bitmagnet_query_ids::Slot]
-    Source: 'src/lib.rs', lines 24:0-40:1 -/
+    Source: 'crates/bitmagnet-query-ids/src/lib.rs', lines 55:0-71:1 -/
 @[discriminant isize]
 inductive Slot (N : Type _) (W : Type _) where
 | Free : Slot N W
@@ -30,19 +30,19 @@ inductive Slot (N : Type _) (W : Type _) where
 | Resting : N → Std.U64 → Slot N W
 
 /-- [bitmagnet_query_ids::Ticket]
-    Source: 'src/lib.rs', lines 46:0-48:1
+    Source: 'crates/bitmagnet-query-ids/src/lib.rs', lines 77:0-79:1
     Visibility: public -/
 structure Ticket where
   id : Std.U16
 
 /-- [bitmagnet_query_ids::{bitmagnet_query_ids::Ticket}::id]:
-    Source: 'src/lib.rs', lines 52:4-54:5
+    Source: 'crates/bitmagnet-query-ids/src/lib.rs', lines 83:4-85:5
     Visibility: public -/
 def Ticket.impl.id (self : Ticket) : Result Std.U16 := do
   ok self.id
 
 /-- [bitmagnet_query_ids::Answer]
-    Source: 'src/lib.rs', lines 59:0-70:1
+    Source: 'crates/bitmagnet-query-ids/src/lib.rs', lines 90:0-101:1
     Visibility: public -/
 @[discriminant isize]
 inductive Answer (N : Type _) (W : Type _) where
@@ -53,13 +53,13 @@ inductive Answer (N : Type _) (W : Type _) where
 | Unknown : Answer N W
 
 /-- [bitmagnet_query_ids::QueryIds]
-    Source: 'src/lib.rs', lines 73:0-75:1
+    Source: 'crates/bitmagnet-query-ids/src/lib.rs', lines 104:0-106:1
     Visibility: public -/
 structure QueryIds (N : Type _) (W : Type _) where
   slots : alloc.vec.Vec (Slot N W)
 
 /-- [bitmagnet_query_ids::{bitmagnet_query_ids::QueryIds<N, W>}::new]: loop body 0:
-    Source: 'src/lib.rs', lines 83:8-85:9
+    Source: 'crates/bitmagnet-query-ids/src/lib.rs', lines 114:8-116:9
     Visibility: public -/
 @[rust_loop_body]
 def QueryIds.new_loop.body
@@ -74,7 +74,7 @@ def QueryIds.new_loop.body
   else ok (done slots)
 
 /-- [bitmagnet_query_ids::{bitmagnet_query_ids::QueryIds<N, W>}::new]: loop 0:
-    Source: 'src/lib.rs', lines 83:8-85:9
+    Source: 'crates/bitmagnet-query-ids/src/lib.rs', lines 114:8-116:9
     Visibility: public -/
 @[rust_loop]
 def QueryIds.new_loop
@@ -87,7 +87,7 @@ def QueryIds.new_loop
     slots
 
 /-- [bitmagnet_query_ids::{bitmagnet_query_ids::QueryIds<N, W>}::new]:
-    Source: 'src/lib.rs', lines 80:4-87:5
+    Source: 'crates/bitmagnet-query-ids/src/lib.rs', lines 111:4-118:5
     Visibility: public -/
 def QueryIds.new
   {N : Type _} (W : Type _) (coremarkerCopyInst : core.marker.Copy N)
@@ -100,7 +100,7 @@ def QueryIds.new
   ok { slots }
 
 /-- [bitmagnet_query_ids::{bitmagnet_query_ids::QueryIds<N, W>}::has_taken]:
-    Source: 'src/lib.rs', lines 119:4-125:5 -/
+    Source: 'crates/bitmagnet-query-ids/src/lib.rs', lines 150:4-156:5 -/
 def QueryIds.has_taken
   {N : Type _} {W : Type _} (coremarkerCopyInst : core.marker.Copy N)
   (corecmpPartialEqInst : core.cmp.PartialEq N N) (self : QueryIds N W)
@@ -117,7 +117,7 @@ def QueryIds.has_taken
   | Slot.Resting _ «until» => ok (now < «until»)
 
 /-- [bitmagnet_query_ids::{bitmagnet_query_ids::QueryIds<N, W>}::untaken]: loop body 0:
-    Source: 'src/lib.rs', lines 1:0-111:9 -/
+    Source: 'crates/bitmagnet-query-ids/src/lib.rs', lines 1:0-142:9 -/
 @[rust_loop_body]
 def QueryIds.untaken_loop.body
   {N : Type _} {W : Type _} (coremarkerCopyInst : core.marker.Copy N)
@@ -143,7 +143,7 @@ def QueryIds.untaken_loop.body
   else ok (done (place, left))
 
 /-- [bitmagnet_query_ids::{bitmagnet_query_ids::QueryIds<N, W>}::untaken]: loop 0:
-    Source: 'src/lib.rs', lines 1:0-111:9 -/
+    Source: 'crates/bitmagnet-query-ids/src/lib.rs', lines 1:0-142:9 -/
 @[rust_loop]
 def QueryIds.untaken_loop
   {N : Type _} {W : Type _} (coremarkerCopyInst : core.marker.Copy N)
@@ -158,7 +158,7 @@ def QueryIds.untaken_loop
     (place, left)
 
 /-- [bitmagnet_query_ids::{bitmagnet_query_ids::QueryIds<N, W>}::untaken]:
-    Source: 'src/lib.rs', lines 104:4-117:5 -/
+    Source: 'crates/bitmagnet-query-ids/src/lib.rs', lines 135:4-148:5 -/
 def QueryIds.untaken
   {N : Type _} {W : Type _} (coremarkerCopyInst : core.marker.Copy N)
   (corecmpPartialEqInst : core.cmp.PartialEq N N) (self : QueryIds N W)
@@ -177,7 +177,7 @@ def QueryIds.untaken
   else ok places
 
 /-- [bitmagnet_query_ids::{bitmagnet_query_ids::QueryIds<N, W>}::open]:
-    Source: 'src/lib.rs', lines 93:4-101:5
+    Source: 'crates/bitmagnet-query-ids/src/lib.rs', lines 124:4-132:5
     Visibility: public -/
 def QueryIds.open
   {N : Type _} {W : Type _} (coremarkerCopyInst : core.marker.Copy N)
@@ -200,7 +200,7 @@ def QueryIds.open
   else ok (none, self)
 
 /-- [bitmagnet_query_ids::{bitmagnet_query_ids::QueryIds<N, W>}::answer]:
-    Source: 'src/lib.rs', lines 128:4-161:5
+    Source: 'crates/bitmagnet-query-ids/src/lib.rs', lines 159:4-192:5
     Visibility: public -/
 def QueryIds.answer
   {N : Type _} {W : Type _} (coremarkerCopyInst : core.marker.Copy N)
@@ -267,7 +267,7 @@ def QueryIds.answer
            ok (Answer.Unknown, { slots := v1 })
 
 /-- [bitmagnet_query_ids::{bitmagnet_query_ids::QueryIds<N, W>}::end]:
-    Source: 'src/lib.rs', lines 168:4-180:5
+    Source: 'crates/bitmagnet-query-ids/src/lib.rs', lines 199:4-211:5
     Visibility: public -/
 def QueryIds.end
   {N : Type _} {W : Type _} (coremarkerCopyInst : core.marker.Copy N)
@@ -310,7 +310,7 @@ def QueryIds.end
     ok { slots := v1 }
 
 /-- [bitmagnet_query_ids::{bitmagnet_query_ids::QueryIds<N, W>}::is_taken]:
-    Source: 'src/lib.rs', lines 184:4-187:5
+    Source: 'crates/bitmagnet-query-ids/src/lib.rs', lines 215:4-218:5
     Visibility: public -/
 def QueryIds.is_taken
   {N : Type _} {W : Type _} (coremarkerCopyInst : core.marker.Copy N)
@@ -326,7 +326,7 @@ def QueryIds.is_taken
   else ok false
 
 /-- [bitmagnet_query_ids::{bitmagnet_query_ids::QueryIds<N, W>}::has_open]:
-    Source: 'src/lib.rs', lines 196:4-201:5 -/
+    Source: 'crates/bitmagnet-query-ids/src/lib.rs', lines 227:4-232:5 -/
 def QueryIds.has_open
   {N : Type _} {W : Type _} (coremarkerCopyInst : core.marker.Copy N)
   (corecmpPartialEqInst : core.cmp.PartialEq N N) (self : QueryIds N W)
@@ -343,7 +343,7 @@ def QueryIds.has_open
   | Slot.Resting _ _ => ok false
 
 /-- [bitmagnet_query_ids::{bitmagnet_query_ids::QueryIds<N, W>}::is_open]:
-    Source: 'src/lib.rs', lines 191:4-194:5
+    Source: 'crates/bitmagnet-query-ids/src/lib.rs', lines 222:4-225:5
     Visibility: public -/
 def QueryIds.is_open
   {N : Type _} {W : Type _} (coremarkerCopyInst : core.marker.Copy N)
@@ -358,7 +358,7 @@ def QueryIds.is_open
   else ok false
 
 /-- [bitmagnet_query_ids::{bitmagnet_query_ids::QueryIds<N, W>}::count_open]: loop body 0:
-    Source: 'src/lib.rs', lines 207:8-212:9
+    Source: 'crates/bitmagnet-query-ids/src/lib.rs', lines 238:8-243:9
     Visibility: public -/
 @[rust_loop_body]
 def QueryIds.count_open_loop.body
@@ -380,7 +380,7 @@ def QueryIds.count_open_loop.body
   else ok (done «open»)
 
 /-- [bitmagnet_query_ids::{bitmagnet_query_ids::QueryIds<N, W>}::count_open]: loop 0:
-    Source: 'src/lib.rs', lines 207:8-212:9
+    Source: 'crates/bitmagnet-query-ids/src/lib.rs', lines 238:8-243:9
     Visibility: public -/
 @[rust_loop]
 def QueryIds.count_open_loop
@@ -395,7 +395,7 @@ def QueryIds.count_open_loop
     («open», place)
 
 /-- [bitmagnet_query_ids::{bitmagnet_query_ids::QueryIds<N, W>}::count_open]:
-    Source: 'src/lib.rs', lines 204:4-214:5
+    Source: 'crates/bitmagnet-query-ids/src/lib.rs', lines 235:4-245:5
     Visibility: public -/
 @[reducible]
 def QueryIds.count_open
