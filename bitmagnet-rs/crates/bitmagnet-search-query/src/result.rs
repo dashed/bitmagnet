@@ -270,7 +270,9 @@ impl SearchResultItem {
     }
 }
 
-pub(crate) fn derive_title(name: &str, content: Option<&Content>, episodes: &Episodes) -> String {
+/// How a torrent is called: by its content if it has one, and otherwise by its own `name`.
+#[must_use]
+pub fn derive_title(name: &str, content: Option<&Content>, episodes: &Episodes) -> String {
     let Some(content) =
         content.filter(|content| !content.id.is_empty() && !content.title.is_empty())
     else {
