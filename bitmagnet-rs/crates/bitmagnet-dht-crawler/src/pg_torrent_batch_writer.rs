@@ -545,8 +545,23 @@ fn build_torrents_query(rows: &[PreparedTorrent<'_>]) -> QueryBuilder<Postgres> 
         values.push("CURRENT_TIMESTAMP").push("CURRENT_TIMESTAMP");
     });
     query.push(
-        " ON CONFLICT (info_hash) DO UPDATE SET name = EXCLUDED.name, files_status = EXCLUDED.files_status, files_count = EXCLUDED.files_count, updated_at = EXCLUDED.updated_at, files_data = EXCLUDED.files_data, file_extensions = EXCLUDED.file_extensions",
+        " ON CONFLICT (info_hash) DO UPDATE SET name = EXCLUDED.name, updated_at = EXCLUDED.updated_at",
     );
+    // A torrent that has its list of files and is now over the limit keeps what it has. One from before there
+    // was a count gets that, so that the triage doesn't ask for it again each time. The status decides, as for
+    // whoever reads the torrent: the list may be in `torrent_files` alone. So a torrent that says `multi` and
+    // has no list anywhere stays like that.
+    for column in [
+        "files_status",
+        "files_count",
+        "files_data",
+        "file_extensions",
+    ] {
+        query.push(format_args!(
+            ", {column} = CASE WHEN torrents.files_status = 'multi' AND EXCLUDED.files_status = 'over_threshold' \
+             THEN COALESCE(torrents.{column}, EXCLUDED.{column}) ELSE EXCLUDED.{column} END"
+        ));
+    }
     query
 }
 
@@ -803,7 +818,11 @@ mod tests {
 
         assert_eq!(
             queries[0].0,
-            "INSERT INTO torrents (info_hash, info_hash_v1, info_hash_v2, meta_version, name, size, private, files_status, files_count, files_data, file_extensions, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::\"FilesStatus\", $9, $10, $11, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) ON CONFLICT (info_hash) DO UPDATE SET name = EXCLUDED.name, files_status = EXCLUDED.files_status, files_count = EXCLUDED.files_count, updated_at = EXCLUDED.updated_at, files_data = EXCLUDED.files_data, file_extensions = EXCLUDED.file_extensions"
+            "INSERT INTO torrents (info_hash, info_hash_v1, info_hash_v2, meta_version, name, size, private, files_status, files_count, files_data, file_extensions, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::\"FilesStatus\", $9, $10, $11, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) ON CONFLICT (info_hash) DO UPDATE SET name = EXCLUDED.name, updated_at = EXCLUDED.updated_at\
+             , files_status = CASE WHEN torrents.files_status = 'multi' AND EXCLUDED.files_status = 'over_threshold' THEN COALESCE(torrents.files_status, EXCLUDED.files_status) ELSE EXCLUDED.files_status END\
+             , files_count = CASE WHEN torrents.files_status = 'multi' AND EXCLUDED.files_status = 'over_threshold' THEN COALESCE(torrents.files_count, EXCLUDED.files_count) ELSE EXCLUDED.files_count END\
+             , files_data = CASE WHEN torrents.files_status = 'multi' AND EXCLUDED.files_status = 'over_threshold' THEN COALESCE(torrents.files_data, EXCLUDED.files_data) ELSE EXCLUDED.files_data END\
+             , file_extensions = CASE WHEN torrents.files_status = 'multi' AND EXCLUDED.files_status = 'over_threshold' THEN COALESCE(torrents.file_extensions, EXCLUDED.file_extensions) ELSE EXCLUDED.file_extensions END"
         );
         assert_eq!(
             queries[1].0,

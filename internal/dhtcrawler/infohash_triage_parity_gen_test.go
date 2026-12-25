@@ -43,7 +43,7 @@ var updateDHTCrawlerInfoHashTriageParity = flag.Bool(
 	"rewrite the Rust DHT crawler info-hash-triage parity fixture",
 )
 
-const crawlerInfoHashTriageFixtureSHA256 = "1077af64bffa40d79e5c2276d91b29928268a51aaed7b33aeb2c3de940278cb1"
+const crawlerInfoHashTriageFixtureSHA256 = "f6b0226867d89334623d1ff85715ab8bd63873c2723f3a8bef453a7549279123"
 
 var crawlerInfoHashTriageExpectedNormalizedASTSHA256 = map[string]string{
 	"config.NewDefaultConfig":     "d044a4710817daf9a87dfab03ce22f138da3c6e1bf94d40bbbfd0fea70673f32",
