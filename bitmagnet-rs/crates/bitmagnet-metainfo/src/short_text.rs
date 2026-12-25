@@ -68,7 +68,8 @@ impl fmt::Debug for ShortText {
 
 #[cfg(test)]
 mod tests {
-    use ephyra::prelude::*;
+    use bitmagnet_campaign::prelude::*;
+    use bitmagnet_campaign::{assert_seen, run, Refusal, Seen};
 
     use super::*;
 
@@ -143,17 +144,23 @@ mod tests {
             .seed(20_261_225)
             .tests(20_000)
             .no_regressions();
-        let report = check(&config, parts, |parts| {
-            let length = parts.to_string().len();
-            classify(length <= LIMIT, "short enough");
-            classify(length > LIMIT, "too long");
-            is_all_that_fits(&parts)
+        let report = run(&config, parts, |parts: Parts| {
+            let (whole, short) = (parts.to_string(), ShortText::of(&parts));
+            if !is_all_that_fits(&parts) {
+                return Err(Refusal::new(
+                    "not all that fits",
+                    format!("{short:?} of {whole:?}"),
+                ));
+            }
+            let mut seen = Seen::nothing();
+            seen.mark(short.as_str() == whole, "a text stays whole");
+            seen.mark(short.as_str() != whole, "a text is cut");
+            Ok(seen)
         });
-        println!("{report}");
-        report.assert_passed();
-        for label in ["short enough", "too long"] {
-            assert!(report.labels.contains_key(label), "no test had {label}");
-        }
+        assert_seen(
+            &report,
+            [("a text stays whole", 100), ("a text is cut", 100)],
+        );
     }
 
     #[test]

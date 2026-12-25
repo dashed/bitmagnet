@@ -39,6 +39,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bitmagnet_blocking::blocked;
+use bitmagnet_campaign::prelude::*;
+use bitmagnet_campaign::{assert_seen, run, Refusal, Seen};
 use bitmagnet_commit_trace::observer::Observer;
 use bitmagnet_commit_trace::process_torrent::{PRODUCER, WORKER};
 use bitmagnet_commit_trace::reader::Checker;
@@ -52,14 +54,12 @@ use bitmagnet_queue::{
 };
 use bitmagnet_resolver::LiveContentResolver;
 use bitmagnet_tmdb::{TmdbClient, TmdbConfig};
-use ephyra::prelude::*;
-use ephyra::TestResult;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::PgPool;
 use tokio::runtime::Runtime;
 
-use scenario::Scenario;
-use settlement::{Around, Expected, Fate, Polled, Settled};
+use scenario::{Hint, Row, Scenario};
+use settlement::{Around, Expected, Fate, Objection, Polled, Settled};
 use staging::{shrink_staged, staged, Staged};
 use store::Committed;
 use tmdb::Tmdb;
@@ -290,22 +290,19 @@ impl Sides {
     }
 }
 
-/// What the two sides disagree about, or nothing.
-fn differences(go: &Run, rust: &Run) -> String {
-    let mut out = String::new();
+/// What the two sides disagree about.
+fn differences(go: &Run, rust: &Run) -> Vec<Refusal> {
+    let mut wrong = Vec::new();
+    let mut differ = |part: &str, shown: String| {
+        wrong.push(Refusal::new(format!("Go and Rust differ in {part}"), shown));
+    };
     if go.error != rust.error {
-        let _ = writeln!(
-            out,
-            "error\n  go:   {:?}\n  rust: {:?}",
-            go.error, rust.error
-        );
+        let shown = format!("  go:   {:?}\n  rust: {:?}", go.error, rust.error);
+        differ("the error", shown);
     }
     if go.asked != rust.asked {
-        let _ = writeln!(
-            out,
-            "TMDB\n  go:   {:?}\n  rust: {:?}",
-            go.asked, rust.asked
-        );
+        let shown = format!("  go:   {:?}\n  rust: {:?}", go.asked, rust.asked);
+        differ("what they ask TMDB", shown);
     }
     for (table, go_rows) in &go.committed {
         let rust_rows = &rust.committed[table];
@@ -318,59 +315,98 @@ fn differences(go: &Run, rust: &Run) -> String {
             }
             only
         };
+        let mut shown = String::new();
         for (side, rows) in [
             ("go:  ", only(go_rows, rust_rows)),
             ("rust:", only(rust_rows, go_rows)),
         ] {
             for row in rows {
-                let _ = writeln!(out, "{table}\n  {side} {row}");
+                let _ = writeln!(shown, "  {side} {row}");
             }
         }
+        if !shown.is_empty() {
+            differ(table, shown);
+        }
     }
-    out
+    wrong
 }
 
-fn describe(scenario: &Scenario, go: &Run) {
-    let job = &scenario.job;
-    let hints = || scenario.torrents.iter().filter_map(|t| t.hint.as_ref());
-    classify(job.rematch, "rematch");
-    classify(job.sole, "the worker alone");
-    classify(job.priority == 20, "an importer's priority");
-    classify(job.flags.contains(&Some(false)), "a flag off");
-    classify(hints().any(|hint| hint.content.is_some()), "a sourced hint");
-    classify(hints().any(|hint| hint.content.is_none()), "a plain hint");
-    classify(go.error.is_some(), "the job fails");
-    classify(!go.committed["queue_jobs"].is_empty(), "a retry job");
-    classify(
-        go.committed["torrents"].len() < scenario.torrents.len(),
+/// What the worker did with the job.
+fn describe(scenario: &Scenario, rust: &Settled, seen: &mut Seen) {
+    let (job, run) = (&scenario.job, &rust.run);
+    let rows = |table: &str| &run.committed[table];
+    seen.mark(true, rust.fate.label());
+    seen.mark(rust.verdict.is_some(), "replayed by Spock");
+    // Its line in campaigns.txt doesn't have this one, so the first job that is left out fails CI.
+    seen.mark(rust.verdict.is_none(), settlement::FARES_OTHERWISE);
+    seen.mark(
+        job.sole && rust.fate == Fate::Processed,
+        "the worker alone processes a job",
+    );
+    let queued = rows("queue_jobs");
+    seen.mark(!queued.is_empty(), "another job is queued");
+    let inherits = queued.iter().any(|row| row.contains(r#""priority":20"#));
+    seen.mark(
+        job.priority == 20 && inherits,
+        "a job inherits an importer's priority",
+    );
+    seen.mark(
+        rows("torrents").len() < scenario.torrents.len(),
         "a torrent is deleted",
     );
     for route in ["/search", "/find", "/movie", "/tv"] {
-        classify(
-            go.asked.iter().any(|path| path.starts_with(route)),
-            format!("asks {route}"),
-        );
+        let asks = run.asked.iter().any(|path| path.starts_with(route));
+        seen.mark(asks, format!("asks {route}"));
     }
-    let matched = |row: &&String| row.contains(r#""content_source":"tmdb""#);
-    classify(
-        go.committed["torrent_contents"]
-            .iter()
-            .any(|row| matched(&row)),
-        "a match",
-    );
     let local = scenario.titles.iter().filter(|title| title.local).count();
-    classify(go.committed["content"].len() > local, "a new title");
+    seen.mark(rows("content").len() > local, "a new title");
+
+    // Only a job that did its work has filed its torrents, or has asked nobody on purpose.
+    if ![Fate::Processed, Fate::PutOff].contains(&rust.fate) {
+        return;
+    }
+    let is_off = job.flags[1] == Some(false) || job.flags[2] == Some(false);
+    seen.mark(
+        is_off && run.asked.is_empty(),
+        "a flag is off, and nobody asks TMDB",
+    );
+    for (hash, torrent) in scenario.info_hashes().zip(&scenario.torrents) {
+        let Some(filed) = settlement::filed(&run.committed, &hash) else {
+            continue;
+        };
+        seen.mark(filed.contains("/tmdb/"), "a match");
+        let had = torrent.rows.iter().filter_map(|row| match row {
+            Row::Matched(id) => Some(format!("/tmdb/{id}")),
+            Row::Unmatched(_) => None,
+        });
+        let had: Vec<String> = had.collect();
+        let is_another = !had.is_empty() && !had.iter().any(|title| filed.ends_with(title));
+        seen.mark(job.rematch && is_another, "a rematch files it elsewhere");
+        match &torrent.hint {
+            Some(Hint {
+                content: Some((source, id)),
+                ..
+            }) => seen.mark(
+                filed.ends_with(&format!("/{source}/{id}")),
+                "filed under the title of its hint",
+            ),
+            Some(hint) => seen.mark(
+                filed.starts_with(&format!("{}/", hint.content_type)),
+                "filed under the type of its hint",
+            ),
+            None => {}
+        }
+    }
 }
 
 const REACHED: &[&str] = &[
-    "rematch",
-    "the worker alone",
-    "an importer's priority",
-    "a flag off",
-    "a sourced hint",
-    "a plain hint",
-    "the job fails",
-    "a retry job",
+    "a rematch files it elsewhere",
+    "the worker alone processes a job",
+    "a job inherits an importer's priority",
+    "a flag is off, and nobody asks TMDB",
+    "filed under the title of its hint",
+    "filed under the type of its hint",
+    "another job is queued",
     "a torrent is deleted",
     "Go skips a job of deletions",
     "Go skips deletions beside failures",
@@ -407,14 +443,15 @@ fn unlisted(scenario: &Scenario) -> String {
 
 /// Runs the job on both sides. The worker, of which `poll` is one poll, must do
 /// with it what the contract says, and where Go does the same, commit the same.
-/// Its commits are recorded as `name`. Returns what is wrong.
+/// Its commits are recorded as `name`.
 fn judge(
     sides: &Sides,
     name: &str,
     scenario: &Scenario,
     around: Around,
     poll: &dyn Fn() -> Polled,
-) -> (Expected, Settled, Vec<String>) {
+) -> Judged {
+    let mut seen = Seen::nothing();
     let mut go = sides.run_go(scenario);
     let deleting = sides.undo_go_skips_lone_deletes(scenario, &[scenario.payload()], &go);
     if let Some(deleting) = deleting {
@@ -423,25 +460,41 @@ fn judge(
             let only_deletes =
                 scenario.job.missing.is_none() && scenario.torrents.iter().all(|t| t.banned);
             assert_eq!(go.error.is_none(), only_deletes, "{:?}", go.error);
-            classify(only_deletes, "Go skips a job of deletions");
-            classify(!only_deletes, "Go skips deletions beside failures");
+            seen.mark(only_deletes, "Go skips a job of deletions");
+            seen.mark(!only_deletes, "Go skips deletions beside failures");
         }
         go = deleting;
     }
     let expected = sides.expect(scenario, around, &go);
     sides.tmdb.set(&scenario.titles);
     let rust = sides.settle(name, scenario, around, &expected, poll);
-    describe(scenario, &go);
-    let mut wrong: Vec<String> = rust.objections.iter().map(ToString::to_string).collect();
+    let mut wrong: Vec<Refusal> = rust.objections.iter().map(Objection::refusal).collect();
     if [Fate::Processed, Fate::PutOff].contains(&rust.fate) && expected.others.is_none() {
-        wrong.push(differences(&go, &rust.run));
+        wrong.extend(differences(&go, &rust.run));
     }
-    wrong.retain(|wrong| !wrong.is_empty());
     let unblocked = sides.unblocked(scenario);
     if !unblocked.is_empty() {
-        wrong.push(format!("deleted, not blocked: {unblocked:?}"));
+        wrong.push(Refusal::new(
+            "deleted, not blocked",
+            format!("{unblocked:?}"),
+        ));
     }
-    (expected, rust, wrong)
+    seen.mark(expected.refuses_a_part(), "refused in part");
+    describe(scenario, &rust, &mut seen);
+    Judged {
+        expected,
+        rust,
+        seen,
+        wrong,
+    }
+}
+
+/// What came of a job.
+struct Judged {
+    expected: Expected,
+    rust: Settled,
+    seen: Seen,
+    wrong: Vec<Refusal>,
 }
 
 #[test]
@@ -453,30 +506,18 @@ fn go_and_the_worker_commit_the_same() {
         .seed(20_261_223)
         .tests(1_500)
         .no_regressions();
-    let report = check(
+    let report = run(
         &config,
         staged.with_shrink(shrink_staged),
-        |staged: Staged| {
-            let Staged { scenario, around } = staged;
-            let (expected, rust, wrong) =
-                judge(&sides, &unlisted(&scenario), &scenario, around, &|| {
-                    sides.poll(&scenario)
-                });
-            classify(true, rust.fate.label());
-            classify(rust.verdict.is_some(), "replayed by Spock");
-            classify(rust.verdict.is_none(), settlement::FARES_OTHERWISE);
-            classify(expected.refuses_a_part(), "refused in part");
-            let report = format!("{}\n{}", scenario.payload(), wrong.join("\n"));
-            TestResult::check(wrong.is_empty(), report)
+        |Staged { scenario, around }| {
+            let name = unlisted(&scenario);
+            let judged = judge(&sides, &name, &scenario, around, &|| sides.poll(&scenario));
+            Refusal::of(judged.wrong).map(|()| judged.seen)
         },
     );
-    println!("{report}");
-    report.assert_passed();
+    let one_percent = report.tests.div_ceil(100);
+    assert_seen(&report, REACHED.iter().map(|label| (label, one_percent)));
     let count = |label: &str| report.labels.get(label).copied().unwrap_or_default();
-    let rarest = REACHED.iter().map(|label| (count(label), label)).min();
-    let (seen, label) = rarest.expect("a label");
-    println!("the rarest is {label:?}: {seen} jobs");
-    assert!(seen * 100 >= report.tests, "{label}: {seen} jobs");
     let replayed = count("replayed by Spock");
     println!("{} jobs: {replayed} replayed by Spock", report.tests);
     let excluded = count(settlement::FARES_OTHERWISE);
