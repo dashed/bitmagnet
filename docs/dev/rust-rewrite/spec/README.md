@@ -1487,6 +1487,9 @@ does not say that all went well. A handler that panics costs only its own connec
 Such a program says how long a request may take, and the frame doesn't start it if a stop leaves less.
 The model leaves that out. The crate's tests have it.
 
+One end has a history of its own in the driver, as chance hardly ever finds it: a client that only asks how
+the work is gets cut, and all else is good. That is a good end.
+
 Each `bug_` model breaks one of these in one way, and is refused by the rule that it names. For example, in
 `bug_only_a_signal_starts_the_clock` a program whose work asks for a stop itself never ends.
 
