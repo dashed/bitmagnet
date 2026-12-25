@@ -31,6 +31,7 @@ SCRAPE = "bitmagnet-dht", "src/scrape.rs", "scrape::proofs"
 INBOUND = "bitmagnet-dht", "src/inbound.rs", "inbound::proofs"
 MESSAGE = "bitmagnet-dht", "src/inbound.rs", "inbound::message_proofs"
 ANSWER = "bitmagnet-dht", "src/inbound.rs", "inbound::answer_proofs"
+SKIP = "bitmagnet-dht", "src/inbound.rs", "inbound::skip_proofs"
 WAIT = "bitmagnet-common", "src/backoff.rs", "backoff::proofs"
 BACKOFF = "bitmagnet-queue", "src/backoff.rs", "backoff::proofs"
 
@@ -278,6 +279,29 @@ CONTROLS = {
          "byte(response.", ("response.seeders_bloom = Some(", "response.peers_bloom = Some("),
          ("b\"BFpe\" => {\n                    let (offset, value) = self.parse_bytes(\"r.BFpe\")?;\n                    response.peers_bloom",
           "b\"BFpe\" => {\n                    let (offset, value) = self.parse_bytes(\"r.BFpe\")?;\n                    response.seeders_bloom")),
+    ],
+    SKIP: [
+        ("a string takes the byte behind it", "a_string_is_a_part_of_the_input", "end <= cursor.input.len()",
+         ("self.offset = end;\n        Ok((offset, value))", "self.offset = end + 1;\n        Ok((offset, value))")),
+        ("a raw string takes the byte behind it", "a_raw_string_is_a_part_of_the_input", "end <= cursor.input.len()",
+         ("self.offset = end;\n        Ok(value)", "self.offset = end + 1;\n        Ok(value)")),
+        ("a number needs no end", "a_number_is_a_part_of_the_input", "end <= cursor.input.len()",
+         ("\n        if self.input.get(self.offset) != Some(&b'e') {", "\n        if false {")),
+        ("an x is taken for a value", "a_skipped_value_ends_inside_the_input", "start < end",
+         ("b'd' => self.skip_generic_dictionary(depth)?,", "b'd' => self.skip_generic_dictionary(depth)?,\n            b'x' => {}")),
+        ("a skipped list takes the byte behind it", "a_skipped_list_ends_inside_the_input", "end <= cursor.input.len()",
+         ("self.skip_generic(depth + 1)?;\n        }\n        Ok(())\n    }\n\n    fn skip_generic_dictionary",
+          "self.skip_generic(depth + 1)?;\n        }\n        self.offset += 1;\n        Ok(())\n    }\n\n"
+          "    fn skip_generic_dictionary")),
+        ("a skipped dictionary takes the byte behind it", "a_skipped_dictionary_ends_inside_the_input",
+         "end <= cursor.input.len()",
+         ("self.require_dictionary_value()?;\n            self.skip_generic(depth + 1)?;\n        }\n",
+          "self.require_dictionary_value()?;\n            self.skip_generic(depth + 1)?;\n        }\n        self.offset += 1;\n")),
+        ("a raw number needs no end", "a_skipped_raw_value_ends_inside_the_input", "end <= cursor.input.len()",
+         ("\n                if self.input.get(self.offset) != Some(&b'e') {", "\n                if false {")),
+        ("a raw container takes the byte behind it", "a_skipped_raw_container_ends_inside_the_input",
+         "end <= cursor.input.len()",
+         ("self.skip_raw(depth + 1)?;\n        }\n", "self.skip_raw(depth + 1)?;\n        }\n        self.offset += 1;\n")),
     ],
     WAIT: [
         ("the first failure waits twice as long", "the_first_failure_waits_the_first_wait",
