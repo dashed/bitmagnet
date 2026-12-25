@@ -1,0 +1,294 @@
+# What a search for torrents asks, which backend answers, and what the answer says of it.
+#
+# These can only be seen by spock's driver, search_route::one_search_at_a_time, which a list can't
+# name yet: a timeout is an empty page; a failing database is an empty page; the first failure
+# switches the index off; PostgreSQL gets no time limit.
+
+[programs.api_requests]
+cargo = "-p bitmagnet-api --test requests"
+
+[programs.service]
+cargo = "-p bitmagnet-service --lib"
+
+[programs.serve]
+cargo = "-p bitmagnet-search-serve --lib"
+
+[programs.query]
+cargo = "-p bitmagnet-search-query --lib"
+
+[programs.graphql]
+cargo = "-p bitmagnet-graphql --lib"
+
+[[bugs]]
+name = "an estimate looks exact"
+file = "crates/bitmagnet-api/src/search.rs"
+edits = [
+  { old = "is_estimate: result.total_count_is_estimate", new = "is_estimate: result.total_count_is_estimate && false" },
+]
+caught_by = [
+  { program = "api_requests", test = "a_guessed_number_does_not_look_counted", message = "left: [Object {\"count\": Number(1000), \"isEstimate\": Bool(false)}" },
+]
+
+[[bugs]]
+name = "a filter is ignored"
+file = "crates/bitmagnet-api/src/search.rs"
+edits = [
+  { old = "(Facet::Language, known(&filters.language))", new = "(Facet::Language, Vec::new())" },
+]
+caught_by = [
+  { program = "api_requests", test = "every_part_of_a_request_reaches_the_search", message = "left: [(ContentType, true, [\"null\", \"tv_show\"]), (TorrentSource, false, [\"dht\"]), (TorrentTag, false, [\"null\"]), (FileType, false, [\"video\"]), (ContentGenre," },
+]
+
+[[bugs]]
+name = "the end of a size range is ignored"
+file = "crates/bitmagnet-api/src/search.rs"
+edits = [
+  { old = "        max: max.map(bytes),", new = "        max: None.or_else(|| max.map(bytes).filter(|_| false))," },
+]
+caught_by = [
+  { program = "api_requests", test = "every_part_of_a_request_reaches_the_search", message = "left: Some(And([SizeRange { min: Some(0), max: None }" },
+]
+
+[[bugs]]
+name = "a limit is not applied"
+file = "crates/bitmagnet-api/src/search.rs"
+edits = [
+  { old = "PageSize::new(small(limit))", new = "PageSize::new(small(limit) * 0 + 100)" },
+]
+caught_by = [
+  { program = "api_requests", test = "an_empty_request_is_for_the_newest_torrents", message = "left: (100, 0) right: (20, 0)" },
+]
+
+[[bugs]]
+name = "a page starts one row late"
+file = "crates/bitmagnet-api/src/search.rs"
+edits = [
+  { old = "offset: small((page - 1) * limit)", new = "offset: small((page - 1) * limit + (page - 1).min(1))" },
+]
+caught_by = [
+  { program = "api_requests", test = "every_part_of_a_request_reaches_the_search", message = "left: (100, 999901) right: (100, 999900)" },
+]
+
+[[bugs]]
+name = "the direction is lost"
+file = "crates/bitmagnet-api/src/search.rs"
+edits = [
+  { old = "direction: if descending {", new = "direction: if descending || true {" },
+]
+caught_by = [
+  { program = "api_requests", test = "every_part_of_a_request_reaches_the_search", message = "left: Descending right: Ascending" },
+]
+
+[[bugs]]
+name = "a list has no maximum"
+file = "crates/bitmagnet-api/src/input.rs"
+edits = [
+  { old = "(1..=MOST_VALUES).contains(&values.len())", new = "(1..).contains(&values.len())" },
+]
+caught_by = [
+  { program = "api_requests", test = "nothing_outside_the_description_is_taken", message = "left: 200 right: 400" },
+]
+
+[[bugs]]
+name = "a facet that failed is hidden"
+file = "crates/bitmagnet-api/src/search.rs"
+edits = [
+  { old = "incomplete: missing.into_iter().map(Part::from)", new = "incomplete: missing.into_iter().filter(|part| *part != Missing::Facets).map(Part::from)" },
+]
+caught_by = [
+  { program = "api_requests", test = "an_answer_says_what_it_lacks", message = "\"incomplete\": Array [String(\"time\"), String(\"memory\"), String(\"large_torrents\")], \"items\"" },
+]
+
+[[bugs]]
+name = "the seeders are those of the sources"
+file = "crates/bitmagnet-api/src/search.rs"
+edits = [
+  { old = "seeders: item.torrent_content.seeders,", new = "seeders: item.max_source_seeders," },
+]
+caught_by = [
+  { program = "api_requests", test = "an_item_and_its_torrent_have_their_own_numbers", message = "left: [Number(11), Number(3)] right: [0, 3]" },
+]
+
+[[bugs]]
+name = "a field that is there twice has no name"
+file = "crates/bitmagnet-api/src/endpoint.rs"
+edits = [
+  { old = "is there twice\"),\n                Some(field),", new = "is there twice\"),\n                None," },
+]
+caught_by = [
+  { program = "api_requests", test = "nothing_outside_the_description_is_taken", message = "left: None right: Some(\"limit\")" },
+]
+
+[[bugs]]
+name = "the best match has to be asked for"
+file = "crates/bitmagnet-api/src/search.rs"
+edits = [
+  { old = "descending == Some(false)", new = "descending != Some(true)" },
+]
+caught_by = [
+  { program = "api_requests", test = "an_empty_request_is_for_the_newest_torrents", message = "the best match is always first" },
+]
+
+[[bugs]]
+name = "unknown is a text"
+file = "crates/bitmagnet-service/src/present.rs"
+edits = [
+  { old = "value == \"null\" && !facet.has_names()", new = "value == \"null\" && !facet.has_names() && facet == TorrentContentFacet::ReleaseYear" },
+]
+caught_by = [
+  { program = "api_requests", test = "facets_have_the_order_of_their_labels_and_unknown_at_the_end", message = "left: [String(\"V720p\"), String(\"V1080p\"), String(\"null\")]" },
+  { program = "graphql", test = "schema::search_resolvers::tests::all_nine_facets_map_with_natural_order_and_null_last", message = "invalid video resolution: null" },
+]
+
+[[bugs]]
+name = "a tag called null is unknown"
+file = "crates/bitmagnet-service/src/present.rs"
+edits = [
+  { old = "value == \"null\" && !facet.has_names()", new = "value == \"null\"" },
+]
+caught_by = [
+  { program = "api_requests", test = "facets_have_the_order_of_their_labels_and_unknown_at_the_end", message = "left: [String(\"a\"), String(\"z\"), Null]" },
+  { program = "graphql", test = "schema::search_resolvers::tests::all_nine_facets_map_with_natural_order_and_null_last", message = "has no unknown" },
+]
+
+[[bugs]]
+name = "the fallback is not said"
+file = "crates/bitmagnet-service/src/torrents.rs"
+edits = [
+  { old = "PathAnswer::Declined(reason) => Some(reason),", new = "PathAnswer::Declined(_) => None," },
+]
+caught_by = [
+  { program = "service", test = "torrents::tests::postgresql_stands_in_and_says_so", message = "left: PostgreSql { fallback: None } right: PostgreSql { fallback: Some(IndexFailed) }" },
+]
+
+[[bugs]]
+name = "no turn is an empty page"
+file = "crates/bitmagnet-search-serve/src/composer.rs"
+edits = [
+  { old = "Err(self.fails(crate::Error::Busy))", new = "Err(Refused::Declined(Reason::CandidatesUnreadable))" },
+]
+caught_by = [
+  { program = "serve", test = "composer::tests::saturated_refine_slot_sheds_multi_and_single_chunk_routes", message = "Err(crate::Error::Busy)" },
+]
+
+[[bugs]]
+name = "late rows are an empty page"
+file = "crates/bitmagnet-search-serve/src/composer.rs"
+edits = [
+  { old = "if cap == RefineCap::Deadline && matches == 0 {", new = "if cap == RefineCap::Deadline && matches == usize::MAX {" },
+]
+caught_by = [
+  { program = "serve", test = "composer::tests::a_time_limit_without_any_row_is_an_error", message = "Err(crate::Error::TimedOut)" },
+]
+
+[[bugs]]
+name = "lost facets are not said"
+file = "crates/bitmagnet-search-serve/src/composer.rs"
+edits = [
+  { old = "            missing.insert(Missing::Facets);\n", new = "" },
+]
+caught_by = [
+  { program = "serve", test = "composer::tests::refined_aggregation_error_serves_items_and_is_observable", message = "left: [] right: [Facets]" },
+  { program = "serve", test = "composer::tests::route_deadline_serves_accumulated_prefix_not_pg_fallback", message = "left: [Time] right: [Time, Facets]" },
+]
+
+[[bugs]]
+name = "an empty answer of a lagging index counts"
+file = "crates/bitmagnet-search-serve/src/composer.rs"
+edits = [
+  { old = "        if ids.is_empty() {\n            if let Some(reason) = self.trust().declined() {", new = "        if ids.is_empty() && false {\n            if let Some(reason) = self.trust().declined() {" },
+]
+caught_by = [
+  { program = "serve", test = "composer::tests::zero_candidates_are_authoritative_only_while_health_gate_is_healthy", message = "right: Declined(IndexBehind)" },
+]
+
+[[bugs]]
+name = "a page of no torrents has all"
+file = "crates/bitmagnet-search-serve/src/refine.rs"
+edits = [
+  { old = "        .take(place(limit))", new = "        .take(if limit == 0 { usize::MAX } else { place(limit) })" },
+]
+caught_by = [
+  { program = "serve", test = "composer::tests::a_page_of_no_torrents_has_none", message = "left: 2 right: 0" },
+  { program = "serve", test = "refine::tests::a_page_starts_at_the_offset_and_has_at_most_the_limit", message = "paginate(vec![\"A\", \"B\", \"C\"], 1, 0).is_empty()" },
+]
+
+[[bugs]]
+name = "files are in the order of the sources"
+file = "crates/bitmagnet-search-serve/src/composer.rs"
+edits = [
+  { old = "                .torrent_content\n                .seeders\n                .cmp(&right.torrent_content.torrent_content.seeders)", new = "                .max_source_seeders\n                .cmp(&right.torrent_content.max_source_seeders)" },
+]
+caught_by = [
+  { program = "serve", test = "composer::tests::file_rows_default_size_and_torrent_field_sorts_are_deterministic", message = "unexpected seeders ordering" },
+]
+
+[[bugs]]
+name = "GraphQL has the seeders of the sources"
+file = "crates/bitmagnet-graphql/src/schema/search_resolvers.rs"
+edits = [
+  { old = "        seeders: item.torrent_content.seeders.map(i64::from),", new = "        seeders: item.max_source_seeders.map(i64::from)," },
+]
+caught_by = [
+  { program = "graphql", test = "schema::search_resolvers::tests::an_item_and_its_torrent_have_their_own_numbers_and_times", message = "left: (Some(11), Some(1)) right: (Some(9), Some(1))" },
+]
+
+[[bugs]]
+name = "a file has no extension"
+file = "crates/bitmagnet-service/src/present.rs"
+edits = [
+  { old = "file_extension_from_path(&torrent.name)\n            .into_iter()\n            .collect()", new = "file_extension_from_path(&torrent.name)\n            .into_iter()\n            .take(0)\n            .collect()" },
+]
+caught_by = [
+  { program = "graphql", test = "schema::search_resolvers::tests::a_torrent_that_is_a_file_has_the_extension_of_its_name", message = "left: [] right: [\"mkv\"]" },
+]
+
+[[bugs]]
+name = "a page of no torrents shows the one it looked for"
+file = "crates/bitmagnet-graphql/src/schema/search_resolvers.rs"
+edits = [
+  { old = "        result.items.clear();\n", new = "" },
+]
+caught_by = [
+  { program = "graphql", test = "schema::search_resolvers::tests::a_page_has_the_rows_that_someone_asks_for", message = "left: 1 right: 0" },
+]
+
+[[bugs]]
+name = "a page of no torrents hides the next page"
+file = "crates/bitmagnet-graphql/src/schema/search_resolvers.rs"
+edits = [
+  { old = "        result.has_next_page |= asks_for_next_page && !result.items.is_empty();\n", new = "" },
+]
+caught_by = [
+  { program = "graphql", test = "schema::search_resolvers::tests::a_page_has_the_rows_that_someone_asks_for", message = "left: Some(false) right: Some(true)" },
+]
+
+[[bugs]]
+name = "each file type is asked for"
+file = "crates/bitmagnet-search-query/src/facets.rs"
+edits = [
+  { old = "TorrentTag | ContentGenre => FacetLogic::And,\n        ContentType | TorrentSource | FileType |", new = "TorrentTag | ContentGenre | FileType => FacetLogic::And,\n        ContentType | TorrentSource |" },
+]
+caught_by = [
+  { program = "query", test = "facets::tests::facet_criteria_cover_every_facet_and_null_bucket", message = "left: And([TorrentFileTypeIn([Audio]), TorrentFileTypeIn([Video])])" },
+]
+
+[[bugs]]
+name = "one tag is enough"
+file = "crates/bitmagnet-search-query/src/facets.rs"
+edits = [
+  { old = "TorrentTag | ContentGenre => FacetLogic::And,\n        ContentType |", new = "ContentGenre => FacetLogic::And,\n        TorrentTag | ContentType |" },
+]
+caught_by = [
+  { program = "query", test = "facets::tests::facet_criteria_cover_every_facet_and_null_bucket", message = "left: Or([TorrentTag([\"approved\"]), TorrentTag([\"trusted\"])])" },
+]
+
+[[bugs]]
+name = "ties are in no order"
+file = "crates/bitmagnet-search-query/src/order.rs"
+edits = [
+  { old = "    columns.push(OrderColumn {\n        expression: \"torrent_contents.id\".to_owned(),\n        direction,\n    });\n", new = "" },
+]
+caught_by = [
+  { program = "query", test = "search::tests::every_order_ends_with_the_id_in_its_direction", message = "ORDER BY _order_0 DESC LIMIT 10" },
+]

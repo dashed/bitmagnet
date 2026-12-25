@@ -488,6 +488,48 @@ async fn facets_have_the_order_of_their_labels_and_unknown_at_the_end() {
     assert_eq!(values("torrentTag"), ["a", "null", "z"]);
 }
 
+/// PostgreSQL's planner guesses a number if counting would take too long.
+#[tokio::test]
+async fn a_guessed_number_does_not_look_counted() {
+    let answer: Answer = || {
+        let item = |label: &str, is_estimate| AggregationItem {
+            label: label.to_owned(),
+            count: 3,
+            is_estimate,
+        };
+        let group = AggregationGroup {
+            label: String::new(),
+            logic: FacetLogic::Or,
+            items: [
+                ("a".to_owned(), item("a", false)),
+                ("b".to_owned(), item("b", true)),
+            ]
+            .into(),
+        };
+        let result = SearchResult {
+            total_count: 1_000,
+            total_count_is_estimate: true,
+            has_next_page: true,
+            aggregations: [(TorrentContentFacet::TorrentTag.key().to_owned(), group)].into(),
+            ..SearchResult::default()
+        };
+        let source = Source::PostgreSql { fallback: None };
+        Ok(TorrentAnswer { result, source })
+    };
+    let (_, _, answer) = search(server(Some(answer)).0, "{}").await;
+    assert_eq!(
+        [&answer["total"], &answer["hasNextPage"], &answer["facets"]],
+        [
+            &json!({ "count": 1_000, "isEstimate": true }),
+            &json!(true),
+            &json!({ "torrentTag": [
+                { "value": "a", "label": "a", "count": 3, "isEstimate": false },
+                { "value": "b", "label": "b", "count": 3, "isEstimate": true },
+            ] }),
+        ]
+    );
+}
+
 #[tokio::test]
 async fn the_version_is_that_of_the_server() {
     let request = Request::get("/api/version").body(Body::empty()).unwrap();
