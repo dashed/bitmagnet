@@ -130,6 +130,12 @@ run into the pull request. Everybody can read both, so a list says nothing about
 open. If a test starts a program that is not Rust, such as Go's server, the list asks for it by its name in
 `HELPERS` in `planted_bugs.py`.
 
+A driver has to notice the bug within the first tenth of its runs, or in the first one if there are few, and
+the table says in which run it did. Later is luck: the seeds are always the same, but with any change of the
+model they pick other steps. Then give the bug a path of its own, a `test` in the spec whose model takes only
+the steps that lead to it. If only numbers make it late, such as a limit that few runs reach, the list says so
+in `late_because`. For the broken models in `campaigns.txt`, CI only shows which of them are refused late.
+
 | Contract | Code it is about | Model or generator | Driver or reader | What runs it |
 | --- | --- | --- | --- | --- |
 | Go on standby | `internal/queue/server` | `queue_standby.spock` | `drive-go-queue.sh`, `spock_drive_integration_test.go` | `campaigns.py drivers` |
