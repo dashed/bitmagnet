@@ -17,6 +17,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use bitmagnet_common::go::{parse_go_bool, parse_go_duration};
 use bitmagnet_db::PgPool;
+use bitmagnet_service::health::HealthConfig;
 use bitmagnet_service::{PathsearchMetrics, Service, Settings};
 use clap::{Args as ClapArgs, Parser};
 use serde::Serialize;
@@ -286,9 +287,10 @@ async fn main() -> anyhow::Result<()> {
     let schema = bitmagnet_graphql::build_runtime_search_schema_with_mutations(
         version.clone(),
         pool.clone(),
-        bitmagnet_graphql::RuntimeConfig {
-            peer_graphql_urls: args.health_peer_graphql_urls,
-            peer_timeout: args.health_peer_timeout,
+        HealthConfig {
+            peers: args.health_peer_graphql_urls,
+            peer_limit: args.health_peer_timeout,
+            ..HealthConfig::default()
         },
         searches,
         tag_mutations,
