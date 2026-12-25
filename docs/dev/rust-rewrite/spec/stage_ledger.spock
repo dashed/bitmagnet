@@ -350,8 +350,8 @@ impl State {
     action start(self, b: Batch) -> State {
         require !(b in self.batches);
         require self.starts()
-        || StartsWhenClosed in FLAWS && self.is_closed
-        || IgnoresTheLimit in FLAWS && self.free == 0;
+        || StartsWhenClosed in FLAWS && self.is_closed && self.free > 0
+        || IgnoresTheLimit in FLAWS && !self.is_closed && self.free == 0;
         Self {
             ..self,
             batches: self.batches | {b},
@@ -1153,7 +1153,7 @@ test bug_has_a_lower_limit {
 
 // The batches are larger than they may be.
 test bug_waits_for_a_larger_batch {
-    ..real_ledger;
-    args = ["limit=2", "size=3"];
+    ..real_ledger_one_at_a_time;
+    args = ["limit=1", "size=2"];
     expect = diverges;
 }

@@ -1337,7 +1337,9 @@ documentation has the rules. A stage says what to do with a request or a batch a
 where the results go.
 
 The numbers are in a crate of their own, `bitmagnet-stage-ledger`, which has no I/O,
-no tasks and no clock. Only `stage/books.rs` talks to it. It says what happens, and
+no tasks and no clock. It also has each decision of the loop: `Ledger::next` says what to wait for, when a
+batch goes to work, when the stage closes and when it ends. The loop itself only waits and does what it is
+told. Only `stage/books.rs` talks to the ledger. It says what happens, and
 can't write a number itself. A batch at work can't get into the books of another
 stage: the rest of `stage.rs` can reach neither its entry nor its books. Its model `stage_ledger.spock` is proven for every number of requests.
 
@@ -1367,6 +1369,10 @@ second at most, because the nodes are dropped then.
 
 If many places are held back, more places don't help much.
 
+- **When it ends.** Without a stop, once all who can send to it are gone and it has nothing left. After a
+  stop, it closes its queue, drops its tasks, and ends once the queue is empty and the last task is gone.
+  Whoever sends takes a place in the queue and fills it in one step, so nobody can hold up the end by
+  keeping a place.
 - **The limit** covers a request until its result is in the next route. So the
   results that wait for room there are no more than `max_inflight`.
 - **The counts** are kept where a request or a result leaves the stage, whichever

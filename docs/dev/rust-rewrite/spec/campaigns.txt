@@ -206,7 +206,10 @@ model crawler_stages::busy_with_room_for_two                     ok in only 1 st
 
 model stage_ledger::small                                         ok
 model stage_ledger::small_one_at_a_time                           ok
-model stage_ledger::a_closed_stage_ends                           ok
+model stage_ledger::small_loop                                    ok
+model stage_ledger::obedient_loop                                 ok
+model stage_ledger::obedient_loop_one_at_a_time                   ok
+model stage_ledger::obedient_loop_without_batches                 ok
 model stage_ledger::bug_drops_uncounted                           invariant State::no_hash_is_lost
 model stage_ledger::bug_forgets_results                           invariant State::no_result_is_lost
 model stage_ledger::bug_ends_twice                                invariant State::sums_are_right
@@ -219,10 +222,16 @@ model stage_ledger::bug_forgets_its_work                          invariant Stat
 model stage_ledger::bug_forgets_what_it_did                       invariant State::sums_are_right
 model stage_ledger::bug_waits_as_work                             invariant State::sums_are_right
 model stage_ledger::bug_hands_on_twice                            invariant State::sums_are_right
+model stage_ledger::bug_always_waits                              invariant State::a_ready_batch_goes_to_work
+model stage_ledger::bug_always_waits_and_never_ends               property State::it_ends
+model stage_ledger::bug_ends_before_its_tasks                     invariant State::the_end_is_the_end
+model stage_ledger::bug_stays_due                                 invariant State::only_a_batch_is_due
+model stage_ledger::bug_joins_too_early                           invariant State::a_task_outlives_its_batch
 model stage_ledger::driven                                        ok in only 1 states
 model stage_ledger::driven_one_at_a_time                          ok in only 1 states
+model stage_ledger::driven_undisturbed                            ok in only 1 states
 # spock prove, for every size. `~FLAW` puts that flaw into the model, and its proof has to fail.
-inductive stage_ledger::any_size                                  proved 253 obligations
+inductive stage_ledger::any_size                                  proved 668 obligations
 inductive stage_ledger::any_size~DropsUncounted                   refused State::end preserves State::no_hash_is_lost
 inductive stage_ledger::any_size~IgnoresTheLimit                  refused State::start preserves State::each_place_does_one_thing#1
 inductive stage_ledger::any_size~KeepsItsPlace                    refused State::end preserves State::each_place_does_one_thing#2
@@ -648,10 +657,12 @@ driver crawler_stages::before_the_real_crawler_waited_for_a_signal      works  d
 
 driver stage_ledger::real_ledger                                  works  ok in 200 runs
 driver stage_ledger::real_ledger_one_at_a_time                    works  ok in 200 runs
+driver stage_ledger::real_ledger_undisturbed                      works  ok in 200 runs
 driver stage_ledger::bug_refuses_everything                       works  refused_enabled before its first step
 driver stage_ledger::bug_forgets_a_batch                          works  diverges
 driver stage_ledger::bug_has_a_higher_limit                       works  diverges before its first step
 driver stage_ledger::bug_has_a_lower_limit                        works  diverges before its first step
+driver stage_ledger::bug_waits_for_a_larger_batch                 works  diverges before its first step
 
 driver program_frame::frame                                               works  ok in 150 runs
 driver program_frame::frame_cuts_a_client                                 works  ok in 1 runs
