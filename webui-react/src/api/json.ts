@@ -153,7 +153,7 @@ function facetCounts(from: Schemas["FacetCounts"]): TorrentPage["facets"] {
 
 function torrentItem(item: Schemas["TorrentItem"]): TorrentItem {
   return {
-    contentType: (item.contentType ?? null) as TorrentItem["contentType"],
+    contentType: item.contentType ?? null,
     dhtFirstSeenAt: item.dhtFirstSeenAt ?? null,
     dhtLastSeenAt: item.dhtLastSeenAt ?? null,
     dhtSeenCount: item.dhtSeenCount,

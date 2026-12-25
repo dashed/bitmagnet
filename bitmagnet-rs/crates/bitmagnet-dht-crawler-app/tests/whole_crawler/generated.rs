@@ -15,7 +15,7 @@ use ephyra::{gens, Source, TestResult};
 
 use super::crawlers::Program;
 use super::network::{Asks, Event};
-use super::run::{self, is_welcome, Case, Outcome, Trouble};
+use super::run::{self, is_welcome, Case, Outcome, Trouble, SCALING_FACTOR};
 
 /// How many nodes hear of each hash.
 const COPIES: usize = 2;
@@ -187,6 +187,7 @@ fn case(g: &mut Source) -> Case {
             Trouble::RollsBack,
             Trouble::LosesReply,
         ])),
+        scaling_factor: SCALING_FACTOR,
     }
 }
 
@@ -227,7 +228,7 @@ const KINDS: [&str; 31] = [
 
 /// The kinds of trouble that this program met in this world.
 fn met(case: &Case, outcome: &Outcome) -> BTreeSet<&'static str> {
-    let Case { world, trouble } = case;
+    let Case { world, trouble, .. } = case;
     let mut met = BTreeSet::new();
     let mut add = |kind: &'static str| {
         assert!(KINDS.contains(&kind), "{kind}");

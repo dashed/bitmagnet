@@ -38,7 +38,12 @@ pub(crate) enum Trouble {
 pub(crate) struct Case {
     pub(crate) world: World,
     pub(crate) trouble: Trouble,
+    /// How much the crawlers do at once. See [`SCALING_FACTOR`].
+    pub(crate) scaling_factor: u8,
 }
+
+/// What both take without a setting.
+pub(crate) const SCALING_FACTOR: u8 = 10;
 
 /// A line for each node and torrent. The IDs and the files follow from the seed.
 impl fmt::Debug for Case {
@@ -90,16 +95,45 @@ pub(crate) struct Outcome {
 
 impl Outcome {
     /// What the network saw of a torrent, to explain what is wrong with it.
-    fn story(&self, torrent: usize) -> String {
+    fn story(&self, world: &World, torrent: usize) -> String {
         let is_about = |event: &Event| match *event {
             Event::Asked(_, _, about) => about.is_some_and(|hash| hash.torrent == torrent),
             Event::Answers(_) => false,
             Event::Connects(this, _) | Event::Gave(this, _) => this == torrent,
         };
         let events = self.seen.events.iter().filter(|(_, event)| is_about(event));
-        events
+        let mut story: String = events
             .map(|(at, event)| format!("\n    after {:.1} s: {event:?}", at.as_secs_f64()))
-            .collect()
+            .collect();
+        for (number, node) in world.nodes.iter().enumerate() {
+            if node.names.iter().any(|hash| hash.torrent == torrent) {
+                story += &self.about_node(number);
+            }
+        }
+        story
+    }
+
+    /// When a node was asked for its hashes, and how busy it was. A crawler asks each address once a
+    /// second, and gives up what would have to wait for more than 20 seconds.
+    fn about_node(&self, number: usize) -> String {
+        let asked: Vec<_> = (self.seen.events.iter())
+            .filter_map(|(at, event)| match event {
+                Event::Asked(asks, node, _) if *node == number => Some((*at, *asks)),
+                _ => None,
+            })
+            .collect();
+        let within = |from: Duration| {
+            let window = from..from + Duration::from_secs(20);
+            asked.iter().filter(|(at, _)| window.contains(at)).count()
+        };
+        let busiest = asked.iter().map(|(at, _)| (within(*at), *at)).max();
+        let samples = asked.iter().filter(|(_, asks)| *asks == Asks::Sample);
+        let samples: Vec<_> = samples.map(|(at, _)| at.as_secs()).collect();
+        format!(
+            "\n    node {number} names it. It was asked for hashes after {samples:?} seconds, and {} \
+             questions in all. The most in 20 seconds, and since when: {busiest:?}",
+            asked.len()
+        )
     }
 
     /// The first warnings and errors of its log.
@@ -154,7 +188,12 @@ pub(crate) fn crawl(cases: &[Case]) -> Vec<[Outcome; 2]> {
     let enclosed = Enclosed::check();
     let runtime = runtime();
     let mut runs: Vec<(&World, Run)> = Vec::new();
-    for Case { world, trouble } in cases {
+    for Case {
+        world,
+        trouble,
+        scaling_factor,
+    } in cases
+    {
         for program in Program::BOTH {
             let number = u16::try_from(runs.len()).expect("a few");
             let database = runtime.block_on(Database::copy(&number.to_string()));
@@ -172,7 +211,13 @@ pub(crate) fn crawl(cases: &[Case]) -> Vec<[Outcome; 2]> {
             let run = Run {
                 troubled,
                 names: names(world),
-                crawler: program.start(&enclosed, &address, first_node, 3_334 + number),
+                crawler: program.start(
+                    &enclosed,
+                    &address,
+                    first_node,
+                    3_334 + number,
+                    *scaling_factor,
+                ),
                 database,
                 network,
             };
@@ -224,11 +269,17 @@ pub(crate) fn crawl(cases: &[Case]) -> Vec<[Outcome; 2]> {
     pairs
 }
 
+/// Whether a transaction saves torrents. Both programs ask for the jobs of a batch with this function.
+pub(crate) fn is_a_save(statements: &[String]) -> bool {
+    let is_one = |sql: &String| sql.contains("ensure_process_torrent_jobs");
+    statements.iter().any(is_one)
+}
+
 /// Lets the commits of a crawler end as the case says.
 async fn end_commits(mut proxy: CommitProxy, trouble: Trouble, troubled: Arc<AtomicUsize>) {
     loop {
         let held = proxy.held().await;
-        let saves = held.statements.iter().any(|sql| sql.contains("queue_jobs"));
+        let saves = is_a_save(&held.statements);
         let is_first = troubled.load(Ordering::Relaxed) == 0;
         let ending = match trouble {
             Trouble::None => Ending::Acknowledged,
@@ -284,7 +335,7 @@ pub(crate) fn compare(Case { world, .. }: &Case, outcomes: &[Outcome; 2]) -> Res
     for (program, outcome) in Program::BOTH.iter().zip(outcomes) {
         let before = wrong.len();
         for (number, what) in missing(world, &outcome.saved) {
-            let story = outcome.story(number);
+            let story = outcome.story(world, number);
             wrong.push(format!("{program:?} has not saved {what}{story}"));
         }
         for what in &outcome.seen.strange {
@@ -292,7 +343,7 @@ pub(crate) fn compare(Case { world, .. }: &Case, outcomes: &[Outcome; 2]) -> Res
         }
         for number in 0..world.torrents.len() {
             if let Some(what) = misdeed(world, outcome, number) {
-                let story = outcome.story(number);
+                let story = outcome.story(world, number);
                 wrong.push(format!("{program:?} has {what}{story}"));
             }
         }
@@ -344,7 +395,8 @@ fn misdeed(world: &World, Outcome { saved, seen, .. }: &Outcome, number: usize) 
     is_needless.then(|| format!("asked for {name}, which it has"))
 }
 
-/// Without the counts, if it depends on luck whether a crawler gets them.
+/// Without the counts, if it depends on luck whether a crawler gets them. Then the source is written
+/// once more, and that is counted too.
 fn comparable(saved: &Saved, by_luck: bool) -> Saved {
     let mut saved = saved.clone();
     if by_luck {
@@ -352,6 +404,7 @@ fn comparable(saved: &Saved, by_luck: bool) -> Saved {
         for row in rows.into_iter().flatten() {
             row["seeders"].take();
             row["leechers"].take();
+            row["seen_count"].take();
         }
     }
     saved

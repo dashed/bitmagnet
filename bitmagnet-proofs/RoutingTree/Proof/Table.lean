@@ -1,7 +1,7 @@
 module
 public import RoutingTree.Proof.Nearest
 public import Mathlib.Data.Finset.Dedup
-/-! The four public functions, beside the abstract set. -/
+/-! The public functions, beside the abstract table. -/
 
 @[expose] public section
 
@@ -10,18 +10,19 @@ open Bitmagnet
 
 namespace bitmagnet_routing_tree.RoutingTree
 
-/-- The code's tree `t` stands for the set `S`, under the rules `r`. -/
-structure Stands (r : Dht.Rules) (t : RoutingTree) (S : Finset Dht.Id) : Prop where
+/-- The code's tree `t` stands for the members `M`, under the rules `r`. -/
+structure Stands {V : Type} (r : Dht.Rules) (t : RoutingTree V) (M : Dht.Members V) : Prop where
   origin : idOf t.origin = r.origin
   capacity : t.bucket_capacity.val = r.capacity
   splitting : t.splitting_enabled = r.splitting
-  clean : r.origin ∉ S
-  /-- The root holds the distances of the members, and each branch below it has true counts. -/
-  tree : ∃ l, TrieNode.Holds t.root 0 l ∧ ∀ x, r.distance x ∈ l ↔ x ∈ S
+  clean : r.origin ∉ M.ids
+  /-- The root holds the distances of the members with their values, and each branch below it has true counts. -/
+  tree : ∃ l, TrieNode.Holds t.root 0 l ∧ ∀ x v, (r.distance x, v) ∈ l ↔ M.value x = some v
   /-- `bucket_counts` is how the members are spread over the buckets. -/
-  buckets : ∀ b < 160, ∀ h, (t.bucket_counts.val[b]'h).val = r.inBucket S b
+  buckets : ∀ b < 160, ∀ h, (t.bucket_counts.val[b]'h).val = r.inBucket M.ids b
 
-variable {r : Dht.Rules} {t : RoutingTree} {S : Finset Dht.Id}
+variable {V : Type} {t : RoutingTree V} {M : Dht.Members V}
+variable {r : Dht.Rules} {S : Finset Dht.Id}
 
 theorem distance_distance (x : Dht.Id) : r.distance (r.distance x) = x := by
   simp [Dht.Rules.distance, BitVec.xor_assoc]
@@ -31,6 +32,17 @@ theorem distance_inj {x y : Dht.Id} : r.distance x = r.distance y ↔ x = y :=
 
 theorem distance_origin {x : Dht.Id} : r.distance x = 0 ↔ x = r.origin := by
   simp [Dht.Rules.distance, BitVec.xor_eq_zero_iff]
+
+/-- Who is a member is said twice, by the set and by the values. -/
+theorem ids_iff {l : List (Dht.Id × V)} (h : ∀ x v, (r.distance x, v) ∈ l ↔ M.value x = some v) (x : Dht.Id) :
+    r.distance x ∈ TrieNode.ids l ↔ x ∈ M.ids := by
+  rw [M.each_has_one, Option.isSome_iff_exists]
+  constructor
+  · intro hx
+    obtain ⟨⟨y, v⟩, hy, rfl⟩ := List.mem_map.1 hx
+    exact ⟨v, (h _ _).1 hy⟩
+  · rintro ⟨v, hv⟩
+    exact TrieNode.mem_ids ((h _ _).2 hv)
 
 /-- The members, as the list of their distances: no matter how something is counted. -/
 theorem card_eq {l : List Dht.Id} (hl : ∀ x, r.distance x ∈ l ↔ x ∈ S) (hn : l.Nodup)
@@ -98,18 +110,18 @@ theorem closer_eq {l : List Dht.Id} (hl : ∀ x, r.distance x ∈ l ↔ x ∈ S)
 /-! The functions. -/
 
 theorem new_spec (o : RawId) (c : Usize) (s : Bool) :
-    RoutingTree.new o c s ⦃ t => Stands ⟨idOf o, c.val, s⟩ t ∅ ⦄ := by
+    RoutingTree.new V o c s ⦃ t => Stands ⟨idOf o, c.val, s⟩ t (Dht.Members.empty : Dht.Members V) ⦄ := by
   unfold RoutingTree.new
   simp only [spec_ok]
-  refine ⟨rfl, rfl, rfl, by simp, ⟨[], .empty 0, by simp⟩, ?_⟩
+  refine ⟨rfl, rfl, rfl, by simp [Dht.Members.empty], ⟨[], .empty 0, by simp [Dht.Members.empty]⟩, ?_⟩
   intro b hb h
   have all : ∀ x ∈ (Array.repeat 160#usize 0#usize).val, x = 0#usize := by
     rw [Array.repeat_val]; exact fun x hx => List.eq_of_mem_replicate hx
   rw [all _ (List.getElem_mem _)]
-  simp [Dht.Rules.inBucket]
+  simp [Dht.Rules.inBucket, Dht.Members.empty]
 
-theorem contains_spec (h : Stands r t S) (a : RawId) :
-    t.contains a ⦃ b => b = decide (idOf a ∈ S) ⦄ := by
+theorem contains_spec (h : Stands r t M) (a : RawId) :
+    t.contains a ⦃ b => b = decide (idOf a ∈ M.ids) ⦄ := by
   obtain ⟨l, hl, hm⟩ := h.tree
   unfold RoutingTree.contains
   apply spec_bind (xor_spec a t.origin)
@@ -118,14 +130,71 @@ theorem contains_spec (h : Stands r t S) (a : RawId) :
   rintro _ rfl
   have : idOf d = r.distance (idOf a) := by rw [hd, h.origin]; rfl
   rw [this]
-  exact decide_eq_decide.2 (hm _)
+  exact decide_eq_decide.2 (ids_iff hm _)
 
-theorem count_spec (h : Stands r t S) (hc : S.card ≤ Usize.max) :
-    t.count ⦃ n => n.val = S.card ⦄ := by
+theorem get_spec (h : Stands r t M) (a : RawId) : t.get a ⦃ v => v = M.value (idOf a) ⦄ := by
+  obtain ⟨l, hl, hm⟩ := h.tree
+  unfold RoutingTree.get
+  apply spec_bind (xor_spec a t.origin)
+  intro d hd
+  apply spec_mono (TrieNode.get_spec hl d 0#usize (by simp))
+  intro v hv
+  have : idOf d = r.distance (idOf a) := by rw [hd, h.origin]; rfl
+  apply Option.ext
+  intro w
+  rw [hv, this, hm]
+
+/-- `x.1` is the value that is there, and `x.2` puts another in its place. -/
+theorem get_mut_spec (h : Stands r t M) (a : RawId) :
+    t.get_mut a ⦃ x => x.1 = M.value (idOf a) ∧ (x.1 = none → x.2 none = t) ∧
+      ∀ v, idOf a ∈ M.ids → Stands r (x.2 (some v)) (M.put (idOf a) v) ⦄ := by
+  obtain ⟨l, hl, hm⟩ := h.tree
+  unfold RoutingTree.get_mut
+  apply spec_bind (xor_spec a t.origin)
+  intro d hd
+  have hd : idOf d = r.distance (idOf a) := by rw [hd, h.origin]; rfl
+  apply spec_bind (TrieNode.get_mut_spec hl d 0#usize (by simp))
+  rintro ⟨x, back⟩ ⟨h1, h2, h3⟩
+  rw [uncurry_apply_pair]
+  simp only [spec_ok]
+  simp only at h1 h2 h3
+  refine ⟨Option.ext fun w => by rw [h1, hd, hm], fun hx => by rw [h2 hx], fun v hin => ?_⟩
+  have hids : (M.put (idOf a) v).ids = M.ids := Finset.insert_eq_of_mem hin
+  refine ⟨h.origin, h.capacity, h.splitting, by rw [hids]; exact h.clean, ⟨_, h3 v, ?_⟩, ?_⟩
+  · intro x w
+    rw [List.mem_map]
+    simp only [Dht.Members.put]
+    constructor
+    · rintro ⟨⟨y, u⟩, hy, he⟩
+      unfold TrieNode.change at he
+      by_cases hya : y = idOf d
+      · simp only [hya, ite_true, Prod.mk.injEq] at he
+        have : x = idOf a := distance_inj.1 (he.1.symm.trans hd)
+        simp [this, he.2]
+      · simp only [hya, ite_false, Prod.mk.injEq] at he
+        obtain ⟨rfl, rfl⟩ := he
+        have : x ≠ idOf a := fun e => hya (by rw [e, hd])
+        simp only [this, ite_false]
+        exact (hm _ _).1 hy
+    · by_cases hx : x = idOf a
+      · subst hx
+        simp only [ite_true, Option.some.injEq]
+        rintro rfl
+        obtain ⟨u, hu⟩ := Option.isSome_iff_exists.1 ((M.each_has_one _).1 hin)
+        exact ⟨_, (hm _ _).2 hu, by simp [TrieNode.change, hd]⟩
+      · simp only [hx, ite_false]
+        intro hw
+        refine ⟨_, (hm _ _).2 hw, ?_⟩
+        have : r.distance x ≠ idOf d := fun e => hx (distance_inj.1 (e.trans hd))
+        simp [TrieNode.change, this]
+  · intro b hb hb'; rw [hids]; exact h.buckets b hb hb'
+
+theorem count_spec (h : Stands r t M) (hc : M.ids.card ≤ Usize.max) :
+    t.count ⦃ n => n.val = M.ids.card ⦄ := by
   obtain ⟨l, hl, hm⟩ := h.tree
   have hn := hl.nodup (TrieNode.Agree.zero 0 l)
   unfold RoutingTree.count
-  rw [card_all hm hn] at hc ⊢
+  rw [card_all (ids_iff hm) hn, List.length_map] at hc ⊢
   exact TrieNode.count_spec hl hc
 
 /-- The answers, as the code gives them. -/
@@ -150,23 +219,24 @@ theorem inBucket_erase {x : Dht.Id} (hx : x ∈ S) (b : Nat) :
 theorem inBucket_le (b : Nat) : r.inBucket S b ≤ S.card := Finset.card_filter_le _ _
 
 /-- The way that `put` ends for an ID that is let in. -/
-theorem accept_spec (h : Stands r t S) (a d : RawId) (b i : Usize) (hc : S.card < Usize.max)
-    (hd : idOf d = r.distance (idOf a)) (hin : idOf a ∉ S) (ho : idOf a ≠ r.origin)
-    (hb : b.val = r.bucket (idOf a)) (hi : i.val = r.inBucket S (r.bucket (idOf a))) :
+theorem accept_spec (h : Stands r t M) (a d : RawId) (w : V) (b i : Usize) (hc : M.ids.card < Usize.max)
+    (hd : idOf d = r.distance (idOf a)) (hin : idOf a ∉ M.ids) (ho : idOf a ≠ r.origin)
+    (hb : b.val = r.bucket (idOf a)) (hi : i.val = r.inBucket M.ids (r.bucket (idOf a))) :
     (do
-      let tn ← TrieNode.insert_unique t.root d 0#usize
+      let tn ← TrieNode.insert_unique t.root d w 0#usize
       let i2 ← i + 1#usize
       let c ← Array.update t.bucket_counts b i2
       ok (RoutingPutResult.Accepted, { t with root := tn, bucket_counts := c }) :
-        Result (RoutingPutResult × RoutingTree))
-    ⦃ x => x.1 = .Accepted ∧ Stands r x.2 (insert (idOf a) S) ⦄ := by
+        Result (RoutingPutResult × RoutingTree V))
+    ⦃ x => x.1 = .Accepted ∧ Stands r x.2 (M.put (idOf a) w) ⦄ := by
   obtain ⟨l, hl, hm⟩ := h.tree
   have hn := hl.nodup (TrieNode.Agree.zero 0 l)
-  have hcard := card_all hm hn
+  have hcard := card_all (ids_iff hm) hn
+  rw [List.length_map] at hcard
   have hlt := bucket_lt ho
-  have hle := inBucket_le (r := r) (S := S) (r.bucket (idOf a))
-  apply spec_bind (TrieNode.insert_spec d 160 rfl hl (TrieNode.Agree.zero _ l)
-    (by rw [hd, hm]; exact hin) (by omega) 0#usize (by simp))
+  have hle := inBucket_le (r := r) (S := M.ids) (r.bucket (idOf a))
+  apply spec_bind (TrieNode.insert_spec d w 160 rfl hl (TrieNode.Agree.zero _ l)
+    (by rw [hd, ids_iff hm]; exact hin) (by omega) 0#usize (by simp))
   rintro t' ⟨l', ht', hp⟩
   apply spec_bind (Usize.add_spec (x := i) (y := 1#usize) (by simp; omega))
   intro i2 hi2
@@ -174,10 +244,18 @@ theorem accept_spec (h : Stands r t S) (a d : RawId) (b i : Usize) (hc : S.card 
   rintro c rfl
   simp only [spec_ok]
   refine ⟨trivial, h.origin, h.capacity, h.splitting, ?_, ⟨l', ht', ?_⟩, ?_⟩
-  · simp only [Finset.mem_insert, not_or]; exact ⟨ho.symm, h.clean⟩
-  · intro x
-    rw [hp.mem_iff, List.mem_cons, Finset.mem_insert, hm, hd, distance_inj]
+  · simp only [Dht.Members.put, Finset.mem_insert, not_or]; exact ⟨ho.symm, h.clean⟩
+  · intro x v
+    rw [hp.mem_iff, List.mem_cons, Prod.mk.injEq, hd, distance_inj, hm]
+    simp only [Dht.Members.put]
+    by_cases hx : x = idOf a
+    · subst hx
+      have : M.value (idOf a) = none := by
+        rw [M.each_has_one] at hin; simpa using hin
+      simp [this, eq_comm]
+    · simp [hx]
   · intro k hk hk'
+    simp only [Dht.Members.put]
     rw [inBucket_insert hin]
     have := h.buckets k hk (by simp; omega)
     simp only [Array.set_val_eq, List.getElem_set]
@@ -185,12 +263,13 @@ theorem accept_spec (h : Stands r t S) (a d : RawId) (b i : Usize) (hc : S.card 
     · subst hkb; simp [hb, hi2, hi]
     · rw [ite_eq_right (by omega), ite_eq_right hkb]; exact this
 
-theorem put_spec (h : Stands r t S) (a : RawId) (hc : S.card < Usize.max) :
-    t.put a ⦃ x => answerOf x.1 = (r.put S (idOf a)).1 ∧ Stands r x.2 (r.put S (idOf a)).2 ∧
+theorem put_spec (h : Stands r t M) (a : RawId) (w : V) (hc : M.ids.card < Usize.max) :
+    t.put a w ⦃ x => answerOf x.1 = (r.put M (idOf a) w).1 ∧ Stands r x.2 (r.put M (idOf a) w).2 ∧
       (x.1 ≠ .Accepted → x.2 = t) ⦄ := by
   obtain ⟨l, hl, hm⟩ := h.tree
   have hn := hl.nodup (TrieNode.Agree.zero 0 l)
-  have hcard := card_all hm hn
+  have hcard := card_all (ids_iff hm) hn
+  rw [List.length_map] at hcard
   unfold RoutingTree.put Dht.Rules.put
   apply spec_bind (rawEq_spec a t.origin)
   rintro b rfl
@@ -205,9 +284,9 @@ theorem put_spec (h : Stands r t S) (a : RawId) (hc : S.card < Usize.max) :
   have hd : idOf d = r.distance (idOf a) := by rw [hd, h.origin]; rfl
   apply spec_bind (TrieNode.contains_spec hl d 0#usize (by simp))
   intro b hb
-  have hb : b = decide (idOf a ∈ S) := by rw [hb, hd]; exact decide_eq_decide.2 (hm _)
+  have hb : b = decide (idOf a ∈ M.ids) := by rw [hb, hd]; exact decide_eq_decide.2 (ids_iff hm _)
   subst hb
-  by_cases hin : idOf a ∈ S
+  by_cases hin : idOf a ∈ M.ids
   · simp only [hin, decide_true, ite_true, spec_ok]
     exact ⟨rfl, h, by simp⟩
   simp only [hin, decide_false, Bool.false_eq_true, ite_false]
@@ -217,20 +296,22 @@ theorem put_spec (h : Stands r t S) (a : RawId) (hc : S.card < Usize.max) :
   have hlt := bucket_lt ho'
   apply spec_bind (Array.index_usize_spec t.bucket_counts b (by simp; omega))
   intro i hi
-  have hi : i.val = r.inBucket S (r.bucket (idOf a)) := by
+  have hi : i.val = r.inBucket M.ids (r.bucket (idOf a)) := by
     rw [hi, ← h.buckets _ hlt (by simp; omega)]; congr 2
-  have yes : r.HasRoom S (idOf a) → _ := fun hr => spec_mono (accept_spec h a d b i hc hd hin ho' hb hi)
-    (P₁ := fun x => answerOf x.1 = (if r.HasRoom S (idOf a) then (Dht.Answer.accepted, insert (idOf a) S)
-      else (.rejected, S)).1 ∧ Stands r x.2 (if r.HasRoom S (idOf a) then
-        (Dht.Answer.accepted, insert (idOf a) S) else (.rejected, S)).2 ∧ (x.1 ≠ .Accepted → x.2 = t))
+  have yes : r.HasRoom M.ids (idOf a) → _ := fun hr =>
+    spec_mono (accept_spec h a d w b i hc hd hin ho' hb hi)
+    (P₁ := fun x => answerOf x.1 = (if r.HasRoom M.ids (idOf a) then
+        (Dht.Answer.accepted, M.put (idOf a) w) else (.rejected, M)).1 ∧
+      Stands r x.2 (if r.HasRoom M.ids (idOf a) then
+        (Dht.Answer.accepted, M.put (idOf a) w) else (.rejected, M)).2 ∧ (x.1 ≠ .Accepted → x.2 = t))
     fun x ⟨h1, h2⟩ => by rw [ite_eq_left hr]; exact ⟨by rw [h1]; rfl, h2, fun h' => absurd h1 h'⟩
   have hcap := h.capacity
   by_cases hfull : i ≥ t.bucket_capacity
-  · have hfull' : ¬ r.inBucket S (r.bucket (idOf a)) < r.capacity := by scalar_tac
+  · have hfull' : ¬ r.inBucket M.ids (r.bucket (idOf a)) < r.capacity := by scalar_tac
     simp only [hfull, ite_true]
     split
     case isFalse hs =>
-      have : ¬ r.HasRoom S (idOf a) := by
+      have : ¬ r.HasRoom M.ids (idOf a) := by
         rintro (h' | h')
         · exact hfull' h'
         · rw [← h.splitting] at h'; exact hs h'.1
@@ -240,9 +321,9 @@ theorem put_spec (h : Stands r t S) (a : RawId) (hc : S.card < Usize.max) :
       apply spec_bind (TrieNode.closer_spec hl d (by omega) (TrieNode.Agree.zero _ l) (by omega)
         0#usize (by simp))
       intro i1 hi1
-      have hi1 : i1.val = r.closer S (idOf a) := by rw [hi1, hd, closer_eq hm hn]
+      have hi1 : i1.val = r.closer M.ids (idOf a) := by rw [hi1, hd, closer_eq (ids_iff hm) hn]
       by_cases hfar : i1 ≥ t.bucket_capacity
-      · have : ¬ r.HasRoom S (idOf a) := by
+      · have : ¬ r.HasRoom M.ids (idOf a) := by
           rintro (h' | h')
           · exact hfull' h'
           · have := h'.2; scalar_tac
@@ -253,32 +334,51 @@ theorem put_spec (h : Stands r t S) (a : RawId) (hc : S.card < Usize.max) :
   · simp only [hfull, ite_false]
     exact yes (.inl (by scalar_tac))
 
-theorem drop_spec (h : Stands r t S) (a : RawId) (hc : S.card ≤ Usize.max) :
-    t.drop a ⦃ x => x.1 = (Dht.drop S (idOf a)).1 ∧ Stands r x.2 (Dht.drop S (idOf a)).2 ⦄ := by
+theorem drop_spec (h : Stands r t M) (a : RawId) (hc : M.ids.card ≤ Usize.max) :
+    t.drop a ⦃ x => x.1 = M.value (idOf a) ∧ Stands r x.2 (M.drop (idOf a)) ⦄ := by
   obtain ⟨l, hl, hm⟩ := h.tree
   have hn := hl.nodup (TrieNode.Agree.zero 0 l)
-  have hcard := card_all hm hn
-  unfold RoutingTree.drop Dht.drop
+  have hcard := card_all (ids_iff hm) hn
+  rw [List.length_map] at hcard
+  unfold RoutingTree.drop
   apply spec_bind (xor_spec a t.origin)
   intro d hd
   have hd : idOf d = r.distance (idOf a) := by rw [hd, h.origin]; rfl
   apply spec_bind (TrieNode.remove_spec d hl (by omega) 0#usize (by simp))
-  rintro ⟨b, t'⟩ ⟨h1, h2, l', ht', hp⟩
-  simp only at h1 h2 ht' hp ⊢
-  have hb : b = decide (idOf a ∈ S) := by rw [h1, hd]; exact decide_eq_decide.2 (hm _)
-  by_cases hin : idOf a ∈ S
-  · have ho : idOf a ≠ r.origin := fun e => h.clean (e ▸ hin)
+  rintro ⟨x, t'⟩ (⟨hno, h1, h2⟩ | ⟨v, l', h1, ht', hp⟩)
+  · simp only at h1 h2
+    subst h1; subst h2
+    have hin : idOf a ∉ M.ids := by rwa [hd, ids_iff hm] at hno
+    have hnone : M.value (idOf a) = none := by
+      rw [M.each_has_one] at hin; simpa using hin
+    have : M.drop (idOf a) = M := by
+      have e1 : M.ids.erase (idOf a) = M.ids := Finset.erase_eq_of_notMem hin
+      have e2 : (fun x => if x = idOf a then none else M.value x) = M.value := by
+        funext x; by_cases hx : x = idOf a <;> simp [hx, hnone]
+      cases M
+      simp only [Dht.Members.drop, Dht.Members.mk.injEq]
+      exact ⟨e1, e2⟩
+    rw [uncurry_apply_pair, this]
+    simp only [spec_ok]
+    exact ⟨hnone.symm, h⟩
+  · simp only at h1 ht'
+    subst h1
+    have hval : M.value (idOf a) = some v := by rw [← hm, ← hd]; exact hp.mem_iff.2 (by simp)
+    have hin : idOf a ∈ M.ids := by rw [M.each_has_one, hval]; rfl
+    have ho : idOf a ≠ r.origin := fun e => h.clean (e ▸ hin)
     have hlt := bucket_lt ho
-    have : b = true := by simp [hb, hin]
-    subst this
+    have hout : idOf d ∉ TrieNode.ids l' := by
+      have := ((hp.map Prod.fst).nodup_iff).1 hn
+      simp only [List.map_cons, List.nodup_cons] at this
+      exact this.1
     rw [uncurry_apply_pair]
-    simp only [ite_true]
+    simp only
     apply spec_bind (leading_zeros_spec d)
     intro b hb
     have hb : b.val = r.bucket (idOf a) := by rw [hb, hd]; rfl
     apply spec_bind (Array.index_usize_spec t.bucket_counts b (by simp; omega))
     intro i hi
-    have hi : i.val = r.inBucket S (r.bucket (idOf a)) := by
+    have hi : i.val = r.inBucket M.ids (r.bucket (idOf a)) := by
       rw [hi, ← h.buckets _ hlt (by simp; omega)]; congr 2
     have hone := inBucket_erase (r := r) hin (r.bucket (idOf a))
     simp only [ite_true] at hone
@@ -287,116 +387,102 @@ theorem drop_spec (h : Stands r t S) (a : RawId) (hc : S.card ≤ Usize.max) :
     apply spec_bind (Array.update_spec t.bucket_counts b i1 (by simp; omega))
     rintro c rfl
     simp only [spec_ok]
-    refine ⟨by simp [hin], h.origin, h.capacity, h.splitting, ?_, ⟨l', ht', ?_⟩, ?_⟩
+    refine ⟨hval.symm, h.origin, h.capacity, h.splitting, ?_, ⟨l', ht', ?_⟩, ?_⟩
     · intro hm'; exact h.clean (Finset.mem_of_mem_erase hm')
-    · intro x
-      rw [hp.mem_iff, hn.mem_erase_iff, Finset.mem_erase, hm, hd, Ne, distance_inj]
+    · intro x w
+      simp only [Dht.Members.drop]
+      by_cases hx : x = idOf a
+      · subst hx
+        simp only [ite_true, reduceCtorEq, iff_false]
+        intro hw; rw [← hd] at hw; exact hout (TrieNode.mem_ids hw)
+      · simp only [hx, ite_false]
+        rw [← hm, hp.mem_iff, List.mem_cons, Prod.mk.injEq, hd, distance_inj]
+        simp [hx]
     · intro k hk hk'
       have h' := h.buckets k hk (by simp; omega)
       have h'' := inBucket_erase (r := r) hin k
-      simp only [Array.set_val_eq, List.getElem_set]
+      simp only [Array.set_val_eq, List.getElem_set, Dht.Members.drop]
       by_cases hkb : k = r.bucket (idOf a)
       · subst hkb; simp only [hb, ite_true]; simp at hi1; omega
       · rw [ite_eq_right (by omega)]; rw [ite_eq_right hkb] at h''; omega
-  · have : b = false := by simp [hb, hin]
-    subst this
-    rw [h2 rfl, uncurry_apply_pair]
-    simp only [Bool.false_eq_true, ite_false, spec_ok, Finset.erase_eq_of_notMem hin]
-    exact ⟨by simp [hin], h⟩
 
-theorem closest_loop_spec (o : RawId) (v : alloc.vec.Vec RawId) :
-    RoutingTree.closest_loop o v 0#usize
-      ⦃ w => TrieNode.idsOf w = (TrieNode.idsOf v).map (· ^^^ idOf o) ⦄ := by
-  unfold RoutingTree.closest_loop
-  apply loop.spec_decr_nat (fun s => s.1.length - s.2.val)
-    (fun s => s.2.val ≤ s.1.length ∧ s.1.length = v.length ∧
-      ∀ j (h : j < s.1.length) (h' : j < v.length), idOf (s.1.val[j]) =
-        if j < s.2.val then idOf (v.val[j]) ^^^ idOf o else idOf (v.val[j]))
-  · rintro ⟨w, i⟩ ⟨h1, h2, h3⟩
-    simp only at h1 h2 h3 ⊢
-    unfold RoutingTree.closest_loop.body
-    dsimp only
-    by_cases hlt : i < alloc.vec.Vec.len w
-    · have hlt' : i.val < w.length := by simpa using hlt
-      have hmax : w.length ≤ Usize.max := w.property
-      simp only [hlt, ite_true, alloc.vec.Vec.index_slice_index, alloc.vec.Vec.index_mut_slice_index]
-      apply spec_bind (alloc.vec.Vec.index_usize_spec w i hlt')
-      intro x hx
-      apply spec_bind (xor_spec x o)
-      intro y hy
-      apply spec_bind (alloc.vec.Vec.index_mut_usize_spec w i hlt')
-      rintro ⟨z, back⟩ ⟨hz, rfl⟩
-      apply spec_bind (Usize.add_spec (x := i) (y := 1#usize) (by simp; omega))
-      intro i' hi'
-      have hi' : i'.val = i.val + 1 := by simpa using hi'
-      refine (spec_ok _).2 ?_
-      have hlen : (alloc.vec.Vec.set w i y).length = w.length := by simp
-      refine ⟨⟨by simp only; omega, by simp only; omega, ?_⟩, by simp only; omega⟩
-      intro j hj hj'
-      simp only [hi']
-      have old := h3 j (by omega) hj'
-      have e : (alloc.vec.Vec.set w i y).val = w.val.set i.val y := by simp
-      simp only [e, List.getElem_set]
-      by_cases hij : i.val = j
-      · subst hij
-        rw [ite_eq_left rfl, hy, hx, old, ite_eq_right (by omega), ite_eq_left (by omega)]
-      · rw [ite_eq_right hij, old]
-        by_cases hj2 : j < i.val
-        · rw [ite_eq_left hj2, ite_eq_left (by omega)]
-        · rw [ite_eq_right hj2, ite_eq_right (by omega)]
-    · have hge : v.length ≤ i.val := by
-        have : ¬ i.val < w.length := by simpa using hlt
-        omega
-      simp only [hlt, ite_false]
-      refine (spec_ok _).2 ?_
-      unfold TrieNode.idsOf
-      apply List.ext_getElem (by simpa using h2)
-      intro j hj hj'
-      simp only [List.getElem_map]
-      have hjv : j < v.length := by simpa using hj'
-      rw [h3 j (by omega) hjv, ite_eq_left (by omega)]
-  · exact ⟨by simp, rfl, fun j _ _ => by simp⟩
-
-theorem closest_spec (h : Stands r t S) (a : RawId) (n : Usize) (hc : S.card ≤ Usize.max) :
-    t.closest a n ⦃ v => r.IsClosest S (idOf a) n.val (TrieNode.idsOf v) ⦄ := by
+/-- The IDs that a lookup gives, and for each its value. -/
+theorem closest_spec (h : Stands r t M) (a : RawId) (n : Usize) :
+    t.closest a n ⦃ v => r.IsClosest M.ids (idOf a) n.val (TrieNode.ids (TrieNode.out v)) ∧
+      ∀ x ∈ TrieNode.out v, M.value x.1 = some x.2 ⦄ := by
   obtain ⟨l, hl, hm⟩ := h.tree
   have hn := hl.nodup (TrieNode.Agree.zero 0 l)
-  have hcard := card_all hm hn
+  have hcard := card_all (ids_iff hm) hn
+  rw [List.length_map] at hcard
   unfold RoutingTree.closest
   apply spec_bind (xor_spec a t.origin)
   intro d hd
   have hd : idOf d = r.distance (idOf a) := by rw [hd, h.origin]; rfl
-  apply spec_bind (TrieNode.closest_spec hl d (TrieNode.Agree.zero _ l) (by omega) 0#usize (by simp) n)
-  rintro v ⟨rest, hp, hord, hbef, hlen⟩
-  apply spec_mono (closest_loop_spec t.origin v)
-  intro w hw
-  have hw : TrieNode.idsOf w = (TrieNode.idsOf v).map r.distance := by rw [hw, h.origin]; rfl
-  rw [hw]
-  generalize TrieNode.idsOf v = found at *
-  have mem : ∀ x, x ∈ found → r.distance x ∈ S := fun x hx =>
-    (hm _).1 (by rw [distance_distance]; exact hp.mem_iff.1 (List.mem_append_left _ hx))
-  have before : ∀ x y, Bits.Before (idOf d) x y → r.Before (idOf a) (r.distance x) (r.distance y) := by
+  apply spec_mono (TrieNode.closest_spec hl d t.origin n (TrieNode.Agree.zero _ l) 0#usize (by simp)
+    (alloc.vec.Vec.new _))
+  rintro v ⟨found, hv, rest, hp, hord, hbef, hlen⟩
+  have hv : TrieNode.out v = found.map (TrieNode.shift r.origin) := by
+    rw [hv, h.origin]; simp [TrieNode.out]
+  have hlen : found.length = min n.val l.length := by simpa using hlen
+  rw [hv]
+  have shifted : ∀ x : Dht.Id × V, (TrieNode.shift r.origin x).1 = r.distance x.1 := fun _ => rfl
+  have mem : ∀ x, x ∈ found → M.value (r.distance x.1) = some x.2 := fun x hx =>
+    (hm _ _).1 (by rw [distance_distance]; exact hp.mem_iff.1 (List.mem_append_left _ hx))
+  have hids : TrieNode.ids (found.map (TrieNode.shift r.origin)) = found.map fun x => r.distance x.1 := by
+    simp [TrieNode.ids, Function.comp_def, shifted]
+  have before : ∀ x y : Dht.Id, Bits.Before (idOf d) x y →
+      r.Before (idOf a) (r.distance x) (r.distance y) := by
     intro x y hxy
     unfold Bits.Before at hxy
     unfold Dht.Rules.Before
     rw [distance_distance, distance_distance, ← shared_distance (r := r), ← shared_distance (r := r),
       distance_distance, distance_distance, ← hd]
     exact hxy
-  have hnf : found.Nodup := (List.nodup_append.1 (hp.nodup_iff.2 hn)).1
-  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  have hnf : (TrieNode.ids found).Nodup := by
+    have := ((hp.map Prod.fst).nodup_iff).2 hn
+    rw [List.map_append] at this
+    exact (List.nodup_append.1 this).1
+  rw [hids]
+  refine ⟨⟨?_, ?_, ?_, ?_, ?_⟩, ?_⟩
   · intro x hx
     obtain ⟨y, hy, rfl⟩ := List.mem_map.1 hx
-    exact mem y hy
-  · exact hnf.map fun x y e => distance_inj.1 e
+    rw [M.each_has_one, mem y hy]; rfl
+  · have := hnf.map (f := r.distance) fun x y e => distance_inj.1 e
+    simpa [Function.comp_def] using this
   · rw [List.length_map, hlen, hcard]
   · rw [List.pairwise_map]
     exact hord.imp fun hxy => before _ _ hxy
   · intro x hx y hy hny
     obtain ⟨x', hx', rfl⟩ := List.mem_map.1 hx
-    have hy' : r.distance y ∈ found ++ rest := hp.mem_iff.2 ((hm y).2 hy)
-    have hnf : r.distance y ∉ found := fun h' =>
+    obtain ⟨w, hw⟩ := Option.isSome_iff_exists.1 ((M.each_has_one y).1 hy)
+    have hy' : (r.distance y, w) ∈ found ++ rest := hp.mem_iff.2 ((hm y w).2 hw)
+    have hnf : (r.distance y, w) ∉ found := fun h' =>
       hny (List.mem_map.2 ⟨_, h', distance_distance y⟩)
     have := before _ _ (hbef x' hx' _ ((List.mem_append.1 hy').resolve_left hnf))
     rwa [distance_distance] at this
+  · intro x hx
+    obtain ⟨y, hy, rfl⟩ := List.mem_map.1 hx
+    exact mem y hy
+
+/-- Every member once, each with its value. -/
+theorem all_spec (h : Stands r t M) (hc : M.ids.card ≤ Usize.max) :
+    t.all ⦃ v => (∀ x w, (x, w) ∈ TrieNode.out v ↔ M.value x = some w) ∧ (TrieNode.ids (TrieNode.out v)).Nodup ⦄ := by
+  unfold RoutingTree.all
+  apply spec_mono (closest_spec h t.origin core.num.Usize.MAX)
+  rintro v ⟨hv, hval⟩
+  have hmax : core.num.Usize.MAX.val = Usize.max := by simp [core.num.Usize.MAX]
+  have hlen : (TrieNode.ids (TrieNode.out v)).length = M.ids.card := by rw [hv.length, hmax]; omega
+  have every : (TrieNode.ids (TrieNode.out v)).toFinset = M.ids :=
+    Finset.eq_of_subset_of_card_le (fun x hx => hv.members x (List.mem_toFinset.1 hx))
+      (by rw [List.toFinset_card_of_nodup hv.distinct, hlen])
+  refine ⟨fun x w => ⟨fun hx => hval (x, w) hx, fun hw => ?_⟩, hv.distinct⟩
+  have hx : x ∈ TrieNode.ids (TrieNode.out v) := by
+    rw [← List.mem_toFinset, every, M.each_has_one, hw]; rfl
+  obtain ⟨⟨y, u⟩, hy, rfl⟩ := List.mem_map.1 hx
+  have := hval _ hy
+  simp only at this hw
+  rw [this] at hw
+  cases hw
+  exact hy
 
 end bitmagnet_routing_tree.RoutingTree
