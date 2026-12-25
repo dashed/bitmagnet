@@ -860,6 +860,7 @@ dependencies = [
  "clap",
  "ephyra",
  "futures",
+ "prometheus",
  "reqwest",
  "schemars",
  "serde",
