@@ -192,6 +192,16 @@ caught_by = [
 ]
 
 [[bugs]]
+name = "without a pause nobody else gets a turn between two tries"
+file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
+edits = [
+  { old = "                    tokio::task::yield_now().await;\n", new = "" },
+]
+caught_by = [
+  { program = "crate", test = "persist_torrent_worker::tests::also_without_a_pause_between_the_tries_the_stage_ends_when_its_time_is_up", message = "left: InputClosed right: Shutdown { queued_dropped: 0, preplan_dropped: 1," },
+]
+
+[[bugs]]
 name = "the pause between two tries stays short"
 file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
 edits = [

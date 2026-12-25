@@ -256,6 +256,7 @@ impl DhtPersistSourceWorker {
         let batches = Batches {
             size: self.config.batch_limit,
             within: self.config.batch_interval,
+            early: None,
         };
         let books = &self.stats.items;
         let ended = stage::run(stage, &mut self.input, batches, books, shutdown).await;

@@ -16,6 +16,7 @@ use bitmagnet_dht::{DhtInfoHashTriageRequest, DhtScrapeInput, Id20};
 use bitmagnet_stage_ledger::HandedOn;
 
 use crate::batch_write::{self, DhtBatchWriter, Writes};
+use crate::budget::Budget;
 use crate::chunks::chunks;
 use crate::persist_torrent::{
     DhtResolvedExistingV2, DhtTorrentPersistPlan, DhtTorrentPlanConfig, DhtTorrentPlanDiagnostic,
@@ -238,6 +239,7 @@ pub struct DhtPersistTorrentWorker {
     input: DhtPersistTorrentReceiver,
     stage: SaveTorrentStage,
     config: DhtPersistTorrentWorkerConfig,
+    early: Option<Budget>,
     stats: DhtPersistTorrentWorkerStatsHandle,
 }
 
@@ -294,10 +296,18 @@ impl DhtPersistTorrentWorker {
                 input,
                 stage,
                 config,
+                early: None,
                 stats: stats.clone(),
             },
             stats,
         )
+    }
+
+    /// Torrents hold parts of `budget` until they are saved. While it fills up, they don't wait for a full
+    /// batch.
+    pub(crate) fn saving_early(mut self, budget: Budget) -> Self {
+        self.early = Some(budget);
+        self
     }
 
     /// Saves torrents until nobody can send any more, or until `time_is_up`.
@@ -308,6 +318,7 @@ impl DhtPersistTorrentWorker {
         let batches = Batches {
             size: self.config.batch_limit,
             within: self.config.batch_interval,
+            early: self.early,
         };
         let books = &self.stats.items;
         let ended = stage::run(self.stage, &mut self.input, batches, books, time_is_up).await;
@@ -447,12 +458,14 @@ mod tests {
     use std::sync::Mutex;
 
     use bitmagnet_dht::dht_scrape_channel_with_capacity;
-    use bitmagnet_metainfo::parse_info_bytes;
+    use bitmagnet_metainfo::{parse_info_bytes, ParsedInfo};
     use sha1::Sha1;
     use sha2::{Digest, Sha256};
     use tokio::sync::oneshot;
+    use tokio::time::Instant;
 
     use crate::batch_write::DhtBatchWriteError;
+    use crate::budget::DhtHeldInfo;
     use crate::persist_torrent_route::dht_persist_torrent_channel;
     use crate::save_filter::tests::blocked;
 
@@ -468,7 +481,7 @@ mod tests {
         DhtPersistTorrentRequest {
             info_hash: Id20::from_slice(&hash).unwrap(),
             source_node_addr: SocketAddr::from((Ipv4Addr::new(192, 0, 2, marker), 10_000)),
-            meta_info: Arc::new(parse_info_bytes(hash, raw).unwrap()),
+            meta_info: Arc::new(parse_info_bytes(hash, raw).unwrap().into()),
         }
     }
 
@@ -627,6 +640,8 @@ mod tests {
         batch_limit: usize,
         room_for_scrapes: Option<usize>,
     ) -> End {
+        // It panics unless the clock is paused, and then the hour below would be a real one.
+        tokio::time::advance(Duration::ZERO).await;
         let (input, receiver) = dht_persist_torrent_channel();
         for request in requests {
             input.send(request).await.unwrap();
@@ -654,7 +669,7 @@ mod tests {
         let worker = tokio::spawn(worker.run(async {
             let _ = is_up.await;
         }));
-        // The clock is paused, so this only waits until nothing else has anything to do.
+        // This only waits until nothing else has anything to do.
         tokio::time::sleep(HOUR).await;
         let _ = time.send(());
         let exit = worker.await.unwrap();
@@ -667,6 +682,74 @@ mod tests {
             end.scrapes.push(scrape.info_hash);
         }
         end
+    }
+
+    /// Notes how much memory the torrents have while it saves.
+    struct Weighs {
+        budget: Budget,
+        held: Mutex<Vec<usize>>,
+    }
+
+    #[async_trait]
+    impl DhtTorrentV2Lookup for Weighs {
+        async fn lookup_existing_v2(
+            &self,
+            _: &[[u8; 32]],
+        ) -> Result<Vec<DhtExistingV2Row>, PersistTorrentCollaboratorError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[async_trait]
+    impl DhtBatchWriter<DhtTorrentTransactionPlan> for Weighs {
+        async fn write_batch(
+            &self,
+            _: &DhtTorrentTransactionPlan,
+        ) -> Result<Vec<Id20>, DhtBatchWriteError> {
+            self.held.lock().unwrap().push(self.budget.stats().held);
+            Err(DhtBatchWriteError::rejected("no"))
+        }
+
+        async fn can_save(&self) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn torrents_have_their_memory_until_the_database_has_answered() {
+        let budget = Budget::new(102_400);
+        let database = Arc::new(Weighs {
+            budget: budget.clone(),
+            held: Mutex::default(),
+        });
+        let (input, receiver) = dht_persist_torrent_channel();
+        for marker in 1..=3 {
+            let mut share = budget.share();
+            share.resize(100, Instant::now()).await.unwrap();
+            let mut request = v1_request(marker);
+            let info = ParsedInfo::clone(&request.meta_info);
+            request.meta_info = Arc::new(DhtHeldInfo::new(info, share));
+            input.send(request).await.unwrap();
+        }
+        drop(input);
+        let (scrape, _scrapes) = dht_scrape_channel_with_capacity(NonZeroUsize::MIN);
+        let (worker, stats) = DhtPersistTorrentWorker::with_config(
+            receiver,
+            scrape,
+            blocked(&[]),
+            database.clone(),
+            database.clone(),
+            DhtPersistTorrentWorkerConfig {
+                batch_limit: NonZeroUsize::new(2).unwrap(),
+                ..DhtPersistTorrentWorkerConfig::default()
+            },
+        );
+        worker.run(pending()).await;
+        assert_eq!(stats.snapshot().writer_rejections, 3);
+        // The first batch has two torrents. It is refused, and then each of its halves. All of it stays until
+        // the last answer.
+        assert_eq!(*database.held.lock().unwrap(), [300, 300, 300, 100]);
+        assert_eq!(budget.stats().held, 0);
     }
 
     /// Each request ends in one way.
@@ -717,7 +800,7 @@ mod tests {
         (requests, row)
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_blocked_torrent_is_not_saved_and_not_scraped() {
         let (one, other) = (v1_request(1), v2_request(2));
         for batch_limit in [1, 2] {
@@ -1001,6 +1084,44 @@ mod tests {
             let waits = end.stats.not_saving_for.expect("a batch waits");
             assert!((HOUR - Duration::from_secs(1)..=HOUR).contains(&waits));
         }
+    }
+
+    /// Nothing can drop a task that never waits. Its stage would go on for as long as the database is busy.
+    #[tokio::test]
+    async fn also_without_a_pause_between_the_tries_the_stage_ends_when_its_time_is_up() {
+        let tries = 1_000;
+        let busy = std::iter::repeat_with(|| Busy).take(tries);
+        let database = Database::new([], busy);
+        let (input, receiver) = dht_persist_torrent_channel();
+        input.send(v1_request(1)).await.unwrap();
+        drop(input);
+        let (scrape, _scrapes) = dht_scrape_channel_with_capacity(NonZeroUsize::MIN);
+        let (worker, stats) = DhtPersistTorrentWorker::with_config(
+            receiver,
+            scrape,
+            blocked(&[]),
+            database.clone(),
+            database.clone(),
+            DhtPersistTorrentWorkerConfig {
+                pause: Duration::ZERO,
+                ..DhtPersistTorrentWorkerConfig::default()
+            },
+        );
+        let exit = worker.run(async {
+            while stats.snapshot().writer_busy == 0 {
+                tokio::task::yield_now().await;
+            }
+        });
+        assert_eq!(
+            exit.await,
+            DhtPersistTorrentWorkerExit::Shutdown {
+                queued_dropped: 0,
+                preplan_dropped: 1,
+                write_abandoned: 0,
+                scrape_abandoned: 0,
+            }
+        );
+        assert!(database.written().len() < tries);
     }
 
     /// The stage that scrapes has room for one, and takes none.
