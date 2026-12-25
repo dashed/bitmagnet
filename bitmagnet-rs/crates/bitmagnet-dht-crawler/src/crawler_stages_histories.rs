@@ -529,7 +529,8 @@ fn every_history_of_the_crawler_is_one_of_the_model() {
 }
 
 /// The driver can break the crawler on purpose. Each of these is found, and for its own
-/// reason. The reasons were written down before the first run.
+/// reason. The reasons were written down before the first run, and two of them became others
+/// when triage became a stage with routes: "knows-everything" and "drops-the-crawler".
 #[test]
 fn histories_find_each_broken_crawler() {
     let models = Models::open();
@@ -542,7 +543,7 @@ fn histories_find_each_broken_crawler() {
         ),
         (
             "knows-everything",
-            r#"the model refuses "looked_up", Fields({"asks", "ended", "sent", "taken"})"#,
+            r#"the model refuses "looked_up", Fields({"asks", "ended", "routed", "sent", "taken"})"#,
         ),
         (
             "one-too-many",
@@ -555,7 +556,8 @@ fn histories_find_each_broken_crawler() {
         ),
         (
             "drops-the-crawler",
-            "after the stop, 0 of 1 hashes are counted",
+            // Its hash is counted all the same: the books are closed when a stage is dropped.
+            r#"the model refuses "cut", Fields({"over"})"#,
         ),
         (
             "only-a-signal-starts-the-clock",
