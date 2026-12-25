@@ -88,8 +88,8 @@ impl Kept {
 ///
 /// # Errors
 /// If it is of no version that we know, can't be saved, or isn't wanted.
-pub fn check(facts: Facts) -> Result<Kept, Reason> {
-    if !facts.has_v1 && !facts.has_v2 {
+pub fn check(facts: Facts<'_>) -> Result<Kept, Reason> {
+    if !is_known(&facts) {
         return Err(Reason::Unreadable(Unreadable::Version));
     }
     let list = sum_of(facts.list);
@@ -104,7 +104,7 @@ pub fn check(facts: Facts) -> Result<Kept, Reason> {
     };
     let odd = Odd {
         hash: !is_its_hash(&facts),
-        sizes: facts.length < 0 || is_none(list) || is_none(tree),
+        sizes: facts.length < 0 || !matches!((list, tree), (Some(_), Some(_))),
         count: count > MOST_FILES,
         piece_length: facts.has_v2 && facts.piece_length < 1,
         roots: facts.has_v2 && !facts.roots_are_whole,
@@ -118,7 +118,7 @@ pub fn check(facts: Facts) -> Result<Kept, Reason> {
         small: size < SMALLEST_TORRENT,
         text: !facts.is_text,
     };
-    if unwanted.name || unwanted.small || unwanted.text {
+    if is_unwanted(unwanted) {
         return Err(Reason::Unwanted(unwanted));
     }
     Ok(Kept { size })
@@ -139,19 +139,20 @@ fn sum_of(sizes: &[i64]) -> Option<i64> {
     Some(sum)
 }
 
-const fn is_its_hash(facts: &Facts) -> bool {
-    (facts.has_v1 && facts.is_sha1) || (facts.has_v2 && facts.is_sha256)
+const fn is_known(facts: &Facts<'_>) -> bool {
+    facts.has_v1 || facts.has_v2
 }
 
-const fn is_none(sum: Option<i64>) -> bool {
-    match sum {
-        Some(_) => false,
-        None => true,
-    }
+const fn is_its_hash(facts: &Facts<'_>) -> bool {
+    (facts.has_v1 && facts.is_sha1) || (facts.has_v2 && facts.is_sha256)
 }
 
 const fn is_odd(odd: Odd) -> bool {
     odd.hash || odd.sizes || odd.count || odd.piece_length || odd.roots
+}
+
+const fn is_unwanted(unwanted: Unwanted) -> bool {
+    unwanted.name || unwanted.small || unwanted.text
 }
 
 /// Why bytes with the right hash can't be read. These are the labels of a counter too: many of one kind are a sign of a
