@@ -4,7 +4,7 @@ use bitmagnet_dht_crawler::DhtPersistTorrentRequest;
 use bitmagnet_queue::JobVerdict;
 
 use super::commit_proxy::Fate;
-use super::crawler::{hashes, torrent, Answer, Crawler, Stop};
+use super::crawler::{hashes, request, torrent, Answer, Crawler, Stop, FILES};
 use super::database::Database;
 use super::worker;
 
@@ -163,5 +163,72 @@ async fn crawlers_with_the_same_torrents_do_not_deadlock() {
 
     one.kill(&database).await;
     two.kill(&database).await;
+    database.drop().await;
+}
+
+/// A torrent was saved with its list before there was a count, and maybe before there
+/// was `files_data`. Now the crawler finds it with more files than it saves. Whoever
+/// has a list keeps it, and gets the count.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
+async fn a_list_that_is_saved_stays() {
+    let database = Database::copy("lists").await;
+    let batch: Vec<_> = (0..3)
+        .map(|n| {
+            let files = "d6:lengthi1e4:pathl5:a.txtee".repeat(FILES as usize + 1);
+            request(
+                format!("d5:filesl{files}e4:name6:list {n}12:piece lengthi16384e6:pieces0:e")
+                    .as_bytes(),
+            )
+        })
+        .collect();
+    // The first has everything, the second only its rows, and the third has no list.
+    let hashes = hashes(&batch);
+    for (hash, (status, data)) in hashes.iter().zip([
+        ("multi", Some(b"a list".as_slice())),
+        ("multi", None),
+        ("no_info", None),
+    ]) {
+        sqlx::query(
+            "INSERT INTO torrents (info_hash, name, size, private, created_at, updated_at, files_status, files_data) \
+             VALUES (decode($1, 'hex'), 'an older name', 4, false, now(), now(), $2::\"FilesStatus\", $3)",
+        )
+        .bind(hash)
+        .bind(status)
+        .bind(data)
+        .execute(&database.pool)
+        .await
+        .expect("an older torrent");
+    }
+    let mut crawler = Crawler::start(&database, "one", batch.len()).await;
+    assert_eq!(crawler.save(&database, &batch).await, Stop::Commits);
+    let stop = crawler.end(&database, Fate::Acknowledged).await;
+    assert_eq!(stop, Stop::Ended(Answer::Saved));
+
+    let mut found = Vec::new();
+    for hash in &hashes {
+        let row: (String, String, Option<i32>, Option<Vec<u8>>) = sqlx::query_as(
+            "SELECT name, files_status::text, files_count, files_data FROM torrents WHERE info_hash = decode($1, 'hex')",
+        )
+        .bind(hash)
+        .fetch_one(&database.pool)
+        .await
+        .expect("the torrent");
+        found.push(row);
+    }
+    let count = i32::try_from(FILES + 1).expect("few");
+    let row = |n: usize, status: &str, data: Option<&[u8]>| {
+        let data = data.map(<[u8]>::to_vec);
+        (format!("list {n}"), status.to_owned(), Some(count), data)
+    };
+    assert_eq!(
+        found,
+        [
+            row(0, "multi", Some(b"a list")),
+            row(1, "multi", None),
+            row(2, "over_threshold", None),
+        ]
+    );
+    crawler.kill(&database).await;
     database.drop().await;
 }
