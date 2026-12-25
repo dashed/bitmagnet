@@ -1,0 +1,15 @@
+% Only stage_places.rs says how many places the three stages of the crawler get.
+%
+% The proofs say that the split stays within the budget and that none is better. Whoever divides it in another way, or
+% makes the number of a stage by hand, goes around them. The two files with the configurations have the defaults, and
+% the workers get their numbers from them.
+door("bitmagnet_stage_places::places", "crates/bitmagnet-dht-crawler/src/stage_places.rs").
+door("bitmagnet_stage_places::Stage", "crates/bitmagnet-dht-crawler/src/stage_places.rs").
+door("bitmagnet_dht_crawler::stage_places::StagePlaces", "crates/bitmagnet-dht-crawler/src/app_config.rs").
+door("bitmagnet_dht::dht_stage_places::DhtStagePlaces", "crates/bitmagnet-dht-crawler/src/stage_places.rs").
+door("bitmagnet_dht::dht_stage_places::DhtStagePlaces", "crates/bitmagnet-dht-crawler/src/downstream_composition.rs").
+door("bitmagnet_dht::dht_stage_places::DhtStagePlaces", "crates/bitmagnet-dht/src/dht_crawler_maintenance_supervisor.rs").
+door("bitmagnet_dht::dht_sample_infohashes_worker::DhtSampleInfoHashesWorkerConfig", "crates/bitmagnet-dht/src/dht_crawler_maintenance_supervisor.rs").
+door("bitmagnet_dht_crawler::get_peers::DhtGetPeersWorkerConfig", "crates/bitmagnet-dht-crawler/src/downstream_composition.rs").
+door("bitmagnet_dht_crawler::request_meta_info::DhtRequestMetaInfoWorkerConfig", "crates/bitmagnet-dht-crawler/src/downstream_composition.rs").
+names(From, To, File, Line), door(To, _), !door(To, File), !at_home(To, File)

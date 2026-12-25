@@ -1,0 +1,974 @@
+// Where the hash of a torrent is, from the moment the classifier deletes the torrent until every
+// crawler passes it over (#34). It compares three designs under the same rules, with two processes
+// that share one filter. One of them can be Go.
+//
+// A transaction is open for more than one step here, so that others can come in between. The locks
+// are PostgreSQL's: the row of a torrent that is being deleted, and the advisory lock that Go and
+// Rust take before they read the filter to change it.
+//
+// The filter is here the set of hashes that were added to it. The real one ages slowly: each
+// addition lowers a few of its cells, so that a hash can be forgotten after very many others.
+// stable_filter.spock has that. It happens in each of these designs, and in Go.
+// What the rules are about is lost at once instead: a hash that never gets to the filter, or that
+// someone else overwrites there.
+//
+// delete_jobs.spock has jobs of several torrents, and lost_replies.spock each commit of a job.
+// Left out: a crawler that has asked about a hash and saves its torrent much later.
+//
+// Code: bitmagnet-blocking, bitmagnet-processor persist.rs and writer_load.rs, and
+// internal/blocking/manager.go.
+
+type Torrent;
+
+type Process;
+
+// The processes that are Go. It keeps hashes in memory, whatever Rust does.
+const GO: Set<Process>;
+const KEEPS: Keeps;
+const MISTAKE: Mistake;
+// A job that runs again and finds its torrent missing asks whether the hash is blocked.
+const JOB_ASKS: Bool;
+// The crawler asks the database each time. Go's asks a copy of the filter, and reads it again every
+// 5 minutes.
+const CRAWLER_ASKS: Bool;
+// The filter can forget any hash at any time. The real one does it with age.
+const FORGETS: Bool;
+const MAX_RETRIES: Nat;
+// How often someone else writes a torrent or the crawler finds one, and how often something breaks.
+const CHANGES: Nat;
+const FAULTS: Nat;
+
+// Where a hash is until the filter has it.
+type Keeps =
+// In the memory of the process that deleted the torrent. A flush writes it to the filter later.
+    | Memory
+    // In a row that the deleting transaction inserts. A flush moves it to the filter. The row can be
+    // in a table of its own, or be a job of queue_jobs.
+    | Rows
+    // Nowhere else. The transaction that deletes the torrent writes the filter too.
+    | Filter
+
+type Mistake =
+    | NoMistake
+    // The hash is recorded in a transaction of its own, before the torrent is deleted, or after.
+    | RecordsBefore
+    | RecordsAfter
+    // A flush removes the rows in a transaction of its own, before it writes the filter.
+    | ClearsFirst
+    // It removes all rows, also those that came after it had read them.
+    | ClearsAll
+    // It blocks what has come back in the meantime.
+    | BlocksWhatIsThere
+    // Nothing starts a flush.
+    | NeverFlushes
+    // The filter is read and written without the lock.
+    | TakesNoLock
+    // It asks for the lock and reads the filter in one statement, so it sees the filter as it was
+    // when it began to wait.
+    | ReadsAsItWaits
+    // It takes the filter's lock before it has the torrent's row.
+    | TakesTheFilterFirst
+    // A job that has waited too long for the filter is left alone until the process restarts.
+    | LeavesItForGood
+    // Every deletion is refused.
+    | DeletesNothing
+
+// Banned: the classifier deletes it. Plain: it classifies it.
+type Kind =
+    | Banned
+    | Plain
+    | Gone
+
+type Job =
+    | NoJob
+    // It waits or runs. So many of its runs have failed.
+    | Active(Nat)
+    | Processed
+    | Failed
+
+type At =
+    | Idle
+    // It has read a torrent that it wants to delete. Someone else may have written it since.
+    | Read { t: Torrent, is_stale: Bool }
+    // Its transaction holds the torrent's row, and has not touched the filter.
+    | Deleting { t: Torrent }
+    // As above, but it has read the filter already, and only then gets the lock. A mistake.
+    | Waiting { t: Torrent, was: Set<Torrent> }
+    // It has the filter's lock, and only then gets the torrent's row. A mistake.
+    | FilterOnly { t: Torrent, was: Set<Torrent> }
+    // Go's flush. It has deleted whatever has these hashes, and has not touched the filter.
+    | Clearing { adds: Set<Torrent> }
+    // Its transaction has read the filter, and will write it with these hashes. `t` is the torrent
+    // that it deletes too. A flush has none.
+    | Writing { t: Option<Torrent>, was: Set<Torrent>, adds: Set<Torrent> }
+    // Its transaction has committed, and the job has to be settled.
+    | Settling { t: Torrent }
+
+struct State {
+    torrent: Map<Torrent, Kind>,
+    job: Map<Torrent, Job>,
+    at: Map<Process, At>,
+    memory: Map<Process, Set<Torrent>>,
+    rows: Set<Torrent>,
+    // The jobs that a process leaves alone for now, because it has waited too long for the filter.
+    left_alone: Map<Process, Set<Torrent>>,
+    filter: Set<Torrent>,
+    // What Go's crawler has read of the filter.
+    copy: Set<Torrent>,
+    changes: 0..=CHANGES,
+    faults: 0..=FAULTS,
+    // Only rules read these. The torrents that a Rust process deleted for what they were, and that
+    // nobody has brought back:
+    deleted: Set<Torrent>,
+    // those that were blocked although they are there:
+    wrongly_blocked: Set<Torrent>,
+    // and those that the crawler brought back although their deletion was committed.
+    crawled_again: Set<Torrent>,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            torrent: {t -> Banned for t: Torrent},
+            job: {t -> Active(0) for t: Torrent},
+            at: {p -> Idle for p: Process},
+            memory: {p -> {} for p: Process},
+            rows: {},
+            left_alone: {p -> {} for p: Process},
+            filter: {},
+            copy: {},
+            changes: 0,
+            faults: 0,
+            deleted: {},
+            wrongly_blocked: {},
+            crawled_again: {},
+        }
+    }
+
+    fn keeps(self, p: Process) -> Keeps {
+        if p in GO { Memory } else { KEEPS }
+    }
+
+    fn makes(self, p: Process, mistake: Mistake) -> Bool {
+        MISTAKE == mistake && !(p in GO)
+    }
+
+    fn moves(self, p: Process, at: At) -> State {
+        Self {
+            ..self,
+            at: self.at.update(p, at),
+        }
+    }
+
+    fn there(self, torrents: Set<Torrent>) -> Set<Torrent> {
+        {t for t in torrents if self.torrent[t] != Gone}
+    }
+
+    // The torrent that a process works on, whatever step it is at.
+    fn works_on(self, p: Process, t: Torrent) -> Bool {
+        match self.at[p] {
+            Idle => false,
+            Read { t: mine,.. } => mine == t,
+            Deleting { t: mine } => mine == t,
+            Waiting { t: mine,.. } => mine == t,
+            FilterOnly { t: mine,.. } => mine == t,
+            Clearing { .. } => false,
+            Writing { t: mine,.. } => mine == Some(t),
+            Settling { t: mine } => mine == t,
+        }
+    }
+
+    // Its transaction has the torrent's row, so nobody else can write the torrent.
+    fn holds_the_row(self, p: Process, t: Torrent) -> Bool {
+        match self.at[p] {
+            Deleting { t: mine } => mine == t,
+            Waiting { t: mine,.. } => mine == t,
+            Clearing { adds } => t in adds,
+            Writing { t: Some(mine),.. } => mine == t,
+            // Our flush of rows deletes nothing.
+            Writing { t: None, adds,.. } => p in GO && t in adds,
+            _ => false,
+        }
+    }
+
+    fn holds_the_filter(self, p: Process) -> Bool {
+        match self.at[p] {
+            Writing { .. } => true,
+            FilterOnly { .. } => true,
+            _ => false,
+        }
+    }
+
+    fn is_free(self, t: Torrent) -> Bool {
+        all p: Process {
+            !self.holds_the_row(p, t)
+        }
+    }
+
+    fn filter_is_free(self) -> Bool {
+        MISTAKE == TakesNoLock
+        || all p: Process {
+            !self.holds_the_filter(p)
+        }
+    }
+
+    fn breaks(self) -> State {
+        Self {
+            ..self,
+            faults: self.faults + 1,
+        }
+    }
+
+    fn ends(self, t: Torrent, job: Job) -> State {
+        Self {
+            ..self,
+            job: self.job.update(t, job),
+        }
+    }
+
+    // Another run while there are retries left, then failed.
+    fn fails_a_run(self, t: Torrent) -> State {
+        match self.job[t] {
+            Active(runs) if runs < MAX_RETRIES => self.ends(t, Active(runs + 1)),
+            _ => self.ends(t, Failed),
+        }
+    }
+
+    // What the database says is blocked. One statement reads both, so a flush can't hide a hash.
+    fn blocked(self) -> Set<Torrent> {
+        self.filter | self.rows
+    }
+
+    // A process takes a job and reads its torrent.
+    action read(self, p: Process, t: Torrent) -> State {
+        require self.at[p] == Idle
+        && !(t in self.left_alone[p])
+        && all q: Process {
+            !self.works_on(q, t)
+        };
+        require let Active(_) = self.job[t];
+        match self.torrent[t] {
+            Banned if self.makes(p, DeletesNothing) => self.ends(t, Processed),
+            Banned => self.moves(p, Read { t, is_stale: false }),
+            Plain => self.ends(t, Processed),
+            Gone if JOB_ASKS && !(p in GO) && t in self.blocked() => self.ends(t, Processed),
+            Gone => self.fails_a_run(t),
+        }
+    }
+
+    fn remembers(self, p: Process, t: Torrent) -> State {
+        if self.keeps(p) == Memory {
+            Self {
+                ..self,
+                memory: self.memory.update(p, self.memory[p] | {t}),
+            }
+        } else if !self.makes(p, RecordsBefore) {
+            self
+        } else if self.keeps(p) == Rows {
+            Self {
+                ..self,
+                rows: self.rows | {t},
+            }
+        } else {
+            self.blocks({t})
+        }
+    }
+
+    fn blocks(self, torrents: Set<Torrent>) -> State {
+        Self {
+            ..self,
+            filter: self.filter | torrents,
+            wrongly_blocked: self.wrongly_blocked | self.there(torrents),
+        }
+    }
+
+    // It begins the transaction that deletes the torrent, or gives the job back if the torrent is
+    // no longer what it read, or gone. Go does not look.
+    action delete(self, p: Process) -> State {
+        require let Read { t, is_stale } = self.at[p];
+        require self.is_free(t) && !self.makes(p, TakesTheFilterFirst);
+        if (is_stale || self.torrent[t] == Gone) && !(p in GO) {
+            self.moves(p, Idle)
+        } else {
+            self.remembers(p, t).moves(p, Deleting { t })
+        }
+    }
+
+    // The filter's lock comes last. Once a transaction has it, it only writes the filter and commits.
+    action take_filter(self, p: Process) -> State {
+        match self.at[p] {
+            Deleting { t } => {
+                require self.keeps(p) == Filter && !(MISTAKE in {RecordsBefore, RecordsAfter});
+                if self.makes(p, ReadsAsItWaits) {
+                    self.moves(p, Waiting { t, was: self.filter })
+                } else {
+                    require self.filter_is_free();
+                    self.moves(p, Writing { t: Some(t), was: self.filter, adds: {t} })
+                }
+            },
+            Waiting { t, was } => {
+                require self.filter_is_free();
+                self.moves(p, Writing { t: Some(t), was, adds: {t} })
+            },
+            Clearing { adds } => {
+                require self.filter_is_free();
+                self.moves(p, Writing { t: None, was: self.filter, adds })
+            },
+            Read { t,.. } => {
+                require self.makes(p, TakesTheFilterFirst) && self.filter_is_free();
+                self.moves(p, FilterOnly { t, was: self.filter })
+            },
+            FilterOnly { t, was } => {
+                require self.is_free(t);
+                self.moves(p, Writing { t: Some(t), was, adds: {t} })
+            },
+            _ => {
+                require false;
+                self
+            },
+        }
+    }
+
+    // Someone has had the filter's lock for too long. The transaction rolls back, and the job is as it
+    // was before, with all its retries. Go waits without a limit.
+    action gives_up_waiting(self, p: Process) -> State {
+        require let Deleting { t } = self.at[p];
+        require self.keeps(p) == Filter && !self.filter_is_free();
+        let left = self.moves(p, Idle);
+        Self {
+            ..left,
+            left_alone: self.left_alone.update(p, self.left_alone[p] | {t}),
+        }
+    }
+
+    // After a while it tries again.
+    action tries_again(self, p: Process) -> State {
+        require self.left_alone[p] != {} && !self.makes(p, LeavesItForGood);
+        Self {
+            ..self,
+            left_alone: self.left_alone.update(p, {}),
+        }
+    }
+
+    // A transaction of its own that moves hashes to the filter.
+    action flush(self, p: Process) -> State {
+        require self.at[p] == Idle && !self.makes(p, NeverFlushes);
+        let adds = if self.keeps(p) == Memory { self.memory[p] } else { self.rows };
+        require adds != {} && (self.keeps(p) != Rows || !self.rows_are_taken());
+        // Go's flush begins with the deletion of whatever has these hashes.
+        if p in GO {
+            require all t in adds {
+                self.is_free(t)
+            };
+            self.moves(p, Clearing { adds })
+        } else {
+            require self.filter_is_free();
+            let flushing = self.moves(p, Writing { t: None, was: self.filter, adds });
+            if self.makes(p, ClearsFirst) {
+                Self {
+                    ..flushing,
+                    rows: {},
+                }
+            } else {
+                flushing
+            }
+        }
+    }
+
+    // Only without the filter's lock can two flushes get to the same rows, and then the second one
+    // waits for the first.
+    fn rows_are_taken(self) -> Bool {
+        exists p: Process {
+            match self.at[p] {
+                Writing { t: None,.. } => self.keeps(p) == Rows,
+                _ => false,
+            }
+        }
+    }
+
+    fn is_deleted(self, p: Process, t: Torrent) -> State {
+        Self {
+            ..self,
+            torrent: self.torrent.update(t, Gone),
+            deleted: if p in GO { self.deleted } else { self.deleted | {t} },
+        }
+    }
+
+    // The transaction commits: all of it happens at once.
+    fn committed(self, p: Process) -> State {
+        match self.at[p] {
+            Deleting { t } => {
+                let left = self.is_deleted(p, t);
+                if self.keeps(p) == Rows && MISTAKE != RecordsBefore && MISTAKE != RecordsAfter {
+                    Self {
+                        ..left,
+                        rows: self.rows | {t},
+                    }
+                } else {
+                    left
+                }
+            },
+            Writing { t: Some(t), was, adds } => {
+                Self {
+                    ..self.is_deleted(p, t),
+                    filter: was | adds,
+                }
+            },
+            Writing { t: None, was, adds } => {
+                let kept = if MISTAKE == BlocksWhatIsThere { {} } else { self.there(adds) };
+                // Go deletes whatever has the hash.
+                let left = if p in GO {
+                    Self {
+                        ..self,
+                        torrent:
+                            {t -> if t in adds { Gone } else { self.torrent[t] } for t: Torrent},
+                    }
+                } else {
+                    self
+                };
+                Self {
+                    ..left.blocks(if p in GO { adds } else { adds - kept }),
+                    filter: was | (if p in GO { adds } else { adds - kept }),
+                    memory: self.memory.update(p, {}),
+                    rows:
+                        if self.keeps(p) == Memory {
+                            self.rows
+                        } else if MISTAKE == ClearsAll {
+                            {}
+                        } else {
+                            self.rows - adds
+                        },
+                }
+            },
+            _ => self,
+        }
+    }
+
+    fn can_commit(self, p: Process) -> Bool {
+        match self.at[p] {
+            Deleting { .. } => {
+                self.keeps(p) != Filter || MISTAKE in {RecordsBefore, RecordsAfter}
+            },
+            Writing { .. } => true,
+            _ => false,
+        }
+    }
+
+    action commit(self, p: Process) -> State {
+        require self.can_commit(p);
+        let left = self.committed(p);
+        match self.at[p] {
+            Deleting { t } => left.moves(p, Settling { t }),
+            Writing { t: Some(t),.. } => left.moves(p, Settling { t }),
+            _ => left.moves(p, Idle),
+        }
+    }
+
+    // The process gets an error for its transaction, and the job's run fails.
+    fn hears_of_a_failure(self, p: Process) -> State {
+        let left = self.moves(p, Idle).breaks();
+        match self.at[p] {
+            Deleting { t } => left.fails_a_run(t),
+            Waiting { t,.. } => left.fails_a_run(t),
+            FilterOnly { t,.. } => left.fails_a_run(t),
+            Writing { t: Some(t),.. } => left.fails_a_run(t),
+            _ => left,
+        }
+    }
+
+    // PostgreSQL commits, and the reply is lost. A flush goes on having its hashes in memory.
+    action commit_unheard(self, p: Process) -> State {
+        require self.faults < FAULTS && self.can_commit(p);
+        let left = self.committed(p).hears_of_a_failure(p);
+        Self {
+            ..left,
+            memory: self.memory,
+        }
+    }
+
+    action roll_back(self, p: Process) -> State {
+        require self.faults < FAULTS;
+        require self.holds_the_filter(p)
+        || exists t: Torrent {
+            self.holds_the_row(p, t)
+        };
+        self.hears_of_a_failure(p)
+    }
+
+    // A torrent that has come back by now gets a new job (stale_results.spock).
+    action settle(self, p: Process) -> State {
+        require let Settling { t } = self.at[p];
+        let left = self.moves(p, Idle).ends(
+            t,
+            if self.torrent[t] == Gone { Processed } else { Active(0) }
+        );
+        if self.makes(p, RecordsAfter) && self.keeps(p) == Rows {
+            Self {
+                ..left,
+                rows: self.rows | {t},
+            }
+        } else if self.makes(p, RecordsAfter) {
+            left.blocks({t})
+        } else {
+            left
+        }
+    }
+
+    // Its transaction rolls back, and so does its claim: the job is as it was before.
+    action kill(self, p: Process) -> State {
+        require self.faults < FAULTS && (self.at[p] != Idle || self.memory[p] != {});
+        let left = self.moves(p, Idle).breaks();
+        Self {
+            ..left,
+            memory: self.memory.update(p, {}),
+            left_alone: self.left_alone.update(p, {}),
+        }
+    }
+
+    // A torrent is there again, or another one in its place, with a job.
+    fn arrives(self, t: Torrent, kind: Kind) -> State {
+        Self {
+            ..self,
+            torrent: self.torrent.update(t, kind),
+            job: self.job.update(t, Active(0)),
+            at:
+                {
+                    p -> match self.at[p] {
+                        Read { t: mine,.. } if mine == t => Read { t, is_stale: true },
+                        _ => self.at[p],
+                    } for p: Process
+                },
+            changes: self.changes + 1,
+            deleted: self.deleted - {t},
+        }
+    }
+
+    // An import does not ask the filter.
+    action import(self, t: Torrent, kind: Kind) -> State {
+        require self.changes < CHANGES && kind != Gone && self.is_free(t);
+        self.arrives(t, kind)
+    }
+
+    // The crawler finds a torrent that is not there. If it doesn't know that the hash is blocked, it
+    // saves the torrent, and the classifier deletes it again.
+    action crawl(self, t: Torrent) -> State {
+        require self.changes < CHANGES && self.torrent[t] == Gone && self.is_free(t);
+        require !(t in (if CRAWLER_ASKS { self.blocked() } else { self.copy }));
+        Self {
+            ..self.arrives(t, Banned),
+            crawled_again: self.crawled_again | (self.deleted & {t}),
+        }
+    }
+
+    action refresh(self) -> State {
+        require !CRAWLER_ASKS && self.copy != self.filter;
+        Self {
+            ..self,
+            copy: self.filter,
+        }
+    }
+
+    action forget(self, t: Torrent) -> State {
+        require FORGETS && t in self.filter && self.filter_is_free();
+        Self {
+            ..self,
+            filter: self.filter - {t},
+        }
+    }
+
+    // What a process does if nothing goes wrong.
+    action work(self, p: Process) -> State {
+        any {
+            any t: Torrent {
+                self.read(p, t)
+            },
+            self.delete(p),
+            self.take_filter(p),
+            self.commit(p),
+            self.settle(p),
+            self.flush(p),
+            self.gives_up_waiting(p),
+            self.tries_again(p),
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any p: Process {
+                self.work(p),
+                self.commit_unheard(p),
+                self.roll_back(p),
+                self.kill(p),
+            },
+            any t: Torrent {
+                self.forget(t),
+                self.crawl(t),
+                any kind in {Banned, Plain} {
+                    self.import(t, kind)
+                },
+            },
+            self.refresh(),
+        }
+    }
+
+    // Only the classifier deletes here, and only what it has just found to be banned.
+    fn no_good_torrent_is_deleted(self, next: State) -> Bool {
+        all t: Torrent {
+            self.torrent[t] != Plain || next.torrent[t] != Gone
+        }
+    }
+
+    // Whoever writes the filter adds to it, and keeps what the others have added, Go too.
+    fn no_write_undoes_another(self, next: State) -> Bool {
+        self.filter <= next.filter
+    }
+
+    // Once the deletion is committed, the hash is in the filter or on its way there.
+    fn no_hash_is_forgotten(self) -> Bool {
+        all t in self.deleted {
+            t in self.blocked()
+            || exists p: Process {
+                t in self.memory[p]
+            }
+        }
+    }
+
+    fn waits_for(self, p: Process, q: Process) -> Bool {
+        p != q
+        && match self.at[p] {
+            Deleting { .. } => self.keeps(p) == Filter && self.holds_the_filter(q),
+            Waiting { .. } => self.holds_the_filter(q),
+            Clearing { .. } => self.holds_the_filter(q),
+            FilterOnly { t,.. } => self.holds_the_row(q, t),
+            _ => false,
+        }
+    }
+
+    // Two transactions never wait for each other. A process that has read a torrent holds nothing yet.
+    fn no_deadlock(self) -> Bool {
+        all p: Process,
+        q: Process {
+            !(self.waits_for(p, q) && self.waits_for(q, p))
+        }
+    }
+
+    // A torrent that is there is never blocked by us, also not if its deletion was rolled back.
+    fn blocks_only_what_is_gone(self) -> Bool {
+        self.wrongly_blocked == {}
+    }
+
+    // Two retries are enough for one fault, so a job fails for good only over a missing torrent.
+    fn no_deleted_torrent_fails(self) -> Bool {
+        all t in self.deleted {
+            self.job[t] != Failed
+        }
+    }
+
+    fn the_crawler_brings_nothing_back(self) -> Bool {
+        self.crawled_again == {}
+    }
+
+    // A job is not done while its torrent waits to be deleted.
+    fn processed_means_deleted(self) -> Bool {
+        all t: Torrent {
+            self.job[t] != Processed || self.torrent[t] != Banned
+        }
+    }
+
+    fn every_hash_reaches_the_filter() -> Temporal {
+        all t: Torrent {
+            leads_to(
+                fn(s: State) {
+                    t in s.rows
+                    || exists p: Process {
+                        t in s.memory[p]
+                    }
+                },
+                fn(s: State) {
+                    t in s.filter || s.torrent[t] != Gone
+                }
+            )
+        }
+    }
+
+    fn jobs_end() -> Temporal {
+        always(
+            eventually(
+                fn(s: State) {
+                    all t: Torrent {
+                        s.job[t] in {Processed, Failed}
+                    }
+                }
+            )
+        )
+    }
+}
+
+// The transaction that deletes a torrent writes the filter.
+model writes_the_filter {
+    type Torrent = {a, b};
+    type Process = {p, q};
+    const GO = {};
+    const KEEPS = Filter;
+    const MISTAKE = NoMistake;
+    const JOB_ASKS = true;
+    const CRAWLER_ASKS = true;
+    const FORGETS = false;
+    const MAX_RETRIES = 2;
+    const CHANGES = 1;
+    const FAULTS = 2;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_hash_is_forgotten,
+        State::blocks_only_what_is_gone,
+        State::no_deleted_torrent_fails,
+        State::the_crawler_brings_nothing_back,
+        State::processed_means_deleted,
+        State::no_deadlock,
+    ];
+    step_properties = [
+        State::no_write_undoes_another,
+        State::no_good_torrent_is_deleted,
+    ];
+    symmetry = [
+        Torrent,
+        Process,
+    ];
+    deadlock = false;
+}
+
+model writes_the_filter_and_ends {
+    ..writes_the_filter;
+    const FAULTS = 1;
+    invariants = [];
+    properties = [State::jobs_end];
+    fairness = [
+        all p: Process {
+            strongly_fair(fn(s: State) { s.work(p) })
+        },
+    ];
+    symmetry = [];
+}
+
+// If the filter has forgotten the hash, a job that runs again takes its torrent for a missing one. That
+// costs its retries and ends as failed. Nothing good is deleted or blocked, and nothing hangs.
+model a_wrong_no_only_costs_work {
+    ..writes_the_filter;
+    const FORGETS = true;
+    invariants = [
+        State::blocks_only_what_is_gone,
+        State::processed_means_deleted,
+        State::no_deadlock,
+    ];
+    step_properties = [State::no_good_torrent_is_deleted];
+}
+
+model a_wrong_no_ends {
+    ..writes_the_filter_and_ends;
+    const FORGETS = true;
+    step_properties = [State::no_good_torrent_is_deleted];
+}
+
+model known_limit_a_forgotten_hash_fails_its_job {
+    ..a_wrong_no_only_costs_work;
+    invariants = [State::no_deleted_torrent_fails];
+    expect = invariant(State::no_deleted_torrent_fails);
+}
+
+// A small table, or a job in queue_jobs. The transaction that deletes a torrent inserts a row, and a
+// flush moves the rows to the filter.
+model keeps_rows {
+    ..writes_the_filter;
+    const KEEPS = Rows;
+}
+
+model keeps_rows_and_ends {
+    ..writes_the_filter_and_ends;
+    const KEEPS = Rows;
+    properties = [
+        State::jobs_end,
+        State::every_hash_reaches_the_filter,
+    ];
+}
+
+// Beside Go, which holds its hashes in memory, reads the filter under the same lock, and deletes
+// whatever has a hash by the time of its flush. Its own deletions are not counted.
+model writes_the_filter_beside_go {
+    ..writes_the_filter;
+    step_properties = [State::no_write_undoes_another];
+    type Process = {rust, go};
+    const GO = {go};
+    invariants = [
+        State::no_hash_is_forgotten,
+        State::the_crawler_brings_nothing_back,
+        State::no_deadlock,
+    ];
+    symmetry = [Torrent];
+}
+
+model keeps_rows_beside_go {
+    ..writes_the_filter_beside_go;
+    const KEEPS = Rows;
+}
+
+// Go doesn't ask. So if Rust has deleted a torrent, and Go gets the job after a settle that failed,
+// Go finds the torrent missing.
+model known_limit_a_deleted_torrent_fails_in_go {
+    ..writes_the_filter_beside_go;
+    invariants = [State::no_deleted_torrent_fails];
+    expect = invariant(State::no_deleted_torrent_fails);
+}
+
+// Go and the worker before #34, in one respect each.
+model known_limit_a_kill_forgets_a_hash {
+    ..writes_the_filter;
+    const KEEPS = Memory;
+    const JOB_ASKS = false;
+    const CRAWLER_ASKS = false;
+    invariants = [State::no_hash_is_forgotten];
+    expect = invariant(State::no_hash_is_forgotten);
+}
+
+model known_limit_a_deleted_torrent_fails {
+    ..known_limit_a_kill_forgets_a_hash;
+    invariants = [State::no_deleted_torrent_fails];
+    expect = invariant(State::no_deleted_torrent_fails);
+}
+
+// It takes no fault: the crawler asks before the hash is in the filter.
+model known_limit_the_crawler_hears_of_it_late {
+    ..known_limit_a_kill_forgets_a_hash;
+    const FAULTS = 0;
+    invariants = [State::the_crawler_brings_nothing_back];
+    expect = invariant(State::the_crawler_brings_nothing_back);
+}
+
+// Go's crawler beside a worker that writes the filter at once: up to 5 minutes, instead of 10.
+model known_limit_go_reads_the_filter_late {
+    ..writes_the_filter;
+    const CRAWLER_ASKS = false;
+    invariants = [State::the_crawler_brings_nothing_back];
+    expect = invariant(State::the_crawler_brings_nothing_back);
+}
+
+// The hash is blocked, and then the deletion is rolled back.
+model bug_blocks_before_it_deletes {
+    ..writes_the_filter;
+    const MISTAKE = RecordsBefore;
+    expect = invariant(State::blocks_only_what_is_gone);
+}
+
+model bug_blocks_after_it_has_deleted {
+    ..writes_the_filter;
+    const MISTAKE = RecordsAfter;
+    expect = invariant(State::no_hash_is_forgotten);
+}
+
+// Two processes read the same filter, and the second one writes it without the hash of the first.
+model bug_writes_the_filter_without_the_lock {
+    ..writes_the_filter;
+    const MISTAKE = TakesNoLock;
+    const FAULTS = 0;
+    expect = invariant(State::no_hash_is_forgotten);
+}
+
+model bug_writes_the_filter_without_the_lock_beside_go {
+    ..writes_the_filter_beside_go;
+    const MISTAKE = TakesNoLock;
+    const FAULTS = 0;
+    expect = invariant(State::no_hash_is_forgotten);
+}
+
+// One statement that takes the lock and reads the filter sees it as it was before the wait. That
+// drops what another process wrote in the meantime.
+model bug_reads_the_filter_as_it_waits {
+    ..writes_the_filter;
+    const MISTAKE = ReadsAsItWaits;
+    const FAULTS = 0;
+    expect = invariant(State::no_hash_is_forgotten);
+}
+
+model bug_reads_the_filter_as_it_waits_for_go {
+    ..writes_the_filter_beside_go;
+    const MISTAKE = ReadsAsItWaits;
+    const FAULTS = 0;
+    expect = step_property(State::no_write_undoes_another);
+}
+
+// Go's flush has deleted the torrent and waits for the filter, whose lock waits for the torrent.
+model bug_takes_the_filter_before_the_torrent {
+    ..writes_the_filter_beside_go;
+    const MISTAKE = TakesTheFilterFirst;
+    const FAULTS = 0;
+    expect = invariant(State::no_deadlock);
+}
+
+// The other process has the filter for a while. Both give up on the same job in turn, and then nobody
+// takes it.
+model bug_a_job_is_left_alone_for_good {
+    ..writes_the_filter_and_ends;
+    const MISTAKE = LeavesItForGood;
+    const FAULTS = 0;
+    expect = property(State::jobs_end);
+}
+
+model bug_a_job_does_not_ask {
+    ..writes_the_filter;
+    const JOB_ASKS = false;
+    expect = invariant(State::no_deleted_torrent_fails);
+}
+
+model bug_deletes_nothing {
+    ..writes_the_filter;
+    const MISTAKE = DeletesNothing;
+    expect = invariant(State::processed_means_deleted);
+}
+
+// The row is there before the torrent is gone, so a flush in between takes it for one that came
+// back, and drops it.
+model bug_a_row_before_the_deletion {
+    ..keeps_rows;
+    const MISTAKE = RecordsBefore;
+    expect = invariant(State::no_hash_is_forgotten);
+}
+
+model bug_a_row_after_the_deletion {
+    ..keeps_rows;
+    const MISTAKE = RecordsAfter;
+    expect = invariant(State::no_hash_is_forgotten);
+}
+
+model bug_a_flush_clears_before_it_writes {
+    ..keeps_rows;
+    const MISTAKE = ClearsFirst;
+    expect = invariant(State::no_hash_is_forgotten);
+}
+
+model bug_a_flush_clears_what_came_meanwhile {
+    ..keeps_rows;
+    const MISTAKE = ClearsAll;
+    const FAULTS = 0;
+    expect = invariant(State::no_hash_is_forgotten);
+}
+
+model bug_a_flush_blocks_what_came_back {
+    ..keeps_rows;
+    const MISTAKE = BlocksWhatIsThere;
+    const FAULTS = 0;
+    expect = invariant(State::blocks_only_what_is_gone);
+}
+
+model bug_two_flushes_without_the_lock {
+    ..keeps_rows_beside_go;
+    const MISTAKE = TakesNoLock;
+    const FAULTS = 0;
+    expect = invariant(State::no_hash_is_forgotten);
+}
+
+model bug_nothing_flushes {
+    ..keeps_rows_and_ends;
+    const MISTAKE = NeverFlushes;
+    const FAULTS = 0;
+    expect = property(State::every_hash_reaches_the_filter);
+}

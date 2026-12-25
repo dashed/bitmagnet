@@ -267,6 +267,7 @@ mod tests {
         DhtCrawlerObserveOnlyConfig {
             runtime: DhtRuntimeConfig {
                 bind_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+                reach: bitmagnet_dht::Reach::Anybody,
                 ..DhtRuntimeConfig::default()
             },
             maintenance: DhtCrawlerMaintenanceConfig {

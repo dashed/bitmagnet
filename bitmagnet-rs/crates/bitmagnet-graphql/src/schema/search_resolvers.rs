@@ -1232,7 +1232,7 @@ fn parse_video_modifier(value: &str) -> Result<VideoModifier> {
     }
 }
 
-fn parse_file_type_from_extension(extension: &str) -> Option<FileType> {
+pub(super) fn parse_file_type_from_extension(extension: &str) -> Option<FileType> {
     bitmagnet_model::FileType::from_extension(extension).map(|file_type| match file_type {
         bitmagnet_model::FileType::Archive => FileType::Archive,
         bitmagnet_model::FileType::Audio => FileType::Audio,
@@ -1389,7 +1389,7 @@ mod tests {
     use bitmagnet_service::files::{
         FileFacet, FileFacetBucket, FileFacetsResult, PathGroup, SearchFeatures,
     };
-    use bitmagnet_service::present::{natural_cmp, query_escape};
+    use bitmagnet_service::present::query_escape;
     use bitmagnet_service::query::{
         AggregationGroup, TorrentSourceInfo as RuntimeTorrentSourceInfo,
     };
@@ -1704,13 +1704,6 @@ mod tests {
                 })
                 .collect(),
         }
-    }
-
-    #[test]
-    fn natural_sort_orders_numeric_labels() {
-        let mut values = ["Source 10", "Source 2", "Source 01", "Source 1"];
-        values.sort_by(|left, right| natural_cmp(left, right));
-        assert_eq!(values, ["Source 1", "Source 01", "Source 2", "Source 10"]);
     }
 
     #[test]

@@ -7,14 +7,21 @@
 
 mod endpoint;
 mod failure;
+mod health;
 mod input;
 mod json;
+mod measure;
+mod queue;
 mod search;
+mod tags;
+mod torrent;
 mod version;
 
 use std::sync::Arc;
 use std::time::Duration;
 
+use bitmagnet_service::catalog::Catalog;
+use bitmagnet_service::health::Health;
 use bitmagnet_service::TorrentSearch;
 
 pub use endpoint::Api;
@@ -23,6 +30,10 @@ pub use endpoint::Api;
 pub struct Server {
     /// Finds torrents.
     pub torrents: Arc<dyn TorrentSearch>,
+    /// Knows all about one torrent, the tags, and the jobs of the queues.
+    pub catalog: Catalog,
+    /// Knows what works, here and on other servers.
+    pub health: Health,
     /// Shown to people, for example `1.2.3`.
     pub version: String,
     /// The longest that any request may take, with the time in which its body arrives. What an endpoint
@@ -36,6 +47,11 @@ impl Api {
     pub fn new() -> Self {
         endpoint::Builder::new()
             .add::<search::SearchTorrents>()
+            .add::<torrent::GetTorrent>()
+            .add::<torrent::ListTorrentFiles>()
+            .add::<tags::SuggestTags>()
+            .add::<queue::ListQueueJobs>()
+            .add::<health::GetHealth>()
             .add::<version::GetVersion>()
             .build()
     }

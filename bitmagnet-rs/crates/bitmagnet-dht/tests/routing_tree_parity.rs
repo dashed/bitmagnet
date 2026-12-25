@@ -59,6 +59,11 @@ fn fixtures() -> Vec<Fixture> {
         .collect()
 }
 
+fn closest(tree: &RoutingTree<()>, id: Id20, limit: usize) -> Vec<Id20> {
+    let found = tree.closest(id, limit);
+    found.into_iter().map(|(id, ())| id).collect()
+}
+
 #[test]
 fn real_go_routing_tree_trace_matches_rust_exactly() {
     let fixtures = fixtures();
@@ -92,7 +97,7 @@ fn real_go_routing_tree_trace_matches_rust_exactly() {
             match operation.kind.as_str() {
                 "put" => {
                     let id = operation.id.expect("put ID");
-                    let actual = match tree.put(id) {
+                    let actual = match tree.put(id, ()) {
                         RoutingPutResult::Rejected => "rejected",
                         RoutingPutResult::Accepted => "accepted",
                         RoutingPutResult::AlreadyExists => "already exists",
@@ -100,7 +105,7 @@ fn real_go_routing_tree_trace_matches_rust_exactly() {
                     assert_eq!(Some(actual), expected.put_result.as_deref(), "{context}");
                 }
                 "drop" => assert_eq!(
-                    Some(tree.drop(operation.id.expect("drop ID"))),
+                    Some(tree.drop(operation.id.expect("drop ID")).is_some()),
                     expected.bool_result,
                     "{context}"
                 ),
@@ -110,7 +115,7 @@ fn real_go_routing_tree_trace_matches_rust_exactly() {
                     "{context}"
                 ),
                 "closest" => {
-                    let actual = tree.closest(operation.id.expect("closest ID"), operation.limit);
+                    let actual = closest(&tree, operation.id.expect("closest ID"), operation.limit);
                     assert_eq!(Some(&actual), expected.closest.as_ref(), "{context}");
                     closest_results.push(actual);
                 }
@@ -120,7 +125,7 @@ fn real_go_routing_tree_trace_matches_rust_exactly() {
 
             assert_eq!(tree.count(), expected.count, "{context}: count");
             assert_eq!(
-                tree.closest(fixture.input.origin, tree.count() + 1),
+                closest(&tree, fixture.input.origin, tree.count() + 1),
                 expected.members,
                 "{context}: exact membership snapshot"
             );
@@ -147,7 +152,7 @@ fn public_tree_is_fixed_to_exact_160_bit_ids_and_zero_capacity_rejects() {
     let mut tree = RoutingTree::new(Id20::ZERO, 0, false);
     let candidate = Id20::from_hex("0000000000000000000000000000000000000001").unwrap();
     assert_eq!(tree.bits(), 160);
-    assert_eq!(tree.put(candidate), RoutingPutResult::Rejected);
+    assert_eq!(tree.put(candidate, ()), RoutingPutResult::Rejected);
     assert_eq!(tree.count(), 0);
     assert!(!tree.contains(candidate));
     assert!(tree.closest(Id20::ZERO, 0).is_empty());

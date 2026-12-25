@@ -33,7 +33,7 @@ const FIXTURE_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../testdata/parity/dht/dht_crawler_request_meta_info.jsonl"
 ));
-const FIXTURE_SHA256: &str = "49e3e441dfe974c32a99a94ca3ff5551c36a39a8b73ca397e0443b46d4729819";
+const FIXTURE_SHA256: &str = "59c7fabccae9b38571de878304f4e2a22281bde42a43d5b3223850d55f30764a";
 
 const HYBRID_TORRENT: &[u8] = include_bytes!(
     "../../../../internal/protocol/metainfo/testdata/bittorrent-v2-hybrid-test.torrent"
@@ -202,7 +202,7 @@ const NORMALIZED_AST: [(&str, &str); 20] = [
     ),
     (
         "requestmeta.doRequestMetaInfo",
-        "0248bfcc9e0bf4837f4ccd2655453931eaed7110968b5cd98a550d15fd619d58",
+        "478397eaaf9b4e0e9f064096f0f49ccf78042077ea7e47757e2e2816ceeade12",
     ),
     (
         "requestmeta.runRequestMetaInfo",
@@ -229,7 +229,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 16] = [
     (
         "internal/dhtcrawler/config.go",
         include_bytes!("../../../../internal/dhtcrawler/config.go"),
-        "b3cac15378cdca0f21c5f21f37aeb0679815d5bacd16bfa0c3bac2af56db87ef",
+        "a3a40dac688addedf02bcceda6f085e314cf2ad90d83a9fef6773aff7f4e34a3",
     ),
     (
         "internal/dhtcrawler/crawler.go",
@@ -244,12 +244,12 @@ const GO_SOURCES: [(&str, &[u8], &str); 16] = [
     (
         "internal/dhtcrawler/persist.go",
         include_bytes!("../../../../internal/dhtcrawler/persist.go"),
-        "eec1ddb6407260dd442379912974c8a456ecb0443b9df4bcf018fa32b41c2d68",
+        "4e10204734c1f75ca002a9c04efc98500dc02f07f5bd1dc000d4fc13254c87c8",
     ),
     (
         "internal/dhtcrawler/request_meta_info.go",
         include_bytes!("../../../../internal/dhtcrawler/request_meta_info.go"),
-        "2bff25d795f7716e3c10e96c22dffe69266607ab0ce4b677f6e9872e3b5d8d62",
+        "4da51f4ed632a7d77a37640987194b4a5a9b7d07bfbae11c478ee747153c4692",
     ),
     (
         "internal/protocol/id.go",
@@ -284,7 +284,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 16] = [
     (
         "internal/protocol/metainfo/metainforequester/requester.go",
         include_bytes!("../../../../internal/protocol/metainfo/metainforequester/requester.go"),
-        "74dd71e4d9bd71e57f261b802665beb1896223f2f1d1673db057595096e2654b",
+        "dcb73ab1287cb0fcb1b0b0ae921d703fe2a20aa373978cfe0427017f4e1484c3",
     ),
     (
         "internal/protocol/metainfo/parse.go",
@@ -302,12 +302,12 @@ const PREREQUISITE_FIXTURES: [(&str, &[u8], &str); 4] = [
     (
         "testdata/parity/dht/dht_crawler_get_peers.jsonl",
         include_bytes!("../../../../testdata/parity/dht/dht_crawler_get_peers.jsonl"),
-        "1e59d6e9118d3b0895c0cda0dbcf9ecf0c0a392aa975528c5443a3cc249ba89e",
+        "353266239805b932abb55dc5cd1c8e6a4abf0b750fe2c00c53862af5002f2d14",
     ),
     (
         "testdata/parity/dht/dht_crawler_info_hash_triage.jsonl",
         include_bytes!("../../../../testdata/parity/dht/dht_crawler_info_hash_triage.jsonl"),
-        "cc17c0525288c47dfeb7637292cfc1def6e047263fa4b14b0de6f8cc2bb26e60",
+        "75cb4e88f58d26f44c58b5f8ce62fd52b10b3714d09616241663a8d686e418e6",
     ),
     (
         "testdata/parity/dht/dht_info_hash_block_filter.jsonl",
@@ -859,17 +859,13 @@ impl DhtMetaInfoBanningChecker for TestChecker {
 }
 
 struct TestBlocker {
-    block: Arc<dyn Fn(Vec<Id20>, bool) -> BlockFuture + Send + Sync>,
+    block: Arc<dyn Fn(Id20) -> BlockFuture + Send + Sync>,
 }
 
 #[async_trait]
 impl DhtInfoHashBlocker for TestBlocker {
-    async fn block(
-        &self,
-        hashes: &[Id20],
-        flush: bool,
-    ) -> Result<(), RequestMetaInfoCollaboratorError> {
-        (self.block)(hashes.to_vec(), flush).await
+    async fn block(&self, hash: Id20) -> Result<(), RequestMetaInfoCollaboratorError> {
+        (self.block)(hash).await
     }
 }
 
@@ -920,7 +916,7 @@ where
 
 fn blocker<F>(block: F) -> Arc<dyn DhtInfoHashBlocker>
 where
-    F: Fn(Vec<Id20>, bool) -> BlockFuture + Send + Sync + 'static,
+    F: Fn(Id20) -> BlockFuture + Send + Sync + 'static,
 {
     Arc::new(TestBlocker {
         block: Arc::new(block),
@@ -936,7 +932,7 @@ fn panic_checker() -> Arc<dyn DhtMetaInfoBanningChecker> {
 }
 
 fn panic_blocker() -> Arc<dyn DhtInfoHashBlocker> {
-    blocker(|_, _| panic!("blocker must not be called"))
+    blocker(|_| panic!("blocker must not be called"))
 }
 
 fn id(value: &str) -> Id20 {
@@ -1502,9 +1498,9 @@ async fn exact_default_triple_ban_blocks_original_hash_false_and_ignores_error()
     let observed_blocks = Arc::clone(&block_calls);
     let block_events = Arc::clone(&events);
     let block_error = row.input.block_error.clone();
-    let blocker = blocker(move |hashes, flush| {
+    let blocker = blocker(move |hash| {
         block_events.lock().unwrap().push("block:1".to_owned());
-        observed_blocks.lock().unwrap().push((hashes, flush));
+        observed_blocks.lock().unwrap().push(hash);
         Box::pin(ready(Err(fixture_error(0, block_error.clone()))))
     });
 
@@ -1534,12 +1530,10 @@ async fn exact_default_triple_ban_blocks_original_hash_false_and_ignores_error()
     assert_eq!(*lock(&events), row.expected.events[1..]);
     let actual_blocks = lock(&block_calls)
         .iter()
-        .map(|(hashes, flush)| BlockCall {
-            hashes: hashes
-                .iter()
-                .map(|hash| encode_hex(hash.as_bytes()))
-                .collect(),
-            flush: *flush,
+        .map(|hash| BlockCall {
+            hashes: vec![encode_hex(hash.as_bytes())],
+            // Go keeps the hash for a later flush. Ours is durable at once.
+            flush: false,
         })
         .collect::<Vec<_>>();
     assert_eq!(actual_blocks, row.expected.block_calls);
@@ -1547,7 +1541,6 @@ async fn exact_default_triple_ban_blocks_original_hash_false_and_ignores_error()
         actual_blocks[0].hashes,
         [encode_hex(request.info_hash.as_bytes())]
     );
-    assert!(!actual_blocks[0].flush);
     let snapshot = stats.snapshot();
     assert_eq!(
         snapshot,

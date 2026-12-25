@@ -1,8 +1,8 @@
 //! Plays a world on real sockets, and writes down what arrives.
 //!
 //! Each node and peer has an address of its own, because a crawler limits how often it asks one
-//! address, and takes two nodes at one address for the same. No socket is bound to all addresses, and
-//! nothing is sent to somebody who has not asked first.
+//! address. No socket is bound to all addresses, and nothing is sent to somebody who has not asked
+//! first.
 
 use std::collections::BTreeSet;
 use std::io;
@@ -22,10 +22,27 @@ use super::peer;
 /// How many hashes a node names at once.
 const SAMPLES: usize = 20;
 const NODES: usize = 8;
-/// How long a crawler has to wait until it asks a node for hashes again, in seconds.
-const INTERVAL: i64 = 10;
 /// A crawler waits for four seconds.
 const LATE: Duration = Duration::from_secs(6);
+
+/// What a hash that nobody has starts with.
+const RUMOUR: [u8; 12] = *b"nobody has: ";
+
+/// A hash that no node has named before, and that no peer has. Both crawlers leave a node alone for
+/// more than five minutes after an answer without a new hash. What appears in that time would be found
+/// after the end of the test.
+fn a_rumour(node: usize, nth: usize) -> Hash {
+    let mut hash = [0; 20];
+    hash[..12].copy_from_slice(&RUMOUR);
+    let number = |number| u32::try_from(number).expect("a small number").to_be_bytes();
+    hash[12..16].copy_from_slice(&number(node));
+    hash[16..].copy_from_slice(&number(nth));
+    hash
+}
+
+pub(crate) fn is_a_rumour(hash: &Hash) -> bool {
+    hash.starts_with(&RUMOUR)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Asks {
@@ -125,6 +142,27 @@ impl Network {
 
     pub(crate) fn first_node(&self) -> SocketAddrV4 {
         self.played.places.nodes.address(0)
+    }
+
+    /// How long it has been there. The times in [`Seen`] count from the same moment.
+    pub(crate) fn age(&self) -> Duration {
+        self.played.began.elapsed()
+    }
+
+    /// How long ago the crawler last did something about a torrent of this world. Nothing means never.
+    pub(crate) fn idle_for(&self) -> Option<Duration> {
+        let is_about_one = |event: &Event| match event {
+            Event::Asked(_, _, about) => about.is_some(),
+            Event::Answers(_) => false,
+            Event::Connects(..) | Event::Gave(..) => true,
+        };
+        let seen = self.played.seen.lock().unwrap();
+        let last = seen
+            .events
+            .iter()
+            .rev()
+            .find(|(_, event)| is_about_one(event));
+        last.map(|(at, _)| self.age().saturating_sub(*at))
     }
 
     pub(crate) fn seen(&self) -> Seen {
@@ -279,8 +317,11 @@ impl Played {
         hash("id").ok_or("no ID")?;
         let known = || -> Result<_, &'static str> {
             let hash = hash("info_hash").ok_or("no info hash")?;
-            let about = self.directory.find(&hash).ok_or("a hash of nobody")?;
-            Ok((Some(about), hash))
+            let about = self.directory.find(&hash);
+            if about.is_none() && !is_a_rumour(&hash) {
+                return Err("a hash of nobody");
+            }
+            Ok((about, hash))
         };
         let (asks, (about, target)) = match text("q") {
             Some(b"ping") => (Asks::Ping, (None, [0; 20])),
@@ -338,10 +379,13 @@ impl Played {
                 self.directory
                     .hash(*there[(nth * SAMPLES + n) % there.len()])
             });
+            let rumour = (there.len() < SAMPLES).then(|| a_rumour(node, nth));
+            let names = names.chain(rumour.into_iter().flatten());
             answer.push(("samples", Value::Bytes(names.collect())));
             let count = i64::try_from(there.len()).expect("a count");
             answer.push(("num", Value::Number(count)));
-            answer.push(("interval", Value::Number(INTERVAL)));
+            let interval = i64::try_from(self.world.interval.as_secs()).expect("a time");
+            answer.push(("interval", Value::Number(interval)));
         }
         if let Some(about) = about.filter(|about| is.names.contains(about)) {
             answer.push(("token", Value::bytes("token")));

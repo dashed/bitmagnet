@@ -25,8 +25,12 @@ use crate::{
     DhtSampleInfoHashesProducer, DhtSampleInfoHashesProducerExit,
     DhtSampleInfoHashesProducerStatsHandle, DhtSampleInfoHashesWorker,
     DhtSampleInfoHashesWorkerConfig, DhtSampleInfoHashesWorkerExit,
-    DhtSampleInfoHashesWorkerStatsHandle, KTable,
+    DhtSampleInfoHashesWorkerStatsHandle, DhtStagePlaces, KTable, SampleInfoHashesStage,
 };
+
+mod ends;
+
+use ends::{is_good, Ends};
 
 /// Taskless policy for the owned DHT crawler maintenance composition.
 ///
@@ -40,7 +44,7 @@ pub struct DhtCrawlerMaintenanceConfig {
     pub find_node_capacity: NonZeroUsize,
     pub sample_infohashes_capacity: NonZeroUsize,
     /// How many nodes are asked for hashes at once.
-    pub sample_infohashes_places: NonZeroUsize,
+    pub sample_infohashes_places: DhtStagePlaces<SampleInfoHashesStage>,
     pub bootstrap_ping: DhtBootstrapPingProducerConfig,
 }
 
@@ -51,7 +55,9 @@ impl Default for DhtCrawlerMaintenanceConfig {
             ping_capacity: scheduler.ping_capacity,
             find_node_capacity: scheduler.find_node_capacity,
             sample_infohashes_capacity: scheduler.sample_infohashes_capacity,
-            sample_infohashes_places: DhtSampleInfoHashesWorkerConfig::default().max_inflight,
+            sample_infohashes_places: DhtStagePlaces::new(
+                DhtSampleInfoHashesWorkerConfig::default().max_inflight,
+            ),
             bootstrap_ping: DhtBootstrapPingProducerConfig::default(),
         }
     }
@@ -84,7 +90,7 @@ struct DhtCrawlerMaintenanceLaneConfig {
     ping_capacity: NonZeroUsize,
     find_node_capacity: NonZeroUsize,
     sample_infohashes_capacity: NonZeroUsize,
-    sample_infohashes_places: NonZeroUsize,
+    sample_infohashes_places: DhtStagePlaces<SampleInfoHashesStage>,
 }
 
 impl DhtCrawlerMaintenanceLaneConfig {
@@ -342,13 +348,12 @@ impl DhtCrawlerMaintenanceSupervisorExit {
     /// passes it on.
     #[must_use]
     pub fn is_clean_shutdown(&self) -> bool {
-        match self {
-            Self::ShutdownBeforeStart => true,
-            Self::Shutdown { children } => {
-                children.ended_early.is_empty() && children.target.is_ok()
-            }
-            Self::Failed { .. } => false,
-        }
+        let (first, children) = match self {
+            Self::ShutdownBeforeStart => return true,
+            Self::Shutdown { children } => (None, children),
+            Self::Failed { first, children } => (Some(*first), children),
+        };
+        is_good(first, &children.ended_early, children.target.is_err())
     }
 }
 
@@ -597,7 +602,7 @@ impl DhtCrawlerMaintenanceSupervisor {
             max_inflight: lane_config.find_node_capacity,
         };
         let sample_infohashes_config = DhtSampleInfoHashesWorkerConfig {
-            max_inflight: lane_config.sample_infohashes_places,
+            max_inflight: lane_config.sample_infohashes_places.get(),
         };
         let (scheduler, routes, scheduler_stats) =
             DhtDiscoveredNodeScheduler::with_config(discovery, table.clone(), scheduler_config)
@@ -913,7 +918,6 @@ where
 
     let mut collector = ChildCollector::default();
     let mut starts = ChildStartCollector::default();
-    let mut first_child = None;
     enum First {
         Shutdown,
         Child(Result<ChildExit, JoinError>),
@@ -944,31 +948,27 @@ where
     if let Some(notifications) = &mut notifications {
         notifications.publish_stopping();
     }
-    let mut ended_early = Vec::new();
-    if let First::Child(child) = first {
-        first_child = collector.record(child);
-        ended_early.extend(first_child);
+    match first {
+        First::Child(child) => collector.record(child),
+        _ => collector.ends.ask(),
     }
     // Before the others are told: whoever has ended by now did so by itself.
     while let Some(child) = tasks.try_join_next() {
-        ended_early.extend(collector.record(child));
+        collector.record(child);
     }
+    collector.ends.tell();
     let _ = stop_tx.send(true);
 
     while let Some(child) = tasks.join_next().await {
-        let _ = collector.record(child);
+        collector.record(child);
     }
-    let children = collector.finish(ended_early);
-    match first_child {
-        Some(first) => DhtCrawlerMaintenanceSupervisorExit::Failed { first, children },
-        None => DhtCrawlerMaintenanceSupervisorExit::Shutdown { children },
-    }
+    collector.finish()
 }
 
 #[derive(Default)]
 struct ChildCollector {
+    ends: Ends,
     first_panic: Option<Box<dyn Any + Send + 'static>>,
-    unexpected_cancellation: bool,
     unexpected_join_error: Option<String>,
     duplicate_child: Option<DhtCrawlerMaintenanceChild>,
     scheduler: Option<DhtDiscoveredNodeSchedulerExit>,
@@ -983,27 +983,19 @@ struct ChildCollector {
 }
 
 impl ChildCollector {
-    fn record(
-        &mut self,
-        child: Result<ChildExit, JoinError>,
-    ) -> Option<DhtCrawlerMaintenanceChild> {
+    fn record(&mut self, child: Result<ChildExit, JoinError>) {
         match child {
-            Ok(exit) => Some(self.record_exit(exit)),
-            Err(error) if error.is_panic() => {
-                if self.first_panic.is_none() {
-                    self.first_panic = Some(error.into_panic());
-                }
-                None
-            }
-            Err(error) if error.is_cancelled() => {
-                self.unexpected_cancellation = true;
-                None
+            Ok(exit) => {
+                let child = self.record_exit(exit);
+                self.ends.end(child);
             }
             Err(error) => {
-                if self.unexpected_join_error.is_none() {
-                    self.unexpected_join_error = Some(error.to_string());
+                self.ends.lose();
+                if error.is_panic() {
+                    self.first_panic.get_or_insert_with(|| error.into_panic());
+                } else {
+                    self.unexpected_join_error.get_or_insert(error.to_string());
                 }
-                None
             }
         }
     }
@@ -1068,29 +1060,24 @@ impl ChildCollector {
         }
     }
 
-    fn finish(
-        self,
-        ended_early: Vec<DhtCrawlerMaintenanceChild>,
-    ) -> DhtCrawlerMaintenanceChildExits {
-        if let Some(payload) = self.first_panic {
-            resume_unwind(payload);
-        }
-        assert!(
-            !self.unexpected_cancellation,
-            "maintenance child was cancelled outside supervisor drop"
-        );
-        assert!(
-            self.unexpected_join_error.is_none(),
-            "unexpected maintenance child join error: {}",
-            self.unexpected_join_error.as_deref().unwrap_or_default()
-        );
+    fn finish(self) -> DhtCrawlerMaintenanceSupervisorExit {
+        let Some(over) = self.ends.over() else {
+            if let Some(payload) = self.first_panic {
+                resume_unwind(payload);
+            }
+            // Nobody cancels one but by dropping the supervisor, and then nobody gets here.
+            panic!(
+                "unexpected maintenance child join error: {}",
+                self.unexpected_join_error.unwrap_or_default()
+            );
+        };
         assert!(
             self.duplicate_child.is_none(),
             "duplicate maintenance child exit: {:?}",
             self.duplicate_child
         );
-        DhtCrawlerMaintenanceChildExits {
-            ended_early,
+        let children = DhtCrawlerMaintenanceChildExits {
+            ended_early: over.ended_early,
             scheduler: self.scheduler.expect("scheduler child exit is present"),
             ping: self.ping.expect("ping child exit is present"),
             find_node: self.find_node.expect("find-node child exit is present"),
@@ -1106,6 +1093,10 @@ impl ChildCollector {
                 .sample_infohashes_producer
                 .expect("sample-infohashes producer child exit is present"),
             target: self.target.expect("target child exit is present"),
+        };
+        match over.first {
+            Some(first) => DhtCrawlerMaintenanceSupervisorExit::Failed { first, children },
+            None => DhtCrawlerMaintenanceSupervisorExit::Shutdown { children },
         }
     }
 }
@@ -1277,6 +1268,7 @@ mod tests {
     async fn test_runtime() -> DhtRuntime {
         DhtRuntime::start(DhtRuntimeConfig {
             bind_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            reach: crate::Reach::Anybody,
             ..DhtRuntimeConfig::default()
         })
         .await
@@ -1517,6 +1509,7 @@ mod tests {
     async fn real_constructor_routes_oldest_ping_directly_to_the_ping_worker() {
         let runtime = DhtRuntime::start(DhtRuntimeConfig {
             bind_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            reach: crate::Reach::Anybody,
             query_timeout: Duration::from_secs(60),
             ..DhtRuntimeConfig::default()
         })
@@ -1592,6 +1585,7 @@ mod tests {
     async fn periodic_sample_candidate_routes_directly_to_the_sample_worker() {
         let runtime = DhtRuntime::start(DhtRuntimeConfig {
             bind_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            reach: crate::Reach::Anybody,
             query_timeout: Duration::from_secs(60),
             ..DhtRuntimeConfig::default()
         })
@@ -1662,6 +1656,7 @@ mod tests {
     async fn numeric_bootstrap_ping_routes_directly_to_the_shared_ping_worker() {
         let runtime = DhtRuntime::start(DhtRuntimeConfig {
             bind_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            reach: crate::Reach::Anybody,
             query_timeout: Duration::from_secs(60),
             ..DhtRuntimeConfig::default()
         })
@@ -1752,7 +1747,7 @@ mod tests {
             ping_capacity: NonZeroUsize::new(2).unwrap(),
             find_node_capacity: NonZeroUsize::new(20).unwrap(),
             sample_infohashes_capacity: NonZeroUsize::new(30).unwrap(),
-            sample_infohashes_places: NonZeroUsize::new(40).unwrap(),
+            sample_infohashes_places: DhtStagePlaces::new(NonZeroUsize::new(40).unwrap()),
             ..DhtCrawlerMaintenanceConfig::default()
         };
         let (_sender, discovery) = dht_discovery_channel(NonZeroUsize::MIN);
@@ -1784,7 +1779,7 @@ mod tests {
                 .sample_infohashes_worker
                 .config_for_test()
                 .max_inflight,
-            custom.sample_infohashes_places
+            custom.sample_infohashes_places.get()
         );
 
         drop((custom_supervisor, triage, client));

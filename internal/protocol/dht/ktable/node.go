@@ -2,6 +2,7 @@ package ktable
 
 import (
 	"net/netip"
+	"sync/atomic"
 	"time"
 
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol"
@@ -15,7 +16,7 @@ func (k *nodeKeyspace) getLastRespondedBefore(t time.Time) []Node {
 	var peers []Node
 
 	for _, it := range k.items {
-		if it.lastRespondedAt.Before(t) {
+		if it.Time().Before(t) {
 			peers = append(peers, it)
 		}
 	}
@@ -81,8 +82,18 @@ func (nodeBase) IsSampleInfoHashesCandidate() bool {
 	return true
 }
 
+// node is used by others when the table is no longer locked. Two of them wait in between, and need what is known
+// by then: the crawler doesn't ping a node that was dropped or has answered since, and doesn't ask for samples a
+// second time. So this is no copy, but its state is replaced as a whole and never changed, and nobody sees half
+// of a change.
 type node struct {
-	nodeBase
+	id         ID
+	state      atomic.Pointer[nodeState]
+	reverseMap *reverseMap
+}
+
+type nodeState struct {
+	addr            netip.AddrPort
 	discoveredAt    time.Time
 	lastRespondedAt time.Time
 	dropReason      error
@@ -92,8 +103,20 @@ type node struct {
 	lastDiscoveredNum        int
 	totalNum                 int
 	nextSampleInfoHashesTime time.Time
+}
 
-	reverseMap *reverseMap
+func newNode(id ID, addr netip.AddrPort, reverseMap *reverseMap) *node {
+	n := &node{id: id, reverseMap: reverseMap}
+	n.state.Store(&nodeState{addr: addr, discoveredAt: time.Now()})
+
+	return n
+}
+
+// change is only called when the table is locked.
+func (n *node) change(fn func(*nodeState)) {
+	changed := *n.state.Load()
+	fn(&changed)
+	n.state.Store(&changed)
 }
 
 type NodeOption interface {
@@ -101,11 +124,11 @@ type NodeOption interface {
 }
 
 type nodeOption struct {
-	fn func(*node)
+	fn func(*nodeState)
 }
 
 func (p nodeOption) apply(peer *node) {
-	p.fn(peer)
+	peer.change(p.fn)
 }
 
 type protocolSupport int
@@ -119,11 +142,11 @@ const (
 var _ keyspaceItemPrivate[netip.AddrPort, NodeOption, Node] = (*node)(nil)
 
 func (n *node) update(addr netip.AddrPort) {
-	if n.addr != addr {
-		n.reverseMap.dropAddr(n.addr.Addr())
+	if known := n.Addr(); known != addr {
+		n.reverseMap.dropAddr(known.Addr())
 	}
 
-	n.addr = addr
+	n.change(func(s *nodeState) { s.addr = addr })
 	n.reverseMap.putAddrPeerID(addr.Addr(), n.id)
 }
 
@@ -132,38 +155,47 @@ func (n *node) apply(option NodeOption) {
 }
 
 func (n *node) drop(reason error) {
-	n.dropReason = reason
-	n.reverseMap.dropAddr(n.addr.Addr())
+	n.change(func(s *nodeState) { s.dropReason = reason })
+	n.reverseMap.dropAddr(n.Addr().Addr())
 }
 
 func (n *node) public() Node {
 	return n
 }
 
+func (n *node) ID() ID {
+	return n.id
+}
+
+func (n *node) Addr() netip.AddrPort {
+	return n.state.Load().addr
+}
+
 func (n *node) Time() time.Time {
-	return n.lastRespondedAt
+	return n.state.Load().lastRespondedAt
 }
 
 func (n *node) Dropped() bool {
-	return n.dropReason != nil
+	return n.state.Load().dropReason != nil
 }
 
 func (n *node) IsSampleInfoHashesCandidate() bool {
 	now := time.Now()
 	threshold := now.Add(-(5 * time.Second))
+	s := n.state.Load()
 
-	return n.bep51Support != protocolSupportNo &&
-		n.nextSampleInfoHashesTime.Before(now) &&
-		n.lastRespondedAt.Before(threshold)
+	return s.bep51Support != protocolSupportNo &&
+		s.nextSampleInfoHashesTime.Before(now) &&
+		s.lastRespondedAt.Before(threshold)
 }
 
 func (n *node) olderThan(t time.Time) bool {
-	return n.lastRespondedAt.Before(t)
+	return n.Time().Before(t)
 }
 
 func NodeResponded() NodeOption {
 	return nodeOption{
-		fn: func(n *node) {
+		fn: func(n *nodeState) {
 			n.lastRespondedAt = time.Now()
 		},
 	}
@@ -171,7 +203,7 @@ func NodeResponded() NodeOption {
 
 func NodeBep51Support(supported bool) NodeOption {
 	return nodeOption{
-		fn: func(n *node) {
+		fn: func(n *nodeState) {
 			s := protocolSupportNo
 			if supported {
 				s = protocolSupportYes
@@ -183,7 +215,7 @@ func NodeBep51Support(supported bool) NodeOption {
 
 func NodeSampleInfoHashesRes(discoveredNum int, totalNum int, nextSampleTime time.Time) NodeOption {
 	return nodeOption{
-		fn: func(n *node) {
+		fn: func(n *nodeState) {
 			n.sampledNum += discoveredNum
 			n.lastDiscoveredNum = discoveredNum
 			n.totalNum += totalNum

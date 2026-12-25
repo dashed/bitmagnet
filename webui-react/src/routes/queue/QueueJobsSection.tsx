@@ -1,16 +1,17 @@
-import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { Fragment, useEffect, useMemo, useState, type ChangeEvent } from "react";
 import { useTranslation } from "react-i18next";
 
+import {
+  type Job,
+  type JobCounts,
+  type JobFilters,
+  type JobOrderField,
+  type JobStatus,
+  type Order,
+  useQuestion,
+} from "../../api";
 import { ListSkeleton } from "../../components/ListSkeleton";
 import { QueryError } from "../../components/QueryError";
-import { execute } from "../../graphql/client";
-import {
-  QueueJobsDocument,
-  type QueueJobsOrderByField,
-  type QueueJobsQuery,
-  type QueueJobStatus,
-} from "../../graphql/generated/graphql";
 import { formatQueueDateTime, formatQueueRelativeTime, prettifyQueuePayload } from "./format";
 import {
   DEFAULT_QUEUE_ORDER,
@@ -22,17 +23,10 @@ import {
   sortQueues,
   sortStatuses,
 } from "./constants";
-import {
-  createQueueJobsVariables,
-  type QueueFilterSelection,
-  type QueueOrderSelection,
-} from "./variables";
 import styles from "../QueuePage.module.css";
 
-type QueueJobsResult = QueueJobsQuery["queue"]["jobs"];
-type QueueJob = QueueJobsResult["items"][number];
-type QueueAgg = NonNullable<QueueJobsResult["aggregations"]["queue"]>[number];
-type StatusAgg = NonNullable<QueueJobsResult["aggregations"]["status"]>[number];
+type QueueCount = JobCounts["queue"][number];
+type StatusCount = JobCounts["status"][number];
 type JobDetailLabels = {
   createdAt: string;
   error: string;
@@ -53,9 +47,9 @@ type FacetOption<TValue extends string> = {
   value: TValue;
 };
 
-const EMPTY_JOBS: QueueJob[] = [];
-const EMPTY_QUEUE_AGGS: QueueAgg[] = [];
-const EMPTY_STATUS_AGGS: StatusAgg[] = [];
+const EMPTY_JOBS: Job[] = [];
+const EMPTY_QUEUE_COUNTS: QueueCount[] = [];
+const EMPTY_STATUS_COUNTS: StatusCount[] = [];
 
 function toggleQueueFilter(current: readonly string[], value: string) {
   return current.includes(value)
@@ -63,17 +57,17 @@ function toggleQueueFilter(current: readonly string[], value: string) {
     : sortQueues([...current, value]);
 }
 
-function toggleStatusFilter(current: readonly QueueJobStatus[], value: QueueJobStatus) {
+function toggleStatusFilter(current: readonly JobStatus[], value: JobStatus) {
   return current.includes(value)
     ? current.filter((item) => item !== value)
     : sortStatuses([...current, value]);
 }
 
-function isQueueOrderField(value: string): value is QueueJobsOrderByField {
+function isQueueOrderField(value: string): value is JobOrderField {
   return QUEUE_ORDER_OPTIONS.some((option) => option.field === value);
 }
 
-function mergeQueueOptions(aggregations: readonly QueueAgg[], selectedQueues: readonly string[]) {
+function mergeQueueOptions(counts: readonly QueueCount[], selectedQueues: readonly string[]) {
   const options = new Map<string, FacetOption<string>>();
 
   for (const queue of QUEUE_NAMES) {
@@ -84,12 +78,8 @@ function mergeQueueOptions(aggregations: readonly QueueAgg[], selectedQueues: re
     });
   }
 
-  for (const agg of aggregations) {
-    options.set(agg.value, {
-      count: agg.count,
-      label: agg.label || agg.value,
-      value: agg.value,
-    });
+  for (const { count, value } of counts) {
+    options.set(value, { count, label: value, value });
   }
 
   for (const queue of selectedQueues) {
@@ -106,11 +96,11 @@ function mergeQueueOptions(aggregations: readonly QueueAgg[], selectedQueues: re
 }
 
 function mergeStatusOptions(
-  aggregations: readonly StatusAgg[],
-  selectedStatuses: readonly QueueJobStatus[],
-  getLabel: (status: QueueJobStatus) => string,
+  counts: readonly StatusCount[],
+  selectedStatuses: readonly JobStatus[],
+  getLabel: (status: JobStatus) => string,
 ) {
-  const options = new Map<QueueJobStatus, FacetOption<QueueJobStatus>>();
+  const options = new Map<JobStatus, FacetOption<JobStatus>>();
 
   for (const status of QUEUE_STATUSES) {
     options.set(status, {
@@ -120,12 +110,8 @@ function mergeStatusOptions(
     });
   }
 
-  for (const agg of aggregations) {
-    options.set(agg.value, {
-      count: agg.count,
-      label: getLabel(agg.value),
-      value: agg.value,
-    });
+  for (const { count, value } of counts) {
+    options.set(value, { count, label: getLabel(value), value });
   }
 
   for (const status of selectedStatuses) {
@@ -187,7 +173,7 @@ function FacetChipGroup<TValue extends string>({
   );
 }
 
-function StatusBadge({ label, status }: { label: string; status: QueueJobStatus }) {
+function StatusBadge({ label, status }: { label: string; status: JobStatus }) {
   return (
     <span className={styles["statusBadge"]} data-status={status}>
       {label}
@@ -195,15 +181,7 @@ function StatusBadge({ label, status }: { label: string; status: QueueJobStatus 
   );
 }
 
-function JobDetail({
-  job,
-  labels,
-  locale,
-}: {
-  job: QueueJob;
-  labels: JobDetailLabels;
-  locale: string;
-}) {
+function JobDetail({ job, labels, locale }: { job: Job; labels: JobDetailLabels; locale: string }) {
   return (
     <div className={styles["jobDetail"]}>
       <dl className={styles["detailGrid"]}>
@@ -256,12 +234,12 @@ export function QueueJobsSection() {
   const { i18n, t } = useTranslation();
   const locale = i18n.resolvedLanguage ?? i18n.language;
   const [selectedQueues, setSelectedQueues] = useState<string[]>([]);
-  const [selectedStatuses, setSelectedStatuses] = useState<QueueJobStatus[]>([]);
+  const [selectedStatuses, setSelectedStatuses] = useState<JobStatus[]>([]);
   const [page, setPage] = useState(1);
   const [limit, setLimit] = useState(DEFAULT_QUEUE_PAGE_SIZE);
-  const [order, setOrder] = useState<QueueOrderSelection>(DEFAULT_QUEUE_ORDER);
+  const [order, setOrder] = useState<Order<JobOrderField>>(DEFAULT_QUEUE_ORDER);
   const [expandedJobId, setExpandedJobId] = useState<string | null>(null);
-  const filters = useMemo<QueueFilterSelection>(
+  const filters = useMemo<JobFilters>(
     () => ({
       queues: selectedQueues,
       statuses: selectedStatuses,
@@ -269,56 +247,28 @@ export function QueueJobsSection() {
     [selectedQueues, selectedStatuses],
   );
   const {
-    data: jobsData,
-    dataUpdatedAt,
+    answer: result,
+    answeredAt,
     error: jobsError,
     isError: isJobsError,
     isFetching: isJobsFetching,
     isPending: isJobsPending,
     refetch: refetchJobs,
-  } = useQuery({
-    placeholderData: keepPreviousData,
-    queryFn: ({ signal }) =>
-      execute(
-        QueueJobsDocument,
-        createQueueJobsVariables({
-          filters,
-          limit,
-          order,
-          page,
-        }),
-        signal,
-      ),
-    queryKey: [
-      "queueJobs",
-      page,
-      limit,
-      order.field,
-      order.descending,
-      selectedQueues,
-      selectedStatuses,
-    ],
-  });
-  const result = jobsData?.queue.jobs;
+  } = useQuestion("jobs", { filters, limit, order, page }, { keepPrevious: true });
   const jobs = result?.items ?? EMPTY_JOBS;
-  const now = useMemo(
-    () => (dataUpdatedAt > 0 ? new Date(dataUpdatedAt) : new Date()),
-    [dataUpdatedAt],
-  );
+  const now = useMemo(() => (answeredAt > 0 ? new Date(answeredAt) : new Date()), [answeredAt]);
   const queueOptions = useMemo(
-    () => mergeQueueOptions(result?.aggregations.queue ?? EMPTY_QUEUE_AGGS, selectedQueues),
-    [result?.aggregations.queue, selectedQueues],
+    () => mergeQueueOptions(result?.counts.queue ?? EMPTY_QUEUE_COUNTS, selectedQueues),
+    [result?.counts.queue, selectedQueues],
   );
   const statusOptions = useMemo(
     () =>
-      mergeStatusOptions(
-        result?.aggregations.status ?? EMPTY_STATUS_AGGS,
-        selectedStatuses,
-        (status) => t(`queue.status.${status}`),
+      mergeStatusOptions(result?.counts.status ?? EMPTY_STATUS_COUNTS, selectedStatuses, (status) =>
+        t(`queue.status.${status}`),
       ),
-    [result?.aggregations.status, selectedStatuses, t],
+    [result?.counts.status, selectedStatuses, t],
   );
-  const totalCount = result?.totalCount ?? 0;
+  const totalCount = result?.total ?? 0;
   const totalPages = Math.max(1, Math.ceil(totalCount / limit));
   const hasNextPage = result?.hasNextPage ?? page < totalPages;
   const tableLabels = {

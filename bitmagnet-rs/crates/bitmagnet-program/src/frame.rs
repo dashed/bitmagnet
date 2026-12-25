@@ -4,11 +4,14 @@
 
 use std::future::Future;
 
+use axum::Router;
 use bitmagnet_common::accept::Connections;
 use bitmagnet_common::signals::{Signal, Signals};
 use tokio::sync::oneshot;
 
 use crate::http::{serve, HttpEnd};
+use crate::measures::Measures;
+use crate::sealed::Routes;
 use crate::stop::{Reason, Stop};
 use crate::task::{BoxFuture, SaysThatItEnded, Task};
 use crate::{Clients, Start, Work};
@@ -18,8 +21,10 @@ pub(crate) struct Outside<S> {
     /// For the log.
     pub(crate) name: &'static str,
     pub(crate) signals: S,
-    pub(crate) http: Connections,
+    /// Nothing, if the program has no HTTP server.
+    pub(crate) http: Option<Connections>,
     pub(crate) metrics: Option<MetricsServer>,
+    pub(crate) measures: Measures,
 }
 
 /// Whoever hears the signals.
@@ -76,9 +81,9 @@ impl Report {
 /// Runs a program from its start to its end, which comes in time whatever the rest does.
 ///
 /// The caller must be able to poll this while every task of the program is stuck.
-pub(crate) async fn run<S: Ears, F>(stop: Stop, outside: Outside<S>, start: F) -> Report
+pub(crate) async fn run<S: Ears, R: Routes, F>(stop: Stop, outside: Outside<S>, start: F) -> Report
 where
-    F: AsyncFnOnce(&mut Start) -> anyhow::Result<Work>,
+    F: AsyncFnOnce(&mut Start) -> anyhow::Result<Work<R>>,
 {
     let mut signals = outside.signals;
     let hear = stop.clone();
@@ -93,11 +98,16 @@ where
         (tell, server)
     });
 
-    let mut at_the_end = Start::default();
+    let mut at_the_end = Start {
+        closers: Vec::new(),
+        measures: outside.measures,
+    };
+    #[expect(clippy::disallowed_methods, reason = "a time limit")]
+    let start_took_too_long = tokio::time::sleep(stop.times().start);
     let started = tokio::select! {
         biased;
         () = stop.asked() => None,
-        () = tokio::time::sleep(stop.times().start) => {
+        () = start_took_too_long => {
             stop.begin_for(Reason::StartTookTooLong);
             None
         }
@@ -122,6 +132,7 @@ where
         }
     };
 
+    at_the_end.measures.end();
     // Work that is still there, or a handler, may use what they close.
     let nobody_uses_it = !work.may_still_run() && !http.may_still_run();
     let mut not_closed = Vec::new();
@@ -161,14 +172,27 @@ type Judge = Box<dyn FnOnce() -> anyhow::Result<()> + Send>;
 async fn run_work(
     name: &'static str,
     stop: &Stop,
-    connections: Connections,
-    work: Work,
+    connections: Option<Connections>,
+    work: Work<Option<Router>>,
 ) -> (WorkEnd, HttpEnd, Judge) {
     let (tell_http, told) = oneshot::channel();
     tracing::info!("{name} started");
-    let says = SaysThatItEnded::new(stop, Reason::HttpEnded);
     let (clients, judge) = (work.clients, work.judge);
-    let mut http = Task::spawn(serve(connections, clients, work.http, told, says));
+    let mut http = connections.zip(work.http).map(|(connections, router)| {
+        let says = SaysThatItEnded::new(stop, Reason::HttpEnded);
+        Task::spawn(serve(connections, clients, router, told, says))
+    });
+    let parts = work.parts.into_iter().map(|(what, part)| {
+        let asked = stop.asked();
+        Task::spawn_part(stop, Reason::PartEnded(what), async move {
+            tokio::select! {
+                biased;
+                () = asked => {}
+                () = part => {}
+            }
+        })
+    });
+    let mut parts: Vec<_> = parts.collect();
     let mut work = (work.begin)(stop.clone());
 
     let in_time = work.ends_before(stop.time_to_drop()).await;
@@ -178,27 +202,40 @@ async fn run_work(
         work.abort();
     }
     // It has answered until now, so that whoever asks for the program's health sees the stop.
+    #[expect(clippy::disallowed_methods, reason = "a time limit")]
     let _ = tell_http.send(match clients {
         Clients::AfterTheWork => Box::pin(tokio::time::sleep(stop.times().http)),
         Clients::AreTheWork { .. } => Box::pin(stop.time_is_up()),
     });
     let (work, http) = tokio::join!(
         async {
-            match in_time {
+            let work = match in_time {
                 Some(Ok(())) => WorkEnd::Ended(Ok(())),
                 Some(Err(_)) => WorkEnd::Panicked,
                 None => match work.ends_before(stop.end()).await {
                     Some(_) => WorkEnd::Dropped,
                     None => WorkEnd::StillThere,
                 },
+            };
+            for part in &mut parts {
+                if part.ends_before(stop.end()).await.is_none() {
+                    return WorkEnd::StillThere;
+                }
+            }
+            work
+        },
+        async {
+            match &mut http {
+                // If the server itself has panicked, nobody has waited for its handlers.
+                Some(http) => (http.ends_before(stop.end()).await)
+                    .and_then(Result::ok)
+                    .unwrap_or(HttpEnd::StillThere),
+                None => HttpEnd::Closed,
             }
         },
-        http.ends_before(stop.end()),
     );
-    // If the server itself has panicked, nobody has waited for its handlers.
-    let http = http.and_then(Result::ok).unwrap_or(HttpEnd::StillThere);
     let work = match (clients, http) {
-        (Clients::AreTheWork { .. }, HttpEnd::Cut) => WorkEnd::Dropped,
+        (Clients::AreTheWork { .. }, HttpEnd::Cut) if !work.may_still_run() => WorkEnd::Dropped,
         _ => work,
     };
     (work, http, judge)

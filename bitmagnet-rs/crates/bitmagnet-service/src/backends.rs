@@ -79,7 +79,7 @@ impl From<SearchQueryError> for Error {
             SearchQueryError::InvalidParams(_) => {
                 Self::Refused(format!("Lane-S search failed: {error}"))
             }
-            SearchQueryError::Db(_) => Self::Unavailable(format!("Lane-S search failed: {error}")),
+            SearchQueryError::Db(error) => error.into(),
         }
     }
 }
@@ -104,7 +104,7 @@ mod tests {
     fn an_error_says_whether_to_try_again() {
         let boom = || "boom".to_owned();
         for (error, expected, is_temporary) in [
-            (Index::Busy.into(), "too many searches at once", true),
+            (Index::Busy.into(), "too many large requests at once", true),
             (Index::Other(boom()).into(), "boom", true),
             (
                 Index::TimedOut.into(),
@@ -128,8 +128,13 @@ mod tests {
             ),
             (
                 SearchQueryError::Db(sqlx::Error::PoolClosed).into(),
-                "Lane-S search failed: attempted to acquire a connection on a closed pool",
+                "PostgreSQL failed: attempted to acquire a connection on a closed pool",
                 true,
+            ),
+            (
+                SearchQueryError::Db(sqlx::Error::ColumnNotFound(boom())).into(),
+                "the database is damaged",
+                false,
             ),
         ] {
             let error: Error = error;

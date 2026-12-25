@@ -2,13 +2,13 @@
 """Checks assurance.toml, which says how well each guarantee of the Rust port is established.
 
   assurance.py check     Fails if a guarantee claims a level without the evidence for it, if there is
-                         a way around an owner that the file does not name, or if ../assurance.md is
-                         out of date.
+                         a way around an owner that the file does not name, if a crate's clippy.toml
+                         lacks a line of the one for all, or if ../assurance.md is out of date.
   assurance.py write     Writes ../assurance.md.
   assurance.py controls  Plants one wrong thing of each kind, and fails if one of them gets through.
 
 It runs nothing. What it takes for evidence are the lines of campaigns.txt, and campaigns.py fails
-if one of those did not run or ended in another way.
+if one of those did not run or ended in another way. evidence.py says what a line is about.
 """
 
 import re
@@ -20,11 +20,10 @@ from functools import cache
 from pathlib import Path
 
 sys.dont_write_bytecode = True
+import evidence
 from campaigns import split
+from evidence import CRATES, ROOT, SPEC, built_from
 
-SPEC = Path(__file__).resolve().parent
-ROOT = SPEC.parents[3]
-CRATES = ROOT / "bitmagnet-rs" / "crates"
 PAGE = SPEC.parent / "assurance.md"
 
 LEVELS = {
@@ -47,15 +46,14 @@ TEXTS = ("id", "part", "promise", "priority", "missing", "change", "technique", 
 
 
 def campaigns():
-    """Each line of campaigns.txt, and whether it has to hold or to be refused."""
+    """Each line of campaigns.txt, and whether it holds, was refused, or says neither."""
     lines = {}
     for line in (SPEC / "campaigns.txt").read_text().splitlines():
-        if not line or line.startswith(("#", "[")):
-            continue
-        campaign, ended, _ = split(line)
-        holds = campaign.startswith(("theorem ", "proof ")) or re.match(
-            r"ok|matches|passed|proved|\d", ended)
-        lines[campaign] = bool(holds) and "known_limit" not in campaign
+        line = line.partition(" #")[0].rstrip()
+        # An indented line says more about the one above it.
+        if line and not line.startswith(("#", "[", " ")):
+            campaign, ended, _ = split(line)
+            lines[campaign] = evidence.judged(campaign, ended)
     return lines
 
 
@@ -110,16 +108,6 @@ def production():
     return lines
 
 
-@cache
-def built_from(crate):
-    """The crates of the workspace that end up in a program, with itself."""
-    manifest = CRATES / crate / "Cargo.toml"
-    if not manifest.exists():
-        return set()
-    names = tomllib.loads(manifest.read_text()).get("dependencies", {})
-    return {crate}.union(*(built_from(name) for name in names if (CRATES / name).is_dir()))
-
-
 ITEM = re.compile(r"^( *)pub(?:\([a-z]+\))? (?:const |async |unsafe )*"
                   r"(?:fn|struct|enum|trait|const|type|static) (\w+)")
 
@@ -140,6 +128,7 @@ def vocabulary(text):
     return words, names.union(*(more for of, more in methods.items() if of not in names))
 
 
+@cache
 def unused(sources):
     """The modules of programs and their libraries that nothing but tests uses.
 
@@ -149,7 +138,7 @@ def unused(sources):
         | {file.parent.parent.parent.name for file in CRATES.glob("*/src/bin/*.rs")}
     built = set().union(*(built_from(program) for program in programs))
     names, words = {}, {}
-    for file, text in sources.items():
+    for file, text in sources:
         crate, _, module = file.partition("/src/")
         if crate in built:
             words[file], offers = vocabulary(text)
@@ -169,16 +158,152 @@ def unused(sources):
         found |= more
 
 
+@cache
+def has(pattern, text):
+    return bool(re.search(pattern, text))
+
+
 def only_in(name, pattern, wanted, sources):
-    found = {file for file, text in sources.items() if re.search(pattern, text)}
+    found = {file for file, text in sources.items() if has(pattern, text)}
     for file in sorted(found - set(wanted)):
         yield f"{name}: {file} goes around the owner: `{pattern}`"
     for file in sorted(set(wanted) - found):
         yield f"{name}: {file} has no `{pattern}` any more, so take it off the list"
 
 
-def problems(guarantees, abstractions, lines, sources, spare):
-    for file in sorted(unused(sources) ^ set(spare)):
+def vague(text):
+    return len(re.findall(r"\w+", text)) < 4
+
+
+def sorted_out(guarantee, lines):
+    """The lines that count for the guarantee, as (line, what it is about, whether it holds), those that do
+    not and why, and what is wrong with `evidence`, `elsewhere` and `runs`."""
+    counted, others, wrong = [], {}, []
+    patterns, elsewhere = guarantee.get("evidence", []), guarantee.get("elsewhere", {})
+    for pattern in patterns:
+        found = [line for line in lines if fnmatchcase(line, pattern)]
+        if not found:
+            wrong.append(f"campaigns.txt has no `{pattern}`")
+        elif all(lines[line] is None for line in found):
+            wrong.append(f"nothing that `{pattern}` stands for holds or is refused")
+        for line in found:
+            kind, (about, why) = line.split()[0], evidence.source(line, guarantee)
+            if about:
+                counted.append((line, about, lines[line]))
+            elif pattern in elsewhere and kind in KINDS[3]:
+                # What it says is about something else, so its control is one for that, and not for this.
+                if lines[line]:
+                    counted.append((line, None, True))
+            elif kind in ("generated", "test"):
+                others.setdefault(pattern, why)
+            else:
+                others[pattern] = why
+                wrong.append(f"`{line}` is not about it: {why}")
+    for pattern, why in elsewhere.items():
+        about = [evidence.source(line, guarantee)[0] for line in lines if fnmatchcase(line, pattern)]
+        if pattern not in patterns or all(about):
+            wrong.append(f"`{pattern}` is in `elsewhere`, but not in `evidence`, or it is about this")
+        if vague(why):
+            wrong.append(f"`elsewhere` has to say why `{pattern}` counts here")
+    for pattern in guarantee.get("runs", {}):
+        why = "it is in `runs`, but not in `evidence`" if pattern not in patterns else others.get(pattern)
+        if why:
+            wrong.append(f"`{pattern}` does not count: {why}")
+    return counted, others, wrong
+
+
+def judges(about, path):
+    """Whether a proof about this module or crate is one about the file."""
+    return about in (evidence.module_of(path), *evidence.crates_of([path]))
+
+
+def without_proof(guarantee, counted, level):
+    """What `states` lacks, which says where the promise is proven, and which files of the owner have no
+    proof or no control. Or a proof about one file would do for each that is put beside it."""
+    states, unproven = guarantee.get("states", {}), guarantee.get("unproven", {})
+    if not states:
+        yield f"level {level} needs `states`: each proof that states a part of the promise, and which part"
+        return
+    of_level = [(line, about, holds) for line, about, holds in counted if line.split()[0] in KINDS[level]]
+    proofs = {line: about for line, about, holds in of_level if holds and about}
+    refused = {about for _, about, holds in of_level if holds is False}
+    for line, says in states.items():
+        if line not in proofs:
+            yield f"`{line}` is in `states`, but it is no proof about its `owner` that holds, by its full name"
+        elif vague(says):
+            yield f"`states` has to say which part of the promise `{line}` proves"
+    for path in guarantee["owner"]:
+        stated = [line for line in states if line in proofs and judges(proofs[line], path)]
+        if path in unproven:
+            if stated:
+                yield f"{path} is in `unproven`, but `states` has a proof about it"
+            if 3 not in guarantee["levels"]:
+                yield f"{path} is in `unproven`, so level 3 has to cover it"
+        elif not stated:
+            yield f"level {level} says nothing about {path}: no line in `states` is about it"
+        elif not (refused & {proofs[line] for line in stated}
+                  or any(evidence.noticed(listed, [path], stated) for listed in guarantee.get("planted", []))):
+            yield (f"level {level} needs something that is refused for {path}: a list in `planted` with a bug "
+                   "that a line in `states` notices. A sentence is no control")
+
+
+def has_control(guarantee, counted, level):
+    """Whether a check of this level can fail. Without that, one that takes everything would look the same."""
+    of_level = [(line, about, holds) for line, about, holds in counted if line.split()[0] in KINDS[level]]
+    good = {about for _, about, holds in of_level if holds and about}
+    if good & {about for _, about, holds in of_level if holds is False}:
+        return True
+    lines = [line for line, about, holds in of_level if holds and about]
+    return any(evidence.noticed(listed, guarantee["owner"], lines) for listed in guarantee.get("planted", []))
+
+
+def without_evidence(guarantee, counted):
+    now = guarantee.get("levels", [])
+    for level in now:
+        if level == 1 and not any(path.endswith((".spock", ".tla", ".lean")) for path in guarantee.get("spec", [])):
+            yield "level 1 needs a `spec`"
+        if level == 4 and not (guarantee.get("by_construction") and guarantee.get("only_in")
+                               and not guarantee.get("bypasses")):
+            yield "level 4 needs `by_construction` and `only_in`, and no `bypasses`"
+        if level not in KINDS:
+            continue
+        good = [line for line, _, holds in counted if holds and line.split()[0] in KINDS[level]]
+        if not good:
+            yield (f"level {level} needs a line of campaigns.txt that holds and is about it, one of "
+                   + ", ".join(KINDS[level]))
+            continue
+        if level >= 5:
+            yield from without_proof(guarantee, counted, level)
+        elif not has_control(guarantee, counted, level):
+            yield (f"level {level} needs something that is refused, about the same as what holds, or a list "
+                   "in `planted`. A sentence is no control")
+        if level == 3:
+            for crate in sorted(evidence.crates_of(guarantee["owner"])
+                                - set().union(*map(evidence.crates_run, good))):
+                yield f"level 3 says nothing about {crate}: no line that holds runs it"
+    for path, why in guarantee.get("unproven", {}).items():
+        if path not in guarantee["owner"] or max(now, default=0) < 5:
+            yield f"{path} is in `unproven`, but it is not in `owner`, or nothing here is proven"
+        if vague(why):
+            yield f"`unproven` has to say what {path} does, and what covers it"
+    for listed in guarantee.get("planted", []):
+        if why := evidence.planted(listed)[1]:
+            yield f"{listed} doesn't count: {why}"
+        elif not evidence.noticed(listed, guarantee["owner"], [line for line, _, holds in counted if holds]):
+            yield f"{listed} doesn't count: it has no bug in its `owner` that a line of its `evidence` notices"
+
+
+def forbidden():
+    """The calls that clippy refuses: for all crates, and for each that has a file of its own for that."""
+    return {path.parent.name: {call["path"] for call in tomllib.loads(path.read_text())["disallowed-methods"]}
+            for path in [CRATES.parent / "clippy.toml", *CRATES.glob("*/*clippy.toml")]}
+
+
+def problems(guarantees, abstractions, lines, sources, spare, calls):
+    for crate, own in sorted(calls.items()):
+        for call in sorted(calls[CRATES.parent.name] - own):
+            yield f"{crate}: its clippy.toml takes the place of the one for all crates, and lacks {call}"
+    for file in sorted(unused(tuple(sources.items())) ^ set(spare)):
         yield f"{file}: " + ("is on the list of unused modules, but it is used or gone"
                              if file in spare else "no program uses this. Wire it up, delete it, or "
                              "say under [unused] why it is there")
@@ -200,39 +325,20 @@ def problems(guarantees, abstractions, lines, sources, spare):
         if lacks or not guarantee.get("owner"):
             yield f"{name}: has no {', '.join(lacks) or 'owner'}"
             continue
-        for path in [*guarantee["owner"], *guarantee.get("spec", [])]:
-            if not (ROOT / path).exists():
-                yield f"{name}: {path} does not exist"
+        if gone := [path for path in [*guarantee["owner"], *guarantee.get("spec", [])]
+                    if not (ROOT / path).is_file()]:
+            yield from (f"{name}: {path} does not exist" for path in gone)
+            continue
 
-        crates = {path.split("/")[2] for path in guarantee["owner"] if path.startswith("bitmagnet-rs/")}
         if not guarantee.get("programs"):
             yield f"{name}: names none of the `programs` that rest on it"
         for program in guarantee.get("programs", []):
-            for crate in sorted(crates - built_from(program)):
+            for crate in sorted(evidence.crates_of(guarantee["owner"]) - built_from(program)):
                 yield f"{name}: {program} is built without {crate}, so this does nothing for it"
 
-        good, refused = set(), set()
-        for pattern in guarantee.get("evidence", []):
-            found = [line for line in lines if fnmatchcase(line, pattern)]
-            if not found:
-                yield f"{name}: campaigns.txt has no `{pattern}`"
-            for line in found:
-                (good if lines[line] else refused).add(line.split()[0])
-        now = guarantee.get("levels", [])
-        for level in now:
-            if level == 1 and not guarantee.get("spec"):
-                yield f"{name}: level 1 needs a `spec`"
-            if level == 4 and not (guarantee.get("by_construction") and guarantee.get("only_in")
-                                   and not guarantee.get("bypasses")):
-                yield f"{name}: level 4 needs `by_construction` and `only_in`, and no `bypasses`"
-            if level in KINDS and not good & set(KINDS[level]):
-                yield f"{name}: level {level} needs a line of campaigns.txt that holds, one of " \
-                      + ", ".join(KINDS[level])
-            # Without a control, a check that takes everything would look the same.
-            if level in (2, 3, 5, 6) and not (refused & set(KINDS[level])
-                                              or guarantee.get("controls")):
-                yield f"{name}: level {level} needs something that is refused, or `controls`"
-        if guarantee["target"] not in LEVELS or guarantee["target"] < max(now, default=0):
+        counted, _, wrong = sorted_out(guarantee, lines)
+        yield from (f"{name}: {one}" for one in [*wrong, *without_evidence(guarantee, counted)])
+        if guarantee["target"] not in LEVELS or guarantee["target"] < max(guarantee.get("levels", []), default=0):
             yield f"{name}: its target is below what it has"
 
         for pattern, wanted in guarantee.get("only_in", {}).items():
@@ -243,13 +349,30 @@ def short(levels):
     return "none" if not levels else ", ".join(f"L{level}" for level in levels)
 
 
-def page(guarantees, abstractions, spare):
+def named(lines):
+    return ", ".join(f"`{line}`" for line in lines)
+
+
+def refusals(guarantee, counted):
+    """What was refused, by its level, and the bugs that were planted."""
+    for level, kinds in KINDS.items():
+        about = {about for line, about, holds in counted if holds and about and line.split()[0] in kinds}
+        if refused := [line for line, of, holds in counted
+                       if holds is False and of in about and line.split()[0] in kinds]:
+            yield f"L{level}: {len(refused)} in the same campaigns"
+    for listed in guarantee.get("planted", []):
+        bugs = evidence.noticed(listed, guarantee["owner"], [line for line, _, holds in counted if holds])
+        when = "in CI" if listed == "kani_controls.py" else "when somebody starts them"
+        yield f"{bugs} bugs planted in the code by [`{listed}`](spec/{listed}), {when}"
+
+
+def page(guarantees, abstractions, spare, lines):
     yield from ("<!-- Written by spec/assurance.py from spec/assurance.toml. Change that file. -->", "",
                 "# How well each guarantee is established", "",
                 "A level belongs to one guarantee, not to a program. CI fails if a level here has no "
-                "check in [`campaigns.txt`](spec/campaigns.txt) that establishes it, if there is no "
-                "control that such a check refuses, or if there is a way around an owner that this "
-                "page does not name.", "",
+                "check in [`campaigns.txt`](spec/campaigns.txt) that establishes it, if that check is about "
+                "something else, if nothing shows that it can fail, or if there is a way around an "
+                "owner that this page does not name.", "",
                 "| Level | Means | Established by |", "| --- | --- | --- |",
                 "| L1 | Formal specification | a model that states the rule |",
                 "| L2 | Model verified | Spock, Everystate, or a theorem about a definition. It says "
@@ -262,7 +385,12 @@ def page(guarantees, abstractions, spare):
                 "| L6 | Refinement proven | a proof that the real code refines the specification |", "",
                 "Go's behaviour is no specification of a guarantee. Only the parsers and the "
                 "classifier take it as one. A comparison with recorded answers of Go is worth having, "
-                "and gives no level here.", "", "## Overview", "",
+                "and gives no level here.", "",
+                "**For the crawler, level 5 is for what it decides.** The network, how Tokio schedules its "
+                "tasks, and what PostgreSQL does stay at level 3: they are checked by running the real code, "
+                "and no proof covers them. So a guarantee at level 5 also names what it leaves to them.", "",
+                "CI can't tell whether a theorem or a model says what the promise means. So each proof "
+                "that counts for L5 has a sentence here, for a reader to compare.", "", "## Overview", "",
                 "| Part | Guarantee | Now | Target | Priority |", "| --- | --- | --- | --- | --- |")
     for guarantee in guarantees:
         yield (f"| {guarantee['part']} | [{guarantee['promise']}](#{guarantee['id']}) | "
@@ -273,6 +401,8 @@ def page(guarantees, abstractions, spare):
         if guarantee["part"] != part:
             part = guarantee["part"]
             yield from ("", f"## {part}")
+        counted, others, _ = sorted_out(guarantee, lines)
+        elsewhere = guarantee.get("elsewhere", {})
         rows = [
             ("Owner", ", ".join(f"`{path}`" for path in guarantee["owner"])),
             ("Programs", ", ".join(f"`{program}`" for program in guarantee["programs"])),
@@ -282,10 +412,15 @@ def page(guarantees, abstractions, spare):
             ("Ways around it", guarantee.get("bypasses", "none known")),
             ("Now", short(guarantee.get("levels", [])) + ". " + guarantee.get("state", "")),
             ("Specification", ", ".join(f"`{path}`" for path in guarantee.get("spec", []))),
-            ("Evidence", ", ".join(f"`{line}`" for line in guarantee.get("evidence", []))
-             or "none that gives a level"),
-            ("Controls", guarantee.get("controls", "in the same campaigns")
-             if guarantee.get("evidence") else guarantee.get("controls", "none yet")),
+            ("Evidence", named(line for line in guarantee.get("evidence", [])
+                               if line not in others and line not in elsewhere) or "none that gives a level"),
+            ("Evidence from elsewhere", "; ".join(f"`{line}`: {why}" for line, why in elsewhere.items())),
+            ("Runs too, and counts for no level", named(others)),
+            ("Proven", "; ".join(f"{says} (`{line}`)" for line, says in guarantee.get("states", {}).items())),
+            ("Not proven", "; ".join(
+                f"`{path}`: {why}" for path, why in guarantee.get("unproven", {}).items())),
+            ("Refused", "; ".join(refusals(guarantee, counted)) or "nothing yet"),
+            ("About the controls", guarantee.get("controls", "")),
             ("Bounds", guarantee.get("bounds", "")),
             ("Missing", guarantee["missing"]),
             ("Architecture", guarantee["change"]),
@@ -308,51 +443,178 @@ def page(guarantees, abstractions, spare):
     yield ""
 
 
+DECODER = "harness bitmagnet_dht::inbound::proofs::a_look_ahead_is_the_next_byte"
+LOOKS = "The decoder looks at the next byte"
+# What must give no level, although somebody could take it for a result.
+SAY_NOTHING = {
+    "model a::known_limit_b": "invariant State::rule",
+    "model a::b": "ok in only 63 states",
+    "driver a::known_limit_b": "diverges at State::step in field",
+    "driver a::b": "refused_enabled before its first step",
+    "driver a::c": "diverges at State::init in field",
+    "driver a::d": "ok in 0 runs",
+    "driver a::e": "ok in 30 runs, 0 of 7 actions",
+    "driver a::f": "error: no step was taken",
+    "test a.test::b": "skipped",
+    "test a::b": "ignored",
+    "trace a": "matches all 0 lines",
+    "generated a": "passed 0 tests, seed 1",
+    "harness a::b": "0 covers",
+    "inductive a::b": "proved 0 obligations",
+    "theorem a": "propext, sorryAx",
+    "proof a": "Lean.ofReduceBool",
+}
+# Ends of a driver's script that do not run the code of the web app.
+NOT_THE_WEB_APP = [
+    'cd "$(dirname "$0")/../webui-react"\nexec node -e 0 "$@"',
+    'cd "$(dirname "$0")/../webui"\nexec node scripts/drive.mjs "$@"',
+]
+
+
+def faults(lines, sources):
+    """(why it has to be refused, what is changed) for each planted fault."""
+    def on(name, **claims):
+        """The entry with these claims, and with none of those that it has today: they must not hide a fault."""
+        def plant(at):
+            one = next(one for one in at["guarantee"] if one["id"] == name)
+            for claim in ("levels", "evidence", "controls", "planted", "states", "unproven", "elsewhere", "runs"):
+                one.pop(claim, None)
+            one.update(claims)
+        return plant
+
+    def decoder(**claims):
+        return on("dht-decoder", **claims)
+
+    def proven(states, **claims):
+        return decoder(**{"levels": [5], "evidence": [DECODER], "planted": ["kani_controls.py"],
+                          "states": states, **claims})
+
+    kani = {"levels": [5], "planted": ["kani_controls.py"]}
+    inbound, tree = ("bitmagnet-rs/crates/bitmagnet-dht/src/inbound.rs",
+                     "bitmagnet-rs/crates/bitmagnet-routing-tree/src/lib.rs")
+    lost = "docs/dev/rust-rewrite/spec/lost_replies.spock"
+    skipped = next(line for line in lines if line.startswith("test ") and lines[line] is None)
+    theorem = next(line for line in lines if line.startswith("proof bitmagnet_routing_tree."))
+
+    # A level without evidence, or with the wrong kind of it.
+    yield "level 1 needs a `spec`", decoder(levels=[1])
+    yield "level 4 needs `by_construction`", decoder(levels=[4])
+    yield "level 5 needs a line of campaigns.txt that holds", decoder(levels=[5])
+    yield "level 3 needs a line of campaigns.txt that holds", on(
+        "worker-keeps-torrents", levels=[3], evidence=["model lost_replies::*"])
+    # A proof about a model, for every size, still says nothing about the code.
+    yield "level 3 needs a line of campaigns.txt that holds", on(
+        "stage-books", levels=[3], evidence=["inductive stage_ledger::*"])
+    yield "campaigns.txt has no `driver nobody::*`", decoder(levels=[3], evidence=["driver nobody::*"])
+    yield "stands for holds or is refused", on(
+        "crawler-save", levels=[2], evidence=["model crawler_save::driven*"])
+
+    # Evidence about something else.
+    yield f"`{theorem}` is not about it", decoder(levels=[5], evidence=[theorem], controls="todo")
+    yield "`model lost_replies::", decoder(levels=[2], evidence=["model lost_replies::*"])
+    yield "`driver batch_queue::batch_worker` is not about it", decoder(
+        levels=[3], evidence=["driver batch_queue::batch_worker", skipped])
+    # It drives Go's program only.
+    yield "none of its owner's crates is in", on("queue-one-owner", levels=[3], evidence=["driver queue_standby::*"])
+    # It drives the web app only.
+    yield "none of its owner's crates is in", on(
+        "webui-answers", levels=[3], evidence=["driver webui_question::*"],
+        owner=["bitmagnet-rs/crates/bitmagnet-queue/src/lib.rs"])
+    # The same crate, and even a name that begins in the same way, but another file.
+    yield "it is not in a module of its `owner`", proven({DECODER: LOOKS}, owner=[
+        "bitmagnet-rs/crates/bitmagnet-dht/src/lib.rs"])
+    yield "level 3 needs a line of campaigns.txt that holds", on(
+        "crawler-save", levels=[3], evidence=["generated crawler_saves"])
+    for item, why in {"nothing": "no file of its `owner` offers `nothing`",
+                      "PgDhtTorrentBatchWriter": "does not use `PgDhtTorrentBatchWriter`"}.items():
+        yield why, on("crawler-save", levels=[3], evidence=["generated crawler_histories"],
+                      runs={"generated crawler_histories": item})
+
+    # Reasons that are none.
+    borrowed = "driver lost_replies::real_worker"
+    yield "`elsewhere` has to say why", decoder(evidence=[borrowed], elsewhere={borrowed: "todo"})
+    yield "or it is about this", on("worker-keeps-torrents", evidence=[borrowed], elsewhere={
+        borrowed: "The real worker runs here with lost replies"})
+    for level, kind in {2: "model", 3: "driver"}.items():
+        every = f"{kind} lost_replies::*"
+        yield "`model lost_replies::" if level == 2 else "level 3 needs something that is refused", decoder(
+            levels=[level], evidence=[every], elsewhere={every: "This one is about packets as well"})
+
+    # Controls that are none.
+    yield "level 3 needs something that is refused", on(
+        "crawler-save", levels=[3], evidence=["driver crawler_save::real_crawler"], controls="Bugs, planted by hand.")
+    yield "level 2 needs something that is refused", on(
+        "queue-one-owner", levels=[2], evidence=["model both_workers::both", "model both_workers::known_limit_*"])
+    yield "level 2 needs something that is refused", on(
+        "queue-one-owner", levels=[2], evidence=["model both_workers::both", "model queue_standby::bug_*"])
+    yield "level 5 needs something that is refused", proven({DECODER: LOOKS}, planted=[])
+    # It is about the same module, but shows only that a test can fail, and no proof.
+    failing = "test bitmagnet_dht::inbound::tests::fails"
+
+    def beside_a_test(at):
+        at["lines"][failing] = False
+        proven({DECODER: LOOKS}, planted=[], evidence=[DECODER, failing])(at)
+    yield "level 5 needs something that is refused", beside_a_test
+    yield "it is no list of planted bugs", proven({DECODER: LOOKS}, planted=["README.md"])
+    yield "there is no list nobody", proven({DECODER: LOOKS}, planted=["planted/nobody.toml"])
+    # It is one, but for other files.
+    yield "it has no bug in its `owner`", proven({DECODER: LOOKS}, planted=["planted/worker-loop.toml"])
+
+    # Proofs that don't say what they prove.
+    yield "level 5 needs `states`", proven({})
+    yield "but it is no proof about its `owner`", proven({"harness bitmagnet_dht::inbound::proofs::*": LOOKS})
+    yield "`states` has to say which part", proven({DECODER: "Yes"})
+    # A file with a proof beside one without.
+    yield f"level 5 says nothing about {inbound}", decoder(**kani, owner=[inbound, tree], evidence=[theorem], states={
+        theorem: "The tree counts its IDs right"})
+    yield f"level 5 says nothing about {tree}", proven({DECODER: LOOKS}, owner=[inbound, tree])
+    yield "so level 3 has to cover it", proven({DECODER: LOOKS}, owner=[inbound, tree], unproven={
+        tree: "It has the IDs, and only tests cover it"})
+    yield "`unproven` has to say what", proven({DECODER: LOOKS}, unproven={inbound: "todo"})
+    yield "or nothing here is proven", decoder(unproven={inbound: "It reads packets, and only tests cover it"})
+
+    # Programs and ways around an owner.
+    yield "is built without bitmagnet-parquet", decoder(owner=["bitmagnet-rs/crates/bitmagnet-parquet/src/lib.rs"])
+    yield "no program uses this", lambda at: at["unused"].popitem()
+    yield "receive.rs: is on the list of unused", lambda at: at["unused"].update({"bitmagnet-dht/src/receive.rs": ""})
+    yield "new.rs goes around the owner", lambda at: at["sources"].update(
+        {"bitmagnet-dht/src/new.rs": "let message = KrpcMessage::decode_inbound(bytes);"})
+    yield "after.rs goes around the owner", lambda at: at["sources"].update(
+        {"bitmagnet-dht/src/after.rs": without_tests(
+            "#[cfg(test)]\nmod tests {\n    fn test() {}\n}\n\n"
+            "fn after() {\n    KrpcMessage::decode_inbound(bytes);\n}\n")})
+    yield "receive.rs has no", lambda at: at["sources"].update({"bitmagnet-dht/src/receive.rs":
+        sources["bitmagnet-dht/src/receive.rs"].replace("decode_inbound", "decode")})
+    yield "and lacks tokio::time::sleep", lambda at: at["calls"]["bitmagnet-parquet"].remove("tokio::time::sleep")
+    # Each way to write that a transaction begins. The search once saw only the first.
+    for number, code in enumerate(("pool.begin().await", "self.pool().begin().await", "connection.begin().await",
+                                   "pool\n        .begin_with(BEGIN_SQL)\n        .await",
+                                   "self.pool()\n        .begin()\n        .await")):
+        path = f"bitmagnet-queue/src/begins{number}.rs"
+        yield f"commit-outcome: {path} goes around the owner", lambda at, path=path, code=code: at["sources"].update(
+            {path: f"    let tx = {code}?;"})
+
+
 def controls(file, lines, sources):
     """Yields what a planted fault should have been called and was not."""
-    def first(at):
-        one = next(one for one in at["guarantee"] if one["id"] == "dht-decoder")
-        # What the entry says today must not hide a fault.
-        for claim in ("levels", "evidence", "controls"):
-            one.pop(claim, None)
-        return one
+    def found(at):
+        return list(problems(at["guarantee"], at["abstraction"], at["lines"], at["sources"], at["unused"],
+                             at["calls"]))
 
-    def claims(level):
-        return lambda at: first(at).update(levels=[level])
-
-    def evidence(*names):
-        return lambda at: first(at).update(levels=[3], evidence=list(names))
-
-    faults = {
-        "level 5 needs a line of campaigns.txt that holds": claims(5),
-        "level 4 needs `by_construction`": claims(4),
-        "level 3 needs a line of campaigns.txt that holds": evidence("model lost_replies::*"),
-        # A proof about a model, for every size, still says nothing about the code.
-        "level 3 needs a line of campaigns.txt that holds, one of driver": evidence(
-            "inductive stage_ledger::*"),
-        "level 3 needs something that is refused": evidence("driver batch_queue::batch_worker"),
-        "campaigns.txt has no `driver nobody::*`": evidence("driver nobody::*"),
-        "is built without bitmagnet-parquet": lambda at: first(at).update(
-            owner=["bitmagnet-rs/crates/bitmagnet-parquet/src/lib.rs"]),
-        "no program uses this": lambda at: at["unused"].popitem(),
-        "receive.rs: is on the list of unused": lambda at: at["unused"].update(
-            {"bitmagnet-dht/src/receive.rs": ""}),
-        "new.rs goes around the owner": lambda at: at["sources"].update(
-            {"bitmagnet-dht/src/new.rs": "let message = KrpcMessage::decode_inbound(bytes);"}),
-        "after.rs goes around the owner": lambda at: at["sources"].update(
-            {"bitmagnet-dht/src/after.rs": without_tests(
-                "#[cfg(test)]\nmod tests {\n    fn test() {}\n}\n\n"
-                "fn after() {\n    KrpcMessage::decode_inbound(bytes);\n}\n")}),
-        "receive.rs has no": lambda at: at["sources"].update({"bitmagnet-dht/src/receive.rs":
-            sources["bitmagnet-dht/src/receive.rs"].replace("decode_inbound", "decode")}),
-    }
-    for reason, plant in faults.items():
-        planted = {**deepcopy(file), "sources": dict(sources)}
+    before = found({**file, "sources": sources, "lines": lines, "calls": forbidden()})
+    yield from (f"Without a planted fault: {one}" for one in before)
+    for campaign, ended in SAY_NOTHING.items():
+        if evidence.judged(campaign, ended) is not None:
+            yield f"PLANTED AND NOT FOUND: `{campaign}  {ended}` counts for something"
+    for script in NOT_THE_WEB_APP:
+        if evidence.starts_web(script):
+            yield f"PLANTED AND NOT FOUND: `{script}` counts as the web app"
+    for reason, plant in faults(lines, sources):
+        planted = {**deepcopy(file), "sources": dict(sources), "lines": dict(lines), "calls": forbidden()}
         plant(planted)
-        found = list(problems(planted["guarantee"], planted["abstraction"], lines, planted["sources"],
-                              planted["unused"]))
-        if not any(reason in one for one in found):
-            yield f"PLANTED AND NOT FOUND: {reason}. It said {found or 'nothing'}"
+        now = found(planted)
+        if not any(reason in one for one in now):
+            yield f"PLANTED AND NOT FOUND: {reason}. It said {now or 'nothing'}"
 
 
 def main():
@@ -364,14 +626,15 @@ def main():
     lines, sources = campaigns(), production()
     if command == "controls":
         missed = list(controls(file, lines, sources))
-        print(*(missed or ["Each planted fault was found, for its own reason."]), sep="\n")
+        count = len(SAY_NOTHING) + len(NOT_THE_WEB_APP) + len(list(faults(lines, sources)))
+        print(*(missed or [f"Each of the {count} planted faults was found, for its own reason."]), sep="\n")
         return 1 if missed else 0
-    wrong = list(problems(guarantees, abstractions, lines, sources, spare))
+    wrong = list(problems(guarantees, abstractions, lines, sources, spare, forbidden()))
     if not wrong:
-        text = "\n".join(page(guarantees, abstractions, spare))
+        text = "\n".join(page(guarantees, abstractions, spare, lines))
         if command == "write":
-            PAGE.write_text(text)
-        elif not PAGE.exists() or PAGE.read_text() != text:
+            PAGE.write_bytes(text.encode())
+        elif not PAGE.exists() or PAGE.read_bytes() != text.encode():
             wrong.append(f"{PAGE.name} is out of date: run assurance.py write")
     count = {level: sum(level in guarantee.get("levels", []) for guarantee in guarantees)
              for level in LEVELS}

@@ -1,10 +1,15 @@
 //! A program as a service manager and a monitor see it. The tests of the programs include this file.
 
+#[path = "../../../bitmagnet-common/tests/support/address.rs"]
+mod address;
+
 use std::io::{ErrorKind, Read as _, Write as _};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::process::{Child, Command};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+pub(crate) use address::a_free_address;
 
 const PATIENCE: Duration = Duration::from_secs(60);
 
@@ -90,11 +95,6 @@ impl Drop for Running {
     }
 }
 
-pub(crate) fn a_free_address() -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap()
-}
-
 /// The status and the body, or nothing while nobody listens.
 pub(crate) fn get(address: SocketAddr, path: &str) -> Option<(u16, String)> {
     ask(address, &format!("GET {path}"), "")
@@ -108,8 +108,9 @@ pub(crate) fn ask(address: SocketAddr, method_and_path: &str, body: &str) -> Opt
         Err(error) => panic!("{error}"),
     };
     stream.set_read_timeout(Some(PATIENCE)).unwrap();
+    // An answer to HTTP/1.1 may come in chunks, and their lengths stand in the middle of its text.
     let request = format!(
-        "{method_and_path} HTTP/1.1\r\nhost: program\r\nconnection: close\r\n\
+        "{method_and_path} HTTP/1.0\r\nhost: program\r\nconnection: close\r\n\
          content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
         body.len()
     );

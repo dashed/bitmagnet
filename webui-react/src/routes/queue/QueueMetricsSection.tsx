@@ -1,22 +1,19 @@
-import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { type MetricsBucketDuration, type QueueMetricsBucket, useQuestion } from "../../api";
 import { QueryError } from "../../components/QueryError";
-import { execute } from "../../graphql/client";
-import { QueueMetricsDocument, type MetricsBucketDuration } from "../../graphql/generated/graphql";
 import { MetricsControls } from "../../metrics/MetricsControls";
 import {
+  getTimeframeSeconds,
   metricAutoRefreshSeconds,
   normalizeQueueMetrics,
   type MetricAutoRefreshInterval,
   type MetricBucketMultiplier,
   type MetricTimeframe,
   type QueueMetricEvent,
-  type RawQueueMetricsBucket,
 } from "../../metrics/normalize";
 import { QUEUE_NAMES } from "./constants";
-import { createQueueMetricsVariables } from "./variables";
 import styles from "../QueuePage.module.css";
 
 const TimelineChart = lazy(() =>
@@ -30,7 +27,7 @@ const TotalsChart = lazy(() =>
   })),
 );
 
-const EMPTY_QUEUE_METRIC_BUCKETS: RawQueueMetricsBucket[] = [];
+const EMPTY_QUEUE_METRIC_BUCKETS: QueueMetricsBucket[] = [];
 
 export function QueueMetricsSection() {
   const { t } = useTranslation();
@@ -41,33 +38,25 @@ export function QueueMetricsSection() {
   const [selectedEvent, setSelectedEvent] = useState<QueueMetricEvent | null>(null);
   const [autoRefresh, setAutoRefresh] = useState<MetricAutoRefreshInterval>("seconds_10");
   const [lastUpdatedAt, setLastUpdatedAt] = useState<Date>();
-  const autoRefreshSeconds = metricAutoRefreshSeconds[autoRefresh];
   const {
-    data: metricsData,
-    dataUpdatedAt,
+    answer: rawBuckets = EMPTY_QUEUE_METRIC_BUCKETS,
+    answeredAt,
     error: metricsError,
     isError: isMetricsError,
     isFetching: isMetricsFetching,
     refetch: refetchMetrics,
-  } = useQuery({
-    placeholderData: keepPreviousData,
-    queryFn: ({ signal }) =>
-      execute(
-        QueueMetricsDocument,
-        createQueueMetricsVariables(bucketDuration, timeframe, selectedQueue),
-        signal,
-      ),
-    queryKey: ["queueMetrics", bucketDuration, timeframe, selectedQueue],
-    refetchInterval: autoRefreshSeconds ? autoRefreshSeconds * 1000 : false,
-  });
+  } = useQuestion(
+    "queueMetrics",
+    { bucketDuration, lastSeconds: getTimeframeSeconds(timeframe), queue: selectedQueue },
+    { keepPrevious: true, refreshSeconds: metricAutoRefreshSeconds[autoRefresh] },
+  );
 
   useEffect(() => {
-    if (dataUpdatedAt > 0) {
-      setLastUpdatedAt(new Date(dataUpdatedAt));
+    if (answeredAt > 0) {
+      setLastUpdatedAt(new Date(answeredAt));
     }
-  }, [dataUpdatedAt]);
+  }, [answeredAt]);
 
-  const rawBuckets = metricsData?.queue.metrics.buckets ?? EMPTY_QUEUE_METRIC_BUCKETS;
   const queueOptions = useMemo(
     () =>
       QUEUE_NAMES.map((queue) => ({

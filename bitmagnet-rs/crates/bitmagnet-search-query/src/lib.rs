@@ -59,6 +59,7 @@
 mod aggregations;
 mod criteria;
 mod facets;
+mod natural;
 mod options;
 mod order;
 mod params;
@@ -72,14 +73,15 @@ pub use criteria::{
     VideoCodec, VideoModifier, VideoResolution, VideoSource,
 };
 pub use facets::{fetch_aggregations, fetch_aggregations_grouped_for_candidates};
+pub use natural::natural_cmp;
 pub use options::{FacetRequest, SearchBuildConfig, SearchOptions, TorrentContentFacet};
 pub use order::{OrderDirection, TorrentContentOrder, TorrentContentOrderField};
 pub use params::TorznabSearchParams;
 pub use query::{
-    build_query, check_time_frame, file_type_extensions, Bind, HydrateOptions, Result, SearchQuery,
+    build_query, check_time_frame, file_type_extensions, HydrateOptions, Result, SearchQuery,
     SearchQueryError,
 };
-pub use result::{SearchResult, SearchResultItem, TorrentSourceInfo};
+pub use result::{derive_title, SearchResult, SearchResultItem, TorrentSourceInfo};
 pub use search::{build_search_query, search, search_candidates};
 
 // Re-exported so that callers can name where a search reads from.

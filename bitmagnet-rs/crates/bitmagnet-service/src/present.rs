@@ -1,12 +1,10 @@
 //! How values are shown: labels, their order, and links. The same for every transport.
 
-use std::cmp::Ordering;
-
-use bitmagnet_model::{file_extension_from_path, FilesStatus, Torrent, UnixMicros};
+use bitmagnet_model::{file_extension_from_path, FilesStatus, InfoHash, Torrent, UnixMicros};
 use chrono::{DateTime, SecondsFormat, Utc};
 
 use bitmagnet_search_query::{
-    AggregationItem, Aggregations, Episodes, SearchResultItem, TorrentContentFacet,
+    natural_cmp, AggregationItem, Aggregations, Episodes, SearchResultItem, TorrentContentFacet,
 };
 
 /// The extensions of a torrent's files, each once. A torrent that is a file has no list of files,
@@ -18,42 +16,6 @@ pub fn file_extensions(torrent: &Torrent) -> Vec<String> {
             .into_iter()
             .collect(),
         _ => torrent.file_extensions.clone(),
-    }
-}
-
-/// Compares labels as Go's `natsort` does: runs of digits by their value.
-#[must_use]
-pub fn natural_cmp(left: &str, right: &str) -> Ordering {
-    let mut left = left.chars().peekable();
-    let mut right = right.chars().peekable();
-    loop {
-        match (left.peek(), right.peek()) {
-            (None, None) => return Ordering::Equal,
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
-            (Some(a), Some(b)) if a.is_ascii_digit() && b.is_ascii_digit() => {
-                let a = take_digit_run(&mut left);
-                let b = take_digit_run(&mut right);
-                let a_trimmed = a.trim_start_matches('0');
-                let b_trimmed = b.trim_start_matches('0');
-                let order = a_trimmed
-                    .len()
-                    .cmp(&b_trimmed.len())
-                    .then_with(|| a_trimmed.cmp(b_trimmed))
-                    .then_with(|| a.len().cmp(&b.len()));
-                if order != Ordering::Equal {
-                    return order;
-                }
-            }
-            (Some(_), Some(_)) => {
-                let a = left.next().expect("peeked character");
-                let b = right.next().expect("peeked character");
-                let order = a.cmp(&b);
-                if order != Ordering::Equal {
-                    return order;
-                }
-            }
-        }
     }
 }
 
@@ -79,32 +41,50 @@ pub fn by_label(
     Some(values)
 }
 
-fn take_digit_run(iter: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
-    let mut out = String::new();
-    while iter.peek().is_some_and(char::is_ascii_digit) {
-        out.push(iter.next().expect("peeked digit"));
-    }
-    out
-}
-
 /// The magnet link of a torrent, with its v1 and v2 identities.
 #[must_use]
 pub fn magnet_uri(item: &SearchResultItem) -> String {
+    let Torrent { name, size, .. } = &item.torrent;
+    magnet(
+        item.info_hash,
+        item.info_hash_v1,
+        item.info_hash_v2,
+        name,
+        *size,
+    )
+}
+
+/// As [`magnet_uri`], for a torrent that no search has found.
+pub(crate) fn magnet(
+    info_hash: InfoHash,
+    v1: Option<[u8; 20]>,
+    v2: Option<[u8; 32]>,
+    name: &str,
+    size: u64,
+) -> String {
     let mut topics = Vec::with_capacity(2);
-    if let Some(v1) = item.info_hash_v1 {
+    if let Some(v1) = v1 {
         topics.push(format!("xt=urn:btih:{}", bytes_hex(&v1)));
-    } else if item.info_hash_v2.is_none() {
-        topics.push(format!("xt=urn:btih:{}", item.info_hash));
+    } else if v2.is_none() {
+        topics.push(format!("xt=urn:btih:{info_hash}"));
     }
-    if let Some(v2) = item.info_hash_v2 {
+    if let Some(v2) = v2 {
         topics.push(format!("xt=urn:btmh:1220{}", bytes_hex(&v2)));
     }
     format!(
-        "magnet:?{}&dn={}&xl={}",
+        "magnet:?{}&dn={}&xl={size}",
         topics.join("&"),
-        query_escape(&item.torrent.name),
-        item.torrent.size
+        query_escape(name)
     )
+}
+
+/// The name of a language in English, by its code.
+#[must_use]
+pub fn language_name(code: &str) -> Option<&'static str> {
+    let names = TorrentContentFacet::Language.fixed_values()?;
+    names
+        .iter()
+        .find_map(|(known, name)| (*known == code).then_some(*name))
 }
 
 /// Escapes as Go's `url.QueryEscape` does.

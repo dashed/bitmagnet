@@ -1,19 +1,14 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { createMemoryHistory, RouterProvider } from "@tanstack/react-router";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 
 import "../i18n/i18n";
 import { createAppRouter } from "../appRouter";
-import { execute } from "../graphql/client";
 import { AppProviders } from "../providers/AppProviders";
 import { recordRecentSearch } from "../searches/recentSearches";
 import { addSavedSearch } from "../searches/savedSearches";
+import { startGoServer } from "../test/goServer";
 
-vi.mock("../graphql/client", () => ({
-  execute: vi.fn(),
-}));
-
-const executeMock = vi.mocked(execute);
 const RECENT_SEARCHES_STORAGE_KEY = "bitmagnet-recent-searches";
 const SAVED_SEARCHES_STORAGE_KEY = "bitmagnet-saved-searches";
 
@@ -51,8 +46,8 @@ describe("CommandPalette", () => {
         key: RECENT_SEARCHES_STORAGE_KEY,
       }),
     );
-    executeMock.mockReset();
-    executeMock.mockImplementation(() => new Promise<never>(() => undefined));
+    const never = () => new Promise<never>(() => undefined);
+    startGoServer({ TorrentContentSearch: never, Version: never });
   });
 
   it("opens with Cmd or Ctrl+K and closes with Escape", async () => {
