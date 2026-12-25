@@ -43,6 +43,18 @@ model both_workers::bug_unguarded_handoff                                 invari
 model both_workers::driven_alone                                          ok
 model both_workers::driven_handoff                                        ok
 
+model expired_jobs::an_expired_job_fails_for_good                          ok
+model expired_jobs::every_job_ends                                        ok
+model expired_jobs::bug_an_expired_job_is_tried_again                     invariant State::claims_are_bounded
+model expired_jobs::bug_an_expired_job_is_tried_for_ever                  property State::every_job_ends
+model expired_jobs::bug_an_expired_job_runs                               step_property State::an_expired_job_does_not_run
+model expired_jobs::bug_every_job_fails                                   invariant State::a_job_fails_for_a_reason
+model expired_jobs::every_job_ends_beside_an_old_go                       ok
+model expired_jobs::driven                                                ok
+model expired_jobs::driven_with_an_old_go                                 ok
+model expired_jobs::driven_with_an_old_rust                               ok
+model expired_jobs::driven_with_failures_only                             ok in only 25 states
+
 model queue_cleanup::cleanup                                              ok
 model queue_cleanup::cleanup_of_two_asks                                  ok
 model queue_cleanup::every_overdue_job_goes                               ok
@@ -114,6 +126,9 @@ model crawler_save::driven_with_several_jobs                             ok in o
 model torrent_two_names::two_names                                     ok
 model torrent_two_names::wrong_filter                                  ok
 model torrent_two_names::wrong_about_a_row                             ok in only 51 states
+model torrent_two_names::blocked_at_once                               ok
+model torrent_two_names::blocked_at_once_with_a_wrong_filter           ok
+model torrent_two_names::blocked_at_once_and_wrong_about_a_row         ok in only 51 states
 model torrent_two_names::torrents_are_saved                            invariant State::nothing_is_ever_saved
 model torrent_two_names::bug_triage_knows_one_name                     invariant State::what_we_have_is_not_asked_for
 model torrent_two_names::bug_an_unwanted_one_comes_back                invariant State::what_is_not_wanted_stays_away
@@ -636,6 +651,11 @@ driver both_workers::handoff                                      works  ok in 1
 driver both_workers::bug_worker_ignores_sole                      works  diverges
 driver both_workers::bug_go_ignores_off                           works  diverges
 
+driver expired_jobs::expired_jobs_in_both_workers                 works  ok in 50 runs
+driver expired_jobs::go_does_not_try_again                        works  diverges
+driver expired_jobs::rust_does_not_try_again                      works  diverges
+driver expired_jobs::a_job_in_time_runs                           works  diverges
+
 driver queue_standby::go_queue_server                             works  ok in 300 runs
 driver queue_standby::bug_short_lag                               works  diverges
 driver queue_standby::bug_worker_without_a_lock                   works  diverges
@@ -705,6 +725,13 @@ driver torrent_two_names::bug_real_crawler_knows_one_name                  works
 driver torrent_two_names::bug_real_crawler_asks_about_one_name             works  diverges
 driver torrent_two_names::bug_real_crawler_blocks_although_there_is_a_row  works  diverges
 driver torrent_two_names::bug_real_crawler_refuses_everything              works  refused_enabled before its first step
+driver torrent_two_names::real_rust_crawler                                    works  ok in 60 runs
+driver torrent_two_names::real_rust_crawler_with_a_wrong_filter                works  ok in 200 runs
+driver torrent_two_names::real_rust_crawler_with_a_wrong_answer_about_a_row    works  ok in 60 runs
+driver torrent_two_names::bug_real_rust_crawler_knows_one_name                 works  diverges
+driver torrent_two_names::bug_real_rust_crawler_asks_about_one_name            works  diverges
+driver torrent_two_names::bug_real_rust_crawler_blocks_although_there_is_a_row works  diverges
+driver torrent_two_names::bug_real_rust_crawler_refuses_everything             works  refused_enabled before its first step
 
 driver crawler_stages::real_crawler                                     works  ok in 60 runs
 driver crawler_stages::real_crawler_with_room_for_two                   works  ok in 60 runs
@@ -982,6 +1009,9 @@ test reader_pg::the_limit_is_for_the_whole_snapshot                             
 test reader_pg::a_read_cannot_write                                                   ok
 test reader_pg::a_commit_that_fails_is_an_error                                       ok
 
+# prune_pg is bitmagnet-db's too.
+test prune_pg::a_prune_and_a_deletion_never_wait_in_a_circle  ok
+
 test recorded::the_reader_agrees_with_the_binary_on_the_recorded_runs                 ok
 
 test filter_pg::deletes_and_blocks_at_once                                            ok
@@ -1088,6 +1118,7 @@ test publish_pg::cases::a_damaged_watermark_is_not_zero                         
 test publish_pg::cases::a_damaged_file_stops_a_command_until_a_compaction        ok
 test publish_pg::cases::a_prune_leaves_folded_segments_to_a_reader               ok
 test publish_pg::cases::a_seal_is_seen_at_once                                   ok
+test publish_pg::cases::a_prune_without_its_right_fails_until_somebody_grants_it  ok
 test publish_pg::cases::a_follower_shows_the_changes                             ok
 test publish_pg::cases::a_first_compaction_can_be_cut_at_any_point               ok
 test publish_pg::histories::every_history_ends_with_what_postgresql_has          ok
@@ -1117,10 +1148,17 @@ driver user_changes::a_purge_waits        works  refused_enabled at State::commi
 driver user_changes::a_server_classifies  works  diverges at State::commit in contents
 
 # Ephyra, with the JSON API beside Go's GraphQL server.
-generated search_parity  passed 500 tests
+generated search_parity   passed 500 tests
+generated torrent_parity  passed 300 tests
 test go_parity::both_find_the_same_torrents  ok
+test go_parity::reads::both_know_the_same_about_a_torrent  ok
 test go_parity::the_web_app_has_recorded_answers_of_today  ok
 test go_parity::what_was_found_before_is_equal  ok
+
+[crawler-network]
+
+# Go's crawler and ours, as whole programs, on the same made-up DHT.
+test whole_crawler::both_crawlers_save_the_same_torrents  ok
 
 [live-go-parity]
 
@@ -1228,6 +1266,7 @@ proof bitmagnet_batch_plan.page_is_taken_iff                         Classical.c
 proof bitmagnet_batch_plan.the_first_different_byte_decides          Classical.choice, Quot.sound, propext
 
 proof bitmagnet_routing_tree.admission_rule               Classical.choice, Quot.sound, propext
+proof bitmagnet_routing_tree.all_is_every_member          Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.at_most_160_levels           Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.branch_counts_are_true       Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.bucket_counts_are_true       Classical.choice, Quot.sound, propext
@@ -1238,6 +1277,8 @@ proof bitmagnet_routing_tree.count_is_true                Classical.choice, Quot
 proof bitmagnet_routing_tree.drop_removes_exactly         Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.each_id_has_its_bytes        Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.every_history                Classical.choice, Quot.sound, propext
+proof bitmagnet_routing_tree.get_is_the_value             Classical.choice, Quot.sound, propext
+proof bitmagnet_routing_tree.get_mut_changes_one_value    Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.gets_in_while_there_is_room  Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.origin_never_gets_in         Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.put_adds_or_changes_nothing  Classical.choice, Quot.sound, propext
@@ -1394,6 +1435,8 @@ harness bitmagnet_dht::transaction::table::proofs::an_answer_ends_no_other_query
 harness bitmagnet_dht::transaction::table::proofs::an_answer_ends_only_the_wait_of_the_query_that_has_its_id_and_asked_this_node  5 covers
 harness bitmagnet_dht::transaction::table::proofs::the_count_is_that_of_the_open_queries                                          2 covers
 harness bitmagnet_dht::transaction::table::proofs::the_id_rests_after_a_query_that_was_sent_and_is_free_after_another             2 covers
+
+harness bitmagnet_metainfo::proofs::metadata_is_parsed_exactly_if_it_has_the_hash_that_was_asked_for  3 covers, finds_nothing for parse, any_sha1 for sha1, any_sha256 for sha256
 
 harness bitmagnet_metainfo::verified::proofs::metadata_is_taken_exactly_if_it_has_the_hash_that_was_asked_for  3 covers, any_sha1 for sha1, any_sha256 for sha256
 
