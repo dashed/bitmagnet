@@ -345,8 +345,10 @@ impl SearchQuery {
 
     /// `sql` with the binds of this query. The builder binds every string of a user, and writes
     /// only integers and fixed text into the SQL.
+    /// PostgreSQL does not keep the statement. Of one that it keeps, it soon takes a plan that is the
+    /// same for a word in three torrents and one in a million.
     fn bound(&self, sql: String) -> Query<'_, Postgres, PgArguments> {
-        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).persistent(false);
         for bind in self.binds() {
             query = match bind {
                 Bind::Bytea(value) => query.bind(value),
