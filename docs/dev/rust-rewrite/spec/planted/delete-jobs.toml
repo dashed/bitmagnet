@@ -73,7 +73,7 @@ edits = [
   { old = "Self::Blocking(_) => false,", new = "Self::Blocking(_) => true," },
 ]
 caught_by = [
-  { program = "worker_pg", test = "deletes::a_failed_deletion_is_tried_again_and_then_reported", message = 'left: ("failed", 0, "job failed to process: unsupported process_torrent job: blocking whole-torrent deletes failed")' },
+  { program = "worker_pg", test = "deletes::a_failed_deletion_is_tried_again_and_then_reported", message = 'left: ("failed", 0, "job failed to process: unsupported process_torrent job: blocking whole-torrent deletes failed: failed to delete blocked torrents: refused for a test")' },
 ]
 
 [[bugs]]
@@ -119,7 +119,7 @@ edits = [
   { old = "jobs: (retry.into_iter())", new = "jobs: (None.into_iter())" },
 ]
 caught_by = [
-  { program = "worker_pg", test = "lost_replies::each_commit_can_fail_or_go_unheard", message = "left: [Flush, Flush, Persist, Settle] right: [Flush, Persist, Settle]" },
+  { program = "worker_pg", test = "lost_replies::each_commit_can_fail_or_go_unheard", message = "left: [Persist, Persist, Settle] right: [Persist, Settle]" },
 ]
 
 [[bugs]]

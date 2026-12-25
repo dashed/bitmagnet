@@ -12,6 +12,14 @@ cargo = "-p bitmagnet-api --test requests"
 [programs.torznab]
 cargo = "-p bitmagnet-torznab --test process"
 
+[programs.torznab_pg]
+cargo = "-p bitmagnet-torznab --test stop_pg"
+databases = { BITMAGNET_TORZNAB_TEST_DATABASE_URL = "bitmagnet_torznab_stop", POSTGRES_DSN = "bitmagnet_torznab_stop" }
+
+[programs.queue_worker]
+spec = "queue_worker"
+databases = { BITMAGNET_QUEUE_TEST_DATABASE_URL = "bitmagnet_queue_test" }
+
 [[bugs]]
 name = "the frame doesn't compare the limit of a request with the stop"
 file = "crates/bitmagnet-program/src/lib.rs"
@@ -71,4 +79,44 @@ edits = [
 ]
 caught_by = [
   { program = "frame", test = "tests::whoever_begins_a_stop_gets_its_one_clock", message = "its time comes: Elapsed" },
+]
+
+[[bugs]]
+name = "the metrics are still gathered while the pool closes"
+file = "crates/bitmagnet-program/src/frame.rs"
+edits = [
+  { old = "    at_the_end.measures.end();\n", new = "" },
+]
+caught_by = [
+  { program = "frame", test = "tests::nothing_is_gathered_for_the_metrics_while_the_rest_closes", message = 'not_closed: ["what it uses"]' },
+]
+
+[[bugs]]
+name = "what is being gathered goes on after the end"
+file = "crates/bitmagnet-program/src/measures.rs"
+edits = [
+  { old = "                _ = now.changed() => Ok(Vec::new()),\n", new = "" },
+]
+caught_by = [
+  { program = "frame", test = "measures::tests::the_end_drops_what_is_being_gathered", message = "nobody waits for it any more: Elapsed" },
+]
+
+[[bugs]]
+name = "the batch worker does not hear a second signal"
+file = "crates/bitmagnet-processor/src/bin/bitmagnet-process-torrent-batch.rs"
+edits = [
+  { old = "stop.asked().map(|()| stop.time_is_up())", new = "stop.asked().map(|()| tokio::time::sleep(pace.stop_grace))" },
+]
+caught_by = [
+  { program = "queue_worker", driver = "batch_worker_told_twice", ends = "refused_enabled", at = "grace_ends" },
+]
+
+[[bugs]]
+name = "clients that are the work have no more time than others"
+file = "crates/bitmagnet-program/src/frame.rs"
+edits = [
+  { old = "Clients::AreTheWork { .. } => Box::pin(stop.time_is_up()),", new = "Clients::AreTheWork { .. } => Box::pin(tokio::time::sleep(stop.times().http))," },
+]
+caught_by = [
+  { program = "torznab_pg", test = "a_stop_waits_for_a_feed_that_is_under_way", message = "PostgreSQL has not answered yet" },
 ]

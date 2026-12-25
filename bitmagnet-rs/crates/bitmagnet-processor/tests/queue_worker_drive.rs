@@ -53,6 +53,8 @@ const PROMPT: Duration = Duration::from_secs(3);
 const TIMEOUT: Duration = Duration::from_secs(60);
 /// How a worker says on `/metrics` that it had a database error.
 const ERRORS: &str = "bitmagnet_queue_worker_database_errors_total";
+/// The start of a series that the `process_torrent` worker shows from the beginning.
+const DELETIONS_THAT_FAILED: &str = "\nbitmagnet_process_torrent_worker_blocking_failures_total{";
 
 fn main() -> Result<()> {
     // `cargo test` runs this too. Only spock talks to it.
@@ -97,7 +99,7 @@ impl Program {
     }
 }
 
-/// What a test in the spec passes: `PROGRAM stops=N kills=N polls=N errors=N stalls=N [commits-hang] [BUG]`.
+/// What a test in the spec passes: `PROGRAM stops=N kills=N polls=N errors=N stalls=N [commits-hang] [told-twice] [BUG]`.
 struct Settings {
     program: Program,
     /// The model's bounds. The real worker has none, so the driver refuses what goes past them.
@@ -108,6 +110,8 @@ struct Settings {
     supervised: bool,
     /// The program gives a job an hour after a stop.
     patient: bool,
+    /// It has the same hour, and a second `SIGTERM` ends it.
+    told_twice: bool,
     /// The program does not hear of a stop while a claim is on its way.
     deaf: bool,
     /// The jobs are not of the kind that the program takes.
@@ -127,6 +131,7 @@ impl Settings {
             commits_hang: false,
             supervised: false,
             patient: false,
+            told_twice: false,
             deaf: false,
             refused: false,
         };
@@ -138,6 +143,7 @@ impl Settings {
                 ("commits-hang", _) => read.commits_hang = true,
                 ("restarted-at-once", _) => read.supervised = true,
                 ("waits-for-its-job", _) => read.patient = true,
+                ("told-twice", _) => (read.patient, read.told_twice) = (true, true),
                 ("waits-for-its-claim", _) => read.deaf = true,
                 ("refuses-everything", _) => read.refused = true,
                 _ => bail!("unknown setting {word:?}"),
@@ -343,6 +349,13 @@ impl Workers {
         stream.read_to_string(&mut page).await?;
         let counter = format!("{ERRORS}{{queue=\"{}\"}} ", self.queue());
         let count = page.lines().find_map(|line| line.strip_prefix(&counter));
+        // An alert on a counter that the program does not show would never fire.
+        if self.settings.program == Program::ProcessTorrent {
+            ensure!(
+                page.contains(DELETIONS_THAT_FAILED),
+                "/metrics has no count of failed deletions"
+            );
+        }
         Ok(count.context("/metrics has no count of errors")?.parse()?)
     }
 
@@ -844,7 +857,15 @@ impl Workers {
         if self.ended()?.is_some() || !self.process()?.stopping {
             return Ok(false);
         }
-        let ended = self.ends_within(GRACE + PROMPT).await?;
+        let grace = if self.settings.told_twice {
+            // Two signals that come at once may count as one.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            self.signal_term().await?;
+            Duration::ZERO
+        } else {
+            GRACE
+        };
+        let ended = self.ends_within(grace + PROMPT).await?;
         self.after_the_end().await?;
         Ok(ended)
     }

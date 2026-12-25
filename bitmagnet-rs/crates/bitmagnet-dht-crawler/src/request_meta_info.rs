@@ -54,11 +54,8 @@ pub trait DhtMetaInfoBanningChecker: Send + Sync {
 /// Blocking side effect applied after the banning policy rejects metainfo.
 #[async_trait]
 pub trait DhtInfoHashBlocker: Send + Sync {
-    async fn block(
-        &self,
-        info_hashes: &[Id20],
-        flush: bool,
-    ) -> Result<(), RequestMetaInfoCollaboratorError>;
+    /// The hash is blocked for good when this succeeds.
+    async fn block(&self, info_hash: Id20) -> Result<(), RequestMetaInfoCollaboratorError>;
 }
 
 /// Adapter for Bitmagnet's default, side-effect-free metainfo policy.
@@ -275,8 +272,8 @@ impl DhtRequestMetaInfoWorkerStatsHandle {
 /// Peer occurrences are tried sequentially in their original order, including
 /// duplicates. Errors fall through; the first success skips the remaining
 /// suffix. Empty inputs and all-failed tasks are dropped locally. A banning
-/// result blocks the exact requested v1 hash with `flush = false`; that side
-/// effect's error is counted and ignored. Allowed metainfo is handed off with
+/// result blocks the exact requested v1 hash; that side effect's error is
+/// counted and ignored. Allowed metainfo is handed off with
 /// the original request identity. Output closure affects only that task.
 #[must_use = "the worker must be run to consume metainfo-request work"]
 pub struct DhtRequestMetaInfoWorker {
@@ -430,8 +427,7 @@ impl Stage for MetaInfoStage {
         };
         if self.checker.check(meta_info.info()).is_err() {
             self.peers.blocks.one();
-            let hash = [request.info_hash];
-            let blocked = held.act(self.blocker.block(&hash, false)).await;
+            let blocked = held.act(self.blocker.block(request.info_hash)).await;
             match blocked {
                 Ok(()) => self.peers.blocked.one(),
                 Err(_) => self.peers.not_blocked.one(),
@@ -592,17 +588,13 @@ mod tests {
     }
 
     struct TestBlocker {
-        block: Arc<dyn Fn(Vec<Id20>, bool) -> BlockFuture + Send + Sync>,
+        block: Arc<dyn Fn(Id20) -> BlockFuture + Send + Sync>,
     }
 
     #[async_trait]
     impl DhtInfoHashBlocker for TestBlocker {
-        async fn block(
-            &self,
-            info_hashes: &[Id20],
-            flush: bool,
-        ) -> Result<(), RequestMetaInfoCollaboratorError> {
-            (self.block)(info_hashes.to_vec(), flush).await
+        async fn block(&self, info_hash: Id20) -> Result<(), RequestMetaInfoCollaboratorError> {
+            (self.block)(info_hash).await
         }
     }
 
@@ -678,7 +670,7 @@ mod tests {
 
     fn blocker<F>(block: F) -> Arc<dyn DhtInfoHashBlocker>
     where
-        F: Fn(Vec<Id20>, bool) -> BlockFuture + Send + Sync + 'static,
+        F: Fn(Id20) -> BlockFuture + Send + Sync + 'static,
     {
         Arc::new(TestBlocker {
             block: Arc::new(block),
@@ -690,7 +682,7 @@ mod tests {
     }
 
     fn successful_blocker() -> Arc<dyn DhtInfoHashBlocker> {
-        blocker(|_, _| Box::pin(ready(Ok(()))))
+        blocker(|_| Box::pin(ready(Ok(()))))
     }
 
     fn worker(
@@ -972,16 +964,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn banned_tasks_block_exact_requested_hash_false_and_ignore_block_errors() {
+    async fn banned_tasks_block_exact_requested_hash_and_ignore_block_errors() {
         let blocks = Arc::new(Mutex::new(Vec::new()));
         let observed = Arc::clone(&blocks);
         let (input, worker, stats, mut output, _) = worker(
             2,
             requester(|_, _| Box::pin(ready(Ok(valid_info())))),
             checker(|_| Err(boxed_error("banned"))),
-            blocker(move |hashes, flush| {
-                observed.lock().unwrap().push((hashes.clone(), flush));
-                Box::pin(ready(if hashes == vec![id(1)] {
+            blocker(move |hash| {
+                observed.lock().unwrap().push(hash);
+                Box::pin(ready(if hash == id(1) {
                     Ok(())
                 } else {
                     Err(boxed_error("block failed"))
@@ -997,8 +989,8 @@ mod tests {
             DhtRequestMetaInfoWorkerExit::InputClosed
         );
         let mut actual = blocks.lock().unwrap().clone();
-        actual.sort_by_key(|(hashes, _)| *hashes[0].as_bytes());
-        assert_eq!(actual, vec![(vec![id(1)], false), (vec![id(2)], false)]);
+        actual.sort_by_key(|hash| *hash.as_bytes());
+        assert_eq!(actual, [id(1), id(2)]);
         assert!(output.try_recv().is_err());
         let snapshot = stats.snapshot();
         assert_eq!(snapshot.banned, 2);
@@ -1016,8 +1008,8 @@ mod tests {
             1,
             requester(|_, _| Box::pin(ready(Ok(banned_info())))),
             Arc::new(DefaultDhtMetaInfoBanningChecker),
-            blocker(move |hashes, flush| {
-                observed.lock().unwrap().push((hashes, flush));
+            blocker(move |hash| {
+                observed.lock().unwrap().push(hash);
                 Box::pin(ready(Ok(())))
             }),
         );
@@ -1035,7 +1027,7 @@ mod tests {
             worker.run(pending()).await,
             DhtRequestMetaInfoWorkerExit::InputClosed
         );
-        assert_eq!(*blocks.lock().unwrap(), vec![(vec![requested_hash], false)]);
+        assert_eq!(*blocks.lock().unwrap(), [requested_hash]);
         assert!(output.try_recv().is_err());
         let snapshot = stats.snapshot();
         assert_eq!(snapshot.banned, 1);
@@ -1300,7 +1292,7 @@ mod tests {
             1,
             requester(|_, _| Box::pin(ready(Ok(valid_info())))),
             checker(|_| Err(boxed_error("banned"))),
-            blocker(move |_, _| {
+            blocker(move |_| {
                 if let Some(sender) = observed.lock().unwrap().take() {
                     let _ = sender.send(());
                 }
