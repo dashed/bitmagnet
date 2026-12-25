@@ -1,9 +1,9 @@
 //! Whether an info hash rests before it is looked up again.
 //!
-//! Nodes name the same hashes again and again, and most lookups find nothing. So a hash
+//! Nodes name the same hashes again and again, also those that weren't found. So a hash
 //! rests after a failed lookup: one hour, then two, then four, and never longer than six.
 //! [`known`] says whether it does, and [`ended`] is the only one that changes what is
-//! remembered. Naming a hash changes nothing, so nobody can prolong a rest that way.
+//! remembered. Naming a hash again changes nothing.
 //!
 //! The memory has a fixed size. Whoever keeps it divides it into buckets, and passes the
 //! one that belongs to the hash. If a bucket is full, the entry whose rest ends first makes
@@ -188,7 +188,7 @@ pub struct Key {
 ///
 /// From the first bit on: 41 of the mark, 20 for the minute in which the rest ends, and 3
 /// for the failures and one more. So nothing that is remembered looks like [`Entry::FREE`].
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Entry {
     bits: u64,
 }
@@ -196,8 +196,8 @@ pub struct Entry {
 /// One more than the largest number of the last 3 bits.
 const FAILURES: u64 = 8;
 
-/// The minutes begin again after so many, which is almost two years.
-const MINUTES: u64 = 1 << 20;
+/// The minutes begin again after so many, which is almost two years. As a number it takes 20 bits.
+const MINUTES: u64 = 1_048_576;
 
 /// What a mark is divided by, to have the first 41 bits.
 const REST_OF_MARK: u64 = FAILURES * MINUTES;

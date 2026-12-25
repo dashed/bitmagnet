@@ -1013,6 +1013,7 @@ dependencies = [
  "bendy",
  "bitmagnet-bloom",
  "bitmagnet-common",
+ "bitmagnet-hash-rest",
  "bitmagnet-routing-tree",
  "ephyra",
  "fastrand",

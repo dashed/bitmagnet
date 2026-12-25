@@ -1304,6 +1304,33 @@ rows in which none of these limits is reached.
 
 ## Lifecycle, cancellation, and accounting
 
+### Which hashes of a sample are looked up
+
+`DhtTriedInfoHashes` in bitmagnet-dht decides that, and only that. A hash that went on a
+short time ago doesn't go on again. With `DHT_CRAWLER_REST_FAILED_HASHES` a hash whose
+lookup failed rests as well, 1, 2, 4 and then 6 hours after one more failure each, 6
+hours at once if its metadata can't be read, and 10 minutes if too many others waited for
+its peers. The stages of get-peers and of the metadata say how each lookup ends. They say
+nothing of one that the stop of the crawler ends, or of one for which nobody was asked.
+
+| Value | Which hashes rest |
+| --- | --- |
+| `none` | None. This is the default, and nothing more is remembered |
+| `count` | None, but failures are remembered and counted |
+| `half` | One quarter for everybody and one for the address that named them, by the last two bits of the hash |
+| `all` | All, whoever names them |
+| `all_by_address` | All, but only for the address that has named them |
+
+What is remembered takes 128 MiB, however many hashes there are. If a bucket of it is
+full, the hash whose rest is over first is forgotten, and is only looked up sooner.
+
+`bitmagnet_dht_crawler_sampled_hashes_total` counts hashes of samples by group and by what
+became of them, and `bitmagnet_dht_crawler_lookups_by_history_total` counts lookups by
+group, earlier failures and end. Neither has a value without the setting.
+
+This crawler still asks a node again soon if any of its hashes goes on, also one that
+failed before.
+
 ### How many places the stages have
 
 Three stages do most of the waiting: asking nodes for hashes, looking up peers, and

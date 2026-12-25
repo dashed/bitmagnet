@@ -19,13 +19,14 @@ use crate::{
     DhtDiscoveredNodePingWorkerConfig, DhtDiscoveredNodePingWorkerExit, DhtDiscoveredNodeScheduler,
     DhtDiscoveredNodeSchedulerConfig, DhtDiscoveredNodeSchedulerConfigError,
     DhtDiscoveredNodeSchedulerExit, DhtDiscoveredNodeSchedulerStatsHandle, DhtDiscoveryReceiver,
-    DhtDiscoveryStatsHandle, DhtInfoHashDeduper, DhtInfoHashTriageInput, DhtOldestNodeFindProducer,
+    DhtDiscoveryStatsHandle, DhtInfoHashTriageInput, DhtOldestNodeFindProducer,
     DhtOldestNodeFindProducerExit, DhtOldestNodeFindProducerStatsHandle, DhtOldestNodePingProducer,
     DhtOldestNodePingProducerExit, DhtOldestNodePingProducerStatsHandle, DhtRuntimeClient,
     DhtSampleInfoHashesProducer, DhtSampleInfoHashesProducerExit,
     DhtSampleInfoHashesProducerStatsHandle, DhtSampleInfoHashesWorker,
     DhtSampleInfoHashesWorkerConfig, DhtSampleInfoHashesWorkerExit,
-    DhtSampleInfoHashesWorkerStatsHandle, DhtStagePlaces, KTable, SampleInfoHashesStage,
+    DhtSampleInfoHashesWorkerStatsHandle, DhtStagePlaces, DhtTriedInfoHashes, DhtWhichHashesRest,
+    KTable, SampleInfoHashesStage,
 };
 
 mod ends;
@@ -45,6 +46,8 @@ pub struct DhtCrawlerMaintenanceConfig {
     pub sample_infohashes_capacity: NonZeroUsize,
     /// How many nodes are asked for hashes at once.
     pub sample_infohashes_places: DhtStagePlaces<SampleInfoHashesStage>,
+    /// Which hashes rest after a lookup that has failed. Without it, none does.
+    pub rest_failed_hashes: Option<DhtWhichHashesRest>,
     pub bootstrap_ping: DhtBootstrapPingProducerConfig,
 }
 
@@ -58,6 +61,7 @@ impl Default for DhtCrawlerMaintenanceConfig {
             sample_infohashes_places: DhtStagePlaces::new(
                 DhtSampleInfoHashesWorkerConfig::default().max_inflight,
             ),
+            rest_failed_hashes: None,
             bootstrap_ping: DhtBootstrapPingProducerConfig::default(),
         }
     }
@@ -81,6 +85,7 @@ impl DhtCrawlerMaintenanceConfig {
             find_node_capacity: self.find_node_capacity,
             sample_infohashes_capacity: self.sample_infohashes_capacity,
             sample_infohashes_places: self.sample_infohashes_places,
+            rest_failed_hashes: self.rest_failed_hashes,
         }
     }
 }
@@ -91,6 +96,7 @@ struct DhtCrawlerMaintenanceLaneConfig {
     find_node_capacity: NonZeroUsize,
     sample_infohashes_capacity: NonZeroUsize,
     sample_infohashes_places: DhtStagePlaces<SampleInfoHashesStage>,
+    rest_failed_hashes: Option<DhtWhichHashesRest>,
 }
 
 impl DhtCrawlerMaintenanceLaneConfig {
@@ -274,6 +280,8 @@ pub struct DhtCrawlerMaintenanceStatsHandle {
     /// Sample-worker counters aggregated across scheduler-origin discovered
     /// snapshots and direct retained handles from the periodic producer.
     pub sample_infohashes_worker: DhtSampleInfoHashesWorkerStatsHandle,
+    /// How many hashes went on and how their lookups ended, if hashes can rest.
+    pub tried_info_hashes: DhtTriedInfoHashes,
     /// Counters local to the periodic oldest-node find producer.
     pub oldest_find: DhtOldestNodeFindProducerStatsHandle,
     /// Counters local to the periodic oldest-node ping producer.
@@ -470,9 +478,10 @@ impl DhtCrawlerMaintenanceSupervisor {
         self.stats.clone()
     }
 
-    /// Knows which sampled info hashes have had their turn.
+    /// Knows which info hashes have had their turn. Each stage in which a lookup can end has to
+    /// tell it.
     #[must_use]
-    pub fn tried_info_hashes(&self) -> DhtInfoHashDeduper {
+    pub fn tried_info_hashes(&self) -> DhtTriedInfoHashes {
         self.sample_infohashes_worker.tried_info_hashes()
     }
 
@@ -609,6 +618,7 @@ impl DhtCrawlerMaintenanceSupervisor {
         };
         let sample_infohashes_config = DhtSampleInfoHashesWorkerConfig {
             max_inflight: lane_config.sample_infohashes_places.get(),
+            rest_failed_hashes: lane_config.rest_failed_hashes,
         };
         let (scheduler, routes, scheduler_stats) =
             DhtDiscoveredNodeScheduler::with_config(discovery, table.clone(), scheduler_config)
@@ -661,6 +671,7 @@ impl DhtCrawlerMaintenanceSupervisor {
             ping: ping_stats,
             find_node: find_node_stats,
             sample_infohashes_worker: sample_infohashes_worker_stats,
+            tried_info_hashes: sample_infohashes_worker.tried_info_hashes(),
             oldest_find: oldest_find_stats,
             oldest_ping: oldest_ping_stats,
             bootstrap_ping: bootstrap_ping_stats,
