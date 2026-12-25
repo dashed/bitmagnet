@@ -1,9 +1,10 @@
-//! The books of a stage: what it holds, and what became of everything else.
+//! The books of a stage: what it holds, what became of everything else, and what its loop
+//! does next.
 //!
 //! This is arithmetic only. It has no queue, no task and no clock, and as it does
 //! without the standard library, it can't have them. The loop of a stage has those
 //! (`stage.rs` in `bitmagnet-dht-crawler`). It says what happens, and can't change a
-//! number in any other way.
+//! number in any other way. What it does then is up to [`Ledger::next`].
 //!
 //! A batch that is at work is a value, [`Entry`]. Only [`Ledger::start`] makes one,
 //! and [`Ledger::end`] uses it up. So a batch that ends twice, or that works without
@@ -11,32 +12,36 @@
 //!
 //! ```
 //! # use bitmagnet_stage_ledger::{Ending, Ledger};
-//! # let mut ledger = Ledger::new(core::num::NonZeroU64::MIN);
+//! # let one = core::num::NonZeroU64::MIN;
+//! # let mut ledger = Ledger::new(one, one);
 //! assert!(ledger.take());
 //! let batch = ledger.start().expect("there is room");
-//! ledger.end(batch, Ending::Worked);
-//! assert_eq!((ledger.counts().taken, ledger.counts().worked), (1, 1));
+//! ledger.end(batch, Ending::WentOn);
+//! assert_eq!((ledger.counts().taken, ledger.counts().went_on), (1, 1));
 //! ```
 //!
 //! ```compile_fail,E0382
 //! # use bitmagnet_stage_ledger::{Ending, Ledger};
-//! # let mut ledger = Ledger::new(core::num::NonZeroU64::MIN);
+//! # let one = core::num::NonZeroU64::MIN;
+//! # let mut ledger = Ledger::new(one, one);
 //! # assert!(ledger.take());
 //! # let batch = ledger.start().expect("there is room");
-//! ledger.end(batch, Ending::Worked);
-//! ledger.end(batch, Ending::Worked);
+//! ledger.end(batch, Ending::WentOn);
+//! ledger.end(batch, Ending::WentOn);
 //! ```
 //!
 //! ```compile_fail,E0451
 //! # use bitmagnet_stage_ledger::{Ending, Entry, Ledger};
-//! # let mut ledger = Ledger::new(core::num::NonZeroU64::MIN); let batch = ledger.start().unwrap();
-//! ledger.end(Entry { items: 1, ..batch }, Ending::Worked);
+//! # let one = core::num::NonZeroU64::MIN;
+//! # let mut ledger = Ledger::new(one, one); let batch = ledger.start().unwrap();
+//! ledger.end(Entry { items: 1, ..batch }, Ending::WentOn);
 //! ```
 //!
 //! After every step, for any number of items and in any order:
 //!
 //! ```text
 //! taken = filling + at_work + worked + gave_up + dropped + unsure + failed
+//! worked = went_on + the sum of left + unexplained
 //! found = waiting + handed_on + refused + results_dropped
 //! limit = free + working + held_back + handing_on
 //! ```
@@ -64,6 +69,9 @@ mod drive;
 
 use core::num::NonZeroU64;
 
+/// How many different reasons a stage can have.
+pub const REASONS: usize = 8;
+
 /// What a stage holds, and what became of the rest. A copy shows one moment.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counts {
@@ -81,8 +89,15 @@ pub struct Counts {
     pub filling: u64,
     /// In the batches that are at work.
     pub at_work: u64,
-    /// Worked on, and every result handed on or refused.
+    /// Worked on until the end, and out of the stage for a reason that is known.
     pub worked: u64,
+    /// Those of them for which something went to the next stage.
+    pub went_on: u64,
+    /// Those that left without that, by the reason. What each number means is up to the
+    /// stage.
+    pub left: [u64; REASONS],
+    /// Those that left for a reason with a number that is too large.
+    pub unexplained: u64,
     /// Given up by the stage itself, as the crawler stops.
     pub gave_up: u64,
     /// Dropped by somebody else: the time was up, or another batch panicked.
@@ -110,8 +125,79 @@ pub struct Counts {
 #[derive(Debug)]
 pub struct Ledger {
     counts: Counts,
+    /// How many batches may be at work at once.
     limit: u64,
+    /// How many items a batch has at most.
+    size: u64,
+    /// The tasks that have begun and that nobody has joined yet. Each has one batch.
+    tasks: u64,
+    /// The queue is closed and empty.
+    nobody_sends: bool,
+    /// The batch that fills up has waited long enough.
+    is_due: bool,
+    is_time_up: bool,
+    has_panicked: bool,
     is_closed: bool,
+}
+
+/// What the loop of a stage does next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Next {
+    /// The batch that fills up goes to work: [`Ledger::start`], and a task for it.
+    Start,
+    /// The loop closes the queue, drops the tasks and calls [`Ledger::close`].
+    Close,
+    /// It waits until one of these happens, or until the time is up, and says so.
+    Wait(Wait),
+    /// Nothing is left.
+    End(Ended),
+}
+
+/// What can happen to a stage, by what it has. No other combination comes up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wait {
+    /// An item comes ([`Ledger::take`]), or nobody can send any more
+    /// ([`Ledger::nobody_sends`]).
+    Item,
+    /// Or a task ends ([`Ledger::task_ended`]).
+    ItemOrTask,
+    /// Or the batch that fills up has waited long enough ([`Ledger::is_due`]).
+    ItemOrDue,
+    ItemOrDueOrTask,
+    Task,
+}
+
+impl Wait {
+    pub const fn is_for_an_item(self) -> bool {
+        match self {
+            Self::Item | Self::ItemOrTask | Self::ItemOrDue | Self::ItemOrDueOrTask => true,
+            Self::Task => false,
+        }
+    }
+
+    pub const fn is_for_a_task(self) -> bool {
+        match self {
+            Self::ItemOrTask | Self::ItemOrDueOrTask | Self::Task => true,
+            Self::Item | Self::ItemOrDue => false,
+        }
+    }
+
+    pub const fn is_until_due(self) -> bool {
+        match self {
+            Self::ItemOrDue | Self::ItemOrDueOrTask => true,
+            Self::Item | Self::ItemOrTask | Self::Task => false,
+        }
+    }
+}
+
+/// How a stage ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ended {
+    /// Nobody can send to it any more, and it has nothing left. It was never closed.
+    Done,
+    TimeIsUp,
+    /// A batch panicked, also if the time was up as well.
+    Panicked,
 }
 
 /// A batch at work. Whoever has it must give it back to [`Ledger::end`]. If that is
@@ -147,10 +233,14 @@ pub enum HandedOn {
     Refused,
 }
 
-/// How the work on a batch ended.
+/// How the work on a batch ended, and what becomes of the items that have not left it one by
+/// one ([`Ledger::leave`], [`Ledger::pass`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ending {
-    Worked,
+    /// They leave, for this reason.
+    Left(usize),
+    /// Something goes to the next stage for them.
+    WentOn,
     GaveUp,
     /// Somebody else ended it.
     Dropped,
@@ -158,20 +248,47 @@ pub enum Ending {
 }
 
 impl Ledger {
-    /// For a stage that works on no more than so many batches at once.
-    pub fn new(limit: NonZeroU64) -> Self {
-        Self::with_limit(limit.get())
+    /// For a stage that works on no more than `limit` batches at once, of up to `size` items.
+    pub fn new(limit: NonZeroU64, size: NonZeroU64) -> Self {
+        Self::with_limit(limit.get(), size.get())
     }
 
     /// `bitmagnet-proofs` starts here and not at [`Self::new`], since the translator
     /// does not know `NonZeroU64`. With a limit of 0 nothing would ever go to work.
-    fn with_limit(limit: u64) -> Self {
+    fn with_limit(limit: u64, size: u64) -> Self {
         Self {
             counts: Counts {
                 free: limit,
-                ..Counts::default()
+                working: 0,
+                held_back: 0,
+                handing_on: 0,
+                works_ended: 0,
+                taken: 0,
+                filling: 0,
+                at_work: 0,
+                worked: 0,
+                went_on: 0,
+                left: [0; REASONS],
+                unexplained: 0,
+                gave_up: 0,
+                dropped: 0,
+                unsure: 0,
+                failed: 0,
+                queue_dropped: 0,
+                found: 0,
+                waiting: 0,
+                handed_on: 0,
+                refused: 0,
+                results_dropped: 0,
+                acts_dropped: 0,
             },
             limit,
+            size,
+            tasks: 0,
+            nobody_sends: false,
+            is_due: false,
+            is_time_up: false,
+            has_panicked: false,
             is_closed: false,
         }
     }
@@ -184,9 +301,95 @@ impl Ledger {
         self.limit
     }
 
-    /// Whether one more batch may go to work.
-    pub const fn has_room(&self) -> bool {
-        !self.is_closed && self.counts.free > 0
+    /// What the loop of the stage does next. It asks after everything that has happened.
+    ///
+    /// While all places are taken, it takes nothing from the queue. So whoever sends has to
+    /// wait too.
+    pub const fn next(&self) -> Next {
+        if self.has_nothing_left() {
+            return Next::End(self.how_it_ended());
+        }
+        if !self.is_closed {
+            if self.is_time_up || self.has_panicked {
+                return Next::Close;
+            }
+            if self.counts.free == 0 {
+                return Next::Wait(Wait::Task);
+            }
+            if self.is_ready() {
+                return Next::Start;
+            }
+        }
+        Next::Wait(self.what_can_happen())
+    }
+
+    const fn has_nothing_left(&self) -> bool {
+        self.nobody_sends && self.counts.filling == 0 && self.tasks == 0
+    }
+
+    const fn how_it_ended(&self) -> Ended {
+        if self.has_panicked {
+            Ended::Panicked
+        } else if self.is_time_up || self.is_closed {
+            Ended::TimeIsUp
+        } else {
+            Ended::Done
+        }
+    }
+
+    /// Whether the batch that fills up can go to work: it is full, it has waited long enough,
+    /// or nobody sends any more. An empty one can't.
+    const fn is_ready(&self) -> bool {
+        self.counts.filling > 0
+            && (self.counts.filling >= self.size || self.is_due || self.nobody_sends)
+    }
+
+    const fn what_can_happen(&self) -> Wait {
+        if self.nobody_sends {
+            Wait::Task
+        } else if self.counts.filling > 0 {
+            if self.tasks > 0 {
+                Wait::ItemOrDueOrTask
+            } else {
+                Wait::ItemOrDue
+            }
+        } else if self.tasks > 0 {
+            Wait::ItemOrTask
+        } else {
+            Wait::Item
+        }
+    }
+
+    /// The queue is closed and empty.
+    pub fn nobody_sends(&mut self) {
+        self.nobody_sends = true;
+    }
+
+    /// The batch that fills up has waited long enough. Nothing happens if there is none.
+    pub fn is_due(&mut self) {
+        if self.counts.filling > 0 {
+            self.is_due = true;
+        }
+    }
+
+    /// The stage has to end now, whatever it still has.
+    pub fn time_is_up(&mut self) {
+        self.is_time_up = true;
+    }
+
+    /// A task has been joined, whose batch has gone to [`Self::end`]. `false`: every task that
+    /// is left has its batch still at work, so the caller has made a mistake. Nothing has
+    /// changed then.
+    #[must_use]
+    pub fn task_ended(&mut self, has_panicked: bool) -> bool {
+        if self.tasks <= self.limit - self.counts.free {
+            return false;
+        }
+        self.tasks -= 1;
+        if has_panicked {
+            self.has_panicked = true;
+        }
+        true
     }
 
     /// An item came out of the queue. `true`: it is in the batch that fills up now.
@@ -202,13 +405,17 @@ impl Ledger {
         true
     }
 
-    /// The batch that fills up goes to work, if it may ([`Self::has_room`]).
+    /// The batch that fills up goes to work, in a task of its own. `None`: it is not time for
+    /// that ([`Self::next`]).
     pub fn start(&mut self) -> Option<Entry> {
-        if !self.has_room() {
-            return None;
+        match self.next() {
+            Next::Start => {}
+            Next::Close | Next::Wait(_) | Next::End(_) => return None,
         }
         let items = self.counts.filling;
         self.counts.filling = 0;
+        self.is_due = false;
+        self.tasks += 1;
         self.counts.at_work += items;
         self.counts.free -= 1;
         self.counts.working += 1;
@@ -274,16 +481,32 @@ impl Ledger {
         true
     }
 
-    /// The batch is through with so many of its items, and the others stay at work.
-    /// `false`: it has fewer, so the caller has made a mistake. Nothing has changed then.
+    /// So many items leave the batch for this reason, and the others stay at work. `false`: it
+    /// has fewer, or there is no such reason, so the caller has made a mistake. Nothing has
+    /// changed then.
     #[must_use]
-    pub fn done(&mut self, entry: &mut Entry, items: u64) -> bool {
-        if items > entry.items {
+    pub fn leave(&mut self, entry: &mut Entry, items: u64, reason: usize) -> bool {
+        if items > entry.items || reason >= REASONS {
             return false;
         }
         entry.items -= items;
         self.counts.at_work -= items;
         self.counts.worked += items;
+        self.counts.left[reason] += items;
+        true
+    }
+
+    /// The batch is through with one of its items, and something goes to the next stage for
+    /// it. `false`: it has none, so the caller has made a mistake. Nothing has changed then.
+    #[must_use]
+    pub fn pass(&mut self, entry: &mut Entry) -> bool {
+        if entry.items == 0 {
+            return false;
+        }
+        entry.items -= 1;
+        self.counts.at_work -= 1;
+        self.counts.worked += 1;
+        self.counts.went_on += 1;
         true
     }
 
@@ -305,7 +528,18 @@ impl Ledger {
                 self.counts.unsure += entry.items;
                 self.counts.acts_dropped += 1;
             }
-            Ending::Worked => self.counts.worked += entry.items,
+            Ending::Left(reason) => {
+                self.counts.worked += entry.items;
+                if reason < REASONS {
+                    self.counts.left[reason] += entry.items;
+                } else {
+                    self.counts.unexplained += entry.items;
+                }
+            }
+            Ending::WentOn => {
+                self.counts.worked += entry.items;
+                self.counts.went_on += entry.items;
+            }
             Ending::GaveUp => self.counts.gave_up += entry.items,
             Ending::Dropped => self.counts.dropped += entry.items,
         }
@@ -315,6 +549,7 @@ impl Ledger {
     /// more. The batches at work end one by one.
     pub fn close(&mut self) {
         self.is_closed = true;
+        self.is_due = false;
         self.counts.dropped += self.counts.filling;
         self.counts.filling = 0;
     }
@@ -326,8 +561,8 @@ impl Entry {
         self.items
     }
 
-    /// A side effect about all items that are left begins. The others have to be
-    /// [`Ledger::done`] before.
+    /// A side effect about all items that are left begins. The others have to
+    /// [`Ledger::leave`] before.
     pub fn act(&mut self) {
         self.acts = true;
     }

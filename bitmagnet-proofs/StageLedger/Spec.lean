@@ -16,7 +16,11 @@ inductive Item where
   /-- In the batch that fills up. -/
   | filling
   | atWork (batch : Nat)
-  | worked | gaveUp | dropped | unsure | failed
+  /-- Something went to the next stage for it. -/
+  | wentOn
+  /-- It left without that, for this reason. -/
+  | left (reason : Nat)
+  | gaveUp | dropped | unsure | failed
 deriving DecidableEq, Repr
 
 /-- Where a result is, or how it left. -/
@@ -29,13 +33,27 @@ def Item.isAtWork : Item → Bool
   | .atWork _ => true
   | _ => false
 
+/-- Worked on until the end. -/
+def Item.isWorked : Item → Bool
+  | .wentOn | .left _ => true
+  | _ => false
+
+/-- How many reasons there are. The first is 0. -/
+def reasons : Nat := 8
+
+/-- It left for a reason that does not exist. -/
+def Item.isUnexplained : Item → Bool
+  | .left reason => reasons ≤ reason
+  | _ => false
+
 def Found.isWaiting : Found → Bool
   | .waiting _ => true
   | _ => false
 
 /-- How the work on a batch ends. -/
 inductive Ending where
-  | worked | gaveUp | dropped | panicked
+  | left (reason : Nat)
+  | wentOn | gaveUp | dropped | panicked
 deriving DecidableEq, Repr
 
 /-- The first `n` of those with the fate `a` get the fate `b`. The others stay as they are. -/
@@ -73,6 +91,14 @@ structure Stage where
   batches : List (Nat × Batch) := []
   /-- How many batches have gone to work so far. -/
   started : Nat := 0
+  /-- The tasks that have begun and that the loop has not joined yet. Each has one batch. -/
+  tasks : Nat := 0
+  /-- The queue is closed and empty. -/
+  nobodySends : Bool := false
+  /-- The batch that fills up has waited long enough. -/
+  isDue : Bool := false
+  isTimeUp : Bool := false
+  hasPanicked : Bool := false
   isClosed : Bool := false
   /-- How many items were still in the queue when the stage ended. -/
   queueDropped : Nat := 0
@@ -85,13 +111,19 @@ inductive Step where
   | start
   | find (batch : Nat)
   | handOn (batch : Nat) (isTaken : Bool)
-  | done (batch : Nat) (items : Nat)
+  | leave (batch : Nat) (items : Nat) (reason : Nat)
+  | pass (batch : Nat)
   | act (batch : Nat)
   | hasActed (batch : Nat)
   | holdBack (batch : Nat)
   | goOn (batch : Nat)
   | onlyHandsOn (batch : Nat)
   | finish (batch : Nat) (how : Ending)
+  /-- The loop has joined the task of a batch that has ended. -/
+  | taskEnded (hasPanicked : Bool)
+  | nobodySends
+  | isDue
+  | timeIsUp
   | close
 deriving DecidableEq, Repr
 
@@ -109,23 +141,42 @@ def put (b : Nat) (x : Batch) : Stage :=
 def fate (acts : Bool) : Ending → Item
   | .panicked => .failed
   | how => if acts then .unsure else match how with
-    | .worked => .worked
+    | .left reason => .left reason
+    | .wentOn => .wentOn
     | .gaveUp => .gaveUp
     | _ => .dropped
 
-/-- What a step answers, and the stage after it. A stage works on at most `limit` batches at once. A step
+/-- Whether the batch that fills up can go to work. It has to have an item, and to wait for no more: it has
+`full` of them, it has waited long enough, or nobody sends any more. -/
+def IsReady (full : Nat) : Prop :=
+  0 < s.items.count .filling ∧ (full ≤ s.items.count .filling ∨ s.isDue = true ∨ s.nobodySends = true)
+
+/-- Nothing has told the stage to end before it is through. -/
+def GoesOn : Prop := s.isClosed = false ∧ s.isTimeUp = false ∧ s.hasPanicked = false
+
+/-- Whether the batch that fills up goes to work now. -/
+def Starts (limit full : Nat) : Prop := s.GoesOn ∧ s.batches.length < limit ∧ s.IsReady full
+
+instance (full : Nat) : Decidable (s.IsReady full) := inferInstanceAs (Decidable (_ ∧ _))
+instance : Decidable s.GoesOn := inferInstanceAs (Decidable (_ ∧ _))
+instance (limit full : Nat) : Decidable (s.Starts limit full) := inferInstanceAs (Decidable (_ ∧ _))
+
+/-- What a step answers, and the stage after it. A stage works on at most `limit` batches at once, and
+`full` items are a full batch. A step
 that is not possible answers `false` and changes nothing. That is all that can happen to a batch that has
 ended, or never was. -/
-def step (limit : Nat) : Step → Bool × Stage
+def step (limit full : Nat) : Step → Bool × Stage
   | .take =>
     if s.isClosed then (false, { s with queueDropped := s.queueDropped + 1 })
     else (true, { s with items := s.items ++ [.filling] })
   | .start =>
-    if s.isClosed ∨ limit ≤ s.batches.length then (false, s)
-    else (true, { s with
+    if s.Starts limit full then (true, { s with
       items := moveAll .filling (.atWork s.started) s.items
       batches := (s.started, {}) :: s.batches
-      started := s.started + 1 })
+      started := s.started + 1
+      tasks := s.tasks + 1
+      isDue := false })
+    else (false, s)
   | .find b => match s.batch b with
     | none => (false, s)
     | some _ => (true, { s with results := s.results ++ [.waiting b] })
@@ -135,11 +186,16 @@ def step (limit : Nat) : Step → Bool × Stage
       if s.results.count (.waiting b) = 0 then (false, s)
       else (true, { s with
         results := move (.waiting b) (if isTaken then .handedOn else .refused) 1 s.results })
-  | .done b n => match s.batch b with
+  | .leave b n reason => match s.batch b with
     | none => (false, s)
     | some _ =>
-      if s.items.count (.atWork b) < n then (false, s)
-      else (true, { s with items := move (.atWork b) .worked n s.items })
+      if s.items.count (.atWork b) < n ∨ reasons ≤ reason then (false, s)
+      else (true, { s with items := move (.atWork b) (.left reason) n s.items })
+  | .pass b => match s.batch b with
+    | none => (false, s)
+    | some _ =>
+      if s.items.count (.atWork b) = 0 then (false, s)
+      else (true, { s with items := move (.atWork b) .wentOn 1 s.items })
   | .act b => match s.batch b with
     | none => (false, s)
     | some x => (true, s.put b { x with acts := true })
@@ -162,14 +218,21 @@ def step (limit : Nat) : Step → Bool × Stage
         results := moveAll (.waiting b) .dropped s.results
         batches := s.batches.filter fun x => x.1 ≠ b
         actsDropped := s.actsDropped + if x.acts ∧ how ≠ .panicked then 1 else 0 })
-  | .close => (true, { s with items := moveAll .filling .dropped s.items, isClosed := true })
+  | .taskEnded hasPanicked =>
+    -- Each task that is left still has its batch at work.
+    if s.tasks ≤ s.batches.length then (false, s)
+    else (true, { s with tasks := s.tasks - 1, hasPanicked := s.hasPanicked || hasPanicked })
+  | .nobodySends => (true, { s with nobodySends := true })
+  | .isDue => (true, { s with isDue := s.isDue || decide (0 < s.items.count .filling) })
+  | .timeIsUp => (true, { s with isTimeUp := true })
+  | .close => (true, { s with items := moveAll .filling .dropped s.items, isDue := false, isClosed := true })
 
 /-- One step after the other, with what each is answered. -/
-def run (limit : Nat) (s : Stage) : List Step → List Bool × Stage
+def run (limit full : Nat) (s : Stage) : List Step → List Bool × Stage
   | [] => ([], s)
   | x :: rest =>
-    let (answer, s) := s.step limit x
-    let (answers, s) := run limit s rest
+    let (answer, s) := s.step limit full x
+    let (answers, s) := run limit full s rest
     (answer :: answers, s)
 
 /-- How many items and results have each fate, and how many batches do what. These are the numbers that the
@@ -184,6 +247,10 @@ structure Numbers where
   filling : Nat
   atWork : Nat
   worked : Nat
+  wentOn : Nat
+  /-- How many left for each reason that exists. -/
+  left : Nat → Nat
+  unexplained : Nat
   gaveUp : Nat
   dropped : Nat
   unsure : Nat
@@ -195,7 +262,6 @@ structure Numbers where
   refused : Nat
   resultsDropped : Nat
   actsDropped : Nat
-deriving DecidableEq, Repr
 
 def numbers : Numbers where
   working := s.batches.countP fun x => x.2.place = .works
@@ -205,7 +271,10 @@ def numbers : Numbers where
   taken := s.items.length
   filling := s.items.count .filling
   atWork := s.items.countP Item.isAtWork
-  worked := s.items.count .worked
+  worked := s.items.countP Item.isWorked
+  wentOn := s.items.count .wentOn
+  left := fun reason => if reason < reasons then s.items.count (.left reason) else 0
+  unexplained := s.items.countP Item.isUnexplained
   gaveUp := s.items.count .gaveUp
   dropped := s.items.count .dropped
   unsure := s.items.count .unsure

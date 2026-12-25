@@ -7,6 +7,10 @@ authors.workspace = true
 repository.workspace = true
 description = "How a long-running program starts, runs and ends: signals, servers and one clock for its stop."
 
+[features]
+# A stop that no program has begun. Only tests turn it on, see `Stop::for_a_test`.
+test-support = []
+
 [dependencies]
 bitmagnet-common = { path = "../bitmagnet-common" }
 anyhow.workspace = true

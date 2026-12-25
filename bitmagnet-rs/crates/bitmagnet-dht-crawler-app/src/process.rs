@@ -35,11 +35,7 @@ pub async fn crawl(projection: DhtCrawlerAppProjection, start: &mut Start) -> an
 
     Ok(Work::new(
         writer_http_router(observability.clone(), pool),
-        |stop| {
-            supervisor.run(stop.asked(), move || {
-                stop.begin("a part of the crawler has ended")
-            })
-        },
+        |stop| supervisor.run(stop),
         move |exit| {
             let unsaved = observability.snapshot().downstream.unsaved();
             if !unsaved.is_nothing() {

@@ -6,7 +6,6 @@
 //! keyed fixtures on success. Point this suite only at a disposable fully migrated
 //! database and invoke it explicitly with `--ignored --test-threads=1`.
 
-use std::future::ready;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -21,6 +20,7 @@ use bitmagnet_dht_crawler::{
     DhtTorrentSourceLinkWrite, DhtTorrentTransactionPlan, DhtTorrentWrite, PgDhtTorrentBatchWriter,
 };
 use bitmagnet_model::{FilesStatus, InfoHash, TorrentFileSummary};
+use bitmagnet_program::Stop;
 use bitmagnet_queue::{
     process_torrent_job, ProcessTorrentParams, ProtocolId, QueueJob, QueueJobOptions,
     PROCESS_TORRENT,
@@ -226,8 +226,9 @@ async fn writer_graph_admits_the_newest_schema_and_drains_without_writes() {
     let local_addr = supervisor.local_addr();
     drop(handles);
 
-    let time_is_up = || tokio::time::sleep(Duration::from_secs(10));
-    let exit = supervisor.run(ready(()), time_is_up).await;
+    let stop = Stop::for_a_test(Duration::from_secs(10));
+    let _ = stop.begin("the test");
+    let exit = supervisor.run(stop).await;
     let DhtCrawlerPipelineExit::ShutdownBeforeStart { runtime } = exit else {
         panic!("ready shutdown must win before any writer worker starts: {exit:?}");
     };

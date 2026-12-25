@@ -1,11 +1,11 @@
 use std::collections::HashSet;
 use std::error::Error;
-use std::future::Future;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use bitmagnet_dht::queue::{self, QueueInput};
 use bitmagnet_dht::{
     DhtGetPeersInput, DhtInfoHashTriageReceiver, DhtInfoHashTriageRequest, DhtScrapeInput, Id20,
 };
@@ -14,9 +14,10 @@ use bitmagnet_stage_ledger::HandedOn;
 use bitmagnet_triage::{Becomes, Files, Hash, Lacks, Row, Rules};
 
 use crate::stage::{
-    self, as_usize, handed_on, reasons, Batch, Batches, Books, Counter, DhtCrawlerStagePlaces,
-    Ended, Held, Rest, Stage,
+    self, as_usize, reasons, Batch, Batches, Books, Counter, DhtCrawlerStagePlaces, Ended, Handed,
+    Held, Rest, Stage,
 };
+use crate::time_left::TimeLeft;
 
 /// Go production's maximum number of requests in one triage batch.
 pub(crate) const DHT_INFO_HASH_TRIAGE_BATCH_LIMIT: usize = 1_000;
@@ -283,8 +284,8 @@ pub struct DhtInfoHashTriageWorker {
 
 /// What it does with a batch.
 struct Triage {
-    get_peers: DhtGetPeersInput,
-    scrape: DhtScrapeInput,
+    get_peers: QueueInput<queue::GetPeers, DhtInfoHashTriageRequest, queue::Triage>,
+    scrape: QueueInput<queue::Scrape, DhtInfoHashTriageRequest, queue::Triage>,
     filter: Arc<dyn DhtInfoHashBlockFilter>,
     lookup: Arc<dyn DhtTorrentTriageLookup>,
     clock: Arc<dyn DhtInfoHashTriageClock>,
@@ -334,12 +335,13 @@ impl DhtInfoHashTriageWorker {
         config: DhtInfoHashTriageConfig,
     ) -> (Self, DhtInfoHashTriageStatsHandle) {
         let stats = DhtInfoHashTriageStatsHandle::default();
+        stats.items.begin(NonZeroUsize::MIN, config.batch_limit);
         (
             Self {
                 input,
                 triage: Triage {
-                    get_peers,
-                    scrape,
+                    get_peers: get_peers.sent_by(),
+                    scrape: scrape.sent_by(),
                     filter,
                     lookup,
                     clock,
@@ -353,22 +355,18 @@ impl DhtInfoHashTriageWorker {
         )
     }
 
-    /// Runs until nobody can send it a hash any more, or until `shutdown` resolves: then the
-    /// time is up, and it drops what it has.
-    pub async fn run<F>(self, shutdown: F) -> DhtInfoHashTriageWorkerExit
-    where
-        F: Future<Output = ()>,
-    {
+    /// Runs until nobody can send it a hash any more, or until its time is up: then it
+    /// drops what it has.
+    pub async fn run(self, time: impl Into<TimeLeft>) -> DhtInfoHashTriageWorkerExit {
         let Self {
             mut input,
             triage,
             items,
         } = self;
         let batches = Batches {
-            size: triage.config.batch_limit,
             within: triage.config.batch_interval,
         };
-        let ended = stage::run(triage, &mut input, batches, &items, shutdown).await;
+        let ended = stage::run(triage, &mut input, batches, &items, time).await;
         let counts = items.counts();
         match ended {
             Ended::Done => DhtInfoHashTriageWorkerExit::InputClosed,
@@ -381,9 +379,12 @@ impl DhtInfoHashTriageWorker {
 
     /// `before_send` sees each hash that has a route, with its number.
     #[cfg(test)]
-    async fn run_with<F, O>(mut self, shutdown: F, before_send: O) -> DhtInfoHashTriageWorkerExit
+    async fn run_with<O>(
+        mut self,
+        time: impl Into<TimeLeft>,
+        before_send: O,
+    ) -> DhtInfoHashTriageWorkerExit
     where
-        F: Future<Output = ()>,
         O: Fn(usize, Route, &DhtInfoHashTriageRequest) + Send + Sync + 'static,
     {
         let sent = Counter::default();
@@ -391,11 +392,12 @@ impl DhtInfoHashTriageWorker {
             sent.one();
             before_send(sent.as_usize(), route, request);
         }));
-        self.run(shutdown).await
+        self.run(time).await
     }
 }
 
 impl Stage for Triage {
+    type At = queue::Triage;
     type Input = Batch<DhtInfoHashTriageRequest>;
     type Found = (Route, DhtInfoHashTriageRequest);
     type Reason = Why;
@@ -463,18 +465,18 @@ impl Stage for Triage {
     }
 
     /// The one place where a hash takes its route, and is counted.
-    async fn hand_on(&self, (route, request): Self::Found) -> HandedOn {
+    async fn hand_on(&self, (route, request): Self::Found) -> Handed<Self::At> {
         if let Some(before) = &self.before_hand_on {
             before(route, &request);
         }
-        let how = match route {
-            Route::New => handed_on(self.get_peers.send(request).await),
-            Route::Scraped => handed_on(self.scrape.send(request).await),
+        let handed = match route {
+            Route::New => Handed::to(&self.get_peers, request).await,
+            Route::Scraped => Handed::to(&self.scrape, request).await,
         };
-        if how == HandedOn::Taken {
+        if handed.how() == HandedOn::Taken {
             self.counts.of(route).one();
         }
-        how
+        handed
     }
 }
 

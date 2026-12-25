@@ -6,14 +6,13 @@
 //! the writer answers that of [`crate::batch_write`].
 
 use std::error::Error;
-use std::future::Future;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use bitmagnet_dht::queue::{self, QueueInput};
 use bitmagnet_dht::{DhtInfoHashTriageRequest, DhtScrapeInput, Id20};
-use bitmagnet_stage_ledger::HandedOn;
 
 use crate::batch_write::{Answer, DhtBatchWriteError, Writes};
 use crate::chunks::chunks;
@@ -21,12 +20,13 @@ use crate::persist_torrent::{
     DhtResolvedExistingV2, DhtTorrentPersistPlan, DhtTorrentPlanConfig, DhtTorrentPlanDiagnostic,
     DhtTorrentPlanner, DhtTorrentTransactionPlan,
 };
-use crate::persist_torrent_route::{DhtPersistTorrentReceiver, DhtPersistTorrentRequest};
+use crate::routes::{DhtPersistTorrentReceiver, DhtPersistTorrentRequest};
 use crate::save_filter::DhtSaveFilter;
 use crate::stage::{
-    self, as_usize, handed_on, reasons, Batch, Batches, Books, Counter, DhtCrawlerStagePlaces,
-    Ended, Held, Rest, Stage,
+    self, as_usize, reasons, Batch, Batches, Books, Counter, DhtCrawlerStagePlaces, Ended, Handed,
+    Held, Rest, Stage,
 };
+use crate::time_left::TimeLeft;
 
 /// Maximum raw requests in one production torrent-persistence batch.
 pub(crate) const DHT_PERSIST_TORRENT_BATCH_LIMIT: usize = 1_000;
@@ -292,8 +292,9 @@ impl DhtPersistTorrentWorker {
         config: DhtPersistTorrentWorkerConfig,
     ) -> (Self, DhtPersistTorrentWorkerStatsHandle) {
         let stats = DhtPersistTorrentWorkerStatsHandle::default();
+        stats.items.begin(NonZeroUsize::MIN, config.batch_limit);
         let stage = SaveTorrentStage {
-            scrape,
+            scrape: scrape.sent_by(),
             blocked,
             lookup,
             lookup_chunk_limit: config.lookup_chunk_limit,
@@ -313,17 +314,13 @@ impl DhtPersistTorrentWorker {
         )
     }
 
-    /// Saves torrents until nobody can send any more, or until `time_is_up`.
-    pub async fn run<F>(mut self, time_is_up: F) -> DhtPersistTorrentWorkerExit
-    where
-        F: Future<Output = ()>,
-    {
+    /// Saves torrents until nobody can send any more, or until its time is up.
+    pub async fn run(mut self, time: impl Into<TimeLeft>) -> DhtPersistTorrentWorkerExit {
         let batches = Batches {
-            size: self.config.batch_limit,
             within: self.config.batch_interval,
         };
         let books = &self.stats.items;
-        let ended = stage::run(self.stage, &mut self.input, batches, books, time_is_up).await;
+        let ended = stage::run(self.stage, &mut self.input, batches, books, time).await;
         let items = books.counts();
         match ended {
             Ended::Done => DhtPersistTorrentWorkerExit::InputClosed,
@@ -338,7 +335,7 @@ impl DhtPersistTorrentWorker {
 }
 
 struct SaveTorrentStage {
-    scrape: DhtScrapeInput,
+    scrape: QueueInput<queue::Scrape, DhtInfoHashTriageRequest, queue::PersistTorrent>,
     blocked: DhtSaveFilter,
     lookup: Arc<dyn DhtTorrentV2Lookup>,
     lookup_chunk_limit: NonZeroUsize,
@@ -349,6 +346,7 @@ struct SaveTorrentStage {
 }
 
 impl Stage for SaveTorrentStage {
+    type At = queue::PersistTorrent;
     type Input = Batch<DhtPersistTorrentRequest>;
     type Found = DhtInfoHashTriageRequest;
     type Reason = Why;
@@ -374,8 +372,8 @@ impl Stage for SaveTorrentStage {
         rest
     }
 
-    async fn hand_on(&self, found: Self::Found) -> HandedOn {
-        handed_on(self.scrape.send(found).await)
+    async fn hand_on(&self, found: Self::Found) -> Handed<Self::At> {
+        Handed::to(&self.scrape, found).await
     }
 }
 
@@ -452,7 +450,7 @@ mod tests {
     use tokio::sync::oneshot;
     use tokio::task::yield_now;
 
-    use crate::persist_torrent_route::dht_persist_torrent_channel;
+    use crate::routes::dht_persist_torrent_channel;
     use crate::save_filter::tests::blocked;
 
     use super::*;

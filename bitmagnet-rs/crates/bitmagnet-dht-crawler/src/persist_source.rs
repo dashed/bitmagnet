@@ -1,20 +1,20 @@
 //! Owned batching and persistence policy for BEP-33 scrape source observations.
 
-use std::future::Future;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bitmagnet_dht::Id20;
+use bitmagnet_dht::{queue, Id20};
 use bitmagnet_save_plan::Names;
-use bitmagnet_stage_ledger::HandedOn;
 
 use crate::batch_write::{Answer, DhtBatchWriteError, Writes};
-use crate::persist_source_route::{DhtPersistSourceReceiver, DhtPersistSourceRequest};
+use crate::routes::{DhtPersistSourceReceiver, DhtPersistSourceRequest};
 use crate::stage::{
-    self, as_usize, reasons, Batch, Batches, Books, DhtCrawlerStagePlaces, Ended, Held, Rest, Stage,
+    self, as_usize, reasons, Batch, Batches, Books, DhtCrawlerStagePlaces, Ended, Handed, Held,
+    Rest, Stage,
 };
+use crate::time_left::TimeLeft;
 
 /// Go production's maximum number of raw scrape observations in one batch.
 pub(crate) const DHT_PERSIST_SOURCE_BATCH_LIMIT: usize = 1_000;
@@ -252,6 +252,7 @@ impl DhtPersistSourceWorker {
         config: DhtPersistSourceWorkerConfig,
     ) -> (Self, DhtPersistSourceWorkerStatsHandle) {
         let stats = DhtPersistSourceWorkerStatsHandle::default();
+        stats.items.begin(NonZeroUsize::MIN, config.batch_limit);
         (
             Self {
                 input,
@@ -264,20 +265,16 @@ impl DhtPersistSourceWorker {
     }
 
     /// Run until input EOF or caller shutdown.
-    pub async fn run<F>(mut self, shutdown: F) -> DhtPersistSourceWorkerExit
-    where
-        F: Future<Output = ()>,
-    {
+    pub async fn run(mut self, time: impl Into<TimeLeft>) -> DhtPersistSourceWorkerExit {
         let stage = SaveSourceStage {
             writer: Arc::clone(&self.writer),
             writes: Arc::clone(&self.stats.writes),
         };
         let batches = Batches {
-            size: self.config.batch_limit,
             within: self.config.batch_interval,
         };
         let books = &self.stats.items;
-        let ended = stage::run(stage, &mut self.input, batches, books, shutdown).await;
+        let ended = stage::run(stage, &mut self.input, batches, books, time).await;
         let items = books.counts();
         match ended {
             Ended::Done => DhtPersistSourceWorkerExit::InputClosed,
@@ -296,6 +293,7 @@ struct SaveSourceStage {
 }
 
 impl Stage for SaveSourceStage {
+    type At = queue::PersistSource;
     type Input = Batch<DhtPersistSourceRequest>;
     /// It is the last stage.
     type Found = std::convert::Infallible;
@@ -321,7 +319,7 @@ impl Stage for SaveSourceStage {
         rest
     }
 
-    async fn hand_on(&self, found: Self::Found) -> HandedOn {
+    async fn hand_on(&self, found: Self::Found) -> Handed<Self::At> {
         match found {}
     }
 }

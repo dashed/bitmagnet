@@ -387,15 +387,17 @@ room for one more than its capacity. CI doesn't run these two.
 
 `Spec.lean` has each item that a stage took and each result that it found there by itself, with one fate at a
 time: in the batch that fills up, at work in a certain batch, worked, given up, dropped, and so on. The code has
-only numbers. `every_history` ties them together: after `Ledger::with_limit` with any limit and any calls, no
-call has panicked or overflowed, each has answered like the specification, and each of the 20 numbers is how many
-items, results or places have that fate. The other theorems are about books that are those of such a stage (`Shows`):
+only numbers. `every_history` ties them together: after `Ledger::with_limit` with any limit, any size of a batch and
+any calls, no call has panicked or overflowed, each has answered like the specification, and each of the 30 numbers is
+how many items, results or places have that fate, or how many items left for which reason. The other theorems are
+about books that are those of such a stage (`Shows`):
 
 | Promise                                                          | Theorems                                                                 |
 | ---------------------------------------------------------------- | ------------------------------------------------------------------------ |
 | 1. No item and no result is lost or counted twice.               | `no_item_is_lost`, `no_result_is_lost`                                   |
+| 1. What was worked on went on, or left for one reason.           | `each_item_has_one_reason`, `each_reason_is_true`                        |
 | 2. Each place does one thing at a time, so the limit holds.      | `each_place_does_one_thing`, `no_work_is_lost`                           |
-| 2. A batch starts if there is room.                              | `starts_while_there_is_room`, `has_room_is_true`                         |
+| 2. A batch starts if it is ready and there is room.              | `starts_while_there_is_room`, `next_is_true`                             |
 | 2. A batch can say how many of its items are not done yet.       | `items_is_what_is_left`                                                  |
 | 3. After the end nothing starts, and in the end nothing is left. | `nothing_starts_after_the_end`, `nothing_is_left`, `every_place_is_free` |
 
@@ -410,7 +412,8 @@ driver of `stage_ledger.spock` goes through `new`, with the limits 1 and 2. `cra
 - An entry goes back to the ledger that made it, and is not copied. Rust sees to the second: an `Entry` can't be
   cloned or made elsewhere, and `end` takes it. In the crawler nobody outside `stage/books.rs` can
   reach either of them, and there `Held` keeps the two together.
-- The crawler's loop, which calls all this, is not translated. `crawler_stages.spock` drives it.
+- `next` says what the crawler's loop does next, and that is proven. The loop around it, which does that and waits, is
+  not translated. `crawler_stages.spock` drives it.
 
 The planted bugs are those of [`stage-ledger.toml`](../docs/dev/rust-rewrite/spec/planted/stage-ledger.toml), see
 [above](#planted-bugs). Its drivers don't notice two of them yet, which the proofs refuse: the items of a dropped batch

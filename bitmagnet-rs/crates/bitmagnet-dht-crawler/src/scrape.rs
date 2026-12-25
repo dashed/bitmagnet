@@ -6,22 +6,23 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::{future::ready, net::SocketAddr};
 
+use bitmagnet_dht::queue::{self, QueueInput, WayBack};
 use bitmagnet_dht::{
     DhtDiscoverySender, DhtInfoHashTriageRequest, DhtRuntimeClient, DhtScrapeReceiver,
     GetPeersScrapeResult, Id20, KTable,
 };
 #[cfg(test)]
 use bitmagnet_dht::{KTableCommand, RoutingNode};
-use bitmagnet_stage_ledger::HandedOn;
 
 use crate::node_query::{
     Asked, BoxFuture, NodeAnswer, NodeQuery, NodeQueryCounts, Probes, Question,
 };
 use crate::search::Search;
 use crate::stage::{
-    self, as_usize, handed_on, reasons, Books, Counter, DhtCrawlerStagePlaces, Ended, Held, Rest,
+    self, as_usize, reasons, Books, Counter, DhtCrawlerStagePlaces, Ended, Handed, Held, Rest,
     Singles, Stage,
 };
+use crate::time_left::TimeLeft;
 use crate::{DhtPersistSourceInput, DhtPersistSourceRequest};
 
 const DEFAULT_MAX_INFLIGHT: NonZeroUsize = NonZeroUsize::new(200).unwrap();
@@ -256,10 +257,7 @@ impl DhtScrapeWorker {
     /// transaction registration, but cannot retract a UDP datagram that may
     /// already have been sent. Downstream receiver closure is counted by the
     /// child and does not stop later input work.
-    pub async fn run<F>(mut self, shutdown: F) -> DhtScrapeWorkerExit
-    where
-        F: Future<Output = ()>,
-    {
+    pub async fn run(mut self, time: impl Into<TimeLeft>) -> DhtScrapeWorkerExit {
         let client = self.client.clone();
         let question: Question<GetPeersScrapeResult> = Box::new(move |node, info_hash| {
             let client = client.clone();
@@ -270,9 +268,7 @@ impl DhtScrapeWorker {
                 Ok(answer)
             })
         });
-        self.core
-            .run(shutdown, question, Probes::default(), None)
-            .await
+        self.core.run(time, question, Probes::default(), None).await
     }
 }
 
@@ -297,7 +293,7 @@ impl DhtScrapeWorkerCore {
         max_inflight: NonZeroUsize,
         stats: DhtScrapeWorkerStatsHandle,
     ) -> Self {
-        stats.items.begin(max_inflight);
+        stats.items.begin(max_inflight, NonZeroUsize::MIN);
         Self {
             input,
             table,
@@ -316,9 +312,9 @@ impl DhtScrapeWorkerCore {
 
     /// The stage with a question of the test's own, and points to hold it up.
     #[cfg(test)]
-    pub(super) async fn run_with<F, Q, QF, E, FD, BR, BRF, BM, BMF, OC>(
+    pub(super) async fn run_with<Q, QF, E, FD, BR, BRF, BM, BMF, OC>(
         &mut self,
-        shutdown: F,
+        time: impl Into<TimeLeft>,
         query: Q,
         fanout_deadline: FD,
         before_recursive_reserve: BR,
@@ -326,7 +322,6 @@ impl DhtScrapeWorkerCore {
         observe_command: OC,
     ) -> DhtScrapeWorkerExit
     where
-        F: Future<Output = ()>,
         Q: Fn(SocketAddr, Id20) -> QF + Clone + Send + Sync + 'static,
         QF: Future<Output = Result<GetPeersScrapeResult, E>> + Send + 'static,
         E: Send + 'static,
@@ -351,13 +346,12 @@ impl DhtScrapeWorkerCore {
         };
         let before_hand_on: BeforeHandOn =
             Box::new(move |request| Box::pin(before_persist_source_send(request)));
-        self.run(shutdown, question, probes, Some(before_hand_on))
-            .await
+        self.run(time, question, probes, Some(before_hand_on)).await
     }
 
     async fn run(
         &mut self,
-        time_is_up: impl Future<Output = ()>,
+        time: impl Into<TimeLeft>,
         question: Question<GetPeersScrapeResult>,
         probes: Probes,
         before_hand_on: Option<BeforeHandOn>,
@@ -367,22 +361,15 @@ impl DhtScrapeWorkerCore {
                 question,
                 search: self.search.clone(),
                 table: self.table.clone(),
-                way_back: self.discovery.clone(),
+                way_back: WayBack::new(self.discovery.clone()),
                 counts: Arc::clone(&self.stats.nodes),
                 probes,
             },
-            persist_source: self.persist_source.clone(),
+            persist_source: self.persist_source.clone().sent_by(),
             before_hand_on,
             peer_values_ignored: Arc::clone(&self.stats.peer_values_ignored),
         };
-        let ended = stage::run(
-            stage,
-            &mut self.input,
-            Singles,
-            &self.stats.items,
-            time_is_up,
-        )
-        .await;
+        let ended = stage::run(stage, &mut self.input, Singles, &self.stats.items, time).await;
         let counts = self.stats.items.counts();
         let nodes = &self.stats.nodes;
         match ended {
@@ -398,13 +385,14 @@ impl DhtScrapeWorkerCore {
 }
 
 struct ScrapeStage {
-    node: NodeQuery<GetPeersScrapeResult>,
-    persist_source: DhtPersistSourceInput,
+    node: NodeQuery<queue::Scrape, GetPeersScrapeResult>,
+    persist_source: QueueInput<queue::PersistSource, DhtPersistSourceRequest, queue::Scrape>,
     before_hand_on: Option<BeforeHandOn>,
     peer_values_ignored: Arc<Counter>,
 }
 
 impl Stage for ScrapeStage {
+    type At = queue::Scrape;
     type Input = DhtInfoHashTriageRequest;
     type Found = DhtPersistSourceRequest;
     type Reason = Why;
@@ -427,11 +415,11 @@ impl Stage for ScrapeStage {
         Rest::GoOn(found)
     }
 
-    async fn hand_on(&self, request: Self::Found) -> HandedOn {
+    async fn hand_on(&self, request: Self::Found) -> Handed<Self::At> {
         if let Some(before) = &self.before_hand_on {
             before(request.clone()).await;
         }
-        handed_on(self.persist_source.send(request).await)
+        Handed::to(&self.persist_source, request).await
     }
 }
 
