@@ -1254,7 +1254,9 @@ generated crawler_histories::drops-the-crawler               failed 23 tests, se
     because the model refuses "cut", Fields({"over"})
 generated crawler_histories::only-a-signal-starts-the-clock  failed 0 tests, seed 20261224
     because the model refuses "stop", Fields({"clock_runs"})
-generated metadata_exchange                                  passed 1000 tests
+generated metadata_exchange                                  passed 1000 tests, seed 20261225
+    reached Extensions; Got; ItsLength; ItsNumber; ItsSize; NoSuchPiece; OtherSize; Protocol
+    reached Rejected; TimeIsUp; Torrent; Twice; Waits; WrongHash; given up
 
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::every_history_of_the_crawler_is_one_of_the_model  ok
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::histories_find_each_broken_crawler                ok
@@ -1782,7 +1784,7 @@ harness bitmagnet_queue::settlement::proofs::the_answer_of_the_handler_settles_t
 
 tool spock  0.18.0
 
-driver webui_question::real_client                                  works  ok in 100 runs, 9 of 9 actions
+driver webui_question::real_client                                  works  ok in 100 runs, 13 of 13 actions
 driver webui_question::bug_never_cancels_a_request                  works  diverges
 driver webui_question::before_an_old_answer_counts_after_a_change   works  diverges
 driver webui_question::before_only_a_yes_asks_again_for_real        works  diverges
