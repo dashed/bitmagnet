@@ -37,6 +37,7 @@ VERIFIED = "bitmagnet-metainfo", "src/verified.rs", "verified::proofs"
 BACKOFF = "bitmagnet-queue", "src/backoff.rs", "backoff::proofs"
 ERRORS = "bitmagnet-queue", "src/cleanup.rs", "cleanup::proofs"
 SWEEP = "bitmagnet-queue", "src/cleanup/sweep.rs", "cleanup::sweep::proofs"
+SETTLEMENT = "bitmagnet-queue", "src/settlement.rs", "settlement::proofs"
 TIMES = "bitmagnet-program", "src/stop.rs", "stop::proofs"
 REQUESTS = "bitmagnet-program", "src/lib.rs", "stop::proofs"
 
@@ -604,6 +605,36 @@ CONTROLS = {
         ("a batch may take the whole grace",
          "a_batch_is_over_before_the_grace_is_if_that_is_two_seconds_or_more", "limit <= grace - limit",
          ("(stop_grace / 2)", "(stop_grace)")),
+    ],
+    SETTLEMENT: [
+        ("a late job runs if it has been tried before", "a_job_runs_unless_it_is_late_or_miscounted", "!seen.expired",
+         ("        if self.expired {\n", "        if self.expired && self.status == Waiting::Pending {\n")),
+        ("no job runs", "a_job_runs_unless_it_is_late_or_miscounted", "seen.expired || is_miscounted(seen)",
+         ("        if self.expired {\n", "        if self.expired || self.retries >= 0 {\n")),
+        ("a job that is late is counted as tried", "a_job_runs_unless_it_is_late_or_miscounted",
+         "settlement == Settlement::Failed",
+         ("                retries: self.retries,\n", "                retries: self.retries.saturating_add(1),\n")),
+        ("the first run counts as a retry", "a_job_runs_unless_it_is_late_or_miscounted",
+         "i64::from(attempt.retries()) == seen.retries + retried",
+         ("Waiting::Pending => self.retries,", "Waiting::Pending => self.retries.saturating_add(1),")),
+        ("a retry is not counted", "every_retry_leaves_one_run_less", "runs_left(next) == runs_left(seen) - 1",
+         ("Waiting::Retry => self.retries.saturating_add(1),", "Waiting::Retry => self.retries,")),
+        ("a count of -1 becomes a zero", "a_job_runs_unless_it_is_late_or_miscounted", "!is_miscounted(seen)",
+         ("match (count(self.retries), count(retries),", "match (Some(0_u32), count(retries),")),
+        ("a count can be one more than the column holds", "a_job_runs_unless_it_is_late_or_miscounted",
+         "!is_miscounted(seen)", ("LARGEST_COUNT: i64 = i32::MAX as i64;", "LARGEST_COUNT: i64 = i32::MAX as i64 + 1;")),
+        ("a job gets one try too many", "the_answer_of_the_handler_settles_the_job", "settlement == expected",
+         ("Said::Again if self.retries < self.max_retries", "Said::Again if self.retries <= self.max_retries")),
+        ("a job that can never succeed is tried again", "the_answer_of_the_handler_settles_the_job",
+         "settlement == expected",
+         ("Said::Again if self.retries < self.max_retries",
+          "Said::Again | Said::Never if self.retries < self.max_retries")),
+        ("a job that is given back has used up a try", "the_answer_of_the_handler_settles_the_job",
+         "settlement == expected",
+         ("Said::Leave => Settlement::Unchanged,",
+          "Said::Leave => Settlement::Retry { retries, wait_seconds: 0 },")),
+        ("a job waits as after one try less", "the_answer_of_the_handler_settles_the_job", "settlement == expected",
+         ("jitter.wait_seconds(self.retries)", "jitter.wait_seconds(self.retries.saturating_sub(1))")),
     ],
 }
 
