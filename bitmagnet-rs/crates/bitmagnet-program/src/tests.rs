@@ -446,7 +446,9 @@ fn a_client_that_is_cut_does_not_hide_a_part_that_is_still_there() {
     let listener = an_address();
     let _client = asks_for(listener.local_addr().unwrap(), "/never");
     let (release, released) = mpsc::channel();
-    let report = run_on(listener, LONG, WITHIN_1, async move |start| {
+    // Three quarters of it are for a request, and each needs a second to send its answer.
+    let stop = StopLimit::Whole(Duration::from_secs(2));
+    let report = run_on(listener, LONG, stop, async move |start| {
         start.close_at_the_end("what it uses", async {});
         let (asks, mut asked) = tokio::sync::mpsc::channel(1);
         let never = get(move || async move {
