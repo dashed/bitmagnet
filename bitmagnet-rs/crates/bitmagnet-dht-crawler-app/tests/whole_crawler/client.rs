@@ -47,11 +47,16 @@ pub(crate) async fn ask(
 }
 
 pub(crate) fn addresses(compact: &[u8]) -> Vec<SocketAddrV4> {
-    let address = |bytes: &[u8]| {
-        let ip = Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]);
-        SocketAddrV4::new(ip, u16::from_be_bytes([bytes[4], bytes[5]]))
+    let (addresses, []) = compact.as_chunks() else {
+        panic!("a part of an address: {compact:?}");
     };
-    compact.chunks_exact(6).map(address).collect()
+    let address = |[a, b, c, d, high, low]: &[u8; 6]| {
+        SocketAddrV4::new(
+            Ipv4Addr::new(*a, *b, *c, *d),
+            u16::from_be_bytes([*high, *low]),
+        )
+    };
+    addresses.iter().map(address).collect()
 }
 
 /// The metadata that a peer sends, whether it's right or not.

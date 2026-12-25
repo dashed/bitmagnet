@@ -94,10 +94,9 @@ fn a_node_tells_what_it_knows() {
                 .unwrap();
             let answer = answer.get("r").unwrap();
             let bytes = |key| answer.get(key).unwrap().as_bytes().unwrap();
-            let nodes = bytes("nodes").chunks_exact(26);
-            to_ask.extend(nodes.flat_map(|node| client::addresses(&node[20..])));
-            for hash in bytes("samples").chunks_exact(20) {
-                let hash: [u8; 20] = hash.try_into().unwrap();
+            let (nodes, _) = bytes("nodes").as_chunks::<26>();
+            to_ask.extend(nodes.iter().flat_map(|node| client::addresses(&node[20..])));
+            for &hash in bytes("samples").as_chunks::<20>().0 {
                 let about = [
                     ("info_hash", Value::bytes(hash)),
                     ("scrape", Value::Number(1)),
