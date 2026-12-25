@@ -336,32 +336,41 @@ impl DhtCrawlerObserveOnlySupervisor {
 
     /// Run until a signal or component exit, then join in no-write order.
     ///
+    /// `stopping` is called once, before anything is told to stop, whatever the
+    /// reason is. If a part has ended by itself, nobody else knows that yet.
+    ///
     /// Maintenance stops first while the UDP runtime remains available. The
     /// original triage input is then dropped so the observer drains to EOF,
     /// and only then is the runtime stopped and joined. Cancelling this future
     /// makes no clean-drain claim; owned component drops request abort instead.
-    pub async fn run<F>(self, shutdown: F) -> DhtCrawlerObserveOnlyExit
+    pub async fn run<F>(
+        self,
+        shutdown: F,
+        stopping: impl FnOnce() + Send,
+    ) -> DhtCrawlerObserveOnlyExit
     where
         F: Future<Output = ()>,
     {
-        self.run_inner(shutdown, None).await
+        self.run_inner(shutdown, stopping, None).await
     }
 
     #[cfg(test)]
     async fn run_with_maintenance_panic<F>(
         self,
         shutdown: F,
+        stopping: impl FnOnce() + Send,
         panic_signal: oneshot::Receiver<()>,
     ) -> DhtCrawlerObserveOnlyExit
     where
         F: Future<Output = ()>,
     {
-        self.run_inner(shutdown, Some(panic_signal)).await
+        self.run_inner(shutdown, stopping, Some(panic_signal)).await
     }
 
     async fn run_inner<F>(
         self,
         shutdown: F,
+        stopping: impl FnOnce() + Send,
         maintenance_panic: Option<oneshot::Receiver<()>>,
     ) -> DhtCrawlerObserveOnlyExit
     where
@@ -471,6 +480,7 @@ impl DhtCrawlerObserveOnlySupervisor {
             }
         };
 
+        stopping();
         lifecycle.publish_stopping();
         let _ = maintenance_stop.send(true);
         let maintenance = match maintenance_result {
@@ -648,7 +658,7 @@ mod tests {
         let addr = supervisor.local_addr();
         let mut exit = timeout(
             Duration::from_secs(5),
-            supervisor.run(std::future::ready(())),
+            supervisor.run(std::future::ready(()), || {}),
         )
         .await
         .expect("pre-ready cleanup remains bounded");
@@ -697,9 +707,10 @@ mod tests {
                     .await
                     .unwrap();
             let (shutdown, shutdown_rx) = oneshot::channel();
-            let run = tokio::spawn(supervisor.run(async move {
+            let shutdown_rx = async move {
                 let _ = shutdown_rx.await;
-            }));
+            };
+            let run = tokio::spawn(supervisor.run(shutdown_rx, || {}));
             if round % 2 == 0 {
                 wait_for_lifecycle(&observability, DhtCrawlerPipelineObservedLifecycle::Ready)
                     .await;
@@ -719,9 +730,10 @@ mod tests {
             .await
             .unwrap();
         let (shutdown, shutdown_rx) = oneshot::channel();
-        let run = tokio::spawn(supervisor.run(async move {
+        let stop = async move {
             let _ = shutdown_rx.await;
-        }));
+        };
+        let run = tokio::spawn(supervisor.run(stop, || {}));
         wait_for_lifecycle(&observability, DhtCrawlerPipelineObservedLifecycle::Ready).await;
         let ready = observability.snapshot();
         assert!(ready.runtime.health.active);
@@ -774,7 +786,7 @@ mod tests {
             .await
             .unwrap();
         let addr = supervisor.local_addr();
-        let run = tokio::spawn(supervisor.run(std::future::pending()));
+        let run = tokio::spawn(supervisor.run(std::future::pending(), || {}));
         wait_for_lifecycle(&observability, DhtCrawlerPipelineObservedLifecycle::Ready).await;
         run.abort();
         assert!(run.await.unwrap_err().is_cancelled());
@@ -807,8 +819,14 @@ mod tests {
             .unwrap();
         let addr = supervisor.local_addr();
         let (panic_signal, panic_rx) = oneshot::channel();
-        let run =
-            tokio::spawn(supervisor.run_with_maintenance_panic(std::future::pending(), panic_rx));
+        let (says, said) = oneshot::channel();
+        let seen = observability.clone();
+        let stopping = move || says.send(seen.snapshot().lifecycle).unwrap();
+        let run = tokio::spawn(supervisor.run_with_maintenance_panic(
+            std::future::pending(),
+            stopping,
+            panic_rx,
+        ));
         wait_for_lifecycle(&observability, DhtCrawlerPipelineObservedLifecycle::Ready).await;
         panic_signal.send(()).unwrap();
 
@@ -816,6 +834,11 @@ mod tests {
             .await
             .expect("panic cleanup remains bounded")
             .unwrap();
+        assert_eq!(
+            said.await.expect("it says that it stops"),
+            DhtCrawlerPipelineObservedLifecycle::Ready,
+            "before it tells anybody to stop"
+        );
         assert!(!exit.is_clean_external_shutdown());
         assert_eq!(
             exit.first_trigger,
