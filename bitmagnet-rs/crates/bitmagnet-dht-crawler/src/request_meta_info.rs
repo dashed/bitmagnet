@@ -1,6 +1,7 @@
 //! Owned execution of the crawler's peer metainfo-request stage.
 
 use std::error::Error;
+use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
@@ -65,7 +66,7 @@ impl DhtMetaInfoFailure {
 
 impl fmt::Display for DhtMetaInfoFailure {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.error.fmt(formatter)
+        fmt::Display::fmt(&self.error, formatter)
     }
 }
 
