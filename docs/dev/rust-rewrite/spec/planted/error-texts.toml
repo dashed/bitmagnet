@@ -30,6 +30,16 @@ caught_by = [
 ]
 
 [[bugs]]
+name = "a password stays in a URL"
+file = "crates/bitmagnet-queue/src/error_text.rs"
+edits = [
+  { old = "address[..host_ends].rfind('@')", new = "address[..host_ends].rfind('\\0')" },
+]
+caught_by = [
+  { program = "unit", test = "error_text::tests::an_error_shows_a_url_without_its_query_or_a_password", message = "postgres://user:SECRET@host" },
+]
+
+[[bugs]]
 name = "the text is cut inside of a character"
 file = "crates/bitmagnet-queue/src/error_text.rs"
 edits = [

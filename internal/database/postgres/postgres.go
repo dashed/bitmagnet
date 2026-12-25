@@ -33,8 +33,16 @@ func New(p Params) (Result, error) {
 	waitGroup := &sync.WaitGroup{}
 	lazyPool := lazy.New(func() (*pgxpool.Pool, error) {
 		ctx, cancel := context.WithCancel(context.Background())
-		pl, plErr := pgxpool.New(ctx, p.Config.CreateDSN())
 
+		config, configErr := pgxpool.ParseConfig(p.Config.CreateDSN())
+		if configErr != nil {
+			cancel()
+			return nil, configErr
+		}
+
+		limitSilence(config, defaultPatience)
+
+		pl, plErr := pgxpool.NewWithConfig(ctx, config)
 		if plErr != nil {
 			cancel()
 			return nil, plErr
@@ -66,11 +74,11 @@ func New(p Params) (Result, error) {
 
 			db := stdlib.OpenDBFromPool(pool)
 
-			// Match the database/sql layer to the pgx pool so it neither imposes a tighter cap (its
-			// default MaxIdleConns=2 churns connections every chunk) nor exceeds what the pool serves.
+			// No more than the pool serves. It must not keep idle ones, and OpenDBFromPool sees to that: they are
+			// places of the pool, and whoever takes a connection from the pool itself would wait for ever. The
+			// pool keeps the connections open, so to give one back costs nothing.
 			if p.Config.PoolMaxConns > 0 {
 				db.SetMaxOpenConns(int(p.Config.PoolMaxConns))
-				db.SetMaxIdleConns(int(p.Config.PoolMaxConns))
 			}
 
 			return db, nil

@@ -212,7 +212,8 @@ job would stay as it was and come first again at the next claim, in front of all
 can only write an `ErrorText`, and there is one way to make one, whatever the handler said and also for
 a panic:
 
-- An error of a job shows a URL without its query: `https://h/3/x?a=1` becomes `https://h/3/x?…`.
+- An error of a job shows a URL without its query, and without a user and a password:
+  `https://u:p@h/3/x?a=1` becomes `https://…@h/3/x?…`.
 - A zero byte, which PostgreSQL's `text` can't hold, becomes `U+FFFD`.
 - A text of more than 8 KiB is cut between two characters and ends in `…`.
 
@@ -365,11 +366,11 @@ with PostgreSQL's clock. At the exact moment a job stays. One without a `ran_at`
 hand, counts from the later of `run_after` and `created_at`. A job that somebody has locked is left
 for a later sweep. Go has the same rule in a statement of its own.
 
-**Who still needs one.** No worker. They claim `pending` and `retry` jobs only, and only those keep a
-second job with the same fingerprint out. So a worker that did not hear whether its job was settled
-loses nothing here: the job is either waiting, and stays, or finished. Finished jobs are read by the
-queue's pages and metrics, and by `bitmagnet-writeset-replay`, which can go back as far as they are
-kept.
+**Who still needs one.** No worker. They claim `pending` and `retry` jobs only, and only those keep
+a second job with the same fingerprint out. So a worker that did not hear whether its job was
+settled loses nothing here ([#52](https://github.com/dashed/bitmagnet/issues/52)): the job is either
+waiting, and stays, or finished. Finished jobs are read by the queue's pages and metrics, and by
+`bitmagnet-writeset-replay`, which can go back as far as they are kept.
 
 **Who may.** Rust's rule is in `public.queue_delete_overdue_jobs()`, which takes no arguments and
 deletes at most 1,000 jobs. So the worker's role needs `EXECUTE` on it, and no `DELETE`. The tests run
