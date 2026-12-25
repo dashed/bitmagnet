@@ -37,7 +37,7 @@ impl Endpoint for SearchFiles {
 pub(crate) struct FileSearchRequest {
     /// A part of the path, with its spaces. It does not matter whether a letter is a capital.
     query: Option<Text<256>>,
-    /// Only files with one of these extensions, without the dot.
+    /// Only files with one of these extensions, such as `mkv`.
     extension: Option<List<Text<32>>>,
     size: Option<SizeRange>,
     /// The first page is 1. The pages end after a few hundred files, see `moreMatch`.
@@ -89,15 +89,16 @@ impl TryFrom<FileSearchRequest> for FileQuery {
             Some(size) => size.ends("size")?,
             None => (None, None),
         };
-        let (offset, limit) = page_of_rows(request.page, request.limit, 20);
         let extensions = request.extension.map_or_else(Vec::new, |List(all)| all);
+        let extensions = extensions
+            .into_iter()
+            .map(extension)
+            .collect::<Result<_, _>>()?;
+        let (offset, limit) = page_of_rows(request.page, request.limit, 20);
         Ok(Self {
             filters: Filters {
                 query: request.query.map_or_else(String::new, trimmed),
-                extensions: extensions
-                    .into_iter()
-                    .map(|extension| trimmed(extension).to_lowercase())
-                    .collect(),
+                extensions,
                 min_size: min_size.unwrap_or(0),
                 max_size,
             },
@@ -110,6 +111,17 @@ impl TryFrom<FileSearchRequest> for FileQuery {
             total_count: true,
         })
     }
+}
+
+/// Without the dot, which many people write.
+fn extension(text: Text<32>) -> Result<String, Failure> {
+    let text = trimmed(text).to_lowercase();
+    let extension = text.strip_prefix('.').unwrap_or(&text);
+    if extension.is_empty() {
+        let message = "a dot alone is no extension";
+        return Err(Failure::invalid(message, Some("extension".to_owned())));
+    }
+    Ok(extension.to_owned())
 }
 
 fn trimmed<const MAX: usize>(Text(text): Text<MAX>) -> String {
@@ -133,8 +145,8 @@ impl From<FileSearchOrderBy> for service::FileOrderBy {
 #[derive(Debug, PartialEq, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct FileSearchAnswer {
-    /// It can have fewer than `limit` before the last page. An index may still name a file whose
-    /// torrent is gone, and that is left out.
+    /// An index may still name a file whose torrent is gone, and that is left out. So a page can have
+    /// fewer files than `limit`, or none, and only `hasNextPage` says whether it is the last one.
     items: Vec<FoundFile>,
     total: Total,
     has_next_page: bool,
@@ -187,7 +199,7 @@ enum FileBackend {
     /// The index of all file paths. It names torrents, and only the files of the best of them are
     /// looked at.
     PathIndex,
-    /// The index of files.
+    /// The index of files. It can be behind, and nobody knows how far: a new file can be missing.
     FileIndex,
 }
 

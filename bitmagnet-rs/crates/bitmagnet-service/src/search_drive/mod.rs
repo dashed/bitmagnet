@@ -954,7 +954,9 @@ fn answer_state(answer: &Result<Answer<Found>, Error>) -> Result<Value> {
         Ok(answer) => answer,
         Err(Error::Busy) => return Ok(json!("Busy")),
         Err(Error::TimedOut) => return Ok(json!("TimedOut")),
-        Err(Error::Unavailable(_)) => return Ok(json!("Unavailable")),
+        Err(Error::Unavailable(_) | Error::NoPathIndex { .. }) => {
+            return Ok(json!("Unavailable"));
+        }
         Err(error) => bail!("an unexpected error: {error}"),
     };
     let some = !answer.result.torrents.is_empty();

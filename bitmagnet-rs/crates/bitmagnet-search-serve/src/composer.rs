@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use bitmagnet_model::{BlobError, BlobFile, InfoHash, Torrent};
 use bitmagnet_proto::v1::{PathCandidatesRequest, SortBy, SuggestRequest};
+use bitmagnet_search_query::one_row_for_each_torrent;
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::time::{timeout_at, Instant};
 
@@ -758,7 +759,7 @@ impl Composer {
                 }
             };
 
-            for mut item in items {
+            for mut item in one_row_for_each_torrent(items) {
                 if Instant::now() >= deadline {
                     cap = RefineCap::Deadline;
                     break 'refine;
@@ -3016,6 +3017,40 @@ mod tests {
         assert_eq!(files, [7, 6, 5, 4, 3, 2, 1]);
         let read = ids[..7].iter().map(|hash| vec![*hash]);
         assert_eq!(paths, read.collect::<Vec<_>>());
+    }
+
+    /// It has a row for each of them, with the same files.
+    #[tokio::test]
+    async fn the_files_of_a_torrent_with_two_contents_are_there_once() {
+        let files = || {
+            vec![
+                file(0, "movie-1.mkv", "mkv", 2),
+                file(1, "movie-2.mkv", "mkv", 1),
+            ]
+        };
+        let row = |title: &str, saved| {
+            let mut row = item_with_files(1, files());
+            row.title = title.to_owned();
+            row.torrent_content_updated_at = UnixMicros(saved);
+            row
+        };
+        let rows = vec![row("first", 1), row("last", 3), row("second", 2)];
+        let pg = FakePg::new(rows, HashMap::from([(id(1), 2)]));
+        let candidates = Arc::new(FakeCandidates::returning(&[id(1)], 1));
+        let composer = Composer::new(candidates, Arc::new(pg), config(), None);
+        let filters = Filters {
+            query: "movie".to_owned(),
+            ..Filters::default()
+        };
+        let answer = composer.files(filters, query_options(), 10, 0, Vec::new());
+        let (page, _) = served(answer.await);
+        let rows: Vec<_> = page
+            .rows
+            .iter()
+            .map(|row| (row.path.as_str(), row.torrent_content.title.as_str()))
+            .collect();
+        assert_eq!(rows, [("movie-1.mkv", "last"), ("movie-2.mkv", "last")]);
+        assert_eq!(page.total_count, 2);
     }
 
     #[tokio::test]

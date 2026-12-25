@@ -218,6 +218,10 @@ impl Backends for Watched {
             .await
     }
 
+    fn has_file_index(&self) -> bool {
+        self.backends.has_file_index()
+    }
+
     async fn file_index(&self, query: &FileQuery) -> Result<Hits, Error> {
         match self.backends.file_index(query).await {
             Err(_) if self.bug == Some(Bug::FileIndexFailureIsEmpty) => Ok(Hits::default()),

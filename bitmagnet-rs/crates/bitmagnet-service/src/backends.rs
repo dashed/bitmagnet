@@ -45,6 +45,11 @@ pub(crate) trait Backends: Send + Sync {
         Ok(PathAnswer::Unsuited)
     }
 
+    /// There is an index of files.
+    fn has_file_index(&self) -> bool {
+        false
+    }
+
     /// The page of the index of files, which does not know the torrents.
     async fn file_index(&self, _query: &FileQuery) -> Result<Hits> {
         Err(files::NO_SEARCH)
@@ -99,6 +104,10 @@ impl Backends for Connections {
             .paths
             .files(filters, candidates, limit.rows(), offset, order);
         Ok(page.await?)
+    }
+
+    fn has_file_index(&self) -> bool {
+        self.files.is_some()
     }
 
     async fn file_index(&self, query: &FileQuery) -> Result<Hits> {

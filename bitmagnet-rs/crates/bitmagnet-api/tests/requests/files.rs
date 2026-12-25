@@ -135,7 +135,7 @@ async fn an_empty_request_is_for_the_largest_files() {
 async fn every_part_of_a_request_reaches_the_search() {
     let (query, _) = files(json!({
         "query": " A Film ",
-        "extension": ["MKV", " mp4"],
+        "extension": ["MKV", " .mp4"],
         "size": { "min": 1, "max": 0x20 },
         "page": 3,
         "limit": 100,
@@ -208,10 +208,61 @@ async fn paths_and_suggestions_say_what_they_lack() {
 async fn an_order_of_the_torrents_needs_a_text() {
     for (request, field) in [
         (json!({ "order": { "by": "seeders" } }), "order.by"),
+        (json!({ "extension": ["mkv", "."] }), "extension"),
         (json!({ "size": {} }), "size"),
         (json!({ "size": { "min": 2, "max": 1 } }), "size"),
     ] {
         refused("/api/files/search", &request.to_string(), Some(field)).await;
+    }
+}
+
+/// A page of files that are all gone, and there are more.
+struct Gone;
+
+#[async_trait]
+impl Search for Gone {
+    async fn files(&self, _query: FileQuery) -> Result<Answer<FilePage>> {
+        Ok(Answer {
+            result: FilePage {
+                total_count: 9,
+                has_next_page: true,
+                ..FilePage::default()
+            },
+            source: Source::Other { fallback: None },
+        })
+    }
+}
+
+#[tokio::test]
+async fn an_empty_page_need_not_be_the_last_one() {
+    let (status, _, answer) = post(serve(Arc::new(Gone)), "/api/files/search", "{}").await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["items"], json!([]));
+    assert_eq!(answer["hasNextPage"], true);
+    assert_eq!(answer["backend"], "file_index");
+}
+
+/// The error says what still works, and only if something does.
+#[tokio::test]
+async fn a_client_learns_what_works_without_the_path_index() {
+    let with: fn() -> Error = || Error::NoPathIndex {
+        reason: Reason::IndexBehind,
+        instead: Some("Do this."),
+    };
+    let without: fn() -> Error = || Error::NoPathIndex {
+        reason: Reason::IndexBehind,
+        instead: None,
+    };
+    let first = "The index of file paths does not answer at the moment.";
+    for (error, message) in [
+        (with, format!("{first} Do this.")),
+        (without, first.to_owned()),
+    ] {
+        let router = serve(Arc::new(Without(error)));
+        let (status, retry_after, answer) = post(router, "/api/files/search", "{}").await;
+        assert_eq!(status, 503, "{answer}");
+        assert!(retry_after);
+        assert_eq!(answer["error"]["message"], message);
     }
 }
 

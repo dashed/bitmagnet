@@ -5,7 +5,7 @@ use bitmagnet_search_query::{
     SearchBuildConfig, SearchOptions, SearchResult, TorrentContentFacet, TorrentContentOrder,
     TorrentContentOrderField,
 };
-use bitmagnet_search_serve::{Filters, QueryOptions, SearchRequest};
+use bitmagnet_search_serve::{Filters, QueryOptions, Reason, SearchRequest};
 
 use crate::backends::{Backends, PathRequest};
 use crate::route::{first_the_path_index, Answer};
@@ -23,6 +23,14 @@ pub enum Error {
     /// A backend failed.
     #[error("{0}")]
     Unavailable(String),
+    /// Only the path index can answer this, and it did not.
+    #[error("the path index did not answer ({reason:?})")]
+    NoPathIndex {
+        /// Why it did not.
+        reason: Reason,
+        /// What a client can ask for instead, as a sentence.
+        instead: Option<&'static str>,
+    },
     /// Others need the memory at the moment. This one was not tried.
     #[error("too many large requests at once")]
     Busy,
@@ -40,7 +48,7 @@ impl Error {
     #[must_use]
     pub const fn is_temporary(&self) -> bool {
         match self {
-            Self::Busy | Self::Unavailable(_) => true,
+            Self::Busy | Self::Unavailable(_) | Self::NoPathIndex { .. } => true,
             Self::NotConfigured(_) | Self::Refused(_) | Self::TimedOut | Self::Damaged => false,
         }
     }

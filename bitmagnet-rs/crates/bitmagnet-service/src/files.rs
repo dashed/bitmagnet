@@ -1,10 +1,10 @@
 //! The searches for files, and for the paths that they have.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::future::ready;
 
 use bitmagnet_model::InfoHash;
-use bitmagnet_search_query::{Criteria, HydrateOptions, SearchOptions};
+use bitmagnet_search_query::{one_row_for_each_torrent, Criteria, HydrateOptions, SearchOptions};
 pub use bitmagnet_search_serve::{
     FileOrder, FileOrderBy, FilePage, FileRow, Filters, PathGroup, PathGroups,
 };
@@ -80,15 +80,17 @@ async fn by_file_index(
 ) -> Result<FilePage> {
     if !query.order.iter().all(|order| FileIndex::knows(order.by)) {
         let why = "files have this order only in a search for a text that the path index knows";
-        return Err(nobody_else(fallback, why));
+        let instead = "Files can still be searched in the order of their size or path.";
+        let instead = backends.has_file_index().then_some(instead);
+        return Err(nobody_else(fallback, why, instead));
     }
     hydrate(backends, backends.file_index(query).await?, until).await
 }
 
 /// Why there is no answer when only the path index could have given one, and did not.
-fn nobody_else(fallback: Option<Reason>, unsuited: &str) -> Error {
+fn nobody_else(fallback: Option<Reason>, unsuited: &str, instead: Option<&'static str>) -> Error {
     match fallback {
-        Some(reason) => Error::Unavailable(format!("the path index did not answer: {reason:?}")),
+        Some(reason) => Error::NoPathIndex { reason, instead },
         None => Error::Refused(unsuited.to_owned()),
     }
 }
@@ -114,7 +116,7 @@ pub(crate) async fn path_groups(
         let groups = paths.path_groups(filters, any_candidate(), limit.rows(), offset);
         Ok(groups.await?)
     };
-    let nobody = |fallback| ready(Err(nobody_else(fallback, TOO_SHORT)));
+    let nobody = |fallback| ready(Err(nobody_else(fallback, TOO_SHORT, None)));
     first_the_path_index(until, Some(groups), nobody).await
 }
 
@@ -141,7 +143,7 @@ pub(crate) async fn suggest_paths(
         let suggestions = paths.path_typeahead(prefix, any_candidate(), limit.rows());
         Ok(suggestions.await?)
     };
-    let nobody = |fallback| ready(Err(nobody_else(fallback, TOO_SHORT)));
+    let nobody = |fallback| ready(Err(nobody_else(fallback, TOO_SHORT, None)));
     first_the_path_index(until, Some(suggestions), nobody).await
 }
 
@@ -167,22 +169,22 @@ pub(crate) fn any_candidate() -> QueryOptions {
     }
 }
 
-/// Reads the torrents of a page in one query, each once, and keeps the page's order. The index can still
-/// name a file whose torrent is gone, and that is left out. Go fails then.
+/// Reads the torrents of a page in one query, and keeps the page's order. The index can still name a
+/// file whose torrent is gone, and that is left out. Go fails then. What the page says about others
+/// stays, also if it is empty now.
 async fn hydrate(backends: &dyn Backends, page: Hits, until: Instant) -> Result<FilePage> {
-    let mut torrents = HashMap::<InfoHash, _>::new();
-    if !page.files.is_empty() {
-        let mut seen = HashSet::with_capacity(page.files.len());
-        let info_hashes = page.files.iter().map(|hit| hit.info_hash);
-        let info_hashes = info_hashes.filter(|hash| seen.insert(*hash)).collect();
+    let info_hashes: BTreeSet<_> = page.files.iter().map(|hit| hit.info_hash).collect();
+    let mut torrents = HashMap::new();
+    if !info_hashes.is_empty() {
+        let info_hashes = info_hashes.into_iter().collect();
         let options = SearchOptions {
             filter: Some(Criteria::TorrentContentInfoHashIn(info_hashes)),
             limit: None,
             ..SearchOptions::default()
         };
         let found = backends.postgresql(options, until).await?;
-        // As in Go's map, the last of several rows for a torrent wins.
-        torrents.extend(found.items.into_iter().map(|item| (item.info_hash, item)));
+        let rows = one_row_for_each_torrent(found.items).into_iter();
+        torrents.extend(rows.map(|row| (row.info_hash, row)));
     }
     let rows = page.files.into_iter().filter_map(|hit| {
         Some(FileRow {
@@ -208,7 +210,7 @@ mod tests {
     use std::sync::Mutex;
 
     use async_trait::async_trait;
-    use bitmagnet_model::BlobFile;
+    use bitmagnet_model::{BlobFile, UnixMicros};
     use bitmagnet_search_query::{SearchResult, SearchResultItem};
     use bitmagnet_search_serve::Missing;
 
@@ -280,6 +282,10 @@ mod tests {
             (self.path_index)()
         }
 
+        fn has_file_index(&self) -> bool {
+            true
+        }
+
         async fn file_index(&self, _query: &FileQuery) -> Result<Hits> {
             Ok(self.file_index.clone())
         }
@@ -309,10 +315,12 @@ mod tests {
             extension: "mkv".to_owned(),
             size: 999,
         }];
+        let mut newer_second = SearchResultItem::for_test(second, "new second", 200);
+        newer_second.torrent_content_updated_at = UnixMicros(1);
         let torrents = vec![
-            SearchResultItem::for_test(second, "old second", 200),
+            newer_second,
             first_row.clone(),
-            SearchResultItem::for_test(second, "new second", 201),
+            SearchResultItem::for_test(second, "old second", 201),
         ];
         let gone = info_hash('3');
         let three = Three::new(
@@ -336,7 +344,7 @@ mod tests {
         assert_eq!(source, Source::Other { fallback: None });
         let expected = SearchOptions {
             filter: Some(Criteria::TorrentContentInfoHashIn(vec![
-                second, gone, first,
+                first, second, gone,
             ])),
             limit: None,
             ..SearchOptions::default()
@@ -360,6 +368,29 @@ mod tests {
             ]
         );
         assert_eq!(result.rows[1].torrent_content, first_row);
+    }
+
+    /// Whoever takes a short page for the last one would miss the rest.
+    #[tokio::test]
+    async fn a_page_whose_torrents_are_all_gone_still_has_a_next_one() {
+        for (has_next_page, more_match) in [(true, false), (false, true), (false, false)] {
+            let gone = Hits {
+                files: vec![
+                    hit(info_hash('1'), 0, "a.mkv"),
+                    hit(info_hash('2'), 0, "b.mkv"),
+                ],
+                total_count: 9,
+                total_count_is_estimate: false,
+                has_next_page,
+                more_match,
+            };
+            let three = Three::new(Vec::new(), gone);
+            let page = three.search(text("")).await.expect("a page").result;
+            assert!(page.rows.is_empty());
+            assert_eq!(page.total_count, 9);
+            let said = (page.has_next_page, page.more_match);
+            assert_eq!(said, (has_next_page, more_match));
+        }
     }
 
     #[tokio::test]
@@ -419,7 +450,13 @@ mod tests {
         }
         three.path_index = || Ok(PathAnswer::Declined(Reason::IndexUnavailable));
         let error = three.search(by_seeders("matrix")).await;
-        assert!(error.expect_err("no order").is_temporary());
+        let error = error.expect_err("no order");
+        assert!(error.is_temporary());
+        let Error::NoPathIndex { reason, instead } = error else {
+            panic!("{error}");
+        };
+        assert_eq!(reason, Reason::IndexUnavailable);
+        assert!(instead.expect("the other order").contains("size or path"));
         three.path_index = || {
             Ok(PathAnswer::Served {
                 result: FilePage::default(),
@@ -529,7 +566,8 @@ mod tests {
                 assert_eq!(source, Source::PathIndex { missing });
                 "answered"
             }
-            Err(Error::Unavailable(_)) => "unavailable",
+            // Nothing else has paths.
+            Err(Error::NoPathIndex { instead: None, .. }) => "unavailable",
             Err(Error::Refused(_)) => "refused",
             Err(Error::NotConfigured(_)) => "off",
             Err(Error::Busy) => "busy",
