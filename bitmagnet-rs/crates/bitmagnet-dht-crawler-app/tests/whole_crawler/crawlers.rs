@@ -48,6 +48,7 @@ impl Program {
         database: &str,
         first_node: SocketAddrV4,
         port: u16,
+        scaling_factor: u8,
     ) -> Crawler {
         let metrics = a_free_address();
         let start = match self {
@@ -55,17 +56,24 @@ impl Program {
             Self::Rust => start_rust,
         };
         Crawler {
-            running: start(database, first_node, port, metrics),
+            running: start(database, first_node, port, scaling_factor, metrics),
             program: self,
             metrics,
         }
     }
 }
 
-fn start_rust(database: &str, first_node: SocketAddrV4, port: u16, metrics: SocketAddr) -> Running {
+fn start_rust(
+    database: &str,
+    first_node: SocketAddrV4,
+    port: u16,
+    scaling_factor: u8,
+    metrics: SocketAddr,
+) -> Running {
     Running::start(env!("CARGO_BIN_EXE_bitmagnet-dht-crawler"), |command| {
         command
             .env("BITMAGNET_POSTGRES_DSN", database)
+            .env("DHT_CRAWLER_SCALING_FACTOR", scaling_factor.to_string())
             .env("BITMAGNET_METRICS_ADDR", metrics.to_string())
             .args(["--expected-goose-version", &NEWEST_MIGRATION.to_string()])
             .args(["--http-server-local-address", &a_free_address().to_string()])
@@ -74,7 +82,13 @@ fn start_rust(database: &str, first_node: SocketAddrV4, port: u16, metrics: Sock
     })
 }
 
-fn start_go(database: &str, first_node: SocketAddrV4, port: u16, metrics: SocketAddr) -> Running {
+fn start_go(
+    database: &str,
+    first_node: SocketAddrV4,
+    port: u16,
+    scaling_factor: u8,
+    metrics: SocketAddr,
+) -> Running {
     let program = std::env::var(GO).unwrap_or_else(|_| panic!("{GO} must name Go's program"));
     // It reads settings from the directory in which it starts, and from the user's.
     let empty = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("go-{port}"));
@@ -85,6 +99,7 @@ fn start_go(database: &str, first_node: SocketAddrV4, port: u16, metrics: Socket
             .current_dir(&empty)
             .env("HOME", &empty)
             .env("POSTGRES_DSN", database)
+            .env("DHT_CRAWLER_SCALING_FACTOR", scaling_factor.to_string())
             .env("TMDB_ENABLED", "false")
             .env("HTTP_SERVER_LOCAL_ADDRESS", metrics.to_string())
             .env("DHT_SERVER_PORT", port.to_string())
