@@ -250,14 +250,26 @@ caught_by = [
   { program = "save_pg", test = "histories::every_change_is_read_in_the_end", message = "ends with Commits and not with" },
 ]
 
+# Files whose torrent is not there. A foreign key refuses that, so nothing is lost without a word.
 [[bugs]]
-name = "only the first rows of a large batch are saved"
+name = "each table gets only the first rows of a large batch"
 file = "crates/bitmagnet-dht-crawler/src/pg_save.rs"
 edits = [
   { old = "rows.chunks(at_most).enumerate().map(", new = "rows.chunks(at_most).take(1).enumerate().map(" },
 ]
 caught_by = [
-  { program = "save_pg", test = "cases::a_job_that_waits_is_enough", message = "right: [2, 1, 1, 1]" },
+  { program = "save_pg", test = "cases::a_job_that_waits_is_enough", message = "left: Ended(Rejected) right: Commits" },
+]
+
+# No other table misses these.
+[[bugs]]
+name = "only the first pieces of a batch are saved"
+file = "crates/bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs"
+edits = [
+  { old = "inserts(PIECES, &self.pieces, few, build_pieces_query)", new = "inserts(PIECES, &self.pieces, few, build_pieces_query).take(1)" },
+]
+caught_by = [
+  { program = "save_pg", test = "cases::a_job_that_waits_is_enough", message = "left: [2, 1, 1, 0] right: [2, 1, 1, 1]" },
 ]
 
 # The jobs that read the torrents of a batch.
