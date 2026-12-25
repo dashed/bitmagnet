@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -21,6 +22,7 @@ import campaigns
 import evidence
 import kani_controls
 import planted_bugs
+import planted_runs
 import proof_controls
 
 LIST = """
@@ -1528,6 +1530,101 @@ for line in lines:
         self.assertEqual(where[lines.index("@[simp]")], ("BatchPlan.Translated", "other"))
         at = next(number for number, line in enumerate(lines) if line.startswith("theorem page_is_taken_iff"))
         self.assertEqual(where[at], ("BatchPlan.Promises", "page_is_taken_iff"))
+
+
+class PlantedRuns(unittest.TestCase):
+    NOW = datetime(2027, 1, 20, 21, 47, tzinfo=timezone.utc)
+
+    def at(self, days):
+        return self.NOW - timedelta(days=days)
+
+    def test_the_lists_that_waited_longest_run_tonight(self):
+        def tonight(found):
+            found = {name: [(self.at(days), ended) for days, ended in each] for name, each in found.items()}
+            return planted_runs.tonight(["a", "b", "c", "d"], found, self.NOW)
+
+        good, bad = "success", "failure"
+        self.assertEqual(tonight({}), ["a", "b"])
+        self.assertEqual(tonight({"a": [(8, good)], "b": [(9, good)], "c": [(1, good)], "d": [(20, good)]}), ["d", "b"])
+        # One that never ran goes first, and one that fails waits like the others.
+        self.assertEqual(tonight({"a": [(8, good)], "b": [(1, bad), (30, good)], "c": [(9, bad)]}), ["d", "c"])
+        # What was cancelled was no run, and what still waits is one.
+        self.assertEqual(tonight({"a": [(1, "cancelled"), (8, good)], "b": [(0, None), (9, good)], "c": [(2, good)],
+                                  "d": [(3, good)]}), ["a"])
+        # The evening of the same weekday comes a little earlier now and then.
+        self.assertEqual(tonight({name: [(6.9, good)] for name in "abcd"}), ["a", "b"])
+        self.assertEqual(tonight({name: [(6, good)] for name in "abcd"}), [])
+
+    def test_two_a_night_are_enough_for_each_list(self):
+        names = [f"list{number}" for number in range(24)]
+        found, started = {}, []
+        for day in range(60):
+            now = self.NOW + timedelta(days=day)
+            tonight = planted_runs.tonight(names, found, now)
+            started.append(len(tonight))
+            for name in tonight:
+                found.setdefault(name, []).insert(0, (now, "success"))
+            with mock.patch.object(planted_runs, "is_new", lambda name, now: day < 14):
+                self.assertEqual(planted_runs.standing(names, found, now)[1], [])
+        self.assertLessEqual(max(started), 2)
+
+    def ends(self, command, pages, commits=()):
+        def gh(arguments, **_):
+            path = arguments[2]
+            if pages is None:
+                return subprocess.CompletedProcess(arguments, 1, "", "HTTP 403: rate limit exceeded")
+            answer = pages if "/actions/" in path else [[{"commit": {"committer": {"date": date}}} for date in commits]]
+            asked.append(path)
+            return subprocess.CompletedProcess(arguments, 0, json.dumps(answer), "")
+
+        asked = []
+        with tempfile.TemporaryDirectory() as scratch, contextlib.redirect_stdout(io.StringIO()) as printed, \
+                mock.patch.object(planted_runs, "lists", lambda: ["a", "b"]), \
+                mock.patch.object(planted_runs.subprocess, "run", gh), \
+                mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": f"{scratch}/summary"}), \
+                mock.patch.object(sys, "argv", ["planted_runs.py", command]):
+            try:
+                ended = planted_runs.main()
+            except SystemExit as why:
+                ended = why.code
+            summary = Path(scratch, "summary")
+            return ended, printed.getvalue(), summary.read_text() if summary.exists() else "", asked
+
+    def test_only_a_late_list_fails_and_only_the_nightly_run(self):
+        def run(name, days, ended="success"):
+            date = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            return {"display_title": f"Planted bugs, {name}", "created_at": date, "conclusion": ended}
+
+        old, new = ("2026-01-01T02:00:00Z", (datetime.now(timezone.utc) - timedelta(days=3)).isoformat())
+        fine = [{"workflow_runs": [run("a", 2)]}, {"workflow_runs": [run("b", 13.9)]}]
+        for command in ("late", "fail"):
+            ended, printed, summary, asked = self.ends(command, fine)
+            self.assertEqual((ended, len(asked)), (0, 1))
+            self.assertIn("branch=alberto/my-fork&", asked[0])
+            self.assertIn("| a | 2 days ago | success |  |", printed)
+            self.assertIn("| b | 13 days ago | success |  |", summary)
+            self.assertNotIn("::", printed)
+        # The last one failed, and the good one before it is too old.
+        late = [{"workflow_runs": [run("a", 0.1), run("b", 3, "failure"), run("b", 14.1)]}]
+        for command, code, word in (("late", 0, "::warning"), ("fail", 1, "::error")):
+            ended, printed, summary, _ = self.ends(command, late, [old])
+            self.assertEqual(ended, code)
+            self.assertIn("| b | 14 days ago | failure | **late** |", summary)
+            self.assertIn(f"{word} title=Planted bugs::No good run in the last 14 days", printed)
+            self.assertTrue(printed.endswith("these bugs: b\n"))
+        # Never a good one: late if the list is old, and not if it is new or not merged yet.
+        never = [{"workflow_runs": [run("a", 1), run("b", 3, "failure")]}]
+        for commits, code, says in (([new, old], 1, "none in 14 days"), ([new], 0, "none yet, and it is new"),
+                                    ([], 0, "none yet, and it is new")):
+            ended, printed, _, _ = self.ends("fail", never, commits)
+            self.assertEqual(ended, code)
+            self.assertIn(f"| b | {says} | failure |", printed)
+
+    def test_without_an_answer_from_github(self):
+        self.assertEqual(self.ends("late", None)[:2], (0, "::warning title=Planted bugs::GitHub gives no answer: "
+                                                          "HTTP 403: rate limit exceeded\n"))
+        for command in ("fail", "next"):
+            self.assertIn("GitHub gives no answer", self.ends(command, None)[0])
 
 
 class TestBinaries(unittest.TestCase):

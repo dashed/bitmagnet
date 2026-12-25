@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""When each list of planted bugs last ran on the main line, from what GitHub knows of planted-bugs.yml.
+
+    planted_runs.py next     the lists whose turn it is tonight, at most two
+    planted_runs.py late     says which lists have had no good run in the last 14 days
+    planted_runs.py fail     the same, and fails if there is one, or if GitHub gives no answer
+
+planted-nightly.yml starts the first and ends with the last. The job of the matrix in rust.yml runs `late` for
+each pull request, which only warns: that a list is late is no fault of the change.
+
+Only runs on the main line count, because a branch can have other code. A list that is new has 14 days too.
+"""
+
+import json
+import os
+import subprocess
+import sys
+from datetime import datetime, timedelta, timezone
+
+import planted_bugs
+
+REPOSITORY = os.environ.get("GITHUB_REPOSITORY", "dashed/bitmagnet")
+MAIN, WORKFLOW, TITLE = "alberto/my-fork", "planted-bugs.yml", "Planted bugs, "
+# Two lists take six machines each, one after the other.
+IN_A_NIGHT = 2
+# No list runs again before a week is over, and each has two chances before it is late.
+AGAIN, LATE = timedelta(days=6, hours=12), timedelta(days=14)
+
+
+def asked(path, *options):
+    done = subprocess.run(["gh", "api", f"repos/{REPOSITORY}/{path}", *options], capture_output=True, text=True)
+    if done.returncode:
+        raise SystemExit(f"GitHub gives no answer: {done.stderr.strip()}")
+    return json.loads(done.stdout)
+
+
+def when(text):
+    return datetime.fromisoformat(text)
+
+
+def lists():
+    return sorted(path.stem for path in planted_bugs.LISTS.glob("*.toml"))
+
+
+def runs(now):
+    """{list: [(when it was started, how it ended)]} of the last weeks, the newest first."""
+    since = (now - LATE - timedelta(days=1)).date().isoformat()
+    pages = asked(f"actions/workflows/{WORKFLOW}/runs?branch={MAIN}&created=>={since}&per_page=100",
+                  "--paginate", "--slurp")
+    found = {}
+    for run in (run for page in pages for run in page["workflow_runs"]):
+        if run["display_title"].startswith(TITLE):
+            found.setdefault(run["display_title"].removeprefix(TITLE), []).append(
+                (when(run["created_at"]), run["conclusion"]))
+    return {name: sorted(each, reverse=True) for name, each in found.items()}
+
+
+def tonight(names, found, now):
+    """Those whose last run is the longest ago, whatever it said: one that fails must not take each night. A run
+    that somebody has cancelled is none."""
+    last = {name: max((at for at, ended in found.get(name, []) if ended != "cancelled"), default=None)
+            for name in names}
+    due = [name for name in names if last[name] is None or now - last[name] > AGAIN]
+    never = datetime.min.replace(tzinfo=timezone.utc)
+    return sorted(due, key=lambda name: (last[name] or never, name))[:IN_A_NIGHT]
+
+
+def is_new(name, now):
+    """Whether the list has come to the main line in these 14 days."""
+    path = planted_bugs.LISTS.relative_to(planted_bugs.campaigns.WORKSPACE.parent) / f"{name}.toml"
+    pages = asked(f"commits?sha={MAIN}&path={path}&per_page=100", "--paginate", "--slurp")
+    changes = [commit["commit"]["committer"]["date"] for page in pages for commit in page]
+    # Without one it is still in a pull request.
+    return not changes or now - min(map(when, changes)) <= LATE
+
+
+def ago(days):
+    return ("today", "yesterday")[days] if days < 2 else f"{days} days ago"
+
+
+def standing(names, found, now):
+    """(a row for each list, those that are late)"""
+    rows, late = [], []
+    for name in names:
+        good = next((at for at, ended in found.get(name, []) if ended == "success"), None)
+        is_late = (now - good > LATE) if good else not is_new(name, now)
+        last = next(iter(found.get(name, [])), None)
+        says = ago((now - good).days) if good else "none in 14 days" if is_late else "none yet, and it is new"
+        rows.append((name, says, (last[1] or "it is running or waiting") if last else "", "**late**" if is_late else ""))
+        late += [name] if is_late else []
+    return rows, late
+
+
+def main():
+    command, now = (sys.argv[1:] + [""])[0], datetime.now(timezone.utc)
+    if command not in ("next", "late", "fail") or len(sys.argv) != 2:
+        sys.exit(__doc__)
+    try:
+        found = runs(now)
+        if command == "next":
+            print(*tonight(lists(), found, now), sep="\n")
+            return 0
+        rows, late = standing(lists(), found, now)
+    except SystemExit as why:
+        if command != "late":
+            raise
+        print(f"::warning title=Planted bugs::{why}")
+        return 0
+    table = "\n".join(["| list | last good run | last run | |", "| --- | --- | --- | --- |",
+                       *(f"| {' | '.join(row)} |" for row in rows)])
+    print(table)
+    if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(summary, "a", encoding="utf-8") as file:
+            print("### Planted bugs on the main line", "", table, sep="\n", file=file)
+    if late:
+        print(f"::{'error' if command == 'fail' else 'warning'} title=Planted bugs::No good run in the last 14 days, so "
+              f"nothing shows that the checks still notice these bugs: {', '.join(late)}")
+    return 1 if late and command == "fail" else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

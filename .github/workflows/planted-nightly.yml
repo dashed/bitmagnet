@@ -1,0 +1,46 @@
+name: Planted bugs, tonight's lists
+
+# Whether the tests still notice what they once noticed. Each night it starts planted-bugs.yml for the lists
+# whose last run on the main line is the longest ago, two at most, so each one runs about every week. The runs
+# themselves are in planted-bugs.yml.
+#
+# It is red if a list has had no good run in 14 days. Nothing else says that by itself: the matrix's job in
+# rust.yml only warns.
+on:
+  schedule:
+    # In the evening, UTC, the fewest other jobs ran.
+    - cron: "47 21 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: planted-nightly
+
+jobs:
+  start:
+    name: start two lists, and say which are late
+    # A fork would only plant them again.
+    if: github.repository == 'dashed/bitmagnet'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: alberto/my-fork
+      - name: Start those whose turn it is
+        run: |
+          lists="$(docs/dev/rust-rewrite/spec/planted_runs.py next)"
+          for list in $lists; do
+            echo "$list"
+            gh workflow run planted-bugs.yml --ref alberto/my-fork -f "list=$list"
+          done
+      - name: Fail if a list has had no good run in 14 days
+        if: ${{ !cancelled() }}
+        run: docs/dev/rust-rewrite/spec/planted_runs.py fail
