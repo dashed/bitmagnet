@@ -1,10 +1,10 @@
 ----------------------------- MODULE WorkerLoop -----------------------------
-\* The Rust process_torrent worker's own loop: polls, jobs, the exclusion list,
+\* The loop of the Rust process_torrent worker: polls, jobs, the exclusion list,
 \* the timed flush of blocked hashes, shutdown and restart.
 \* sole_settlement.spock covers what happens to the torrents inside a job.
 \*
 \* Variable   Written in the code by
-\* loop       ProcessTorrentWorker::run_until, drain, run_then_flush (worker.rs)
+\* loop       worker::work (bitmagnet-queue worker.rs), as the batch worker's
 \* status     the claim transaction (claim.rs); retry backoff
 \* step       persist_writer_plan and persist_write_set: block, then the write
 \*            transaction (writer_plan.rs, persist.rs)
@@ -12,7 +12,7 @@
 \* gone       both of the above: flush_locked deletes the torrents it adds
 \* filter     flush_locked only, in the transaction that deletes the torrents
 \* excluded   ProcessTorrentWorker::exclude and excluded_ids
-\* flushDue   the clock; cleared by flush_if_due
+\* flushDue   the clock; cleared by flush_if_due (bitmagnet-queue worker.rs)
 \* stop       SIGTERM
 \* database   PostgreSQL, or the network to it
 EXTENDS Integers, Sequences, FiniteSets
@@ -29,8 +29,8 @@ CONSTANTS
     DropsFailedFlush,   \* a failed flush empties the buffer
     PollsAfterStop,     \* a stop that arrives during a flush is not noticed
     SkipsDeletes,       \* a job may be processed without blocking and deleting its torrent
-    WaitsForItsJob,     \* a stop waits until the job ends, however long that takes (Consumer, pg.rs)
-    ClaimsAfterStop,    \* a claim in flight at a stop may still take a job (run_until, worker.rs)
+    WaitsForItsJob,     \* a stop waits until the job ends, however long that takes
+    ClaimsAfterStop,    \* a claim in flight at a stop may still take a job
     RetriesAtOnce,      \* a job whose claim was lost with its connection is claimed again at once
     \* This one does not: it allows one outage of the database.
     MayStall

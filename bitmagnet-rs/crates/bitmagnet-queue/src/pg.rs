@@ -1,11 +1,9 @@
-//! The queue in PostgreSQL: one claimed job, run and settled.
+//! The queue in PostgreSQL: its jobs, how one ends, and its errors.
 
-use std::future::Future;
 use std::time::Duration;
 
 use sqlx::PgPool;
 
-use crate::claim::{Claim, Claimed, End};
 use crate::QueueJobStatus;
 
 /// A scratch queue beside `process_torrent`, for jobs that must not reach the
@@ -81,37 +79,6 @@ impl QueueStore {
     #[must_use]
     pub const fn pool(&self) -> &PgPool {
         &self.pool
-    }
-
-    /// Claim, execute, and settle one job while retaining the row lock.
-    pub async fn consume_one<H, Fut, E>(
-        &self,
-        queue: &str,
-        handler: H,
-    ) -> Result<ConsumeOutcome, QueuePgError>
-    where
-        H: FnOnce(DequeuedJob) -> Fut,
-        Fut: Future<Output = Result<(), E>>,
-        E: std::fmt::Display,
-    {
-        let Some(claimed) = Claimed::next(&self.pool, Claim::Next(queue)).await? else {
-            return Ok(ConsumeOutcome::Empty);
-        };
-        let (ran, end) = claimed
-            .run(
-                |job| {
-                    let result = handler(job);
-                    async {
-                        match result.await {
-                            Ok(()) => End::Processed,
-                            Err(error) => End::Failed(error.to_string()),
-                        }
-                    }
-                },
-                End::Failed,
-            )
-            .await;
-        ran.settle(end).await
     }
 }
 

@@ -10,6 +10,8 @@ use bitmagnet_queue::{
     AdmittedConsumeOutcome, ConsumeOutcome, JobVerdict, ProcessTorrentAdmission, QueuePgError,
     QueueStore,
 };
+
+use crate::consume::consume_process_torrent;
 use serde_json::json;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -60,16 +62,16 @@ impl Worker {
                 let (end, ended) = oneshot::channel();
                 let store = QueueStore::new(database.pool.clone());
                 let mut claim = tokio::spawn(async move {
-                    store
-                        .consume_admitted_process_torrent_with(
-                            ProcessTorrentAdmission::Sole,
-                            &[],
-                            |job| async move {
-                                let _ = claimed.send(job.id);
-                                ended.await.expect("the test ends the job")
-                            },
-                        )
-                        .await
+                    consume_process_torrent(
+                        &store,
+                        ProcessTorrentAdmission::Sole,
+                        &[],
+                        |job| async move {
+                            let _ = claimed.send(job.id);
+                            ended.await.expect("the test ends the job")
+                        },
+                    )
+                    .await
                 });
                 tokio::select! {
                     biased;

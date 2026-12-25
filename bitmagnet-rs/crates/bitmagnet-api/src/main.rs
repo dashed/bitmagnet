@@ -8,9 +8,9 @@ use anyhow::{ensure, Context as _, Result};
 use bitmagnet_api::{Api, Server};
 use bitmagnet_common::go::parse_go_duration;
 use bitmagnet_db::DbConfig;
+use bitmagnet_program::{run, Ended, Program, Start, Work};
 use bitmagnet_service::{PathsearchMetrics, Service, Settings};
 use clap::{Parser, Subcommand};
-use tracing::info;
 
 /// `bitmagnet-api` — the JSON API of the web app.
 #[derive(Debug, Parser)]
@@ -48,19 +48,40 @@ struct Serve {
     search: Settings,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+/// PostgreSQL has to answer in this time.
+const START_WITHIN: Duration = Duration::from_secs(30);
+/// Kubernetes kills a program 30 seconds after it has asked for its end. Of these 25, the requests
+/// that are under way have 20.
+const STOP_WITHIN: Duration = Duration::from_secs(25);
+
+fn main() -> Result<Ended> {
     let Args { command, serve } = Args::parse();
     let api = Api::new();
     if let Some(Command::Describe) = command {
         println!("{:#}", api.description());
-        return Ok(());
+        // This is no run of the server, so there is no end that the frame could make.
+        std::process::exit(0);
     }
 
     bitmagnet_common::init_tracing();
-    let pool = bitmagnet_db::connect(&DbConfig::from_compatible_env()?).await?;
+    let program = Program {
+        name: "bitmagnet-api",
+        http: serve.listen_addr,
+        start_within: START_WITHIN,
+        stop_within: STOP_WITHIN,
+    };
+    Ok(run(program, async |start| answer(api, serve, start).await))
+}
+
+/// Connects to PostgreSQL, and answers the web app from it.
+async fn answer(api: Api, serve: Serve, start: &mut Start) -> Result<Work> {
+    let database = DbConfig::from_compatible_env()?;
+    let pool = bitmagnet_db::connect(&database)
+        .await
+        .context("could not connect to PostgreSQL")?;
+    let closes = pool.clone();
+    start.close_at_the_end("the PostgreSQL pool", async move { closes.close().await });
     let metrics = Arc::new(PathsearchMetrics::register());
-    let _metrics_server = bitmagnet_common::metrics::maybe_spawn_metrics_server().await?;
     let searches = Service::start(pool, &serve.search, metrics)?;
     let search_limit = searches.time_limit();
     ensure!(
@@ -70,19 +91,9 @@ async fn main() -> Result<()> {
     );
     let version =
         std::env::var("BITMAGNET_VERSION").unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_owned());
-    let router = api.serve(Server {
+    Ok(Work::http_only(api.serve(Server {
         torrents: Arc::new(searches),
         version,
         time_limit: serve.time_limit,
-    });
-
-    let listener = tokio::net::TcpListener::bind(serve.listen_addr)
-        .await
-        .with_context(|| format!("listen on {}", serve.listen_addr))?;
-    info!(address = %listener.local_addr()?, "bitmagnet-api starting");
-    axum::serve(listener, router)
-        .with_graceful_shutdown(bitmagnet_common::serve::shutdown_signal())
-        .await?;
-    info!("bitmagnet-api stopped");
-    Ok(())
+    })))
 }

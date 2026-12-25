@@ -11,6 +11,8 @@
 
 mod caller;
 mod cases;
+#[path = "../consume/mod.rs"]
+mod consume;
 mod database;
 mod drive;
 mod go;
