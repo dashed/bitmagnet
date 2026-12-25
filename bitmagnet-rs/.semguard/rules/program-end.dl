@@ -1,9 +1,25 @@
-% Only the shared frame listens to signals and serves HTTP.
+% Only the shared frame listens to signals, answers clients and ends a program.
 %
 % Every program ends in the same way, with one time limit. A program that has its own way would be killed at work.
 door("tokio::signal::ctrl_c", "crates/bitmagnet-common/src/signals.rs").
 door("tokio::signal::unix::signal", "crates/bitmagnet-common/src/signals.rs").
 door("tokio::signal::unix::SignalKind", "crates/bitmagnet-common/src/signals.rs").
+door("bitmagnet_common::signals::Signals", "crates/bitmagnet-program/src/frame.rs").
+door("bitmagnet_common::signals::Signals", "crates/bitmagnet-program/src/lib.rs").
+door("bitmagnet_common::metrics::maybe_spawn_metrics_server_with_async_gatherer", "crates/bitmagnet-program/src/lib.rs").
 door("hyper::server::conn::http1::Builder", "crates/bitmagnet-program/src/http.rs").
-door("std::process::exit", "crates/bitmagnet-api/src/main.rs").
+door("tonic::transport::Server", "crates/bitmagnet-program/src/grpc.rs").
+door("std::process::exit", "nobody").
+% Three programs are not in the frame. This list only gets shorter.
+% GraphQL is replaced by the JSON API, and goes away as it is.
+door("bitmagnet_common::serve::shutdown_signal", "crates/bitmagnet-graphql/src/main.rs").
+door("bitmagnet_common::metrics::maybe_spawn_metrics_server", "crates/bitmagnet-graphql/src/main.rs").
+door("axum::serve", "crates/bitmagnet-graphql/src/main.rs").
+% The process_torrent worker still has a clock of its own for the job that is under way at a stop.
+door("bitmagnet_common::serve::shutdown_signal", "crates/bitmagnet-processor/src/bin/bitmagnet-process-torrent-worker.rs").
+door("bitmagnet_common::metrics::maybe_spawn_metrics_server_with_liveness", "crates/bitmagnet-processor/src/bin/bitmagnet-process-torrent-worker.rs").
+% The export to Parquet looks for a signal between two of its steps. It has no server.
+door("bitmagnet_common::serve::wait_for_shutdown_signal", "crates/bitmagnet-parquet/src/bin/bitmagnet-parquet.rs").
+% What these three wait with.
+door("bitmagnet_common::signals::Signals", "crates/bitmagnet-common/src/serve.rs").
 names(From, To, File, Line), door(To, _), !door(To, File), !at_home(To, File)

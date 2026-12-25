@@ -14,6 +14,7 @@
 mod app_config;
 mod batch_write;
 mod blocked_torrents;
+mod chunks;
 mod downstream_composition;
 mod get_peers;
 mod info_hash_triage;
@@ -35,6 +36,7 @@ mod pipeline_supervisor;
 mod rate_limited_meta_info_requester;
 mod request_meta_info;
 mod request_meta_info_route;
+mod save_filter;
 mod scrape;
 mod search;
 mod stage;
@@ -101,9 +103,11 @@ pub use pipeline_supervisor::{
     DhtCrawlerPipelineHandles, DhtCrawlerPipelineLifecycle,
     DhtCrawlerPipelineMaintenanceObservabilitySnapshot, DhtCrawlerPipelineObservabilityHandle,
     DhtCrawlerPipelineObservabilitySnapshot, DhtCrawlerPipelineObservedLifecycle,
-    DhtCrawlerPipelineRuntimeObservabilitySnapshot, DhtCrawlerPipelineStartError,
-    DhtCrawlerPipelineSupervisor,
+    DhtCrawlerPipelinePlaces, DhtCrawlerPipelineRuntimeObservabilitySnapshot,
+    DhtCrawlerPipelineStartError, DhtCrawlerPipelineSupervisor,
 };
+pub use save_filter::DhtSaveFilter;
+pub use stage::DhtCrawlerStagePlaces;
 
 pub(crate) use app_config::DhtCrawlerAppProjectionError;
 pub(crate) use downstream_composition::{

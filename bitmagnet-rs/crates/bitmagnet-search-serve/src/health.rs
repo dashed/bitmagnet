@@ -251,6 +251,10 @@ pub fn spawn_health_poller_with_metrics<C: CandidateSource + 'static>(
     metrics: Option<Arc<PathsearchMetrics>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a steady beat, also while the service is down"
+        )]
         let mut ticker = tokio::time::interval(config.period());
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 

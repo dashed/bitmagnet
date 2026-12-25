@@ -11,9 +11,11 @@ description = "Owned DHT crawler policy workers above the protocol/runtime layer
 bitmagnet-blocking = { path = "../bitmagnet-blocking" }
 bitmagnet-db = { path = "../bitmagnet-db" }
 bitmagnet-dht = { path = "../bitmagnet-dht" }
+bitmagnet-metadata-exchange = { path = "../bitmagnet-metadata-exchange" }
 bitmagnet-metainfo = { path = "../bitmagnet-metainfo" }
 bitmagnet-model = { path = "../bitmagnet-model" }
 bitmagnet-queue = { path = "../bitmagnet-queue" }
+bitmagnet-save-plan = { path = "../bitmagnet-save-plan" }
 bitmagnet-stage-ledger = { path = "../bitmagnet-stage-ledger" }
 bitmagnet-stage-places = { path = "../bitmagnet-stage-places" }
 async-trait.workspace = true

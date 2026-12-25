@@ -57,7 +57,7 @@ pub struct HttpResponse {
     pub status: u16,
     /// The protocol the response came over, which decides how Go renders the
     /// status: on HTTP/2 there is no reason phrase, and Go writes its own
-    /// `StatusText` instead (see [`crate::TmdbError::from_status_line`]).
+    /// `StatusText` instead.
     ///
     /// Go's resty transport offers HTTP/2 to every TLS server
     /// (`ForceAttemptHTTP2`), and so does this one, so both sides get whatever
@@ -273,6 +273,10 @@ pub(crate) async fn execute_with_retry<T: Transport + ?Sized>(
             Ok(response) => return Ok(response),
             Err(err) if attempt >= policy.count => return Err(err),
             Err(_) => {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "the shared wait after a failure, with a random part"
+                )]
                 tokio::time::sleep(policy.after(attempt, next_random())).await;
                 attempt += 1;
             }

@@ -10,7 +10,7 @@ use std::fmt;
 /// compile-time path (`workflows.default.[0].if_else...`); `Cel` carries a
 /// program evaluation failure.
 #[derive(Clone, Debug)]
-pub enum FlowError {
+pub(crate) enum FlowError {
     /// `ErrUnmatched` — `WorkflowError{key: "unmatched"}`.
     Unmatched,
     /// `ErrDeleteTorrent` — `WorkflowError{key: "delete_torrent"}`.
@@ -25,7 +25,7 @@ impl FlowError {
     /// Wrap a cause in a `RuntimeError` at `path` (mirrors the construction in
     /// `find_match` / `unmatched` / `delete`).
     #[must_use]
-    pub fn runtime(path: &[String], cause: FlowError) -> FlowError {
+    pub(crate) fn runtime(path: &[String], cause: FlowError) -> FlowError {
         FlowError::Runtime {
             path: path.join("."),
             cause: Box::new(cause),
@@ -34,7 +34,7 @@ impl FlowError {
 
     /// `errors.Is(err, ErrDeleteTorrent)` — walks the `Runtime` unwrap chain.
     #[must_use]
-    pub fn is_delete(&self) -> bool {
+    pub(crate) fn is_delete(&self) -> bool {
         match self {
             FlowError::Delete => true,
             FlowError::Runtime { cause, .. } => cause.is_delete(),
@@ -44,7 +44,7 @@ impl FlowError {
 
     /// `errors.Is(err, ErrUnmatched)`.
     #[must_use]
-    pub fn is_unmatched(&self) -> bool {
+    pub(crate) fn is_unmatched(&self) -> bool {
         match self {
             FlowError::Unmatched => true,
             FlowError::Runtime { cause, .. } => cause.is_unmatched(),
