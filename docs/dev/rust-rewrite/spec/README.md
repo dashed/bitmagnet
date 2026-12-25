@@ -2531,6 +2531,19 @@ is called timed out only if its time was up.
 Which jobs are deleted is decided in SQL, so [the drivers](#cleaning-up-finished-jobs) show that and no proof. That the
 loop waits as long as this says, and that a batch without a commit has deleted nothing, is outside too.
 
+### Which jobs a worker claims
+
+`admission.rs` in `bitmagnet-queue`, for all settings of a `process_torrent` worker and every priority:
+
+- The only consumer has no bound, also if one is set. Nobody else would do the jobs above it.
+- Beside Go, a job is left out for its priority exactly if that is above the bound that is set.
+- A worker claims every payload only as the only consumer, and one that needs TMDB or the search only if its classifier
+  can ask them.
+
+Which payloads a statement takes is SQL, which the tests on PostgreSQL compare with what the worker accepts. A job that
+waits for a retry is claimed only when no new one is due. So nothing here says that it gets its turn while new ones keep
+coming.
+
 ### What becomes of a claimed job
 
 `settlement.rs` in `bitmagnet-queue`, for every row that a claim can read, every answer of a handler and every draw:

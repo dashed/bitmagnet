@@ -60,8 +60,8 @@
 //! than the list is claimed once per interval, not in a loop.
 //!
 //! With [`ProcessTorrentWorkerConfig::sole`] the worker is the queue's only
-//! consumer ([`ProcessTorrentAdmission::Sole`]): it claims every due row up
-//! to the organic bound, whatever its payload, since no one else will. It
+//! consumer ([`ProcessTorrentAdmission::Sole`]): it claims every due row,
+//! whatever its payload and priority, since no one else will. It
 //! still abstains only on a TMDB 401, which needs a new key. Nothing short of
 //! a restart clears the client's 401 latch, so such a job stays excluded from
 //! the worker's claims for the life of the process. Otherwise it
@@ -125,7 +125,7 @@ use std::time::{Duration, Instant, SystemTime};
 use bitmagnet_blocking::{blocked, BlockError, BlockStep};
 use bitmagnet_queue::worker::{poll_once, work, Event, Pace, QueueWork, Refused, WorkerCounts};
 use bitmagnet_queue::{
-    AdmittedConsumeOutcome, Claim, ConsumeOutcome, DequeuedJob, JobVerdict,
+    Abilities, AdmittedConsumeOutcome, Claim, ConsumeOutcome, DequeuedJob, JobVerdict,
     ProcessTorrentAdmission, ProcessTorrentParams, ProtocolId, QueueJob, QueuePgError, QueueStore,
     PROCESS_TORRENT,
 };
@@ -508,15 +508,11 @@ impl ProcessTorrentWorker {
     /// with a live materializer.
     #[must_use]
     pub fn admission(&self) -> ProcessTorrentAdmission {
-        match (
-            self.materializer.is_live(),
-            self.config.organic_max_priority,
-        ) {
-            (false, _) => ProcessTorrentAdmission::FlagsOff,
-            (true, _) if self.config.sole => ProcessTorrentAdmission::Sole,
-            (true, None) => ProcessTorrentAdmission::FlagsOffOrOn,
-            (true, Some(max_priority)) => ProcessTorrentAdmission::Organic { max_priority },
-        }
+        ProcessTorrentAdmission::of(Abilities {
+            live: self.materializer.is_live(),
+            sole: self.config.sole,
+            organic_max_priority: self.config.organic_max_priority,
+        })
     }
 
     /// Claim, run, and settle at most one admitted job, without the loop.

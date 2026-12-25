@@ -31,6 +31,7 @@ use sqlx::query::Query;
 use sqlx::{PgPool, Postgres, Row};
 
 use self::held::Held;
+use crate::admission::ClaimSql;
 use crate::backoff::Jitter;
 use crate::pg::{panic_message, parse_status, ConsumeOutcome, DequeuedJob};
 use crate::settlement::{Begun, Refused, Said, Seen, Settlement, Waiting};
@@ -196,10 +197,9 @@ impl<'a> Claim<'a> {
                 admission,
                 excluded_ids,
             } => {
-                let claim = sqlx::query(admission.claim_sql()).bind(excluded_ids);
-                let claim = match admission.max_priority() {
-                    Some(max_priority) => claim.bind(max_priority),
-                    None => claim,
+                let claim = match admission.claim() {
+                    ClaimSql::OfAnyPriority(sql) => sqlx::query(sql).bind(excluded_ids),
+                    ClaimSql::UpTo(sql, last) => sqlx::query(sql).bind(excluded_ids).bind(last),
                 };
                 (claim, &SETTLE_TABLE)
             }

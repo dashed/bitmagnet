@@ -39,6 +39,7 @@ COURSE = "bitmagnet-dht-crawler", "src/course.rs", "course::proofs"
 ERRORS = "bitmagnet-queue", "src/cleanup.rs", "cleanup::proofs"
 SWEEP = "bitmagnet-queue", "src/cleanup/sweep.rs", "cleanup::sweep::proofs"
 SETTLEMENT = "bitmagnet-queue", "src/settlement.rs", "settlement::proofs"
+ADMISSION = "bitmagnet-queue", "src/admission.rs", "admission::proofs"
 TIMES = "bitmagnet-program", "src/stop.rs", "stop::proofs"
 REQUESTS = "bitmagnet-program", "src/lib.rs", "stop::proofs"
 
@@ -649,6 +650,26 @@ CONTROLS = {
         ("a batch may take the whole grace",
          "a_batch_is_over_before_the_grace_is_if_that_is_two_seconds_or_more", "limit <= grace - limit",
          ("(stop_grace / 2)", "(stop_grace)")),
+    ],
+    ADMISSION: [
+        ("the only consumer keeps to a bound that is set", "the_only_consumer_leaves_no_priority_out",
+         "!is_above_the_bound(worker, priority)",
+         ("Abilities { sole: true, .. } => Self::Sole,",
+          "Abilities { sole: true, organic_max_priority: None, .. } => Self::Sole,")),
+        ("a worker beside Go claims everything", "beside_go_the_bound_is_the_one_that_is_set",
+         "is_above_the_bound(worker, priority) == is_left_out",
+         ("            } => Self::Organic { max_priority },\n", "            } => {\n                let _ = max_priority;\n                Self::Sole\n            }\n")),
+        ("the bound is one too high", "beside_go_the_bound_is_the_one_that_is_set",
+         "is_above_the_bound(worker, priority) == is_left_out",
+         ("ClaimSql::UpTo(ORGANIC_PROCESS_TORRENT_CLAIM_SQL, max_priority)",
+          "ClaimSql::UpTo(ORGANIC_PROCESS_TORRENT_CLAIM_SQL, max_priority.saturating_add(1))")),
+        ("a worker without a live classifier claims what needs one", "a_worker_claims_only_what_it_can_do",
+         "worker.live && !worker.sole && worker.organic_max_priority.is_none()",
+         ("            Abilities { live: false, .. } => Self::FlagsOff,\n",
+          "            Abilities { live: false, sole: true, .. } => Self::FlagsOff,\n")),
+        ("a worker with a live classifier claims only what needs none", "a_worker_claims_only_what_it_can_do",
+         "!worker.live",
+         ("            } => Self::FlagsOffOrOn,\n", "            } => Self::FlagsOff,\n")),
     ],
     SETTLEMENT: [
         ("a late job runs if it has been tried before", "a_job_runs_unless_it_is_late_or_miscounted", "!seen.expired",

@@ -1700,6 +1700,9 @@ harness bitmagnet_queue::cleanup::sweep::proofs::an_answer_is_taken_as_it_is_unl
 harness bitmagnet_queue::cleanup::sweep::proofs::the_most_overdue_job_is_that_of_all_batches_of_this_sweep_and_of_no_other       2 covers
 harness bitmagnet_queue::cleanup::sweep::proofs::the_next_batch_follows_at_once_only_if_this_one_was_full_and_deleted_something  2 covers
 
+harness bitmagnet_queue::admission::proofs::a_worker_claims_only_what_it_can_do           1 covers
+harness bitmagnet_queue::admission::proofs::beside_go_the_bound_is_the_one_that_is_set    3 covers
+harness bitmagnet_queue::admission::proofs::the_only_consumer_leaves_no_priority_out      2 covers
 harness bitmagnet_queue::settlement::proofs::a_job_runs_unless_it_is_late_or_miscounted  5 covers
 harness bitmagnet_queue::settlement::proofs::every_retry_leaves_one_run_less             3 covers
 harness bitmagnet_queue::settlement::proofs::the_answer_of_the_handler_settles_the_job   4 covers
