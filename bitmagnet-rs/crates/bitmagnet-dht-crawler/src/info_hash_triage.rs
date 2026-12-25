@@ -109,8 +109,7 @@ enum Route {
 }
 
 reasons! {
-    /// Why a hash does not go on. The Go crawler has the same names for `Known` and `Blocked`,
-    /// and for the two routes.
+    /// Why a hash does not go on.
     enum Why {
         /// The batch had it already.
         Double,

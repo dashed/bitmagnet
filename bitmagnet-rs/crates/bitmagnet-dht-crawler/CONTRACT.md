@@ -1372,6 +1372,10 @@ If many places are held back, more places don't help much.
 - **The counts** are kept where a request or a result leaves the stage, whichever
   way that is. So a request is counted once by construction. A dropped call that
   blocks a hash or writes a batch is counted as such: it may have taken effect.
+- **The reason.** When the work of a stage ends, it gives back what becomes of the requests that are
+  left: they leave the crawler for one of its reasons, a result goes on in their place, or the stop has
+  ended the work. The reasons are an enum of the stage, and the books count each. So work that ends
+  without one does not compile, and a stage can't forget to count.
 - **A panic** in a task closes the route, drops the other tasks as if the stage had
   been told to end, counts them, and goes on in the caller. The supervisor sees
   it and tells the other stages to end. Before, a panic counted nothing. Only the
@@ -1386,15 +1390,15 @@ If many places are held back, more places don't help much.
 | `known`   | It ends here: the database has all of it.                  |
 | `blocked` | It ends here: nobody may save it, and nobody is asked.     |
 
-A batch is sent on in order. So a hash that waits for room in one route holds up those
-behind it, also the ones for the other route.
+Those that end here do so as soon as that is decided. The others are sent on in order. So a hash
+that waits for room in one route holds up those behind it, also the ones for the other route.
 
 ### How a stage ends early
 
 When the time is up, `DhtInfoHashTriageWorker` drops the batch at work wherever it
 waits: for the filter, the lookup, or room in a route. `queued_dropped` counts what
 was in its queue. `batch_dropped` counts the hashes of the batch without a double, and
-without those that are blocked or have taken their route already.
+without those that are blocked, are known or have taken their route already.
 
 If a route has closed, each hash for it is counted as `route_closed_dropped`, and
 triage goes on. A route closes early only if its stage has ended by itself. Then the
