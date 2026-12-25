@@ -153,7 +153,7 @@ impl DhtCrawlerObserveOnlyAppConfig {
             ping_capacity: checked_scaled_capacity(self.scaling_factor, 1)?,
             find_node_capacity: checked_scaled_capacity(self.scaling_factor, 10)?,
             sample_infohashes_capacity: checked_scaled_capacity(self.scaling_factor, 10)?,
-            sample_infohashes_places: checked_scaled_capacity(self.scaling_factor, 10)?,
+            sample_infohashes_places: go_places(self.scaling_factor, [None; 3])?.sample_infohashes,
             bootstrap_ping: DhtBootstrapPingProducerConfig {
                 bootstrap_nodes: self.bootstrap_nodes.clone(),
                 reseed_interval: self.reseed_bootstrap_nodes_interval,
@@ -527,23 +527,16 @@ impl DhtCrawlerAppConfig {
         ];
         let set_too = by_hand.iter().find(|(_, places)| places.is_some());
         match (self.places, set_too) {
-            (Some(_), Some(&(stage, _))) => {
-                Err(DhtCrawlerAppConfigErrorKind::PlacesSetTwice { stage })
-            }
-            (Some(budget), None) => StagePlaces::divide(budget)
-                .ok_or(DhtCrawlerAppConfigErrorKind::PlacesOutOfRange { budget }),
-            (None, _) => StagePlaces::without_budget(
-                self.scaling_factor,
-                self.sample_infohashes_places,
-                self.get_peers_places,
-                self.request_meta_info_places,
-            )
-            .ok_or(DhtCrawlerAppConfigErrorKind::ScalingCapacityOverflow {
-                scaling_factor: self.scaling_factor,
-                multiplier: 70,
+            (Some(_), Some(&(stage, _))) => Err(DhtCrawlerAppConfigError::new(
+                DhtCrawlerAppConfigErrorKind::PlacesSetTwice { stage },
+            )),
+            (Some(budget), None) => StagePlaces::divide(budget).ok_or_else(|| {
+                DhtCrawlerAppConfigError::new(DhtCrawlerAppConfigErrorKind::PlacesOutOfRange {
+                    budget,
+                })
             }),
+            (None, _) => go_places(self.scaling_factor, by_hand.map(|(_, places)| places)),
         }
-        .map_err(DhtCrawlerAppConfigError::new)
     }
 
     /// Return the runtime portion of the fully validated atomic graph policy.
@@ -717,6 +710,25 @@ pub enum DhtCrawlerAppConfigErrorKind {
     Downstream(#[source] DhtCrawlerDownstreamConfigError),
 }
 
+/// Without a budget: what Go gives the three stages, or the numbers that are set for them.
+fn go_places(
+    scaling_factor: usize,
+    [sample_infohashes, get_peers, request_meta_info]: [Option<NonZeroUsize>; 3],
+) -> Result<StagePlaces, DhtCrawlerAppConfigError> {
+    StagePlaces::without_budget(
+        scaling_factor,
+        sample_infohashes,
+        get_peers,
+        request_meta_info,
+    )
+    .ok_or_else(|| {
+        DhtCrawlerAppConfigError::new(DhtCrawlerAppConfigErrorKind::ScalingCapacityOverflow {
+            scaling_factor,
+            multiplier: 70,
+        })
+    })
+}
+
 fn require_supported<T>(
     name: &'static str,
     configured: &T,
@@ -867,7 +879,7 @@ mod tests {
     use bitmagnet_dht::{
         DhtBootstrapPingProducerConfig, DhtBootstrapPingProducerConfigError,
         DhtCrawlerMaintenanceConfig, DhtCrawlerMaintenanceConfigError, DhtRuntimeConfig,
-        DhtRuntimeConfigError, DHT_CHANNEL_MAX_CAPACITY,
+        DhtRuntimeConfigError, DhtStagePlaces, DHT_CHANNEL_MAX_CAPACITY,
     };
     use clap::{CommandFactory, FromArgMatches, Parser};
 
@@ -1366,15 +1378,21 @@ mod tests {
                 downstream.get_peers_lane,
                 DhtCrawlerDownstreamLaneConfig {
                     route_capacity: NonZeroUsize::new(20).unwrap(),
+                    worker_max_inflight: DhtStagePlaces::new(NonZeroUsize::new(40).unwrap()),
+                }
+            );
+            assert_eq!(
+                downstream.scrape_lane,
+                DhtCrawlerDownstreamLaneConfig {
+                    route_capacity: NonZeroUsize::new(20).unwrap(),
                     worker_max_inflight: NonZeroUsize::new(40).unwrap(),
                 }
             );
-            assert_eq!(downstream.scrape_lane, downstream.get_peers_lane);
             assert_eq!(
                 downstream.request_meta_info_lane,
                 DhtCrawlerDownstreamLaneConfig {
                     route_capacity: NonZeroUsize::new(20).unwrap(),
-                    worker_max_inflight: NonZeroUsize::new(80).unwrap(),
+                    worker_max_inflight: DhtStagePlaces::new(NonZeroUsize::new(80).unwrap()),
                 }
             );
 
@@ -1495,7 +1513,7 @@ mod tests {
                 NonZeroUsize::new(ten_scaling).unwrap()
             );
             assert_eq!(
-                projection.maintenance.sample_infohashes_places,
+                projection.maintenance.sample_infohashes_places.get(),
                 NonZeroUsize::new(ten_scaling).unwrap()
             );
             assert_eq!(
@@ -1511,18 +1529,21 @@ mod tests {
                 projection.downstream.get_peers_lane,
                 DhtCrawlerDownstreamLaneConfig {
                     route_capacity: ten_scaling,
-                    worker_max_inflight: twenty_scaling,
+                    worker_max_inflight: DhtStagePlaces::new(twenty_scaling),
                 }
             );
             assert_eq!(
                 projection.downstream.scrape_lane,
-                projection.downstream.get_peers_lane
+                DhtCrawlerDownstreamLaneConfig {
+                    route_capacity: ten_scaling,
+                    worker_max_inflight: twenty_scaling,
+                }
             );
             assert_eq!(
                 projection.downstream.request_meta_info_lane,
                 DhtCrawlerDownstreamLaneConfig {
                     route_capacity: ten_scaling,
-                    worker_max_inflight: forty_scaling,
+                    worker_max_inflight: DhtStagePlaces::new(forty_scaling),
                 }
             );
             assert_eq!(
@@ -1540,6 +1561,12 @@ mod tests {
         }
     }
 
+    /// The number, and 1 in its place, so that what else is there can be compared.
+    fn take<Stage>(places: &mut DhtStagePlaces<Stage>) -> usize {
+        let one = DhtStagePlaces::new(NonZeroUsize::MIN);
+        std::mem::replace(places, one).get().get()
+    }
+
     #[test]
     fn a_budget_replaces_the_places_of_three_stages_and_nothing_else() {
         let places = |more: &[&'static str]| {
@@ -1547,15 +1574,12 @@ mod tests {
             args.extend(more);
             let config = DhtCrawlerAppConfig::try_parse_from(args).expect("typed places");
             let mut projection = config.projection().expect("enough places");
+            let downstream = &mut projection.downstream;
             let three = [
-                &mut projection.maintenance.sample_infohashes_places,
-                &mut projection.downstream.get_peers_lane.worker_max_inflight,
-                &mut projection
-                    .downstream
-                    .request_meta_info_lane
-                    .worker_max_inflight,
-            ]
-            .map(|places| std::mem::replace(places, NonZeroUsize::MIN).get());
+                take(&mut projection.maintenance.sample_infohashes_places),
+                take(&mut downstream.get_peers_lane.worker_max_inflight),
+                take(&mut downstream.request_meta_info_lane.worker_max_inflight),
+            ];
             (three, projection)
         };
         let (today, rest) = places(&[]);

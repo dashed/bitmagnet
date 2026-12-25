@@ -110,8 +110,7 @@ pub(crate) use downstream_composition::{
     DhtCrawlerDownstreamLaneConfig, DhtCrawlerDownstreamStatsHandle, DhtCrawlerDownstreamWorkers,
 };
 pub(crate) use get_peers::{
-    DhtGetPeersWorker, DhtGetPeersWorkerConfig, DhtGetPeersWorkerExit, DhtGetPeersWorkerStats,
-    DhtGetPeersWorkerStatsHandle,
+    DhtGetPeersWorker, DhtGetPeersWorkerExit, DhtGetPeersWorkerStats, DhtGetPeersWorkerStatsHandle,
 };
 pub(crate) use info_hash_triage::{
     DhtInfoHashTriageConfig, DhtInfoHashTriageStatsHandle, DhtTorrentTriageRow,
@@ -134,9 +133,9 @@ pub(crate) use persist_torrent_worker::{
 pub(crate) use pipeline_supervisor::DhtCrawlerPipelineLifecycleHandle;
 pub(crate) use request_meta_info::{
     DefaultDhtMetaInfoBanningChecker, DhtInfoHashBlocker, DhtMetaInfoBanningChecker,
-    DhtMetaInfoRequester, DhtRequestMetaInfoWorker, DhtRequestMetaInfoWorkerConfig,
-    DhtRequestMetaInfoWorkerExit, DhtRequestMetaInfoWorkerStats,
-    DhtRequestMetaInfoWorkerStatsHandle, RequestMetaInfoCollaboratorError,
+    DhtMetaInfoRequester, DhtRequestMetaInfoWorker, DhtRequestMetaInfoWorkerExit,
+    DhtRequestMetaInfoWorkerStats, DhtRequestMetaInfoWorkerStatsHandle,
+    RequestMetaInfoCollaboratorError,
 };
 pub(crate) use request_meta_info_route::{
     dht_request_meta_info_channel_with_capacity, DhtMetaInfoRequest, DhtRequestMetaInfoInput,

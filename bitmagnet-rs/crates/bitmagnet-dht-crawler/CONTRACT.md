@@ -1273,20 +1273,33 @@ these limits is reached.
 
 Three stages do most of the waiting: asking nodes for hashes, looking up peers, and
 fetching metadata. They get their places out of one budget, `DHT_CRAWLER_PLACES`.
-`src/stage_places.rs` divides it with `bitmagnet-stage-places`, in the proportions
-1 : 2 : 4. Those are the proportions of Go's numbers, not measured ones.
+`src/stage_places.rs` divides it with `bitmagnet-stage-places`, for stages that need
+places in the proportions 1 : 2 : 4. Those are the proportions of Go's numbers, not
+measured ones. The answer is the split in whole places with the fastest brake, and the
+smallest of those. So a place that would not help stays unused.
 
 Without a budget each stage gets what Go gives it, which is 10, 20 and 40 places for
-each unit of `DHT_CRAWLER_SCALING_FACTOR`. The queues and all other stages follow the
-scaling factor in any case.
+each unit of `DHT_CRAWLER_SCALING_FACTOR`.
 
 A number for one stage replaces Go's, and the other stages keep theirs:
 `DHT_CRAWLER_SAMPLE_INFOHASHES_PLACES`, `DHT_CRAWLER_GET_PEERS_PLACES` and
 `DHT_CRAWLER_REQUEST_META_INFO_PLACES`.
 
 The program refuses to start with a budget and one of these numbers, so the three never
-take more than a budget that is set. It also refuses a budget of fewer than three. The
-budget counts places, not sockets or memory.
+take more than a budget that is set. It also refuses a budget of fewer than three.
+
+The number of a stage is a `DhtStagePlaces` of that stage. It doesn't fit another one, and
+only `src/stage_places.rs` makes it, besides the defaults of the two configurations.
+
+The budget counts places, not sockets or memory. A place is taken from the moment an item
+leaves the queue until its last result is handed on, so results that wait for room in the
+next queue are in it. **Not in the budget:**
+
+- the queues before the stages, and the places for pings, for finding nodes and for
+  scraping. They follow the scaling factor in any case.
+- the two queues before the database, with room for 1,000 each, and the batch that each of
+  the two stages behind them is saving.
+- what one place holds: a connection to a peer, and the metadata that it has sent so far.
 
 ### How the pipeline stops
 

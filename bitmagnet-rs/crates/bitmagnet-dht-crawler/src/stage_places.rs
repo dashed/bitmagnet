@@ -1,10 +1,13 @@
 //! How many places the crawler's stages get, out of one budget.
 //!
 //! The split itself, and what is proven about it, is in `bitmagnet-stage-places`. Here is
-//! what it is called with.
+//! what it is called with, and which stage gets which part. Nobody else makes the numbers
+//! that the stages run with: each is a [`DhtStagePlaces`] of its stage, and Semguard's rule
+//! `stage-places` finds whoever makes one elsewhere.
 
 use std::num::NonZeroUsize;
 
+use bitmagnet_dht::{DhtStagePlaces, GetPeersStage, RequestMetaInfoStage, SampleInfoHashesStage};
 use bitmagnet_stage_places::{places, Stage};
 
 /// The stages one after the other: asking nodes for hashes, looking up peers, and fetching
@@ -29,9 +32,9 @@ const fn held_for(held: u32) -> Stage {
 /// How many pieces of work each stage has in hand at once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct StagePlaces {
-    pub(crate) sample_infohashes: NonZeroUsize,
-    pub(crate) get_peers: NonZeroUsize,
-    pub(crate) request_meta_info: NonZeroUsize,
+    pub(crate) sample_infohashes: DhtStagePlaces<SampleInfoHashesStage>,
+    pub(crate) get_peers: DhtStagePlaces<GetPeersStage>,
+    pub(crate) request_meta_info: DhtStagePlaces<RequestMetaInfoStage>,
 }
 
 impl StagePlaces {
@@ -40,9 +43,9 @@ impl StagePlaces {
         let whole = |places: u64| usize::try_from(places).ok().and_then(NonZeroUsize::new);
         let [sample_infohashes, get_peers, request_meta_info] = places(budget, &STAGES)?;
         Some(Self {
-            sample_infohashes: whole(sample_infohashes)?,
-            get_peers: whole(get_peers)?,
-            request_meta_info: whole(request_meta_info)?,
+            sample_infohashes: DhtStagePlaces::new(whole(sample_infohashes)?),
+            get_peers: DhtStagePlaces::new(whole(get_peers)?),
+            request_meta_info: DhtStagePlaces::new(whole(request_meta_info)?),
         })
     }
 
@@ -58,9 +61,9 @@ impl StagePlaces {
         let budget = u64::try_from(scaling_factor).ok()?.checked_mul(70)?;
         let go = Self::divide(budget)?;
         Some(Self {
-            sample_infohashes: sample_infohashes.unwrap_or(go.sample_infohashes),
-            get_peers: get_peers.unwrap_or(go.get_peers),
-            request_meta_info: request_meta_info.unwrap_or(go.request_meta_info),
+            sample_infohashes: sample_infohashes.map_or(go.sample_infohashes, DhtStagePlaces::new),
+            get_peers: get_peers.map_or(go.get_peers, DhtStagePlaces::new),
+            request_meta_info: request_meta_info.map_or(go.request_meta_info, DhtStagePlaces::new),
         })
     }
 }
@@ -72,9 +75,9 @@ mod tests {
     fn numbers(places: Option<StagePlaces>) -> Option<[usize; 3]> {
         places.map(|places| {
             [
-                places.sample_infohashes.get(),
-                places.get_peers.get(),
-                places.request_meta_info.get(),
+                places.sample_infohashes.get().get(),
+                places.get_peers.get().get(),
+                places.request_meta_info.get().get(),
             ]
         })
     }
