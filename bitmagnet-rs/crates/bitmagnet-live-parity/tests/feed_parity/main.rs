@@ -2,7 +2,7 @@
 //!
 //! Both servers read one database, with torrents that [`store`] makes. Ephyra generates the
 //! requests, and each goes to the real Go server and to the Rust router over HTTP. The status, the
-//! content type and the body must be the same. [`Answer::allows`] has the two exceptions.
+//! content type and the body must be the same. [`Answer::allows`] has the exceptions.
 //!
 //! Needs the Go oracle and a PostgreSQL server, where Go creates the database:
 //!
@@ -29,7 +29,8 @@ use serde_json::json;
 use sqlx::postgres::PgPoolOptions;
 use tokio::runtime::Runtime;
 
-use request::{has_an_id_that_is_no_text, request, target, Request};
+use request::{has_a_broken_path, has_an_id_that_is_no_text, request, target, Request};
+use store::ODD_CODEC;
 
 /// What an answer must be equal in.
 #[derive(Debug, PartialEq, Eq)]
@@ -49,6 +50,17 @@ impl Answer {
         if self.failed() && rust.failed() {
             // Each language's driver has its own words for an error of the database.
             return self.content_type == rust.content_type;
+        }
+        if self.failed()
+            && String::from_utf8_lossy(&self.body).contains("is not a valid VideoCodec")
+        {
+            // Go fails for a codec that it does not know. Rust passes the name on.
+            let codec = format!("<torznab:attr name=\"video\" value=\"{ODD_CODEC}\"");
+            return rust.status == "200" && String::from_utf8_lossy(&rust.body).contains(&codec);
+        }
+        if self.status == "400" && has_a_broken_path(target) {
+            // Go's HTTP server refuses it before the feed sees it. To Rust it is no profile.
+            return rust.status == "404" && rust.body.starts_with(b"profile not found: ");
         }
         if self.failed() && has_an_id_that_is_no_text(target) {
             // Go asks PostgreSQL for the bytes, which refuses them. No torrent has such an id.
@@ -144,7 +156,14 @@ impl Servers {
     }
 
     fn ask(&self, target: &str) -> (Answer, Answer) {
-        (get(&self.go, target), get(&self.rust, target))
+        let mut go = get(&self.go, target);
+        if go.status == "301" {
+            // Go sends `/torznab` to `/torznab/`, and Rust answers at once. The client sees the same.
+            let there = target.replacen("/torznab", "/torznab/", 1);
+            assert!(!target.starts_with("/torznab/"), "{target}: a redirect");
+            go = get(&self.go, &there);
+        }
+        (go, get(&self.rust, target))
     }
 }
 
@@ -237,6 +256,7 @@ fn describe(rust: &Answer) -> Seen {
     seen.mark(text.contains("<error"), "an error of the protocol");
     seen.mark(text.contains("<caps"), "capabilities");
     seen.mark(rust.status == "404", "no such profile");
+    seen.mark(rust.status == "400", "no such path");
     seen.mark(rust.failed(), "a failed search");
     seen
 }
@@ -253,6 +273,12 @@ const REACHED: &[&str] = &[
 
 /// The smallest requests that Go and Rust once answered differently.
 const DIFFERED: &[&str] = &[
+    // Rust knew the path only with its slash.
+    "/torznab?t=caps",
+    "/torznab?t=search&limit=5",
+    // Go fails, and Rust shows the torrent.
+    "/torznab/api?t=search&q=oddcodec",
+    "/torznab/%zz/api?t=caps",
     // Rust kept 32 bits of an offset, and an empty feed was the answer to a negative one.
     "/torznab/api?t=search&offset=-1",
     "/torznab/api?t=search&offset=-9223372036854775808",

@@ -39,14 +39,17 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-SPEC = Path(__file__).resolve().parent
+# With REPOSITORY=FOLDER this script and those beside it look at that one. So the main line's own scripts can
+# judge a commit whose scripts nobody has read yet.
+ROOT = Path(os.environ.get("REPOSITORY") or Path(__file__).resolve().parents[4]).resolve()
+SPEC = ROOT / "docs/dev/rust-rewrite/spec"
 LIST = SPEC / "campaigns.txt"
-WORKFLOWS = SPEC.parents[3] / ".github/workflows"
+WORKFLOWS = ROOT / ".github/workflows"
 SPOCK = os.environ.get("SPOCK", "spock")
 EVERYSTATE = os.environ.get("EVERYSTATE", "everystate")
-WORKSPACE = SPEC.parents[3] / "bitmagnet-rs"
-LEAN = SPEC.parents[3] / "bitmagnet-lean"
-PROOFS = SPEC.parents[3] / "bitmagnet-proofs"
+WORKSPACE = ROOT / "bitmagnet-rs"
+LEAN = ROOT / "bitmagnet-lean"
+PROOFS = ROOT / "bitmagnet-proofs"
 LAKE = os.environ.get("LAKE", "lake")
 # `spock prove` starts it by this name.
 SOLVER = "z3"

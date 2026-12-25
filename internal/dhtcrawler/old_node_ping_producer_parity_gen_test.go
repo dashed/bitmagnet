@@ -29,7 +29,7 @@ var updateDHTCrawlerOldNodePingProducerParity = flag.Bool(
 	"rewrite the Rust DHT crawler old-node ping-producer parity fixture",
 )
 
-const crawlerOldNodePingProducerFixtureSHA256 = "4c50cf3d8abd1e9ddb14e020b623c5b3781eacc0368a0fef5c60de4afc80d212"
+const crawlerOldNodePingProducerFixtureSHA256 = "c03a15c6dff24b72af38888ddd962ebe3cbfeca959ef2c01fea336ef373e9ef1"
 
 var crawlerOldNodePingProducerFixtureIDs = [...]string{
 	"production_source_factory_and_lifecycle_contract",
@@ -619,7 +619,7 @@ func (k *nodeKeyspace) getLastRespondedBefore(t time.Time) []Node {
 	var peers []Node
 
 	for _, it := range k.items {
-		if it.lastRespondedAt.Before(t) {
+		if it.Time().Before(t) {
 			peers = append(peers, it)
 		}
 	}

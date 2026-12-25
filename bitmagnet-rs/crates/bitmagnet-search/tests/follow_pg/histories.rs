@@ -3,7 +3,8 @@
 //!
 //! After every tick, each torrent whose last change is not later than the watermark
 //! must be in the index as PostgreSQL has it. At the end, once the errors are over,
-//! the index must be equal to one that the real backfill builds from nothing.
+//! the index must be equal to one that the real backfill builds from nothing. Only if a
+//! deletion was pruned that the follower had not read, it must stay where it is instead.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
@@ -13,6 +14,7 @@ use std::time::Duration;
 use bitmagnet_campaign::prelude::gens;
 use bitmagnet_campaign::prelude::*;
 use bitmagnet_campaign::{assert_seen, Refusal, Seen};
+use bitmagnet_db::DeletionsAfter;
 use bitmagnet_model::InfoHash;
 use bitmagnet_search::follow::FollowConfig;
 use bitmagnet_search::pathsearch::PathSearchServer;
@@ -36,6 +38,8 @@ enum Op {
     /// One transaction, so one time for all of them.
     Delete(BTreeSet<u32>),
     PassTime(i64),
+    /// The deletions that are at least this old go from `deleted_torrents`.
+    Prune(i64),
     /// This many seconds later.
     Tick(i64, Trouble),
     /// The process is killed between two ticks, and starts again.
@@ -87,6 +91,7 @@ fn history(g: &mut Source) -> History {
             BoxGen::new(delete.map(|numbers| Op::Delete(numbers.into_iter().collect()))),
         ),
         (2, BoxGen::new(gens::int(1..=3i64).map(Op::PassTime))),
+        (1, BoxGen::new(gens::int(0..=4i64).map(Op::Prune))),
         (
             8,
             BoxGen::new((gens::int(0..=3i64), trouble).map(|(later, how)| Op::Tick(later, how))),
@@ -145,30 +150,62 @@ async fn check_promise<I: Subject>(
     Ok(())
 }
 
+fn wrong<I: Subject, T>(what: &str, shown: String) -> Result<T, Refusal> {
+    Err(Refusal::new(format!("{}: {what}", I::NAME), shown))
+}
+
 /// Without more errors, the backlog ends, and the index is what a backfill builds.
+///
+/// If a deletion after the watermark was `pruned`, the follower stays there and says why, and
+/// the backfill is what helps. Returns whether that was so.
 async fn check_end<I: Subject>(
     lane: &mut Lane<I>,
     now: i64,
     torrents: &Truth,
-) -> Result<(), Refusal> {
-    let wrong = |what: &str, shown: String| {
-        let reason = format!("{}: {what}", I::NAME);
-        Err(Refusal::new(reason, shown))
-    };
+    pruned: Option<i64>,
+) -> Result<bool, Refusal> {
+    let before = lane.watermark();
+    if pruned.is_some_and(|newest| newest > before) {
+        lane.tick(now, Trouble::None).await;
+        let said = lane.deletions();
+        if lane.watermark() != before || !matches!(said, Some(DeletionsAfter::Pruned { .. })) {
+            return wrong::<I, _>("goes on without a deletion", format!("it says {said:?}"));
+        }
+        let rebuilt = rebuild::<I>(lane, torrents).await?;
+        let wants = I::wants(torrents);
+        if rebuilt != wants {
+            let shown = format!("finds {rebuilt:?}, wants {wants:?}");
+            return wrong::<I, _>("a new index is not as PostgreSQL", shown);
+        }
+        return Ok(true);
+    }
+
     let mut ticks = 0;
     while lane.watermark() != now - LAG {
         ticks += 1;
         if ticks > 200 {
-            return wrong("the backlog does not end", format!("{ticks} ticks"));
+            return wrong::<I, _>("the backlog does not end", format!("{ticks} ticks"));
         }
         lane.tick(now, Trouble::None).await;
     }
     let (finds, wants) = (lane.index().finds(torrents).await, I::wants(torrents));
     if finds != wants {
         let shown = format!("finds {finds:?}, wants {wants:?}");
-        return wrong("the index is not as PostgreSQL in the end", shown);
+        return wrong::<I, _>("the index is not as PostgreSQL in the end", shown);
     }
+    let rebuilt = rebuild::<I>(lane, torrents).await?;
+    if finds != rebuilt {
+        let shown = format!("finds {finds:?}, a clean one {rebuilt:?}");
+        return wrong::<I, _>("the index is not a clean one in the end", shown);
+    }
+    Ok(false)
+}
 
+/// What a search finds in an index that the real backfill builds from nothing.
+async fn rebuild<I: Subject>(
+    lane: &Lane<I>,
+    torrents: &Truth,
+) -> Result<BTreeMap<Vec<u8>, String>, Refusal> {
     let clean = lane.dir.path().join("clean");
     let index = clean.join("index");
     let output = Command::new(I::BACKFILL)
@@ -179,15 +216,10 @@ async fn check_end<I: Subject>(
         .output()
         .expect("run the backfill");
     if !output.status.success() {
-        return wrong("the backfill fails", format!("{output:?}"));
+        return wrong::<I, _>("the backfill fails", format!("{output:?}"));
     }
     let clean = Disk::open(&clean).expect("the clean index");
-    let rebuilt = I::open(clean).finds(torrents).await;
-    if finds != rebuilt {
-        let shown = format!("finds {finds:?}, a clean one {rebuilt:?}");
-        return wrong("the index is not a clean one in the end", shown);
-    }
-    Ok(())
+    Ok(I::open(clean).finds(torrents).await)
 }
 
 /// A history's two followers, each with its own index and watermark.
@@ -225,6 +257,9 @@ async fn run(history: &History) -> Result<Seen, Refusal> {
     // When each torrent last changed, and which exist.
     let mut changed: BTreeMap<u32, i64> = BTreeMap::new();
     let mut live: BTreeSet<u32> = BTreeSet::new();
+    // The times in `deleted_torrents`, and the newest of those that were pruned.
+    let mut deleted: BTreeMap<u32, i64> = BTreeMap::new();
+    let mut pruned: Option<i64> = None;
 
     for op in &history.ops {
         match op {
@@ -250,9 +285,19 @@ async fn run(history: &History) -> Result<Seen, Refusal> {
                 for number in gone {
                     live.remove(&number);
                     changed.insert(number, now);
+                    deleted.insert(number, now);
                 }
             }
             Op::PassTime(seconds) => now += seconds,
+            Op::Prune(age) => {
+                let upto = now - age;
+                let done = bitmagnet_db::prune_deleted_torrents(&pool, upto).await;
+                let gone = done.expect("prune the deletions");
+                seen.mark(gone > 0, "deletions are pruned");
+                let newest = deleted.values().copied().filter(|at| *at <= upto).max();
+                pruned = pruned.max(newest);
+                deleted.retain(|_, at| *at > upto);
+            }
             Op::Tick(later, trouble) => {
                 now += later;
                 for mut events_of_tick in [
@@ -285,8 +330,9 @@ async fn run(history: &History) -> Result<Seen, Refusal> {
 
     now += LAG + 1;
     let torrents = truth(&pool).await;
-    check_end(&mut lanes.main, now, &torrents).await?;
-    check_end(&mut lanes.path, now, &torrents).await?;
+    let main = check_end(&mut lanes.main, now, &torrents, pruned).await?;
+    let path = check_end(&mut lanes.path, now, &torrents, pruned).await?;
+    seen.mark(main || path, "an index that missed a deletion");
 
     // Memory is bounded by a page, whatever the window holds.
     let pages = events.iter().filter_map(|event| match event {
@@ -330,6 +376,8 @@ fn every_history_ends_in_a_clean_rebuild() {
     let labels = [
         "a deletion takes several pages",
         "a power cut takes back a commit",
+        "deletions are pruned",
+        "an index that missed a deletion",
         "killed in a tick",
         "a failed page",
         "a lost answer",

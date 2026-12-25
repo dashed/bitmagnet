@@ -13,8 +13,13 @@ use sqlx::postgres::PgRow;
 use sqlx::{PgPool, Row as _};
 use tokio::time::Instant;
 
-/// The pause after a sweep, and after an error. Go has the same.
-const INTERVAL: Duration = Duration::from_secs(10 * 60);
+use self::sweep::{Batch, Failure, Next, Sweep};
+
+#[cfg(kani)]
+mod proofs;
+mod sweep;
+
+pub(crate) use self::sweep::batch_limit;
 
 /// Has a worker clean up `queue_jobs`, for all queues, and says how that goes.
 #[derive(Debug, Clone)]
@@ -71,23 +76,26 @@ impl Cleanup {
         registry.register(Box::new(cleanup.oldest_overdue.clone()))?;
         registry.register(Box::new(cleanup.deleted.clone()))?;
         registry.register(Box::new(cleanup.failures.clone()))?;
-        for outcome in [ROLLED_BACK, TIMED_OUT, UNKNOWN] {
-            cleanup.failures.with_label_values(&[outcome]);
+        for failure in [Failure::RolledBack, Failure::TimedOut, Failure::Unknown] {
+            cleanup.failures.with_label_values(&[label(failure)]);
         }
         Ok(cleanup)
     }
 }
 
-const ROLLED_BACK: &str = "rolled_back";
-const TIMED_OUT: &str = "timed_out";
-const UNKNOWN: &str = "unknown";
+const fn label(failure: Failure) -> &'static str {
+    match failure {
+        Failure::RolledBack => "rolled_back",
+        Failure::TimedOut => "timed_out",
+        Failure::Unknown => "unknown",
+    }
+}
 
 /// A sweep, which may take several batches, and the pause before the next one.
 pub(crate) struct Sweeper<'a> {
     cleanup: &'a Cleanup,
     due: Instant,
-    /// The most overdue job of this sweep so far, in seconds.
-    oldest_overdue: f64,
+    sweep: Sweep,
 }
 
 impl<'a> Sweeper<'a> {
@@ -96,7 +104,7 @@ impl<'a> Sweeper<'a> {
         Self {
             cleanup,
             due: Instant::now(),
-            oldest_overdue: 0.0,
+            sweep: Sweep::default(),
         }
     }
 
@@ -109,42 +117,37 @@ impl<'a> Sweeper<'a> {
     /// back, unless its `COMMIT` was on its way.
     pub(crate) async fn batch(&mut self, pool: &PgPool, limit: Duration) {
         let until = Instant::now() + limit;
-        let batch = match delete_batch(pool, until).await {
-            Ok(batch) => batch,
-            Err(error) => {
-                let outcome = error.outcome(Instant::now() >= until);
-                tracing::error!(%error, outcome, "error deleting old queue jobs");
-                self.cleanup.failures.with_label_values(&[outcome]).inc();
-                self.oldest_overdue = 0.0;
-                self.due = Instant::now() + INTERVAL;
-                return;
+        let end = delete_batch(pool, until).await.map_err(|error| {
+            let failure = error.failure(Instant::now() >= until);
+            tracing::error!(%error, outcome = label(failure), "error deleting old queue jobs");
+            failure
+        });
+        if let Ok(batch) = &end {
+            self.cleanup.deleted.inc_by(batch.deleted());
+            if batch.deleted() > 0 {
+                tracing::debug!(
+                    count = batch.deleted(),
+                    more = batch.more(),
+                    "deleted old queue jobs"
+                );
             }
-        };
-        self.cleanup.deleted.inc_by(batch.deleted);
-        self.oldest_overdue = self.oldest_overdue.max(batch.oldest_overdue);
-        if batch.deleted > 0 {
-            tracing::debug!(
-                count = batch.deleted,
-                more = batch.more,
-                "deleted old queue jobs"
-            );
         }
-        if batch.more {
-            self.due = Instant::now();
-            return;
+        let next = self.sweep.after(end);
+        match next {
+            Next::Batch => {}
+            Next::PauseAfterSweep { oldest_overdue } => {
+                self.cleanup.oldest_overdue.set(oldest_overdue);
+                self.cleanup.last_success.set(unix_seconds());
+            }
+            Next::PauseAfter(failure) => {
+                self.cleanup
+                    .failures
+                    .with_label_values(&[label(failure)])
+                    .inc();
+            }
         }
-        self.cleanup.oldest_overdue.set(self.oldest_overdue);
-        self.oldest_overdue = 0.0;
-        self.cleanup.last_success.set(unix_seconds());
-        self.due = Instant::now() + INTERVAL;
+        self.due = Instant::now() + next.wait();
     }
-}
-
-struct Batch {
-    deleted: u64,
-    /// It was a full one, so there may be more.
-    more: bool,
-    oldest_overdue: f64,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -161,16 +164,16 @@ enum BatchError {
 impl BatchError {
     /// An administrator can cancel a batch before its time is up, and the error
     /// is the same.
-    const fn outcome(&self, time_is_up: bool) -> &'static str {
+    const fn failure(&self, time_is_up: bool) -> Failure {
         match self {
             Self::NotRun(BoundedError::TimedOut)
             | Self::NotCommitted(CommitError::RolledBack(BoundedError::TimedOut))
                 if time_is_up =>
             {
-                TIMED_OUT
+                Failure::TimedOut
             }
-            Self::NotRun(_) | Self::NotCommitted(CommitError::RolledBack(_)) => ROLLED_BACK,
-            Self::NotCommitted(CommitError::Unknown(_)) | Self::Unreadable(_) => UNKNOWN,
+            Self::NotRun(_) | Self::NotCommitted(CommitError::RolledBack(_)) => Failure::RolledBack,
+            Self::NotCommitted(CommitError::Unknown(_)) | Self::Unreadable(_) => Failure::Unknown,
         }
     }
 }
@@ -190,11 +193,12 @@ async fn delete_batch(pool: &PgPool, until: Instant) -> Result<Batch, BatchError
 
 fn read_batch(rows: &[PgRow]) -> Result<Batch, sqlx::Error> {
     let row = rows.first().ok_or(sqlx::Error::RowNotFound)?;
-    Ok(Batch {
-        deleted: row.try_get::<i64, _>("deleted")?.unsigned_abs(),
-        more: row.try_get("more")?,
-        oldest_overdue: row.try_get("oldest_overdue_seconds")?,
-    })
+    Batch::read(
+        row.try_get("deleted")?,
+        row.try_get("more")?,
+        row.try_get("oldest_overdue_seconds")?,
+    )
+    .ok_or_else(|| sqlx::Error::Decode("the numbers contradict each other".into()))
 }
 
 fn unix_seconds() -> f64 {

@@ -629,8 +629,8 @@ def main():
     if not wrong:
         text = "\n".join(page(guarantees, abstractions, spare, lines))
         if command == "write":
-            PAGE.write_text(text)
-        elif not PAGE.exists() or PAGE.read_text() != text:
+            PAGE.write_bytes(text.encode())
+        elif not PAGE.exists() or PAGE.read_bytes() != text.encode():
             wrong.append(f"{PAGE.name} is out of date: run assurance.py write")
     count = {level: sum(level in guarantee.get("levels", []) for guarantee in guarantees)
              for level in LEVELS}

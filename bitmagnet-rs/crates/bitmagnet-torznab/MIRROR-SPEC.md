@@ -330,5 +330,20 @@ order, with the id last, so the next page fits. The
 [description of the model](../../../docs/dev/rust-rewrite/spec/README.md#the-torznab-feed)
 says what an offset can't promise.
 
-What a client then sees that Go does not do: a search that takes longer than the
-limit ends with status 500.
+### What a client sees that is not as in Go
+
+Each of these is meant. `feed_parity` knows the last four, and refuses any other difference.
+
+| | Go | This server |
+| --- | --- | --- |
+| A search that takes longer than the limit | goes on without an end | ends with status 500, and so does its query |
+| The client leaves | the query goes on | the query ends |
+| A page | is read in several steps, and what changes in between can be missing in it | is what the feed was at one moment |
+| `/torznab` without the last slash | sends the client to `/torznab/` | is `/torznab/` |
+| A video codec that has no name in Go | status 500 | is in the feed as it is |
+| An `imdbid` that is no UTF-8 | status 500 | finds nothing |
+| A broken escape in the path | status 400, from Go's HTTP server | status 404, as for a profile that does not exist |
+
+The limit matters most to a client. Sonarr, Radarr and Prowlarr wait 100 seconds unless they are set
+otherwise. After an error, Sonarr and Radarr leave the whole indexer alone for a time that grows with each
+one.
