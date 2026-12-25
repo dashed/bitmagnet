@@ -721,7 +721,7 @@ fn fixture_envelope_source_and_execution_partition_are_exact() {
             .collect::<Vec<_>>(),
         IDS
     );
-    assert_eq!(RUST_NONCLAIMS.len(), 8);
+    assert_eq!(RUST_NONCLAIMS.len(), 7);
     assert_empty_expected_except(&rows[0], "source");
     assert_empty_expected_except(&rows[1], "handshakes");
     assert_empty_expected_except(&rows[2], "extensionHandshakes");
@@ -963,7 +963,7 @@ fn recursively_strict_schema_duplicate_maps_and_presence_are_enforced() {
         let row = row.as_object().expect("extension object");
         assert!(row.contains_key("metadataSizeInput"));
         assert!(row.contains_key("utMetadataInput"));
-        assert_eq!(row.len(), 15);
+        assert_eq!(row.len(), 14);
     }
     let parser_raw: Value =
         serde_json::from_str(FIXTURE_TEXT.lines().nth(5).expect("parser row")).expect("JSON");
