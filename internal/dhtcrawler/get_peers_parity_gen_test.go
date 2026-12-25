@@ -35,7 +35,7 @@ var updateDHTCrawlerGetPeersParity = flag.Bool(
 	"rewrite the Rust DHT crawler get-peers parity fixture",
 )
 
-const crawlerGetPeersFixtureSHA256 = "1e59d6e9118d3b0895c0cda0dbcf9ecf0c0a392aa975528c5443a3cc249ba89e"
+const crawlerGetPeersFixtureSHA256 = "90e786046c6b0d62a2d03e9c8c6d54cf7b12eb5869b2feb6f3a4e8f112c1f99e"
 
 const crawlerGetPeersOrderSeed = 16
 
@@ -976,8 +976,8 @@ func crawlerGetPeersPrerequisiteDigests(t *testing.T) map[string]string {
 		"testdata/parity/dht/peer_sample_client.jsonl":           "8c432a1555587a0c3dff51af3191c689adb3a2eda8b6515975ee1470b4bdfe51",
 		"testdata/parity/dht/ktable_core.jsonl":                  "b49854c20df24afec5f9bf76c22b2bdd12ca0a629cd3f199a742d44adf99844e",
 		"testdata/parity/dht/ktable_temporal.jsonl":              "03178e62efbc40519ccc0496204a081469ef49cf6b1a2336cff39b474a745444",
-		"testdata/parity/dht/dht_crawler_info_hash_triage.jsonl": "cc17c0525288c47dfeb7637292cfc1def6e047263fa4b14b0de6f8cc2bb26e60",
-		"testdata/parity/dht/dht_crawler_discovered_nodes.jsonl": "095b4b6ff14a912149689192989c6f75fe528d38035859e345163229edb70024",
+		"testdata/parity/dht/dht_crawler_info_hash_triage.jsonl": "75cb4e88f58d26f44c58b5f8ce62fd52b10b3714d09616241663a8d686e418e6",
+		"testdata/parity/dht/dht_crawler_discovered_nodes.jsonl": "94902987c68877ce128c406c578816cd3ec61c25a99bc2be946d97e4b34c2cb3",
 	}
 	crawlerGetPeersValidateDigests(t, want)
 	return want
