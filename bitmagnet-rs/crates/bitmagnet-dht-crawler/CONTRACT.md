@@ -1390,6 +1390,10 @@ If many places are held back, more places don't help much.
 | `known`   | It ends here: the database has all of it.                  |
 | `blocked` | It ends here: nobody may save it, and nobody is asked.     |
 
+A hash that goes on has a reason too: what the database lacks of it. It goes to get-peers if that is the torrent,
+its files, their number, or the files of a torrent that had too many for the limit before. It goes to scrape
+if only the counts are missing or older than the rescrape threshold. If it lacks both, get-peers comes first.
+
 Those that end here do so as soon as that is decided. The others are sent on in order. So a hash
 that waits for room in one route holds up those behind it, also the ones for the other route.
 

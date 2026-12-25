@@ -400,6 +400,16 @@ caught_by = [
 ]
 
 [[bugs]]
+name = "a hash with new counts is scraped, and one with old counts is not"
+file = "crates/bitmagnet-dht-crawler/src/info_hash_triage.rs"
+edits = [
+  { old = "i128::from(updated_at) < oldest", new = "i128::from(updated_at) > oldest" },
+]
+caught_by = [
+  { program = "crawler", test = "info_hash_triage::tests::a_hash_goes_on_for_what_the_database_lacks_of_it", message = "left: None right: Some(NewCounts)" },
+]
+
+[[bugs]]
 name = "a hash that is known leaves only after those that wait for room"
 file = "crates/bitmagnet-dht-crawler/src/info_hash_triage.rs"
 edits = [

@@ -108,6 +108,30 @@ enum Route {
     Scraped,
 }
 
+/// What the database is missing of a hash, and so why the hash goes on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lacks {
+    Torrent,
+    /// It has the torrent, but nothing about its files.
+    Files,
+    NumberOfFiles,
+    /// It has only their number, as there were too many to save. Now more may be saved.
+    SavedFiles,
+    /// It has no number of seeders or of leechers.
+    Counts,
+    /// It has old ones.
+    NewCounts,
+}
+
+impl Lacks {
+    const fn route(self) -> Route {
+        match self {
+            Self::Torrent | Self::Files | Self::NumberOfFiles | Self::SavedFiles => Route::New,
+            Self::Counts | Self::NewCounts => Route::Scraped,
+        }
+    }
+}
+
 reasons! {
     /// Why a hash does not go on.
     enum Why {
@@ -428,8 +452,8 @@ impl Stage for Triage {
         // Of several rows for one hash, the last one counts.
         let rows: HashMap<_, _> = rows.into_iter().map(|row| (row.info_hash, row)).collect();
         for info_hash in allowed {
-            if let Some(route) = self.route(rows.get(&info_hash)) {
-                held.goes_on((route, requests[&info_hash]));
+            if let Some(lacks) = self.lacks(rows.get(&info_hash)) {
+                held.goes_on((lacks.route(), requests[&info_hash]));
             }
         }
         // The others wait for nobody. So a stop while these are handed on does not drop them.
@@ -454,26 +478,30 @@ impl Stage for Triage {
 
 impl Triage {
     /// What the database is missing of a hash that nobody has blocked. `None`: nothing.
-    fn route(&self, row: Option<&DhtTorrentTriageRow>) -> Option<Route> {
+    fn lacks(&self, row: Option<&DhtTorrentTriageRow>) -> Option<Lacks> {
         let Some(row) = row else {
-            return Some(Route::New);
+            return Some(Lacks::Torrent);
         };
-        let is_small_now =
-            (row.files_count).is_some_and(|count| count <= self.config.save_files_threshold);
-        let lacks_files = row.files_status == FilesStatus::NoInfo
-            || (row.files_status != FilesStatus::Single && row.files_count.is_none())
-            || (row.files_status == FilesStatus::OverThreshold && is_small_now);
-        if lacks_files {
-            return Some(Route::New);
+        match (row.files_status, row.files_count) {
+            (FilesStatus::NoInfo, _) => return Some(Lacks::Files),
+            (FilesStatus::Multi | FilesStatus::OverThreshold, None) => {
+                return Some(Lacks::NumberOfFiles)
+            }
+            (FilesStatus::OverThreshold, Some(count))
+                if count <= self.config.save_files_threshold =>
+            {
+                return Some(Lacks::SavedFiles)
+            }
+            (FilesStatus::Single | FilesStatus::Multi | FilesStatus::OverThreshold, _) => {}
         }
         if row.dht_seeders.is_none() || row.dht_leechers.is_none() {
-            return Some(Route::Scraped);
+            return Some(Lacks::Counts);
         }
         let oldest = i128::from(self.clock.now_unix_micros())
             - duration_micros_i128(self.config.rescrape_threshold);
         let is_old = (row.dht_updated_at_unix_micros)
             .is_none_or(|updated_at| i128::from(updated_at) < oldest);
-        is_old.then_some(Route::Scraped)
+        is_old.then_some(Lacks::NewCounts)
     }
 }
 
@@ -763,6 +791,67 @@ mod tests {
             system_time_unix_micros(UNIX_EPOCH - Duration::from_micros(7)),
             -7
         );
+    }
+
+    #[test]
+    fn a_hash_goes_on_for_what_the_database_lacks_of_it() {
+        // It is 1,000 now, and counts are good for 100. Up to 100 files are saved.
+        let (worker, _stats) = DhtInfoHashTriageWorker::with_config(
+            dht_info_hash_triage_channel(NonZeroUsize::MIN).1,
+            dht_get_peers_channel().0,
+            dht_scrape_channel().0,
+            ScriptFilter::new([]),
+            ScriptLookup::new([]),
+            FixedClock::new(1_000),
+            config(1),
+        );
+        let lacks = |row: DhtTorrentTriageRow| worker.triage.lacks(Some(&row));
+        let with_files = |status, count| row(1, status, count, Some(4), Some(5), 1_000);
+        let with_counts = |seeders, leechers, updated_at| {
+            row(
+                1,
+                FilesStatus::Multi,
+                Some(3),
+                seeders,
+                leechers,
+                updated_at,
+            )
+        };
+
+        assert_eq!(worker.triage.lacks(None), Some(Lacks::Torrent));
+        assert_eq!(
+            lacks(with_files(FilesStatus::NoInfo, Some(3))),
+            Some(Lacks::Files)
+        );
+        for status in [FilesStatus::Multi, FilesStatus::OverThreshold] {
+            assert_eq!(lacks(with_files(status, None)), Some(Lacks::NumberOfFiles));
+        }
+        let too_many = |count| with_files(FilesStatus::OverThreshold, Some(count));
+        assert_eq!(lacks(too_many(100)), Some(Lacks::SavedFiles));
+        assert_eq!(lacks(too_many(101)), None);
+        assert_eq!(lacks(with_files(FilesStatus::Single, None)), None);
+
+        assert_eq!(
+            lacks(with_counts(None, Some(5), 1_000)),
+            Some(Lacks::Counts)
+        );
+        assert_eq!(
+            lacks(with_counts(Some(4), None, 1_000)),
+            Some(Lacks::Counts)
+        );
+        assert_eq!(lacks(with_counts(Some(4), Some(5), 900)), None);
+        assert_eq!(
+            lacks(with_counts(Some(4), Some(5), 899)),
+            Some(Lacks::NewCounts)
+        );
+        let nobody_knows_when = DhtTorrentTriageRow {
+            dht_updated_at_unix_micros: None,
+            ..with_counts(Some(4), Some(5), 0)
+        };
+        assert_eq!(lacks(nobody_knows_when), Some(Lacks::NewCounts));
+
+        let lacks_both = row(1, FilesStatus::NoInfo, None, None, None, 0);
+        assert_eq!(lacks(lacks_both), Some(Lacks::Files), "peers know both");
     }
 
     #[tokio::test]
