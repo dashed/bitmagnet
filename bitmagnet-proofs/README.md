@@ -9,6 +9,7 @@ compare them with the code. `BatchPlan` uses one of those definitions as its spe
 | ----------------------------- | ---------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
 | `bitmagnet-batch-plan`        | Each torrent of a batch is planned once, a chunk is bounded, and a batch ends                              | [`BatchPlan`](BatchPlan) ([below](#the-batch-planner))                     |
 | `bitmagnet-import-lines`      | The bytes of an import become its lines, however they arrive, and no more is held than the limit of a line | [`ImportLines`](ImportLines) ([below](#the-lines-of-an-import))            |
+| `bitmagnet-lock-order`        | Transactions that take their locks in this order never wait for each other in a circle                     | [`LockOrder`](LockOrder) ([below](#the-order-of-the-locks))                |
 | `bitmagnet-metadata-exchange` | Metadata from a peer is the pieces that it sent, in order, for the torrent that it was asked for           | [`MetadataExchange`](MetadataExchange) ([below](#metadata-from-a-peer))    |
 | `bitmagnet-metadata-rules`    | A torrent is saved exactly if it keeps the rules, and a hash is blocked only for what blocks it in Go      | [`MetadataRules`](MetadataRules) ([below](#which-metadata-is-saved))       |
 | `bitmagnet-routing-tree`      | The tree is the set of the IDs that were admitted and not dropped, and answers like that set               | [`RoutingTree`](RoutingTree) ([below](#the-routing-tree))                  |
@@ -55,6 +56,39 @@ name and not translate.
 5. Each theorem of `Promises.lean` that is not `private` gets a line in `campaigns.txt`, under `[proofs]`.
    `campaigns.py proofs` prints the lines that are missing.
 6. The section below, for the new crate: what is promised, what is left out, and every bound.
+7. Planted bugs, or the proofs count for nothing in the [matrix](../docs/dev/rust-rewrite/assurance.md).
+
+## Planted bugs
+
+Proofs that accept any code would be worth nothing. So CI plants bugs in the Rust code, one at a time, translates the
+crate again, and Lean has to refuse the proofs about it. The crate as it is goes the same way first, and there every
+proof has to go through.
+
+```sh
+../docs/dev/rust-rewrite/spec/proof_controls.py            # all, after `campaigns.py proofs` has built them
+../docs/dev/rust-rewrite/spec/proof_controls.py BatchPlan  # those of one folder
+```
+
+The bugs are in the lists in [`planted`](../docs/dev/rust-rewrite/spec/planted), such as `routing-tree.toml`. Each says,
+from before the first run, at which theorem Lean stops first, and which promises have no proof then:
+
+```toml
+caught_by = [
+  { proof = "remove_spec", loses = ["every_history", "drop_removes_exactly"] },
+  { program = "specification", test = "each_answer_is_that_of_the_specification", message = "not as count_is_true says" },
+]
+```
+
+- **Each bug needs a test too, and that test has to notice it.** A proof also stops at right code that is written in
+  another way, because its steps no longer fit there. So a stop shows that a change doesn't get past the proofs. It
+  doesn't show that the change is a bug: only a wrong answer does. Without this rule, a list of harmless changes would
+  look like a list of bugs that were caught. `planted-bugs.yml` runs the tests.
+- **Only a refused proof counts.** These don't: no translation, the same translation as without the bug, a translation
+  that Lean itself refuses, a name that is gone, and a proof that runs out of time or memory. If a planted bug makes a
+  function disappear, plant it in another way.
+- **More promises lose their proof than are false.** They rest on the same lemmas and fall together.
+
+CI does this for the crates whose code, proofs or list has changed, and for all of them if the tools have.
 
 ## What is trusted
 
@@ -113,12 +147,12 @@ it.
 
 ### Planted bugs in the batch planner
 
-Each of these bugs was put into `src/lib.rs` of the crate, one at a time. The crate was translated again, and Lean
-checked the proofs against that translation. An unmodified copy went the same way, and all of it passes.
+These are the bugs of [`batch-plan.toml`](../docs/dev/rust-rewrite/spec/planted/batch-plan.toml), see
+[above](#planted-bugs). For most of them the comparison of the planner with the definition is the test.
 
-A proof that stops doesn't say that a promise is false. So each copy also ran in two programs, which have the rules
-written out in Rust. One gives 20,000 random histories to a chunk and prints the first wrong answer. The other checks
-each promise by itself, 20,000 times. The numbers are those of the promises above.
+Before they were a list, each also ran by hand in two programs, which have the rules written out in Rust. One gives
+20,000 random histories to a chunk and prints the first wrong answer. The other checks each promise by itself, 20,000
+times. The last two columns are from there, and the numbers are those of the promises above.
 
 | Bug in the Rust code                                              | Proof that stops      | Promises that are false | First wrong answer                                 |
 | ----------------------------------------------------------------- | --------------------- | ----------------------- | -------------------------------------------------- |
@@ -163,7 +197,7 @@ stop. The other two are those near 2<sup>64</sup>.
 Three mistakes in the definition, with the right code, stop a proof too: it takes a hash that is equal to the last
 one (`ascend_spec`), it ends a chunk at a full page (`page_spec`), it wants a page too many (`wants_a_page_spec`).
 
-CI doesn't run any of this again.
+CI doesn't run these three.
 
 ## The lines of an import
 
@@ -185,6 +219,38 @@ each with a newline after it, and then a rest without one. The code gets the tex
 - `pushAll` and `cutAll`, the loop over the bytes, are written by hand in Lean. In Rust that loop is around the
   crate, with the read of the next piece in it. A test starts the real command for that.
 - The `Vec` may take more memory than it holds bytes: up to twice as much, as it grows.
+
+## The order of the locks
+
+`bitmagnet_db::Write` takes its locks in steps, each of one kind, and a step for a kind that comes too early doesn't
+compile. The crate has the order of the kinds and one question, `may_wait_for`. `Spec.lean` has any number of
+programs that keep to such an order, and says what each may do:
+
+- **Ask:** a statement asks for locks of one kind, sorted by their keys. The kind comes after all that the program has
+  got to.
+- **Get** what it asks for, **or leave it out.** Nothing is assumed about who gets a lock, or when.
+- **Take** something without waiting. That may be of any kind, and counts as held from then on.
+- **Give up** some of its locks, or all. Its place may go back as far as what it still holds.
+
+A program is all connections of one process that wait for each other. So a claim that is held on one of them counts
+for the others.
+
+| Promise                                                           | Theorems                                  |
+| ----------------------------------------------------------------- | ----------------------------------------- |
+| 1. No program waits for itself, not through any number of others. | `no_circle`                               |
+| 2. Of finitely many programs, one waits for nobody.               | `somebody_waits_for_nobody`               |
+| 3. The code always answers, and its answers are one strict order. | `may_wait_for_answers`, `one_comes_first` |
+| 4. `Lock::ALL` has every kind, in that order.                     | `all_is_the_order`                        |
+
+`somebody_can_wait` is there so that 1 and 2 are not about programs that never wait.
+
+**Bounds and assumptions:**
+
+- **That a program does nothing else is not proven.** The compiler keeps the kinds in order, by the types of `Write`.
+  That a statement locks only what its step says, and sorted, is up to whoever writes it.
+- **All of them have to keep to it.** Go's transactions don't, nor does a statement that somebody types in.
+- **It is about locks of the database.** A program that waits for a free connection, or for a queue in its memory,
+  waits outside of this.
 
 ## Metadata from a peer
 
@@ -280,16 +346,11 @@ something that is missing.
 - `bitmagnet-dht` wraps the crate and converts its own type for an ID. That is not translated. Tests with the
   recorded answers of Go go through it.
 
-### Planted bugs
+### Planted bugs in the routing tree
 
-Proofs that accept any code would be worth nothing. So each of these bugs was put into `src/lib.rs`, one at a
-time. The crate was translated again, and Lean checked all proofs against that translation. An unmodified copy
-went the same way, and all of it passes. **That was before the tree kept a value for each ID.** None of it has run
-again since.
-
-A proof that breaks says where, and not which promise is false: another way to write the same function can
-break a proof too. So each crate also ran 20,000 random histories against `Spec.lean` written out in Rust. The
-unmodified copy gave no wrong answer. Of the others, the last column has the first one.
+These are the bugs of [`routing-tree.toml`](../docs/dev/rust-rewrite/spec/planted/routing-tree.toml), see
+[above](#planted-bugs). Their test is `tests/specification.rs` of the crate: random histories against `Spec.lean`,
+written out in Rust. The last column has the first wrong answer.
 
 | Bug in the Rust code                                             | Proof that stops, at the changed step | Promises without a proof      | First wrong answer                    |
 | ---------------------------------------------------------------- | ------------------------------------- | ----------------------------- | ------------------------------------- |
@@ -306,6 +367,8 @@ unmodified copy gave no wrong answer. Of the others, the last column has the fir
 | `contains` stays one level behind after the first branch         | `contains_spec`                       | put, `contains_is_membership` | a member is not found                 |
 | `closest` asks the second child for the whole limit              | `closest_spec`                        | `closest`                     | more than the limit                   |
 | `closest` starts with the branch away from the target            | `closest_spec`                        | `closest`                     | not the first ones                    |
+| `get` gives the value of whatever leaf it ends at                | `get_spec`                            | `get_is_the_value`            | the value of another ID               |
+| `closest` gives the distance to the origin in place of the ID    | `closest_spec`                        | `closest`                     | an ID that is no member               |
 
 - **put** stands for `every_history`, `put_adds_or_changes_nothing`, `admission_rule`, `origin_never_gets_in` and
   `gets_in_while_there_is_room`. All five rest on one lemma, `put_spec`, and fall together. Only the histories
@@ -313,15 +376,11 @@ unmodified copy gave no wrong answer. Of the others, the last column has the fir
 - **drop** stands for `every_history` and `drop_removes_exactly`. `count_is_true` keeps its proof even if a drop
   leaves a wrong count: it speaks of a tree that stands for a set, and after such a drop nothing says any more
   that the tree does.
-- **`closest`** stands for `closest_is_distinct_members` and `closest_is_the_first`.
-
-A call of the derived `Debug` in `put` tests no promise: Aeneas already refuses to translate it.
+- **`closest`** stands for `closest_is_distinct_members` and `closest_is_the_first`, and for
+  `all_is_every_member` where the answer names a wrong ID.
 
 Two mistakes in `Spec.lean`, with the right code, stop `put_spec` too: a bucket that never has room, and one with
-room for one more than its capacity.
-
-CI doesn't run these again. For another crate do both, the proofs and the histories. If a planted bug makes a
-function disappear, Lean only complains about a missing name. Plant it in another way then.
+room for one more than its capacity. CI doesn't run these two.
 
 ## The books of a crawler stage
 
@@ -354,6 +413,10 @@ driver of `stage_ledger.spock` goes through `new`, with the limits 1 and 2. `cra
   reach either of them, and there `Held` keeps the two together.
 - `next` says what the crawler's loop does next, and that is proven. The loop around it, which does that and waits, is
   not translated. `crawler_stages.spock` drives it.
+
+The planted bugs are those of [`stage-ledger.toml`](../docs/dev/rust-rewrite/spec/planted/stage-ledger.toml), see
+[above](#planted-bugs). Its drivers don't notice two of them yet, which the proofs refuse: the items of a dropped batch
+are in no counter, and the books are sure about a side effect that was dropped.
 
 ## The places of the crawler's stages
 
