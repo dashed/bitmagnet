@@ -26,10 +26,10 @@ Go's behaviour is no specification of a guarantee. Only the parsers and the clas
 | DHT messages | [The node table, the hash table and the map by address agree with each other after every change](#dht-table) | none | L5 | P1 |
 | DHT messages | [Each query ends exactly once: with the answer of the node that was asked, with its error, or with the timeout](#dht-transactions) | L1, L2, L3 | L5 | P1 |
 | DHT crawler | [Each hash gets through the stages, or leaves for a reason that is counted](#crawler-stages) | L1, L2, L3 | L5 | P0 |
-| DHT crawler | [If a budget is set, the places of three stages stay within it, and each stage has at least one](#stage-places) | L1, L5 | L5 | P2 |
+| DHT crawler | [If a budget is set, the places of three stages stay within it, each stage has at least one, and no other split of it is faster for the proportions that the crawler assumes](#stage-places) | L1 | L5 | P2 |
 | DHT crawler | [The books of a stage count each hash and each result once, and what each of its places does](#stage-books) | L1, L2, L3, L4, L5 | L5 | P0 |
 | DHT crawler | [A stop ends the crawler in time, from outside or inside, also with a silent database, and says what it cut off](#crawler-stop) | L1, L2, L3 | L4 | P1 |
-| DHT crawler | [A stop from outside is a good end for the crawler's maintenance, in whatever order its tasks hear it. A task that had ended by itself, failed or panicked is reported](#maintenance-end) | L1, L2, L3 | L3 | P2 |
+| DHT crawler | [A stop from outside is a good end for the crawler's maintenance, in whatever order its tasks hear it. A task that had ended by itself, failed or panicked is reported](#maintenance-end) | L1, L2, L3, L5 | L5 | P2 |
 | DHT crawler | [A program hears every signal, closes what it opened in order, ends within its limit whatever its work or a client does, and says that all went well only if that is true. A stop leaves each request the time that it may take](#program-end) | L1, L2, L3 | L5 | P1 |
 | DHT crawler | [A stop takes no longer than its limit, the work has its share of it, and a pod is asked for a grace period that is enough](#stop-times) | L5 | L5 | P1 |
 | DHT crawler | [A batch of torrents is saved together with jobs that will read it, or not at all](#crawler-save) | L1, L2, L3 | L3 | P0 |
@@ -193,21 +193,22 @@ Each hash gets through the stages, or leaves for a reason that is counted.
 
 ### stage-places
 
-If a budget is set, the places of three stages stay within it, and each stage has at least one.
+If a budget is set, the places of three stages stay within it, each stage has at least one, and no other split of it is faster for the proportions that the crawler assumes.
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-stage-places/src/lib.rs`, `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage_places.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`
-- **Choke points:** `\bplaces\([a-z]+, &STAGES\)` only in `bitmagnet-dht-crawler/src/stage_places.rs`; `\bStagePlaces \{` only in `bitmagnet-dht-crawler/src/stage_places.rs`
+- **Choke points:** `DhtStagePlaces::new` only in `bitmagnet-dht-crawler/src/stage_places.rs`, `bitmagnet-dht-crawler/src/downstream_composition.rs`, `bitmagnet-dht/src/dht_crawler_maintenance_supervisor.rs`; `\bplaces\([a-z]+, &STAGES\)` only in `bitmagnet-dht-crawler/src/stage_places.rs`; `\bStagePlaces \{` only in `bitmagnet-dht-crawler/src/stage_places.rs`
 - **Ways around it:** none known
-- **Now:** L1, L5. Level 5 is for the crate `bitmagnet-stage-places`, which divides the budget: theorems about the translated code, for every budget and any number of stages. They rest on Charon and Aeneas for the translation, which nothing proves. What the crawler calls it with, and that the three stages get the answer, is at level 1: the tests in `stage_places.rs` and `app_config.rs`. Without a budget, each stage has as many places as in Go, or the number that somebody sets for it. With a budget and such a number, the program does not start.
+- **Now:** L1. The crate `bitmagnet-stage-places` divides the budget. CI checks theorems about its translation, for every budget and any number of stages: it stays within the budget, each stage has a place and none more than its rate limit, no split is faster, none that is as fast costs less, a larger budget is never worse, there is an answer exactly if one is possible, and it ends without a panic. They rest on Charon and Aeneas, which nothing proves. **They give no level 5 yet**, because nothing in CI shows that they refuse a bug. What the crawler calls it with, and that the three stages get the answer, is only tested, in `stage_places.rs` and `app_config.rs`. The number of each stage has a type of its own, so two of them can't be swapped, and Semguard finds whoever makes one elsewhere. Without a budget, each stage has as many places as in Go, or the number that somebody sets for it. With a budget and such a number, the program does not start.
 - **Specification:** `bitmagnet-proofs/StagePlaces/Spec.lean`
 - **Evidence:** `proof bitmagnet_stage_places.*`, `proof StagePlaces.*`
-- **Controls:** Bugs planted in the crate, each translated and refused by a proof, see [#192](https://github.com/dashed/bitmagnet/pull/192). For the code around it: the list `stage-places` of `planted_bugs.py`.
-- **Bounds:** The theorems have none. The tests compare with Go's numbers for 20,000 scaling factors.
-- **Missing:** Nothing for level 5. Whether the split is a good one is not known: how long a torrent holds places in each stage has not been measured.
+- **Controls:** The list `stage-places` of `planted_bugs.py` has 20 bugs, 11 of them in the crate. The tests have to notice each of them. That the proofs refuse them is not checked in CI yet, so they give no level 5.
+- **Bounds:** The theorems have none. The tests compare with all possible splits for 65,340 small cases, and with Go's numbers for 20,000 scaling factors.
+- **Missing:** For level 5, that CI has the proofs refuse the planted bugs. Whether the split is a good one for a real network is not known: how long a torrent holds places in each stage has never been measured, and 1 : 2 : 4 is how Go divides its places. No stage has a rate limit set, because nobody has measured how long a piece of work takes.
 - **Architecture:** Done: the split is a crate of its own without dependencies.
 - **Way to L5:** Aeneas on that crate.
 - **Done when:** Official Lean accepts the proofs in CI, the translation is made again and compared there, and planted bugs in the crate each break a proof.
+- **Depends on:** [#225](https://github.com/dashed/bitmagnet/issues/225), [#235](https://github.com/dashed/bitmagnet/issues/235)
 
 ### stage-books
 
@@ -254,15 +255,15 @@ A stop from outside is a good end for the crawler's maintenance, in whatever ord
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-dht/src/dht_crawler_maintenance_supervisor.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`, `bitmagnet-dht-observe`
 - **Ways around it:** A task that ends by itself in the moment between the supervisor's look and its word to the others counts as stopped. Its cause is still reported if it is a panic, a failed target or the end of the network.
-- **Now:** L1, L2, L3. One function says whether an end was good, and both programs use it.
+- **Now:** L1, L2, L3, L5. One function says whether an end was good, and both programs use it. It is proven to say so exactly if a stop from outside ended every task and none failed.
 - **Specification:** `docs/dev/rust-rewrite/spec/maintenance_stop.spock`
-- **Evidence:** `model maintenance_stop::*`, `driver maintenance_stop::*`
-- **Controls:** in the same campaigns
-- **Bounds:** The model has 4 tasks, the driver all 9, on one thread and with tasks that only end. The race of the real tasks is tried 400 times on several threads.
-- **Missing:** Nothing for this level.
-- **Architecture:** None.
-- **Way to L3:** None.
-- **Done when:** No higher target.
+- **Evidence:** `model maintenance_stop::*`, `driver maintenance_stop::*`, `harness bitmagnet_dht::dht_crawler_maintenance_supervisor::ends::proofs::*`
+- **Controls:** 9 bugs planted in the Rust code, one at a time, in CI: `kani_controls.py bitmagnet-dht`
+- **Bounds:** The proof is for all 9 tasks, in any order. The model has 4 tasks, the driver all 9, on one thread and with tasks that only end. The race of the real tasks is tried 400 times on several threads.
+- **Missing:** Nothing for level 5. Outside of the proof: tokio, which gives the supervisor each task's end once, and that the supervisor passes on a panic and looks who has ended before it tells the others. The model and the driver cover the last two.
+- **Architecture:** Done: what the ends say is decided without a task or a channel.
+- **Way to L5:** Kani, for every order of the ends.
+- **Done when:** The harnesses run in CI. An end that hides who ended by itself, a failure or a panic is refused, and so is one that is never good.
 
 ### program-end
 

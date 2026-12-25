@@ -915,15 +915,44 @@ trace sole_settlement/generated-failed-for-good::generated_beside_go         div
 trace sole_settlement/generated_beside_go-left-to-go::generated              diverges at line 3
 
 # Ephyra, against the real code
-generated worker_loop             passed 60 tests
-generated deletes                 passed 80 tests
-generated blocked_histories       passed 80 tests
-generated crawler_saves           passed 60 tests
-generated crawler_rows            passed 200 tests
-generated job_parity              passed 1500 tests
-generated cleanup_parity          passed 600 tests
-generated feed_parity             passed 5000 tests
-generated feed_text               passed 5000 tests
+generated worker_loop             passed 60 tests, seed 20261223
+    reached a deletion fails; a deletion waits too long for the filter; a job settles
+    reached a job that only deletes has deleted
+    reached a refused job is claimed again, as the list is full; a stop abandons a job
+generated deletes                 passed 80 tests, seed 20261223
+    reached a job deletes, and classifies another torrent
+    reached a job deletes, and fails for another torrent; a job only deletes
+    reached a torrent without a job stays, which the classifier would delete
+generated blocked_histories       passed 80 tests, seed 20261224
+    reached a blocked torrent came back; a damaged filter; a job left a torrent alone
+    reached a torrent that is twice in one list is deleted; another error; gave up its wait
+    reached killed in its commit; killed while it waited; refused
+    reached two deletions of one torrent succeed
+generated crawler_saves           passed 60 tests, seed 20261224
+    reached a batch is rejected; a batch is saved; a crawler is killed
+    reached a crawler waits for the other; an unknown outcome
+generated crawler_rows            passed 200 tests, seed 20261224
+    reached a torrent of version 2 is saved; a torrent that is there gets its new name
+    reached too many files, and the torrent is saved without them
+generated job_parity              passed 1500 tests, seed 20261223
+    reached Go skips a job of deletions; Go skips deletions beside failures
+    reached a flag is off, and nobody asks TMDB; a job inherits an importer's priority
+    reached a match; a new title; a rematch files it elsewhere; a torrent is deleted
+    reached another job is queued; asks /find; asks /movie; asks /search; asks /tv
+    reached failed for good; filed under the title of its hint
+    reached filed under the type of its hint; left to Go; processed; put off; refused in part
+    reached replayed by Spock; split; the worker alone processes a job
+generated cleanup_parity          passed 600 tests, seed 20261224
+    reached a job goes; a microsecond early, and stays; a microsecond overdue, and goes
+    reached deletes exactly a batch; deletes more than a batch; due right now, and stays
+    reached goes only once it is free; kept for longer than time, and stays
+    reached kept for months, and goes; no real time, and stays; undated, and goes
+    reached undated, and stays; waits, and stays, as old as one that goes
+generated feed_parity             passed 5000 tests, seed 20261224
+    reached a failed search; a later page; an error of the protocol; capabilities
+    reached no such profile; no torrent; one torrent; several torrents
+generated feed_text               passed 5000 tests, seed 20261224
+    reached a character that XML can't hold is replaced; markup is escaped
 
 # Tests with a verdict of their own. Every test in the module or the Go package of one that is listed
 # needs a line. A skipped one ran no test.
@@ -1325,6 +1354,7 @@ proof bitmagnet_stage_ledger.nothing_is_left               Classical.choice, Quo
 proof bitmagnet_stage_ledger.nothing_starts_after_the_end  Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_ledger.starts_while_there_is_room    Classical.choice, Quot.sound, propext
 
+proof StagePlaces.a_rate_limit_is_a_number_of_places                  Classical.choice, Quot.sound, propext
 proof StagePlaces.more_places_change_nothing_iff_another_is_as_tight  Classical.choice, Quot.sound, propext
 proof StagePlaces.more_places_for_the_tightest_help                   propext
 proof StagePlaces.more_places_help_only_up_to_the_second              Classical.choice, Quot.sound, propext
@@ -1332,6 +1362,10 @@ proof StagePlaces.no_run_saves_more_than_a_stage_lets_through         Classical.
 proof StagePlaces.no_split_saves_more_than_the_budget_allows          Classical.choice, Quot.sound, propext
 proof StagePlaces.places_in_proportion_are_the_best                   Classical.choice, Quot.sound, propext
 proof StagePlaces.what_the_places_let_through_is_reached              Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_places.a_larger_budget_is_never_worse           Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_places.a_rate_limit_caps_the_best_rate          Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_places.no_split_within_the_budget_is_faster     Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_places.none_as_fast_costs_less                  Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_places.places_has_an_answer_iff_there_is_one    Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_places.the_places_save_what_the_budget_allows   Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_places.the_places_stay_within_the_budget        Classical.choice, Quot.sound, propext
@@ -1390,6 +1424,9 @@ harness bitmagnet_dht::compact::proofs::up_to_8_ipv4_nodes_are_read_as_specified
 harness bitmagnet_dht::compact::proofs::up_to_8_ipv4_nodes_are_written_as_specified             2 covers
 harness bitmagnet_dht::compact::proofs::up_to_8_ipv6_nodes_are_read_as_specified                2 covers
 harness bitmagnet_dht::compact::proofs::up_to_8_ipv6_nodes_are_written_as_specified             2 covers
+
+harness bitmagnet_dht::dht_crawler_maintenance_supervisor::ends::proofs::an_end_is_good_exactly_if_a_stop_from_outside_ended_every_task  4 covers
+harness bitmagnet_dht::dht_crawler_maintenance_supervisor::ends::proofs::an_end_names_who_ended_by_itself_and_who_was_first              2 covers
 
 harness bitmagnet_dht::failed_receive::proofs::each_failure_in_a_row_waits_twice_as_long_and_the_fifth_is_the_last  3 covers
 harness bitmagnet_dht::failed_receive::proofs::the_socket_is_gone_one_and_a_half_seconds_after_the_first_failure    1 covers
