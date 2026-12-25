@@ -1,6 +1,6 @@
 use bitmagnet_dht_crawler::DhtCrawlerObserveOnlyAppConfig;
 use bitmagnet_dht_observe::{observe, DhtObserveShutdownTimeout, DHT_OBSERVE_START_TIMEOUT};
-use bitmagnet_program::{run, Ended, Program};
+use bitmagnet_program::{run, Ended, Program, StopLimit};
 use clap::Parser;
 
 #[derive(Debug, Parser)]
@@ -32,7 +32,7 @@ fn main() -> anyhow::Result<Ended> {
         name: "bitmagnet-dht-observe",
         http,
         start_within: DHT_OBSERVE_START_TIMEOUT,
-        stop_within: args.graceful_shutdown_timeout.duration(),
+        stop: StopLimit::Whole(args.graceful_shutdown_timeout.duration()),
     };
     Ok(run(program, async |_| observe(graph).await))
 }
