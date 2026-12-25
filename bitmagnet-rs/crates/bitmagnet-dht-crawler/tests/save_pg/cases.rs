@@ -1,8 +1,10 @@
 //! One batch at a time, with one thing in its way.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use bitmagnet_dht_crawler::{DhtPersistTorrentRequest, PgDhtTorrentBatchWriter, PgSaveLimits};
+use bitmagnet_dht_crawler::{
+    DhtPersistTorrentRequest, DhtPersistTorrentWorkerExit, PgDhtTorrentBatchWriter, PgSaveLimits,
+};
 use bitmagnet_queue::JobVerdict;
 
 use super::commit_proxy::Fate;
@@ -197,13 +199,9 @@ async fn a_lock_and_silence_end_a_try_and_not_the_batch() {
     database.drop().await;
 }
 
-/// One torrent of five takes longer than a try may. PostgreSQL's own limit ends it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
-async fn a_torrent_that_takes_too_long_costs_no_other() {
-    let database = Database::copy("slow").await;
-    let batch = torrents("slow", 5);
-    let slow = &hashes(&batch)[2];
+/// To save this torrent takes a minute.
+async fn slow_down(database: &Database, torrent: &DhtPersistTorrentRequest) {
+    let slow = &hashes(std::slice::from_ref(torrent))[0];
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "CREATE FUNCTION public.test_slow() RETURNS trigger LANGUAGE plpgsql AS $$ \
          BEGIN PERFORM pg_sleep(60); RETURN NULL; END $$; \
@@ -213,6 +211,60 @@ async fn a_torrent_that_takes_too_long_costs_no_other() {
     .execute(&database.pool)
     .await
     .expect("slow down one torrent");
+}
+
+/// A try has minutes, but a crawler that has to stop doesn't. It can't say then whether the batch is
+/// saved. Only the database can.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
+async fn a_stop_does_not_wait_for_a_try() {
+    let database = Database::copy("stop").await;
+    let unknown = |torrents| DhtPersistTorrentWorkerExit::Shutdown {
+        queued_dropped: 0,
+        preplan_dropped: 0,
+        write_abandoned: torrents,
+        scrape_abandoned: 0,
+    };
+    let soon = Duration::from_secs(5);
+
+    // A statement runs. PostgreSQL ends it soon after, and not when it is done.
+    let batch = torrents("slow", 3);
+    slow_down(&database, &batch[1]).await;
+    let mut crawler = Crawler::start(&database, "one", 3).await;
+    crawler.take(&database, &batch).await;
+    crawler.again_until_it_sleeps(&database).await;
+    let since = Instant::now();
+    let (exit, after) = crawler.stop().await;
+    assert_eq!(exit, unknown(3));
+    assert!(after < soon, "{after:?}");
+    database.no_transaction_of("crawler one").await;
+    assert!(since.elapsed() < 4 * soon, "{:?}", since.elapsed());
+    assert_eq!(saved(&database, &batch).await, 0);
+    assert!(database.jobs().await.is_empty());
+
+    // The COMMIT is on its way, and PostgreSQL gets it or not.
+    for (name, fate, is_saved) in [("two", Fate::RolledBack, 0), ("three", Fate::ReplyLost, 3)] {
+        let batch = torrents(name, 3);
+        let mut crawler = Crawler::start(&database, name, 3).await;
+        assert_eq!(crawler.save(&database, &batch).await, Stop::Commits);
+        let held = crawler.held();
+        let (exit, after) = crawler.stop().await;
+        assert_eq!(exit, unknown(3), "{name}");
+        assert!(after < soon, "{name}: {after:?}");
+        held.end(fate).await;
+        database.no_transaction_of(&format!("crawler {name}")).await;
+        assert_eq!(saved(&database, &batch).await, is_saved, "{name}");
+    }
+    database.drop().await;
+}
+
+/// One torrent of five takes longer than a try may. PostgreSQL's own limit ends it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
+async fn a_torrent_that_takes_too_long_costs_no_other() {
+    let database = Database::copy("slow").await;
+    let batch = torrents("slow", 5);
+    slow_down(&database, &batch[2]).await;
     let limits = PgSaveLimits {
         work: Duration::from_secs(1),
         ..PgSaveLimits::default()

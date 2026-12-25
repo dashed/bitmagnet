@@ -358,6 +358,27 @@ impl Database {
         }
     }
 
+    /// Waits until a statement of the program with this name sleeps.
+    pub(super) async fn sleeps(&self, name: &str) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let sleeps: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT FROM pg_stat_activity \
+                 WHERE application_name = $1 AND datname = current_database() \
+                 AND wait_event = 'PgSleep')",
+            )
+            .bind(name)
+            .fetch_one(&self.pool)
+            .await
+            .expect("ask who sleeps");
+            if sleeps {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{name} does not sleep");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
     /// Whether the program with this name waits for a transaction that another
     /// crawler has left open. Any other wait ends by itself.
     pub(super) async fn waits_for_another_save(&self, name: &str) -> bool {

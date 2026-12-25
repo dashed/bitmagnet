@@ -20,6 +20,7 @@ use bitmagnet_dht_crawler::{
 use bitmagnet_metainfo::parse_info_bytes;
 use sha1::{Digest as _, Sha1};
 use sqlx::postgres::{PgPoolOptions, PgSslMode};
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use super::commit_proxy::{Begin, CommitProxy, Fate, Held};
@@ -102,6 +103,7 @@ pub(super) struct Crawler {
     /// When it got its batch.
     before: Counted,
     stats: DhtPersistTorrentWorkerStatsHandle,
+    time_is_up: Option<oneshot::Sender<()>>,
     task: JoinHandle<DhtPersistTorrentWorkerExit>,
 }
 
@@ -146,6 +148,7 @@ impl Crawler {
                 ..DhtPersistTorrentWorkerConfig::default()
             },
         );
+        let (time_is_up, stop) = oneshot::channel();
         Self {
             name,
             proxy,
@@ -158,7 +161,10 @@ impl Crawler {
             scraped: 0,
             before: Counted::default(),
             stats,
-            task: tokio::spawn(worker.run(std::future::pending())),
+            time_is_up: Some(time_is_up),
+            task: tokio::spawn(worker.run(async {
+                stop.await.expect("somebody stops it, or kills it");
+            })),
         }
     }
 
@@ -168,6 +174,16 @@ impl Crawler {
         database: &Database,
         torrents: &[DhtPersistTorrentRequest],
     ) -> Stop {
+        self.take(database, torrents).await;
+        self.again(database).await
+    }
+
+    /// Hands it a batch, and lets it run until it is about to begin.
+    pub(super) async fn take(
+        &mut self,
+        database: &Database,
+        torrents: &[DhtPersistTorrentRequest],
+    ) {
         assert!(self.held.is_none(), "it has a batch already");
         assert!((1..=self.batch_limit).contains(&torrents.len()));
         (self.batch, self.before) = (torrents.len(), Counted::of(&self.stats.snapshot()));
@@ -179,7 +195,27 @@ impl Crawler {
                 .expect("the crawler takes requests");
         }
         assert_eq!(self.go_on(database).await, Stop::Rests, "before it begins");
-        self.again(database).await
+    }
+
+    /// Lets it begin the next attempt, and run until a trigger puts it to sleep.
+    pub(super) async fn again_until_it_sleeps(&mut self, database: &Database) {
+        self.begin.take().expect("it is about to begin").go();
+        database.sleeps(&self.name).await;
+    }
+
+    /// The `COMMIT` that is held.
+    pub(super) fn held(&mut self) -> Held {
+        self.held.take().expect("a commit is held")
+    }
+
+    /// Tells it that the time for a stop is up. Returns how it ends, and after how long.
+    pub(super) async fn stop(&mut self) -> (DhtPersistTorrentWorkerExit, Duration) {
+        let since = Instant::now();
+        let time_is_up = self.time_is_up.take().expect("it is stopped once");
+        time_is_up.send(()).expect("it runs");
+        let ended = tokio::time::timeout(TIMEOUT, &mut self.task).await;
+        let exit = ended.expect("it ends").expect("it doesn't panic");
+        (exit, since.elapsed())
     }
 
     /// Lets it begin the next attempt, and run until it stops.

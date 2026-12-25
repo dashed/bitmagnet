@@ -24,7 +24,9 @@ pub struct PgSaveLimits {
 impl Default for PgSaveLimits {
     fn default() -> Self {
         Self {
-            work: Duration::from_secs(120),
+            // Many times what a full batch of ordinary torrents takes, and enough for one torrent
+            // with hundreds of thousands of files.
+            work: Duration::from_secs(300),
             lock: Duration::from_secs(30),
             answer: Duration::from_secs(30),
         }
