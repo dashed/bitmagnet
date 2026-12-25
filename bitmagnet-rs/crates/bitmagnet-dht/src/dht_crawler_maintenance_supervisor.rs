@@ -1127,7 +1127,8 @@ mod tests {
     use std::num::NonZeroUsize;
     use std::panic::panic_any;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Wake, Waker};
     use std::time::Duration;
 
     use tokio::sync::oneshot;
@@ -2347,6 +2348,59 @@ mod tests {
         );
         assert!(children.target.is_ok());
         assert_eq!(stopped.load(Ordering::SeqCst), 8);
+    }
+
+    /// Holds whoever tells a child to stop, until that child is gone.
+    struct HoldsUntilItIsGone {
+        end: Mutex<Option<oneshot::Sender<()>>>,
+        gone: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl Wake for HoldsUntilItIsGone {
+        fn wake(self: Arc<Self>) {
+            let Some(end) = self.end.lock().unwrap().take() else {
+                return;
+            };
+            end.send(()).expect("the child waits");
+            // It fails when the child has dropped the sender. Its end is known a little later.
+            let gone = self.gone.lock().unwrap();
+            let its_end = gone.recv_timeout(Duration::from_secs(5));
+            assert_eq!(
+                its_end,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// The word to the children wakes them, and one is gone before that word is through. A supervisor
+    /// that looks only then takes it for a child that ended by itself.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_child_that_ends_while_the_others_are_told_has_not_ended_early() {
+        let mut factories = cooperative_factories(Arc::new(AtomicUsize::new(0)));
+        let (listens, asked) = oneshot::channel();
+        factories[1] = child_factory(move |mut stop| async move {
+            let (end, ends) = oneshot::channel();
+            let (is_here, gone) = std::sync::mpsc::channel();
+            let waker = Waker::from(Arc::new(HoldsUntilItIsGone {
+                end: Mutex::new(Some(end)),
+                gone: Mutex::new(gone),
+            }));
+            let mut told = Box::pin(stop.changed());
+            let heard = told.as_mut().poll(&mut Context::from_waker(&waker));
+            assert!(heard.is_pending());
+            listens.send(()).unwrap();
+            ends.await.unwrap();
+            drop(is_here);
+            ChildExit::Ping(DhtDiscoveredNodePingWorkerExit::InputClosed)
+        });
+        let exit = run_child_factories(async { asked.await.unwrap() }, factories).await;
+        let DhtCrawlerMaintenanceSupervisorExit::Shutdown { children } = &exit else {
+            panic!("the stop came from outside");
+        };
+        assert_eq!(children.ping, DhtDiscoveredNodePingWorkerExit::InputClosed);
+        assert_eq!(children.ended_early, []);
+        assert!(exit.is_clean_shutdown());
     }
 
     #[tokio::test]
