@@ -1002,6 +1002,7 @@ dependencies = [
  "bitmagnet-bloom",
  "bitmagnet-common",
  "bitmagnet-routing-tree",
+ "fastrand",
  "getrandom 0.3.4",
  "hex",
  "md-5",
@@ -1438,11 +1439,13 @@ dependencies = [
  "bitmagnet-search-serve",
  "chrono",
  "clap",
+ "serde",
  "serde_json",
  "sqlx",
  "thiserror 2.0.18",
  "tokio",
  "tonic",
+ "tracing",
 ]
 
 [[package]]
