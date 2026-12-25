@@ -26,7 +26,7 @@ const DEFAULT_SUGGEST_LIMIT: usize = 10;
 const MAX_SUGGEST_LIMIT: usize = 50;
 
 /// One mutation in a commit-visible pathsearch follow batch.
-pub enum PathSearchMutation<'a> {
+pub(crate) enum PathSearchMutation<'a> {
     /// Replace the current path-bag document for this torrent.
     Replace(PathDocument),
     /// Delete the path-bag document for this torrent.
@@ -107,7 +107,7 @@ impl PathSearchServer {
     ///
     /// # Errors
     /// Returns Tantivy setup errors.
-    pub fn in_ram_with_prefix(prefix: Option<Arc<PrefixIndex>>) -> tantivy::Result<Self> {
+    fn in_ram_with_prefix(prefix: Option<Arc<PrefixIndex>>) -> tantivy::Result<Self> {
         let index = Index::create_in_ram(build_schema());
         register_tokenizer(&index)?;
         let fields = Fields::from_schema(&index.schema())?;
@@ -141,18 +141,6 @@ impl PathSearchServer {
         Ok(())
     }
 
-    /// Delete one path-bag document and make it visible immediately.
-    ///
-    /// # Errors
-    /// Returns Tantivy commit/reload failures.
-    pub async fn delete_info_hash(&self, info_hash: &[u8]) -> tantivy::Result<()> {
-        self.commit(|writer| {
-            indexer::delete(writer, &self.fields, info_hash);
-            Ok(())
-        })
-        .await
-    }
-
     /// Apply one incremental follow batch as a single visible index update.
     ///
     /// Replacements are applied before tombstones. The follow loop filters
@@ -165,7 +153,7 @@ impl PathSearchServer {
     /// Returns Tantivy write/commit/reload failures. If both a transaction and
     /// its rollback fail, the returned error preserves both causes and the
     /// server reports `writable = false` until restart.
-    pub async fn apply_follow_batch<'a>(
+    pub(crate) async fn apply_follow_batch<'a>(
         &self,
         mutations: impl IntoIterator<Item = PathSearchMutation<'a>>,
     ) -> tantivy::Result<()> {
@@ -333,7 +321,10 @@ mod tests {
         assert!(!health.suggest_ready);
         assert_eq!(health.suggest_entries, 0);
 
-        server.delete_info_hash(&[1; 20]).await.expect("delete");
+        server
+            .apply_follow_batch([PathSearchMutation::Delete(&[1; 20])])
+            .await
+            .expect("delete");
         let out = server
             .path_candidates(Request::new(PathCandidatesRequest {
                 query: "s01e01".to_owned(),
