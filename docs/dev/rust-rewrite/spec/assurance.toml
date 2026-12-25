@@ -114,7 +114,7 @@ owner = "bitmagnet-rs/crates/bitmagnet-batch-plan/src/lib.rs"
 rules_out = "A rule that only a test with a database can check"
 state = "The batch planner, the routing tree, the decoder, the filter and the books of the crawler's stages are like this already. The books are a crate without the standard library, so they can't do I/O."
 next = "The same for what the worker does with each torrent, and for the follower's next window. Only such code can be proven."
-guarantees = ["crawler-stages", "batch-plan", "worker-keeps-torrents", "index-follows", "dht-routing-tree", "dht-decoder", "filter-cells"]
+guarantees = ["crawler-stages", "batch-plan", "worker-keeps-torrents", "index-follows", "dht-routing-tree", "dht-decoder", "maintenance-end", "filter-cells"]
 
 # ---- DHT ----
 
@@ -368,17 +368,18 @@ promise = "A stop from outside is a good end for the crawler's maintenance, in w
 owner = ["bitmagnet-rs/crates/bitmagnet-dht/src/dht_crawler_maintenance_supervisor.rs"]
 spec = ["docs/dev/rust-rewrite/spec/maintenance_stop.spock"]
 programs = ["bitmagnet-dht-crawler-app", "bitmagnet-dht-observe"]
-levels = [1, 2, 3]
-evidence = ["model maintenance_stop::*", "driver maintenance_stop::*"]
-bounds = "The model has 4 tasks, the driver all 9, on one thread and with tasks that only end. The race of the real tasks is tried 400 times on several threads."
+levels = [1, 2, 3, 5]
+evidence = ["model maintenance_stop::*", "driver maintenance_stop::*", "harness bitmagnet_dht::dht_crawler_maintenance_supervisor::ends::proofs::*"]
+controls = "9 bugs planted in the Rust code, one at a time, in CI: `kani_controls.py bitmagnet-dht`"
+bounds = "The proof is for all 9 tasks, in any order. The model has 4 tasks, the driver all 9, on one thread and with tasks that only end. The race of the real tasks is tried 400 times on several threads."
 bypasses = "A task that ends by itself in the moment between the supervisor's look and its word to the others counts as stopped. Its cause is still reported if it is a panic, a failed target or the end of the network."
-state = "One function says whether an end was good, and both programs use it."
-missing = "Nothing for this level."
-change = "None."
-technique = "None."
-accept = "No higher target."
+state = "One function says whether an end was good, and both programs use it. It is proven to say so exactly if a stop from outside ended every task and none failed."
+missing = "Nothing for level 5. Outside of the proof: tokio, which gives the supervisor each task's end once, and that the supervisor passes on a panic and looks who has ended before it tells the others. The model and the driver cover the last two."
+change = "Done: what the ends say is decided without a task or a channel."
+technique = "Kani, for every order of the ends."
+accept = "The harnesses run in CI. An end that hides who ended by itself, a failure or a panic is refused, and so is one that is never good."
 priority = "P2"
-target = 3
+target = 5
 
 [[guarantee]]
 id = "program-end"
@@ -450,18 +451,23 @@ needs = ["queue-covers-change", "[#39](https://github.com/dashed/bitmagnet/issue
 id = "crawler-metadata"
 part = "DHT crawler"
 promise = "Metadata is taken only if it has the hash that was asked for"
-owner = ["bitmagnet-rs/crates/bitmagnet-metainfo/src/lib.rs"]
+owner = ["bitmagnet-rs/crates/bitmagnet-metainfo/src/lib.rs", "bitmagnet-rs/crates/bitmagnet-metainfo/src/verified.rs"]
 programs = ["bitmagnet-dht-crawler-app"]
-state = "Fixed cases, and recorded answers of Go."
-missing = "Anything that holds for every input."
-change = "The parser gives out a type that only it can make, after it has compared the hash."
-technique = "Types for the comparison, and Kani for the parser."
-accept = "Code that has parsed metadata has proof of the comparison in its type, and a parser without the comparison is refused."
+levels = [4, 5]
+state = "Proven for metadata of any length and any hash: it is taken if and only if its SHA-1 is that hash, or the first 20 bytes of its SHA-256 are."
+by_construction = "The parser takes only a `VerifiedInfo`, and only the comparison makes one. All that the crawler does with metadata needs a `ParsedInfo`, and only the parser makes one."
+evidence = ["harness bitmagnet_metainfo::verified::proofs::*"]
+controls = "8 bugs planted in the Rust code, one at a time, in CI: `kani_controls.py bitmagnet-metainfo`"
+bounds = "Any 20 and any 32 bytes stand for the two digests. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself)."
+missing = "Nothing for level 5. Assumed: `sha1` and `sha2` compute what they say, and nobody finds other metadata with the same digest. Outside of the proof: the sockets, and what the parser makes of the bytes."
+change = "Done: the comparison makes a value that nothing else can make, and the parser takes only that."
+technique = "Types for the ways around it, and Kani for the comparison."
+accept = "The harness runs in CI. A comparison that is left out, one of a part of the hash, and one that takes nothing are each refused."
 priority = "P1"
 target = 5
-needs = ["dht-decoder"]
 [guarantee.only_in]
 '\bparse_info_bytes\(' = ["bitmagnet-dht-crawler/src/peer_wire_meta_info_requester.rs", "bitmagnet-metainfo/src/lib.rs"]
+'\bVerifiedInfo::new\(|\bParsedInfo \{' = ["bitmagnet-metainfo/src/lib.rs"]
 
 [[guarantee]]
 id = "identities"
@@ -975,3 +981,25 @@ accept = "A server that always sends an empty feed is refused, and so is the old
 priority = "P1"
 target = 3
 needs = ["[#37](https://github.com/dashed/bitmagnet/issues/37)", "[#90](https://github.com/dashed/bitmagnet/pull/90)"]
+
+# ---- Web app ----
+
+[[guarantee]]
+id = "webui-answers"
+part = "Web app"
+promise = "A page never shows an old answer as if it were the one to its question, and never waits forever"
+owner = ["webui-react/src/api/client.ts", "webui-react/src/api/questions.ts", "webui-react/src/api/hooks.ts"]
+spec = ["docs/dev/rust-rewrite/spec/webui_question.spock"]
+programs = ["webui-react"]
+levels = [1, 2, 3]
+state = "One client asks for all pages, over GraphQL or JSON. It gives up what nobody waits for, has the time limit, and asks again after a change."
+evidence = ["model webui_question::*", "driver webui_question::*"]
+bypasses = "A page that asks by itself. ESLint refuses `fetch`, React Query and the generated types outside `src/api`, and `src/api/bypass.test.ts` tries each of these. Someone could still switch the rule off for a line."
+bounds = "One page, 3 questions and 5 requests in the model. 100 histories of 40 steps for the real client, with its GraphQL side. What an answer says is not in here."
+missing = "Two pages with the same question at once. A change that ends in an error, although the server has made it."
+change = "None."
+technique = "None beyond this."
+accept = "It holds now, for one page."
+priority = "P2"
+target = 3
+needs = ["[#41](https://github.com/dashed/bitmagnet/issues/41)"]

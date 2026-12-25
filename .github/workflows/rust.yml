@@ -43,6 +43,8 @@ on:
       - "testdata/parity/torznab/**"
       - "testdata/parity/migrations.golden"
       - "testdata/roles/**"
+      # What the web app asks, for go_parity.
+      - "webui-react/src/test/recorded/**"
       - "Makefile"
       - ".github/actions/**"
       - ".github/changed.py"
@@ -79,6 +81,8 @@ on:
       - "testdata/parity/torznab/**"
       - "testdata/parity/migrations.golden"
       - "testdata/roles/**"
+      # What the web app asks, for go_parity.
+      - "webui-react/src/test/recorded/**"
       - "Makefile"
       - ".github/actions/**"
       - ".github/changed.py"
@@ -1245,6 +1249,15 @@ jobs:
           BITMAGNET_GO_SERVER="$RUNNER_TEMP/bitmagnet" \
             cargo test --manifest-path bitmagnet-rs/Cargo.toml \
               -p bitmagnet-api --test go_parity -- --ignored --nocapture
+      - name: Keep the answers of both servers if they are not the recorded ones
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: answers-of-today
+          path: bitmagnet-rs/target/tmp/answers-of-today.json
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 7
       - name: Compare what ran with campaigns.txt
         if: ${{ !cancelled() }}
         working-directory: ${{ github.workspace }}
