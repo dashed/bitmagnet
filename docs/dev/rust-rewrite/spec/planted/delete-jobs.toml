@@ -88,6 +88,8 @@ caught_by = [
 
 # Those that fail or repeat more than they should.
 
+# Turning `Blocking(_) => false` in persist.rs into `true` changes nothing: the worker handles a failed deletion
+# before it asks that function.
 [[bugs]]
 name = "a deletion that fails is not tried again"
 file = "crates/bitmagnet-processor/src/worker.rs"
