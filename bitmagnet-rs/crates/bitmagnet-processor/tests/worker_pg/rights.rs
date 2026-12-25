@@ -142,7 +142,7 @@ async fn the_worker_needs_all_its_rights_and_no_more() {
     assert_eq!(needless, Vec::<String>::new(), "of {rights}");
     // A filter belongs to whoever made it, here the worker, twice.
     let elsewhere = rights_elsewhere(&mut transaction, &roles_of).await;
-    let [first, second, schema] = &elsewhere[..] else {
+    let [schema, first, second] = &elsewhere[..] else {
         panic!("{elsewhere:?}");
     };
     assert_eq!(*schema, format!("{role} has rights on schema public"));
