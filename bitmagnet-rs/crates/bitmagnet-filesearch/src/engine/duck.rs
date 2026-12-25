@@ -155,6 +155,10 @@ impl DuckEngine {
                 Ok(_) => {}
                 Err(QUERY_INTERRUPTING) => {
                     while worker_state.load(Ordering::Acquire) == QUERY_INTERRUPTING {
+                        #[expect(
+                            clippy::disallowed_methods,
+                            reason = "until another thread has ended its interrupt"
+                        )]
                         std::thread::sleep(Duration::from_millis(1));
                     }
                 }

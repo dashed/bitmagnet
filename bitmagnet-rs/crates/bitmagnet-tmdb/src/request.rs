@@ -111,7 +111,7 @@ impl QueryParams {
 ///
 /// Go discards the body: a 2xx *is* the answer.
 #[must_use]
-pub fn validate_api_key() -> TmdbRequestSpec {
+pub(crate) fn validate_api_key() -> TmdbRequestSpec {
     QueryParams::new().get("/authentication".to_owned())
 }
 
