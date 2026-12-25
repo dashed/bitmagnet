@@ -143,8 +143,10 @@ What this does not show:
 
 - A test that no step runs. A new Ephyra test needs its step in the workflow before it can be missed.
 - A single test that is gone from a module or a Go package of which `campaigns.txt` lists none.
-- Where a driver that must diverge does so. `spock test` 0.18 reports only that it did, and after how
-  many steps, which the job prints. It must have taken at least one step first.
+- Where a driver that must diverge does so, unless its line says it, such as
+  `diverges at State::commit in contents`. `spock test` 0.18 reports the place only of a test that was
+  not to diverge. So `campaigns.py` runs a test with such a line without its `expect`. Any other must
+  have taken at least one step first, and the job prints how many.
 - That a recorded run is complete, beyond its number of lines.
 
 ## The rights of each program
@@ -1109,14 +1111,14 @@ stand-in, and so is the importer. The crawler isn't there.
 | Test | The model | Must |
 | --- | --- | --- |
 | `as_before` | The changes as they are: a purge waits for the worker, and the server classifies a torrent itself | Agree at every step |
-| `a_purge_waits` | A purge skips the job that a worker has | Refuse a step that the model allows: the commit of a purge |
+| `a_purge_waits` | A purge skips the job that a worker has | Refuse a step that the model allows, the commit of a purge. If any other request has to wait, the test ends with an error |
 | `a_server_classifies` | A reprocess only queues a job | Be left at the commit of a reprocess, in `contents` |
 
 `spock test` doesn't mind if a driver ends with an error. So `as_before` writes a file, only if each of
 these came up: every change but the purge between the worker's read and its write, every change a
 second time, a purge that has to wait, a torrent that is gone, a database that fails, a deletion that
-hits an import, a reprocess with a job that waits for its next try, and a torrent that the worker puts
-back. CI looks for that file.
+hits an import, a reprocess with a job that waits for its next try, a torrent that the worker puts
+back, and a job that fails for each of the two reasons. CI looks for that file.
 
 ```sh
 export BITMAGNET_PROCESSOR_TEST_DATABASE_URL='postgres://postgres:postgres@localhost:5432/bitmagnet_processor_writer_load_test?sslmode=disable'

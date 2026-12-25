@@ -3,7 +3,7 @@
 # job prints the line to add. A pull request that takes a line out, or changes one, says so.
 #
 # KIND NAME  END, under the job of .github/workflows/rust.yml that runs it. A job may come more than
-# once.
+# once. A driver that must fail can say where: `diverges at STEP in FIELD`, `refused_enabled at STEP`.
 
 [test-pg]
 
@@ -887,8 +887,8 @@ driver search_route::bug_hides_lost_facets                        diverges
 
 # spock test, with the real changes of the web app and the real worker.
 driver user_changes::as_before            ok in 30 runs
-driver user_changes::a_purge_waits        refused_enabled
-driver user_changes::a_server_classifies  diverges
+driver user_changes::a_purge_waits        refused_enabled at State::commit
+driver user_changes::a_server_classifies  diverges at State::commit in contents
 
 # Ephyra, with the JSON API beside Go's GraphQL server.
 generated search_parity  passed 500 tests
