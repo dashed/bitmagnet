@@ -20,7 +20,7 @@ There, `drivers` leaves out what the list gives to another job.
     campaigns.py everywhere DIR [BINARY...]
                                  each of them has to have passed in one of the jobs, whose list and
                                  records are in DIR/JOB, but for those of a BINARY, whose job was
-                                 skipped
+                                 skipped. verified.py asks this before it says yes
 
 Exits with 1 if a campaign ended in another way than its line says, and with 2 if one did not run,
 has no line, ran twice or gave no verdict. `start` does so if a tool is missing that the job needs.
@@ -39,14 +39,17 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-SPEC = Path(__file__).resolve().parent
+# With REPOSITORY=FOLDER this script and those beside it look at that one. So the main line's own scripts can
+# judge a commit whose scripts nobody has read yet.
+ROOT = Path(os.environ.get("REPOSITORY") or Path(__file__).resolve().parents[4]).resolve()
+SPEC = ROOT / "docs/dev/rust-rewrite/spec"
 LIST = SPEC / "campaigns.txt"
-WORKFLOWS = SPEC.parents[3] / ".github/workflows"
+WORKFLOWS = ROOT / ".github/workflows"
 SPOCK = os.environ.get("SPOCK", "spock")
 EVERYSTATE = os.environ.get("EVERYSTATE", "everystate")
-WORKSPACE = SPEC.parents[3] / "bitmagnet-rs"
-LEAN = SPEC.parents[3] / "bitmagnet-lean"
-PROOFS = SPEC.parents[3] / "bitmagnet-proofs"
+WORKSPACE = ROOT / "bitmagnet-rs"
+LEAN = ROOT / "bitmagnet-lean"
+PROOFS = ROOT / "bitmagnet-proofs"
 LAKE = os.environ.get("LAKE", "lake")
 # `spock prove` starts it by this name.
 SOLVER = "z3"
@@ -355,7 +358,8 @@ def answered(line):
         print(f"{Path(report['spec']).stem}::{report['model']}: no answer for {report['unknown']} "
               f"of {report['obligations']} steps in 10 seconds each, so again with a minute",
               file=sys.stderr)
-        return prove(SPEC / Path(report["spec"]).name, report["model"])
+        # One line, as before. The reports on the other models come after it.
+        return prove(SPEC / Path(report["spec"]).name, report["model"]).strip()
     return line
 
 
@@ -626,6 +630,13 @@ def harnesses():
 # The list, and the comparison.
 
 
+def without_comments(text):
+    """The lines of the list that say something. A comment begins at the start of a line or after a
+    space: Spock numbers the parts of a rule, as in `State::the_limit_holds#2`."""
+    lines = [re.sub(r"(^|\s)#.*", "", line).strip() for line in text.splitlines()]
+    return [line for line in lines if line]
+
+
 def split(line):
     """The campaign, how it must end, and for a driver how it spends its time, if the line says so."""
     kind, name, ended = line.split(None, 2)
@@ -638,11 +649,10 @@ def split(line):
 def sections(text):
     """{job: {campaign: how it must end}}"""
     jobs, current = {}, None
-    for line in text.splitlines():
-        line = line.partition("#")[0].strip()
+    for line in without_comments(text):
         if line.startswith("["):
             current = jobs.setdefault(line.strip("[]"), {})
-        elif line:
+        else:
             campaign, ended, _ = split(line)
             if current is None or campaign in current:
                 raise NoVerdict(f"{LIST.name}: a line outside a job, or a second one: {line}")
@@ -652,7 +662,7 @@ def sections(text):
 
 def time_of_drivers():
     """{driver: WORKS or WAITS}. Each line has to say it, so that whoever adds one thinks of it."""
-    lines = [line.partition("#")[0].strip() for line in LIST.read_text().splitlines()]
+    lines = without_comments(LIST.read_text())
     drivers = [split(line) for line in lines if line.startswith("driver ")]
     if silent := [f"{driver}  {WORKS}  {ended}" for driver, ended, time in drivers if not time]:
         raise NoVerdict("\n".join((

@@ -102,10 +102,12 @@ where
         closers: Vec::new(),
         measures: outside.measures,
     };
+    #[expect(clippy::disallowed_methods, reason = "a time limit")]
+    let start_took_too_long = tokio::time::sleep(stop.times().start);
     let started = tokio::select! {
         biased;
         () = stop.asked() => None,
-        () = tokio::time::sleep(stop.times().start) => {
+        () = start_took_too_long => {
             stop.begin_for(Reason::StartTookTooLong);
             None
         }
@@ -180,6 +182,17 @@ async fn run_work(
         let says = SaysThatItEnded::new(stop, Reason::HttpEnded);
         Task::spawn(serve(connections, clients, router, told, says))
     });
+    let parts = work.parts.into_iter().map(|(what, part)| {
+        let asked = stop.asked();
+        Task::spawn_part(stop, Reason::PartEnded(what), async move {
+            tokio::select! {
+                biased;
+                () = asked => {}
+                () = part => {}
+            }
+        })
+    });
+    let mut parts: Vec<_> = parts.collect();
     let mut work = (work.begin)(stop.clone());
 
     let in_time = work.ends_before(stop.time_to_drop()).await;
@@ -189,20 +202,27 @@ async fn run_work(
         work.abort();
     }
     // It has answered until now, so that whoever asks for the program's health sees the stop.
+    #[expect(clippy::disallowed_methods, reason = "a time limit")]
     let _ = tell_http.send(match clients {
         Clients::AfterTheWork => Box::pin(tokio::time::sleep(stop.times().http)),
         Clients::AreTheWork { .. } => Box::pin(stop.time_is_up()),
     });
     let (work, http) = tokio::join!(
         async {
-            match in_time {
+            let work = match in_time {
                 Some(Ok(())) => WorkEnd::Ended(Ok(())),
                 Some(Err(_)) => WorkEnd::Panicked,
                 None => match work.ends_before(stop.end()).await {
                     Some(_) => WorkEnd::Dropped,
                     None => WorkEnd::StillThere,
                 },
+            };
+            for part in &mut parts {
+                if part.ends_before(stop.end()).await.is_none() {
+                    return WorkEnd::StillThere;
+                }
             }
+            work
         },
         async {
             match &mut http {
@@ -215,7 +235,7 @@ async fn run_work(
         },
     );
     let work = match (clients, http) {
-        (Clients::AreTheWork { .. }, HttpEnd::Cut) => WorkEnd::Dropped,
+        (Clients::AreTheWork { .. }, HttpEnd::Cut) if !work.may_still_run() => WorkEnd::Dropped,
         _ => work,
     };
     (work, http, judge)

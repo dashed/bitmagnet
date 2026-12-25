@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bitmagnet_crawler_network::{At, Fate, Info, World};
+use bitmagnet_crawler_network::{At, Fate, Info, Speaks, World};
 
 use super::commit_proxy::{CommitProxy, Fate as Ending};
 use super::crawlers::{Crawler, Program};
@@ -18,8 +18,18 @@ use super::{in_the_namespace, runtime};
 /// The longest wait of a crawler for a full batch is 60 seconds. After that, nothing more comes.
 const QUIET: Duration = Duration::from_secs(70);
 const BETWEEN_LOOKS: Duration = Duration::from_secs(3);
-/// It waits for three batches, one after the other: 20, 60 and 60 seconds.
-const PATIENCE: Duration = Duration::from_secs(300);
+/// How long a crawler may take to find everything. Usually it needs five minutes, since it waits for three
+/// batches, one after the other. But in a network of a few nodes, both programs can take minutes until they ask
+/// a node for hashes again, and nothing limits that.
+const PATIENCE: Duration = Duration::from_secs(900);
+/// So long it may take to save what it was given last: 60 seconds for the batch, and then the commit, which
+/// is slow or breaks in some cases. A crawler that is still within this time has lost nothing yet.
+const SAVES_WITHIN: Duration = Duration::from_secs(120);
+/// Also for a crawler that always finds something new.
+const LIMIT: Duration = Duration::from_secs(1_200);
+/// A node is asked again after a minute, and a hash waits 20 seconds for its batch. Whoever takes longer than
+/// this until it asks for a torrent is late.
+const LATE: Duration = Duration::from_secs(150);
 
 /// What the database does to the crawler.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,10 +114,14 @@ impl Outcome {
     }
 }
 
-/// What the network saw of a torrent, to explain what is wrong with it.
+/// What the network saw of a torrent, to explain what is wrong with it. Only the nodes that answer in
+/// time matter for that.
 pub(crate) fn story(seen: &Seen, world: &World, torrent: usize) -> String {
+    let answers = |node: usize| world.nodes[node].speaks == Speaks::InTime;
     let is_about = |event: &Event| match *event {
-        Event::Asked(_, _, about) => about.is_some_and(|hash| hash.torrent == torrent),
+        Event::Asked(_, node, about) => {
+            answers(node) && about.is_some_and(|hash| hash.torrent == torrent)
+        }
         Event::Answers(_) => false,
         Event::Connects(this, _) | Event::Gave(this, _) => this == torrent,
     };
@@ -115,35 +129,85 @@ pub(crate) fn story(seen: &Seen, world: &World, torrent: usize) -> String {
     let mut story: String = events
         .map(|(at, event)| format!("\n    after {:.1} s: {event:?}", at.as_secs_f64()))
         .collect();
-    for (number, node) in world.nodes.iter().enumerate() {
-        if node.names.iter().any(|hash| hash.torrent == torrent) {
-            story += &about_node(seen, number);
-        }
-    }
-    story
-}
 
-/// When a node was asked for its hashes, and how busy it was. A crawler asks each address once a
-/// second, and gives up what would have to wait for more than 20 seconds.
-fn about_node(seen: &Seen, number: usize) -> String {
+    let names_it = |node: usize| {
+        let names = &world.nodes[node].names;
+        answers(node) && names.iter().any(|hash| hash.torrent == torrent)
+    };
     let asked: Vec<_> = (seen.events.iter())
-        .filter_map(|(at, event)| match event {
-            Event::Asked(asks, node, _) if *node == number => Some((*at, *asks)),
+        .filter_map(|(at, event)| match *event {
+            Event::Asked(asks, node, _) if names_it(node) => Some((*at, node, asks)),
             _ => None,
         })
         .collect();
-    let within = |from: Duration| {
-        let window = from..from + Duration::from_secs(20);
-        asked.iter().filter(|(at, _)| window.contains(at)).count()
+    let appears = world.torrents[torrent].appears_at;
+    let samples = asked.iter().filter(|(_, _, asks)| *asks == Asks::Sample);
+    let (before, after): (Vec<_>, Vec<_>) =
+        samples.map(|(at, ..)| *at).partition(|at| *at < appears);
+    // A crawler asks each address once a second, and gives up what would have to wait for more than 20
+    // seconds.
+    let in_a_row = |(from, node, _): &(Duration, usize, Asks)| {
+        let window = *from..*from + Duration::from_secs(20);
+        let is_in =
+            |(at, other, _): &&(Duration, usize, Asks)| other == node && window.contains(at);
+        asked.iter().filter(is_in).count()
     };
-    let busiest = asked.iter().map(|(at, _)| (within(*at), *at)).max();
-    let samples = asked.iter().filter(|(_, asks)| *asks == Asks::Sample);
-    let samples: Vec<_> = samples.map(|(at, _)| at.as_secs()).collect();
-    format!(
-        "\n    node {number} names it. It was asked for hashes after {samples:?} seconds, and {} \
-         questions in all. The most in 20 seconds, and since when: {busiest:?}",
-        asked.len()
-    )
+    story += &format!(
+        "\n    It appears after {appears:.1?}. The nodes that name it and answer in time were asked for \
+         hashes {} times before that, last after {:.1?}, and {} times later, first after {:.1?}. One of \
+         them had at most {:?} questions in 20 seconds.",
+        before.len(),
+        before.last(),
+        after.len(),
+        after.first(),
+        asked.iter().map(in_a_row).max(),
+    );
+    story
+}
+
+/// The torrent for which a crawler took too long, if there is one, and what it asked in all that time. This is
+/// no failure: nothing says how fast a crawler has to be here.
+fn late(seen: &Seen, world: &World) -> Option<String> {
+    let first_asked = |torrent: usize| {
+        let is_it = |event: &Event| matches!(event, Event::Asked(Asks::GetPeers, _, Some(hash)) if hash.torrent == torrent);
+        seen.events
+            .iter()
+            .find(|(_, event)| is_it(event))
+            .map(|(at, _)| *at)
+    };
+    let (took, torrent) = (0..world.torrents.len())
+        .filter(|torrent| wanted(world, *torrent) == Wanted::Saved)
+        .filter_map(|torrent| {
+            let appears = world.torrents[torrent].appears_at;
+            Some((first_asked(torrent)?.saturating_sub(appears), torrent))
+        })
+        .max()?;
+    if took < LATE {
+        return None;
+    }
+    let mut told = format!(
+        "it asked for torrent {torrent} only {} seconds after that had appeared. Questions to all nodes \
+         together, in steps of 20 seconds:",
+        took.as_secs()
+    );
+    for kind in [
+        Asks::Ping,
+        Asks::FindNode,
+        Asks::Sample,
+        Asks::GetPeers,
+        Asks::Scrape,
+    ] {
+        let mut steps = Vec::new();
+        for (at, event) in &seen.events {
+            if matches!(event, Event::Asked(asks, ..) if *asks == kind) {
+                let step = usize::try_from(at.as_secs() / 20).expect("a few steps");
+                steps.resize(steps.len().max(step + 1), 0);
+                steps[step] += 1;
+            }
+        }
+        told += &format!("\n    {kind:?}: {steps:?}");
+    }
+    Some(told)
 }
 
 struct Run {
@@ -240,26 +304,34 @@ pub(crate) fn crawl(cases: &[Case]) -> Vec<[Outcome; 2]> {
         let mut missing =
             (runs.iter().zip(&saved)).map(|((world, _), saved)| missing(world, saved));
         let is_done = missing.all(|missing| missing.is_empty()) && quiet_since.elapsed() > QUIET;
+        let mut idle = runs.iter().filter_map(|(_, run)| run.network.idle_for());
+        let is_saving = idle.any(|idle| idle < SAVES_WITHIN);
+        let is_over = began.elapsed() > PATIENCE && !is_saving;
         // What is missing then, the comparison says.
-        if is_done || began.elapsed() > PATIENCE + QUIET {
+        if is_done || is_over || began.elapsed() > LIMIT {
             break;
         }
     }
     println!("All is quiet after {} seconds.", began.elapsed().as_secs());
     enclosed.nobody_tried_to_leave();
 
-    let mut outcomes = (runs.into_iter().zip(saved)).map(|((_, run), saved)| {
-        let seen = run.network.seen();
-        run.crawler.running.terminate();
-        let said = run.crawler.running.ends_with(0);
-        runtime.block_on(run.database.drop());
-        Outcome {
-            troubled: run.troubled.load(Ordering::Relaxed),
-            saved,
-            seen,
-            said,
-        }
-    });
+    let programs = Program::BOTH.iter().cycle();
+    let mut outcomes =
+        (runs.into_iter().zip(saved).zip(programs)).map(|(((world, run), saved), program)| {
+            let seen = run.network.seen();
+            if let Some(late) = late(&seen, world) {
+                println!("{program:?} was late: {late}");
+            }
+            run.crawler.running.terminate();
+            let said = run.crawler.running.ends_with(0);
+            runtime.block_on(run.database.drop());
+            Outcome {
+                troubled: run.troubled.load(Ordering::Relaxed),
+                saved,
+                seen,
+                said,
+            }
+        });
     let mut pairs = Vec::new();
     while let (Some(go), Some(rust)) = (outcomes.next(), outcomes.next()) {
         pairs.push([go, rust]);

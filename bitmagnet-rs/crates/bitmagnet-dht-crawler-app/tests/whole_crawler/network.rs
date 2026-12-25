@@ -31,8 +31,7 @@ const LATE: Duration = Duration::from_secs(6);
 const RUMOUR: [u8; 12] = *b"nobody has: ";
 
 /// A hash that no node has named before, and that no peer has. Both crawlers leave a node alone for
-/// more than five minutes after an answer without a new hash. They often ask twice before the first
-/// answer is there, so the second one would be such an answer, and what appears later would be found
+/// more than five minutes after an answer without a new hash. What appears in that time would be found
 /// after the end of the test.
 fn a_rumour(node: usize, nth: usize) -> Hash {
     let mut hash = [0; 20];
@@ -163,6 +162,22 @@ impl Network {
     /// How long it has been there. The times in [`Seen`] count from the same moment.
     pub(crate) fn age(&self) -> Duration {
         self.played.began.elapsed()
+    }
+
+    /// How long ago the crawler last did something about a torrent of this world. Nothing means never.
+    pub(crate) fn idle_for(&self) -> Option<Duration> {
+        let is_about_one = |event: &Event| match event {
+            Event::Asked(_, _, about) => about.is_some(),
+            Event::Answers(_) => false,
+            Event::Connects(..) | Event::Gave(..) => true,
+        };
+        let seen = self.played.seen.lock().unwrap();
+        let last = seen
+            .events
+            .iter()
+            .rev()
+            .find(|(_, event)| is_about_one(event));
+        last.map(|(at, _)| self.age().saturating_sub(*at))
     }
 
     pub(crate) fn seen(&self) -> Seen {

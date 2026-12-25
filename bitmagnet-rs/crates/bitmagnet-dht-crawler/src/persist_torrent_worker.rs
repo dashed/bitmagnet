@@ -16,13 +16,17 @@ use bitmagnet_dht::{DhtInfoHashTriageRequest, DhtScrapeInput, Id20};
 use bitmagnet_stage_ledger::HandedOn;
 
 use crate::batch_write::{DhtBatchWriteError, Writes};
+use crate::chunks::chunks;
 use crate::persist_torrent::{
     DhtResolvedExistingV2, DhtTorrentPersistPlan, DhtTorrentPlanConfig, DhtTorrentPlanDiagnostic,
     DhtTorrentPlanner, DhtTorrentTransactionPlan,
 };
 use crate::persist_torrent_route::{DhtPersistTorrentReceiver, DhtPersistTorrentRequest};
 use crate::save_filter::DhtSaveFilter;
-use crate::stage::{self, as_usize, handed_on, Batch, Batches, Books, Counter, Ended, Held, Stage};
+use crate::stage::{
+    self, as_usize, handed_on, Batch, Batches, Books, Counter, DhtCrawlerStagePlaces, Ended, Held,
+    Stage,
+};
 
 /// Maximum raw requests in one production torrent-persistence batch.
 pub(crate) const DHT_PERSIST_TORRENT_BATCH_LIMIT: usize = 1_000;
@@ -164,6 +168,11 @@ pub struct DhtPersistTorrentWorkerStats {
 }
 
 impl DhtPersistTorrentWorkerStatsHandle {
+    #[must_use]
+    pub(crate) fn places(&self) -> DhtCrawlerStagePlaces {
+        self.items.places()
+    }
+
     /// The counts of requests and scrapes are of one moment, so their sums are right then.
     /// So are those of the writes among each other. All together they are right once the
     /// stage has ended.
@@ -351,7 +360,7 @@ impl SaveTorrentStage {
     async fn existing_v2(&self, batch: &[DhtPersistTorrentRequest]) -> DhtResolvedExistingV2 {
         let mut existing = DhtResolvedExistingV2::new();
         let asked = self.planner.v2_lookup_keys(batch);
-        for asked in asked.chunks(self.lookup_chunk_limit.get()) {
+        for (_, asked) in chunks(&asked, self.lookup_chunk_limit.get()) {
             let was_asked = |row: &DhtExistingV2Row| asked.binary_search(&row.info_hash_v2).is_ok();
             let rows = match self.lookup.lookup_existing_v2(asked).await {
                 Ok(rows) if rows.iter().all(was_asked) => rows,

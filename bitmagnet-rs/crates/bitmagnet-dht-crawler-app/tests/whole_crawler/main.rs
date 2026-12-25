@@ -26,18 +26,31 @@ mod speed;
 #[path = "../../../bitmagnet-program/tests/support/mod.rs"]
 mod support;
 
+use std::any::Any;
 use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::net::Ipv4Addr;
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use bitmagnet_crawler_network::{
     Content, HashOf, Info, Node, PeerDoes, Range, Speaks, Value, Version, World,
 };
 use crawlers::Program;
+use ephyra::TestResult;
 use network::{Asks, Event, Network, Places};
 use run::{Case, Trouble, Wanted, SCALING_FACTOR};
 use tokio::runtime::Runtime;
+
+/// The words of a panic in another thread. Without them the test would only say that there was one.
+fn what_it_said(panic: Box<dyn Any + Send>) -> String {
+    match panic.downcast::<String>() {
+        Ok(said) => *said,
+        Err(panic) => (panic.downcast_ref::<&str>())
+            .map_or("no words", |said| *said)
+            .to_owned(),
+    }
+}
 
 fn runtime() -> Runtime {
     tokio::runtime::Builder::new_multi_thread()
@@ -45,6 +58,33 @@ fn runtime() -> Runtime {
         .enable_all()
         .build()
         .unwrap()
+}
+
+/// Whoever starts crawlers holds this. Side by side, the tests would take each other's addresses, and
+/// one after the other because of `--test-threads=1`, they print in a way that `campaigns.py` can't read.
+fn alone() -> MutexGuard<'static, ()> {
+    static ALONE: Mutex<()> = Mutex::new(());
+    // It guards nothing that a test that failed could have left broken.
+    ALONE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What a campaign finds wrong with its input. Ephyra runs an input that has failed again, to see whether
+/// it fails in the same way. With whole crawlers that takes minutes, and they never do the same twice. So
+/// it hears the first answer again.
+#[derive(Default)]
+struct Answer(OnceLock<String>);
+
+impl Answer {
+    fn of(&self, run: impl FnOnce() -> Vec<String>) -> TestResult {
+        if let Some(wrong) = self.0.get() {
+            return TestResult::fail(wrong.clone());
+        }
+        let wrong = run();
+        if wrong.is_empty() {
+            return TestResult::Pass;
+        }
+        TestResult::fail(self.0.get_or_init(|| wrong.join("\n\n")).clone())
+    }
 }
 
 /// Addresses for tests that don't leave this machine. No crawler would take them.
@@ -287,6 +327,7 @@ fn a_peer_does_what_its_world_says() {
 #[test]
 #[ignore = "requires a network namespace, BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL and BITMAGNET_GO_PROGRAM"]
 fn both_crawlers_save_the_same_torrents() {
+    let _alone = alone();
     let (world, welcome) = small::world();
     // What is expected of a world is worked out from it. Here it's written by hand as well.
     for number in 0..world.torrents.len() {
