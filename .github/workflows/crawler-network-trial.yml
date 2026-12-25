@@ -1,0 +1,61 @@
+name: Silent database (trial)
+
+# Only for the branch on which the whole crawlers are tried out. It is never merged.
+on:
+  push:
+    branches: [try/crawler-silence]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: crawler-silence-trial
+  cancel-in-progress: true
+
+jobs:
+  network:
+    name: whole crawlers in a namespace without a way out
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      RUSTUP_TOOLCHAIN: "1.99.1"
+      BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/bitmagnet
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23.6"
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: clippy, rustfmt
+      - uses: ./.github/actions/protoc
+      - uses: ./.github/actions/optimised-dependencies
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bitmagnet-rs
+          cache-on-failure: true
+      - name: Lints
+        working-directory: bitmagnet-rs
+        run: |
+          cargo fmt --all --check
+          cargo clippy --locked -p bitmagnet-crawler-network -p bitmagnet-dht-crawler-app --all-targets --keep-going -- -D warnings
+      - name: The network alone
+        if: ${{ !cancelled() }}
+        working-directory: bitmagnet-rs
+        run: |
+          cargo test --locked -p bitmagnet-crawler-network
+          cargo test --locked -p bitmagnet-dht-crawler-app --test whole_crawler
+      - uses: ./.github/actions/enclosed-network
+      - name: Go's program and the migrations
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          go build -o "$RUNNER_TEMP/bitmagnet" .
+          go install github.com/pressly/goose/v3/cmd/goose@v3.24.1
+          enclosed "$(go env GOPATH)/bin/goose" -dir migrations postgres \
+            "$BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL?sslmode=disable" up
+      - name: Whole crawlers
+        working-directory: bitmagnet-rs
+        run: |
+          BITMAGNET_GO_PROGRAM="$RUNNER_TEMP/bitmagnet" enclosed \
+            cargo test --offline --locked -p bitmagnet-dht-crawler-app --test whole_crawler -- --ignored --nocapture --test-threads=1 silence::
