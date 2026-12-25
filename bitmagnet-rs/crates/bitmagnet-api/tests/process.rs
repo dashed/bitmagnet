@@ -81,7 +81,8 @@ fn a_stop_waits_for_a_request_that_takes_nearly_its_whole_limit() {
     assert!(answer.contains("timed_out"), "{answer}");
     let waited = stopped.elapsed();
     assert!(waited > Duration::from_secs(19), "{waited:?}");
-    drop(connection);
+    // Nobody waits for the database at the end.
+    drop((connection, asked));
     let said = api.ends_with(0);
     assert!(!said.contains(GRACE), "{said}");
 }
