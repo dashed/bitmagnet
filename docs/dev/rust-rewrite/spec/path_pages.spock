@@ -1,0 +1,307 @@
+// What a client of the path index sees that reads its candidates page by page.
+//
+// Code: bitmagnet-search pathsearch/best.rs. The tests at the end have the real index take these
+// steps.
+//
+// The index gives the best candidates for a text. For page 3 the server asks for the best three
+// pages and shows the last one, so it keeps nothing between two pages. Many torrents fit a text
+// equally well. Between two pages, the index writes a torrent again whenever its row has changed,
+// and merges its files. Both move documents to another place, and change nothing that a client
+// could see.
+//
+// Torrents that come, go or get another text between two pages move the others, as with every list
+// that is read by offset. That is a limit of such lists, and torznab_feed.spock has it.
+
+const PAGE: Nat;
+// How often a torrent is written again, or the files are merged.
+const CHANGES: Nat;
+const SORT: Sort;
+const DESIGN: Design;
+
+type Sort =
+// All four fit equally well.
+    | Relevance
+    // The index has no seeders, so all are equal here too.
+    | MostSeeders
+    | SmallestFirst
+    | OldestFirst
+
+type Design =
+// Of equal ones the newest comes first, then the largest, then the smallest info hash.
+    | Right
+    // As it was: equal ones are in the order of their place.
+    | ByPlace
+    | AlwaysEmpty
+    | IgnoresTheOffset
+    // Gives the best candidates of the first file only.
+    | OneFile
+
+// Torrent 0 is the newest, and as small as 2 and 3. The others are of one time, and 1 is the
+// largest. 2 and 3 differ only in their info hash, and that of 2 is the smaller one.
+type Torrent = 0..4;
+
+fn listing() -> Seq<Torrent> {
+    match SORT {
+        Relevance => [0, 1, 2, 3],
+        MostSeeders => [0, 1, 2, 3],
+        SmallestFirst => [0, 2, 3, 1],
+        OldestFirst => [1, 2, 3, 0],
+    }
+}
+
+// What comes first by the sort alone. Equal ones have the same number.
+fn value(t: Torrent) -> Nat {
+    match SORT {
+        Relevance => 0,
+        MostSeeders => 0,
+        SmallestFirst => if t == 1 { 1 } else { 0 },
+        OldestFirst => if t == 0 { 1 } else { 0 },
+    }
+}
+
+fn is_sorted(order: Seq<Torrent>) -> Bool {
+    all at in 0..3 {
+        value(order[at]) <= value(order[at + 1])
+    }
+}
+
+// The orders that the candidates can be in, now or after a change.
+const ORDERS: Set<Seq<Torrent>> = if DESIGN == ByPlace {
+    {
+        o for a: Torrent,
+        b: Torrent,
+        c: Torrent,
+        d: Torrent,
+        o in {[a, b, c, d]} if {a, b, c, d}.len() == 4 && is_sorted(o)
+    }
+} else {
+    {listing()}
+};
+
+fn part(of: Seq<Torrent>, start: Nat, count: Nat) -> Seq<Torrent> {
+    let end = if start + count < of.len() { start + count } else { of.len() };
+    if start < end { of.slice(start, end) } else { [] }
+}
+
+struct State {
+    // What the client has read since it began.
+    pages: Seq<Seq<Torrent>>,
+    changes: 0..=CHANGES,
+    // How the index lists all of them now, on one page.
+    order: Seq<Torrent>,
+}
+
+impl State {
+    action init() -> State {
+        any order in ORDERS {
+            State { pages: [], changes: 0, order: order, }
+        }
+    }
+
+    fn is_at_the_end(self) -> Bool {
+        self.pages.len() > 0 && self.pages[self.pages.len() - 1].len() < PAGE
+    }
+
+    fn times_seen(self, t: Torrent) -> Nat {
+        {
+            (p, at) for p in 0..self.pages.len(),
+            at in 0..self.pages[p].len() if self.pages[p][at] == t
+        }.len()
+    }
+
+    action read(self) -> State {
+        require !self.is_at_the_end();
+        let start = if DESIGN == IgnoresTheOffset { 0 } else { PAGE * self.pages.len() };
+        let candidates = match DESIGN {
+            AlwaysEmpty => [],
+            OneFile => part(self.order, 0, 2),
+            _ => self.order,
+        };
+        Self {
+            ..self,
+            pages: self.pages.push(part(candidates, start, PAGE)),
+        }
+    }
+
+    // From the first page again.
+    action begin_again(self) -> State {
+        require self.is_at_the_end();
+        Self {
+            ..self,
+            pages: [],
+        }
+    }
+
+    // The torrent gets another place in the index.
+    action write_again(self, t: Torrent) -> State {
+        require self.changes < CHANGES;
+        any order in ORDERS {
+            Self {
+                ..self,
+                changes: self.changes + 1,
+                order,
+            }
+        }
+    }
+
+    // All files of the index become one, which leaves out what was written again since.
+    action merge(self) -> State {
+        require self.changes < CHANGES;
+        any order in ORDERS {
+            Self {
+                ..self,
+                changes: self.changes + 1,
+                order,
+            }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.read(),
+            self.begin_again(),
+            any t: Torrent {
+                self.write_again(t)
+            },
+            self.merge(),
+        }
+    }
+
+    // --- Rules
+
+    fn no_torrent_is_there_twice(self) -> Bool {
+        all t: Torrent {
+            self.times_seen(t) <= 1
+        }
+    }
+
+    fn every_torrent_is_there(self) -> Bool {
+        self.is_at_the_end()
+        ==> all t: Torrent {
+            self.times_seen(t) > 0
+        }
+    }
+}
+
+model pages {
+    const PAGE = 1;
+    const CHANGES = 3;
+    const SORT = Relevance;
+    const DESIGN = Right;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_torrent_is_there_twice,
+        State::every_torrent_is_there,
+    ];
+    deadlock = false;
+}
+
+model pages_of_two {
+    ..pages;
+    const PAGE = 2;
+}
+
+model bug_by_place_repeats {
+    ..pages;
+    const DESIGN = ByPlace;
+    invariants = [State::no_torrent_is_there_twice];
+    expect = invariant(State::no_torrent_is_there_twice);
+}
+
+// The torrents that are equal are enough for it, also behind a sort.
+model bug_by_place_skips {
+    ..pages;
+    const PAGE = 2;
+    const SORT = SmallestFirst;
+    const DESIGN = ByPlace;
+    invariants = [State::every_torrent_is_there];
+    expect = invariant(State::every_torrent_is_there);
+}
+
+model bug_always_empty {
+    ..pages;
+    const DESIGN = AlwaysEmpty;
+    expect = invariant(State::every_torrent_is_there);
+}
+
+model bug_ignores_the_offset {
+    ..pages;
+    const DESIGN = IgnoresTheOffset;
+    expect = invariant(State::no_torrent_is_there_twice);
+}
+
+model bug_one_file {
+    ..pages;
+    const DESIGN = OneFile;
+    expect = invariant(State::every_torrent_is_there);
+}
+
+// What the real index does.
+model driven {
+    ..pages;
+    const CHANGES = 6;
+}
+
+model driven_by_two {
+    ..driven;
+    const PAGE = 2;
+}
+
+model driven_by_seeders {
+    ..driven;
+    const SORT = MostSeeders;
+}
+
+model driven_by_size {
+    ..driven;
+    const SORT = SmallestFirst;
+}
+
+model driven_by_time {
+    ..driven;
+    const SORT = OldestFirst;
+}
+
+test by_relevance {
+    model = driven;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-path-pages.sh";
+    args = ["page=1", "changes=6"];
+    seeds = 40;
+    steps = 40;
+    strategy = random;
+    disabled_every = 10;
+}
+
+test by_relevance_two_at_a_time {
+    ..by_relevance;
+    model = driven_by_two;
+    args = ["page=2", "changes=6"];
+}
+
+test by_seeders {
+    ..by_relevance;
+    model = driven_by_seeders;
+    args = ["page=1", "changes=6", "descending=seeders"];
+}
+
+test by_size {
+    ..by_relevance;
+    model = driven_by_size;
+    args = ["page=1", "changes=6", "ascending=size"];
+}
+
+test by_time {
+    ..by_relevance;
+    model = driven_by_time;
+    args = ["page=1", "changes=6", "ascending=published_at"];
+}
+
+// Tantivy's own order of equal candidates, as it was before.
+test before_by_place {
+    ..by_relevance;
+    args = ["page=1", "changes=6", "bug=by_place"];
+    expect = diverges;
+}
