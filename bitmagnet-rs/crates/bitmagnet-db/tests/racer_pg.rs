@@ -206,33 +206,33 @@ async fn a_pool_of_one_connection_has_no_second_statement() {
 #[tokio::test]
 #[ignore = "requires a live PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]
 async fn a_setting_is_off_for_one_read_only() {
+    const READ: &str = "SELECT pg_backend_pid() AS backend, \
+        current_setting('enable_seqscan') AS seqscan, current_setting('enable_sort') AS sort";
+    let of_each_read: [(&'static [&'static str], [&str; 2]); 3] = [
+        (&["enable_seqscan", "enable_sort"], ["off", "off"]),
+        (&[], ["on", "on"]),
+        (&["enable_sort"], ["on", "off"]),
+    ];
     // With one connection, the next read has the same one.
     let server = Server::start(1).await;
-    let mut seen = Vec::new();
-    for without in [
-        &["enable_seqscan", "enable_sort"][..],
-        &[],
-        &["enable_sort"],
-    ] {
-        let statement = || {
-            Statement {
-            query: sqlx::query(
-                "SELECT pg_backend_pid() AS backend, current_setting('enable_seqscan') AS seqscan, \
-                 current_setting('enable_sort') AS sort",
-            ),
+    let mut backends = Vec::new();
+    for (without, wanted) in of_each_read {
+        let statement = || Statement {
+            query: sqlx::query(READ),
             without,
-        }
         };
         let until = Instant::now() + SOON;
         let answer = server.racer.fetch_all(until, statement(), statement());
         let (rows, snapshot) = answer.await.expect("an answer");
         snapshot.end().await.expect("the end");
         let row = &rows[0];
-        let settings: (String, String) = (row.get("seqscan"), row.get("sort"));
-        seen.push((row.get::<i32, _>("backend"), settings));
+        let settings: [String; 2] = [row.get("seqscan"), row.get("sort")];
+        assert_eq!(
+            settings, wanted,
+            "the settings of a read without {without:?}"
+        );
+        backends.push(row.get::<i32, _>("backend"));
     }
-    let backend = seen[0].0;
-    let settings = [("off", "off"), ("on", "on"), ("on", "off")];
-    let wanted = settings.map(|(seqscan, sort)| (backend, (seqscan.to_owned(), sort.to_owned())));
-    assert_eq!(seen, wanted, "the settings of each read");
+    backends.dedup();
+    assert_eq!(backends.len(), 1, "the reads had several connections");
 }

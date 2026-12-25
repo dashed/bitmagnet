@@ -144,5 +144,5 @@ edits = [
   { old = "set_config(name, 'off', true)", new = "set_config(name, 'off', false)" },
 ]
 caught_by = [
-  { program = "left_behind", test = "a_setting_is_off_for_one_read_only", message = "the settings of each read" },
+  { program = "left_behind", test = "a_setting_is_off_for_one_read_only", message = "the settings of a read without []" },
 ]
