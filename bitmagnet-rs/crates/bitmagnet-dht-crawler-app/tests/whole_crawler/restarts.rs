@@ -230,6 +230,10 @@ fn live(
                             let keeps = program == Program::Rust && overdue == SHORT;
                             let given = given(&network, world, born, JUST_NOW);
                             door.open();
+                            println!(
+                                "{program:?} has its database back after {} seconds.",
+                                began.elapsed().as_secs()
+                            );
                             owes = Some((if keeps { given } else { Vec::new() }, all.len()));
                         }
                         None => door.shut(),
