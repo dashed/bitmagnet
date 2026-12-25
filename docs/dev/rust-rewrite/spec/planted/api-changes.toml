@@ -204,3 +204,23 @@ caught_by = [
   { program = "pg", test = "a_deletion_takes_the_torrents_that_were_seen_and_blocks_them", message = "left: [] right: [1, 2]" },
   { program = "model", driver = "real_endpoints", ends = "diverges", at = "commit" },
 ]
+
+[[bugs]]
+name = "a page of another site can ask"
+file = "crates/bitmagnet-api/src/endpoint.rs"
+edits = [
+  { old = "    if is_ours && origins.next().is_none() {", new = "    if (is_ours || host.is_some()) && origins.next().is_none() {" },
+]
+caught_by = [
+  { program = "requests", test = "a_page_of_another_site_cannot_ask_anything", message = "right: (403, String(\"foreign_page\"))" },
+]
+
+[[bugs]]
+name = "only the first of two origins counts"
+file = "crates/bitmagnet-api/src/endpoint.rs"
+edits = [
+  { old = "    if is_ours && origins.next().is_none() {", new = "    if is_ours {" },
+]
+caught_by = [
+  { program = "requests", test = "a_page_of_another_site_cannot_ask_anything", message = "right: (403, String(\"foreign_page\"))" },
+]

@@ -323,6 +323,74 @@ async fn a_request_that_is_not_one_is_refused() {
     }
 }
 
+/// The browser adds the login of the user to a request from any page, so the server has to look who
+/// asks. That comes before everything else, and holds for every endpoint.
+#[tokio::test]
+async fn a_page_of_another_site_cannot_ask_anything() {
+    let own = "bitmagnet.example";
+    let with_port = "bitmagnet.example:3338";
+    for (host, origins, is_ours) in [
+        (own, &[] as &[&str], true),
+        (own, &["https://bitmagnet.example"], true),
+        (own, &["http://bitmagnet.example"], true),
+        (own, &["https://BITMAGNET.example"], true),
+        (with_port, &["http://bitmagnet.example:3338"], true),
+        ("[::1]:3338", &["http://[::1]:3338"], true),
+        (own, &["https://other.example"], false),
+        (own, &["https://bitmagnet.example.other.example"], false),
+        (own, &["https://other.bitmagnet.example"], false),
+        (own, &["https://bitmagnet.example:8443"], false),
+        (with_port, &["http://bitmagnet.example"], false),
+        // A page in a sandbox, or from a file.
+        (own, &["null"], false),
+        (own, &[""], false),
+        (own, &["bitmagnet.example"], false),
+        (
+            own,
+            &["https://other.example", "https://bitmagnet.example"],
+            false,
+        ),
+        (
+            own,
+            &["https://bitmagnet.example", "https://other.example"],
+            false,
+        ),
+        ("", &["https://other.example"], false),
+        ("", &["https://"], false),
+    ] {
+        let api = Api::new();
+        let paths = api.description()["paths"].as_object().unwrap().clone();
+        for (path, methods) in &paths {
+            let method = methods.as_object().unwrap().keys().next().unwrap();
+            let mut request = Request::builder()
+                .method(method.to_uppercase().as_str())
+                .uri(path)
+                .header(header::HOST, host)
+                .header(header::CONTENT_TYPE, "application/json");
+            for origin in origins {
+                request = request.header(header::ORIGIN, *origin);
+            }
+            // It isn't JSON. So whoever may ask hears about that, and nothing is searched.
+            let (router, torrents) = server(Some(from_postgresql));
+            let request = request.body(Body::from("{")).unwrap();
+            let (status, _, answer) = send(router, request).await;
+            let at = format!("{path} of {host:?} from {origins:?}: {answer}");
+            let code = &answer["error"]["code"];
+            if is_ours {
+                assert_ne!(code, "foreign_page", "{at}");
+                assert!(method == "get" || status == StatusCode::BAD_REQUEST, "{at}");
+            } else {
+                assert_eq!(
+                    (status.as_u16(), code),
+                    (403, &json!("foreign_page")),
+                    "{at}"
+                );
+            }
+            assert!(torrents.queries.lock().unwrap().is_empty(), "{at}");
+        }
+    }
+}
+
 /// What a schema can't say of a deletion.
 #[tokio::test]
 async fn a_torrent_is_deleted_by_one_moment_to_the_microsecond() {

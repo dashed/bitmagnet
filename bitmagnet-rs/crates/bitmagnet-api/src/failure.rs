@@ -47,6 +47,8 @@ pub(crate) enum Code {
     TooLarge,
     /// The body is not JSON, by its `Content-Type`.
     NotJson,
+    /// A page of another site sent the request, by its `Origin`.
+    ForeignPage,
     /// Too many requests at once.
     Busy,
     /// Something that the answer needs does not work at the moment.
@@ -72,7 +74,7 @@ impl Code {
     const fn status(self) -> StatusCode {
         match self {
             Self::InvalidRequest => StatusCode::BAD_REQUEST,
-            Self::ReadOnly => StatusCode::FORBIDDEN,
+            Self::ForeignPage | Self::ReadOnly => StatusCode::FORBIDDEN,
             Self::NotFound | Self::TorrentsNotFound => StatusCode::NOT_FOUND,
             Self::TorrentsReplaced => StatusCode::CONFLICT,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,

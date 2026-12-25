@@ -101,8 +101,16 @@ it is not up to date, or if a list, text or number of a request has no bound:
 cargo run -p bitmagnet-api -- describe > crates/bitmagnet-api/openapi.json
 ```
 
-A request to change something can only be JSON with its content type. A browser does not send that to
-another site without asking it first, and the API never agrees.
+The login of the web app is a cookie, which a browser adds to a request from any page. So the function that
+all requests go through also looks who asks:
+
+- What is in a body needs `Content-Type: application/json`. No form can send that.
+- If there is an `Origin`, it has to name the host that the request is for. Otherwise the error is
+  `foreign_page`, for every endpoint and before anything of the request is read. A browser sends `Origin`
+  with every POST. A program sends none, and is let through.
+
+This needs a proxy that leaves `Host` as it was. A server that people reach without a login has no
+protection from it: a page can give its own name the address of the server, and then the two agree.
 
 ## What is known about one torrent
 
