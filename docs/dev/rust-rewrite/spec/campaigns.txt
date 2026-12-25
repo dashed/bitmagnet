@@ -143,18 +143,21 @@ model crawler_save::a_batch_that_keeps_failing                           ok
 model crawler_save::everything_is_read_once_the_crawlers_stop            ok
 model crawler_save::beside_workers_that_look_again                       ok
 model crawler_save::a_job_for_each_torrent                               ok
-model crawler_save::as_before                                            invariant State::no_batch_is_lost_for_nothing
+model crawler_save::as_before                                            invariant State::no_torrent_is_lost_for_nothing
 model crawler_save::as_before_keeps_the_other_rules                      ok
 model crawler_save::bug_an_active_job_is_enough                          invariant State::every_change_is_read
 model crawler_save::bug_an_active_job_is_enough_beside_a_last_look       invariant State::every_change_is_read
 model crawler_save::a_job_after_the_commit                               ok
 model crawler_save::bug_a_job_after_the_commit                           invariant State::every_change_is_read
 model crawler_save::bug_a_job_after_the_commit_beside_go                 invariant State::every_change_is_read
-model crawler_save::bug_saves_nothing                                    invariant State::no_batch_is_lost_for_nothing
+model crawler_save::bug_saves_nothing                                    invariant State::no_torrent_is_lost_for_nothing
 model crawler_save::bug_takes_silence_for_success                        invariant State::answers_are_true
 model crawler_save::bug_takes_silence_for_failure                        invariant State::answers_are_true
 model crawler_save::bug_forgets_that_it_heard_nothing                    invariant State::answers_are_true
-model crawler_save::bug_gives_up_at_once                                 invariant State::no_batch_is_lost_for_nothing
+model crawler_save::bug_does_not_divide                                  invariant State::no_torrent_is_lost_because_of_another
+model crawler_save::bug_does_not_ask                                     invariant State::no_torrent_is_lost_while_nothing_can_be_saved
+model crawler_save::bug_asks_before_the_try                              invariant State::no_torrent_is_lost_while_nothing_can_be_saved
+model crawler_save::bug_gives_up_at_once                                 invariant State::no_torrent_is_lost_for_nothing
 model crawler_save::driven                                               ok in only 1 states
 model crawler_save::driven_as_before                                     ok in only 1 states
 model crawler_save::driven_with_several_jobs                             ok in only 1 states
@@ -176,6 +179,26 @@ model torrent_two_names::bug_blocks_whatever_is_deleted                invariant
 model torrent_two_names::bug_remembers_before_it_is_saved              invariant State::what_we_do_not_have_is_asked_for
 model torrent_two_names::bug_never_asks_for_more_files                 invariant State::missing_files_are_asked_for
 model torrent_two_names::bug_skips_everything                          invariant State::what_we_do_not_have_is_asked_for
+
+model dht_memory_budget::budget                              ok
+model dht_memory_budget::tight                               ok
+model dht_memory_budget::bug_reserves_what_is_claimed        invariant State::only_what_has_come_takes_room
+model dht_memory_budget::bug_gives_back_before_it_is_saved   invariant State::all_that_is_held_has_room
+model dht_memory_budget::bug_keeps_the_room_of_a_failed_one  invariant State::only_what_has_come_takes_room
+model dht_memory_budget::bug_one_may_take_all                invariant State::one_has_a_limit
+model dht_memory_budget::bug_large_ones_may_take_all         invariant State::large_ones_leave_room_for_small_ones
+model dht_memory_budget::bug_goes_on_without_room            invariant State::all_together_have_a_limit
+model dht_memory_budget::bug_refuses_at_once                 invariant State::whoever_has_nothing_yet_may_wait
+model dht_memory_budget::bug_takes_it_from_a_whole_one       step_property State::a_whole_one_is_saved
+model dht_memory_budget::bug_takes_it_from_a_slow_one        step_property State::nobody_ends_for_another
+model dht_memory_budget::bug_all_wait_with_their_pieces      invariant State::they_do_not_wait_for_each_other
+model dht_memory_budget::bug_a_large_one_waits_for_all       step_property State::a_large_one_that_waits_costs_no_small_one
+model dht_memory_budget::bug_a_small_one_waits_for_all       step_property State::a_small_one_that_waits_costs_no_large_one
+model dht_memory_budget::bug_each_piece_brings_new_time      invariant State::no_request_takes_longer
+model dht_memory_budget::bug_waiting_takes_no_time           invariant State::no_request_takes_longer
+model dht_memory_budget::waiting_helps                       invariant State::whoever_waited_is_never_saved
+model dht_memory_budget::bug_waiting_never_helps             ok
+model dht_memory_budget::jam                                 ok
 
 model dht_loop::dht                                  ok
 model dht_loop::bug_ends_at_a_failed_reply           invariant State::only_a_socket_that_is_gone_ends_it
@@ -496,6 +519,7 @@ model sole_settlement::bug_delete_needs_a_neighbour                       invari
 model sole_settlement::bug_delete_fails_with_its_neighbour                invariant State::good_torrents_never_fail
 model sole_settlement::bug_deletes_a_changed_torrent                      invariant State::deletes_what_it_read
 model sole_settlement::bug_misses_what_it_deleted                         invariant State::deleted_never_fail
+model sole_settlement::bug_blocks_nothing                                 invariant State::blocks_what_is_gone
 model sole_settlement::traces_delete_needs_a_neighbour                    ok in only 0 states
 model sole_settlement::traces_deletes_a_changed_torrent                   ok in only 0 states
 model sole_settlement::traces_misses_what_it_deleted                      ok in only 0 states
@@ -574,6 +598,17 @@ model deletion_locks::bug_rows_in_any_order                               deadlo
 model deletion_locks::bug_the_filter_before_a_torrent                     deadlock
 model deletion_locks::bug_the_filter_before_a_torrent_beside_go           deadlock
 
+model lock_order::ordered                             ok
+model lock_order::ordered_three_kinds                 ok
+model lock_order::ordered_with_claims                 ok
+model lock_order::bug_no_order_of_the_kinds           invariant State::nobody_waits_in_a_circle
+model lock_order::bug_one_kind_in_two_goes            invariant State::nobody_waits_in_a_circle
+model lock_order::bug_the_keys_are_not_sorted         invariant State::nobody_waits_in_a_circle
+model lock_order::bug_what_did_not_wait_is_forgotten  invariant State::nobody_waits_in_a_circle
+model lock_order::bug_the_claim_is_forgotten          invariant State::nobody_waits_in_a_circle
+model lock_order::driven                              ok
+model lock_order::driven_by_three                     ok
+
 model stable_filter::stable_filter                                        ok
 model stable_filter::known_limit_a_hash_that_was_added_is_forgotten       invariant State::a_hash_that_was_added_is_found
 model stable_filter::bug_a_writer_undoes_another                          invariant State::everyones_additions_are_there
@@ -633,6 +668,8 @@ model user_changes::changes                                      ok
 model user_changes::every_change_gets_done                       ok
 model user_changes::driven                                       ok
 model user_changes::driven_as_before                             ok
+model user_changes::endpoints                                    ok
+model user_changes::an_import_meets_a_job                        ok
 model user_changes::purge_skips                                  ok
 model user_changes::reprocess_queues                             ok
 model user_changes::bug_a_worker_writes_blindly                  invariant State::a_deleted_torrent_stays_away
@@ -843,6 +880,23 @@ driver dht_transactions::bug_dht_transactions_takes_answers_of_other_nodes  work
 driver dht_transactions::bug_dht_transactions_never_times_out               works  diverges
 driver dht_transactions::bug_dht_transactions_refuses_everything            works  refused_enabled before its first step
 
+driver dht_memory_budget::real_budget                                     works  ok in 200 runs
+driver dht_memory_budget::real_budget_in_a_jam                            works  ok in 500 runs
+driver dht_memory_budget::bug_real_budget_refuses_everything              works  refused_enabled before its first step
+driver dht_memory_budget::bug_real_budget_keeps_the_room_of_a_failed_one  works  diverges
+driver dht_memory_budget::bug_real_budget_goes_on_without_room            works  diverges
+driver dht_memory_budget::bug_real_budget_large_ones_may_take_all         works  diverges
+driver dht_memory_budget::bug_real_budget_one_may_take_all                works  diverges
+driver dht_memory_budget::bug_real_budget_nobody_is_small                 works  diverges
+driver dht_memory_budget::rust_budget                                     works  ok in 200 runs
+driver dht_memory_budget::rust_budget_in_a_jam                            works  ok in 500 runs
+driver dht_memory_budget::bug_rust_budget_refuses_everything              works  refused_enabled before its first step
+driver dht_memory_budget::bug_rust_budget_keeps_the_room_of_a_failed_one  works  diverges
+driver dht_memory_budget::bug_rust_budget_goes_on_without_room            works  diverges
+driver dht_memory_budget::bug_rust_budget_large_ones_may_take_all         works  diverges
+driver dht_memory_budget::bug_rust_budget_one_may_take_all                works  diverges
+driver dht_memory_budget::bug_rust_budget_nobody_is_small                 works  diverges
+
 driver dht_addresses::real_dht_addresses                           works  ok in 60 runs
 driver dht_addresses::bug_real_dht_addresses_asks_anybody          works  diverges
 driver dht_addresses::bug_real_dht_addresses_connects_to_anybody   works  diverges
@@ -1002,6 +1056,11 @@ driver shared_filter::bug_takes_the_filter_first                  works  diverge
 driver shared_filter::bug_keeps_what_failed                       works  diverges
 driver shared_filter::bug_refuses_everything                      works  refused_enabled before its first step
 
+driver lock_order::transactions_in_order                   works  ok in 40 runs
+driver lock_order::three_transactions_in_order             works  ok in 40 runs
+driver lock_order::bug_real_statement_sorts_the_other_way  works  diverges
+driver lock_order::bug_real_claim_is_forgotten             works  diverges
+
 driver lost_replies::real_worker                                  works  ok in 54 runs
 driver lost_replies::real_worker_after_a_deletion                     works  ok in 54 runs
 driver lost_replies::bug_real_worker_takes_silence_for_success    works  diverges
@@ -1102,6 +1161,7 @@ trace sole_settlement/commits-missing-child::commits                         div
 trace sole_settlement/commits-wrong-association::commits                     diverges at line 10
 trace sole_settlement/commits-skips-a-delete-alone::commits                  diverges at line 3
 trace sole_settlement/commits-skips-a-delete-beside-good::commits            diverges at line 3
+trace sole_settlement/commits-does-not-block::commits                        diverges at line 5
 
 # The fixed jobs of job_parity, commit by commit. The models of the last two are of the other mode.
 trace sole_settlement/generated-failed-in-part::generated                    matches all 5 lines
@@ -1146,13 +1206,15 @@ test worker_pg::committed_effects::an_error_is_no_evidence_of_a_rollback  ok
 test worker_pg::committed_effects::a_worker_that_loses_or_misplaces_something_is_refused  ok
 test worker_pg::committed_effects::a_cut_or_malformed_run_is_told_from_a_refused_one  ok
 test worker_pg::committed_effects::a_deletion_is_part_of_a_run_and_a_skipped_one_is_refused  ok
+test worker_pg::committed_effects::a_deletion_that_does_not_block_the_hash_is_refused  ok
 test worker_pg::committed_effects::a_stop_during_a_split_leaves_all_of_it_or_nothing  ok
 test worker_pg::deletes::a_deletion_does_not_depend_on_the_other_torrents_of_its_job  ok
 test worker_pg::deletes::a_failed_deletion_is_tried_again_and_then_reported  ok
 test worker_pg::deletes::a_torrent_that_changed_since_it_was_read_is_not_deleted  ok
 test worker_pg::deletes::a_torrent_that_comes_back_never_has_a_version_from_before  ok
 test worker_pg::deletes::a_torrent_that_someone_is_writing_is_not_deleted  ok
-test worker_pg::deletes::a_deletion_needs_update_on_one_column_of_torrents_and_of_their_hints  ok
+test worker_pg::deletes::a_deletion_and_a_scrape_never_wait_for_each_other  ok
+test worker_pg::deletes::a_deletion_needs_update_on_one_column_of_each_table_that_it_locks  ok
 test worker_pg::deletes::deletions_follow_the_model_of_sole_mode  ok
 test worker_pg::deletes::a_torrent_ends_the_same_in_any_grouping_of_jobs  ok
 test worker_pg::stale::a_torrent_that_changed_since_it_was_read_is_classified_again  ok
@@ -1175,8 +1237,15 @@ test reader::a_campaign_that_misses_a_step_fails                                
 
 test bounded_pg::a_commit_gives_out_what_it_has_written                               ok
 test bounded_pg::a_commit_that_fails_gives_out_the_error                              ok
+test bounded_pg::a_commit_that_is_answered_with_unknown_is_unknown                    ok
 test bounded_pg::without_a_commit_nothing_is_written                                  ok
 test bounded_pg::a_commit_without_an_answer_is_unknown                                ok
+test bounded_pg::too_much_work_is_told_from_a_lock_and_from_silence                   ok
+test bounded_pg::nothing_is_saved_only_if_something_could_be                          ok
+test bounded_pg::work_is_there_as_a_whole_or_not_at_all                               ok
+test bounded_pg::a_write_says_what_became_of_it                                       ok
+test bounded_pg::a_part_of_a_step_can_be_taken_back                                   ok
+test bounded_pg::a_part_can_have_parts_of_its_own                                     ok
 
 # reader_pg is bitmagnet-db's, and has nothing to do with the module `reader` above.
 test reader_pg::after_the_limit_the_query_is_gone                                     ok
@@ -1252,9 +1321,9 @@ generated crawler_histories::refuses-everything              failed 0 tests
 generated crawler_histories::knows-everything                failed 0 tests
 generated crawler_histories::one-too-many                    failed 0 tests
 generated crawler_histories::asks-on                         failed 0 tests
-generated crawler_histories::maintenance-waits               failed 0 tests
-generated crawler_histories::drops-the-crawler               failed 23 tests
-generated crawler_histories::only-a-signal-starts-the-clock  failed 0 tests
+generated crawler_histories::maintenance-waits               failed 1 tests
+generated crawler_histories::drops-the-crawler               failed 0 tests
+generated crawler_histories::only-a-signal-starts-the-clock  failed 2 tests
 generated metadata_exchange                                  passed 1000 tests
 
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::every_history_of_the_crawler_is_one_of_the_model  ok
@@ -1338,6 +1407,26 @@ driver health::the_real_health_check_without_an_end     works  ok in 60 runs
 driver user_changes::as_before            works  ok in 30 runs
 driver user_changes::a_purge_waits        works  refused_enabled at State::commit
 driver user_changes::a_server_classifies  works  diverges at State::commit in contents
+driver user_changes::real_endpoints       works  ok in 30 runs
+driver user_changes::the_endpoints_beside_an_import  works  ok in 5 runs
+driver user_changes::bug_real_endpoints_only_read  works  diverges at State::send in requests
+
+# What a search that is over leaves behind in PostgreSQL.
+test limit_pg::after_the_answer_no_search_still_runs  ok
+
+# What one change of the web app does alone.
+test changes_pg::a_deletion_takes_the_torrents_that_were_seen_and_blocks_them  ok
+test changes_pg::a_deletion_looks_after_it_has_waited  ok
+test changes_pg::tags_change_on_all_torrents_or_on_none                 ok
+test changes_pg::two_that_set_the_tags_leave_those_of_one               ok
+test changes_pg::a_tag_is_taken_away_beside_a_deletion                 ok
+test changes_pg::tags_are_added_beside_a_request_that_sets_them        ok
+test changes_pg::a_reprocess_leaves_a_job_that_is_due_for_each_torrent  ok
+test changes_pg::a_job_says_where_to_look                               ok
+test changes_pg::a_repeated_request_queues_one_batch                    ok
+test changes_pg::a_purge_deletes_what_matches_and_nobody_has            ok
+test changes_pg::a_change_that_has_to_wait_too_long_changes_nothing     ok
+test changes_pg::a_change_that_loses_a_deadlock_starts_again            ok
 
 # Ephyra, with the JSON API beside Go's GraphQL server.
 generated queue_jobs_parity  passed 300 tests
@@ -1354,6 +1443,8 @@ test go_parity::the_web_app_has_recorded_answers_of_today  ok
 test go_parity::what_was_found_before_is_equal  ok
 
 # The program of the JSON API, from its start to its end.
+test program_pg::a_server_changes_something_only_with_a_role_for_it  ok
+test program_pg::a_server_does_not_start_if_it_could_change_another_database  ok
 test program_pg::a_server_for_another_schema_does_not_start  ok
 test program_pg::a_stop_waits_for_a_request_that_takes_nearly_its_whole_limit  ok
 
@@ -1373,6 +1464,10 @@ generated title_distance       passed 20000 tests
 generated best_title_match     passed 20000 tests
 generated classification       passed 20000 tests
 generated import_line          passed 20000 tests
+
+# Limits of the crawler.
+generated peers_of_a_reply     passed 1000 tests
+generated turns_to_ask         passed 1000 tests
 
 [lean]
 
@@ -1473,6 +1568,13 @@ proof bitmagnet_import_lines.a_line_comes_out_with_its_newline   Classical.choic
 proof bitmagnet_import_lines.no_more_is_held_than_the_limit      Classical.choice, Quot.sound, propext
 proof bitmagnet_import_lines.the_lines_are_those_of_the_text     Classical.choice, Quot.sound, propext
 proof bitmagnet_import_lines.where_a_piece_ends_does_not_matter  Classical.choice, Quot.sound, propext
+
+proof bitmagnet_lock_order.all_is_the_order           Classical.choice, Quot.sound, propext
+proof bitmagnet_lock_order.may_wait_for_answers       Classical.choice, Quot.sound, propext
+proof bitmagnet_lock_order.no_circle                  Classical.choice, Quot.sound, propext
+proof bitmagnet_lock_order.one_comes_first            Classical.choice, Quot.sound, propext
+proof bitmagnet_lock_order.somebody_can_wait          Classical.choice, Quot.sound, propext
+proof bitmagnet_lock_order.somebody_waits_for_nobody  Classical.choice, Quot.sound, propext
 
 proof bitmagnet_metadata_exchange.a_peer_that_has_the_metadata_is_heard        Classical.choice, Quot.sound, propext
 proof bitmagnet_metadata_exchange.an_offer_begins_with_nothing                 Classical.choice, Quot.sound, propext
@@ -1677,7 +1779,8 @@ harness bitmagnet_dht_crawler::course::proofs::what_is_said_twice_changes_nothin
 harness bitmagnet_dht_crawler::course::proofs::whatever_happens_leads_to_a_possible_state                           2 covers
 harness bitmagnet_dht_crawler::course::proofs::whatever_still_runs_has_been_told_to_end                             3 covers
 
-harness bitmagnet_metainfo::proofs::metadata_is_parsed_exactly_if_it_has_the_hash_that_was_asked_for  3 covers, finds_nothing for parse, any_sha1 for sha1, any_sha256 for sha256
+harness bitmagnet_metainfo::proofs::metadata_is_read_exactly_if_it_has_the_hash_that_was_asked_for    3 covers, finds_nothing for in_whole, any_sha1 for sha1, any_sha256 for sha256
+harness bitmagnet_metainfo::proofs::the_metadata_that_was_compared_is_decoded                         1 covers, finds_nothing for in_whole, any_sha1 for sha1, any_sha256 for sha256
 
 harness bitmagnet_metainfo::verified::proofs::metadata_is_taken_exactly_if_it_has_the_hash_that_was_asked_for  3 covers, any_sha1 for sha1, any_sha256 for sha256
 

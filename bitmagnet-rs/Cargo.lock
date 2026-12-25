@@ -851,6 +851,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum",
+ "bitmagnet-blocking",
  "bitmagnet-common",
  "bitmagnet-db",
  "bitmagnet-fts",
@@ -858,6 +859,7 @@ dependencies = [
  "bitmagnet-program",
  "bitmagnet-queue",
  "bitmagnet-service",
+ "chrono",
  "clap",
  "ephyra",
  "futures",
@@ -883,7 +885,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bitmagnet-bloom",
+ "bitmagnet-db",
  "bitmagnet-model",
+ "chrono",
  "ephyra",
  "futures",
  "reqwest",
@@ -935,6 +939,8 @@ dependencies = [
 name = "bitmagnet-commit-trace"
 version = "0.1.0"
 dependencies = [
+ "bitmagnet-blocking",
+ "bitmagnet-model",
  "serde_json",
  "spock_engine",
  "spock_ir",
@@ -986,8 +992,12 @@ dependencies = [
 name = "bitmagnet-db"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "bitmagnet-common",
+ "bitmagnet-lock-order",
  "bitmagnet-model",
+ "reqwest",
+ "serde_json",
  "sqlx",
  "thiserror 2.0.18",
  "tokio",
@@ -1028,6 +1038,7 @@ dependencies = [
  "bendy",
  "bitmagnet-blocking",
  "bitmagnet-commit-trace",
+ "bitmagnet-common",
  "bitmagnet-db",
  "bitmagnet-dht",
  "bitmagnet-metadata-exchange",
@@ -1149,6 +1160,7 @@ dependencies = [
  "async-graphql-parser",
  "async-trait",
  "axum",
+ "bitmagnet-api",
  "bitmagnet-blocking",
  "bitmagnet-classifier",
  "bitmagnet-common",
@@ -1171,6 +1183,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tonic",
+ "tower",
  "tracing",
 ]
 
@@ -1205,6 +1218,7 @@ dependencies = [
  "bitmagnet-classifier",
  "bitmagnet-commit-trace",
  "bitmagnet-content-search",
+ "bitmagnet-dht",
  "bitmagnet-fts",
  "bitmagnet-import-lines",
  "bitmagnet-importer",
@@ -1228,6 +1242,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "bitmagnet-lock-order"
+version = "0.1.0"
+
+[[package]]
 name = "bitmagnet-metadata-exchange"
 version = "0.1.0"
 
@@ -1240,6 +1258,7 @@ name = "bitmagnet-metainfo"
 version = "0.1.0"
 dependencies = [
  "bendy",
+ "ephyra",
  "sha1 0.10.7",
  "sha2 0.10.9",
  "thiserror 2.0.18",
@@ -1477,6 +1496,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "bitmagnet-blocking",
  "bitmagnet-classifier",
  "bitmagnet-common",
  "bitmagnet-db",

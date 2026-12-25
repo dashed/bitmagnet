@@ -16,6 +16,7 @@ import (
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol/metainfo"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol/metainfo/banning"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol/metainfo/metainforequester"
+	"github.com/bitmagnet-io/bitmagnet/internal/protocol/untrusted"
 	"github.com/prometheus/client_golang/prometheus"
 	boom "github.com/tylertreat/BoomFilters"
 	"go.uber.org/zap"
@@ -91,6 +92,8 @@ type nodeHasPeersForHash struct {
 type infoHashWithMetaInfo struct {
 	nodeHasPeersForHash
 	metaInfo metainfo.ParsedInfo
+	// held is what metaInfo has of the memory for what peers send. It is released once it is persisted.
+	held *untrusted.Share
 }
 
 type infoHashWithPeers struct {
@@ -107,13 +110,38 @@ type infoHashWithScrape struct {
 type ignoreHashes struct {
 	mutex sync.Mutex
 	bloom *boom.StableBloomFilter
+	// again has hashes that the filter knows, and that are taken once more all the same.
+	again map[protocol.ID]struct{}
 }
+
+// maxAgain is how many hashes ignoreHashes takes again. If there are more, all have to wait until the filter
+// forgets them.
+const maxAgain = 10_000
 
 func (i *ignoreHashes) testAndAdd(id protocol.ID) bool {
 	i.mutex.Lock()
 	defer i.mutex.Unlock()
 
-	return i.bloom.TestAndAdd(id[:])
+	known := i.bloom.TestAndAdd(id[:])
+
+	if _, again := i.again[id]; again {
+		delete(i.again, id)
+		return false
+	}
+
+	return known
+}
+
+// takeAgain is for a hash whose lookup ended for a reason that has nothing to do with it.
+func (i *ignoreHashes) takeAgain(id protocol.ID) {
+	i.mutex.Lock()
+	defer i.mutex.Unlock()
+
+	if i.again == nil || len(i.again) >= maxAgain {
+		i.again = make(map[protocol.ID]struct{})
+	}
+
+	i.again[id] = struct{}{}
 }
 
 func (c *crawler) rotateSoughtNodeID(ctx context.Context) {

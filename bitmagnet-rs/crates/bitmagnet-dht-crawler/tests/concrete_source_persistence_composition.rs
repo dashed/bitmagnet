@@ -35,7 +35,7 @@ async fn concrete_source_persistence_composition_stays_offline_on_pre_ready_shut
     assert_eq!(pool.size(), 0);
 
     let writer = Arc::new(PgDhtSourceBatchWriter::new(pool.clone()));
-    let writer_collaborator: Arc<dyn DhtSourceBatchWriter> = writer.clone();
+    let writer_collaborator: Arc<DhtSourceBatchWriter> = writer.clone();
     let (input, receiver) = dht_persist_source_channel();
     let queued = request(1);
     input.send(queued.clone()).await.unwrap();
