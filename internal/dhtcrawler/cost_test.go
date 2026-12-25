@@ -42,6 +42,7 @@ func TestCostIsAboveTheMemory(t *testing.T) {
 	root := "11:pieces root32:0123456789abcdef0123456789abcdef"
 
 	for name, raw := range map[string]string{
+		"30,000 files": infoWithFiles(1, 30_000),
 		"pieces": fmt.Sprintf("d6:lengthi5000e4:name9:some name12:piece lengthi16384e6:pieces%d:%se",
 			size, strings.Repeat("p", size)),
 		"smallest files": "d5:filesl" + strings.Repeat("d6:lengthi9e4:pathl0:ee", size/23) + "e" + v1,

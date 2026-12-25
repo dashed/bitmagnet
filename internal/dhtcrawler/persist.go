@@ -30,6 +30,10 @@ func (c *crawler) runPersistTorrents(ctx context.Context) {
 			return
 		case is := <-c.persistTorrents.Out():
 			c.persistTorrentsInParts(ctx, c.withoutBlocked(ctx, is))
+
+			for _, i := range is {
+				i.held.Release()
+			}
 		}
 	}
 }

@@ -13,7 +13,7 @@ var (
 	errNoLength   = errors.New("the entry of a file has no length")
 	errNoPath     = errors.New("the entry of a file has no path")
 	errTrailing   = errors.New("something follows the info")
-	errTooLarge   = errors.New("info needs far more room in memory than it has bytes")
+	ErrTooLarge   = errors.New("info needs far more room in memory than it has bytes")
 	errPiecesRoot = errors.New("info has a pieces root of the wrong size")
 )
 
@@ -43,7 +43,7 @@ type meter struct {
 
 func (m *meter) add(cost int) error {
 	if m.cost += cost; m.cost > m.limit {
-		return errTooLarge
+		return ErrTooLarge
 	}
 
 	return nil
