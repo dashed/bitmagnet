@@ -27,7 +27,7 @@ edits = [
 }""" },
 ]
 caught_by = [
-  { program = "whole_crawler", test = "what_a_crawler_says_it_saved_outlives_it", message = "Rust says that it saved" },
+  { program = "whole_crawler", test = "restarts::what_a_crawler_says_it_saved_outlives_it", message = "Rust says that it saved" },
 ]
 
 # The long outage costs our crawler a batch. After that it takes no other one, so nothing new is saved once the
@@ -49,7 +49,7 @@ edits = [
         Some(())""" },
 ]
 caught_by = [
-  { program = "whole_crawler", test = "what_a_crawler_says_it_saved_outlives_it", message = "Rust has not come to Some(LosesDatabase" },
+  { program = "whole_crawler", test = "restarts::what_a_crawler_says_it_saved_outlives_it", message = "Rust has not come to Some(LosesDatabase" },
 ]
 
 # The crowded world has 60 torrents with silent peers for 40 places. Torrent 60 is the first of those that appear
