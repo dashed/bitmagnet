@@ -19,6 +19,9 @@ from fnmatch import fnmatchcase
 from functools import cache
 from pathlib import Path
 
+sys.dont_write_bytecode = True
+from campaigns import split
+
 SPEC = Path(__file__).resolve().parent
 ROOT = SPEC.parents[3]
 CRATES = ROOT / "bitmagnet-rs" / "crates"
@@ -49,9 +52,10 @@ def campaigns():
     for line in (SPEC / "campaigns.txt").read_text().splitlines():
         if not line or line.startswith(("#", "[")):
             continue
-        kind, name, ended = line.split(maxsplit=2)
-        holds = kind in ("theorem", "proof") or re.match(r"ok|matches|passed|proved|\d", ended)
-        lines[f"{kind} {name}"] = bool(holds) and "known_limit" not in name
+        campaign, ended, _ = split(line)
+        holds = campaign.startswith(("theorem ", "proof ")) or re.match(
+            r"ok|matches|passed|proved|\d", ended)
+        lines[campaign] = bool(holds) and "known_limit" not in campaign
     return lines
 
 
