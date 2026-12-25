@@ -6,6 +6,10 @@ cargo = "-p bitmagnet-program --lib"
 [programs.api]
 cargo = "-p bitmagnet-api --test process"
 
+[programs.api_pg]
+cargo = "-p bitmagnet-api --test program_pg"
+databases = { BITMAGNET_SEARCH_TEST_DATABASE_URL = "bitmagnet_api_program" }
+
 [programs.api_requests]
 cargo = "-p bitmagnet-api --test requests"
 
@@ -16,9 +20,24 @@ cargo = "-p bitmagnet-torznab --test process"
 cargo = "-p bitmagnet-torznab --test stop_pg"
 databases = { BITMAGNET_TORZNAB_TEST_DATABASE_URL = "bitmagnet_torznab_stop", POSTGRES_DSN = "bitmagnet_torznab_stop" }
 
+[programs.search]
+cargo = "-p bitmagnet-search --bin bitmagnet-search"
+
+[programs.pathsearch]
+cargo = "-p bitmagnet-search --bin bitmagnet-pathsearch"
+
+[programs.search_services]
+cargo = "-p bitmagnet-search --test process"
+
+[programs.filesearch]
+cargo = "-p bitmagnet-filesearch --lib"
+
 [programs.queue_worker]
 spec = "queue_worker"
 databases = { BITMAGNET_QUEUE_TEST_DATABASE_URL = "bitmagnet_queue_test" }
+
+[programs.api_description]
+cargo = "-p bitmagnet-api --test description"
 
 [[bugs]]
 name = "the frame doesn't compare the limit of a request with the stop"
@@ -47,7 +66,17 @@ edits = [
   { old = "stop: StopLimit::for_requests_within(serve.time_limit),", new = "stop: StopLimit::Whole(Duration::from_secs(25))," },
 ]
 caught_by = [
-  { program = "api", test = "a_stop_waits_for_a_request_that_takes_nearly_its_whole_limit", message = "it ended before: it answers" },
+  { program = "api_pg", test = "a_stop_waits_for_a_request_that_takes_nearly_its_whole_limit", message = "it ended before: it answers" },
+]
+
+[[bugs]]
+name = "the API starts with any schema"
+file = "crates/bitmagnet-api/src/main.rs"
+edits = [
+  { old = "admit_pg(&pool, expected)", new = "admit_pg(&pool, bitmagnet_db::NEWEST_MIGRATION.max(expected))" },
+]
+caught_by = [
+  { program = "api_pg", test = "a_server_for_another_schema_does_not_start", message = "it does not end" },
 ]
 
 [[bugs]]
@@ -119,4 +148,74 @@ edits = [
 ]
 caught_by = [
   { program = "torznab_pg", test = "a_stop_waits_for_a_feed_that_is_under_way", message = "PostgreSQL has not answered yet" },
+]
+
+[[bugs]]
+name = "the main search goes on without its follower"
+file = "crates/bitmagnet-search/src/main.rs"
+edits = [
+  { old = 'Ok(work.beside("the follower", follows))', new = "drop(follows.map(tokio::spawn)); Ok(work)" },
+]
+caught_by = [
+  { program = "search", test = "tests::the_end_of_the_follower_is_the_end_of_the_service", message = "the program does not go on without its part: Timeout" },
+]
+
+[[bugs]]
+name = "the path search goes on without its follower"
+file = "crates/bitmagnet-search/src/bin/bitmagnet-pathsearch.rs"
+edits = [
+  { old = 'Ok(work.beside("the follower", follows))', new = "drop(follows.map(tokio::spawn)); Ok(work)" },
+]
+caught_by = [
+  { program = "pathsearch", test = "tests::the_end_of_the_follower_is_the_end_of_the_service", message = "the program does not go on without its part: Timeout" },
+]
+
+[[bugs]]
+name = "the file search goes on without its reload loop"
+file = "crates/bitmagnet-filesearch/src/service.rs"
+edits = [
+  { old = 'Ok(work.beside("the reload loop", reloads))', new = "drop(reloads.map(tokio::spawn)); Ok(work)" },
+]
+caught_by = [
+  { program = "filesearch", test = "service::tests::the_end_of_the_reload_loop_is_the_end_of_the_service", message = "the program does not go on without its part: Timeout" },
+]
+
+[[bugs]]
+name = "a stop waits for whoever watches the health"
+file = "crates/bitmagnet-program/src/grpc.rs"
+edits = [
+  { old = "        health.clear_service_status(service).await;\n", new = "" },
+]
+caught_by = [
+  { program = "search_services", test = "a_client_that_never_goes_does_not_keep_the_search_from_ending", message = "it ends: JoinError" },
+]
+
+[[bugs]]
+name = "a part that is still there counts as gone"
+file = "crates/bitmagnet-program/src/frame.rs"
+edits = [
+  { old = "if part.ends_before(stop.end()).await.is_none() {", new = "if false {" },
+]
+caught_by = [
+  { program = "frame", test = "tests::a_part_that_blocks_its_thread_is_not_gone", message = "work: Ended(Ok(()))" },
+]
+
+[[bugs]]
+name = "a command says that all went well although nobody got what it printed"
+file = "crates/bitmagnet-program/src/lib.rs"
+edits = [
+  { old = "is_clean: printed.is_ok()", new = "is_clean: true" },
+]
+caught_by = [
+  { program = "api_description", test = "a_description_that_nobody_gets_is_a_failure", message = "right: Some(1)" },
+]
+
+[[bugs]]
+name = "a client that was cut hides a part that is still there"
+file = "crates/bitmagnet-program/src/frame.rs"
+edits = [
+  { old = "HttpEnd::Cut) if !work.may_still_run() =>", new = "HttpEnd::Cut) =>" },
+]
+caught_by = [
+  { program = "frame", test = "tests::a_client_that_is_cut_does_not_hide_a_part_that_is_still_there", message = "work: Dropped" },
 ]

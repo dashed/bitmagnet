@@ -362,7 +362,7 @@ its timed flush, which is gone. No code does it any more, so nothing compares it
   lock on a torrent that it leaves alone, end after the first round, or pass over a torrent that nobody has locked.
 - **A freeze is no change.** `VACUUM FREEZE` and `VACUUM FULL` leave `xmin` as it was, and an `UPDATE` that changes no
   value gives a new one.
-- **21 planted bugs** in the real SQL and Rust, one at a time (`planted_bugs.py run versioned-mutation`). Each fails the
+- **Planted bugs** in the real SQL and Rust, one at a time (`planted_bugs.py run versioned-mutation`). Each fails the
   test, with the message, that was written down before. One is for the loader's test, the others for the fixed runs.
 
 What it doesn't try: somebody who acts between two row locks of one statement. And the versions are read by the test,

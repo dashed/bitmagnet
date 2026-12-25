@@ -5,12 +5,15 @@ a crate of `bitmagnet-rs` into Lean, and official Lean checks what is proven abo
 [`bitmagnet-lean`](../bitmagnet-lean) it is different: there the definitions are written by hand, and tests
 compare them with the code. `BatchPlan` uses one of those definitions as its specification.
 
-| Crate                    | Promise                                                                                      | Folder                                                                     |
-| ------------------------ | -------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
-| `bitmagnet-batch-plan`   | Each torrent of a batch is planned once, a chunk is bounded, and a batch ends                | [`BatchPlan`](BatchPlan) ([below](#the-batch-planner))                     |
-| `bitmagnet-routing-tree` | The tree is the set of the IDs that were admitted and not dropped, and answers like that set | [`RoutingTree`](RoutingTree) ([below](#the-routing-tree))                  |
-| `bitmagnet-stage-ledger` | The books of a crawler stage show what became of each item and each result                   | [`StageLedger`](StageLedger) ([below](#the-books-of-a-crawler-stage))      |
-| `bitmagnet-stage-places` | The places of the crawler's stages stay within a budget, and no split of it is faster        | [`StagePlaces`](StagePlaces) ([below](#the-places-of-the-crawlers-stages)) |
+| Crate                         | Promise                                                                                                    | Folder                                                                     |
+| ----------------------------- | ---------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
+| `bitmagnet-batch-plan`        | Each torrent of a batch is planned once, a chunk is bounded, and a batch ends                              | [`BatchPlan`](BatchPlan) ([below](#the-batch-planner))                     |
+| `bitmagnet-import-lines`      | The bytes of an import become its lines, however they arrive, and no more is held than the limit of a line | [`ImportLines`](ImportLines) ([below](#the-lines-of-an-import))            |
+| `bitmagnet-metadata-exchange` | Metadata from a peer is the pieces that it sent, in order, for the torrent that it was asked for           | [`MetadataExchange`](MetadataExchange) ([below](#metadata-from-a-peer))    |
+| `bitmagnet-metadata-rules`    | A torrent is saved exactly if it keeps the rules, and a hash is blocked only for what blocks it in Go      | [`MetadataRules`](MetadataRules) ([below](#which-metadata-is-saved))       |
+| `bitmagnet-routing-tree`      | The tree is the set of the IDs that were admitted and not dropped, and answers like that set               | [`RoutingTree`](RoutingTree) ([below](#the-routing-tree))                  |
+| `bitmagnet-stage-ledger`      | The books of a crawler stage show what became of each item and each result                                 | [`StageLedger`](StageLedger) ([below](#the-books-of-a-crawler-stage))      |
+| `bitmagnet-stage-places`      | The places of the crawler's stages stay within a budget, and no split of it is faster                      | [`StagePlaces`](StagePlaces) ([below](#the-places-of-the-crawlers-stages)) |
 
 Each folder has the same files:
 
@@ -195,22 +198,110 @@ one (`ascend_spec`), it ends a chunk at a full page (`page_spec`), it wants a pa
 
 CI doesn't run these three.
 
+## The lines of an import
+
+`Spec.lean` says what the lines of a text are, for a text of any length: `IsCut` holds if the text is these lines,
+each with a newline after it, and then a rest without one. The code gets the text one byte at a time.
+
+| Promise                                                                                                                                  | Theorems                                                    |
+| ---------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
+| 1. Each line comes out once and in order: as it is, or as too long. What comes after the last newline is a line too, unless it is empty. | `the_lines_are_those_of_the_text`, `every_text_has_one_cut` |
+| 2. A line comes out with its newline, not later and not before.                                                                          | `a_line_comes_out_with_its_newline`                         |
+| 3. No more bytes are held than the limit of a line, even while a longer one comes in.                                                    | `no_more_is_held_than_the_limit`                            |
+| 4. Where a piece of the text ends makes no difference.                                                                                   | `where_a_piece_ends_does_not_matter`                        |
+
+**Left out of the translation:** the derived `Debug`.
+
+**Bounds and assumptions:**
+
+- None for the text, for its lines or for the limit.
+- `pushAll` and `cutAll`, the loop over the bytes, are written by hand in Lean. In Rust that loop is around the
+  crate, with the read of the next piece in it. A test starts the real command for that.
+- The `Vec` may take more memory than it holds bytes: up to twice as much, as it grows.
+
+## Metadata from a peer
+
+The crawler asks a peer for the metadata of a torrent. Both greet each other, the peer says how large the metadata is,
+and then it sends each piece of 16 KiB in a message of its own. The crate decides everything between the first bytes to
+the peer and the comparison with the hash. `Spec.lean` says which messages bring a piece that is wanted, and what has
+arrived after them. It doesn't mention the order in which the code keeps the pieces, or how it puts them together.
+
+`exchange` in `Proof/Exchange.lean` calls the translated functions as the crawler does. What the peer says is an input
+of the theorems, so they hold for any bytes, any numbers and any messages.
+
+| Promise                                                                                                                            | Theorems                                                          |
+| ---------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
+| 1. No step panics or overflows, and the outcome is the one of the specification.                                                   | `every_exchange`, `every_message`, `an_offer_begins_with_nothing` |
+| 2. Metadata comes only from a peer that answered about the torrent it was asked for, and it goes on with the hash of that one.     | `metadata_is_for_the_hash_that_was_asked_for`                     |
+| 3. It has the size that the peer offered, below 10 MiB, and each piece of it is what a message brought under that number.          | `metadata_is_the_pieces_in_order`                                 |
+| 4. A peer that sends each piece once, in any order and with other messages between them, is heard: exactly its metadata comes out. | `a_peer_that_has_the_metadata_is_heard`                           |
+| 5. The pieces that are kept never have more bytes than the metadata.                                                               | `never_more_than_the_metadata`                                    |
+| 6. The code waits only while a piece is missing. So it ends at the latest with as many pieces as there are.                        | `it_waits_only_while_a_piece_is_missing`                          |
+| 7. Our greeting is the one of the protocol, with the hash that we want.                                                            | `we_greet_as_the_protocol_says`                                   |
+
+4 is there so that code that refuses everything would not pass. For 2, 3 and 4 the peer's answers are the whole
+exchange. 5 and 6 are about any state that the code can reach (`Stands`), and `every_message` says that it reaches no
+other.
+
+**Left out of the translation:** the derived `Debug`.
+
+**Bounds and assumptions:**
+
+- **Reading a message is not in the crate:** the socket, how long a message is, and bencode. The crate gets a header
+  with the numbers that the peer wrote there, and the bytes behind it. `metadata_exchange.spock` drives the real
+  requester with all of that.
+- **The time limits** are outside of it too. 6 counts only the messages that bring a piece.
+- **The comparison with the hash** comes after it, in `bitmagnet-metainfo`.
+- **How many peers are asked for one hash** is decided in `request_meta_info.rs`, and nothing here is about it.
+- **Whether a peer that breaks a rule should be given up** is no question for a proof. The specification says that it
+  is: after a piece that comes twice, for example.
+
+## Which metadata is saved
+
+A peer has sent the metadata of a torrent, and it has the hash that was asked for. The crate decides from eight facts
+about it whether the torrent is saved, and what becomes of the hash if it isn't. `Spec.lean` says when a torrent can be
+saved and when we want it. It doesn't mention the order in which the code asks, or the names of its reasons.
+
+`outcome` in `Promises.lean` is the check and then, if there is a reason against the torrent, what follows from it.
+
+| Promise                                                                                                               | Theorems                                       |
+| --------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------- |
+| 1. For any facts, nothing panics or overflows, and the hash ends as the specification says.                           | `every_metadata_ends_as_it_should`             |
+| 2. A torrent is saved if and only if it can be saved and we want it.                                                  | `saved_iff`                                    |
+| 3. A hash is blocked only because we don't want its torrent, whatever the reason is and wherever it comes from.       | `blocked_iff`                                  |
+| 4. Then the name has fewer than 8 bytes, or the files have fewer than 1,024, or a text is none that PostgreSQL takes. | `a_blocked_hash_breaks_one_of_the_three_rules` |
+| 5. Another peer is asked only if we have no metadata with this hash.                                                  | `asks_another_iff`                             |
+
+2 is there so that code that refuses everything would not pass. `Spec.lean` also shows that the specification itself
+gives each torrent exactly one end, and that some torrent of each version is saved.
+
+**Left out of the translation:** the derived `Debug`.
+
+**Bounds and assumptions:**
+
+- **That the facts are true of the metadata** is not proven here: its version, the length of the name, whether all names
+  are UTF-8 without a zero byte, the size of all files and their number.
+- **What the crawler does with the answer** is not in the crate: that it saves, asks the next peer or writes the block.
+  **It doesn't ask the crate yet.**
+- **That these are the right rules** is no question for a proof. The three that block a hash are those of the Go app.
+
 ## The routing tree
 
-`Spec.lean` has a finite set of IDs, the rule that says which ID may join it, and the order of `closest`. It
-knows of no tree. `every_history` ties the crate to it: after `RoutingTree::new` with any origin and capacity,
-with or without splitting, and any calls of `put` and `drop`, no call has panicked or overflowed, each has
-answered like the set, and the tree stands for that set (`Stands`). The code has 20 bytes for an ID and
-the specification a number of 160 bits: `each_id_has_its_bytes` says that these are the same. The other theorems
-are about each tree that stands for a set:
+`Spec.lean` has a finite set of IDs with a value for each, the rule that says which ID may join it, and the order
+of `closest`. It knows of no tree. `every_history` ties the crate to it: after `RoutingTree::new` with any origin
+and capacity, with or without splitting, and any calls of `put`, `get_mut` and `drop`, no call has panicked or
+overflowed, each has answered like the set, and the tree stands for that set (`Stands`). The code has 20 bytes for
+an ID and the specification a number of 160 bits: `each_id_has_its_bytes` says that these are the same. The other
+theorems are about each tree that stands for a set:
 
-| Promise                                            | Theorems                                                                        |
-| -------------------------------------------------- | ------------------------------------------------------------------------------- |
-| 1. It is a set.                                    | `contains_is_membership`, `put_adds_or_changes_nothing`, `drop_removes_exactly` |
-| 2. The cached counts are true.                     | `count_is_true`, `branch_counts_are_true`, `bucket_counts_are_true`             |
-| 3. Nothing panics, and a leaf is at most 160 deep. | `every_history`, `at_most_160_levels`, and `⦃ ⦄` in each of the others          |
-| 4. `closest` is right.                             | `closest_is_distinct_members`, `closest_is_the_first`                           |
-| 5. The rule of admission is the written one.       | `admission_rule`, `origin_never_gets_in`, `gets_in_while_there_is_room`         |
+| Promise                                             | Theorems                                                                        |
+| --------------------------------------------------- | ------------------------------------------------------------------------------- |
+| 1. It is a set.                                     | `contains_is_membership`, `put_adds_or_changes_nothing`, `drop_removes_exactly` |
+| 2. Each member has its own value.                   | `get_is_the_value`, `get_mut_changes_one_value`, and those of 1                 |
+| 3. The cached counts are true.                      | `count_is_true`, `branch_counts_are_true`, `bucket_counts_are_true`             |
+| 4. Nothing panics, and a leaf is at most 160 deep.  | `every_history`, `at_most_160_levels`, and `⦃ ⦄` in each of the others          |
+| 5. `closest` is right, and `all` leaves nobody out. | `closest_is_distinct_members`, `closest_is_the_first`, `all_is_every_member`    |
+| 6. The rule of admission is the written one.        | `admission_rule`, `origin_never_gets_in`, `gets_in_while_there_is_room`         |
 
 **Left out of the translation:** the derived `Debug` of the crate's types. The one of a type that contains itself
 does not compile in Lean. No function that is translated calls it: Aeneas refuses to translate a call of
@@ -243,6 +334,8 @@ written out in Rust. The last column has the first wrong answer.
 | `contains` stays one level behind after the first branch         | `contains_spec`                       | put, `contains_is_membership` | a member is not found                 |
 | `closest` asks the second child for the whole limit              | `closest_spec`                        | `closest`                     | more than the limit                   |
 | `closest` starts with the branch away from the target            | `closest_spec`                        | `closest`                     | not the first ones                    |
+| `get` gives the value of whatever leaf it ends at                | `get_spec`                            | `get_is_the_value`            | the value of another ID               |
+| `closest` gives the distance to the origin in place of the ID    | `closest_spec`                        | `closest`                     | an ID that is no member               |
 
 - **put** stands for `every_history`, `put_adds_or_changes_nothing`, `admission_rule`, `origin_never_gets_in` and
   `gets_in_while_there_is_room`. All five rest on one lemma, `put_spec`, and fall together. Only the histories
@@ -250,7 +343,8 @@ written out in Rust. The last column has the first wrong answer.
 - **drop** stands for `every_history` and `drop_removes_exactly`. `count_is_true` keeps its proof even if a drop
   leaves a wrong count: it speaks of a tree that stands for a set, and after such a drop nothing says any more
   that the tree does.
-- **`closest`** stands for `closest_is_distinct_members` and `closest_is_the_first`.
+- **`closest`** stands for `closest_is_distinct_members` and `closest_is_the_first`, and for
+  `all_is_every_member` where the answer names a wrong ID.
 
 Two mistakes in `Spec.lean`, with the right code, stop `put_spec` too: a bucket that never has room, and one with
 room for one more than its capacity. CI doesn't run these two.
@@ -260,15 +354,16 @@ room for one more than its capacity. CI doesn't run these two.
 `Spec.lean` has each item that a stage took and each result that it found there by itself, with one fate at a
 time: in the batch that fills up, at work in a certain batch, worked, given up, dropped, and so on. The code has
 only numbers. `every_history` ties them together: after `Ledger::with_limit` with any limit and any calls, no
-call has panicked or overflowed, each has answered like the specification, and each of the 15 numbers is how many
-items or results have that fate. The other theorems are about books that are those of such a stage (`Shows`):
+call has panicked or overflowed, each has answered like the specification, and each of the 20 numbers is how many
+items, results or places have that fate. The other theorems are about books that are those of such a stage (`Shows`):
 
-| Promise                                                                  | Theorems                                                            |
-| ------------------------------------------------------------------------ | ------------------------------------------------------------------- |
-| 1. No item and no result is lost or counted twice.                       | `no_item_is_lost`, `no_result_is_lost`                              |
-| 2. No more batches work than the limit, and one starts if there is room. | `the_limit_holds`, `starts_while_there_is_room`, `has_room_is_true` |
-| 2. A batch can say how many of its items are not done yet.               | `items_is_what_is_left`                                             |
-| 3. After the end nothing starts, and in the end nothing is left.         | `nothing_starts_after_the_end`, `nothing_is_left`                   |
+| Promise                                                          | Theorems                                                                 |
+| ---------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| 1. No item and no result is lost or counted twice.               | `no_item_is_lost`, `no_result_is_lost`                                   |
+| 2. Each place does one thing at a time, so the limit holds.      | `each_place_does_one_thing`, `no_work_is_lost`                           |
+| 2. A batch starts if there is room.                              | `starts_while_there_is_room`, `has_room_is_true`                         |
+| 2. A batch can say how many of its items are not done yet.       | `items_is_what_is_left`                                                  |
+| 3. After the end nothing starts, and in the end nothing is left. | `nothing_starts_after_the_end`, `nothing_is_left`, `every_place_is_free` |
 
 **Left out of the translation:** the derived `Debug`, and `Ledger::new`. It is one line, which gives the number in
 its `NonZeroU64` to `with_limit`: the translator does not know that type. Nothing is proven about that line. The
@@ -282,6 +377,10 @@ driver of `stage_ledger.spock` goes through `new`, with the limits 1 and 2. `cra
   cloned or made elsewhere, and `end` takes it. In the crawler nobody outside `stage/books.rs` can
   reach either of them, and there `Held` keeps the two together.
 - The crawler's loop, which calls all this, is not translated. `crawler_stages.spock` drives it.
+
+The planted bugs are those of [`stage-ledger.toml`](../docs/dev/rust-rewrite/spec/planted/stage-ledger.toml), see
+[above](#planted-bugs). Its drivers don't notice two of them yet, which the proofs refuse: the items of a dropped batch
+are in no counter, and the books are sure about a side effect that was dropped.
 
 ## The places of the crawler's stages
 

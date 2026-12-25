@@ -294,8 +294,9 @@ def without_evidence(guarantee, counted):
 
 
 def forbidden():
-    """The calls that clippy refuses: for all crates, and for each that has a file of its own for that."""
-    return {path.parent.name: {call["path"] for call in tomllib.loads(path.read_text())["disallowed-methods"]}
+    """The calls and types that clippy refuses: for all crates, and for each that has a file of its own for that."""
+    return {path.parent.name: {one["path"] for name, refused in tomllib.loads(path.read_text()).items()
+                               if name.startswith("disallowed-") for one in refused}
             for path in [CRATES.parent / "clippy.toml", *CRATES.glob("*/*clippy.toml")]}
 
 
@@ -516,6 +517,9 @@ def faults(lines, sources):
         levels=[3], evidence=["driver batch_queue::batch_worker", skipped])
     # It drives Go's program only.
     yield "none of its owner's crates is in", on("queue-one-owner", levels=[3], evidence=["driver queue_standby::*"])
+    # So does this one, although the same model has drivers of the owner too.
+    yield "`driver torrent_two_names::real_crawler` is not about it: none of its owner's crates is in", on(
+        "torrent-two-names", levels=[3], evidence=["driver torrent_two_names::real_*"])
     # It drives the web app only.
     yield "none of its owner's crates is in", on(
         "webui-answers", levels=[3], evidence=["driver webui_question::*"],
@@ -595,6 +599,7 @@ def faults(lines, sources):
     yield "receive.rs has no", lambda at: at["sources"].update({"bitmagnet-dht/src/receive.rs":
         sources["bitmagnet-dht/src/receive.rs"].replace("decode_inbound", "decode")})
     yield "and lacks tokio::time::sleep", lambda at: at["calls"]["bitmagnet-parquet"].remove("tokio::time::sleep")
+    yield "and lacks std::net::TcpListener", lambda at: at["calls"]["bitmagnet-parquet"].remove("std::net::TcpListener")
     # Each way to write that a transaction begins. The search once saw only the first.
     for number, code in enumerate(("pool.begin().await", "self.pool().begin().await", "connection.begin().await",
                                    "pool\n        .begin_with(BEGIN_SQL)\n        .await",
@@ -642,8 +647,8 @@ def main():
     if not wrong:
         text = "\n".join(page(guarantees, abstractions, spare, lines))
         if command == "write":
-            PAGE.write_text(text)
-        elif not PAGE.exists() or PAGE.read_text() != text:
+            PAGE.write_bytes(text.encode())
+        elif not PAGE.exists() or PAGE.read_bytes() != text.encode():
             wrong.append(f"{PAGE.name} is out of date: run assurance.py write")
     count = {level: sum(level in guarantee.get("levels", []) for guarantee in guarantees)
              for level in LEVELS}

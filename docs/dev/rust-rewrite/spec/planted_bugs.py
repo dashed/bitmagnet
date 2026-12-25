@@ -65,6 +65,7 @@ LAKE = 'cd bitmagnet-lean && lake build {0} && cp .lake/build/bin/{0} "$OUT"'
 HELPERS = {
     "go-server": 'CGO_ENABLED=0 go build -o "$OUT" .',
     "go-feed": 'CGO_ENABLED=0 go test -tags integration -c -o "$OUT" ./internal/torznab',
+    "go-importer": 'CGO_ENABLED=0 go test -c -o "$OUT" ./internal/importer',
     "lean-batch-planner": LAKE.format("batch-planner"),
     "lean-ensure-job": LAKE.format("ensure-job"),
     "lean-versions": LAKE.format("versions"),
@@ -188,12 +189,17 @@ def read(name):
     return Listed(programs, bugs, bugs_on_a_machine)
 
 
+def has_to_fit(bug):
+    """It says so at once if the bug no longer fits the code."""
+    if not in_the_database(bug):
+        planted((campaigns.WORKSPACE / bug.file).read_text(), bug.edits)
+
+
 def that_fit(name):
-    """The same, if every bug still fits the code. A list that no longer does says so at once."""
+    """The same, if every bug still fits the code."""
     listed = read(name)
     for bug in listed.bugs:
-        if not in_the_database(bug):
-            planted((campaigns.WORKSPACE / bug.file).read_text(), bug.edits)
+        has_to_fit(bug)
     return listed
 
 

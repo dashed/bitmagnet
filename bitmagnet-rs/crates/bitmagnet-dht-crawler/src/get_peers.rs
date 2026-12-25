@@ -1,10 +1,10 @@
 //! Owned execution of the crawler's DHT `get_peers` stage.
 
 use std::future::Future;
-#[cfg(test)]
-use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+#[cfg(test)]
+use std::{future::ready, net::SocketAddr};
 
 #[cfg(test)]
 use bitmagnet_dht::RoutingNode;
@@ -18,7 +18,9 @@ use crate::node_query::{
     Asked, BoxFuture, NodeAnswer, NodeQuery, NodeQueryCounts, Probes, Question,
 };
 use crate::search::Search;
-use crate::stage::{self, as_usize, handed_on, Books, Counter, Ended, Held, Singles, Stage};
+use crate::stage::{
+    self, as_usize, handed_on, Books, Counter, DhtCrawlerStagePlaces, Ended, Held, Singles, Stage,
+};
 use crate::{DhtMetaInfoRequest, DhtRequestMetaInfoInput};
 
 const DEFAULT_MAX_INFLIGHT: NonZeroUsize = NonZeroUsize::new(200).unwrap();
@@ -133,6 +135,11 @@ pub struct DhtGetPeersWorkerStats {
 }
 
 impl DhtGetPeersWorkerStatsHandle {
+    #[must_use]
+    pub(crate) fn places(&self) -> DhtCrawlerStagePlaces {
+        self.items.places()
+    }
+
     /// The counts of requests and results are of one moment, so their sums are right
     /// then. The others are read one by one, and theirs are right once the worker has
     /// ended.
@@ -256,9 +263,16 @@ impl DhtGetPeersWorker {
         F: Future<Output = ()>,
     {
         let client = self.client.clone();
+        #[expect(
+            clippy::async_yields_async,
+            reason = "the wait for the turn is not the question"
+        )]
         let question: Question<GetPeersResult> = Box::new(move |node, info_hash| {
             let client = client.clone();
-            Box::pin(async move { client.get_peers(node, info_hash).await.ok() })
+            Box::pin(async move {
+                let may_ask = client.admit(node).await;
+                Box::pin(async move { may_ask.get_peers(info_hash).await.ok() }) as BoxFuture<_>
+            })
         });
         self.core
             .run(shutdown, question, Probes::default(), None)
@@ -329,7 +343,9 @@ impl DhtGetPeersWorkerCore {
     {
         let question: Question<GetPeersResult> = Box::new(move |node, info_hash| {
             let answer = query(node, info_hash);
-            Box::pin(async move { answer.await.ok() })
+            Box::pin(ready(
+                Box::pin(async move { answer.await.ok() }) as BoxFuture<_>
+            ))
         });
         let probes = Probes {
             way_back_deadline: Some(Box::new(fanout_deadline)),
@@ -398,14 +414,14 @@ impl Stage for GetPeersStage {
     type Found = DhtMetaInfoRequest;
 
     async fn work(&self, request: Self::Input, held: &mut Held<Self::Found>) -> Option<()> {
-        let GetPeersResult { nodes, values, .. } = match self.node.ask(&request).await {
+        let GetPeersResult { nodes, values, .. } = match self.node.ask(&request, held).await {
             Asked::Answer(answer) => answer,
             Asked::NoAnswer => return Some(()),
             Asked::Stopped => return None,
         };
         if values.is_empty() {
             self.answers.without_peers.one();
-            self.node.send_back(nodes).await;
+            self.node.send_back(nodes, held).await;
             return Some(());
         }
         self.answers.with_peers.one();
@@ -416,7 +432,7 @@ impl Stage for GetPeersStage {
             source_node_addr: request.source_node_addr,
             peers: values,
         });
-        self.node.send_back(nodes).await;
+        self.node.send_back(nodes, held).await;
         self.node.tell_table(KTableCommand::PutHash {
             id: request.info_hash,
             peers,
@@ -784,6 +800,8 @@ mod tests {
             .await
         });
         yield_until(|| stats.snapshot().recursive_nodes_queued == 1).await;
+        let places = stats.places();
+        assert_eq!(places.handing_on, 1, "it waits for the maintenance");
         tokio::time::advance(RECURSIVE_FANOUT_TIMEOUT).await;
         assert_eq!(run.await.unwrap(), DhtGetPeersWorkerExit::InputClosed);
         assert_eq!(discovery_receiver.recv().await, Some(node(1)));

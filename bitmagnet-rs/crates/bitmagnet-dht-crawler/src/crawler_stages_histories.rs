@@ -28,6 +28,8 @@ const FIELDS: &[&str] = &[
     "dropped",
     "ended",
     "routed",
+    "working",
+    "handing_on",
     "unsure",
     "saved",
     "torrents",
@@ -543,11 +545,11 @@ fn histories_find_each_broken_crawler() {
         ),
         (
             "knows-everything",
-            r#"the model refuses "looked_up", Fields({"asks", "ended", "routed", "sent", "taken"})"#,
+            r#"the model refuses "looked_up", Fields({"asks", "ended", "routed", "sent", "taken", "working"})"#,
         ),
         (
             "one-too-many",
-            r#"the model refuses "looked_up", Fields({"asks", "taken"})"#,
+            r#"the model refuses "looked_up", Fields({"asks", "taken", "working"})"#,
         ),
         ("asks-on", "the stop waits, and not for the database"),
         (

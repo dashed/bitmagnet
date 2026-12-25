@@ -1,6 +1,5 @@
 //! Owned batching and persistence policy for BEP-33 scrape source observations.
 
-use std::collections::HashSet;
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -8,11 +7,14 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bitmagnet_dht::Id20;
+use bitmagnet_save_plan::Names;
 use bitmagnet_stage_ledger::HandedOn;
 
 use crate::batch_write::{DhtBatchWriteError, Writes};
 use crate::persist_source_route::{DhtPersistSourceReceiver, DhtPersistSourceRequest};
-use crate::stage::{self, as_usize, Batch, Batches, Books, Counter, Ended, Held, Stage};
+use crate::stage::{
+    self, as_usize, Batch, Batches, Books, Counter, DhtCrawlerStagePlaces, Ended, Held, Stage,
+};
 
 /// Go production's maximum number of raw scrape observations in one batch.
 pub(crate) const DHT_PERSIST_SOURCE_BATCH_LIMIT: usize = 1_000;
@@ -138,6 +140,11 @@ pub struct DhtPersistSourceWorkerStats {
 }
 
 impl DhtPersistSourceWorkerStatsHandle {
+    #[must_use]
+    pub(crate) fn places(&self) -> DhtCrawlerStagePlaces {
+        self.items.places()
+    }
+
     /// The counts of requests and results are of one moment, so their sums are right
     /// then. The others are read one by one, and theirs are right once the worker has
     /// ended.
@@ -275,10 +282,10 @@ impl Stage for SaveSourceStage {
     type Found = std::convert::Infallible;
 
     async fn work(&self, batch: Self::Input, held: &mut Held<Self::Found>) -> Option<()> {
-        let mut seen = HashSet::with_capacity(batch.len());
+        let mut names = Names::none();
         let mut sources = Vec::with_capacity(batch.len());
         for request in batch {
-            if !seen.insert(request.info_hash) {
+            if !names.is_new(request.info_hash.as_bytes()) {
                 self.duplicates.one();
                 held.done(1);
                 continue;
