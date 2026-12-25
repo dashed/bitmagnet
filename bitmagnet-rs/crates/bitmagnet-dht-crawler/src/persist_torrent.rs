@@ -320,9 +320,9 @@ impl SavedTogether for DhtTorrentTransactionPlan {
         self.torrents.iter().map(|row| row.info_hash).collect()
     }
 
-    /// Each half has jobs of its own. If one can't be made, the writer refuses the half.
-    fn halves(mut self) -> (Self, Self) {
-        let second = self.torrents.split_off(self.torrents.len() / 2);
+    /// Each part has jobs of its own. If one can't be made, the writer refuses the part.
+    fn cut(mut self, first: usize) -> (Self, Self) {
+        let second = self.torrents.split_off(first);
         let first: HashSet<_> = self.torrents.iter().map(|row| row.info_hash).collect();
         let (files, other_files) = split(self.files, |row| first.contains(&row.info_hash));
         let (summaries, other_summaries) = split(self.file_summaries, |row| {
@@ -1550,7 +1550,7 @@ mod tests {
         });
         let plan = |requests: &[_]| planner.plan(requests, &BTreeMap::new()).transaction;
         for count in [2, 3, 205] {
-            let (first, second) = plan(&requests[..count]).halves();
+            let (first, second) = plan(&requests[..count]).cut(count / 2);
             let requests = requests[..count].split_at(count / 2);
             for (name, half, requests) in
                 [("first", first, requests.0), ("second", second, requests.1)]

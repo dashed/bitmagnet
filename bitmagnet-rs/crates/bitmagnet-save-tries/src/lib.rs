@@ -16,18 +16,18 @@
 //! A try is a value. It can be answered once:
 //!
 //! ```
-//! # use bitmagnet_save_tries::{Answer, End, Step, Trying};
-//! let Step::Halve { trying, first: 1 } = Trying::new(3, true).answered(Answer::Rejected) else {
+//! # use bitmagnet_save_tries::{Answer, End, Next, Step, Trying};
+//! let Step::Go(Next::Halve { trying, first: 1 }) = Trying::new(3, true).answered(Answer::Rejected) else {
 //!     panic!("one of the three is refused");
 //! };
-//! let Step::Ended { end: End::Rejected, next: Some(trying) } = trying.answered(Answer::Rejected) else {
+//! let Step::Go(Next::Ended { end: End::Rejected, next: Some(trying) }) = trying.answered(Answer::Rejected)
+//! else {
 //!     panic!("it is the first one");
 //! };
 //! assert_eq!(trying.items(), 2);
-//! assert!(matches!(
-//!     trying.answered(Answer::Saved),
-//!     Step::Ended { end: End::Saved, next: None }
-//! ));
+//! let Step::Go(Next::Ended { end: End::Saved, next: None }) = trying.answered(Answer::Saved) else {
+//!     panic!("the other two are saved, and nothing is left");
+//! };
 //! ```
 //!
 //! ```compile_fail,E0382
@@ -124,14 +124,21 @@ pub struct Asking {
     was_too_much: bool,
 }
 
-/// What to do next.
+/// What to do after an answer.
 #[derive(Debug)]
 #[must_use]
 pub enum Step {
+    /// Find out whether the database can save anything at all, and say so. Then there is a [`Next`].
+    Ask(Asking),
+    Go(Next),
+}
+
+/// What to do next.
+#[derive(Debug)]
+#[must_use]
+pub enum Next {
     /// Try the same part again, after a pause.
     Again { trying: Trying, is_busy: bool },
-    /// Find out whether the database can save anything at all.
-    Ask(Asking),
     /// Cut the part after so many items. The first half is the current part now, and the second one comes
     /// after it.
     Halve { trying: Trying, first: u64 },
@@ -174,18 +181,19 @@ impl Trying {
     /// This try may have saved the part, or an earlier one.
     fn answered_in_doubt(self, answer: Answer) -> Step {
         match answer {
-            Answer::Saved => self.ended(End::Saved),
-            Answer::Busy
-            | Answer::Rejected
-            | Answer::TooMuch
-            | Answer::Failed
-            | Answer::Unknown => {
-                if !self.may_be_saved_twice {
-                    self.ended(End::Unknown)
-                } else if matches!(answer, Answer::Busy) {
-                    self.waits()
+            Answer::Saved => Step::Go(self.ended(End::Saved)),
+            Answer::Busy => {
+                if self.may_be_saved_twice {
+                    Step::Go(self.waits())
                 } else {
+                    Step::Go(self.ended(End::Unknown))
+                }
+            }
+            Answer::Rejected | Answer::TooMuch | Answer::Failed | Answer::Unknown => {
+                if self.may_be_saved_twice {
                     self.asks(false)
+                } else {
+                    Step::Go(self.ended(End::Unknown))
                 }
             }
         }
@@ -194,12 +202,12 @@ impl Trying {
     /// If this try has not saved the part, no other one has.
     fn answered_for_sure(self, answer: Answer) -> Step {
         match answer {
-            Answer::Saved => self.ended(End::Saved),
-            Answer::Busy => self.waits(),
-            Answer::Rejected => self.is_to_blame(),
+            Answer::Saved => Step::Go(self.ended(End::Saved)),
+            Answer::Busy => Step::Go(self.waits()),
+            Answer::Rejected => Step::Go(self.is_to_blame()),
             Answer::TooMuch => {
                 if self.current.items > 1 {
-                    self.is_to_blame()
+                    Step::Go(self.is_to_blame())
                 } else {
                     self.asks(true)
                 }
@@ -208,8 +216,8 @@ impl Trying {
         }
     }
 
-    fn waits(self) -> Step {
-        Step::Again {
+    fn waits(self) -> Next {
+        Next::Again {
             trying: self,
             is_busy: true,
         }
@@ -223,7 +231,7 @@ impl Trying {
     }
 
     /// Nothing of the current part is saved, and that is its own fault.
-    fn is_to_blame(mut self) -> Step {
+    fn is_to_blame(mut self) -> Next {
         let items = self.current.items;
         if items <= 1 {
             return self.ended(End::Rejected);
@@ -232,19 +240,19 @@ impl Trying {
         self.open[self.are_open] = items - first;
         self.are_open += 1;
         self.current = Current::new(first);
-        Step::Halve {
+        Next::Halve {
             trying: self,
             first,
         }
     }
 
-    fn ended(mut self, end: End) -> Step {
+    fn ended(mut self, end: End) -> Next {
         if self.are_open == 0 {
-            return Step::Ended { end, next: None };
+            return Next::Ended { end, next: None };
         }
         self.are_open -= 1;
         self.current = Current::new(self.open[self.are_open]);
-        Step::Ended {
+        Next::Ended {
             end,
             next: Some(self),
         }
@@ -258,7 +266,7 @@ impl Asking {
     }
 
     /// Whether the database could save something that has nothing to do with the batch.
-    pub fn answered(self, can_save: bool) -> Step {
+    pub fn answered(self, can_save: bool) -> Next {
         let Self {
             mut trying,
             was_too_much,
@@ -271,7 +279,7 @@ impl Asking {
         }
         trying.current.failed += 1;
         if trying.current.failed < TRIES {
-            return Step::Again {
+            return Next::Again {
                 trying,
                 is_busy: false,
             };

@@ -43,9 +43,9 @@ impl SavedTogether for Vec<DhtSourceWrite> {
         self.iter().map(|source| source.info_hash).collect()
     }
 
-    fn halves(mut self) -> (Self, Self) {
-        let second = self.split_off(self.len() / 2);
-        (self, second)
+    fn cut(mut self, first: usize) -> (Self, Self) {
+        let others = self.split_off(first);
+        (self, others)
     }
 }
 

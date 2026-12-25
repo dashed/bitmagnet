@@ -26,15 +26,14 @@ fn real(items: u64, twice: bool, script: &[Said]) -> Vec<Does> {
     let mut trying = Trying::new(items, twice);
     for &(answer, can_save) in script {
         let items = trying.items();
-        let mut step = trying.answered(answer);
-        if let Step::Ask(asking) = step {
-            step = asking.answered(can_save);
-        }
-        let (what, next) = match step {
-            Step::Again { trying, is_busy } => (Does::Again { items, is_busy }, Some(trying)),
-            Step::Halve { trying, first } => (Does::Halves { items, first }, Some(trying)),
-            Step::Ended { end, next } => (Does::Ends { items, end }, next),
-            Step::Ask(_) => panic!("it asks twice"),
+        let next = match trying.answered(answer) {
+            Step::Ask(asking) => asking.answered(can_save),
+            Step::Go(next) => next,
+        };
+        let (what, next) = match next {
+            Next::Again { trying, is_busy } => (Does::Again { items, is_busy }, Some(trying)),
+            Next::Halve { trying, first } => (Does::Halves { items, first }, Some(trying)),
+            Next::Ended { end, next } => (Does::Ends { items, end }, next),
         };
         does.push(what);
         let Some(next) = next else { break };
@@ -134,14 +133,17 @@ fn every_short_history_goes_by_the_rules() {
 /// The most answers that a batch gets, if the database is never busy.
 fn most(items: u64, twice: bool) -> u32 {
     fn after(step: Step) -> u32 {
-        match step {
-            Step::Ended { next: None, .. } | Step::Again { is_busy: true, .. } => 0,
-            Step::Ended {
+        let next = match step {
+            Step::Ask(asking) => asking.answered(true),
+            Step::Go(next) => next,
+        };
+        match next {
+            Next::Ended { next: None, .. } | Next::Again { is_busy: true, .. } => 0,
+            Next::Ended {
                 next: Some(trying), ..
             }
-            | Step::Halve { trying, .. }
-            | Step::Again { trying, .. } => tries(&trying),
-            Step::Ask(asking) => after(asking.answered(true)),
+            | Next::Halve { trying, .. }
+            | Next::Again { trying, .. } => tries(&trying),
         }
     }
     fn tries(trying: &Trying) -> u32 {
@@ -176,7 +178,7 @@ fn the_largest_batch_has_room() {
     for items in [1 << 63, u64::MAX] {
         let mut trying = Trying::new(items, true);
         let mut halved = 0;
-        while let Step::Halve { trying: first, .. } = trying.answered(Answer::Rejected) {
+        while let Step::Go(Next::Halve { trying: first, .. }) = trying.answered(Answer::Rejected) {
             trying = first;
             halved += 1;
             assert_eq!(trying.are_open, halved);
