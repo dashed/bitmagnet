@@ -324,15 +324,10 @@ def from_test_binary(name, text):
 # Running the tools.
 
 
-# Each in a session of its own, so nothing ends them together with this script.
-RUNNING = set()
-
-
 def within(seconds, command, **around):
     """What it prints, and its exit code. If it takes longer, it is ended with all that it started."""
     running = subprocess.Popen(command, stdout=subprocess.PIPE, text=True, errors="replace",
                                start_new_session=True, **around)
-    RUNNING.add(running.pid)
     try:
         return running.communicate(timeout=seconds)[0], running.returncode
     except subprocess.TimeoutExpired:
@@ -342,8 +337,6 @@ def within(seconds, command, **around):
             with contextlib.suppress(subprocess.TimeoutExpired):
                 running.communicate(timeout=5)
         raise
-    finally:
-        RUNNING.discard(running.pid)
 
 
 def end(group, sent):
@@ -352,10 +345,12 @@ def end(group, sent):
 
 
 def end_all_with_this():
-    """If somebody stops this script, what it has started ends too."""
+    """If somebody stops this script, what it has started ends too. By itself it would go on, in its own session."""
     def stop(number, _):
-        for group in list(RUNNING):
-            end(group, signal.SIGTERM)
+        # The system knows them all. A list kept here would lack the one that is just starting.
+        for thread in Path("/proc/self/task").glob("*/children"):
+            for child in thread.read_text().split():
+                end(int(child), signal.SIGTERM)
         os._exit(128 + number)
 
     for number in (signal.SIGINT, signal.SIGTERM):
