@@ -6,8 +6,6 @@
 //! "the 20-byte Node ID in network byte order has the compact IP-address/port info concatenated to
 //! the end". BEP 32 does the same with the 16 bytes of an IPv6 address.
 
-use std::alloc::Layout;
-
 use super::*;
 
 fn any_ipv4() -> CompactAddr {
@@ -423,7 +421,8 @@ fn up_to_8_ids_are_written_as_specified() {
     }
 }
 
-// The most that a responder writes into one answer: 40 nodes, or 20 IDs.
+// The most that an answer of this node has: 40 nodes, or 20 IDs. To write 40 nodes takes Kani too much memory
+// as a whole. For that there are the steps below.
 
 #[kani::proof]
 #[kani::unwind(42)]
@@ -444,18 +443,6 @@ fn twenty_ids_are_read_as_specified() {
 }
 
 #[kani::proof]
-#[kani::unwind(42)]
-fn forty_ipv4_nodes_are_written_as_specified() {
-    nodes_are_written_as_specified(&any_nodes::<40>(any_ipv4), false, any_place(26));
-}
-
-#[kani::proof]
-#[kani::unwind(42)]
-fn forty_ipv6_nodes_are_written_as_specified() {
-    nodes_are_written_as_specified(&any_nodes::<40>(any_ipv6), true, any_place(38));
-}
-
-#[kani::proof]
 #[kani::unwind(22)]
 fn twenty_ids_are_written_as_specified() {
     let ids = [(); 20].map(|()| Id20(kani::any()));
@@ -464,33 +451,22 @@ fn twenty_ids_are_written_as_specified() {
 
 // Lists of any length that fits in a datagram, one step at a time. The loops of `read_each`, `encode_nodes`
 // and `encode_samples` do nothing but take the next step. Each proof starts from what any number of steps
-// has left behind, and shows that one more leaves behind the same with one entry more.
+// has left behind, and shows that one more leaves behind the same with one entry more. The list still has
+// the room that was taken for it at the start, so it was never moved.
 
-/// A list with `length` entries that can have any content, and room for `room`.
-fn any_list<T: Copy>(length: usize, room: usize) -> Vec<T> {
+/// A list with `length` numbers that can have any value, and room for `room`.
+fn any_list<T: Copy + kani::Arbitrary>(length: usize, room: usize) -> Vec<T> {
     assert!(length <= room);
     let mut list = Vec::with_capacity(room);
-    // SAFETY: there is room for them. To Kani, new memory has any content. The proofs look at these entries
-    // only as bytes, so none of them has to be a value of `T`.
+    // SAFETY: there is room for them. To Kani, new memory has any content, and the numbers that the proofs
+    // take from it have no value that is not allowed.
     unsafe { list.set_len(length) };
     list
 }
 
-fn byte_of<T>(list: &Vec<T>, place: usize) -> Option<u8> {
-    let bytes = list.len() * size_of::<T>();
-    // SAFETY: the byte is one of the entries of the list.
-    (place < bytes).then(|| unsafe { list.as_ptr().cast::<u8>().add(place).read() })
-}
-
-/// Stands in for the function that moves a list to where it has more room.
-unsafe fn no_more_room(_: *mut u8, _: Layout, _: usize) -> *mut u8 {
-    panic!("a list needs more room than was taken for it");
-}
-
-fn the_next_is_read_behind_the_others<const WIDTH: usize, T: Copy>(
-    read: impl Fn(&[u8]) -> Result<T, CompactCodecError>,
-    specified: impl Fn(T, usize) -> u8,
-) {
+/// Each step reads one entry, the next one, and puts what it finds behind the others. What `decode` makes of
+/// an entry is proven above for every string, so here stands in for it where the entry begins.
+fn the_next_is_read_behind_the_others<const WIDTH: usize>() {
     let value: &[u8] = kani::arbitrary::any_slice_ref_unbounded();
     kani::assume(value.len() <= LONGEST_DATAGRAM && value.len() % WIDTH == 0);
     let count = value.len() / WIDTH;
@@ -499,29 +475,31 @@ fn the_next_is_read_behind_the_others<const WIDTH: usize, T: Copy>(
     if done > 0 {
         left.nth(done - 1);
     }
-    let mut each = any_list(done, count);
-    let earlier = kani::any();
-    let before = byte_of(&each, earlier);
+    let begin = |entry: &[u8]| {
+        assert_eq!(entry.len(), WIDTH);
+        // SAFETY: an entry is a part of the list.
+        Ok(unsafe { entry.as_ptr().offset_from(value.as_ptr()) })
+    };
+    let mut each: Vec<isize> = any_list(done, count);
+    let earlier: usize = kani::any();
+    let before = each.get(earlier).copied();
 
-    let found = read_next(&mut left, read, &mut each);
+    let found = read_next(&mut left, begin, &mut each);
 
     assert_eq!(found, Ok(done < count));
+    assert_eq!(each.capacity(), count);
     if done < count {
         assert_eq!(each.len(), done + 1);
-        let place = any_place(WIDTH);
-        assert_eq!(value[done * WIDTH + place], specified(each[done], place));
+        assert_eq!(each[done], (done * WIDTH) as isize);
         assert_eq!(left.len(), count - (done + 1));
-        let further = kani::any();
-        if let Some(entry) = left.nth(further) {
-            let start = &value[(done + 1 + further) * WIDTH];
-            assert!(std::ptr::eq(entry.as_ptr(), start), "an entry is skipped");
-            kani::cover!(further == 1_000, "far behind this one");
+        if let Some(next) = left.next() {
+            assert_eq!(begin(next), Ok(((done + 1) * WIDTH) as isize));
         }
     } else {
         assert_eq!(each.len(), count);
     }
     if before.is_some() {
-        assert_eq!(byte_of(&each, earlier), before);
+        assert_eq!(each.get(earlier).copied(), before);
     }
     kani::cover!(done == 0 && count == 0, "an empty list");
     kani::cover!(done == 0 && count == 1, "the only one");
@@ -532,68 +510,65 @@ fn the_next_is_read_behind_the_others<const WIDTH: usize, T: Copy>(
 
 #[kani::proof]
 #[kani::unwind(4)]
-#[kani::stub(std::alloc::realloc, no_more_room)]
 fn the_next_id_is_read_behind_the_others() {
-    the_next_is_read_behind_the_others::<20, _>(Id20::from_slice, |id: Id20, place| id.0[place]);
+    the_next_is_read_behind_the_others::<20>();
 }
 
 #[kani::proof]
 #[kani::unwind(4)]
-#[kani::stub(std::alloc::realloc, no_more_room)]
 fn the_next_ipv4_node_is_read_behind_the_others() {
-    the_next_is_read_behind_the_others::<26, _>(CompactNode::decode, |node, place| {
-        assert!(node.addr.ip.is_ipv4());
-        specified_for(node, place)
-    });
+    the_next_is_read_behind_the_others::<26>();
 }
 
 #[kani::proof]
 #[kani::unwind(4)]
-#[kani::stub(std::alloc::realloc, no_more_room)]
 fn the_next_ipv6_node_is_read_behind_the_others() {
-    the_next_is_read_behind_the_others::<38, _>(CompactNode::decode, |node, place| {
-        assert!(node.addr.ip.is_ipv6());
-        specified_for(node, place)
-    });
+    the_next_is_read_behind_the_others::<38>();
 }
 
-fn the_next_is_written_behind_the_others<const WIDTH: usize>(
+/// Whatever stands there already, and however much: `WIDTH` bytes come behind it, and it stays as it is.
+fn is_written_behind_the_others<const WIDTH: usize>(
     write: impl FnOnce(&mut Vec<u8>),
     specified: impl Fn(usize) -> u8,
 ) {
-    let count = kani::any_where(|&count: &usize| count <= LONGEST_DATAGRAM / WIDTH);
-    let done = kani::any_where(|&done: &usize| done < count);
-    let mut output = any_list(done * WIDTH, count * WIDTH);
-    let earlier = kani::any();
-    let before = byte_of(&output, earlier);
+    let room = kani::any_where(|&room: &usize| (WIDTH..=LONGEST_DATAGRAM).contains(&room));
+    let start = kani::any_where(|&start: &usize| start <= room - WIDTH);
+    let mut output: Vec<u8> = any_list(start, room);
+    let earlier: usize = kani::any();
+    let before = output.get(earlier).copied();
 
     write(&mut output);
 
-    assert_eq!(output.len(), (done + 1) * WIDTH);
+    assert_eq!(output.len(), start + WIDTH);
+    assert_eq!(output.capacity(), room);
     let place = any_place(WIDTH);
-    assert_eq!(output[done * WIDTH + place], specified(place));
+    assert_eq!(output[start + place], specified(place));
     if before.is_some() {
-        assert_eq!(byte_of(&output, earlier), before);
+        assert_eq!(output.get(earlier).copied(), before);
     }
-    kani::cover!(count == 1, "the only one");
-    kani::cover!(done == 39 && count == 40, "the fortieth and last");
+    kani::cover!(start == 0 && room == WIDTH, "the only one");
+    kani::cover!(
+        start == 39 * WIDTH && room == 40 * WIDTH,
+        "the fortieth and last"
+    );
     kani::cover!(before.is_some(), "one behind others");
 }
 
 #[kani::proof]
 #[kani::unwind(4)]
-#[kani::stub(std::alloc::realloc, no_more_room)]
-fn the_next_id_is_written_behind_the_others() {
+fn an_id_is_written_behind_the_others() {
     let id = Id20(kani::any());
-    the_next_is_written_behind_the_others::<20>(|output| id.write_to(output), |place| id.0[place]);
+    is_written_behind_the_others::<20>(|output| id.write_to(output), |place| id.0[place]);
 }
 
-fn the_next_node_is_written_behind_the_others<const WIDTH: usize>(addr: CompactAddr, ipv6: bool) {
-    let node = any_node(addr);
-    the_next_is_written_behind_the_others::<WIDTH>(
+#[kani::proof]
+#[kani::unwind(4)]
+fn an_ipv4_node_is_written_behind_the_others() {
+    let node = any_node(any_ipv4());
+    is_written_behind_the_others::<26>(
         |output| {
             assert!(
-                write_next(&node, ipv6, output).is_ok(),
+                write_next(&node, false, output).is_ok(),
                 "a node of the right family is refused"
             )
         },
@@ -601,18 +576,15 @@ fn the_next_node_is_written_behind_the_others<const WIDTH: usize>(addr: CompactA
     );
 }
 
+/// A node of IPv6 is its ID and then this. As a whole it takes Kani too much memory.
 #[kani::proof]
 #[kani::unwind(4)]
-#[kani::stub(std::alloc::realloc, no_more_room)]
-fn the_next_ipv4_node_is_written_behind_the_others() {
-    the_next_node_is_written_behind_the_others::<26>(any_ipv4(), false);
-}
-
-#[kani::proof]
-#[kani::unwind(4)]
-#[kani::stub(std::alloc::realloc, no_more_room)]
-fn the_next_ipv6_node_is_written_behind_the_others() {
-    the_next_node_is_written_behind_the_others::<38>(any_ipv6(), true);
+fn an_ipv6_address_is_written_behind_the_others() {
+    let address = any_ipv6();
+    is_written_behind_the_others::<18>(
+        |output| address.write_to(output),
+        |place| specified(address, place),
+    );
 }
 
 /// For lists of three, wherever the one of the other family stands.

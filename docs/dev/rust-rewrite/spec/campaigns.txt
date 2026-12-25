@@ -1262,25 +1262,23 @@ harness bitmagnet_dht::compact::proofs::a_node_of_ipv6_in_a_list_of_ipv4_is_an_e
 harness bitmagnet_dht::compact::proofs::a_node_with_ipv4_is_written_as_specified_and_read_back  1 covers
 harness bitmagnet_dht::compact::proofs::a_node_with_ipv6_is_written_as_specified_and_read_back  1 covers
 harness bitmagnet_dht::compact::proofs::an_id_is_40_lowercase_hexadecimal_digits_and_read_back  1 covers
+harness bitmagnet_dht::compact::proofs::an_id_is_written_behind_the_others                      3 covers
 harness bitmagnet_dht::compact::proofs::an_ipv4_address_is_written_as_specified_and_read_back   1 covers
+harness bitmagnet_dht::compact::proofs::an_ipv4_node_is_written_behind_the_others               3 covers
 harness bitmagnet_dht::compact::proofs::an_ipv6_address_is_written_as_specified_and_read_back   1 covers
+harness bitmagnet_dht::compact::proofs::an_ipv6_address_is_written_behind_the_others            3 covers
 harness bitmagnet_dht::compact::proofs::each_id_of_a_list_is_read_from_its_place                3 covers
 harness bitmagnet_dht::compact::proofs::each_ipv4_node_of_a_list_is_read_from_its_place         3 covers
 harness bitmagnet_dht::compact::proofs::each_ipv6_node_of_a_list_is_read_from_its_place         3 covers
 harness bitmagnet_dht::compact::proofs::forty_ipv4_nodes_are_read_as_specified                  1 covers
-harness bitmagnet_dht::compact::proofs::forty_ipv4_nodes_are_written_as_specified               1 covers
 harness bitmagnet_dht::compact::proofs::forty_ipv6_nodes_are_read_as_specified                  1 covers
-harness bitmagnet_dht::compact::proofs::forty_ipv6_nodes_are_written_as_specified               1 covers
 harness bitmagnet_dht::compact::proofs::only_40_lowercase_hexadecimal_digits_are_an_id          3 covers
 harness bitmagnet_dht::compact::proofs::only_strings_of_20_bytes_are_ids                        3 covers
 harness bitmagnet_dht::compact::proofs::only_strings_of_26_or_38_bytes_are_nodes                3 covers
 harness bitmagnet_dht::compact::proofs::only_strings_of_6_or_18_bytes_are_addresses             4 covers
-harness bitmagnet_dht::compact::proofs::the_next_id_is_read_behind_the_others                   6 covers, no_more_room for realloc
-harness bitmagnet_dht::compact::proofs::the_next_id_is_written_behind_the_others                3 covers, no_more_room for realloc
-harness bitmagnet_dht::compact::proofs::the_next_ipv4_node_is_read_behind_the_others            6 covers, no_more_room for realloc
-harness bitmagnet_dht::compact::proofs::the_next_ipv4_node_is_written_behind_the_others         3 covers, no_more_room for realloc
-harness bitmagnet_dht::compact::proofs::the_next_ipv6_node_is_read_behind_the_others            6 covers, no_more_room for realloc
-harness bitmagnet_dht::compact::proofs::the_next_ipv6_node_is_written_behind_the_others         3 covers, no_more_room for realloc
+harness bitmagnet_dht::compact::proofs::the_next_id_is_read_behind_the_others                   5 covers
+harness bitmagnet_dht::compact::proofs::the_next_ipv4_node_is_read_behind_the_others            5 covers
+harness bitmagnet_dht::compact::proofs::the_next_ipv6_node_is_read_behind_the_others            5 covers
 harness bitmagnet_dht::compact::proofs::twenty_ids_are_read_as_specified                        1 covers
 harness bitmagnet_dht::compact::proofs::twenty_ids_are_written_as_specified                     1 covers
 harness bitmagnet_dht::compact::proofs::up_to_8_ids_are_read_as_specified                       1 covers

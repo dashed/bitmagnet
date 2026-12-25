@@ -1903,7 +1903,7 @@ The line of a harness in `campaigns.txt` ends with the number of its covers and 
 reach. Without one, an assumption that nothing satisfies would make every assertion hold. So these fail the job,
 whatever the list says: a harness without a cover, a cover that is not reached, an assertion of a harness that is not
 reached, and a run without one of Kani's checks. The list has names and not statements, so a proof can get weaker under
-its old name. For that there are the planted bugs: `kani_controls.py` changes the code in 167 places, one at a time, and
+its old name. For that there are the planted bugs: `kani_controls.py` changes the code in one place at a time, and
 names for each the proof and the check in it that has to fail. A proof that runs out of time or memory has not refused
 anything. CI runs them again if a proof or the code that it is about changes. It divides the modules with harnesses among
 several jobs, and a module that none of them names fails them. The planted bugs are divided too, and
@@ -1956,11 +1956,14 @@ What this rests on:
   about the digits as an array. That `to_hex` makes a `String` of them is left to the tests.
 - In a list of up to 65,535 bytes, which is more than a datagram can carry, entry `n` is what stands `n` widths from its
   start, and only whole entries make a list.
-- As a whole, lists of up to 8 nodes or IDs are read and written entry by entry. So are lists of 40 nodes and of 20 IDs,
-  the most that a responder writes. A node of the other family is an error, proven for lists of three.
-- For every length in between and beyond, up to what fits in a datagram, one step is proven: wherever it is in a list,
-  it reads or writes the next entry, changes none before it, and needs no more room than was taken at the start. The
-  loops do nothing but take this step until no entry is left. That many right steps make a right list is by hand.
+- As a whole, lists of up to 8 nodes or IDs are read and written entry by entry. The most that an answer of this node has
+  is 40 nodes or 20 IDs. Those are read as a whole too, and the 20 IDs are also written so. A node of the other family is
+  an error, proven for lists of three.
+- For every other length, up to what fits in a datagram, one step is proven. The next entry is read from its place, and
+  put behind the others. An ID, a node of IPv4 and the address of a node of IPv6 are written behind whatever is there.
+  Nothing before that changes, and no step needs more room than was taken at the start.
+- By hand is that many right steps make a right list: the loops do nothing but take the next one until no entry is left.
+  So is that a node of IPv6 in a longer list is its ID and then its address.
 
 `scrape.rs`, for every content: only 256 bytes are a scrape filter, and an index sets the bit that BEP 33 names and no
 other. Which indexes an address has comes from SHA-1, and is compared with Go for recorded cases.

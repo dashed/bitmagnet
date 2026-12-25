@@ -87,10 +87,10 @@ Addresses, nodes and IDs are read from and written to exactly the bytes that BEP
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-dht/src/compact.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`, `bitmagnet-dht-observe`
 - **Ways around it:** none known
-- **Now:** L5. Proven for every single value, and a string of any other length is an error. In every list that fits in a datagram, each entry is read from its place. Lists of up to 8 entries, of 40 nodes and of 20 IDs are proven as a whole, read or written. For every other length that fits in a datagram, each step of the loop is.
+- **Now:** L5. Proven for every single value, and a string of any other length is an error. In every list that fits in a datagram, each entry is read from its place. Lists of up to 8 entries and of 20 IDs are proven as a whole, read or written, and lists of 40 nodes as they are read. For every other length that fits in a datagram, each step of the loops is.
 - **Evidence:** `harness bitmagnet_dht::compact::proofs::*`
-- **Controls:** 25 bugs planted in the Rust code, one at a time, in CI: `kani_controls.py bitmagnet-dht`
-- **Bounds:** Between 8 and 40 entries, and beyond, a list is proven one step at a time: that right steps make a right list is by hand. The text of an ID is proven as an array of digits, and not as a `String`. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself).
+- **Controls:** 27 bugs planted in the Rust code, one at a time, in CI: `kani_controls.py bitmagnet-dht`
+- **Bounds:** Any other list is proven one step at a time, among them the 40 nodes that this node writes. By hand is that right steps make a right list, and for longer lists that a node of IPv6 is its ID and then its address. The text of an ID is proven as an array of digits, and not as a `String`. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself).
 - **Missing:** Nothing for level 5.
 - **Architecture:** Done: both kinds of lists are read through one function, and each loop takes one step that is a function of its own.
 - **Way to L5:** Kani, for every value.
