@@ -1805,7 +1805,7 @@ The line of a harness in `campaigns.txt` ends with the number of its covers and 
 reach. Without one, an assumption that nothing satisfies would make every assertion hold. So these fail the job,
 whatever the list says: a harness without a cover, a cover that is not reached, an assertion of a harness that is not
 reached, and a run without one of Kani's checks. The list has names and not statements, so a proof can get weaker under
-its old name. For that there are the planted bugs: `kani_controls.py` changes the code in 116 places, one at a time, and
+its old name. For that there are the planted bugs: `kani_controls.py` changes the code in 125 places, one at a time, and
 names for each the proof and the check in it that has to fail. A proof that runs out of time or memory has not refused
 anything. CI runs them again if a proof or the code that it is about changes. It divides the modules with harnesses among
 several jobs, and a module that none of them names fails them. The planted bugs are divided too, and
@@ -1907,6 +1907,19 @@ sleeps that long is not part of this.
 `failed_receive.rs` in `bitmagnet-dht`, for every number of failures in a row: the loop that takes every datagram waits
 100 milliseconds after the first, then twice as long each time, and ends after the fifth. That is one and a half seconds
 after the first, if a receive itself takes no time.
+
+`step.rs` in `dht_concurrent_supervisor` decides what that loop does about each thing that happens to it. For everything
+that can happen, whatever has happened before:
+
+- A datagram never ends the loop, and neither does a reply that could not be sent. Only a stop, a bug in this program
+  and a socket that is gone do. The loop gives the cause back unchanged.
+- The socket is gone exactly if the last five receives have failed. A reply between them changes nothing, and a datagram
+  starts the count again. That is proven for each history of 11 events, and the step alone for any count.
+- A query is answered if there is a place for it and it is admitted. The answer keeps the place until its end. Any other
+  query gives the place back once, and nobody asks whether a query without a place is admitted.
+
+Outside of these proofs are the tasks and the sockets: that the loop hears of everything that happens, that a task ends
+its answer, and that all tasks have ended when the loop has. The model `dht_loop.spock` and its driver cover that.
 
 ### The IDs of the open queries
 

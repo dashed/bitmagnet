@@ -1213,6 +1213,10 @@ harness bitmagnet_dht::compact::proofs::up_to_8_ipv4_nodes_are_written_as_specif
 harness bitmagnet_dht::compact::proofs::up_to_8_ipv6_nodes_are_read_as_specified                2 covers
 harness bitmagnet_dht::compact::proofs::up_to_8_ipv6_nodes_are_written_as_specified             2 covers
 
+harness bitmagnet_dht::dht_concurrent_supervisor::step::proofs::each_place_is_for_one_answer_or_given_back_at_once               3 covers
+harness bitmagnet_dht::dht_concurrent_supervisor::step::proofs::neither_a_datagram_nor_a_reply_ends_the_loop                     4 covers
+harness bitmagnet_dht::dht_concurrent_supervisor::step::proofs::only_five_failed_receives_in_a_row_mean_that_the_socket_is_gone  2 covers
+
 harness bitmagnet_dht::failed_receive::proofs::each_failure_in_a_row_waits_twice_as_long_and_the_fifth_is_the_last  3 covers
 harness bitmagnet_dht::failed_receive::proofs::the_socket_is_gone_one_and_a_half_seconds_after_the_first_failure    1 covers
 

@@ -27,6 +27,7 @@ INBOUND = "bitmagnet-dht", "src/inbound.rs", "inbound::proofs"
 MESSAGE = "bitmagnet-dht", "src/inbound.rs", "inbound::message_proofs"
 ANSWER = "bitmagnet-dht", "src/inbound.rs", "inbound::answer_proofs"
 SKIP = "bitmagnet-dht", "src/inbound.rs", "inbound::skip_proofs"
+LOOP = "bitmagnet-dht", "src/dht_concurrent_supervisor/step.rs", "dht_concurrent_supervisor::step::proofs"
 RECEIVE = "bitmagnet-dht", "src/failed_receive.rs", "failed_receive::proofs"
 TABLE = "bitmagnet-dht", "src/transaction/table.rs", "transaction::table::proofs"
 WAIT = "bitmagnet-common", "src/backoff.rs", "backoff::proofs"
@@ -299,6 +300,39 @@ CONTROLS = {
         ("a raw container takes the byte behind it", "a_skipped_raw_container_ends_inside_the_input",
          "end <= cursor.input.len()",
          ("self.skip_raw(depth + 1)?;\n        }\n", "self.skip_raw(depth + 1)?;\n        }\n        self.offset += 1;\n")),
+    ],
+    LOOP: [
+        ("a datagram ends the loop", "neither_a_datagram_nor_a_reply_ends_the_loop", "it was asked to stop",
+         ("                self.failed_in_a_row = 0;\n                Next::GoOn\n",
+          "                self.failed_in_a_row = 0;\n                Next::End(Ending::Stopped)\n")),
+        ("a bug in a task is passed over", "neither_a_datagram_nor_a_reply_ends_the_loop", "it goes on after these",
+         ("Event::Fault(fault) => Next::End(Ending::Fault(fault)),", "Event::Fault(_) => Next::GoOn,")),
+        ("a socket is gone after some failures in all",
+         "only_five_failed_receives_in_a_row_mean_that_the_socket_is_gone", "gone exactly after five in a row",
+         ("                self.failed_in_a_row = 0;\n", "")),
+        ("each reply makes the loop forget the failures",
+         "only_five_failed_receives_in_a_row_mean_that_the_socket_is_gone", "gone exactly after five in a row",
+         ("Event::Answered => Next::GoOn,",
+          "Event::Answered => {\n                self.failed_in_a_row = 0;\n                Next::GoOn\n            }")),
+        ("the loop tries again without a pause", "neither_a_datagram_nor_a_reply_ends_the_loop", "it never spins",
+         ("Some(wait) => Next::Pause(wait, error),", "Some(_) => Next::Pause(Duration::ZERO, error),")),
+        ("a query that is not admitted keeps its place", "each_place_is_for_one_answer_or_given_back_at_once",
+         "given back once",
+         ("Err(denial) => Taken::Refuse(Some(denial)),",
+          "Err(denial) => {\n            std::mem::forget(place);\n            Taken::Refuse(Some(denial))\n        }")),
+        ("a query that is not admitted has its answer", "each_place_is_for_one_answer_or_given_back_at_once",
+         "a place, and admitted", ("Err(denial) => Taken::Refuse(Some(denial)),", "Err(_) => Taken::Answer(place),")),
+        ("a query without a place uses up what its peer may ask", "each_place_is_for_one_answer_or_given_back_at_once",
+         "asked once at most",
+         ("        return Taken::Refuse(None);\n", "        return Taken::Refuse(admit().err());\n")),
+        ("a query gives its place back before its answer", "each_place_is_for_one_answer_or_given_back_at_once",
+         "it has its place already",
+         ("pub(super) fn take<P, D>(place: Option<P>, admit: impl FnOnce() -> Result<(), D>) -> Taken<P, D> {\n"
+          "    let Some(place) = place else {\n        return Taken::Refuse(None);\n    };\n    match admit() {\n"
+          "        Ok(()) => Taken::Answer(place),\n",
+          "pub(super) fn take<P, D>(place: Option<P>, admit: impl FnOnce() -> Result<(), D>) -> Taken<(), D> {\n"
+          "    let Some(place) = place else {\n        return Taken::Refuse(None);\n    };\n    drop(place);\n"
+          "    match admit() {\n        Ok(()) => Taken::Answer(()),\n")),
     ],
     RECEIVE: [
         ("after a failed receive there is no wait", "each_failure_in_a_row_waits_twice_as_long_and_the_fifth_is_the_last",
