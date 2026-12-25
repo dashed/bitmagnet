@@ -14,12 +14,12 @@ tracing-subscriber.workspace = true
 serde.workspace = true
 tokio = { workspace = true }
 tonic = { workspace = true }
-tonic-health = { workspace = true }
 prometheus = { workspace = true }
 figment = { workspace = true }
 futures = { workspace = true }
 
 [dev-dependencies]
+tonic-health = { workspace = true }
 tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }
 
