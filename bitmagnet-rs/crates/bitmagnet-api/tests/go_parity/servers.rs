@@ -7,7 +7,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{bail, ensure, Context as _, Result};
-use reqwest::{Client, StatusCode};
+use reqwest::{Client, RequestBuilder, StatusCode};
 use serde_json::{json, Value};
 
 const GO: &str = "BITMAGNET_GO_SERVER";
@@ -67,6 +67,11 @@ impl Server {
         })
     }
 
+    /// Only Go's server has it.
+    fn graphql(&self) -> String {
+        format!("http://{}/graphql", self.address)
+    }
+
     /// The end of what it wrote.
     fn last_words(&self) -> String {
         let log = std::fs::read(&self.log).unwrap_or_default();
@@ -99,11 +104,13 @@ impl Servers {
             .env("SEARCH_FEATURES_FILE_BROWSER_FROM_BLOB", "true")
             // Each test has another database under the same name.
             .env("GORM_CACHE_CACHE_ENABLED", "false");
+        let go = Server::start(&mut go, "HTTP_SERVER_LOCAL_ADDRESS")?;
         let mut rust = Command::new(env!("CARGO_BIN_EXE_bitmagnet-api"));
-        rust.env("BITMAGNET_POSTGRES_DSN", for_rust);
+        rust.env("BITMAGNET_POSTGRES_DSN", for_rust)
+            .env("HEALTH_PEER_GRAPHQL_URLS", go.graphql());
         let mut servers = Self {
             http: Client::builder().timeout(Duration::from_secs(30)).build()?,
-            go: Server::start(&mut go, "HTTP_SERVER_LOCAL_ADDRESS")?,
+            go,
             rust: Server::start(&mut rust, "LISTEN_ADDR")?,
         };
         servers.wait().await?;
@@ -151,8 +158,8 @@ impl Servers {
         variables: Value,
     ) -> Result<Result<Value, Value>> {
         let request = json!({ "query": query, "variables": variables });
-        let url = format!("http://{}/graphql", self.go.address);
-        let answer = self.http.post(url).json(&request).send().await?;
+        let answer = self.http.post(self.go.graphql()).json(&request);
+        let answer = answer.send().await?;
         let mut answer: Value = answer.json().await?;
         let errors = answer["errors"].take();
         Ok(if errors.is_null() {
@@ -164,12 +171,24 @@ impl Servers {
 
     pub(crate) async fn ask_rust(&self, path: &str, body: &Value) -> Result<(StatusCode, Value)> {
         let url = format!("http://{}{path}", self.rust.address);
-        let answer = self.http.post(url).json(body).send().await?;
+        self.answer_to(path, self.http.post(url).json(body)).await
+    }
+
+    /// What the JSON API has at `path`.
+    pub(crate) async fn get(&self, path: &str) -> Result<Value> {
+        let url = format!("http://{}{path}", self.rust.address);
+        let (status, answer) = self.answer_to(path, self.http.get(url)).await?;
+        ensure!(status.is_success(), "{path}: {status} {answer}");
+        Ok(answer)
+    }
+
+    async fn answer_to(&self, path: &str, request: RequestBuilder) -> Result<(StatusCode, Value)> {
+        let answer = request.send().await?;
         let status = answer.status();
         let answer = answer.json().await?;
         ensure!(
             !status.is_server_error(),
-            "{path} {body}: {status} {answer}\n{}",
+            "{path}: {status} {answer}\n{}",
             self.rust.last_words()
         );
         Ok((status, answer))

@@ -23,6 +23,7 @@
 //! ```
 
 mod database;
+mod health;
 mod jobs;
 mod library;
 mod reads;
