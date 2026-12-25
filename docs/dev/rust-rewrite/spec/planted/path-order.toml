@@ -124,7 +124,7 @@ caught_by = [
 name = "the newest of the equal ones does not come first"
 file = "crates/bitmagnet-search/src/pathsearch/best.rs"
 edits = [
-  { old = "let rank = [first, time(&self.published_at), size];", new = "let rank = [first, 0, size];" },
+  { old = "let rank = [first, time(&self.published_at, doc), size];", new = "let rank = [first, 0, size];" },
 ]
 caught_by = [
   { program = "path_pages", driver = "by_relevance", ends = "diverges", at = "no action" },

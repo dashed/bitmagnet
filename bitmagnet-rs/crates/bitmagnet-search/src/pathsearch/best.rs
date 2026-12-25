@@ -146,23 +146,36 @@ pub(super) struct BestOfSegment {
     last: Option<Rank>,
 }
 
-impl SegmentCollector for BestOfSegment {
-    type Fruit = Vec<Found>;
-
-    fn collect(&mut self, doc: DocId, score: Score) {
-        let time = |field: &Column<i64>| i64_to_u64(field.first(doc).unwrap_or_default());
+impl BestOfSegment {
+    /// What is compared first, unless the document is already worse by that. Then it needs no look at
+    /// the other fields.
+    fn first(&self, doc: DocId, score: Score) -> Option<u64> {
         let first = match &self.first {
             // Scores are not negative, and a cast of a larger one stops at the largest number.
             First::Score => (score * SCORE_STEPS).round() as u64,
             First::U64(field, order) => turn(field.first(doc).unwrap_or_default(), *order),
-            First::I64(field, order) => turn(time(field), *order),
+            First::I64(field, order) => turn(time(field, doc), *order),
         };
-        // Most documents end here, and need no look at the other fields.
-        if self.last.is_some_and(|last| first < last[0]) {
+        self.last
+            .is_none_or(|last| first >= last[0])
+            .then_some(first)
+    }
+}
+
+/// A time as a number that is larger for a later one.
+fn time(field: &Column<i64>, doc: DocId) -> u64 {
+    i64_to_u64(field.first(doc).unwrap_or_default())
+}
+
+impl SegmentCollector for BestOfSegment {
+    type Fruit = Vec<Found>;
+
+    fn collect(&mut self, doc: DocId, score: Score) {
+        let Some(first) = self.first(doc, score) else {
             return;
-        }
+        };
         let size = self.size.first(doc).unwrap_or_default();
-        let rank = [first, time(&self.published_at), size];
+        let rank = [first, time(&self.published_at, doc), size];
         if self.last.is_some_and(|last| rank < last) {
             return;
         }
@@ -181,5 +194,96 @@ impl SegmentCollector for BestOfSegment {
     fn harvest(mut self) -> Vec<Found> {
         self.best.keep(&mut self.found);
         self.found
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tantivy::collector::{Collector as _, SegmentCollector as _};
+    use tantivy::query::EnableScoring;
+    use tantivy::Index;
+
+    use super::{Best, By};
+    use crate::pathsearch::document::PathDocument;
+    use crate::pathsearch::indexer::upsert;
+    use crate::pathsearch::query::build_path_query;
+    use crate::pathsearch::{index, schema};
+
+    /// What a search does, in numbers that don't depend on the machine.
+    #[derive(Debug, PartialEq)]
+    struct Work {
+        matches: usize,
+        /// Those that are as good as the last one by their score. Their time and size are read too.
+        looked_at: usize,
+        /// Those whose info hash is read from the stored documents.
+        fetched: usize,
+    }
+
+    /// Half of 4,000 torrents have the same text, which fits best. The best 100 are asked for.
+    /// `alike`: those are of one time and size too.
+    fn work(alike: bool) -> Work {
+        let index = Index::create_in_ram(schema::build_schema());
+        schema::register_tokenizer(&index).unwrap();
+        let fields = schema::Fields::from_schema(&index.schema()).unwrap();
+        let mut writer = index::writer(&index, 256 * 1024 * 1024, 1).unwrap();
+        for number in 0..4_000_u32 {
+            let same = number % 2 == 0;
+            let torrent = PathDocument {
+                info_hash: number.to_be_bytes().repeat(5),
+                name: if same {
+                    "aurora"
+                } else {
+                    "aurora.winter.season"
+                }
+                .to_owned(),
+                paths: vec!["films/aurora.mkv".to_owned()],
+                size: 1_000,
+                files_count: 1,
+                seeders: 0,
+                published_at: if alike { 0 } else { i64::from(number) },
+            };
+            upsert(&writer, &fields, &torrent).unwrap();
+            if number % 1_000 == 999 {
+                writer.commit().unwrap();
+            }
+        }
+        let reader = index::reader(&index).unwrap();
+        reader.reload().unwrap();
+
+        let searcher = reader.searcher();
+        let query = build_path_query(&index, &fields, "aurora");
+        let weight = query
+            .weight(EnableScoring::enabled_from_searcher(&searcher))
+            .unwrap();
+        let (by, limit) = (By::Score, 100);
+        let best = Best { by, limit };
+        let (mut matches, mut looked_at) = (0, 0);
+        let mut found = Vec::new();
+        for (at, segment) in (0..).zip(searcher.segment_readers()) {
+            let mut of_segment = best.for_segment(at, segment).unwrap();
+            let mut collect = |doc, score| {
+                matches += 1;
+                looked_at += usize::from(of_segment.first(doc, score).is_some());
+                of_segment.collect(doc, score);
+            };
+            weight.for_each(segment, &mut collect).unwrap();
+            found.push(of_segment.harvest());
+        }
+        let fetched = best.merge_fruits(found).unwrap().len();
+        Work {
+            matches,
+            looked_at,
+            fetched,
+        }
+    }
+
+    /// Tantivy's own collector fetched 100 in both cases.
+    #[test]
+    fn only_torrents_that_are_equal_in_everything_cost_more() {
+        let (usual, worst) = (work(false), work(true));
+        println!("usual: {usual:?}, worst: {worst:?}");
+        assert_eq!((usual.matches, usual.fetched), (4_000, 100));
+        assert!(usual.looked_at < 2_500, "{usual:?}");
+        assert_eq!((worst.matches, worst.fetched), (4_000, 2_000));
     }
 }

@@ -1184,7 +1184,8 @@ Four limits remain:
   change places as it grows.
 - Scores are rounded to 1/64 before they are compared, because the same text can get another last bit
   in another file. Two such scores can still lie on both sides of a rounding step.
-- If very many torrents are equal in time and size too, a search reads all their info hashes.
+- A search fetches as many stored documents as before, plus those that are equal to its last candidate in
+  time and size too. If very many are, it reads all their info hashes. A unit test in `best.rs` counts both.
 
 ## What a user changes
 
