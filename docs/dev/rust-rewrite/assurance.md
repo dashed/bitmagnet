@@ -66,7 +66,7 @@ Every packet from the network becomes a message that keeps the rules, or an erro
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-dht/src/inbound.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`
-- **Choke points:** `KrpcMessage::decode_inbound\(` only in `bitmagnet-dht/src/receive.rs`; `KrpcMessage::decode\(` only in tests
+- **Choke points:** Semguard's rule [`dht-decoder`](../../../bitmagnet-rs/.semguard/rules/dht-decoder.dl)
 - **Ways around it:** none known
 - **Now:** none. Whole messages: fixed cases, and recorded answers of Go. The smallest parts are proven for every input: what a string, a number and an ID are, and where a container starts and ends. Skipping a value that nobody asked for never leaves the input, which is proven for up to 12 bytes. For fixed keys and lengths, and any content in the strings, it is proven that an odd entry in `values` costs no other one, that an `ip` without a port costs nothing, and that each of the five kinds of queries and seven kinds of answers brings what was in it. Numbers are fixed there, such as the port 6881.
 - **Evidence:** `harness bitmagnet_dht::inbound::proofs::*`, `harness bitmagnet_dht::inbound::message_proofs::*`, `harness bitmagnet_dht::inbound::answer_proofs::*`, `harness bitmagnet_dht::inbound::skip_proofs::*`
@@ -99,7 +99,7 @@ No packet ends the loop that takes every datagram, and a reply that cannot be se
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-dht/src/dht_concurrent_supervisor.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`, `bitmagnet-dht-observe`
-- **Choke points:** `send_dht_reply\(` only in `bitmagnet-dht/src/dht_concurrent_supervisor.rs`; `DhtConcurrentSupervisor::new\(` only in `bitmagnet-dht/src/dht_runtime.rs`
+- **Choke points:** Semguard's rule [`dht-loop`](../../../bitmagnet-rs/.semguard/rules/dht-loop.dl)
 - **Ways around it:** A panic in the loop or in the responder ends it, on purpose.
 - **Now:** L1, L2, L3. A failed reply has no way to the end of the loop: the one function that sends replies returns nothing. How long the loop waits after a failed receive, and that it ends after the fifth in a row, is proven for every number of failures.
 - **Specification:** `docs/dev/rust-rewrite/spec/dht_loop.spock`
@@ -118,7 +118,7 @@ The routing tree is exactly the set of IDs that were admitted and not dropped, a
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-routing-tree/src/lib.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`
-- **Choke points:** `RoutingTree::new\(` only in `bitmagnet-dht/src/routing_tree.rs`, `bitmagnet-dht/src/ktable_core.rs`, `bitmagnet-dht/src/node_table.rs`
+- **Choke points:** Semguard's rule [`dht-routing-tree`](../../../bitmagnet-rs/.semguard/rules/dht-routing-tree.dl)
 - **Ways around it:** none known
 - **Now:** L1, L5. Theorems about the translated code, for every history, see [`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md). They rest on Charon and Aeneas for the translation, which nothing proves.
 - **Specification:** `bitmagnet-proofs/RoutingTree/Spec.lean`
@@ -137,7 +137,7 @@ The node table, the hash table and the map by address agree with each other afte
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-dht/src/ktable_core.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`
-- **Choke points:** `KTableCore::new\(` only in `bitmagnet-dht/src/ktable.rs`
+- **Choke points:** Semguard's rule [`dht-table`](../../../bitmagnet-rs/.semguard/rules/dht-table.dl)
 - **Ways around it:** none known
 - **Now:** none. Fixed cases, and recorded answers of Go.
 - **Evidence:** none that gives a level
@@ -154,7 +154,7 @@ Each query ends exactly once: with the answer of the node that was asked, with i
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-dht/src/transaction.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`
-- **Choke points:** `TransactionRegistry::(new|default)\(` only in `bitmagnet-dht/src/dht_runtime.rs`
+- **Choke points:** Semguard's rule [`dht-transactions`](../../../bitmagnet-rs/.semguard/rules/dht-transactions.dl)
 - **Ways around it:** An ID is free again as soon as its query has ended. If the same node is asked again and gets the same ID by chance, a late answer to the first query ends the second one.
 - **Now:** L1, L2, L3. One table by ID has the open queries, and whoever waits takes its entry out at the end, however the wait ends.
 - **Specification:** `docs/dev/rust-rewrite/spec/dht_transactions.spock`
@@ -175,7 +175,7 @@ Each hash gets through the stages, or leaves for a reason that is counted.
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs`, `bitmagnet-rs/crates/bitmagnet-stage-ledger/src/lib.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`
-- **Choke points:** `\bOption<Entry>` only in `bitmagnet-dht-crawler/src/stage/books.rs`, `bitmagnet-stage-ledger/src/lib.rs`; `JoinSet::new\(` only in `bitmagnet-dht-crawler/src/stage.rs`, `bitmagnet-dht-crawler/src/pipeline_supervisor.rs`, `bitmagnet-dht-crawler/src/observe_only_supervisor.rs`, `bitmagnet-program/src/http.rs`, `bitmagnet-dht/src/dht_concurrent_supervisor.rs`, `bitmagnet-dht/src/dht_crawler_maintenance_supervisor.rs`, `bitmagnet-dht/src/dht_discovered_node_find_worker.rs`, `bitmagnet-dht/src/dht_discovered_node_ping_worker.rs`, `bitmagnet-dht/src/dht_sample_infohashes_worker.rs`
+- **Choke points:** Semguard's rule [`crawler-stages`](../../../bitmagnet-rs/.semguard/rules/crawler-stages.dl); Semguard's rule [`stage-books`](../../../bitmagnet-rs/.semguard/rules/stage-books.dl); `JoinSet::new\(` only in `bitmagnet-dht-crawler/src/stage.rs`, `bitmagnet-dht-crawler/src/pipeline_supervisor.rs`, `bitmagnet-dht-crawler/src/observe_only_supervisor.rs`, `bitmagnet-program/src/http.rs`, `bitmagnet-dht/src/dht_concurrent_supervisor.rs`, `bitmagnet-dht/src/dht_crawler_maintenance_supervisor.rs`, `bitmagnet-dht/src/dht_discovered_node_find_worker.rs`, `bitmagnet-dht/src/dht_discovered_node_ping_worker.rs`, `bitmagnet-dht/src/dht_sample_infohashes_worker.rs`
 - **Ways around it:** A stage whose work on a hash ends without a result counts the reason itself, such as a node that named no peer. If it forgets that, the books only say that the hash was worked on.
 - **Now:** L1, L2, L3. For one stage, the model is proven for every number of hashes, results and batches and every limit. In the code, what a stage works on is a value that counts itself when it is dropped, and a batch that ends twice does not compile. All six stages use the module, and triage gives each hash one of four routes.
 - **Specification:** `docs/dev/rust-rewrite/spec/crawler_stages.spock`, `docs/dev/rust-rewrite/spec/stage_ledger.spock`
@@ -194,7 +194,7 @@ The books of a stage count each hash and each result once, and let no more batch
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-stage-ledger/src/lib.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`
-- **Choke points:** `\bLedger::new\(` only in `bitmagnet-dht-crawler/src/stage/books.rs`; `\bEntry \{` only in `bitmagnet-stage-ledger/src/lib.rs`
+- **Choke points:** Semguard's rule [`stage-books`](../../../bitmagnet-rs/.semguard/rules/stage-books.dl)
 - **Ways around it:** none known
 - **Now:** L1, L2, L3, L4, L5. For every limit and every history of calls: no call panics or overflows, each answers like the specification, and each number is how many hashes or results have that fate.
 - **Specification:** `docs/dev/rust-rewrite/spec/stage_ledger.spock`, `bitmagnet-proofs/StageLedger/Spec.lean`
@@ -249,7 +249,7 @@ A program hears every signal, closes what it opened in order, ends within its li
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-program/src/frame.rs`
 - **Programs:** `bitmagnet-api`, `bitmagnet-dht-crawler-app`, `bitmagnet-dht-observe`, `bitmagnet-torznab`
-- **Choke points:** `SignalKind::terminate|signal::ctrl_c\(` only in `bitmagnet-common/src/signals.rs`; `hyper(_util)?::server|serve_connection\(` only in `bitmagnet-program/src/http.rs`; `\.accept\(\)|TcpListenerStream|UnixListenerStream|TcpIncoming|\.serve_with_shutdown\(` only in `bitmagnet-common/src/accept.rs`
+- **Choke points:** Semguard's rule [`program-end`](../../../bitmagnet-rs/.semguard/rules/program-end.dl); `SignalKind::terminate|signal::ctrl_c\(` only in `bitmagnet-common/src/signals.rs`; `hyper(_util)?::server|serve_connection\(` only in `bitmagnet-program/src/http.rs`; `\.accept\(\)|TcpListenerStream|UnixListenerStream|TcpIncoming|\.serve_with_shutdown\(` only in `bitmagnet-common/src/accept.rs`
 - **Ways around it:** All other programs. Work that blocks every thread of tokio, and a start that blocks its own thread, stop the clock.
 - **Now:** L1, L2, L3. Work can't be made without the stop, and `main` can only return an end that the frame has made.
 - **Specification:** `docs/dev/rust-rewrite/spec/program_frame.spock`
@@ -267,7 +267,7 @@ A batch of torrents is saved together with jobs that will read it, or not at all
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs`, `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/batch_write.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`
-- **Choke points:** `INSERT INTO (public\.)?torrents\b` only in `bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs`; `\bOutcomeUnknown\b|::outcome_unknown\(` only in `bitmagnet-dht-crawler/src/batch_write.rs`, `bitmagnet-dht-crawler/src/pg_save.rs`; `\bSaved\(\(\)\)` only in `bitmagnet-dht-crawler/src/batch_write.rs`
+- **Choke points:** Semguard's rule [`crawler-save`](../../../bitmagnet-rs/.semguard/rules/crawler-save.dl); `INSERT INTO (public\.)?torrents\b` only in `bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs`; `\bSaved\(\(\)\)` only in `bitmagnet-dht-crawler/src/batch_write.rs`
 - **Ways around it:** none known
 - **Now:** L1, L2, L3.
 - **Specification:** `docs/dev/rust-rewrite/spec/crawler_save.spock`
@@ -286,7 +286,7 @@ Metadata is taken only if it has the hash that was asked for.
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-metainfo/src/lib.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`
-- **Choke points:** `\bparse_info_bytes\(` only in `bitmagnet-dht-crawler/src/peer_wire_meta_info_requester.rs`, `bitmagnet-metainfo/src/lib.rs`
+- **Choke points:** Semguard's rule [`crawler-metadata`](../../../bitmagnet-rs/.semguard/rules/crawler-metadata.dl)
 - **Ways around it:** none known
 - **Now:** none. Fixed cases, and recorded answers of Go.
 - **Evidence:** none that gives a level
@@ -393,7 +393,7 @@ A worker outlives errors of the database, waits before it polls again, takes not
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-queue/src/worker.rs`
 - **Programs:** `bitmagnet-processor`
-- **Choke points:** `Claimed::next\(` only in `bitmagnet-queue/src/worker.rs`; `(poll|run)_once\(` only in `bitmagnet-processor/src/worker.rs`
+- **Choke points:** Semguard's rule [`worker-loop`](../../../bitmagnet-rs/.semguard/rules/worker-loop.dl); `\brun_once\(` only in `bitmagnet-processor/src/worker.rs`
 - **Ways around it:** none known
 - **Now:** L1, L2, L3, L4.
 - **Specification:** `docs/dev/rust-rewrite/spec/queue_worker.spock`, `docs/dev/rust-rewrite/spec/worker_loop/WorkerLoop.tla`
@@ -412,7 +412,7 @@ A batch plans each torrent that it selects exactly once, and ends.
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-batch-plan/src/lib.rs`, `bitmagnet-rs/crates/bitmagnet-queue/src/batch.rs`
 - **Programs:** `bitmagnet-processor`
-- **Choke points:** `BatchPlanner::new\(` only in `bitmagnet-queue/src/batch_handler.rs`; `Chunk::new\(` only in `bitmagnet-queue/src/batch.rs`
+- **Choke points:** Semguard's rule [`batch-plan`](../../../bitmagnet-rs/.semguard/rules/batch-plan.dl)
 - **Ways around it:** none known
 - **Now:** L1, L2, L3, L5. Level 5 is for the crate `bitmagnet-batch-plan`, which decides everything about a page: theorems about the translated code, see [`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md#the-batch-planner). They rest on Charon and Aeneas for the translation, which nothing proves. The planner around it, which turns the decisions into jobs, is at level 3.
 - **Specification:** `bitmagnet-lean/Bitmagnet/Queue/BatchPlan.lean`, `bitmagnet-lean/Bitmagnet/Queue/BatchPlanner.lean`, `bitmagnet-proofs/BatchPlan/Spec.lean`
@@ -596,7 +596,7 @@ A write to a cell of the filter changes no other cell, a cell never goes below z
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-bloom/src/lib.rs`
 - **Programs:** `bitmagnet-processor`, `bitmagnet-dht-crawler-app`
-- **Choke points:** `StableBloomFilter::(new|from_bytes|read_from)\(` only in `bitmagnet-blocking/src/pg.rs`, `bitmagnet-dht/src/dht_info_hash_deduper.rs`
+- **Choke points:** Semguard's rule [`filter-cells`](../../../bitmagnet-rs/.semguard/rules/filter-cells.dl)
 - **Ways around it:** none known
 - **Now:** L5. Proven for every content and every size that the constructor accepts, so also for both filters of production. What was just added is found directly afterwards. **It is not found forever**: the filter forgets on purpose, and an entry can be gone after three more. Recorded filters of Go are compared as well.
 - **Evidence:** `harness bitmagnet_bloom::proofs::*`
@@ -666,7 +666,7 @@ What the manifest names is complete and on disk, whenever the power fails.
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-parquet/src/publish.rs`, `bitmagnet-rs/crates/bitmagnet-common/src/on_disk.rs`
 - **Programs:** `bitmagnet-parquet`
-- **Choke points:** `fs::rename\(` only in `bitmagnet-common/src/on_disk.rs`, `bitmagnet-parquet/src/export.rs`, `bitmagnet-search/src/pathsearch/prefix.rs`; `Synced::sync\(` only in `bitmagnet-parquet/src/publish.rs`; `on_disk::replace_link\(` only in `bitmagnet-parquet/src/publish.rs`; `on_disk::replace\(` only in `bitmagnet-parquet/src/publish.rs`, `bitmagnet-search/src/pathsearch/watermark.rs`
+- **Choke points:** Semguard's rule [`parquet-publish`](../../../bitmagnet-rs/.semguard/rules/parquet-publish.dl); `fs::rename\(` only in `bitmagnet-common/src/on_disk.rs`, `bitmagnet-parquet/src/export.rs`, `bitmagnet-search/src/pathsearch/prefix.rs`
 - **Ways around it:** none known
 - **Now:** L1, L2, L3, L4.
 - **Specification:** `docs/dev/rust-rewrite/spec/parquet_publish.spock`
@@ -701,7 +701,7 @@ Each torrent search gets one answer in time, an error is never an empty page, an
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-service/src/torrents.rs`
 - **Programs:** `bitmagnet-api`, `bitmagnet-graphql`
-- **Choke points:** `\bComposer::new\(` only in `bitmagnet-service/src/service.rs`, `bitmagnet-search-serve/src/bin/search-serve-rss.rs`; `bitmagnet_search_query::search\b|bitmagnet_search_query::\{[^}]*\bsearch\b` only in `bitmagnet-service/src/backends.rs`, `bitmagnet-search-serve/src/pg.rs`
+- **Choke points:** Semguard's rule [`search-answers`](../../../bitmagnet-rs/.semguard/rules/search-answers.dl)
 - **Ways around it:** none known
 - **Now:** L1, L2, L3.
 - **Specification:** `docs/dev/rust-rewrite/spec/search_route.spock`
@@ -719,7 +719,7 @@ The pages of a torrent search neither skip nor repeat a torrent while nothing ch
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-search-query/src/order.rs`
 - **Programs:** `bitmagnet-api`, `bitmagnet-graphql`
-- **Choke points:** `\btotal_order\(` only in `bitmagnet-search-query/src/order.rs`, `bitmagnet-search-query/src/query.rs`, `bitmagnet-search-query/src/search.rs`
+- **Choke points:** Semguard's rule [`search-pages`](../../../bitmagnet-rs/.semguard/rules/search-pages.dl)
 - **Ways around it:** none known
 - **Now:** none.
 - **Evidence:** none that gives a level

@@ -7,6 +7,9 @@
 #   programs         the programs that rest on this guarantee. They have to depend on the owner.
 #   only_in          choke points: a pattern, and all files of bitmagnet-rs/crates that may have it.
 #                    CI fails if another production file has it, or if one of these no longer does.
+#   rules            choke points that Semguard checks, by the names of its rules in bitmagnet-rs/.semguard/rules.
+#                    Prefer one to a pattern: it also finds a place under another name. A pattern has to stay
+#                    for SQL, for methods, and for what an outside crate can hand out by `use outside::*`.
 #   by_construction  what makes a violation impossible to write (level 4)
 #   bypasses         known ways around the owner
 
@@ -135,9 +138,7 @@ accept = "The harnesses run in CI, each kind of message is shown to be reachable
 priority = "P0"
 target = 5
 needs = ["[#38](https://github.com/dashed/bitmagnet/issues/38)"]
-[guarantee.only_in]
-'KrpcMessage::decode_inbound\(' = ["bitmagnet-dht/src/receive.rs"]
-'KrpcMessage::decode\(' = []
+rules = ["dht-decoder"]
 
 [[guarantee]]
 id = "compact-values"
@@ -176,9 +177,7 @@ accept = "The harness runs in CI, and a wait of nothing and a loop that never gi
 priority = "P1"
 target = 5
 needs = ["dht-decoder"]
-[guarantee.only_in]
-'send_dht_reply\(' = ["bitmagnet-dht/src/dht_concurrent_supervisor.rs"]
-'DhtConcurrentSupervisor::new\(' = ["bitmagnet-dht/src/dht_runtime.rs"]
+rules = ["dht-loop"]
 
 [[guarantee]]
 id = "dht-routing-tree"
@@ -199,8 +198,7 @@ accept = "Official Lean accepts the proofs in CI, the translation is made again 
 priority = "P0"
 target = 5
 needs = ["[#38](https://github.com/dashed/bitmagnet/issues/38)", "[#101](https://github.com/dashed/bitmagnet/issues/101)"]
-[guarantee.only_in]
-'RoutingTree::new\(' = ["bitmagnet-dht/src/routing_tree.rs", "bitmagnet-dht/src/ktable_core.rs", "bitmagnet-dht/src/node_table.rs"]
+rules = ["dht-routing-tree"]
 
 [[guarantee]]
 id = "dht-table"
@@ -216,8 +214,7 @@ accept = "The driver runs in CI, a table that refuses everything is refused, and
 priority = "P1"
 target = 5
 needs = ["dht-routing-tree"]
-[guarantee.only_in]
-'KTableCore::new\(' = ["bitmagnet-dht/src/ktable.rs"]
+rules = ["dht-table"]
 
 [[guarantee]]
 id = "dht-transactions"
@@ -238,8 +235,7 @@ accept = "An answer from another address, a second answer and an answer after th
 priority = "P1"
 target = 5
 needs = ["[#38](https://github.com/dashed/bitmagnet/issues/38)"]
-[guarantee.only_in]
-'TransactionRegistry::(new|default)\(' = ["bitmagnet-dht/src/dht_runtime.rs"]
+rules = ["dht-transactions"]
 
 # ---- Crawler ----
 
@@ -262,8 +258,8 @@ accept = "Each stage uses the module, no stage has a queue or a set of tasks of 
 priority = "P0"
 target = 5
 needs = ["stage-books", "[#38](https://github.com/dashed/bitmagnet/issues/38)"]
+rules = ["crawler-stages", "stage-books"]
 [guarantee.only_in]
-'\bOption<Entry>' = ["bitmagnet-dht-crawler/src/stage/books.rs", "bitmagnet-stage-ledger/src/lib.rs"]
 # No stage has tasks of its own. These are the module, what runs whole programs, and the DHT's own workers.
 'JoinSet::new\(' = ["bitmagnet-dht-crawler/src/stage.rs", "bitmagnet-dht-crawler/src/pipeline_supervisor.rs", "bitmagnet-dht-crawler/src/observe_only_supervisor.rs", "bitmagnet-program/src/http.rs", "bitmagnet-dht/src/dht_concurrent_supervisor.rs", "bitmagnet-dht/src/dht_crawler_maintenance_supervisor.rs", "bitmagnet-dht/src/dht_discovered_node_find_worker.rs", "bitmagnet-dht/src/dht_discovered_node_ping_worker.rs", "bitmagnet-dht/src/dht_sample_infohashes_worker.rs"]
 
@@ -287,9 +283,7 @@ accept = "Official Lean accepts the proofs in CI, the translation is made again 
 priority = "P0"
 target = 5
 needs = ["[#38](https://github.com/dashed/bitmagnet/issues/38)"]
-[guarantee.only_in]
-'\bLedger::new\(' = ["bitmagnet-dht-crawler/src/stage/books.rs"]
-'\bEntry \{' = ["bitmagnet-stage-ledger/src/lib.rs"]
+rules = ["stage-books"]
 
 [[guarantee]]
 id = "crawler-stop"
@@ -352,6 +346,7 @@ technique = "Types for the ways around it. Kani for the arithmetic, which has no
 accept = "A proof covers every limit."
 priority = "P1"
 target = 4
+rules = ["program-end"]
 [guarantee.only_in]
 'SignalKind::terminate|signal::ctrl_c\(' = ["bitmagnet-common/src/signals.rs"]
 'hyper(_util)?::server|serve_connection\(' = ["bitmagnet-program/src/http.rs"]
@@ -375,10 +370,10 @@ accept = "`INSERT INTO queue_jobs` is left in one file of the workspace, and the
 priority = "P0"
 target = 3
 needs = ["queue-covers-change", "[#39](https://github.com/dashed/bitmagnet/issues/39)"]
+rules = ["crawler-save"]
 [guarantee.only_in]
 'INSERT INTO (public\.)?torrents\b' = ["bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs"]
 # One place decides which answers are unknown, and one what a stage does then. A scrape needs a `Saved`.
-'\bOutcomeUnknown\b|::outcome_unknown\(' = ["bitmagnet-dht-crawler/src/batch_write.rs", "bitmagnet-dht-crawler/src/pg_save.rs"]
 '\bSaved\(\(\)\)' = ["bitmagnet-dht-crawler/src/batch_write.rs"]
 
 [[guarantee]]
@@ -395,8 +390,7 @@ accept = "Code that has parsed metadata has proof of the comparison in its type,
 priority = "P1"
 target = 5
 needs = ["dht-decoder"]
-[guarantee.only_in]
-'\bparse_info_bytes\(' = ["bitmagnet-dht-crawler/src/peer_wire_meta_info_requester.rs", "bitmagnet-metainfo/src/lib.rs"]
+rules = ["crawler-metadata"]
 
 [[guarantee]]
 id = "identities"
@@ -513,10 +507,10 @@ accept = "It holds now: a worker with a loop of its own does not compile, as it 
 priority = "P1"
 target = 4
 needs = ["[#53](https://github.com/dashed/bitmagnet/issues/53)"]
+rules = ["worker-loop"]
 [guarantee.only_in]
-'Claimed::next\(' = ["bitmagnet-queue/src/worker.rs"]
-# One poll without the loop. Only tests call it.
-'(poll|run)_once\(' = ["bitmagnet-processor/src/worker.rs"]
+# One poll without the loop. Only tests call it, and as a method, which Semguard doesn't see.
+'\brun_once\(' = ["bitmagnet-processor/src/worker.rs"]
 
 [[guarantee]]
 id = "batch-plan"
@@ -537,9 +531,7 @@ accept = "Official Lean accepts the proofs in CI, the translation is made again 
 priority = "P1"
 target = 5
 needs = ["dht-routing-tree"]
-[guarantee.only_in]
-'BatchPlanner::new\(' = ["bitmagnet-queue/src/batch_handler.rs"]
-'Chunk::new\(' = ["bitmagnet-queue/src/batch.rs"]
+rules = ["batch-plan"]
 
 [[guarantee]]
 id = "batch-jobs"
@@ -757,8 +749,7 @@ technique = "Kani, for every value of a byte, an index and a start."
 accept = "The harnesses run in CI, and a wrong mask, a wrong shift and a decrement below zero are each refused."
 priority = "P0"
 target = 5
-[guarantee.only_in]
-'StableBloomFilter::(new|from_bytes|read_from)\(' = ["bitmagnet-blocking/src/pg.rs", "bitmagnet-dht/src/dht_info_hash_deduper.rs"]
+rules = ["filter-cells"]
 
 [[guarantee]]
 id = "parsers"
@@ -834,11 +825,9 @@ accept = "It holds now: a file that was not synced can't be named, because that 
 priority = "P1"
 target = 4
 needs = ["[#82](https://github.com/dashed/bitmagnet/issues/82)", "[#91](https://github.com/dashed/bitmagnet/pull/91)"]
+rules = ["parquet-publish"]
 [guarantee.only_in]
 'fs::rename\(' = ["bitmagnet-common/src/on_disk.rs", "bitmagnet-parquet/src/export.rs", "bitmagnet-search/src/pathsearch/prefix.rs"]
-'Synced::sync\(' = ["bitmagnet-parquet/src/publish.rs"]
-'on_disk::replace_link\(' = ["bitmagnet-parquet/src/publish.rs"]
-'on_disk::replace\(' = ["bitmagnet-parquet/src/publish.rs", "bitmagnet-search/src/pathsearch/watermark.rs"]
 
 [[guarantee]]
 id = "parquet-layers"
@@ -871,9 +860,7 @@ technique = "Kani on that function, for every answer of the index and every erro
 accept = "The routers that the model refuses are refused by the proof as well."
 priority = "P2"
 target = 5
-[guarantee.only_in]
-'\bComposer::new\(' = ["bitmagnet-service/src/service.rs", "bitmagnet-search-serve/src/bin/search-serve-rss.rs"]
-'bitmagnet_search_query::search\b|bitmagnet_search_query::\{[^}]*\bsearch\b' = ["bitmagnet-service/src/backends.rs", "bitmagnet-search-serve/src/pg.rs"]
+rules = ["search-answers"]
 
 [[guarantee]]
 id = "search-pages"
@@ -887,8 +874,7 @@ technique = "Spock updates the real index while a client reads page by page."
 accept = "An order that depends on the place in the index is refused."
 priority = "P2"
 target = 3
-[guarantee.only_in]
-'\btotal_order\(' = ["bitmagnet-search-query/src/order.rs", "bitmagnet-search-query/src/query.rs", "bitmagnet-search-query/src/search.rs"]
+rules = ["search-pages"]
 
 [[guarantee]]
 id = "torznab-pages"

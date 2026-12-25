@@ -2,8 +2,9 @@
 """Checks assurance.toml, which says how well each guarantee of the Rust port is established.
 
   assurance.py check     Fails if a guarantee claims a level without the evidence for it, if there is
-                         a way around an owner that the file does not name, or if ../assurance.md is
-                         out of date.
+                         a way around an owner that the file does not name, if a guarantee names a
+                         rule of Semguard that does not exist, if none names one that does, or if
+                         ../assurance.md is out of date.
   assurance.py write     Writes ../assurance.md.
   assurance.py controls  Plants one wrong thing of each kind, and fails if one of them gets through.
 
@@ -25,6 +26,7 @@ from campaigns import split
 SPEC = Path(__file__).resolve().parent
 ROOT = SPEC.parents[3]
 CRATES = ROOT / "bitmagnet-rs" / "crates"
+RULES = ROOT / "bitmagnet-rs" / ".semguard" / "rules"
 PAGE = SPEC.parent / "assurance.md"
 
 LEVELS = {
@@ -177,11 +179,20 @@ def only_in(name, pattern, wanted, sources):
         yield f"{name}: {file} has no `{pattern}` any more, so take it off the list"
 
 
-def problems(guarantees, abstractions, lines, sources, spare):
+def semguard():
+    """Semguard's rules about guarded places. .semguard/check.py plants a way around each of these places."""
+    return {rule.stem for rule in RULES.glob("*.dl") if "\ndoor(" in rule.read_text()}
+
+
+def problems(guarantees, abstractions, lines, sources, spare, rules):
     for file in sorted(unused(sources) ^ set(spare)):
         yield f"{file}: " + ("is on the list of unused modules, but it is used or gone"
                              if file in spare else "no program uses this. Wire it up, delete it, or "
                              "say under [unused] why it is there")
+    named = {rule for guarantee in guarantees for rule in guarantee.get("rules", [])}
+    for rule in sorted(named ^ rules):
+        yield f"Semguard's rule {rule}: " + ("is named by no guarantee" if rule in rules else
+                                             "is named by a guarantee, and does not exist")
     names = [guarantee.get("id") for guarantee in guarantees]
     for abstraction in abstractions:
         name = abstraction["name"]
@@ -222,9 +233,9 @@ def problems(guarantees, abstractions, lines, sources, spare):
         for level in now:
             if level == 1 and not guarantee.get("spec"):
                 yield f"{name}: level 1 needs a `spec`"
-            if level == 4 and not (guarantee.get("by_construction") and guarantee.get("only_in")
-                                   and not guarantee.get("bypasses")):
-                yield f"{name}: level 4 needs `by_construction` and `only_in`, and no `bypasses`"
+            if level == 4 and not (guarantee.get("by_construction") and not guarantee.get("bypasses")
+                                   and (guarantee.get("rules") or guarantee.get("only_in"))):
+                yield f"{name}: level 4 needs `by_construction`, `rules` or `only_in`, and no `bypasses`"
             if level in KINDS and not good & set(KINDS[level]):
                 yield f"{name}: level {level} needs a line of campaigns.txt that holds, one of " \
                       + ", ".join(KINDS[level])
@@ -277,8 +288,10 @@ def page(guarantees, abstractions, spare):
             ("Owner", ", ".join(f"`{path}`" for path in guarantee["owner"])),
             ("Programs", ", ".join(f"`{program}`" for program in guarantee["programs"])),
             ("Choke points", "; ".join(
-                f"`{pattern}` only in " + (", ".join(f"`{file}`" for file in files) or "tests")
-                for pattern, files in guarantee.get("only_in", {}).items())),
+                [f"Semguard's rule [`{rule}`](../../../bitmagnet-rs/.semguard/rules/{rule}.dl)"
+                 for rule in guarantee.get("rules", [])] +
+                [f"`{pattern}` only in " + (", ".join(f"`{file}`" for file in files) or "tests")
+                 for pattern, files in guarantee.get("only_in", {}).items()])),
             ("Ways around it", guarantee.get("bypasses", "none known")),
             ("Now", short(guarantee.get("levels", [])) + ". " + guarantee.get("state", "")),
             ("Specification", ", ".join(f"`{path}`" for path in guarantee.get("spec", []))),
@@ -337,20 +350,24 @@ def controls(file, lines, sources):
         "no program uses this": lambda at: at["unused"].popitem(),
         "receive.rs: is on the list of unused": lambda at: at["unused"].update(
             {"bitmagnet-dht/src/receive.rs": ""}),
+        "rule stage-books: is named by no guarantee": lambda at: [
+            one.pop("rules", None) for one in at["guarantee"] if "stage-books" in one.get("rules", [])],
+        "rule nothing: is named by a guarantee, and does not exist": lambda at: first(at).update(
+            rules=["dht-decoder", "nothing"]),
         "new.rs goes around the owner": lambda at: at["sources"].update(
-            {"bitmagnet-dht/src/new.rs": "let message = KrpcMessage::decode_inbound(bytes);"}),
+            {"bitmagnet-queue/src/new.rs": 'query("DELETE FROM torrent_contents");'}),
         "after.rs goes around the owner": lambda at: at["sources"].update(
-            {"bitmagnet-dht/src/after.rs": without_tests(
+            {"bitmagnet-queue/src/after.rs": without_tests(
                 "#[cfg(test)]\nmod tests {\n    fn test() {}\n}\n\n"
-                "fn after() {\n    KrpcMessage::decode_inbound(bytes);\n}\n")}),
-        "receive.rs has no": lambda at: at["sources"].update({"bitmagnet-dht/src/receive.rs":
-            sources["bitmagnet-dht/src/receive.rs"].replace("decode_inbound", "decode")}),
+                "fn after() {\n    query(\"DELETE FROM torrent_contents\");\n}\n")}),
+        "persist.rs has no": lambda at: at["sources"].update({"bitmagnet-processor/src/persist.rs":
+            sources["bitmagnet-processor/src/persist.rs"].replace("torrent_contents", "nothing")}),
     }
     for reason, plant in faults.items():
         planted = {**deepcopy(file), "sources": dict(sources)}
         plant(planted)
         found = list(problems(planted["guarantee"], planted["abstraction"], lines, planted["sources"],
-                              planted["unused"]))
+                              planted["unused"], semguard()))
         if not any(reason in one for one in found):
             yield f"PLANTED AND NOT FOUND: {reason}. It said {found or 'nothing'}"
 
@@ -366,7 +383,7 @@ def main():
         missed = list(controls(file, lines, sources))
         print(*(missed or ["Each planted fault was found, for its own reason."]), sep="\n")
         return 1 if missed else 0
-    wrong = list(problems(guarantees, abstractions, lines, sources, spare))
+    wrong = list(problems(guarantees, abstractions, lines, sources, spare, semguard()))
     if not wrong:
         text = "\n".join(page(guarantees, abstractions, spare))
         if command == "write":

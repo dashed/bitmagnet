@@ -50,11 +50,13 @@ with `campaigns.txt`. It fails if
 
 - a level has no check that establishes it, or no control that such a check refuses
 - another file does what only the owner may do, for example `INSERT INTO queue_jobs`
+- a guarantee names a rule of [Semguard](../../../../bitmagnet-rs/.semguard/README.md) that doesn't exist, or no guarantee names one that does
 - a module is used by no program and isn't on the list of those
 
 **To move a guarantee up, or to close a way around its owner, change its block in `assurance.toml` and
-run `assurance.py write`.** These are searches in the text of the code: they find a new way around that
-looks like the old ones, not every one that can be written.
+run `assurance.py write`.** Guard the place with a rule of Semguard if you can: that resolves names, so it
+also finds a way around under another name. The patterns under `only_in` are searches in the text of the
+code: they find a new way around that looks like the old ones, not every one that can be written.
 
 ```sh
 docs/dev/rust-rewrite/spec/assurance.py check
