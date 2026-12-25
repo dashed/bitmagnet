@@ -1366,6 +1366,10 @@ work at that moment. The metrics `bitmagnet_dht_crawler_free_places`, `…_worki
 somewhere after it, and that is a stage whose places all work or are held back. So go on from stage to
 stage until you find it. If they work, it needs more places, or shorter work.
 
+A stage whose places are all taken is not yet the brake. It can be just large enough for what arrives, and
+then more places stay empty. It is the brake only if more and more waits in the queue in front of it. No
+metric shows the queues yet.
+
 This does not hold while a stage waits for the maintenance, since the brake can be there. That lasts a
 second at most, because the nodes are dropped then.
 
