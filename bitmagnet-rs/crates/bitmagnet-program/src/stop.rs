@@ -198,6 +198,7 @@ impl Stop {
         let mut asked = self.asked.subscribe();
         loop {
             let up = self.time_to_finish_ends(&asked.borrow_and_update());
+            #[expect(clippy::disallowed_methods, reason = "a time limit")]
             let wait = async {
                 match up {
                     Some(up) => tokio::time::sleep_until(up + more).await,

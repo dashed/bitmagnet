@@ -437,10 +437,15 @@ impl<Q: QueueWork> Worker<'_, Q> {
             );
         self.queue.seen(Event::Pauses { until });
         loop {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the interval of the polls, also after a failure"
+            )]
+            let next_poll = tokio::time::sleep_until(until);
             tokio::select! {
                 biased;
                 () = stop.given() => return,
-                () = tokio::time::sleep_until(until) => return,
+                () = next_poll => return,
                 () = sleep_until_some(self.flush_at) => self.flush_if_due().await,
                 () = sleep_until_some(self.sweeper.as_ref().map(Sweeper::due)) => {
                     self.clean_up_if_due(stop).await;
@@ -506,6 +511,10 @@ fn jittered(interval: Duration, jitter: Duration, rng: &mut fastrand::Rng) -> Du
 }
 
 /// Sleeps until `at`, or for ever without one.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the next flush or clean-up, when it is due"
+)]
 async fn sleep_until_some(at: Option<Instant>) {
     match at {
         Some(at) => tokio::time::sleep_until(at).await,

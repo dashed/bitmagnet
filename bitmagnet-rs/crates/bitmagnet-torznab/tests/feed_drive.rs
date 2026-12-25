@@ -9,6 +9,8 @@
 //! Every reply is read back: the torrents from PostgreSQL, the pages from the XML, and the queries
 //! of the server from `pg_stat_activity`. The driver counts only the changes that it made.
 
+#![expect(clippy::disallowed_methods, reason = "a test waits as it likes")]
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead as _, Write as _};
 use std::process::{Child, Command, Stdio};

@@ -148,6 +148,8 @@ jobs:
           save-if: ${{ github.event_name == 'push' }}
       # `--locked` also says whether the lock file fits to all manifests.
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      # Libraries and programs say why they wait, see clippy.toml.
+      - run: cargo clippy --locked --workspace --lib --bins -- -D warnings -D clippy::disallowed_methods
 
   test:
     name: test

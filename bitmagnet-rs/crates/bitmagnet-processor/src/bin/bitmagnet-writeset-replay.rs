@@ -418,6 +418,7 @@ impl Throttle {
             slot.saturating_duration_since(now)
         };
         if !sleep_for.is_zero() {
+            #[expect(clippy::disallowed_methods, reason = "a rate limit")]
             tokio::time::sleep(sleep_for).await;
         }
     }

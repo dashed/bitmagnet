@@ -94,10 +94,12 @@ where
     });
 
     let mut at_the_end = Start::default();
+    #[expect(clippy::disallowed_methods, reason = "a time limit")]
+    let start_took_too_long = tokio::time::sleep(stop.times().start);
     let started = tokio::select! {
         biased;
         () = stop.asked() => None,
-        () = tokio::time::sleep(stop.times().start) => {
+        () = start_took_too_long => {
             stop.begin_for(Reason::StartTookTooLong);
             None
         }
@@ -178,6 +180,7 @@ async fn run_work(
         work.abort();
     }
     // It has answered until now, so that whoever asks for the program's health sees the stop.
+    #[expect(clippy::disallowed_methods, reason = "a time limit")]
     let _ = tell_http.send(match clients {
         Clients::AfterTheWork => Box::pin(tokio::time::sleep(stop.times().http)),
         Clients::AreTheWork => Box::pin(stop.time_is_up()),
