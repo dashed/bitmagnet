@@ -76,6 +76,12 @@ REAL_TIME = {
 }
 REAL_TIME_AT_ONCE = 3
 
+# How a driver spends its time, which its line says before the end: it keeps a processor busy, or it mostly
+# waits until time has passed, as for a program that polls once a second. This many of those that wait run
+# beside the others.
+WORKS, WAITS = "works", "waits"
+WAITING_AT_ONCE = 2
+
 
 class NoVerdict(Exception):
     """A tool, or something that it needs, is missing or broken."""
@@ -425,6 +431,7 @@ def compile_first(scripts):
 
 
 def drivers():
+    time_of = time_of_drivers()
     yield from version(SPOCK)
     tests = json.loads(run(SPOCK, "test", "--list", "--json", str(SPEC)))
     started = {Path(test["entry"]).name for test in tests}
@@ -438,9 +445,12 @@ def drivers():
 
     # Each driver has a database of its own, so they can run at once.
     reports = [None] * len(tests)
-    in_real_time, others = deque(), deque()
-    for test in enumerate(tests):
-        (in_real_time if Path(test[1]["entry"]).name in REAL_TIME else others).append(test)
+    in_real_time, others, waiting = deque(), deque(), deque()
+    for number, test in enumerate(tests):
+        # One without a line counts as work, and the job fails in the end.
+        waits = time_of.get(f"driver {Path(test['spec']).stem}::{test['name']}") == WAITS
+        is_in_real_time = Path(test["entry"]).name in REAL_TIME
+        (waiting if waits else in_real_time if is_in_real_time else others).append((number, test))
 
     def drive(*queues):
         for queue in queues:
@@ -456,9 +466,11 @@ def drivers():
                     broken.append(str(error))
 
     at_once = len(os.sched_getaffinity(0))
-    takes = [(in_real_time, others)] * REAL_TIME_AT_ONCE + [(others,)] * at_once
-    with ThreadPoolExecutor(at_once) as pool:
-        for thread in [pool.submit(drive, *queues) for queues in takes[:at_once]]:
+    # Whoever has no more work helps with those that wait.
+    takes = [(in_real_time, others, waiting)] * REAL_TIME_AT_ONCE + [(others, waiting)] * at_once
+    takes = takes[:at_once] + [(waiting,)] * WAITING_AT_ONCE
+    with ThreadPoolExecutor(len(takes)) as pool:
+        for thread in [pool.submit(drive, *queues) for queues in takes]:
             thread.result()
     for report in reports:
         try:
@@ -556,6 +568,15 @@ def harnesses():
 # The list, and the comparison.
 
 
+def split(line):
+    """The campaign, how it must end, and for a driver how it spends its time, if the line says so."""
+    kind, name, ended = line.split(None, 2)
+    first, _, rest = ended.partition(" ")
+    if kind == "driver" and first in (WORKS, WAITS):
+        return f"{kind} {name}", rest.strip(), first
+    return f"{kind} {name}", ended, None
+
+
 def sections(text):
     """{job: {campaign: how it must end}}"""
     jobs, current = {}, None
@@ -564,11 +585,23 @@ def sections(text):
         if line.startswith("["):
             current = jobs.setdefault(line.strip("[]"), {})
         elif line:
-            kind, name, ended = line.split(None, 2)
-            if current is None or f"{kind} {name}" in current:
+            campaign, ended, _ = split(line)
+            if current is None or campaign in current:
                 raise NoVerdict(f"{LIST.name}: a line outside a job, or a second one: {line}")
-            current[f"{kind} {name}"] = ended
+            current[campaign] = ended
     return jobs
+
+
+def time_of_drivers():
+    """{driver: WORKS or WAITS}. Each line has to say it, so that whoever adds one thinks of it."""
+    lines = [line.partition("#")[0].strip() for line in LIST.read_text().splitlines()]
+    drivers = [split(line) for line in lines if line.startswith("driver ")]
+    if silent := [f"{driver}  {WORKS}  {ended}" for driver, ended, time in drivers if not time]:
+        raise NoVerdict("\n".join((
+            f"{LIST.name} has to say of each driver whether it {WORKS} or {WAITS}. Write these lines "
+            f"like this, but with `{WAITS}` for one that uses less than half a processor, because it "
+            "waits until time has passed:", *silent)))
+    return {driver: time for driver, _, time in drivers}
 
 
 def this_job():
@@ -597,7 +630,8 @@ def compare(job, wanted, results, broken=()):
         elif campaign not in wanted and UNLIKE_SPEC in ended:
             missing.append(f"NO LINE     {campaign}: `{ended}`")
         elif campaign not in wanted:
-            unlisted.append(f"{campaign}  {ended}")
+            time = f"{WORKS}  " if campaign.startswith("driver ") else ""
+            unlisted.append(f"{campaign}  {time}{ended}")
         elif ended != wanted[campaign]:
             other.append(f"WRONG END   {campaign}: `{ended}`, not `{wanted[campaign]}`")
         else:
@@ -614,7 +648,9 @@ def compare(job, wanted, results, broken=()):
             print(f"{group}: {len(lines)}", *lines, sep="\n")
     if unlisted:
         missing.append("NO LINE     If it ended as it should, add each of these to "
-                       f"docs/dev/rust-rewrite/spec/{LIST.name}, under [{job}]:")
+                       f"docs/dev/rust-rewrite/spec/{LIST.name}, under [{job}]"
+                       + (f", with `{WAITS}` instead if it uses less than half a processor:"
+                          if any(line.startswith("driver ") for line in unlisted) else ":"))
         missing += unlisted
     wrong = [*other, *missing]
     print(*(wrong or [f"All {len(ran)} ran, and ended as {LIST.name} says."]), sep="\n")
@@ -664,6 +700,12 @@ def start(directory):
     if missing := absent(os.environ.get("GITHUB_JOB")):
         print(*missing, sep="\n", file=sys.stderr)
         sys.exit(2)
+    if expected("driver", job=os.environ.get("GITHUB_JOB")):
+        try:  # Now, and not when all is built.
+            time_of_drivers()
+        except NoVerdict as error:
+            print(error, file=sys.stderr)
+            sys.exit(2)
     directory = Path(directory).resolve()
     if directory.exists():
         sys.exit(f"{directory} exists: it may hold the results of another run")
