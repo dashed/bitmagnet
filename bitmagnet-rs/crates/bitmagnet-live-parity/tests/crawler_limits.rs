@@ -55,7 +55,7 @@ fn paused() -> Runtime {
         .expect("a runtime")
 }
 
-fn config(name: &str, tests: usize) -> Config {
+fn config(name: &str, tests: u64) -> Config {
     Config::default()
         .name(name)
         .seed(20_261_225)
