@@ -182,6 +182,17 @@ async fn run_work(
         let says = SaysThatItEnded::new(stop, Reason::HttpEnded);
         Task::spawn(serve(connections, clients, router, told, says))
     });
+    let parts = work.parts.into_iter().map(|(what, part)| {
+        let asked = stop.asked();
+        Task::spawn_part(stop, Reason::PartEnded(what), async move {
+            tokio::select! {
+                biased;
+                () = asked => {}
+                () = part => {}
+            }
+        })
+    });
+    let mut parts: Vec<_> = parts.collect();
     let mut work = (work.begin)(stop.clone());
 
     let in_time = work.ends_before(stop.time_to_drop()).await;
@@ -198,14 +209,20 @@ async fn run_work(
     });
     let (work, http) = tokio::join!(
         async {
-            match in_time {
+            let work = match in_time {
                 Some(Ok(())) => WorkEnd::Ended(Ok(())),
                 Some(Err(_)) => WorkEnd::Panicked,
                 None => match work.ends_before(stop.end()).await {
                     Some(_) => WorkEnd::Dropped,
                     None => WorkEnd::StillThere,
                 },
+            };
+            for part in &mut parts {
+                if part.ends_before(stop.end()).await.is_none() {
+                    return WorkEnd::StillThere;
+                }
             }
+            work
         },
         async {
             match &mut http {
@@ -218,7 +235,7 @@ async fn run_work(
         },
     );
     let work = match (clients, http) {
-        (Clients::AreTheWork { .. }, HttpEnd::Cut) => WorkEnd::Dropped,
+        (Clients::AreTheWork { .. }, HttpEnd::Cut) if !work.may_still_run() => WorkEnd::Dropped,
         _ => work,
     };
     (work, http, judge)

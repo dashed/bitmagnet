@@ -1,7 +1,8 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { createContext, useContext, useSyncExternalStore } from "react";
 
-import type { Client } from "./client";
+import type { Client, Outcome } from "./client";
+import type { ApiError, EndOfPage } from "./failure";
 import { questionOptions } from "./questions";
 import type { Change, Changes, Question, Questions } from "./types";
 
@@ -65,39 +66,55 @@ const CHANGES: Record<Change, readonly Question[]> = {
   reprocessTorrents: ["searchTorrents", "torrent"],
 };
 
-type ChangeOptions<C extends Change> = {
-  onError?: (error: Error) => void;
-  onSuccess?: (request: Changes[C]) => void;
+/** A page has to say something in each of the three cases. */
+type Ends<C extends Change> = {
+  onDone: (request: Changes[C]) => void;
+  /** The server says no. */
+  onError: (error: ApiError) => void;
+  /** No answer came. The server may have done it, or may still do it. */
+  onUnknown: () => void;
 };
 
-/** Changes something on the server. It is never sent twice, and the pages ask again afterwards. */
-export function useChange<C extends Change>(
-  change: C,
-  { onError, onSuccess }: ChangeOptions<C> = {},
-) {
+/**
+ * Changes something on the server. It is never sent twice. However it ends, the pages ask again: also
+ * after a no, as Go can have done a part of it.
+ */
+export function useChange<C extends Change>(change: C, { onDone, onError, onUnknown }: Ends<C>) {
   const client = useClient();
   const queryClient = useQueryClient();
-  const { error, isPending, mutate, reset } = useMutation({
-    mutationFn: (request: Changes[C]) => client.change(change, request),
-    onError,
-    onSuccess: (_, request) => {
-      for (const question of CHANGES[change]) {
-        // A request from before the change could still bring what was there before. If it is the first
-        // for its question, `invalidateQueries` alone would wait for just that answer.
-        void queryClient.cancelQueries({ queryKey: [question] });
-        void queryClient.invalidateQueries({ queryKey: [question] });
-      }
 
-      onSuccess?.(request);
+  function askAgain() {
+    for (const question of CHANGES[change]) {
+      // A request from before the change could still bring what was there before. If it is the first
+      // for its question, `invalidateQueries` alone would wait for just that answer.
+      void queryClient.cancelQueries({ queryKey: [question] });
+      void queryClient.invalidateQueries({ queryKey: [question] });
+    }
+  }
+
+  const { error, isPending, mutate, reset } = useMutation<Outcome, ApiError, Changes[C]>({
+    mutationFn: (request) => client.change(change, request),
+    onError: (no) => {
+      askAgain();
+      onError(no);
+    },
+    onSuccess: (outcome, request) => {
+      askAgain();
+
+      if (outcome === "done") {
+        onDone(request);
+      } else {
+        onUnknown();
+      }
     },
   });
 
   return { error, isPending, reset, send: mutate };
 }
 
-/** Whether another server answers than the one that this page came from. Then only a new page helps. */
-export function useIsOutdated(): boolean {
+/** Why only a new page can go on, or `null` as long as this one can. */
+export function useEndOfPage(): EndOfPage | null {
   const client = useClient();
 
-  return useSyncExternalStore(client.subscribe, client.isOutdated);
+  return useSyncExternalStore(client.subscribe, client.endOfPage);
 }

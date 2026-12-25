@@ -19,9 +19,11 @@ all_shown(type). all_shown(const). all_shown(static).
 with_parts(enum). with_parts(trait).
 shows(N, T) :- writes(N, T), symbol(T, _, Name), written(N, Type), contains(Type, Name).
 shows(N, T) :- writes(N, T), symbol(T, trait, _).
+% The bounds and defaults of its type parameters: header(File, Item, Name) is each name before its body, by the text.
+shows(N, T) :- writes(N, T), symbol(T, _, Name), symbol(N, _, Item), defined_at(N, File, _), header(File, Item, Name).
 shows(N, T) :- writes(N, T), symbol(N, Kind, _), all_shown(Kind).
 shows(N, T) :- symbol(N, Kind, _), with_parts(Kind), parent(P, N), shows(P, T).
-shows(N, T) :- rust:inherent_impl(I, N), writes(I, T), symbol(T, trait, _).
+shows(N, T) :- rust:inherent_impl(I, N), writes(I, T).
 shows(N, T) :- rust:trait_impl(I, N, _), writes(I, T).
 shows(N, T) :- rust:trait_impl(I, N, _), parent(P, I), !symbol(P, function, _), writes(P, T).
 shows(N, T) :- rust:trait_impl(I, N, _), parent(P, I), shows(P, T).
@@ -46,7 +48,8 @@ needed(N, Who) :- public(N), in_crate(N, C), ref(From, T, Kind, _, _), Kind != m
 who(From, "test") :- ref(From, _, _, _, _), only_for_tests(From).
 who(From, "program") :- ref(From, _, _, _, _), !only_for_tests(From).
 % By the text: called(File, Method) is any `.method(`, since nobody knows on what, and said(File, Before, Name) is any
-% `Before::Name`. Semguard doesn't see some calls in macros, nor paths in attributes and in a `macro_rules!`.
+% `Before::Name`. Semguard doesn't see some calls in macros, nor paths in attributes and in a `macro_rules!`, nor the
+% examples in comments. `cargo test` compiles those, outside of their crate. example(File) says which "files" they are.
 needed(N, Who) :- public(N), in_crate(N, C), method(N, _), symbol(N, _, Name), called(File, Name),
                   !library_file(File, C), whose(File, Who).
 needed(N, Who) :- public(N), in_crate(N, C), method(N, T), symbol(N, _, Name), symbol(T, _, Type),
@@ -54,6 +57,7 @@ needed(N, Who) :- public(N), in_crate(N, C), method(N, T), symbol(N, _, Name), s
 needed(N, Who) :- public(N), in_crate(N, C), !method(N, _), symbol(N, _, Name), said(File, C, Name),
                   !library_file(File, C), whose(File, Who).
 whose(File, "test") :- test_file(File).
+whose(File, "test") :- example(File).
 whose(File, "program") :- defined_at(_, File, _), !test_file(File).
 needed(T, Who) :- needed(N, Who), shows(N, T), public(T).
 % The versions of a name for different platforms or features: a use is resolved to only one of them.

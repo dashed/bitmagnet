@@ -1,0 +1,97 @@
+//! The real program with a real PostgreSQL.
+
+#[path = "../../bitmagnet-program/tests/support/mod.rs"]
+mod support;
+
+use std::time::{Duration, Instant};
+
+use bitmagnet_db::NEWEST_MIGRATION;
+use sqlx::{Connection as _, Executor as _, PgConnection};
+use support::{a_free_address, ask, get, Running};
+
+fn database() -> String {
+    std::env::var("BITMAGNET_SEARCH_TEST_DATABASE_URL").expect("the address of a migrated database")
+}
+
+/// A server for a database with this version of the schema.
+fn start(version: i64, settings: &[(&str, &str)]) -> Running {
+    Running::start(env!("CARGO_BIN_EXE_bitmagnet-api"), |command| {
+        command
+            .env("BITMAGNET_POSTGRES_DSN", database())
+            .env("BITMAGNET_API_EXPECTED_GOOSE_VERSION", version.to_string())
+            .envs(settings.iter().copied());
+    })
+}
+
+#[test]
+#[ignore = "requires migrated PostgreSQL (set BITMAGNET_SEARCH_TEST_DATABASE_URL)"]
+fn a_server_for_another_schema_does_not_start() {
+    let address = a_free_address().to_string();
+    let api = start(NEWEST_MIGRATION - 1, &[("LISTEN_ADDR", &address)]);
+    let said = api.ends_with(1);
+    let why = format!(
+        "Goose migration head is {NEWEST_MIGRATION}; required version {}",
+        NEWEST_MIGRATION - 1
+    );
+    assert!(said.contains(&why), "{said}");
+}
+
+/// With the default limits, a search of 21 seconds is nearly the longest that there can be. The
+/// metrics count how it ended.
+#[tokio::test]
+#[ignore = "requires migrated PostgreSQL (set BITMAGNET_SEARCH_TEST_DATABASE_URL)"]
+async fn a_stop_waits_for_a_request_that_takes_nearly_its_whole_limit() {
+    let (http, metrics) = (a_free_address(), a_free_address());
+    let mut api = start(
+        NEWEST_MIGRATION,
+        &[
+            ("LISTEN_ADDR", &http.to_string()),
+            ("BITMAGNET_METRICS_ADDR", &metrics.to_string()),
+            ("SEARCH_TIME_LIMIT", "21s"),
+        ],
+    );
+    api.runs_until("it answers", || get(http, "/api/version").is_some());
+
+    // The search waits for this table longer than it may.
+    let mut owner = PgConnection::connect(&database()).await.unwrap();
+    owner
+        .execute("BEGIN; LOCK TABLE torrent_contents IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let client = std::thread::spawn(move || ask(http, "POST /api/torrents/search", "{}"));
+    let waits = "SELECT EXISTS (SELECT FROM pg_locks \
+                 WHERE NOT granted AND relation = 'torrent_contents'::regclass)";
+    let is_asked = async {
+        while !sqlx::query_scalar::<_, bool>(waits)
+            .fetch_one(&mut owner)
+            .await
+            .unwrap()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), is_asked)
+        .await
+        .expect("the search gets to PostgreSQL");
+
+    let stopped = Instant::now();
+    api.terminate();
+    let mut page = String::new();
+    while !client.is_finished() {
+        if let Some((200, now)) = get(metrics, "/metrics") {
+            page = now;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let (status, answer) = client.join().unwrap().unwrap();
+    assert_eq!(status, 504, "{answer}");
+    assert!(answer.contains("timed_out"), "{answer}");
+    let waited = stopped.elapsed();
+    assert!(waited > Duration::from_secs(19), "{waited:?}");
+    assert!(
+        page.contains(r#"_duration_seconds_count{path="/api/version",status="200"}"#),
+        "{page}"
+    );
+    let said = api.ends_with(0);
+    assert!(!said.contains("terminationGracePeriodSeconds"), "{said}");
+}
