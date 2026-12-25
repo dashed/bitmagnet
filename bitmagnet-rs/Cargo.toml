@@ -193,6 +193,11 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 
 [workspace.lints.clippy]
 all = "warn"
+dbg_macro = "warn"
+mem_forget = "warn"
+todo = "warn"
+# Semguard doesn't see what `use tokio::task::*` brings in, and so not whether it goes around one of its rules.
+wildcard_imports = "warn"
 
 # What the proofs use of `cargo kani` beyond its stable part. It reads this from the folder that it is
 # started in, so start it here.

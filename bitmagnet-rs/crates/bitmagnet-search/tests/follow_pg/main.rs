@@ -7,6 +7,9 @@
 //!
 //! `loop_model` also needs `everystate` 0.4.6, or its path in `EVERYSTATE`.
 
+// These files are one test, and share all of its helpers.
+#![allow(clippy::wildcard_imports)]
+
 mod cases;
 #[path = "../support/disk.rs"]
 mod disk;

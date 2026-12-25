@@ -19,3 +19,6 @@ bitmagnet-classifier = { path = "../bitmagnet-classifier" }
 # `Classifier::run` is async since the B′-0 dependency seam; the classifier
 # gates drive it with `block_on` (no I/O under the null resolver).
 futures = { workspace = true }
+
+[lints]
+workspace = true

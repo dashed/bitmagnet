@@ -42,3 +42,6 @@ ephyra = "=0.0.1"
 serde = { workspace = true }
 serde_json = { workspace = true }
 tower = { version = "0.5", features = ["util"] }
+
+[lints]
+workspace = true

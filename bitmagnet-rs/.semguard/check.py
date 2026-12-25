@@ -214,6 +214,9 @@ def main():
     unread = sum(file.startswith("crates/") and file.endswith(".rs") for file in files) - report["files"]["total"]
     if unread > 0:
         wrong.append(f"semguard has read {report['files']['total']} files, {unread} fewer than there are")
+    wrong += [f"{file} doesn't take the lints of the workspace" for file in files
+              if re.fullmatch(r"crates/[^/]+/Cargo\.toml", file)
+              and not re.search(r"(?m)^\[lints\]\nworkspace = true$", (ROOT / file).read_text())]
     missing = {"no-such-rule": {MISSING[0]: {MISSING[1]}}}
     if len(list(problems(missing, {}, {}, report | {"violations": [
             v for v in report["violations"] if v["rule"] in ASKS]}))) != 1:
