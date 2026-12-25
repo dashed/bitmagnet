@@ -1131,7 +1131,11 @@ spock test docs/dev/rust-rewrite/spec/search_route.spock
 - **A commit later than the lag** (30 seconds) is missed until the torrent changes again. A row has
   the time at which its transaction began, so this includes a deletion that takes longer than that.
 - **A deletion that is pruned before a follower reads it** leaves its documents in that index.
-  `bitmagnet-parquet merge-base` prunes, and does not look at the followers' watermarks.
+  `bitmagnet-parquet merge-base --dsn` prunes, and does not look at the followers' watermarks. It
+  keeps the deletions of the last day before the cut of its new base, or of `--prune-margin-secs`.
+  An index whose watermark is later than that loses nothing. For one that is further behind, no
+  error says so: its watermark moves on, and only a new index helps. The drivers and the generated
+  histories above don't prune.
 - **A change to `content` alone,** such as a new title, is not followed.
 - **An index whose rollback fails too** takes no more changes until its server is restarted. Searches
   go on, so the main server still reports that it serves. Its gauge `search_writable` is 0, its
