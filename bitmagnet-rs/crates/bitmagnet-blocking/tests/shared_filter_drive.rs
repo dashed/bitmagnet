@@ -182,9 +182,12 @@ impl SharedFilter {
             // Whoever gets a lock has it as soon as the other lets go. So who doesn't have it here
             // does wait. But PostgreSQL tells a client of an error before it lets go of the locks of
             // that transaction. So who has answered is only done when it has none left.
+            // Autovacuum shortens the table of the large objects now and then, and holds it for a
+            // moment. Whoever waits for a whole table goes on by itself, so that is no step.
             let locks: Vec<(String, Option<String>)> = sqlx::query_as(
                 "SELECT a.application_name, CASE WHEN l.granted THEN NULL \
-                 WHEN l.locktype <> 'advisory' THEN 'ForATorrent' \
+                 WHEN l.locktype IN ('transactionid', 'tuple') THEN 'ForATorrent' \
+                 WHEN l.locktype <> 'advisory' THEN 'ForAMoment' \
                  WHEN l.objsubid = 2 THEN 'ToCommit' ELSE 'ForTheFilter' END \
                  FROM pg_locks l JOIN pg_stat_activity a USING (pid) \
                  WHERE a.datname = current_database()",
@@ -200,7 +203,9 @@ impl SharedFilter {
             for (name, process) in &self.processes {
                 match (process.asked.is_some(), waits.get(name)) {
                     (false, _) if !has_locks.contains(name) => at.insert(*name, "Idle".to_owned()),
-                    (true, Some(wait)) => at.insert(*name, (*wait).clone()),
+                    (true, Some(wait)) if *wait != "ForAMoment" => {
+                        at.insert(*name, (*wait).clone())
+                    }
                     _ => None,
                 };
             }
