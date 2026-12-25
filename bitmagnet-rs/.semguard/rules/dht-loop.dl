@@ -1,0 +1,6 @@
+% Only the supervisor answers queries, and only the runtime starts one.
+%
+% A second way to answer would have no limit on its work, and a second loop would take messages from the first.
+door("bitmagnet_dht::dht_send::send_dht_reply", "crates/bitmagnet-dht/src/dht_concurrent_supervisor.rs").
+door("bitmagnet_dht::dht_concurrent_supervisor::DhtConcurrentSupervisor", "crates/bitmagnet-dht/src/dht_runtime.rs").
+names(From, To, File, Line), door(To, _), !door(To, File), !at_home(To, File)

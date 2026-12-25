@@ -181,12 +181,19 @@ def place(detail):
     return step and step[1], None
 
 
+def is_late(run, runs):
+    """Whether a driver was refused so late that it was luck. The seeds are always the same, but with any
+    change of the model they pick other steps. The first run is never late, however few there are."""
+    return run > 1 and run * 10 > runs
+
+
 def driver(test):
     return f"driver {Path(test['spec']).stem}::{test['name']}"
 
 
-def from_spock_test(text, placed=None):
-    """`placed` is the campaign, if this was the run of a spec `without_end`."""
+def from_spock_test(text, placed=None, seeds=None):
+    """`placed` is the campaign, if this was the run of a spec `without_end`. `seeds` is how many runs the
+    driver may take."""
     for report in json.loads(text):
         ended, runs = report["actual"], report["seeds_run"]
         if ended == "ok":
@@ -204,7 +211,7 @@ def from_spock_test(text, placed=None):
                 ended += f"\n  {report['replay']}\n"
         details = f"{report['actions_covered']} of {report['actions_total']} actions"
         if report["failed_seed"] is not None:
-            details += f", seed {report['failed_seed']}"
+            details += f", run {runs} of {seeds}" if seeds else f", run {runs}"
         if report.get("shrunk_steps"):
             details += f", {report['shrunk_steps']} steps"
         yield placed or driver(report), ended, f"{details}, {report['seconds']:.0f} s"
@@ -471,14 +478,15 @@ def drive_one(test, end):
     """What `from_spock_test` takes. If the end that the test must have names a place, so does this."""
     run_test = ("--test", test["name"], "--json")
     if " at " not in end:
-        return (run(SPOCK, "test", test["spec"], *run_test, verdicts=(1,)),)
+        return run(SPOCK, "test", test["spec"], *run_test, verdicts=(1,)), None, test["seeds"]
     spec = SPEC / test["spec"]
     with tempfile.TemporaryDirectory() as scratch:
         copy = Path(scratch) / spec.name
         copy.write_text(without_end(spec.read_text(), test["name"], end.split()[0]))
         # Spock looks for the script from where the spec is.
         script = f"{test['entry']}={WORKSPACE.parent / test['entry']}"
-        return run(SPOCK, "test", str(copy), *run_test, "--entry-bin", script, verdicts=(1,)), driver(test)
+        report = run(SPOCK, "test", str(copy), *run_test, "--entry-bin", script, verdicts=(1,))
+        return report, driver(test), test["seeds"]
 
 
 def drivers():
@@ -669,7 +677,7 @@ def expected(*kinds, job=None):
 
 def compare(job, wanted, results, broken=()):
     """Prints what ran, and then what is wrong. Returns the exit code."""
-    ran, other, missing = set(), [], [f"NO VERDICT  {why}" for why in broken]
+    ran, late, other, missing = set(), [], [], [f"NO VERDICT  {why}" for why in broken]
     unlisted = []
     table = {"Holds": [], "Refused, as it must be": [], "Known limits": []}
     for campaign, ended, details in results:
@@ -690,12 +698,19 @@ def compare(job, wanted, results, broken=()):
             group = "Known limits" if "known_limit_" in campaign else (
                 "Holds" if good else "Refused, as it must be")
             table[group].append(f"  {campaign}  {ended}" + (f"  ({details})" if details else ""))
+            found = campaign.startswith("driver ") and re.search(r", run (\d+) of (\d+)\b", details)
+            if found and is_late(int(found[1]), int(found[2])):
+                late.append(f"  {campaign}  {found[0][2:]}")
         ran.add(campaign)
     missing += [f"DID NOT RUN {name}, which must end with `{wanted[name]}`"
                 for name in wanted if name not in ran]
     for group, lines in table.items():
         if lines:
             print(f"{group}: {len(lines)}", *lines, sep="\n")
+    if late:
+        print(f"Refused only late: {len(late)}. More than a tenth of the runs is luck, which any change of a model",
+              "can end. A path of its own makes it sure. This is only a report, and nothing fails for it.",
+              *late, sep="\n")
     if unlisted:
         missing.append("NO LINE     If it ended as it should, add each of these to "
                        f"docs/dev/rust-rewrite/spec/{LIST.name}, under [{job}]"
