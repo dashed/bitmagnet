@@ -784,11 +784,9 @@ esac
 
     def has_ended(self, file):
         for _ in range(100):
-            try:
-                state = Path(f"/proc/{int(file.read_text())}/stat").read_text().rpartition(")")[2].split()[0]
-            except (FileNotFoundError, ProcessLookupError):
-                return True
-            if state == "Z":  # Only its parent hasn't asked yet.
+            # One that has ended is still there until somebody has asked for its exit code. In a container
+            # often nobody does, so that counts as not ended.
+            if not Path(f"/proc/{int(file.read_text())}").exists():
                 return True
             time.sleep(0.05)
         return False

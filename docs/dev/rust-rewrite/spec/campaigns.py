@@ -28,6 +28,7 @@ SPOCK, EVERYSTATE and LAKE name the binaries.
 """
 
 import contextlib
+import ctypes
 import json
 import os
 import re
@@ -37,6 +38,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -366,6 +368,7 @@ def from_test_binary(name, text):
 
 def within(seconds, command, **around):
     """What it prints, and its exit code. If it takes longer, it is ended with all that it started."""
+    adopt()
     running = subprocess.Popen(command, stdout=subprocess.PIPE, text=True, errors="replace",
                                start_new_session=True, **around)
     try:
@@ -376,7 +379,26 @@ def within(seconds, command, **around):
             end(running.pid, sent)
             with contextlib.suppress(subprocess.TimeoutExpired):
                 running.communicate(timeout=5)
+        clear(running.pid)
         raise
+
+
+def adopt():
+    """What a program leaves behind when it is killed comes to this script, and not to the first process of the
+    machine, which in a container clears nothing."""
+    if sys.platform == "linux":
+        PR_SET_CHILD_SUBREAPER = 36
+        ctypes.CDLL(None).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
+
+
+def clear(group):
+    """Waits for all of a group that has been killed. Only for this group: `waitpid(-1)` would also take the exit
+    code of what another thread runs, which then counts as 0."""
+    until = time.monotonic() + 5
+    with contextlib.suppress(ChildProcessError):
+        while time.monotonic() < until:
+            if os.waitpid(-group, os.WNOHANG) == (0, 0):
+                time.sleep(0.01)
 
 
 def end(group, sent):
@@ -388,9 +410,12 @@ def end_all_with_this():
     """If somebody stops this script, what it has started ends too. By itself it would go on, in its own session."""
     def stop(number, _):
         # The system knows them all. A list kept here would lack the one that is just starting.
-        for thread in Path("/proc/self/task").glob("*/children"):
-            for child in thread.read_text().split():
-                end(int(child), signal.SIGTERM)
+        started = [int(child) for thread in Path("/proc/self/task").glob("*/children")
+                   for child in thread.read_text().split()]
+        for child in started:
+            end(child, signal.SIGTERM)
+        for child in started:
+            clear(child)
         os._exit(128 + number)
 
     for number in (signal.SIGINT, signal.SIGTERM):
