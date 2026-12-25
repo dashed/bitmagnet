@@ -20,7 +20,7 @@ from functools import cache
 from pathlib import Path
 
 sys.dont_write_bytecode = True
-from campaigns import split
+from campaigns import entries
 
 SPEC = Path(__file__).resolve().parent
 ROOT = SPEC.parents[3]
@@ -49,10 +49,7 @@ TEXTS = ("id", "part", "promise", "priority", "missing", "change", "technique", 
 def campaigns():
     """Each line of campaigns.txt, and whether it has to hold or to be refused."""
     lines = {}
-    for line in (SPEC / "campaigns.txt").read_text().splitlines():
-        if not line or line.startswith(("#", "[")):
-            continue
-        campaign, ended, _ = split(line)
+    for _, campaign, ended, _ in entries((SPEC / "campaigns.txt").read_text()):
         holds = campaign.startswith(("theorem ", "proof ")) or re.match(
             r"ok|matches|passed|proved|\d", ended)
         lines[campaign] = bool(holds) and "known_limit" not in campaign
