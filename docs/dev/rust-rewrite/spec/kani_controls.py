@@ -27,6 +27,7 @@ INBOUND = "bitmagnet-dht", "src/inbound.rs", "inbound::proofs"
 MESSAGE = "bitmagnet-dht", "src/inbound.rs", "inbound::message_proofs"
 ANSWER = "bitmagnet-dht", "src/inbound.rs", "inbound::answer_proofs"
 SKIP = "bitmagnet-dht", "src/inbound.rs", "inbound::skip_proofs"
+RECEIVE = "bitmagnet-dht", "src/failed_receive.rs", "failed_receive::proofs"
 WAIT = "bitmagnet-common", "src/backoff.rs", "backoff::proofs"
 BACKOFF = "bitmagnet-queue", "src/backoff.rs", "backoff::proofs"
 
@@ -297,6 +298,14 @@ CONTROLS = {
         ("a raw container takes the byte behind it", "a_skipped_raw_container_ends_inside_the_input",
          "end <= cursor.input.len()",
          ("self.skip_raw(depth + 1)?;\n        }\n", "self.skip_raw(depth + 1)?;\n        }\n        self.offset += 1;\n")),
+    ],
+    RECEIVE: [
+        ("after a failed receive there is no wait", "each_failure_in_a_row_waits_twice_as_long_and_the_fifth_is_the_last",
+         "wait == expected", ("FIRST_WAIT_MS: u64 = 100;", "FIRST_WAIT_MS: u64 = 0;")),
+        ("a socket that is gone is tried for ever", "each_failure_in_a_row_waits_twice_as_long_and_the_fifth_is_the_last",
+         "wait == expected", ("if in_a_row >= GONE_AFTER {", "if in_a_row == GONE_AFTER {")),
+        ("the socket gets one more try", "the_socket_is_gone_one_and_a_half_seconds_after_the_first_failure",
+         "waited == ", ("GONE_AFTER: u32 = 5;", "GONE_AFTER: u32 = 6;")),
     ],
     WAIT: [
         ("the first failure waits twice as long", "the_first_failure_waits_the_first_wait",
