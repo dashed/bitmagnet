@@ -31,6 +31,8 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 bitmagnet-fts = { path = "../bitmagnet-fts" }
+# The indexes that tests/go_parity has for both servers.
+bitmagnet-proto = { path = "../bitmagnet-proto" }
 async-trait = { workspace = true }
 # Generates databases and searches for tests/go_parity.
 ephyra = "=0.0.1"
@@ -38,6 +40,7 @@ futures = { workspace = true }
 reqwest = { workspace = true }
 sqlx = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
+tonic = { workspace = true, features = ["transport"] }
 tower = { version = "0.5", features = ["util"] }
 
 [lints]

@@ -856,6 +856,7 @@ dependencies = [
  "bitmagnet-fts",
  "bitmagnet-model",
  "bitmagnet-program",
+ "bitmagnet-proto",
  "bitmagnet-queue",
  "bitmagnet-service",
  "chrono",
@@ -870,6 +871,7 @@ dependencies = [
  "serde_path_to_error",
  "sqlx",
  "tokio",
+ "tonic",
  "tower",
  "tracing",
 ]
