@@ -29,6 +29,16 @@ pub enum BoundedError {
     Database(#[from] sqlx::Error),
 }
 
+/// For whoever tells only PostgreSQL's errors apart.
+impl From<BoundedError> for sqlx::Error {
+    fn from(error: BoundedError) -> Self {
+        match error {
+            BoundedError::TimedOut => Self::Io(std::io::ErrorKind::TimedOut.into()),
+            BoundedError::Database(error) => error,
+        }
+    }
+}
+
 /// Why a commit gives out nothing.
 #[derive(Debug, thiserror::Error)]
 pub enum CommitError {
@@ -230,6 +240,28 @@ impl<T> BoundedTransaction<T> {
             CommitError::RolledBack(error) | CommitError::Unknown(error) => error,
         })
     }
+
+    /// As [`Self::work`], for [`crate::Write`]: `work` also gets what this has returned so far.
+    pub(crate) async fn step<U, E: From<BoundedError>>(
+        mut self,
+        work: impl AsyncFnOnce(OpenTransaction<'_>, T) -> Result<U, E>,
+    ) -> Result<BoundedTransaction<U>, E> {
+        let open = OpenTransaction(&mut self.connection);
+        let done = timeout_at(self.until, work(open, self.returned))
+            .await
+            .map_err(|_| BoundedError::TimedOut)?;
+        match done {
+            Ok(returned) => Ok(BoundedTransaction {
+                connection: self.connection,
+                until: self.until,
+                returned,
+            }),
+            Err(error) => {
+                roll_back(self.connection, self.until).await;
+                Err(error)
+            }
+        }
+    }
 }
 
 /// A connection in a transaction that somebody else has begun, and ends.
@@ -238,6 +270,67 @@ impl<T> BoundedTransaction<T> {
 /// connection that commits each statement by itself.
 #[derive(Debug)]
 pub struct OpenTransaction<'c>(&'c mut PgConnection);
+
+impl OpenTransaction<'_> {
+    /// Begins a part that can be taken back alone.
+    ///
+    /// [`sqlx::Connection::begin`] would not do that here. It doesn't know of the transaction that is
+    /// open, so its commit would end that.
+    ///
+    /// # Errors
+    ///
+    /// What PostgreSQL reports.
+    pub async fn begin(&mut self) -> Result<Savepoint<'_>, sqlx::Error> {
+        sqlx::raw_sql("SAVEPOINT part")
+            .execute(&mut *self.0)
+            .await?;
+        Ok(Savepoint(OpenTransaction(self.0)))
+    }
+}
+
+/// A part of a transaction that can be taken back alone, with the locks that it took.
+///
+/// If it is dropped, it stays a part of the transaction, which can go on only if nothing failed.
+#[must_use = "a part is kept or taken back"]
+#[derive(Debug)]
+pub struct Savepoint<'c>(OpenTransaction<'c>);
+
+impl Savepoint<'_> {
+    /// Keeps the part. It is written if the transaction is committed.
+    ///
+    /// # Errors
+    ///
+    /// What PostgreSQL reports.
+    pub async fn commit(self) -> Result<(), sqlx::Error> {
+        let done = sqlx::raw_sql("RELEASE SAVEPOINT part").execute(self.0 .0);
+        done.await.map(drop)
+    }
+
+    /// Takes the part back, and gives up its locks.
+    ///
+    /// # Errors
+    ///
+    /// What PostgreSQL reports.
+    pub async fn rollback(self) -> Result<(), sqlx::Error> {
+        let done = sqlx::raw_sql("ROLLBACK TO SAVEPOINT part; RELEASE SAVEPOINT part");
+        done.execute(self.0 .0).await.map(drop)
+    }
+}
+
+/// So a part can have parts of its own.
+impl<'c> Deref for Savepoint<'c> {
+    type Target = OpenTransaction<'c>;
+
+    fn deref(&self) -> &OpenTransaction<'c> {
+        &self.0
+    }
+}
+
+impl<'c> DerefMut for Savepoint<'c> {
+    fn deref_mut(&mut self) -> &mut OpenTransaction<'c> {
+        &mut self.0
+    }
+}
 
 impl<'c> From<&'c mut Transaction<'_, Postgres>> for OpenTransaction<'c> {
     fn from(transaction: &'c mut Transaction<'_, Postgres>) -> Self {

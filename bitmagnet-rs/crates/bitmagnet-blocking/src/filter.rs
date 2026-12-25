@@ -15,7 +15,7 @@ use bitmagnet_bloom::{
     Addition, PartLayout, PartialStableBloomFilter, RandomDecrementStartSource,
     StableBloomCodecError, StableBloomFilter, StableBloomGeometry,
 };
-use bitmagnet_db::OpenTransaction;
+use bitmagnet_db::{BoundedError, OpenTransaction};
 use bitmagnet_model::InfoHash;
 use sqlx::postgres::types::Oid;
 use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
@@ -71,8 +71,8 @@ pub enum BlockStep {
     /// Beginning or committing the transaction.
     Transaction,
     /// Locking the torrents and deleting them, with the audit trigger. To lock them
-    /// takes `UPDATE` on at least one column of `torrents`, `torrent_hints` and
-    /// `torrent_contents`.
+    /// takes `UPDATE` on at least one column of `torrents`, `torrent_hints`,
+    /// `torrent_contents` and `torrents_torrent_sources`.
     DeleteTorrents,
     /// Locking, reading or writing the filter: its `bloom_filters` row and its large
     /// object.
@@ -118,13 +118,22 @@ pub enum BlockError {
     /// It is not known whether the server committed.
     #[error("failed to commit blocked torrents")]
     Commit(#[source] sqlx::Error),
+    /// The whole transaction has a limit too. Nothing was written.
+    #[error("the transaction that blocks torrents took too long")]
+    TimedOut(#[source] sqlx::Error),
+}
+
+impl From<BoundedError> for BlockError {
+    fn from(error: BoundedError) -> Self {
+        Self::TimedOut(error.into())
+    }
 }
 
 impl BlockError {
     #[must_use]
     pub const fn step(&self) -> BlockStep {
         match self {
-            Self::Begin(_) | Self::Commit(_) => BlockStep::Transaction,
+            Self::Begin(_) | Self::Commit(_) | Self::TimedOut(_) => BlockStep::Transaction,
             Self::Hold(_) | Self::Delete(_) => BlockStep::DeleteTorrents,
             Self::Filter { .. } | Self::Damaged(_) => BlockStep::BloomFilter,
             Self::Locked { step, .. } => *step,

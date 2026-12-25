@@ -53,6 +53,7 @@ impl From<BlockError> for ChangeError {
             | BlockError::Locked { source, .. }
             | BlockError::Filter { source, .. } => source,
             BlockError::Damaged(error) => sqlx::Error::Decode(error.into()),
+            BlockError::TimedOut(_) => return Self::TimedOut,
         };
         let code = source.as_database_error().and_then(|error| error.code());
         if code.is_some_and(|code| TOO_LATE.contains(&&*code)) {
