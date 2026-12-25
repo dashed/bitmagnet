@@ -127,10 +127,10 @@ fn is_whole(request: &[u8]) -> bool {
     let Some((head, body)) = request.split_once("\r\n\r\n") else {
         return false;
     };
-    let lengths = head.lines().filter_map(|line| {
+    let mut lengths = head.lines().filter_map(|line| {
         let (name, value) = line.split_once(':')?;
         name.eq_ignore_ascii_case("content-length")
             .then(|| value.trim().parse::<usize>().ok())?
     });
-    body.len() >= lengths.last().unwrap_or_default()
+    body.len() >= lengths.next_back().unwrap_or_default()
 }
