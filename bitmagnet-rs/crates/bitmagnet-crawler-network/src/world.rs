@@ -150,6 +150,17 @@ impl World {
     #[must_use]
     pub fn fate_of(&self, torrent: usize) -> Fate {
         let has_a_giver = self.torrents[torrent].peers.contains(&PeerDoes::Gives);
+        self.fate(torrent, |node| has_a_giver && !node.is_forgetful)
+    }
+
+    /// Whether the crawler learns how many have the torrent. It asks the node that has named it.
+    #[must_use]
+    pub fn fate_of_counts(&self, torrent: usize) -> Fate {
+        self.fate(torrent, |node| !node.is_plain)
+    }
+
+    /// If it takes a node that does this.
+    fn fate(&self, torrent: usize, is_enough: impl Fn(&Node) -> bool) -> Fate {
         let mut fate = None;
         for node in &self.nodes {
             let names_it = node.names.iter().any(|hash| hash.torrent == torrent);
@@ -157,7 +168,7 @@ impl World {
             if !names_it || node.speaks != Speaks::InTime {
                 continue;
             }
-            let this = match (has_a_giver && !node.is_forgetful, node.leaves_at) {
+            let this = match (is_enough(node), node.leaves_at) {
                 (false, _) => Fate::Lost,
                 (true, None) => Fate::Found,
                 (true, Some(_)) => Fate::Either,
@@ -476,6 +487,21 @@ mod tests {
         assert_eq!(fate(&[good(), forgetful.clone()], &gives), Fate::Either);
         assert_eq!(fate(&[forgetful], &gives), Fate::Lost);
         assert_eq!(fate(&[leaves], &gives), Fate::Either);
+    }
+
+    #[test]
+    fn a_plain_node_has_the_peers_and_not_the_counts() {
+        let mut node = Node::good([0; 20], vec![HashOf::first(0)]);
+        node.is_plain = true;
+        let mut world = World {
+            nodes: vec![node.clone()],
+            torrents: vec![torrent(&[PeerDoes::Gives])],
+        };
+        assert_eq!(world.fate_of(0), Fate::Found);
+        assert_eq!(world.fate_of_counts(0), Fate::Lost);
+        node.is_plain = false;
+        world.nodes.push(node);
+        assert_eq!(world.fate_of_counts(0), Fate::Either);
     }
 
     fn shape() -> Shape {

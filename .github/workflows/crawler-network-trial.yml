@@ -34,6 +34,17 @@ jobs:
         with:
           workspaces: bitmagnet-rs
           cache-on-failure: true
+      - name: Go's socket without the fix, and with it
+        run: |
+          file=internal/protocol/dht/server/socket_unix.go
+          git fetch --quiet --depth 1 origin alberto/my-fork
+          git checkout --quiet FETCH_HEAD -- "$file"
+          if go test -count=1 -run TestSocketSendsToAnAddressOfNumbers ./internal/protocol/dht/server; then
+            echo "::error::the test passes without the fix"; exit 1
+          fi
+          git checkout --quiet HEAD -- "$file"
+          go test -count=1 ./internal/protocol/dht/server ./internal/dhtcrawler
+          GOOS=windows go vet ./internal/protocol/dht/server
       - name: The network alone
         working-directory: bitmagnet-rs
         run: |

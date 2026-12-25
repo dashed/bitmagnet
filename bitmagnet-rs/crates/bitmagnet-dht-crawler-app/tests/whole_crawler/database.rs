@@ -1,6 +1,6 @@
 //! A database for one crawler, and what the crawler leaves in it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::str::FromStr as _;
 
 use bitmagnet_model::deserialize_files;
@@ -24,32 +24,30 @@ pub(crate) struct Database {
     name: String,
 }
 
-/// What does not depend on when it was saved, and in which batch.
+/// What the database has of one torrent, without what depends on when it was saved, and in which
+/// batch.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Rows {
+pub(crate) struct Saved {
     /// By their tables.
     pub(crate) rows: BTreeMap<&'static str, Vec<Value>>,
-    /// The jobs of each torrent, without the torrents that share them.
-    pub(crate) jobs: BTreeMap<String, Vec<Value>>,
+    /// Without the torrents that share them.
+    pub(crate) jobs: Vec<Value>,
 }
 
-impl Rows {
-    pub(crate) fn torrents(&self) -> BTreeSet<String> {
-        self.hashes_in("torrents", |_| true)
+impl Saved {
+    pub(crate) fn is_there(&self) -> bool {
+        self.rows.contains_key("torrents")
     }
 
-    /// Those whose seeders have been counted.
-    pub(crate) fn counted(&self) -> BTreeSet<String> {
-        self.hashes_in("torrents_torrent_sources", |row| row["seeders"].is_number())
-    }
-
-    fn hashes_in(&self, table: &str, is_so: impl Fn(&Value) -> bool) -> BTreeSet<String> {
-        let rows = self.rows.get(table).into_iter().flatten();
-        rows.filter(|row| is_so(row))
-            .map(|row| row["info_hash"].as_str().expect("a hash").to_owned())
-            .collect()
+    /// Whether it's known how many have it.
+    pub(crate) fn is_counted(&self) -> bool {
+        let sources = self.rows.get("torrents_torrent_sources");
+        sources.is_some_and(|rows| rows.iter().any(|row| row["seeders"].is_number()))
     }
 }
+
+/// By the names of the torrents.
+pub(crate) type Everything = BTreeMap<String, Saved>;
 
 impl Database {
     /// A copy of the migrated database that the variable names.
@@ -91,7 +89,7 @@ impl Database {
 
     /// Read over a connection that nobody has used before. `names` says what to call a hash: two
     /// crawlers may know the same hybrid by different ones.
-    pub(crate) async fn rows(&self, names: &BTreeMap<String, String>) -> Rows {
+    pub(crate) async fn everything(&self, names: &BTreeMap<String, String>) -> Everything {
         let options = self.server.clone().database(&self.name);
         let mut session = (PgConnection::connect_with(&options).await).expect("a new session");
         // All tables as they are at the same time.
@@ -100,7 +98,7 @@ impl Database {
             .execute(&mut *session)
             .await
             .expect("one snapshot");
-        let mut all = Rows::default();
+        let mut all = Everything::new();
         for table in TABLES {
             // The two compress the list of files differently, and so its size differs too.
             let sql = format!(
@@ -113,22 +111,20 @@ impl Database {
                 .fetch_all(&mut *session)
                 .await)
                 .expect(table);
-            let mut rows: Vec<_> = (found.iter())
-                .map(|found| {
-                    let mut row = comparable(found.get("row"), names);
-                    if let Some(files) = row.get_mut("files_data") {
-                        *files = files.as_str().map_or(Value::Null, unpack);
-                    }
-                    if let Some(size) = row.get_mut("compressed_bytes") {
-                        let packed: Option<i32> = found.get("packed");
-                        assert_eq!(size.as_i64(), packed.map(i64::from), "the size of {row}");
-                        *size = Value::from("as it is");
-                    }
-                    row
-                })
-                .collect();
-            rows.sort_by_key(Value::to_string);
-            all.rows.insert(table, rows);
+            for found in found {
+                let mut row = comparable(found.get("row"), names);
+                if let Some(files) = row.get_mut("files_data") {
+                    *files = files.as_str().map_or(Value::Null, unpack);
+                }
+                if let Some(size) = row.get_mut("compressed_bytes") {
+                    let packed: Option<i32> = found.get("packed");
+                    assert_eq!(size.as_i64(), packed.map(i64::from), "the size of {row}");
+                    *size = Value::from("as it is");
+                }
+                let torrent = row["info_hash"].as_str().expect("a hash").to_owned();
+                let saved = all.entry(torrent).or_default();
+                saved.rows.entry(table).or_default().push(row);
+            }
         }
         let jobs = sqlx::query("SELECT to_jsonb(j) AS row FROM public.queue_jobs j")
             .fetch_all(&mut *session)
@@ -143,7 +139,12 @@ impl Database {
             let hashes = row["payload"]["InfoHashes"].take();
             for hash in hashes.as_array().expect("hashes") {
                 let hash = hash.as_str().expect("a hash").to_owned();
-                all.jobs.entry(hash).or_default().push(job.clone());
+                all.entry(hash).or_default().jobs.push(job.clone());
+            }
+        }
+        for saved in all.values_mut() {
+            for rows in saved.rows.values_mut() {
+                rows.sort_by_key(Value::to_string);
             }
         }
         all

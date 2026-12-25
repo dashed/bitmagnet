@@ -11,29 +11,24 @@ mod database;
 mod enclosed;
 mod network;
 mod peer;
+mod run;
 mod small;
 #[allow(dead_code)] // Other programs' tests ask over HTTP.
 #[path = "../../../bitmagnet-program/tests/support/mod.rs"]
 mod support;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::net::Ipv4Addr;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bitmagnet_crawler_network::{
-    Content, Fate, HashOf, Info, Node, PeerDoes, Range, Speaks, Value, Version, World,
+    Content, HashOf, Info, Node, PeerDoes, Range, Speaks, Value, Version, World,
 };
 use crawlers::Program;
-use database::{Database, Rows};
-use enclosed::Enclosed;
 use network::{Asks, Event, Network, Places};
+use run::Wanted;
 use tokio::runtime::Runtime;
-
-/// The longest wait of a crawler for a full batch is 60 seconds. After that, nothing more comes.
-const QUIET: Duration = Duration::from_secs(70);
-/// It waits for three batches, one after the other: 20, 60 and 60 seconds.
-const PATIENCE: Duration = Duration::from_secs(300);
 
 fn runtime() -> Runtime {
     tokio::runtime::Builder::new_multi_thread()
@@ -258,119 +253,29 @@ fn a_peer_does_what_its_world_says() {
     });
 }
 
-/// What to call each hash of a world, in the way that the database writes it.
-fn names(world: &World) -> BTreeMap<String, String> {
-    let hashes = (world.torrents.iter().enumerate()).flat_map(|(number, torrent)| {
-        let hashes = torrent.info.hashes().into_iter();
-        hashes.map(move |hash| (hex(&hash), name(number)))
-    });
-    hashes.collect()
-}
-
-fn name(torrent: usize) -> String {
-    format!("torrent {torrent}")
-}
-
-fn hex(hash: &[u8]) -> String {
-    hash.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
 /// It needs a namespace without a way out, with addresses in 45.0.0.0/8. `rust.yml` makes one.
 #[test]
 #[ignore = "requires a network namespace, BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL and BITMAGNET_GO_PROGRAM"]
 fn both_crawlers_save_the_same_torrents() {
-    let enclosed = Enclosed::check();
-    let runtime = runtime();
     let (world, welcome) = small::world();
+    // What is expected of a world is worked out from it. Here it's written by hand as well.
     for number in 0..world.torrents.len() {
         let is_welcome = welcome.contains(&number);
-        assert!(
-            !is_welcome || world.fate_of(number) == Fate::Found,
+        assert_eq!(
+            run::wanted(&world, number) == Wanted::Saved,
+            is_welcome,
             "{number}"
         );
     }
-    let names = names(&world);
-    let welcome: BTreeSet<String> = welcome.into_iter().map(name).collect();
-
-    let mut runs = Vec::new();
-    for (program, network_port, port) in
-        [(Program::Go, 6_881, 3_334), (Program::Rust, 6_882, 3_335)]
-    {
-        let purpose = format!("{program:?}").to_lowercase();
-        let database = runtime.block_on(Database::copy(&purpose));
-        let places = in_the_namespace(network_port);
-        let network = runtime
-            .block_on(Network::start(world.clone(), places))
-            .unwrap();
-        let crawler = program.start(&enclosed, &database, network.first_node(), port);
-        runs.push((program, database, network, crawler));
-    }
-
-    let began = Instant::now();
-    let (mut before, mut quiet_since) = (Vec::<Rows>::new(), Instant::now());
-    loop {
-        for (.., crawler) in &mut runs {
-            let second = Instant::now() + Duration::from_secs(1);
-            crawler.runs_until("a second is over", || Instant::now() >= second);
-        }
-        let now: Vec<Rows> = (runs.iter())
-            .map(|(_, database, ..)| runtime.block_on(database.rows(&names)))
-            .collect();
-        if now != before {
-            (before, quiet_since) = (now, Instant::now());
-        }
-        let is_done = |rows: &Rows| rows.counted().is_superset(&welcome);
-        if before.iter().all(is_done) && quiet_since.elapsed() > QUIET {
-            break;
-        }
-        if began.elapsed() > PATIENCE + QUIET {
-            for ((program, ..), rows) in runs.iter().zip(&before) {
-                let missing: Vec<_> = welcome.difference(&rows.counted()).cloned().collect();
-                eprintln!("{program:?} has no counts for {missing:?}");
-            }
-            break;
-        }
-    }
-    enclosed.nobody_tried_to_leave();
-
-    for ((program, _, network, _), rows) in runs.iter().zip(&before) {
-        let seen = network.seen();
-        println!(
-            "{program:?} saved {} torrents. The nodes were asked {} times, and peers {} times.",
-            rows.torrents().len(),
-            seen.count(|event| matches!(event, Event::Asked(..))),
-            seen.count(|event| matches!(event, Event::Connects(..))),
-        );
-        assert_eq!(seen.strange, [""; 0], "{program:?}");
-        assert_eq!(rows.torrents(), welcome, "{program:?}");
-        assert_eq!(rows.counted(), welcome, "{program:?}");
-        for (torrent, jobs) in &rows.jobs {
-            assert_eq!(jobs.len(), 1, "{program:?}: the jobs of {torrent}");
-        }
-        assert!(
-            rows.jobs.keys().eq(&welcome),
-            "{program:?}: each has its job"
-        );
+    let outcomes = run::crawl(&[world.clone()]);
+    run::compare(&world, &outcomes[0]).unwrap();
+    for (program, outcome) in Program::BOTH.iter().zip(&outcomes[0]) {
+        let gave = outcome.seen.count(|event| matches!(event, Event::Gave(..)));
+        let connected = outcome
+            .seen
+            .count(|event| matches!(event, Event::Connects(..)));
+        println!("{program:?} connected to {connected} peers, and {gave} gave it metadata.");
         // Lies and dead ends are part of the world, so somebody must have run into them.
-        let gave = seen.count(|event| matches!(event, Event::Gave(..)));
-        let connected = seen.count(|event| matches!(event, Event::Connects(..)));
-        assert!(gave >= welcome.len() && connected > gave, "{program:?}");
-    }
-    let [go, rust] = &before[..] else {
-        unreachable!("two programs");
-    };
-    for (table, theirs) in &go.rows {
-        let ours = &rust.rows[table];
-        for (theirs, ours) in theirs.iter().zip(ours) {
-            assert_eq!(ours, theirs, "{table}: Rust, and then Go");
-        }
-        assert_eq!(ours.len(), theirs.len(), "{table}");
-    }
-    assert_eq!(rust.jobs, go.jobs);
-
-    for (_, database, _, crawler) in runs {
-        crawler.terminate();
-        crawler.ends_with(0);
-        runtime.block_on(database.drop());
+        assert!(connected > gave && gave >= welcome.len(), "{program:?}");
     }
 }
