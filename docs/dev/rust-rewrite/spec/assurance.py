@@ -133,11 +133,12 @@ def vocabulary(text):
 
 
 @cache
-def unused(sources, programs=None):
-    """The modules of programs and their libraries that nothing but tests uses, for all programs or for these.
+def uses(sources, programs=None):
+    """The modules of programs and their libraries, for all programs or for these, each with the others that use it.
 
-    A module is in use if another one, itself in use, has one of its public names and does not
-    define that name. So two things of one name can hide a module, but none is listed wrongly."""
+    A module uses another one if it has one of its public names and does not define that name. What only an unused
+    module uses is unused as well. So two things of one name can hide a module or give it a user too many, but no
+    module is listed wrongly as unused."""
     programs = programs or {file.parent.parent.name for file in CRATES.glob("*/src/main.rs")} \
         | {file.parent.parent.parent.name for file in CRATES.glob("*/src/bin/*.rs")}
     built = set().union(*(built_from(program) for program in programs))
@@ -153,13 +154,17 @@ def unused(sources, programs=None):
         for file in words.keys() - found:
             for word in words[file] - names[file]:
                 users.setdefault(word, set()).add(file)
-        more = {file for file in names.keys() - found
-                if names[file] and not any(
-                    users.get(name) or users.get(f"{Path(file).stem}::{name}")
-                    for name in names[file])}
+        used = {file: set().union(*(users.get(name, set()) | users.get(f"{Path(file).stem}::{name}", set())
+                                    for name in names[file])) for file in names.keys() - found}
+        more = {file for file, by in used.items() if names[file] and not by}
         if not more:
-            return found
+            return found, used
         found |= more
+
+
+def unused(sources, programs=None):
+    """The modules that nothing but tests uses."""
+    return uses(sources, programs)[0]
 
 
 FUNCTION = re.compile(r"^ *(?:pub(?:\([a-z]+\))? )?(?:const |async |unsafe )*fn (\w+)", re.M)
@@ -406,12 +411,15 @@ def problems(guarantees, abstractions, lines, sources, spare, decisions, calls, 
 def every_decision(guarantees, decisions, sources):
     """A table of each module that decides something, what its functions are, and where it is proven or will be."""
     program = decisions["program"]
-    yield from ("| Module | Functions that decide | Row or issue |", "| --- | --- | --- |")
+    users = uses(tuple(sources.items()), (program,))[1]
+    yield from ("| Module | Functions that decide | Modules with one of its names | Row or issue |",
+                "| --- | --- | --- | --- |")
     for file, functions in sorted(deciding(tuple(sources.items()), program).items()):
         rows = [f"{one['id']} ({short(one.get('levels', []))}, target L{one['target']})" for one in guarantees
                 if program in one["programs"] and f"{CRATES.relative_to(ROOT)}/{file}" in one["owner"]]
         rows += [decisions[kind][file] for kind in ("open", "nothing") if file in decisions[kind]]
-        yield f"| `{file}` | {', '.join(f'`{name}`' for name in functions)} | {'; '.join(rows)} |"
+        named = [", ".join(f"`{one}`" for one in some) for some in (functions, sorted(users[file]))]
+        yield f"| `{file}` | {named[0]} | {named[1]} | {'; '.join(rows)} |"
 
 
 def short(levels):
