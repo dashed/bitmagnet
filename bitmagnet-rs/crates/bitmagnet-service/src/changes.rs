@@ -111,7 +111,7 @@ impl Other {
 impl From<BoundedError> for Stopped {
     fn from(error: BoundedError) -> Self {
         match error {
-            BoundedError::TimedOut => Self::For(ChangeError::TimedOut),
+            BoundedError::TimedOut | BoundedError::TooLong => Self::For(ChangeError::TimedOut),
             BoundedError::Database(error) => error.into(),
         }
     }
