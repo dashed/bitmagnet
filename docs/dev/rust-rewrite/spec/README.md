@@ -1657,7 +1657,7 @@ The line of a harness in `campaigns.txt` ends with the number of its covers and 
 reach. Without one, an assumption that nothing satisfies would make every assertion hold. So these fail the job,
 whatever the list says: a harness without a cover, a cover that is not reached, an assertion of a harness that is not
 reached, and a run without one of Kani's checks. The list has names and not statements, so a proof can get weaker under
-its old name. For that there are the planted bugs: `kani_controls.py` changes the code in 115 places, one at a time, and
+its old name. For that there are the planted bugs: `kani_controls.py` changes the code in 116 places, one at a time, and
 names for each the proof and the check in it that has to fail. A proof that runs out of time or memory has not refused
 anything. CI runs them again if a proof or the code that it is about changes. It divides the modules with harnesses among
 several jobs, and a module that none of them names fails them. The planted bugs are divided too, and
@@ -1768,14 +1768,15 @@ table of three IDs and with any time, so it holds after every history:
 - A new query gets an ID that is free, or else the one whose rest ends first. It never gets one that is open, and no
   other slot changes.
 - It gets none only if all are open, if the source of IDs fails, or if that source came up with taken ones as often
-  as there are IDs.
+  as there are IDs. If all are open, the registry hears that, whatever the source says.
 - An answer reaches whoever waits only if its ID is open, it comes from the node that was asked, and it is the first.
   Otherwise nothing changes, and the registry hears what it was: a second one, a late one, one of another node, or
   one of no query.
 - After a query that was sent, its ID rests until the time that the registry says. After one that was not, it is free.
 
 The table of the program has 65,536 IDs. Nothing in the code depends on that number but how often a loop runs, and
-that step from three to all of them is not proven. When the rest ends is up to the registry, and the driver and a test
+that step from three to all of them is not proven. An address is a number there, since the table only asks whether two
+of them are the same. When the rest ends is up to the registry, and the driver and a test
 check that.
 
 ### What is trusted

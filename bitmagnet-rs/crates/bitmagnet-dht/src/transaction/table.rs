@@ -2,30 +2,30 @@
 //! agree with it.
 //!
 //! No lock, no channel and no clock are in here, so that Kani can prove what it does (`table/proofs.rs`).
-//! `now` is the time since any fixed moment.
+//! `now` is the time since any fixed moment. `N` is the address of a node: all that matters here is whether
+//! two of them are the same. `W` is the way to whoever waits for an answer.
 
-use std::net::SocketAddr;
 use std::time::Duration;
 
 #[cfg(kani)]
 mod proofs;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Slot<W> {
+enum Slot<N, W> {
     Free,
     Open {
-        asked: SocketAddr,
+        asked: N,
         /// The way to whoever waits for the answer, until the first answer takes it.
         way: Option<W>,
     },
     /// Its query has ended. Until then an answer can still come.
     Resting {
-        asked: SocketAddr,
+        asked: N,
         until: Duration,
     },
 }
 
-impl<W> Slot<W> {
+impl<N, W> Slot<N, W> {
     const fn is_open(&self) -> bool {
         matches!(self, Self::Open { .. })
     }
@@ -62,7 +62,7 @@ pub(super) enum NotOpened<E> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Answer<W> {
+pub(super) enum Answer<N, W> {
     /// The first one from the node that was asked, and the way to whoever waits for it.
     First(W),
     Second,
@@ -70,17 +70,17 @@ pub(super) enum Answer<W> {
     Late,
     /// Another node was asked.
     Mismatch {
-        asked: SocketAddr,
+        asked: N,
     },
     Unknown,
 }
 
 #[derive(Debug)]
-pub(super) struct Table<W> {
-    slots: Vec<Slot<W>>,
+pub(super) struct Table<N, W> {
+    slots: Vec<Slot<N, W>>,
 }
 
-impl<W> Table<W> {
+impl<N: Copy + PartialEq, W> Table<N, W> {
     pub(super) fn new(ids: usize) -> Self {
         Self {
             slots: std::iter::repeat_with(|| Slot::Free).take(ids).collect(),
@@ -92,18 +92,19 @@ impl<W> Table<W> {
     pub(super) fn open<E>(
         &mut self,
         now: Duration,
-        asked: SocketAddr,
+        asked: N,
         way: W,
         mut draw: impl FnMut() -> Result<u16, E>,
     ) -> Result<Ticket, NotOpened<E>> {
-        let mut id = draw().map_err(NotOpened::NoId)?;
-        if !self.is_free(id, now) {
-            id = if self.slots.iter().any(|slot| slot.is_free(now)) {
+        let id = match draw() {
+            Ok(id) if self.is_free(id, now) => id,
+            Ok(_) if self.slots.iter().any(|slot| slot.is_free(now)) => {
                 self.draw_a_free_one(now, draw)?
-            } else {
-                self.first_to_wake().ok_or(NotOpened::AllAreOpen)?
-            };
-        }
+            }
+            Ok(_) => self.first_to_wake().ok_or(NotOpened::AllAreOpen)?,
+            Err(_) if self.slots.iter().all(Slot::is_open) => return Err(NotOpened::AllAreOpen),
+            Err(error) => return Err(NotOpened::NoId(error)),
+        };
         self.slots[usize::from(id)] = Slot::Open {
             asked,
             way: Some(way),
@@ -141,7 +142,7 @@ impl<W> Table<W> {
         first.map(|(id, _)| id)
     }
 
-    pub(super) fn answer(&mut self, now: Duration, id: u16, from: SocketAddr) -> Answer<W> {
+    pub(super) fn answer(&mut self, now: Duration, id: u16, from: N) -> Answer<N, W> {
         match self.slots.get_mut(usize::from(id)) {
             Some(Slot::Open { asked, way }) if *asked == from => {
                 way.take().map_or(Answer::Second, Answer::First)

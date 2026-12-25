@@ -4,40 +4,32 @@
 //! history. The registry has 65,536 IDs. Nothing in the table depends on their number but how often a loop
 //! runs. An answer goes to a number here instead of a channel.
 
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
-
 use super::*;
 
 const IDS: usize = 3;
 
-fn any_node() -> SocketAddr {
-    if kani::any() {
-        SocketAddrV4::new(Ipv4Addr::from(kani::any::<[u8; 4]>()), kani::any()).into()
-    } else {
-        let ip = Ipv6Addr::from(kani::any::<[u8; 16]>());
-        SocketAddrV6::new(ip, kani::any(), kani::any(), kani::any()).into()
-    }
-}
+/// The table only compares addresses with each other, so numbers do.
+type Node = u8;
 
 fn any_time() -> Duration {
     Duration::new(kani::any(), kani::any_where(|&nanos| nanos < 1_000_000_000))
 }
 
-fn any_slot() -> Slot<u8> {
+fn any_slot() -> Slot<Node, u8> {
     match kani::any_where(|&kind: &u8| kind < 3) {
         0 => Slot::Free,
         1 => Slot::Open {
-            asked: any_node(),
+            asked: kani::any(),
             way: kani::any(),
         },
         _ => Slot::Resting {
-            asked: any_node(),
+            asked: kani::any(),
             until: any_time(),
         },
     }
 }
 
-fn any_table() -> (Table<u8>, [Slot<u8>; IDS]) {
+fn any_table() -> (Table<Node, u8>, [Slot<Node, u8>; IDS]) {
     let slots = [any_slot(), any_slot(), any_slot()];
     (
         Table {
@@ -48,7 +40,7 @@ fn any_table() -> (Table<u8>, [Slot<u8>; IDS]) {
 }
 
 /// No query has the ID, and no answer with it can still come.
-fn is_free(slot: Slot<u8>, now: Duration) -> bool {
+fn is_free(slot: Slot<Node, u8>, now: Duration) -> bool {
     match slot {
         Slot::Free => true,
         Slot::Open { .. } => false,
@@ -56,7 +48,7 @@ fn is_free(slot: Slot<u8>, now: Duration) -> bool {
     }
 }
 
-fn is_open(slot: Slot<u8>) -> bool {
+fn is_open(slot: Slot<Node, u8>) -> bool {
     matches!(slot, Slot::Open { .. })
 }
 
@@ -64,7 +56,7 @@ fn is_open(slot: Slot<u8>) -> bool {
 #[kani::unwind(4)]
 fn a_new_query_gets_an_id_that_is_free_or_else_the_one_whose_rest_ends_first() {
     let (mut table, before) = any_table();
-    let (now, asked, way) = (any_time(), any_node(), kani::any());
+    let (now, asked, way): (_, Node, u8) = (any_time(), kani::any(), kani::any());
 
     let ticket = table.open(now, asked, way, || Ok::<u16, ()>(kani::any()));
 
@@ -115,7 +107,7 @@ fn a_new_query_gets_no_id_only_if_all_are_open_or_the_source_fails() {
     let mut drawn = [None; IDS];
     let mut times = 0;
 
-    let opened = table.open(now, any_node(), kani::any(), || {
+    let opened = table.open(now, kani::any(), kani::any(), || {
         let id: Result<u16, ()> = kani::any();
         drawn[times] = Some(id);
         times += 1;
@@ -127,7 +119,7 @@ fn a_new_query_gets_no_id_only_if_all_are_open_or_the_source_fails() {
     match opened {
         Ok(_) => assert!(!all_are_open),
         Err(NotOpened::AllAreOpen) => assert!(all_are_open && times == 1),
-        Err(NotOpened::NoId(())) => assert!(drawn[times - 1] == Some(Err(()))),
+        Err(NotOpened::NoId(())) => assert!(!all_are_open && drawn[times - 1] == Some(Err(()))),
         Err(NotOpened::OnlyTakenIds) => {
             assert!(one_is_free && times == IDS);
             let one = drawn[kani::any_where(|&place: &usize| place < IDS)];
@@ -149,7 +141,7 @@ fn a_new_query_gets_no_id_only_if_all_are_open_or_the_source_fails() {
 #[kani::unwind(4)]
 fn an_answer_ends_only_the_wait_of_the_query_that_has_its_id_and_asked_this_node() {
     let (mut table, before) = any_table();
-    let (now, id, from) = (any_time(), kani::any(), any_node());
+    let (now, id, from) = (any_time(), kani::any(), kani::any());
 
     let answer = table.answer(now, id, from);
 
@@ -180,9 +172,9 @@ fn an_answer_ends_only_the_wait_of_the_query_that_has_its_id_and_asked_this_node
 }
 
 /// A query that is open, and all else is anything.
-fn any_table_with_a_query() -> (Table<u8>, [Slot<u8>; IDS], Ticket, SocketAddr) {
+fn any_table_with_a_query() -> (Table<Node, u8>, [Slot<Node, u8>; IDS], Ticket, Node) {
     let id = kani::any_where(|&id: &u16| id < 3);
-    let (asked, way) = (any_node(), kani::any());
+    let (asked, way) = (kani::any(), kani::any());
     let mut slots = [any_slot(), any_slot(), any_slot()];
     slots[usize::from(id)] = Slot::Open { asked, way };
     (
@@ -232,7 +224,7 @@ fn an_answer_ends_no_other_query_while_its_id_rests_and_another_is_free() {
     let now = any_time();
     kani::assume(now < until);
     let one_is_free = table.slots.iter().any(|slot| is_free(*slot, now));
-    let opened = table.open(now, any_node(), kani::any(), || Ok::<u16, ()>(kani::any()));
+    let opened = table.open(now, kani::any(), kani::any(), || Ok::<u16, ()>(kani::any()));
     let later = any_time();
     kani::assume(now <= later && later < until);
 

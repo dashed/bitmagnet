@@ -106,7 +106,7 @@ struct AcceptedResponse {
 }
 
 enum RegistryState {
-    Running(Table<oneshot::Sender<AcceptedResponse>>),
+    Running(Table<SocketAddr, oneshot::Sender<AcceptedResponse>>),
     Closed,
 }
 
@@ -720,9 +720,9 @@ mod tests {
         let registry = TransactionRegistry::with_ids(ids, 2);
         let ask = || registry.register(remote, query_name(), query_args());
 
-        ask().unwrap().mark_sent().cancel();
+        drop(ask().unwrap().mark_sent());
         tokio::time::advance(Duration::from_secs(1)).await;
-        ask().unwrap().mark_sent().cancel();
+        drop(ask().unwrap().mark_sent());
         assert!([one, two].iter().all(|id| registry.is_resting(tid(*id))));
 
         let first = ask().unwrap();
