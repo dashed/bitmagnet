@@ -36,7 +36,7 @@ var updateDHTCrawlerRequestMetaInfoParity = flag.Bool(
 	"rewrite the DHT crawler request-metainfo parity fixture",
 )
 
-const crawlerRequestMetaInfoFixtureSHA256 = "4580b08bd729845ab70b700674ceaa5de02fbb95544c9ed583af3c4919376c65"
+const crawlerRequestMetaInfoFixtureSHA256 = "498820b1be9085a1879970b72b2f71bcf5fa9aedec9d3729a9395c846bbde26a"
 
 var crawlerRequestMetaInfoFixtureIDs = [...]string{
 	"production_source_factory_and_lifecycle_contract",
@@ -738,9 +738,9 @@ func crawlerRequestMetaInfoPrerequisiteDigests(t *testing.T) map[string]string {
 
 	want := map[string]string{
 		"internal/protocol/metainfo/testdata/bittorrent-v2-hybrid-test.torrent": "8ba7575e64e9046cac74ca6523bff6445ff5c3e369d5d132607a793a1834e93f",
-		"testdata/parity/dht/dht_crawler_get_peers.jsonl":                       "ec1668f0d23d674b508f45ee387efbed59e32c0ae7e4e22ec98ef462f4751fde",
-		"testdata/parity/dht/dht_crawler_info_hash_triage.jsonl":                "2013b41b7013cd4ed6327ed1a75f89b858eac81e1f3b6c5c32b2a46a83074950",
-		"testdata/parity/dht/dht_info_hash_block_filter.jsonl":                  "1d9239bda37212cca3cd2b93c1b9cc1238d9ce54eb465aa0bdcf6a9141321b72",
+		"testdata/parity/dht/dht_crawler_get_peers.jsonl":                       "963b4831ad285b927d7104239cd464f8ec74a7f138773f90ec48c4ccf6fc5d74",
+		"testdata/parity/dht/dht_crawler_info_hash_triage.jsonl":                "f2d51a3f4f3e2ba95979978501cff2d1bd6d3ee343b4a7d5083c20bd25e5fd20",
+		"testdata/parity/dht/dht_info_hash_block_filter.jsonl":                  "51168fc9a9958dced4e5b0593334c67486cdc2ec241e8ad9581f3b0512071109",
 	}
 	crawlerRequestMetaInfoValidateDigests(t, want)
 	return want

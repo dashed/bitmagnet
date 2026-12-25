@@ -113,7 +113,7 @@ const blockedTorrentsBloomFilterLockSQL = "SELECT pg_catalog.pg_advisory_xact_lo
 
 // flush runs while the manager is locked, so everybody who filters waits for it. It ends at maxFlushTime, also if there
 // is no connection for it or the database doesn't answer. If the answer to the commit is missing, nobody knows whether
-// it was saved. The hashes that can wait stay in the buffer then, and to add one twice changes nothing.
+// it was saved. The hashes that can wait stay in the buffer then, and to add one twice does no harm.
 func (m *manager) flush(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, m.maxFlushTime)
 	defer cancel()
