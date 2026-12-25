@@ -1928,7 +1928,7 @@ The line of a harness in `campaigns.txt` ends with the number of its covers and 
 reach. Without one, an assumption that nothing satisfies would make every assertion hold. So these fail the job,
 whatever the list says: a harness without a cover, a cover that is not reached, an assertion of a harness that is not
 reached, and a run without one of Kani's checks. The list has names and not statements, so a proof can get weaker under
-its old name. For that there are the planted bugs: `kani_controls.py` changes the code in 131 places, one at a time, and
+its old name. For that there are the planted bugs: `kani_controls.py` changes the code in 140 places, one at a time, and
 names for each the proof and the check in it that has to fail. A proof that runs out of time or memory has not refused
 anything. CI runs them again if a proof or the code that it is about changes. It divides the modules with harnesses among
 several jobs, and a module that none of them names fails them. The planted bugs are divided too, and
@@ -2017,6 +2017,20 @@ Of the messages themselves, this much is proven, with any content in strings of 
   text.
 
 Messages with other keys or in another order are not proven yet.
+
+### What the end of the maintenance says
+
+`ends.rs` in `bitmagnet-dht` decides whether the crawler's maintenance came to a good end. For its nine tasks, in any
+order, whatever becomes of each, and with a stop from outside or none:
+
+- The end is good if and only if the stop came from outside, no task had ended before the others were told, and none
+  failed.
+- It names exactly those that had ended by themselves, and the one that stopped the others.
+- If a task panicked, there is no end that anybody could take for a good one.
+
+The supervisor says what it sees, and in that order. That it sees each end once and waits for all of them comes from
+tokio. That it passes on a panic, and that it looks who has ended before it tells the others, is for
+[its model and driver](#the-end-of-the-crawlers-maintenance).
 
 ### The wait before a job runs again
 

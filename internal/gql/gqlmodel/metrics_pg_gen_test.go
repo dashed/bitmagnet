@@ -101,9 +101,7 @@ type graphqlMetricsTorrentBucket struct {
 // TestGenerateGraphQLMetricsParityPg seeds only fixed oracle rows into an
 // already-migrated disposable database. It intentionally does not recreate the
 // public schema, so it can run after the Phase-2 Go search seeder. It does own
-// and clear the disposable queue_jobs table: the legacy unparenthesized queue
-// time predicate can leak unrelated non-pending rows through otherwise
-// selective filters, making an additive queue fixture nondeterministic.
+// and clear the disposable queue_jobs table, so that no other job is counted.
 func TestGenerateGraphQLMetricsParityPg(t *testing.T) {
 	dsn := os.Getenv("POSTGRES_DSN")
 	if dsn == "" {

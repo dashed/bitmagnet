@@ -2,7 +2,6 @@ package queuemetrics
 
 import (
 	"context"
-	"strings"
 	"time"
 
 	"github.com/bitmagnet-io/bitmagnet/internal/metrics"
@@ -36,38 +35,26 @@ type client struct {
 }
 
 func (c client) Request(ctx context.Context, req Request) ([]Bucket, error) {
-	params := []any{
-		req.BucketDuration,
-		req.BucketDuration,
-	}
-
-	var conditions []string
+	var filter metrics.Filter
 	if !req.StartTime.IsZero() {
-		conditions = append(conditions, "(status != 'pending' OR created_at >= ?)")
-		conditions = append(conditions, "(status = 'pending' OR ran_at >= ?)")
-		params = append(params, req.StartTime, req.StartTime)
+		filter.Require("status != 'pending' OR created_at >= ?", req.StartTime)
+		filter.Require("status = 'pending' OR ran_at >= ?", req.StartTime)
 	}
 
 	if !req.EndTime.IsZero() {
-		conditions = append(conditions, "(status != 'pending' OR created_at <= ?)")
-		conditions = append(conditions, "(status = 'pending' OR ran_at <= ?)")
-		params = append(params, req.EndTime, req.EndTime)
+		filter.Require("status != 'pending' OR created_at <= ?", req.EndTime)
+		filter.Require("status = 'pending' OR ran_at <= ?", req.EndTime)
 	}
 
 	if req.Queues != nil {
-		conditions = append(conditions, "queue IN ?")
-		params = append(params, req.Queues)
+		filter.Require("queue IN ?", req.Queues)
 	}
 
 	if req.Statuses != nil {
-		conditions = append(conditions, "status IN ?")
-		params = append(params, req.Statuses)
+		filter.Require("status IN ?", req.Statuses)
 	}
 
-	conditionClause := ""
-	if len(conditions) > 0 {
-		conditionClause = "WHERE (" + strings.Join(conditions, " AND ") + ")"
-	}
+	params := append([]any{req.BucketDuration, req.BucketDuration}, filter.Params()...)
 
 	var rawResult []rawBucket
 	if err := c.db.WithContext(ctx).Raw(`select queue,
@@ -78,7 +65,7 @@ func (c client) Request(ctx context.Context, req Request) ([]Bucket, error) {
         (date_part('epoch', sum(ran_at-run_after)) * INTERVAL '1 second') as latency
         from queue_jobs
        `+
-		conditionClause+
+		filter.SQL()+
 		`
     group by queue, status, created_at_bucket, ran_at_bucket
     order by queue, status, created_at_bucket, ran_at_bucket`,
