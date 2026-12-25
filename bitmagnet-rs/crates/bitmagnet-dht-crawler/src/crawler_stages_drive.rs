@@ -19,7 +19,7 @@ use std::future::poll_fn;
 use std::io::{BufRead as _, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -74,6 +74,7 @@ struct Setup {
     items: usize,
     rescrape: BTreeSet<usize>,
     known: BTreeSet<usize>,
+    blocked: BTreeSet<usize>,
     queue: NonZeroUsize,
     /// For the stages that save. The model has one size for all queues.
     save_queue: Option<NonZeroUsize>,
@@ -92,6 +93,7 @@ impl Setup {
             items: 0,
             rescrape: BTreeSet::new(),
             known: BTreeSet::new(),
+            blocked: BTreeSet::new(),
             queue: NonZeroUsize::MIN,
             save_queue: None,
             back: NonZeroUsize::MIN,
@@ -109,6 +111,7 @@ impl Setup {
                 "items" => setup.items = number(),
                 "rescrape" => setup.rescrape = several(),
                 "known" => setup.known = several(),
+                "blocked" => setup.blocked = several(),
                 "queue" => setup.queue = NonZeroUsize::new(number()).unwrap(),
                 "save_queue" => setup.save_queue = NonZeroUsize::new(number()),
                 "back" => setup.back = NonZeroUsize::new(number()).unwrap(),
@@ -243,6 +246,9 @@ fn failed(what: &str) -> AnyError {
 #[derive(Clone)]
 struct Database {
     items: BTreeMap<Id20, usize>,
+    blocked: BTreeSet<usize>,
+    /// How many of these triage asked the filter about.
+    turned_away: Arc<AtomicUsize>,
     lookups: Desk<Vec<usize>, Result<Vec<DhtTorrentTriageRow>, AnyError>>,
     torrent_writes: Desk<Vec<usize>, Result<(), DhtBatchWriteError>>,
     source_writes: Desk<Vec<usize>, Result<(), DhtBatchWriteError>>,
@@ -253,7 +259,10 @@ struct Database {
 #[async_trait::async_trait]
 impl DhtInfoHashBlockFilter for Database {
     async fn filter(&self, info_hashes: &[Id20]) -> Result<Vec<Id20>, AnyError> {
-        Ok(info_hashes.to_vec())
+        let is_blocked = |hash: &Id20| self.blocked.contains(&self.items[hash]);
+        let (blocked, others): (Vec<_>, Vec<_>) = info_hashes.iter().copied().partition(is_blocked);
+        self.turned_away.fetch_add(blocked.len(), Ordering::Relaxed);
+        Ok(others)
     }
 }
 
@@ -389,6 +398,8 @@ impl Crawler {
         let items: BTreeMap<_, _> = (0..setup.items).map(|item| (hash(item), item)).collect();
         let database = Database {
             items: items.clone(),
+            blocked: setup.blocked.clone(),
+            turned_away: Arc::default(),
             lookups: Desk::default(),
             torrent_writes: Desk::default(),
             source_writes: Desk::default(),
@@ -596,6 +607,7 @@ impl Crawler {
             scrape: Box::new({
                 let over = Arc::clone(&over);
                 let desk: Desk<usize, Result<GetPeersScrapeResult, ()>> = Desk::clone(&scrape_desk);
+                let panics = setup.has_bug("scrape-panics");
                 move |stop| {
                     noting(&over, STAGES[4], async move {
                         scrape
@@ -603,7 +615,11 @@ impl Crawler {
                                 wait_for_stop(stop),
                                 move |_, info_hash| {
                                     let (desk, item) = (desk.clone(), items[&info_hash]);
-                                    async move { desk.ask(item).await }
+                                    async move {
+                                        let answer = desk.ask(item).await;
+                                        assert!(!panics, "on purpose");
+                                        answer
+                                    }
                                 },
                                 || tokio::time::Instant::now() + Duration::from_secs(1),
                                 |_, _| std::future::ready(()),
@@ -966,16 +982,14 @@ impl Crawler {
             "offered": self.offered,
             "sent": by_stage([
                 json!(self.offered.len()),
-                json!(triage.get_peers_queued),
+                json!(triage.new),
                 json!(get_peers.meta_info_queued),
                 json!(meta_info.persist_queued),
-                json!(triage.scrape_queued + torrent.scrape_sent),
+                json!(triage.scraped + torrent.scrape_sent),
                 json!(scrape.persist_source_queued),
             ]),
             "taken": by_stage([
-                json!(triage.dequeued
-                    + triage.shutdown_queued_dropped
-                    + triage.route_closed_queued_dropped),
+                json!(triage.dequeued + triage.shutdown_queued_dropped),
                 json!(get_peers.dequeued + get_peers.shutdown_queued_dropped),
                 json!(meta_info.dequeued + meta_info.shutdown_queued_dropped),
                 json!(torrent.dequeued + torrent.shutdown_queued_dropped),
@@ -987,8 +1001,7 @@ impl Crawler {
             "dropped": by_stage([
                 json!(triage.shutdown_queued_dropped
                     + triage.shutdown_batch_dropped
-                    + triage.route_closed_queued_dropped
-                    + triage.route_closed_batch_dropped),
+                    + triage.route_closed_dropped),
                 json!(get_peers.queries_stopped
                     + get_peers.shutdown_queued_dropped
                     + get_peers.shutdown_tasks_cancelled
@@ -1016,7 +1029,8 @@ impl Crawler {
                 json!(source.shutdown_write_abandoned),
             ]),
             "ended": [
-                ["IsKnown", triage.discarded],
+                ["IsKnown", triage.known],
+                ["IsBlocked", triage.blocked],
                 ["NotLookedUp", triage.lookup_failure_dropped],
                 ["NoNode", get_peers.queries_failed],
                 ["NoPeers", get_peers.responses_without_peers],
@@ -1028,6 +1042,12 @@ impl Crawler {
                 ["SourceSaved", source.sources_persisted],
                 ["SourceRefused", source.writer_rejected_sources],
                 ["SourceUnheard", source.writer_outcome_unknown_sources],
+            ],
+            "routed": [
+                ["New", triage.new],
+                ["Scraped", triage.scraped],
+                ["Known", triage.known],
+                ["Blocked", triage.blocked],
             ],
             "saved": torrent.projected_persisted,
             "torrents": *self.database.torrents.lock().unwrap(),
@@ -1353,6 +1373,41 @@ fn a_stage_that_panics_ends_the_crawler() {
     };
     assert!(matches!(&exit.downstream.get_peers, Err(error) if error.is_panic()));
     assert_eq!(by_name(&crawler.state()["dropped"], "GetPeers"), 2);
+}
+
+/// Triage goes on if a route refuses its hashes. A route closes early only if its stage
+/// has ended by itself, and then the crawler ends at once: nobody lets time pass here.
+#[test]
+fn triage_ends_with_either_stage_behind_it() {
+    use DhtCrawlerPipelineDownstreamChild::{GetPeers, Scrape};
+    for (stage, child, setup) in [
+        ("GetPeers", GetPeers, "bug=get-peers-panics"),
+        ("Scrape", Scrape, "rescrape=0,1,2,3 bug=scrape-panics"),
+    ] {
+        let mut crawler = Crawler::start(Setup::parse(&format!(
+            "items=4 queue=1 back=1 inflight=1 batch=1 peers=1 {setup}"
+        )));
+        for item in 0..3 {
+            crawler.takes("offer", json!([item]));
+            crawler.takes("looked_up", json!([true]));
+        }
+        crawler.takes("offer", json!([3]));
+        // One is asked about, one is in the queue behind triage, one waits for room there,
+        // and one is in triage's own queue.
+        assert_eq!(crawler.asks(stage), json!([0]));
+        assert_eq!(by_name(&crawler.state()["sent"], stage), 2);
+
+        crawler.trigger = Some(DhtCrawlerPipelineTrigger::Downstream(child));
+        crawler.takes("no_answer", json!([stage, 0]));
+        assert!(
+            matches!(crawler.exit, Some(Ok(DhtCrawlerPipelineExit::Completed(_)))),
+            "{:?}",
+            crawler.exit
+        );
+        let state = crawler.state();
+        assert_eq!(by_name(&state["dropped"], stage), 1);
+        assert_eq!(by_name(&state["dropped"], "Triage"), 2);
+    }
 }
 
 #[test]

@@ -1438,7 +1438,7 @@ short one. `histories_find_each_broken_crawler` breaks the crawler in each way t
 
 ```sh
 spock test docs/dev/rust-rewrite/spec/crawler_stages.spock     # needs no database
-cd bitmagnet-rs && cargo test -p bitmagnet-dht-crawler --lib histories -- --nocapture
+cd bitmagnet-rs && cargo test --release -p bitmagnet-dht-crawler --lib histories -- --include-ignored --nocapture
 ```
 
 ### The books of one stage
@@ -1594,6 +1594,9 @@ A program such as the JSON API has no other work than its clients. After a stop 
 those that are under way get the time to finish that other work has. If one of them is cut then, the program
 does not say that all went well. A handler that panics costs only its own connection. The model
 `clients_are_the_work` has these rules, and a part of the driver's runs takes it.
+
+Such a program says how long a request may take, and the frame doesn't start it if a stop leaves less.
+The model leaves that out. The crate's tests have it.
 
 One end has a history of its own in the driver, as chance hardly ever finds it: a client that only asks how
 the work is gets cut, and all else is good. That is a good end.
@@ -1896,7 +1899,7 @@ time or memory.
   five torrents and three changes without trouble. A client that begins again is not promised
   anything about its last time. Orders other than by date are left out.
 - `crawler_stages.spock` has three hashes and room for one or two of everything, or up to 24 hashes in
-  the driven runs, or seven in the generated histories. A hash comes only once, a batch fails or
+  the driven runs, or eight in the generated histories. A hash comes only once, a batch fails or
   succeeds as a whole, and no stage panics. The nine tasks of the maintenance are one object there, and
   so are the routing table and the blocking filter, which never fail.
 - `stage_ledger.spock` has integers without a largest value, and the code has 64 bits. It assumes fewer

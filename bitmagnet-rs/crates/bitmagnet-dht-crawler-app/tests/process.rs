@@ -1,11 +1,14 @@
 //! The real program, from its start to its end.
 
+#[path = "../../bitmagnet-program/tests/support/silent_database.rs"]
+mod silent_database;
 #[path = "../../bitmagnet-program/tests/support/mod.rs"]
 mod support;
 
-use std::net::{SocketAddr, TcpListener};
+use std::net::SocketAddr;
 
 use bitmagnet_db::NEWEST_MIGRATION;
+use silent_database::a_signal_ends_the_wait_for_a_database;
 use support::{a_free_address, get, Running};
 
 const TEST_DATABASE_URL: &str = "BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL";
@@ -23,30 +26,9 @@ fn start(database: &str, http: SocketAddr, metrics: SocketAddr) -> Running {
     })
 }
 
-/// A database that takes the connection and never says a word would hold up the start for 20
-/// seconds.
 #[test]
 fn a_signal_ends_a_crawler_that_waits_for_its_database() {
-    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
-    silent.set_nonblocking(true).unwrap();
-    let database = format!("postgres://crawler@{}/none", silent.local_addr().unwrap());
-    let (http, metrics) = (a_free_address(), a_free_address());
-    let mut crawler = start(&database, http, metrics);
-    let mut connection = None;
-    crawler.runs_until("it asks its database", || {
-        connection = silent.accept().ok();
-        connection.is_some()
-    });
-    assert_eq!(
-        get(metrics, "/metrics").unwrap().0,
-        200,
-        "whoever watches it sees the start"
-    );
-
-    crawler.terminate();
-    // Nothing was lost.
-    crawler.ends_with(0);
-    drop(TcpListener::bind(http).expect("nobody has its address any more"));
+    a_signal_ends_the_wait_for_a_database(start);
 }
 
 #[test]

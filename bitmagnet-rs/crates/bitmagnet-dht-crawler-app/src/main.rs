@@ -1,5 +1,5 @@
 use bitmagnet_dht_crawler_app::{crawl, DhtCrawlerWriterAppConfig};
-use bitmagnet_program::{run, Ended, Program};
+use bitmagnet_program::{run, Ended, Program, StopLimit};
 use clap::Parser;
 
 fn main() -> anyhow::Result<Ended> {
@@ -9,7 +9,7 @@ fn main() -> anyhow::Result<Ended> {
         name: "bitmagnet-dht-crawler",
         http: projection.http_listen_addr,
         start_within: projection.startup_timeout.duration(),
-        stop_within: projection.shutdown_timeout.duration(),
+        stop: StopLimit::Whole(projection.shutdown_timeout.duration()),
     };
     Ok(run(program, async |start| {
         crawl(projection.crawler, start).await
