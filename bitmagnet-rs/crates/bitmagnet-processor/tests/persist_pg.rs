@@ -444,7 +444,8 @@ async fn transaction_order_upserts_tags_deletes_and_rolls_back() {
                 ProtocolId::from_hex(HASH_A).unwrap(),
                 ProtocolId::from_hex(HASH_B).unwrap(),
                 ProtocolId::from_hex(HASH_C).unwrap(),
-            ],
+            ]
+            .into(),
             ..ProcessTorrentParams::default()
         },
     )
@@ -468,7 +469,7 @@ async fn transaction_order_upserts_tags_deletes_and_rolls_back() {
             ("apis_enabled".into(), serde_json::json!(false)),
             ("tmdb_enabled".into(), serde_json::json!(false)),
         ])),
-        info_hashes: vec![ProtocolId::from_hex(HASH_A).unwrap()],
+        info_hashes: ProtocolId::from_hex(HASH_A).unwrap().into(),
         ..ProcessTorrentParams::default()
     };
     let runtime_materializer = Materializer::from_core().expect("compile runtime classifier");

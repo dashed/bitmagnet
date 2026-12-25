@@ -175,6 +175,7 @@ inductive stage_ledger::any_size~IgnoresTheLimit                  refused State:
 inductive stage_ledger::any_size~StartsWhenClosed                 refused State::start satisfies State::nothing_starts_once_closed
 
 model program_frame::program                                              ok
+model program_frame::clients_are_the_work                                 ok
 model program_frame::bug_never_runs_the_work                              invariant State::it_runs_the_work
 model program_frame::bug_misses_a_signal_during_the_start                 invariant State::hears_every_reason_to_stop
 model program_frame::bug_misses_the_second_signal                         invariant State::time_is_up_at_a_second_signal
@@ -195,6 +196,10 @@ model program_frame::bug_waits_for_metrics                                invari
 model program_frame::bug_says_clean_whatever_was_dropped                  invariant State::a_clean_report_is_true
 model program_frame::bug_fails_for_a_client                               invariant State::a_good_end_is_reported_as_clean
 model program_frame::bug_closes_nothing_after_http_broke                  invariant State::nothing_is_left_while_there_is_time
+model program_frame::bug_hurries_clients_that_are_the_work                step_property State::a_client_has_time
+model program_frame::bug_waits_for_clients_that_are_the_work              invariant State::a_client_holds_nothing_up_for_long
+model program_frame::bug_says_clean_for_work_that_it_cut                  invariant State::a_clean_report_is_true
+model program_frame::bug_one_request_ends_all                             invariant State::one_request_ends_no_other
 
 model queue_ownership::guarded_rollout                                    ok
 model queue_ownership::bug_wrong_order                                    invariant State::queue_is_served
@@ -247,6 +252,9 @@ model same_torrent::driven_without_a_comparison                           ok
 
 model stale_results::stale_results                                        ok
 model stale_results::stopped_before_it_ends                               ok
+model stale_results::stopped_beside_a_failure                             ok
+model stale_results::is_stopped_beside_a_failure                          invariant State::is_never_stopped_beside_a_failure
+model stale_results::only_stopped_beside_a_failure                        ok in only 23 states
 model stale_results::a_slow_run                                           ok
 model stale_results::a_slow_write                                         ok
 model stale_results::a_split                                              ok
@@ -264,6 +272,8 @@ model stale_results::ignores_hints_when_it_saves                          ok
 model stale_results::bug_puts_all_back                                    invariant State::no_needless_rerun
 model stale_results::bug_puts_back_every_time                             invariant State::no_needless_rerun
 model stale_results::bug_drops_the_changed                                invariant State::the_rows_are_current
+model stale_results::bug_drops_the_failed                                 invariant State::the_rows_are_current
+model stale_results::bug_drops_the_failed_after_a_stop                    invariant State::the_rows_are_current
 model stale_results::bug_takes_its_own_job                                invariant State::the_rows_are_current
 model stale_results::bug_forgets_the_request                              invariant State::a_rematch_stays_one
 model stale_results::beside_a_running_job                                 ok in only 15 states
@@ -525,12 +535,14 @@ driver same_torrent::rust_compares                                diverges
 driver stale_results::two_rust_workers                            ok in 30 runs
 driver stale_results::two_rust_workers_and_one_more_job           ok in 30 runs
 driver stale_results::a_worker_that_is_stopped_before_it_ends     ok in 30 runs
+driver stale_results::a_worker_that_is_stopped_beside_a_failure   ok in 5 runs
 driver stale_results::a_job_that_runs_out_of_time                 ok in 30 runs
 driver stale_results::a_job_that_fails_runs_again                 ok in 30 runs
 driver stale_results::a_job_beside_a_running_one                  ok in 3 runs
 driver stale_results::compares                                    diverges
 driver stale_results::is_not_refused_in_silence                   diverges
 driver stale_results::puts_back_only_what_changed                 diverges
+driver stale_results::queues_what_failed                          diverges
 driver stale_results::bug_saves_nothing                           diverges
 
 driver dht_loop::dht_loop                                  ok in 150 runs
@@ -584,6 +596,7 @@ driver stage_ledger::bug_has_a_lower_limit                        refused_enable
 
 driver program_frame::frame                                               ok in 150 runs
 driver program_frame::frame_to_every_corner                               ok in 50 runs
+driver program_frame::clients_are_the_work_of_the_frame                   ok in 100 runs
 driver program_frame::bug_frame_misses_the_second_signal                  diverges
 driver program_frame::bug_frame_misses_a_signal_during_the_start          diverges
 driver program_frame::bug_frame_refuses_everything                        refused_enabled before its first step
@@ -738,6 +751,7 @@ trace sole_settlement/generated-put-off::generated                           mat
 trace sole_settlement/generated-split-at-the-second-attempt::generated       matches all 16 lines
 trace sole_settlement/generated-split-beside-a-child-that-waits-already::generated  matches all 15 lines
 trace sole_settlement/generated-split-in-two::generated                      matches all 10 lines
+trace sole_settlement/generated-split-in-two-with-a-torrent-named-twice::generated  matches all 11 lines
 trace sole_settlement/generated-split-twice::generated                       matches all 15 lines
 trace sole_settlement/generated-split-with-a-missing-torrent::generated      matches all 16 lines
 trace sole_settlement/generated-split::generated                             matches all 14 lines
@@ -1098,10 +1112,16 @@ harness bitmagnet_dht::inbound::proofs::a_string_with_a_long_length_is_an_error_
 harness bitmagnet_dht::inbound::proofs::only_numbers_as_bep_3_writes_them_are_numbers                   5 covers
 harness bitmagnet_dht::inbound::proofs::the_text_of_a_number_ends_at_the_first_e                        3 covers
 
-harness bitmagnet_dht::inbound::proofs::message::a_list_of_one_address_brings_it              2 covers
-harness bitmagnet_dht::inbound::proofs::message::an_ip_without_a_port_costs_nothing           2 covers
-harness bitmagnet_dht::inbound::proofs::message::an_odd_entry_costs_no_other_address          1 covers
-harness bitmagnet_dht::inbound::proofs::message::three_addresses_of_a_list_come_out_in_order  1 covers
+harness bitmagnet_dht::inbound::message_proofs::a_find_node_comes_out                            1 covers
+harness bitmagnet_dht::inbound::message_proofs::a_get_peers_comes_out                            1 covers
+harness bitmagnet_dht::inbound::message_proofs::a_list_of_one_address_brings_it                  2 covers
+harness bitmagnet_dht::inbound::message_proofs::a_ping_comes_out                                 1 covers
+harness bitmagnet_dht::inbound::message_proofs::a_sample_infohashes_comes_out                    1 covers
+harness bitmagnet_dht::inbound::message_proofs::an_announce_peer_comes_out                       1 covers, ascii_is_text for from_utf8
+harness bitmagnet_dht::inbound::message_proofs::an_announce_peer_with_an_implied_port_comes_out  1 covers, ascii_is_text for from_utf8
+harness bitmagnet_dht::inbound::message_proofs::an_ip_without_a_port_costs_nothing               2 covers
+harness bitmagnet_dht::inbound::message_proofs::an_odd_entry_costs_no_other_address              1 covers
+harness bitmagnet_dht::inbound::message_proofs::three_addresses_of_a_list_come_out_in_order      1 covers
 
 harness bitmagnet_dht::scrape::proofs::an_index_sets_its_own_bit_and_no_other        4 covers
 harness bitmagnet_dht::scrape::proofs::only_strings_of_256_bytes_are_scrape_filters  3 covers

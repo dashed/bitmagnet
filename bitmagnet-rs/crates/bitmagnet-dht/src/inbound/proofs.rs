@@ -1,4 +1,4 @@
-//! Proofs about the smallest parts of the decoder, run by Kani. Those about messages are in `message`.
+//! Proofs about the smallest parts of the decoder, run by Kani. Those about messages are in `message_proofs`.
 //!
 //! The expected values come from BEP 3: "Strings are length-prefixed base ten followed by a colon and
 //! the string." "Integers are represented by an 'i' followed by the number in base 10 followed by an
@@ -7,8 +7,6 @@
 //! ones of the parent module.
 
 use super::*;
-
-mod message;
 
 /// Any datagram that is let in, and any place in it or right behind it.
 fn any_cursor() -> Cursor<'static> {
@@ -189,7 +187,7 @@ fn the_text_of_a_number_ends_at_the_first_e() {
 
 /// Stands for `std::str::from_utf8`. What it takes on trust is that ASCII is UTF-8. It fails if the
 /// decoder hands over anything else.
-fn ascii_is_text(bytes: &[u8]) -> Result<&str, std::str::Utf8Error> {
+pub(super) fn ascii_is_text(bytes: &[u8]) -> Result<&str, std::str::Utf8Error> {
     for byte in bytes {
         assert!(byte.is_ascii(), "only ASCII is taken for a text");
     }

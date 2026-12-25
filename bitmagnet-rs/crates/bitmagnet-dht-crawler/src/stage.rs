@@ -22,23 +22,23 @@
 //!   tells the other stages that the time is up.
 //! - **The counts.** Every item and every result is counted once, whichever way it
 //!   leaves, also if the future of [`run`] is dropped. The sums are the business of
-//!   [`Ledger`], which has their rules. This module only tells it what happens: an
-//!   item can only leave the queue through [`Intake`], and only work as [`Held`].
+//!   [`Books`], and the rules behind them of `bitmagnet-stage-ledger`. This file only
+//!   says what happens: an item can only leave the queue through [`Intake`], and only
+//!   work as [`Held`].
 
-use std::collections::VecDeque;
 use std::future::Future;
-use std::num::{NonZeroU64, NonZeroUsize};
+use std::num::NonZeroUsize;
 use std::ops::Deref;
 use std::panic::resume_unwind;
 use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
 use bitmagnet_dht::{
     DhtGetPeersReceiver, DhtInfoHashTriageReceiver, DhtInfoHashTriageRequest, DhtScrapeReceiver,
 };
-use bitmagnet_stage_ledger::{Counts, Ending, Entry, HandedOn, Ledger};
+use bitmagnet_stage_ledger::{Ending, HandedOn};
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::{sleep_until, Instant};
@@ -47,6 +47,9 @@ use crate::{
     DhtMetaInfoRequest, DhtPersistSourceReceiver, DhtPersistSourceRequest,
     DhtPersistTorrentReceiver, DhtPersistTorrentRequest, DhtRequestMetaInfoReceiver,
 };
+
+mod books;
+pub(crate) use books::{Books, Held};
 
 /// What a stage does with what it takes. [`run`] does the rest.
 pub(crate) trait Stage: Send + Sync + 'static {
@@ -227,119 +230,6 @@ pub(crate) fn as_usize(count: u64) -> usize {
     usize::try_from(count).unwrap_or(usize::MAX)
 }
 
-/// The books of a stage. Its loop and its tasks write them, and anybody may read them.
-///
-/// The lock is held for one step of the [`Ledger`], and never while anything waits. So
-/// whoever reads the counts sees them between two steps, where the sums are right.
-#[derive(Clone)]
-pub(crate) struct Books(Arc<Mutex<Ledger>>);
-
-impl Default for Books {
-    /// For a stage that works on one item or batch at a time.
-    fn default() -> Self {
-        Self(Arc::new(Mutex::new(Ledger::new(NonZeroU64::MIN))))
-    }
-}
-
-impl Books {
-    /// Begins new books, for a stage that works on so many `at_once`. This is for whoever
-    /// makes the stage.
-    pub(crate) fn begin(&self, at_once: NonZeroUsize) {
-        let limit = NonZeroU64::try_from(at_once).unwrap_or(NonZeroU64::MAX);
-        *self.ledger() = Ledger::new(limit);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn at_once(&self) -> NonZeroUsize {
-        NonZeroUsize::new(as_usize(self.ledger().limit())).unwrap()
-    }
-
-    pub(crate) fn counts(&self) -> Counts {
-        self.ledger().counts()
-    }
-
-    fn ledger(&self) -> MutexGuard<'_, Ledger> {
-        // Nothing can panic in between, so the books are right whatever the lock says.
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-/// A batch at work, by what it found. Only [`Intake::fill`] makes one, and it goes back
-/// into the books when it is dropped, if not before.
-pub(crate) struct Held<F> {
-    books: Books,
-    /// From these books, and `None` once it is back in them.
-    entry: Option<Entry>,
-    waiting: VecDeque<F>,
-}
-
-impl<F> Held<F> {
-    fn start(books: &Books) -> Option<Self> {
-        let entry = books.ledger().start()?;
-        Some(Self {
-            books: books.clone(),
-            entry: Some(entry),
-            waiting: VecDeque::new(),
-        })
-    }
-
-    /// Takes a step in the books, unless it is back in them.
-    fn step<T>(&mut self, step: impl FnOnce(&mut Ledger, &mut Entry) -> T) -> Option<T> {
-        let entry = self.entry.as_mut()?;
-        Some(step(&mut self.books.ledger(), entry))
-    }
-
-    pub(crate) fn found(&mut self, result: F) {
-        self.step(Ledger::find);
-        self.waiting.push_back(result);
-    }
-
-    /// How many items are not [`Self::done`].
-    pub(crate) fn items(&self) -> usize {
-        self.entry
-            .as_ref()
-            .map_or(0, |entry| as_usize(entry.items()))
-    }
-
-    /// There is nothing more to do for so many of the items.
-    pub(crate) fn done(&mut self, items: usize) {
-        let was_there = self.step(|ledger, entry| ledger.done(entry, items as u64));
-        debug_assert_eq!(was_there, Some(true), "it has fewer than {items} items");
-    }
-
-    fn handed_on(&mut self, how: HandedOn) {
-        let was_there = self.step(|ledger, entry| ledger.hand_on(entry, how));
-        debug_assert_eq!(was_there, Some(true), "no result was waiting");
-    }
-
-    /// Runs a side effect that is about all items that are not [`Self::done`]. If it is
-    /// dropped before it ends, they are counted as `unsure`: it may have taken place or
-    /// not.
-    pub(crate) async fn act<T>(&mut self, effect: impl Future<Output = T>) -> T {
-        self.step(|_, entry| entry.act());
-        let result = effect.await;
-        self.step(|_, entry| entry.has_acted());
-        result
-    }
-
-    /// Takes it out of the stage. Its place is free then.
-    pub(crate) fn end(&mut self, how: Ending) {
-        if let Some(entry) = self.entry.take() {
-            self.books.ledger().end(entry, how);
-        }
-    }
-}
-
-impl<F> Drop for Held<F> {
-    fn drop(&mut self) {
-        self.end(if std::thread::panicking() {
-            Ending::Panicked
-        } else {
-            Ending::Dropped
-        });
-    }
-}
-
 /// Runs a stage until its queue closes or `time_is_up` resolves, as the module's
 /// documentation says. How much it works on at once is up to its `books`.
 pub(crate) async fn run<S, Q, T>(
@@ -384,10 +274,7 @@ where
 /// One input, until its last result is handed on.
 async fn see_through<S: Stage>(stage: Arc<S>, input: S::Input, mut held: Held<S::Found>) {
     let worked = stage.work(input, &mut held).await;
-    while let Some(result) = held.waiting.pop_front() {
-        let how = stage.hand_on(result).await;
-        held.handed_on(how);
-    }
+    held.hand_on(&*stage).await;
     held.end(match worked {
         Some(()) => Ending::Worked,
         None => Ending::GaveUp,
@@ -427,7 +314,7 @@ impl<'a, Q: Queue> Intake<'a, Q> {
 
     /// Whether one more batch may go to work.
     fn has_room(&self) -> bool {
-        self.books.ledger().has_room()
+        self.books.has_room()
     }
 
     /// Takes one more item, or waits until the batch is due. Gives the batch when it
@@ -465,14 +352,14 @@ impl<'a, Q: Queue> Intake<'a, Q> {
     /// The one way from the queue into a batch. Once the stage has ended, it only
     /// counts the item and drops it.
     fn take(&mut self, item: Q::Item) {
-        if self.books.ledger().take() {
+        if self.books.take() {
             self.batch.push(item);
         }
     }
 
     fn close(&mut self) {
         self.queue.close();
-        self.books.ledger().close();
+        self.books.close();
     }
 
     /// Ends the stage at once: empties the queue, drops the tasks, and waits until
@@ -802,7 +689,7 @@ mod tests {
     #[should_panic(expected = "it has fewer than 2 items")]
     fn a_debug_build_stops_a_stage_that_is_done_with_more_than_it_has() {
         let books = Books::default();
-        assert!(books.ledger().take());
+        assert!(books.take());
         Held::<()>::start(&books).unwrap().done(2);
     }
 

@@ -42,7 +42,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `maintenance_stop.spock` | Does the crawler's maintenance tell a stop from a child that ended by itself, whoever hears the stop first? | Yes. See [below](#the-end-of-the-crawlers-maintenance) |
 | `crawler_stages.spock` | Does each hash get through the stages of the crawler, or leave for a reason that is counted, also at a stop? | Yes, also if the stop takes too long. See [below](#the-stages-of-the-crawler) |
 | `stage_ledger.spock` | Do the numbers of one stage add up after every step, whatever its limit and however many hashes it takes? | Yes. Proven for every size, but for what is [below](#the-books-of-one-stage) |
-| `program_frame.spock` | Does a program hear every signal, close things in order, and end within its limit whatever its work, a client or a closer does? | Yes, for the two DHT programs. See [below](#how-a-program-starts-runs-and-ends) |
+| `program_frame.spock` | Does a program hear every signal, close things in order, and end within its limit whatever its work, a client or a closer does? | Yes, for the two DHT programs and the JSON API. See [below](#how-a-program-starts-runs-and-ends) |
 
 ## What is established, and what isn't
 
@@ -374,7 +374,9 @@ in the middle of their own statements and commits, so imports, new sources and t
 to get past the locks that they hold there. Spock compares every state with the model.
 `a_job_beside_a_running_one` goes straight to the history above, and `is_not_refused_in_silence` must
 fail: in its model the queue refuses the job of step 3. `a_worker_that_is_stopped_before_it_ends` ends
-the connection that holds the job, after the worker has written and before the job is done. In
+the connection that holds the job, after the worker has written and before the job is done.
+`a_worker_that_is_stopped_beside_a_failure` does that when TMDB has failed for the other torrent of
+the job. No job of its own names that torrent yet, so the old job has to come back. In
 `a_job_that_runs_out_of_time` TMDB does not answer, and the worker drops the run.
 
 ```sh
@@ -1508,6 +1510,11 @@ does all it can. These hold in all of the 227,952 states of `program`, with 3 si
   has panicked.
 - The program ends within its limit. It says that all went well if that is true, and only then.
 
+A program such as the JSON API has no other work than its clients. After a stop it takes no new request, and
+those that are under way get the time to finish that other work has. If one of them is cut then, the program
+does not say that all went well. A handler that panics costs only its own connection. The model
+`clients_are_the_work` has these rules, and a part of the driver's runs takes it.
+
 Each `bug_` model breaks one of these in one way, and is refused by the rule that it names. For example, in
 `bug_only_a_signal_starts_the_clock` a program whose work asks for a stop itself never ends.
 
@@ -1629,10 +1636,11 @@ The line of a harness in `campaigns.txt` ends with the number of its covers and 
 reach. Without one, an assumption that nothing satisfies would make every assertion hold. So these fail the job,
 whatever the list says: a harness without a cover, a cover that is not reached, an assertion of a harness that is not
 reached, and a run without one of Kani's checks. The list has names and not statements, so a proof can get weaker under
-its old name. For that there are the planted bugs: `kani_controls.py` changes the code in 78 places, one at a time, and
+its old name. For that there are the planted bugs: `kani_controls.py` changes the code in 85 places, one at a time, and
 names for each the proof and the check in it that has to fail. A proof that runs out of time or memory has not refused
-anything. CI runs them again if a proof or the code that it is about changes. It gives the crates to two machines, and
-a crate with a harness that is in none of the jobs fails them.
+anything. CI runs them again if a proof or the code that it is about changes. It divides the modules with harnesses among
+several jobs, and a module that none of them names fails them. The planted bugs are divided too, and
+`campaigns_test.py` checks that the jobs plant each one once.
 
 ### The filter of the blocked torrents
 
@@ -1704,8 +1712,11 @@ Of the messages themselves, this much is proven, with any content in strings of 
 
 - From a list of up to three `values`, each address comes out, in order. An entry that is no address costs no other one.
 - An `ip` without a port costs nothing: the message comes out as if it had none.
+- `ping`, `find_node`, `get_peers`, `sample_infohashes` and `announce_peer` bring exactly what was in them: `t`, who asks,
+  the target or the hash, and the token. An announcement is proven only for the port 6881. With any digits in the port,
+  Kani doesn't know where the number ends, nor where anything behind it is, and needs more than 4 GB.
 
-Other messages are not proven yet.
+Answers are not proven yet, and neither are messages with other keys or in another order.
 
 ### The wait before a job runs again
 
@@ -1756,14 +1767,14 @@ time or memory.
   beside it.
 - `stale_results.spock` has two torrents, two workers, and at most three jobs from outside, one write
   by something else, one new source, one failure of TMDB, one timeout, one split and one crash, not
-  all of them in one model. It has no pause before a new job, no priorities and no flags, and each
-  commit is one step. `worker_pg/stale.rs` has the pause, the priority and the flags. The driver never splits
-  a job.
+  all of them in one model. One model has two failures, and only the steps around a crash. It has no
+  pause before a new job, no priorities and no flags, and each commit is one step. `worker_pg/stale.rs`
+  has the pause, the priority and the flags. The driver never splits a job.
 - `delete_jobs.spock` has three torrents and one job at a time. A write is one step, so it can't see
   what another writer commits while it runs. `worker_pg` has a test for that:
   `a_torrent_that_someone_is_writing_is_not_deleted`. The model has no rule for a torrent that comes
-  back after its hash is in the filter: the crawler goes on passing it over, because the filter can't
-  forget.
+  back after its hash is in the filter: the crawler goes on passing it over, until the filter happens
+  to forget the hash. No model has that.
 - `WorkerLoop.tla` has at most four jobs, a list of one, one retry and one outage. A `COMMIT` that is
   dropped has its result at once, not later. No driven run has an outage. It assumes that the cool-off
   outlasts a poll, and it has no second consumer. The driven runs use an exclusion that never

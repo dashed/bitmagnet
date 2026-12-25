@@ -1,0 +1,23 @@
+name: Optimised dependencies
+description: >-
+  Lets Cargo optimise the crates that the workspace depends on, for the jobs whose tests spend most of
+  their time in those. Our own crates stay as they are. All keep their debug assertions and overflow
+  checks. Comes before rust-cache, which has both settings in its key. Cargo looks for the file from
+  the folder in which it runs, so a command that uses this job's build folder has to run inside the
+  checkout.
+runs:
+  using: composite
+  steps:
+    # The environment cannot set this for the dependencies alone. In Cargo.toml it would also be for
+    # local builds, whose dependencies would then take much longer to build.
+    - shell: bash
+      working-directory: ${{ github.workspace }}
+      run: |
+        mkdir -p .cargo
+        cat > .cargo/config.toml <<'TOML'
+        [profile.dev.package."*"]
+        opt-level = 1
+        TOML
+        # A backtrace still names each line. As a variable it also keeps rust-cache from beginning with
+        # an older cache, whose unoptimised crates it would then save beside the new ones.
+        echo 'CARGO_PROFILE_DEV_DEBUG=line-tables-only' >> "$GITHUB_ENV"

@@ -6359,7 +6359,7 @@ fn split_children(info_hashes: &[&str]) -> BTreeMap<String, bitmagnet_queue::Que
             let job = process_torrent_job(
                 &ProcessTorrentParams {
                     classifier_workflow: "default".to_owned(),
-                    info_hashes: vec![ProtocolId::from_hex(hash).unwrap()],
+                    info_hashes: ProtocolId::from_hex(hash).unwrap().into(),
                     ..ProcessTorrentParams::default()
                 },
                 QueueJobOptions::default(),

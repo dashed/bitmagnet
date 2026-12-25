@@ -391,24 +391,12 @@ async fn a_split_that_is_rolled_back() -> Run {
     };
     stage.recorder.committed().await.expect("record the child");
     let run = stage.play_out().await;
-    assert_eq!(
-        steps(&run.recording),
-        [
-            "enqueue",
-            "crash",
-            "polled", // the split that did not commit
-            "enqueue",
-            "split_or_fail",
-            "polled", // the one that did
-            "persist",
-            "settle",
-            "polled",
-            "persist",
-            "settle",
-            "polled",
-            "polled",
-        ]
-    );
+    // The split that did not commit, and the one that did. One child waits already then, so it
+    // adds a single job, as a settle can too, and has no name.
+    let parent_twice = ["enqueue", "crash", "polled", "enqueue", "?", "polled"];
+    let children = ["persist", "settle", "polled"].repeat(2);
+    let expected = [&parent_twice[..], &children, &["polled"]].concat();
+    assert_eq!(steps(&run.recording), expected);
     let split = &run.history.commits[2];
     assert_eq!(added_jobs(split), [child_row(HASH_LOCAL)]);
     assert_eq!(

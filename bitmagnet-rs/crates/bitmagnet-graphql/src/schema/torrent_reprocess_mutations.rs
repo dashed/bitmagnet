@@ -475,7 +475,7 @@ fn normalize(input: TorrentReprocessInput) -> Result<TorrentReprocessRequest, Re
                 ],
             })
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<_, _>>()?;
 
     let panic = || ReprocessFailure::at_field(GO_RECOVERED_PANIC_MESSAGE);
     let classifier_workflow = match input.classifier_workflow {
@@ -774,7 +774,7 @@ mod tests {
             classify_mode: CLASSIFY_MODE_REMATCH,
             classifier_workflow: String::new(),
             classifier_flags: flags(&[("apis_enabled", false), ("local_search_enabled", false)]),
-            info_hashes: vec![id(HASH_A)],
+            info_hashes: id(HASH_A).into(),
         };
         let pinned = classification_params(&base).expect("supported flags");
         assert_eq!(pinned.classifier_workflow, "default");

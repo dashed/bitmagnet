@@ -103,6 +103,8 @@ fn each_outcome_is_a_run_of_the_model() {
         scenario
     };
     let one = || torrent("It.2021.mkv");
+    let mut named_twice = scenario(vec![refused("Matrix.mkv"), one()], true);
+    named_twice.job.repeats = true;
     let mut refused_beside_a_clash = clashing(true);
     refused_beside_a_clash.torrents[2] = refused("Matrix.mkv");
     let cases = [
@@ -155,6 +157,16 @@ fn each_outcome_is_a_run_of_the_model() {
             "split in two",
             scenario(vec![one(), refused("Matrix.mkv")], true),
             calm,
+            Fate::Split,
+        ),
+        // The new job names it once, so it is the one that waits (EPHYRA_REPLAY 20261223:352).
+        (
+            "split in two with a torrent named twice",
+            named_twice,
+            Around {
+                child_waits: true,
+                ..calm
+            },
             Fate::Split,
         ),
         ("split twice", refused_beside_a_clash, calm, Fate::Split),
@@ -217,6 +229,7 @@ fn each_outcome_is_a_run_of_the_model() {
             "insert_owed",
             "publish",
             "publish_nothing",
+            "refused_write",
         ],
         unobserved: UNOBSERVED,
     });

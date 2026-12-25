@@ -127,7 +127,7 @@ fn unique_fixture_id() -> Id20 {
 fn classifier_job(info_hash: Id20) -> QueueJob {
     process_torrent_job(
         &ProcessTorrentParams {
-            info_hashes: vec![ProtocolId::from_bytes(*info_hash.as_bytes())],
+            info_hashes: ProtocolId::from_bytes(*info_hash.as_bytes()).into(),
             ..ProcessTorrentParams::default()
         },
         QueueJobOptions::default().with_delay(Duration::from_secs(60)),
