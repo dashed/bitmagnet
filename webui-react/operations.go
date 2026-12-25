@@ -95,7 +95,7 @@ func (f pageFile) Read(to []byte) (int, error) {
 func (f pageFile) Stat() (fs.FileInfo, error) {
 	info, err := f.File.Stat()
 
-	return pageInfo{FileInfo: info, size: f.Reader.Size()}, err
+	return pageInfo{FileInfo: info, size: f.Size()}, err
 }
 
 type pageInfo struct {
