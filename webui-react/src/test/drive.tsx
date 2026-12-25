@@ -146,8 +146,10 @@ const ANSWERS: Record<Transport, (of: string, nr: number) => unknown> = {
   },
   Json: (of, nr) =>
     ({
+      backend: "postgresql",
       facets: {},
       hasNextPage: false,
+      incomplete: [],
       items: [
         {
           dhtSeenCount: 0,
@@ -418,7 +420,7 @@ export async function start(
 
   act(() =>
     root.render(
-      <ApiProvider with={{ client, queryClient }}>
+      <ApiProvider with={{ client, isTrial: false, queryClient }}>
         <App client={client} isByHand={isByHand} />
       </ApiProvider>,
     ),

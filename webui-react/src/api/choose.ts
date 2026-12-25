@@ -57,7 +57,8 @@ export function choose(page: string | undefined, trial: string | null): Chosen {
   return {
     choice: Object.fromEntries(
       NAMES.map((name) => [name, names.includes(name) && isReady(name) ? json : graphql]),
-    ) as Choice,
+      // It has every name, and `json` only where it is ready.
+    ) as unknown as Choice,
     isTrial: ofTrial !== null,
     problems,
   };
