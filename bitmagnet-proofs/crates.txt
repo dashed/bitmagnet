@@ -5,3 +5,4 @@ bitmagnet-lock-order        LockOrder
 bitmagnet-routing-tree      RoutingTree
 bitmagnet-stage-ledger      StageLedger    Ledger::new=with_limit
 bitmagnet-stage-places      StagePlaces
+bitmagnet-metadata-exchange MetadataExchange

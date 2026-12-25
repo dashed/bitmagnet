@@ -172,7 +172,7 @@ enum StartStep {
 }
 
 enum WorkStep {
-    Asks,
+    Asks { by_its_part: bool },
     Ends { ok: bool },
 }
 
@@ -450,7 +450,7 @@ impl Frame {
                 Reason::Signal(_) => "Signal",
                 Reason::StartFailed => "StartFailed",
                 Reason::StartTookTooLong => "StartTooLong",
-                Reason::Asked(_) => "WorkAsked",
+                Reason::Asked(_) | Reason::PartEnded(_) => "WorkAsked",
                 Reason::WorkEnded => "WorkEnded",
                 Reason::HttpEnded => "HttpEnded",
                 Reason::MetricsEnded => "MetricsEnded",
@@ -526,7 +526,9 @@ impl Frame {
                 }
                 self.asks += 1;
                 self.since.get_or_insert(now);
-                self.work.send(WorkStep::Asks).is_ok()
+                // For the model both are the same.
+                let by_its_part = self.now % 2 == 1;
+                self.work.send(WorkStep::Asks { by_its_part }).is_ok()
             }
             "work_ends" => {
                 if work != WorkSeen::Runs || self.setup.clients_are_the_work {
@@ -664,6 +666,8 @@ fn the_work(
     goes: Arc<Notify>,
 ) -> Work {
     let in_work = shared.clone();
+    let (end_part, part_ends) = oneshot::channel::<()>();
+    let mut end_part = Some(end_part);
     let work = Work::new(
         router(shared.clone()),
         move |stop| async move {
@@ -678,9 +682,12 @@ fn the_work(
             }));
             loop {
                 match steps.recv().await.expect("the driver is there") {
-                    WorkStep::Asks => {
-                        stop.begin("a part of the work has ended");
-                    }
+                    // The end of a part beside the work asks for a stop, too. It can end only once.
+                    WorkStep::Asks { by_its_part } => match end_part.take_if(|_| by_its_part) {
+                        // After a stop nobody has the other half any more.
+                        Some(end_part) => drop(end_part.send(())),
+                        None => drop(stop.begin("the work asks")),
+                    },
                     WorkStep::Ends { ok } => {
                         in_work.see().work = WorkSeen::Ended { ok };
                         return ok;
@@ -692,6 +699,15 @@ fn the_work(
             anyhow::ensure!(ok == Some(&true), "the work ended as it should not");
             Ok(())
         },
+    )
+    .beside(
+        "a part",
+        Some(async {
+            // The work has the other half. If that ends first, this goes on until the stop.
+            if part_ends.await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }),
     );
     // A task that is dropped may be in the middle of something. This one is until a step says so.
     let begin = work.begin;
