@@ -2026,6 +2026,8 @@ and no step fits.
 
 - Anything about the real network: who is there, what they send, and how many of them answer.
 - Load, and how fast a crawler is. The worlds are small.
+- A database that falls silent. One that goes away refuses connections here, so a crawler hears of it
+  at once.
 
 ## Reading the standby counter
 
