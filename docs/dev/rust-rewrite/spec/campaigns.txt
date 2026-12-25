@@ -561,6 +561,7 @@ driver queue_worker::batch_worker                                   ok in 4 runs
 driver queue_worker::batch_worker_with_errors                       ok in 2 runs
 driver queue_worker::batch_worker_with_stops                        ok in 4 runs
 driver queue_worker::batch_worker_with_hanging_commits              ok in 1 runs
+driver queue_worker::batch_worker_told_twice                        ok in 2 runs
 driver queue_worker::bug_batch_waits_for_its_job                    refused_enabled
 driver queue_worker::bug_batch_is_restarted_at_once                 diverges
 driver queue_worker::process_torrent_worker                         ok in 4 runs

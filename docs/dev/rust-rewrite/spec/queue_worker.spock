@@ -277,7 +277,7 @@ impl State {
         }
     }
 
-    // The time that a stop gives is over.
+    // The time that a stop gives is over, or a second signal has ended it.
     action grace_ends(self) -> State {
         require self.alive() && self.stopping && !WAITS_FOR_ITS_JOB;
         Self {
@@ -592,6 +592,13 @@ test batch_worker_with_hanging_commits {
     seeds = 1;
     // Long enough for one of each.
     steps = 28;
+}
+
+// It has an hour for its job after a stop, but a second signal ends that at once.
+test batch_worker_told_twice {
+    ..batch_worker_with_stops;
+    args = ["batch", "stops=6", "kills=0", "polls=0", "errors=0", "stalls=0", "told-twice"];
+    seeds = 2;
 }
 
 // With a grace of an hour it goes on with its job after a stop, as it did before #53:

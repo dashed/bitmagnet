@@ -97,7 +97,7 @@ impl Program {
     }
 }
 
-/// What a test in the spec passes: `PROGRAM stops=N kills=N polls=N errors=N stalls=N [commits-hang] [BUG]`.
+/// What a test in the spec passes: `PROGRAM stops=N kills=N polls=N errors=N stalls=N [commits-hang] [told-twice] [BUG]`.
 struct Settings {
     program: Program,
     /// The model's bounds. The real worker has none, so the driver refuses what goes past them.
@@ -108,6 +108,8 @@ struct Settings {
     supervised: bool,
     /// The program gives a job an hour after a stop.
     patient: bool,
+    /// It has the same hour, and a second `SIGTERM` ends it.
+    told_twice: bool,
     /// The program does not hear of a stop while a claim is on its way.
     deaf: bool,
     /// The jobs are not of the kind that the program takes.
@@ -127,6 +129,7 @@ impl Settings {
             commits_hang: false,
             supervised: false,
             patient: false,
+            told_twice: false,
             deaf: false,
             refused: false,
         };
@@ -138,6 +141,7 @@ impl Settings {
                 ("commits-hang", _) => read.commits_hang = true,
                 ("restarted-at-once", _) => read.supervised = true,
                 ("waits-for-its-job", _) => read.patient = true,
+                ("told-twice", _) => (read.patient, read.told_twice) = (true, true),
                 ("waits-for-its-claim", _) => read.deaf = true,
                 ("refuses-everything", _) => read.refused = true,
                 _ => bail!("unknown setting {word:?}"),
@@ -844,7 +848,15 @@ impl Workers {
         if self.ended()?.is_some() || !self.process()?.stopping {
             return Ok(false);
         }
-        let ended = self.ends_within(GRACE + PROMPT).await?;
+        let grace = if self.settings.told_twice {
+            // Two signals that come at once may count as one.
+            sleep(Duration::from_secs(1)).await;
+            self.signal_term().await?;
+            Duration::ZERO
+        } else {
+            GRACE
+        };
+        let ended = self.ends_within(grace + PROMPT).await?;
         self.after_the_end().await?;
         Ok(ended)
     }

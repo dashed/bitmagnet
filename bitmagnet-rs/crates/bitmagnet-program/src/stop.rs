@@ -156,15 +156,15 @@ impl Stop {
     /// Asks the whole program to stop, if nothing has yet. Its time begins now, and `why` is in the
     /// log. If the program is stopping already, this changes nothing.
     ///
-    /// There is no other way to the clock of the stop. So no work can wait for one that nobody has
-    /// started.
+    /// Whoever waits for a clock of their own gets it only here, so nobody can wait for one that
+    /// was never started.
     pub fn begin(&self, why: &'static str) -> TimeIsUp {
         self.begin_for(Reason::Asked(why));
         self.time_is_up()
     }
 
-    /// This never resolves before [`Self::asked`].
-    pub(crate) fn time_is_up(&self) -> TimeIsUp {
+    /// Resolves when the time that a stop leaves is over, and never before [`Self::asked`].
+    pub fn time_is_up(&self) -> TimeIsUp {
         let stop = self.clone();
         TimeIsUp(Box::pin(stop.after_the_time_to_finish(Duration::ZERO)))
     }

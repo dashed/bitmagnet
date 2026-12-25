@@ -573,6 +573,7 @@ each database error the worker's `/metrics` must have counted it.
 | --- | --- |
 | `batch_worker` | It does what one loop has to |
 | `batch_worker_with_hanging_commits` | The same for a job that it drops during its `COMMIT`, which then gets through or does not |
+| `batch_worker_told_twice` | The same with a grace of an hour, which a second signal ends at once |
 | `process_torrent_worker` | The same |
 | `process_torrent_worker_with_a_stalled_claim` | The same for a stop while the claim has no answer. Until [#53](https://github.com/dashed/bitmagnet/issues/53) it waited for the claim, and ran its job |
 | `bug_process_torrent_waits_for_its_claim` | If it hears of the stop only when the claim has an answer: refused at the stop, as it still runs |
@@ -1480,6 +1481,9 @@ does not say that all went well. A handler that panics costs only its own connec
 
 Such a program says how long a request may take, and the frame doesn't start it if a stop leaves less.
 The model leaves that out. The crate's tests have it.
+
+A program without an HTTP server of its own, such as the batch worker, has `()` for its address, and can't
+bring a router. For the model that is a server which nobody asks.
 
 Each `bug_` model breaks one of these in one way, and is refused by the rule that it names. For example, in
 `bug_only_a_signal_starts_the_clock` a program whose work asks for a stop itself never ends.

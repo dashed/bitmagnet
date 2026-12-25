@@ -11,7 +11,8 @@
 //!   not remember, the next poll waits for [`Pace::check_interval`]. No
 //!   database error ends the loop.
 //! - **A stop that ends.** After a stop a job has [`Pace::stop_grace`] left, for
-//!   its handler and its settle. Then it is dropped, and the claim rolls back.
+//!   its handler and its settle, or as long as whoever stops it says
+//!   ([`work_until`]). Then it is dropped, and the claim rolls back.
 //! - **No flush beside a job.** A timed flush runs between jobs or during a
 //!   pause. After a stop only the last flush starts.
 //! - **No cleanup beside a job either**, if this worker has the [`Cleanup`] of
@@ -230,9 +231,27 @@ pub async fn work<Q: QueueWork>(
     cleanup: Option<&Cleanup>,
     stop: impl Future<Output = ()>,
 ) -> Stopped<Q::FlushError> {
+    let stop = async {
+        stop.await;
+        tokio::time::sleep(pace.stop_grace)
+    };
+    work_until(pool, queue, pace, counts, cleanup, stop).await
+}
+
+/// The same for a program that decides itself how long a job may go on after a
+/// stop: `stop` returns what resolves when that time is up. [`Pace::stop_grace`]
+/// then only limits a batch of the cleanup.
+pub async fn work_until<Q: QueueWork, T: Future<Output = ()>>(
+    pool: &PgPool,
+    queue: &Q,
+    pace: &Pace,
+    counts: &WorkerCounts,
+    cleanup: Option<&Cleanup>,
+    stop: impl Future<Output = T>,
+) -> Stopped<Q::FlushError> {
     let mut stop = Stop {
         order: pin!(stop),
-        given: false,
+        time_is_up: None,
     };
     let mut worker = Worker {
         pool,
@@ -273,8 +292,8 @@ pub async fn poll_once<Q: QueueWork>(
     counts: &WorkerCounts,
 ) -> Result<AdmittedConsumeOutcome, QueuePgError> {
     let mut never = Stop {
-        order: pin!(std::future::pending()),
-        given: false,
+        order: pin!(std::future::pending::<std::future::Pending<()>>()),
+        time_is_up: None,
     };
     let worker = Worker {
         pool,
@@ -295,16 +314,24 @@ pub async fn poll_once<Q: QueueWork>(
 }
 
 /// The order to stop. Once given it stays given, and it can be asked for again.
-struct Stop<'a, S> {
+struct Stop<'a, S: Future> {
     order: Pin<&'a mut S>,
-    given: bool,
+    /// It comes with the order.
+    time_is_up: Option<Pin<Box<S::Output>>>,
 }
 
-impl<S: Future<Output = ()>> Stop<'_, S> {
+impl<S: Future<Output: Future<Output = ()>>> Stop<'_, S> {
     async fn given(&mut self) {
-        if !self.given {
-            self.order.as_mut().await;
-            self.given = true;
+        if self.time_is_up.is_none() {
+            self.time_is_up = Some(Box::pin(self.order.as_mut().await));
+        }
+    }
+
+    /// The loop ends when this has resolved, and nobody asks again.
+    async fn time_is_up(&mut self) {
+        self.given().await;
+        if let Some(time_is_up) = &mut self.time_is_up {
+            time_is_up.await;
         }
     }
 
@@ -339,7 +366,7 @@ enum Turn {
 
 impl<Q: QueueWork> Worker<'_, Q> {
     /// Polls once, and decides how the loop goes on.
-    async fn turn<S: Future<Output = ()>>(&self, stop: &mut Stop<'_, S>) -> Turn {
+    async fn turn<S: Future<Output: Future<Output = ()>>>(&self, stop: &mut Stop<'_, S>) -> Turn {
         match self.poll(stop).await {
             Ok(outcome) => self.after(&outcome),
             Err(cut_short) => cut_short,
@@ -348,7 +375,7 @@ impl<Q: QueueWork> Worker<'_, Q> {
 
     /// Takes one job, if there is one and no stop, and sees it to its end. The
     /// error is how a stop cut it short.
-    async fn poll<S: Future<Output = ()>>(
+    async fn poll<S: Future<Output: Future<Output = ()>>>(
         &self,
         stop: &mut Stop<'_, S>,
     ) -> Result<Result<AdmittedConsumeOutcome, QueuePgError>, Turn> {
@@ -396,7 +423,7 @@ impl<Q: QueueWork> Worker<'_, Q> {
     }
 
     /// Runs and settles a claimed job. `None` if a stop's grace was over first.
-    async fn finish<S: Future<Output = ()>>(
+    async fn finish<S: Future<Output: Future<Output = ()>>>(
         &self,
         claimed: Claimed,
         stop: &mut Stop<'_, S>,
@@ -411,7 +438,7 @@ impl<Q: QueueWork> Worker<'_, Q> {
         tokio::select! {
             biased;
             outcome = &mut ends => Some(outcome),
-            () = stop.given() => tokio::time::timeout(self.pace.stop_grace, ends).await.ok(),
+            () = stop.time_is_up() => None,
         }
     }
 
@@ -419,7 +446,6 @@ impl<Q: QueueWork> Worker<'_, Q> {
         tracing::warn!(
             queue,
             job_id,
-            shutdown_grace = ?self.pace.stop_grace,
             "abandoning the in-flight {queue} job at shutdown; its claim rolls back and the row stays queued, unless its COMMIT was on its way and gets through"
         );
         self.counts.dropped_jobs.inc();
@@ -428,7 +454,7 @@ impl<Q: QueueWork> Worker<'_, Q> {
 
     /// Waits for the next poll or a stop. A flush or a cleanup that falls due does
     /// not move the poll, unless it takes longer than the rest of the pause.
-    async fn pause<S: Future<Output = ()>>(&mut self, stop: &mut Stop<'_, S>) {
+    async fn pause<S: Future<Output: Future<Output = ()>>>(&mut self, stop: &mut Stop<'_, S>) {
         let until = Instant::now()
             + jittered(
                 self.pace.check_interval,
@@ -467,7 +493,10 @@ impl<Q: QueueWork> Worker<'_, Q> {
 
     /// Deletes one batch. A connection that never answers holds up the jobs for
     /// as long as a batch may take, and a stop not at all.
-    async fn clean_up_if_due<S: Future<Output = ()>>(&mut self, stop: &mut Stop<'_, S>) {
+    async fn clean_up_if_due<S: Future<Output: Future<Output = ()>>>(
+        &mut self,
+        stop: &mut Stop<'_, S>,
+    ) {
         let Some(sweeper) = &mut self.sweeper else {
             return;
         };

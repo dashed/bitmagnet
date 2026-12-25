@@ -277,8 +277,9 @@ impl Frame {
                 count: 0,
                 loses,
             },
-            http: Connections::new("http", listener),
+            http: Some(Connections::new("http", listener)),
             metrics: Some(metrics_server(shared.clone(), metrics_end)),
+            measures: Measures::default(),
         };
         let observer = stop.time_is_up();
         let observed = shared.clone();

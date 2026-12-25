@@ -158,8 +158,9 @@ where
         let outside = Outside {
             name: "a program",
             signals: Once(Some(signal_after)),
-            http: Connections::new("http", listener),
+            http: Some(Connections::new("http", listener)),
             metrics: None,
+            measures: Measures::default(),
         };
         let stop = Stop::new(Times::new(LONG, stop));
         tokio::time::timeout(LONG, frame::run(stop, outside, start))
