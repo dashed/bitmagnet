@@ -19,6 +19,7 @@ import (
 //  3. The hash is in the database, but the seeders/leechers are not known or are outdated,
 //     so it is forwarded to the scrape channel.
 //  4. The hash is in the database and the seeders/leechers are known and up to date, so it is discarded.
+//  5. The torrent is in the database under its other hash, so it is discarded.
 func (c *crawler) runInfoHashTriage(ctx context.Context) {
 	for {
 		select {
@@ -80,7 +81,25 @@ func (c *crawler) runInfoHashTriage(ctx context.Context) {
 				foundTorrents[t.InfoHash] = *t
 			}
 
+			var unknown []protocol.ID
+
+			for _, h := range filteredHashes {
+				if _, ok := foundTorrents[h]; !ok {
+					unknown = append(unknown, h)
+				}
+			}
+
+			underOtherHash, otherHashErr := c.savedUnderOtherHash(ctx, unknown)
+			if otherHashErr != nil {
+				// Then we ask for them all. What we have already is left out when it is saved.
+				c.logger.Errorf("failed to search torrents under their other hash: %s", otherHashErr)
+			}
+
 			for h := range filteredHashMap {
+				if _, ok := underOtherHash[h]; ok {
+					continue
+				}
+
 				r := reqMap[h]
 				if t, ok := foundTorrents[r.infoHash]; !ok ||
 					t.FilesStatus == model.FilesStatusNoInfo ||

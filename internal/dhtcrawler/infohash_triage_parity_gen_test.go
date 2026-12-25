@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -43,7 +44,7 @@ var updateDHTCrawlerInfoHashTriageParity = flag.Bool(
 	"rewrite the Rust DHT crawler info-hash-triage parity fixture",
 )
 
-const crawlerInfoHashTriageFixtureSHA256 = "f6b0226867d89334623d1ff85715ab8bd63873c2723f3a8bef453a7549279123"
+const crawlerInfoHashTriageFixtureSHA256 = "cc17c0525288c47dfeb7637292cfc1def6e047263fa4b14b0de6f8cc2bb26e60"
 
 var crawlerInfoHashTriageExpectedNormalizedASTSHA256 = map[string]string{
 	"config.NewDefaultConfig":     "d044a4710817daf9a87dfab03ce22f138da3c6e1bf94d40bbbfd0fea70673f32",
@@ -51,7 +52,7 @@ var crawlerInfoHashTriageExpectedNormalizedASTSHA256 = map[string]string{
 	"crawler.start":               "d61a318ce626352ee4f5cd5dd48191d767bbfe45b6a9def673cd185eada4f67b",
 	"factory.New":                 "925b78c06c8551627d9332adb8adb6d0cb80229723a59d659a567b0c22c56b23",
 	"infohash.triageResult":       "fc0569527db2ab92684d7b4585f6971a95bb16e8698a7f80f2d68bbacb9e1435",
-	"infohash.runInfoHashTriage":  "1009e7775daf5ee49c53f7655130e98ec6a8f1e9574fb0f0b044ff3156f54b96",
+	"infohash.runInfoHashTriage":  "16bcce4617f94752c8e02f6a621b40a4c77373a35136cec507564528686ac822",
 }
 
 var crawlerInfoHashTriageFixtureIDs = [...]string{
@@ -906,6 +907,26 @@ func (h *crawlerInfoHashTriageHarness) expectQuery(
 		)
 	}
 	expectation.WillReturnRows(mockRows).RowsWillBeClosed()
+
+	// None of those without a row is there under another hash.
+	unknown := make([]driver.Value, 0, len(hashes))
+	for _, hash := range hashes {
+		if !slices.ContainsFunc(rows, func(row crawlerInfoHashTriageRuntimeDatabaseRow) bool {
+			return row.InfoHash == hash
+		}) {
+			unknown = append(unknown, append([]byte{}, hash.Bytes()...))
+		}
+	}
+
+	if len(unknown) > 0 {
+		sql := savedUnderOtherHashSQL(len(unknown))
+		for i := range unknown {
+			sql = strings.Replace(sql, "?", fmt.Sprintf("$%d", i+1), 1)
+		}
+
+		h.mock.ExpectQuery(sql).WithArgs(unknown...).
+			WillReturnRows(sqlmock.NewRows([]string{"hash"})).RowsWillBeClosed()
+	}
 }
 
 func (h *crawlerInfoHashTriageHarness) collectActions(want int) []crawlerInfoHashTriageAction {

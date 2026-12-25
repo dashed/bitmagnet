@@ -29,7 +29,7 @@ const FIXTURE_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../testdata/parity/dht/dht_crawler_info_hash_triage.jsonl"
 ));
-const FIXTURE_SHA256: &str = "f6b0226867d89334623d1ff85715ab8bd63873c2723f3a8bef453a7549279123";
+const FIXTURE_SHA256: &str = "cc17c0525288c47dfeb7637292cfc1def6e047263fa4b14b0de6f8cc2bb26e60";
 const FIXTURE_IDS: [&str; 7] = [
     "production_source_factory_and_lifecycle_contract",
     "dedup_filter_lookup_and_decision_matrix",
@@ -151,7 +151,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 15] = [
     (
         "internal/dhtcrawler/infohash_triage.go",
         include_bytes!("../../../../internal/dhtcrawler/infohash_triage.go"),
-        "7950da30f12ec9d54ba830c7465a749d4625ad0fd7e0aa2bebbdc4cef2027f02",
+        "ba3c83e0715de79b360a6680410f9330ac39a0b056a2b227f14a424cbc103d66",
     ),
     (
         "internal/dhtcrawler/sample_infohashes.go",
@@ -961,7 +961,7 @@ fn assert_source_contract(source: &Source) {
             ),
             (
                 "infohash.runInfoHashTriage".to_owned(),
-                "1009e7775daf5ee49c53f7655130e98ec6a8f1e9574fb0f0b044ff3156f54b96".to_owned()
+                "16bcce4617f94752c8e02f6a621b40a4c77373a35136cec507564528686ac822".to_owned()
             ),
             (
                 "infohash.triageResult".to_owned(),

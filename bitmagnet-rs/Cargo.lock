@@ -883,6 +883,8 @@ dependencies = [
  "bitmagnet-bloom",
  "bitmagnet-model",
  "chrono",
+ "ephyra",
+ "serde_json",
  "sqlx",
  "thiserror 2.0.18",
  "tokio",

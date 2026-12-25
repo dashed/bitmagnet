@@ -41,10 +41,12 @@ The third bounded source-only slice adds only the transaction-correlation core:
   full-space, and collision-exhaustion failures;
 - atomic register-before-send typestate: `RegisteredQuery` owns an already
   inserted exact query message and canonical wire bytes, then transfers its
-  generation receipt to `PendingTransaction` only after the send succeeds;
-- generation-checked cleanup on send failure, cancellation, timeout, registry
-  close, task abort, and either typestate guard being dropped, preventing a
-  stale guard from deleting a later query that reused the same TID;
+  only ticket to `PendingTransaction` after the send succeeds;
+- cleanup by that ticket on send failure, cancellation, timeout, registry
+  close, task abort, and either typestate guard being dropped. There is one
+  ticket for each open query, so none can end a later query with the same TID;
+- unlike Go, a rest for the TID of a query that was sent: until twice the
+  timeout after the send no other query gets it, unless none is free;
 - response/error type gating, exact TID lookup, normalized source-address
   gating, and explicit first-wins delivery in that order. Plain IPv4 aliases
   only a zero-scope IPv4-mapped address; Rust preserves a nonzero mapped scope
