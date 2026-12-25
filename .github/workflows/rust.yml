@@ -317,6 +317,9 @@ jobs:
       - name: Search for a text without a word
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         run: cargo test -p bitmagnet-search-query --test without_words_pg -- --ignored
+      - name: Search for the same words again and again
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        run: cargo test -p bitmagnet-search-query --test plans_pg -- --ignored
       - name: Fill the indexes from that database
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         run: |
@@ -361,6 +364,17 @@ jobs:
         run: |
           BITMAGNET_LIVE_ORACLE="$RUNNER_TEMP/liveoracle" \
             cargo test -p bitmagnet-live-parity --test live_parity -- --ignored
+      - name: Build the Go importer that answers
+        if: ${{ !cancelled() }}
+        working-directory: ${{ github.workspace }}
+        env:
+          CGO_ENABLED: "0"
+        run: go test -c -o "$RUNNER_TEMP/liveimport" ./internal/importer
+      - name: Compare what a line of an import becomes in Rust with Go
+        if: ${{ !cancelled() }}
+        run: |
+          BITMAGNET_LIVE_IMPORT="$RUNNER_TEMP/liveimport" \
+            cargo test -p bitmagnet-live-parity --test import_parity -- --ignored --nocapture
       - name: Compare what ran with campaigns.txt
         if: ${{ !cancelled() }}
         run: ../docs/dev/rust-rewrite/spec/campaigns.py verdict
@@ -388,7 +402,7 @@ jobs:
       - id: changed
         run: |
           build="$(../.github/changed.py images search filesearch api graphql \
-            process-torrent-batch process-torrent-worker dht-observe)"
+            process-torrent-batch process-torrent-worker dht-observe torznab)"
           echo "build=$build" | tee -a "$GITHUB_OUTPUT"
 
   docker:
@@ -1001,6 +1015,126 @@ jobs:
           docker kill --signal TERM "$container"
           test "$(docker wait "$container")" = 0
           docker logs "$container" 2>&1 | grep -F 'bitmagnet-dht-observe stopped cleanly'
+
+  docker-torznab:
+    name: docker build and smoke (Torznab server)
+    needs: images
+    if: contains(fromJSON(needs.images.outputs.build), 'torznab')
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: bitmagnet
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+    env:
+      POSTGRES_DSN: postgres://postgres:postgres@localhost:5432/bitmagnet?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve exact source identity
+        id: source
+        working-directory: ${{ github.workspace }}
+        run: |
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: bitmagnet-rs
+          file: bitmagnet-rs/docker/Dockerfile.torznab
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: bitmagnet-torznab:ci
+          build-args: |
+            REVISION=${{ steps.source.outputs.commit }}
+            SOURCE_TREE=${{ steps.source.outputs.tree }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23.6"
+      - name: Migrate a database, with one torrent in it
+        working-directory: ${{ github.workspace }}
+        run: |
+          go install github.com/pressly/goose/v3/cmd/goose@v3.24.1
+          "$(go env GOPATH)/bin/goose" -dir migrations postgres "$POSTGRES_DSN" up
+          psql "$POSTGRES_DSN" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE to_drive TEMPLATE bitmagnet'
+          psql "$POSTGRES_DSN" -v ON_ERROR_STOP=1 <<'SQL'
+          INSERT INTO torrents (info_hash, name, size, private, files_status, created_at, updated_at)
+            VALUES (decode(repeat('ab', 20), 'hex'), 'nebula', 1, false, 'no_info', now(), now());
+          INSERT INTO torrent_contents (info_hash, languages, tsv, published_at, size, created_at, updated_at)
+            VALUES (decode(repeat('ab', 20), 'hex'), '[]', to_tsvector('simple', 'nebula'), now(), 1, now(), now());
+          CREATE ROLE reader LOGIN PASSWORD 'reader-ci-only';
+          GRANT SELECT ON ALL TABLES IN SCHEMA public TO reader;
+          SQL
+      - name: Verify the image, and ask it for a feed
+        working-directory: ${{ github.workspace }}
+        env:
+          EXPECTED_COMMIT: ${{ steps.source.outputs.commit }}
+          EXPECTED_TREE: ${{ steps.source.outputs.tree }}
+        run: |
+          image=bitmagnet-torznab:ci
+          docker image inspect "$image" | jq -e --arg commit "$EXPECTED_COMMIT" --arg tree "$EXPECTED_TREE" '
+            length == 1 and
+            .[0].Config.User == "65532:65532" and
+            .[0].Config.Entrypoint == ["/usr/local/bin/bitmagnet-torznab"] and
+            .[0].Config.StopSignal == "SIGTERM" and
+            .[0].Config.Labels["org.opencontainers.image.revision"] == $commit and
+            .[0].Config.Labels["io.bitmagnet.source-tree"] == $tree'
+          # The comparison on live data opens a connection from within the container with it.
+          docker run --rm --network none --entrypoint bash "$image" \
+            -c 'command -v timeout && command -v cat'
+
+          newest="$(psql "$POSTGRES_DSN" -qAt -c 'SELECT max(version_id) FROM goose_db_version')"
+          start() {
+            docker run -d --network host --read-only --cap-drop ALL --security-opt no-new-privileges               -e BITMAGNET_POSTGRES_DSN=postgres://reader:reader-ci-only@localhost:5432/bitmagnet?sslmode=disable               -e BITMAGNET_TORZNAB_EXPECTED_GOOSE_VERSION="$1" "$image"
+          }
+          ask() { curl -sS --fail --max-time 30 "http://127.0.0.1:3336$1"; }
+
+          container="$(start "$newest")"
+          trap 'docker logs "$container" 2>&1 || true; docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
+          for attempt in $(seq 1 100); do
+            if ask /healthz; then break; fi
+            test "$attempt" -lt 100
+            sleep 0.1
+          done
+          ask '/torznab/api?t=caps' | grep -F '<caps>'
+          for path in /torznab /torznab/ /torznab/api; do
+            ask "$path?t=search&q=nebula" | grep -F '<title>nebula</title>'
+          done
+          docker stop --time 40 "$container"
+          test "$(docker inspect --format '{{.State.ExitCode}}' "$container")" = 0
+
+          # With another schema it does not start.
+          docker rm "$container"
+          container="$(start "$((newest - 1))")"
+          code="$(timeout 60 docker wait "$container")"
+          test "$code" != 0
+      # drive-pg does this with the program that Cargo builds there. This is the one that serves.
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bitmagnet-rs
+          save-if: ${{ github.event_name == 'push' }}
+      - name: Drive the program of the image through its Spock model
+        working-directory: ${{ github.workspace }}
+        env:
+          RUSTUP_TOOLCHAIN: "1.99.1"
+          BITMAGNET_SEARCH_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/to_drive?sslmode=disable
+        run: |
+          container="$(docker create bitmagnet-torznab:ci)"
+          docker cp "$container:/usr/local/bin/bitmagnet-torznab" "$RUNNER_TEMP/bitmagnet-torznab"
+          docker rm "$container"
+          npm install --global spock-cli@0.18.0
+          BITMAGNET_TORZNAB_PROGRAM="$RUNNER_TEMP/bitmagnet-torznab" \
+            spock test docs/dev/rust-rewrite/spec/torznab_feed.spock
 
   docker-writeset-replay:
     name: docker build (write-set and tape parity replay)
