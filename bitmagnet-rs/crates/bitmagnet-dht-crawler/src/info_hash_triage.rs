@@ -13,6 +13,7 @@ use bitmagnet_dht::{
 use bitmagnet_model::FilesStatus;
 use bitmagnet_stage_ledger::HandedOn;
 
+use crate::persist_torrent::keeps_file_list;
 use crate::stage::{self, as_usize, handed_on, Batch, Batches, Books, Counter, Ended, Held, Stage};
 
 /// Go production's maximum number of requests in one triage batch.
@@ -20,7 +21,7 @@ pub(crate) const DHT_INFO_HASH_TRIAGE_BATCH_LIMIT: usize = 1_000;
 /// Rust's owned first-item-relative flush interval, equal in length to Go's
 /// production batching ticker.
 pub(crate) const DHT_INFO_HASH_TRIAGE_BATCH_INTERVAL: Duration = Duration::from_secs(20);
-/// Go production's default maximum retained file count.
+/// The largest number of files with which a torrent keeps its list, as in Go.
 pub(crate) const DHT_INFO_HASH_TRIAGE_SAVE_FILES_THRESHOLD: u64 = 100;
 /// Go production's default age at which DHT swarm counts need rescraping.
 pub(crate) const DHT_INFO_HASH_TRIAGE_RESCRAPE_THRESHOLD: Duration =
@@ -507,8 +508,8 @@ impl Triage {
         let Some(row) = row else {
             return Route::New;
         };
-        let is_small_now =
-            (row.files_count).is_some_and(|count| count <= self.config.save_files_threshold);
+        let is_small_now = (row.files_count)
+            .is_some_and(|count| keeps_file_list(count, self.config.save_files_threshold));
         let lacks_files = row.files_status == FilesStatus::NoInfo
             || (row.files_status != FilesStatus::Single && row.files_count.is_none())
             || (row.files_status == FilesStatus::OverThreshold && is_small_now);
