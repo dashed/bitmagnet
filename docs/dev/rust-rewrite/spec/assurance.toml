@@ -270,23 +270,24 @@ needs = ["stage-books", "[#38](https://github.com/dashed/bitmagnet/issues/38)"]
 [[guarantee]]
 id = "stage-places"
 part = "DHT crawler"
-promise = "If a budget is set, the places of three stages stay within it, and each stage has at least one"
+promise = "If a budget is set, the places of three stages stay within it, each stage has at least one, and no other split of it is faster for the proportions that the crawler assumes"
 owner = ["bitmagnet-rs/crates/bitmagnet-stage-places/src/lib.rs", "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage_places.rs"]
 spec = ["bitmagnet-proofs/StagePlaces/Spec.lean"]
 programs = ["bitmagnet-dht-crawler-app"]
-levels = [1, 5]
+levels = [1]
 evidence = ["proof bitmagnet_stage_places.*", "proof StagePlaces.*"]
-controls = "Bugs planted in the crate, each translated and refused by a proof, see [#192](https://github.com/dashed/bitmagnet/pull/192). For the code around it: the list `stage-places` of `planted_bugs.py`."
-state = "Level 5 is for the crate `bitmagnet-stage-places`, which divides the budget: theorems about the translated code, for every budget and any number of stages. They rest on Charon and Aeneas for the translation, which nothing proves. What the crawler calls it with, and that the three stages get the answer, is at level 1: the tests in `stage_places.rs` and `app_config.rs`. Without a budget, each stage has as many places as in Go, or the number that somebody sets for it. With a budget and such a number, the program does not start."
-bounds = "The theorems have none. The tests compare with Go's numbers for 20,000 scaling factors."
-missing = "Nothing for level 5. Whether the split is a good one is not known: how long a torrent holds places in each stage has not been measured."
+controls = "The list `stage-places` of `planted_bugs.py` has 20 bugs, 11 of them in the crate. The tests have to notice each of them. That the proofs refuse them is not checked in CI yet, so they give no level 5."
+state = "The crate `bitmagnet-stage-places` divides the budget. CI checks theorems about its translation, for every budget and any number of stages: it stays within the budget, each stage has a place and none more than its rate limit, no split is faster, none that is as fast costs less, a larger budget is never worse, there is an answer exactly if one is possible, and it ends without a panic. They rest on Charon and Aeneas, which nothing proves. **They give no level 5 yet**, because nothing in CI shows that they refuse a bug. What the crawler calls it with, and that the three stages get the answer, is only tested, in `stage_places.rs` and `app_config.rs`. The number of each stage has a type of its own, so two of them can't be swapped, and Semguard finds whoever makes one elsewhere. Without a budget, each stage has as many places as in Go, or the number that somebody sets for it. With a budget and such a number, the program does not start."
+bounds = "The theorems have none. The tests compare with all possible splits for 65,340 small cases, and with Go's numbers for 20,000 scaling factors."
+missing = "For level 5, that CI has the proofs refuse the planted bugs. Whether the split is a good one for a real network is not known: how long a torrent holds places in each stage has never been measured, and 1 : 2 : 4 is how Go divides its places. No stage has a rate limit set, because nobody has measured how long a piece of work takes."
 change = "Done: the split is a crate of its own without dependencies."
 technique = "Aeneas on that crate."
 accept = "Official Lean accepts the proofs in CI, the translation is made again and compared there, and planted bugs in the crate each break a proof."
 priority = "P2"
 target = 5
-needs = []
+needs = ["[#225](https://github.com/dashed/bitmagnet/issues/225)", "[#235](https://github.com/dashed/bitmagnet/issues/235)"]
 [guarantee.only_in]
+'DhtStagePlaces::new' = ["bitmagnet-dht-crawler/src/stage_places.rs", "bitmagnet-dht-crawler/src/downstream_composition.rs", "bitmagnet-dht/src/dht_crawler_maintenance_supervisor.rs"]
 '\bplaces\([a-z]+, &STAGES\)' = ["bitmagnet-dht-crawler/src/stage_places.rs"]
 '\bStagePlaces \{' = ["bitmagnet-dht-crawler/src/stage_places.rs"]
 
