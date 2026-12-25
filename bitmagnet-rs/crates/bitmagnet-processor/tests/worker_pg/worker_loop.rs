@@ -179,7 +179,14 @@ impl Recorder {
     }
 
     /// The step a log line of the worker stands for.
-    fn logged(&self, Fields { message, job_id, ends }: &Fields) {
+    fn logged(
+        &self,
+        Fields {
+            message,
+            job_id,
+            ends,
+        }: &Fields,
+    ) {
         let action = match message.as_str() {
             "claimed process_torrent job" => "SawClaim",
             "process_torrent job processed" => "SawSettle",
