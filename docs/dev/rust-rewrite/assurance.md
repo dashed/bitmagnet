@@ -62,6 +62,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Search and storage | [Folding layers of the file search never changes an answer, and a deleted torrent never comes back](#parquet-layers) | none | L3 | P1 |
 | Search and storage | [Each torrent search gets one answer in time, an error is never an empty page, and a path index that recovered is asked again](#search-answers) | L1, L2, L3 | L5 | P2 |
 | Search and storage | [The pages of a torrent search neither skip nor repeat a torrent while nothing changes](#search-pages) | none | L3 | P2 |
+| Search and storage | [Equal candidates of the path index keep their order when it writes a torrent again or merges its files](#path-index-order) | L1, L3 | L5 | P2 |
 | Search and storage | [Each page of the Torznab feed is right or an error, and pages neither skip nor repeat a torrent while none is added or deleted](#torznab-pages) | none | L3 | P1 |
 | Web app | [A page never shows an old answer as if it were the one to its question, and never waits forever](#webui-answers) | L1, L2, L3 | L3 | P2 |
 
@@ -804,10 +805,29 @@ The pages of a torrent search neither skip nor repeat a torrent while nothing ch
 - **Now:** none.
 - **Evidence:** none that gives a level
 - **Refused:** nothing yet
-- **Missing:** The path index gives equal candidates in the order of their place in its files, which an update can change. And a client that reads page by page, in a model and against the real server.
-- **Architecture:** The index orders equal candidates by their info hash.
-- **Way to L3:** Spock updates the real index while a client reads page by page.
-- **Done when:** An order that depends on the place in the index is refused.
+- **Missing:** A client that reads the real server page by page, while the database and the index change. For the index alone there is one, see [path-index-order](#path-index-order).
+- **Architecture:** None.
+- **Way to L3:** Spock updates the database while a client reads the real server page by page.
+- **Done when:** An order without the last key is refused, for PostgreSQL and for the index.
+
+### path-index-order
+
+Equal candidates of the path index keep their order when it writes a torrent again or merges its files.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-search/src/pathsearch/best.rs`
+- **Programs:** `bitmagnet-search`
+- **Choke points:** `\bTopDocs\b` only in `bitmagnet-search/src/query.rs`
+- **Ways around it:** The main index still sorts with Tantivy's own collector.
+- **Now:** L1, L3. The drivers run the real path index in memory. No level 2: each case of the model has a few dozen states at most, so that it holds in all of them says little.
+- **Specification:** `docs/dev/rust-rewrite/spec/path_pages.spock`
+- **Evidence:** `model path_pages::*`, `driver path_pages::*`
+- **Runs too, and counts for no level:** `test follow_pg::cases::a_torrent_that_is_written_again_keeps_its_place_in_the_path_index`
+- **Refused:** L3: 2 in the same campaigns; 4 bugs planted in the code by [`planted/path-order.toml`](spec/planted/path-order.toml), when somebody starts them
+- **Bounds:** Four torrents with one text. Scores are rounded to about a thousandth, and two of the same text can still lie on both sides of a step. Relevance changes as the index grows. See [the README](spec/README.md#pages-of-the-path-index).
+- **Missing:** The order for every set of documents, sizes and limits. For level 2, a model with more torrents, pages and changes.
+- **Architecture:** Which documents are kept is decided by a function that knows no Tantivy.
+- **Way to L5:** Kani or Aeneas on that function.
+- **Done when:** A limit that is applied before the info hashes are compared is refused by the proof.
 
 ### torznab-pages
 
