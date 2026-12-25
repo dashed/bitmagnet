@@ -8,6 +8,7 @@ license = "MIT"
 # GraphQL belongs here: a transport depends on this crate, never the other way round.
 [dependencies]
 bitmagnet-common = { path = "../bitmagnet-common" }
+bitmagnet-blocking = { path = "../bitmagnet-blocking" }
 bitmagnet-db = { path = "../bitmagnet-db" }
 bitmagnet-model = { path = "../bitmagnet-model" }
 bitmagnet-proto = { path = "../bitmagnet-proto" }

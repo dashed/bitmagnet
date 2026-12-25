@@ -150,3 +150,36 @@ edits = [
 caught_by = [
   { program = "api", test = "change::tests::a_failure_says_whether_something_can_have_changed", message = "left: String(\"timed_out\") right: \"outcome_unknown\"" },
 ]
+
+[[bugs]]
+name = "a deletion takes a torrent that was imported since"
+file = "crates/bitmagnet-blocking/src/seen.rs"
+edits = [
+  { old = "t.created_at = seen.created_at AS is_same", new = "t.created_at >= seen.created_at AS is_same" },
+]
+caught_by = [
+  { program = "pg", test = "a_deletion_takes_the_torrents_that_were_seen_and_blocks_them", message = "left: 200 right: 409" },
+  { program = "model", driver = "real_endpoints", ends = "diverges", at = "commit" },
+]
+
+[[bugs]]
+name = "a deletion says done, and does nothing"
+file = "crates/bitmagnet-blocking/src/seen.rs"
+edits = [
+  { old = "    for hash in &same {", new = "    for hash in same.iter().take(0) {" },
+]
+caught_by = [
+  { program = "pg", test = "a_deletion_takes_the_torrents_that_were_seen_and_blocks_them", message = "left: Object {\"deleted\": Number(2)} right: Object {\"deleted\": Number(0)}" },
+  { program = "model", driver = "real_endpoints", ends = "diverges", at = "commit" },
+]
+
+[[bugs]]
+name = "a deletion does not block"
+file = "crates/bitmagnet-blocking/src/seen.rs"
+edits = [
+  { old = "    if gone > 0 {", new = "    if gone > usize::MAX - 1 {" },
+]
+caught_by = [
+  { program = "pg", test = "a_deletion_takes_the_torrents_that_were_seen_and_blocks_them", message = "left: [] right: [1, 2]" },
+  { program = "model", driver = "real_endpoints", ends = "diverges", at = "commit" },
+]

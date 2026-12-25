@@ -58,6 +58,9 @@ pub(crate) enum Code {
     ReadOnly,
     /// Some of the torrents are not there, and `infoHashes` names them. Nothing has changed.
     TorrentsNotFound,
+    /// Some of the torrents are not those that the user saw, and `infoHashes` names them: they were
+    /// deleted and imported again. Nothing has changed.
+    TorrentsReplaced,
     /// Nobody knows whether the change was made. Send the same request again: that is safe for each
     /// of them, and its answer is certain.
     OutcomeUnknown,
@@ -71,6 +74,7 @@ impl Code {
             Self::InvalidRequest => StatusCode::BAD_REQUEST,
             Self::ReadOnly => StatusCode::FORBIDDEN,
             Self::NotFound | Self::TorrentsNotFound => StatusCode::NOT_FOUND,
+            Self::TorrentsReplaced => StatusCode::CONFLICT,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             Self::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::NotJson => StatusCode::UNSUPPORTED_MEDIA_TYPE,

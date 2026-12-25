@@ -53,6 +53,7 @@ use bitmagnet_queue::{
     process_torrent_job, AdmittedConsumeOutcome, ConsumeOutcome, ProcessTorrentParams, ProtocolId,
     QueueJob, QueueJobOptions, QueueStore,
 };
+use bitmagnet_service::present::rfc3339;
 use bitmagnet_service::{TorrentAnswer, TorrentQuery, TorrentSearch};
 use chrono::{DateTime, Utc};
 use drive::{Database, Drive};
@@ -140,8 +141,9 @@ struct Happened {
     repeated: BTreeSet<Change>,
     not_found: bool,
     failed: bool,
-    /// A deletion was repeated after someone had imported the torrent.
-    an_import_was_deleted: bool,
+    /// A deletion was repeated after someone had imported the torrent. A mutation deletes the import,
+    /// and the JSON API leaves it alone.
+    met_an_import: bool,
     /// A reprocess met a job that waits for its next try.
     met_a_delayed_job: bool,
     /// The worker put a torrent back that had changed.
@@ -166,7 +168,7 @@ impl Happened {
                     .all(|change| self.repeated.contains(change))
                 && self.not_found
                 && self.failed
-                && self.an_import_was_deleted
+                && self.met_an_import
                 && self.met_a_delayed_job
                 && self.put_back
                 && self.lost_a_connection
@@ -290,6 +292,8 @@ impl Change {
 enum Answer {
     Done,
     NotFound,
+    /// There is a newer one than the user saw.
+    Changed,
     Failed,
 }
 
@@ -298,8 +302,9 @@ enum Answer {
 struct Request {
     change: Change,
     hash: InfoHash,
-    /// How often the torrent had been imported when the user saw it.
+    /// How often the torrent had been imported when the user saw it, and when it was created.
     saw: u32,
+    created: DateTime<Utc>,
 }
 
 enum Phase {
@@ -315,7 +320,7 @@ enum Phase {
 enum Ways {
     /// The mutations of GraphQL.
     Mutations,
-    /// The requests of the JSON API. It cannot delete yet, so that is still a mutation.
+    /// The requests of the JSON API.
     Endpoints,
     /// The same, of a server that has no role for changes.
     EndpointsThatOnlyRead,
@@ -363,8 +368,8 @@ impl Changes {
 
     async fn make(&self, request: Request) -> Answer {
         match &self.endpoints {
-            Some(api) if request.change != Change::Delete => ask(api.clone(), request).await,
-            _ => self.mutate(request).await,
+            Some(api) => ask(api.clone(), request).await,
+            None => self.mutate(request).await,
         }
     }
 
@@ -452,12 +457,20 @@ impl Changes {
 
 /// Sends a change to the JSON API, as the web app does.
 async fn ask(api: Router, request: Request) -> Answer {
-    let Request { change, hash, saw } = request;
+    let Request {
+        change,
+        hash,
+        saw,
+        created,
+    } = request;
     let info_hashes = [hash.to_string()];
     // Both ways to a tag, by turns.
     let tag = if saw.is_multiple_of(2) { "add" } else { "set" };
     let (path, body) = match change {
-        Change::Delete => unreachable!("it is a mutation"),
+        Change::Delete => {
+            let seen = json!({ "infoHash": info_hashes[0], "createdAt": rfc3339(created) });
+            ("/api/torrents/delete", json!({ "torrents": [seen] }))
+        }
         Change::Tag => (
             "/api/torrents/tags",
             json!({ "infoHashes": info_hashes, "change": { tag: [TAG] } }),
@@ -491,6 +504,9 @@ async fn ask(api: Router, request: Request) -> Answer {
         None if is_done && answer["done"] == true => Answer::Done,
         Some("torrents_not_found") if answer["error"]["infoHashes"] == json!(info_hashes) => {
             Answer::NotFound
+        }
+        Some("torrents_replaced") if answer["error"]["infoHashes"] == json!(info_hashes) => {
+            Answer::Changed
         }
         _ => {
             eprintln!("{change:?}: {answer}");
@@ -635,6 +651,8 @@ struct World {
     /// Sets the info hashes of a run apart.
     run: u32,
     imports: u32,
+    /// When the last import created the torrent. Whoever has seen it knows that.
+    created: DateTime<Utc>,
     repeats: u32,
     kills: u32,
     /// How many steps this run had.
@@ -743,6 +761,7 @@ impl World {
             blocked: false,
             run: 0,
             imports: 0,
+            created: DateTime::UNIX_EPOCH,
             repeats: 0,
             kills: 0,
             steps: 0,
@@ -878,11 +897,12 @@ impl World {
         let imports = self.imports;
         let happened = &mut self.happened;
         happened.not_found |= answer == Some(Answer::NotFound);
+        happened.met_an_import |= answer == Some(Answer::Changed);
         if answer == Some(Answer::Done) {
             if between {
                 happened.between.insert(change);
             }
-            happened.an_import_was_deleted |= change == Change::Delete && there && saw < imports;
+            happened.met_an_import |= change == Change::Delete && there && saw < imports;
             happened.met_a_delayed_job |= change == Change::Reprocess && delayed;
         }
         if change == Change::Delete {
@@ -894,16 +914,19 @@ impl World {
     async fn roll_back(&mut self, name: &Value) -> Result<bool> {
         let there = self.is_there().await?;
         let runs = self.job.is_some();
+        let imports = self.imports;
         let pool = self.pool.clone();
         let client = self.client(name)?;
-        let Phase::Sent(Request { change, .. }, _) = client.phase else {
+        let Phase::Sent(Request { change, saw, .. }, _) = client.phase else {
             return Ok(false);
         };
         // These would find nothing to write, or not get to it.
         let writes = match change {
             Change::Tag | Change::Reprocess => there,
             Change::Purge => !runs,
-            Change::Delete | Change::Untag => true,
+            // The JSON API has looked before it deletes.
+            Change::Delete => client.changes.endpoints.is_none() || (there && saw == imports),
+            Change::Untag => true,
         };
         if writes {
             sqlx::query("INSERT INTO drive_fault VALUES ($1)")
@@ -1043,11 +1066,13 @@ impl World {
         let jobs = self.jobs().await?;
         ensure!(!jobs.delayed.is_empty(), "a job that failed is due at once");
         for number in &jobs.delayed {
-            sqlx::query("UPDATE queue_jobs SET run_after = now() + $2 * interval '1 day' WHERE id = $1")
-                .bind(&jobs.waiting[number])
-                .bind(number)
-                .execute(&self.pool)
-                .await?;
+            sqlx::query(
+                "UPDATE queue_jobs SET run_after = now() + $2 * interval '1 day' WHERE id = $1",
+            )
+            .bind(&jobs.waiting[number])
+            .bind(number)
+            .execute(&self.pool)
+            .await?;
         }
         Ok(())
     }
@@ -1077,14 +1102,15 @@ impl World {
         Ok(true)
     }
 
-    async fn add_the_torrent(&self) -> Result<()> {
-        sqlx::query(
+    async fn add_the_torrent(&mut self) -> Result<()> {
+        self.created = sqlx::query_scalar(
             "INSERT INTO torrents (info_hash, name, size, private, files_status, created_at, \
-             updated_at) VALUES (decode($1, 'hex'), $2, 1000000000, false, 'single', now(), now())",
+             updated_at) VALUES (decode($1, 'hex'), $2, 1000000000, false, 'single', now(), now()) \
+             RETURNING created_at",
         )
         .bind(self.hash())
         .bind(NAME)
-        .execute(&self.pool)
+        .fetch_one(&self.pool)
         .await?;
         Ok(())
     }
@@ -1148,14 +1174,20 @@ impl Drive for World {
 
     async fn step(&mut self, action: &str, args: &Value) -> Result<&'static str> {
         self.steps += 1;
-        let (hash, saw) = (self.info_hash()?, self.imports);
+        let (hash, saw, created) = (self.info_hash()?, self.imports, self.created);
         let took = match action {
             "send" => {
                 let change = Change::parse(&args[1])?;
                 let client = self.client(&args[0])?;
                 let is_new = matches!(client.phase, Phase::New);
                 if is_new {
-                    client.send(Request { change, hash, saw }).await?;
+                    let request = Request {
+                        change,
+                        hash,
+                        saw,
+                        created,
+                    };
+                    client.send(request).await?;
                 }
                 is_new
             }

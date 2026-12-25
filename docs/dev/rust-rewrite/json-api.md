@@ -33,8 +33,8 @@ Not in the Rust answer to `TorrentDetail`: `releaseDate`, `attributes`, `collect
 
 ## What the React app changes
 
-The app has 7 mutations, in the same folder. [Six have an endpoint](#how-the-api-changes-something), and
-`TorrentDelete` has none yet (#36). This table was read from the code at `efd879b3`. The Rust server has all of them behind settings that are off by default.
+The app has 7 mutations, in the same folder. [Each has an endpoint now](#how-the-api-changes-something).
+This table was read from the code at `efd879b3`. The Rust server has all of them behind settings that are off by default.
 
 | Mutation                             | Used by                    | What Go does, and Rust's GraphQL server too                                                                                                                                   | Planned endpoint, and what it does differently                                                                                           |
 | ------------------------------------ | -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
@@ -108,6 +108,7 @@ another site without asking it first, and the API never agrees.
 | Endpoint                     | What it does                                                                    | In place of                                           |
 | ---------------------------- | ------------------------------------------------------------------------------- | ----------------------------------------------------- |
 | `POST /api/torrents/tags`      | adds tags to torrents, takes some away, or replaces them                        | `TorrentPutTags`, `TorrentDeleteTags`, `TorrentSetTags` |
+| `POST /api/torrents/delete`    | deletes torrents, and keeps the crawler from bringing them back                 | `TorrentDelete`                                         |
 | `POST /api/torrents/reprocess` | queues a job for each torrent, due now                                          | `TorrentReprocess`                                      |
 | `POST /api/queue/purge`        | deletes up to 10,000 jobs, and says whether there are more                      | `QueuePurgeJobs`                                        |
 | `POST /api/queue/reprocess`    | queues one job that goes through all torrents of some kind                      | `QueueEnqueueReprocessTorrentsBatch`                    |
@@ -120,10 +121,14 @@ only then has an answer. So:
 - Each change is there as a whole, or not at all. If one of the torrents is gone, none gets its tag or its
   job, and the error `torrents_not_found` names it. To take a tag away from a torrent that is gone is no
   error: it does not have the tag.
+- A deletion names each torrent with its `createdAt`, as the user saw it. Somebody can have deleted that
+  torrent and imported it again since, also between a request and its repetition. Then nothing is deleted,
+  and the error `torrents_replaced` names it. The torrents are compared once they are locked, and
+  `bitmagnet-blocking` blocks their hashes in the same transaction. A torrent that is gone is no error.
 - An answer that says "done" comes after the commit. If the answer to the commit is lost, the error is
   `outcome_unknown`. Every other error says that nothing has changed.
 - The same request can be sent again after any of them, and does nothing twice. That needs something from
-  two of them. A reprocess finds the job that waits already. If the job has run in the meantime, the torrent
+  three of them. A deletion has `createdAt`. A reprocess finds the job that waits already. If the job has run in the meantime, the torrent
   is classified once more, with the same result. And for the job that goes through many torrents the
   client makes an ID, `requestId`, which becomes the ID of the job.
 - A change that PostgreSQL ends because it and another transaction wait for each other starts again,
@@ -137,8 +142,13 @@ server that only reads has nothing that could write.
 
 `BITMAGNET_API_CHANGE_TIME_LIMIT` is 10 seconds by default.
 
+The filter of blocked hashes is a large object of PostgreSQL, which has rights of its own. If another role
+has made it, such as Go's, this one needs `SELECT` and `UPDATE` on that object too, or each deletion fails.
+
 ### Where this differs from Go
 
+- **A deletion leaves a torrent alone that was imported since the user saw it.** Go deletes whatever has the
+  hash. A torrent that is gone already is not blocked by this request: that was for whoever deleted it.
 - **A reprocess only queues.** Go classifies the torrents while the request waits, beside the worker, and
   then both write their content. Here the worker stays the only one that writes it. A job of a user is
   pulled forward: one that failed and waits for its next try is due now, with all its tries

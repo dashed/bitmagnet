@@ -4,13 +4,13 @@
 use std::collections::BTreeMap;
 
 use bitmagnet_db::BoundedTransaction;
+use bitmagnet_model::ContentType;
 use bitmagnet_model::InfoHash;
 use bitmagnet_queue::{
     ensure_jobs_due_now, insert_job_once, process_torrent_batch_job, process_torrent_job, GoTime,
     ProcessTorrentBatchParams, ProcessTorrentParams, ProtocolId, QueueJobOptions,
     CLASSIFY_MODE_DEFAULT, CLASSIFY_MODE_REMATCH,
 };
-use bitmagnet_model::ContentType;
 use chrono::Utc;
 use serde_json::Value;
 
@@ -45,7 +45,9 @@ impl Classify {
             ContentSearch::Local => &["apis_enabled"],
             ContentSearch::Apis => return None,
         };
-        let off = off.iter().map(|flag| ((*flag).to_owned(), Value::Bool(false)));
+        let off = off
+            .iter()
+            .map(|flag| ((*flag).to_owned(), Value::Bool(false)));
         Some(off.collect())
     }
 
@@ -130,7 +132,9 @@ impl Change for ReprocessMany {
             Which::All | Which::Orphans => &[][..],
             Which::Types(types) => types,
         };
-        let types = types.iter().map(|one| one.map(|one| one.as_str().to_owned()));
+        let types = types
+            .iter()
+            .map(|one| one.map(|one| one.as_str().to_owned()));
         let params = ProcessTorrentBatchParams {
             updated_before: GoTime::from_utc(Utc::now()),
             classify_mode: self.how.mode(),

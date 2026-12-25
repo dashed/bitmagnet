@@ -2,12 +2,13 @@
 
 use std::future::Future;
 use std::ops::{Deref, DerefMut};
+use std::pin::Pin;
 use std::time::Duration;
 
 use sqlx::pool::PoolConnection;
 use sqlx::postgres::{PgArguments, PgDatabaseError, PgRow, PgSeverity};
 use sqlx::query::Query;
-use sqlx::{PgConnection, PgPool, Postgres};
+use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use tokio::time::{timeout_at, Instant};
 
 /// How often PostgreSQL looks whether the client of a running query is still there.
@@ -76,11 +77,13 @@ pub struct BoundedTransaction<T = ()> {
 impl BoundedTransaction {
     /// Waits for a connection and begins. Everything has to be done at `until`.
     ///
+    /// Each statement sees what was committed before it, whatever the database's default is.
+    ///
     /// # Errors
     ///
     /// [`BoundedError::TimedOut`] at the limit, and otherwise what PostgreSQL reports.
     pub async fn begin(pool: &PgPool, until: Instant) -> Result<Self, BoundedError> {
-        Self::begin_as("BEGIN", pool, until).await
+        Self::begin_as("BEGIN ISOLATION LEVEL READ COMMITTED", pool, until).await
     }
 
     /// As [`Self::begin`], with the statement that begins it.
@@ -126,13 +129,7 @@ impl<T> BoundedTransaction<T> {
                 returned,
             }),
             Err(sqlx::Error::Database(error)) => {
-                // The connection still works, unless this says otherwise.
-                if run(&mut self.connection, self.until, "ROLLBACK")
-                    .await
-                    .is_ok()
-                {
-                    self.connection.give_back();
-                }
+                roll_back(self.connection, self.until).await;
                 // An administrator can end a query as well. That is no answer in time either.
                 if error.code().as_deref() == Some(QUERY_CANCELED) {
                     return Err(BoundedError::TimedOut);
@@ -140,6 +137,32 @@ impl<T> BoundedTransaction<T> {
                 Err(sqlx::Error::Database(error).into())
             }
             Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Has `work` run its statements, such as those of another crate. The commit gives out what it
+    /// returns.
+    ///
+    /// # Errors
+    ///
+    /// What `work` says, or that the time is over. The transaction is rolled back.
+    pub async fn work<U, E: From<BoundedError>>(
+        mut self,
+        work: impl for<'c> FnOnce(OpenTransaction<'c>) -> Working<'c, U, E>,
+    ) -> Result<BoundedTransaction<U>, E> {
+        let done = timeout_at(self.until, work(OpenTransaction(&mut self.connection)))
+            .await
+            .map_err(|_| BoundedError::TimedOut)?;
+        match done {
+            Ok(returned) => Ok(BoundedTransaction {
+                connection: self.connection,
+                until: self.until,
+                returned,
+            }),
+            Err(error) => {
+                roll_back(self.connection, self.until).await;
+                Err(error)
+            }
         }
     }
 
@@ -160,12 +183,7 @@ impl<T> BoundedTransaction<T> {
                 returned,
             }),
             Err(refused) => {
-                if run(&mut self.connection, self.until, "ROLLBACK")
-                    .await
-                    .is_ok()
-                {
-                    self.connection.give_back();
-                }
+                roll_back(self.connection, self.until).await;
                 Err(refused)
             }
         }
@@ -215,6 +233,43 @@ impl<T> BoundedTransaction<T> {
             Err(BoundedError::TimedOut) => return Err(BoundedError::TimedOut),
         }
         Ok(self.returned)
+    }
+}
+
+/// A connection in a transaction that somebody else has begun, and ends.
+///
+/// Only a transaction can be made into one. So a function that takes it cannot be called with a
+/// connection that commits each statement by itself.
+#[derive(Debug)]
+pub struct OpenTransaction<'c>(&'c mut PgConnection);
+
+impl<'c> From<&'c mut Transaction<'_, Postgres>> for OpenTransaction<'c> {
+    fn from(transaction: &'c mut Transaction<'_, Postgres>) -> Self {
+        Self(transaction)
+    }
+}
+
+impl Deref for OpenTransaction<'_> {
+    type Target = PgConnection;
+
+    fn deref(&self) -> &PgConnection {
+        self.0
+    }
+}
+
+impl DerefMut for OpenTransaction<'_> {
+    fn deref_mut(&mut self) -> &mut PgConnection {
+        self.0
+    }
+}
+
+/// What [`BoundedTransaction::work`] waits for.
+pub type Working<'c, T, E> = Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'c>>;
+
+/// Gives the connection back if it still works, and closes it otherwise.
+async fn roll_back(mut connection: ClosedIfDropped, until: Instant) {
+    if run(&mut connection, until, "ROLLBACK").await.is_ok() {
+        connection.give_back();
     }
 }
 

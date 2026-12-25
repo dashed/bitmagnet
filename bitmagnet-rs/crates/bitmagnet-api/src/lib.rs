@@ -58,6 +58,7 @@ impl Api {
             .add::<queue::ListQueueJobs>()
             .add::<Change<change::ChangeTags>>()
             .add::<Change<change::ReprocessTorrents>>()
+            .add::<Change<change::DeleteTorrents>>()
             .add::<Change<change::PurgeQueue>>()
             .add::<Change<change::ReprocessMany>>()
             .add::<health::GetHealth>()

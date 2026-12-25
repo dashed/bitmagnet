@@ -315,6 +315,28 @@ async fn a_request_that_is_not_one_is_refused() {
     }
 }
 
+/// What a schema can't say of a deletion.
+#[tokio::test]
+async fn a_torrent_is_deleted_by_one_moment_to_the_microsecond() {
+    let hash = "0123456789abcdef0123456789abcdef01234567";
+    let seen = |created_at: &str| json!({ "infoHash": hash, "createdAt": created_at });
+    let request = |torrents: &[Value]| json!({ "torrents": torrents }).to_string();
+    let path = "/api/torrents/delete";
+    for (moment, field) in [
+        ("2024-01-31T12:00:00.1234567Z", "torrents[0].createdAt"),
+        ("2024-01-31T12:00:00", "torrents[0].createdAt"),
+        ("2024-01-31", "torrents[0].createdAt"),
+        ("", "torrents[0].createdAt"),
+    ] {
+        refused(path, &request(&[seen(moment)]), Some(field)).await;
+    }
+    // Two moments for one torrent, whatever the letters of its hash.
+    let mut other = seen("2024-01-31T13:00:00Z");
+    other["infoHash"] = json!(hash.to_uppercase());
+    let twice = [seen("2024-01-31T12:00:00Z"), other];
+    refused(path, &request(&twice), Some("torrents")).await;
+}
+
 #[tokio::test]
 async fn a_server_that_only_reads_refuses_every_change() {
     let hashes = json!(["0123456789abcdef0123456789abcdef01234567"]);
@@ -326,6 +348,10 @@ async fn a_server_that_only_reads_refuses_every_change() {
         (
             "/api/torrents/reprocess",
             json!({ "infoHashes": hashes, "search": "none" }),
+        ),
+        (
+            "/api/torrents/delete",
+            json!({ "torrents": [{ "infoHash": hashes[0], "createdAt": "2024-01-31T12:00:00Z" }] }),
         ),
         (
             "/api/queue/purge",

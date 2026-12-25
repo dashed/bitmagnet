@@ -6,6 +6,7 @@ use std::marker::PhantomData;
 
 use bitmagnet_model::{InfoHash, INFO_HASH_LEN};
 use bitmagnet_service::query::{check_time_frame, TorrentContentFacet};
+use chrono::{DateTime, Utc};
 use schemars::{json_schema, JsonSchema, Schema, SchemaGenerator};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -263,6 +264,42 @@ impl JsonSchema for Uuid {
             "maxLength": 36,
             "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
             "examples": ["f81d4fae-7dec-41d0-a765-00a0c91e6bf6"],
+        })
+    }
+}
+
+/// A moment as an answer has it, to the microsecond.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Moment(pub(crate) DateTime<Utc>);
+
+impl<'de> Deserialize<'de> for Moment {
+    fn deserialize<D: Deserializer<'de>>(json: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(json)?;
+        let moment = DateTime::parse_from_rfc3339(&value).map_err(D::Error::custom)?;
+        // PostgreSQL would round it.
+        if !moment.timestamp_subsec_nanos().is_multiple_of(1_000) {
+            return Err(D::Error::custom("more digits than microseconds have"));
+        }
+        Ok(Self(moment.to_utc()))
+    }
+}
+
+impl JsonSchema for Moment {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> Cow<'static, str> {
+        "Moment".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "type": "string",
+            "format": "date-time",
+            "minLength": 20,
+            "maxLength": 32,
+            "examples": ["2024-01-31T12:00:00.123456Z"],
         })
     }
 }

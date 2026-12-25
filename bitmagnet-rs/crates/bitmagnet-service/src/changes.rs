@@ -1,5 +1,6 @@
-//! What a user can change: tags, a new classification, and the queue.
+//! What a user can change: which torrents there are, their tags, a new classification, and the queue.
 
+mod delete;
 mod queue;
 mod reprocess;
 mod tags;
@@ -14,6 +15,7 @@ use sqlx::Row as _;
 use tokio::time::Instant;
 
 pub use bitmagnet_queue::{JobScope, QueueJobStatus};
+pub use delete::DeleteTorrents;
 pub use queue::{PurgeQueue, Purged};
 pub use reprocess::{Classify, ContentSearch, ReprocessMany, ReprocessTorrents, Which};
 pub use tags::{ChangeTags, Tag, TagChange};
@@ -24,6 +26,10 @@ pub enum ChangeError {
     /// These torrents are not there. Nothing has changed.
     #[error("{} torrents are not there", .0.len())]
     NotFound(Vec<InfoHash>),
+    /// These torrents were deleted and imported again, so they are not those that the user saw. Nothing
+    /// has changed.
+    #[error("{} torrents are not those that were seen", .0.len())]
+    Replaced(Vec<InfoHash>),
     /// It took too long. Nothing has changed.
     #[error("it took too long")]
     TimedOut,
@@ -144,7 +150,9 @@ async fn lock(
     locked
         .check(|rows| {
             let there: BTreeSet<Vec<u8>> = rows.iter().map(|row| row.get(0)).collect();
-            let gone = torrents.iter().filter(|one| !there.contains(one.as_slice()));
+            let gone = torrents
+                .iter()
+                .filter(|one| !there.contains(one.as_slice()));
             let gone: Vec<_> = gone.copied().collect();
             if gone.is_empty() {
                 Ok(())

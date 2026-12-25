@@ -161,7 +161,10 @@ async fn tags_change_on_all_torrents_or_on_none() -> Result<()> {
             assert_eq!(world.tags().await, all);
         }
 
-        assert_eq!(changed(&[1, GONE, 2], json!({ "remove": ["good"] })).await, 2);
+        assert_eq!(
+            changed(&[1, GONE, 2], json!({ "remove": ["good"] })).await,
+            2
+        );
         assert_eq!(world.tags().await, ["1 new", "2 seen", "3 good", "3 new"]);
         assert_eq!(changed(&[1, 2, 3], json!({ "set": [] })).await, 3);
         assert!(world.tags().await.is_empty());
@@ -214,7 +217,8 @@ fn job(torrent: u32) -> String {
 async fn a_reprocess_leaves_a_job_that_is_due_for_each_torrent() -> Result<()> {
     with_a_database("api_reprocess", async |world| {
         let path = "/api/torrents/reprocess";
-        let request = |torrents: &[u32]| json!({ "infoHashes": hashes(torrents), "search": "apis" });
+        let request =
+            |torrents: &[u32]| json!({ "infoHashes": hashes(torrents), "search": "apis" });
 
         let (status, answer) = world.ask(path, &request(&[1, GONE])).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
@@ -303,7 +307,9 @@ async fn a_repeated_request_queues_one_batch() -> Result<()> {
             queued.sort_unstable();
             assert_eq!(queued, [false, true], "{a:?} {b:?}");
             // Also after the job is done.
-            world.sql("UPDATE queue_jobs SET status = 'processed'").await;
+            world
+                .sql("UPDATE queue_jobs SET status = 'processed'")
+                .await;
             assert_eq!(world.done(path, &request).await, json!({ "queued": false }));
 
             let sql = "SELECT concat_ws(' ', id, queue, priority) || payload::text \
@@ -314,8 +320,14 @@ async fn a_repeated_request_queues_one_batch() -> Result<()> {
             let payload = rows[0].strip_prefix(&named).expect(&rows[0]);
             let mut payload: Value = serde_json::from_str(payload).expect("JSON");
             let before = payload["UpdatedBefore"].take();
-            assert!(before.as_str().is_some_and(|time| time.ends_with('Z')), "{before}");
-            payload.as_object_mut().expect("an object").remove("UpdatedBefore");
+            assert!(
+                before.as_str().is_some_and(|time| time.ends_with('Z')),
+                "{before}"
+            );
+            payload
+                .as_object_mut()
+                .expect("an object")
+                .remove("UpdatedBefore");
             payload
         };
         let expected = |more: Value| {
@@ -426,7 +438,10 @@ async fn a_change_that_loses_a_deadlock_starts_again() -> Result<()> {
             "SELECT ensure_process_torrent_jobs( \
                ARRAY[$1::text], ARRAY[now()], ARRAY[10], ARRAY[2], now())",
         )
-        .bind(format!(r#"{{"ClassifyMode":0,"InfoHashes":["{}"]}}"#, hash(1)))
+        .bind(format!(
+            r#"{{"ClassifyMode":0,"InfoHashes":["{}"]}}"#,
+            hash(1)
+        ))
         .execute(&mut *other)
         .await
         .expect("a job");
@@ -455,6 +470,108 @@ async fn a_change_that_loses_a_deadlock_starts_again() -> Result<()> {
         assert_eq!(answer.0, StatusCode::NOT_FOUND, "{}", answer.1);
         assert_eq!(answer.1["error"]["infoHashes"], json!([hash(2)]));
         assert_eq!(world.rows(JOBS).await.len(), 1);
+    })
+    .await
+}
+
+/// Which of the torrents are blocked, by the last digit of their hash.
+async fn blocked(world: &World) -> Vec<u32> {
+    let mut connection = world.admin.acquire().await.expect("a connection");
+    let all: Vec<_> = (1..=3).map(|n| hash(n).parse().expect("a hash")).collect();
+    let blocked = bitmagnet_blocking::blocked(&mut connection, &all).await;
+    let blocked = blocked.expect("the filter");
+    (1..=3)
+        .filter(|&n| blocked.contains(&all[n as usize - 1]))
+        .collect()
+}
+
+const NAMES: &str = "SELECT name FROM torrents ORDER BY name";
+/// As the answers have it.
+const CREATED: &str =
+    "SELECT to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') \
+    FROM torrents ORDER BY info_hash";
+
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_PROCESSOR_TEST_DATABASE_URL)"]
+async fn a_deletion_takes_the_torrents_that_were_seen_and_blocks_them() -> Result<()> {
+    with_a_database("api_delete", async |world| {
+        let path = "/api/torrents/delete";
+        world
+            .sql(
+                "INSERT INTO torrent_tags (info_hash, name, created_at, updated_at) \
+                   SELECT info_hash, 'seen', now(), now() FROM torrents; \
+                 INSERT INTO torrent_hints (info_hash, content_type, created_at, updated_at) \
+                   SELECT info_hash, 'movie', now(), now() FROM torrents; \
+                 INSERT INTO torrent_contents (info_hash, content_type, created_at, updated_at) \
+                   SELECT info_hash, 'movie', now(), now() FROM torrents",
+            )
+            .await;
+        let created = world.rows(CREATED).await;
+        let seen = |numbers: &[u32]| {
+            let torrents = numbers.iter().map(|&n| {
+                let created = created.get(n as usize - 1).unwrap_or(&created[0]);
+                json!({ "infoHash": hash(n), "createdAt": created })
+            });
+            json!({ "torrents": torrents.collect::<Vec<_>>() })
+        };
+        // The first number is how many this request deleted. One that was never there is as good as
+        // gone, and nobody asks for it to be blocked.
+        assert_eq!(
+            world.done(path, &seen(&[2, 1, GONE])).await,
+            json!({ "deleted": 2 })
+        );
+        assert_eq!(
+            world.done(path, &seen(&[2, 1])).await,
+            json!({ "deleted": 0 })
+        );
+        assert_eq!(world.rows(NAMES).await, ["torrent 3"]);
+        assert_eq!(world.tags().await, ["3 seen"]);
+        assert_eq!(blocked(world).await, [1, 2]);
+
+        // Somebody has imported one of them since. The request changes nothing, for the others neither.
+        world
+            .sql(
+                "INSERT INTO torrents (info_hash, name, size, private, created_at, updated_at) \
+                 VALUES (decode(lpad('1', 40, '0'), 'hex'), 'an import', 1, false, now(), now())",
+            )
+            .await;
+        let (status, answer) = world.ask(path, &seen(&[3, 1])).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(answer["error"]["code"], "torrents_replaced");
+        assert_eq!(answer["error"]["infoHashes"], json!([hash(1)]));
+        assert_eq!(world.rows(NAMES).await, ["an import", "torrent 3"]);
+        assert_eq!(blocked(world).await, [1, 2]);
+
+        // Whoever has seen that one can delete it.
+        let created = world.rows(CREATED).await;
+        let request = json!({ "torrents": [{ "infoHash": hash(1), "createdAt": created[0] }] });
+        assert_eq!(world.done(path, &request).await, json!({ "deleted": 1 }));
+        assert_eq!(world.rows(NAMES).await, ["torrent 3"]);
+    })
+    .await
+}
+
+/// The import commits while the request waits for the torrent.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_PROCESSOR_TEST_DATABASE_URL)"]
+async fn a_deletion_looks_after_it_has_waited() -> Result<()> {
+    with_a_database("api_delete_waits", async |world| {
+        let created = world.rows(CREATED).await;
+        let request = json!({ "torrents": [{ "infoHash": hash(1), "createdAt": created[0] }] });
+        let mut other = world.admin.begin().await.expect("begin");
+        // Nothing does this to a torrent today. It stands in for whoever makes it another one.
+        sqlx::raw_sql("UPDATE torrents SET created_at = now() + interval '1 hour'")
+            .execute(&mut *other)
+            .await
+            .expect("another torrent");
+        let let_go = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            other.commit().await.expect("commit");
+        };
+        let (answer, ()) = tokio::join!(world.ask("/api/torrents/delete", &request), let_go);
+        assert_eq!(answer.0, StatusCode::CONFLICT, "{}", answer.1);
+        assert_eq!(world.rows(NAMES).await.len(), 3);
+        assert!(blocked(world).await.is_empty());
     })
     .await
 }

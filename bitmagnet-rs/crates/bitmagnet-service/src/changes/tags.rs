@@ -114,7 +114,18 @@ mod tests {
         for name in ["a", "tag-1", "a0-b9", &"a".repeat(30)] {
             assert!(Tag::new(name.to_owned()).is_some(), "{name}");
         }
-        for name in ["", "Upper", "a_b", "-a", "a-", "a--b", "é", "a b", "a\n", &"a".repeat(31)] {
+        for name in [
+            "",
+            "Upper",
+            "a_b",
+            "-a",
+            "a-",
+            "a--b",
+            "é",
+            "a b",
+            "a\n",
+            &"a".repeat(31),
+        ] {
             assert!(Tag::new(name.to_owned()).is_none(), "{name:?}");
         }
     }

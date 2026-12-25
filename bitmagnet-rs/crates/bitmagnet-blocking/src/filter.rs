@@ -7,7 +7,7 @@
 //! it. Go rewrites all of it, so whoever does not hold the lock can lose hashes to
 //! it. The lock comes last in a transaction: Go deletes its torrents first, and the
 //! other way round the two could wait for each other. That is why
-//! [`block_and_commit`] takes the transaction and does not give it back.
+//! [`block`] takes the transaction, and whoever has begun it only ends it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -15,6 +15,7 @@ use bitmagnet_bloom::{
     Addition, PartLayout, PartialStableBloomFilter, RandomDecrementStartSource,
     StableBloomCodecError, StableBloomFilter, StableBloomGeometry,
 };
+use bitmagnet_db::OpenTransaction;
 use bitmagnet_model::InfoHash;
 use sqlx::postgres::types::Oid;
 use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
@@ -40,7 +41,7 @@ const LIMITS_SQL: &str = "SELECT pg_catalog.set_config(l.name, l.value, true) FR
 /// Byte for byte what Go's `blockedTorrentsBloomFilterLockSQL` is.
 const LOCK_SQL: &str = "SELECT pg_catalog.pg_advisory_xact_lock(\
      pg_catalog.hashtextextended('bloom_filters:blocked_torrents', 0))";
-const DELETE_SQL: &str = "DELETE FROM public.torrents WHERE info_hash = $1::bytea";
+pub(crate) const DELETE_SQL: &str = "DELETE FROM public.torrents WHERE info_hash = $1::bytea";
 const READ_SQL: &str = "SELECT f.oid, p.part, \
      pg_catalog.lo_get(f.oid, p.part * $2::bigint, $2::integer) AS bytes \
      FROM public.bloom_filters f CROSS JOIN unnest($3::bigint[]) AS p(part) \
@@ -222,15 +223,19 @@ pub(crate) async fn block_and_commit(
     info_hashes: BTreeSet<InfoHash>,
 ) -> Result<(), BlockError> {
     if !info_hashes.is_empty() {
-        write(&mut transaction, &info_hashes).await?;
+        block(OpenTransaction::from(&mut transaction), &info_hashes).await?;
     }
     transaction.commit().await.map_err(BlockError::Commit)
 }
 
-async fn write(
-    connection: &mut PgConnection,
+/// Blocks these hashes, as the last thing that `transaction` does. Nothing else writes the filter.
+///
+/// The transaction must be `READ COMMITTED`.
+pub(crate) async fn block(
+    mut transaction: OpenTransaction<'_>,
     info_hashes: &BTreeSet<InfoHash>,
 ) -> Result<(), BlockError> {
+    let connection: &mut PgConnection = &mut transaction;
     sqlx::query(LIMITS_SQL)
         .execute(&mut *connection)
         .await

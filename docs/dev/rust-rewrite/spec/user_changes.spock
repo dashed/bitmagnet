@@ -759,22 +759,11 @@ model driven {
     const FINDS = 0;
 }
 
-// The endpoints of the JSON API. They cannot delete yet, so a deletion is still the one of GraphQL. One
-// request deletes more jobs than there are here. changes_pg.rs has the purge in parts.
+// The endpoints of the JSON API. One request deletes more jobs than there are here. changes_pg.rs has the
+// purge in parts.
 model endpoints {
     ..driven;
     const PART = 3;
-    const DELETES_WHAT_WAS_SEEN = false;
-    invariants = [
-        State::a_deleted_torrent_stays_away,
-        State::a_job_is_recorded_whole,
-        State::answers_are_true,
-        State::one_content,
-        State::few_jobs_wait,
-        State::a_reprocess_has_its_job,
-        State::a_reprocess_runs_soon,
-        State::nobody_waits_for_a_worker,
-    ];
 }
 
 // The seven changes as they were written after Go. The invariants that are left hold for them.

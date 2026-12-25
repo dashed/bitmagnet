@@ -720,13 +720,13 @@ levels = [1, 2, 3]
 evidence = ["model user_changes::*", "driver user_changes::*", "test changes_pg::*"]
 bounds = "One torrent, two requests, one worker, and up to one import and one failure of the worker. 30 histories on PostgreSQL. The crawler is only in the model, and a rematch is not driven."
 bypasses = "The mutations of GraphQL, for as long as they are there: a purge waits for the worker, a reprocess classifies beside it, and a deletion that is sent again hits a torrent that was imported since. Go's server too, and nothing drives its changes beside a worker."
-missing = "The deletion, which the JSON API does not have yet."
+missing = "The mutations of GraphQL are still there, and go around it."
 change = "Each change is one type with an answer, and one function opens the transaction, makes the change, commits and answers."
 technique = "The same driver sends the requests of the JSON API, and the model has none of the exceptions of GraphQL."
 accept = "`driven` replaces `driven_as_before` in the tests, and a change that answers before its commit does not compile."
 priority = "P1"
 target = 4
-needs = ["blocked-stays-blocked", "[#36](https://github.com/dashed/bitmagnet/issues/36)"]
+needs = ["[#44](https://github.com/dashed/bitmagnet/issues/44)"]
 
 [[guarantee]]
 id = "blocked-stays-blocked"

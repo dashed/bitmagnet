@@ -9,7 +9,9 @@ description = "Deletes torrents and blocks their hashes, for bitmagnet."
 
 [dependencies]
 bitmagnet-bloom = { path = "../bitmagnet-bloom" }
+bitmagnet-db = { path = "../bitmagnet-db" }
 bitmagnet-model = { path = "../bitmagnet-model" }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 sqlx.workspace = true
 thiserror.workspace = true
 

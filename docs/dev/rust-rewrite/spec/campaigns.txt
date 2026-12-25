@@ -1028,6 +1028,8 @@ driver user_changes::bug_real_endpoints_only_read  works  diverges at State::sen
 test limit_pg::after_the_answer_no_search_still_runs  ok
 
 # What one change of the web app does alone.
+test changes_pg::a_deletion_takes_the_torrents_that_were_seen_and_blocks_them  ok
+test changes_pg::a_deletion_looks_after_it_has_waited  ok
 test changes_pg::tags_change_on_all_torrents_or_on_none                 ok
 test changes_pg::two_that_set_the_tags_leave_those_of_one               ok
 test changes_pg::a_reprocess_leaves_a_job_that_is_due_for_each_torrent  ok

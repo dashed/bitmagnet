@@ -3,6 +3,7 @@
 //! Each of these does all that it says, or nothing. Whoever gets no answer can send the same request
 //! again: it does nothing twice.
 
+mod delete;
 mod queue;
 mod reprocess;
 mod tags;
@@ -16,6 +17,7 @@ use crate::endpoint::{Body, Endpoint};
 use crate::failure::{Code, Failure};
 use crate::Server;
 
+pub(crate) use delete::DeleteTorrents;
 pub(crate) use queue::PurgeQueue;
 pub(crate) use reprocess::{ReprocessMany, ReprocessTorrents};
 pub(crate) use tags::ChangeTags;
@@ -77,9 +79,19 @@ impl From<ChangeError> for Failure {
                     "Some of the torrents are not there, so nothing has changed.",
                 )
             },
+            ChangeError::Replaced(torrents) => Self {
+                info_hashes: Some(torrents.iter().map(ToString::to_string).collect()),
+                ..Self::new(
+                    Code::TorrentsReplaced,
+                    "Some of the torrents were deleted and imported again, so nothing has changed.",
+                )
+            },
             ChangeError::TimedOut => Self {
                 temporary: true,
-                ..Self::new(Code::TimedOut, "This took too long, and nothing has changed.")
+                ..Self::new(
+                    Code::TimedOut,
+                    "This took too long, and nothing has changed.",
+                )
             },
             // The reason can name tables and addresses, so it is for the log only.
             ChangeError::Failed(error) => {
@@ -132,7 +144,10 @@ mod tests {
             assert_eq!(is_certain, code != "outcome_unknown", "{message}");
         }
         let failure = serde_json::to_value(outcome_unknown()).expect("JSON");
-        assert_eq!(failure, serde_json::to_value(Change::<ChangeTags>::too_late()).unwrap());
+        assert_eq!(
+            failure,
+            serde_json::to_value(Change::<ChangeTags>::too_late()).unwrap()
+        );
         assert_eq!(failure["infoHashes"], json!(null));
     }
 }

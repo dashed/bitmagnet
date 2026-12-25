@@ -565,11 +565,11 @@ What a user is told of a deletion, a tag, a reprocess or a purge is true, a refu
 - **Evidence:** `model user_changes::*`, `driver user_changes::*`, `test changes_pg::*`
 - **Controls:** in the same campaigns
 - **Bounds:** One torrent, two requests, one worker, and up to one import and one failure of the worker. 30 histories on PostgreSQL. The crawler is only in the model, and a rematch is not driven.
-- **Missing:** The deletion, which the JSON API does not have yet.
+- **Missing:** The mutations of GraphQL are still there, and go around it.
 - **Architecture:** Each change is one type with an answer, and one function opens the transaction, makes the change, commits and answers.
 - **Way to L4:** The same driver sends the requests of the JSON API, and the model has none of the exceptions of GraphQL.
 - **Done when:** `driven` replaces `driven_as_before` in the tests, and a change that answers before its commit does not compile.
-- **Depends on:** blocked-stays-blocked, [#36](https://github.com/dashed/bitmagnet/issues/36)
+- **Depends on:** [#44](https://github.com/dashed/bitmagnet/issues/44)
 
 ### blocked-stays-blocked
 
