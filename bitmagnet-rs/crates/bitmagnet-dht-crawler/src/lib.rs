@@ -38,6 +38,7 @@ mod pg_torrent_triage_lookup;
 mod pg_torrent_v2_lookup;
 mod pipeline_supervisor;
 mod rate_limited_meta_info_requester;
+mod refusals;
 mod request_meta_info;
 mod request_meta_info_route;
 mod save_filter;
@@ -114,6 +115,7 @@ pub use pipeline_supervisor::{
     DhtCrawlerPipelineRuntimeObservabilitySnapshot, DhtCrawlerPipelineStartError,
     DhtCrawlerPipelineSupervisor,
 };
+pub use refusals::DhtMetaInfoRefusals;
 pub use save_filter::DhtSaveFilter;
 pub use stage::DhtCrawlerStagePlaces;
 
@@ -145,10 +147,9 @@ pub(crate) use persist_torrent_worker::{
 };
 pub(crate) use pipeline_supervisor::DhtCrawlerPipelineLifecycleHandle;
 pub(crate) use request_meta_info::{
-    DefaultDhtMetaInfoBanningChecker, DhtInfoHashBlocker, DhtMetaInfoBanningChecker,
-    DhtMetaInfoRequester, DhtRequestMetaInfoWorker, DhtRequestMetaInfoWorkerExit,
-    DhtRequestMetaInfoWorkerStats, DhtRequestMetaInfoWorkerStatsHandle,
-    RequestMetaInfoCollaboratorError,
+    DhtInfoHashBlocker, DhtMetaInfoRequester, DhtRequestMetaInfoWorker,
+    DhtRequestMetaInfoWorkerExit, DhtRequestMetaInfoWorkerStats,
+    DhtRequestMetaInfoWorkerStatsHandle, RequestMetaInfoCollaboratorError,
 };
 pub(crate) use request_meta_info_route::{
     dht_request_meta_info_channel_with_capacity, DhtMetaInfoRequest, DhtRequestMetaInfoInput,

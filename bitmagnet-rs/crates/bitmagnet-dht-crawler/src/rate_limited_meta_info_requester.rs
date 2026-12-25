@@ -11,8 +11,8 @@ use bitmagnet_dht::{DhtOutboundRateLimiter, Id20};
 use tokio::time::Instant;
 
 use crate::budget::DhtHeldInfo;
-use crate::request_meta_info::{DhtMetaInfoAnswer, TIME_FOR_ONE_HASH};
-use crate::{DhtMetaInfoRequester, RequestMetaInfoCollaboratorError};
+use crate::request_meta_info::{DhtMetaInfoAnswer, DhtMetaInfoFailure, TIME_FOR_ONE_HASH};
+use crate::DhtMetaInfoRequester;
 
 pub(crate) const METAINFO_RATE_LIMIT_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -58,7 +58,7 @@ where
     ) -> DhtMetaInfoAnswer<'a> {
         match self.limiter.wait_until(peer, until).await {
             Ok(()) => self.requester.its_turn(info_hash, peer, until).await,
-            Err(too_late) => Box::pin(ready(Err(too_late.into()))),
+            Err(too_late) => Box::pin(ready(Err(DhtMetaInfoFailure::of_peer(too_late)))),
         }
     }
 
@@ -66,7 +66,7 @@ where
         &self,
         info_hash: Id20,
         peer: std::net::SocketAddr,
-    ) -> Result<DhtHeldInfo, RequestMetaInfoCollaboratorError> {
+    ) -> Result<DhtHeldInfo, DhtMetaInfoFailure> {
         let until = Instant::now() + TIME_FOR_ONE_HASH;
         self.its_turn(info_hash, peer, until).await.await
     }
@@ -98,9 +98,11 @@ mod tests {
             &self,
             _info_hash: Id20,
             peer: SocketAddr,
-        ) -> Result<DhtHeldInfo, RequestMetaInfoCollaboratorError> {
+        ) -> Result<DhtHeldInfo, DhtMetaInfoFailure> {
             self.calls.lock().unwrap().push(peer);
-            Err(Box::new(io::Error::other("delegate reached")))
+            Err(DhtMetaInfoFailure::of_peer(io::Error::other(
+                "delegate reached",
+            )))
         }
     }
 
@@ -171,7 +173,9 @@ mod tests {
         let just_before = turn - Duration::from_millis(1);
         let answer = requester.its_turn(id(1), peer, just_before).await.await;
         let error = answer.expect_err("this is no answer of the peer");
-        assert!(error.is::<bitmagnet_dht::DhtRateLimitWaitError>());
+        assert!(error
+            .cause::<bitmagnet_dht::DhtRateLimitWaitError>()
+            .is_some());
         assert_eq!(
             (started.elapsed(), delegate.calls().len()),
             (Duration::ZERO, 4)
@@ -257,10 +261,12 @@ mod tests {
                 &self,
                 _info_hash: Id20,
                 peer: SocketAddr,
-            ) -> Result<DhtHeldInfo, RequestMetaInfoCollaboratorError> {
+            ) -> Result<DhtHeldInfo, DhtMetaInfoFailure> {
                 self.calls.lock().unwrap().push(peer);
                 tokio::time::sleep(Duration::from_millis(100)).await;
-                Err(Box::new(io::Error::other("inner budget elapsed")))
+                Err(DhtMetaInfoFailure::of_peer(io::Error::other(
+                    "inner budget elapsed",
+                )))
             }
         }
 
@@ -315,7 +321,7 @@ mod tests {
         for _ in 0..4 {
             let error = requester.request(id(6), peer).await.unwrap_err();
             assert!(error
-                .downcast_ref::<DhtPeerWireMetaInfoRequesterError>()
+                .cause::<DhtPeerWireMetaInfoRequesterError>()
                 .is_some_and(|error| matches!(
                     error,
                     DhtPeerWireMetaInfoRequesterError::UnsupportedAddressFamily(_)
@@ -334,7 +340,7 @@ mod tests {
             .expect("fifth IPv6 task")
             .expect_err("inner requester still rejects IPv6");
         assert!(error
-            .downcast_ref::<DhtPeerWireMetaInfoRequesterError>()
+            .cause::<DhtPeerWireMetaInfoRequesterError>()
             .is_some_and(|error| matches!(
                 error,
                 DhtPeerWireMetaInfoRequesterError::UnsupportedAddressFamily(_)

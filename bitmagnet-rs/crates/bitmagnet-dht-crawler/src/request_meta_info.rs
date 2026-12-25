@@ -1,6 +1,7 @@
 //! Owned execution of the crawler's peer metainfo-request stage.
 
 use std::error::Error;
+use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
@@ -10,19 +11,28 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bitmagnet_dht::{DhtInfoHashDeduper, Id20};
-use bitmagnet_metainfo::{check_default_banning, Info};
+use bitmagnet_metadata_rules::{begin, then, Next, Reason, Then};
 use bitmagnet_stage_ledger::HandedOn;
 use tokio::time::{timeout_at, Instant};
 
-use crate::budget::{BudgetError, DhtHeldInfo};
+use crate::budget::DhtHeldInfo;
+use crate::refusals::RefusalCounts;
 use crate::search::Search;
 use crate::stage::{
-    self, as_usize, handed_on, Books, Counter, DhtCrawlerStagePlaces, Ended, Held, Singles, Stage,
+    self, as_usize, handed_on, reasons, Books, Counter, DhtCrawlerStagePlaces, Ended, Held, Rest,
+    Singles, Stage,
 };
 use crate::{
-    DhtMetaInfoRequest, DhtPersistTorrentInput, DhtPersistTorrentRequest,
+    DhtMetaInfoRefusals, DhtMetaInfoRequest, DhtPersistTorrentInput, DhtPersistTorrentRequest,
     DhtRequestMetaInfoReceiver,
 };
+
+#[cfg(test)]
+mod drive;
+#[cfg(test)]
+mod histories;
+#[cfg(test)]
+mod torrents;
 
 const DEFAULT_MAX_INFLIGHT: NonZeroUsize = NonZeroUsize::new(400).unwrap();
 
@@ -33,10 +43,49 @@ pub(crate) const TIME_FOR_ONE_HASH: Duration = Duration::from_secs(5 * 60);
 /// Error returned by an injected metainfo-request collaborator.
 pub(crate) type RequestMetaInfoCollaboratorError = Box<dyn Error + Send + Sync + 'static>;
 
+/// Why a request gave no torrent that may be saved. The reason decides what becomes of the hash.
+#[derive(Debug)]
+pub struct DhtMetaInfoFailure {
+    reason: Reason,
+    error: RequestMetaInfoCollaboratorError,
+}
+
+impl DhtMetaInfoFailure {
+    pub(crate) fn new(reason: Reason, error: impl Into<RequestMetaInfoCollaboratorError>) -> Self {
+        let error = error.into();
+        Self { reason, error }
+    }
+
+    /// It was about this peer or the way to it. Another one may have the torrent.
+    pub(crate) fn of_peer(error: impl Into<RequestMetaInfoCollaboratorError>) -> Self {
+        Self::new(Reason::Peer, error)
+    }
+
+    pub(crate) const fn reason(&self) -> Reason {
+        self.reason
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cause<E: Error + 'static>(&self) -> Option<&E> {
+        self.error.downcast_ref()
+    }
+}
+
+impl fmt::Display for DhtMetaInfoFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.error, formatter)
+    }
+}
+
+impl Error for DhtMetaInfoFailure {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&*self.error)
+    }
+}
+
 /// What a peer answers, once it may be asked.
-pub(crate) type DhtMetaInfoAnswer<'a> = Pin<
-    Box<dyn Future<Output = Result<DhtHeldInfo, RequestMetaInfoCollaboratorError>> + Send + 'a>,
->;
+pub(crate) type DhtMetaInfoAnswer<'a> =
+    Pin<Box<dyn Future<Output = Result<DhtHeldInfo, DhtMetaInfoFailure>> + Send + 'a>>;
 
 /// Peer-wire metainfo requester used by the owned worker.
 #[async_trait]
@@ -58,7 +107,7 @@ pub trait DhtMetaInfoRequester: Send + Sync {
         &self,
         info_hash: Id20,
         peer: SocketAddr,
-    ) -> Result<DhtHeldInfo, RequestMetaInfoCollaboratorError>;
+    ) -> Result<DhtHeldInfo, DhtMetaInfoFailure>;
 
     #[cfg(test)]
     fn peer_wire_config_for_test(&self) -> Option<crate::DhtPeerWireMetaInfoRequesterConfig> {
@@ -71,28 +120,11 @@ pub trait DhtMetaInfoRequester: Send + Sync {
     }
 }
 
-/// Side-effect-free policy check applied to verified metainfo.
-pub trait DhtMetaInfoBanningChecker: Send + Sync {
-    /// Return `Err` when the metainfo must be banned.
-    fn check(&self, info: &Info) -> Result<(), RequestMetaInfoCollaboratorError>;
-}
-
-/// Blocking side effect applied after the banning policy rejects metainfo.
+/// Blocks a hash whose torrent we have seen and don't want.
 #[async_trait]
 pub trait DhtInfoHashBlocker: Send + Sync {
     /// The hash is blocked for good when this succeeds.
     async fn block(&self, info_hash: Id20) -> Result<(), RequestMetaInfoCollaboratorError>;
-}
-
-/// Adapter for Bitmagnet's default, side-effect-free metainfo policy.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct DefaultDhtMetaInfoBanningChecker;
-
-impl DhtMetaInfoBanningChecker for DefaultDhtMetaInfoBanningChecker {
-    fn check(&self, info: &Info) -> Result<(), RequestMetaInfoCollaboratorError> {
-        check_default_banning(info)
-            .map_err(|error| Box::new(error) as RequestMetaInfoCollaboratorError)
-    }
 }
 
 /// Concurrency bound for accepted metainfo-request work.
@@ -125,17 +157,32 @@ pub enum DhtRequestMetaInfoWorkerExit {
     },
 }
 
+reasons! {
+    /// Why a hash leaves the crawler without its torrent.
+    enum Why {
+        /// The request named none.
+        NoPeers,
+        AllFailed,
+        OutOfTime,
+        /// A peer had the metadata, and we can't read it or can't save what it says.
+        Refused,
+        /// We don't want the torrent.
+        Banned,
+    }
+}
+
 /// What became of the peers, and of the torrents that they gave.
 #[derive(Default)]
 struct PeerCounts {
     peers: Counter,
     attempts: Counter,
     failed: Counter,
-    /// Those of them that failed because we had no memory for the answer, or because it needs too much.
+    /// Those of them that failed because we had no memory for the answer.
     no_memory: Counter,
-    too_large: Counter,
+    /// The attempts that gave the metadata, also if we didn't take it.
     succeeded: Counter,
-    /// The peers after the first that gave the torrent.
+    refusals: RefusalCounts,
+    /// The peers after the first that gave the metadata.
     skipped: Counter,
     /// The peers that were left when the time for their hash was up.
     too_late: Counter,
@@ -144,11 +191,6 @@ struct PeerCounts {
     stopped_attempts: Counter,
     dropped: Counter,
     dropped_attempts: Counter,
-    /// Requests without a peer.
-    empty: Counter,
-    all_failed: Counter,
-    out_of_time: Counter,
-    banned: Counter,
     blocks: Counter,
     blocked: Counter,
     not_blocked: Counter,
@@ -157,7 +199,7 @@ struct PeerCounts {
 /// Cloneable, sender-free view of metainfo-request worker counters.
 #[derive(Clone, Default)]
 pub struct DhtRequestMetaInfoWorkerStatsHandle {
-    items: Books,
+    items: Books<Why>,
     peers: Arc<PeerCounts>,
 }
 
@@ -168,8 +210,8 @@ pub struct DhtRequestMetaInfoWorkerStatsHandle {
 /// `peer_occurrences = request_attempts_failed + request_attempts_succeeded +
 /// peer_occurrences_skipped + peer_occurrences_too_late`,
 /// `request_attempts_started = request_attempts_failed + request_attempts_succeeded`,
-/// `request_attempts_succeeded = allowed + banned`,
-/// `tasks_completed = empty_peers_dropped + all_peers_failed + out_of_time + allowed + banned`,
+/// `request_attempts_succeeded = allowed + refused + banned`,
+/// `tasks_completed = empty_peers_dropped + all_peers_failed + out_of_time + allowed + refused + banned`,
 /// `banned = block_calls_started = block_succeeded + block_failed_ignored`, and
 /// `allowed = persist_queued + persist_closed_dropped`.
 ///
@@ -184,7 +226,7 @@ pub struct DhtRequestMetaInfoWorkerStatsHandle {
 /// peer_occurrences_too_late + shutdown_peer_occurrences_dropped`, and `request_attempts_started =
 /// request_attempts_failed + request_attempts_succeeded +
 /// shutdown_request_attempts_cancelled`.
-/// A successful request is conserved by `allowed + banned +
+/// A successful request is conserved by `allowed + refused + banned +
 /// shutdown_block_calls_cancelled + shutdown_persist_requests_dropped`;
 /// `block_calls_started = banned + shutdown_block_calls_cancelled`, and
 /// completed blocks and persistence retain their normal equations. Queued
@@ -201,9 +243,10 @@ pub struct DhtRequestMetaInfoWorkerStats {
     pub request_attempts_failed: u64,
     /// Those of them for whose answer there was no memory at that time.
     pub request_attempts_no_memory: u64,
-    /// Those of them whose answer needs more memory than any torrent gets.
-    pub request_attempts_too_large: u64,
+    /// The attempts that gave the metadata, also if it was refused or not wanted.
     pub request_attempts_succeeded: u64,
+    /// Why it was refused or not wanted.
+    pub refusals: DhtMetaInfoRefusals,
     /// Ordered suffix occurrences skipped after the first success.
     pub peer_occurrences_skipped: u64,
     /// The peers that were not asked, because the time for their hash was up.
@@ -219,6 +262,8 @@ pub struct DhtRequestMetaInfoWorkerStats {
     /// The attempts that were running then.
     pub stopped_request_attempts: u64,
     pub allowed: u64,
+    /// Requests for which a peer had metadata that we can't read or can't save.
+    pub refused: u64,
     pub banned: u64,
     pub block_calls_started: u64,
     pub block_succeeded: u64,
@@ -254,18 +299,19 @@ impl DhtRequestMetaInfoWorkerStatsHandle {
             request_attempts_started: peers.attempts.get(),
             request_attempts_failed: peers.failed.get(),
             request_attempts_no_memory: peers.no_memory.get(),
-            request_attempts_too_large: peers.too_large.get(),
             request_attempts_succeeded: peers.succeeded.get(),
+            refusals: peers.refusals.get(),
             peer_occurrences_skipped: peers.skipped.get(),
             peer_occurrences_too_late: peers.too_late.get(),
-            empty_peers_dropped: peers.empty.get(),
-            all_peers_failed: peers.all_failed.get(),
-            out_of_time: peers.out_of_time.get(),
+            empty_peers_dropped: items.left(Why::NoPeers),
+            all_peers_failed: items.left(Why::AllFailed),
+            out_of_time: items.left(Why::OutOfTime),
             stopped: items.gave_up,
             stopped_peer_occurrences: peers.stopped.get(),
             stopped_request_attempts: peers.stopped_attempts.get(),
             allowed: items.handed_on + items.refused,
-            banned: peers.banned.get(),
+            refused: items.left(Why::Refused),
+            banned: items.left(Why::Banned),
             block_calls_started: peers.blocks.get(),
             block_succeeded: peers.blocked.get(),
             block_failed_ignored: peers.not_blocked.get(),
@@ -284,17 +330,17 @@ impl DhtRequestMetaInfoWorkerStatsHandle {
 /// Owned, bounded consumer for peer metainfo requests.
 ///
 /// Peer occurrences are tried sequentially in their original order, including
-/// duplicates. Errors fall through; the first success skips the remaining
-/// suffix, and so does the end of the time for one hash. Empty inputs and all-failed
-/// tasks are dropped locally. A banning result blocks the exact requested v1 hash; that
-/// side effect's error is counted and ignored. Allowed metainfo is handed off with
-/// the original request identity. Output closure affects only that task.
+/// duplicates. `bitmagnet-metadata-rules` says after each failure whether another one
+/// is asked: only if this one had no metadata with the right hash, and never once the time
+/// for one hash is up. Empty inputs and all-failed tasks are dropped locally. If we don't
+/// want the torrent, the requested hash is blocked; that side effect's error is counted and
+/// ignored. Metainfo that may be saved is handed off with the original request identity.
+/// Output closure affects only that task.
 #[must_use = "the worker must be run to consume metainfo-request work"]
 pub struct DhtRequestMetaInfoWorker {
     input: DhtRequestMetaInfoReceiver,
     persist_torrent: DhtPersistTorrentInput,
     requester: Arc<dyn DhtMetaInfoRequester>,
-    checker: Arc<dyn DhtMetaInfoBanningChecker>,
     blocker: Arc<dyn DhtInfoHashBlocker>,
     search: Search,
     tried: Option<DhtInfoHashDeduper>,
@@ -325,14 +371,12 @@ impl DhtRequestMetaInfoWorker {
         input: DhtRequestMetaInfoReceiver,
         persist_torrent: DhtPersistTorrentInput,
         requester: Arc<dyn DhtMetaInfoRequester>,
-        checker: Arc<dyn DhtMetaInfoBanningChecker>,
         blocker: Arc<dyn DhtInfoHashBlocker>,
     ) -> (Self, DhtRequestMetaInfoWorkerStatsHandle) {
         Self::with_config(
             input,
             persist_torrent,
             requester,
-            checker,
             blocker,
             DhtRequestMetaInfoWorkerConfig::default(),
         )
@@ -342,7 +386,6 @@ impl DhtRequestMetaInfoWorker {
         input: DhtRequestMetaInfoReceiver,
         persist_torrent: DhtPersistTorrentInput,
         requester: Arc<dyn DhtMetaInfoRequester>,
-        checker: Arc<dyn DhtMetaInfoBanningChecker>,
         blocker: Arc<dyn DhtInfoHashBlocker>,
         config: DhtRequestMetaInfoWorkerConfig,
     ) -> (Self, DhtRequestMetaInfoWorkerStatsHandle) {
@@ -353,7 +396,6 @@ impl DhtRequestMetaInfoWorker {
                 input,
                 persist_torrent,
                 requester,
-                checker,
                 blocker,
                 search: Search::without_end(),
                 tried: None,
@@ -387,7 +429,6 @@ impl DhtRequestMetaInfoWorker {
         let stage = MetaInfoStage {
             persist_torrent: self.persist_torrent.clone(),
             requester: Arc::clone(&self.requester),
-            checker: Arc::clone(&self.checker),
             blocker: Arc::clone(&self.blocker),
             search: self.search.clone(),
             tried: self.tried.clone(),
@@ -413,7 +454,6 @@ impl DhtRequestMetaInfoWorker {
 struct MetaInfoStage {
     persist_torrent: DhtPersistTorrentInput,
     requester: Arc<dyn DhtMetaInfoRequester>,
-    checker: Arc<dyn DhtMetaInfoBanningChecker>,
     blocker: Arc<dyn DhtInfoHashBlocker>,
     search: Search,
     tried: Option<DhtInfoHashDeduper>,
@@ -423,19 +463,17 @@ struct MetaInfoStage {
 impl Stage for MetaInfoStage {
     type Input = DhtMetaInfoRequest;
     type Found = DhtPersistTorrentRequest;
+    type Reason = Why;
 
-    async fn work(&self, request: Self::Input, held: &mut Held<Self::Found>) -> Option<()> {
+    async fn work(&self, request: Self::Input, held: &mut Held<Self>) -> Rest<Why> {
         self.peers.peers.add(request.peers.len());
         if request.peers.is_empty() {
-            self.peers.empty.one();
-            return Some(());
+            return Rest::Leave(Why::NoPeers);
         }
-        let (answer, had_no_memory, out_of_time) = {
+        let answer = {
             let mut attempts = Attempts {
                 left: request.peers.len(),
                 is_running: false,
-                had_no_memory: false,
-                out_of_time: false,
                 counts: &self.peers,
                 held,
             };
@@ -447,38 +485,32 @@ impl Stage for MetaInfoStage {
             );
             let Some(answer) = self.search.ask(question).await else {
                 attempts.stopped();
-                return None;
+                return Rest::GivenUp;
             };
-            (answer, attempts.had_no_memory, attempts.out_of_time)
+            answer
         };
-        let Some(meta_info) = answer else {
-            let end = if out_of_time {
-                &self.peers.out_of_time
-            } else {
-                &self.peers.all_failed
-            };
-            end.one();
-            if let (true, Some(tried)) = (had_no_memory, &self.tried) {
-                tried.take_again(request.info_hash);
+        match answer {
+            Ok(meta_info) => Rest::GoOn(held.found(DhtPersistTorrentRequest {
+                info_hash: request.info_hash,
+                source_node_addr: request.source_node_addr,
+                meta_info: Arc::new(meta_info),
+            })),
+            Err(NoTorrent::Rests { why, lacked_room }) => {
+                if let (true, Some(tried)) = (lacked_room, &self.tried) {
+                    tried.take_again(request.info_hash);
+                }
+                Rest::Leave(why)
             }
-            return Some(());
-        };
-        if self.checker.check(meta_info.info()).is_err() {
-            self.peers.blocks.one();
-            let blocked = held.act(self.blocker.block(request.info_hash)).await;
-            match blocked {
-                Ok(()) => self.peers.blocked.one(),
-                Err(_) => self.peers.not_blocked.one(),
+            Err(NoTorrent::NotWanted) => {
+                self.peers.blocks.one();
+                let blocked = held.act(self.blocker.block(request.info_hash)).await;
+                match blocked {
+                    Ok(()) => self.peers.blocked.one(),
+                    Err(_) => self.peers.not_blocked.one(),
+                }
+                Rest::Leave(Why::Banned)
             }
-            self.peers.banned.one();
-            return Some(());
         }
-        held.found(DhtPersistTorrentRequest {
-            info_hash: request.info_hash,
-            source_node_addr: request.source_node_addr,
-            meta_info: Arc::new(meta_info),
-        });
-        Some(())
     }
 
     async fn hand_on(&self, torrent: Self::Found) -> HandedOn {
@@ -496,10 +528,12 @@ pub(super) trait RequestMetaInfoAttemptObserver: Send {
         turn
     }
 
-    /// Whoever keeps the error keeps it until all peers have been asked.
-    fn request_failed(&mut self, error: RequestMetaInfoCollaboratorError);
+    /// The peer had no metadata with the right hash. Whoever keeps the failure keeps it until all peers have been
+    /// asked.
+    fn request_failed(&mut self, failure: DhtMetaInfoFailure);
 
-    fn request_succeeded(&mut self);
+    /// The peer had the metadata, and no other peer is asked. If we don't take it, `refused` says why.
+    fn metadata_came(&mut self, refused: Option<DhtMetaInfoFailure>);
 
     /// Nobody has the torrent so far, and no other peer is asked.
     fn time_is_up(&mut self) {}
@@ -510,10 +544,8 @@ pub(super) trait RequestMetaInfoAttemptObserver: Send {
 struct Attempts<'a> {
     left: usize,
     is_running: bool,
-    had_no_memory: bool,
-    out_of_time: bool,
     counts: &'a PeerCounts,
-    held: &'a mut Held<DhtPersistTorrentRequest>,
+    held: &'a mut Held<MetaInfoStage>,
 }
 
 impl RequestMetaInfoAttemptObserver for Attempts<'_> {
@@ -526,29 +558,26 @@ impl RequestMetaInfoAttemptObserver for Attempts<'_> {
         Box::pin(self.held.wait_its_turn(turn))
     }
 
-    fn request_failed(&mut self, error: RequestMetaInfoCollaboratorError) {
+    fn request_failed(&mut self, failure: DhtMetaInfoFailure) {
         self.is_running = false;
         self.left -= 1;
         self.counts.failed.one();
-        match BudgetError::behind(&*error) {
-            Some(BudgetError::NoRoom) => {
-                self.had_no_memory = true;
-                self.counts.no_memory.one();
-            }
-            Some(BudgetError::NeverFits) => self.counts.too_large.one(),
-            None => {}
+        if failure.reason() == Reason::NoRoom {
+            self.counts.no_memory.one();
         }
     }
 
-    fn request_succeeded(&mut self) {
+    fn metadata_came(&mut self, refused: Option<DhtMetaInfoFailure>) {
         self.is_running = false;
         self.counts.succeeded.one();
         self.counts.skipped.add(self.left - 1);
         self.left = 0;
+        if let Some(refused) = refused {
+            self.counts.refusals.count(refused.reason());
+        }
     }
 
     fn time_is_up(&mut self) {
-        self.out_of_time = true;
         self.counts.too_late.add(std::mem::take(&mut self.left));
     }
 }
@@ -570,36 +599,69 @@ impl Drop for Attempts<'_> {
     }
 }
 
-/// Asks the peers one after the other, until one gives the torrent or the time for one hash is
-/// up. The time begins here, so nobody can ask without that limit. `None` means that nobody has it.
+/// What becomes of a hash without a torrent to save.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NoTorrent {
+    /// It may be found again.
+    Rests {
+        why: Why,
+        /// There was no room for what one of the peers sent.
+        lacked_room: bool,
+    },
+    /// We have seen the torrent. It could be saved, and we never want it.
+    NotWanted,
+}
+
+/// Asks the peers whom the rules name, one after the other, until one had the metadata or the time for one hash is up.
+/// The time begins here, so nobody can ask without that limit.
 pub(super) async fn request_first_meta_info(
     requester: &dyn DhtMetaInfoRequester,
     info_hash: Id20,
     peers: &[SocketAddr],
     observer: &mut dyn RequestMetaInfoAttemptObserver,
-) -> Option<DhtHeldInfo> {
+) -> Result<DhtHeldInfo, NoTorrent> {
     let until = Instant::now() + TIME_FOR_ONE_HASH;
-    let time_is_up = || Instant::now() >= until;
-    for peer in peers.iter().copied() {
-        if time_is_up() {
-            break;
+    let is_too_late = || Instant::now() >= until;
+    let mut next = begin(peers.len());
+    let reason = loop {
+        let asked = match next {
+            Next::Ask(asked) => asked,
+            Next::Over(reason) => break reason,
+            Next::Block(_) => return Err(NoTorrent::NotWanted),
+        };
+        if is_too_late() {
+            break asked.too_late();
         }
         observer.request_started();
-        let its_turn = requester.its_turn(info_hash, peer, until);
+        let its_turn = requester.its_turn(info_hash, peers[asked.peer()], until);
         let answer = async { observer.waits_its_turn(its_turn).await.await };
-        match timeout_at(until, answer).await {
+        let failure = match timeout_at(until, answer).await {
             Ok(Ok(meta_info)) => {
-                observer.request_succeeded();
-                return Some(meta_info);
+                observer.metadata_came(None);
+                return Ok(meta_info);
             }
-            Ok(Err(error)) => observer.request_failed(error),
-            Err(elapsed) => observer.request_failed(Box::new(elapsed)),
+            Ok(Err(failure)) => failure,
+            Err(elapsed) => DhtMetaInfoFailure::of_peer(elapsed),
+        };
+        let reason = failure.reason();
+        match then(reason) {
+            Then::AskAnother => observer.request_failed(failure),
+            Then::Rest | Then::Block => observer.metadata_came(Some(failure)),
         }
-    }
-    if time_is_up() {
-        observer.time_is_up();
-    }
-    None
+        next = asked.failed(reason);
+    };
+    let why = match reason {
+        Reason::Peer | Reason::NoRoom | Reason::Busy if is_too_late() => {
+            observer.time_is_up();
+            Why::OutOfTime
+        }
+        Reason::Peer | Reason::NoRoom | Reason::Busy => Why::AllFailed,
+        Reason::Unreadable(_) | Reason::Odd(_) | Reason::Unwanted(_) => Why::Refused,
+    };
+    Err(NoTorrent::Rests {
+        why,
+        lacked_room: reason == Reason::NoRoom,
+    })
 }
 
 #[cfg(test)]
@@ -617,11 +679,16 @@ mod tests {
         ByteString, CompactAddr, CryptoTransactionIdIssuer, DatagramSender, DeliveryOutcome,
         DhtClient, KrpcMessage, MessageReturn, TransactionRegistry,
     };
-    use bitmagnet_metainfo::ParsedInfo;
+    use bitmagnet_metadata_rules::{Unreadable, Unwanted};
+    use bitmagnet_metainfo::{Admitted, CheckedInfo, ParseInfoError};
     use tokio::sync::{oneshot, Semaphore};
 
     use super::*;
-    use crate::{dht_persist_torrent_channel, dht_request_meta_info_channel};
+    use crate::budget::BudgetError;
+    use crate::{
+        dht_persist_torrent_channel, dht_request_meta_info_channel,
+        DhtPeerWireMetaInfoRequesterError,
+    };
 
     const VALID_HASH: [u8; 20] = [
         0x34, 0x5b, 0x04, 0xb6, 0x0b, 0x9a, 0xfe, 0xb8, 0xd1, 0xe1, 0x20, 0x9c, 0x19, 0xb0, 0xf6,
@@ -632,17 +699,11 @@ mod tests {
         0xce, 0x39, 0x10, 0x19, 0xcd,
     ];
 
-    type RequestFuture = Pin<
-        Box<
-            dyn Future<Output = Result<ParsedInfo, RequestMetaInfoCollaboratorError>>
-                + Send
-                + 'static,
-        >,
-    >;
+    type RequestFuture =
+        Pin<Box<dyn Future<Output = Result<Admitted, DhtMetaInfoFailure>> + Send + 'static>>;
     type BlockFuture = Pin<
         Box<dyn Future<Output = Result<(), RequestMetaInfoCollaboratorError>> + Send + 'static>,
     >;
-    type CheckerFn = dyn Fn(&Info) -> Result<(), RequestMetaInfoCollaboratorError> + Send + Sync;
 
     #[derive(Clone)]
     struct TestRequester {
@@ -655,18 +716,8 @@ mod tests {
             &self,
             info_hash: Id20,
             peer: SocketAddr,
-        ) -> Result<DhtHeldInfo, RequestMetaInfoCollaboratorError> {
+        ) -> Result<DhtHeldInfo, DhtMetaInfoFailure> {
             Ok((self.request)(info_hash, peer).await?.into())
-        }
-    }
-
-    struct TestChecker {
-        check: Arc<CheckerFn>,
-    }
-
-    impl DhtMetaInfoBanningChecker for TestChecker {
-        fn check(&self, info: &Info) -> Result<(), RequestMetaInfoCollaboratorError> {
-            (self.check)(info)
         }
     }
 
@@ -692,8 +743,17 @@ mod tests {
 
     impl Error for TestError {}
 
-    fn boxed_error(message: &'static str) -> RequestMetaInfoCollaboratorError {
-        Box::new(TestError(message))
+    fn peer_failed(message: &'static str) -> DhtMetaInfoFailure {
+        DhtMetaInfoFailure::of_peer(TestError(message))
+    }
+
+    /// What the requester says about metadata that has the right hash and is not taken.
+    fn refused(error: ParseInfoError) -> DhtMetaInfoFailure {
+        DhtPeerWireMetaInfoRequesterError::Parse(error).into()
+    }
+
+    fn admit(hash: [u8; 20], raw: &[u8]) -> Result<Admitted, ParseInfoError> {
+        CheckedInfo::new(hash, raw)?.admit()
     }
 
     fn id(value: u16) -> Id20 {
@@ -709,20 +769,21 @@ mod tests {
         )
     }
 
-    fn valid_info() -> ParsedInfo {
+    fn valid_info() -> Admitted {
         let mut raw =
             b"d6:lengthi4096e4:name20:synthetic-single.bin12:piece lengthi32768e6:pieces20:"
                 .to_vec();
         raw.extend_from_slice(&[0; 20]);
         raw.push(b'e');
-        bitmagnet_metainfo::parse_info_bytes(VALID_HASH, &raw).unwrap()
+        admit(VALID_HASH, &raw).unwrap()
     }
 
-    fn banned_info() -> ParsedInfo {
+    /// Its name and its file are too small.
+    fn not_wanted() -> DhtMetaInfoFailure {
         let mut raw = b"d6:lengthi1e4:name1:x12:piece lengthi32768e6:pieces20:".to_vec();
         raw.extend_from_slice(&[0; 20]);
         raw.push(b'e');
-        bitmagnet_metainfo::parse_info_bytes(BANNED_HASH, &raw).unwrap()
+        refused(admit(BANNED_HASH, &raw).unwrap_err())
     }
 
     fn request(value: u16, peers: Vec<SocketAddr>) -> DhtMetaInfoRequest {
@@ -742,15 +803,6 @@ mod tests {
         })
     }
 
-    fn checker<F>(check: F) -> Arc<dyn DhtMetaInfoBanningChecker>
-    where
-        F: Fn(&Info) -> Result<(), RequestMetaInfoCollaboratorError> + Send + Sync + 'static,
-    {
-        Arc::new(TestChecker {
-            check: Arc::new(check),
-        })
-    }
-
     fn blocker<F>(block: F) -> Arc<dyn DhtInfoHashBlocker>
     where
         F: Fn(Id20) -> BlockFuture + Send + Sync + 'static,
@@ -760,10 +812,6 @@ mod tests {
         })
     }
 
-    fn allowing_checker() -> Arc<dyn DhtMetaInfoBanningChecker> {
-        checker(|_| Ok(()))
-    }
-
     fn successful_blocker() -> Arc<dyn DhtInfoHashBlocker> {
         blocker(|_| Box::pin(ready(Ok(()))))
     }
@@ -771,7 +819,6 @@ mod tests {
     fn worker(
         max_inflight: usize,
         requester: Arc<dyn DhtMetaInfoRequester>,
-        checker: Arc<dyn DhtMetaInfoBanningChecker>,
         blocker: Arc<dyn DhtInfoHashBlocker>,
     ) -> (
         crate::DhtRequestMetaInfoInput,
@@ -786,7 +833,6 @@ mod tests {
             receiver,
             persist.clone(),
             requester,
-            checker,
             blocker,
             DhtRequestMetaInfoWorkerConfig {
                 max_inflight: NonZeroUsize::new(max_inflight).unwrap(),
@@ -820,7 +866,7 @@ mod tests {
         );
         assert_eq!(
             stats.request_attempts_succeeded,
-            stats.allowed + stats.banned
+            stats.allowed + stats.refused + stats.banned
         );
         assert_eq!(
             stats.tasks_completed,
@@ -828,6 +874,7 @@ mod tests {
                 + stats.all_peers_failed
                 + stats.out_of_time
                 + stats.allowed
+                + stats.refused
                 + stats.banned
         );
         assert_eq!(stats.block_calls_started, stats.banned);
@@ -866,6 +913,7 @@ mod tests {
                 + stats.all_peers_failed
                 + stats.out_of_time
                 + stats.allowed
+                + stats.refused
                 + stats.banned
         );
         assert_eq!(
@@ -877,6 +925,7 @@ mod tests {
         assert_eq!(
             stats.request_attempts_succeeded,
             stats.allowed
+                + stats.refused
                 + stats.banned
                 + stats.shutdown_block_calls_cancelled
                 + stats.shutdown_persist_requests_dropped
@@ -894,22 +943,14 @@ mod tests {
     fn assert_send_sync<T: Send + Sync>() {}
 
     #[test]
-    fn defaults_traits_default_checker_and_saturating_counters_are_exact() {
+    fn the_worker_asks_400_at_once_and_its_parts_go_from_thread_to_thread() {
         assert_eq!(
             DhtRequestMetaInfoWorkerConfig::default().max_inflight.get(),
             400
         );
         assert_send_sync::<DhtRequestMetaInfoWorkerStatsHandle>();
         assert_send_sync::<Arc<dyn DhtMetaInfoRequester>>();
-        assert_send_sync::<Arc<dyn DhtMetaInfoBanningChecker>>();
         assert_send_sync::<Arc<dyn DhtInfoHashBlocker>>();
-
-        let default = DefaultDhtMetaInfoBanningChecker;
-        assert!(default.check(valid_info().info()).is_ok());
-        assert_eq!(
-            default.check(banned_info().info()).unwrap_err().to_string(),
-            "name too short\nsize too small"
-        );
     }
 
     #[tokio::test]
@@ -917,20 +958,20 @@ mod tests {
         #[derive(Default)]
         struct Observer {
             started: usize,
-            failures: Vec<RequestMetaInfoCollaboratorError>,
-            succeeded: usize,
+            failures: Vec<DhtMetaInfoFailure>,
+            came: usize,
         }
         impl RequestMetaInfoAttemptObserver for Observer {
             fn request_started(&mut self) {
                 self.started += 1;
             }
 
-            fn request_failed(&mut self, error: RequestMetaInfoCollaboratorError) {
-                self.failures.push(error);
+            fn request_failed(&mut self, failure: DhtMetaInfoFailure) {
+                self.failures.push(failure);
             }
 
-            fn request_succeeded(&mut self) {
-                self.succeeded += 1;
+            fn metadata_came(&mut self, _: Option<DhtMetaInfoFailure>) {
+                self.came += 1;
             }
         }
 
@@ -938,7 +979,7 @@ mod tests {
         let observed = Arc::clone(&calls);
         let requester = requester(move |hash, peer| {
             observed.lock().unwrap().push((hash, peer));
-            Box::pin(ready(Err(boxed_error(match peer {
+            Box::pin(ready(Err(peer_failed(match peer {
                 peer if peer == addr(1) => "first",
                 peer if peer == addr(2) => "second",
                 _ => "third",
@@ -947,7 +988,11 @@ mod tests {
         let peers = vec![addr(1), addr(2), addr(3)];
         let mut observer = Observer::default();
         let found = request_first_meta_info(requester.as_ref(), id(7), &peers, &mut observer).await;
-        assert!(found.is_none());
+        let nobody = NoTorrent::Rests {
+            why: Why::AllFailed,
+            lacked_room: false,
+        };
+        assert_eq!(found, Err(nobody));
 
         assert_eq!(
             *calls.lock().unwrap(),
@@ -957,11 +1002,11 @@ mod tests {
                 .map(|peer| (id(7), peer))
                 .collect::<Vec<_>>()
         );
-        assert_eq!((observer.started, observer.succeeded), (3, 0));
+        assert_eq!((observer.started, observer.came), (3, 0));
         let errors = observer.failures.iter();
         assert_eq!(
             errors
-                .map(|error| error.downcast_ref::<TestError>().unwrap().0)
+                .map(|failure| failure.cause::<TestError>().unwrap().0)
                 .collect::<Vec<_>>(),
             ["first", "second", "third"]
         );
@@ -983,11 +1028,10 @@ mod tests {
             let slow = requester(move |_, _| {
                 Box::pin(async move {
                     tokio::time::sleep(Duration::from_secs(seconds)).await;
-                    Err(boxed_error("this peer does not have it"))
+                    Err(peer_failed("this peer does not have it"))
                 })
             });
-            let (input, worker, stats, _output, _) =
-                worker(1, slow, allowing_checker(), successful_blocker());
+            let (input, worker, stats, _output, _) = worker(1, slow, successful_blocker());
             let all = (0..peers).map(addr).collect();
             input.send(request(1, all)).await.unwrap();
             drop(input);
@@ -1015,9 +1059,8 @@ mod tests {
             2,
             requester(move |_, _| {
                 observed.fetch_add(1, TestOrdering::Relaxed);
-                Box::pin(ready(Err(boxed_error("peer failed"))))
+                Box::pin(ready(Err(peer_failed("peer failed"))))
             }),
-            allowing_checker(),
             successful_blocker(),
         );
         input.send(request(1, vec![])).await.unwrap();
@@ -1041,33 +1084,34 @@ mod tests {
         assert_normal_conservation(snapshot);
     }
 
+    /// What the peers at these ports send.
+    fn answer(port: u16) -> Result<Admitted, DhtMetaInfoFailure> {
+        Err(match port - 10_000 {
+            20 => DhtPeerWireMetaInfoRequesterError::Budget(BudgetError::NoRoom).into(),
+            21 => DhtPeerWireMetaInfoRequesterError::Budget(BudgetError::NeverFits).into(),
+            22 => refused(ParseInfoError::TooLarge),
+            23 => peer_failed("peer failed"),
+            _ => return Ok(valid_info()),
+        })
+    }
+
     #[tokio::test]
     async fn an_info_hash_gets_another_turn_if_there_was_no_memory_for_its_info() {
-        use crate::budget::BudgetError::{NeverFits, NoRoom};
-        use crate::DhtPeerWireMetaInfoRequesterError;
-        use bitmagnet_metainfo::ParseInfoError::TooLarge;
-
         let (input, worker, stats, mut output, _) = worker(
             1,
-            requester(|_, peer| {
-                Box::pin(ready(match peer.port() - 10_000 {
-                    20 => Err(DhtPeerWireMetaInfoRequesterError::Budget(NoRoom).into()),
-                    21 => Err(DhtPeerWireMetaInfoRequesterError::Budget(NeverFits).into()),
-                    22 => Err(DhtPeerWireMetaInfoRequesterError::Parse(TooLarge).into()),
-                    23 => Err(boxed_error("peer failed")),
-                    _ => Ok(valid_info()),
-                }))
-            }),
-            allowing_checker(),
+            requester(|_, peer| Box::pin(ready(answer(peer.port())))),
             successful_blocker(),
         );
         let tried = DhtInfoHashDeduper::new();
         let worker = worker.giving_another_turn(tried.clone());
         for (hash, peers) in [
-            (1, vec![addr(21), addr(20), addr(23)]),
-            (2, vec![addr(21), addr(22), addr(23)]),
+            (1, vec![addr(20), addr(23)]),
+            // It never fits, whoever sends it. So nobody else is asked.
+            (2, vec![addr(21), addr(20)]),
+            (3, vec![addr(22), addr(20)]),
             // Another peer had it.
-            (3, vec![addr(20), addr(24)]),
+            (4, vec![addr(20), addr(24)]),
+            (5, vec![addr(23), addr(23)]),
         ] {
             let request = request(hash, peers);
             assert!(!tried.test_and_add(request.info_hash));
@@ -1078,12 +1122,97 @@ mod tests {
 
         assert!(output.try_recv().is_ok());
         let is_tried = |hash| tried.test_and_add(request(hash, vec![]).info_hash);
-        assert_eq!([1, 2, 3].map(is_tried), [false, true, true]);
+        assert_eq!(
+            [1, 2, 3, 4, 5].map(is_tried),
+            [false, true, true, true, true]
+        );
         let snapshot = stats.snapshot();
-        assert_eq!(snapshot.request_attempts_failed, 7);
+        assert_eq!(snapshot.request_attempts_failed, 5);
         assert_eq!(snapshot.request_attempts_no_memory, 2);
-        assert_eq!(snapshot.request_attempts_too_large, 3);
+        assert_eq!((snapshot.refused, snapshot.refusals.too_large()), (2, 2));
         assert_normal_conservation(snapshot);
+    }
+
+    /// The first peer sends more than there is room for, and the others are too slow to ask them all.
+    #[tokio::test(start_paused = true)]
+    async fn it_gets_another_turn_too_if_the_time_was_up_after_that() {
+        let slow = requester(|_, peer| {
+            Box::pin(async move {
+                tokio::time::sleep(TIME_FOR_ONE_HASH / 2).await;
+                answer(peer.port())
+            })
+        });
+        let (input, worker, stats, _output, _) = worker(1, slow, successful_blocker());
+        let tried = DhtInfoHashDeduper::new();
+        let worker = worker.giving_another_turn(tried.clone());
+        let request = request(1, vec![addr(20), addr(23), addr(24)]);
+        let info_hash = request.info_hash;
+        let _ = tried.test_and_add(info_hash);
+        input.send(request).await.unwrap();
+        drop(input);
+        worker.run(pending()).await;
+
+        assert!(!tried.test_and_add(info_hash));
+        let snapshot = stats.snapshot();
+        assert_eq!((snapshot.out_of_time, snapshot.all_peers_failed), (1, 0));
+        assert_eq!(snapshot.peer_occurrences_too_late, 1);
+        assert_normal_conservation(snapshot);
+    }
+
+    /// Every other peer has the same bytes.
+    #[tokio::test]
+    async fn nobody_else_is_asked_once_the_metadata_has_come_and_only_what_we_do_not_want_is_blocked(
+    ) {
+        use bitmagnet_metadata_rules::Odd;
+
+        let odd = Reason::Odd(Odd {
+            hash: true,
+            size: false,
+            files: false,
+        });
+        for (error, is_blocked) in [
+            (ParseInfoError::Empty, false),
+            (
+                ParseInfoError::Refused(Reason::Unreadable(Unreadable::Version)),
+                false,
+            ),
+            (ParseInfoError::Refused(odd), false),
+            (
+                ParseInfoError::Refused(Reason::Unwanted(Unwanted {
+                    name: false,
+                    small: true,
+                    text: false,
+                })),
+                true,
+            ),
+        ] {
+            let blocks = Arc::new(Mutex::new(Vec::new()));
+            let observed = Arc::clone(&blocks);
+            let (input, worker, stats, mut output, _) = worker(
+                1,
+                requester(move |_, _| Box::pin(ready(Err(refused(error))))),
+                blocker(move |hash| {
+                    observed.lock().unwrap().push(hash);
+                    Box::pin(ready(Ok(())))
+                }),
+            );
+            let peers = vec![addr(1), addr(2), addr(3)];
+            input.send(request(1, peers)).await.unwrap();
+            drop(input);
+            worker.run(pending()).await;
+
+            assert!(output.try_recv().is_err(), "{error:?}");
+            let blocked = if is_blocked { vec![id(1)] } else { vec![] };
+            assert_eq!(*blocks.lock().unwrap(), blocked, "{error:?}");
+            let snapshot = stats.snapshot();
+            assert_eq!(snapshot.request_attempts_started, 1, "{error:?}");
+            assert_eq!(snapshot.peer_occurrences_skipped, 2, "{error:?}");
+            let ends = (snapshot.refused, snapshot.banned);
+            assert_eq!(ends, (u64::from(!is_blocked), u64::from(is_blocked)));
+            let counted = snapshot.refusals.by_reason().map(|(_, count)| count);
+            assert_eq!(counted.sum::<u64>(), 1, "{error:?}");
+            assert_normal_conservation(snapshot);
+        }
     }
 
     #[tokio::test]
@@ -1099,13 +1228,12 @@ mod tests {
                 let index = attempt.fetch_add(1, TestOrdering::Relaxed);
                 Box::pin(async move {
                     if index < 2 {
-                        Err(boxed_error("fall through"))
+                        Err(peer_failed("fall through"))
                     } else {
                         Ok(valid_info())
                     }
                 })
             }),
-            allowing_checker(),
             successful_blocker(),
         );
         let peers = vec![addr(10), addr(10), addr(11), addr(12)];
@@ -1144,14 +1272,13 @@ mod tests {
         let observed = Arc::clone(&blocks);
         let (input, worker, stats, mut output, _) = worker(
             2,
-            requester(|_, _| Box::pin(ready(Ok(valid_info())))),
-            checker(|_| Err(boxed_error("banned"))),
+            requester(|_, _| Box::pin(ready(Err(not_wanted())))),
             blocker(move |hash| {
                 observed.lock().unwrap().push(hash);
                 Box::pin(ready(if hash == id(1) {
                     Ok(())
                 } else {
-                    Err(boxed_error("block failed"))
+                    Err(TestError("block failed").into())
                 }))
             }),
         );
@@ -1169,44 +1296,16 @@ mod tests {
         assert!(output.try_recv().is_err());
         let snapshot = stats.snapshot();
         assert_eq!(snapshot.banned, 2);
+        let counted = snapshot
+            .refusals
+            .by_reason()
+            .filter(|(_, count)| *count > 0);
+        assert_eq!(
+            counted.collect::<Vec<_>>(),
+            [("short_name", 2), ("small", 2)]
+        );
         assert_eq!(snapshot.block_succeeded, 1);
         assert_eq!(snapshot.block_failed_ignored, 1);
-        assert_normal_conservation(snapshot);
-    }
-
-    #[tokio::test]
-    async fn default_banning_checker_drives_the_worker_block_path() {
-        let requested_hash = Id20::from_slice(&BANNED_HASH).unwrap();
-        let blocks = Arc::new(Mutex::new(Vec::new()));
-        let observed = Arc::clone(&blocks);
-        let (input, worker, stats, mut output, _) = worker(
-            1,
-            requester(|_, _| Box::pin(ready(Ok(banned_info())))),
-            Arc::new(DefaultDhtMetaInfoBanningChecker),
-            blocker(move |hash| {
-                observed.lock().unwrap().push(hash);
-                Box::pin(ready(Ok(())))
-            }),
-        );
-        input
-            .send(DhtMetaInfoRequest {
-                info_hash: requested_hash,
-                source_node_addr: addr(9),
-                peers: vec![addr(10)],
-            })
-            .await
-            .unwrap();
-        drop(input);
-
-        assert_eq!(
-            worker.run(pending()).await,
-            DhtRequestMetaInfoWorkerExit::InputClosed
-        );
-        assert_eq!(*blocks.lock().unwrap(), [requested_hash]);
-        assert!(output.try_recv().is_err());
-        let snapshot = stats.snapshot();
-        assert_eq!(snapshot.banned, 1);
-        assert_eq!(snapshot.block_succeeded, 1);
         assert_normal_conservation(snapshot);
     }
 
@@ -1215,7 +1314,6 @@ mod tests {
         let (input, worker, stats, output, _) = worker(
             1,
             requester(|_, _| Box::pin(ready(Ok(valid_info())))),
-            allowing_checker(),
             successful_blocker(),
         );
         drop(output);
@@ -1251,7 +1349,6 @@ mod tests {
                     Ok(valid_info())
                 })
             }),
-            allowing_checker(),
             successful_blocker(),
         );
         for value in 1..=3 {
@@ -1285,7 +1382,6 @@ mod tests {
                 observed.fetch_add(1, TestOrdering::Relaxed);
                 Box::pin(ready(Ok(valid_info())))
             }),
-            allowing_checker(),
             successful_blocker(),
         );
         input.send(request(1, vec![addr(1)])).await.unwrap();
@@ -1325,7 +1421,6 @@ mod tests {
                 }
                 Box::pin(pending())
             }),
-            allowing_checker(),
             successful_blocker(),
         );
         input
@@ -1361,7 +1456,6 @@ mod tests {
         let (input, worker, stats, _, _) = worker(
             1,
             requester(|_, _| Box::pin(pending())),
-            allowing_checker(),
             successful_blocker(),
         );
         let (search, search_end) = Search::new();
@@ -1395,14 +1489,13 @@ mod tests {
         let delegate = TestRequester {
             request: Arc::new(move |_, _| {
                 observed.fetch_add(1, TestOrdering::Relaxed);
-                Box::pin(ready(Err(boxed_error("peer failed"))))
+                Box::pin(ready(Err(peer_failed("peer failed"))))
             }),
         };
         let limited = DhtRateLimitedMetaInfoRequester::new(delegate);
         let retained = limited.clone();
         let requester: Arc<dyn DhtMetaInfoRequester> = Arc::new(limited);
-        let (input, worker, stats, _, _) =
-            worker(5, requester, allowing_checker(), successful_blocker());
+        let (input, worker, stats, _, _) = worker(5, requester, successful_blocker());
         let same_ip = Ipv4Addr::new(192, 0, 2, 40);
         for value in 1..=5 {
             input
@@ -1472,8 +1565,7 @@ mod tests {
         let observed = Arc::clone(&started);
         let (input, worker, stats, _, _) = worker(
             1,
-            requester(|_, _| Box::pin(ready(Ok(valid_info())))),
-            checker(|_| Err(boxed_error("banned"))),
+            requester(|_, _| Box::pin(ready(Err(not_wanted())))),
             blocker(move |_| {
                 if let Some(sender) = observed.lock().unwrap().take() {
                     let _ = sender.send(());
@@ -1514,7 +1606,6 @@ mod tests {
         let (input, worker, stats, mut output, persist) = worker(
             1,
             requester(|_, _| Box::pin(ready(Ok(valid_info())))),
-            allowing_checker(),
             successful_blocker(),
         );
         for value in 0..crate::DHT_PERSIST_TORRENT_ROUTE_CAPACITY {
@@ -1588,7 +1679,6 @@ mod tests {
                 observed.fetch_add(1, TestOrdering::Relaxed);
                 Box::pin(pending())
             }),
-            allowing_checker(),
             successful_blocker(),
         );
         input
@@ -1637,10 +1727,9 @@ mod tests {
                         panic!("metainfo-child-panic");
                     }
                     let _signal = DropSignal(dropped);
-                    pending::<Result<ParsedInfo, RequestMetaInfoCollaboratorError>>().await
+                    pending::<Result<Admitted, DhtMetaInfoFailure>>().await
                 })
             }),
-            allowing_checker(),
             successful_blocker(),
         );
         input.send(request(1, vec![addr(1)])).await.unwrap();
@@ -1676,10 +1765,9 @@ mod tests {
                 let signal = DropSignal(Arc::clone(&run_dropped));
                 Box::pin(async move {
                     let _signal = signal;
-                    pending::<Result<ParsedInfo, RequestMetaInfoCollaboratorError>>().await
+                    pending::<Result<Admitted, DhtMetaInfoFailure>>().await
                 })
             }),
-            allowing_checker(),
             successful_blocker(),
         );
         input.send(request(1, vec![addr(1)])).await.unwrap();
@@ -1762,10 +1850,9 @@ mod tests {
         let asks = Arc::clone(&asked);
         let requester = requester(move |_, peer| {
             asks.lock().unwrap().push(peer);
-            Box::pin(ready(Err(boxed_error("no metadata"))))
+            Box::pin(ready(Err(peer_failed("no metadata"))))
         });
-        let (input, worker, stats, ..) =
-            worker(1, requester, allowing_checker(), successful_blocker());
+        let (input, worker, stats, ..) = worker(1, requester, successful_blocker());
         input.send(request(7, answer.values)).await.unwrap();
         drop(input);
         let exit = worker.run(pending()).await;

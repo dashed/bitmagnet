@@ -132,6 +132,24 @@ fn is_for_good(outcome: Outcome) -> Bool {
     }
 }
 
+fn nobody_has_looked_for_it(defects: Set<Defect>, is_just_allowed: Bool) -> State {
+    State {
+        defects: defects,
+        is_just_allowed: is_just_allowed,
+        phase: Idle,
+        is_saved: false,
+        is_blocked: false,
+        counted: None,
+        came: None,
+        times: 0,
+        peers: 0,
+        asked: 0,
+        was_full: false,
+        in_time: None,
+        was_cut_short: false,
+    }
+}
+
 impl State {
     action init() -> State {
         any defects in DEFECTS.subsets(),
@@ -139,21 +157,7 @@ impl State {
             require is_possible(defects);
             require is_just_allowed
             ==> defects & {ShortName, TooSmall, TooLarge, NoDictionary} == {};
-            State {
-                defects: defects,
-                is_just_allowed: is_just_allowed,
-                phase: Idle,
-                is_saved: false,
-                is_blocked: false,
-                counted: None,
-                came: None,
-                times: 0,
-                peers: 0,
-                asked: 0,
-                was_full: false,
-                in_time: None,
-                was_cut_short: false,
-            }
+            nobody_has_looked_for_it(defects, is_just_allowed)
         }
     }
 
@@ -327,6 +331,62 @@ impl State {
             self.stops(),
             self.is_mended(),
         }
+    }
+
+    // ---- The same for the real crawler, one hash after the other
+
+    action init_driven() -> State {
+        nobody_has_looked_for_it({}, false)
+    }
+
+    action another_hash(self, defects: Set<Defect>, is_just_allowed: Bool) -> State {
+        require self.phase == Idle && (self.counted != None || self.was_cut_short);
+        require is_possible(defects);
+        require is_just_allowed ==> defects & {ShortName, TooSmall, NoDictionary} == {};
+        // Metadata of no version that we know has no file either.
+        require UnknownVersion in defects ==> TooSmall in defects;
+        nobody_has_looked_for_it(defects, is_just_allowed)
+    }
+
+    // `time_is_up` and `is_too_late` are one step there: the question to a peer ends with the time for the hash.
+    action time_runs_out(self) -> State {
+        match self.phase {
+            Asks { left, lacked_room } => {
+                let late = Self {
+                    ..self,
+                    in_time: Some(self.asked),
+                };
+                late.ends(if lacked_room { NoRoom } else { NoPeer })
+            },
+            _ => {
+                require false;
+                self
+            },
+        }
+    }
+
+    action next_driven(self) -> State {
+        any {
+            any defects in DEFECTS.subsets(),
+            is_just_allowed: Bool {
+                self.another_hash(defects, is_just_allowed)
+            },
+            any peers in 1..=PEERS {
+                self.finds(peers)
+            },
+            any answer: Answer {
+                self.asks(answer)
+            },
+            self.time_runs_out(),
+            any works: Bool {
+                self.blocks(works)
+            },
+            self.stops(),
+        }
+    }
+
+    fn is_only_for_tests(self) -> Bool {
+        true
     }
 
     // ---- What has to hold
@@ -580,4 +640,59 @@ model bug_counts_a_refusal_as_a_failed_peer {
     const FLAWS = {CountsARefusalAsAFailedPeer};
     invariants = [State::each_end_has_its_name];
     expect = invariant(State::each_end_has_its_name);
+}
+
+// ---- The real crawler
+
+// What it is checked against below. `spock check` stops at the first state.
+//
+// Two defects are not in here. Our parser has no mistake that we know. And it refuses a torrent whose files are too
+// large together itself, as one that it can't read, so the rules never see such a size.
+model driven {
+    ..metadata_admission;
+    const DEFECTS = UNWANTED | {HashOfTheOtherVersion, NoDictionary, UnknownVersion};
+    init = State::init_driven;
+    next = State::next_driven;
+    view = State::is_only_for_tests;
+}
+
+test real_lookups {
+    model = driven;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-metadata-admission.sh";
+    args = ["right"];
+    seeds = 150;
+    steps = 40;
+    strategy = random;
+    disabled_every = 8;
+    coverage = strict;
+}
+
+test real_lookups_to_every_corner {
+    ..real_lookups;
+    strategy = coverage;
+    seeds = 60;
+}
+
+// Crawlers that are wrong.
+test bug_real_lookups_ask_on_after_a_refusal {
+    ..real_lookups;
+    args = ["asks-on-after-a-refusal"];
+    shrink = false;
+    expect = diverges;
+}
+
+test bug_real_lookups_block_what_cant_be_saved {
+    ..real_lookups;
+    args = ["blocks-what-it-cant-save"];
+    shrink = false;
+    expect = diverges;
+}
+
+test bug_real_lookups_refuse_everything {
+    ..real_lookups;
+    args = ["refuses-everything"];
+    shrink = false;
+    expect = refused_enabled;
 }

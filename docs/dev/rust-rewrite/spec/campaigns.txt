@@ -127,6 +127,7 @@ model ensure_job::bug_no_fixed_order                                      invari
 
 model metadata_admission::metadata_admission                              ok
 model metadata_admission::metadata_admission_and_its_end                  ok
+model metadata_admission::driven                                          ok in only 1 states
 model metadata_admission::bug_refuses_everything                          invariant State::what_comes_gets_what_it_deserves
 model metadata_admission::bug_overlooks_a_short_name                      invariant State::only_what_keeps_all_rules_is_saved
 model metadata_admission::bug_overlooks_a_wrong_text                      invariant State::only_what_keeps_all_rules_is_saved
@@ -994,6 +995,12 @@ driver metadata_exchange::bug_metadata_exchange_gives_each_piece_the_next_number
 driver metadata_exchange::bug_metadata_exchange_overlooks_a_rejection             works  diverges
 driver metadata_exchange::bug_metadata_exchange_refuses_everything                works  refused_enabled at State::greets
 
+driver metadata_admission::real_lookups                              works  ok in 150 runs, 6 of 6 actions
+driver metadata_admission::real_lookups_to_every_corner              works  ok in 60 runs, 6 of 6 actions
+driver metadata_admission::bug_real_lookups_ask_on_after_a_refusal   works  diverges
+driver metadata_admission::bug_real_lookups_block_what_cant_be_saved works  diverges
+driver metadata_admission::bug_real_lookups_refuse_everything        works  refused_enabled at State::finds
+
 driver stage_ledger::real_ledger                                  works  ok in 200 runs, 12 of 12 actions
 driver stage_ledger::real_ledger_one_at_a_time                    works  ok in 200 runs, 12 of 12 actions
 driver stage_ledger::bug_refuses_everything                       works  refused_enabled at State::take
@@ -1401,6 +1408,9 @@ generated crawler_histories::drops-the-crawler               failed 0 tests, see
     because the model refuses "cut", Fields({"over"})
 generated crawler_histories::only-a-signal-starts-the-clock  failed 2 tests, seed 20261224
     because the model refuses "stop", Fields({"clock_runs"})
+generated metadata_admission                                 passed 1000 tests, seed 20261225
+    reached blocked; blocked by nobody; no_text; nobody has it; other_hash; saved; short_name; small
+    reached unreadable
 generated metadata_exchange                                  passed 1000 tests, seed 20261225
     reached Extensions; Got; ItsLength; ItsNumber; ItsSize; NoSuchPiece; OtherSize; Protocol
     reached Rejected; TimeIsUp; Torrent; Twice; Waits; WrongHash; given up
@@ -1408,6 +1418,7 @@ generated metadata_exchange                                  passed 1000 tests, 
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::every_history_of_the_crawler_is_one_of_the_model  ok
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::histories_find_each_broken_crawler                ok
 test bitmagnet_dht_crawler::peer_wire_meta_info_requester::histories::every_conversation_ends_as_it_should                             ok
+test bitmagnet_dht_crawler::request_meta_info::histories::each_hash_gets_what_its_metadata_deserves                              ok
 
 [stores-pg]
 
