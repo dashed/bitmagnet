@@ -49,7 +49,7 @@ owner = "bitmagnet-rs/crates/bitmagnet-queue/src/worker.rs"
 rules_out = "A claim after a stop, a retry without a pause, a worker that ends on its first error"
 state = "The batch worker and the `process_torrent` worker use it. The cleanup is a step of it."
 next = "Every new queue worker starts on it."
-guarantees = ["worker-loop", "queue-cleanup", "queue-one-owner"]
+guarantees = ["worker-loop", "queue-cleanup", "cleanup-sweep", "queue-one-owner"]
 
 [[abstraction]]
 name = "One stage of the crawler"
@@ -719,7 +719,7 @@ target = 3
 [[guarantee]]
 id = "queue-cleanup"
 part = "Queue"
-promise = "A finished job is deleted once its time is up, no other job ever is, and somebody does it in every step of the switch from Go to Rust and back"
+promise = "The cleanup deletes a finished job once its time is up and never another one, and somebody does it in every step of the switch from Go to Rust and back"
 owner = ["bitmagnet-rs/crates/bitmagnet-queue/src/cleanup.rs"]
 spec = ["docs/dev/rust-rewrite/spec/queue_cleanup.spock", "docs/dev/rust-rewrite/spec/cleanup_owner.spock"]
 programs = ["bitmagnet-processor"]
@@ -727,8 +727,8 @@ levels = [1, 2, 3]
 state = "The batch worker does it if `--cleanup` is on, which it is not by default. The database chooses the jobs."
 evidence = ["model queue_cleanup::*", "model cleanup_owner::*", "driver queue_cleanup::*", "generated cleanup_parity"]
 bounds = "Two jobs, and in the model four switches, a kill and an error. The drivers take 120 runs of 40 steps, the comparison 600 generated tables."
-bypasses = "A user can delete jobs over GraphQL."
-missing = "Somebody has to do the switch in the order that the contract says. Nothing in the programs keeps both cleaners from being off."
+bypasses = "A user can delete jobs over GraphQL. That is no cleanup: it takes the queues and statuses that the user names, also jobs that still wait, and without a choice it empties the table. So does a reprocessing with `purge`."
+missing = "Which jobs go is SQL, so no proof covers it. The generated tables and the drivers do. Somebody has to do the switch in the order that the contract says. Nothing in the programs keeps both cleaners from being off."
 change = "None."
 technique = "Spock drives both real cleaners through the switch. Ephyra compares them."
 accept = "Go's queue server is off, and the metric shows a sweep every ten minutes."
@@ -737,7 +737,35 @@ target = 3
 needs = ["[#33](https://github.com/dashed/bitmagnet/issues/33)"]
 [guarantee.only_in]
 'DELETE FROM (public\.)?queue_jobs' = ["bitmagnet-graphql/src/schema/queue_mutations.rs"]
+'TRUNCATE (TABLE )?(public\.)?queue_jobs' = ["bitmagnet-graphql/src/schema/queue_mutations.rs"]
 'FROM public\.queue_delete_overdue_jobs' = ["bitmagnet-queue/src/cleanup.rs"]
+
+[[guarantee]]
+id = "cleanup-sweep"
+part = "Queue"
+promise = "A sweep of the cleanup is said to have got through only if it did, the next batch follows without a pause only after one that deleted something, and an error is reported as what it was"
+owner = ["bitmagnet-rs/crates/bitmagnet-queue/src/cleanup/sweep.rs", "bitmagnet-rs/crates/bitmagnet-queue/src/cleanup.rs"]
+programs = ["bitmagnet-processor"]
+levels = [5]
+state = "Proven for every state of a sweep, every answer of the database and every kind of failure. Which jobs go is `queue-cleanup`."
+evidence = ["harness bitmagnet_queue::cleanup::sweep::proofs::*", "harness bitmagnet_queue::cleanup::proofs::*"]
+planted = ["kani_controls.py"]
+bounds = "One batch at a time, from any state. The clock, the loop that waits, the transaction and the metrics are outside. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself)."
+missing = "Nothing for level 5."
+change = "Done: the decision is a module of its own, without a clock and a database. An answer of the database that contradicts itself is an error. Before, a full batch without a job would have been repeated without a pause. The function never answers that, but nothing in Rust said so."
+technique = "Kani, for every value."
+accept = "The harness runs in CI, and each planted bug is refused."
+priority = "P1"
+target = 5
+needs = ["[#254](https://github.com/dashed/bitmagnet/issues/254)"]
+[guarantee.states]
+"harness bitmagnet_queue::cleanup::sweep::proofs::a_sweep_got_through_if_and_only_if_its_last_batch_is_committed_and_not_full" = "A sweep is said to have got through if and only if its last batch was committed and was not a full one"
+"harness bitmagnet_queue::cleanup::sweep::proofs::the_next_batch_follows_at_once_only_if_this_one_was_full_and_deleted_something" = "The next batch follows without a pause only after one that was full and deleted something, and otherwise after ten minutes"
+"harness bitmagnet_queue::cleanup::sweep::proofs::an_answer_is_taken_as_it_is_unless_it_contradicts_itself" = "An answer of fewer than no jobs, or of a full batch without a job, is an error, and any other is taken as it is"
+"harness bitmagnet_queue::cleanup::proofs::a_failure_is_unknown_if_and_only_if_the_batch_can_have_been_committed" = "Each kind of error is called unknown if and only if the batch can have been committed, and timed out only if its time was up"
+"harness bitmagnet_queue::cleanup::sweep::proofs::a_failure_is_reported_as_what_it_was" = "Each failure ends the sweep, and is reported as the kind that it was"
+"harness bitmagnet_queue::cleanup::sweep::proofs::the_most_overdue_job_is_that_of_all_batches_of_this_sweep_and_of_no_other" = "How overdue a job was is said for all batches of this sweep, and for no earlier one"
+"harness bitmagnet_queue::cleanup::sweep::proofs::a_batch_is_over_before_the_grace_is_if_that_is_two_seconds_or_more" = "A batch has at least a second, and at most half of the time that a stop leaves if that is two seconds or more"
 
 [[guarantee]]
 id = "backoff"
