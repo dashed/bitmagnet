@@ -1991,6 +1991,9 @@ What a crawler must do with each torrent follows from the world. Some of it is l
 two nodes is asked first. Then only the rest is compared. The campaign fails for each kind of trouble
 that one of the programs never met.
 
+A rollback or a lost reply must hit a batch with torrents. The first trial runs also took a batch of
+counts for one. So they prove nothing about these two kinds for our crawler.
+
 Both leave a node alone for more than five minutes after an answer without a new hash. They often ask
 twice before the first answer is there, and then the second one has nothing new. So a node that has
 room for more names in its answer adds one that it made up, and that no peer has.
