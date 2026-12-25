@@ -20,7 +20,7 @@ There, `drivers` leaves out what the list gives to another job.
     campaigns.py everywhere DIR [BINARY...]
                                  each of them has to have passed in one of the jobs, whose list and
                                  records are in DIR/JOB, but for those of a BINARY, whose job was
-                                 skipped
+                                 skipped. verified.py asks this before it says yes
 
 Exits with 1 if a campaign ended in another way than its line says, and with 2 if one did not run,
 has no line, ran twice or gave no verdict. `start` does so if a tool is missing that the job needs.
@@ -358,7 +358,8 @@ def answered(line):
         print(f"{Path(report['spec']).stem}::{report['model']}: no answer for {report['unknown']} "
               f"of {report['obligations']} steps in 10 seconds each, so again with a minute",
               file=sys.stderr)
-        return prove(SPEC / Path(report["spec"]).name, report["model"])
+        # One line, as before. The reports on the other models come after it.
+        return prove(SPEC / Path(report["spec"]).name, report["model"]).strip()
     return line
 
 
