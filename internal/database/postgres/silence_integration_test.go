@@ -141,9 +141,10 @@ func TestASilentTransactionLosesItsLocks(t *testing.T) {
 	silent.Store(true)
 
 	_, err = tx.Exec(ctx, "SELECT 1")
-	require.ErrorIs(t, err, errSilent)
-	// The transaction has the pool's only place until somebody ends it, as gorm does after an error.
+	// The transaction has the pool's only place until somebody ends it, as gorm does after an error. The pool can't be
+	// closed before that, so this comes before anything that may end the test.
 	require.Error(t, tx.Rollback(ctx))
+	require.ErrorIs(t, err, errSilent)
 
 	isFree := func() (free bool) {
 		require.NoError(t, pool.QueryRow(ctx, "SELECT pg_try_advisory_xact_lock(1)").Scan(&free))
