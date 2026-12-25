@@ -34,11 +34,6 @@ jobs:
         with:
           workspaces: bitmagnet-rs
           cache-on-failure: true
-      - name: Lints
-        working-directory: bitmagnet-rs
-        run: |
-          cargo fmt --all --check
-          cargo clippy --locked -p bitmagnet-crawler-network -p bitmagnet-dht-crawler-app --all-targets --keep-going -- -D warnings
       - name: The network alone
         if: ${{ !cancelled() }}
         working-directory: bitmagnet-rs
@@ -51,9 +46,19 @@ jobs:
           CGO_ENABLED: "0"
         run: |
           go build -o "$RUNNER_TEMP/bitmagnet" .
+          sed -i 's/Add(-(5 \* time.Second))/Add(-(60 * time.Second))/' internal/dhtcrawler/find_node.go
+          git diff --exit-code internal && exit 1
+          go build -o "$RUNNER_TEMP/bitmagnet-changed" .
+          git checkout internal
           go install github.com/pressly/goose/v3/cmd/goose@v3.24.1
           enclosed "$(go env GOPATH)/bin/goose" -dir migrations postgres \
             "$BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL?sslmode=disable" up
+      - name: The same with a Go that asks for neighbours only once in 60 seconds
+        if: ${{ !cancelled() }}
+        working-directory: bitmagnet-rs
+        run: |
+          BITMAGNET_GO_PROGRAM="$RUNNER_TEMP/bitmagnet-changed" enclosed \
+            cargo test --offline --locked -p bitmagnet-dht-crawler-app --test whole_crawler -- --ignored --nocapture --test-threads=1 outage::
       - name: Whole crawlers
         if: ${{ !cancelled() }}
         working-directory: bitmagnet-rs
@@ -68,3 +73,9 @@ jobs:
           path: bitmagnet-rs/target/tmp/stacks
           if-no-files-found: ignore
           retention-days: 7
+      - name: Lints
+        if: ${{ !cancelled() }}
+        working-directory: bitmagnet-rs
+        run: |
+          cargo fmt --all --check
+          cargo clippy --locked -p bitmagnet-crawler-network -p bitmagnet-dht-crawler-app --all-targets --keep-going -- -D warnings
