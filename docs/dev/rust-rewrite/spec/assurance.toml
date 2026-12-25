@@ -649,21 +649,24 @@ needs = ["[#34](https://github.com/dashed/bitmagnet/issues/34)", "[#52](https://
 [[guarantee]]
 id = "worker-loop"
 part = "Queue"
-promise = "A worker outlives errors of the database, waits before it polls again, takes nothing after a stop, and stops in time"
-owner = ["bitmagnet-rs/crates/bitmagnet-queue/src/worker.rs"]
-spec = ["docs/dev/rust-rewrite/spec/queue_worker.spock", "docs/dev/rust-rewrite/spec/worker_loop/WorkerLoop.tla"]
+promise = "A worker outlives errors of the database, waits before it polls again, takes nothing after a stop, and stops in time. A job that PostgreSQL doesn't let it settle holds up no other"
+owner = ["bitmagnet-rs/crates/bitmagnet-queue/src/worker.rs", "bitmagnet-rs/crates/bitmagnet-processor/src/worker.rs"]
+spec = ["docs/dev/rust-rewrite/spec/queue_worker.spock", "docs/dev/rust-rewrite/spec/worker_loop/WorkerLoop.tla", "docs/dev/rust-rewrite/spec/refused_settles.spock"]
 programs = ["bitmagnet-processor"]
 levels = [1, 2, 3, 4]
-evidence = ["model queue_worker::*", "chart worker_loop/*", "driver queue_worker::*", "generated worker_loop", "test worker_pg::worker_loop::*"]
+evidence = ["model queue_worker::*", "chart worker_loop/*", "driver queue_worker::*", "generated worker_loop", "test worker_pg::worker_loop::*", "model refused_settles::*", "test worker_pg::refused_settles::*"]
+planted = ["planted/refused-settles.toml"]
 by_construction = "Only this loop can claim a job: `Claimed` is private to the crate, and one file makes it. A queue supplies what differs as a `QueueWork`, and that gets neither the claim's transaction nor the stop, so it can't settle a job twice, poll without a pause or claim after a stop."
 bounds = "What the loop itself does is modelled, driven and tested, not proven: two jobs, up to six stops and four errors in the model, 11 runs with the real batch worker and 16 with the real `process_torrent` worker."
-missing = "A proof about the loop's own code. A claim that the database never answers holds the batch worker until a stop, and nothing notices, as it has no health check."
+missing = "A proof about the loop's own code. The batch worker takes a job again and again if it can't be settled, as its claim can't skip one. The other one leaves 1,024 of them alone, for ten minutes each. A claim that the database never answers holds the batch worker until a stop, and nothing notices, as it has no health check."
 change = "None."
 technique = "None beyond this."
 accept = "It holds now: a worker with a loop of its own does not compile, as it can't claim."
 priority = "P1"
 target = 4
 needs = ["[#53](https://github.com/dashed/bitmagnet/issues/53)"]
+[guarantee.runs]
+"test worker_pg::refused_settles::*" = "ProcessTorrentWorker"
 [guarantee.only_in]
 'Claimed::next\(' = ["bitmagnet-queue/src/worker.rs"]
 # One poll without the loop. Only tests call it.

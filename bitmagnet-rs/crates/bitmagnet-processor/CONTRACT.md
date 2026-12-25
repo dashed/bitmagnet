@@ -797,6 +797,14 @@ deletion or the filter of blocked torrents failed, and empty otherwise
 - `unsupported`: any other loader or composer limit;
 - `filter`: the deletion waited too long for a lock (Milestone 18).
 
+On `outcome="error"` it is `settle_refused` if PostgreSQL refused to settle the job, for
+example because a right is missing, and empty otherwise. The job is left alone for
+`--abstain-cooloff-seconds` then, also under sole, and comes back until somebody repairs
+the cause. Each time its handler runs again, and only this counter and the log show it.
+The list has 1,024 places. If it is full, the worker pauses and takes the same job again,
+so more such jobs than that hold up those behind them. So do fewer if running them all
+takes longer than the cool-off. The batch worker has no such list.
+
 Under organic admission `payload` should stay at 0, because SQL rejects those
 shapes before any claim. A non-zero count there means the SQL predicate and
 the validator disagree. Under the explicit admissions it need not be 0

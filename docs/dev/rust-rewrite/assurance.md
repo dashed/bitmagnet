@@ -45,7 +45,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Queue | [After a change of a torrent whose transaction calls `ensure_process_torrent_jobs`, a job reads it](#queue-covers-change) | L1, L2, L3 | L3 | P0 |
 | Queue | [Every program that changes a torrent calls `ensure_process_torrent_jobs` in the same transaction](#every-change-asks) | none | L4 | P0 |
 | Queue | [Splitting, a retry, a crash or a lost reply never loses a torrent of a job](#worker-keeps-torrents) | L1, L2, L3 | L5 | P1 |
-| Queue | [A worker outlives errors of the database, waits before it polls again, takes nothing after a stop, and stops in time](#worker-loop) | L1, L2, L3, L4 | L4 | P1 |
+| Queue | [A worker outlives errors of the database, waits before it polls again, takes nothing after a stop, and stops in time. A job that PostgreSQL doesn't let it settle holds up no other](#worker-loop) | L1, L2, L3, L4 | L4 | P1 |
 | Queue | [A batch plans each torrent that it selects exactly once, and ends](#batch-plan) | L1, L3 | L5 | P1 |
 | Queue | [After a batch is requested, a job reads every torrent that it selects, also if equal jobs wait or run](#batch-jobs) | L1, L2, L3 | L3 | P1 |
 | Queue | [Each queue worker does its work with the rights that are listed for it, and no others](#worker-rights) | none | L3 | P1 |
@@ -496,19 +496,19 @@ Splitting, a retry, a crash or a lost reply never loses a torrent of a job.
 
 ### worker-loop
 
-A worker outlives errors of the database, waits before it polls again, takes nothing after a stop, and stops in time.
+A worker outlives errors of the database, waits before it polls again, takes nothing after a stop, and stops in time. A job that PostgreSQL doesn't let it settle holds up no other.
 
-- **Owner:** `bitmagnet-rs/crates/bitmagnet-queue/src/worker.rs`
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-queue/src/worker.rs`, `bitmagnet-rs/crates/bitmagnet-processor/src/worker.rs`
 - **Programs:** `bitmagnet-processor`
 - **Choke points:** `Claimed::next\(` only in `bitmagnet-queue/src/worker.rs`; `(poll|run)_once\(` only in `bitmagnet-processor/src/worker.rs`
 - **Ways around it:** none known
 - **Now:** L1, L2, L3, L4.
-- **Specification:** `docs/dev/rust-rewrite/spec/queue_worker.spock`, `docs/dev/rust-rewrite/spec/worker_loop/WorkerLoop.tla`
-- **Evidence:** `model queue_worker::*`, `chart worker_loop/*`, `driver queue_worker::*`
+- **Specification:** `docs/dev/rust-rewrite/spec/queue_worker.spock`, `docs/dev/rust-rewrite/spec/worker_loop/WorkerLoop.tla`, `docs/dev/rust-rewrite/spec/refused_settles.spock`
+- **Evidence:** `model queue_worker::*`, `chart worker_loop/*`, `driver queue_worker::*`, `model refused_settles::*`, `test worker_pg::refused_settles::*`
 - **Runs too, and counts for no level:** `generated worker_loop`, `test worker_pg::worker_loop::*`
-- **Refused:** L2: 12 in the same campaigns; L3: 4 in the same campaigns
+- **Refused:** L2: 15 in the same campaigns; L3: 4 in the same campaigns; 4 bugs planted in the code by [`planted/refused-settles.toml`](spec/planted/refused-settles.toml), when somebody starts them
 - **Bounds:** What the loop itself does is modelled, driven and tested, not proven: two jobs, up to six stops and four errors in the model, 11 runs with the real batch worker and 16 with the real `process_torrent` worker.
-- **Missing:** A proof about the loop's own code. A claim that the database never answers holds the batch worker until a stop, and nothing notices, as it has no health check.
+- **Missing:** A proof about the loop's own code. The batch worker takes a job again and again if it can't be settled, as its claim can't skip one. The other one leaves 1,024 of them alone, for ten minutes each. A claim that the database never answers holds the batch worker until a stop, and nothing notices, as it has no health check.
 - **Architecture:** None.
 - **Way to L4:** None beyond this.
 - **Done when:** It holds now: a worker with a loop of its own does not compile, as it can't claim.
