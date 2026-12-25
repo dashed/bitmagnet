@@ -22,6 +22,286 @@
       "path": "/api/torrents/search"
     }
   },
+  "files: a film with several": {
+    "graphql": {
+      "body": {
+        "query": "\n    query TorrentFiles($hasNextPage: Boolean, $infoHashes: [Hash20!], $limit: Int, $orderBy: [TorrentFilesOrderByInput!], $totalCount: Boolean) {\n  torrent {\n    files(\n      input: {hasNextPage: $hasNextPage, infoHashes: $infoHashes, limit: $limit, orderBy: $orderBy, totalCount: $totalCount}\n    ) {\n      totalCount\n      hasNextPage\n      items {\n        index\n        path\n        fileType\n        size\n      }\n    }\n  }\n}\n    ",
+        "variables": {
+          "hasNextPage": false,
+          "infoHashes": [
+            "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c"
+          ],
+          "limit": 1000,
+          "orderBy": [
+            {
+              "field": "index"
+            }
+          ],
+          "totalCount": true
+        }
+      },
+      "method": "POST",
+      "path": "/graphql"
+    },
+    "json": {
+      "body": {
+        "infoHash": "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c",
+        "limit": 1000,
+        "order": {
+          "by": "index"
+        }
+      },
+      "method": "POST",
+      "path": "/api/torrents/files"
+    }
+  },
+  "files: one of several": {
+    "graphql": {
+      "body": {
+        "query": "\n    query TorrentFiles($hasNextPage: Boolean, $infoHashes: [Hash20!], $limit: Int, $orderBy: [TorrentFilesOrderByInput!], $totalCount: Boolean) {\n  torrent {\n    files(\n      input: {hasNextPage: $hasNextPage, infoHashes: $infoHashes, limit: $limit, orderBy: $orderBy, totalCount: $totalCount}\n    ) {\n      totalCount\n      hasNextPage\n      items {\n        index\n        path\n        fileType\n        size\n      }\n    }\n  }\n}\n    ",
+        "variables": {
+          "hasNextPage": false,
+          "infoHashes": [
+            "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c"
+          ],
+          "limit": 1,
+          "orderBy": [
+            {
+              "field": "index"
+            }
+          ],
+          "totalCount": true
+        }
+      },
+      "method": "POST",
+      "path": "/graphql"
+    },
+    "json": {
+      "body": {
+        "infoHash": "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c",
+        "limit": 1,
+        "order": {
+          "by": "index"
+        }
+      },
+      "method": "POST",
+      "path": "/api/torrents/files"
+    }
+  },
+  "files: too many": {
+    "graphql": {
+      "body": {
+        "query": "\n    query TorrentFiles($hasNextPage: Boolean, $infoHashes: [Hash20!], $limit: Int, $orderBy: [TorrentFilesOrderByInput!], $totalCount: Boolean) {\n  torrent {\n    files(\n      input: {hasNextPage: $hasNextPage, infoHashes: $infoHashes, limit: $limit, orderBy: $orderBy, totalCount: $totalCount}\n    ) {\n      totalCount\n      hasNextPage\n      items {\n        index\n        path\n        fileType\n        size\n      }\n    }\n  }\n}\n    ",
+        "variables": {
+          "hasNextPage": false,
+          "infoHashes": [
+            "0505050505050505050505050505050505050505"
+          ],
+          "limit": 1000,
+          "orderBy": [
+            {
+              "field": "index"
+            }
+          ],
+          "totalCount": true
+        }
+      },
+      "method": "POST",
+      "path": "/graphql"
+    },
+    "json": {
+      "body": {
+        "infoHash": "0505050505050505050505050505050505050505",
+        "limit": 1000,
+        "order": {
+          "by": "index"
+        }
+      },
+      "method": "POST",
+      "path": "/api/torrents/files"
+    }
+  },
+  "torrent: nobody has it": {
+    "graphql": {
+      "body": {
+        "query": "\n    query TorrentDetail($infoHashes: [Hash20!]!, $limit: Int) {\n  torrentContent {\n    search(input: {infoHashes: $infoHashes, limit: $limit}) {\n      items {\n        infoHash\n        title\n        contentType\n        seeders\n        leechers\n        dhtSeenCount\n        dhtFirstSeenAt\n        dhtLastSeenAt\n        publishedAt\n        languages {\n          id\n          name\n        }\n        episodes {\n          label\n        }\n        torrent {\n          name\n          size\n          filesStatus\n          filesCount\n          fileType\n          magnetUri\n          sources {\n            key\n            name\n            seenCount\n            firstSeenAt\n            lastSeenAt\n          }\n        }\n        content {\n          title\n          originalTitle\n          releaseDate\n          releaseYear\n          overview\n          voteAverage\n          voteCount\n          originalLanguage {\n            id\n            name\n          }\n          attributes {\n            source\n            key\n            value\n          }\n          collections {\n            type\n            name\n          }\n          externalLinks {\n            metadataSource {\n              key\n              name\n            }\n            url\n          }\n        }\n      }\n    }\n  }\n}\n    ",
+        "variables": {
+          "infoHashes": [
+            "ffffffffffffffffffffffffffffffffffffffff"
+          ],
+          "limit": 1
+        }
+      },
+      "method": "POST",
+      "path": "/graphql"
+    },
+    "json": {
+      "body": {
+        "infoHash": "ffffffffffffffffffffffffffffffffffffffff"
+      },
+      "method": "POST",
+      "path": "/api/torrents/detail"
+    }
+  },
+  "torrent: a file": {
+    "graphql": {
+      "body": {
+        "query": "\n    query TorrentDetail($infoHashes: [Hash20!]!, $limit: Int) {\n  torrentContent {\n    search(input: {infoHashes: $infoHashes, limit: $limit}) {\n      items {\n        infoHash\n        title\n        contentType\n        seeders\n        leechers\n        dhtSeenCount\n        dhtFirstSeenAt\n        dhtLastSeenAt\n        publishedAt\n        languages {\n          id\n          name\n        }\n        episodes {\n          label\n        }\n        torrent {\n          name\n          size\n          filesStatus\n          filesCount\n          fileType\n          magnetUri\n          sources {\n            key\n            name\n            seenCount\n            firstSeenAt\n            lastSeenAt\n          }\n        }\n        content {\n          title\n          originalTitle\n          releaseDate\n          releaseYear\n          overview\n          voteAverage\n          voteCount\n          originalLanguage {\n            id\n            name\n          }\n          attributes {\n            source\n            key\n            value\n          }\n          collections {\n            type\n            name\n          }\n          externalLinks {\n            metadataSource {\n              key\n              name\n            }\n            url\n          }\n        }\n      }\n    }\n  }\n}\n    ",
+        "variables": {
+          "infoHashes": [
+            "0101010101010101010101010101010101010101"
+          ],
+          "limit": 1
+        }
+      },
+      "method": "POST",
+      "path": "/graphql"
+    },
+    "json": {
+      "body": {
+        "infoHash": "0101010101010101010101010101010101010101"
+      },
+      "method": "POST",
+      "path": "/api/torrents/detail"
+    }
+  },
+  "torrent: a film with several files": {
+    "graphql": {
+      "body": {
+        "query": "\n    query TorrentDetail($infoHashes: [Hash20!]!, $limit: Int) {\n  torrentContent {\n    search(input: {infoHashes: $infoHashes, limit: $limit}) {\n      items {\n        infoHash\n        title\n        contentType\n        seeders\n        leechers\n        dhtSeenCount\n        dhtFirstSeenAt\n        dhtLastSeenAt\n        publishedAt\n        languages {\n          id\n          name\n        }\n        episodes {\n          label\n        }\n        torrent {\n          name\n          size\n          filesStatus\n          filesCount\n          fileType\n          magnetUri\n          sources {\n            key\n            name\n            seenCount\n            firstSeenAt\n            lastSeenAt\n          }\n        }\n        content {\n          title\n          originalTitle\n          releaseDate\n          releaseYear\n          overview\n          voteAverage\n          voteCount\n          originalLanguage {\n            id\n            name\n          }\n          attributes {\n            source\n            key\n            value\n          }\n          collections {\n            type\n            name\n          }\n          externalLinks {\n            metadataSource {\n              key\n              name\n            }\n            url\n          }\n        }\n      }\n    }\n  }\n}\n    ",
+        "variables": {
+          "infoHashes": [
+            "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c"
+          ],
+          "limit": 1
+        }
+      },
+      "method": "POST",
+      "path": "/graphql"
+    },
+    "json": {
+      "body": {
+        "infoHash": "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c"
+      },
+      "method": "POST",
+      "path": "/api/torrents/detail"
+    }
+  },
+  "torrent: too many files": {
+    "graphql": {
+      "body": {
+        "query": "\n    query TorrentDetail($infoHashes: [Hash20!]!, $limit: Int) {\n  torrentContent {\n    search(input: {infoHashes: $infoHashes, limit: $limit}) {\n      items {\n        infoHash\n        title\n        contentType\n        seeders\n        leechers\n        dhtSeenCount\n        dhtFirstSeenAt\n        dhtLastSeenAt\n        publishedAt\n        languages {\n          id\n          name\n        }\n        episodes {\n          label\n        }\n        torrent {\n          name\n          size\n          filesStatus\n          filesCount\n          fileType\n          magnetUri\n          sources {\n            key\n            name\n            seenCount\n            firstSeenAt\n            lastSeenAt\n          }\n        }\n        content {\n          title\n          originalTitle\n          releaseDate\n          releaseYear\n          overview\n          voteAverage\n          voteCount\n          originalLanguage {\n            id\n            name\n          }\n          attributes {\n            source\n            key\n            value\n          }\n          collections {\n            type\n            name\n          }\n          externalLinks {\n            metadataSource {\n              key\n              name\n            }\n            url\n          }\n        }\n      }\n    }\n  }\n}\n    ",
+        "variables": {
+          "infoHashes": [
+            "0505050505050505050505050505050505050505"
+          ],
+          "limit": 1
+        }
+      },
+      "method": "POST",
+      "path": "/graphql"
+    },
+    "json": {
+      "body": {
+        "infoHash": "0505050505050505050505050505050505050505"
+      },
+      "method": "POST",
+      "path": "/api/torrents/detail"
+    }
+  },
+  "torrent: unknown files": {
+    "graphql": {
+      "body": {
+        "query": "\n    query TorrentDetail($infoHashes: [Hash20!]!, $limit: Int) {\n  torrentContent {\n    search(input: {infoHashes: $infoHashes, limit: $limit}) {\n      items {\n        infoHash\n        title\n        contentType\n        seeders\n        leechers\n        dhtSeenCount\n        dhtFirstSeenAt\n        dhtLastSeenAt\n        publishedAt\n        languages {\n          id\n          name\n        }\n        episodes {\n          label\n        }\n        torrent {\n          name\n          size\n          filesStatus\n          filesCount\n          fileType\n          magnetUri\n          sources {\n            key\n            name\n            seenCount\n            firstSeenAt\n            lastSeenAt\n          }\n        }\n        content {\n          title\n          originalTitle\n          releaseDate\n          releaseYear\n          overview\n          voteAverage\n          voteCount\n          originalLanguage {\n            id\n            name\n          }\n          attributes {\n            source\n            key\n            value\n          }\n          collections {\n            type\n            name\n          }\n          externalLinks {\n            metadataSource {\n              key\n              name\n            }\n            url\n          }\n        }\n      }\n    }\n  }\n}\n    ",
+        "variables": {
+          "infoHashes": [
+            "0202020202020202020202020202020202020202"
+          ],
+          "limit": 1
+        }
+      },
+      "method": "POST",
+      "path": "/graphql"
+    },
+    "json": {
+      "body": {
+        "infoHash": "0202020202020202020202020202020202020202"
+      },
+      "method": "POST",
+      "path": "/api/torrents/detail"
+    }
+  },
+  "tags: some letters": {
+    "graphql": {
+      "body": {
+        "query": "\n    query TorrentSuggestTags($input: SuggestTagsQueryInput!) {\n  torrent {\n    suggestTags(input: $input) {\n      suggestions {\n        name\n        count\n      }\n    }\n  }\n}\n    ",
+        "variables": {
+          "input": {
+            "exclusions": [],
+            "prefix": "a"
+          }
+        }
+      },
+      "method": "POST",
+      "path": "/graphql"
+    },
+    "json": {
+      "body": {
+        "prefix": "a"
+      },
+      "method": "POST",
+      "path": "/api/torrents/tags/suggest"
+    }
+  },
+  "tags: some letters, but for one tag": {
+    "graphql": {
+      "body": {
+        "query": "\n    query TorrentSuggestTags($input: SuggestTagsQueryInput!) {\n  torrent {\n    suggestTags(input: $input) {\n      suggestions {\n        name\n        count\n      }\n    }\n  }\n}\n    ",
+        "variables": {
+          "input": {
+            "exclusions": [
+              "a9"
+            ],
+            "prefix": "a"
+          }
+        }
+      },
+      "method": "POST",
+      "path": "/graphql"
+    },
+    "json": {
+      "body": {
+        "exclude": [
+          "a9"
+        ],
+        "prefix": "a"
+      },
+      "method": "POST",
+      "path": "/api/torrents/tags/suggest"
+    }
+  },
+  "tags: letters that no tag has": {
+    "graphql": {
+      "body": {
+        "query": "\n    query TorrentSuggestTags($input: SuggestTagsQueryInput!) {\n  torrent {\n    suggestTags(input: $input) {\n      suggestions {\n        name\n        count\n      }\n    }\n  }\n}\n    ",
+        "variables": {
+          "input": {
+            "exclusions": [],
+            "prefix": "zzz"
+          }
+        }
+      },
+      "method": "POST",
+      "path": "/graphql"
+    },
+    "json": {
+      "body": {
+        "prefix": "zzz"
+      },
+      "method": "POST",
+      "path": "/api/torrents/tags/suggest"
+    }
+  },
   "version": {
     "graphql": {
       "body": {
