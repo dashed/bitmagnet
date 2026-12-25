@@ -24,11 +24,11 @@ use bitmagnet_processor::{
     SoleMetrics, WriterPlanError,
 };
 use bitmagnet_queue::{
-    backoff, process_torrent_job, ActiveJobInsertReceipt, AdmittedConsumeOutcome, ConsumeOutcome,
-    JobVerdict, ProcessTorrentAdmission, ProcessTorrentParams, ProtocolId, QueueJobOptions,
-    QueueStore, ADMITTED_FLAGS_ON_PROCESS_TORRENT_CLAIM_SQL, ADMITTED_PROCESS_TORRENT_CLAIM_SQL,
-    ORGANIC_PAYLOAD_PREDICATE, ORGANIC_PROCESS_TORRENT_CLAIM_SQL, PROCESS_TORRENT,
-    SOLE_PROCESS_TORRENT_CLAIM_SQL,
+    backoff, fingerprint, process_torrent_job, ActiveJobInsertReceipt, AdmittedConsumeOutcome,
+    ConsumeOutcome, JobVerdict, ProcessTorrentAdmission, ProcessTorrentParams, ProtocolId,
+    QueueJobOptions, QueueStore, ADMITTED_FLAGS_ON_PROCESS_TORRENT_CLAIM_SQL,
+    ADMITTED_PROCESS_TORRENT_CLAIM_SQL, ORGANIC_PAYLOAD_PREDICATE,
+    ORGANIC_PROCESS_TORRENT_CLAIM_SQL, PROCESS_TORRENT, SOLE_PROCESS_TORRENT_CLAIM_SQL,
 };
 use bitmagnet_resolver::LiveContentResolver;
 use bitmagnet_tmdb::{HttpResponse, KeyCheckRetry, RetryPolicy, TmdbClient, TmdbConfig, Transport};
@@ -247,18 +247,20 @@ async fn enqueue_raw(pool: &PgPool, payload: &str) -> String {
     enqueue_raw_at(pool, payload, 0).await
 }
 
-/// [`enqueue_raw`] at `priority`.
+/// [`enqueue_raw`] at `priority`. The queue tells identical jobs by their fingerprint, so it is the
+/// one that a real job has.
 async fn enqueue_raw_at(pool: &PgPool, payload: &str, priority: i32) -> String {
     sqlx::query_scalar(
         "INSERT INTO queue_jobs (fingerprint, queue, status, payload, retries, max_retries, \
          run_after, archival_duration, created_at, priority) \
-         VALUES (md5($1), 'process_torrent', 'pending', $1::jsonb, 0, 2, \
+         VALUES ($3, 'process_torrent', 'pending', $1::jsonb, 0, 2, \
                  clock_timestamp() - interval '1 second', interval '168:00:00', \
                  clock_timestamp(), $2) \
          RETURNING id",
     )
     .bind(payload)
     .bind(priority)
+    .bind(fingerprint(PROCESS_TORRENT, payload))
     .fetch_one(pool)
     .await
     .expect("insert raw queue job")
@@ -6461,7 +6463,7 @@ async fn a_sole_worker_splits_a_job_that_postgresql_refuses_to_save() {
         .expect("drop the index");
     assert!(
         matches!(&errors[..], [error] if error.contains("exceeds btree version 4 maximum 2704")),
-        "{errors:?}"
+        "the jobs failed with {errors:?}"
     );
     let image = live_image(&pool).await;
     assert!(attached(&image, HASH_LOCAL, "\"42\""), "{image:#?}");
