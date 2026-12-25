@@ -343,7 +343,7 @@ async fn go_terminal_cleanup_matrix_has_typed_rust_outcomes() {
                 let outcome = pending.cancel();
                 assert_eq!(
                     registry.deliver(remote, response(&tid, b"r", true, b"")),
-                    DeliveryOutcome::UnknownTransaction
+                    DeliveryOutcome::Late
                 );
                 outcome
             }

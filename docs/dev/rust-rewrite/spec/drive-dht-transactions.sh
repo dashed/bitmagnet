@@ -2,8 +2,8 @@
 # Takes the steps `spock test` picks from dht_transactions.spock with the real registry of the open
 # queries, on a paused clock. The arguments are the model's constants.
 #
-#   drive-dht-transactions.sh queries=12 messages=16 timeout=2 \
-#     [others=N]    # so many other IDs are taken all the time
+#   drive-dht-transactions.sh queries=12 messages=16 timeout=2 ids=2 \
+#     [slowest=N]   # an answer takes less than that, twice the timeout if nothing is said
 #     [bug=NAME]    # breaks it on purpose. The tests at the end of the spec have the names.
 set -euo pipefail
 

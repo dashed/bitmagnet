@@ -1,24 +1,24 @@
-# The open queries of the DHT: which answer counts, how each query ends, and when its ID is free again.
+# The open queries of the DHT: which answer counts, how each query ends, and when its ID is free again. More
+# bugs in the table of the IDs are planted by kani_controls.py.
 
 [programs.dht]
 cargo = "-p bitmagnet-dht --lib"
 
 [[bugs]]
 name = "the answer's address isn't compared"
-file = "crates/bitmagnet-dht/src/transaction.rs"
+file = "crates/bitmagnet-dht/src/transaction/table.rs"
 edits = [
-  { old = "if source != pending.expected_source {", new = "if false {" },
+  { old = "Some(Slot::Open { asked, way }) if *asked == from => {", new = "Some(Slot::Open { way, .. }) => {" },
 ]
 caught_by = [
   { program = "dht", test = "transaction::tests::delivery_order_first_wins_and_body_outcomes_are_typed", message = "DeliveryOutcome::AddressMismatch { .. })" },
 ]
 
 [[bugs]]
-name = "a second answer counts"
+name = "a second answer is called delivered"
 file = "crates/bitmagnet-dht/src/transaction.rs"
 edits = [
-  { old = "let (sender, receiver) = mpsc::channel(1);", new = "let (sender, receiver) = mpsc::channel(2);" },
-  { old = "if pending.state == EntryState::Delivered {", new = "if false {" },
+  { old = "Answer::Second => DeliveryOutcome::Duplicate,", new = "Answer::Second => DeliveryOutcome::Delivered," },
 ]
 caught_by = [
   { program = "dht", test = "transaction::tests::delivery_order_first_wins_and_body_outcomes_are_typed", message = "left: Delivered right: Duplicate" },
@@ -28,10 +28,15 @@ caught_by = [
 name = "an answer after the timeout counts"
 file = "crates/bitmagnet-dht/src/transaction.rs"
 edits = [
-  { old = "Err(_) => TransactionWaitOutcome::Timeout,", new = "Err(_) => receiver.recv().await.map_or(TransactionWaitOutcome::RegistryClosed, classify_response)," },
+  { old = "            Err(_) => TransactionWaitOutcome::Timeout,\n", new = """
+            Err(_) => match self.receiver.await {
+                Ok(accepted) => classify_response(accepted),
+                Err(_) => TransactionWaitOutcome::RegistryClosed,
+            },
+""" },
 ]
 caught_by = [
-  { program = "dht", test = "transaction::tests::an_answer_after_the_timeout_changes_nothing", message = "left: Delivered right: UnknownTransaction" },
+  { program = "dht", test = "transaction::tests::an_answer_after_the_timeout_changes_nothing", message = "left: Delivered right: Late" },
 ]
 
 [[bugs]]
@@ -45,38 +50,81 @@ caught_by = [
 ]
 
 [[bugs]]
-name = "an ID stays taken after its query"
+name = "a query stays open after its end"
 file = "crates/bitmagnet-dht/src/transaction.rs"
 edits = [
-  { old = "    state.pending.remove(&transaction_id);\n    }\n}\n\nfn lock", new = "    let _ = &mut state;\n    }\n}\n\nfn lock" },
+  { old = "Some(sent) => table.rest(ticket, sent.last_answer()),", new = "Some(_) => drop(ticket)," },
 ]
 caught_by = [
   { program = "dht", test = "transaction::tests::timeout_abort_and_close_cleanup", message = "left: 1 right: 0" },
 ]
 
 [[bugs]]
-name = "an ID that is in use is given out"
+name = "a query ends while its caller still waits"
 file = "crates/bitmagnet-dht/src/transaction.rs"
 edits = [
-  { old = "if !state.pending.contains_key(&candidate) {", new = "if true {" },
+  { old = "        match tokio::time::timeout(timeout, &mut self.receiver).await {\n", new = """
+        drop(self.guard);
+        match tokio::time::timeout(timeout, &mut self.receiver).await {
+""" },
+]
+caught_by = [
+  { program = "dht", test = "transaction::tests::timeout_abort_and_close_cleanup", message = "left: RegistryClosed right: Timeout" },
+]
+
+[[bugs]]
+name = "the timeout of a caller who never looked is overlooked"
+file = "crates/bitmagnet-dht/src/transaction.rs"
+edits = [
+  { old = "sent.timeout = timeout;", new = "let _ = &mut sent.timeout;" },
+]
+caught_by = [
+  { program = "dht", test = "transaction::tests::an_id_rests_for_the_timeout_of_its_caller_even_if_that_never_looked", message = "it has rested" },
+]
+
+[[bugs]]
+name = "an ID that is in use is given out"
+file = "crates/bitmagnet-dht/src/transaction/table.rs"
+edits = [
+  { old = "Self::Open { .. } => false,", new = "Self::Open { .. } => true," },
 ]
 caught_by = [
   { program = "dht", test = "transaction::tests::bounded_issue_failures_are_distinct", message = "Err(RegisterError::CollisionRetryExhausted))" },
 ]
 
 [[bugs]]
+name = "the ID of a query that has ended is free at once"
+file = "crates/bitmagnet-dht/src/transaction/table.rs"
+edits = [
+  { old = "*slot = Slot::Resting { asked, until };", new = "let _ = (asked, until);\n            *slot = Slot::Free;" },
+]
+caught_by = [
+  { program = "dht", test = "transaction::tests::a_late_answer_ends_no_other_query", message = "A1 still rests" },
+]
+
+[[bugs]]
+name = "an ID rests only until the timeout"
+file = "crates/bitmagnet-dht/src/transaction.rs"
+edits = [
+  { old = "self.timeout.saturating_mul(2)", new = "self.timeout" },
+]
+caught_by = [
+  { program = "dht", test = "transaction::tests::a_late_answer_ends_no_other_query", message = "A1 still rests" },
+]
+
+[[bugs]]
 name = "the timeout goes before an answer that is here"
 file = "crates/bitmagnet-dht/src/transaction.rs"
 edits = [
-  { old = "        let outcome = match tokio::time::timeout(timeout, receiver.recv()).await {\n", new = """
+  { old = "        match tokio::time::timeout(timeout, &mut self.receiver).await {\n", new = """
         let answer_or_timeout = async {
             tokio::select! {
                 biased;
                 () = tokio::time::sleep(timeout) => Err(()),
-                answer = receiver.recv() => Ok(answer),
+                answer = &mut self.receiver => Ok(answer),
             }
         };
-        let outcome = match answer_or_timeout.await {
+        match answer_or_timeout.await {
 """ },
 ]
 caught_by = [
@@ -87,7 +135,7 @@ caught_by = [
 name = "a closed registry leaves its queries waiting"
 file = "crates/bitmagnet-dht/src/transaction.rs"
 edits = [
-  { old = "        state.pending.clear();\n", new = "" },
+  { old = "        *lock(&self.inner.state) = RegistryState::Closed;\n", new = "        let _ = RegistryState::Closed;\n" },
 ]
 caught_by = [
   { program = "dht", test = "transaction::tests::timeout_abort_and_close_cleanup", message = "left: Timeout right: RegistryClosed" },

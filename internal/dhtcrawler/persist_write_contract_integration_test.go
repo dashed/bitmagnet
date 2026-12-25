@@ -41,6 +41,7 @@ func TestRunPersistTorrentsWriteContract(t *testing.T) {
 	c := &crawler{
 		persistTorrents:    concurrency.NewBatchingChannel[infoHashWithMetaInfo](1, 1, time.Hour),
 		scrape:             concurrency.NewBufferedConcurrentChannel[nodeHasPeersForHash](1, 1),
+		blockingManager:    &blockedHashes{},
 		saveFilesThreshold: 1000,
 		dao:                dao.Use(db),
 		persistedTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
