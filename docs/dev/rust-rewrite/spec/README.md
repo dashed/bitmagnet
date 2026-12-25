@@ -1585,6 +1585,9 @@ those that are under way get the time to finish that other work has. If one of t
 does not say that all went well. A handler that panics costs only its own connection. The model
 `clients_are_the_work` has these rules, and a part of the driver's runs takes it.
 
+Such a program says how long a request may take, and the frame doesn't start it if a stop leaves less.
+The model leaves that out. The crate's tests have it.
+
 One end has a history of its own in the driver, as chance hardly ever finds it: a client that only asks how
 the work is gets cut, and all else is good. That is a good end.
 
