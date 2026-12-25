@@ -24,7 +24,9 @@ pub fn natural_cmp(left: &str, right: &str) -> Ordering {
         }
     }
     // Either one of them is over, or they differ at most in zeros before a number.
-    (left_rest.len().cmp(&right_rest.len()))
+    left_rest
+        .len()
+        .cmp(&right_rest.len())
         .then(left.len().cmp(&right.len()))
         .then(left.cmp(right))
 }
