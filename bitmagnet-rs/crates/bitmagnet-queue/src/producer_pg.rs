@@ -545,6 +545,8 @@ fn json_contains_nul(value: &serde_json::Value) -> bool {
     }
 }
 
+/// Go's worker reads the whole row to claim a job, and can't read an interval with days or months. It
+/// would fail at that job each time, and not get to those behind it. So all of it is in microseconds.
 fn duration_interval(
     field: &'static str,
     duration: std::time::Duration,
@@ -624,6 +626,20 @@ mod tests {
         );
         assert_eq!(values.job.priority, 10);
         assert_eq!(values.job.payload, job.payload);
+    }
+
+    #[test]
+    fn an_interval_never_has_days_or_months() {
+        const DAY: u64 = 86_400;
+        for seconds in [0, 1, DAY, 7 * DAY, 31 * DAY, 400 * DAY] {
+            let duration = Duration::from_secs(seconds);
+            let interval = duration_interval("archival_duration", duration).unwrap();
+            assert_eq!((interval.months, interval.days), (0, 0));
+            assert_eq!(
+                u64::try_from(interval.microseconds),
+                Ok(seconds * 1_000_000)
+            );
+        }
     }
 
     #[test]
