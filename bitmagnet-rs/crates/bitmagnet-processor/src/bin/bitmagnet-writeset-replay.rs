@@ -884,9 +884,9 @@ async fn compare_group(
         );
     }
     if !blocked.is_empty() {
-        params
-            .info_hashes
-            .retain(|id| !blocked.contains(&id.to_hex()));
+        params.info_hashes = (params.info_hashes.iter().copied())
+            .filter(|id| !blocked.contains(&id.to_hex()))
+            .collect();
         if params.info_hashes.is_empty() {
             return Ok(records);
         }
@@ -998,7 +998,7 @@ fn replay_params(hashes: &[String]) -> Result<ProcessTorrentParams, hex::FromHex
             ("apis_enabled".to_owned(), json!(false)),
             ("tmdb_enabled".to_owned(), json!(false)),
         ])),
-        info_hashes,
+        info_hashes: info_hashes.into(),
         ..ProcessTorrentParams::default()
     })
 }

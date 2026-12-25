@@ -31,6 +31,7 @@ bitmagnet-fts = { path = "../bitmagnet-fts" }
 async-trait = { workspace = true }
 # Generates databases and searches for tests/go_parity.
 ephyra = "=0.0.1"
+futures = { workspace = true }
 reqwest = { workspace = true }
 sqlx = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

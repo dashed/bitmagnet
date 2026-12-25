@@ -362,6 +362,69 @@ esac
         self.assertIn("no `test` block starts drive-b.sh; ", broken[0])
         self.assertIn("s.spock --test b --json` gave no report (exit 150)", broken[0])
 
+    def test_a_line_can_say_where_a_driver_leaves_its_model(self):
+        spec = """test good {
+    model = m;
+}
+
+test waits {
+    ..good;
+    expect = refused_enabled;
+}
+
+test other {
+    ..good;
+    expect = diverges;
+}
+"""
+        ends = {"waits": "refused_enabled at State::commit", "other": "diverges at State::commit in contents",
+                "good": "ok in 300 runs"}
+        details = {"waits": 'driver refused `State::commit`(["b"]) which is enabled in every candidate model state',
+                   "other": "no behavior of m matches line 3\n  the spec's State::commit(a) gives contents = {}, "
+                            "running = {}, and the line says contents = {Unknown}, running = {1}"}
+        started = []
+
+        def drive(ends, details):
+            def run(_, command, *rest, **__):
+                if "--list" in rest:
+                    return json.dumps([{"spec": str(file), "name": name, "entry": "drive-a.sh"}
+                                       for name in ("good", "waits", "other")])
+                text, name = Path(rest[0]).read_text(), rest[2]
+                block = text.split(f"test {name} {{")[1].split("}")[0]
+                started.append((name, Path(rest[0]).name, text.count("expect"), "expect" in block))
+                report = json.loads(SPOCK_TEST)[0] | {"spec": rest[0], "name": name}
+                if name in details:
+                    kind = "diverges" if name == "other" else "refused_enabled"
+                    report |= {"passed": False, "actual": kind, "detail": details[name]}
+                return json.dumps([report])
+
+            with tempfile.TemporaryDirectory() as scratch:
+                file, lines = Path(scratch) / "s.spock", Path(scratch) / "campaigns.txt"
+                file.write_text(spec)
+                lines.write_text("[job]\n" + "".join(f"driver s::{name}  {end}\n" for name, end in ends.items()))
+                with mock.patch.multiple(campaigns, SPEC=Path(scratch), LIST=lines, run=run,
+                                         version=lambda _: ()):
+                    results, broken = campaigns.collect(campaigns.drivers())
+                self.assertEqual(sorted(os.listdir(scratch)), ["campaigns.txt", "s.spock"])
+            return {name.removeprefix("driver s::"): end for name, end, _ in results}, broken
+
+        self.assertEqual(drive(ends, details), (ends, []))
+        self.assertEqual(sorted(started), [
+            ("good", "s.spock", 2, False), ("other", "s_other_without_its_end.spock", 1, False),
+            ("waits", "s_waits_without_its_end.spock", 1, False)])
+
+        elsewhere = details | {"waits": details["waits"].replace("commit", "write"),
+                               "other": details["other"].replace("contents", "tagged")}
+        results, _ = drive(ends, elsewhere)
+        self.assertEqual((results["waits"], results["other"]),
+                         ("refused_enabled at State::write", "diverges at State::commit in tagged"))
+        fits, _ = drive(ends, {})
+        self.assertEqual((fits["waits"], fits["other"]), ("ok in 300 runs",) * 2)
+        _, broken = drive(ends, details | {"other": "it was the weather"})
+        self.assertIn("spock does not say where: it was the weather", broken[0])
+        _, broken = drive(ends | {"waits": "diverges at State::commit"}, details)
+        self.assertIn("the test waits does not say `expect = diverges;`", broken[0])
+
     def test_few_drivers_run_at_once_if_they_depend_on_real_time(self):
         for script in campaigns.REAL_TIME:
             self.assertTrue((campaigns.SPEC / script).exists(), script)
