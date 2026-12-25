@@ -120,9 +120,14 @@ definition has two parts:
 
 - **`a_job_reads_what_was_committed`.** When a call has committed, each payload that it asked for has a job that
   waits. At any later moment, that job still waits, or a worker has claimed it since, or its worker has ended it:
-  as `processed`, after a read that saw this transaction, or as `failed`.
-- **It isn't empty.** `a_call_adds_the_job`, `a_call_locks_a_job_that_waits` and `a_call_adds_a_copy` each show a
-  call that commits.
+  as `processed`, after a read that saw this transaction, or as `failed`. If the call asked with `due_now`, the job
+  has at the commit what a new one would have: it is pending with all its tries, and due no later and with no
+  worse priority than the call said. That stays so until a worker claims it.
+- **`only_a_retry_or_due_now_moves_a_job`.** Only two things give a job that is there another turn: the worker that
+  puts it back as `retry`, and a call with `due_now` for its payload. So a call without it leaves a job that failed
+  waiting for as long as its worker said. A call with it never makes a job that waits later.
+- **It isn't empty.** `a_call_adds_the_job`, `a_call_locks_a_job_that_waits`, `a_call_pulls_a_job_that_waits` and
+  `a_call_adds_a_copy` each show a call that commits.
 - **Each rule is needed.** Without it there is a run that loses a change: a call commits, in the end no job is
   active and none has failed, and whoever has read the torrents did so before the commit.
 
@@ -135,14 +140,15 @@ definition has two parts:
 
 - **`a_copy_is_added_beside_jobs_that_run`.** A call adds a second job only after a look that saw all lower
   numbers active, and that passed over every job it saw. It passes over a job only while another transaction runs
-  it, or when it has ended.
-- **`a_call_alone`.** A call that nobody disturbs adds what `alone` says, or raises the error that it says.
+  it or gives it another turn, or when it has ended. With `due_now`, also while another call holds it.
+- **`a_call_alone`.** A call that nobody disturbs adds what `alone` says, or raises the error that it says. The theorem
+  isn't about the turns, only the comparison is.
 
 **Not true**, each shown by a `known_limit_` theorem:
 
 - The number of a copy doesn't say how many jobs run. A call can reach the limit of copies though no two jobs
   have ever run at the same time: it is enough that a worker claims each job just when the look comes to it, and
-  gives it back.
+  gives it back. `due_now` doesn't change that.
 - Number 1 is added without a look, also if a copy waits. Then two jobs read the same torrents.
 
 **A read isn't yet a result.** The theorem ends where a worker has read the change. If another worker has read the
@@ -151,8 +157,8 @@ it runs beside the job that was there. `known_limit_the_older_answer_can_win` in
 [`same_torrent.spock`](../docs/dev/rust-rewrite/spec/same_torrent.spock) shows it, and #48 is about the fix.
 One worker that runs one job at a time doesn't have the problem.
 
-**What it says about time: nothing.** No theorem says that a worker ever claims the job. One that has failed may
-wait for hours, and one that has used up its tries ends as `failed`.
+**What it says about time: only when a job is due.** No theorem says that a worker ever claims the job. Without
+`due_now`, one that has failed may wait for hours. One that has used up its tries ends as `failed`.
 
 ### What it assumes
 
@@ -164,16 +170,20 @@ wait for hours, and one that has used up its tries ends as `failed`.
 | A transaction commits all that it did at one moment, or nothing                                                                                                              | [3.4, Transactions](https://www.postgresql.org/docs/16/tutorial-transactions.html)                    |
 
 The third one decides whether a look can hold a job that has ended. So it was tried with the function of migration
-38 on PostgreSQL 16.16, with a stop between the snapshot of the look and its locks. A worker runs the job when the
+43 on PostgreSQL 16.16, with a stop between the snapshot of the look and its locks. A worker runs the job when the
 look begins, and then:
 
-| The job meanwhile                    | The look       | The call     |
-| ------------------------------------ | -------------- | ------------ |
-| ends as `processed`, committed       | passes it over | adds a job   |
-| goes to `retry`, committed           | locks it       | adds nothing |
-| is given back by a rollback          | locks it       | adds nothing |
-| is marked `processed`, not committed | passes it over | adds a copy  |
-| still runs                           | passes it over | adds a copy  |
+| The job meanwhile                    | The look       | The call     | With `due_now`                                    |
+| ------------------------------------ | -------------- | ------------ | ------------------------------------------------- |
+| ends as `processed`, committed       | passes it over | adds a job   | the same                                          |
+| goes to `retry`, committed           | locks it       | adds nothing | it is pending and due, as the worker has left it |
+| is given back by a rollback          | locks it       | adds nothing | it is pending and due                             |
+| is marked `processed`, not committed | passes it over | adds a copy  | the same                                          |
+| still runs                           | passes it over | adds a copy  | the same                                          |
+
+"As the worker has left it" means that the update starts from the newest version of the row: a better priority that
+came with the `retry` stays. `a_job_that_fails_during_the_look_becomes_due` in `tests/ensure_job/due_now.rs` tests the
+second line.
 
 In the first case PostgreSQL keeps the lock on the ended row until the call commits. The model has no such lock.
 Only the cleanup could meet it, and it skips rows that are locked.
@@ -223,15 +233,19 @@ The gaps:
   one of the two with `40P01`. That was tried. No change is saved without a job, as that transaction is rolled
   back as a whole. In Lean, a step that would wait can't be taken, and no theorem says that a call comes to its
   end.
-- **Which of several jobs that wait is locked.** The function takes the one that is due first, and the model any.
-- **Rights, the delay, the priority and the number of tries** of a job, and the count that the function returns.
+- **Which of several jobs that wait is taken.** The function takes the one that is due first. In `Step` it is any of
+  them. `alone` has the rule, and the comparison checks it.
+- **Rights, the most tries that a job may have**, and the count that the function returns.
+- **A deadline.** A job that is past its own ends as `failed` when a worker claims it, and `due_now` doesn't move a
+  deadline. No producer sets one, so the theorems are about jobs without.
 - **An insert that is dropped without an error**, such as by a trigger. The limit of 1,000 rounds is for that.
 - **Stricter isolation levels.** There, a job that has changed since the snapshot is an error.
 
 **The comparison** makes 3,000 queues with Ephyra: up to five copies of four payloads, some of them waiting, some
-claimed by another session, some in `retry`, some ended, and now and then the full hundred. In most of them the
-two limits in the function are lower, which is the only change to it. After each call these must be as in Lean:
-the jobs that it added or the error, and the queue after the end. Each payload must also have a job that no other
+claimed by a worker, some held by another caller, some in `retry`, some ended, and now and then the full hundred.
+Half of the calls ask with `due_now`. In most of them the two limits in the function are lower, which is the only
+change to it. After each call these must be as in Lean: the jobs that it added or the error, and the queue after the
+end, with the state, the tries, the time and the priority of each job. Each payload must also have a job that no other
 session can claim before the commit.
 
 ## A torrent is written only as it was read

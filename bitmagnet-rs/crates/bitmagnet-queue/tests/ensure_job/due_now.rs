@@ -11,7 +11,7 @@ use bitmagnet_queue::{
 use sqlx::AssertSqlSafe;
 
 use super::caller::{job, Asks, Caller, Insert, Stop};
-use super::cases::{active_numbers, id_of, inserted, list, numbered, sqlstate, A, B};
+use super::cases::{active_numbers, id_of, inserted, list, look_while, numbered, sqlstate, A, B};
 use super::consume::consume_process_torrent;
 use super::database::Database;
 use super::worker::{End, Worker};
@@ -139,6 +139,38 @@ async fn a_job_that_has_failed_becomes_like_a_new_one() {
     assert_eq!(row(&database, &jobs[0], 1).await, new());
     assert_eq!(row(&database, &jobs[1], 1).await, failed(), "another job");
     assert_eq!(database.active_jobs().await.len(), 2);
+    database.drop().await;
+}
+
+/// The job runs when the look reads the queue, and fails before the look comes to its
+/// row. The look takes what the worker has left, so there is no copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_QUEUE_TEST_DATABASE_URL"]
+async fn a_job_that_fails_during_the_look_becomes_due() {
+    let database = Database::copy("due_since").await;
+    database.pause_looks().await;
+    let (job, mut worker) = (job(&list(&[A])), Worker::rust());
+    let mut crawler = start(&database, "crawler", Asks::EnsuresJobs, &[A]).await;
+    crawler.finish_asking(&database).await.unwrap();
+    crawler.commit().await.unwrap();
+    let id = id_of(&database, &job, 1).await;
+    assert!(worker.claim(&database, &id).await.unwrap());
+
+    let mut user = start(&database, "user", Asks::EnsuresDueJobs, &[A]).await;
+    let refused = inserted(&job, 1, Insert::Refused);
+    assert_eq!(user.stop(&database).await.unwrap(), refused);
+    let stop = look_while(&database, &mut user, async {
+        worker.end(&database, &id, End::Failed).await.unwrap();
+        let left = row(&database, &job, 1).await;
+        assert_eq!((left.status.as_str(), left.retries), ("retry", 1));
+        assert!(left.due_in > 0, "it is due already");
+    })
+    .await;
+    assert_eq!(stop, Stop::Commits);
+    user.commit().await.unwrap();
+    assert_eq!(row(&database, &job, 1).await, new());
+    assert_eq!(active_numbers(&database, &job).await, [1]);
+    worker.abandon().await.unwrap();
     database.drop().await;
 }
 

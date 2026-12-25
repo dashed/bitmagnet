@@ -349,8 +349,8 @@ private theorem put_same {β : Type} (f : Nat → β) (a : Nat) (b : β) : put f
 private theorem put_other {β : Type} (f : Nat → β) {a x : Nat} (b : β) (ne : x ≠ a) :
     put f a b x = f x := by simp [put, ne]
 
-/-- This turn is no later than that one. -/
-private def Turn.IsBefore (turn old : Turn) : Prop :=
+/-- This turn is one for a new job, and no later than that one. -/
+def Turn.IsBefore (turn old : Turn) : Prop :=
   turn.isPending = true ∧ turn.retries = 0 ∧ turn.runAfter ≤ old.runAfter ∧ turn.priority ≤ old.priority
 
 private theorem Ask.IsMetBy.sooner {ask : Ask P} {old turn : Turn} (met : ask.IsMetBy old)
@@ -1502,93 +1502,313 @@ theorem without_a_claim_first_a_change_is_lost (limits : Limits) (copies : 1 < l
     rfl, ⟨_, List.mem_singleton.mpr rfl, rfl⟩, ?_⟩
   finish
 
+/-! ## When a job gets another turn -/
+
+/-- `u` has called with `due_now` for the payload of this job. -/
+private def AskedFor (w : World P) (j : RowId) (u : Tx) : Prop :=
+  ∃ call ask, w.calls u = some call ∧ ask ∈ call.asked ∧ ask.dueNow = true ∧
+    ((∃ n, w.rows j = some ⟨ask.payload, n, true⟩) ∨ ∃ n, w.added j = some (u, ask.payload, n))
+
+private theorem AskedFor.put {w w' : World P} {j : RowId} {u t : Tx} {call' : Call P} (is : AskedFor w j u)
+    (sub : ∀ call, w.calls t = some call → ∀ ask ∈ call.asked, ask ∈ call'.asked)
+    (calls : w'.calls = put w.calls t (some call')) (rows : w'.rows j = w.rows j)
+    (added : w'.added j = w.added j) : AskedFor w' j u := by
+  obtain ⟨call, ask, called, mem, due, job⟩ := is
+  by_cases same : u = t
+  · subst same
+    exact ⟨call', ask, by simp [calls, put_same], sub call called ask mem, due, by rwa [rows, added]⟩
+  · exact ⟨call, ask, by simpa [calls, EnsureJob.put, same] using called, mem, due, by rwa [rows, added]⟩
+
+private theorem without_puller {w : World P} {t u : Tx} {j : RowId} (is : (w.without t).puller j = some u) :
+    u ≠ t ∧ w.puller j = some u := by
+  by_cases mine : w.puller j = some t
+  · have : (w.without t).pulled j = none := by simp [World.without, mine]
+    simp [World.puller, this] at is
+  · have : (w.without t).pulled j = w.pulled j := by simp [World.without, mine]
+    have is : w.puller j = some u := by simpa [World.puller, this] using is
+    exact ⟨fun eq => mine (eq ▸ is), is⟩
+
+/-- Whoever has given a job another turn has asked for it with `due_now`. -/
+private theorem askedFor_step {limits : Limits} {w w' : World P} {event : Event} (sound : Sound w)
+    (step : Step limits {} w event w') (all : ∀ j u, w.puller j = some u → AskedFor w j u) :
+    ∀ j u, w'.puller j = some u → AskedFor w' j u := by
+  have move := step.2
+  clear step
+  -- Most steps change the call of their own transaction at most, and it still asks for the same.
+  have same : ∀ {t : Tx} {call new : Call P}, w.calls t = some call → new.asked = call.asked →
+      ∀ call, w.calls t = some call → ∀ ask ∈ call.asked, ask ∈ new.asked := by
+    intro t call new called eq call' called' ask mem
+    obtain rfl : call = call' := by simpa [called] using called'
+    exact eq ▸ mem
+  cases move with
+  | claims | reads | marks => exact all
+  | drops broken => simp at broken
+  | asks =>
+    refine fun j u is => (all j u is).put (fun call called ask mem => ?_) rfl rfl rfl
+    simp only [Call.start, asked_next, World.asked, called, Option.map_some, Option.getD_some]
+    exact List.mem_append_left _ mem
+  | adds called here new =>
+    rename_i i _ _ _ _ _ _
+    intro j u is
+    have ne : j ≠ i := by
+      rintro rfl
+      obtain ⟨turn, is⟩ := puller_iff.mp is
+      rcases sound.pulled j u turn is with ⟨_, _, h⟩ | ⟨⟨_, _, h⟩, _⟩
+      · simp [new.2] at h
+      · simp [new.1] at h
+    exact (all j u is).put (same called (asked_afterInsert ..)) rfl rfl (by simp [put, ne])
+  | isRefused called here =>
+    exact fun j u is => (all j u is).put (same called (asked_afterInsert ..)) rfl rfl rfl
+  | looks called here | passes called here =>
+    refine fun j u is => (all j u is).put ?_ rfl rfl rfl
+    exact same called rfl
+  | locks called here | seesNone called here =>
+    exact fun j u is => (all j u is).put (same called (asked_afterLook ..)) rfl rfl rfl
+  | pulls called here dueNow visited active free unshared =>
+    rename_i t i _ _ call p _
+    intro j u is
+    by_cases eq : j = i
+    · subst eq
+      obtain rfl : t = u := by simpa [World.puller, put_same] using is
+      have mem : p ∈ call.asked := by
+        have done := sound.done t call called
+        simp only [Done, here] at done
+        exact done.1
+      refine ⟨_, p, put_same .., by rwa [asked_afterLook], dueNow, ?_⟩
+      obtain ⟨n, ⟨row, _⟩ | row⟩ := active
+      · exact .inl ⟨n, row⟩
+      · exact .inr ⟨n, row⟩
+    · exact (all j u (by simpa [World.puller, put, eq] using is)).put (same called (asked_afterLook ..)) rfl rfl rfl
+  | rollsBack =>
+    rename_i t
+    intro j u is
+    have ⟨ne, is⟩ := without_puller is
+    obtain ⟨call, ask, called, mem, due, job⟩ := all j u is
+    refine ⟨call, ask, by simpa [World.without, put, ne] using called, mem, due, job.imp id ?_⟩
+    exact fun ⟨n, h⟩ => ⟨n, by simp [World.without, h, ne]⟩
+  | commits =>
+    rename_i t _
+    intro j u is
+    have ⟨ne, is⟩ := without_puller (w := w) is
+    obtain ⟨call, ask, called, mem, due, job⟩ := all j u is
+    refine ⟨call, ask, by simpa [World.commit, World.without, put, ne] using called, mem, due, ?_⟩
+    obtain ⟨turn, pulled⟩ := puller_iff.mp is
+    rcases job with ⟨n, row⟩ | ⟨n, h⟩
+    · refine .inl ⟨n, ?_⟩
+      rw [commit_rows, row]
+      · refine .inl fun mine => ?_
+        rcases sound.pulled j u turn pulled with ⟨_, _, h⟩ | ⟨_, h | h, _⟩
+        · simp [(sound.ofAdded h).1] at row
+        · simp [h] at mine
+        · exact ne (Option.some.inj (h.symm.trans mine))
+      · exact fun a eq => by simp [sound.added j (by simp [eq])] at row
+    · exact .inr ⟨n, by simp [World.commit, World.without, h, ne]⟩
+  | cleans ended =>
+    rename_i i _ _
+    intro j u is
+    obtain ⟨call, ask, called, mem, due, job⟩ := all j u is
+    refine ⟨call, ask, called, mem, due, job.imp (fun ⟨n, h⟩ => ⟨n, ?_⟩) id⟩
+    have ne : j ≠ i := by
+      rintro rfl
+      simp [ended] at h
+    simpa [put, ne] using h
+
+/-- Two things give a job that is there another turn: its worker that puts it back (`retry`), and a call with
+`due_now` for its payload. A call without it changes no turn, so a job that failed waits for as long as its
+worker said. And unless its worker has it, a job never has to wait for longer than before. -/
+theorem only_a_retry_or_due_now_moves_a_job {limits : Limits} {w₀ w w' : World P} {events : List Event}
+    {event : Event} {j : RowId} {row : Row P} (idle : w₀.IsIdle) (run : Run limits {} w₀ events w)
+    (step : Step limits {} w event w') (there : w.rows j = some row) (moved : w'.turn j ≠ w.turn j) :
+    ∃ t, event = .commits t ∧
+      ((w.claim j = some t ∧ ∃ next, w.marked j = some (.retry next)) ∨
+        ((w.claim j = none → (w'.turn j).IsBefore (w.turn j)) ∧
+          ∃ call ask, w.calls t = some call ∧ ask ∈ call.asked ∧ ask.dueNow = true ∧
+            ask.payload = row.payload)) := by
+  have sound := idle.sound.run run
+  have all : ∀ {w v : World P} {events : List Event}, Run limits {} w events v → Sound w →
+      (∀ j u, w.puller j = some u → AskedFor w j u) → ∀ j u, v.puller j = some u → AskedFor v j u := by
+    intro w v events run
+    induction run with
+    | nil => exact fun _ all => all
+    | cons step _ ih => exact fun sound all => ih (sound.step step) (askedFor_step sound step all)
+  have asked := all run idle.sound fun j u is => by simp [World.puller, idle.pulled] at is
+  have move := step.2
+  clear step all run
+  cases move with
+  | adds called here new =>
+    rename_i i _ _ _ _ _ _
+    have ne : j ≠ i := by
+      rintro rfl
+      simp [new.1] at there
+    exact absurd (by simp [put, ne]) moved
+  | commits =>
+    rename_i t _
+    refine ⟨t, rfl, ?_⟩
+    have mine : w.claim j = some t ∨ w.puller j = some t := Classical.byContradiction fun none =>
+      moved (commit_turn (fun h => none (.inl h)) fun h => none (.inr h))
+    have eq : (w.commit t).turn j = w.newest j := by simp only [World.commit, ite_eq_left mine]
+    rw [eq] at moved ⊢
+    cases pulled : w.pulled j with
+    | some a =>
+      obtain ⟨u, turn⟩ := a
+      have puller : w.puller j = some u := puller_iff.mpr ⟨turn, pulled⟩
+      have ⟨free, before⟩ : (w.claim j = none ∨ w.claim j = some u) ∧
+          (w.claim j = none → turn.IsBefore (w.turn j)) := by
+        rcases sound.pulled j u turn pulled with ⟨_, _, h⟩ | ⟨_, h⟩
+        · simp [sound.added j (by simp [h])] at there
+        · exact h
+      obtain rfl : u = t := by
+        rcases mine with h | h
+        · rcases free with h' | h'
+          · simp [h] at h'
+          · exact Option.some.inj (h'.symm.trans h)
+        · exact Option.some.inj (puller.symm.trans h)
+      obtain ⟨call, ask, called, mem, due, job⟩ := asked j u puller
+      refine .inr ⟨by simpa [World.newest, pulled] using before, call, ask, called, mem, due, ?_⟩
+      rcases job with ⟨n, h⟩ | ⟨n, h⟩
+      · simp only [there, Option.some.injEq] at h
+        simp [h]
+      · simp [sound.added j (by simp [h])] at there
+    | none =>
+      have claimed := mine.resolve_right (by simp [World.puller, pulled])
+      refine .inl ⟨claimed, ?_⟩
+      cases marked : w.marked j with
+      | none => simp [World.newest, pulled, marked] at moved
+      | some e => cases e <;> simp [World.newest, pulled, marked] at moved ⊢
+  | _ => exact absurd rfl moved
+
 /-! ## A call that nobody disturbs -/
 
 section Alone
 
 variable [DecidableEq P]
 
-/-- An active job, and whether another transaction runs it. -/
+/-- An active job, and whether another transaction has it, so that a look passes over it. -/
 structure Job (P : Type) where
   payload : P
   number : Nat
   runs : Bool
+  turn : Turn
 
 def isActive (jobs : List (Job P)) (p : P) (n : Nat) : Bool :=
   jobs.any fun job => job.payload = p ∧ job.number = n
 
+/-- Whether a look for this payload can count on the job. -/
+def Job.waits (limits : Limits) (p : P) (job : Job P) : Bool :=
+  job.payload = p ∧ 1 ≤ job.number ∧ job.number ≤ limits.copies ∧ job.runs = false
+
 /-- The number that a call adds for one payload, if it adds one. -/
 def choose (limits : Limits) (jobs : List (Job P)) (p : P) : Except Refusal (Option Nat) :=
   if !isActive jobs p 1 then .ok (some 1)
-  else if jobs.any fun job =>
-      job.payload = p ∧ 1 ≤ job.number ∧ job.number ≤ limits.copies ∧ job.runs = false then .ok none
+  else if jobs.any (·.waits limits p) then .ok none
   else match (List.range' 1 limits.copies).find? fun n => !isActive jobs p n with
     | none => .error .copies
     | some n => if 1 < limits.rounds then .ok (some n) else .error .rounds
 
-/-- What a call adds, payload by payload, if nobody else does anything meanwhile. -/
-def alone (limits : Limits) (jobs : List (Job P)) : List P → Except Refusal (List (P × Nat))
-  | [] => .ok []
-  | p :: rest => match choose limits jobs p with
+/-- `due_now` gives a turn to the one that is due first, of those that wait. If two are due first at the same
+moment, PostgreSQL takes one of them, and this takes both. -/
+def pull (limits : Limits) (ask : Ask P) (jobs : List (Job P)) : List (Job P) :=
+  jobs.map fun job =>
+    if job.waits limits ask.payload ∧
+        ∀ other ∈ jobs, other.waits limits ask.payload → job.turn.runAfter ≤ other.turn.runAfter
+    then { job with turn := ask.pulls job.turn } else job
+
+/-- What a call adds, payload by payload, if nobody else does anything meanwhile, and the active jobs
+afterwards. -/
+def alone (limits : Limits) (jobs : List (Job P)) :
+    List (Ask P) → Except Refusal (List (P × Nat) × List (Job P))
+  | [] => .ok ([], jobs)
+  | p :: rest => match choose limits jobs p.payload with
     | .error why => .error why
-    | .ok none => alone limits jobs rest
-    | .ok (some n) => match alone limits (⟨p, n, false⟩ :: jobs) rest with
+    | .ok none => alone limits (if p.dueNow then pull limits p jobs else jobs) rest
+    | .ok (some n) => match alone limits (⟨p.payload, n, false, p.turn⟩ :: jobs) rest with
       | .error why => .error why
-      | .ok added => .ok ((p, n) :: added)
+      | .ok (added, after) => .ok ((p.payload, n) :: added, after)
+
+/-- There is such a job, whatever its turn. -/
+private def Listed (jobs : List (Job P)) (p : P) (n : Nat) (runs : Bool) : Prop :=
+  ∃ turn, ⟨p, n, runs, turn⟩ ∈ jobs
+
+omit [DecidableEq P] in
+private theorem listed_cons {jobs : List (Job P)} {p q : P} {n m : Nat} {b c : Bool} {turn : Turn} :
+    Listed (⟨p, n, b, turn⟩ :: jobs) q m c ↔ (q = p ∧ m = n ∧ c = b) ∨ Listed jobs q m c := by
+  simp only [Listed, List.mem_cons, Job.mk.injEq]
+  constructor
+  · rintro ⟨turn', ⟨h, h', h'', _⟩ | mem⟩
+    · exact .inl ⟨h, h', h''⟩
+    · exact .inr ⟨turn', mem⟩
+  · rintro (⟨h, h', h''⟩ | ⟨turn', mem⟩)
+    · exact ⟨turn, .inl ⟨h, h', h'', rfl⟩⟩
+    · exact ⟨turn', .inr mem⟩
+
+private theorem listed_pull {limits : Limits} {ask : Ask P} {jobs : List (Job P)} {p : P} {n : Nat}
+    {b : Bool} : Listed (pull limits ask jobs) p n b ↔ Listed jobs p n b := by
+  simp only [Listed, pull, List.mem_map]
+  constructor
+  · rintro ⟨turn, job, mem, eq⟩
+    split at eq
+    · cases eq
+      exact ⟨_, mem⟩
+    · exact ⟨turn, eq ▸ mem⟩
+  · rintro ⟨turn, mem⟩
+    by_cases first : (⟨p, n, b, turn⟩ : Job P).waits limits ask.payload ∧
+        ∀ other ∈ jobs, other.waits limits ask.payload → turn.runAfter ≤ other.turn.runAfter
+    · exact ⟨ask.pulls turn, _, mem, by rw [ite_eq_left first]⟩
+    · exact ⟨turn, _, mem, by rw [ite_eq_right first]⟩
 
 private theorem isActive_iff {jobs : List (Job P)} {p : P} {n : Nat} :
-    isActive jobs p n = true ↔ ∃ b, ⟨p, n, b⟩ ∈ jobs := by
+    isActive jobs p n = true ↔ ∃ b, Listed jobs p n b := by
   simp only [isActive, List.any_eq_true, decide_eq_true_eq]
   constructor
-  · rintro ⟨⟨q, m, b⟩, mem, rfl, rfl⟩
-    exact ⟨b, mem⟩
-  · rintro ⟨b, mem⟩
+  · rintro ⟨⟨q, m, b, turn⟩, mem, rfl, rfl⟩
+    exact ⟨b, turn, mem⟩
+  · rintro ⟨b, turn, mem⟩
     exact ⟨_, mem, rfl, rfl⟩
 
 private theorem choose_first {limits : Limits} {jobs : List (Job P)} {p : P}
-    (free : ¬ ∃ b, ⟨p, 1, b⟩ ∈ jobs) : choose limits jobs p = .ok (some 1) := by
+    (free : ¬ ∃ b, Listed jobs p 1 b) : choose limits jobs p = .ok (some 1) := by
   have : isActive jobs p 1 = false := by rwa [← Bool.not_eq_true, isActive_iff]
   simp [choose, this]
 
 private theorem choose_waits {limits : Limits} {jobs : List (Job P)} {p : P} {n : Nat}
-    (first : ∃ b, ⟨p, 1, b⟩ ∈ jobs) (low : 1 ≤ n) (high : n ≤ limits.copies)
-    (waits : ⟨p, n, false⟩ ∈ jobs) : choose limits jobs p = .ok none := by
-  have : (jobs.any fun job => job.payload = p ∧ 1 ≤ job.number ∧ job.number ≤ limits.copies ∧
-      job.runs = false) = true := by
-    simp only [List.any_eq_true, decide_eq_true_eq]
-    exact ⟨_, waits, rfl, low, high, rfl⟩
+    (first : ∃ b, Listed jobs p 1 b) (low : 1 ≤ n) (high : n ≤ limits.copies)
+    (waits : Listed jobs p n false) : choose limits jobs p = .ok none := by
+  have : (jobs.any (·.waits limits p)) = true := by
+    obtain ⟨turn, mem⟩ := waits
+    exact List.any_eq_true.mpr ⟨_, mem, by simp [Job.waits, low, high]⟩
   rw [choose, isActive_iff.mpr first, this]
   rfl
 
 private theorem choose_runs {limits : Limits} {jobs : List (Job P)} {p : P}
-    (first : ∃ b, ⟨p, 1, b⟩ ∈ jobs)
-    (run : ∀ n, 1 ≤ n → n ≤ limits.copies → ⟨p, n, false⟩ ∉ jobs) :
+    (first : ∃ b, Listed jobs p 1 b)
+    (run : ∀ n, 1 ≤ n → n ≤ limits.copies → ¬ Listed jobs p n false) :
     choose limits jobs p = match (List.range' 1 limits.copies).find? fun n => !isActive jobs p n with
       | none => .error .copies
       | some n => if 1 < limits.rounds then .ok (some n) else .error .rounds := by
-  have : (jobs.any fun job => job.payload = p ∧ 1 ≤ job.number ∧ job.number ≤ limits.copies ∧
-      job.runs = false) = false := by
-    simp only [List.any_eq_false, decide_eq_true_eq]
-    rintro ⟨q, n, b⟩ mem ⟨rfl, low, high, rfl⟩
-    exact run n low high mem
+  have : (jobs.any (·.waits limits p)) = false := by
+    simp only [List.any_eq_false, Job.waits, decide_eq_true_eq]
+    rintro ⟨q, n, b, turn⟩ mem ⟨rfl, low, high, rfl⟩
+    exact run n low high ⟨turn, mem⟩
   rw [choose, isActive_iff.mpr first, this]
   rfl
 
-/-- What the function sees, as a list of jobs. -/
-private structure Table (w : World P) (t : Tx) (jobs : List (Job P)) (added : List (P × Nat)) :
-    Prop where
+/-- What the function sees, as a list of jobs. `due` is whether the call can ask with `due_now`. -/
+private structure Table (w : World P) (t : Tx) (due : Bool) (jobs : List (Job P))
+    (added : List (P × Nat)) : Prop where
   own : ∀ j, w.claim j ≠ some t
-  jobs : ∀ p n b, ⟨p, n, b⟩ ∈ jobs ↔
+  jobs : ∀ p n b, Listed jobs p n b ↔
     (∃ j, w.rows j = some ⟨p, n, true⟩ ∧ (b = true ↔ w.claim j ≠ none)) ∨
       (b = false ∧ ∃ j, w.added j = some (t, p, n) ∧ w.claim j = none)
   mine : ∀ j row, w.added j = some row → row.1 = t ∧ w.claim j = none
   added : ∀ p n, (p, n) ∈ added ↔ ∃ j, w.added j = some (t, p, n)
   claimed : ∀ j, w.rows j = none → w.claim j = none
+  shared : due = true → ∀ j, ∀ u ∈ w.share j, u = t
+  pulled : ∀ j u, w.puller j = some u → u = t
 
 omit [DecidableEq P] in
-private theorem Table.sees {w : World P} {t : Tx} {jobs : List (Job P)} {added : List (P × Nat)}
-    (table : Table w t jobs added) (p : P) (n : Nat) :
-    (∃ j, w.sees t j p n) ↔ ∃ b, ⟨p, n, b⟩ ∈ jobs := by
+private theorem Table.sees {w : World P} {t : Tx} {due : Bool} {jobs : List (Job P)}
+    {added : List (P × Nat)} (table : Table w t due jobs added) (p : P) (n : Nat) :
+    (∃ j, w.sees t j p n) ↔ ∃ b, Listed jobs p n b := by
   constructor
   · rintro ⟨j, ⟨row, _⟩ | row⟩
     · by_cases claim : w.claim j = none
@@ -1602,78 +1822,86 @@ private theorem Table.sees {w : World P} {t : Tx} {jobs : List (Job P)} {added :
 
 omit [DecidableEq P] in
 /-- One that `t` sees and nobody holds is on the list as a job that waits, and the other way round. -/
-private theorem Table.waits {w : World P} {t : Tx} {jobs : List (Job P)} {added : List (P × Nat)}
-    (table : Table w t jobs added) (p : P) (n : Nat) :
-    ⟨p, n, false⟩ ∈ jobs ↔ ∃ j, w.sees t j p n ∧ ¬ w.isHeld t j := by
+private theorem Table.waits {w : World P} {t : Tx} {due : Bool} {jobs : List (Job P)}
+    {added : List (P × Nat)} (table : Table w t due jobs added) (p : P) (n : Nat) :
+    Listed jobs p n false ↔ ∃ j, w.sees t j p n ∧ ¬ w.isHeld t j := by
+  have free : ∀ {j}, w.claim j = none → ¬ w.isHeld t j := fun claim ⟨u, ne, h⟩ =>
+    h.elim (by simp [claim]) fun h => ne (table.pulled _ u h)
   rw [table.jobs]
   constructor
   · rintro (⟨j, row, claim⟩ | ⟨_, j, row, claim⟩)
     · have claim : w.claim j = none := by simpa using claim
-      exact ⟨j, .inl ⟨row, by simp [claim]⟩, by simp [World.isHeld, claim]⟩
-    · exact ⟨j, .inr row, by simp [World.isHeld, claim]⟩
+      exact ⟨j, .inl ⟨row, by simp [claim]⟩, free claim⟩
+    · exact ⟨j, .inr row, free claim⟩
   · rintro ⟨j, sees, free⟩
     have claim : w.claim j = none := by
       cases claim : w.claim j with
       | none => rfl
-      | some u => exact absurd ⟨u, fun eq => table.own j (eq ▸ claim), claim⟩ free
+      | some u => exact absurd ⟨u, fun eq => table.own j (eq ▸ claim), .inl claim⟩ free
     rcases sees with ⟨row, _⟩ | row
     · exact .inl ⟨j, row, by simp [claim]⟩
     · exact .inr ⟨rfl, j, row, claim⟩
 
 /-- The rest of a call's work, after what it has added. -/
-private def rest (limits : Limits) (jobs : List (Job P)) (added : List (P × Nat)) (todo : List P) :
-    Except Refusal (List (P × Nat)) :=
+private def rest (limits : Limits) (jobs : List (Job P)) (added : List (P × Nat)) (todo : List (Ask P)) :
+    Except Refusal (List (P × Nat) × List (Job P)) :=
   match alone limits jobs todo with
   | .error why => .error why
-  | .ok more => .ok (added ++ more)
+  | .ok (more, after) => .ok (added ++ more, after)
 
 /-- How far a call has come with `whole`, the outcome that `alone` gives. -/
-private def Goes (limits : Limits) (w : World P) (t : Tx) (jobs : List (Job P))
-    (added : List (P × Nat)) (whole : Except Refusal (List (P × Nat))) (call : Call P) : Prop :=
+private def Goes (limits : Limits) (w : World P) (t : Tx) (due : Bool) (jobs : List (Job P))
+    (added : List (P × Nat)) (whole : Except Refusal (List (P × Nat) × List (Job P))) (call : Call P) :
+    Prop :=
   match call.here with
   | .inserts p n round => whole = rest limits jobs added (p :: call.todo) ∧
+      (∀ q ∈ p :: call.todo, q.dueNow = true → due = true) ∧
       ((n = 1 ∧ round = 0) ∨
-        (round = 1 ∧ choose limits jobs p = .ok (some n) ∧ ¬ ∃ b, ⟨p, n, b⟩ ∈ jobs))
-  | .looks p round => whole = rest limits jobs added (p :: call.todo) ∧ round = 0 ∧
-      ∃ b, ⟨p, 1, b⟩ ∈ jobs
-  | .visits p round left lowest => whole = rest limits jobs added (p :: call.todo) ∧ round = 0 ∧
-      (∃ b, ⟨p, 1, b⟩ ∈ jobs) ∧
-      (∀ i, i ∈ left → ∃ n, 1 ≤ n ∧ n ≤ limits.copies ∧ w.sees t i p n) ∧
-      (∀ i n, 1 ≤ n → n ≤ limits.copies → w.sees t i p n → i ∈ left ∨ w.isHeld t i) ∧
-      lowest = (List.range' 1 limits.copies).find? fun n => !isActive jobs p n
-  | .returned => whole = .ok added
+        (round = 1 ∧ choose limits jobs p.payload = .ok (some n) ∧ ¬ ∃ b, Listed jobs p.payload n b))
+  | .looks p round => whole = rest limits jobs added (p :: call.todo) ∧
+      (∀ q ∈ p :: call.todo, q.dueNow = true → due = true) ∧ round = 0 ∧ ∃ b, Listed jobs p.payload 1 b
+  | .visits p round left lowest => whole = rest limits jobs added (p :: call.todo) ∧
+      (∀ q ∈ p :: call.todo, q.dueNow = true → due = true) ∧ round = 0 ∧
+      (∃ b, Listed jobs p.payload 1 b) ∧
+      (∀ i, i ∈ left → ∃ n, 1 ≤ n ∧ n ≤ limits.copies ∧ w.sees t i p.payload n) ∧
+      (∀ i n, 1 ≤ n → n ≤ limits.copies → w.sees t i p.payload n → i ∈ left ∨ w.isHeld t i) ∧
+      lowest = (List.range' 1 limits.copies).find? fun n => !isActive jobs p.payload n
+  | .returned => whole = .ok (added, jobs)
   | .raised why => whole = .error why
 
-private theorem Goes.next {limits : Limits} {w : World P} {t : Tx} {jobs : List (Job P)}
-    {added : List (P × Nat)} {whole : Except Refusal (List (P × Nat))} {call : Call P}
-    (eq : whole = rest limits jobs added call.todo) : Goes limits w t jobs added whole call.next := by
+private theorem Goes.next {limits : Limits} {w : World P} {t : Tx} {due : Bool} {jobs : List (Job P)}
+    {added : List (P × Nat)} {whole : Except Refusal (List (P × Nat) × List (Job P))} {call : Call P}
+    (eq : whole = rest limits jobs added call.todo)
+    (only : ∀ q ∈ call.todo, q.dueNow = true → due = true) :
+    Goes limits w t due jobs added whole call.next := by
   unfold Call.next
   split
   · rename_i nil
     simpa [Goes, nil, rest, alone] using eq
   · rename_i cons
-    exact ⟨cons ▸ eq, .inl ⟨rfl, rfl⟩⟩
+    exact ⟨cons ▸ eq, cons ▸ only, .inl ⟨rfl, rfl⟩⟩
 
-private theorem rest_none {limits : Limits} {jobs : List (Job P)} {added : List (P × Nat)} {p : P}
-    {todo : List P} (chosen : choose limits jobs p = .ok none) :
-    rest limits jobs added (p :: todo) = rest limits jobs added todo := by
+private theorem rest_none {limits : Limits} {jobs : List (Job P)} {added : List (P × Nat)} {p : Ask P}
+    {todo : List (Ask P)} (chosen : choose limits jobs p.payload = .ok none) :
+    rest limits jobs added (p :: todo) =
+      rest limits (if p.dueNow then pull limits p jobs else jobs) added todo := by
   simp [rest, alone, chosen]
 
-private theorem rest_some {limits : Limits} {jobs : List (Job P)} {added : List (P × Nat)} {p : P}
-    {n : Nat} {todo : List P} (chosen : choose limits jobs p = .ok (some n)) :
+private theorem rest_some {limits : Limits} {jobs : List (Job P)} {added : List (P × Nat)} {p : Ask P}
+    {n : Nat} {todo : List (Ask P)} (chosen : choose limits jobs p.payload = .ok (some n)) :
     rest limits jobs added (p :: todo) =
-      rest limits (⟨p, n, false⟩ :: jobs) (added ++ [(p, n)]) todo := by
+      rest limits (⟨p.payload, n, false, p.turn⟩ :: jobs) (added ++ [(p.payload, n)]) todo := by
   simp only [rest, alone, chosen]
-  cases alone limits (⟨p, n, false⟩ :: jobs) todo <;> simp
+  cases alone limits (⟨p.payload, n, false, p.turn⟩ :: jobs) todo <;> simp
 
-private theorem rest_error {limits : Limits} {jobs : List (Job P)} {added : List (P × Nat)} {p : P}
-    {why : Refusal} {todo : List P} (chosen : choose limits jobs p = .error why) :
+private theorem rest_error {limits : Limits} {jobs : List (Job P)} {added : List (P × Nat)} {p : Ask P}
+    {why : Refusal} {todo : List (Ask P)} (chosen : choose limits jobs p.payload = .error why) :
     rest limits jobs added (p :: todo) = .error why := by
   simp [rest, alone, chosen]
 
 /-- The look finds the lowest number that is free. -/
-private theorem lowest_eq {limits : Limits} {w : World P} {t : Tx} {jobs : List (Job P)}
-    {added : List (P × Nat)} (table : Table w t jobs added) {p : P} {lowest : Option Nat}
+private theorem lowest_eq {limits : Limits} {w : World P} {t : Tx} {due : Bool} {jobs : List (Job P)}
+    {added : List (P × Nat)} (table : Table w t due jobs added) {p : P} {lowest : Option Nat}
     (isLowest : match lowest with
       | some n => 1 ≤ n ∧ n ≤ limits.copies ∧ (¬ ∃ i, w.sees t i p n) ∧
           ∀ m, 1 ≤ m → m < n → ∃ i, w.sees t i p m
@@ -1696,18 +1924,18 @@ private theorem lowest_eq {limits : Limits} {w : World P} {t : Tx} {jobs : List 
     rw [table.sees, ← isActive_iff] at this
     simp [this]
 
-private theorem Goes.step {limits : Limits} {w w' : World P} {t : Tx} {jobs : List (Job P)}
-    {added : List (P × Nat)} {whole : Except Refusal (List (P × Nat))} {call : Call P} {event : Event}
-    (table : Table w t jobs added) (called : w.calls t = some call)
-    (goes : Goes limits w t jobs added whole call) (step : Step limits {} w event w')
+private theorem Goes.step {limits : Limits} {w w' : World P} {t : Tx} {due : Bool} {jobs : List (Job P)}
+    {added : List (P × Nat)} {whole : Except Refusal (List (P × Nat) × List (Job P))} {call : Call P} {event : Event}
+    (table : Table w t due jobs added) (called : w.calls t = some call)
+    (goes : Goes limits w t due jobs added whole call) (step : Step limits {} w event w')
     (mine : event.tx = some t)
     (open_ : event ≠ .asks t ∧ event ≠ .commits t ∧ event ≠ .rollsBack t) :
-    ∃ jobs' added' call', Table w' t jobs' added' ∧ w'.calls t = some call' ∧
-      Goes limits w' t jobs' added' whole call' := by
+    ∃ jobs' added' call', Table w' t due jobs' added' ∧ w'.calls t = some call' ∧
+      Goes limits w' t due jobs' added' whole call' := by
   have move := step.2
   clear step
   cases move with
-  | claims active free unshared noCall =>
+  | claims active free unshared unpulled noCall =>
     cases mine
     simp [called] at noCall
   | reads own =>
@@ -1724,20 +1952,20 @@ private theorem Goes.step {limits : Limits} {w w' : World P} {t : Tx} {jobs : Li
     cases mine
     obtain rfl : call = call' := by simpa [called] using called'
     simp only [Goes, here] at goes
-    obtain ⟨eq, how⟩ := goes
-    have free : ¬ ∃ b, ⟨p, n, b⟩ ∈ jobs := by
+    obtain ⟨eq, only, how⟩ := goes
+    have free : ¬ ∃ b, Listed jobs p.payload n b := by
       rw [← table.sees]
       rintro ⟨i, ⟨row, _⟩ | row⟩
       · exact table.own i (noRow i row).1
       · exact noneAdded i t row
-    have chosen : choose limits jobs p = .ok (some n) := by
+    have chosen : choose limits jobs p.payload = .ok (some n) := by
       rcases how with ⟨rfl, _⟩ | ⟨_, chosen, _⟩
       · exact choose_first free
       · exact chosen
     have noClaim := table.claimed j new.1
-    refine ⟨⟨p, n, false⟩ :: jobs, added ++ [(p, n)], _, ?_, put_same .., ?_⟩
-    · have adds : ∀ q m, (∃ i, put w.added j (some (t, p, n)) i = some (t, q, m)) ↔
-          (q = p ∧ m = n) ∨ ∃ i, w.added i = some (t, q, m) := by
+    refine ⟨⟨p.payload, n, false, p.turn⟩ :: jobs, added ++ [(p.payload, n)], _, ?_, put_same .., ?_⟩
+    · have adds : ∀ q m, (∃ i, put w.added j (some (t, p.payload, n)) i = some (t, q, m)) ↔
+          (q = p.payload ∧ m = n) ∨ ∃ i, w.added i = some (t, q, m) := by
         intro q m
         constructor
         · rintro ⟨i, is⟩
@@ -1752,19 +1980,19 @@ private theorem Goes.step {limits : Limits} {w w' : World P} {t : Tx} {jobs : Li
               rintro rfl
               simp [new.2] at is
             simpa [put, same] using is
-      have mine : ∀ i row, put w.added j (some (t, p, n)) i = some row →
+      have mine : ∀ i row, put w.added j (some (t, p.payload, n)) i = some row →
           row.1 = t ∧ w.claim i = none := by
         intro i row is
         by_cases same : i = j
         · simp only [same, put_same, Option.some.injEq] at is
           exact ⟨is ▸ rfl, same ▸ noClaim⟩
         · exact table.mine i row (by simpa [put, same] using is)
-      refine ⟨table.own, fun q m b => ?_, mine, fun q m => ?_, table.claimed⟩
+      refine ⟨table.own, fun q m b => ?_, mine, fun q m => ?_, table.claimed, table.shared, table.pulled⟩
       · have both : ∀ added : RowId → Option (Tx × P × Nat),
             (∀ i row, added i = some row → row.1 = t ∧ w.claim i = none) →
             ((∃ i, added i = some (t, q, m) ∧ w.claim i = none) ↔ ∃ i, added i = some (t, q, m)) :=
           fun added mine => ⟨fun ⟨i, is, _⟩ => ⟨i, is⟩, fun ⟨i, is⟩ => ⟨i, is, (mine i _ is).2⟩⟩
-        simp only [List.mem_cons, Job.mk.injEq, table.jobs, both _ table.mine, both _ mine, adds]
+        simp only [listed_cons, table.jobs, both _ table.mine, both _ mine, adds]
         constructor
         · rintro (⟨rfl, rfl, rfl⟩ | h | ⟨rfl, h⟩)
           · exact .inr ⟨rfl, .inl ⟨rfl, rfl⟩⟩
@@ -1777,52 +2005,81 @@ private theorem Goes.step {limits : Limits} {w w' : World P} {t : Tx} {jobs : Li
       · simp only [List.mem_append, List.mem_singleton, Prod.mk.injEq, table.added, adds]
         exact Or.comm
     · simp only [Call.afterInsert, Bool.true_or, ite_true]
-      exact Goes.next (eq.trans (rest_some chosen))
+      exact Goes.next (eq.trans (rest_some chosen)) fun q mem => only q (List.mem_cons_of_mem _ mem)
   | isRefused called' here taken =>
     rename_i u n call' p round
     cases mine
     obtain rfl : call = call' := by simpa [called] using called'
     simp only [Goes, here] at goes
-    obtain ⟨eq, how⟩ := goes
+    obtain ⟨eq, only, how⟩ := goes
     obtain ⟨i, sees, _⟩ := taken
-    have ⟨b, mem⟩ := (table.sees p n).mp ⟨i, sees⟩
-    refine ⟨jobs, added, _, ⟨table.own, table.jobs, table.mine, table.added, table.claimed⟩, put_same .., ?_⟩
+    have ⟨b, mem⟩ := (table.sees p.payload n).mp ⟨i, sees⟩
+    refine ⟨jobs, added, _, ⟨table.own, table.jobs, table.mine, table.added, table.claimed, table.shared, table.pulled⟩,
+      put_same .., ?_⟩
     rcases how with ⟨rfl, rfl⟩ | ⟨_, _, free⟩
-    · exact ⟨eq, rfl, b, mem⟩
+    · exact ⟨eq, only, rfl, b, mem⟩
     · exact absurd ⟨b, mem⟩ free
   | looks called' here snapshot isLowest =>
     rename_i u left lowest call' p round
     cases mine
     obtain rfl : call = call' := by simpa [called] using called'
     simp only [Goes, here] at goes
-    obtain ⟨eq, zero, first⟩ := goes
-    exact ⟨jobs, added, _, ⟨table.own, table.jobs, table.mine, table.added, table.claimed⟩, put_same ..,
-      eq, zero, first, fun i mem => (snapshot i).mp mem,
+    obtain ⟨eq, only, zero, first⟩ := goes
+    exact ⟨jobs, added, _, ⟨table.own, table.jobs, table.mine, table.added, table.claimed, table.shared, table.pulled⟩,
+      put_same ..,
+      eq, only, zero, first, fun i mem => (snapshot i).mp mem,
       fun i n low high sees => .inl ((snapshot i).mpr ⟨n, low, high, sees⟩), lowest_eq table isLowest⟩
-  | locks called' here visited active free =>
+  | locks called' here plain visited active free =>
     rename_i u j left lowest call' p round
     cases mine
     obtain rfl : call = call' := by simpa [called] using called'
     simp only [Goes, here] at goes
-    obtain ⟨eq, zero, first, inLeft, _, _⟩ := goes
+    obtain ⟨eq, only, zero, first, inLeft, _, _⟩ := goes
     have ⟨n, low, high, sees⟩ := inLeft j visited
-    have chosen := choose_waits first low high ((table.waits p n).mpr ⟨j, sees, free⟩)
-    refine ⟨jobs, added, _, ⟨table.own, table.jobs, table.mine, table.added, table.claimed⟩, put_same .., ?_⟩
+    have chosen := choose_waits first low high ((table.waits p.payload n).mpr ⟨j, sees, free⟩)
+    refine ⟨jobs, added, _, ⟨table.own, table.jobs, table.mine, table.added, table.claimed, fun due i u mem => ?_,
+      table.pulled⟩, put_same .., ?_⟩
+    · by_cases same : i = j
+      · simp only [same, put_same, ite_true, List.mem_cons] at mem
+        exact mem.elim id (table.shared due j u)
+      · exact table.shared due i u (by simpa [put, same] using mem)
     simp only [Call.afterLook, ite_true]
-    exact Goes.next (eq.trans (rest_none chosen))
+    refine Goes.next (eq.trans ((rest_none chosen).trans ?_)) fun q mem => only q (List.mem_cons_of_mem _ mem)
+    simp [plain]
+  | pulls called' here dueNow visited active free unshared =>
+    rename_i u j left lowest call' p round
+    cases mine
+    obtain rfl : call = call' := by simpa [called] using called'
+    simp only [Goes, here] at goes
+    obtain ⟨eq, only, zero, first, inLeft, _, _⟩ := goes
+    have ⟨n, low, high, sees⟩ := inLeft j visited
+    have chosen := choose_waits first low high ((table.waits p.payload n).mpr ⟨j, sees, free⟩)
+    refine ⟨pull limits p jobs, added, _, ⟨table.own, fun q m b => listed_pull.trans (table.jobs q m b), table.mine,
+      table.added, table.claimed, table.shared, fun i u is => ?_⟩, put_same .., ?_⟩
+    · by_cases same : i = j
+      · simp only [World.puller, same, put_same, Option.map_some, Option.some.injEq] at is
+        exact is.symm
+      · exact table.pulled i u (by simpa [World.puller, put, same] using is)
+    simp only [Call.afterLook, ite_true]
+    refine Goes.next (eq.trans ((rest_none chosen).trans ?_)) fun q mem => only q (List.mem_cons_of_mem _ mem)
+    simp [dueNow]
   | passes called' here visited why =>
     rename_i u j left lowest call' p round
     cases mine
     obtain rfl : call = call' := by simpa [called] using called'
     simp only [Goes, here] at goes
-    obtain ⟨eq, zero, first, inLeft, others, isLowest⟩ := goes
-    refine ⟨jobs, added, _, ⟨table.own, table.jobs, table.mine, table.added, table.claimed⟩, put_same ..,
-      eq, zero, first, fun i mem => inLeft i (List.mem_of_mem_erase mem), fun i n low high sees => ?_,
+    obtain ⟨eq, only, zero, first, inLeft, others, isLowest⟩ := goes
+    refine ⟨jobs, added, _, ⟨table.own, table.jobs, table.mine, table.added, table.claimed, table.shared, table.pulled⟩,
+      put_same ..,
+      eq, only, zero, first, fun i mem => inLeft i (List.mem_of_mem_erase mem), fun i n low high sees => ?_,
       isLowest⟩
     rcases others i n low high sees with mem | held
     · by_cases same : i = j
       · subst same
-        exact .inr (why.resolve_right fun none => none ⟨n, sees⟩)
+        rcases why with held | ⟨dueNow, u, mem, ne⟩ | none
+        · exact .inr held
+        · exact absurd (table.shared (only p (List.mem_cons_self ..) dueNow) i u mem) ne
+        · exact absurd ⟨n, sees⟩ none
       · exact .inl ((List.mem_erase_of_ne same).mpr mem)
     · exact .inr held
   | seesNone called' here =>
@@ -1830,27 +2087,28 @@ private theorem Goes.step {limits : Limits} {w w' : World P} {t : Tx} {jobs : Li
     cases mine
     obtain rfl : call = call' := by simpa [called] using called'
     simp only [Goes, here] at goes
-    obtain ⟨eq, zero, first, _, others, isLowest⟩ := goes
+    obtain ⟨eq, only, zero, first, _, others, isLowest⟩ := goes
     subst zero
-    have run : ∀ n, 1 ≤ n → n ≤ limits.copies → ⟨p, n, false⟩ ∉ jobs := by
+    have run : ∀ n, 1 ≤ n → n ≤ limits.copies → ¬ Listed jobs p.payload n false := by
       intro n low high mem
-      have ⟨j, sees, free⟩ := (table.waits p n).mp mem
+      have ⟨j, sees, free⟩ := (table.waits p.payload n).mp mem
       exact free ((others j n low high sees).resolve_left List.not_mem_nil)
     have chosen := choose_runs first run
     rw [← isLowest] at chosen
-    refine ⟨jobs, added, _, ⟨table.own, table.jobs, table.mine, table.added, table.claimed⟩, put_same .., ?_⟩
+    refine ⟨jobs, added, _, ⟨table.own, table.jobs, table.mine, table.added, table.claimed, table.shared, table.pulled⟩,
+      put_same .., ?_⟩
     simp only [Call.afterLook, Bool.false_eq_true, ite_false]
     cases lowest with
     | none => exact eq.trans (rest_error chosen)
     | some n =>
-      have free : ¬ ∃ b, ⟨p, n, b⟩ ∈ jobs := by
+      have free : ¬ ∃ b, Listed jobs p.payload n b := by
         have := List.find?_some isLowest.symm
         rwa [Bool.not_eq_true', ← Bool.not_eq_true, isActive_iff] at this
       simp only [Nat.zero_add] at *
       split
       · rename_i enough
         simp only [enough, ite_true] at chosen
-        exact ⟨eq, .inr ⟨rfl, chosen, free⟩⟩
+        exact ⟨eq, only, .inr ⟨rfl, chosen, free⟩⟩
       · rename_i enough
         simp only [enough, ite_false] at chosen
         exact eq.trans (rest_error chosen)
@@ -1864,40 +2122,49 @@ private theorem Goes.step {limits : Limits} {w w' : World P} {t : Tx} {jobs : Li
   | cleans => cases mine
 
 /-- A call adds exactly the jobs that `alone` says, or fails as it says, if nobody else does anything
-until it is done: `jobs` are the active jobs, and no open transaction has added one. -/
-theorem a_call_alone {limits : Limits} {w₀ w w' : World P} {t : Tx} {asked : List P} {call : Call P}
+until it is done: `jobs` are the active jobs, and no open transaction has added one or given one another
+turn. If the call asks with `due_now`, no other call has one of them `FOR SHARE` either.
+
+This is about which jobs there are, and not about their turns: `alone` pulls the one that is due first, and a
+look here may come to them in any order. -/
+theorem a_call_alone {limits : Limits} {w₀ w w' : World P} {t : Tx} {asked : List (Ask P)} {call : Call P}
     {jobs : List (Job P)} {before events : List Event} (idle : w₀.IsIdle)
     (first : Run limits {} w₀ before w) (start : w.calls t = some (Call.start [] asked))
-    (noneAdded : ∀ j, w.added j = none) (own : ∀ j, w.claim j ≠ some t)
-    (table : ∀ p n runs, ⟨p, n, runs⟩ ∈ jobs ↔
+    (noneAdded : ∀ j, w.added j = none) (own : ∀ j, w.claim j ≠ some t) (nonePulled : ∀ j, w.pulled j = none)
+    (shared : ∀ ask ∈ asked, ask.dueNow = true → ∀ j, ∀ u ∈ w.share j, u = t)
+    (table : ∀ p n runs, (∃ turn, ⟨p, n, runs, turn⟩ ∈ jobs) ↔
       ∃ j, w.rows j = some ⟨p, n, true⟩ ∧ (runs = true ↔ w.claim j ≠ none))
     (run : Run limits {} w events w')
     (nobodyElse : ∀ e ∈ events, e.tx = some t ∧ e ≠ .asks t ∧ e ≠ .commits t ∧ e ≠ .rollsBack t)
     (called : w'.calls t = some call) :
-    (call.here = .returned → ∃ added, alone limits jobs asked = .ok added ∧
+    (call.here = .returned → ∃ added after, alone limits jobs asked = .ok (added, after) ∧
       ∀ p n, (p, n) ∈ added ↔ ∃ j, w'.added j = some (t, p, n)) ∧
     ∀ why, call.here = .raised why → alone limits jobs asked = .error why := by
-  have begins : Goes limits w t jobs [] (alone limits jobs asked) (Call.start [] asked) := by
-    apply Goes.next
+  have begins : Goes limits w t (asked.any (·.dueNow)) jobs [] (alone limits jobs asked) (Call.start [] asked) := by
+    refine Goes.next ?_ fun q mem is => List.any_eq_true.mpr ⟨q, mem, is⟩
     simp only [rest, List.nil_append]
     cases alone limits jobs asked <;> rfl
-  have table₀ : Table w t jobs [] := by
-    refine ⟨own, by simpa [noneAdded] using table, by simp [noneAdded], by simp [noneAdded],
-      fun j none => ?_⟩
+  have table₀ : Table w t (asked.any (·.dueNow)) jobs [] := by
+    refine ⟨own, by simpa [noneAdded, Listed] using table, by simp [noneAdded], by simp [noneAdded],
+      fun j none => ?_, fun is => ?_, by simp [World.puller, nonePulled]⟩
+    rotate_left
+    · have ⟨ask, mem, dueNow⟩ := List.any_eq_true.mp is
+      exact shared ask mem dueNow
     cases claim : w.claim j with
     | none => rfl
     | some u =>
       have ⟨p, n, row⟩ := (idle.sound.run first).claimed j u claim
       simp [none] at row
   generalize alone limits jobs asked = whole at *
-  suffices ∃ jobs' added' call', Table w' t jobs' added' ∧ w'.calls t = some call' ∧
-      Goes limits w' t jobs' added' whole call' by
+  generalize asked.any (·.dueNow) = due at *
+  suffices ∃ jobs' added' call', Table w' t due jobs' added' ∧ w'.calls t = some call' ∧
+      Goes limits w' t due jobs' added' whole call' by
     obtain ⟨jobs', added', call', table', called', goes⟩ := this
     obtain rfl : call = call' := by simpa [called] using called'
-    refine ⟨fun here => ⟨added', ?_, table'.added⟩, fun why here => ?_⟩
+    refine ⟨fun here => ⟨added', jobs', ?_, table'.added⟩, fun why here => ?_⟩
     · simpa [Goes, here] using goes
     · simpa [Goes, here] using goes
-  clear noneAdded own table called first
+  clear noneAdded own nonePulled shared table called first
   generalize Call.start [] asked = call₀ at *
   generalize ([] : List (P × Nat)) = added₀ at *
   induction run generalizing jobs added₀ call₀ with
@@ -1937,8 +2204,8 @@ private theorem HasLooked.later {limits : Limits} {w₀ : World P} {events : Lis
 private def Looked (limits : Limits) (w₀ : World P) (events : List Event) (t : Tx) (call : Call P) :
     Prop :=
   match call.here with
-  | .inserts p n _ => 1 < n → HasLooked limits w₀ events t p [] (some n)
-  | .visits p _ left lowest => HasLooked limits w₀ events t p left lowest
+  | .inserts p n _ => 1 < n → HasLooked limits w₀ events t p.payload [] (some n)
+  | .visits p _ left lowest => HasLooked limits w₀ events t p.payload left lowest
   | _ => True
 
 private theorem Looked.later {limits : Limits} {w₀ : World P} {events : List Event} {t : Tx}
@@ -1983,7 +2250,7 @@ private theorem looked_step {limits : Limits} {w₀ w w' : World P} {events : Li
   | asks => exact only (Looked.next ..)
   | adds => exact only (by simpa [Call.afterInsert] using Looked.next ..)
   | isRefused => exact only (by simp [Call.afterInsert, Looked])
-  | locks => exact only (by simpa [Call.afterLook] using Looked.next ..)
+  | locks | pulls => exact only (by simpa [Call.afterLook] using Looked.next ..)
   | looks called here snapshot isLowest =>
     refine only ⟨events, w, [], rfl, run, fun n eq m low less => ?_, fun i m low high sees =>
       .inl ((snapshot i).mpr ⟨m, low, high, sees⟩)⟩
@@ -2013,8 +2280,8 @@ private theorem looked_step {limits : Limits} {w₀ w w' : World P} {events : Li
       · trivial
 
 /-- A call adds a second job for a payload only after a look that saw all lower numbers active, and
-passed over every job that it saw. It passes over a job only while another transaction runs it, or
-when it has ended. -/
+passed over every job that it saw. It passes over a job only while another transaction runs it or has given it
+another turn, or when it has ended. With `due_now`, also while another call has it `FOR SHARE`. -/
 theorem a_copy_is_added_beside_jobs_that_run {limits : Limits} {w₀ w₁ w₂ : World P}
     {before : List Event} {t : Tx} {j : RowId} {p : P} {n : Nat} (idle : w₀.IsIdle)
     (first : Run limits {} w₀ before w₁) (add : Step limits {} w₁ (.adds t j) w₂)
@@ -2038,9 +2305,9 @@ theorem a_copy_is_added_beside_jobs_that_run {limits : Limits} {w₀ w₁ w₂ :
 
 /-! ## What is not true -/
 
-private theorem World.ext {w v : World P} (rows : w.rows = v.rows) (added : w.added = v.added)
-    (claim : w.claim = v.claim) (marked : w.marked = v.marked) (share : w.share = v.share)
-    (read : w.read = v.read) (calls : w.calls = v.calls) (committed : w.committed = v.committed) :
+private theorem World.ext {w v : World P} (rows : w.rows = v.rows) (turn : w.turn = v.turn)
+    (added : w.added = v.added) (claim : w.claim = v.claim) (marked : w.marked = v.marked)
+    (share : w.share = v.share) (pulled : w.pulled = v.pulled) (read : w.read = v.read) (calls : w.calls = v.calls) (committed : w.committed = v.committed) :
     w = v := by
   cases w; cases v; simp_all
 
@@ -2076,60 +2343,65 @@ private theorem Along.to {limits : Limits} {ok : World P → Prop} {w w' v w'' :
 local macro "counting" : tactic => `(tactic| (try dsimp only [RowId, Tx] at *) <;> omega)
 
 /-- Only this call is open, and nobody runs a job. -/
-private def calling (rows : RowId → Option (Row P)) (done : List Tx) (t : Tx) (call : Option (Call P)) :
-    World P :=
-  { World.empty with rows, committed := done, calls := put (fun _ => none) t call }
+private def calling (rows : RowId → Option (Row P)) (turn : RowId → Turn) (done : List Tx) (t : Tx)
+    (call : Option (Call P)) : World P :=
+  { World.empty with rows, turn, committed := done, calls := put (fun _ => none) t call }
 
-private theorem calling_calls {rows : RowId → Option (Row P)} {done : List Tx} {t : Tx}
-    {call : Option (Call P)} : (calling rows done t call).calls t = call := by
+private theorem calling_calls {rows : RowId → Option (Row P)} {turn : RowId → Turn} {done : List Tx} {t : Tx}
+    {call : Option (Call P)} : (calling rows turn done t call).calls t = call := by
   simp [calling, put]
 
 /-- One step of the only call. -/
-private theorem calling_put {rows : RowId → Option (Row P)} {done : List Tx} {t : Tx}
+private theorem calling_put {rows : RowId → Option (Row P)} {turn : RowId → Turn} {done : List Tx} {t : Tx}
     {call call' : Option (Call P)} :
-    { calling rows done t call with calls := put (calling rows done t call).calls t call' } =
-      calling rows done t call' := by
+    { calling rows turn done t call with calls := put (calling rows turn done t call).calls t call' } =
+      calling rows turn done t call' := by
   apply World.ext <;> try rfl
   funext u
   by_cases same : u = t <;> simp [calling, put, same]
 
-private theorem calling_oneRuns {rows : RowId → Option (Row P)} {done : List Tx} {t : Tx}
-    {call : Option (Call P)} : OneRuns (calling rows done t call) :=
+private theorem calling_oneRuns {rows : RowId → Option (Row P)} {turn : RowId → Turn} {done : List Tx} {t : Tx}
+    {call : Option (Call P)} : OneRuns (calling rows turn done t call) :=
   fun _ _ is => absurd rfl is
 
 /-- Rows 0, 1, 2 and so on have the numbers 1, 2, 3 and so on, up to `count`. -/
 private def copies (p : P) (count : Nat) : RowId → Option (Row P) :=
   fun j => if j < count then some ⟨p, j + 1, true⟩ else none
 
+private def turns (turn : Turn) (count : Nat) : RowId → Turn :=
+  fun j => if j < count then turn else ⟨true, 0, 0, 0⟩
+
 /-- The worker claims each job when the look comes to it, and gives it back when the look has passed. -/
-private theorem passes_all {limits : Limits} (p : P) (count : Nat) (done : List Tx) (t : Tx)
-    (asked todo : List P) (lowest : Option Nat) (fresh : t ∉ done) (worker : 0 ∉ done) (ne : t ≠ 0)
+private theorem passes_all {limits : Limits} (p : Ask P) (count : Nat) (done : List Tx) (t : Tx)
+    (asked todo : List (Ask P)) (lowest : Option Nat) (fresh : t ∉ done) (worker : 0 ∉ done) (ne : t ≠ 0)
     (left : List RowId) (all : ∀ j ∈ left, j < count) :
     ∃ events, Along limits OneRuns
-      (calling (copies p count) done t (some ⟨asked, todo, .visits p 0 left lowest⟩)) events
-      (calling (copies p count) done t (some ⟨asked, todo, .visits p 0 [] lowest⟩)) := by
+      (calling (copies p.payload count) (turns p.turn count) done t (some ⟨asked, todo, .visits p 0 left lowest⟩)) events
+      (calling (copies p.payload count) (turns p.turn count) done t (some ⟨asked, todo, .visits p 0 [] lowest⟩)) := by
   induction left with
   | nil => exact ⟨[], .nil⟩
   | cons j left ih =>
     have ⟨events, rest⟩ := ih fun i mem => all i (List.mem_cons_of_mem _ mem)
-    have row : copies p count j = some ⟨p, j + 1, true⟩ := by simp [copies, all j (List.mem_cons_self ..)]
+    have row : copies p.payload count j = some ⟨p.payload, j + 1, true⟩ := by simp [copies, all j (List.mem_cons_self ..)]
     refine ⟨.claims 0 j :: .passes t j :: .rollsBack 0 :: events, ?_⟩
     refine .cons ⟨by simpa [Event.tx, calling] using worker,
-      .claims ⟨p, j + 1, row⟩ rfl (by simp [calling, World.empty]) ?_⟩ ?_ ?_
+      .claims ⟨p.payload, j + 1, row⟩ rfl (by simp [calling, World.empty]) rfl ?_⟩ ?_ ?_
     · simp [calling, put, Ne.symm ne]
     · intro i k; by_cases i = j <;> by_cases k = j <;> simp_all [calling, World.empty, put]
     refine .cons ⟨by simpa [Event.tx, calling] using fresh,
       .passes (call := ⟨asked, todo, .visits p 0 (j :: left) lowest⟩) (by simp [calling, put]) rfl
-        (List.mem_cons_self ..) (.inl ⟨0, Ne.symm ne, by simp [put]⟩)⟩ ?_ ?_
+        (List.mem_cons_self ..) (.inl ⟨0, Ne.symm ne, .inl (by simp [put])⟩)⟩ ?_ ?_
     · intro i k; by_cases i = j <;> by_cases k = j <;> simp_all [calling, World.empty, put]
     refine rest.to ⟨by simpa [Event.tx, calling] using worker, .rollsBack⟩ ?_ calling_oneRuns
     apply World.ext
     · rfl
     · rfl
+    · rfl
     · funext x
       by_cases same : x = j <;> simp [World.without, calling, World.empty, put, same]
     · funext x
       by_cases same : x = j <;> simp [World.without, calling, World.empty, put, same]
+    · rfl
     · rfl
     · funext u x
       by_cases same : u = 0 <;> simp [World.without, calling, World.empty, put, same]
@@ -2138,30 +2410,31 @@ private theorem passes_all {limits : Limits} (p : P) (count : Nat) (done : List 
     · rfl
 
 /-- From the call up to the end of its look, which found no job that waits. -/
-private theorem finds_none {limits : Limits} (p : P) (count : Nat) (some_ : 0 < count)
+private theorem finds_none {limits : Limits} (p : Ask P) (count : Nat) (some_ : 0 < count)
     (allowed : count ≤ limits.copies) (done : List Tx) (t : Tx) (fresh : t ∉ done) (worker : 0 ∉ done)
     (ne : t ≠ 0) :
-    ∃ events, Along limits OneRuns { World.empty with rows := copies p count, committed := done } events
-      (calling (copies p count) done t (some (Call.afterLook limits
+    ∃ events, Along limits OneRuns { World.empty with
+        rows := copies p.payload count, turn := turns p.turn count, committed := done } events
+      (calling (copies p.payload count) (turns p.turn count) done t (some (Call.afterLook limits
         ⟨[p], [], .visits p 0 [] (if count < limits.copies then some (count + 1) else none)⟩ p 0 false
         (if count < limits.copies then some (count + 1) else none)))) := by
-  have sees : ∀ call i n, (calling (copies p count) done t call).sees t i p n ↔ i < count ∧ n = i + 1 := by
+  have sees : ∀ call i n, (calling (copies p.payload count) (turns p.turn count) done t call).sees t i p.payload n ↔ i < count ∧ n = i + 1 := by
     intro call i n
     by_cases less : i < count <;> simp [World.sees, calling, World.empty, copies, less, eq_comm]
   have ⟨events, all⟩ := passes_all (limits := limits) p count done t [p] []
     (if count < limits.copies then some (count + 1) else none) fresh worker ne (List.range count)
     fun j mem => List.mem_range.mp mem
   refine ⟨.asks t :: .isRefused t :: .looks t :: (events ++ [.seesNone t]), ?_⟩
-  have last : Along limits OneRuns (calling (copies p count) done t (some ⟨[p], [],
+  have last : Along limits OneRuns (calling (copies p.payload count) (turns p.turn count) done t (some ⟨[p], [],
       .visits p 0 [] (if count < limits.copies then some (count + 1) else none)⟩)) [.seesNone t] _ :=
     Along.nil.to ⟨by simpa [Event.tx, calling] using fresh, .seesNone calling_calls rfl⟩
       calling_put calling_oneRuns
-  refine Along.to (v := calling (copies p count) done t (some ⟨[p], [], .inserts p 1 0⟩)) ?_
+  refine Along.to (v := calling (copies p.payload count) (turns p.turn count) done t (some ⟨[p], [], .inserts p 1 0⟩)) ?_
     ⟨by simpa [Event.tx] using fresh, .asks (asks := [p]) (by idle) (by simp [World.empty])⟩ rfl
     calling_oneRuns
-  refine Along.to (v := calling (copies p count) done t (some ⟨[p], [], .looks p 0⟩)) ?_
+  refine Along.to (v := calling (copies p.payload count) (turns p.turn count) done t (some ⟨[p], [], .looks p 0⟩)) ?_
     ⟨by simpa [Event.tx, calling] using fresh, .isRefused calling_calls rfl
-      ⟨0, (sees ..).mpr ⟨some_, rfl⟩, fun _ => rfl⟩⟩
+      ⟨0, (sees ..).mpr ⟨some_, rfl⟩, fun _ => ⟨rfl, rfl⟩⟩⟩
     calling_put calling_oneRuns
   refine (all.append last).to ⟨by simpa [Event.tx, calling] using fresh, .looks calling_calls rfl
       (fun i => ?_) ?_⟩ calling_put calling_oneRuns
@@ -2176,22 +2449,25 @@ private theorem finds_none {limits : Limits} (p : P) (count : Nat) (some_ : 0 < 
       exact fun m low high => ⟨m - 1, by counting, by counting⟩
 
 /-- As many as we like, up to the limit, with no two of them running at the same time. -/
-private theorem all_copies {limits : Limits} (rounds : 1 < limits.rounds) (p : P) (count : Nat)
+private theorem all_copies {limits : Limits} (rounds : 1 < limits.rounds) (p : Ask P) (count : Nat)
     (allowed : count ≤ limits.copies) :
     ∃ events done, (∀ t ∈ done, 1 ≤ t ∧ t ≤ count) ∧ Along limits OneRuns World.empty events
-      { World.empty with rows := copies p count, committed := done } := by
+      { World.empty with
+        rows := copies p.payload count, turn := turns p.turn count, committed := done } := by
   induction count with
   | zero => exact ⟨[], [], by simp, by
-      have : copies p 0 = fun _ => none := by funext j; simp [copies]
-      rw [this]; exact .nil⟩
+      have : copies p.payload 0 = fun _ => none := by funext j; simp [copies]
+      have : turns p.turn 0 = fun _ => ⟨true, 0, 0, 0⟩ := by funext j; simp [turns]
+      simp only [*]; exact .nil⟩
   | succ count ih =>
     have ⟨events, done, bound, run⟩ := ih (by counting)
     have fresh : count + 1 ∉ done := fun mem => by have := bound _ mem; counting
     have worker : 0 ∉ done := fun mem => by have := bound _ mem; counting
     have next : ∀ call : Call P, call.here = .inserts p (count + 1) (if count = 0 then 0 else 1) →
         call.todo = [] → ∃ last, Along limits OneRuns
-          (calling (copies p count) done (count + 1) (some call)) last
-          { World.empty with rows := copies p (count + 1), committed := (count + 1) :: done } := by
+          (calling (copies p.payload count) (turns p.turn count) done (count + 1) (some call)) last
+          { World.empty with
+            rows := copies p.payload (count + 1), turn := turns p.turn (count + 1), committed := (count + 1) :: done } := by
       intro call here nil
       refine ⟨[.adds (count + 1) count, .commits (count + 1)], ?_⟩
       refine .cons ⟨by simpa [Event.tx, calling] using fresh,
@@ -2213,6 +2489,10 @@ private theorem all_copies {limits : Limits} (rounds : 1 < limits.rounds) (p : P
           · simp [World.commit, World.without, calling, World.empty, put, copies, same]
           · have : x < count + 1 ↔ x < count := by counting
             simp [World.commit, World.without, calling, World.empty, put, copies, same, this]
+        · funext x
+          have : x ≠ count → (x < count + 1 ↔ x < count) := fun _ => by counting
+          by_cases same : x = count <;>
+            simp [World.commit, World.puller, calling, World.empty, put, turns, same, this]
         · funext x
           by_cases same : x = count <;>
             simp [World.commit, World.without, calling, World.empty, put, same]
@@ -2241,20 +2521,20 @@ private theorem all_copies {limits : Limits} (rounds : 1 < limits.rounds) (p : P
 
 /-- Neither the number of a copy nor the limit says anything about how many jobs run. A call can
 raise the error at the limit though no two jobs have ever run at the same time: it is enough that a
-worker claims each job just when the look comes to it, and gives it back. -/
+worker claims each job just when the look comes to it, and gives it back. With `due_now` it is the same. -/
 theorem known_limit_one_worker_is_enough_to_reach_the_limit (limits : Limits)
-    (some_ : 0 < limits.copies) (rounds : 1 < limits.rounds) (p : P) :
+    (some_ : 0 < limits.copies) (rounds : 1 < limits.rounds) (p : Ask P) :
     ∃ (events : List Event) (w : World P) (t : Tx) (call : Call P),
       Along limits OneRuns World.empty events w ∧ w.calls t = some call ∧
       call.here = .raised .copies ∧ ∀ n, 1 ≤ n → n ≤ limits.copies →
-        ∃ j, w.waits j p ∧ w.rows j = some ⟨p, n, true⟩ := by
+        ∃ j, w.waits j p.payload ∧ w.rows j = some ⟨p.payload, n, true⟩ := by
   have ⟨events, done, bound, run⟩ := all_copies rounds p limits.copies (Nat.le_refl _)
   have ⟨last, looks⟩ := finds_none (limits := limits) p limits.copies some_ (Nat.le_refl _) done
     (limits.copies + 1) (fun mem => by have := bound _ mem; counting)
     (fun mem => by have := bound _ mem; counting) (by counting)
   refine ⟨_, _, limits.copies + 1, _, run.append looks, calling_calls, ?_, fun n low high => ?_⟩
   · simp [Call.afterLook]
-  · have row : copies p limits.copies (n - 1) = some ⟨p, n, true⟩ := by
+  · have row : copies p.payload limits.copies (n - 1) = some ⟨p.payload, n, true⟩ := by
       have less : n - 1 < limits.copies := by counting
       have eq : n - 1 + 1 = n := by counting
       simp only [copies, less, ite_true, eq]
@@ -2263,42 +2543,44 @@ theorem known_limit_one_worker_is_enough_to_reach_the_limit (limits : Limits)
 /-- Number 1 is added without a look, also if a copy waits. So more than one job for a payload can
 wait, and all of them read the same torrents. -/
 theorem known_limit_number_one_is_added_beside_a_copy_that_waits (limits : Limits)
-    (two : 1 < limits.copies) (rounds : 1 < limits.rounds) (p : P) :
+    (two : 1 < limits.copies) (rounds : 1 < limits.rounds) (p : Ask P) :
     ∃ (events : List Event) (w : World P) (i j : RowId),
-      Along limits OneRuns World.empty events w ∧ i ≠ j ∧ w.waits i p ∧ w.waits j p := by
+      Along limits OneRuns World.empty events w ∧ i ≠ j ∧ w.waits i p.payload ∧ w.waits j p.payload := by
   have ⟨events, done, bound, run⟩ := all_copies (limits := limits) rounds p 2 two
   have worker : 3 ∉ done := fun mem => by have := bound _ mem; counting
   have fresh : 4 ∉ done := fun mem => by have := bound _ mem; counting
   -- The worker ends the job with number 1. Number 2 waits.
-  let left : RowId → Option (Row P) := put (copies p 2) 0 (some ⟨p, 1, false⟩)
-  have ends : Along limits OneRuns { World.empty with rows := copies p 2, committed := done }
-      [.claims 3 0, .marks 3 0 .failed, .commits 3] (calling left (3 :: done) 4 none) := by
+  let left : RowId → Option (Row P) := put (copies p.payload 2) 0 (some ⟨p.payload, 1, false⟩)
+  have ends : Along limits OneRuns { World.empty with
+        rows := copies p.payload 2, turn := turns p.turn 2, committed := done }
+      [.claims 3 0, .marks 3 0 .failed, .commits 3] (calling left (turns p.turn 2) (3 :: done) 4 none) := by
     have one : ∀ marked, OneRuns { World.empty with
-        rows := copies p 2, committed := done, claim := put (fun _ => none) 0 (some 3), marked } := by
+        rows := copies p.payload 2, turn := turns p.turn 2, committed := done, claim := put (fun _ => none) 0 (some 3), marked } := by
       intro marked i k
       by_cases h : i = 0 <;> by_cases h' : k = 0 <;> simp [put, h, h']
     refine .to (v := { World.empty with
-        rows := copies p 2, committed := done, claim := put (fun _ => none) 0 (some 3) })
+        rows := copies p.payload 2, turn := turns p.turn 2, committed := done, claim := put (fun _ => none) 0 (some 3) })
       (.to (v := { World.empty with
-          rows := copies p 2, committed := done, claim := put (fun _ => none) 0 (some 3)
+          rows := copies p.payload 2, turn := turns p.turn 2, committed := done, claim := put (fun _ => none) 0 (some 3)
           marked := put (fun _ => none) 0 (some .failed) })
         (.to .nil ⟨by simpa [Event.tx] using worker, .commits (by simp [World.empty])⟩ ?_ calling_oneRuns)
         ⟨by simpa [Event.tx] using worker, .marks rfl rfl (by simp)⟩ rfl (one _))
-      ⟨by simpa [Event.tx] using worker, .claims ⟨p, 1, rfl⟩ rfl (by simp [World.empty]) rfl⟩ ?_ (one _)
+      ⟨by simpa [Event.tx] using worker, .claims ⟨p.payload, 1, rfl⟩ rfl (by simp [World.empty]) rfl rfl⟩ ?_ (one _)
     · apply World.ext <;> try rfl
       all_goals
         funext x
-        by_cases same : x = 0 <;> simp [World.commit, World.without, World.isEnded, World.empty,
-          calling, put, left, copies, same]
+        by_cases same : x = 0 <;> simp [World.commit, World.without, World.isEnded, World.newest,
+          World.puller, World.empty, calling, put, left, copies, same]
     · apply World.ext <;> try rfl
       funext u x
       by_cases same : u = 3 <;> simp [World.empty, put, same]
   -- So a call adds number 1 again.
-  let all : RowId → Option (Row P) := put left 2 (some ⟨p, 1, true⟩)
-  have adds : Along limits OneRuns (calling left (3 :: done) 4 none) [.asks 4, .adds 4 2, .commits 4]
-      (calling all (4 :: 3 :: done) 4 none) := by
+  let all : RowId → Option (Row P) := put left 2 (some ⟨p.payload, 1, true⟩)
+  let turned : RowId → Turn := put (turns p.turn 2) 2 p.turn
+  have adds : Along limits OneRuns (calling left (turns p.turn 2) (3 :: done) 4 none) [.asks 4, .adds 4 2, .commits 4]
+      (calling all turned (4 :: 3 :: done) 4 none) := by
     have new : ∀ t, some 4 = some t → t ∉ 3 :: done := by simpa using fresh
-    refine .to (v := calling left (3 :: done) 4 (some ⟨[p], [], .inserts p 1 0⟩))
+    refine .to (v := calling left (turns p.turn 2) (3 :: done) 4 (some ⟨[p], [], .inserts p 1 0⟩))
       (.cons ⟨new, .adds calling_calls rfl ⟨by simp [calling, left, put, copies], rfl⟩ ?_
           (by simp [calling, World.empty])⟩ (fun _ _ is => absurd rfl is)
         (.to .nil ⟨new, .commits ?_⟩ ?_ calling_oneRuns))
