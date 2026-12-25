@@ -32,6 +32,7 @@ Go's behaviour is no specification of a guarantee. Only the parsers and the clas
 | DHT crawler | [A stop from outside is a good end for the crawler's maintenance, in whatever order its tasks hear it. A task that had ended by itself, failed or panicked is reported](#maintenance-end) | L1, L2, L3 | L3 | P2 |
 | DHT crawler | [A program hears every signal, closes what it opened in order, ends within its limit whatever its work or a client does, and says that all went well only if that is true. A stop leaves each request the time that it may take](#program-end) | L1, L2, L3 | L4 | P1 |
 | DHT crawler | [A batch of torrents is saved together with jobs that will read it, or not at all](#crawler-save) | L1, L2, L3 | L3 | P0 |
+| DHT crawler | [Metadata from a peer is put together completely and in order, or not at all, and it is compared with the hash that this peer was asked for](#metadata-exchange) | L4 | L5 | P1 |
 | DHT crawler | [Metadata is taken only if it has the hash that was asked for](#crawler-metadata) | none | L5 | P1 |
 | DHT crawler | [The ID of a node is never taken for the hash of a torrent, nor the other way round](#identities) | none | L4 | P2 |
 | Queue | [Each job settles once, whoever fails, disconnects or dies, with Go beside it, through the handoff and back](#queue-one-owner) | L1, L2, L3 | L4 | P1 |
@@ -298,6 +299,24 @@ A batch of torrents is saved together with jobs that will read it, or not at all
 - **Way to L3:** Spock drives the real writer beside jobs that wait and run. Ephyra compares it with Go.
 - **Done when:** `INSERT INTO queue_jobs` is left in one file of the workspace, and the old writer is refused by the driver.
 - **Depends on:** queue-covers-change, [#39](https://github.com/dashed/bitmagnet/issues/39)
+
+### metadata-exchange
+
+Metadata from a peer is put together completely and in order, or not at all, and it is compared with the hash that this peer was asked for.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-metadata-exchange/src/lib.rs`
+- **Programs:** `bitmagnet-dht-crawler-app`
+- **Choke points:** `\bAsked::new\(` only in `bitmagnet-dht-crawler/src/peer_wire_meta_info_requester.rs`; `\bAssembly \{` only in `bitmagnet-metadata-exchange/src/lib.rs`
+- **Ways around it:** none known
+- **Now:** L4. All decisions between the first bytes to a peer and the comparison are in one crate without I/O. Before that they were in the code that reads the socket. Recorded answers of Go run through it.
+- **Evidence:** none that gives a level
+- **Controls:** none yet
+- **Bounds:** Sockets, time limits, bencode and the length of a message are outside of the crate.
+- **Missing:** The theorems about the translated code, and a model that drives the requester with a peer that lies. How many peers are asked for one hash is still decided in `request_meta_info.rs`.
+- **Architecture:** The crate is new.
+- **Way to L5:** Aeneas translates the real code into Lean.
+- **Done when:** Every size, every message and every order: no panic, no byte outside of its piece, never more bytes than the metadata has, the right pieces in any order give exactly the metadata, and each planted bug breaks a proof.
+- **Depends on:** [#228](https://github.com/dashed/bitmagnet/issues/228)
 
 ### crawler-metadata
 

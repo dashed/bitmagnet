@@ -406,6 +406,27 @@ needs = ["queue-covers-change", "[#39](https://github.com/dashed/bitmagnet/issue
 '\bSaved\(\(\)\)' = ["bitmagnet-dht-crawler/src/batch_write.rs"]
 
 [[guarantee]]
+id = "metadata-exchange"
+part = "DHT crawler"
+promise = "Metadata from a peer is put together completely and in order, or not at all, and it is compared with the hash that this peer was asked for"
+owner = ["bitmagnet-rs/crates/bitmagnet-metadata-exchange/src/lib.rs"]
+programs = ["bitmagnet-dht-crawler-app"]
+levels = [4]
+state = "All decisions between the first bytes to a peer and the comparison are in one crate without I/O. Before that they were in the code that reads the socket. Recorded answers of Go run through it."
+by_construction = "Each step takes the one before it: the greeting, the offer, the assembly, the complete pieces, the metadata. So nothing goes on after a refusal, only a complete assembly can be joined, and the hash goes with it from the first step to the last. Nobody outside the crate can make one of these but the first."
+bounds = "Sockets, time limits, bencode and the length of a message are outside of the crate."
+missing = "The theorems about the translated code, and a model that drives the requester with a peer that lies. How many peers are asked for one hash is still decided in `request_meta_info.rs`."
+change = "The crate is new."
+technique = "Aeneas translates the real code into Lean."
+accept = "Every size, every message and every order: no panic, no byte outside of its piece, never more bytes than the metadata has, the right pieces in any order give exactly the metadata, and each planted bug breaks a proof."
+priority = "P1"
+target = 5
+needs = ["[#228](https://github.com/dashed/bitmagnet/issues/228)"]
+[guarantee.only_in]
+'\bAsked::new\(' = ["bitmagnet-dht-crawler/src/peer_wire_meta_info_requester.rs"]
+'\bAssembly \{' = ["bitmagnet-metadata-exchange/src/lib.rs"]
+
+[[guarantee]]
 id = "crawler-metadata"
 part = "DHT crawler"
 promise = "Metadata is taken only if it has the hash that was asked for"
