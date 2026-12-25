@@ -24,6 +24,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `batch_queue.spock` | Does a `process_torrent_batch` job queue every torrent it selected, so that a job reads it after the request? | Yes, unless its insert fails three times in a row. See [below](#a-batch-that-meets-an-active-job) |
 | `job_due_now.spock` | If a user asks for a job, is one due after the commit, also if the crawler or a worker holds the one that waits for its next try? | Yes, with 2 users beside the crawler. In two statements, no. See [below](#a-job-that-is-due-now) |
 | `ensure_job.spock` | If a transaction changes a torrent and asks for a job, does a job read the change, also if one for the same torrents waits, runs or ends just then? | Yes, with 2 torrents, 2 transactions at a time and 3 in all. See [below](#a-job-for-a-change) |
+| `metadata_admission.spock` | A peer has sent metadata with the right hash. Is the torrent saved, left for another time, or is its hash blocked for good? | It is saved exactly if it keeps the rules, and blocked only if we don't want it. The crawler doesn't use this decision yet. See [below](#which-metadata-is-saved) |
 | `crawler_save.spock` | Are the torrents that the crawler takes saved with a job that reads them, or counted as lost, whatever happens to the save? | Yes, with 2 crawlers and 2 torrents. See [below](#what-the-crawler-saves) |
 | `torrent_two_names.spock` | A torrent of versions 1 and 2 at once has two info hashes. Is it asked for again once we have it, and does it come back under one of them after somebody has deleted it under the other? | No, neither, since the crawler looks for both hashes. See [below](#a-torrent-with-two-info-hashes) |
 | `lost_replies.spock` | If a commit of a job fails, or its reply is lost, does each torrent end up written, deleted or named by a job? | Yes, with 3 torrents and up to 3 faults. See [below](#a-commit-whose-reply-is-lost) |
@@ -1774,6 +1775,34 @@ the histories are for the code around it, which reads the socket.
 spock test docs/dev/rust-rewrite/spec/metadata_exchange.spock     # needs no database
 ```
 
+## Which metadata is saved
+
+The hash says that metadata is the real one. It doesn't say that we want it, or that it can be saved. If we don't take
+it, no other peer has anything else to send, since the same bytes have the same hash. But it matters why:
+
+| Why                                                                                                                             | What becomes of the hash               |
+| ------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------- |
+| The peer or the connection failed                                                                                               | The next peer is asked                 |
+| Our parser can't read the metadata, or it is of a version that we don't know                                                    | The lookup ends. It may be found again |
+| We can read it, and it can't be saved: it has the hash of its other version, or more bytes or files than fit into their columns | The same. It is counted apart          |
+| We don't want it: the name has fewer than 8 bytes, the files have fewer than 1,024, or a text is no UTF-8 or has a zero byte    | It is blocked for good                 |
+
+So metadata that our parser can't read is asked for once, since every other peer has the same bytes, and a mistake in
+the parser loses no torrent for good. Only what Go blocks is blocked, and only if nothing else is wrong with it.
+
+`metadata_admission.spock` has one hash, metadata with any of these defects, and lookups with up to three peers that
+have the metadata or fail. The rules are that only what keeps all rules is saved, that nothing else is blocked than
+what we don't want, that nobody is asked for the same bytes again, that a failed peer isn't the end while others are
+left, and that each lookup is counted under what became of it. As long as the hash is found again and somebody has the
+metadata, a good torrent is saved at last, also if a later version of the parser has to mend a mistake first.
+
+Each `bug_` model breaks one of them, among them one that refuses everything, one that overlooks a name that is one
+byte too short, and one where one reason more blocks a hash.
+
+The decision is in a crate of its own, `bitmagnet-metadata-rules`, and
+[proven](../../../../bitmagnet-proofs/README.md#which-metadata-is-saved) for all facts. **The crawler doesn't use it
+yet,** so this says nothing about the crawler that runs. No driver takes these steps in the real code yet either.
+
 ## The loop that takes every datagram
 
 All that the DHT hears comes through one loop, `DhtConcurrentSupervisor::run`. Until now any reply that
@@ -2261,6 +2290,27 @@ Of the messages themselves, this much is proven, with any content in strings of 
   text.
 
 Messages with other keys or in another order are not proven yet.
+
+### The start and the stop of the crawler
+
+`course.rs` in `bitmagnet-dht-crawler`, for every history of what can happen, in any order and of any length:
+
+- It is ready if and only if all seven parts have started and nothing has ended it. It goes only forward: once it ends,
+  it is never ready again, and once it has ended, it stays so.
+- The first thing that ends it, from outside or inside, begins the stop. That starts the clock, ends the search and tells
+  the maintenance to end, once. Whatever comes later changes neither the reason nor the clock.
+- The first queue is closed exactly when the maintenance has ended, and the network is told to end exactly when all parts
+  have.
+- The stages are told to drop what they have only if the time is up, or if one of them has ended too early or badly. The
+  maintenance is dropped only if the time is up.
+- Whatever still runs has been told all that it needs to end. It is over exactly when everything has ended.
+
+A proof begins with any state that keeps an invariant. Two more say that the machine begins in such a state, and that
+each step leads to one. So nothing here has a bound.
+
+What this rests on: the supervisor says what has happened, and does what it is told. That is one loop in
+`pipeline_supervisor.rs`, and the driver of `crawler_stages.spock` and the tests there are about it. Time is not in the
+proofs. That a part ends once it was told to is a promise of its own, see `crawler-stop` in `assurance.md`.
 
 ### What the end of the maintenance says
 
