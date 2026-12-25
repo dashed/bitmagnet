@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"sync"
@@ -20,9 +21,12 @@ type patience struct {
 	// atRest is for a connection that nobody has taken. The pool asks on it whether the server is still there before
 	// it gives it away.
 	atRest time.Duration
+	// inTransaction is for how long we may be silent while a transaction is open. PostgreSQL keeps it. A job of the
+	// queue has a transaction open while it works, for up to ten minutes.
+	inTransaction time.Duration
 }
 
-var defaultPatience = patience{atWork: 10 * time.Minute, atRest: 10 * time.Second}
+var defaultPatience = patience{atWork: 10 * time.Minute, atRest: 10 * time.Second, inTransaction: 15 * time.Minute}
 
 var errSilent = errors.New("PostgreSQL didn't answer within the time limit, " +
 	"so it may or may not have done what it was asked for, a commit included")
@@ -48,6 +52,10 @@ func limitSilence(config *pgxpool.Config, limits patience) {
 
 		return &limitedConn{Conn: conn, limit: limits.atWork}, nil
 	}
+	config.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
+		_, err := conn.Exec(ctx, fmt.Sprintf(endSilentTransactions, limits.inTransaction.Milliseconds()))
+		return err
+	}
 	config.BeforeAcquire = func(_ context.Context, conn *pgx.Conn) bool {
 		setLimit(conn, limits.atWork)
 		return true
@@ -58,6 +66,11 @@ func limitSilence(config *pgxpool.Config, limits patience) {
 	}
 	config.ConnConfig.Tracer = lifter{limits}
 }
+
+// endSilentTransactions is for a server that isn't told that we have given up. It would keep the transaction open, and
+// everybody else would wait for its locks. A shorter limit that the server has already stays.
+const endSilentTransactions = `SELECT set_config(name, '%[1]d', false) FROM pg_settings
+WHERE name = 'idle_in_transaction_session_timeout' AND (setting::bigint = 0 OR setting::bigint > %[1]d)`
 
 // lifter gives a statement all the time it needs if its context says so. Whoever takes the connection may have another
 // context than the statement, since database/sql hands connections on.
