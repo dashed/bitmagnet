@@ -64,8 +64,9 @@ def compiled():
     done = subprocess.run(
         ["cargo", "check", "--locked", "--workspace", "--lib", "--bins", "--example", EXAMPLE,
          "--message-format=json-render-diagnostics"],
-        cwd=ROOT, env={**os.environ, "RUSTC_WORKSPACE_WRAPPER": str(Path(__file__).resolve())},
-        stdout=subprocess.PIPE, text=True, check=False)
+        # Without a cache for each crate, because the second call of the compiler would spoil it.
+        env={**os.environ, "RUSTC_WORKSPACE_WRAPPER": str(Path(__file__).resolve()), "CARGO_INCREMENTAL": "0"},
+        cwd=ROOT, stdout=subprocess.PIPE, text=True, check=False)
     if done.returncode:
         sys.exit("cargo check failed")
     for line in done.stdout.splitlines():
@@ -193,8 +194,7 @@ def main():
         sys.exit("This check no longer recognises the calls in its own example, so it says nothing about the code.\n"
                  f"  {EXAMPLE}.rs: {', '.join(wrong)}\n"
                  f"If the example is as it was, look for no mistake there: {rust.strip()} writes a call in another way "
-                 "than the one before. See what it writes with `RUSTC_BOOTSTRAP=1 cargo rustc -p bitmagnet-db "
-                 "--example pool_calls -- --emit=mir`, and change the patterns in pool_calls.py.")
+                 "than the one before. See the example's .mir file in the target folder, and change the patterns in pool_calls.py.")
     if command == "show":
         for crate, names in sorted(found.items()):
             for name, places in sorted(names.items()):
@@ -213,11 +213,26 @@ def main():
           f"{sum(len(places) for names in found.values() for places in names.values())} calls.")
 
 
+def compile_and_write(command):
+    """Does what cargo wants, and then has the compiler write the MIR beside its result."""
+    # Cargo passes open files along, through which it says how many compilers may run.
+    code = subprocess.run(command, close_fds=False, check=False).returncode
+    if code or "--out-dir" not in command:
+        sys.exit(code)
+    crate, folder = (command[command.index(option) + 1] for option in ("--crate-name", "--out-dir"))
+    suffix = next(word.partition("=")[2] for word in command if word.startswith("extra-filename="))
+    # `--emit=mir` would generate code, and what `cargo check` keeps of other crates isn't enough for that. These two
+    # options only print, but they are for nightly.
+    again = [*(word for word in command if not word.startswith("--emit=")), "-Zunpretty=mir", "-Zmir-include-spans=on"]
+    done = subprocess.run([*again, "-o", Path(folder, f"{crate}{suffix}.mir")], capture_output=True, text=True,
+                          env={**os.environ, "RUSTC_BOOTSTRAP": "1"}, close_fds=False, check=False)
+    if done.returncode:
+        sys.exit(f"{done.stderr}\nthe compiler doesn't write the MIR of {crate}")
+
+
 if __name__ == "__main__":
     # Cargo calls this in place of the compiler: with its path, and all that it is to do.
     if len(sys.argv) > 1 and Path(sys.argv[1]).name == "rustc":
-        # What `cargo check` keeps of other crates isn't enough to generate code, and the MIR comes with that. It takes
-        # an option for nightly to leave the code out. One more says where each call stands.
-        os.environ["RUSTC_BOOTSTRAP"] = "1"
-        os.execvp(sys.argv[1], [*sys.argv[1:], "--emit=mir", "-Zno-codegen", "-Zmir-include-spans=on"])
-    main()
+        compile_and_write(sys.argv[1:])
+    else:
+        main()
