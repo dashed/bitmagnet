@@ -1086,15 +1086,11 @@ application pool configuration.
 
 - `InputClosed` means every input clone is gone and all queued input, including
   the final partial batch, was processed;
-- `Shutdown { queued_dropped, batch_dropped }` means caller shutdown won;
-- `GetPeersClosed { request, queued_dropped, batch_dropped }` returns the exact
-  get-peers request that could not commit; and
-- `ScrapeClosed { request, queued_dropped, batch_dropped }` returns the exact
-  scrape request that could not commit.
+- `Shutdown { queued_dropped, batch_dropped }` means that the time was up.
 
-Construction starts no task. `run` is the single owned worker future and does
-not detach a batcher or child. Dropping that future drops its owned receiver
-and capabilities, but produces no typed exit or terminal-accounting guarantee.
+A route that has closed is no reason to end: see
+[the loop of a stage](#the-loop-of-a-stage). Construction starts no task. If the
+future of `run` is dropped, there is no exit, but the counters are right.
 
 ## Bounded Go behavior
 
@@ -1303,8 +1299,7 @@ about. The supervisor also uses it when another stage has failed.
 
 ### The loop of a stage
 
-Get-peers, scrape, request-metainfo and both persistence stages do not receive,
-collect batches, limit, stop or count by themselves. That is `stage.rs`, whose
+No stage receives, collects batches, limits, stops or counts by itself. That is `stage.rs`, whose
 documentation has the rules. A stage says what to do with a request or a batch and
 where the results go.
 
@@ -1323,64 +1318,51 @@ stage: the rest of `stage.rs` can reach neither its entry nor its books. Its mod
   it and tells the other stages to end. Before, a panic counted nothing. Only the
   request that the task worked on is in no public counter: the exit has the panic.
 
-**Triage** takes its batches from the module too (`Intake`), so it shares when a
-batch goes to work, that the queue is taken until all senders are gone, and what
-happens to the queue and to a batch that fills up when the stage ends. It has a
-loop of its own, because it ends when a next route is closed, and gives back the
-request that it could not hand on. So it still has to see to these by itself:
+**Triage** has two routes behind it. It says for each hash which of four ways it goes:
 
-- It works on one batch at a time, and takes nothing meanwhile.
-- When it ends within a batch, it counts what is left of it, each request once.
-- It hands requests on one after the other and in order, and waits for room.
+| Route     | What becomes of the hash                                   |
+| --------- | ---------------------------------------------------------- |
+| `new`     | It goes to get-peers, for its torrent.                     |
+| `scraped` | It goes to scrape, for new counts.                         |
+| `known`   | It ends here: the database has all of it.                  |
+| `blocked` | It ends here: nobody may save it, and nobody is asked.     |
+
+A batch is sent on in order. So a hash that waits for room in one route holds up those
+behind it, also the ones for the other route.
 
 ### How a stage ends early
 
-For `DhtInfoHashTriageWorker`, shutdown is biased before first input,
-batch-delay completion, input receive,
-filter completion, lookup completion, and output-send commitment. During a
-final EOF-flushed batch, an already-ready shutdown is polled once more before
-returning `InputClosed`. A shutdown while collecting classifies the dequeued
-local batch separately from the still-queued suffix.
+When the time is up, `DhtInfoHashTriageWorker` drops the batch at work wherever it
+waits: for the filter, the lookup, or room in a route. `queued_dropped` counts what
+was in its queue. `batch_dropped` counts the hashes of the batch without a double, and
+without those that are blocked or have taken their route already.
 
-On shutdown, the worker closes its unique input receiver, drains already
-queued requests, and returns their count as `queued_dropped`. If cancellation
-occurs before deduplication, `batch_dropped` counts the raw dequeued local
-batch. After deduplication it counts only unique requests not already
-classified as duplicate, suppressed, failed, routed, or discarded. During
-routing it counts the current uncommitted request and untouched routing suffix,
-never an already committed prefix.
+If a route has closed, each hash for it is counted as `route_closed_dropped`, and
+triage goes on. A route closes early only if its stage has ended by itself. Then the
+supervisor ends all stages at once.
 
-On downstream closure, the worker similarly closes and drains the input,
-returns the exact current unsent request, and classifies that request plus the
-untouched routing suffix as `batch_dropped`. A get-peers closure never becomes
-a scrape result, and a scrape closure never becomes a get-peers result.
-
-`DhtInfoHashTriageStatsHandle::snapshot` independently reads saturating atomic
-counters. At a terminal snapshot, every dequeued input occurrence has exactly
-one terminal classification:
+`DhtInfoHashTriageStatsHandle::snapshot` reads the books of the stage in one moment, and
+triage's own counters one by one. Once the worker has ended, every hash that it took is
+in exactly one of these:
 
 ```text
 dequeued
   = input_duplicates_dropped
-  + filter_suppressed
+  + blocked
   + filter_failure_dropped
   + filter_contract_dropped
   + lookup_failure_dropped
-  + get_peers_queued
-  + scrape_queued
-  + discarded
+  + new
+  + scraped
+  + known
   + shutdown_batch_dropped
-  + route_closed_batch_dropped
+  + route_closed_dropped
 ```
 
-`shutdown_queued_dropped` and `route_closed_queued_dropped` are excluded from
-that identity because those requests were drained before dequeue. The
-diagnostic counters `batches`, `filter_calls`, `filter_failures`,
-`filter_hashes_returned`, `lookup_calls`, `lookup_failures`,
-`unknown_filtered_hashes_dropped`, and `route_closures` also do not add new
-terminal outcomes. Because a snapshot is not an atomic multi-counter
-transaction, the conservation identity is a terminal-state contract rather
-than a guarantee for every concurrently observed intermediate snapshot.
+`shutdown_queued_dropped` is not among them, because triage never took those. The others
+(`batches`, `filter_calls`, `filter_failures`, `filter_hashes_returned`, `lookup_calls`,
+`lookup_failures` and `unknown_filtered_hashes_dropped`) count something else than
+hashes that it took.
 
 ## Differential oracle and strict consumer
 
