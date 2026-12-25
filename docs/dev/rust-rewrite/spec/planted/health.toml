@@ -1,0 +1,79 @@
+# What the JSON API says about itself and the other servers.
+
+[programs.health]
+spec = "health"
+databases = { BITMAGNET_SEARCH_TEST_DATABASE_URL = "bitmagnet_health_test" }
+
+[programs.service]
+cargo = "-p bitmagnet-service --lib"
+
+[[bugs]]
+name = "up before anybody has looked"
+file = "crates/bitmagnet-service/src/health.rs"
+edits = [
+  { old = "Heard::now(HealthStatus::Unknown, None)", new = "Heard::now(HealthStatus::Up, None)" },
+]
+caught_by = [
+  { program = "health", driver = "the_real_health_check_without_an_end", ends = "diverges", at = "init" },
+]
+
+[[bugs]]
+name = "what was heard last counts for ever, as before"
+file = "crates/bitmagnet-service/src/health.rs"
+edits = [
+  { old = "if heard.at.elapsed() <= old {", new = "if heard.at.elapsed() <= old || true {" },
+]
+caught_by = [
+  { program = "health", driver = "the_real_health_check", ends = "diverges", at = "pass_time" },
+]
+
+[[bugs]]
+name = "a failed check keeps what the last one said"
+file = "crates/bitmagnet-service/src/health.rs"
+edits = [
+  { old = "Err(error) => Heard::now(HealthStatus::Down, Some(error.to_string())),", new = "Err(_) => says.borrow().clone()," },
+]
+caught_by = [
+  { program = "health", driver = "the_real_health_check_without_an_end", ends = "diverges", at = "database_answers" },
+]
+
+[[bugs]]
+name = "a check has no limit"
+file = "crates/bitmagnet-service/src/health.rs"
+edits = [
+  { old = "Reader::until(&pool, Instant::now() + limit)", new = "Reader::until(&pool, Instant::now() + limit * 1000)" },
+]
+caught_by = [
+  { program = "health", driver = "the_real_health_check_without_an_end", ends = "diverges", at = "pass_time" },
+]
+
+[[bugs]]
+name = "one server after the other, as before"
+file = "crates/bitmagnet-service/src/health.rs"
+edits = [
+  { old = "let answers = join_all(answers).await;", new = "let mut heard = Vec::new(); for answer in answers { heard.push(answer.await); } let answers = heard;" },
+]
+caught_by = [
+  { program = "health", driver = "the_real_health_check_without_an_end", ends = "diverges", at = "ask" },
+]
+
+[[bugs]]
+name = "a server that says nothing is left out"
+file = "crates/bitmagnet-service/src/health.rs"
+edits = [
+  { old = "if !silent.is_empty() {", new = "if !silent.is_empty() && false {" },
+]
+caught_by = [
+  { program = "health", driver = "the_real_health_check_without_an_end", ends = "diverges", at = "peer_answers" },
+]
+
+[[bugs]]
+name = "what is switched off is worse than what is down"
+file = "crates/bitmagnet-service/src/health.rs"
+edits = [
+  { old = "    /// It is switched off, so that is no fault.\n    Inactive,\n", new = "" },
+  { old = "    Down,\n}", new = "    Down,\n    Inactive,\n}" },
+]
+caught_by = [
+  { program = "service", test = "health::tests::what_is_switched_off_is_no_fault", message = "left: Inactive right: Up" },
+]

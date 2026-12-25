@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -57,6 +58,7 @@ func request(t *testing.T, infoHash protocol.ID, handshake string, messages ...s
 	res, err := requester{
 		timeout: 10 * time.Second,
 		dialer:  &net.Dialer{},
+		pass:    func(addr netip.AddrPort) (netip.AddrPort, error) { return addr, nil },
 	}.Request(context.Background(), infoHash, listener.Addr().(*net.TCPAddr).AddrPort())
 
 	_ = listener.Close()
