@@ -5,11 +5,17 @@ on:
     paths:
       - webui-react/**
       - graphql/schema/**
+      - bitmagnet-rs/crates/bitmagnet-api/openapi.json
+      - docs/dev/rust-rewrite/spec/campaigns.*
+      - docs/dev/rust-rewrite/spec/*webui*
       - .github/workflows/webui-react.yml
   pull_request:
     paths:
       - webui-react/**
       - graphql/schema/**
+      - bitmagnet-rs/crates/bitmagnet-api/openapi.json
+      - docs/dev/rust-rewrite/spec/campaigns.*
+      - docs/dev/rust-rewrite/spec/*webui*
       - .github/workflows/webui-react.yml
 
 permissions:
@@ -52,10 +58,10 @@ jobs:
             ${{ runner.os }}-pnpm-
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
-      - name: Generate GraphQL types
+      - name: Generate the types of both APIs
         run: pnpm codegen
-      - name: Check generated GraphQL drift
-        run: git diff --exit-code -- src/graphql/generated
+      - name: Check that the generated types are up to date
+        run: git diff --exit-code -- src/graphql/generated src/api/generated
       - name: Typecheck
         run: pnpm typecheck
       - name: Lint
@@ -64,6 +70,56 @@ jobs:
         run: pnpm test
       - name: Build
         run: pnpm build
+
+  # The client of the real app takes the steps that Spock picks from its model.
+  drive-webui:
+    name: the client (Spock drives it through its model)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+        working-directory: webui-react
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # The last step compares campaigns.txt with the base of a pull request.
+          fetch-depth: 2
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          run_install: false
+          version: ${{ env.PNPM_VERSION }}
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Get pnpm store directory
+        id: pnpm-store
+        run: echo "STORE_PATH=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+      - name: Cache pnpm store
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.pnpm-store.outputs.STORE_PATH }}
+          key: ${{ runner.os }}-pnpm-${{ hashFiles('webui-react/pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-pnpm-
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Start the record of what runs
+        id: ready
+        working-directory: .
+        run: |
+          npm install --global spock-cli@0.18.0
+          docs/dev/rust-rewrite/spec/campaigns.py start "$RUNNER_TEMP/campaigns" >> "$GITHUB_ENV"
+      - name: Drive the client
+        working-directory: .
+        run: docs/dev/rust-rewrite/spec/campaigns.py drivers
+      - name: Compare what ran with campaigns.txt
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        working-directory: .
+        run: docs/dev/rust-rewrite/spec/campaigns.py verdict
 
   budgets:
     runs-on: ubuntu-latest
