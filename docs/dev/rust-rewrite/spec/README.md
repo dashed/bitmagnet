@@ -1664,6 +1664,10 @@ other. Which indexes an address has comes from SHA-1, and is compared with Go fo
   the standard library reads between the `i` and the `e`. That library is taken on trust for this, both for its parser
   and for ASCII being UTF-8. With its real parser, numbers of up to 5 digits come out as they are written.
 - An ID is a string of 20 bytes.
+- A value that nobody asked for is skipped without leaving the input: that ends inside it and behind the place where it
+  began, or is an error. This holds for up to 12 bytes, at every place in them and at every depth. Each function has a
+  proof of its own, with stand-ins for those that it calls. A stand-in may do anything that the proof of the real one
+  allows. How many values there are is not part of this.
 
 Of the messages themselves, this much is proven, with any content in strings of fixed lengths:
 
