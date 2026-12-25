@@ -1,0 +1,288 @@
+// Whom the DHT programs send something to on their own, and whom they answer.
+//
+// Code: bitmagnet-dht, outbound.rs (Reach), and whoever asks it: DhtRuntimeClient before each query, and
+// Reach::connect before each connection.
+//
+// Others name the nodes and peers that we ask, and only those at a public address count. A node can also
+// move, which gives it another address. So the address is checked when something is sent. Whoever asks us gets a reply, wherever the query came from.
+//
+// `spock test` picks the steps, and the real code takes them (drive-dht-addresses.sh, outbound_drive.rs).
+
+// Queries and connections of our own.
+const REQUESTS: Nat;
+// Queries that others send us.
+const QUERIES: Nat;
+
+type Place =
+    | Public
+    // On this machine, which stands for all addresses that nobody on the public network has.
+    | Here
+    // The same, written as an IPv6 address.
+    | HereInLong
+    // A public address with port 0.
+    | NoPort
+    // We have no socket for these.
+    | OnlyIpv6
+
+// What is wrong in a model that must fail.
+type Bug =
+    | NoBug
+    // The address is checked when somebody names a new node, and not when we send.
+    | ChecksWhenNamed
+    // Only queries are checked.
+    | ConnectsToAnybody
+    | TakesTheLongForm
+    | TakesNoPort
+    | RefusesEverybody
+    // Who is refused stays in the table, and is asked again and again.
+    | KeepsWhoIsRefused
+    // A reply is checked like a query.
+    | ChecksReplies
+
+const BUG: Bug;
+
+type Node;
+
+struct State {
+    // Whom we know, and where.
+    nodes: Map<Node, Place>,
+    requests: 0..=REQUESTS,
+    // So many of our own queries and connections went to each place.
+    sent: Map<Place, Nat>,
+    refused: Nat,
+    // Requests to a public address.
+    public: Nat,
+    // Whom we asked last, if it was refused and nobody has named it since.
+    refused_last: Option<Node>,
+    queries: 0..=QUERIES,
+    replies: Nat,
+}
+
+fn passes(at: Place) -> Bool {
+    match at {
+        Public => BUG != RefusesEverybody,
+        HereInLong => BUG == TakesTheLongForm,
+        NoPort => BUG == TakesNoPort,
+        _ => false,
+    }
+}
+
+impl State {
+    action init() -> State {
+        State {
+            nodes: {},
+            requests: 0,
+            sent: {p -> 0 for p: Place},
+            refused: 0,
+            public: 0,
+            refused_last: None,
+            queries: 0,
+            replies: 0,
+        }
+    }
+
+    fn request(self, at: Place, is_sent: Bool) -> State {
+        Self {
+            ..self,
+            requests: self.requests + 1,
+            sent: if is_sent { self.sent.update(at, self.sent[at] + 1) } else { self.sent },
+            refused: self.refused + if is_sent { 0 } else { 1 },
+            public: self.public + if at == Public { 1 } else { 0 },
+            refused_last: None,
+        }
+    }
+
+    // Somebody says that this node is there. It may be a node that we know, at another address.
+    action name(self, node: Node, at: Place) -> State {
+        if BUG == ChecksWhenNamed && !(node in self.nodes.keys()) && !passes(at) {
+            self
+        } else {
+            Self {
+                ..self,
+                nodes: self.nodes.update(node, at),
+                refused_last:
+                    if self.refused_last == Some(node) { None } else { self.refused_last },
+            }
+        }
+    }
+
+    // Nobody answers here, so whoever was asked leaves the table.
+    action ask(self, node: Node) -> State {
+        require node in self.nodes.keys() && self.requests < REQUESTS;
+        let at = self.nodes[node];
+        let is_sent = BUG == ChecksWhenNamed || passes(at);
+        let s = self.request(at, is_sent);
+        Self {
+            ..s,
+            nodes:
+                if BUG == KeepsWhoIsRefused && !is_sent { s.nodes } else { s.nodes.remove(node) },
+            refused_last: if is_sent { None } else { Some(node) },
+        }
+    }
+
+    // A node says that this peer has a torrent.
+    action connect(self, at: Place) -> State {
+        require self.requests < REQUESTS;
+        self.request(at, BUG == ConnectsToAnybody || passes(at))
+    }
+
+    // The query comes from this machine.
+    action is_asked(self) -> State {
+        require self.queries < QUERIES;
+        Self {
+            ..self,
+            queries: self.queries + 1,
+            replies: self.replies + if BUG == ChecksReplies { 0 } else { 1 },
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any node: Node,
+            at: Place {
+                self.name(node, at)
+            },
+            any node: Node {
+                self.ask(node)
+            },
+            any at: Place {
+                self.connect(at)
+            },
+            self.is_asked(),
+        }
+    }
+
+    // The rules.
+
+    fn only_public_addresses_get_something(self) -> Bool {
+        all p: Place {
+            p != Public ==> self.sent[p] == 0
+        }
+    }
+
+    fn who_is_public_is_asked(self) -> Bool {
+        self.sent[Public] == self.public
+    }
+
+    fn each_request_is_sent_or_refused(self) -> Bool {
+        self.requests == self.refused + self.public
+    }
+
+    fn who_is_refused_leaves_the_table(self) -> Bool {
+        match self.refused_last {
+            Some(node) => !(node in self.nodes.keys()),
+            None => true,
+        }
+    }
+
+    fn who_asks_gets_a_reply(self) -> Bool {
+        self.replies == self.queries
+    }
+}
+
+model dht_addresses {
+    const REQUESTS = 3;
+    const QUERIES = 2;
+    const BUG = NoBug;
+    type Node = {n, m};
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::only_public_addresses_get_something,
+        State::who_is_public_is_asked,
+        State::each_request_is_sent_or_refused,
+        State::who_is_refused_leaves_the_table,
+        State::who_asks_gets_a_reply,
+    ];
+    deadlock = false;
+}
+
+model bug_checks_an_address_when_it_is_named {
+    ..dht_addresses;
+    const BUG = ChecksWhenNamed;
+    expect = invariant(State::only_public_addresses_get_something);
+}
+
+model bug_connects_to_anybody {
+    ..dht_addresses;
+    const BUG = ConnectsToAnybody;
+    expect = invariant(State::only_public_addresses_get_something);
+}
+
+model bug_takes_the_long_form {
+    ..dht_addresses;
+    const BUG = TakesTheLongForm;
+    expect = invariant(State::only_public_addresses_get_something);
+}
+
+model bug_takes_no_port {
+    ..dht_addresses;
+    const BUG = TakesNoPort;
+    expect = invariant(State::only_public_addresses_get_something);
+}
+
+model bug_refuses_everybody {
+    ..dht_addresses;
+    const BUG = RefusesEverybody;
+    expect = invariant(State::who_is_public_is_asked);
+}
+
+model bug_keeps_who_is_refused {
+    ..dht_addresses;
+    const BUG = KeepsWhoIsRefused;
+    expect = invariant(State::who_is_refused_leaves_the_table);
+}
+
+model bug_checks_replies {
+    ..dht_addresses;
+    const BUG = ChecksReplies;
+    expect = invariant(State::who_asks_gets_a_reply);
+}
+
+// What the real code is checked against.
+model driven {
+    ..dht_addresses;
+    const REQUESTS = 12;
+    const QUERIES = 4;
+}
+
+test real_dht_addresses {
+    model = driven;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-dht-addresses.sh";
+    args = [];
+    seeds = 60;
+    steps = 30;
+}
+
+// Broken on purpose, so these must fail.
+test bug_real_dht_addresses_asks_anybody {
+    ..real_dht_addresses;
+    args = ["asks-anybody"];
+    expect = diverges;
+}
+
+test bug_real_dht_addresses_connects_to_anybody {
+    ..real_dht_addresses;
+    args = ["connects-to-anybody"];
+    expect = diverges;
+}
+
+test bug_real_dht_addresses_keeps_who_is_refused {
+    ..real_dht_addresses;
+    args = ["keeps-who-is-refused"];
+    expect = diverges;
+}
+
+test bug_real_dht_addresses_refuses_everybody {
+    ..real_dht_addresses;
+    args = ["refuses-everybody"];
+    expect = diverges;
+}
+
+test bug_real_dht_addresses_answers_nobody {
+    ..real_dht_addresses;
+    args = ["answers-nobody"];
+    expect = diverges;
+}

@@ -371,7 +371,7 @@ class Verdict(unittest.TestCase):
             log = io.StringIO()
             with self.subTest(first=first, then=then), spock_that_says(then, 0), \
                     contextlib.redirect_stderr(log):
-                self.assertEqual(campaigns.answered(first).strip(), want)
+                self.assertEqual(campaigns.answered(first), want)
                 self.assertEqual("no answer for 1 of 154 steps" in log.getvalue(), first == slow)
 
     def test_every_proof_is_tried_with_a_flaw(self):
