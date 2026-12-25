@@ -573,7 +573,7 @@ enum Beside {
 }
 
 /// A manager whose next hashes wait: its first call has flushed.
-async fn waiting_manager(pool: &PgPool) -> PersistentBlockingManager {
+pub(super) async fn waiting_manager(pool: &PgPool) -> PersistentBlockingManager {
     let manager = PersistentBlockingManager::new(pool.clone());
     manager.filter(&[]).await.expect("the first flush");
     manager
