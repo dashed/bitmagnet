@@ -21,6 +21,8 @@ use tantivy::{Index, IndexReader, IndexWriter, TantivyDocument, Term};
 
 const HEAP: usize = 256 * 1024 * 1024;
 const TORRENTS: u8 = 4;
+/// Its bytes are the info hash of a torrent that the model doesn't have.
+const ANOTHER: u8 = 200;
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -63,6 +65,8 @@ fn main() -> Result<()> {
 struct Setup {
     page: usize,
     changes: u32,
+    /// How many more torrents have the word, and fit worse.
+    others: u32,
     sort: Vec<SortBy>,
     /// Asks Tantivy's own collector, as the code did before.
     by_place: bool,
@@ -75,6 +79,7 @@ impl Setup {
         let mut setup = Self {
             page: 1,
             changes: 0,
+            others: 0,
             sort: Vec::new(),
             by_place: false,
             by_last_update: false,
@@ -83,6 +88,7 @@ impl Setup {
             match arg.split_once('=').context("arguments are name=value")? {
                 ("page", value) => setup.page = value.parse()?,
                 ("changes", value) => setup.changes = value.parse()?,
+                ("others", value) => setup.others = value.parse()?,
                 ("ascending" | "descending", field) => setup.sort.push(SortBy {
                     field: field.to_owned(),
                     descending: arg.starts_with("descending"),
@@ -106,6 +112,20 @@ fn torrent(number: u8) -> PathDocument {
         files_count: 1,
         seeders: 0,
         published_at: if number == 0 { 2 } else { 1 },
+    }
+}
+
+/// It has the word too, in a longer text. If that counted for nothing, its time and size would put it
+/// before those of the model.
+fn another(number: u32) -> PathDocument {
+    let mut info_hash = vec![ANOTHER; 20];
+    info_hash[16..].copy_from_slice(&number.to_be_bytes());
+    PathDocument {
+        info_hash,
+        name: "Aurora.winter.season.complete".to_owned(),
+        size: 1_000,
+        published_at: 1_000,
+        ..torrent(0)
     }
 }
 
@@ -136,6 +156,9 @@ impl Pages {
             pages: Vec::new(),
             changes: 0,
         };
+        for number in 0..pages.setup.others {
+            upsert(&pages.writer, &pages.fields, &another(number))?;
+        }
         // All in one file, in the order by relevance. So only a change can give a wrong one.
         pages.write(&[0, 1, 2, 3])?;
         Ok(pages)
@@ -166,8 +189,10 @@ impl Pages {
         Ok(())
     }
 
-    /// The best candidates, at most `limit`.
+    /// The best candidates, at most `limit`. Those of the model come before all others, so the client
+    /// ends with them. If another one is among them, it is left out, and there is one too few.
     fn best(&self, limit: usize) -> Result<Vec<u8>> {
+        let limit = limit.min(usize::from(TORRENTS));
         if self.setup.by_place {
             return self.best_by_place(limit);
         }
@@ -179,9 +204,12 @@ impl Pages {
             sort: self.setup.sort.clone(),
         };
         let found = query::run_path_candidates(&self.index, &self.reader, &self.fields, request)?;
-        ensure!(found.candidate_total == u64::from(TORRENTS), "{found:?}");
-        let candidates = found.candidates.iter();
-        candidates.map(|it| number(&it.info_hash)).collect()
+        let total = u64::from(TORRENTS) + u64::from(self.setup.others);
+        ensure!(found.candidate_total == total, "{found:?}");
+        let candidates = found.candidates.iter().map(|it| number(&it.info_hash));
+        candidates
+            .filter(|number| !matches!(number, Ok(ANOTHER)))
+            .collect()
     }
 
     fn best_by_place(&self, limit: usize) -> Result<Vec<u8>> {

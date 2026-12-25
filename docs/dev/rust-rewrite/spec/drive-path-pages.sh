@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Takes the steps `spock test` picks from path_pages.spock with the real path index, in memory.
 #
-#   drive-path-pages.sh page=N changes=N [ascending=FIELD|descending=FIELD] [bug=by_place|bug=by_last_update]
+#   drive-path-pages.sh page=N changes=N [others=N] [ascending=FIELD|descending=FIELD] \
+#       [bug=by_place|bug=by_last_update]
 #
 # See the tests in the spec.
 set -euo pipefail

@@ -760,6 +760,7 @@ driver index_follow::known_limit_a_late_commit_for_real           works  invaria
 
 driver path_pages::by_relevance                   works  ok in 40 runs
 driver path_pages::by_relevance_two_at_a_time     works  ok in 40 runs
+driver path_pages::by_a_word_that_all_have        works  ok in 40 runs
 driver path_pages::by_seeders                     works  ok in 40 runs
 driver path_pages::by_size                        works  ok in 40 runs
 driver path_pages::by_time                        works  ok in 40 runs

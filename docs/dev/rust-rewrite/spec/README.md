@@ -1191,6 +1191,7 @@ only their info hashes are read.
 | Test | The index | Must |
 | --- | --- | --- |
 | `by_relevance`, `by_relevance_two_at_a_time`, `by_seeders`, `by_size`, `by_time` | As it is | Agree at every step |
+| `by_a_word_that_all_have` | As it is, with 400 more torrents that have the word in a longer text | Agree at every step |
 | `before_by_place` | Asked through Tantivy's own collector, as before | Be caught |
 | `bug_real_index_by_last_update` | Has the time of the last update | Be caught |
 
@@ -1207,8 +1208,10 @@ Four limits remain:
 - Scores that differ by less than about a thousandth count as equal, because the same text can get
   another last bit in another file. They are rounded for that, and two such scores can still lie on both
   sides of a step.
-- A search fetches as many stored documents as before, plus those that are equal to its last candidate in
-  time and size too. If very many are, it reads all their info hashes. A unit test in `best.rs` counts both.
+- **Very many torrents that are equal in time and size too make a search slow.** It fetches as many
+  stored documents as before, plus all that are equal to its last candidate in score, time and size. Of
+  2,000 such torrents it reads all 2,000 info hashes for a page of 100. A unit test in `best.rs` counts
+  that. There is no cap, because then the place would decide again which of them are found.
 
 ## What a user changes
 

@@ -304,6 +304,13 @@ test by_relevance_two_at_a_time {
     args = ["page=2", "changes=6"];
 }
 
+// 400 more torrents have the word, so it says little, and all scores are close to 0. Those with the
+// better text come first nevertheless.
+test by_a_word_that_all_have {
+    ..by_relevance;
+    args = ["page=1", "changes=6", "others=400"];
+}
+
 test by_seeders {
     ..by_relevance;
     model = driven_by_seeders;
