@@ -1,7 +1,5 @@
 //! Static Torznab category IDs and the category tree exposed by caps.
 
-use crate::response::{Category, Subcategory};
-
 pub(crate) const CATEGORY_MOVIES: i32 = 2000;
 pub(crate) const CATEGORY_MOVIES_SD: i32 = 2030;
 pub(crate) const CATEGORY_MOVIES_HD: i32 = 2040;
@@ -21,6 +19,29 @@ pub(crate) const CATEGORY_BOOKS: i32 = 7000;
 pub(crate) const CATEGORY_BOOKS_EBOOK: i32 = 7020;
 pub(crate) const CATEGORY_BOOKS_COMICS: i32 = 7030;
 pub(crate) const CATEGORY_OTHER: i32 = 8000;
+
+/// A top-level Torznab category and its subcategories.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Category {
+    pub(crate) id: i32,
+    pub(crate) name: String,
+    pub(crate) subcat: Vec<Subcategory>,
+}
+
+impl Category {
+    /// Returns true when `id` identifies this category or one of its subcategories.
+    #[must_use]
+    pub(crate) fn has(&self, id: i32) -> bool {
+        self.id == id || self.subcat.iter().any(|subcategory| subcategory.id == id)
+    }
+}
+
+/// A leaf Torznab category.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Subcategory {
+    pub(crate) id: i32,
+    pub(crate) name: String,
+}
 
 /// Returns a fresh category value for a known Torznab category ID.
 #[must_use]

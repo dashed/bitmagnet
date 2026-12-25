@@ -432,9 +432,9 @@ fn a_part_that_blocks_its_thread_is_not_gone() {
         };
         let part = async move {
             let stop = given.await.unwrap();
-            blocks_its_thread(&released, move || stop.begin("on purpose"));
+            blocks_its_thread(&released, move || drop(stop.begin("on purpose")));
         };
-        let work = Work::new(Router::new(), waits, |()| Ok(()));
+        let work = Work::new(Router::new(), waits, |_| Ok(()));
         Ok(work.beside("the part", Some(part)))
     });
     drop(release);
