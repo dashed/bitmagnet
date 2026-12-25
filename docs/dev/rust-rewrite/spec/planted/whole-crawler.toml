@@ -13,7 +13,7 @@ helpers = { BITMAGNET_GO_PROGRAM = "go-server" }
 
 [[bugs]]
 name = "a torrent is saved although its name is too short"
-file = "crates/bitmagnet-metainfo/src/lib.rs"
+file = "crates/bitmagnet-metainfo/src/banning.rs"
 edits = [
   { old = "pub const DEFAULT_MIN_NAME_BYTES: usize = 8;", new = "pub const DEFAULT_MIN_NAME_BYTES: usize = 4;" },
 ]
