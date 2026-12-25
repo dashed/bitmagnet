@@ -7,6 +7,7 @@
 //! [`import`]: bitmagnet_importer::import
 
 mod cases;
+mod command;
 #[path = "../../../bitmagnet-processor/tests/worker_pg/commit_proxy.rs"]
 #[allow(dead_code)] // Its other users need more of it.
 mod commit_proxy;

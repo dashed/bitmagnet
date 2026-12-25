@@ -1,5 +1,6 @@
 //! `bitmagnet-import` — loads torrents from outside.
 
+use std::fmt::Display;
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -84,7 +85,7 @@ fn main() -> Result<ExitCode> {
                 ..Settings::new(id.unwrap_or_else(now))
             };
             let verdict = tokio::runtime::Runtime::new()?.block_on(save(open(&file)?, settings))?;
-            println!("{verdict}");
+            say(verdict);
             verdict.is_complete()
         }
     };
@@ -119,8 +120,12 @@ async fn save(from: Box<dyn Read + Send>, settings: Settings) -> Result<Verdict>
     let stop = async {
         signals.next().await;
     };
-    let say = |line| println!("{line}");
-    Ok(import(pieces, stop, settings, &pool, say).await)
+    Ok(import(pieces, stop, settings, &pool, |line| say(line)).await)
+}
+
+/// If nobody reads the output any more, the import goes on, and only its exit code says how it ended.
+fn say(line: impl Display) {
+    let _ = writeln!(io::stdout(), "{line}");
 }
 
 /// Sends what it reads, up to the end or the first error.
