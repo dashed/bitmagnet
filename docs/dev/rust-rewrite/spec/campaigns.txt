@@ -65,6 +65,13 @@ model cleanup_owner::bug_sweeps_only_in_a_pause                           proper
 model cleanup_owner::bug_deletes_everything_first                         property Owner::every_job_is_taken
 model cleanup_owner::bug_tries_again_at_once                              invariant Owner::waits_after_an_error
 
+model job_due_now::due_now                                                ok
+model job_due_now::every_user_gets_a_worker                               ok
+model job_due_now::bug_a_pull_before_the_look                             invariant State::an_answer_means_now
+model job_due_now::bug_a_pull_after_the_look                              invariant State::an_answer_means_now
+model job_due_now::before_the_next_try_is_soon_enough                     invariant State::an_answer_means_now
+model job_due_now::limit_one_copy_for_a_lock                              invariant State::a_number_needs_a_worker
+
 model ensure_job::ensure_job                                              ok
 model ensure_job::a_job_for_each_torrent                                  ok
 model ensure_job::everything_is_read_once_the_calls_stop                  ok
@@ -604,6 +611,13 @@ driver ensure_job::real_ensure_job_for_each_torrent_called_by_go  ok in 60 runs
 driver ensure_job::bug_real_ensure_job_only_inserts            diverges
 driver ensure_job::bug_real_ensure_job_only_inserts_beside_go  diverges
 driver ensure_job::bug_real_ensure_job_does_nothing            diverges before its first step
+
+driver job_due_now::real_due_now                               ok in 60 runs
+driver job_due_now::real_due_now_beside_go                     ok in 60 runs
+driver job_due_now::bug_real_pull_before_the_look              diverges
+driver job_due_now::bug_real_pull_after_the_look               diverges
+driver job_due_now::bug_real_call_without_due_now              diverges
+driver job_due_now::bug_real_refuses_everything                refused_enabled before its first step
 
 driver queue_worker::batch_worker                                   ok in 4 runs
 driver queue_worker::batch_worker_with_errors                       ok in 2 runs

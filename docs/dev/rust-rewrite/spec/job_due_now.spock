@@ -1,0 +1,434 @@
+// A job that reads a torrent now, not at the next try of one that has failed.
+//
+// ensure_job.spock is about whether a job reads what a transaction has changed. It does not say when:
+// a job that failed waits for its next try, which can be hours away, and that is enough for the
+// crawler. It is not enough for a user who asks for a new classification. So the user's call says
+// `due_now`.
+//
+// Here is one torrent. Its job and the copies have numbers, as there, and one look is one step. A
+// look locks the row of a job until the transaction ends, and passes over rows that others have
+// locked. PostgreSQL shares the lock of a caller who only wants the job to be there. One who makes the
+// job due has changed its row, and then the insert, with which every call begins, waits for them.
+//
+// A job is due if its time has come and it is pending. One that has failed comes after every pending
+// one, so its time alone is not enough.
+//
+// Code: ensure_process_torrent_jobs (migrations 38 and 43).
+
+type Caller;
+
+// These call with `due_now`. The others don't.
+const USERS: Set<Caller>;
+// How often a job fails.
+const FAILURES: Nat;
+
+type Way =
+// The look finds a job that nobody has locked, and makes it due.
+    | PullsInTheLook
+    // A statement before the look makes the job due, if nobody has locked it.
+    | PullsFirst
+    // The same after the look.
+    | PullsAfterwards
+    // Nobody makes it due.
+    | DoesNotPull
+
+const WAY: Way;
+
+type Phase =
+    | New
+    // Between two statements. It has made these due, and holds a lock that nobody shares.
+    | Pulled { due: Set<Nat> }
+    // All its statements are over. `shares`: jobs with a lock that others can have too.
+    | Ready { due: Set<Nat>, shares: Set<Nat>, adds: Set<Nat> }
+    // It has the answer. `served`: a worker has claimed one of the jobs since.
+    | Answered { served: Bool }
+
+type Job =
+    | Waits { due: Bool }
+    | Runs
+
+struct State {
+    jobs: Map<Nat, Job>,
+    caller: Map<Caller, Phase>,
+    failures: 0..=FAILURES,
+    // The most jobs that ran, or that open transactions had locked, at one moment. Only a rule
+    // reads it.
+    busiest: Nat,
+}
+
+impl State {
+    // The job is there, and has failed.
+    action init() -> State {
+        State {
+            jobs: {1 -> Waits { due: false }},
+            caller: {c -> New for c: Caller},
+            failures: 0,
+            busiest: 0,
+        }
+    }
+
+    fn due(self, c: Caller) -> Set<Nat> {
+        match self.caller[c] {
+            Pulled { due } => due,
+            Ready { due,.. } => due,
+            _ => ({}),
+        }
+    }
+
+    fn shares(self, c: Caller) -> Set<Nat> {
+        match self.caller[c] {
+            Ready { shares,.. } => shares,
+            _ => ({}),
+        }
+    }
+
+    fn adds(self, c: Caller) -> Set<Nat> {
+        match self.caller[c] {
+            Ready { adds,.. } => adds,
+            _ => ({}),
+        }
+    }
+
+    fn runs(self, n: Nat) -> Bool {
+        self.jobs[n] == Runs
+    }
+
+    // The jobs that wait, and that `c` can lock. Its own locks are not in its way.
+    fn free_for(self, c: Caller, shared: Bool) -> Set<Nat> {
+        {
+            n for n in self.jobs.keys() if !self.runs(n)
+            && all other: Caller {
+                other == c || !(n in self.due(other)) && (shared || !(n in self.shares(other)))
+            }
+        }
+    }
+
+    fn becomes(self, c: Caller, phase: Phase) -> State {
+        let next = Self {
+            ..self,
+            caller: self.caller.update(c, phase),
+        };
+        let busy = {
+            n for n in next.jobs.keys() if next.runs(n)
+            || exists other: Caller {
+                n in next.due(other) | next.shares(other)
+            }
+        };
+        Self {
+            ..next,
+            busiest: if busy.len() > self.busiest { busy.len() } else { self.busiest },
+        }
+    }
+
+    // The statement of its own.
+    fn pulled(self, c: Caller) -> Set<Nat> {
+        self.free_for(c, false)
+    }
+
+    // The function. The job itself is added if it is free, whoever waits. Then one that waits is
+    // enough. Then there is another copy. An insert waits for a transaction that has added the same, or
+    // has changed its row.
+    action looks(self, c: Caller) -> State {
+        let now = c in USERS;
+        let before = self.due(c);
+        require match self.caller[c] {
+            New => !(now && WAY == PullsFirst),
+            Pulled { due } => true,
+            _ => false,
+        };
+        require all other: Caller {
+            other == c || !(1 in self.due(other))
+        };
+        let found = if 1 in self.jobs.keys() {
+            self.free_for(c, !(now && WAY == PullsInTheLook))
+        } else {
+            {}
+        };
+        if found != {} {
+            any n in found {
+                self.becomes(
+                    c,
+                    if now && WAY == PullsInTheLook {
+                        Ready { due: {n}, shares: {}, adds: {} }
+                    } else {
+                        Ready { due: before, shares: {n}, adds: {} }
+                    }
+                )
+            }
+        } else {
+            let number = {n for n in 1..=self.jobs.len() + 1 if !(n in self.jobs.keys())}.min();
+            require all other: Caller {
+                !(number in self.adds(other))
+            };
+            self.becomes(c, Ready { due: before, shares: {}, adds: {number} })
+        }
+    }
+
+    action pulls_first(self, c: Caller) -> State {
+        require WAY == PullsFirst && c in USERS && self.caller[c] == New;
+        self.becomes(c, Pulled { due: self.pulled(c) })
+    }
+
+    // Once, before the commit.
+    action pulls_afterwards(self, c: Caller) -> State {
+        require WAY == PullsAfterwards && c in USERS;
+        require let Ready { due, shares, adds } = self.caller[c];
+        require due == {} && self.pulled(c) != {};
+        self.becomes(c, Ready { due: self.pulled(c), shares, adds })
+    }
+
+    action commits(self, c: Caller) -> State {
+        require let Ready { due, shares, adds } = self.caller[c];
+        // It has tried to pull.
+        require WAY == PullsAfterwards && c in USERS ==> due != {} || self.pulled(c) == {};
+        let jobs = {
+            n -> if n in due | adds {
+                Waits { due: true }
+            } else {
+                self.jobs[n]
+            } for n in self.jobs.keys() | adds
+        };
+        Self {
+            ..self,
+            jobs,
+            caller: self.caller.update(c, Answered { served: false }),
+        }
+    }
+
+    action rolls_back(self, c: Caller) -> State {
+        require match self.caller[c] {
+            Pulled { due } => true,
+            Ready { due, shares, adds } => true,
+            _ => false,
+        };
+        Self {
+            ..self,
+            caller: self.caller.update(c, New),
+        }
+    }
+
+    // A worker takes one that is due and that nobody has locked. It reads what is committed.
+    action claims(self, n: Nat) -> State {
+        require n in self.jobs.keys() && self.jobs[n] == Waits { due: true };
+        require all c: Caller {
+            !(n in self.due(c) | self.shares(c))
+        };
+        let served = {
+            c -> match self.caller[c] {
+                Answered { served } => Answered { served: true },
+                _ => self.caller[c],
+            } for c: Caller
+        };
+        let next = Self {
+            ..self,
+            jobs: self.jobs.update(n, Runs),
+            caller: served,
+        };
+        let busy = {
+            m for m in next.jobs.keys() if next.runs(m)
+            || exists c: Caller {
+                m in next.due(c) | next.shares(c)
+            }
+        };
+        Self {
+            ..next,
+            busiest: if busy.len() > self.busiest { busy.len() } else { self.busiest },
+        }
+    }
+
+    action ends(self, n: Nat) -> State {
+        require n in self.jobs.keys() && self.runs(n);
+        Self {
+            ..self,
+            jobs: self.jobs.remove(n),
+        }
+    }
+
+    action fails(self, n: Nat) -> State {
+        require n in self.jobs.keys() && self.runs(n) && self.failures < FAILURES;
+        Self {
+            ..self,
+            jobs: self.jobs.update(n, Waits { due: false }),
+            failures: self.failures + 1,
+        }
+    }
+
+    action goes_on(self) -> State {
+        any {
+            any c: Caller {
+                self.pulls_first(c),
+                self.looks(c),
+                self.pulls_afterwards(c),
+                self.commits(c),
+            },
+            any n in self.jobs.keys() { self.claims(n), self.ends(n), },
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.goes_on(),
+            any c: Caller {
+                self.rolls_back(c)
+            },
+            any n in self.jobs.keys() {
+                self.fails(n)
+            },
+        }
+    }
+
+    // A user who has the answer has been served, or a job that is due waits.
+    fn an_answer_means_now(self) -> Bool {
+        all c in USERS {
+            self.caller[c] == Answered { served: false }
+            ==> exists n in self.jobs.keys() {
+                self.jobs[n] == Waits { due: true }
+            }
+        }
+    }
+
+    // A copy is only there if each job before it ran, or was locked by an open transaction. So the
+    // limit of 100 is for the workers and the transactions of one torrent at one moment.
+    fn a_number_needs_someone(self) -> Bool {
+        all n in self.jobs.keys() {
+            n <= self.busiest + 1
+        }
+    }
+
+    // Too much to ask: with a user, one job more than workers.
+    fn a_number_needs_a_worker(self) -> Bool {
+        all n in self.jobs.keys() {
+            n <= {m for m in self.jobs.keys() if self.runs(m)}.len() + 1
+        }
+    }
+
+    // Whoever does not ask for it makes nothing due.
+    fn only_a_user_pulls(self) -> Bool {
+        all c: Caller {
+            c in USERS || self.due(c) == {}
+        }
+    }
+
+    fn everybody_has_an_answer() -> Temporal {
+        eventually(
+            fn(s: State) {
+                all c: Caller {
+                    match s.caller[c] {
+                        Answered { served } => true,
+                        _ => false,
+                    }
+                }
+            }
+        )
+    }
+
+    fn every_user_is_served() -> Temporal {
+        eventually(
+            fn(s: State) {
+                all c in USERS {
+                    s.caller[c] == Answered { served: true }
+                }
+            }
+        )
+    }
+}
+
+model due_now {
+    type Caller = {crawler, user, other_user};
+    const USERS = {user, other_user};
+    const FAILURES = 1;
+    const WAY = PullsInTheLook;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::an_answer_means_now,
+        State::a_number_needs_someone,
+        State::only_a_user_pulls,
+    ];
+    deadlock = false;
+}
+
+// Nobody rolls back here.
+model every_user_gets_a_worker {
+    ..due_now;
+    invariants = [];
+    next = State::goes_on;
+    properties = [
+        State::everybody_has_an_answer,
+        State::every_user_is_served,
+    ];
+    fairness = [weakly_fair(fn(s: State) { s.goes_on() })];
+}
+
+// As it was agreed first. The crawler holds the job, the statement passes it over, and the look
+// takes it as it is.
+model bug_a_pull_before_the_look {
+    ..due_now;
+    const WAY = PullsFirst;
+    expect = invariant(State::an_answer_means_now);
+}
+
+model bug_a_pull_after_the_look {
+    ..due_now;
+    const WAY = PullsAfterwards;
+    expect = invariant(State::an_answer_means_now);
+}
+
+model before_the_next_try_is_soon_enough {
+    ..due_now;
+    const WAY = DoesNotPull;
+    expect = invariant(State::an_answer_means_now);
+}
+
+// Not a bug: a lock of the crawler costs a copy too.
+model limit_one_copy_for_a_lock {
+    ..due_now;
+    invariants = [State::a_number_needs_a_worker];
+    expect = invariant(State::a_number_needs_a_worker);
+}
+
+// The real function and the real worker take the steps, see drive-job-due-now.sh.
+test real_due_now {
+    model = due_now;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-job-due-now.sh";
+    args = ["failures=1"];
+    seeds = 60;
+    steps = 30;
+    strategy = random;
+    disabled_every = 8;
+}
+
+// The crawler is Go's, as it is while Go saves the torrents.
+test real_due_now_beside_go {
+    ..real_due_now;
+    args = ["failures=1", "go-crawler"];
+}
+
+// Broken on purpose, so the tests must fail. The two statements that were agreed first:
+test bug_real_pull_before_the_look {
+    ..real_due_now;
+    args = ["failures=1", "pulls-first"];
+    expect = diverges;
+}
+
+test bug_real_pull_after_the_look {
+    ..real_due_now;
+    args = ["failures=1", "pulls-afterwards"];
+    expect = diverges;
+}
+
+// The function as everybody else calls it:
+test bug_real_call_without_due_now {
+    ..real_due_now;
+    args = ["failures=1", "does-not-pull"];
+    expect = diverges;
+}
+
+// Nobody gets anything:
+test bug_real_refuses_everything {
+    ..real_due_now;
+    args = ["failures=1", "refuses"];
+    expect = refused_enabled;
+}
