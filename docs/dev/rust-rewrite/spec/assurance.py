@@ -577,6 +577,14 @@ def faults(lines, sources):
     yield unnoticed, over_http(real, line="test go_parity::jobs::a_job_that_is_kept_for_days_hides_no_other")
     yield "it is in `asks`, but not in `evidence`", over_http(real, evidence=[])
 
+    # The test is built with the first crate, which only it needs. The second one is only for the tests of a
+    # crate below.
+    whole = "test whole_crawler::both_crawlers_save_the_same_torrents"
+    yield "level 3 says nothing about bitmagnet-commit-trace", on(
+        "crawler-save", levels=[3], evidence=[whole], runs={whole: "World"},
+        owner=["bitmagnet-rs/crates/bitmagnet-crawler-network/src/world.rs",
+               "bitmagnet-rs/crates/bitmagnet-commit-trace/src/lib.rs"])
+
     # Reasons that are none.
     borrowed = "driver lost_replies::real_worker"
     yield "`elsewhere` has to say why", decoder(evidence=[borrowed], elsewhere={borrowed: "todo"})

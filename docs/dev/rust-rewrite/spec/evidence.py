@@ -60,11 +60,15 @@ def built_from(crate):
     """The crates of the workspace that end up in a program, with itself."""
     if crate == WEB:
         return {WEB}
-    manifest = CRATES / crate / "Cargo.toml"
-    if not manifest.exists():
+    if not (CRATES / crate / "Cargo.toml").exists():
         return set()
-    names = tomllib.loads(manifest.read_text()).get("dependencies", {})
-    return {crate}.union(*(built_from(name) for name in names if (CRATES / name).is_dir()))
+    return {crate}.union(*map(built_from, needs(crate, "dependencies")))
+
+
+def needs(crate, table):
+    """The crates of the workspace that a table of its Cargo.toml names."""
+    names = tomllib.loads((CRATES / crate / "Cargo.toml").read_text()).get(table, {})
+    return [name for name in names if (CRATES / name).is_dir()]
 
 
 def crates_of(owner):
@@ -300,7 +304,11 @@ def crates_run(campaign):
     kind, _, name = campaign.partition(" ")
     if kind == "driver":
         return driven(name)
-    return built_from(behind(campaign)[1] or "") if kind in ("generated", "test") else set()
+    if kind not in ("generated", "test") or not (crate := behind(campaign)[1]):
+        return set()
+    # Cargo builds a test with what only the tests of its own crate need, and not with what those of the
+    # crates below need.
+    return built_from(crate).union(*map(built_from, needs(crate, "dev-dependencies")))
 
 
 # Lists of planted bugs. A bug is (its file, the lines that notice it).

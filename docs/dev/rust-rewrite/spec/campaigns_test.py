@@ -1449,6 +1449,24 @@ class Evidence(unittest.TestCase):
                     said = evidence.not_asked(line, ["POST /api/jobs"], {"owner": [], "planted": ["planted/jobs.toml"]})
                     self.assertTrue(said is None if why is None else said and why in said, said)
 
+    def test_a_test_runs_what_its_own_crate_needs_for_tests_and_not_what_a_crate_below_needs_for_them(self):
+        def crate(name, **tables):
+            lines = [f'[package]\nname = "{name}"']
+            lines += [f"[{table}]\n" + "\n".join(f'{one} = "1"' for one in names) for table, names in tables.items()]
+            return {f"bitmagnet-rs__crates__{name}__Cargo.toml": "\n".join([*lines, ""]),
+                    f"bitmagnet-rs__crates__{name}__src__lib_rs": ""}
+
+        self.repository(**{
+            **crate("top", dependencies=["below", "serde"], **{"dev-dependencies": ["helper", "tokio"]}),
+            **crate("below", **{"dev-dependencies": ["unseen"]}),
+            **crate("helper", dependencies=["deeper"], **{"dev-dependencies": ["unseen"]}),
+            **crate("deeper"), **crate("unseen"),
+            "bitmagnet-rs__crates__top__tests__whole_rs": 'fn whole() { Config::new().name("whole_runs"); }\n'})
+        for line in ("generated whole_runs", "test whole::whole"):
+            self.assertEqual(evidence.crates_run(line), {"top", "below", "helper", "deeper"}, line)
+        self.assertEqual(evidence.built_from("top"), {"top", "below"})
+        self.assertEqual(evidence.crates_run("generated nobody"), set())
+
     def test_each_driver_says_something_about_the_crates_that_it_starts_itself(self):
         manifest = "[dependencies]\n"
         self.repository(**{
