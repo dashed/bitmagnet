@@ -1022,6 +1022,20 @@ mod tests {
     }
 
     #[test]
+    fn facet_ext_sums_the_rollup() {
+        let f = Filters {
+            extensions: vec!["mkv".into()],
+            ..Default::default()
+        };
+        let sq = build_facet_ext(&f, &paths());
+        assert!(sq.sql.contains("WITH att AS"));
+        assert!(!sq.sql.contains("/fact.parquet"));
+        assert!(sq.sql.contains("sum(file_count) AS c, sum(total_size) AS ts"));
+        assert!(sq.sql.contains("GROUP BY extension"));
+        assert_eq!(sq.params, vec![Param::Text("mkv".into())]);
+    }
+
+    #[test]
     fn count_torrents_with_size_max_uses_fact() {
         // size_max on the rollup would be wrong set membership — must route to
         // the fact CTE even for a collapse count.
