@@ -14,7 +14,7 @@ const FIXTURE_TEXT: &str =
     include_str!("../../../../testdata/parity/dht/dht_crawler_sought_node_id.jsonl");
 const FIXTURE_BYTES: &[u8] =
     include_bytes!("../../../../testdata/parity/dht/dht_crawler_sought_node_id.jsonl");
-const FIXTURE_SHA256: &str = "7165499a68a84c551ab48e8c8ea6df0ad33472b0944bd76524585a45bafd5d3a";
+const FIXTURE_SHA256: &str = "68cfd78b8b0d5fda18f4b81a40e11624f679164adb189cce5af827a84f4c6ebe";
 const FIXTURE_IDS: [&str; 5] = [
     "production_shared_target_source_contract",
     "zero_value_get_returns_zero_id",
@@ -32,12 +32,12 @@ const GO_SOURCES: [(&str, &[u8], &str); 6] = [
     (
         "internal/dhtcrawler/crawler.go",
         include_bytes!("../../../../internal/dhtcrawler/crawler.go"),
-        "4165213d40d4cf8fe84c20b763fff8d271781229ff7270e57a6056aacbe446e7",
+        "cdbe9ec768c909309834ba30e2329980169d0058086e10d988d0f8b8cbd88360",
     ),
     (
         "internal/dhtcrawler/factory.go",
         include_bytes!("../../../../internal/dhtcrawler/factory.go"),
-        "7cae22f53c257ab06dc34ea22a02917c2bee881be7d00a13d0006cb56f51d4ef",
+        "c21d0f76eacb3b5e8bac15bbcd8ca4d790d3c239da06b0668ca6f0c3da763d65",
     ),
     (
         "internal/dhtcrawler/find_node.go",
@@ -52,7 +52,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 6] = [
     (
         "internal/protocol/id.go",
         include_bytes!("../../../../internal/protocol/id.go"),
-        "e1947e2b4af4cc008f5bb8cf5000ebfe784a82e119cb0418c2a74c3ed5f8c26f",
+        "2258d8a0ef4ba12175248d5845227cdc957da969038d3a5d2d26aa3354d13ce3",
     ),
 ];
 
