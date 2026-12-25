@@ -34,6 +34,7 @@ members = [
     # manifest — only the seam lane owns it.
     "crates/bitmagnet-textmatch",
     "crates/bitmagnet-tmdb",
+    "crates/bitmagnet-unchanged",
     "crates/bitmagnet-content-search",
     # B′ oracle reader: replays the flags-ON tape Go records.
     "crates/bitmagnet-tape",

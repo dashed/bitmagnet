@@ -13,9 +13,9 @@ databases = { BITMAGNET_PROCESSOR_TEST_DATABASE_URL = "bitmagnet_stale_results" 
 
 [[bugs]]
 name = "a torrent is deleted although it has changed since it was read"
-file = "crates/bitmagnet-blocking/src/versions.rs"
+file = "crates/bitmagnet-unchanged/src/lib.rs"
 edits = [
-  { old = "if current == *read && current == locked {", new = "if (sql.hints.is_some() || current == *read) && current == locked {" },
+  { old = "if is_same(now, &read.1) && is_locked(&locked[place].1, now, hold) {", new = "if (matches!(hold, Hold::Delete) || is_same(now, &read.1)) && is_locked(&locked[place].1, now, hold) {" },
 ]
 caught_by = [
   { program = "worker_pg", test = "deletes::a_torrent_that_changed_since_it_was_read_is_not_deleted", message = "another name, which is not banned beside [\"c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3\"] left: Left { torrent: false, associations: 0, audited: true, blocked: true }" },
@@ -23,9 +23,9 @@ caught_by = [
 
 [[bugs]]
 name = "nobody compares a torrent with what was read"
-file = "crates/bitmagnet-blocking/src/versions.rs"
+file = "crates/bitmagnet-unchanged/src/lib.rs"
 edits = [
-  { old = "if current == *read && current == locked {", new = "if current == locked {" },
+  { old = "if is_same(now, &read.1) && is_locked(&locked[place].1, now, hold) {", new = "if is_locked(&locked[place].1, now, hold) {" },
 ]
 caught_by = [
   { program = "worker_pg", test = "deletes::a_torrent_that_changed_since_it_was_read_is_not_deleted", message = "another name, which is not banned beside [\"c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3\"] left: Left { torrent: false, associations: 0, audited: true, blocked: true }" },
@@ -34,9 +34,9 @@ caught_by = [
 
 [[bugs]]
 name = "a torrent is saved although it has changed since it was read"
-file = "crates/bitmagnet-blocking/src/versions.rs"
+file = "crates/bitmagnet-unchanged/src/lib.rs"
 edits = [
-  { old = "if current == *read && current == locked {", new = "if (sql.hints.is_none() || current == *read) && current == locked {" },
+  { old = "if is_same(now, &read.1) && is_locked(&locked[place].1, now, hold) {", new = "if (matches!(hold, Hold::Save) || is_same(now, &read.1)) && is_locked(&locked[place].1, now, hold) {" },
 ]
 caught_by = [
   { program = "worker_pg", test = "stale::a_torrent_that_changed_since_it_was_read_is_classified_again", message = "another name, which is not banned: []" },
@@ -65,9 +65,9 @@ caught_by = [
 
 [[bugs]]
 name = "a torrent is written although someone else is writing it"
-file = "crates/bitmagnet-blocking/src/versions.rs"
+file = "crates/bitmagnet-unchanged/src/lib.rs"
 edits = [
-  { old = "if current == *read && current == locked {", new = "if current == *read {" },
+  { old = "if is_same(now, &read.1) && is_locked(&locked[place].1, now, hold) {", new = "if is_same(now, &read.1) {" },
 ]
 caught_by = [
   { program = "worker_pg", test = "stale::a_busy_torrent_is_left_alone_for_a_while", message = "left: 1 right: 2" },
@@ -94,9 +94,9 @@ caught_by = [
 
 [[bugs]]
 name = "only the row of the torrent itself is compared"
-file = "crates/bitmagnet-blocking/src/versions.rs"
+file = "crates/bitmagnet-unchanged/src/lib.rs"
 edits = [
-  { old = "if current == *read && current == locked {", new = "if current.torrent == read.torrent && current.torrent == locked.torrent {" },
+  { old = "if is_same(now, &read.1) && is_locked(&locked[place].1, now, hold) {", new = "if is_same_text(&now.torrent, &read.1.torrent) && is_same_text(&locked[place].1.torrent, &now.torrent) {" },
 ]
 caught_by = [
   { program = "worker_pg", test = "deletes::a_torrent_that_changed_since_it_was_read_is_not_deleted", message = "an importer's first hint beside [\"c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3\"] left: Left { torrent: false, associations: 0, audited: true, blocked: true }" },
@@ -105,9 +105,9 @@ caught_by = [
 
 [[bugs]]
 name = "a new hint does not count as a change"
-file = "crates/bitmagnet-blocking/src/versions.rs"
+file = "crates/bitmagnet-unchanged/src/lib.rs"
 edits = [
-  { old = "if current == *read && current == locked {", new = "if (&current.torrent, &current.contents) == (&read.torrent, &read.contents) && current == locked {" },
+  { old = "if is_same(now, &read.1) && is_locked(&locked[place].1, now, hold) {", new = "if is_same_text(&now.torrent, &read.1.torrent) && is_same_text(&now.contents, &read.1.contents) && is_locked(&locked[place].1, now, hold) {" },
 ]
 caught_by = [
   { program = "worker_pg", test = "deletes::a_torrent_that_changed_since_it_was_read_is_not_deleted", message = "an importer's first hint beside [\"c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3\"] left: Left { torrent: false, associations: 0, audited: true, blocked: true }" },
@@ -116,9 +116,9 @@ caught_by = [
 
 [[bugs]]
 name = "another worker's classification does not count as a change"
-file = "crates/bitmagnet-blocking/src/versions.rs"
+file = "crates/bitmagnet-unchanged/src/lib.rs"
 edits = [
-  { old = "if current == *read && current == locked {", new = "if (&current.torrent, &current.hint) == (&read.torrent, &read.hint) && current == locked {" },
+  { old = "if is_same(now, &read.1) && is_locked(&locked[place].1, now, hold) {", new = "if is_same_text(&now.torrent, &read.1.torrent) && is_same_text(&now.hint, &read.1.hint) && is_locked(&locked[place].1, now, hold) {" },
 ]
 caught_by = [
   { program = "worker_pg", test = "deletes::a_torrent_that_changed_since_it_was_read_is_not_deleted", message = "another worker's classification beside [\"c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3\"] left: Left { torrent: false, associations: 0, audited: true, blocked: true }" },
@@ -180,11 +180,11 @@ name = "a job waits for whoever writes the classification of a torrent that it s
 file = "crates/bitmagnet-blocking/src/versions.rs"
 edits = [
   { old = """
-            Self::Save => LockSql {
-                contents: lock_contents!("FOR UPDATE SKIP LOCKED"),
+        Hold::Save => LockSql {
+            contents: lock_contents!("FOR UPDATE SKIP LOCKED"),
 """, new = """
-            Self::Save => LockSql {
-                contents: lock_contents!("FOR UPDATE"),
+        Hold::Save => LockSql {
+            contents: lock_contents!("FOR UPDATE"),
 """ },
 ]
 caught_by = [
@@ -206,11 +206,11 @@ name = "a job waits for whoever writes the classification of a torrent that it d
 file = "crates/bitmagnet-blocking/src/versions.rs"
 edits = [
   { old = """
-            Self::Delete => LockSql {
-                contents: lock_contents!("FOR UPDATE SKIP LOCKED"),
+        Hold::Delete => LockSql {
+            contents: lock_contents!("FOR UPDATE SKIP LOCKED"),
 """, new = """
-            Self::Delete => LockSql {
-                contents: lock_contents!("FOR UPDATE"),
+        Hold::Delete => LockSql {
+            contents: lock_contents!("FOR UPDATE"),
 """ },
 ]
 caught_by = [

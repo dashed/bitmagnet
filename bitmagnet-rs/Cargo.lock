@@ -885,6 +885,7 @@ dependencies = [
  "bitmagnet-bloom",
  "bitmagnet-db",
  "bitmagnet-model",
+ "bitmagnet-unchanged",
  "ephyra",
  "futures",
  "reqwest",
@@ -1615,6 +1616,10 @@ dependencies = [
  "tower",
  "tracing",
 ]
+
+[[package]]
+name = "bitmagnet-unchanged"
+version = "0.1.0"
 
 [[package]]
 name = "bitpacking"

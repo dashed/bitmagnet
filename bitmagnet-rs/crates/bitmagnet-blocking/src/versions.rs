@@ -13,6 +13,7 @@ use std::time::Duration;
 use bitmagnet_db::place::{After, Claim, Deletions, Films, Filter, Hints, Place};
 use bitmagnet_db::{BoundedError, Commit, OpenTransaction, Write};
 use bitmagnet_model::InfoHash;
+use bitmagnet_unchanged::{Hash, Held, Hold, Next, Rounds, Version};
 use sqlx::{PgConnection, PgPool, Row};
 use tokio::time::Instant;
 
@@ -34,30 +35,6 @@ pub struct InputVersion {
     torrent: String,
     hint: String,
     contents: String,
-}
-
-/// What the locks of [`hold_unchanged`] are for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Hold {
-    /// To write the torrent's associations. This lets in whoever adds a hint or
-    /// a source, as a crawler does each time it finds the torrent again. A hint
-    /// that comes in like this was written after the comparison.
-    Save,
-    /// To delete the torrent. Nobody else can write it, its associations or its
-    /// hint, or add any row that refers to it. A row that refers to it already
-    /// and is not compared, such as a source, a file or a tag, can still be
-    /// written until the delete reaches it. It goes with the torrent.
-    Delete,
-}
-
-/// The torrents that a transaction holds until it ends, and others that it does not
-/// hold. Each torrent that it was asked for is in one of the lists.
-#[derive(Debug, Default)]
-struct Held {
-    unchanged: Vec<InfoHash>,
-    /// Written since they were read, or someone is writing them.
-    changed: Vec<InfoHash>,
-    gone: Vec<InfoHash>,
 }
 
 /// What became of the torrents of a job. Each one is in one of the lists.
@@ -112,10 +89,10 @@ impl UnchangedTorrents {
                 .await
                 .map_err(BlockError::Hold)?;
             Ok::<_, BlockError>(Written {
-                saved: saves.unchanged,
-                deleted: deletes.unchanged,
-                changed: [saves.changed, deletes.changed].concat(),
-                gone: [saves.gone, deletes.gone].concat(),
+                saved: info_hashes([saves.unchanged]),
+                deleted: info_hashes([deletes.unchanged]),
+                changed: info_hashes([saves.changed, deletes.changed]),
+                gone: info_hashes([saves.gone, deletes.gone]),
             })
         });
         Ok(Self(hold.await?))
@@ -223,26 +200,32 @@ struct LockSql {
     torrents: &'static str,
 }
 
-impl Hold {
-    // The torrent comes last. A worker has written its associations, and an
-    // importer its hint, when a foreign key makes them wait for the torrent.
-    // The other way round, one of the two would be a deadlock's victim.
-    //
-    // A job does not wait at all. An importer and a crawler lock torrents in
-    // an order of their own, and the job would be the victim.
-    const fn lock_sql(self) -> LockSql {
-        match self {
-            Self::Save => LockSql {
-                contents: lock_contents!("FOR UPDATE SKIP LOCKED"),
-                hints: None,
-                torrents: lock_rows_of!("torrents", "FOR NO KEY UPDATE SKIP LOCKED"),
-            },
-            Self::Delete => LockSql {
-                contents: lock_contents!("FOR UPDATE SKIP LOCKED"),
-                hints: Some(lock_rows_of!("torrent_hints", "FOR UPDATE SKIP LOCKED")),
-                torrents: lock_rows_of!("torrents", "FOR UPDATE SKIP LOCKED"),
-            },
-        }
+/// What has to be locked to write a torrent's associations, or to delete it.
+///
+/// To save lets in whoever adds a hint or a source, as a crawler does each time it finds the
+/// torrent again. A hint that comes in like this was written after the comparison.
+///
+/// To delete, nobody else can write the torrent, its associations or its hint, or add any row that
+/// refers to it. A row that refers to it already and is not compared, such as a source, a file or a
+/// tag, can still be written until the delete reaches it. It goes with the torrent.
+// The torrent comes last. A worker has written its associations, and an
+// importer its hint, when a foreign key makes them wait for the torrent.
+// The other way round, one of the two would be a deadlock's victim.
+//
+// A job does not wait at all. An importer and a crawler lock torrents in
+// an order of their own, and the job would be the victim.
+const fn lock_sql(hold: Hold) -> LockSql {
+    match hold {
+        Hold::Save => LockSql {
+            contents: lock_contents!("FOR UPDATE SKIP LOCKED"),
+            hints: None,
+            torrents: lock_rows_of!("torrents", "FOR NO KEY UPDATE SKIP LOCKED"),
+        },
+        Hold::Delete => LockSql {
+            contents: lock_contents!("FOR UPDATE SKIP LOCKED"),
+            hints: Some(lock_rows_of!("torrent_hints", "FOR UPDATE SKIP LOCKED")),
+            torrents: lock_rows_of!("torrents", "FOR UPDATE SKIP LOCKED"),
+        },
     }
 }
 
@@ -283,30 +266,39 @@ pub async fn input_versions(
 /// Locks those of these torrents that are still the version that was read, and
 /// no others.
 ///
+/// [`Rounds`] decides which ones those are, and which are asked for again. What it promises, and this
+/// needs, is proven in `bitmagnet-proofs/Unchanged`.
+///
 /// The transaction must be `READ COMMITTED`.
 async fn hold_unchanged(
     transaction: &mut OpenTransaction<'_>,
     read: &BTreeMap<InfoHash, InputVersion>,
     hold: Hold,
 ) -> Result<Held, sqlx::Error> {
-    let mut held = Held::default();
-    let mut left = read.clone();
-    while !left.is_empty() {
-        let mut attempt = transaction.begin().await?;
-        let now = lock_and_compare(&mut attempt, &left, hold.lock_sql()).await?;
-        held.gone.extend(now.gone);
-        if now.changed.is_empty() {
-            attempt.commit().await?;
-            held.unchanged = now.unchanged;
-            break;
+    let mut rounds = Rounds::new(texts(read), hold);
+    loop {
+        let asked = info_hashes([rounds.asks()]);
+        if asked.is_empty() {
+            return Ok(rounds.none_left());
         }
-        // This gives up its locks as well. Nobody is to wait for this transaction
-        // because of a torrent that it leaves alone.
-        attempt.rollback().await?;
-        left.retain(|info_hash, _| now.unchanged.contains(info_hash));
-        held.changed.extend(now.changed);
+        let mut attempt = transaction.begin().await?;
+        let locked = lock_rows(&mut attempt, &asked, lock_sql(hold)).await?;
+        // A statement sees nothing that was committed after it started. So what
+        // came in between two locks shows only here.
+        let current = input_versions(&mut attempt, &asked).await?;
+        match rounds.after(&texts(&locked), &texts(&current)) {
+            Next::Keep(held) => {
+                attempt.commit().await?;
+                return Ok(held);
+            }
+            // This gives up its locks as well. Nobody is to wait for this transaction
+            // because of a torrent that it leaves alone.
+            Next::GiveBack(fewer) => {
+                attempt.rollback().await?;
+                rounds = fewer;
+            }
+        }
     }
-    Ok(held)
 }
 
 /// Locks the sources of these torrents, which go with them, and returns the torrents of
@@ -335,16 +327,14 @@ async fn lock_sources(
         .collect()
 }
 
-/// Locks these torrents, and says which are what was read, which are not, and which
-/// are gone.
-async fn lock_and_compare(
+/// Locks what it can of these torrents, and returns the versions of the rows that it holds.
+async fn lock_rows(
     transaction: &mut PgConnection,
-    read: &BTreeMap<InfoHash, InputVersion>,
+    info_hashes: &[InfoHash],
     sql: LockSql,
-) -> Result<Held, sqlx::Error> {
-    let info_hashes: Vec<_> = read.keys().copied().collect();
+) -> Result<BTreeMap<InfoHash, InputVersion>, sqlx::Error> {
     let mut locked = BTreeMap::<InfoHash, InputVersion>::new();
-    for (info_hash, row) in lock(transaction, sql.contents, &info_hashes).await? {
+    for (info_hash, row) in lock(transaction, sql.contents, info_hashes).await? {
         let contents = &mut locked.entry(info_hash).or_default().contents;
         if !contents.is_empty() {
             contents.push(' ');
@@ -352,33 +342,14 @@ async fn lock_and_compare(
         contents.push_str(&row);
     }
     if let Some(hints) = sql.hints {
-        for (info_hash, row) in lock(transaction, hints, &info_hashes).await? {
+        for (info_hash, row) in lock(transaction, hints, info_hashes).await? {
             locked.entry(info_hash).or_default().hint = row;
         }
     }
-    for (info_hash, row) in lock(transaction, sql.torrents, &info_hashes).await? {
+    for (info_hash, row) in lock(transaction, sql.torrents, info_hashes).await? {
         locked.entry(info_hash).or_default().torrent = row;
     }
-    // A statement sees nothing that was committed after it started. So what
-    // came in between two locks shows only here.
-    let mut current = input_versions(transaction, &info_hashes).await?;
-    let mut held = Held::default();
-    for (info_hash, read) in read {
-        let Some(current) = current.remove(info_hash) else {
-            held.gone.push(*info_hash);
-            continue;
-        };
-        let mut locked = locked.remove(info_hash).unwrap_or_default();
-        if sql.hints.is_none() {
-            locked.hint.clone_from(&current.hint);
-        }
-        if current == *read && current == locked {
-            held.unchanged.push(*info_hash);
-        } else {
-            held.changed.push(*info_hash);
-        }
-    }
-    Ok(held)
+    Ok(locked)
 }
 
 async fn lock(
@@ -393,6 +364,26 @@ async fn lock(
         .iter()
         .map(|row| Ok((info_hash(row)?, row.try_get("version")?)))
         .collect()
+}
+
+/// As [`Rounds`] compares them.
+fn texts(versions: &BTreeMap<InfoHash, InputVersion>) -> Vec<(Hash, Version)> {
+    let text = |text: &String| text.clone().into_bytes();
+    versions
+        .iter()
+        .map(|(info_hash, version)| {
+            let version = Version::new(
+                text(&version.torrent),
+                text(&version.hint),
+                text(&version.contents),
+            );
+            (*info_hash.as_bytes(), version)
+        })
+        .collect()
+}
+
+fn info_hashes<const N: usize>(lists: [Vec<Hash>; N]) -> Vec<InfoHash> {
+    lists.concat().into_iter().map(InfoHash::new).collect()
 }
 
 fn raw(info_hashes: &[InfoHash]) -> Vec<&[u8]> {

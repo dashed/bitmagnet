@@ -16,9 +16,9 @@ file = "crates/bitmagnet-blocking/src/versions.rs"
 edits = [
   { old = '''
 contents: lock_contents!("FOR UPDATE SKIP LOCKED"),
-                hints: None,''', new = '''
+            hints: None,''', new = '''
 contents: lock_contents!(""),
-                hints: None,''' },
+            hints: None,''' },
 ]
 caught_by = [
   { program = "blocking", test = "versions::beside_lean::the_runs_that_a_weaker_rule_misses", message = "reads, save, next, next, next, writes first: step 5, Does(2, Writes, Key { torrent: 7, part: Content(1) }) real: yes, returned, 1 rows" },
@@ -30,9 +30,9 @@ file = "crates/bitmagnet-blocking/src/versions.rs"
 edits = [
   { old = '''
 contents: lock_contents!("FOR UPDATE SKIP LOCKED"),
-                hints: Some(''', new = '''
+            hints: Some(''', new = '''
 contents: lock_contents!(""),
-                hints: Some(''' },
+            hints: Some(''' },
 ]
 caught_by = [
   { program = "blocking", test = "versions::beside_lean::the_runs_that_a_weaker_rule_misses", message = "reads, delete, next, next, next, next, writes first: step 6, Does(2, Writes, Key { torrent: 7, part: Content(1) }) real: yes, returned, 1 rows" },
@@ -83,15 +83,15 @@ name = "what the second read finds is not used"
 file = "crates/bitmagnet-blocking/src/versions.rs"
 edits = [
   { old = '''
-let mut current = input_versions(transaction, &info_hashes).await?;
+let current = input_versions(&mut attempt, &asked).await?;
 ''', new = '''
-input_versions(transaction, &info_hashes).await?;
-    let mut current = locked.clone();
-    if sql.hints.is_none() {
-        for (info_hash, current) in &mut current {
-            current.hint.clone_from(&read[info_hash].hint);
+input_versions(&mut attempt, &asked).await?;
+        let mut current = locked.clone();
+        if hold == Hold::Save {
+            for (info_hash, current) in &mut current {
+                current.hint.clone_from(&read[info_hash].hint);
+            }
         }
-    }
 ''' },
 ]
 caught_by = [
@@ -100,9 +100,9 @@ caught_by = [
 
 [[bugs]]
 name = "what was locked is not compared"
-file = "crates/bitmagnet-blocking/src/versions.rs"
+file = "crates/bitmagnet-unchanged/src/lib.rs"
 edits = [
-  { old = "if current == *read && current == locked {", new = "if current == *read {" },
+  { old = "if is_same(now, &read.1) && is_locked(&locked[place].1, now, hold) {", new = "if is_same(now, &read.1) {" },
 ]
 caught_by = [
   { program = "blocking", test = "versions::beside_lean::the_runs_that_a_weaker_rule_misses", message = 'reads, writes first, save, next, next, next, commits: step 7, Finish real: yes, returned, 1 rows, {("[7,\"content\",1]", 0)' },
@@ -110,9 +110,9 @@ caught_by = [
 
 [[bugs]]
 name = "what was read is not compared"
-file = "crates/bitmagnet-blocking/src/versions.rs"
+file = "crates/bitmagnet-unchanged/src/lib.rs"
 edits = [
-  { old = "if current == *read && current == locked {", new = "if current == locked {" },
+  { old = "if is_same(now, &read.1) && is_locked(&locked[place].1, now, hold) {", new = "if is_locked(&locked[place].1, now, hold) {" },
 ]
 caught_by = [
   { program = "blocking", test = "versions::beside_lean::the_runs_that_a_weaker_rule_misses", message = 'reads, writes torrent, commits, save, next, next, next: step 7, Finish real: yes, returned, 1 rows, {("[7,\"content\",1]", 0)' },
@@ -120,15 +120,19 @@ caught_by = [
 
 [[bugs]]
 name = "the associations are not compared"
-file = "crates/bitmagnet-blocking/src/versions.rs"
+file = "crates/bitmagnet-unchanged/src/lib.rs"
 edits = [
   { old = '''
-let mut locked = locked.remove(info_hash).unwrap_or_default();
+is_same_text(&locked.torrent, &now.torrent)
+                && is_same_text(&locked.contents, &now.contents)
 ''', new = '''
-let mut locked = locked.remove(info_hash).unwrap_or_default();
-        let mut current = current;
-        current.contents.clone_from(&read.contents);
-        locked.contents.clone_from(&read.contents);
+is_same_text(&locked.torrent, &now.torrent)
+''' },
+  { old = '''
+        && is_same_text(&one.hint, &other.hint)
+        && is_same_text(&one.contents, &other.contents)
+''', new = '''
+        && is_same_text(&one.hint, &other.hint)
 ''' },
 ]
 caught_by = [
@@ -137,15 +141,13 @@ caught_by = [
 
 [[bugs]]
 name = "the hint is not compared"
-file = "crates/bitmagnet-blocking/src/versions.rs"
+file = "crates/bitmagnet-unchanged/src/lib.rs"
 edits = [
   { old = '''
-let mut locked = locked.remove(info_hash).unwrap_or_default();
+        && is_same_text(&one.hint, &other.hint)
+        && is_same_text(&one.contents, &other.contents)
 ''', new = '''
-let mut locked = locked.remove(info_hash).unwrap_or_default();
-        let mut current = current;
-        current.hint.clone_from(&read.hint);
-        locked.hint.clone_from(&read.hint);
+        && is_same_text(&one.contents, &other.contents)
 ''' },
 ]
 caught_by = [
@@ -184,9 +186,9 @@ caught_by = [
 
 [[bugs]]
 name = "every torrent has changed"
-file = "crates/bitmagnet-blocking/src/versions.rs"
+file = "crates/bitmagnet-unchanged/src/lib.rs"
 edits = [
-  { old = "if current == *read && current == locked {", new = "if false {" },
+  { old = "if is_same(now, &read.1) && is_locked(&locked[place].1, now, hold) {", new = "if false {" },
 ]
 caught_by = [
   { program = "blocking", test = "versions::beside_lean::the_runs_that_a_weaker_rule_misses", message = 'reads, save both, next, next, next: step 5, Finish real: yes, returned, 2 rows, {("[7,\"content\",1]", 1)' },
@@ -195,14 +197,9 @@ caught_by = [
 
 [[bugs]]
 name = "a torrent that is gone has changed"
-file = "crates/bitmagnet-blocking/src/versions.rs"
+file = "crates/bitmagnet-unchanged/src/lib.rs"
 edits = [
-  { old = '''
-let Some(current) = current.remove(info_hash) else {
-''', new = '''
-let Some(current) = current.remove(info_hash) else {
-            changed.push(*info_hash);
-''' },
+  { old = "return Found::Gone;", new = "return Found::Changed;" },
 ]
 caught_by = [
   { program = "blocking", test = "versions::beside_lean::the_runs_that_a_weaker_rule_misses", message = "reads, deletes torrent, commits, save, next, next, next: real: Answers { saves: [], deletes: [], changed: [7], gone: [] }" },
@@ -222,9 +219,11 @@ caught_by = [
 name = "there is no other round after a change"
 file = "crates/bitmagnet-blocking/src/versions.rs"
 edits = [
-  { old = "left.retain(|info_hash, _| now.unchanged.contains(info_hash));", new = '''
-left.clear();
-        held.unchanged = now.unchanged;''' },
+  { old = "rounds = fewer;", new = '''
+return Ok(Held {
+                    unchanged: fewer.asks(),
+                    ..fewer.none_left()
+                });''' },
 ]
 caught_by = [
   { program = "blocking", test = "versions::beside_lean::the_runs_that_a_weaker_rule_misses", message = "reads, writes torrent, commits, save both, next, next, next, next: step 6, Next real: yes, returned, 2 rows" },
