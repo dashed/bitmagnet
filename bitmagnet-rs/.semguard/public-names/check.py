@@ -269,9 +269,10 @@ def compare(known, found):
     for crate in {*known, *found["unused"]}:
         listed = known.get(crate, Counter())
         now = Counter({name: len(places) for name, places in found["unused"].get(crate, {}).items()})
-        by_no_program = {*now, *found["only-tests"].get(crate, {})}
+        used = {*found["public"].get(crate, {})} - {*now, *found["only-tests"].get(crate, {})}
         kept[crate] = listed & now
-        if listed[NO_USER_YET] and now and by_no_program >= set(found["public"][crate]):
+        # A method can look used because of another one with its name.
+        if listed[NO_USER_YET] and now and all("::" in name for name in used):
             kept[crate][NO_USER_YET] = 1
         elif now - listed:
             new[crate] = now - listed
@@ -282,7 +283,7 @@ def blind(found, known):
     """What the check doesn't see in the planted crate, or sees there and shouldn't. Takes that crate out."""
     planted = {rule: crates.pop(PLANTED, {}) for rule, crates in found.items()}
     waits = {**known, PLANTED: Counter([NO_USER_YET])}
-    alone = {**planted, "public": planted["unused"] | planted["only-tests"]}
+    alone = {**planted, "public": {name for name in planted["public"] if "::" in name or name not in USED}}
     for case, listed, names in (("not on the list", known, planted), ("has a user", waits, planted),
                                 ("has no user yet", waits, alone)):
         planted[case] = compare(listed, {rule: {PLANTED: found} for rule, found in names.items()})[0].get(PLANTED, {})
