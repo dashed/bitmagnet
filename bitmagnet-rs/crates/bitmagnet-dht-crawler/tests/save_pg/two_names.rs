@@ -22,10 +22,10 @@ use bitmagnet_dht::{
     DhtInfoHashTriageRequest, Id20,
 };
 use bitmagnet_dht_crawler::{
-    dht_persist_torrent_channel, DhtInfoHashBlockFilter, DhtInfoHashBlocker,
-    DhtInfoHashTriageWorker, DhtPersistTorrentRequest, DhtPersistTorrentWorker,
-    DhtPersistTorrentWorkerConfig, DhtSaveFilter, DhtTorrentTriageLookup, PgBlockedTorrents,
-    PgDhtTorrentBatchWriter, PgDhtTorrentTriageLookup, PgDhtTorrentV2Lookup,
+    dht_persist_torrent_channel, DhtInfoHashBlockFilter, DhtInfoHashTriageWorker,
+    DhtPersistTorrentRequest, DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig,
+    DhtSaveFilter, DhtTorrentTriageLookup, PgBlockedTorrents, PgDhtTorrentBatchWriter,
+    PgDhtTorrentTriageLookup, PgDhtTorrentV2Lookup,
 };
 use bitmagnet_metainfo::parse_info_bytes;
 use bitmagnet_model::InfoHash;
@@ -69,7 +69,7 @@ enum Mistake {
 
 /// The real filter, but it can be made wrong about a hash.
 struct Filter {
-    blocked: PgBlockedTorrents,
+    pool: PgPool,
     wrong_about: Arc<Mutex<Vec<Id20>>>,
     /// Only in the save, and the hashes that it has asked for.
     mistake: Mistake,
@@ -82,14 +82,15 @@ impl DhtInfoHashBlockFilter for Filter {
         &self,
         info_hashes: &[Id20],
     ) -> Result<Vec<Id20>, Box<dyn Error + Send + Sync>> {
-        let mut allowed = self.blocked.filter(info_hashes).await?;
+        let blocked = PgBlockedTorrents::new(self.pool.clone());
+        let mut allowed = blocked.filter(info_hashes).await?;
         allowed.retain(|hash| !self.wrong_about.lock().unwrap().contains(hash));
         match self.mistake {
             Mistake::SaveAsksAboutOneName => return Ok(info_hashes.to_vec()),
             Mistake::BlocksAlthoughThereIsARow => {
                 for (asked_for, all) in &self.asked_for {
                     if !all.iter().all(|hash| allowed.contains(hash)) {
-                        self.blocked.block(*asked_for).await?;
+                        delete_and_block(&self.pool, &[model_hash(*asked_for)]).await?;
                     }
                 }
             }
@@ -320,7 +321,7 @@ impl Drive {
             )
         };
         Arc::new(Filter {
-            blocked: PgBlockedTorrents::new(pool.clone()),
+            pool: pool.clone(),
             wrong_about: self.wrong_about.clone(),
             mistake: self.mistake,
             asked_for: batch.iter().map(all).collect(),
@@ -342,7 +343,7 @@ impl Drive {
         let (get_peers, mut asked_for) = dht_get_peers_channel();
         let (scrape, _scrapes) = dht_scrape_channel();
         let filter = Arc::new(Filter {
-            blocked: PgBlockedTorrents::new(pool.clone()),
+            pool: pool.clone(),
             wrong_about: self.wrong_about.clone(),
             mistake: Mistake::None,
             asked_for: Vec::new(),

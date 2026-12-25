@@ -425,8 +425,8 @@ mod tests {
     use tokio::sync::oneshot;
     use tokio::task::yield_now;
 
-    use crate::blocked_torrents::tests::blocked;
     use crate::persist_torrent_route::dht_persist_torrent_channel;
+    use crate::save_filter::tests::blocked;
 
     use super::*;
 
