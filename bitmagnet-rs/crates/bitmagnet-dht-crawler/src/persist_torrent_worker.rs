@@ -22,7 +22,10 @@ use crate::persist_torrent::{
 };
 use crate::persist_torrent_route::{DhtPersistTorrentReceiver, DhtPersistTorrentRequest};
 use crate::save_filter::DhtSaveFilter;
-use crate::stage::{self, as_usize, handed_on, Batch, Batches, Books, Counter, Ended, Held, Stage};
+use crate::stage::{
+    self, as_usize, handed_on, Batch, Batches, Books, Counter, DhtCrawlerStagePlaces, Ended, Held,
+    Stage,
+};
 
 /// Maximum raw requests in one production torrent-persistence batch.
 pub(crate) const DHT_PERSIST_TORRENT_BATCH_LIMIT: usize = 1_000;
@@ -168,6 +171,11 @@ pub struct DhtPersistTorrentWorkerStats {
 }
 
 impl DhtPersistTorrentWorkerStatsHandle {
+    #[must_use]
+    pub fn places(&self) -> DhtCrawlerStagePlaces {
+        self.items.places()
+    }
+
     /// The counts of requests and scrapes are of one moment, so their sums are right then.
     /// So are those of the writes among each other. All together they are right once the
     /// stage has ended.

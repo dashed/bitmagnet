@@ -1,10 +1,10 @@
 //! Owned execution of the crawler's DHT BEP-33 scrape stage.
 
 use std::future::Future;
-#[cfg(test)]
-use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+#[cfg(test)]
+use std::{future::ready, net::SocketAddr};
 
 use bitmagnet_dht::{
     DhtDiscoverySender, DhtInfoHashTriageRequest, DhtRuntimeClient, DhtScrapeReceiver,
@@ -18,7 +18,9 @@ use crate::node_query::{
     Asked, BoxFuture, NodeAnswer, NodeQuery, NodeQueryCounts, Probes, Question,
 };
 use crate::search::Search;
-use crate::stage::{self, as_usize, handed_on, Books, Counter, Ended, Held, Singles, Stage};
+use crate::stage::{
+    self, as_usize, handed_on, Books, Counter, DhtCrawlerStagePlaces, Ended, Held, Singles, Stage,
+};
 use crate::{DhtPersistSourceInput, DhtPersistSourceRequest};
 
 const DEFAULT_MAX_INFLIGHT: NonZeroUsize = NonZeroUsize::new(200).unwrap();
@@ -117,6 +119,11 @@ pub struct DhtScrapeWorkerStats {
 }
 
 impl DhtScrapeWorkerStatsHandle {
+    #[must_use]
+    pub fn places(&self) -> DhtCrawlerStagePlaces {
+        self.items.places()
+    }
+
     /// The counts of requests and results are of one moment, so their sums are right
     /// then. The others are read one by one, and theirs are right once the worker has
     /// ended.
@@ -240,9 +247,17 @@ impl DhtScrapeWorker {
         F: Future<Output = ()>,
     {
         let client = self.client.clone();
+        #[expect(
+            clippy::async_yields_async,
+            reason = "the wait for the turn is not the question"
+        )]
         let question: Question<GetPeersScrapeResult> = Box::new(move |node, info_hash| {
             let client = client.clone();
-            Box::pin(async move { client.get_peers_scrape(node, info_hash).await.ok() })
+            Box::pin(async move {
+                let may_ask = client.admit(node).await;
+                Box::pin(async move { may_ask.get_peers_scrape(info_hash).await.ok() })
+                    as BoxFuture<_>
+            })
         });
         self.core
             .run(shutdown, question, Probes::default(), None)
@@ -313,7 +328,9 @@ impl DhtScrapeWorkerCore {
     {
         let question: Question<GetPeersScrapeResult> = Box::new(move |node, info_hash| {
             let answer = query(node, info_hash);
-            Box::pin(async move { answer.await.ok() })
+            Box::pin(ready(
+                Box::pin(async move { answer.await.ok() }) as BoxFuture<_>
+            ))
         });
         let probes = Probes {
             way_back_deadline: Some(Box::new(fanout_deadline)),
@@ -382,7 +399,7 @@ impl Stage for ScrapeStage {
     type Found = DhtPersistSourceRequest;
 
     async fn work(&self, request: Self::Input, held: &mut Held<Self::Found>) -> Option<()> {
-        let answer = match self.node.ask(&request).await {
+        let answer = match self.node.ask(&request, held).await {
             Asked::Answer(answer) => answer,
             Asked::NoAnswer => return Some(()),
             Asked::Stopped => return None,
@@ -394,7 +411,7 @@ impl Stage for ScrapeStage {
             seeders_bloom: answer.seeders_bloom,
             peers_bloom: answer.peers_bloom,
         });
-        self.node.send_back(answer.nodes).await;
+        self.node.send_back(answer.nodes, held).await;
         Some(())
     }
 
