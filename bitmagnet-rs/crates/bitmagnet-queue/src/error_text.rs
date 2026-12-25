@@ -11,7 +11,8 @@ const LONGEST: usize = 8 * 1024;
 const CUT: &str = "…";
 
 /// An error that PostgreSQL can store: without a zero byte, which its `text` can't hold, and no longer than
-/// [`LONGEST`]. A URL in it has no query. Making one from the text of another changes nothing.
+/// [`LONGEST`]. A URL in it has no query, and no user or password. Making one from the text of another
+/// changes nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ErrorText(String);
 
@@ -38,7 +39,7 @@ impl From<ErrorText> for String {
     }
 }
 
-/// The text with `?…` in place of the query of each URL.
+/// The text with `?…` in place of the query of each URL, and `…@` in place of a user and a password.
 ///
 /// A URL ends at a space. One that starts after a `"` ends at the next `"`, as it can have spaces if
 /// it is no valid one. A bracket does not end it, because a query can have one.
@@ -55,15 +56,26 @@ pub fn without_url_queries(text: &str) -> String {
         let ends = |c: char| c == '"' || (!is_quoted && c.is_whitespace());
         let (url, after) = url.split_at(url.find(ends).unwrap_or(url.len()));
         shown.push_str(before);
-        if let Some((address, query)) = url.split_once('?') {
+        let (address, query) = match url.split_once('?') {
+            Some((address, query)) => (address, Some(query)),
+            None => (url, None),
+        };
+        // An `@` behind the host is part of the path.
+        let host_ends = address[3..]
+            .find(['/', '#'])
+            .map_or(address.len(), |at| at + 3);
+        if let Some(user_ends) = address[..host_ends].rfind('@') {
+            shown.push_str("://…");
+            shown.push_str(&address[user_ends..]);
+        } else {
             shown.push_str(address);
+        }
+        if let Some(query) = query {
             shown.push_str("?…");
             // What the sentence goes on with.
             let of_the_query =
                 query.trim_end_matches([')', ']', '}', '\\', '\'', ':', ',', ';', '.']);
             shown.push_str(&query[of_the_query.len()..]);
-        } else {
-            shown.push_str(url);
         }
         rest = after;
     }
@@ -79,9 +91,8 @@ mod tests {
         ErrorText::new(text).into()
     }
 
-    /// The cases are those of `TestWithoutURLQueries` in Go.
     #[test]
-    fn an_error_shows_a_url_without_its_query() {
+    fn an_error_shows_a_url_without_its_query_or_a_password() {
         for (error, shown) in [
             ("no URL? None at all", "no URL? None at all"),
             ("at http://a.b/c: refused", "at http://a.b/c: refused"),
@@ -108,6 +119,18 @@ mod tests {
             ("\"http://a.b/c?y=SECR", "\"http://a.b/c?…"),
             ("é://ü?SECRET.", "é://ü?…."),
             ("://", "://"),
+            (
+                "at postgres://user:SECRET@host:5432/db: refused",
+                "at postgres://…@host:5432/db: refused",
+            ),
+            (
+                r#"Get "https://SECRET:S@CRET@a.b?x=SECRET": timeout"#,
+                r#"Get "https://…@a.b?…": timeout"#,
+            ),
+            (
+                "at https://a.b/@c/d@e: refused",
+                "at https://a.b/@c/d@e: refused",
+            ),
         ] {
             assert_eq!(without_url_queries(error), shown, "{error}");
             assert_eq!(stored(error), shown, "{error}");
@@ -127,7 +150,7 @@ mod tests {
     /// Wherever the cut falls: in a character, in a URL, in what is left of its query or behind it.
     #[test]
     fn a_long_text_is_cut_between_two_characters() {
-        let end = "é \"http://é.b/c?x=SECRET&y=(SECRET)\"). \0 http://d?SECRET).,;";
+        let end = "é \"http://é:SECRET@é.b/c?x=SECRET&y=(SECRET)\"). \0 http://d?SECRET).,;";
         for before in LONGEST - 2 * end.len()..=LONGEST + 1 {
             let error = "e".repeat(before) + end;
             let text = stored(&error);

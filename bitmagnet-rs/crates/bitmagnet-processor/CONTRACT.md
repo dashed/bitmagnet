@@ -1510,8 +1510,8 @@ instead of failing every later call for the life of the process. Calls
 inside the backoff fail with the latched error, so their torrents take Go's
 retry path. A 401 and a disabled client still latch.
 
-**What an error shows.** An error of a job shows a URL without its query: `https://h/3/x?a=1`
-becomes `https://h/3/x?…`. The queue does that to every error that it stores, under every admission,
+**What an error shows.** An error of a job shows a URL without its query, and without a user and a
+password: `https://u:p@h/3/x?a=1` becomes `https://…@h/3/x?…`. The queue does that to every error that it stores, under every admission,
 and also takes out what PostgreSQL can't store (`ErrorText` in `bitmagnet-queue`). The worker adds
 nothing to it. A panic in the job's handler is such an error too: it takes Go's retry path with
 `job handler panicked: <message>`. What a panic prints shows its URLs in the same way, since the

@@ -16,7 +16,7 @@ const (
 // with the job's new status, so if PostgreSQL refused the text, the job would stay as it was and come first
 // again at the next claim. It refuses a zero byte and whatever is no UTF-8. Both become U+FFFD.
 //
-// Rust does the same (ErrorText).
+// Rust does the same (ErrorText), and also takes the query, the user and the password out of each URL.
 func StoredError(text string) string {
 	text = strings.ToValidUTF8(text, "\uFFFD")
 	text = strings.ReplaceAll(text, "\x00", "\uFFFD")
