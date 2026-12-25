@@ -1600,7 +1600,7 @@ async fn progress_metrics_time_each_claimed_job_and_stamp_every_poll() {
     );
     assert_eq!(job_duration(&metrics, "count", "failed"), 1.0);
 
-    // A job past its deadline settles as a retry without running.
+    // A job past its deadline fails without running, though it has retries left.
     let expired = enqueue(&store, &supported_params(&[HASH_B, HASH_A])).await;
     sqlx::query(
         "UPDATE queue_jobs SET deadline = clock_timestamp() - interval '1 second' WHERE id = $1",
@@ -1612,19 +1612,19 @@ async fn progress_metrics_time_each_claimed_job_and_stamp_every_poll() {
     let (outcome, before, after, metrics) = poll().await;
     assert!(matches!(
         outcome,
-        AdmittedConsumeOutcome::Settled(ConsumeOutcome::RetryScheduled { ref job, .. }) if job.id == expired
+        AdmittedConsumeOutcome::Settled(ConsumeOutcome::Failed { ref job, .. }) if job.id == expired
     ));
     assert!(
         (before..=after).contains(&metrics[LAST_SETTLED]),
         "{metrics:?}"
     );
-    assert_eq!(job_duration(&metrics, "count", "retry"), 2.0);
+    assert_eq!(job_duration(&metrics, "count", "failed"), 2.0);
 
     // Each outcome's histogram counts exactly its counter's jobs.
     for (outcome, reason, count) in [
         ("processed", "", 1),
-        ("retry", "", 2),
-        ("failed", "", 1),
+        ("retry", "", 1),
+        ("failed", "", 2),
         ("abstained", "hint", 1),
     ] {
         assert_eq!(jobs.with_label_values(&[outcome, reason]).get(), count);
