@@ -15,6 +15,8 @@ A level belongs to one guarantee, not to a program. CI fails if a level here has
 
 Go's behaviour is no specification of a guarantee. Only the parsers and the classifier take it as one. A comparison with recorded answers of Go is worth having, and gives no level here.
 
+**For the crawler, level 5 is for what it decides.** The network, how Tokio schedules its tasks, and what PostgreSQL does stay at level 3: they are checked by running the real code, and no proof covers them. So a guarantee at level 5 also names what it leaves to them.
+
 CI can't tell whether a theorem or a model says what the promise means. So each proof that counts for L5 has a sentence here, for a reader to compare.
 
 ## Overview
@@ -30,10 +32,10 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | DHT crawler | [Each hash gets through the stages, or leaves for a reason that is counted](#crawler-stages) | L1, L2, L3 | L5 | P0 |
 | DHT crawler | [If a budget is set, the places of three stages stay within it, and each stage has at least one](#stage-places) | L1 | L5 | P2 |
 | DHT crawler | [The books of a stage count each hash and each result once, and let no more batches work than its limit](#stage-books) | L1, L2, L3, L4 | L5 | P0 |
-| DHT crawler | [A stop ends the crawler in time, from outside or inside, also with a silent database, and says what it cut off](#crawler-stop) | L1, L2, L3 | L4 | P1 |
-| DHT crawler | [A stop from outside is a good end for the crawler's maintenance, in whatever order its tasks hear it. A task that had ended by itself, failed or panicked is reported](#maintenance-end) | L1, L2, L3 | L3 | P2 |
-| DHT crawler | [A program hears every signal, closes what it opened in order, ends within its limit whatever its work or a client does, and says that all went well only if that is true. A stop leaves each request the time that it may take](#program-end) | L1, L2, L3 | L4 | P1 |
-| DHT crawler | [A batch of torrents is saved together with jobs that will read it, or not at all](#crawler-save) | L1, L2, L3 | L3 | P0 |
+| DHT crawler | [A stop ends the crawler in time, from outside or inside, also with a silent database, and says what it cut off](#crawler-stop) | L1, L2, L3 | L5 | P1 |
+| DHT crawler | [A stop from outside is a good end for the crawler's maintenance, in whatever order its tasks hear it. A task that had ended by itself, failed or panicked is reported](#maintenance-end) | L1, L2, L3 | L5 | P2 |
+| DHT crawler | [A program hears every signal, closes what it opened in order, ends within its limit whatever its work or a client does, and says that all went well only if that is true. A stop leaves each request the time that it may take](#program-end) | L1, L2, L3 | L5 | P1 |
+| DHT crawler | [A batch of torrents is saved together with jobs that will read it, or not at all](#crawler-save) | L1, L2, L3 | L5 | P0 |
 | DHT crawler | [Metadata is taken only if it has the hash that was asked for](#crawler-metadata) | none | L5 | P1 |
 | DHT crawler | [The ID of a node is never taken for the hash of a torrent, nor the other way round](#identities) | none | L4 | P2 |
 | Queue | [Each job settles once, whoever fails, disconnects or dies, with Go beside it, through the handoff and back](#queue-one-owner) | L1, L2, L3 | L4 | P1 |
@@ -78,7 +80,7 @@ Every packet from the network becomes a message that keeps the rules, or an erro
 - **Architecture:** None before the proof: `decode_inbound` is the only way in.
 - **Way to L5:** Kani on the real decoder: for every packet up to a stated length it ends, stays inside its input and accepts only what keeps the rules. Contracts on the small functions for every length.
 - **Done when:** The harnesses run in CI, each kind of message is shown to be reachable, and two planted bugs for each rule are refused.
-- **Depends on:** [#38](https://github.com/dashed/bitmagnet/issues/38)
+- **Depends on:** [#218](https://github.com/dashed/bitmagnet/issues/218), [#38](https://github.com/dashed/bitmagnet/issues/38)
 
 ### compact-values
 
@@ -96,6 +98,7 @@ Addresses, nodes and IDs are read from and written to exactly the bytes that BEP
 - **Architecture:** Done: both kinds of lists are read through one function.
 - **Way to L5:** Kani, for every value.
 - **Done when:** The harnesses run in CI, and a wrong width, a wrong order and a lost entry are each refused.
+- **Depends on:** [#217](https://github.com/dashed/bitmagnet/issues/217)
 
 ### dht-loop
 
@@ -114,7 +117,7 @@ No packet ends the loop that takes every datagram, and a reply that cannot be se
 - **Architecture:** None for the waits: `failed_receive.rs` has no clock and no error in it.
 - **Way to L5:** Kani. The waits are done. The panics belong to `dht-decoder` and to the responder.
 - **Done when:** The harness runs in CI, and a wait of nothing and a loop that never gives up are refused.
-- **Depends on:** dht-decoder
+- **Depends on:** [#222](https://github.com/dashed/bitmagnet/issues/222), dht-decoder
 
 ### dht-routing-tree
 
@@ -134,7 +137,7 @@ The routing tree is exactly the set of IDs that were admitted and not dropped, a
 - **Architecture:** Done: a crate of its own without dependencies. `bitmagnet-dht` only converts its type for an ID.
 - **Way to L5:** Aeneas translates the real code into Lean, and the theorems are about that translation: membership, counts, no panic, at most 160 levels, `closest`, and the rule of admission.
 - **Done when:** Official Lean accepts the proofs in CI, the translation is made again and compared there, and eight planted bugs in the Rust code each break a proof.
-- **Depends on:** [#38](https://github.com/dashed/bitmagnet/issues/38), [#101](https://github.com/dashed/bitmagnet/issues/101)
+- **Depends on:** [#219](https://github.com/dashed/bitmagnet/issues/219), [#38](https://github.com/dashed/bitmagnet/issues/38), [#101](https://github.com/dashed/bitmagnet/issues/101)
 
 ### dht-table
 
@@ -151,7 +154,7 @@ The node table, the hash table and the map by address agree with each other afte
 - **Architecture:** None yet. All three are private to one type already.
 - **Way to L5:** Spock drives the real `KTableCore`. The model takes the theorems about the tree as its rules. Then `spock prove` for every size.
 - **Done when:** The driver runs in CI, a table that refuses everything is refused, and so are planted bugs in each of the three maps.
-- **Depends on:** dht-routing-tree
+- **Depends on:** [#219](https://github.com/dashed/bitmagnet/issues/219), dht-routing-tree
 
 ### dht-transactions
 
@@ -171,7 +174,7 @@ Each query ends exactly once: with the answer of the node that was asked, with i
 - **Architecture:** Done: the table has no lock, no channel and no clock in it.
 - **Way to L5:** Spock for the protocol, driven on the real registry. Kani for the table.
 - **Done when:** An answer from another address, a second answer and an answer after the timeout are each shown to be ignored, and planted bugs for all three are refused.
-- **Depends on:** [#38](https://github.com/dashed/bitmagnet/issues/38)
+- **Depends on:** [#220](https://github.com/dashed/bitmagnet/issues/220), [#38](https://github.com/dashed/bitmagnet/issues/38)
 
 ## DHT crawler
 
@@ -193,7 +196,7 @@ Each hash gets through the stages, or leaves for a reason that is counted.
 - **Architecture:** The work of a stage ends with a result or a reason, and the module counts both.
 - **Way to L5:** The books are proven, see `stage-books`. For the loop, a kernel that decides what comes next, without tokio.
 - **Done when:** Each stage uses the module, no stage has a queue or a set of tasks of its own, and a hash that is dropped without a reason does not compile or is counted.
-- **Depends on:** stage-books, [#38](https://github.com/dashed/bitmagnet/issues/38)
+- **Depends on:** [#226](https://github.com/dashed/bitmagnet/issues/226), [#227](https://github.com/dashed/bitmagnet/issues/227), stage-books, [#38](https://github.com/dashed/bitmagnet/issues/38)
 
 ### stage-places
 
@@ -213,6 +216,7 @@ If a budget is set, the places of three stages stay within it, and each stage ha
 - **Architecture:** Done: the split is a crate of its own without dependencies.
 - **Way to L5:** Aeneas on that crate.
 - **Done when:** Official Lean accepts the proofs in CI, the translation is made again and compared there, and planted bugs in the crate each break a proof.
+- **Depends on:** [#225](https://github.com/dashed/bitmagnet/issues/225)
 
 ### stage-books
 
@@ -232,7 +236,7 @@ The books of a stage count each hash and each result once, and let no more batch
 - **Architecture:** None.
 - **Way to L5:** Aeneas translates the real code into Lean. The specification has each hash by itself, and the theorems say that the numbers of the code are the counts.
 - **Done when:** Official Lean accepts the proofs in CI, the translation is made again and compared there, and each planted bug in the Rust code breaks a proof.
-- **Depends on:** [#38](https://github.com/dashed/bitmagnet/issues/38)
+- **Depends on:** [#226](https://github.com/dashed/bitmagnet/issues/226), [#38](https://github.com/dashed/bitmagnet/issues/38)
 
 ### crawler-stop
 
@@ -248,11 +252,11 @@ A stop ends the crawler in time, from outside or inside, also with a silent data
 - **Runs too, and counts for no level:** `generated crawler_histories`, `generated crawler_histories::*`
 - **Refused:** L2: 20 in the same campaigns; L3: 9 in the same campaigns
 - **Bounds:** One stop for each run, with a paused clock. That nothing starts once a stage is closed holds for every size. That a closed stage ends is checked for two batches.
-- **Missing:** For level 4, a value for the stop that only the supervisor's clock makes.
-- **Architecture:** All stages use the module, so none can miss the stop. What is left is that value.
-- **Way to L4:** Types, as in crawler-stages.
-- **Done when:** A stage can't be started without the stop and its clock.
-- **Depends on:** crawler-stages
+- **Missing:** For level 4, a value for the stop that only the supervisor's clock makes. For level 5, the proof about what a stage does next.
+- **Architecture:** All stages use the module, so none can miss the stop. What is left is that value, and that the ledger decides what the loop of a stage does next, `Ledger::next`.
+- **Way to L5:** Types, as in crawler-stages. Aeneas and Lean for `Ledger::next`. Kani for how the time of a stop is shared out, see [#205](https://github.com/dashed/bitmagnet/pull/205). That a task ends when it is dropped, and that the clock is heard, is up to Tokio and stays at level 3.
+- **Done when:** A stage can't be started without the stop and its clock. A theorem for every history: once a stage is closed nothing starts, and its loop ends when nobody can send any more and each batch at work has ended or was dropped. A proof for every limit that the parts of a stop add up to it.
+- **Depends on:** [#232](https://github.com/dashed/bitmagnet/issues/232), crawler-stages
 
 ### maintenance-end
 
@@ -266,10 +270,11 @@ A stop from outside is a good end for the crawler's maintenance, in whatever ord
 - **Evidence:** `model maintenance_stop::*`, `driver maintenance_stop::*`
 - **Refused:** L2: 9 in the same campaigns; L3: 2 in the same campaigns
 - **Bounds:** The model has 4 tasks, the driver all 9, on one thread and with tasks that only end. The race of the real tasks is tried 400 times on several threads.
-- **Missing:** Nothing for this level.
-- **Architecture:** None.
-- **Way to L3:** None.
-- **Done when:** No higher target.
+- **Missing:** For level 5, a proof about the function that says whether an end was good.
+- **Architecture:** What the supervisor keeps about the ends of its tasks moves into a file without a task or a channel.
+- **Way to L5:** Kani on that file, see [#207](https://github.com/dashed/bitmagnet/pull/207). That Tokio reports each end once stays at level 3, with the driver.
+- **Done when:** A proof for all nine tasks, whatever becomes of each: the end is good if and only if the stop came from outside, no task had ended before it, and none failed. Planted bugs are refused.
+- **Depends on:** [#232](https://github.com/dashed/bitmagnet/issues/232)
 
 ### program-end
 
@@ -284,10 +289,11 @@ A program hears every signal, closes what it opened in order, ends within its li
 - **Evidence:** `model program_frame::*`, `driver program_frame::*`
 - **Refused:** L2: 24 in the same campaigns; L3: 2 in the same campaigns
 - **Bounds:** 3 signals, 2 closers and 2 stops that the work asks for, with a paused clock and real sockets for HTTP. The metrics server and the signals are played by the driver. Real signals have a few fixed cases, and so has the comparison of a request's limit with the stop.
-- **Missing:** A proof of the arithmetic of the limit for every limit.
-- **Architecture:** None is needed for the proof. The other programs move in one after the other.
-- **Way to L4:** Types for the ways around it. Kani for the arithmetic, which has no I/O.
-- **Done when:** A proof covers every limit.
+- **Missing:** A proof of the arithmetic of the limit for every limit, and one about what the frame does next.
+- **Architecture:** What the frame does after a signal, an end or a limit becomes a function without Tokio. The other programs move in one after the other.
+- **Way to L5:** A proof about that function. Kani for the arithmetic of the limit, see [#205](https://github.com/dashed/bitmagnet/pull/205). Types for the ways around it. Real signals, sockets and Tokio's clock stay at level 3, with the driver.
+- **Done when:** A proof for every order of signals, ends and limits: the program closes what it opened in order, and says that all went well only if that is true. A proof that covers every limit. Planted bugs are refused.
+- **Depends on:** [#233](https://github.com/dashed/bitmagnet/issues/233)
 
 ### crawler-save
 
@@ -303,11 +309,11 @@ A batch of torrents is saved together with jobs that will read it, or not at all
 - **Runs too, and counts for no level:** `generated crawler_saves`, `generated crawler_rows`
 - **Refused:** L2: 10 in the same campaigns; L3: 4 in the same campaigns
 - **Bounds:** Two torrents and up to three batches in the model. The generated runs have batches of up to 180 torrents.
-- **Missing:** Nothing for level 3. A connection that is dead but not closed holds up a save, which no run tries.
-- **Architecture:** None.
-- **Way to L3:** Spock drives the real writer beside jobs that wait and run. Ephyra compares it with Go.
-- **Done when:** `INSERT INTO queue_jobs` is left in one file of the workspace, and the old writer is refused by the driver.
-- **Depends on:** queue-covers-change, [#39](https://github.com/dashed/bitmagnet/issues/39)
+- **Missing:** For level 5, that function and the proof about it. A connection that is dead but not closed holds up a save, which no run tries.
+- **Architecture:** What the writer does after each answer of the database becomes a function without a database and without a clock, in a crate of its own.
+- **Way to L5:** The answers are: saved, refused, unknown and busy. The function says whether to try again, to halve the batch, to give up or that it is done. Aeneas translates it, and Lean proves it. **What PostgreSQL does stays at level 3**: Spock drives the real writer beside jobs that wait and run, and Ephyra compares it with Go.
+- **Done when:** Theorems for batches of every size and answers in every order: a torrent counts as saved only after an answer that says so, one whose commit was not heard is never reported as not saved, none is forgotten when a batch is halved, and it comes to an end. The writer decides nothing by itself. `INSERT INTO queue_jobs` is left in one file of the workspace.
+- **Depends on:** [#230](https://github.com/dashed/bitmagnet/issues/230), [#231](https://github.com/dashed/bitmagnet/issues/231), queue-covers-change, [#39](https://github.com/dashed/bitmagnet/issues/39)
 
 ### crawler-metadata
 
@@ -324,7 +330,7 @@ Metadata is taken only if it has the hash that was asked for.
 - **Architecture:** The parser gives out a type that only it can make, after it has compared the hash.
 - **Way to L5:** Types for the comparison, and Kani for the parser.
 - **Done when:** Code that has parsed metadata has proof of the comparison in its type, and a parser without the comparison is refused.
-- **Depends on:** dht-decoder
+- **Depends on:** [#228](https://github.com/dashed/bitmagnet/issues/228), [#229](https://github.com/dashed/bitmagnet/issues/229), dht-decoder
 
 ### identities
 
@@ -338,7 +344,7 @@ The ID of a node is never taken for the hash of a torrent, nor the other way rou
 - **Refused:** nothing yet
 - **Missing:** Two types.
 - **Architecture:** `NodeId` and the `InfoHash` of `bitmagnet-model`, and one place where bytes from the network become one or the other.
-- **Way to L4:** The compiler, and a test that a mix-up does not compile.
+- **Way to L4:** The compiler, and a test that a mix-up does not compile. The target stays at level 4: that the compiler refuses to mix them is the strongest that there is, and nothing is left to prove.
 - **Done when:** No function of the crawler takes an `Id20`.
 - **Depends on:** [#58](https://github.com/dashed/bitmagnet/issues/58)
 

@@ -143,7 +143,7 @@ technique = "Kani on the real decoder: for every packet up to a stated length it
 accept = "The harnesses run in CI, each kind of message is shown to be reachable, and two planted bugs for each rule are refused."
 priority = "P0"
 target = 5
-needs = ["[#38](https://github.com/dashed/bitmagnet/issues/38)"]
+needs = ["[#218](https://github.com/dashed/bitmagnet/issues/218)", "[#38](https://github.com/dashed/bitmagnet/issues/38)"]
 [guarantee.only_in]
 'KrpcMessage::decode_inbound\(' = ["bitmagnet-dht/src/receive.rs"]
 'KrpcMessage::decode\(' = []
@@ -165,6 +165,7 @@ technique = "Kani, for every value."
 accept = "The harnesses run in CI, and a wrong width, a wrong order and a lost entry are each refused."
 priority = "P0"
 target = 5
+needs = ["[#217](https://github.com/dashed/bitmagnet/issues/217)"]
 [guarantee.states]
 "harness bitmagnet_dht::compact::proofs::an_ipv4_address_is_written_as_specified_and_read_back" = "Each address and port of IPv4 is written as specified, and read back"
 "harness bitmagnet_dht::compact::proofs::an_ipv6_address_is_written_as_specified_and_read_back" = "Each address and port of IPv6 is written as specified, and read back"
@@ -199,7 +200,7 @@ technique = "Kani. The waits are done. The panics belong to `dht-decoder` and to
 accept = "The harness runs in CI, and a wait of nothing and a loop that never gives up are refused."
 priority = "P1"
 target = 5
-needs = ["dht-decoder"]
+needs = ["[#222](https://github.com/dashed/bitmagnet/issues/222)", "dht-decoder"]
 [guarantee.only_in]
 'send_dht_reply\(' = ["bitmagnet-dht/src/dht_concurrent_supervisor.rs"]
 'DhtConcurrentSupervisor::new\(' = ["bitmagnet-dht/src/dht_runtime.rs"]
@@ -222,7 +223,7 @@ technique = "Aeneas translates the real code into Lean, and the theorems are abo
 accept = "Official Lean accepts the proofs in CI, the translation is made again and compared there, and eight planted bugs in the Rust code each break a proof."
 priority = "P0"
 target = 5
-needs = ["[#38](https://github.com/dashed/bitmagnet/issues/38)", "[#101](https://github.com/dashed/bitmagnet/issues/101)"]
+needs = ["[#219](https://github.com/dashed/bitmagnet/issues/219)", "[#38](https://github.com/dashed/bitmagnet/issues/38)", "[#101](https://github.com/dashed/bitmagnet/issues/101)"]
 [guarantee.only_in]
 'RoutingTree::new\(' = ["bitmagnet-dht/src/routing_tree.rs", "bitmagnet-dht/src/ktable_core.rs", "bitmagnet-dht/src/node_table.rs"]
 
@@ -239,7 +240,7 @@ technique = "Spock drives the real `KTableCore`. The model takes the theorems ab
 accept = "The driver runs in CI, a table that refuses everything is refused, and so are planted bugs in each of the three maps."
 priority = "P1"
 target = 5
-needs = ["dht-routing-tree"]
+needs = ["[#219](https://github.com/dashed/bitmagnet/issues/219)", "dht-routing-tree"]
 [guarantee.only_in]
 'KTableCore::new\(' = ["bitmagnet-dht/src/ktable.rs"]
 
@@ -262,7 +263,7 @@ technique = "Spock for the protocol, driven on the real registry. Kani for the t
 accept = "An answer from another address, a second answer and an answer after the timeout are each shown to be ignored, and planted bugs for all three are refused."
 priority = "P1"
 target = 5
-needs = ["[#38](https://github.com/dashed/bitmagnet/issues/38)"]
+needs = ["[#220](https://github.com/dashed/bitmagnet/issues/220)", "[#38](https://github.com/dashed/bitmagnet/issues/38)"]
 [guarantee.only_in]
 'TransactionRegistry::(new|default)\(' = ["bitmagnet-dht/src/dht_runtime.rs"]
 
@@ -286,7 +287,7 @@ technique = "The books are proven, see `stage-books`. For the loop, a kernel tha
 accept = "Each stage uses the module, no stage has a queue or a set of tasks of its own, and a hash that is dropped without a reason does not compile or is counted."
 priority = "P0"
 target = 5
-needs = ["stage-books", "[#38](https://github.com/dashed/bitmagnet/issues/38)"]
+needs = ["[#226](https://github.com/dashed/bitmagnet/issues/226)", "[#227](https://github.com/dashed/bitmagnet/issues/227)", "stage-books", "[#38](https://github.com/dashed/bitmagnet/issues/38)"]
 [guarantee.only_in]
 '\bOption<Entry>' = ["bitmagnet-dht-crawler/src/stage/books.rs", "bitmagnet-stage-ledger/src/lib.rs"]
 # No stage has tasks of its own. These are the module, what runs whole programs, and the DHT's own workers.
@@ -310,7 +311,7 @@ technique = "Aeneas on that crate."
 accept = "Official Lean accepts the proofs in CI, the translation is made again and compared there, and planted bugs in the crate each break a proof."
 priority = "P2"
 target = 5
-needs = []
+needs = ["[#225](https://github.com/dashed/bitmagnet/issues/225)"]
 [guarantee.only_in]
 '\bplaces\([a-z]+, &STAGES\)' = ["bitmagnet-dht-crawler/src/stage_places.rs"]
 '\bStagePlaces \{' = ["bitmagnet-dht-crawler/src/stage_places.rs"]
@@ -334,7 +335,7 @@ technique = "Aeneas translates the real code into Lean. The specification has ea
 accept = "Official Lean accepts the proofs in CI, the translation is made again and compared there, and each planted bug in the Rust code breaks a proof."
 priority = "P0"
 target = 5
-needs = ["[#38](https://github.com/dashed/bitmagnet/issues/38)"]
+needs = ["[#226](https://github.com/dashed/bitmagnet/issues/226)", "[#38](https://github.com/dashed/bitmagnet/issues/38)"]
 [guarantee.only_in]
 '\bLedger::new\(' = ["bitmagnet-dht-crawler/src/stage/books.rs"]
 '\bEntry \{' = ["bitmagnet-stage-ledger/src/lib.rs"]
@@ -351,13 +352,13 @@ state = "The clock starts in one place for all three triggers. It is the clock o
 evidence = ["model crawler_stages::*", "driver crawler_stages::*", "generated crawler_histories", "generated crawler_histories::*", "inductive stage_ledger::*", "driver stage_ledger::*"]
 bypasses = "A stage takes any future for its stop, also one that never ends."
 bounds = "One stop for each run, with a paused clock. That nothing starts once a stage is closed holds for every size. That a closed stage ends is checked for two batches."
-missing = "For level 4, a value for the stop that only the supervisor's clock makes."
-change = "All stages use the module, so none can miss the stop. What is left is that value."
-technique = "Types, as in crawler-stages."
-accept = "A stage can't be started without the stop and its clock."
+missing = "For level 4, a value for the stop that only the supervisor's clock makes. For level 5, the proof about what a stage does next."
+change = "All stages use the module, so none can miss the stop. What is left is that value, and that the ledger decides what the loop of a stage does next, `Ledger::next`."
+technique = "Types, as in crawler-stages. Aeneas and Lean for `Ledger::next`. Kani for how the time of a stop is shared out, see [#205](https://github.com/dashed/bitmagnet/pull/205). That a task ends when it is dropped, and that the clock is heard, is up to Tokio and stays at level 3."
+accept = "A stage can't be started without the stop and its clock. A theorem for every history: once a stage is closed nothing starts, and its loop ends when nobody can send any more and each batch at work has ended or was dropped. A proof for every limit that the parts of a stop add up to it."
 priority = "P1"
-needs = ["crawler-stages"]
-target = 4
+needs = ["[#232](https://github.com/dashed/bitmagnet/issues/232)", "crawler-stages"]
+target = 5
 [guarantee.only_in]
 # A sender that keeps its place in a queue holds up a stage that ends. No input of a stage gives one out: these
 # are the routes of the maintenance, and the way back to it.
@@ -375,12 +376,13 @@ evidence = ["model maintenance_stop::*", "driver maintenance_stop::*"]
 bounds = "The model has 4 tasks, the driver all 9, on one thread and with tasks that only end. The race of the real tasks is tried 400 times on several threads."
 bypasses = "A task that ends by itself in the moment between the supervisor's look and its word to the others counts as stopped. Its cause is still reported if it is a panic, a failed target or the end of the network."
 state = "One function says whether an end was good, and both programs use it."
-missing = "Nothing for this level."
-change = "None."
-technique = "None."
-accept = "No higher target."
+missing = "For level 5, a proof about the function that says whether an end was good."
+change = "What the supervisor keeps about the ends of its tasks moves into a file without a task or a channel."
+technique = "Kani on that file, see [#207](https://github.com/dashed/bitmagnet/pull/207). That Tokio reports each end once stays at level 3, with the driver."
+accept = "A proof for all nine tasks, whatever becomes of each: the end is good if and only if the stop came from outside, no task had ended before it, and none failed. Planted bugs are refused."
 priority = "P2"
-target = 3
+target = 5
+needs = ["[#232](https://github.com/dashed/bitmagnet/issues/232)"]
 
 [[guarantee]]
 id = "program-end"
@@ -394,12 +396,13 @@ evidence = ["model program_frame::*", "driver program_frame::*"]
 bounds = "3 signals, 2 closers and 2 stops that the work asks for, with a paused clock and real sockets for HTTP. The metrics server and the signals are played by the driver. Real signals have a few fixed cases, and so has the comparison of a request's limit with the stop."
 bypasses = "All other programs. Work that blocks every thread of tokio, and a start that blocks its own thread, stop the clock."
 state = "Work can't be made without the stop, and `main` can only return an end that the frame has made."
-missing = "A proof of the arithmetic of the limit for every limit."
-change = "None is needed for the proof. The other programs move in one after the other."
-technique = "Types for the ways around it. Kani for the arithmetic, which has no I/O."
-accept = "A proof covers every limit."
+missing = "A proof of the arithmetic of the limit for every limit, and one about what the frame does next."
+change = "What the frame does after a signal, an end or a limit becomes a function without Tokio. The other programs move in one after the other."
+technique = "A proof about that function. Kani for the arithmetic of the limit, see [#205](https://github.com/dashed/bitmagnet/pull/205). Types for the ways around it. Real signals, sockets and Tokio's clock stay at level 3, with the driver."
+accept = "A proof for every order of signals, ends and limits: the program closes what it opened in order, and says that all went well only if that is true. A proof that covers every limit. Planted bugs are refused."
 priority = "P1"
-target = 4
+target = 5
+needs = ["[#233](https://github.com/dashed/bitmagnet/issues/233)"]
 [guarantee.only_in]
 'SignalKind::terminate|signal::ctrl_c\(' = ["bitmagnet-common/src/signals.rs"]
 'hyper(_util)?::server|serve_connection\(' = ["bitmagnet-program/src/http.rs"]
@@ -416,13 +419,13 @@ programs = ["bitmagnet-dht-crawler-app"]
 levels = [1, 2, 3]
 evidence = ["model crawler_save::*", "driver crawler_save::*", "generated crawler_saves", "generated crawler_rows"]
 bounds = "Two torrents and up to three batches in the model. The generated runs have batches of up to 180 torrents."
-missing = "Nothing for level 3. A connection that is dead but not closed holds up a save, which no run tries."
-change = "None."
-technique = "Spock drives the real writer beside jobs that wait and run. Ephyra compares it with Go."
-accept = "`INSERT INTO queue_jobs` is left in one file of the workspace, and the old writer is refused by the driver."
+missing = "For level 5, that function and the proof about it. A connection that is dead but not closed holds up a save, which no run tries."
+change = "What the writer does after each answer of the database becomes a function without a database and without a clock, in a crate of its own."
+technique = "The answers are: saved, refused, unknown and busy. The function says whether to try again, to halve the batch, to give up or that it is done. Aeneas translates it, and Lean proves it. **What PostgreSQL does stays at level 3**: Spock drives the real writer beside jobs that wait and run, and Ephyra compares it with Go."
+accept = "Theorems for batches of every size and answers in every order: a torrent counts as saved only after an answer that says so, one whose commit was not heard is never reported as not saved, none is forgotten when a batch is halved, and it comes to an end. The writer decides nothing by itself. `INSERT INTO queue_jobs` is left in one file of the workspace."
 priority = "P0"
-target = 3
-needs = ["queue-covers-change", "[#39](https://github.com/dashed/bitmagnet/issues/39)"]
+target = 5
+needs = ["[#230](https://github.com/dashed/bitmagnet/issues/230)", "[#231](https://github.com/dashed/bitmagnet/issues/231)", "queue-covers-change", "[#39](https://github.com/dashed/bitmagnet/issues/39)"]
 [guarantee.only_in]
 'INSERT INTO (public\.)?torrents\b' = ["bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs"]
 # One place decides which answers are unknown, and one what a stage does then. A scrape needs a `Saved`.
@@ -442,7 +445,7 @@ technique = "Types for the comparison, and Kani for the parser."
 accept = "Code that has parsed metadata has proof of the comparison in its type, and a parser without the comparison is refused."
 priority = "P1"
 target = 5
-needs = ["dht-decoder"]
+needs = ["[#228](https://github.com/dashed/bitmagnet/issues/228)", "[#229](https://github.com/dashed/bitmagnet/issues/229)", "dht-decoder"]
 [guarantee.only_in]
 '\bparse_info_bytes\(' = ["bitmagnet-dht-crawler/src/peer_wire_meta_info_requester.rs", "bitmagnet-metainfo/src/lib.rs"]
 
@@ -455,7 +458,7 @@ programs = ["bitmagnet-dht-crawler-app"]
 bypasses = "Both are an `Id20`."
 missing = "Two types."
 change = "`NodeId` and the `InfoHash` of `bitmagnet-model`, and one place where bytes from the network become one or the other."
-technique = "The compiler, and a test that a mix-up does not compile."
+technique = "The compiler, and a test that a mix-up does not compile. The target stays at level 4: that the compiler refuses to mix them is the strongest that there is, and nothing is left to prove."
 accept = "No function of the crawler takes an `Id20`."
 priority = "P2"
 target = 4

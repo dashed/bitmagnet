@@ -224,8 +224,9 @@ def without_proof(guarantee, counted, level):
     if not states:
         yield f"level {level} needs `states`: each proof that states a part of the promise, and which part"
         return
-    proofs = {line: about for line, about, holds in counted
-              if holds and about and line.split()[0] in KINDS[level]}
+    of_level = [(line, about, holds) for line, about, holds in counted if line.split()[0] in KINDS[level]]
+    proofs = {line: about for line, about, holds in of_level if holds and about}
+    refused = {about for _, about, holds in of_level if holds is False}
     for line, says in states.items():
         if line not in proofs:
             yield f"`{line}` is in `states`, but it is no proof about its `owner` that holds, by its full name"
@@ -240,7 +241,7 @@ def without_proof(guarantee, counted, level):
                 yield f"{path} is in `unproven`, so level 3 has to cover it"
         elif not stated:
             yield f"level {level} says nothing about {path}: no line in `states` is about it"
-        elif not (any(holds is False and about == proofs[stated[0]] for _, about, holds in counted)
+        elif not (refused & {proofs[line] for line in stated}
                   or any(evidence.noticed(listed, [path], stated) for listed in guarantee.get("planted", []))):
             yield (f"level {level} needs something that is refused for {path}: a list in `planted` with a bug "
                    "that a line in `states` notices. A sentence is no control")
@@ -376,6 +377,9 @@ def page(guarantees, abstractions, spare, lines):
                 "Go's behaviour is no specification of a guarantee. Only the parsers and the "
                 "classifier take it as one. A comparison with recorded answers of Go is worth having, "
                 "and gives no level here.", "",
+                "**For the crawler, level 5 is for what it decides.** The network, how Tokio schedules its "
+                "tasks, and what PostgreSQL does stay at level 3: they are checked by running the real code, "
+                "and no proof covers them. So a guarantee at level 5 also names what it leaves to them.", "",
                 "CI can't tell whether a theorem or a model says what the promise means. So each proof "
                 "that counts for L5 has a sentence here, for a reader to compare.", "", "## Overview", "",
                 "| Part | Guarantee | Now | Target | Priority |", "| --- | --- | --- | --- | --- |")
@@ -513,10 +517,10 @@ def faults(lines, sources):
     yield "`elsewhere` has to say why", decoder(evidence=[borrowed], elsewhere={borrowed: "todo"})
     yield "or it is about this", on("worker-keeps-torrents", evidence=[borrowed], elsewhere={
         borrowed: "The real worker runs here with lost replies"})
-    yield "`model lost_replies::", decoder(levels=[2], evidence=["model lost_replies::*"], elsewhere={
-        "model lost_replies::*": "This model is about packets as well"})
-    yield "level 3 needs something that is refused", decoder(levels=[3], evidence=["driver lost_replies::*"], elsewhere={
-        "driver lost_replies::*": "The real worker decodes packets as well"})
+    for level, kind in {2: "model", 3: "driver"}.items():
+        every = f"{kind} lost_replies::*"
+        yield "`model lost_replies::" if level == 2 else "level 3 needs something that is refused", decoder(
+            levels=[level], evidence=[every], elsewhere={every: "This one is about packets as well"})
 
     # Controls that are none.
     yield "level 3 needs something that is refused", on(
@@ -526,6 +530,13 @@ def faults(lines, sources):
     yield "level 2 needs something that is refused", on(
         "queue-one-owner", levels=[2], evidence=["model both_workers::both", "model queue_standby::bug_*"])
     yield "level 5 needs something that is refused", proven({DECODER: LOOKS}, planted=[])
+    # It is about the same module, but shows only that a test can fail, and no proof.
+    failing = "test bitmagnet_dht::inbound::tests::fails"
+
+    def beside_a_test(at):
+        at["lines"][failing] = False
+        proven({DECODER: LOOKS}, planted=[], evidence=[DECODER, failing])(at)
+    yield "level 5 needs something that is refused", beside_a_test
     yield "it is no list of planted bugs", proven({DECODER: LOOKS}, planted=["README.md"])
     yield "there is no list nobody", proven({DECODER: LOOKS}, planted=["planted/nobody.toml"])
     # It is one, but for other files.
@@ -561,15 +572,15 @@ def faults(lines, sources):
 def controls(file, lines, sources):
     """Yields what a planted fault should have been called and was not."""
     def found(at):
-        return list(problems(at["guarantee"], at["abstraction"], lines, at["sources"], at["unused"]))
+        return list(problems(at["guarantee"], at["abstraction"], at["lines"], at["sources"], at["unused"]))
 
-    before = found({**file, "sources": sources})
+    before = found({**file, "sources": sources, "lines": lines})
     yield from (f"Without a planted fault: {one}" for one in before)
     for campaign, ended in SAY_NOTHING.items():
         if evidence.judged(campaign, ended) is not None:
             yield f"PLANTED AND NOT FOUND: `{campaign}  {ended}` counts for something"
     for reason, plant in faults(lines, sources):
-        planted = {**deepcopy(file), "sources": dict(sources)}
+        planted = {**deepcopy(file), "sources": dict(sources), "lines": dict(lines)}
         plant(planted)
         now = found(planted)
         if not any(reason in one for one in now):
