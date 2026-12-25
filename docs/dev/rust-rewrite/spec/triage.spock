@@ -1,0 +1,704 @@
+// What triage does with each hash of a batch that the nodes have named. It asks which of them nobody may save, and what
+// the database lacks of the others. For a torrent or its files it asks peers, for new counts any node, and what is
+// complete it leaves alone.
+//
+// Code: info_hash_triage.rs of bitmagnet-dht-crawler, with its real questions to PostgreSQL in blocked_torrents.rs and
+// pg_torrent_triage_lookup.rs, and the crate bitmagnet-triage, which has the decisions.
+//
+// bitmagnet-proofs/Triage has theorems about the decisions, for every batch. This is about the whole: what the database
+// really answers, in any order, what a failure does, and the moment at which counts are old. The step for a batch says
+// what we want in the shortest way, and the rules say it once more, without it.
+
+type Hash;
+
+// Counts are old if they are from more than this long ago.
+const OLD_AFTER: Nat;
+// A torrent with more files is saved without the list of them.
+const FILES_SAVED: Nat;
+// What the database may have of a torrent, or everything that it can have.
+const ROWS: Set<Row>;
+const EVERY_ROW: Bool;
+// Each of these is wrong.
+const NEW_COUNTS_ARE_OLD: Bool;
+const OLD_FROM_THE_LAST_GOOD_MOMENT_ON: Bool;
+const BLOCKED_GOES_ON: Bool;
+const A_DOUBLE_GOES_ON: Bool;
+const A_DOUBLE_HIDES_ANOTHER_HASH: Bool;
+const COUNTS_BEFORE_FILES: Bool;
+const A_FAILURE_IS_AN_EMPTY_ANSWER: Bool;
+const KNOWS_EVERYTHING: Bool;
+
+type Files =
+    | Nothing
+    | Single
+    | Several
+    | TooMany
+
+struct Row {
+    files: Files,
+    number: Option<Nat>,
+    // Whether it has the number of seeders and that of leechers.
+    seeders: Bool,
+    leechers: Bool,
+    // How long ago they were counted. Without this, the DHT has never been asked for them.
+    age: Option<Nat>,
+}
+
+type Trouble =
+    | NoTrouble
+    | FilterFails
+    // It names a hash that nobody has asked about.
+    | FilterLies
+    | LookupFails
+    // The second question, which torrents are there under another hash.
+    | OtherHashFails
+
+type Becomes =
+    | AsksPeers
+    | AsksForCounts
+    | IsBlocked
+    | IsKnown
+    | IsKnownElsewhere
+
+// How many places of the batch did not go on, and why.
+struct Left {
+    double: Nat,
+    blocked: Nat,
+    known: Nat,
+    known_elsewhere: Nat,
+    filter_failed: Nat,
+    filter_lied: Nat,
+    lookup_failed: Nat,
+}
+
+fn nobody() -> Left {
+    Left {
+        double: 0,
+        blocked: 0,
+        known: 0,
+        known_elsewhere: 0,
+        filter_failed: 0,
+        filter_lied: 0,
+        lookup_failed: 0,
+    }
+}
+
+fn all_of(left: Left) -> Nat {
+    left.double + left.blocked + left.known + left.known_elsewhere + left.filter_failed + left.filter_lied + left.lookup_failed
+}
+
+fn batches() -> Set<Seq<Hash>> {
+    {[a] for a: Hash} | {[a, b] for a: Hash, b: Hash} | {[a, b, c] for a: Hash, b: Hash, c: Hash}
+}
+
+fn ages() -> Set<Nat> {
+    0..=OLD_AFTER + 1
+}
+
+fn every_files() -> Set<(Files, Option<Nat>)> {
+    {(Nothing, None), (Single, None), (Several, None), (TooMany, None)} | {
+        (files, Some(number)) for files in {Several, TooMany},
+        number in FILES_SAVED..=FILES_SAVED + 1
+    }
+}
+
+fn every_row() -> Set<Row> {
+    {
+        Row {
+            files: f.0,
+            number: f.1,
+            seeders: false,
+            leechers: false,
+            age: None,
+        } for f in every_files()
+    } | {
+        Row { files: f.0, number: f.1, seeders, leechers, age: Some(age) } for f in every_files(),
+        seeders: Bool,
+        leechers: Bool,
+        age in ages()
+    }
+}
+
+fn rows() -> Set<Row> {
+    if EVERY_ROW { every_row() } else { ROWS }
+}
+
+fn lacks_files(row: Row) -> Bool {
+    match row.files {
+        Nothing => true,
+        Single => false,
+        Several => row.number == None,
+        TooMany => {
+            match row.number {
+                None => true,
+                // Now we would save them.
+                Some(number) => number <= FILES_SAVED,
+            }
+        }
+    }
+}
+
+fn lacks_counts(row: Row) -> Bool {
+    match row.age {
+        None => true,
+        Some(age) => {
+            let is_old = if NEW_COUNTS_ARE_OLD {
+                age < OLD_AFTER
+            } else if OLD_FROM_THE_LAST_GOOD_MOMENT_ON {
+                age >= OLD_AFTER
+            } else {
+                age > OLD_AFTER
+            };
+            is_old || !row.seeders || !row.leechers
+        }
+    }
+}
+
+struct State {
+    // What the database has under this hash,
+    rows: Map<Hash, Row>,
+    // and which hashes are the other one of a torrent that it has.
+    elsewhere: Set<Hash>,
+    // Nobody may save these.
+    blocked: Set<Hash>,
+    // What became of the last batch: which of its places went on, and how many did not. After any other step it is
+    // forgotten.
+    peers: Seq<Nat>,
+    counts: Seq<Nat>,
+    left: Left,
+    #batch: Seq<Hash>,
+    #trouble: Trouble,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            rows: {},
+            elsewhere: {},
+            blocked: {},
+            peers: [],
+            counts: [],
+            left: nobody(),
+            #batch: [],
+            #trouble: NoTrouble,
+        }
+    }
+
+    fn forgets(self) -> State {
+        Self {
+            ..self,
+            peers: [],
+            counts: [],
+            left: nobody(),
+            #batch: [],
+            #trouble: NoTrouble,
+        }
+    }
+
+    // ---- What others do
+
+    action is_saved(self, hash: Hash, row: Row) -> State {
+        let was = if hash in self.rows.keys() { Some(self.rows[hash]) } else { None };
+        require was != Some(row);
+        let next = Self {
+            ..self,
+            rows: self.rows.update(hash, row),
+            elsewhere: self.elsewhere - {hash},
+        };
+        next.forgets()
+    }
+
+    // A torrent of versions 1 and 2 at once has two hashes, and we have it under the other one.
+    action is_saved_elsewhere(self, hash: Hash) -> State {
+        require !(hash in self.elsewhere);
+        let next = Self {
+            ..self,
+            rows: self.rows.remove(hash),
+            elsewhere: self.elsewhere | {hash},
+        };
+        next.forgets()
+    }
+
+    // That deletes it too. Somebody can still save it afterwards.
+    action is_blocked(self, hash: Hash) -> State {
+        require !(hash in self.blocked);
+        let next = Self {
+            ..self,
+            rows: self.rows.remove(hash),
+            elsewhere: self.elsewhere - {hash},
+            blocked: self.blocked | {hash},
+        };
+        next.forgets()
+    }
+
+    action time_passes(self) -> State {
+        let next = Self {
+            ..self,
+            rows:
+                {
+                    hash -> Row {
+                        ..self.rows[hash],
+                        age:
+                            match self.rows[hash].age {
+                                None => None,
+                                Some(age) => Some({age + 1, OLD_AFTER + 1}.min()),
+                            },
+                    } for hash in self.rows.keys()
+                },
+        };
+        next.forgets()
+    }
+
+    // ---- A batch
+
+    fn becomes(self, hash: Hash, trouble: Trouble) -> Becomes {
+        if hash in self.blocked && !BLOCKED_GOES_ON {
+            IsBlocked
+        } else if KNOWS_EVERYTHING {
+            IsKnown
+        } else if hash in self.rows.keys() {
+            let row = self.rows[hash];
+            if COUNTS_BEFORE_FILES && lacks_counts(row) {
+                AsksForCounts
+            } else if lacks_files(row) {
+                AsksPeers
+            } else if lacks_counts(row) {
+                AsksForCounts
+            } else {
+                IsKnown
+            }
+        } else if hash in self.elsewhere && trouble != OtherHashFails {
+            IsKnownElsewhere
+        } else {
+            AsksPeers
+        }
+    }
+
+    // The place, and what becomes of each hash from there on.
+    fn sort_out(self, batch: Seq<Hash>, trouble: Trouble, place: Nat) -> State {
+        if place >= batch.len() {
+            self
+        } else {
+            let hash = batch[place];
+            let is_double = exists before in 0..place {
+                batch[before] == hash
+            };
+            let left = self.left;
+            let next = if is_double && !A_DOUBLE_GOES_ON {
+                Self {
+                    ..self,
+                    left:
+                        Left {
+                            ..left,
+                            double: left.double + 1,
+                        },
+                }
+            } else if A_DOUBLE_HIDES_ANOTHER_HASH && left.double > 0 {
+                Self {
+                    ..self,
+                    left:
+                        Left {
+                            ..left,
+                            double: left.double + 1,
+                        },
+                }
+            } else if trouble == FilterFails {
+                Self {
+                    ..self,
+                    left:
+                        Left {
+                            ..left,
+                            filter_failed: left.filter_failed + 1,
+                        },
+                }
+            } else if trouble == FilterLies {
+                Self {
+                    ..self,
+                    left:
+                        Left {
+                            ..left,
+                            filter_lied: left.filter_lied + 1,
+                        },
+                }
+            } else if trouble == LookupFails
+            && A_FAILURE_IS_AN_EMPTY_ANSWER
+            && !(hash in self.blocked) {
+                Self {
+                    ..self,
+                    peers: self.peers.push(place),
+                }
+            } else if trouble == LookupFails && !(hash in self.blocked) {
+                Self {
+                    ..self,
+                    left:
+                        Left {
+                            ..left,
+                            lookup_failed: left.lookup_failed + 1,
+                        },
+                }
+            } else {
+                match self.becomes(hash, trouble) {
+                    AsksPeers => Self {
+                        ..self,
+                        peers: self.peers.push(place),
+                    },
+                    AsksForCounts => Self {
+                        ..self,
+                        counts: self.counts.push(place),
+                    },
+                    IsBlocked => Self {
+                        ..self,
+                        left:
+                            Left {
+                                ..left,
+                                blocked: left.blocked + 1,
+                            },
+                    },
+                    IsKnown => Self {
+                        ..self,
+                        left:
+                            Left {
+                                ..left,
+                                known: left.known + 1,
+                            },
+                    },
+                    IsKnownElsewhere => {
+                        Self {
+                            ..self,
+                            left:
+                                Left {
+                                    ..left,
+                                    known_elsewhere: left.known_elsewhere + 1,
+                                },
+                        }
+                    }
+                }
+            };
+            next.sort_out(batch, trouble, place + 1)
+        }
+    }
+
+    // The database may give the rows in any order. That makes no difference, so only the driver uses `turned`.
+    action a_batch_comes(self, batch: Seq<Hash>, trouble: Trouble, turned: Bool) -> State {
+        let next = self.forgets().sort_out(batch, trouble, 0);
+        Self {
+            ..next,
+            #batch: batch,
+            #trouble: trouble,
+        }
+    }
+
+    action any_step(self) -> State {
+        any {
+            any hash: Hash,
+            row in rows() {
+                self.is_saved(hash, row)
+            },
+            any hash: Hash {
+                self.is_saved_elsewhere(hash)
+            },
+            any hash: Hash {
+                self.is_blocked(hash)
+            },
+            self.time_passes(),
+            any batch in batches(),
+            trouble: Trouble,
+            turned: Bool {
+                self.a_batch_comes(batch, trouble, turned)
+            },
+        }
+    }
+
+    // Every other step first forgets the batch, so after one nothing new is reached.
+    action until_a_batch(self) -> State {
+        require self.peers == [] && self.counts == [] && all_of(self.left) == 0;
+        self.any_step()
+    }
+
+    fn is_only_for_tests(self) -> Bool {
+        true
+    }
+
+    // ---- Rules, for the last batch. None of them uses what the step above does.
+
+    fn went_on(self) -> Set<Nat> {
+        {self.peers[n] for n in 0..self.peers.len()} | {
+            self.counts[n] for n in 0..self.counts.len()
+        }
+    }
+
+    fn asks_peers_for(self, hash: Hash) -> Bool {
+        exists n in 0..self.peers.len() {
+            self.#batch[self.peers[n]] == hash
+        }
+    }
+
+    fn asks_for_counts_of(self, hash: Hash) -> Bool {
+        exists n in 0..self.counts.len() {
+            self.#batch[self.counts[n]] == hash
+        }
+    }
+
+    fn named(self) -> Set<Hash> {
+        {self.#batch[place] for place in 0..self.#batch.len()}
+    }
+
+    // The database has answered, and somebody may save these.
+    fn judged(self) -> Set<Hash> {
+        if self.#trouble in {FilterFails, FilterLies, LookupFails} {
+            {}
+        } else {
+            self.named() - self.blocked
+        }
+    }
+
+    fn each_place_ends_in_one_way(self) -> Bool {
+        self.peers.len() + self.counts.len() + all_of(self.left) == self.#batch.len()
+        && self.went_on().len() == self.peers.len() + self.counts.len()
+    }
+
+    // With its own node, which is another one for each place.
+    fn only_the_first_of_a_hash_goes_on(self) -> Bool {
+        all place in self.went_on() {
+            place < self.#batch.len()
+            && all before in 0..place {
+                self.#batch[before] != self.#batch[place]
+            }
+        }
+    }
+
+    fn what_is_blocked_stays_here(self) -> Bool {
+        all place in self.went_on() {
+            !(self.#batch[place] in self.blocked)
+        }
+    }
+
+    fn a_new_hash_goes_to_peers(self) -> Bool {
+        all hash in self.judged() {
+            !(hash in self.rows.keys()) && !(hash in self.elsewhere) ==> self.asks_peers_for(hash)
+        }
+    }
+
+    fn missing_files_are_asked_for(self) -> Bool {
+        all hash in self.judged() & self.rows.keys() {
+            let row = self.rows[hash];
+            row.files == Nothing
+            || row.files != Single && row.number == None
+            || row.files == TooMany && row.number == Some(FILES_SAVED)
+            ==> self.asks_peers_for(hash)
+        }
+    }
+
+    // Unless peers are asked, who give the counts too.
+    fn old_counts_are_asked_for(self) -> Bool {
+        all hash in self.judged() & self.rows.keys() {
+            let row = self.rows[hash];
+            row.age == None
+            || row.age == Some(OLD_AFTER + 1)
+            || !row.seeders
+            || !row.leechers
+            ==> self.asks_for_counts_of(hash) || self.asks_peers_for(hash)
+        }
+    }
+
+    fn what_is_complete_is_left_alone(self) -> Bool {
+        all hash in self.judged() & self.rows.keys() {
+            let row = self.rows[hash];
+            (
+                row.files == Single || row.files == Several && row.number != None
+                || row.files == TooMany && row.number == Some(FILES_SAVED + 1)
+            )
+            && row.seeders
+            && row.leechers
+            && row.age in {Some(age) for age in 0..=OLD_AFTER}
+            ==> !self.asks_peers_for(hash) && !self.asks_for_counts_of(hash)
+        }
+    }
+
+    // What peers give for this hash would not be saved. If the question fails, that is found out later.
+    fn what_we_have_elsewhere_is_left_alone(self) -> Bool {
+        all hash in self.judged() & self.elsewhere {
+            self.asks_peers_for(hash) ==> self.#trouble == OtherHashFails
+        }
+    }
+
+    fn without_an_answer_nothing_goes_on(self) -> Bool {
+        self.#trouble in {FilterFails, FilterLies, LookupFails} ==> self.went_on() == {}
+    }
+
+    // So that the rules are about something.
+    fn peers_are_never_asked(self) -> Bool {
+        self.peers == []
+    }
+
+    fn counts_are_never_asked_for(self) -> Bool {
+        self.counts == []
+    }
+}
+
+// Three hashes, and one row for each way to be incomplete.
+model triage {
+    type Hash = {a, b, c};
+    const OLD_AFTER = 2;
+    const FILES_SAVED = 1;
+    const ROWS = {
+        Row { files: Single, number: None, seeders: true, leechers: true, age: Some(0) },
+        Row { files: Single, number: None, seeders: false, leechers: false, age: None },
+        Row { files: Nothing, number: None, seeders: true, leechers: true, age: Some(3) },
+    };
+    const EVERY_ROW = false;
+    const NEW_COUNTS_ARE_OLD = false;
+    const OLD_FROM_THE_LAST_GOOD_MOMENT_ON = false;
+    const BLOCKED_GOES_ON = false;
+    const A_DOUBLE_GOES_ON = false;
+    const A_DOUBLE_HIDES_ANOTHER_HASH = false;
+    const COUNTS_BEFORE_FILES = false;
+    const A_FAILURE_IS_AN_EMPTY_ANSWER = false;
+    const KNOWS_EVERYTHING = false;
+    init = State::init;
+    next = State::until_a_batch;
+    invariants = [
+        State::each_place_ends_in_one_way,
+        State::only_the_first_of_a_hash_goes_on,
+        State::what_is_blocked_stays_here,
+        State::a_new_hash_goes_to_peers,
+        State::missing_files_are_asked_for,
+        State::old_counts_are_asked_for,
+        State::what_is_complete_is_left_alone,
+        State::what_we_have_elsewhere_is_left_alone,
+        State::without_an_answer_nothing_goes_on,
+    ];
+    symmetry = [Hash];
+    deadlock = false;
+}
+
+// All that the database can have.
+model every_row {
+    ..triage;
+    type Hash = {a};
+    const EVERY_ROW = true;
+}
+
+model hashes_go_to_peers {
+    ..triage;
+    invariants = [State::peers_are_never_asked];
+    expect = invariant(State::peers_are_never_asked);
+}
+
+model hashes_go_for_counts {
+    ..triage;
+    invariants = [State::counts_are_never_asked_for];
+    expect = invariant(State::counts_are_never_asked_for);
+}
+
+model bug_new_counts_are_old {
+    ..every_row;
+    const NEW_COUNTS_ARE_OLD = true;
+    expect = invariant(State::what_is_complete_is_left_alone);
+}
+
+model bug_old_from_the_last_good_moment_on {
+    ..every_row;
+    const OLD_FROM_THE_LAST_GOOD_MOMENT_ON = true;
+    expect = invariant(State::what_is_complete_is_left_alone);
+}
+
+model bug_blocked_goes_on {
+    ..triage;
+    const BLOCKED_GOES_ON = true;
+    expect = invariant(State::what_is_blocked_stays_here);
+}
+
+model bug_a_double_goes_on {
+    ..triage;
+    const A_DOUBLE_GOES_ON = true;
+    expect = invariant(State::only_the_first_of_a_hash_goes_on);
+}
+
+// The sums are right, and yet a hash is lost.
+model bug_a_double_hides_another_hash {
+    ..triage;
+    const A_DOUBLE_HIDES_ANOTHER_HASH = true;
+    expect = invariant(State::a_new_hash_goes_to_peers);
+}
+
+model bug_counts_before_files {
+    ..triage;
+    const COUNTS_BEFORE_FILES = true;
+    expect = invariant(State::missing_files_are_asked_for);
+}
+
+model bug_a_failure_is_an_empty_answer {
+    ..triage;
+    const A_FAILURE_IS_AN_EMPTY_ANSWER = true;
+    expect = invariant(State::without_an_answer_nothing_goes_on);
+}
+
+model bug_knows_everything {
+    ..triage;
+    const KNOWS_EVERYTHING = true;
+    expect = invariant(State::a_new_hash_goes_to_peers);
+}
+
+// ---- The real triage and its real questions, on PostgreSQL.
+
+// Two hashes with every row, and one batch after the other. These are too many states to check. No hash changes what
+// becomes of another one, so every_row and the three hashes of `triage` have all that can happen.
+model driven {
+    ..every_row;
+    type Hash = {a, b};
+    next = State::any_step;
+    view = State::is_only_for_tests;
+}
+
+model driven_with_three_hashes {
+    ..driven;
+    type Hash = {a, b, c};
+}
+
+test real_triage {
+    model = driven;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-triage.sh";
+    args = ["right"];
+    seeds = 60;
+    steps = 60;
+    strategy = random;
+    disabled_every = 8;
+}
+
+test real_triage_with_three_hashes {
+    ..real_triage;
+    model = driven_with_three_hashes;
+}
+
+test bug_real_triage_takes_new_counts_for_old {
+    ..real_triage;
+    args = ["new-counts-are-old"];
+    expect = diverges;
+}
+
+test bug_real_triage_lets_blocked_ones_through {
+    ..real_triage;
+    args = ["blocked-goes-on"];
+    expect = diverges;
+}
+
+test bug_real_triage_loses_a_hash_behind_a_double {
+    ..real_triage_with_three_hashes;
+    args = ["a-double-hides-another-hash"];
+    expect = diverges;
+}
+
+test bug_real_triage_knows_everything {
+    ..real_triage;
+    args = ["knows-everything"];
+    expect = diverges;
+}
+
+test bug_real_triage_refuses_everything {
+    ..real_triage;
+    args = ["refuses-everything"];
+    expect = refused_enabled;
+}

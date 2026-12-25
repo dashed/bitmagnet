@@ -4,6 +4,15 @@
 [programs.triage]
 cargo = "-p bitmagnet-triage --lib"
 
+# The whole stage, with its real questions.
+[programs.drivers]
+spec = "triage"
+databases = { BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL = "bitmagnet_dht_crawler_test" }
+
+[programs.batches]
+cargo = "-p bitmagnet-dht-crawler --test save_pg"
+databases = { BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL = "bitmagnet_dht_crawler_test" }
+
 # The batch.
 
 [[bugs]]
@@ -14,6 +23,7 @@ edits = [
 ]
 caught_by = [
   { program = "triage", test = "tests::every_small_batch_is_sorted_out", message = "left: 2 right: 1" },
+  { program = "drivers", driver = "real_triage", ends = "diverges", at = "a_batch_comes" },
 ]
 
 [[bugs]]
@@ -24,6 +34,7 @@ edits = [
 ]
 caught_by = [
   { program = "triage", test = "tests::every_small_batch_is_sorted_out", message = "left: [(1, GoesOn(Torrent))] right: [(2, GoesOn(Torrent))]" },
+  { program = "drivers", driver = "real_triage", ends = "diverges", at = "a_batch_comes" },
 ]
 
 # The filter.
@@ -36,6 +47,7 @@ edits = [
 ]
 caught_by = [
   { program = "triage", test = "tests::every_small_batch_is_sorted_out", message = "left: 1 right: 0" },
+  { program = "drivers", driver = "real_triage", ends = "diverges", at = "a_batch_comes" },
 ]
 
 [[bugs]]
@@ -46,6 +58,7 @@ edits = [
 ]
 caught_by = [
   { program = "triage", test = "tests::every_small_batch_is_sorted_out", message = "left: 1 right: 0" },
+  { program = "drivers", driver = "real_triage", ends = "diverges", at = "a_batch_comes" },
 ]
 
 # The rows.
@@ -54,7 +67,7 @@ caught_by = [
 name = "the first row of a hash counts instead of the last"
 file = "crates/bitmagnet-triage/src/lib.rs"
 edits = [
-  { old = "if rows[index].hash == *hash {", new = "if found.is_none() && rows[index].hash == *hash {" },
+  { old = "        if rows[left].hash == *hash {\n            return Some(rows[left]);", new = "        let index = rows.len() - 1 - left;\n        if rows[index].hash == *hash {\n            return Some(rows[index]);" },
 ]
 caught_by = [
   { program = "triage", test = "tests::every_small_batch_is_sorted_out", message = "left: [(0, Known)] right: [(0, GoesOn(NewCounts))]" },
@@ -78,6 +91,7 @@ edits = [
 ]
 caught_by = [
   { program = "triage", test = "tests::every_small_batch_is_sorted_out", message = "left: [(0, GoesOn(Torrent))] right: [(0, KnownOtherName)]" },
+  { program = "drivers", driver = "real_triage", ends = "diverges", at = "a_batch_comes" },
 ]
 
 # What a row lacks.
@@ -90,6 +104,7 @@ edits = [
 ]
 caught_by = [
   { program = "triage", test = "tests::what_a_torrent_lacks", message = "left: Known right: GoesOn(NewCounts)" },
+  { program = "drivers", driver = "real_triage", ends = "diverges", at = "a_batch_comes" },
 ]
 
 [[bugs]]
@@ -100,6 +115,7 @@ edits = [
 ]
 caught_by = [
   { program = "triage", test = "tests::what_a_torrent_lacks", message = "left: GoesOn(NewCounts) right: Known" },
+  { program = "drivers", driver = "real_triage", ends = "diverges", at = "a_batch_comes" },
 ]
 
 [[bugs]]
@@ -111,6 +127,7 @@ edits = [
 ]
 caught_by = [
   { program = "triage", test = "tests::what_a_torrent_lacks", message = "left: GoesOn(Counts) right: GoesOn(Files)" },
+  { program = "drivers", driver = "real_triage", ends = "diverges", at = "a_batch_comes" },
 ]
 
 [[bugs]]
@@ -121,4 +138,71 @@ edits = [
 ]
 caught_by = [
   { program = "triage", test = "tests::only_counts_need_no_peer", message = "left: true right: false" },
+  { program = "drivers", driver = "real_triage", ends = "diverges", at = "a_batch_comes" },
+]
+
+# The accounts are right in these, and yet a hash is lost or goes the wrong way.
+
+[[bugs]]
+name = "behind a double every hash is taken for one"
+file = "crates/bitmagnet-triage/src/lib.rs"
+edits = [
+  { old = "if !is_among(&hash, hashes, place) {", new = "if firsts.len() == place && !is_among(&hash, hashes, place) {" },
+]
+caught_by = [
+  { program = "triage", test = "tests::every_small_batch_is_sorted_out", message = "left: 1 right: 2" },
+  { program = "drivers", driver = "real_triage_with_three_hashes", ends = "diverges", at = "a_batch_comes" },
+]
+
+# What the database is asked.
+
+[[bugs]]
+name = "the counts of another source count"
+file = "crates/bitmagnet-dht-crawler/src/pg_torrent_triage_lookup.rs"
+edits = [
+  { old = "AND torrents_torrent_sources.source = $1 \\\n", new = "AND $1 <> '' \\\n" },
+]
+caught_by = [
+  { program = "drivers", driver = "real_triage", ends = "diverges", at = "a_batch_comes" },
+]
+
+[[bugs]]
+name = "a torrent that was never counted looks like a new one"
+file = "crates/bitmagnet-dht-crawler/src/pg_torrent_triage_lookup.rs"
+edits = [
+  { old = "FROM torrents \\\nLEFT JOIN", new = "FROM torrents \\\nJOIN" },
+]
+caught_by = [
+  { program = "drivers", driver = "real_triage", ends = "diverges", at = "a_batch_comes" },
+]
+
+[[bugs]]
+name = "the moment of the counts is read in whole seconds"
+file = "crates/bitmagnet-dht-crawler/src/pg_torrent_triage_lookup.rs"
+edits = [
+  { old = "updated_at) * 1000000 AS bigint) AS dht_updated_at_unix_micros \\\n", new = "updated_at) AS bigint) * 1000000 AS dht_updated_at_unix_micros \\\n" },
+]
+caught_by = [
+  { program = "drivers", driver = "real_triage", ends = "diverges", at = "a_batch_comes" },
+]
+
+[[bugs]]
+name = "a failed lookup is an empty answer"
+file = "crates/bitmagnet-dht-crawler/src/info_hash_triage.rs"
+edits = [
+  { old = "                return Rest::Leave(Why::LookupFailed);\n", new = "                Vec::new()\n" },
+]
+caught_by = [
+  { program = "drivers", driver = "real_triage", ends = "diverges", at = "a_batch_comes" },
+]
+
+[[bugs]]
+name = "the seeders count although nobody knows the leechers"
+file = "crates/bitmagnet-dht-crawler/src/info_hash_triage.rs"
+edits = [
+  { old = "has_counts: row.dht_seeders.is_some() && row.dht_leechers.is_some(),", new = "has_counts: row.dht_seeders.is_some()," },
+]
+caught_by = [
+  { program = "drivers", driver = "real_triage", ends = "diverges", at = "a_batch_comes" },
+  { program = "batches", test = "triage_batches::each_hash_of_a_batch_goes_where_it_has_to", message = ", and not Outcome {" },
 ]

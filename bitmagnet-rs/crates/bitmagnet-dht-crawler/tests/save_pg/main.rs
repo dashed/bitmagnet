@@ -19,5 +19,7 @@ mod database;
 mod drive;
 mod histories;
 mod rows;
+mod triage;
+mod triage_batches;
 mod two_names;
 mod worker;

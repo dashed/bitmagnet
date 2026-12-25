@@ -177,6 +177,21 @@ model torrent_two_names::bug_remembers_before_it_is_saved              invariant
 model torrent_two_names::bug_never_asks_for_more_files                 invariant State::missing_files_are_asked_for
 model torrent_two_names::bug_skips_everything                          invariant State::what_we_do_not_have_is_asked_for
 
+model triage::triage                                ok
+model triage::every_row                             ok
+model triage::hashes_go_to_peers                    invariant State::peers_are_never_asked
+model triage::hashes_go_for_counts                  invariant State::counts_are_never_asked_for
+model triage::bug_new_counts_are_old                invariant State::what_is_complete_is_left_alone
+model triage::bug_old_from_the_last_good_moment_on  invariant State::what_is_complete_is_left_alone
+model triage::bug_blocked_goes_on                   invariant State::what_is_blocked_stays_here
+model triage::bug_a_double_goes_on                  invariant State::only_the_first_of_a_hash_goes_on
+model triage::bug_a_double_hides_another_hash       invariant State::a_new_hash_goes_to_peers
+model triage::bug_counts_before_files               invariant State::missing_files_are_asked_for
+model triage::bug_a_failure_is_an_empty_answer      invariant State::without_an_answer_nothing_goes_on
+model triage::bug_knows_everything                  invariant State::a_new_hash_goes_to_peers
+model triage::driven                                ok in only 1 states
+model triage::driven_with_three_hashes              ok in only 1 states
+
 model dht_loop::dht                                  ok
 model dht_loop::bug_ends_at_a_failed_reply           invariant State::only_a_socket_that_is_gone_ends_it
 model dht_loop::bug_ends_at_a_failed_refusal         invariant State::only_a_socket_that_is_gone_ends_it
@@ -909,6 +924,14 @@ driver torrent_two_names::bug_real_rust_crawler_asks_about_one_name            w
 driver torrent_two_names::bug_real_rust_crawler_blocks_although_there_is_a_row works  diverges
 driver torrent_two_names::bug_real_rust_crawler_refuses_everything             works  refused_enabled before its first step
 
+driver triage::real_triage                                works  ok in 60 runs
+driver triage::real_triage_with_three_hashes              works  ok in 60 runs
+driver triage::bug_real_triage_takes_new_counts_for_old   works  diverges
+driver triage::bug_real_triage_lets_blocked_ones_through  works  diverges
+driver triage::bug_real_triage_loses_a_hash_behind_a_double works  diverges
+driver triage::bug_real_triage_knows_everything           works  diverges
+driver triage::bug_real_triage_refuses_everything         works  refused_enabled before its first step
+
 driver crawler_stages::real_crawler                                     works  ok in 60 runs
 driver crawler_stages::real_crawler_with_room_for_two                   works  ok in 60 runs
 driver crawler_stages::busy_crawler                                     works  ok in 60 runs
@@ -1144,6 +1167,7 @@ generated worker_loop             passed 60 tests
 generated deletes                 passed 80 tests
 generated blocked_histories       passed 80 tests
 generated crawler_saves           passed 60 tests
+generated triage_batches          passed 150 tests
 generated crawler_rows            passed 200 tests
 generated job_parity              passed 1500 tests
 generated cleanup_parity          passed 600 tests
