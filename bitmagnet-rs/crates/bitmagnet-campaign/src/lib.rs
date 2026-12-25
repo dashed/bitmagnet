@@ -92,6 +92,13 @@ impl Refusal {
         &self.shown
     }
 
+    /// The same with more to show.
+    #[must_use]
+    pub fn with(mut self, more: impl Display) -> Self {
+        self.shown += &format!("\n{more}");
+        self
+    }
+
     /// Everything that is wrong with one run, if anything is. The first gives the reason, so whoever
     /// looks at a run has to look in the same order each time.
     pub fn of(wrong: impl IntoIterator<Item = Self>) -> Result<(), Self> {
@@ -100,7 +107,7 @@ impl Refusal {
             return Ok(());
         };
         for other in wrong {
-            first.shown += &format!("\n{other}");
+            first = first.with(other);
         }
         Err(first)
     }

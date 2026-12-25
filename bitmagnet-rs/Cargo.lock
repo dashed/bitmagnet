@@ -897,6 +897,7 @@ dependencies = [
 name = "bitmagnet-bloom"
 version = "0.1.0"
 dependencies = [
+ "bitmagnet-campaign",
  "ephyra",
  "fastrand",
  "serde",

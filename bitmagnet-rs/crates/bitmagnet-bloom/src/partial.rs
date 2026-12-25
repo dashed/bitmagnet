@@ -197,6 +197,7 @@ mod tests {
     use crate::{DecrementStartSource, RandomDecrementStartSource};
     use std::num::NonZeroUsize;
 
+    use bitmagnet_campaign::{assert_seen, Refusal, Seen};
     use ephyra::prelude::*;
 
     /// What PostgreSQL keeps of a large object in one row.
@@ -307,7 +308,7 @@ mod tests {
 
     /// Writes some parts in one place and the whole filter in another, with the same
     /// decrements. Every byte has to be the same after each write.
-    fn both_ways(case: Case) {
+    fn both_ways(case: Case) -> Result<Seen, Refusal> {
         let Case {
             layout,
             cells,
@@ -317,14 +318,15 @@ mod tests {
         let mut bytes = encoded(&StableBloomFilter::new(geometry));
         bytes[header_bytes(geometry)..].fill(cells);
         let mut whole = StableBloomFilter::from_bytes(&bytes, geometry).unwrap();
+        let mut seen = Seen::nothing();
 
         for write in &writes {
             let mut additions = Vec::new();
+            let mut runs = Vec::new();
             for (data, start) in write {
                 let addition = Addition::new(data, geometry, &mut Start(*start));
                 let goes_on_at_the_first =
                     start + geometry.decrement_cells() > geometry.cell_count();
-                classify(goes_on_at_the_first, "a run over the end");
                 let run = Addition {
                     set: Vec::new(),
                     ..addition.clone()
@@ -334,10 +336,7 @@ mod tests {
                     .map(|cell| cell * usize::from(geometry.bits_per_cell()) / 8)
                     .map(|byte| (header_bytes(geometry) + byte) / layout.part_bytes)
                     .collect();
-                classify(
-                    parts.len() > 1 && !goes_on_at_the_first,
-                    "a run over a border",
-                );
+                runs.push((goes_on_at_the_first, read(&bytes, layout, parts)));
                 additions.push(addition);
                 whole.add(data, &mut Start(*start));
             }
@@ -353,7 +352,24 @@ mod tests {
             let expected = encoded(&whole);
             // Not `assert_eq`, which would print 25 MB.
             let differs = bytes.iter().zip(&expected).position(|(a, b)| a != b);
-            assert_eq!((bytes.len(), differs), (expected.len(), None));
+            if (bytes.len(), differs) != (expected.len(), None) {
+                let shown = format!("{layout:?}, {write:?}: at {differs:?}");
+                return Err(Refusal::new(
+                    "the parts are not as in the whole filter",
+                    shown,
+                ));
+            }
+            for (goes_on_at_the_first, before) in runs {
+                let after = read(&bytes, layout, before.keys().copied());
+                let lowered = before
+                    .iter()
+                    .filter(|(part, bytes)| after[*part] != **bytes);
+                let over = match goes_on_at_the_first {
+                    true => "a run over the end changes several parts",
+                    false => "a run over a border changes several parts",
+                };
+                seen.mark(lowered.count() > 1, over);
+            }
         }
 
         let all: Vec<[u8; 20]> = (0..=9)
@@ -367,10 +383,15 @@ mod tests {
         let some = PartialStableBloomFilter::from_parts(layout, read(&bytes, layout, to_test));
         let some = some.unwrap();
         for data in &all {
-            assert_eq!(some.test(data), whole.test(data));
-            classify(whole.test(data), "a hash that is in it");
-            classify(!whole.test(data), "a hash that is not");
+            let is_in_it = some.test(data);
+            if is_in_it != whole.test(data) {
+                let shown = format!("{layout:?}, {data:?}: {is_in_it}");
+                return Err(Refusal::new("the parts have another answer", shown));
+            }
+            seen.mark(is_in_it, "a hash that is in it");
+            seen.mark(!is_in_it, "a hash that is not");
         }
+        Ok(seen)
     }
 
     fn check_both_ways(name: &str, tests: u64, case: fn(&mut Source) -> Case) {
@@ -379,17 +400,14 @@ mod tests {
             .seed(20_261_224)
             .tests(tests)
             .no_regressions();
-        let report = check(&config, case, both_ways);
-        println!("{report}");
-        report.assert_passed();
-        for label in [
-            "a run over the end",
-            "a run over a border",
+        let report = bitmagnet_campaign::run(&config, case, both_ways);
+        let labels = [
+            "a run over the end changes several parts",
+            "a run over a border changes several parts",
             "a hash that is in it",
             "a hash that is not",
-        ] {
-            assert!(report.labels.contains_key(label), "no test had {label}");
-        }
+        ];
+        assert_seen(&report, labels.map(|label| (label, 1)));
     }
 
     #[test]
