@@ -6,6 +6,7 @@ use std::future::Future;
 use std::path::Path;
 
 use anyhow::{ensure, Context as _, Result};
+use sqlx::ConnectOptions as _;
 
 use super::disk::Contents;
 use super::traced::{Op, Stop, Traced};
@@ -473,6 +474,69 @@ fn a_follower_shows_the_changes() {
             "it shows up to {mark}"
         );
         Ok(())
+    }));
+}
+
+/// The exit status of a command that nobody disturbs.
+fn ends(world: &World, arguments: &[&str], now: i64) -> Result<std::process::ExitStatus> {
+    let (program, mut stop) = world.start(arguments, now)?;
+    loop {
+        match stop {
+            Stop::Ended(status) => return Ok(status),
+            Stop::At(_) => stop = program.run()?,
+            Stop::Locked => anyhow::bail!("somebody else has a lock"),
+        }
+    }
+}
+
+/// `merge-base --dsn` logged that PostgreSQL had refused the prune, and ended well. The next run had
+/// nothing to merge, and did not even try.
+#[test]
+#[ignore = "requires BITMAGNET_PARQUET_TEST_DATABASE_URL, a migrated database"]
+fn a_prune_without_its_right_fails_until_somebody_grants_it() {
+    block_on(World::with_database(async |database| {
+        let mut world = World::new(&database).await?;
+        with_two_segments(&mut world).await?;
+        world.delete(2, 4).await?;
+        run(&world, SEAL, 4)?;
+
+        let role = format!("bitmagnet_parquet_pruner_{}", std::process::id());
+        let admin = sqlx::PgPool::connect_with(database.clone()).await?;
+        let sql = async |sql: &str| {
+            let sql = sqlx::AssertSqlSafe(sql.replace("ROLE_NAME", &role));
+            sqlx::raw_sql(sql).execute(&admin).await
+        };
+        let recorded = async || {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM deleted_torrents")
+                .fetch_one(&admin)
+                .await
+        };
+        sql("CREATE ROLE ROLE_NAME LOGIN PASSWORD 'pruner'").await?;
+        sql("GRANT SELECT, DELETE ON deleted_torrents TO ROLE_NAME").await?;
+        let url = database.username(&role).password("pruner").to_url_lossy();
+        let merge = [
+            "merge-base",
+            "--prune-margin-secs",
+            "0",
+            "--dsn",
+            url.as_str(),
+        ];
+
+        let status = ends(&world, &merge, 5)?;
+        ensure!(!status.success(), "it went on without its right");
+        let manifest = tree::manifest(world.root())?.context("no manifest")?;
+        ensure!(manifest.segments.is_empty(), "nothing was merged");
+        world.check().await?;
+        let status = ends(&world, &merge, 5)?;
+        ensure!(!status.success(), "with nothing to merge, it did not prune");
+        ensure!(recorded().await? == 1, "it pruned without its right");
+
+        sql("GRANT UPDATE (deleted_at) ON deleted_torrents TO ROLE_NAME").await?;
+        let status = ends(&world, &merge, 5)?;
+        ensure!(status.success(), "it ended with {status}");
+        ensure!(recorded().await? == 0, "the deletion is still on record");
+        sql("DROP OWNED BY ROLE_NAME; DROP ROLE ROLE_NAME").await?;
+        world.check().await
     }));
 }
 
