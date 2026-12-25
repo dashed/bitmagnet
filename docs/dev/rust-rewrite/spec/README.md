@@ -340,7 +340,9 @@ The parts are in `bitmagnet-commit-trace`, which only tests use:
   sequence, which a rollback does not turn back, counts the writes that were undone. While a
   transaction is still open, its outcome is reported as unknown.
 - **`process_torrent`** puts rows in the model's terms: which torrents a job names from its payload,
-  what became of each row by its id, and whether a torrent has the content that the test expects.
+  what became of each row by its id, and whether a torrent has the content that the test expects. No row
+  shows whether a hash is blocked. The filter is asked at the end of each poll, and the last line of the
+  poll has the answer.
 - **`reader`** gives the trace to `spock_trace`, and compares its last state with what a new
   connection reads. A run can conform, be refused at a line for a reason, end before the database
   does, or be no trace at all, and these are different answers.
@@ -350,10 +352,11 @@ The parts are in `bitmagnet-commit-trace`, which only tests use:
 | The settle deletes the job's row | Refused at the split: `rows` |
 | One child is not inserted | Refused at the split: `active`, `rows` |
 | A torrent gets another film | Refused at the persist: `misfiled`, `persisted` |
+| A deleted torrent's hash is not blocked | Refused at the end of the poll: `blocked` |
 | The last commit is cut off | The model allows it. The database ends elsewhere |
 | A field is missing or has a bad value | Malformed, not refused |
 
-The first three are done by a trigger beneath the real worker, which reports success each time. To
+The first four are done by a trigger beneath the real worker, which reports success each time. To
 check another program, write its projection and use the other two parts as they are.
 
 What this does not show:
@@ -2267,8 +2270,11 @@ beside a torrent that is gone. In some, a child is already waiting, or the first
 The same run is also recorded [commit by commit](#checking-each-commit-of-the-worker) and must be a
 run of the model `generated`, or of `generated_beside_go`. A job is left out only if a torrent of a
 split job fares otherwise after its neighbours than alone, for which the model has no words. Its rows
-are compared all the same. The test prints how many jobs were replayed, and how many were not. It fails if any kind of ending is rarer than
-one job in a hundred.
+are compared all the same. The test prints how many jobs were replayed, and how many were not. It
+fails if any kind of ending is rarer than one job in a hundred.
+
+After each job the test also asks the filter whether every torrent that is gone is blocked. The replay
+does that too, but not for a job that is left out.
 
 `job_parity/controls.rs` has one fixed job for each ending, and one for a deletion beside each kind
 of neighbour. With `SPOCK_TRACE_DIR` set, those of the endings are recorded by name, and
