@@ -6,6 +6,7 @@
 
 use super::message_proofs::{address, id, Datagram};
 use super::*;
+use crate::CompactNode;
 
 /// The node that a string holds: 20 bytes of its ID, and its address behind that.
 fn node(bytes: &[u8]) -> CompactNode {
