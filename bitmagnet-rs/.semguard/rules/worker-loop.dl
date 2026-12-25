@@ -1,0 +1,6 @@
+% Only the shared loop takes a claimed job, and only the worker runs the loop.
+%
+% The loop settles each job that it takes. Another way to a claimed job could leave it without an end.
+door("bitmagnet_queue::claim::Claimed", "crates/bitmagnet-queue/src/worker.rs").
+door("bitmagnet_queue::worker::poll_once", "crates/bitmagnet-processor/src/worker.rs").
+names(From, To, File, Line), door(To, _), !door(To, File), !at_home(To, File)

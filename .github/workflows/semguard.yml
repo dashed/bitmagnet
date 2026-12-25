@@ -1,0 +1,47 @@
+name: Semguard
+
+# The rules about guarded places in the Rust code, see bitmagnet-rs/.semguard/README.md. It has no `paths`, because a
+# job that never starts gives no result, and whatever waits for one would wait forever.
+
+on:
+  push:
+    branches: [alberto/my-fork]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: semguard-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  semguard:
+    name: Semguard, guarded places
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: bitmagnet-rs
+    env:
+      # A new version can read the code in another way, so it comes with a change here.
+      VERSION: v0.11
+      ARCHIVE: semguard-x86_64-unknown-linux-musl.tar.gz
+      SHA256: 5689f73c8351928634df1c2d0d3bec90dbe1f6509ef04c1c5a6f7450b4d11148
+      SEMGUARD_SERVER: "off"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Semguard
+        run: |
+          mkdir "$RUNNER_TEMP/semguard"
+          cd "$RUNNER_TEMP/semguard"
+          curl --fail --silent --show-error --location --retry 3 --output "$ARCHIVE" \
+            "https://github.com/leostera/semguard/releases/download/$VERSION/$ARCHIVE"
+          echo "$SHA256  $ARCHIVE" | sha256sum --check
+          tar --extract --gzip --file "$ARCHIVE" --strip-components=1
+          ./semguard --version
+          echo "$RUNNER_TEMP/semguard" >> "$GITHUB_PATH"
+      - name: The rules hold
+        run: semguard check --no-server --format github
+      - name: Each rule finds a bypass
+        run: .semguard/check.py
