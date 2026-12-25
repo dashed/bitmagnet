@@ -597,7 +597,8 @@ impl State {
         }
     }
 
-    // A node does not answer in time, or not what it was asked.
+    // A node does not answer in time, or not what it was asked. Or it is not asked at all, as the queue
+    // for its address is too long. Only the table knows that difference.
     action no_answer(self, s: Stage, i: Item) -> State {
         require s in {GetPeers, Scrape} && i in self.asks[s];
         Self {
@@ -677,18 +678,30 @@ impl State {
         || exists s in stages() {
             self.is_filling(s) && self.batch[s].len() > 0
         };
+        let waiters = one_of(orders(self.returning));
+        self.timers_end(waiters)
+    }
+
+    // The peers of a hash have five minutes together. After that, MetaInfo asks none of the rest.
+    action five_minutes_pass(self) -> State {
+        require self.asks[MetaInfo] != {};
+        let waiters = one_of(orders(self.returning));
+        Self {
+            ..self,
+            asks: self.asks.update(MetaInfo, {}),
+            failed_peers: {},
+        }.end(NoInfo, self.asks[MetaInfo].len()).timers_end(waiters)
+    }
+
+    // Nobody says who of those that wait for the way back is told first.
+    fn timers_end(self, waiters: Seq<Waiter>) -> State {
         let s = [Triage, SaveTorrent, SaveSource].fold(
             self,
             fn(t, s) {
                 if self.is_filling(s) { t.ask(s) } else { t }
             }
         );
-        if WaitsForTheWayBack in FLAWS {
-            s.settle()
-        } else {
-            let waiters = one_of(orders(self.returning));
-            s.release(waiters).settle()
-        }
+        if WaitsForTheWayBack in FLAWS { s.settle() } else { s.release(waiters).settle() }
     }
 
     // The maintenance takes a node from the way back.
@@ -821,6 +834,7 @@ impl State {
                 self.wrote(s, answer)
             },
             self.time_passes(),
+            self.five_minutes_pass(),
         }
     }
 

@@ -178,6 +178,7 @@ in `late_because`. For the broken models in `campaigns.txt`, CI only shows which
 | The Torznab feed, read page by page | `bitmagnet-torznab`, `bitmagnet-search-query`, `Snapshot` in `bitmagnet-db` | `torznab_feed.spock` | `drive-torznab-feed.sh`, `feed_drive.rs` | `campaigns.py drivers` |
 | Torznab requests | `internal/torznab`, `bitmagnet-torznab` | `feed_parity/request.rs`, `feed_parity/store.rs` | `feed_parity/main.rs`, `feed_oracle_test.go` | `cargo test --test feed_parity` |
 | Parsers and classifier | `internal/classifier`, `bitmagnet-classifier` | `bitmagnet-live-parity/src` | `live_parity.rs` | `cargo test --test live_parity`, in the job `live-go-parity` |
+| Two limits of the crawler: the peers of a reply, and the wait for a turn | `internal/dhtcrawler`, `bitmagnet-dht` | `crawler_limits.rs` | `crawler_limits.rs`, `limits_oracle_test.go` | `cargo test --test crawler_limits`, in the job `live-go-parity` |
 | A line of an import | `internal/importer`, `bitmagnet-importer` | `import_parity.rs` | `import_parity.rs`, `live_import_test.go` | `cargo test --test import_parity`, in the job `live-go-parity` |
 | Deletions | `bitmagnet-processor` | `delete_jobs.spock`, jobs in `worker_pg/deletes.rs` | `drive-delete-worker.sh`, `delete_drive.rs`, `worker_pg/deletes.rs` | `campaigns.py drivers`, `cargo test --test worker_pg` |
 | Blocked hashes | `bitmagnet-blocking`, `bitmagnet-bloom`, and Go's `internal/blocking` | `shared_filter.spock`, filters in `bitmagnet-bloom` | `drive-shared-filter.sh`, `shared_filter_drive.rs`, `filter_pg.rs`, `partial.rs` | `campaigns.py drivers`, `cargo test --test filter_pg`, `cargo test -p bitmagnet-bloom` |
@@ -337,7 +338,9 @@ The parts are in `bitmagnet-commit-trace`, which only tests use:
   sequence, which a rollback does not turn back, counts the writes that were undone. While a
   transaction is still open, its outcome is reported as unknown.
 - **`process_torrent`** puts rows in the model's terms: which torrents a job names from its payload,
-  what became of each row by its id, and whether a torrent has the content that the test expects.
+  what became of each row by its id, and whether a torrent has the content that the test expects. No row
+  shows whether a hash is blocked. The filter is asked at the end of each poll, and the last line of the
+  poll has the answer.
 - **`reader`** gives the trace to `spock_trace`, and compares its last state with what a new
   connection reads. A run can conform, be refused at a line for a reason, end before the database
   does, or be no trace at all, and these are different answers.
@@ -347,10 +350,11 @@ The parts are in `bitmagnet-commit-trace`, which only tests use:
 | The settle deletes the job's row | Refused at the split: `rows` |
 | One child is not inserted | Refused at the split: `active`, `rows` |
 | A torrent gets another film | Refused at the persist: `misfiled`, `persisted` |
+| A deleted torrent's hash is not blocked | Refused at the end of the poll: `blocked` |
 | The last commit is cut off | The model allows it. The database ends elsewhere |
 | A field is missing or has a bad value | Malformed, not refused |
 
-The first three are done by a trigger beneath the real worker, which reports success each time. To
+The first four are done by a trigger beneath the real worker, which reports success each time. To
 check another program, write its projection and use the other two parts as they are.
 
 What this does not show:
@@ -1426,14 +1430,15 @@ ends its job, fails or is killed; the crawler finds the torrent; and someone imp
 | Requests that are sent again don't fill the queue | `bug_each_reprocess_adds_a_job` |
 | Every request gets done or hears why not, unless the database fails | `bug_refuses_everything` |
 
-`changes` is what [#36](https://github.com/dashed/bitmagnet/issues/36) is to build. The filter of
-deleted torrents is exact there. The real one forgets with age, and says "blocked" of a few hashes that
-nobody deleted.
+`changes` is what [#36](https://github.com/dashed/bitmagnet/issues/36) asks for, and `endpoints` is the same
+for what the driver can do. The filter of deleted torrents is exact in both. The real one forgets with age,
+and says "blocked" of a few hashes that nobody deleted.
 
-### Driving today's changes
+### Driving the changes
 
 `drive-changes.sh` has the changes of `bitmagnet-graphql`, as they are, take the steps that `spock test`
-picks, beside the real sole worker on PostgreSQL. Each request and the worker reach PostgreSQL through a
+picks, beside the real sole worker on PostgreSQL. With `--endpoints` it sends the requests of the JSON API
+instead. Each request and the worker reach PostgreSQL through a
 gate, which holds a request before its first statement, and the worker after it has read the torrent and
 before it ends its job. A request that fails does so in a trigger, or loses its connection. A job fails
 because the search for films does, or because the connection breaks that the worker reads with. If all
@@ -1446,12 +1451,24 @@ film that was found before stays.
 | `as_before` | The changes as they are: a purge waits for the worker, and the server classifies a torrent itself | Agree at every step |
 | `a_purge_waits` | A purge skips the job that a worker has | Refuse a step that the model allows, the commit of a purge. If any other request has to wait, the test ends with an error |
 | `a_server_classifies` | A reprocess only queues a job | Be left at the commit of a reprocess, in `contents` |
+| `real_endpoints` | `endpoints`: nobody waits for the worker, a reprocess queues a job that is due, a deletion leaves an import alone that its user has not seen, and an answer is true | Agree at every step |
+| `the_endpoints_beside_an_import` | `an_import_meets_a_job`: after the worker's read, a user deletes the torrent and someone imports it | Agree at every step |
+| `bug_real_endpoints_only_read` | The same, with a server that has no role for changes | Be left when a request is sent, in `requests`: it has its answer before it gets to PostgreSQL |
 
-`spock test` doesn't mind if a driver ends with an error. So `as_before` writes a file, only if each of
-these came up: every change but the purge between the worker's read and its write, every change a
-second time, a torrent that is gone, a database that fails, a deletion that hits an import, a reprocess
-with a job that waits for its next try, a torrent that the worker puts back, and a job that fails for
-each of the two reasons. CI looks for that file. That a purge has to wait is what `a_purge_waits` shows.
+`spock test` doesn't mind if a driver ends with an error. So `as_before` and `real_endpoints` each write a
+file, only if each of these came up: every change but the purge between the worker's read and its write, every
+change a second time, a torrent that is gone, a database that fails, a deletion that meets an import, a
+reprocess with a job that waits for its next try, and a job that fails for each of the two reasons. CI looks
+for both files. That a purge has to wait is what `a_purge_waits` shows. For the endpoints, a purge has to come
+between the worker's read and its write as well.
+
+A worker also puts a torrent back that somebody has written since its read. A mutation that classifies does
+that often, so `as_before` has to come across it too. With the endpoints only an import after a deletion does.
+Chance seldom puts both between a read and a write, so `the_endpoints_beside_an_import` goes there directly,
+and has a file of its own.
+
+The purge in parts is not driven, as one request deletes more jobs than there are here. `changes_pg.rs`
+of `bitmagnet-api` has it, with everything that one request does alone.
 
 ```sh
 export BITMAGNET_PROCESSOR_TEST_DATABASE_URL='postgres://postgres:postgres@localhost:5432/bitmagnet_processor_writer_load_test?sslmode=disable'
@@ -1717,6 +1734,9 @@ of its own moves makes no difference.
 | `before_a_stop_from_inside_had_no_clock` | The process started that clock when it told the crawler to stop. If the network or the maintenance ended by itself and the database was silent, nobody did. The crawler stayed there, without a network, and `/livez` said that all was well |
 
 Go loses all of that at once: it cancels everything when it stops.
+
+A hash has five minutes for all its peers, as in Go. In the model that is the step `five_minutes_pass`,
+and the driver lets as much time pass at once.
 
 ### Driving the real stages
 
@@ -2258,8 +2278,11 @@ beside a torrent that is gone. In some, a child is already waiting, or the first
 The same run is also recorded [commit by commit](#checking-each-commit-of-the-worker) and must be a
 run of the model `generated`, or of `generated_beside_go`. A job is left out only if a torrent of a
 split job fares otherwise after its neighbours than alone, for which the model has no words. Its rows
-are compared all the same. The test prints how many jobs were replayed, and how many were not. It fails if any kind of ending is rarer than
-one job in a hundred.
+are compared all the same. The test prints how many jobs were replayed, and how many were not. It
+fails if any kind of ending is rarer than one job in a hundred.
+
+After each job the test also asks the filter whether every torrent that is gone is blocked. The replay
+does that too, but not for a job that is left out.
 
 `job_parity/controls.rs` has one fixed job for each ending, and one for a deletion beside each kind
 of neighbour. With `SPOCK_TRACE_DIR` set, those of the endings are recorded by name, and

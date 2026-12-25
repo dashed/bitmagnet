@@ -25,7 +25,10 @@ impl Pauses {
         self.failures = self.failures.saturating_add(1);
         let longest = self.first.saturating_mul(LONGEST_PAUSE);
         let pause = Duration::from_millis(doubled(self.first, self.failures, longest));
-        if !pause.is_zero() {
+        if pause.is_zero() {
+            // A task that never waits can't be dropped, and then its stage could not end.
+            tokio::task::yield_now().await;
+        } else {
             #[expect(clippy::disallowed_methods, reason = "the shared wait after a failure")]
             tokio::time::sleep(pause).await;
         }

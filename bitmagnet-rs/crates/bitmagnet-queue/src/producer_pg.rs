@@ -443,9 +443,9 @@ pub fn ensure_jobs_statement(
     )
 }
 
-/// [`ensure_jobs_after_commit`] for somebody who waits for the result, such as a
-/// user who asks for a new classification: each job is also due once `transaction`
-/// has committed.
+/// The statement of [`ensure_jobs_after_commit`] for somebody who waits for the
+/// result, such as a user who asks for a new classification: each job is also due
+/// once the transaction that runs it has committed.
 ///
 /// A job that waits becomes what a new one would be: pending, with all its tries,
 /// due now and with the priority of the one in `jobs`. It keeps an earlier time and
@@ -471,10 +471,9 @@ pub fn ensure_jobs_statement(
 /// # Errors
 ///
 /// Those of [`ensure_jobs_after_commit`]. A job with a delay is an invalid one.
-pub async fn ensure_jobs_due_now(
-    transaction: &mut Transaction<'_, Postgres>,
+pub fn ensure_jobs_due_now(
     jobs: &[QueueJob],
-) -> Result<(), QueuePgError> {
+) -> Result<Query<'_, Postgres, PgArguments>, QueuePgError> {
     if jobs.iter().any(|job| !job.delay.is_zero()) {
         return Err(QueuePgError::InvalidProducerJob(
             "a job that is due now has no delay",
@@ -486,10 +485,7 @@ pub async fn ensure_jobs_due_now(
            $1::text[], $2::timestamptz[], $3::integer[], $4::integer[], $5::timestamptz, \
            due_now => true\
          )",
-    )?
-    .execute(&mut **transaction)
-    .await?;
-    Ok(())
+    )
 }
 
 fn statement<'q>(
@@ -521,6 +517,39 @@ fn statement<'q>(
         .bind(priorities)
         .bind(max_retries)
         .bind(now))
+}
+
+/// The statement that adds `job` with the ID `id`, unless there is one with that ID. It returns the
+/// ID if it has added the job.
+///
+/// So somebody who does not know whether an earlier try was committed can try again. That holds as
+/// long as the job's row is there, also after it has ended.
+///
+/// # Errors
+///
+/// An invalid job.
+pub fn insert_job_once<'a>(
+    id: &'a str,
+    job: &'a QueueJob,
+) -> Result<Query<'a, Postgres, PgArguments>, QueuePgError> {
+    let values = prepare_pg_queue_job_values(job)?;
+    let now = Utc::now();
+    let run_after = PreparedQueueJob::materialize_at(job.clone(), now)?.run_after;
+    Ok(sqlx::query(
+        "INSERT INTO queue_jobs (id, fingerprint, queue, status, payload, max_retries, run_after, \
+           archival_duration, created_at, priority) \
+         VALUES ($1, $2, $3, 'pending', $4::jsonb, $5, $6, $7, $8, $9) \
+         ON CONFLICT (id) DO NOTHING RETURNING id",
+    )
+    .bind(id)
+    .bind(&job.fingerprint)
+    .bind(&job.queue)
+    .bind(&job.payload)
+    .bind(values.max_retries)
+    .bind(run_after)
+    .bind(values.archival_duration)
+    .bind(now)
+    .bind(job.priority))
 }
 
 fn validate_common_job(job: &QueueJob) -> Result<serde_json::Value, QueuePgError> {

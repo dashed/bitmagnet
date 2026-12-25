@@ -6,6 +6,15 @@
 cargo = "-p bitmagnet-processor --test worker_pg"
 databases = { BITMAGNET_PROCESSOR_TEST_DATABASE_URL = "bitmagnet_processor_writer_load_test" }
 
+[programs.delete_jobs]
+spec = "delete_jobs"
+databases = { BITMAGNET_PROCESSOR_TEST_DATABASE_URL = "bitmagnet_delete_jobs" }
+
+# The same jobs in Go and in the worker. Spock replays what the worker commits.
+[programs.job_parity]
+cargo = "-p bitmagnet-live-parity --test job_parity"
+helpers = { BITMAGNET_JOB_ORACLE = "go-jobs" }
+
 # Those that lose a torrent.
 
 [[bugs]]
@@ -64,16 +73,32 @@ caught_by = [
   { program = "worker_pg", test = "a_sole_worker_splits_a_job_that_postgresql_refuses_to_save", message = "the jobs failed with []" },
 ]
 
-# Those that fail or repeat more than they should.
+# One that forgets that it deleted a torrent. The crawler would bring it back.
 
 [[bugs]]
-name = "a deletion that fails is not tried again"
-file = "crates/bitmagnet-processor/src/persist.rs"
+name = "a torrent is deleted, and its hash is not blocked"
+file = "crates/bitmagnet-blocking/src/filter.rs"
 edits = [
-  { old = "Self::Blocking(_) => false,", new = "Self::Blocking(_) => true," },
+  { old = "    if !info_hashes.is_empty() {\n        write(", new = "    if false {\n        write(" },
 ]
 caught_by = [
-  { program = "worker_pg", test = "deletes::a_failed_deletion_is_tried_again_and_then_reported", message = 'left: ("failed", 0, "job failed to process: unsupported process_torrent job: blocking whole-torrent deletes failed: failed to delete blocked torrents: refused for a test")' },
+  { program = "job_parity", test = "controls::a_deletion_does_not_depend_on_its_neighbours", message = 'alone: the model refuses line 5: Fields({"blocked"})' },
+  { program = "delete_jobs", driver = "a_second_run", ends = "diverges", at = "write" },
+]
+
+# Those that fail or repeat more than they should.
+
+# Turning `Blocking(_) => false` in persist.rs into `true` changes nothing: the worker handles a failed deletion
+# before it asks that function.
+[[bugs]]
+name = "a deletion that fails is not tried again"
+file = "crates/bitmagnet-processor/src/worker.rs"
+edits = [
+  { old = "Err(PersistWriterPlanError::Persist(PersistError::Blocking(error))) => {", new = "Err(PersistWriterPlanError::Persist(PersistError::Blocking(error))) if !sole => {" },
+  { old = "if sole && error.is_about_the_data() => {", new = "if sole => {" },
+]
+caught_by = [
+  { program = "worker_pg", test = "deletes::a_failed_deletion_is_tried_again_and_then_reported", message = 'left: ("failed", 0, "job failed to process: unsupported process_torrent job: blocking whole-torrent deletes failed")' },
 ]
 
 [[bugs]]
