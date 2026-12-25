@@ -31,7 +31,7 @@ inductive Reached (all : alloc.vec.Vec (RawHash × Version)) (hold : Hold) : Rou
 variable {all : alloc.vec.Vec (RawHash × Version)} {hold : Hold} {r : Rounds}
 
 /-- What a call that ends has as its result has the property that its specification names. -/
-theorem of_spec {α : Type} {f : Result α} {P : α → Prop} {x : α} (h : f ⦃ y => P y ⦄) (is : f = ok x) : P x := by
+private theorem of_spec {α : Type} {f : Result α} {P : α → Prop} {x : α} (h : f ⦃ y => P y ⦄) (is : f = ok x) : P x := by
   rw [is] at h; exact (spec_ok x).1 h
 
 /-- What holds in every state. -/
@@ -42,7 +42,7 @@ structure Rounds.Sound (r : Rounds) (all : alloc.vec.Vec (RawHash × Version)) (
     ((Unchanged.once (meaning all.val)).map Prod.fst)
   was_read : r.means.left ⊆ meaning all.val
 
-theorem sound (h : Reached all hold r) : r.Sound all hold := by
+private theorem sound (h : Reached all hold r) : r.Sound all hold := by
   induction h with
   | begins is =>
     obtain ⟨fine, rfl, rfl, means⟩ := of_spec (new_spec all hold) is
