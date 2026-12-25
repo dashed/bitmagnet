@@ -1,0 +1,1322 @@
+{
+  "all torrents, counted": {
+    "graphql": {
+      "body": {
+        "query": "\n    query TorrentContentSearch($cached: Boolean, $facets: TorrentContentFacetsInput, $hasNextPage: Boolean, $limit: Int, $orderBy: [TorrentContentOrderByInput!], $page: Int, $queryString: String, $totalCount: Boolean) {\n  torrentContent {\n    search(\n      input: {cached: $cached, facets: $facets, hasNextPage: $hasNextPage, limit: $limit, orderBy: $orderBy, page: $page, queryString: $queryString, totalCount: $totalCount}\n    ) {\n      totalCount\n      totalCountIsEstimate\n      hasNextPage\n      items {\n        id\n        infoHash\n        title\n        contentType\n        seeders\n        leechers\n        dhtSeenCount\n        dhtFirstSeenAt\n        dhtLastSeenAt\n        publishedAt\n        torrent {\n          fileExtensions\n          filesCount\n          magnetUri\n          name\n          singleFile\n          size\n        }\n      }\n      aggregations {\n        contentType {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentSource {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentTag {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentFileType {\n          value\n          label\n          count\n          isEstimate\n        }\n        language {\n          value\n          label\n          count\n          isEstimate\n        }\n        genre {\n          value\n          label\n          count\n          isEstimate\n        }\n        releaseYear {\n          value\n          label\n          count\n          isEstimate\n        }\n        videoResolution {\n          value\n          label\n          count\n          isEstimate\n        }\n        videoSource {\n          value\n          label\n          count\n          isEstimate\n        }\n      }\n    }\n  }\n}\n    ",
+        "variables": {
+          "cached": true,
+          "hasNextPage": false,
+          "limit": 1,
+          "page": 1,
+          "totalCount": true
+        }
+      },
+      "method": "POST",
+      "path": "/graphql"
+    },
+    "json": {
+      "body": {
+        "limit": 1
+      },
+      "method": "POST",
+      "path": "/api/torrents/search"
+    }
+  },
+  "version": {
+    "graphql": {
+      "body": {
+        "query": "\n    query Version {\n  version\n}\n    ",
+        "variables": {}
+      },
+      "method": "POST",
+      "path": "/graphql"
+    },
+    "json": {
+      "body": null,
+      "method": "GET",
+      "path": "/api/version"
+    }
+  },
+  "search: a page after the end": {
+    "graphql": {
+      "body": {
+        "query": "\n    query TorrentContentSearch($cached: Boolean, $facets: TorrentContentFacetsInput, $hasNextPage: Boolean, $limit: Int, $orderBy: [TorrentContentOrderByInput!], $page: Int, $queryString: String, $totalCount: Boolean) {\n  torrentContent {\n    search(\n      input: {cached: $cached, facets: $facets, hasNextPage: $hasNextPage, limit: $limit, orderBy: $orderBy, page: $page, queryString: $queryString, totalCount: $totalCount}\n    ) {\n      totalCount\n      totalCountIsEstimate\n      hasNextPage\n      items {\n        id\n        infoHash\n        title\n        contentType\n        seeders\n        leechers\n        dhtSeenCount\n        dhtFirstSeenAt\n        dhtLastSeenAt\n        publishedAt\n        torrent {\n          fileExtensions\n          filesCount\n          magnetUri\n          name\n          singleFile\n          size\n        }\n      }\n      aggregations {\n        contentType {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentSource {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentTag {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentFileType {\n          value\n          label\n          count\n          isEstimate\n        }\n        language {\n          value\n          label\n          count\n          isEstimate\n        }\n        genre {\n          value\n          label\n          count\n          isEstimate\n        }\n        releaseYear {\n          value\n          label\n          count\n          isEstimate\n        }\n        videoResolution {\n          value\n          label\n          count\n          isEstimate\n        }\n        videoSource {\n          value\n          label\n          count\n          isEstimate\n        }\n      }\n    }\n  }\n}\n    ",
+        "variables": {
+          "cached": true,
+          "facets": {
+            "contentType": {
+              "aggregate": true
+            }
+          },
+          "hasNextPage": true,
+          "limit": 20,
+          "orderBy": [
+            {
+              "descending": true,
+              "field": "published_at"
+            }
+          ],
+          "page": 9,
+          "totalCount": true
+        }
+      },
+      "method": "POST",
+      "path": "/graphql"
+    },
+    "json": {
+      "body": {
+        "facets": [
+          "contentType"
+        ],
+        "filters": {},
+        "limit": 20,
+        "order": {
+          "by": "publishedAt",
+          "descending": true
+        },
+        "page": 9
+      },
+      "method": "POST",
+      "path": "/api/torrents/search"
+    }
+  },
+  "search: every filter": {
+    "graphql": {
+      "body": {
+        "query": "\n    query TorrentContentSearch($cached: Boolean, $facets: TorrentContentFacetsInput, $hasNextPage: Boolean, $limit: Int, $orderBy: [TorrentContentOrderByInput!], $page: Int, $queryString: String, $totalCount: Boolean) {\n  torrentContent {\n    search(\n      input: {cached: $cached, facets: $facets, hasNextPage: $hasNextPage, limit: $limit, orderBy: $orderBy, page: $page, queryString: $queryString, totalCount: $totalCount}\n    ) {\n      totalCount\n      totalCountIsEstimate\n      hasNextPage\n      items {\n        id\n        infoHash\n        title\n        contentType\n        seeders\n        leechers\n        dhtSeenCount\n        dhtFirstSeenAt\n        dhtLastSeenAt\n        publishedAt\n        torrent {\n          fileExtensions\n          filesCount\n          magnetUri\n          name\n          singleFile\n          size\n        }\n      }\n      aggregations {\n        contentType {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentSource {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentTag {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentFileType {\n          value\n          label\n          count\n          isEstimate\n        }\n        language {\n          value\n          label\n          count\n          isEstimate\n        }\n        genre {\n          value\n          label\n          count\n          isEstimate\n        }\n        releaseYear {\n          value\n          label\n          count\n          isEstimate\n        }\n        videoResolution {\n          value\n          label\n          count\n          isEstimate\n        }\n        videoSource {\n          value\n          label\n          count\n          isEstimate\n        }\n      }\n    }\n  }\n}\n    ",
+        "variables": {
+          "cached": true,
+          "facets": {
+            "contentType": {
+              "aggregate": true,
+              "filter": [
+                "movie"
+              ]
+            },
+            "genre": {
+              "aggregate": true,
+              "filter": [
+                "tmdb:28"
+              ]
+            },
+            "language": {
+              "aggregate": true,
+              "filter": [
+                "en"
+              ]
+            },
+            "publishedAt": "Jan 1, 2023 to Jan 31, 2024",
+            "sizeRange": {
+              "max": 1073741824
+            },
+            "torrentFileType": {
+              "aggregate": true,
+              "filter": [
+                "video"
+              ]
+            },
+            "torrentSource": {
+              "aggregate": true,
+              "filter": [
+                "a"
+              ]
+            },
+            "torrentTag": {
+              "aggregate": true,
+              "filter": [
+                "x"
+              ]
+            },
+            "videoResolution": {
+              "aggregate": true,
+              "filter": [
+                "V720p"
+              ]
+            },
+            "videoSource": {
+              "aggregate": true,
+              "filter": [
+                "BluRay"
+              ]
+            }
+          },
+          "hasNextPage": true,
+          "limit": 20,
+          "orderBy": [
+            {
+              "descending": true,
+              "field": "published_at"
+            }
+          ],
+          "page": 1,
+          "totalCount": true
+        }
+      },
+      "method": "POST",
+      "path": "/graphql"
+    },
+    "json": {
+      "body": {
+        "facets": [
+          "contentType",
+          "torrentSource",
+          "torrentTag",
+          "torrentFileType",
+          "language",
+          "genre",
+          "videoResolution",
+          "videoSource"
+        ],
+        "filters": {
+          "contentType": [
+            "movie"
+          ],
+          "genre": [
+            "tmdb:28"
+          ],
+          "language": [
+            "en"
+          ],
+          "publishedAt": "Jan 1, 2023 to Jan 31, 2024",
+          "size": {
+            "max": 1073741824
+          },
+          "torrentFileType": [
+            "video"
+          ],
+          "torrentSource": [
+            "a"
+          ],
+          "torrentTag": [
+            "x"
+          ],
+          "videoResolution": [
+            "V720p"
+          ],
+          "videoSource": [
+            "BluRay"
+          ]
+        },
+        "limit": 20,
+        "order": {
+          "by": "publishedAt",
+          "descending": true
+        },
+        "page": 1
+      },
+      "method": "POST",
+      "path": "/api/torrents/search"
+    }
+  },
+  "search: every kind of film": {
+    "graphql": {
+      "body": {
+        "query": "\n    query TorrentContentSearch($cached: Boolean, $facets: TorrentContentFacetsInput, $hasNextPage: Boolean, $limit: Int, $orderBy: [TorrentContentOrderByInput!], $page: Int, $queryString: String, $totalCount: Boolean) {\n  torrentContent {\n    search(\n      input: {cached: $cached, facets: $facets, hasNextPage: $hasNextPage, limit: $limit, orderBy: $orderBy, page: $page, queryString: $queryString, totalCount: $totalCount}\n    ) {\n      totalCount\n      totalCountIsEstimate\n      hasNextPage\n      items {\n        id\n        infoHash\n        title\n        contentType\n        seeders\n        leechers\n        dhtSeenCount\n        dhtFirstSeenAt\n        dhtLastSeenAt\n        publishedAt\n        torrent {\n          fileExtensions\n          filesCount\n          magnetUri\n          name\n          singleFile\n          size\n        }\n      }\n      aggregations {\n        contentType {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentSource {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentTag {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentFileType {\n          value\n          label\n          count\n          isEstimate\n        }\n        language {\n          value\n          label\n          count\n          isEstimate\n        }\n        genre {\n          value\n          label\n          count\n          isEstimate\n        }\n        releaseYear {\n          value\n          label\n          count\n          isEstimate\n        }\n        videoResolution {\n          value\n          label\n          count\n          isEstimate\n        }\n        videoSource {\n          value\n          label\n          count\n          isEstimate\n        }\n      }\n    }\n  }\n}\n    ",
+        "variables": {
+          "cached": true,
+          "facets": {
+            "contentType": {
+              "aggregate": true,
+              "filter": [
+                "movie"
+              ]
+            },
+            "genre": {
+              "aggregate": true
+            },
+            "language": {
+              "aggregate": true
+            },
+            "torrentFileType": {
+              "aggregate": true
+            },
+            "torrentSource": {
+              "aggregate": true
+            },
+            "torrentTag": {
+              "aggregate": true
+            },
+            "videoResolution": {
+              "aggregate": true
+            },
+            "videoSource": {
+              "aggregate": true
+            }
+          },
+          "hasNextPage": true,
+          "limit": 20,
+          "orderBy": [
+            {
+              "descending": true,
+              "field": "published_at"
+            }
+          ],
+          "page": 1,
+          "totalCount": true
+        }
+      },
+      "method": "POST",
+      "path": "/graphql"
+    },
+    "json": {
+      "body": {
+        "facets": [
+          "contentType",
+          "torrentSource",
+          "torrentTag",
+          "torrentFileType",
+          "language",
+          "genre",
+          "videoResolution",
+          "videoSource"
+        ],
+        "filters": {
+          "contentType": [
+            "movie"
+          ]
+        },
+        "limit": 20,
+        "order": {
+          "by": "publishedAt",
+          "descending": true
+        },
+        "page": 1
+      },
+      "method": "POST",
+      "path": "/api/torrents/search"
+    }
+  },
+  "search: nothing": {
+    "graphql": {
+      "body": {
+        "query": "\n    query TorrentContentSearch($cached: Boolean, $facets: TorrentContentFacetsInput, $hasNextPage: Boolean, $limit: Int, $orderBy: [TorrentContentOrderByInput!], $page: Int, $queryString: String, $totalCount: Boolean) {\n  torrentContent {\n    search(\n      input: {cached: $cached, facets: $facets, hasNextPage: $hasNextPage, limit: $limit, orderBy: $orderBy, page: $page, queryString: $queryString, totalCount: $totalCount}\n    ) {\n      totalCount\n      totalCountIsEstimate\n      hasNextPage\n      items {\n        id\n        infoHash\n        title\n        contentType\n        seeders\n        leechers\n        dhtSeenCount\n        dhtFirstSeenAt\n        dhtLastSeenAt\n        publishedAt\n        torrent {\n          fileExtensions\n          filesCount\n          magnetUri\n          name\n          singleFile\n          size\n        }\n      }\n      aggregations {\n        contentType {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentSource {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentTag {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentFileType {\n          value\n          label\n          count\n          isEstimate\n        }\n        language {\n          value\n          label\n          count\n          isEstimate\n        }\n        genre {\n          value\n          label\n          count\n          isEstimate\n        }\n        releaseYear {\n          value\n          label\n          count\n          isEstimate\n        }\n        videoResolution {\n          value\n          label\n          count\n          isEstimate\n        }\n        videoSource {\n          value\n          label\n          count\n          isEstimate\n        }\n      }\n    }\n  }\n}\n    ",
+        "variables": {
+          "cached": true,
+          "facets": {
+            "contentType": {
+              "aggregate": true
+            },
+            "language": {
+              "aggregate": true
+            },
+            "torrentFileType": {
+              "aggregate": true
+            },
+            "torrentSource": {
+              "aggregate": true
+            },
+            "torrentTag": {
+              "aggregate": true
+            }
+          },
+          "hasNextPage": true,
+          "limit": 20,
+          "orderBy": [
+            {
+              "descending": true,
+              "field": "relevance"
+            }
+          ],
+          "page": 1,
+          "queryString": "nothing-is-called-this",
+          "totalCount": true
+        }
+      },
+      "method": "POST",
+      "path": "/graphql"
+    },
+    "json": {
+      "body": {
+        "facets": [
+          "contentType",
+          "torrentSource",
+          "torrentTag",
+          "torrentFileType",
+          "language"
+        ],
+        "filters": {},
+        "limit": 20,
+        "order": {
+          "by": "relevance"
+        },
+        "page": 1,
+        "query": "nothing-is-called-this"
+      },
+      "method": "POST",
+      "path": "/api/torrents/search"
+    }
+  },
+  "search: one page of some": {
+    "graphql": {
+      "body": {
+        "query": "\n    query TorrentContentSearch($cached: Boolean, $facets: TorrentContentFacetsInput, $hasNextPage: Boolean, $limit: Int, $orderBy: [TorrentContentOrderByInput!], $page: Int, $queryString: String, $totalCount: Boolean) {\n  torrentContent {\n    search(\n      input: {cached: $cached, facets: $facets, hasNextPage: $hasNextPage, limit: $limit, orderBy: $orderBy, page: $page, queryString: $queryString, totalCount: $totalCount}\n    ) {\n      totalCount\n      totalCountIsEstimate\n      hasNextPage\n      items {\n        id\n        infoHash\n        title\n        contentType\n        seeders\n        leechers\n        dhtSeenCount\n        dhtFirstSeenAt\n        dhtLastSeenAt\n        publishedAt\n        torrent {\n          fileExtensions\n          filesCount\n          magnetUri\n          name\n          singleFile\n          size\n        }\n      }\n      aggregations {\n        contentType {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentSource {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentTag {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentFileType {\n          value\n          label\n          count\n          isEstimate\n        }\n        language {\n          value\n          label\n          count\n          isEstimate\n        }\n        genre {\n          value\n          label\n          count\n          isEstimate\n        }\n        releaseYear {\n          value\n          label\n          count\n          isEstimate\n        }\n        videoResolution {\n          value\n          label\n          count\n          isEstimate\n        }\n        videoSource {\n          value\n          label\n          count\n          isEstimate\n        }\n      }\n    }\n  }\n}\n    ",
+        "variables": {
+          "cached": true,
+          "facets": {
+            "contentType": {
+              "aggregate": true
+            },
+            "language": {
+              "aggregate": true
+            },
+            "torrentFileType": {
+              "aggregate": true
+            },
+            "torrentSource": {
+              "aggregate": true
+            },
+            "torrentTag": {
+              "aggregate": true
+            }
+          },
+          "hasNextPage": true,
+          "limit": 5,
+          "orderBy": [
+            {
+              "descending": true,
+              "field": "published_at"
+            }
+          ],
+          "page": 2,
+          "totalCount": true
+        }
+      },
+      "method": "POST",
+      "path": "/graphql"
+    },
+    "json": {
+      "body": {
+        "facets": [
+          "contentType",
+          "torrentSource",
+          "torrentTag",
+          "torrentFileType",
+          "language"
+        ],
+        "filters": {},
+        "limit": 5,
+        "order": {
+          "by": "publishedAt",
+          "descending": true
+        },
+        "page": 2
+      },
+      "method": "POST",
+      "path": "/api/torrents/search"
+    }
+  },
+  "search: the newest": {
+    "graphql": {
+      "body": {
+        "query": "\n    query TorrentContentSearch($cached: Boolean, $facets: TorrentContentFacetsInput, $hasNextPage: Boolean, $limit: Int, $orderBy: [TorrentContentOrderByInput!], $page: Int, $queryString: String, $totalCount: Boolean) {\n  torrentContent {\n    search(\n      input: {cached: $cached, facets: $facets, hasNextPage: $hasNextPage, limit: $limit, orderBy: $orderBy, page: $page, queryString: $queryString, totalCount: $totalCount}\n    ) {\n      totalCount\n      totalCountIsEstimate\n      hasNextPage\n      items {\n        id\n        infoHash\n        title\n        contentType\n        seeders\n        leechers\n        dhtSeenCount\n        dhtFirstSeenAt\n        dhtLastSeenAt\n        publishedAt\n        torrent {\n          fileExtensions\n          filesCount\n          magnetUri\n          name\n          singleFile\n          size\n        }\n      }\n      aggregations {\n        contentType {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentSource {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentTag {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentFileType {\n          value\n          label\n          count\n          isEstimate\n        }\n        language {\n          value\n          label\n          count\n          isEstimate\n        }\n        genre {\n          value\n          label\n          count\n          isEstimate\n        }\n        releaseYear {\n          value\n          label\n          count\n          isEstimate\n        }\n        videoResolution {\n          value\n          label\n          count\n          isEstimate\n        }\n        videoSource {\n          value\n          label\n          count\n          isEstimate\n        }\n      }\n    }\n  }\n}\n    ",
+        "variables": {
+          "cached": true,
+          "facets": {
+            "contentType": {
+              "aggregate": true
+            }
+          },
+          "hasNextPage": true,
+          "limit": 20,
+          "orderBy": [
+            {
+              "descending": true,
+              "field": "published_at"
+            }
+          ],
+          "page": 1,
+          "totalCount": true
+        }
+      },
+      "method": "POST",
+      "path": "/graphql"
+    },
+    "json": {
+      "body": {
+        "facets": [
+          "contentType"
+        ],
+        "filters": {},
+        "limit": 20,
+        "order": {
+          "by": "publishedAt",
+          "descending": true
+        },
+        "page": 1
+      },
+      "method": "POST",
+      "path": "/api/torrents/search"
+    }
+  },
+  "search: unknown resolutions, and one that is known": {
+    "graphql": {
+      "body": {
+        "query": "\n    query TorrentContentSearch($cached: Boolean, $facets: TorrentContentFacetsInput, $hasNextPage: Boolean, $limit: Int, $orderBy: [TorrentContentOrderByInput!], $page: Int, $queryString: String, $totalCount: Boolean) {\n  torrentContent {\n    search(\n      input: {cached: $cached, facets: $facets, hasNextPage: $hasNextPage, limit: $limit, orderBy: $orderBy, page: $page, queryString: $queryString, totalCount: $totalCount}\n    ) {\n      totalCount\n      totalCountIsEstimate\n      hasNextPage\n      items {\n        id\n        infoHash\n        title\n        contentType\n        seeders\n        leechers\n        dhtSeenCount\n        dhtFirstSeenAt\n        dhtLastSeenAt\n        publishedAt\n        torrent {\n          fileExtensions\n          filesCount\n          magnetUri\n          name\n          singleFile\n          size\n        }\n      }\n      aggregations {\n        contentType {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentSource {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentTag {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentFileType {\n          value\n          label\n          count\n          isEstimate\n        }\n        language {\n          value\n          label\n          count\n          isEstimate\n        }\n        genre {\n          value\n          label\n          count\n          isEstimate\n        }\n        releaseYear {\n          value\n          label\n          count\n          isEstimate\n        }\n        videoResolution {\n          value\n          label\n          count\n          isEstimate\n        }\n        videoSource {\n          value\n          label\n          count\n          isEstimate\n        }\n      }\n    }\n  }\n}\n    ",
+        "variables": {
+          "cached": true,
+          "facets": {
+            "contentType": {
+              "aggregate": true,
+              "filter": [
+                "movie"
+              ]
+            },
+            "videoResolution": {
+              "aggregate": true,
+              "filter": [
+                "V720p",
+                null
+              ]
+            }
+          },
+          "hasNextPage": true,
+          "limit": 20,
+          "orderBy": [
+            {
+              "descending": true,
+              "field": "published_at"
+            }
+          ],
+          "page": 1,
+          "totalCount": true
+        }
+      },
+      "method": "POST",
+      "path": "/graphql"
+    },
+    "json": {
+      "body": {
+        "facets": [
+          "contentType",
+          "videoResolution"
+        ],
+        "filters": {
+          "contentType": [
+            "movie"
+          ],
+          "videoResolution": [
+            "V720p",
+            null
+          ]
+        },
+        "limit": 20,
+        "order": {
+          "by": "publishedAt",
+          "descending": true
+        },
+        "page": 1
+      },
+      "method": "POST",
+      "path": "/api/torrents/search"
+    }
+  },
+  "search: what is no content": {
+    "graphql": {
+      "body": {
+        "query": "\n    query TorrentContentSearch($cached: Boolean, $facets: TorrentContentFacetsInput, $hasNextPage: Boolean, $limit: Int, $orderBy: [TorrentContentOrderByInput!], $page: Int, $queryString: String, $totalCount: Boolean) {\n  torrentContent {\n    search(\n      input: {cached: $cached, facets: $facets, hasNextPage: $hasNextPage, limit: $limit, orderBy: $orderBy, page: $page, queryString: $queryString, totalCount: $totalCount}\n    ) {\n      totalCount\n      totalCountIsEstimate\n      hasNextPage\n      items {\n        id\n        infoHash\n        title\n        contentType\n        seeders\n        leechers\n        dhtSeenCount\n        dhtFirstSeenAt\n        dhtLastSeenAt\n        publishedAt\n        torrent {\n          fileExtensions\n          filesCount\n          magnetUri\n          name\n          singleFile\n          size\n        }\n      }\n      aggregations {\n        contentType {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentSource {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentTag {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentFileType {\n          value\n          label\n          count\n          isEstimate\n        }\n        language {\n          value\n          label\n          count\n          isEstimate\n        }\n        genre {\n          value\n          label\n          count\n          isEstimate\n        }\n        releaseYear {\n          value\n          label\n          count\n          isEstimate\n        }\n        videoResolution {\n          value\n          label\n          count\n          isEstimate\n        }\n        videoSource {\n          value\n          label\n          count\n          isEstimate\n        }\n      }\n    }\n  }\n}\n    ",
+        "variables": {
+          "cached": true,
+          "facets": {
+            "contentType": {
+              "aggregate": true,
+              "filter": [
+                null
+              ]
+            }
+          },
+          "hasNextPage": true,
+          "limit": 20,
+          "orderBy": [
+            {
+              "descending": true,
+              "field": "published_at"
+            }
+          ],
+          "page": 1,
+          "totalCount": true
+        }
+      },
+      "method": "POST",
+      "path": "/graphql"
+    },
+    "json": {
+      "body": {
+        "facets": [
+          "contentType"
+        ],
+        "filters": {
+          "contentType": [
+            null
+          ]
+        },
+        "limit": 20,
+        "order": {
+          "by": "publishedAt",
+          "descending": true
+        },
+        "page": 1
+      },
+      "method": "POST",
+      "path": "/api/torrents/search"
+    }
+  },
+  "search: words": {
+    "graphql": {
+      "body": {
+        "query": "\n    query TorrentContentSearch($cached: Boolean, $facets: TorrentContentFacetsInput, $hasNextPage: Boolean, $limit: Int, $orderBy: [TorrentContentOrderByInput!], $page: Int, $queryString: String, $totalCount: Boolean) {\n  torrentContent {\n    search(\n      input: {cached: $cached, facets: $facets, hasNextPage: $hasNextPage, limit: $limit, orderBy: $orderBy, page: $page, queryString: $queryString, totalCount: $totalCount}\n    ) {\n      totalCount\n      totalCountIsEstimate\n      hasNextPage\n      items {\n        id\n        infoHash\n        title\n        contentType\n        seeders\n        leechers\n        dhtSeenCount\n        dhtFirstSeenAt\n        dhtLastSeenAt\n        publishedAt\n        torrent {\n          fileExtensions\n          filesCount\n          magnetUri\n          name\n          singleFile\n          size\n        }\n      }\n      aggregations {\n        contentType {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentSource {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentTag {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentFileType {\n          value\n          label\n          count\n          isEstimate\n        }\n        language {\n          value\n          label\n          count\n          isEstimate\n        }\n        genre {\n          value\n          label\n          count\n          isEstimate\n        }\n        releaseYear {\n          value\n          label\n          count\n          isEstimate\n        }\n        videoResolution {\n          value\n          label\n          count\n          isEstimate\n        }\n        videoSource {\n          value\n          label\n          count\n          isEstimate\n        }\n      }\n    }\n  }\n}\n    ",
+        "variables": {
+          "cached": true,
+          "facets": {
+            "contentType": {
+              "aggregate": true
+            },
+            "language": {
+              "aggregate": true
+            },
+            "torrentFileType": {
+              "aggregate": true
+            },
+            "torrentSource": {
+              "aggregate": true
+            },
+            "torrentTag": {
+              "aggregate": true
+            }
+          },
+          "hasNextPage": true,
+          "limit": 20,
+          "orderBy": [
+            {
+              "descending": true,
+              "field": "relevance"
+            }
+          ],
+          "page": 1,
+          "queryString": "ubuntu",
+          "totalCount": true
+        }
+      },
+      "method": "POST",
+      "path": "/graphql"
+    },
+    "json": {
+      "body": {
+        "facets": [
+          "contentType",
+          "torrentSource",
+          "torrentTag",
+          "torrentFileType",
+          "language"
+        ],
+        "filters": {},
+        "limit": 20,
+        "order": {
+          "by": "relevance"
+        },
+        "page": 1,
+        "query": "ubuntu"
+      },
+      "method": "POST",
+      "path": "/api/torrents/search"
+    }
+  },
+  "search: words with a size": {
+    "graphql": {
+      "body": {
+        "query": "\n    query TorrentContentSearch($cached: Boolean, $facets: TorrentContentFacetsInput, $hasNextPage: Boolean, $limit: Int, $orderBy: [TorrentContentOrderByInput!], $page: Int, $queryString: String, $totalCount: Boolean) {\n  torrentContent {\n    search(\n      input: {cached: $cached, facets: $facets, hasNextPage: $hasNextPage, limit: $limit, orderBy: $orderBy, page: $page, queryString: $queryString, totalCount: $totalCount}\n    ) {\n      totalCount\n      totalCountIsEstimate\n      hasNextPage\n      items {\n        id\n        infoHash\n        title\n        contentType\n        seeders\n        leechers\n        dhtSeenCount\n        dhtFirstSeenAt\n        dhtLastSeenAt\n        publishedAt\n        torrent {\n          fileExtensions\n          filesCount\n          magnetUri\n          name\n          singleFile\n          size\n        }\n      }\n      aggregations {\n        contentType {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentSource {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentTag {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentFileType {\n          value\n          label\n          count\n          isEstimate\n        }\n        language {\n          value\n          label\n          count\n          isEstimate\n        }\n        genre {\n          value\n          label\n          count\n          isEstimate\n        }\n        releaseYear {\n          value\n          label\n          count\n          isEstimate\n        }\n        videoResolution {\n          value\n          label\n          count\n          isEstimate\n        }\n        videoSource {\n          value\n          label\n          count\n          isEstimate\n        }\n      }\n    }\n  }\n}\n    ",
+        "variables": {
+          "cached": true,
+          "facets": {
+            "contentType": {
+              "aggregate": true
+            },
+            "sizeRange": {
+              "max": 2000000000,
+              "min": 1048576
+            }
+          },
+          "hasNextPage": true,
+          "limit": 20,
+          "orderBy": [
+            {
+              "descending": true,
+              "field": "relevance"
+            }
+          ],
+          "page": 1,
+          "queryString": "ubuntu",
+          "totalCount": true
+        }
+      },
+      "method": "POST",
+      "path": "/graphql"
+    },
+    "json": {
+      "body": {
+        "facets": [
+          "contentType"
+        ],
+        "filters": {
+          "size": {
+            "max": 2000000000,
+            "min": 1048576
+          }
+        },
+        "limit": 20,
+        "order": {
+          "by": "relevance"
+        },
+        "page": 1,
+        "query": "ubuntu"
+      },
+      "method": "POST",
+      "path": "/api/torrents/search"
+    }
+  },
+  "search: by relevance, down": {
+    "graphql": {
+      "body": {
+        "query": "\n    query TorrentContentSearch($cached: Boolean, $facets: TorrentContentFacetsInput, $hasNextPage: Boolean, $limit: Int, $orderBy: [TorrentContentOrderByInput!], $page: Int, $queryString: String, $totalCount: Boolean) {\n  torrentContent {\n    search(\n      input: {cached: $cached, facets: $facets, hasNextPage: $hasNextPage, limit: $limit, orderBy: $orderBy, page: $page, queryString: $queryString, totalCount: $totalCount}\n    ) {\n      totalCount\n      totalCountIsEstimate\n      hasNextPage\n      items {\n        id\n        infoHash\n        title\n        contentType\n        seeders\n        leechers\n        dhtSeenCount\n        dhtFirstSeenAt\n        dhtLastSeenAt\n        publishedAt\n        torrent {\n          fileExtensions\n          filesCount\n          magnetUri\n          name\n          singleFile\n          size\n        }\n      }\n      aggregations {\n        contentType {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentSource {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentTag {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentFileType {\n          value\n          label\n          count\n          isEstimate\n        }\n        language {\n          value\n          label\n          count\n          isEstimate\n        }\n        genre {\n          value\n          label\n          count\n          isEstimate\n        }\n        releaseYear {\n          value\n          label\n          count\n          isEstimate\n        }\n        videoResolution {\n          value\n          label\n          count\n          isEstimate\n        }\n        videoSource {\n          value\n          label\n          count\n          isEstimate\n        }\n      }\n    }\n  }\n}\n    ",
+        "variables": {
+          "cached": true,
+          "facets": {
+            "contentType": {
+              "aggregate": true
+            }
+          },
+          "hasNextPage": true,
+          "limit": 20,
+          "orderBy": [
+            {
+              "descending": true,
+              "field": "relevance"
+            }
+          ],
+          "page": 1,
+          "queryString": "matrix",
+          "totalCount": true
+        }
+      },
+      "method": "POST",
+      "path": "/graphql"
+    },
+    "json": {
+      "body": {
+        "facets": [
+          "contentType"
+        ],
+        "filters": {},
+        "limit": 20,
+        "order": {
+          "by": "relevance"
+        },
+        "page": 1,
+        "query": "matrix"
+      },
+      "method": "POST",
+      "path": "/api/torrents/search"
+    }
+  },
+  "search: by name, up": {
+    "graphql": {
+      "body": {
+        "query": "\n    query TorrentContentSearch($cached: Boolean, $facets: TorrentContentFacetsInput, $hasNextPage: Boolean, $limit: Int, $orderBy: [TorrentContentOrderByInput!], $page: Int, $queryString: String, $totalCount: Boolean) {\n  torrentContent {\n    search(\n      input: {cached: $cached, facets: $facets, hasNextPage: $hasNextPage, limit: $limit, orderBy: $orderBy, page: $page, queryString: $queryString, totalCount: $totalCount}\n    ) {\n      totalCount\n      totalCountIsEstimate\n      hasNextPage\n      items {\n        id\n        infoHash\n        title\n        contentType\n        seeders\n        leechers\n        dhtSeenCount\n        dhtFirstSeenAt\n        dhtLastSeenAt\n        publishedAt\n        torrent {\n          fileExtensions\n          filesCount\n          magnetUri\n          name\n          singleFile\n          size\n        }\n      }\n      aggregations {\n        contentType {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentSource {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentTag {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentFileType {\n          value\n          label\n          count\n          isEstimate\n        }\n        language {\n          value\n          label\n          count\n          isEstimate\n        }\n        genre {\n          value\n          label\n          count\n          isEstimate\n        }\n        releaseYear {\n          value\n          label\n          count\n          isEstimate\n        }\n        videoResolution {\n          value\n          label\n          count\n          isEstimate\n        }\n        videoSource {\n          value\n          label\n          count\n          isEstimate\n        }\n      }\n    }\n  }\n}\n    ",
+        "variables": {
+          "cached": true,
+          "facets": {
+            "contentType": {
+              "aggregate": true
+            }
+          },
+          "hasNextPage": true,
+          "limit": 20,
+          "orderBy": [
+            {
+              "descending": false,
+              "field": "name"
+            }
+          ],
+          "page": 1,
+          "totalCount": true
+        }
+      },
+      "method": "POST",
+      "path": "/graphql"
+    },
+    "json": {
+      "body": {
+        "facets": [
+          "contentType"
+        ],
+        "filters": {},
+        "limit": 20,
+        "order": {
+          "by": "name",
+          "descending": false
+        },
+        "page": 1
+      },
+      "method": "POST",
+      "path": "/api/torrents/search"
+    }
+  },
+  "search: by name, down": {
+    "graphql": {
+      "body": {
+        "query": "\n    query TorrentContentSearch($cached: Boolean, $facets: TorrentContentFacetsInput, $hasNextPage: Boolean, $limit: Int, $orderBy: [TorrentContentOrderByInput!], $page: Int, $queryString: String, $totalCount: Boolean) {\n  torrentContent {\n    search(\n      input: {cached: $cached, facets: $facets, hasNextPage: $hasNextPage, limit: $limit, orderBy: $orderBy, page: $page, queryString: $queryString, totalCount: $totalCount}\n    ) {\n      totalCount\n      totalCountIsEstimate\n      hasNextPage\n      items {\n        id\n        infoHash\n        title\n        contentType\n        seeders\n        leechers\n        dhtSeenCount\n        dhtFirstSeenAt\n        dhtLastSeenAt\n        publishedAt\n        torrent {\n          fileExtensions\n          filesCount\n          magnetUri\n          name\n          singleFile\n          size\n        }\n      }\n      aggregations {\n        contentType {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentSource {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentTag {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentFileType {\n          value\n          label\n          count\n          isEstimate\n        }\n        language {\n          value\n          label\n          count\n          isEstimate\n        }\n        genre {\n          value\n          label\n          count\n          isEstimate\n        }\n        releaseYear {\n          value\n          label\n          count\n          isEstimate\n        }\n        videoResolution {\n          value\n          label\n          count\n          isEstimate\n        }\n        videoSource {\n          value\n          label\n          count\n          isEstimate\n        }\n      }\n    }\n  }\n}\n    ",
+        "variables": {
+          "cached": true,
+          "facets": {
+            "contentType": {
+              "aggregate": true
+            }
+          },
+          "hasNextPage": true,
+          "limit": 20,
+          "orderBy": [
+            {
+              "descending": true,
+              "field": "name"
+            }
+          ],
+          "page": 1,
+          "totalCount": true
+        }
+      },
+      "method": "POST",
+      "path": "/graphql"
+    },
+    "json": {
+      "body": {
+        "facets": [
+          "contentType"
+        ],
+        "filters": {},
+        "limit": 20,
+        "order": {
+          "by": "name",
+          "descending": true
+        },
+        "page": 1
+      },
+      "method": "POST",
+      "path": "/api/torrents/search"
+    }
+  },
+  "search: by published_at, up": {
+    "graphql": {
+      "body": {
+        "query": "\n    query TorrentContentSearch($cached: Boolean, $facets: TorrentContentFacetsInput, $hasNextPage: Boolean, $limit: Int, $orderBy: [TorrentContentOrderByInput!], $page: Int, $queryString: String, $totalCount: Boolean) {\n  torrentContent {\n    search(\n      input: {cached: $cached, facets: $facets, hasNextPage: $hasNextPage, limit: $limit, orderBy: $orderBy, page: $page, queryString: $queryString, totalCount: $totalCount}\n    ) {\n      totalCount\n      totalCountIsEstimate\n      hasNextPage\n      items {\n        id\n        infoHash\n        title\n        contentType\n        seeders\n        leechers\n        dhtSeenCount\n        dhtFirstSeenAt\n        dhtLastSeenAt\n        publishedAt\n        torrent {\n          fileExtensions\n          filesCount\n          magnetUri\n          name\n          singleFile\n          size\n        }\n      }\n      aggregations {\n        contentType {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentSource {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentTag {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentFileType {\n          value\n          label\n          count\n          isEstimate\n        }\n        language {\n          value\n          label\n          count\n          isEstimate\n        }\n        genre {\n          value\n          label\n          count\n          isEstimate\n        }\n        releaseYear {\n          value\n          label\n          count\n          isEstimate\n        }\n        videoResolution {\n          value\n          label\n          count\n          isEstimate\n        }\n        videoSource {\n          value\n          label\n          count\n          isEstimate\n        }\n      }\n    }\n  }\n}\n    ",
+        "variables": {
+          "cached": true,
+          "facets": {
+            "contentType": {
+              "aggregate": true
+            }
+          },
+          "hasNextPage": true,
+          "limit": 20,
+          "orderBy": [
+            {
+              "descending": false,
+              "field": "published_at"
+            }
+          ],
+          "page": 1,
+          "totalCount": true
+        }
+      },
+      "method": "POST",
+      "path": "/graphql"
+    },
+    "json": {
+      "body": {
+        "facets": [
+          "contentType"
+        ],
+        "filters": {},
+        "limit": 20,
+        "order": {
+          "by": "publishedAt",
+          "descending": false
+        },
+        "page": 1
+      },
+      "method": "POST",
+      "path": "/api/torrents/search"
+    }
+  },
+  "search: by published_at, down": {
+    "graphql": {
+      "body": {
+        "query": "\n    query TorrentContentSearch($cached: Boolean, $facets: TorrentContentFacetsInput, $hasNextPage: Boolean, $limit: Int, $orderBy: [TorrentContentOrderByInput!], $page: Int, $queryString: String, $totalCount: Boolean) {\n  torrentContent {\n    search(\n      input: {cached: $cached, facets: $facets, hasNextPage: $hasNextPage, limit: $limit, orderBy: $orderBy, page: $page, queryString: $queryString, totalCount: $totalCount}\n    ) {\n      totalCount\n      totalCountIsEstimate\n      hasNextPage\n      items {\n        id\n        infoHash\n        title\n        contentType\n        seeders\n        leechers\n        dhtSeenCount\n        dhtFirstSeenAt\n        dhtLastSeenAt\n        publishedAt\n        torrent {\n          fileExtensions\n          filesCount\n          magnetUri\n          name\n          singleFile\n          size\n        }\n      }\n      aggregations {\n        contentType {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentSource {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentTag {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentFileType {\n          value\n          label\n          count\n          isEstimate\n        }\n        language {\n          value\n          label\n          count\n          isEstimate\n        }\n        genre {\n          value\n          label\n          count\n          isEstimate\n        }\n        releaseYear {\n          value\n          label\n          count\n          isEstimate\n        }\n        videoResolution {\n          value\n          label\n          count\n          isEstimate\n        }\n        videoSource {\n          value\n          label\n          count\n          isEstimate\n        }\n      }\n    }\n  }\n}\n    ",
+        "variables": {
+          "cached": true,
+          "facets": {
+            "contentType": {
+              "aggregate": true
+            }
+          },
+          "hasNextPage": true,
+          "limit": 20,
+          "orderBy": [
+            {
+              "descending": true,
+              "field": "published_at"
+            }
+          ],
+          "page": 1,
+          "totalCount": true
+        }
+      },
+      "method": "POST",
+      "path": "/graphql"
+    },
+    "json": {
+      "body": {
+        "facets": [
+          "contentType"
+        ],
+        "filters": {},
+        "limit": 20,
+        "order": {
+          "by": "publishedAt",
+          "descending": true
+        },
+        "page": 1
+      },
+      "method": "POST",
+      "path": "/api/torrents/search"
+    }
+  },
+  "search: by updated_at, up": {
+    "graphql": {
+      "body": {
+        "query": "\n    query TorrentContentSearch($cached: Boolean, $facets: TorrentContentFacetsInput, $hasNextPage: Boolean, $limit: Int, $orderBy: [TorrentContentOrderByInput!], $page: Int, $queryString: String, $totalCount: Boolean) {\n  torrentContent {\n    search(\n      input: {cached: $cached, facets: $facets, hasNextPage: $hasNextPage, limit: $limit, orderBy: $orderBy, page: $page, queryString: $queryString, totalCount: $totalCount}\n    ) {\n      totalCount\n      totalCountIsEstimate\n      hasNextPage\n      items {\n        id\n        infoHash\n        title\n        contentType\n        seeders\n        leechers\n        dhtSeenCount\n        dhtFirstSeenAt\n        dhtLastSeenAt\n        publishedAt\n        torrent {\n          fileExtensions\n          filesCount\n          magnetUri\n          name\n          singleFile\n          size\n        }\n      }\n      aggregations {\n        contentType {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentSource {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentTag {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentFileType {\n          value\n          label\n          count\n          isEstimate\n        }\n        language {\n          value\n          label\n          count\n          isEstimate\n        }\n        genre {\n          value\n          label\n          count\n          isEstimate\n        }\n        releaseYear {\n          value\n          label\n          count\n          isEstimate\n        }\n        videoResolution {\n          value\n          label\n          count\n          isEstimate\n        }\n        videoSource {\n          value\n          label\n          count\n          isEstimate\n        }\n      }\n    }\n  }\n}\n    ",
+        "variables": {
+          "cached": true,
+          "facets": {
+            "contentType": {
+              "aggregate": true
+            }
+          },
+          "hasNextPage": true,
+          "limit": 20,
+          "orderBy": [
+            {
+              "descending": false,
+              "field": "updated_at"
+            }
+          ],
+          "page": 1,
+          "totalCount": true
+        }
+      },
+      "method": "POST",
+      "path": "/graphql"
+    },
+    "json": {
+      "body": {
+        "facets": [
+          "contentType"
+        ],
+        "filters": {},
+        "limit": 20,
+        "order": {
+          "by": "updatedAt",
+          "descending": false
+        },
+        "page": 1
+      },
+      "method": "POST",
+      "path": "/api/torrents/search"
+    }
+  },
+  "search: by updated_at, down": {
+    "graphql": {
+      "body": {
+        "query": "\n    query TorrentContentSearch($cached: Boolean, $facets: TorrentContentFacetsInput, $hasNextPage: Boolean, $limit: Int, $orderBy: [TorrentContentOrderByInput!], $page: Int, $queryString: String, $totalCount: Boolean) {\n  torrentContent {\n    search(\n      input: {cached: $cached, facets: $facets, hasNextPage: $hasNextPage, limit: $limit, orderBy: $orderBy, page: $page, queryString: $queryString, totalCount: $totalCount}\n    ) {\n      totalCount\n      totalCountIsEstimate\n      hasNextPage\n      items {\n        id\n        infoHash\n        title\n        contentType\n        seeders\n        leechers\n        dhtSeenCount\n        dhtFirstSeenAt\n        dhtLastSeenAt\n        publishedAt\n        torrent {\n          fileExtensions\n          filesCount\n          magnetUri\n          name\n          singleFile\n          size\n        }\n      }\n      aggregations {\n        contentType {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentSource {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentTag {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentFileType {\n          value\n          label\n          count\n          isEstimate\n        }\n        language {\n          value\n          label\n          count\n          isEstimate\n        }\n        genre {\n          value\n          label\n          count\n          isEstimate\n        }\n        releaseYear {\n          value\n          label\n          count\n          isEstimate\n        }\n        videoResolution {\n          value\n          label\n          count\n          isEstimate\n        }\n        videoSource {\n          value\n          label\n          count\n          isEstimate\n        }\n      }\n    }\n  }\n}\n    ",
+        "variables": {
+          "cached": true,
+          "facets": {
+            "contentType": {
+              "aggregate": true
+            }
+          },
+          "hasNextPage": true,
+          "limit": 20,
+          "orderBy": [
+            {
+              "descending": true,
+              "field": "updated_at"
+            }
+          ],
+          "page": 1,
+          "totalCount": true
+        }
+      },
+      "method": "POST",
+      "path": "/graphql"
+    },
+    "json": {
+      "body": {
+        "facets": [
+          "contentType"
+        ],
+        "filters": {},
+        "limit": 20,
+        "order": {
+          "by": "updatedAt",
+          "descending": true
+        },
+        "page": 1
+      },
+      "method": "POST",
+      "path": "/api/torrents/search"
+    }
+  },
+  "search: by size, up": {
+    "graphql": {
+      "body": {
+        "query": "\n    query TorrentContentSearch($cached: Boolean, $facets: TorrentContentFacetsInput, $hasNextPage: Boolean, $limit: Int, $orderBy: [TorrentContentOrderByInput!], $page: Int, $queryString: String, $totalCount: Boolean) {\n  torrentContent {\n    search(\n      input: {cached: $cached, facets: $facets, hasNextPage: $hasNextPage, limit: $limit, orderBy: $orderBy, page: $page, queryString: $queryString, totalCount: $totalCount}\n    ) {\n      totalCount\n      totalCountIsEstimate\n      hasNextPage\n      items {\n        id\n        infoHash\n        title\n        contentType\n        seeders\n        leechers\n        dhtSeenCount\n        dhtFirstSeenAt\n        dhtLastSeenAt\n        publishedAt\n        torrent {\n          fileExtensions\n          filesCount\n          magnetUri\n          name\n          singleFile\n          size\n        }\n      }\n      aggregations {\n        contentType {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentSource {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentTag {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentFileType {\n          value\n          label\n          count\n          isEstimate\n        }\n        language {\n          value\n          label\n          count\n          isEstimate\n        }\n        genre {\n          value\n          label\n          count\n          isEstimate\n        }\n        releaseYear {\n          value\n          label\n          count\n          isEstimate\n        }\n        videoResolution {\n          value\n          label\n          count\n          isEstimate\n        }\n        videoSource {\n          value\n          label\n          count\n          isEstimate\n        }\n      }\n    }\n  }\n}\n    ",
+        "variables": {
+          "cached": true,
+          "facets": {
+            "contentType": {
+              "aggregate": true
+            }
+          },
+          "hasNextPage": true,
+          "limit": 20,
+          "orderBy": [
+            {
+              "descending": false,
+              "field": "size"
+            }
+          ],
+          "page": 1,
+          "totalCount": true
+        }
+      },
+      "method": "POST",
+      "path": "/graphql"
+    },
+    "json": {
+      "body": {
+        "facets": [
+          "contentType"
+        ],
+        "filters": {},
+        "limit": 20,
+        "order": {
+          "by": "size",
+          "descending": false
+        },
+        "page": 1
+      },
+      "method": "POST",
+      "path": "/api/torrents/search"
+    }
+  },
+  "search: by size, down": {
+    "graphql": {
+      "body": {
+        "query": "\n    query TorrentContentSearch($cached: Boolean, $facets: TorrentContentFacetsInput, $hasNextPage: Boolean, $limit: Int, $orderBy: [TorrentContentOrderByInput!], $page: Int, $queryString: String, $totalCount: Boolean) {\n  torrentContent {\n    search(\n      input: {cached: $cached, facets: $facets, hasNextPage: $hasNextPage, limit: $limit, orderBy: $orderBy, page: $page, queryString: $queryString, totalCount: $totalCount}\n    ) {\n      totalCount\n      totalCountIsEstimate\n      hasNextPage\n      items {\n        id\n        infoHash\n        title\n        contentType\n        seeders\n        leechers\n        dhtSeenCount\n        dhtFirstSeenAt\n        dhtLastSeenAt\n        publishedAt\n        torrent {\n          fileExtensions\n          filesCount\n          magnetUri\n          name\n          singleFile\n          size\n        }\n      }\n      aggregations {\n        contentType {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentSource {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentTag {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentFileType {\n          value\n          label\n          count\n          isEstimate\n        }\n        language {\n          value\n          label\n          count\n          isEstimate\n        }\n        genre {\n          value\n          label\n          count\n          isEstimate\n        }\n        releaseYear {\n          value\n          label\n          count\n          isEstimate\n        }\n        videoResolution {\n          value\n          label\n          count\n          isEstimate\n        }\n        videoSource {\n          value\n          label\n          count\n          isEstimate\n        }\n      }\n    }\n  }\n}\n    ",
+        "variables": {
+          "cached": true,
+          "facets": {
+            "contentType": {
+              "aggregate": true
+            }
+          },
+          "hasNextPage": true,
+          "limit": 20,
+          "orderBy": [
+            {
+              "descending": true,
+              "field": "size"
+            }
+          ],
+          "page": 1,
+          "totalCount": true
+        }
+      },
+      "method": "POST",
+      "path": "/graphql"
+    },
+    "json": {
+      "body": {
+        "facets": [
+          "contentType"
+        ],
+        "filters": {},
+        "limit": 20,
+        "order": {
+          "by": "size",
+          "descending": true
+        },
+        "page": 1
+      },
+      "method": "POST",
+      "path": "/api/torrents/search"
+    }
+  },
+  "search: by files_count, up": {
+    "graphql": {
+      "body": {
+        "query": "\n    query TorrentContentSearch($cached: Boolean, $facets: TorrentContentFacetsInput, $hasNextPage: Boolean, $limit: Int, $orderBy: [TorrentContentOrderByInput!], $page: Int, $queryString: String, $totalCount: Boolean) {\n  torrentContent {\n    search(\n      input: {cached: $cached, facets: $facets, hasNextPage: $hasNextPage, limit: $limit, orderBy: $orderBy, page: $page, queryString: $queryString, totalCount: $totalCount}\n    ) {\n      totalCount\n      totalCountIsEstimate\n      hasNextPage\n      items {\n        id\n        infoHash\n        title\n        contentType\n        seeders\n        leechers\n        dhtSeenCount\n        dhtFirstSeenAt\n        dhtLastSeenAt\n        publishedAt\n        torrent {\n          fileExtensions\n          filesCount\n          magnetUri\n          name\n          singleFile\n          size\n        }\n      }\n      aggregations {\n        contentType {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentSource {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentTag {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentFileType {\n          value\n          label\n          count\n          isEstimate\n        }\n        language {\n          value\n          label\n          count\n          isEstimate\n        }\n        genre {\n          value\n          label\n          count\n          isEstimate\n        }\n        releaseYear {\n          value\n          label\n          count\n          isEstimate\n        }\n        videoResolution {\n          value\n          label\n          count\n          isEstimate\n        }\n        videoSource {\n          value\n          label\n          count\n          isEstimate\n        }\n      }\n    }\n  }\n}\n    ",
+        "variables": {
+          "cached": true,
+          "facets": {
+            "contentType": {
+              "aggregate": true
+            }
+          },
+          "hasNextPage": true,
+          "limit": 20,
+          "orderBy": [
+            {
+              "descending": false,
+              "field": "files_count"
+            }
+          ],
+          "page": 1,
+          "totalCount": true
+        }
+      },
+      "method": "POST",
+      "path": "/graphql"
+    },
+    "json": {
+      "body": {
+        "facets": [
+          "contentType"
+        ],
+        "filters": {},
+        "limit": 20,
+        "order": {
+          "by": "filesCount",
+          "descending": false
+        },
+        "page": 1
+      },
+      "method": "POST",
+      "path": "/api/torrents/search"
+    }
+  },
+  "search: by files_count, down": {
+    "graphql": {
+      "body": {
+        "query": "\n    query TorrentContentSearch($cached: Boolean, $facets: TorrentContentFacetsInput, $hasNextPage: Boolean, $limit: Int, $orderBy: [TorrentContentOrderByInput!], $page: Int, $queryString: String, $totalCount: Boolean) {\n  torrentContent {\n    search(\n      input: {cached: $cached, facets: $facets, hasNextPage: $hasNextPage, limit: $limit, orderBy: $orderBy, page: $page, queryString: $queryString, totalCount: $totalCount}\n    ) {\n      totalCount\n      totalCountIsEstimate\n      hasNextPage\n      items {\n        id\n        infoHash\n        title\n        contentType\n        seeders\n        leechers\n        dhtSeenCount\n        dhtFirstSeenAt\n        dhtLastSeenAt\n        publishedAt\n        torrent {\n          fileExtensions\n          filesCount\n          magnetUri\n          name\n          singleFile\n          size\n        }\n      }\n      aggregations {\n        contentType {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentSource {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentTag {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentFileType {\n          value\n          label\n          count\n          isEstimate\n        }\n        language {\n          value\n          label\n          count\n          isEstimate\n        }\n        genre {\n          value\n          label\n          count\n          isEstimate\n        }\n        releaseYear {\n          value\n          label\n          count\n          isEstimate\n        }\n        videoResolution {\n          value\n          label\n          count\n          isEstimate\n        }\n        videoSource {\n          value\n          label\n          count\n          isEstimate\n        }\n      }\n    }\n  }\n}\n    ",
+        "variables": {
+          "cached": true,
+          "facets": {
+            "contentType": {
+              "aggregate": true
+            }
+          },
+          "hasNextPage": true,
+          "limit": 20,
+          "orderBy": [
+            {
+              "descending": true,
+              "field": "files_count"
+            }
+          ],
+          "page": 1,
+          "totalCount": true
+        }
+      },
+      "method": "POST",
+      "path": "/graphql"
+    },
+    "json": {
+      "body": {
+        "facets": [
+          "contentType"
+        ],
+        "filters": {},
+        "limit": 20,
+        "order": {
+          "by": "filesCount",
+          "descending": true
+        },
+        "page": 1
+      },
+      "method": "POST",
+      "path": "/api/torrents/search"
+    }
+  },
+  "search: by seeders, up": {
+    "graphql": {
+      "body": {
+        "query": "\n    query TorrentContentSearch($cached: Boolean, $facets: TorrentContentFacetsInput, $hasNextPage: Boolean, $limit: Int, $orderBy: [TorrentContentOrderByInput!], $page: Int, $queryString: String, $totalCount: Boolean) {\n  torrentContent {\n    search(\n      input: {cached: $cached, facets: $facets, hasNextPage: $hasNextPage, limit: $limit, orderBy: $orderBy, page: $page, queryString: $queryString, totalCount: $totalCount}\n    ) {\n      totalCount\n      totalCountIsEstimate\n      hasNextPage\n      items {\n        id\n        infoHash\n        title\n        contentType\n        seeders\n        leechers\n        dhtSeenCount\n        dhtFirstSeenAt\n        dhtLastSeenAt\n        publishedAt\n        torrent {\n          fileExtensions\n          filesCount\n          magnetUri\n          name\n          singleFile\n          size\n        }\n      }\n      aggregations {\n        contentType {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentSource {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentTag {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentFileType {\n          value\n          label\n          count\n          isEstimate\n        }\n        language {\n          value\n          label\n          count\n          isEstimate\n        }\n        genre {\n          value\n          label\n          count\n          isEstimate\n        }\n        releaseYear {\n          value\n          label\n          count\n          isEstimate\n        }\n        videoResolution {\n          value\n          label\n          count\n          isEstimate\n        }\n        videoSource {\n          value\n          label\n          count\n          isEstimate\n        }\n      }\n    }\n  }\n}\n    ",
+        "variables": {
+          "cached": true,
+          "facets": {
+            "contentType": {
+              "aggregate": true
+            }
+          },
+          "hasNextPage": true,
+          "limit": 20,
+          "orderBy": [
+            {
+              "descending": false,
+              "field": "seeders"
+            }
+          ],
+          "page": 1,
+          "totalCount": true
+        }
+      },
+      "method": "POST",
+      "path": "/graphql"
+    },
+    "json": {
+      "body": {
+        "facets": [
+          "contentType"
+        ],
+        "filters": {},
+        "limit": 20,
+        "order": {
+          "by": "seeders",
+          "descending": false
+        },
+        "page": 1
+      },
+      "method": "POST",
+      "path": "/api/torrents/search"
+    }
+  },
+  "search: by seeders, down": {
+    "graphql": {
+      "body": {
+        "query": "\n    query TorrentContentSearch($cached: Boolean, $facets: TorrentContentFacetsInput, $hasNextPage: Boolean, $limit: Int, $orderBy: [TorrentContentOrderByInput!], $page: Int, $queryString: String, $totalCount: Boolean) {\n  torrentContent {\n    search(\n      input: {cached: $cached, facets: $facets, hasNextPage: $hasNextPage, limit: $limit, orderBy: $orderBy, page: $page, queryString: $queryString, totalCount: $totalCount}\n    ) {\n      totalCount\n      totalCountIsEstimate\n      hasNextPage\n      items {\n        id\n        infoHash\n        title\n        contentType\n        seeders\n        leechers\n        dhtSeenCount\n        dhtFirstSeenAt\n        dhtLastSeenAt\n        publishedAt\n        torrent {\n          fileExtensions\n          filesCount\n          magnetUri\n          name\n          singleFile\n          size\n        }\n      }\n      aggregations {\n        contentType {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentSource {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentTag {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentFileType {\n          value\n          label\n          count\n          isEstimate\n        }\n        language {\n          value\n          label\n          count\n          isEstimate\n        }\n        genre {\n          value\n          label\n          count\n          isEstimate\n        }\n        releaseYear {\n          value\n          label\n          count\n          isEstimate\n        }\n        videoResolution {\n          value\n          label\n          count\n          isEstimate\n        }\n        videoSource {\n          value\n          label\n          count\n          isEstimate\n        }\n      }\n    }\n  }\n}\n    ",
+        "variables": {
+          "cached": true,
+          "facets": {
+            "contentType": {
+              "aggregate": true
+            }
+          },
+          "hasNextPage": true,
+          "limit": 20,
+          "orderBy": [
+            {
+              "descending": true,
+              "field": "seeders"
+            }
+          ],
+          "page": 1,
+          "totalCount": true
+        }
+      },
+      "method": "POST",
+      "path": "/graphql"
+    },
+    "json": {
+      "body": {
+        "facets": [
+          "contentType"
+        ],
+        "filters": {},
+        "limit": 20,
+        "order": {
+          "by": "seeders",
+          "descending": true
+        },
+        "page": 1
+      },
+      "method": "POST",
+      "path": "/api/torrents/search"
+    }
+  },
+  "search: by leechers, up": {
+    "graphql": {
+      "body": {
+        "query": "\n    query TorrentContentSearch($cached: Boolean, $facets: TorrentContentFacetsInput, $hasNextPage: Boolean, $limit: Int, $orderBy: [TorrentContentOrderByInput!], $page: Int, $queryString: String, $totalCount: Boolean) {\n  torrentContent {\n    search(\n      input: {cached: $cached, facets: $facets, hasNextPage: $hasNextPage, limit: $limit, orderBy: $orderBy, page: $page, queryString: $queryString, totalCount: $totalCount}\n    ) {\n      totalCount\n      totalCountIsEstimate\n      hasNextPage\n      items {\n        id\n        infoHash\n        title\n        contentType\n        seeders\n        leechers\n        dhtSeenCount\n        dhtFirstSeenAt\n        dhtLastSeenAt\n        publishedAt\n        torrent {\n          fileExtensions\n          filesCount\n          magnetUri\n          name\n          singleFile\n          size\n        }\n      }\n      aggregations {\n        contentType {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentSource {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentTag {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentFileType {\n          value\n          label\n          count\n          isEstimate\n        }\n        language {\n          value\n          label\n          count\n          isEstimate\n        }\n        genre {\n          value\n          label\n          count\n          isEstimate\n        }\n        releaseYear {\n          value\n          label\n          count\n          isEstimate\n        }\n        videoResolution {\n          value\n          label\n          count\n          isEstimate\n        }\n        videoSource {\n          value\n          label\n          count\n          isEstimate\n        }\n      }\n    }\n  }\n}\n    ",
+        "variables": {
+          "cached": true,
+          "facets": {
+            "contentType": {
+              "aggregate": true
+            }
+          },
+          "hasNextPage": true,
+          "limit": 20,
+          "orderBy": [
+            {
+              "descending": false,
+              "field": "leechers"
+            }
+          ],
+          "page": 1,
+          "totalCount": true
+        }
+      },
+      "method": "POST",
+      "path": "/graphql"
+    },
+    "json": {
+      "body": {
+        "facets": [
+          "contentType"
+        ],
+        "filters": {},
+        "limit": 20,
+        "order": {
+          "by": "leechers",
+          "descending": false
+        },
+        "page": 1
+      },
+      "method": "POST",
+      "path": "/api/torrents/search"
+    }
+  },
+  "search: by leechers, down": {
+    "graphql": {
+      "body": {
+        "query": "\n    query TorrentContentSearch($cached: Boolean, $facets: TorrentContentFacetsInput, $hasNextPage: Boolean, $limit: Int, $orderBy: [TorrentContentOrderByInput!], $page: Int, $queryString: String, $totalCount: Boolean) {\n  torrentContent {\n    search(\n      input: {cached: $cached, facets: $facets, hasNextPage: $hasNextPage, limit: $limit, orderBy: $orderBy, page: $page, queryString: $queryString, totalCount: $totalCount}\n    ) {\n      totalCount\n      totalCountIsEstimate\n      hasNextPage\n      items {\n        id\n        infoHash\n        title\n        contentType\n        seeders\n        leechers\n        dhtSeenCount\n        dhtFirstSeenAt\n        dhtLastSeenAt\n        publishedAt\n        torrent {\n          fileExtensions\n          filesCount\n          magnetUri\n          name\n          singleFile\n          size\n        }\n      }\n      aggregations {\n        contentType {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentSource {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentTag {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentFileType {\n          value\n          label\n          count\n          isEstimate\n        }\n        language {\n          value\n          label\n          count\n          isEstimate\n        }\n        genre {\n          value\n          label\n          count\n          isEstimate\n        }\n        releaseYear {\n          value\n          label\n          count\n          isEstimate\n        }\n        videoResolution {\n          value\n          label\n          count\n          isEstimate\n        }\n        videoSource {\n          value\n          label\n          count\n          isEstimate\n        }\n      }\n    }\n  }\n}\n    ",
+        "variables": {
+          "cached": true,
+          "facets": {
+            "contentType": {
+              "aggregate": true
+            }
+          },
+          "hasNextPage": true,
+          "limit": 20,
+          "orderBy": [
+            {
+              "descending": true,
+              "field": "leechers"
+            }
+          ],
+          "page": 1,
+          "totalCount": true
+        }
+      },
+      "method": "POST",
+      "path": "/graphql"
+    },
+    "json": {
+      "body": {
+        "facets": [
+          "contentType"
+        ],
+        "filters": {},
+        "limit": 20,
+        "order": {
+          "by": "leechers",
+          "descending": true
+        },
+        "page": 1
+      },
+      "method": "POST",
+      "path": "/api/torrents/search"
+    }
+  }
+}

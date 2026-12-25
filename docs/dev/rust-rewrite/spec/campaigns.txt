@@ -967,6 +967,7 @@ driver user_changes::a_server_classifies  works  diverges at State::commit in co
 # Ephyra, with the JSON API beside Go's GraphQL server.
 generated search_parity  passed 500 tests
 test go_parity::both_find_the_same_torrents  ok
+test go_parity::the_web_app_has_recorded_answers_of_today  ok
 test go_parity::what_was_found_before_is_equal  ok
 
 [live-go-parity]
@@ -1187,9 +1188,9 @@ harness bitmagnet_queue::backoff::proofs::the_wait_is_the_formula_up_to_the_long
 
 tool spock  0.18.0
 
-driver webui_question::real_client                                   ok in 100 runs
-driver webui_question::bug_never_cancels_a_request                   diverges
-driver webui_question::before_an_old_answer_counts_after_a_change    diverges
-driver webui_question::bug_has_no_time_limit                         refused_enabled
-driver webui_question::bug_the_last_answer_wins                      diverges
-driver webui_question::bug_refuses_everything                        refused_enabled before its first step
+driver webui_question::real_client                                  works  ok in 100 runs
+driver webui_question::bug_never_cancels_a_request                  works  diverges
+driver webui_question::before_an_old_answer_counts_after_a_change   works  diverges
+driver webui_question::bug_has_no_time_limit                        works  refused_enabled
+driver webui_question::bug_the_last_answer_wins                     works  diverges
+driver webui_question::bug_refuses_everything                       works  refused_enabled before its first step
