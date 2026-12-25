@@ -63,6 +63,14 @@ pub trait DhtTorrentTriageLookup: Send + Sync {
         &self,
         info_hashes: &[Id20],
     ) -> Result<Vec<DhtTorrentTriageRow>, TriageCollaboratorError>;
+
+    /// Which of these hashes belong to a torrent that the database has under its other hash. A torrent
+    /// of versions 1 and 2 at once has two, and is saved under one of them. It may also return a hash
+    /// that a torrent is saved under.
+    async fn saved_under_other_hash(
+        &self,
+        info_hashes: &[Id20],
+    ) -> Result<HashSet<Id20>, TriageCollaboratorError>;
 }
 
 /// Wall-clock seam for strict staleness decisions.
@@ -101,7 +109,7 @@ impl Default for DhtInfoHashTriageConfig {
 }
 
 /// Where triage's work on a hash ends. The Go crawler counts its hashes under the same
-/// four names.
+/// names.
 ///
 /// Some hashes leave without a route: a double in the batch, those of a batch whose
 /// filter or lookup fails, and what is left at a stop.
@@ -113,6 +121,9 @@ enum Route {
     Scraped,
     /// The database has all of it.
     Known,
+    /// The database has the torrent, but under its other hash. What comes for this one would not
+    /// be saved.
+    KnownOtherName,
     /// Nobody may save it. The database is not asked about it.
     Blocked,
 }
@@ -134,7 +145,9 @@ struct TriageCounts {
     new: Counter,
     scraped: Counter,
     known: Counter,
+    known_other_name: Counter,
     blocked: Counter,
+    other_hash_lookup_failures: Counter,
 }
 
 impl TriageCounts {
@@ -143,6 +156,7 @@ impl TriageCounts {
             Route::New => &self.new,
             Route::Scraped => &self.scraped,
             Route::Known => &self.known,
+            Route::KnownOtherName => &self.known_other_name,
             Route::Blocked => &self.blocked,
         }
     }
@@ -157,7 +171,7 @@ pub struct DhtInfoHashTriageStatsHandle {
 
 /// The counters of triage.
 ///
-/// Once the worker has ended, `dequeued` is the sum of the four routes, the doubles, what
+/// Once the worker has ended, `dequeued` is the sum of the five routes, the doubles, what
 /// the filter's and the lookup's failures dropped, and what was left at the stop. What was
 /// dropped in the queue is counted beside it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -173,6 +187,8 @@ pub struct DhtInfoHashTriageStats {
     pub lookup_calls: u64,
     pub lookup_failures: u64,
     pub lookup_failure_dropped: u64,
+    /// Then nothing is dropped. What the database has already is left out when it is saved.
+    pub other_hash_lookup_failures: u64,
     pub unknown_filtered_hashes_dropped: u64,
     /// Sent to get-peers, for its torrent.
     pub new: u64,
@@ -180,6 +196,8 @@ pub struct DhtInfoHashTriageStats {
     pub scraped: u64,
     /// The database had all of it.
     pub known: u64,
+    /// The database had the torrent under its other hash.
+    pub known_other_name: u64,
     /// Nobody may save it.
     pub blocked: u64,
     /// The next stage had ended.
@@ -209,10 +227,12 @@ impl DhtInfoHashTriageStatsHandle {
             lookup_calls: counts.lookup_calls.get(),
             lookup_failures: counts.lookup_failures.get(),
             lookup_failure_dropped: counts.lookup_failure_dropped.get(),
+            other_hash_lookup_failures: counts.other_hash_lookup_failures.get(),
             unknown_filtered_hashes_dropped: counts.unknown_filtered_hashes_dropped.get(),
             new: counts.new.get(),
             scraped: counts.scraped.get(),
             known: counts.known.get(),
+            known_other_name: counts.known_other_name.get(),
             blocked: counts.blocked.get(),
             route_closed_dropped: items.refused,
             shutdown_queued_dropped: items.queue_dropped,
@@ -435,8 +455,13 @@ impl Stage for Triage {
         };
         // Of several rows for one hash, the last one counts.
         let rows: HashMap<_, _> = rows.into_iter().map(|row| (row.info_hash, row)).collect();
+        let under_other_hash = self.saved_under_other_hash(&allowed, &rows).await;
         for info_hash in allowed {
-            let route = self.route(rows.get(&info_hash));
+            let route = if under_other_hash.contains(&info_hash) {
+                Route::KnownOtherName
+            } else {
+                self.route(rows.get(&info_hash))
+            };
             held.done(1);
             held.found((route, requests[&info_hash]));
         }
@@ -453,7 +478,7 @@ impl Stage for Triage {
             Route::New => handed_on(self.get_peers.send(request).await),
             Route::Scraped => handed_on(self.scrape.send(request).await),
             // It ends here.
-            Route::Known | Route::Blocked => HandedOn::Taken,
+            Route::Known | Route::KnownOtherName | Route::Blocked => HandedOn::Taken,
         };
         if how == HandedOn::Taken {
             self.counts.of(route).one();
@@ -463,6 +488,29 @@ impl Stage for Triage {
 }
 
 impl Triage {
+    /// Which of the hashes without a row are the other one of a torrent that the database has.
+    async fn saved_under_other_hash(
+        &self,
+        info_hashes: &[Id20],
+        rows: &HashMap<Id20, DhtTorrentTriageRow>,
+    ) -> HashSet<Id20> {
+        let without_row = info_hashes
+            .iter()
+            .filter(|info_hash| !rows.contains_key(info_hash));
+        let unknown: Vec<_> = without_row.copied().collect();
+        if unknown.is_empty() {
+            return HashSet::new();
+        }
+        match self.lookup.saved_under_other_hash(&unknown).await {
+            Ok(saved) => saved,
+            Err(error) => {
+                self.counts.other_hash_lookup_failures.one();
+                tracing::warn!(%error, "the lookup of torrents under their other hash failed");
+                HashSet::new()
+            }
+        }
+    }
+
     /// What the database is missing of a hash that nobody has blocked.
     fn route(&self, row: Option<&DhtTorrentTriageRow>) -> Route {
         let Some(row) = row else {
@@ -570,13 +618,25 @@ mod tests {
     struct ScriptLookup {
         steps: Mutex<VecDeque<Step<Vec<DhtTorrentTriageRow>>>>,
         calls: Mutex<Vec<Vec<Id20>>>,
+        /// Without a step no torrent is there under its other hash.
+        other_hash_steps: Mutex<VecDeque<Step<Vec<Id20>>>>,
+        other_hash_calls: Mutex<Vec<Vec<Id20>>>,
     }
 
     impl ScriptLookup {
         fn new(steps: impl IntoIterator<Item = Step<Vec<DhtTorrentTriageRow>>>) -> Arc<Self> {
+            Self::with_other_hashes(steps, [])
+        }
+
+        fn with_other_hashes(
+            steps: impl IntoIterator<Item = Step<Vec<DhtTorrentTriageRow>>>,
+            other_hash_steps: impl IntoIterator<Item = Step<Vec<Id20>>>,
+        ) -> Arc<Self> {
             Arc::new(Self {
                 steps: Mutex::new(steps.into_iter().collect()),
-                calls: Mutex::new(Vec::new()),
+                calls: Mutex::default(),
+                other_hash_steps: Mutex::new(other_hash_steps.into_iter().collect()),
+                other_hash_calls: Mutex::default(),
             })
         }
 
@@ -601,6 +661,19 @@ mod tests {
             match step {
                 Step::Ok(value) => Ok(value),
                 Step::Err(message) => Err(Box::new(io::Error::other(message)) as _),
+            }
+        }
+
+        async fn saved_under_other_hash(
+            &self,
+            info_hashes: &[Id20],
+        ) -> Result<HashSet<Id20>, TriageCollaboratorError> {
+            let mut calls = self.other_hash_calls.lock().unwrap();
+            calls.push(info_hashes.to_vec());
+            match self.other_hash_steps.lock().unwrap().pop_front() {
+                None => Ok(HashSet::new()),
+                Some(Step::Ok(value)) => Ok(value.into_iter().collect()),
+                Some(Step::Err(message)) => Err(Box::new(io::Error::other(message)) as _),
             }
         }
     }
@@ -642,6 +715,13 @@ mod tests {
         ) -> Result<Vec<DhtTorrentTriageRow>, TriageCollaboratorError> {
             self.entered.notify_one();
             pending().await
+        }
+
+        async fn saved_under_other_hash(
+            &self,
+            _: &[Id20],
+        ) -> Result<HashSet<Id20>, TriageCollaboratorError> {
+            unreachable!("the lookup before it never ends")
         }
     }
 
@@ -744,6 +824,7 @@ mod tests {
                 + stats.new
                 + stats.scraped
                 + stats.known
+                + stats.known_other_name
                 + stats.shutdown_batch_dropped
                 + stats.route_closed_dropped,
             "every dequeued input occurrence must have exactly one terminal classification: {stats:?}"
@@ -1089,6 +1170,56 @@ mod tests {
             }
         );
         assert_dequeued_is_conserved(snapshot);
+    }
+
+    #[tokio::test]
+    async fn a_torrent_saved_under_its_other_hash_is_not_asked_for() {
+        const FRESH: i64 = 1_000;
+        for (other_hash, asked_for) in [
+            (Step::Ok(vec![id(2)]), &[1, 3][..]),
+            // After an error it asks for more than it has to, and not for less.
+            (Step::Err("no answer"), &[1, 2, 3]),
+        ] {
+            let failures = u64::from(matches!(other_hash, Step::Err(_)));
+            let all = [1, 2, 3, 4, 5].map(id).to_vec();
+            let lookup = ScriptLookup::with_other_hashes(
+                [Step::Ok(vec![
+                    // This one has no files yet, so they are asked for under the hash that it has here.
+                    row(3, FilesStatus::NoInfo, None, None, None, FRESH),
+                    row(4, FilesStatus::Single, None, Some(1), Some(1), FRESH),
+                    row(5, FilesStatus::Single, None, None, None, FRESH),
+                ])],
+                [other_hash],
+            );
+            let (input, receiver) = dht_info_hash_triage_channel(NonZeroUsize::new(5).unwrap());
+            let (get_peers, mut get_peers_receiver) = dht_get_peers_channel();
+            let (scrape, mut scrape_receiver) = dht_scrape_channel();
+            let (worker, stats) = DhtInfoHashTriageWorker::with_config(
+                receiver,
+                get_peers,
+                scrape,
+                ScriptFilter::new([Step::Ok(all)]),
+                lookup.clone(),
+                FixedClock::new(FRESH),
+                config(5),
+            );
+            for hash in 1..=5 {
+                input.send(request(hash, 1)).await.unwrap();
+            }
+            drop(input);
+
+            let exit = worker.run(pending()).await;
+            assert_eq!(exit, DhtInfoHashTriageWorkerExit::InputClosed);
+            assert_eq!(*lookup.other_hash_calls.lock().unwrap(), [[id(1), id(2)]]);
+            let asked: Vec<_> = asked_for.iter().map(|hash| request(*hash, 1)).collect();
+            assert_eq!(drain_get_peers(&mut get_peers_receiver), asked);
+            assert_eq!(drain_scrape(&mut scrape_receiver), [request(5, 1)]);
+            let snapshot = stats.snapshot();
+            assert_eq!(snapshot.known_other_name, 1 - failures);
+            assert_eq!(snapshot.other_hash_lookup_failures, failures);
+            assert_eq!(snapshot.known, 1);
+            assert_dequeued_is_conserved(snapshot);
+        }
     }
 
     #[tokio::test]

@@ -326,8 +326,11 @@ primitive, but still does not connect it to a production loop or binary:
   of the portable contract. A short successful syscall is a distinct error;
 - stable real-socket parity rows use the actual Go AF_INET socket at zero,
   binary, and deterministic 8,192-byte payloads. Same-package boolean gates
-  prove Go's native and mapped IPv6 destinations are both rejected without
-  pinning platform error text. Rust gates additionally prove local preflight
+  prove that Go rejects a native IPv6 destination, without pinning platform
+  error text. Go's socket takes a mapped one as IPv4, because its bootstrap
+  addresses can arrive in that form. Rust turns those into IPv4 where it
+  resolves them, and its transport rejects both forms. Rust gates
+  additionally prove local preflight
   rejection leaves no peer datagram, maximum-size success or preserved
   platform failure, cancellation-safe reuse without duplicate delivery, and
   a real-loopback ping and find-node from the typed client to the supervisor,

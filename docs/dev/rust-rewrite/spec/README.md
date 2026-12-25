@@ -164,7 +164,7 @@ in `late_because`. For the broken models in `campaigns.txt`, CI only shows which
 | A job that is due now | `bitmagnet-queue` and migration 43, beside the crawler's call in Rust or Go | `job_due_now.spock` | `drive-job-due-now.sh`, `bitmagnet-queue/tests/ensure_job/due_now.rs`, `ensure_jobs_integration_test.go` | `campaigns.py drivers`, `cargo test --test ensure_job` |
 | A job for each change, with any number of callers and workers | migration 38 | theorems in Lean, see [`bitmagnet-lean`](../../../../bitmagnet-lean/README.md) | `lean_ensure_job.rs`, for a call that nobody disturbs; for the steps in between, `drive-ensure-job.sh` | `campaigns.py theorems`, `cargo test --test lean_ensure_job`, in the job `lean` |
 | What the crawler saves | `bitmagnet-dht-crawler`, beside itself and beside the worker of `bitmagnet-queue` | `crawler_save.spock`, histories and rows in `save_pg/` | `drive-crawler-save.sh`, `save_pg/`, `persist_rows_integration_test.go` | `campaigns.py drivers`, `cargo test --test save_pg` |
-| Torrents with two info hashes | `internal/dhtcrawler`, `internal/blocking` | `torrent_two_names.spock` | `drive-two-names.sh`, `spock_two_names_drive_integration_test.go`, `other_hash_integration_test.go` | `campaigns.py drivers`, `go test` |
+| Torrents with two info hashes | `internal/dhtcrawler`, `internal/blocking`, `bitmagnet-dht-crawler`, `bitmagnet-blocking` | `torrent_two_names.spock` | `drive-two-names.sh`, `spock_two_names_drive_integration_test.go`, `other_hash_integration_test.go`, `drive-two-names-rust.sh`, `save_pg/two_names.rs` | `campaigns.py drivers`, `go test`, `cargo test --test save_pg` |
 | How a batch is planned, at any size | `bitmagnet-queue` | theorems in Lean, see [`bitmagnet-lean`](../../../../bitmagnet-lean/README.md); calls in `lean_batch_planner.rs` | `lean_batch_planner.rs`, beside the definition that the theorems are about | `campaigns.py theorems`, `cargo test --test lean_batch_planner`, in the job `lean` |
 | That a torrent is written only as it was read, with any number of writers | `bitmagnet-blocking` | theorems in Lean, see [`bitmagnet-lean`](../../../../bitmagnet-lean/README.md); histories in `versions/beside_lean.rs` | `versions/beside_lean.rs`: the definition that the theorems are about, and the code on PostgreSQL, step by step | `campaigns.py theorems`, `cargo test -p bitmagnet-blocking beside_lean`, in the job `lean` |
 | The routing tree of the DHT, for every history | `bitmagnet-routing-tree` | theorems in Lean about the translated code, see [`bitmagnet-proofs`](../../../../bitmagnet-proofs/README.md) | none: it is the code | `campaigns.py proofs`, in `proofs.yml` |
@@ -176,6 +176,7 @@ in `late_because`. For the broken models in `campaigns.txt`, CI only shows which
 | The order of the path index | `bitmagnet-search` | `path_pages.spock` | `drive-path-pages.sh`, `pages_drive.rs`, `pathsearch_order.rs` | `campaigns.py drivers`, `cargo test --test pathsearch_order` |
 | The open queries of the DHT | `bitmagnet-dht` | `dht_transactions.spock` | `drive-dht-transactions.sh`, `bitmagnet-dht/src/transaction/drive.rs` | `campaigns.py drivers` |
 | The stages of the crawler | `bitmagnet-dht-crawler` | `crawler_stages.spock`, histories in `crawler_stages_histories.rs` | `drive-crawler-stages.sh`, `crawler_stages_drive.rs`, `crawler_stages_histories.rs` | `campaigns.py drivers`, `cargo test -p bitmagnet-dht-crawler --lib histories` |
+| What whole crawlers find and save | `internal/dhtcrawler`, `bitmagnet-dht-crawler-app` and all that they are made of | worlds of `bitmagnet-crawler-network` | `bitmagnet-dht-crawler-app/tests/whole_crawler/`, which starts both programs | `cargo test --test whole_crawler`, in the job `crawler-network` |
 | The books of one stage | `bitmagnet-stage-ledger` | `stage_ledger.spock` | `drive-stage-ledger.sh`, `bitmagnet-stage-ledger/src/drive.rs` | `campaigns.py models` and `drivers` |
 | How a torrent search picks its backend | `bitmagnet-service`, `bitmagnet-search-serve`, `bitmagnet-search-query` | `search_route.spock` | `drive-search.sh`, `bitmagnet-service/src/search_drive` | `campaigns.py drivers` |
 | What a user changes, beside a worker | the changes in `bitmagnet-graphql`, `bitmagnet-processor`, `bitmagnet-queue`, `bitmagnet-blocking` | `user_changes.spock` | `drive-changes.sh`, `bitmagnet-graphql/tests/changes_drive/` | `campaigns.py drivers`, and a step that looks for the evidence |
@@ -655,7 +656,8 @@ hashes of a torrent whether they are blocked. The rules of `torrent_two_names.sp
   about 1 of 1,000 for a blocked one that isn't. Such a torrent is left out if we don't have it.
 
 `drive-two-names.sh` has the real triage, the real save and the real list of blocked hashes in Go take
-each step on PostgreSQL. The driver plays the nodes, the peers and whoever deletes a torrent. Four `bug_`
+each step on PostgreSQL, and `drive-two-names-rust.sh` those of the Rust crawler. Each driver plays the
+nodes, the peers and whoever deletes a torrent. Four `bug_`
 tests must fail: the triage as it was, the save as it was, a save that blocks a torrent which we have,
 and a crawler that refuses everything.
 
@@ -664,7 +666,8 @@ Random steps rarely lead to a save of a torrent that we have already and that se
 runs do.
 
 ```sh
-POSTGRES_DSN=postgres://.. spock test docs/dev/rust-rewrite/spec/torrent_two_names.spock
+POSTGRES_DSN=postgres://.. BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL=postgres://.. \
+  spock test docs/dev/rust-rewrite/spec/torrent_two_names.spock
 ```
 
 ## One loop for the queue workers
@@ -1224,7 +1227,7 @@ spock test docs/dev/rust-rewrite/spec/search_route.spock
   the time at which its transaction began, so this includes a deletion that takes longer than that.
 - **A deletion that is pruned before a follower reads it** leaves its documents in that index.
   `bitmagnet-parquet merge-base --dsn` prunes, and does not look at the followers' watermarks. It
-  keeps the deletions of the last day before the cut of its new base, or of `--prune-margin-secs`.
+  keeps the deletions of the last day before the cut of its base, or of `--prune-margin-secs`.
   An index whose watermark is later than that loses nothing. For one that is further behind, no
   error says so: its watermark moves on, and only a new index helps. The drivers and the generated
   histories above don't prune.
@@ -1935,6 +1938,55 @@ Production runs an older Go release line (`go-queue-handoff-p0-342b86e0`). With 
 by hand on 16,000 jobs. The exception is the word positions in `tsv` for a title that is already
 stored: that line reads the title's attributes in no fixed order, which `509daebb` fixed here.
 
+## Whole crawlers on a made-up DHT
+
+The other checks of the crawler hold a part of it. `bitmagnet-dht-crawler-app/tests/whole_crawler`
+starts Go's program and ours as they are released. Each crawls a DHT that is made up, saves into a
+database of its own, and has to do the same with every torrent.
+
+**Neither can reach anybody else.** The job `crawler-network` makes a network namespace that has the
+loopback device and no other, with PostgreSQL in it. All addresses of a public range belong to that
+namespace, so each node and peer has one of its own, and the crawlers need no switch that allows
+private addresses. Before a crawler starts, the test looks for other devices, and tries to reach
+public and private addresses. If one of them can be reached, or if the kernel doesn't count those
+that can't, no crawler starts. At the end, two of the kernel's counts must be what they were: of what
+had no route, and of datagrams to a port where nobody listens. So each datagram went to a node of the
+made-up network, and nobody tried to send anything elsewhere. Without a node to begin with, both
+programs would ask those of the real network, so a test can't leave that setting out.
+
+A **world** says who is there and what they do, as plain data (`bitmagnet-crawler-network`). `network.rs`
+plays it on real sockets and writes down each question. What no crawler may send, such as a hash that
+nobody named, fails the run. The crate shares no code with the crawler, because a mistake in how one
+reads or writes a message would otherwise be on both sides.
+
+`both_crawlers_save_the_same_torrents` has a small world with one torrent of each sort: versions 1, 2
+and both, with one file and with many, private, and with metadata in more than one part. Half of the
+peers close, lie or refuse. Four torrents must not be saved: one that nobody gives, and three that
+break the rules for names and sizes. What must be saved is worked out from the world, and written by hand as well. These must be the same,
+read in a new session:
+
+- every row of each torrent, with its counts. Of a time only whether there is one
+- its one job, without the torrents that share it, because the two save in different batches
+
+A torrent of both versions has two hashes, and both crawlers save it under the one that comes first.
+So torrents are compared by their place in the world, not by their hash.
+
+A run takes about four minutes, because both programs wait up to 20 and 60 seconds for a full batch,
+and no setting changes that.
+
+The network alone can be tried on any Linux machine, where a small client asks it and no crawler runs:
+
+```sh
+cargo test -p bitmagnet-crawler-network
+cargo test -p bitmagnet-dht-crawler-app --test whole_crawler
+```
+
+What this doesn't show:
+
+- Anything about the real network: who is there, what they send, and how many of them answer.
+- Load. The world is small, and all its nodes answer.
+- A database that is slow or fails, and a crawler that is stopped or killed on the way.
+
 ## Reading the standby counter
 
 Rollout step 5 ends when `bitmagnet_queue_jobs_claimed_total{mode="standby"}` shows that Go is no
@@ -1962,7 +2014,7 @@ The line of a harness in `campaigns.txt` ends with the number of its covers and 
 reach. Without one, an assumption that nothing satisfies would make every assertion hold. So these fail the job,
 whatever the list says: a harness without a cover, a cover that is not reached, an assertion of a harness that is not
 reached, and a run without one of Kani's checks. The list has names and not statements, so a proof can get weaker under
-its old name. For that there are the planted bugs: `kani_controls.py` changes the code in 148 places, one at a time, and
+its old name. For that there are the planted bugs: `kani_controls.py` changes the code in one place at a time, and
 names for each the proof and the check in it that has to fail. A proof that runs out of time or memory has not refused
 anything. CI runs them again if a proof or the code that it is about changes. It divides the modules with harnesses among
 several jobs, and a module that none of them names fails them. The planted bugs are divided too, and
@@ -2072,6 +2124,9 @@ tokio. That it passes on a panic, and that it looks who has ended before it tell
 the hash that was asked for, or the first 20 bytes of its SHA-256 are. The digests are about all of it, and the parser
 gets the same bytes with their own digests. The parser takes nothing else, because only this comparison makes a
 `VerifiedInfo`, and nothing but the parser makes a `ParsedInfo`.
+
+`parse_info_bytes` in `lib.rs` is the only door to both. It compares with the hash that its caller asks for, and says
+what the parser says, or that the hash is wrong. In this proof a stand-in takes the place of the parser.
 
 In place of the two digests stand any 20 and any 32 bytes. That `sha1` and `sha2` compute what they say is for the
 recorded cases, and that nobody finds other metadata with the same digest is an assumption.
@@ -2204,8 +2259,8 @@ time or memory.
   no model.
 - `torrent_two_names.spock` has two torrents, or one if the filter is wrong. All that waits is saved in
   one batch, and a torrent that is asked for always comes. It leaves out two crawlers at once: then both
-  can save the same torrent, each under another hash. The driver's list of blocked hashes is smaller than
-  the crawler's own, which takes 25 MB. The Rust crawler still looks for one hash only.
+  can save the same torrent, each under another hash. The Go driver's list of blocked hashes is
+  smaller than the crawler's own, which takes 25 MB.
 - `torznab_feed.spock` has one client, four torrents with two dates, pages of two and two changes, or
   five torrents and three changes without trouble. A client that begins again is not promised
   anything about its last time. Orders other than by date are left out.
