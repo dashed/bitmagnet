@@ -35,6 +35,8 @@ WAIT = "bitmagnet-common", "src/backoff.rs", "backoff::proofs"
 PARSER = "bitmagnet-metainfo", "src/lib.rs", "proofs"
 VERIFIED = "bitmagnet-metainfo", "src/verified.rs", "verified::proofs"
 BACKOFF = "bitmagnet-queue", "src/backoff.rs", "backoff::proofs"
+ERRORS = "bitmagnet-queue", "src/cleanup.rs", "cleanup::proofs"
+SWEEP = "bitmagnet-queue", "src/cleanup/sweep.rs", "cleanup::sweep::proofs"
 TIMES = "bitmagnet-program", "src/stop.rs", "stop::proofs"
 REQUESTS = "bitmagnet-program", "src/lib.rs", "stop::proofs"
 
@@ -551,6 +553,52 @@ CONTROLS = {
           "    deterministic_seconds(retry_count) + u64::from(jitter) * u64::from(retry_count)\n")),
         ("a draw can be its limit", "every_draw_is_below_its_limit", "drawn < limit",
          ("(z % u64::from(max)) as u32", "(z % (u64::from(max) + 1)) as u32")),
+    ],
+    ERRORS: [
+        ("a commit without an answer is called rolled back",
+         "a_failure_is_unknown_if_and_only_if_the_batch_can_have_been_committed", "failure == expected",
+         ("Self::NotRun(_) | Self::NotCommitted(CommitError::RolledBack(_)) => Failure::RolledBack,\n"
+          "            Self::NotCommitted(CommitError::Unknown(_)) | Self::Unreadable(_) => Failure::Unknown,",
+          "Self::NotRun(_) | Self::NotCommitted(_) => Failure::RolledBack,\n"
+          "            Self::Unreadable(_) => Failure::Unknown,")),
+        ("a canceled batch is called timed out",
+         "a_failure_is_unknown_if_and_only_if_the_batch_can_have_been_committed", "failure == expected",
+         ("                if time_is_up =>", "                if time_is_up || !time_is_up =>")),
+    ],
+    SWEEP: [
+        ("a full batch ends the sweep",
+         "a_sweep_got_through_if_and_only_if_its_last_batch_is_committed_and_not_full",
+         "matches!(next, Next::PauseAfterSweep { .. }) == last",
+         ("        if batch.more {", "        if batch.more && batch.deleted > 1000 {")),
+        ("an error counts as a sweep that got through",
+         "a_sweep_got_through_if_and_only_if_its_last_batch_is_committed_and_not_full",
+         "matches!(next, Next::PauseAfterSweep { .. }) == last",
+         ("return Next::PauseAfter(failure);",
+          "let _ = failure;\n                return Next::PauseAfterSweep { oldest_overdue: 0.0 };")),
+        ("there is no pause after an error",
+         "the_next_batch_follows_at_once_only_if_this_one_was_full_and_deleted_something",
+         "next.wait().is_zero() == full",
+         ("            Self::Batch => Duration::ZERO,\n"
+          "            Self::PauseAfterSweep { .. } | Self::PauseAfter(_) => INTERVAL,",
+          "            Self::Batch | Self::PauseAfter(_) => Duration::ZERO,\n"
+          "            Self::PauseAfterSweep { .. } => INTERVAL,")),
+        ("a full batch without a job is taken", "an_answer_is_taken_as_it_is_unless_it_contradicts_itself",
+         "batch.is_none() == deleted < 0", ("(deleted > 0 || !more).then_some", "true.then_some")),
+        ("the sweep after an error starts with the old maximum",
+         "the_most_overdue_job_is_that_of_all_batches_of_this_sweep_and_of_no_other",
+         "sweep.oldest_overdue == 0.0",
+         ("                *self = Self::default();\n                return", "                return")),
+        ("only the last batch counts for the most overdue job",
+         "the_most_overdue_job_is_that_of_all_batches_of_this_sweep_and_of_no_other",
+         "sweep.oldest_overdue == so_far(batch)",
+         ("self.oldest_overdue.max(batch.oldest_overdue)", "batch.oldest_overdue")),
+        ("an unknown commit is called rolled back", "a_failure_is_reported_as_what_it_was",
+         "Next::PauseAfter(failure)",
+         ("return Next::PauseAfter(failure);",
+          "return Next::PauseAfter(if failure == Failure::Unknown { Failure::RolledBack } else { failure });")),
+        ("a batch may take the whole grace",
+         "a_batch_is_over_before_the_grace_is_if_that_is_two_seconds_or_more", "limit <= grace - limit",
+         ("(stop_grace / 2)", "(stop_grace)")),
     ],
 }
 

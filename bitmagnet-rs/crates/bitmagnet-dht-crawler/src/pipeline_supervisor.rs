@@ -45,7 +45,7 @@ use crate::search::{Search, SearchEnd};
 use crate::{
     random_metainfo_peer_id, DhtCrawlerAppProjection, DhtCrawlerAppProjectionError,
     DhtCrawlerDownstreamComposition, DhtCrawlerDownstreamStatsHandle, DhtCrawlerDownstreamWorkers,
-    DhtGetPeersWorkerExit, DhtGetPeersWorkerStats, DhtInfoHashTriageStats,
+    DhtCrawlerStagePlaces, DhtGetPeersWorkerExit, DhtGetPeersWorkerStats, DhtInfoHashTriageStats,
     DhtInfoHashTriageWorkerExit, DhtPersistSourceWorkerExit, DhtPersistSourceWorkerStats,
     DhtPersistTorrentWorkerExit, DhtPersistTorrentWorkerStats, DhtRequestMetaInfoWorkerExit,
     DhtRequestMetaInfoWorkerStats, DhtScrapeWorkerExit, DhtScrapeWorkerStats,
@@ -351,6 +351,33 @@ pub struct DhtCrawlerPipelineDownstreamObservabilitySnapshot {
     pub persist_torrent: DhtPersistTorrentWorkerStats,
     pub scrape: DhtScrapeWorkerStats,
     pub persist_source: DhtPersistSourceWorkerStats,
+    pub places: DhtCrawlerPipelinePlaces,
+}
+
+/// What the places of the six stages do. It shows which stage holds up the others.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DhtCrawlerPipelinePlaces {
+    pub triage: DhtCrawlerStagePlaces,
+    pub get_peers: DhtCrawlerStagePlaces,
+    pub request_meta_info: DhtCrawlerStagePlaces,
+    pub persist_torrent: DhtCrawlerStagePlaces,
+    pub scrape: DhtCrawlerStagePlaces,
+    pub persist_source: DhtCrawlerStagePlaces,
+}
+
+impl DhtCrawlerPipelinePlaces {
+    /// Each stage by its name, in the order in which a new torrent goes through them.
+    #[must_use]
+    pub const fn by_stage(&self) -> [(&'static str, DhtCrawlerStagePlaces); 6] {
+        [
+            ("triage", self.triage),
+            ("get_peers", self.get_peers),
+            ("request_meta_info", self.request_meta_info),
+            ("persist_torrent", self.persist_torrent),
+            ("scrape", self.scrape),
+            ("persist_source", self.persist_source),
+        ]
+    }
 }
 
 impl DhtCrawlerPipelineDownstreamObservabilitySnapshot {
@@ -470,6 +497,7 @@ impl DhtCrawlerPipelineObservabilityHandle {
                 persist_torrent: self.downstream.persist_torrent.snapshot(),
                 scrape: self.downstream.scrape.snapshot(),
                 persist_source: self.downstream.persist_source.snapshot(),
+                places: self.downstream.places(),
             },
         }
     }
@@ -3153,8 +3181,17 @@ mod tests {
                     persist_torrent: DhtPersistTorrentWorkerStats::default(),
                     scrape: DhtScrapeWorkerStats::default(),
                     persist_source: DhtPersistSourceWorkerStats::default(),
+                    places: initial.downstream.places,
                 }
             );
+            for (stage, places) in initial.downstream.places.by_stage() {
+                assert!(places.free > 0, "{stage}");
+                let idle = DhtCrawlerStagePlaces {
+                    free: places.free,
+                    ..DhtCrawlerStagePlaces::default()
+                };
+                assert_eq!(places, idle, "{stage}");
+            }
             assert!(!initial.is_ready());
             assert!(!observability.is_ready());
             assert!(DhtCrawlerPipelineObservabilitySnapshot {
