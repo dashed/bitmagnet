@@ -236,6 +236,11 @@ impl Asked {
         self.text.is_some_and(|text| text.len() >= SHORTEST)
     }
 
+    fn needs_the_index_of_paths(&self) -> bool {
+        self.order
+            .is_some_and(|(by, _)| !matches!(by, "size" | "path"))
+    }
+
     /// What the index of files has for this, on all pages together.
     fn hits(&self, indexes: &Indexes) -> Vec<FileHit> {
         let extensions = self.extensions.iter();
@@ -374,6 +379,11 @@ impl Both<'_> {
             self.both_refuse("no files", asked, status, &go);
             return Ok(());
         }
+        if asked.needs_the_index_of_paths() && rust["backend"] != "path_index" {
+            let nobody = json!("only the index of paths can give it");
+            self.differ("the order", &nobody, &rust["backend"]);
+            return Ok(());
+        }
         let items = list(&rust["items"])?;
         let it = self.it;
         let two_contents = |file: &Value| it.has_two_contents(&file["infoHash"]);
@@ -396,7 +406,8 @@ impl Both<'_> {
             classify(true, "files from the index of files");
             self.compare_file_index(asked, go, &rust)?
         };
-        if asked.page == 1 {
+        // A wrong page may have no last one.
+        if asked.page == 1 && self.found.is_empty() {
             self.compare_all_pages(asked, all).await?;
         }
         Ok(())
@@ -409,8 +420,8 @@ impl Both<'_> {
         go: Result<Value, Value>,
         rust: &Value,
     ) -> Result<Vec<Value>> {
-        let mut answers = [go, self.go(FILES, asked.graphql(0, ALL)).await?];
-        for answer in &mut answers {
+        let answers = [go, self.go(FILES, asked.graphql(0, ALL)).await?];
+        for answer in &answers {
             if let Err(errors) = answer {
                 self.differ("refused by Go", errors, rust);
                 return Ok(Vec::new());
