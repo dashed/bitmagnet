@@ -1,7 +1,7 @@
 //! Real processes with real signals: what a service manager sees of a program.
 
 use std::io::{BufRead as _, BufReader, Lines};
-use std::net::{SocketAddr, TcpListener};
+use std::net::SocketAddr;
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -164,8 +164,9 @@ fn work_that_ends_by_itself_fails() {
     assert_eq!(program.exit_code(), Some(1));
 }
 
+#[expect(clippy::disallowed_types, reason = "the address stays taken")]
 fn without_its_address_a_program_starts_nothing() {
-    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let program = Running::start_on("work-waits", taken.local_addr().unwrap());
     assert_eq!(program.exit_code(), Some(1));
 }
