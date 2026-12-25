@@ -88,8 +88,10 @@ func TestRequest(t *testing.T) {
 	infoHash := protocol.ID(sha1.Sum([]byte(info)))
 
 	for name, order := range map[string][]int{
-		"in order": {0, 1, 2},
-		"reversed": {1, 0, 2},
+		"in order":                            {0, 1, 2},
+		"reversed":                            {1, 0, 2},
+		"the last one, which is short, first": {2, 1, 0},
+		"the last one in the middle":          {0, 2, 1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -115,6 +117,7 @@ func TestRequestRefuses(t *testing.T) {
 	const deep = 10*1024*1024 - 100
 
 	hundred := strings.Repeat("x", 100)
+	full := strings.Repeat("x", 16*1024)
 
 	for name, c := range map[string]struct {
 		handshake string
@@ -126,6 +129,12 @@ func TestRequestRefuses(t *testing.T) {
 		"a piece whose offset overflows": {handshake(100), []string{data(1<<50, hundred)}},
 		"a piece that reaches past the end": {handshake(16*1024 + 100), []string{
 			data(1, strings.Repeat("x", 16*1024)),
+		}},
+		"a short piece before the last": {handshake(16*1024 + 100), []string{data(0, hundred)}},
+		"a last piece that is too long": {handshake(16*1024 + 100), []string{data(1, hundred+"x")}},
+		"a piece that comes twice":      {handshake(2*16*1024 + 100), []string{data(0, full), data(0, full)}},
+		"a piece in the place of another": {handshake(2*16*1024 + 100), []string{
+			data(0, full), data(0, full), data(2, hundred),
 		}},
 		"a deep handshake": {"d1:z" + strings.Repeat("l", deep), nil},
 		"a deep header":    {handshake(100), []string{"d1:z" + strings.Repeat("l", deep)}},
