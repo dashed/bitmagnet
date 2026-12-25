@@ -16,6 +16,7 @@ harness = false
 [dependencies]
 bitmagnet-common = { path = "../bitmagnet-common" }
 bitmagnet-db = { path = "../bitmagnet-db" }
+bitmagnet-program = { path = "../bitmagnet-program" }
 bitmagnet-search-query = { path = "../bitmagnet-search-query" }
 anyhow = { workspace = true }
 async-trait = "0.1"

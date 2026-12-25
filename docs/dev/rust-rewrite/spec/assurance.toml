@@ -84,7 +84,7 @@ guarantees = ["backoff", "follower-wait", "dht-loop"]
 name = "The frame of a program"
 owner = "bitmagnet-rs/crates/bitmagnet-program/src/frame.rs"
 rules_out = "A signal that is missed, a metrics server that keeps a program from ending, a stop without a limit"
-state = "The DHT crawler, the DHT observer and the JSON API run in it. All others wait for a signal by themselves, without a limit for their stop."
+state = "The DHT crawler, the DHT observer, the JSON API and Torznab run in it. All others wait for a signal by themselves, without a limit for their stop."
 next = "The programs of the queue. Then one program out of all, see [#41](https://github.com/dashed/bitmagnet/issues/41), whose parts are the work of one frame."
 instead_of = 'shutdown_signal\('
 left = [
@@ -96,7 +96,6 @@ left = [
   "bitmagnet-processor/src/bin/bitmagnet-process-torrent-worker.rs",
   "bitmagnet-search/src/bin/bitmagnet-pathsearch.rs",
   "bitmagnet-search/src/main.rs",
-  "bitmagnet-torznab/src/main.rs",
 ]
 guarantees = ["program-end", "crawler-stop", "worker-loop"]
 
@@ -104,10 +103,10 @@ guarantees = ["program-end", "crawler-stop", "worker-loop"]
 name = "The HTTP server of a program"
 owner = "bitmagnet-rs/crates/bitmagnet-program/src/http.rs"
 rules_out = "A client that keeps a connection by sending nothing, or keeps a program from ending. A server that spins if the process has no file descriptor left"
-state = "The frame makes it, so its three programs have it. The others call `axum::serve`, which sets no limit for a request's head."
-next = "Torznab. GraphQL keeps its gap, because it goes away with [#44](https://github.com/dashed/bitmagnet/issues/44)."
+state = "The frame makes it, so its four programs have it. GraphQL calls `axum::serve`, which sets no limit for a request's head."
+next = "None. GraphQL keeps its gap, because it goes away with [#44](https://github.com/dashed/bitmagnet/issues/44)."
 instead_of = 'axum::serve\('
-left = ["bitmagnet-graphql/src/main.rs", "bitmagnet-torznab/src/main.rs"]
+left = ["bitmagnet-graphql/src/main.rs"]
 guarantees = ["program-end"]
 
 [[abstraction]]
@@ -359,13 +358,13 @@ target = 3
 [[guarantee]]
 id = "program-end"
 part = "DHT crawler"
-promise = "A program hears every signal, closes what it opened in order, ends within its limit whatever its work or a client does, and says that all went well only if that is true"
+promise = "A program hears every signal, closes what it opened in order, ends within its limit whatever its work or a client does, and says that all went well only if that is true. A stop leaves each request the time that it may take"
 owner = ["bitmagnet-rs/crates/bitmagnet-program/src/frame.rs"]
 spec = ["docs/dev/rust-rewrite/spec/program_frame.spock"]
-programs = ["bitmagnet-api", "bitmagnet-dht-crawler-app", "bitmagnet-dht-observe"]
+programs = ["bitmagnet-api", "bitmagnet-dht-crawler-app", "bitmagnet-dht-observe", "bitmagnet-torznab"]
 levels = [1, 2, 3]
 evidence = ["model program_frame::*", "driver program_frame::*"]
-bounds = "3 signals, 2 closers and 2 stops that the work asks for, with a paused clock and real sockets for HTTP. The metrics server and the signals are played by the driver. Real signals have a few fixed cases."
+bounds = "3 signals, 2 closers and 2 stops that the work asks for, with a paused clock and real sockets for HTTP. The metrics server and the signals are played by the driver. Real signals have a few fixed cases, and so has the comparison of a request's limit with the stop."
 bypasses = "All other programs. Work that blocks every thread of tokio, and a start that blocks its own thread, stop the clock."
 state = "Work can't be made without the stop, and `main` can only return an end that the frame has made."
 missing = "A proof of the arithmetic of the limit for every limit."
@@ -714,6 +713,30 @@ target = 3
 needs = ["queue-covers-change", "[#48](https://github.com/dashed/bitmagnet/issues/48)", "[#85](https://github.com/dashed/bitmagnet/pull/85)"]
 [guarantee.only_in]
 '(INSERT INTO|UPDATE|DELETE FROM) (public\.)?torrent_contents\b' = ["bitmagnet-processor/src/persist.rs"]
+
+[[guarantee]]
+id = "user-changes"
+part = "Classification and deletion"
+promise = "What a user is told of a deletion, a tag, a reprocess or a purge is true, a refused request changed nothing, and only an import brings a deleted torrent back"
+owner = [
+  "bitmagnet-rs/crates/bitmagnet-graphql/src/schema/queue_mutations.rs",
+  "bitmagnet-rs/crates/bitmagnet-graphql/src/schema/torrent_delete_mutations.rs",
+  "bitmagnet-rs/crates/bitmagnet-graphql/src/schema/torrent_reprocess_mutations.rs",
+  "bitmagnet-rs/crates/bitmagnet-graphql/src/schema/torrent_tag_mutations.rs",
+]
+spec = ["docs/dev/rust-rewrite/spec/user_changes.spock"]
+programs = ["bitmagnet-graphql"]
+levels = [1, 2, 3]
+evidence = ["model user_changes::*", "driver user_changes::*"]
+bounds = "One torrent, two requests, one worker, and up to one import and one failure of the worker. 30 histories on PostgreSQL. The crawler is only in the model, and a rematch is not driven."
+bypasses = "Go's server, for as long as it runs: nothing drives its changes beside a worker."
+missing = "One path for all changes. Today a purge waits for the worker, and a deletion that is sent again hits a torrent that was imported since."
+change = "Each change is one type with an answer, and one function opens the transaction, makes the change, commits and answers."
+technique = "The same driver, with the new functions and without the exceptions of today's."
+accept = "`driven` replaces `driven_as_before` in the tests, and a change that answers before its commit does not compile."
+priority = "P1"
+target = 4
+needs = ["blocked-stays-blocked", "[#36](https://github.com/dashed/bitmagnet/issues/36)"]
 
 [[guarantee]]
 id = "blocked-stays-blocked"
