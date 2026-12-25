@@ -36,6 +36,7 @@ theorem every_history (he : Lawful eq) (last : Std.U16) (cs : List (Call N W)) :
 
 variable {last : Nat} {t : QueryIds N W} {o : Office N W} {l : Queries.Log N W}
 
+omit [DecidableEq N] in
 /-- 1. Two open queries never have the same ID, whatever came before. -/
 theorem no_two_open_queries_share_an_id (h : Shows last t l) {p q : Queries.Query N W} (hp : p ∈ l) (hq : q ∈ l)
     (op : p.isOpen = true) (oq : q.isOpen = true) (e : p.id = q.id) : p = q :=
@@ -90,7 +91,7 @@ theorem a_query_is_refused_only_if_each_id_is_taken (h : Shows last t l) (now : 
   apply spec_mono (open_spec cp eq h now asked way first)
   rintro ⟨ticket, t'⟩ hx
   cases ticket with
-  | none => simpa using hx.1
+  | none => exact ⟨fun _ => hx.1, fun _ => rfl⟩
   | some k =>
     simp only [reduceCtorEq, false_iff]
     exact fun all => hx.1.2.1 (all _ hx.1.1)
@@ -108,16 +109,19 @@ theorem an_id_is_free_after_its_rest (h : Shows last t l) {number : Nat} {q : Qu
   rw [hb, Queries.Log.isTaken_iff, Queries.Log.slot_after_ended h.sound hq, hk]
   cases rest <;> simp [Queries.Slot.ended, Queries.Slot.isTaken]
 
+omit [DecidableEq N] in
 /-- 5. `is_open` says whether an open query has this ID. -/
 theorem is_open_is_true (h : Shows last t l) (id : Std.U16) :
     t.is_open cp eq id ⦃ b => b = true ↔ ∃ q ∈ l, q.id = id.val ∧ q.isOpen = true ⦄ :=
   is_open_spec cp eq h id
 
+omit [DecidableEq N] in
 /-- 5. `count_open` is the number of open queries. -/
 theorem count_open_is_true (h : Shows last t l) :
     t.count_open cp eq ⦃ n => n.val = (l.filter (·.isOpen)).length ⦄ :=
   count_open_spec cp eq h
 
+omit [DecidableEq N] in
 /-- 5. Who has a ticket has that of an open query, and each open query has one. -/
 theorem each_open_query_has_its_ticket (h : Stands last o l) (n : Nat) :
     (o.tickets.lookup n).map (·.id.val) = (Queries.Log.openOne l n).map (·.id) :=

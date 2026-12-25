@@ -12,7 +12,7 @@ namespace bitmagnet_query_ids
 variable {N W : Type}
 variable (cp : core.marker.Copy N) (eq : core.cmp.PartialEq N N)
 
-variable {last : Nat} {t : QueryIds N W} {l : Queries.Log N W}
+variable [DecidableEq N] {last : Nat} {t : QueryIds N W} {l : Queries.Log N W}
 
 /-- Whoever has the ticket of an open query ends that one and no other. -/
 theorem end_spec (h : Shows last t l) {number : Nat} {q : Queries.Query N W}

@@ -126,7 +126,7 @@ theorem count_open_spec (h : Shows last t l) :
   let counted (i : Nat) := ((List.range i).filter fun i => (Queries.Log.slot l i).isOpen).length
   have next (i : Nat) : counted (i + 1) = counted i + if (Queries.Log.slot l i).isOpen then 1 else 0 := by
     simp only [counted, List.range_succ, List.filter_append, List.length_append]
-    cases (Queries.Log.slot l i).isOpen <;> simp_all
+    cases e : (Queries.Log.slot l i).isOpen <;> simp [e]
   have most (i : Nat) : counted i ≤ i := (List.length_filter_le _ _).trans (by simp)
   apply loop.spec_decr_nat (fun s => t.slots.val.length - s.2.val)
     (fun s => s.2.val ≤ t.slots.val.length ∧ s.1.val = counted s.2.val)

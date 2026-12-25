@@ -16,7 +16,9 @@ variable {Node Way : Type}
 theorem openOne_cons (q : Query Node Way) (l : Log Node Way) (n : Nat) :
     openOne (q :: l) n = if q.number = n ∧ q.isOpen = true then some q else openOne l n := by
   simp only [openOne, List.find?_cons]
-  by_cases h : q.number = n ∧ q.isOpen = true <;> simp [h]
+  by_cases h : q.number = n ∧ q.isOpen = true
+  · rw [ite_eq_left_of_eq_true _ _ (eq_true h), decide_eq_true h]
+  · rw [ite_eq_right_of_eq_false _ _ (eq_false h), decide_eq_false h]
 
 theorem openOne_map (f : Query Node Way → Query Node Way) (h1 : ∀ q, (f q).number = q.number)
     (h2 : ∀ q, (f q).isOpen = q.isOpen) (l : Log Node Way) (n : Nat) :
