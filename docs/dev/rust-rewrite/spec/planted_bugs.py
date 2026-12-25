@@ -4,7 +4,6 @@
     planted_bugs.py run LIST [K/N] [FILE]   every Nth bug from the Kth on. FILE gets the results
     planted_bugs.py parts LIST              the parts for the machines of planted-bugs.yml, as JSON
     planted_bugs.py helpers LIST [FOLDER]   the programs that its tests start, as JSON, or builds them there
-    planted_bugs.py enclosed LIST           whether one of its programs needs the enclosed network
     planted_bugs.py table LIST FILE...      the results of all parts as a table for a pull request
 
 A list is planted/LIST.toml. It says for each bug what catches it, from before it ran:
@@ -24,9 +23,6 @@ limit that few runs reach, say so in words: `late_because = "…"`.
 
 A program with a database gets a new one for each run, made from the one in POSTGRES_DSN. HELPERS is the
 folder with the programs that `helpers` built.
-
-A program with `enclosed = true` starts whole crawlers. It runs only where they can reach nobody, by way of
-the command `enclosed` of .github/actions/enclosed-network. There it makes its databases itself.
 """
 
 import functools
@@ -77,8 +73,6 @@ class Program(NamedTuple):
     helpers: dict = {}
     # How many seconds a test may take.
     limit: int = 300
-    # Whether it runs in a network without a way out, as it starts whole crawlers.
-    enclosed: bool = False
 
 
 class Edit(NamedTuple):
@@ -150,8 +144,6 @@ def read(name):
         wrong.append("it needs bugs, each with a name of its own")
     wrong += [f"{key}: it needs either `cargo` or `spec`" for key, program in programs.items()
               if bool(program.cargo) == bool(program.spec)]
-    wrong += [f"{key}: what is enclosed can't be a `spec`, and can't reach the databases of the others"
-              for key, program in programs.items() if program.enclosed and (program.spec or program.databases)]
     wrong += [f"{key}: {helper} is not among the HELPERS of planted_bugs.py" for key, program in programs.items()
               for helper in program.helpers.values() if helper not in HELPERS]
     for bug in bugs:
@@ -262,11 +254,6 @@ def helpers(name, folder=None):
     return 0
 
 
-def enclosed(name):
-    print(json.dumps(any(program.enclosed for program in read(name).programs.values())))
-    return 0
-
-
 def built_helper(name):
     path = Path(os.environ.get("HELPERS", "")).resolve() / name
     if not path.is_file():
@@ -308,9 +295,6 @@ def printed_by(program, catch, workspace):
                    "--entry-bin", f"{script}={repository / script}"]
         return output(command, program.limit, cwd=repository, env=environment)
     command = ["cargo", "test", *shlex.split(program.cargo), "--", "--exact", catch.test, "--include-ignored"]
-    if program.enclosed:
-        # What it needs has been fetched to build it.
-        command = ["enclosed", *command[:2], "--offline", *command[2:]]
     return output(command, program.limit, cwd=workspace, env=environment, stderr=subprocess.STDOUT)
 
 
@@ -492,8 +476,6 @@ def main():
             return 0
         case ["helpers", name, *folder] if len(folder) <= 1:
             return helpers(name, *folder)
-        case ["enclosed", name]:
-            return enclosed(name)
         case ["table", name, *files]:
             return table(name, files)
     sys.exit(__doc__)
