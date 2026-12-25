@@ -4,13 +4,13 @@ use std::collections::BTreeMap;
 
 use bitmagnet_db::Reader;
 use bitmagnet_model::{Content, ContentType, FileType, FilesStatus, InfoHash, UnixMicros};
-use bitmagnet_search_query::{derive_title, Episodes, TorrentSourceInfo};
+use bitmagnet_search_query::{derive_title, natural_cmp, Episodes, TorrentSourceInfo};
 use serde::de::IgnoredAny;
 use sqlx::types::Json;
 use sqlx::FromRow;
 
 use super::damaged;
-use crate::present::{episodes_label, language_name, magnet, natural_cmp};
+use crate::present::{episodes_label, language_name, magnet};
 use crate::torrents::Result;
 
 /// All that is known about one torrent, but for its files.

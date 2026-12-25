@@ -1,0 +1,201 @@
+// The JSON API of the Rust server. Its types are generated from the server's own description.
+
+import type { Backend, HttpRequest, Operation, OperationName } from "./backend";
+import { type Failure, OTHER_SERVER } from "./failure";
+import type { components, paths } from "./generated/openapi";
+import type {
+  FacetCount,
+  Order,
+  TorrentFacet,
+  TorrentItem,
+  TorrentOrderField,
+  TorrentPage,
+  TorrentSearch,
+} from "./types";
+
+type Schemas = components["schemas"];
+
+type Json<T> = { content: { "application/json": T } };
+type AnswerOf<T> = T extends { responses: { 200: Json<infer Answer> } } ? Answer : never;
+type BodyOf<T> = T extends { requestBody: Json<infer Body> } ? Body : never;
+type PathsWith<Method extends string> = {
+  [Path in keyof paths]: paths[Path] extends Record<Method, { responses: object }> ? Path : never;
+}[keyof paths];
+
+function get<Path extends PathsWith<"get">, Answer>(
+  path: Path,
+  read: (answer: AnswerOf<paths[Path]["get"]>) => Answer,
+): Operation<null, Answer> {
+  const request: HttpRequest = { method: "GET", path };
+
+  return { ask: () => request, read: (body) => read(body as never) };
+}
+
+function post<Path extends PathsWith<"post">, Request, Answer>(
+  path: Path,
+  body: (request: Request) => BodyOf<paths[Path]["post"]>,
+  read: (answer: AnswerOf<paths[Path]["post"]>) => Answer,
+): Operation<Request, Answer> {
+  return {
+    ask: (request) => ({ body: body(request), method: "POST", path }),
+    read: (answer) => read(answer as never),
+  };
+}
+
+/** The server's own limit is 30 seconds, and then it says so. */
+const TIME_LIMIT_MS = 60_000;
+
+function failure(status: number, body: unknown): Failure | null {
+  if (status < 400 && body !== undefined) {
+    return null;
+  }
+
+  const { error } = (body ?? {}) as Partial<Schemas["ErrorAnswer"]>;
+
+  if (!error) {
+    return status === 404 || status === 405
+      ? OTHER_SERVER
+      : {
+          message: `The server answered with the status ${status}.`,
+          reason: "refused",
+          temporary: status >= 500,
+        };
+  }
+
+  switch (error.code) {
+    case "method_not_allowed":
+    case "not_found":
+      return OTHER_SERVER;
+    case "timed_out":
+      return { message: error.message, reason: "timed_out", temporary: error.temporary };
+    default:
+      return {
+        field: error.field ?? undefined,
+        message: error.message,
+        reason: "refused",
+        temporary: error.temporary,
+      };
+  }
+}
+
+// The torrent search
+
+const FACETS = {
+  content_type: "contentType",
+  file_type: "torrentFileType",
+  genre: "genre",
+  language: "language",
+  torrent_source: "torrentSource",
+  torrent_tag: "torrentTag",
+  video_resolution: "videoResolution",
+  video_source: "videoSource",
+} as const satisfies Record<TorrentFacet, Schemas["TorrentFacet"]>;
+
+const ORDERS = {
+  files_count: "filesCount",
+  leechers: "leechers",
+  name: "name",
+  published_at: "publishedAt",
+  relevance: "relevance",
+  seeders: "seeders",
+  size: "size",
+  updated_at: "updatedAt",
+} as const satisfies Record<TorrentOrderField, Schemas["OrderBy"]>;
+
+/** The best match is always first, and the server takes no other wish. */
+const torrentOrder = ({ descending, field }: Order<TorrentOrderField>): Schemas["Order"] =>
+  field === "relevance" ? { by: "relevance" } : { by: ORDERS[field], descending };
+
+function searchBody(search: TorrentSearch): Schemas["TorrentSearchRequest"] {
+  const { filters } = search;
+
+  return {
+    facets: search.facets.map((facet) => FACETS[facet]),
+    filters: {
+      contentType: filters.content_type,
+      genre: filters.genre,
+      language: filters.language,
+      publishedAt: filters.publishedAt,
+      size: filters.size,
+      torrentFileType: filters.file_type,
+      torrentSource: filters.torrent_source,
+      torrentTag: filters.torrent_tag,
+      videoResolution: filters.video_resolution,
+      videoSource: filters.video_source,
+    },
+    limit: search.limit,
+    order: torrentOrder(search.order),
+    page: search.page,
+    query: search.query || undefined,
+  };
+}
+
+function facetCounts(from: Schemas["FacetCounts"]): TorrentPage["facets"] {
+  const counts = (facet: TorrentFacet): FacetCount[] | undefined =>
+    from[FACETS[facet]]?.map(({ count, isEstimate, label, value }) => ({
+      count,
+      isEstimate,
+      label,
+      value: value ?? null,
+    }));
+
+  return {
+    content_type: counts("content_type"),
+    file_type: counts("file_type"),
+    genre: counts("genre"),
+    language: counts("language"),
+    torrent_source: counts("torrent_source"),
+    torrent_tag: counts("torrent_tag"),
+    video_resolution: counts("video_resolution"),
+    video_source: counts("video_source"),
+  };
+}
+
+function torrentItem(item: Schemas["TorrentItem"]): TorrentItem {
+  return {
+    contentType: item.contentType ?? null,
+    dhtFirstSeenAt: item.dhtFirstSeenAt ?? null,
+    dhtLastSeenAt: item.dhtLastSeenAt ?? null,
+    dhtSeenCount: item.dhtSeenCount,
+    id: item.id,
+    infoHash: item.infoHash,
+    leechers: item.leechers ?? null,
+    publishedAt: item.publishedAt ?? null,
+    seeders: item.seeders ?? null,
+    title: item.title,
+    torrent: {
+      fileExtensions: item.torrent.fileExtensions,
+      filesCount: item.torrent.filesCount ?? null,
+      magnetUri: item.torrent.magnetUri,
+      name: item.torrent.name,
+      singleFile: item.torrent.singleFile,
+      size: item.torrent.size,
+    },
+  };
+}
+
+const torrentPage = (answer: Schemas["TorrentSearchAnswer"]): TorrentPage => ({
+  facets: facetCounts(answer.facets),
+  hasNextPage: answer.hasNextPage,
+  items: answer.items.map(torrentItem),
+  total: { count: answer.total.count, isEstimate: answer.total.isEstimate },
+});
+
+/** What the server has so far. */
+type Ready = "countTorrents" | "searchTorrents" | "version";
+
+export const json: Backend<Ready> = {
+  failure,
+  operations: {
+    countTorrents: post(
+      "/api/torrents/search",
+      () => ({ limit: 1 }),
+      ({ total }) => ({ count: total.count, isEstimate: total.isEstimate }),
+    ),
+    searchTorrents: post("/api/torrents/search", searchBody, torrentPage),
+    version: get("/api/version", ({ version }) => version),
+  },
+  timeLimitMs: TIME_LIMIT_MS,
+};
+
+export type MissingInJson = Exclude<OperationName, Ready>;

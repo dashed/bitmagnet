@@ -1,9 +1,9 @@
 import type {
+  JobStatus,
   MetricsBucketDuration,
-  QueueJobStatus,
   QueueMetricsBucket,
   TorrentMetricsBucket,
-} from "../graphql/generated/graphql";
+} from "../api";
 
 export const metricBucketDurations = [
   "day",
@@ -19,7 +19,7 @@ export const queueMetricStatuses = [
   "processed",
   "retry",
   "failed",
-] as const satisfies readonly QueueJobStatus[];
+] as const satisfies readonly JobStatus[];
 
 export const metricTimeframes = [
   "minutes_15",
@@ -57,6 +57,13 @@ export const metricTimeframeSeconds: Record<MetricTimeframe, number> = {
   all: Infinity,
 };
 
+/** `null`: from the beginning. */
+export function getTimeframeSeconds(timeframe: MetricTimeframe): number | null {
+  const seconds = metricTimeframeSeconds[timeframe];
+
+  return Number.isFinite(seconds) ? seconds : null;
+}
+
 export const metricAutoRefreshSeconds: Record<MetricAutoRefreshInterval, number | null> = {
   off: null,
   seconds_10: 10,
@@ -71,16 +78,6 @@ export type MetricEvent = QueueMetricEvent | TorrentMetricEvent;
 export type MetricTimeframe = (typeof metricTimeframes)[number];
 export type MetricAutoRefreshInterval = (typeof metricAutoRefreshIntervals)[number];
 export type MetricBucketMultiplier = number | "AUTO";
-
-export type RawQueueMetricsBucket = Pick<
-  QueueMetricsBucket,
-  "count" | "createdAtBucket" | "latency" | "queue" | "ranAtBucket" | "status"
->;
-
-export type RawTorrentMetricsBucket = Pick<
-  TorrentMetricsBucket,
-  "bucket" | "count" | "source" | "updated"
->;
 
 export type BucketParams = {
   duration: MetricsBucketDuration;
@@ -99,7 +96,7 @@ export type NormalizeQueueMetricsOptions = {
   multiplier?: MetricBucketMultiplier;
   now?: Date | number | string;
   queues?: readonly string[];
-  statuses?: readonly QueueJobStatus[];
+  statuses?: readonly JobStatus[];
   timeframe?: MetricTimeframe;
 };
 
@@ -125,11 +122,11 @@ export type ChartSeries = {
   event?: MetricEvent;
   label: string;
   queue: string;
-  status?: QueueJobStatus;
+  status?: JobStatus;
   total: number;
 };
 
-export type QueueStatusTotals = Record<QueueJobStatus, number>;
+export type QueueStatusTotals = Record<JobStatus, number>;
 
 export type QueueTotalsPoint = QueueStatusTotals & {
   queue: string;
@@ -207,7 +204,7 @@ export function normalizeBucket(
 }
 
 export function normalizeQueueMetrics(
-  rawBuckets: readonly RawQueueMetricsBucket[],
+  rawBuckets: readonly QueueMetricsBucket[],
   options: NormalizeQueueMetricsOptions = {},
 ): NormalizedQueueMetrics {
   const filteredBuckets = filterBuckets(rawBuckets, options);
@@ -251,7 +248,7 @@ export function normalizeQueueMetrics(
 }
 
 export function normalizeTorrentMetrics(
-  rawBuckets: readonly RawTorrentMetricsBucket[],
+  rawBuckets: readonly TorrentMetricsBucket[],
   options: NormalizeTorrentMetricsOptions = {},
 ): NormalizedTorrentMetrics {
   const filteredBuckets = filterTorrentBuckets(rawBuckets, options);
@@ -345,9 +342,9 @@ function normalizeMultiplier(
 }
 
 function filterBuckets(
-  buckets: readonly RawQueueMetricsBucket[],
+  buckets: readonly QueueMetricsBucket[],
   options: NormalizeQueueMetricsOptions,
-): RawQueueMetricsBucket[] {
+): QueueMetricsBucket[] {
   const queueFilter = options.queues ? new Set(options.queues) : undefined;
   const statusFilter = options.statuses ? new Set(options.statuses) : undefined;
 
@@ -365,9 +362,9 @@ function filterBuckets(
 }
 
 function filterTorrentBuckets(
-  buckets: readonly RawTorrentMetricsBucket[],
+  buckets: readonly TorrentMetricsBucket[],
   options: NormalizeTorrentMetricsOptions,
-): RawTorrentMetricsBucket[] {
+): TorrentMetricsBucket[] {
   return buckets.filter((bucket) => {
     if (options.source && bucket.source !== options.source) {
       return false;
@@ -378,7 +375,7 @@ function filterTorrentBuckets(
 }
 
 function createBucketSpan(
-  rawBuckets: readonly RawQueueMetricsBucket[],
+  rawBuckets: readonly QueueMetricsBucket[],
   params: BucketParams,
   timeframe: MetricTimeframe,
   nowValue: Date | number | string | undefined,
@@ -412,7 +409,7 @@ function createBucketSpan(
 }
 
 function createTorrentBucketSpan(
-  rawBuckets: readonly RawTorrentMetricsBucket[],
+  rawBuckets: readonly TorrentMetricsBucket[],
   params: BucketParams,
   timeframe: MetricTimeframe,
   nowValue: Date | number | string | undefined,
@@ -466,7 +463,7 @@ function createAccumulator(): Accumulator {
 
 function addBucket(
   accumulator: Accumulator,
-  bucket: RawQueueMetricsBucket,
+  bucket: QueueMetricsBucket,
   params: BucketParams,
   bucketSpan: NormalizedQueueMetrics["bucketSpan"],
   eventFilter: QueueMetricEvent | null,
@@ -524,7 +521,7 @@ function addBucket(
 function addTorrentBucket(
   eventSeries: Map<string, MutableSeries>,
   eventValues: Map<string, Map<number, number>>,
-  bucket: RawTorrentMetricsBucket,
+  bucket: TorrentMetricsBucket,
   params: BucketParams,
   bucketSpan: NormalizedTorrentMetrics["bucketSpan"],
   eventFilter: TorrentMetricEvent | null,
@@ -584,7 +581,7 @@ function addEventPoint(
 function addStatusPoint(
   accumulator: Accumulator,
   queue: string,
-  status: QueueJobStatus,
+  status: JobStatus,
   bucketIndex: number,
   count: number,
 ) {
@@ -625,7 +622,7 @@ function addLatencyPoint(
   });
 }
 
-function addTotals(accumulator: Accumulator, queue: string, status: QueueJobStatus, count: number) {
+function addTotals(accumulator: Accumulator, queue: string, status: JobStatus, count: number) {
   const byQueue = accumulator.totalsByQueue.get(queue) ?? emptyStatusTotals();
   byQueue[status] += count;
   accumulator.totalsByQueue.set(queue, byQueue);
@@ -749,7 +746,7 @@ function eventDataKey(queue: string, event: QueueMetricEvent) {
   return `event:${queue}:${event}`;
 }
 
-function statusDataKey(queue: string, status: QueueJobStatus) {
+function statusDataKey(queue: string, status: JobStatus) {
   return `status:${queue}:${status}`;
 }
 
