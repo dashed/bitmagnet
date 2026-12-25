@@ -15,7 +15,7 @@ mod drive;
 
 use std::panic::{resume_unwind, AssertUnwindSafe};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -88,12 +88,18 @@ impl World {
     async fn waits(&self, wanted: i64) {
         let waits = "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() \
                      AND wait_event_type = 'Lock'";
+        let since = Instant::now();
         loop {
             let count = sqlx::query_scalar(waits).fetch_one(&self.admin).await;
             let count: i64 = count.expect("pg_stat_activity");
             if count >= wanted {
                 break;
             }
+            // A request that does not wait has ended by then.
+            assert!(
+                since.elapsed() < 2 * TIME_LIMIT,
+                "{count} wait, not {wanted}"
+            );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
@@ -240,9 +246,10 @@ const JOBS: &str = "SELECT concat_ws(' ', queue, status, priority, retries, \
         CASE WHEN run_after <= now() THEN 'due' ELSE 'later' END, payload) \
     FROM queue_jobs ORDER BY run_after, id";
 
+/// The job of a crawler for this torrent, due now. As in Go, it leaves out what is as usual.
 fn job(torrent: u32) -> String {
     let hash = hash(torrent);
-    format!(r#"process_torrent pending 0 0 due {{"InfoHashes": ["{hash}"], "ClassifyMode": 0}}"#)
+    format!(r#"process_torrent pending 0 0 due {{"InfoHashes": ["{hash}"]}}"#)
 }
 
 #[tokio::test]
@@ -295,12 +302,12 @@ async fn a_job_says_where_to_look() -> Result<()> {
         let cases = [
             (
                 json!({ "search": "none" }),
-                json!({ "ClassifyMode": 0, "ClassifierFlags":
+                json!({ "ClassifierFlags":
                         { "apis_enabled": false, "local_search_enabled": false } }),
             ),
             (
                 json!({ "search": "local", "rematch": false }),
-                json!({ "ClassifyMode": 0, "ClassifierFlags": { "apis_enabled": false } }),
+                json!({ "ClassifierFlags": { "apis_enabled": false } }),
             ),
             (
                 json!({ "search": "apis", "rematch": true }),
@@ -442,7 +449,7 @@ async fn a_change_that_has_to_wait_too_long_changes_nothing() -> Result<()> {
             .execute(&mut *holds)
             .await
             .expect("lock");
-        let since = std::time::Instant::now();
+        let since = Instant::now();
         let request = json!({ "infoHashes": [hash(1)], "search": "apis" });
         let (status, answer) = world.ask("/api/torrents/reprocess", &request).await;
         let took = since.elapsed();
@@ -471,10 +478,7 @@ async fn a_change_that_loses_a_deadlock_starts_again() -> Result<()> {
             "SELECT ensure_process_torrent_jobs( \
                ARRAY[$1::text], ARRAY[now()], ARRAY[10], ARRAY[2], now())",
         )
-        .bind(format!(
-            r#"{{"ClassifyMode":0,"InfoHashes":["{}"]}}"#,
-            hash(1)
-        ))
+        .bind(format!(r#"{{"InfoHashes":["{}"]}}"#, hash(1)))
         .execute(&mut *other)
         .await
         .expect("a job");
