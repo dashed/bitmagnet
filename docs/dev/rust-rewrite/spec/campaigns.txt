@@ -150,6 +150,7 @@ model maintenance_stop::driven                                   ok in only 1 st
 
 model crawler_stages::room_for_one                               ok
 model crawler_stages::room_for_two                               ok
+model crawler_stages::every_route                                ok
 model crawler_stages::one_move_at_a_time                         ok
 model crawler_stages::every_hash_gets_through                    ok
 model crawler_stages::a_stop_ends                                ok
@@ -165,6 +166,11 @@ model crawler_stages::bug_takes_hashes_after_the_stop            step_property S
 model crawler_stages::bug_sends_twice                            invariant State::no_hash_is_twice
 model crawler_stages::bug_gives_up_silently                      invariant State::no_hash_is_lost
 model crawler_stages::bug_gives_up_what_it_has                   invariant State::a_stop_loses_no_torrent
+model crawler_stages::bug_takes_the_wrong_route                  invariant State::each_hash_takes_its_route
+model crawler_stages::bug_takes_both_routes                      invariant State::each_hash_takes_its_route
+model crawler_stages::bug_takes_no_route                         invariant State::triage_counts_each_hash_once
+model crawler_stages::bug_blocks_silently                        invariant State::triage_counts_each_hash_once
+model crawler_stages::bug_drops_what_is_for_the_other_route      invariant State::triage_drops_nothing_until_the_time_is_up
 model crawler_stages::bug_waits_for_the_way_back                 property State::every_hash_gets_through
 model crawler_stages::bug_maintenance_waits_for_the_way_back     property State::a_stop_ends
 model crawler_stages::driven                                     ok in only 1 states
@@ -269,6 +275,9 @@ model same_torrent::driven_without_a_comparison                           ok
 
 model stale_results::stale_results                                        ok
 model stale_results::stopped_before_it_ends                               ok
+model stale_results::stopped_beside_a_failure                             ok
+model stale_results::is_stopped_beside_a_failure                          invariant State::is_never_stopped_beside_a_failure
+model stale_results::only_stopped_beside_a_failure                        ok in only 23 states
 model stale_results::a_slow_run                                           ok
 model stale_results::a_slow_write                                         ok
 model stale_results::a_split                                              ok
@@ -286,6 +295,8 @@ model stale_results::ignores_hints_when_it_saves                          ok
 model stale_results::bug_puts_all_back                                    invariant State::no_needless_rerun
 model stale_results::bug_puts_back_every_time                             invariant State::no_needless_rerun
 model stale_results::bug_drops_the_changed                                invariant State::the_rows_are_current
+model stale_results::bug_drops_the_failed                                 invariant State::the_rows_are_current
+model stale_results::bug_drops_the_failed_after_a_stop                    invariant State::the_rows_are_current
 model stale_results::bug_takes_its_own_job                                invariant State::the_rows_are_current
 model stale_results::bug_forgets_the_request                              invariant State::a_rematch_stays_one
 model stale_results::beside_a_running_job                                 ok in only 15 states
@@ -295,11 +306,16 @@ model sole_settlement::sole_worker                                        ok
 model sole_settlement::bug_split_outside_the_settle                       invariant State::no_torrent_lost
 model sole_settlement::bug_split_a_single_torrent                         property State::queue_drains
 model sole_settlement::bug_publish_after_the_settle                       invariant State::no_torrent_lost
-model sole_settlement::known_limit_carved_twice                           invariant State::fails_once
-model sole_settlement::no_redo_fails_once                                 ok
+model sole_settlement::fails_once                                         ok
+model sole_settlement::bug_retry_job_before_the_write                     invariant State::fails_once
+model sole_settlement::bug_carves_into_the_retry_job                      invariant State::fails_once
+model sole_settlement::bug_a_refused_write_fails_the_job                  invariant State::good_torrents_never_fail
+model sole_settlement::known_limit_a_failing_database_fails_the_job       invariant State::good_torrents_never_fail
+model sole_settlement::a_failing_database_loses_nothing                   ok
 model sole_settlement::traces                                             ok in only 0 states
 model sole_settlement::traces_split_a_single_torrent                      ok in only 0 states
-model sole_settlement::traces_publish_after_the_settle                    ok in only 0 states
+model sole_settlement::traces_carves_into_the_retry_job                   ok in only 0 states
+model sole_settlement::traces_a_refused_write_fails_the_job               ok in only 0 states
 model sole_settlement::rows_agree                                         ok
 model sole_settlement::commits                                            ok in only 0 states
 model sole_settlement::bug_delete_needs_a_neighbour                       invariant State::no_torrent_lost
@@ -328,6 +344,7 @@ model delete_jobs::driven_without_a_flush                                 ok
 model delete_jobs::late_flush                                             ok
 model delete_jobs::late_flush_after_a_failure                             ok
 model delete_jobs::bug_delete_needs_a_neighbour                           invariant State::nothing_is_skipped
+model delete_jobs::bug_failures_first                                     step_property State::no_job_beside_its_own
 model delete_jobs::bug_no_second_look                                     invariant State::deletes_what_it_read
 model delete_jobs::bug_a_flush_deletes_what_is_there                      invariant State::deletes_what_it_read
 model delete_jobs::bug_a_flush_deletes_what_came_back                     invariant State::deletes_what_it_read
@@ -523,12 +540,14 @@ driver same_torrent::rust_compares                                diverges
 driver stale_results::two_rust_workers                            ok in 30 runs
 driver stale_results::two_rust_workers_and_one_more_job           ok in 30 runs
 driver stale_results::a_worker_that_is_stopped_before_it_ends     ok in 30 runs
+driver stale_results::a_worker_that_is_stopped_beside_a_failure   ok in 5 runs
 driver stale_results::a_job_that_runs_out_of_time                 ok in 30 runs
 driver stale_results::a_job_that_fails_runs_again                 ok in 30 runs
 driver stale_results::a_job_beside_a_running_one                  ok in 3 runs
 driver stale_results::compares                                    diverges
 driver stale_results::is_not_refused_in_silence                   diverges
 driver stale_results::puts_back_only_what_changed                 diverges
+driver stale_results::queues_what_failed                          diverges
 driver stale_results::bug_saves_nothing                           diverges
 
 driver dht_loop::dht_loop                                  ok in 150 runs
@@ -640,6 +659,7 @@ driver delete_jobs::late_flush_after_a_failure                    ok in 27 runs
 driver delete_jobs::bug_deletes_nothing                           diverges
 driver delete_jobs::bug_needs_a_neighbour                         diverges
 driver delete_jobs::is_not_as_before                              diverges
+driver delete_jobs::replaces_only_what_is_done                    diverges
 driver delete_jobs::looks_twice                                   diverges
 driver delete_jobs::spares_what_came_back                         diverges
 driver delete_jobs::blocks_only_what_is_gone                      diverges
@@ -688,13 +708,14 @@ driver torznab_feed::a_request_ends_at_its_limit        ok in 40 runs
 # spock trace: the runs of the real worker that worker_pg records, against models in the spec that
 # their folder names. A run whose name starts with a model's is checked against that model, and any
 # other against `traces`. In RUN~FIELD, the last step of the run leaves FIELD as it was.
-trace sole_settlement/carve::traces                                          matches all 4 lines
+trace sole_settlement/carve::traces                                          matches all 5 lines
 trace sole_settlement/delete-alone::traces                                   matches all 3 lines
 trace sole_settlement/delete-beside-failed::traces                           matches all 3 lines
 trace sole_settlement/delete-beside-good::traces                             matches all 3 lines
 trace sole_settlement/delete-changed::traces                                 matches all 5 lines
 trace sole_settlement/delete-redo::traces                                    matches all 6 lines
 trace sole_settlement/redo::traces                                           matches all 6 lines
+trace sole_settlement/refused-write::traces                                  matches all 6 lines
 trace sole_settlement/retry-key-check-500::traces                            matches all 5 lines
 trace sole_settlement/retry-transport::traces                                matches all 5 lines
 trace sole_settlement/split::traces                                          matches all 6 lines
@@ -702,7 +723,8 @@ trace sole_settlement/split-rollback::traces                                 mat
 trace sole_settlement/transport-error::traces                                matches all 3 lines
 
 trace sole_settlement/split::traces_split_a_single_torrent                   diverges at line 5
-trace sole_settlement/redo::traces_publish_after_the_settle                  diverges at line 3
+trace sole_settlement/carve::traces_carves_into_the_retry_job                diverges at line 3
+trace sole_settlement/refused-write::traces_a_refused_write_fails_the_job    diverges at line 3
 trace sole_settlement/delete-alone::traces_delete_needs_a_neighbour          diverges at line 3
 trace sole_settlement/delete-beside-failed::traces_delete_needs_a_neighbour  diverges at line 3
 trace sole_settlement/delete-beside-good::traces_delete_needs_a_neighbour    matches all 3 lines
@@ -732,12 +754,15 @@ trace sole_settlement/commits-deletes-alone::commits                         mat
 trace sole_settlement/commits-deletes-beside-good::commits                   matches all 2 lines
 
 # The fixed jobs of job_parity, commit by commit. The models of the last two are of the other mode.
-trace sole_settlement/generated-carved-out::generated                        matches all 9 lines
+trace sole_settlement/generated-failed-in-part::generated                    matches all 5 lines
 trace sole_settlement/generated-failed-for-good::generated                   matches all 4 lines
 trace sole_settlement/generated-processed::generated                         matches all 5 lines
 trace sole_settlement/generated-put-off::generated                           matches all 4 lines
 trace sole_settlement/generated-split-at-the-second-attempt::generated       matches all 16 lines
 trace sole_settlement/generated-split-beside-a-child-that-waits-already::generated  matches all 15 lines
+trace sole_settlement/generated-split-in-two::generated                      matches all 10 lines
+trace sole_settlement/generated-split-in-two-with-a-torrent-named-twice::generated  matches all 11 lines
+trace sole_settlement/generated-split-twice::generated                       matches all 15 lines
 trace sole_settlement/generated-split-with-a-missing-torrent::generated      matches all 16 lines
 trace sole_settlement/generated-split::generated                             matches all 14 lines
 trace sole_settlement/generated_beside_go-left-to-go-for-one-torrent::generated_beside_go  matches all 4 lines
@@ -825,10 +850,6 @@ test bitmagnet_torznab::xml::writer::tests::text_is_escaped_as_go_escapes_it    
 
 [drive-pg]
 
-generated crawler_histories       passed 1000 tests
-
-test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::every_history_of_the_crawler_is_one_of_the_model  ok
-
 test importer.test::TestGroupsAreSaved                                                ok
 test importer.test::TestTheCallersContextIsLeftAlone                                  ok
 test importer.test::TestCloseSavesWhatImportTook                                      ok
@@ -848,6 +869,21 @@ test httpserver.test::TestAGroupThatFailsDoesNotFailTheNext                     
 test httpserver.test::TestADisconnectEndsTheImport                                    ok
 test httpserver.test::TestNoLineOfALongImportIsLost                                   ok
 test httpserver.test::TestAnImportThatIsCutOffIsNotComplete                           ok
+
+[test-long]
+
+# The broken crawlers have to be found: the number of histories before that is always the same.
+generated crawler_histories                                  passed 1000 tests
+generated crawler_histories::refuses-everything              failed 0 tests
+generated crawler_histories::knows-everything                failed 0 tests
+generated crawler_histories::one-too-many                    failed 0 tests
+generated crawler_histories::asks-on                         failed 0 tests
+generated crawler_histories::maintenance-waits               failed 0 tests
+generated crawler_histories::drops-the-crawler               failed 23 tests
+generated crawler_histories::only-a-signal-starts-the-clock  failed 0 tests
+
+test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::every_history_of_the_crawler_is_one_of_the_model  ok
+test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::histories_find_each_broken_crawler                ok
 
 [stores-pg]
 

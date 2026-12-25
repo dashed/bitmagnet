@@ -72,8 +72,8 @@ fn the_reader_agrees_with_the_binary_on_the_recorded_runs() {
             &["active", "failed", "rows"][..],
         ),
         (
-            "traces_publish_after_the_settle",
-            "redo",
+            "traces_carves_into_the_retry_job",
+            "carve",
             3,
             &["active", "rows"],
         ),
