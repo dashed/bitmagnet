@@ -31,8 +31,8 @@ const FIXTURE_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../testdata/parity/dht/metainfo_requester.jsonl"
 ));
-const FIXTURE_SHA256: &str = "266239c65cb9b3c0920ce7922dda82dfb612fb35ad89d578f3af9a300d5a0c8c";
-const FIXTURE_BYTE_LENGTH: usize = 35_519;
+const FIXTURE_SHA256: &str = "9615b4c48fd3d81d27316d87fd2db40824745482123f6f22a3c6cd9ca609d624";
+const FIXTURE_BYTE_LENGTH: usize = 35_187;
 
 const IDS: [&str; 7] = [
     "source_contract",
@@ -751,7 +751,7 @@ fn fixture_envelope_source_and_execution_partition_are_exact() {
     assert_eq!(source.advertised_extensions, ["DHT", "LTEP"]);
     assert_eq!(source.source_sha256.len(), 5);
     assert_eq!(source.dependency_sha256.len(), 2);
-    assert_eq!(source.normalized_ast_sha256.len(), 12);
+    assert_eq!(source.normalized_ast_sha256.len(), 11);
     assert_eq!(
         source.source_sha256.keys().collect::<Vec<_>>(),
         [
@@ -848,11 +848,11 @@ fn fixture_envelope_source_and_execution_partition_are_exact() {
         ),
         (
             "requester.exHandshake",
-            "b9ce259f90cf12486d6247200357e07acd01a4bde9fdb3b3a0bc44c3e4ab2e42",
+            "7d574b341c4f2c92ec36e9b5619bce135e1abda49a7d64497440f5e52d31aee2",
         ),
         (
             "requester.readAllPieces",
-            "46e37109c6ad7d086c4a8247286a1c6e85b3dbed4ebe3279ca0028d7d2827451",
+            "6dbc2073619858d888efe097e2e8dd93685e8d69fa94189bc31f4e0fc4330648",
         ),
         (
             "requester.readExMessage",

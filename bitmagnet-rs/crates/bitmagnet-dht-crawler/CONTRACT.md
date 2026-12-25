@@ -81,11 +81,11 @@ The owned scrape-worker checkpoint is
 checkpoint is `6f45f7b6eeb29b0c3d41c327246d9a27df0f5ac5`.
 The frozen Go request-metainfo oracle checkpoint is
 `2f1f7c7292b749b8ef8af3aae6bf1214d2d26651`, and its fixture SHA-256 is
-`7c23438adb3ee1c2d80201f74144d044e90467efb3ea6a3b234ea5fa612ef001`.
+`038d90165af3ab0bd7a5867e804858f3170597d8b06c39a752a5f9b39efd3a22`.
 The executable Go peer-wire requester oracle checkpoint is
 `7fa9c4ad6da0aa2188b185a0f02c2501b73facee`, and
 `testdata/parity/dht/metainfo_requester.jsonl` has SHA-256
-`266239c65cb9b3c0920ce7922dda82dfb612fb35ad89d578f3af9a300d5a0c8c`.
+`9615b4c48fd3d81d27316d87fd2db40824745482123f6f22a3c6cd9ca609d624`.
 The frozen Go source-persistence oracle checkpoint is
 `445385c62be25e221dfb8b8f3efe9a25abd0b364`, and its fixture SHA-256 is
 `082df0ef657f65335b5de2702f5416fbc11f3eabe7c5cd50bbdef73f12c68dc1`.
@@ -1054,9 +1054,9 @@ are completely consumed and must themselves be valid bounded bencode. After
 exact assembly, `bitmagnet_metainfo::parse_info_bytes` verifies the requested
 identity against the raw dictionary before returning `ParsedInfo`.
 
-The strict test-only consumer pins the seven-row, 34,876-byte LF JSONL oracle
+The strict test-only consumer pins the seven-row, 35,187-byte LF JSONL oracle
 at SHA-256
-`266239c65cb9b3c0920ce7922dda82dfb612fb35ad89d578f3af9a300d5a0c8c`.
+`9615b4c48fd3d81d27316d87fd2db40824745482123f6f22a3c6cd9ca609d624`.
 It recursively rejects unknown fields, rejects duplicate structural and map
 keys, requires explicit nullable branch keys, and pins the seven IDs,
 classifications, executions, five source digests, two dependency digests,
@@ -1750,7 +1750,7 @@ documented above. They do not retroactively execute Go `runPersistSources`.
 Go oracle checkpoint `2f1f7c7292b749b8ef8af3aae6bf1214d2d26651`
 generated `testdata/parity/dht/dht_crawler_request_meta_info.jsonl` with
 SHA-256
-`7c23438adb3ee1c2d80201f74144d044e90467efb3ea6a3b234ea5fa612ef001`.
+`038d90165af3ab0bd7a5867e804858f3170597d8b06c39a752a5f9b39efd3a22`.
 It contains exactly eight ordered rows:
 
 1. `production_source_factory_and_lifecycle_contract` (`SOURCE_ONLY`) pins the
