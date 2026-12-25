@@ -43,7 +43,7 @@ pub use job::{
 };
 pub use message::{
     blob_migration_job, process_torrent_batch_job, process_torrent_job, BlobMigrationParams,
-    GoTime, ProcessTorrentBatchParams, ProcessTorrentParams, CLASSIFY_MODE_DEFAULT,
+    GoTime, JobTorrents, ProcessTorrentBatchParams, ProcessTorrentParams, CLASSIFY_MODE_DEFAULT,
     CLASSIFY_MODE_REMATCH, PROCESS_TORRENT, PROCESS_TORRENT_BATCH,
 };
 pub use pg::{ConsumeOutcome, DequeuedJob, QueuePgError, QueueStore, PROCESS_TORRENT_SHADOW};

@@ -207,8 +207,6 @@ fn purpose(commit: &observer::Commit) -> Commit {
         |write: &observer::Write| write.relation == "queue_jobs" && write.old.is_some();
     if commit.writes.iter().any(changed_a_job) {
         Commit::Settle
-    } else if wrote("queue_jobs") {
-        Commit::Publish
     } else if wrote("torrent_contents") {
         Commit::Persist
     } else {
@@ -319,7 +317,7 @@ async fn run_job(worker: &PgConnectOptions, commit: Commit, fate: Fate) -> (Poll
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
 async fn each_commit_can_fail_or_go_unheard() {
-    use Commit::{Flush, Persist, Publish, Settle};
+    use Commit::{Flush, Persist, Settle};
     use Fate::{Acknowledged, ReplyLost, RolledBack};
 
     // It finds content, deletes a torrent and splits a job, so it needs all rights of its role.
@@ -332,12 +330,7 @@ async fn each_commit_can_fail_or_go_unheard() {
 
     let (said, by_first, whole) = run_job(&worker, Settle, Acknowledged).await;
     assert!(
-        matches!(
-            said,
-            Ok(AdmittedConsumeOutcome::Settled(
-                ConsumeOutcome::Processed { .. }
-            ))
-        ),
+        matches!(said, Ok(AdmittedConsumeOutcome::Split { children: 1, .. })),
         "{said:?}"
     );
     assert_eq!(
@@ -363,13 +356,11 @@ async fn each_commit_can_fail_or_go_unheard() {
     // keep is written and the other one deleted and blocked. After the second worker: whether a
     // job for the deleted torrent failed.
     for (commit, fate, job, retry_job, is_written, is_deleted, deleted_fails) in [
-        (Publish, RolledBack, "retry", false, false, false, false),
-        (Publish, ReplyLost, "retry", true, false, false, false),
-        (Flush, RolledBack, "retry", true, false, false, false),
-        (Flush, ReplyLost, "retry", true, false, true, true),
-        (Persist, RolledBack, "retry", true, false, true, true),
-        (Persist, ReplyLost, "retry", true, true, true, true),
-        (Settle, RolledBack, "pending", true, true, true, true),
+        (Flush, RolledBack, "retry", false, false, false, false),
+        (Flush, ReplyLost, "retry", false, false, true, true),
+        (Persist, RolledBack, "retry", false, false, true, true),
+        (Persist, ReplyLost, "retry", false, true, true, true),
+        (Settle, RolledBack, "pending", false, true, true, true),
         (Settle, ReplyLost, "processed", true, true, true, false),
     ] {
         let case = format!("{commit:?} {fate:?}");
@@ -392,11 +383,17 @@ async fn each_commit_can_fail_or_go_unheard() {
         );
 
         let retries = u8::from(job == "retry");
-        let mut jobs = vec![format!("[found,banned,missing] processed {retries}")];
-        if deleted_fails {
-            jobs.insert(0, "[banned,missing] failed 2".to_owned());
-        }
-        jobs.push("[missing] failed 2".to_owned());
+        // No torrent is named by two failed jobs.
+        let failed = if deleted_fails {
+            "[banned,missing]"
+        } else {
+            "[missing]"
+        };
+        let mut jobs = vec![
+            format!("{failed} failed 2"),
+            format!("[found,banned,missing] processed {retries}"),
+        ];
+        jobs.sort();
         assert_eq!(end.jobs, jobs, "{case}");
         // Otherwise it is as if nothing had gone wrong.
         assert_eq!(end.image, whole.image, "{case}");
@@ -432,6 +429,8 @@ struct Drive {
     /// How the commits end that spock ends in this way.
     ends: fn(Fate) -> Fate,
     driven: Driven,
+    /// The torrents of the job that were not there when the worker claimed it.
+    missing: BTreeSet<String>,
     report: &'static str,
     /// The worker has heard that a flush of its own was committed.
     has_flushed: bool,
@@ -470,6 +469,7 @@ impl Drive {
             },
             driven: Driven::start(options.clone(), Vec::new()).await,
             options,
+            missing: BTreeSet::new(),
             report: "Nothing",
             has_flushed: false,
             filter: None,
@@ -543,7 +543,6 @@ impl Drive {
         }
         let (commit, end) = action.split_once('_').unwrap_or((action, ""));
         let commit = match commit {
-            "publish" => Commit::Publish,
             "flush" => Commit::Flush,
             "persist" => Commit::Persist,
             "settle" => Commit::Settle,
@@ -597,6 +596,7 @@ impl Drive {
         .execute(&self.pool)
         .await
         .expect("make one job due");
+        self.missing = self.gone(&job.torrents).await;
         self.report = "Nothing";
         let said = self.driven.poll().await;
         self.heard(said);
@@ -610,7 +610,10 @@ impl Drive {
                 ConsumeOutcome::Processed { .. }
                 | ConsumeOutcome::RetryScheduled { .. }
                 | ConsumeOutcome::Failed { .. },
-            ))) => self.report = "Settled",
+            )))
+            | Some(Ok(AdmittedConsumeOutcome::Split { children: 1, .. })) => {
+                self.report = "Settled";
+            }
             Some(Ok(other)) => panic!("the model has no such poll: {other:?}"),
         }
     }
@@ -631,6 +634,7 @@ impl Drive {
             }
         }
         let [(_, processed), (_, failed)] = ended;
+        let nothing = BTreeSet::new();
         let names: BTreeMap<String, String> =
             sqlx::query_as("SELECT encode(info_hash, 'hex'), name FROM torrents")
                 .fetch_all(&self.pool)
@@ -652,6 +656,7 @@ impl Drive {
             "failed": Vec::from_iter(failed),
             "at": self.at(),
             "claimed": self.claimed(&jobs).await,
+            "missing": if self.driven.held.is_some() { &self.missing } else { &nothing },
             "report": self.report,
             "filter": BTreeSet::from_iter(self.blocked()),
             "has_flushed": self.has_flushed,
@@ -673,13 +678,20 @@ impl Drive {
         state
     }
 
+    async fn gone(&self, torrents: &BTreeSet<String>) -> BTreeSet<String> {
+        let there = self.named_in("torrents").await;
+        let gone = torrents
+            .iter()
+            .filter(|name| !there.contains(name.as_str()));
+        gone.cloned().collect()
+    }
+
     fn at(&self) -> &'static str {
         let Some(held) = &self.driven.held else {
             return "Idle";
         };
         let completes = |sql: &String| sql.contains("SET status = 'processed'");
         match held.commit {
-            Commit::Publish => "Publishing",
             Commit::Flush => "Flushing",
             Commit::Persist => "Persisting",
             Commit::Settle if held.statements.iter().any(completes) => "Completing",
