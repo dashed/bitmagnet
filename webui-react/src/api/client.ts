@@ -1,8 +1,11 @@
 import type { IncompleteBackend, Operation, OperationName } from "./backend";
-import { ApiError } from "./failure";
+import { ApiError, IS_A_NO } from "./failure";
 import type { Change, Changes, Question, Questions } from "./types";
 
 type Send = (url: string, init: RequestInit) => Promise<Response>;
+
+/** `unknown`: no answer came. The server may have done it, or may still do it. */
+export type Outcome = "done" | "unknown";
 
 /** The one way from the app to a server. */
 export type Client = {
@@ -12,8 +15,11 @@ export type Client = {
     request: Questions[Q][0],
     signal?: AbortSignal,
   ) => Promise<Questions[Q][1]>;
-  /** Has no signal, since nobody could say whether a change took place that was given up. */
-  change: <C extends Change>(change: C, request: Changes[C]) => Promise<void>;
+  /**
+   * Ends with an `ApiError` only if the server said no. Has no signal, as nobody could say what became
+   * of a change that was given up.
+   */
+  change: <C extends Change>(change: C, request: Changes[C]) => Promise<Outcome>;
   /** Whether the server has turned out not to be the one that this page was made for. */
   isOutdated: () => boolean;
   /** Calls `listener` when `isOutdated` changes. Returns how to stop that. */
@@ -101,7 +107,7 @@ export function createClient(
     } catch {
       throw new ApiError({
         message: "The server gave an answer that this page doesn't understand.",
-        reason: "refused",
+        reason: "unclear",
         temporary: false,
       });
     }
@@ -110,7 +116,17 @@ export function createClient(
   return {
     ask: (question, request, signal) => call(question, request as never, signal) as never,
     change: async (change, request) => {
-      await call(change, request as never);
+      try {
+        await call(change, request as never);
+
+        return "done";
+      } catch (error) {
+        if (error instanceof ApiError && !IS_A_NO[error.reason]) {
+          return "unknown";
+        }
+
+        throw error;
+      }
     },
     isOutdated: () => outdated,
     subscribe: (listener) => {

@@ -70,6 +70,9 @@ const en = {
     title: "bitmagnet",
     version: "v0.0.0",
   },
+  changes: {
+    unknown: "No answer came back. The server may have done it, or may still do it.",
+  },
   contentTypes: {
     audiobook: "Audiobook",
     comic: "Comic",

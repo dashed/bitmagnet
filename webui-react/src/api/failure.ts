@@ -6,12 +6,26 @@ export type Failure = {
   message: string;
   reason: /** The server isn't the one that this page was made for. A new page is. */
     | "other_server"
-    /** It answered, but not with what was asked for. */
+    /** The server says no. */
     | "refused"
     | "timed_out"
+    /** Something answered, but not in a way that says what became of the request. */
+    | "unclear"
     | "unreachable";
   /** The same request can work a moment later. */
   temporary: boolean;
+};
+
+/**
+ * Whether the server itself has said that it didn't do what it was asked for. After any other failure of
+ * a change nobody knows: only the answer was lost, or the server is still at it.
+ */
+export const IS_A_NO: Record<Failure["reason"], boolean> = {
+  other_server: true,
+  refused: true,
+  timed_out: false,
+  unclear: false,
+  unreachable: false,
 };
 
 /** The only error that the client gives to the app, except for the end that the app asked for. */

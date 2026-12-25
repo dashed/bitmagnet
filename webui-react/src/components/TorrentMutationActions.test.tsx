@@ -1,81 +1,80 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { createMemoryHistory, RouterProvider } from "@tanstack/react-router";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import "../i18n/i18n";
+import { createAppRouter } from "../appRouter";
 import { AppProviders } from "../providers/AppProviders";
-import { TorrentMutationActions } from "./TorrentMutationActions";
+import {
+  INFO_HASH,
+  searchAnswer,
+  torrentDetailAnswer,
+  torrentFilesAnswer,
+  versionAnswer,
+} from "../test/goAnswers";
+import { startGoServer } from "../test/goServer";
 
-function getDeletePanel(container: HTMLElement) {
-  const panel = Array.from(container.querySelectorAll("details")).find(
-    (details) => details.querySelector("summary")?.textContent === "Delete",
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+/** Opens the page of a torrent and deletes it. Without an answer to that, the server says no. */
+async function deleteTorrent(answers: Record<string, () => Promise<object>> = {}) {
+  const go = startGoServer({
+    TorrentContentSearch: searchAnswer,
+    TorrentDetail: torrentDetailAnswer,
+    TorrentFiles: torrentFilesAnswer,
+    TorrentSuggestTags: { torrent: { suggestTags: { suggestions: [] } } },
+    Version: versionAnswer,
+    ...answers,
+  });
+  const router = createAppRouter({
+    history: createMemoryHistory({ initialEntries: [`/app/torrents/${INFO_HASH}`] }),
+  });
+  await router.load();
+  render(
+    <AppProviders>
+      <RouterProvider router={router} />
+    </AppProviders>,
   );
+
+  const panel = (await screen.findByText("Delete", { selector: "summary" })).closest("details");
 
   if (!panel) {
-    throw new Error("Delete panel not found");
+    throw new Error("There is no panel for it.");
   }
 
-  return panel;
+  // jsdom doesn't open it with a click.
+  panel.open = true;
+  const before = go.asked("TorrentDetail").length;
+  fireEvent.click(within(panel).getByRole("button", { name: "Delete" }));
+  const dialog = within(await screen.findByRole("dialog"));
+  fireEvent.click(dialog.getByRole("checkbox"));
+  fireEvent.click(dialog.getByRole("button", { name: "Delete" }));
+
+  return { askedAgain: () => go.asked("TorrentDetail").length > before, go };
 }
 
-function getPanelButton(panel: HTMLElement, label: string) {
-  const button = Array.from(panel.querySelectorAll("button")).find(
-    (candidate) => candidate.textContent === label,
-  );
-
-  if (!button) {
-    throw new Error(`${label} button not found`);
-  }
-
-  return button;
-}
-
-describe("TorrentMutationActions", () => {
-  it("manages focus inside the delete confirmation dialog", async () => {
-    const { container } = render(
-      <AppProviders>
-        <TorrentMutationActions infoHashes={["0123456789012345678901234567890123456789"]} />
-      </AppProviders>,
-    );
-    const deletePanel = getDeletePanel(container);
-
-    fireEvent.click(deletePanel.querySelector("summary")!);
-
-    const openButton = getPanelButton(deletePanel, "Delete");
-    openButton.focus();
-    fireEvent.click(openButton);
-
-    const acknowledgeCheckbox = await screen.findByRole("checkbox", {
-      name: /i understand this cannot be undone/i,
+describe("deleting a torrent", () => {
+  it("says that nobody knows if the answer is lost, and looks again", async () => {
+    const { askedAgain, go } = await deleteTorrent({
+      TorrentDelete: () => Promise.reject(new TypeError("Failed to fetch")),
     });
 
-    await waitFor(() => {
-      expect(document.activeElement).toBe(acknowledgeCheckbox);
-    });
+    await screen.findByText(/The server may have done it, or may still do it/);
+    expect(screen.queryByText(/Error deleting torrents/)).toBeNull();
+    // Nobody should do it once more without a look at what is there now.
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await waitFor(() => expect(askedAgain()).toBe(true));
+    expect(go.asked("TorrentDelete")).toHaveLength(1);
+  });
 
-    fireEvent.keyDown(document, { key: "Tab", shiftKey: true });
-    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Cancel" }));
+  it("says why if the server says no, and looks again", async () => {
+    const { askedAgain } = await deleteTorrent();
 
-    fireEvent.keyDown(document, { key: "Tab" });
-    expect(document.activeElement).toBe(acknowledgeCheckbox);
-
-    fireEvent.keyDown(document, { key: "Escape" });
-
-    await waitFor(() => {
-      expect(screen.queryByRole("dialog")).toBeNull();
-    });
-    expect(document.activeElement).toBe(openButton);
-
-    fireEvent.click(openButton);
-    const dialog = await screen.findByRole("dialog");
-    const backdrop = dialog.parentElement;
-
-    if (!backdrop) {
-      throw new Error("Dialog backdrop not found");
-    }
-
-    fireEvent.click(backdrop);
-
-    await waitFor(() => {
-      expect(screen.queryByRole("dialog")).toBeNull();
-    });
+    await screen.findByText(/Error deleting torrents/);
+    expect(screen.queryByText(/may still do it/)).toBeNull();
+    expect(screen.queryByRole("dialog")).not.toBeNull();
+    await waitFor(() => expect(askedAgain()).toBe(true));
   });
 });

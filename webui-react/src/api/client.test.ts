@@ -56,17 +56,17 @@ describe("the client", () => {
   });
 
   it.each([
-    ["an error in the answer", 200, { data: null, errors: [{ message: "No." }] }, "No.", true],
-    ["a wrong request", 422, { data: null, errors: [{ message: "No." }] }, "No.", false],
-    ["a proxy", 502, "<html>", "The server answered with the status 502.", true],
-    ["no JSON", 200, "<html>", "The server answered with the status 200.", true],
-  ])("tells what Go says: %s", async (_, status, body, message, temporary) => {
+    ["an error in the answer", 200, { errors: [{ message: "No." }] }, "refused", "No.", true],
+    ["a wrong request", 422, { errors: [{ message: "No." }] }, "refused", "No.", false],
+    ["a proxy", 502, "<html>", "unclear", "The server answered with the status 502.", true],
+    ["no JSON", 200, "<html>", "unclear", "The server answered with the status 200.", true],
+  ])("tells what Go says: %s", async (_, status, body, reason, message, temporary) => {
     const { client } = clientOf(graphql, [status, body]);
 
     expect(await failureOf(client.ask("version", null))).toEqual({
       field: undefined,
       message,
-      reason: "refused",
+      reason,
       temporary,
     });
     expect(client.isOutdated()).toBe(false);
@@ -77,7 +77,7 @@ describe("the client", () => {
     ["busy", 503, "refused", true, undefined],
     ["timed_out", 504, "timed_out", true, undefined],
     // Not every 404 says that the server is another one.
-    ["torrents_not_found", 404, "refused", false, undefined],
+    ["a_code_that_is_new", 404, "unclear", false, undefined],
   ])("tells what Rust says: %s", async (code, status, reason, temporary, field) => {
     const error = { code, field: field ?? null, message: "Why not.", temporary };
     const { client } = clientOf(json, [status, { error }]);
@@ -110,7 +110,7 @@ describe("the client", () => {
   it("says so if it doesn't understand the answer, or the server can't do it", async () => {
     const { client, send } = clientOf(json, [200, { somethingElse: 1 }]);
 
-    expect((await failureOf(client.ask("countTorrents", null))).reason).toBe("refused");
+    expect((await failureOf(client.ask("countTorrents", null))).reason).toBe("unclear");
     expect((await failureOf(client.ask("health", null))).message).toContain("health");
     expect(send).toHaveBeenCalledTimes(1);
   });
@@ -124,6 +124,46 @@ describe("the client", () => {
       reason: "unreachable",
       temporary: true,
     });
+  });
+});
+
+describe("a change", () => {
+  const change = (client: ReturnType<typeof createClient>) =>
+    client.change("deleteTorrents", { infoHashes: ["a"] });
+
+  it("is done if the server says so", async () => {
+    const { client } = clientOf(graphql, [200, { data: { torrent: { delete: null } } }]);
+
+    expect(await change(client)).toBe("done");
+  });
+
+  it.each([
+    ["the server says no", 200, { data: null, errors: [{ message: "No." }] }, "refused"],
+    ["the server is another one", 404, HTML, "other_server"],
+  ])("is an error if %s", async (_, status, body, reason) => {
+    const { client, send } = clientOf(graphql, [status, body]);
+
+    expect((await failureOf(change(client))).reason).toBe(reason);
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["a proxy answers", 502, "<html>"],
+    ["the answer is cut off", 200, '{"data":{"torr'],
+    ["there is no answer in it", 200, {}],
+  ])("has an unknown end if %s, and isn't sent again", async (_, status, body) => {
+    const { client, send } = clientOf(graphql, [status, body]);
+
+    expect(await change(client)).toBe("unknown");
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it("has an unknown end if the connection breaks", async () => {
+    const client = createClient(graphql, "", () =>
+      Promise.reject(new TypeError("Failed to fetch")),
+    );
+
+    expect(await change(client)).toBe("unknown");
   });
 });
 
@@ -174,6 +214,14 @@ describe("a request that ends early", () => {
     answer(version());
 
     expect(await asking).toMatchObject({ reason: "timed_out", temporary: false });
+  });
+
+  it("has an unknown end if it is a change", async () => {
+    const changing = client.change("deleteTorrents", { infoHashes: ["a"] });
+    await vi.advanceTimersByTimeAsync(graphql.timeLimitMs);
+    answer(Response.json({ data: { torrent: { delete: null } } }));
+
+    expect(await changing).toBe("unknown");
   });
 
   it("leaves nothing behind once it has its answer", async () => {
