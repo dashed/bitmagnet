@@ -63,6 +63,8 @@ impl State {
 
     action set_flag(self, setting: Setting, value: Value) -> State {
         require self.flags[setting] != value;
+        // The program refuses that as well, but clap doesn't say which flag it was.
+        require value != NotText;
         Self {
             ..self,
             flags: self.flags.update(setting, value),

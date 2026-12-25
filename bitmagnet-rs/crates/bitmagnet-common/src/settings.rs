@@ -20,6 +20,8 @@ fn read_from<Settings: Parser>(
 ) -> Result<Settings, Error> {
     Settings::try_parse_from(arguments).map_err(|error| {
         let mut command = Settings::command();
+        // Before this, a setting can't say its name.
+        command.build();
         match without_value(&command, &error) {
             Some(message) => command.error(error.kind(), message),
             None => error,
@@ -37,13 +39,9 @@ fn without_value(command: &Command, error: &Error) -> Option<String> {
     if error.kind() == ErrorKind::InvalidUtf8 {
         let unreadable =
             |name: &&str| std::env::var_os(name).is_some_and(|value| value.to_str().is_none());
-        let names: Vec<&str> = settings
-            .iter()
-            .filter_map(|(_, variable)| *variable)
-            .filter(unreadable)
-            .collect();
-        return (!names.is_empty())
-            .then(|| format!("{} has a value that isn't UTF-8", names.join(", ")));
+        let mut variables = settings.iter().filter_map(|(_, variable)| *variable);
+        let name = variables.find(unreadable)?;
+        return Some(format!("{name} has a value that isn't UTF-8"));
     }
     let (setting, value) = (
         text(ContextKind::InvalidArg)?,
