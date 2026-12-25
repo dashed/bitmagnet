@@ -1029,9 +1029,11 @@ dependencies = [
  "bitmagnet-commit-trace",
  "bitmagnet-db",
  "bitmagnet-dht",
+ "bitmagnet-metadata-exchange",
  "bitmagnet-metainfo",
  "bitmagnet-model",
  "bitmagnet-queue",
+ "bitmagnet-save-plan",
  "bitmagnet-stage-ledger",
  "bitmagnet-stage-places",
  "clap",
@@ -1198,6 +1200,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "bitmagnet-metadata-exchange"
+version = "0.1.0"
+
+[[package]]
 name = "bitmagnet-metainfo"
 version = "0.1.0"
 dependencies = [
@@ -1357,6 +1363,10 @@ dependencies = [
 
 [[package]]
 name = "bitmagnet-routing-tree"
+version = "0.1.0"
+
+[[package]]
+name = "bitmagnet-save-plan"
 version = "0.1.0"
 
 [[package]]
