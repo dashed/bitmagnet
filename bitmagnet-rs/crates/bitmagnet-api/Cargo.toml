@@ -17,6 +17,7 @@ bitmagnet-queue = { path = "../bitmagnet-queue" }
 bitmagnet-service = { path = "../bitmagnet-service" }
 anyhow = { workspace = true }
 axum = "0.8"
+chrono = { version = "0.4", default-features = false, features = ["alloc"] }
 clap = { workspace = true, features = ["derive", "env"] }
 # Describes the Rust types as JSON Schema, which is what OpenAPI 3.1 uses for them.
 schemars = { version = "1", features = ["derive"] }

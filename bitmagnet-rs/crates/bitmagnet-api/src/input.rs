@@ -6,6 +6,7 @@ use std::marker::PhantomData;
 
 use bitmagnet_model::{InfoHash, INFO_HASH_LEN};
 use bitmagnet_service::query::{check_time_frame, TorrentContentFacet};
+use chrono::{DateTime, Utc};
 use schemars::{json_schema, JsonSchema, Schema, SchemaGenerator};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -226,6 +227,39 @@ impl<F: Fixed> JsonSchema for ValueOf<F> {
 
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({ "type": "string", "enum": F::values().collect::<Vec<_>>() })
+    }
+}
+
+/// A moment, as RFC 3339 writes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Moment(pub(crate) DateTime<Utc>);
+
+impl<'de> Deserialize<'de> for Moment {
+    fn deserialize<D: Deserializer<'de>>(json: D) -> Result<Self, D::Error> {
+        let Text(text) = Text::<LONGEST_MOMENT>::deserialize(json)?;
+        let moment = DateTime::parse_from_rfc3339(&text).map_err(|error| {
+            D::Error::custom(format!("not a time such as 2024-01-31T23:59:59Z: {error}"))
+        })?;
+        Ok(Self(moment.to_utc()))
+    }
+}
+
+/// With nanoseconds and an offset it is 35 characters long.
+const LONGEST_MOMENT: usize = 40;
+
+impl JsonSchema for Moment {
+    fn schema_name() -> Cow<'static, str> {
+        "Moment".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "A moment, as RFC 3339 writes it.",
+            "type": "string",
+            "format": "date-time",
+            "maxLength": LONGEST_MOMENT,
+            "examples": ["2024-01-31T23:59:59Z"],
+        })
     }
 }
 

@@ -1,9 +1,10 @@
-//! What the database has about a torrent, the tags, and the jobs of the queues.
+//! What the database has about a torrent, the tags, the jobs of the queues, and how many there were.
 //!
 //! Each read sees the database at one moment, changes nothing, and ends at a time limit, in
 //! PostgreSQL too.
 
 mod detail;
+mod metrics;
 mod queue_jobs;
 mod stored_files;
 
@@ -17,6 +18,10 @@ use tokio::time::Instant;
 use crate::torrents::{Error, Result};
 
 pub use detail::{Classified, ExternalLink, TorrentDetail};
+pub use metrics::{
+    BucketLength, JobBucket, JobMetricsQuery, Span, TorrentBucket, TorrentMetricsQuery,
+    TorrentSource,
+};
 pub use queue_jobs::{JobOrder, JobOrderBy, JobPage, JobsQuery, QueueJob};
 pub use stored_files::{FileOrder, FileOrderBy, FilePage, StoredFiles};
 
@@ -91,6 +96,33 @@ impl Catalog {
     /// As [`Self::torrent`].
     pub async fn jobs(&self, query: &JobsQuery) -> Result<JobPage> {
         queue_jobs::read(self.reader(), query).await
+    }
+
+    /// How many jobs there were, by queue, status and time.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::torrent`], and [`Error::Refused`] if the answer would be too long.
+    pub async fn job_metrics(&self, query: &JobMetricsQuery) -> Result<Vec<JobBucket>> {
+        metrics::jobs(self.reader(), query).await
+    }
+
+    /// How many torrents came from which source at which time.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::job_metrics`].
+    pub async fn torrent_metrics(&self, query: &TorrentMetricsQuery) -> Result<Vec<TorrentBucket>> {
+        metrics::torrents(self.reader(), query).await
+    }
+
+    /// All places that torrents come from, by key.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::job_metrics`].
+    pub async fn torrent_sources(&self) -> Result<Vec<TorrentSource>> {
+        metrics::sources(self.reader()).await
     }
 
     fn reader(&self) -> Reader<'_> {

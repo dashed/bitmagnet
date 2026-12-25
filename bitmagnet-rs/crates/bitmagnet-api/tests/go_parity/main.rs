@@ -26,6 +26,7 @@ mod database;
 mod health;
 mod jobs;
 mod library;
+mod metrics;
 mod reads;
 mod request;
 mod servers;
