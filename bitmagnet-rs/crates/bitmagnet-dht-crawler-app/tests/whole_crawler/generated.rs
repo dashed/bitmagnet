@@ -11,12 +11,12 @@ use bitmagnet_crawler_network::{
     At, Content, HashOf, Info, PeerDoes, Shape, Speaks, Torrent, Version, World,
 };
 use ephyra::prelude::*;
-use ephyra::{gens, Source, TestResult};
+use ephyra::{gens, Source};
 
-use super::alone;
 use super::crawlers::Program;
 use super::network::{Asks, Event};
 use super::run::{self, is_welcome, Case, Outcome, Trouble, SCALING_FACTOR};
+use super::{alone, Answer};
 
 /// How many nodes hear of each hash.
 const COPIES: usize = 2;
@@ -329,6 +329,23 @@ fn met(case: &Case, outcome: &Outcome) -> BTreeSet<&'static str> {
     met
 }
 
+/// What is wrong with what both crawlers save.
+fn wrong_with(cases: &[Case]) -> Vec<String> {
+    let outcomes = run::crawl(cases);
+    let mut wrong = Vec::new();
+    for (case, outcomes) in cases.iter().zip(&outcomes) {
+        for (program, outcome) in Program::BOTH.iter().zip(outcomes) {
+            for kind in met(case, outcome) {
+                classify(true, format!("{program:?}: {kind}"));
+            }
+        }
+        if let Err(why) = run::compare(case, outcomes) {
+            wrong.push(format!("{why}\nin {case:?}"));
+        }
+    }
+    wrong
+}
+
 /// It needs a namespace without a way out, with addresses in 45.0.0.0/8. `rust.yml` makes one.
 #[test]
 #[ignore = "requires a network namespace, BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL and BITMAGNET_GO_PROGRAM"]
@@ -343,24 +360,9 @@ fn both_crawlers_save_the_same_of_generated_worlds() {
         .timeout(Duration::from_secs(1_800))
         .no_regressions();
     let cases = |g: &mut Source| (0..WORLDS).map(|_| case(g)).collect::<Vec<Case>>();
+    let answer = Answer::default();
     let report = check(&config, cases, |cases: Vec<Case>| {
-        let outcomes = run::crawl(&cases);
-        let mut wrong = Vec::new();
-        for (case, outcomes) in cases.iter().zip(&outcomes) {
-            for (program, outcome) in Program::BOTH.iter().zip(outcomes) {
-                for kind in met(case, outcome) {
-                    classify(true, format!("{program:?}: {kind}"));
-                }
-            }
-            if let Err(why) = run::compare(case, outcomes) {
-                wrong.push(format!("{why}\nin {case:?}"));
-            }
-        }
-        if wrong.is_empty() {
-            TestResult::Pass
-        } else {
-            TestResult::fail(wrong.join("\n\n"))
-        }
+        answer.of(|| wrong_with(&cases))
     });
     println!("{report}");
     report.assert_passed();

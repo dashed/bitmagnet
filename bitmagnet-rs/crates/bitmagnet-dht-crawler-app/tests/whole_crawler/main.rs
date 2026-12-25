@@ -29,13 +29,14 @@ use std::any::Any;
 use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::net::Ipv4Addr;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use bitmagnet_crawler_network::{
     Content, HashOf, Info, Node, PeerDoes, Range, Speaks, Value, Version, World,
 };
 use crawlers::Program;
+use ephyra::TestResult;
 use network::{Asks, Event, Network, Places};
 use run::{Case, Trouble, Wanted, SCALING_FACTOR};
 use tokio::runtime::Runtime;
@@ -64,6 +65,25 @@ fn alone() -> MutexGuard<'static, ()> {
     static ALONE: Mutex<()> = Mutex::new(());
     // It guards nothing that a test that failed could have left broken.
     ALONE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What a campaign finds wrong with its input. Ephyra runs an input that has failed again, to see whether
+/// it fails in the same way. With whole crawlers that takes minutes, and they never do the same twice. So
+/// it hears the first answer again.
+#[derive(Default)]
+struct Answer(OnceLock<String>);
+
+impl Answer {
+    fn of(&self, run: impl FnOnce() -> Vec<String>) -> TestResult {
+        if let Some(wrong) = self.0.get() {
+            return TestResult::fail(wrong.clone());
+        }
+        let wrong = run();
+        if wrong.is_empty() {
+            return TestResult::Pass;
+        }
+        TestResult::fail(self.0.get_or_init(|| wrong.join("\n\n")).clone())
+    }
 }
 
 /// Addresses for tests that don't leave this machine. No crawler would take them.
