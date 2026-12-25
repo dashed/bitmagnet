@@ -1,4 +1,4 @@
-//! Disabled-by-default torrent deletion through the Go-compatible blocking store.
+//! Disabled-by-default torrent deletion, which also blocks the hashes.
 
 use std::collections::HashSet;
 use std::str::FromStr;
@@ -7,7 +7,7 @@ use std::sync::Arc;
 use anyhow::Context as _;
 use async_graphql::{Error, Result};
 use async_trait::async_trait;
-use bitmagnet_blocking::{BlockingError, BlockingManager};
+use bitmagnet_blocking::{delete_and_block, BlockError};
 use bitmagnet_db::PgPool;
 use bitmagnet_model::InfoHash;
 use sqlx::postgres::types::Oid;
@@ -39,7 +39,7 @@ pub struct TorrentDeleteWriterAdmission {
 /// Normalized request for `torrent.delete`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TorrentDeleteRequest {
-    /// Deduplicated hashes in caller order, matching the Go manager's map buffer.
+    /// Deduplicated hashes in caller order.
     pub info_hashes: Vec<InfoHash>,
 }
 
@@ -49,9 +49,10 @@ pub enum TorrentDeleteMutationsError {
     /// The schema was built without the separately authenticated delete writer.
     #[error("torrent delete mutations are disabled")]
     Disabled,
-    /// The atomic torrent-delete and bloom-filter checkpoint failed.
+    /// Nothing was deleted and nothing blocked, unless only the answer to the commit
+    /// was lost.
     #[error("torrent delete blocking-store write failed: {0}")]
-    Blocking(#[from] BlockingError),
+    Blocking(#[from] BlockError),
 }
 
 /// Runtime seam for `torrent.delete`.
@@ -77,16 +78,13 @@ impl TorrentDeleteMutationsRuntime for DisabledTorrentDeleteMutationsRuntime {
 
 /// PostgreSQL implementation backed by a caller-owned, separately authorized pool.
 pub struct PgTorrentDeleteMutationsRuntime {
-    manager: BlockingManager,
+    pool: PgPool,
 }
 
 impl PgTorrentDeleteMutationsRuntime {
-    /// Constructs one serialized production blocking manager.
     #[must_use]
     pub fn new(pool: PgPool) -> Self {
-        Self {
-            manager: BlockingManager::new(pool),
-        }
+        Self { pool }
     }
 }
 
@@ -96,8 +94,7 @@ impl TorrentDeleteMutationsRuntime for PgTorrentDeleteMutationsRuntime {
         &self,
         request: TorrentDeleteRequest,
     ) -> std::result::Result<(), TorrentDeleteMutationsError> {
-        // Go's resolver always forces a checkpoint, including for an empty list.
-        self.manager.block(&request.info_hashes, true).await?;
+        delete_and_block(&self.pool, &request.info_hashes).await?;
         Ok(())
     }
 }
@@ -456,7 +453,7 @@ pub async fn admit_torrent_delete_writer_authority(
         encoded.len() == BLOCKED_TORRENTS_FILTER_BYTES as usize,
         "blocked_torrents large object must have the exact Go-compatible encoded length"
     );
-    bitmagnet_blocking::validate_go_blocked_torrents_filter(&encoded)
+    bitmagnet_blocking::check_filter(&encoded)
         .map_err(anyhow::Error::new)
         .context(
             "blocked_torrents large object must strictly decode with Go production geometry",
