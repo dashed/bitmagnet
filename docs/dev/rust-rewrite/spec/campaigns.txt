@@ -1255,6 +1255,13 @@ proof bitmagnet_batch_plan.page_becomes_one_plan                     Classical.c
 proof bitmagnet_batch_plan.page_is_taken_iff                         Classical.choice, Quot.sound, propext
 proof bitmagnet_batch_plan.the_first_different_byte_decides          Classical.choice, Quot.sound, propext
 
+proof bitmagnet_lock_order.all_is_the_order           Classical.choice, Quot.sound, propext
+proof bitmagnet_lock_order.may_wait_for_answers       Classical.choice, Quot.sound, propext
+proof bitmagnet_lock_order.no_circle                  Classical.choice, Quot.sound, propext
+proof bitmagnet_lock_order.one_comes_first            Classical.choice, Quot.sound, propext
+proof bitmagnet_lock_order.somebody_can_wait          Classical.choice, Quot.sound, propext
+proof bitmagnet_lock_order.somebody_waits_for_nobody  Classical.choice, Quot.sound, propext
+
 proof bitmagnet_routing_tree.admission_rule               Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.at_most_160_levels           Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.branch_counts_are_true       Classical.choice, Quot.sound, propext

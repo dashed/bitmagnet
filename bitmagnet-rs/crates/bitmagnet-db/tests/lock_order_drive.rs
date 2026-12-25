@@ -352,11 +352,12 @@ fn keys(args: &Value) -> Result<Vec<i32>> {
 
 impl Drive for LockOrder {
     async fn reset(&mut self) -> Result<()> {
+        // All of them let go before anything here waits, because one can wait for another one. What a
+        // transaction drops is a closed connection, so nothing has to be given back to a pool.
         for (name, program) in &mut self.programs {
             if let Some(running) = program.running.take() {
                 running.ends.abort();
             }
-            program.pool.close().await;
             *program = Program::new(&self.options, name);
         }
         let by = Instant::now() + TIMEOUT;

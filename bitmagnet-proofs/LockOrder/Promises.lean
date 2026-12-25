@@ -30,10 +30,7 @@ theorem may_wait_for_answers (a b : Lock) : ∃ answer, a.may_wait_for b = ok an
 theorem one_comes_first (a b : Lock) :
     (a.Before b ∧ ¬b.Before a ∧ a ≠ b) ∨ (b.Before a ∧ ¬a.Before b ∧ a ≠ b) ∨ (a = b ∧ ¬a.Before b) := by
   have one : a.Before b ∨ b.Before a ∨ a = b := by
-    obtain ⟨i, ha⟩ := a.has_rank
-    obtain ⟨j, hb⟩ := b.has_rank
-    rw [Lock.before_iff ha hb, Lock.before_iff hb ha]
-    cases a <;> cases b <;> cases ha <;> cases hb <;> simp
+    cases a <;> cases b <;> simp [Lock.Before, Lock.may_wait_for, Lock.rank]
   have not {a b : Lock} (h : a.Before b) : ¬b.Before a ∧ a ≠ b :=
     ⟨fun back => Lock.strict.irrefl _ (Lock.strict.trans h back), fun same => Lock.strict.irrefl _ (same ▸ h)⟩
   rcases one with h | h | rfl
@@ -43,11 +40,11 @@ theorem one_comes_first (a b : Lock) :
 
 /-- **`Lock::ALL` is the order:** it has every kind, and each one before those that come after it. The models are
 compared with this list. -/
-theorem all_is_the_order :
-    ∃ all, Lock.ALL = ok all ∧ (∀ kind, kind ∈ all.val) ∧ all.val.Pairwise Lock.Before := by
-  refine ⟨_, rfl, fun kind => ?_, ?_⟩
-  · cases kind <;> simp
-  · simp [Lock.Before, Lock.may_wait_for, Lock.rank]
+theorem all_is_the_order : (∀ kind, kind ∈ Lock.ALL.val) ∧ Lock.ALL.val.Pairwise Lock.Before := by
+  unfold Lock.ALL
+  refine ⟨fun kind => ?_, ?_⟩
+  · cases kind <;> simp [Array.make]
+  · simp [Array.make, Lock.Before, Lock.may_wait_for, Lock.rank]
 
 section
 
@@ -65,7 +62,7 @@ theorem no_circle (p : P) : ¬InACircle queue s p :=
 theorem somebody_waits_for_nobody [Finite P] [Nonempty P] : ∃ p, ∀ q, ¬Waits queue s p q := by
   let behind : P → P → Prop := fun q p => Relation.TransGen (Waits queue s) p q
   have : IsTrans P behind := ⟨fun _ _ _ a b => b.trans a⟩
-  have : IsIrrefl P behind := ⟨fun p => no_circle keys h queue p⟩
+  have : Std.Irrefl behind := ⟨fun p => no_circle keys h queue p⟩
   obtain ⟨p, _, first⟩ := (Finite.wellFounded_of_trans_of_irrefl behind).has_min Set.univ Set.univ_nonempty
   exact ⟨p, fun q waits => first q trivial (.single waits)⟩
 
@@ -74,17 +71,18 @@ end
 /-- What the theorems are about does happen: here one program waits for another one. -/
 theorem somebody_can_wait :
     ∃ s : Bool → Program Lock Nat, Reachable Lock.Before (· < ·) s ∧ Waits (fun _ _ => 0) s true false := by
-  let want : Program Lock Nat := { place := some .Torrents, asks := [⟨.Torrents, 1⟩] }
-  let have_ : Program Lock Nat := { place := some .Torrents, held := [⟨.Torrents, 1⟩] }
+  let want : Program Lock Nat := { place := some Lock.Torrents, asks := [⟨Lock.Torrents, 1⟩] }
+  let got : Program Lock Nat := { place := some Lock.Torrents, held := [⟨Lock.Torrents, 1⟩] }
   have ask : LockOrder.Step Lock.Before (· < ·) {} want :=
-    .ask (kind := .Torrents) (keys := [1]) rfl (fun _ h => nomatch h) (by simp)
-  refine ⟨fun p => if p then want else have_, ?_, ⟨.Torrents, 1⟩, rfl, .inl (.head _)⟩
-  refine .step true (.step (s := fun p => if p then {} else want) false (.step false .start ?_ ?_) ?_ ?_) ?_ ?_
-  · exact ask
-  · intro q hq; cases q <;> simp_all
-  · exact .get rfl
-  · intro q hq; cases q <;> simp_all
-  · exact ask
-  · intro q hq; cases q <;> simp_all
+    LockOrder.Step.ask (p := ({} : Program Lock Nat)) (kind := Lock.Torrents) (keys := [1]) rfl (by simp) (by simp)
+  have get : LockOrder.Step Lock.Before (· < ·) want got :=
+    LockOrder.Step.get (p := want) (l := ⟨Lock.Torrents, 1⟩) (rest := []) rfl
+  have asked : Reachable Lock.Before (· < ·) (fun p : Bool => bif p then ({} : Program Lock Nat) else want) :=
+    .step (s := fun _ => {}) false .start ask (by simp)
+  have held : Reachable Lock.Before (· < ·) (fun p : Bool => bif p then ({} : Program Lock Nat) else got) :=
+    .step false asked get (by simp)
+  have both : Reachable Lock.Before (· < ·) (fun p : Bool => bif p then want else got) :=
+    .step true held ask (by simp)
+  exact ⟨_, both, ⟨Lock.Torrents, 1⟩, rfl, .inl (.head _)⟩
 
 end bitmagnet_lock_order
