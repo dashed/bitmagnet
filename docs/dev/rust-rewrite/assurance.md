@@ -814,10 +814,11 @@ The bytes of an import become the same lines wherever a piece of them ends, and 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-import-lines/src/lib.rs`
 - **Programs:** `bitmagnet-importer`
 - **Ways around it:** none known
-- **Now:** none. Taking one byte at a time makes the pieces irrelevant. A test compares the lines of every text of up to seven bytes with the standard library's.
+- **Now:** none. Taking one byte at a time makes the pieces irrelevant. CI checks theorems about the crate's translation, for texts and lines of any length: each line comes out once, in order and with its newline, no more is held than the limit, and where a piece ends makes no difference. They rest on Charon and Aeneas, which nothing proves. A test compares the lines of every text of up to seven bytes with the standard library's.
 - **Evidence:** none that gives a level
 - **Controls:** none yet
-- **Missing:** The proof.
+- **Bounds:** The theorems have none. The loop that reads the pieces is around the crate, and only tested.
+- **Missing:** A run of the planted bugs. For level 5, that CI has the proofs refuse them too.
 - **Architecture:** None: it is a crate of its own without dependencies.
 - **Way to L5:** Aeneas on that crate.
 - **Done when:** Official Lean accepts the proofs in CI, and planted bugs in the crate each break one.
