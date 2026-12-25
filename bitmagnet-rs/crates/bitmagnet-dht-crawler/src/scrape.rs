@@ -251,6 +251,10 @@ impl DhtScrapeWorker {
         F: Future<Output = ()>,
     {
         let client = self.client.clone();
+        #[expect(
+            clippy::async_yields_async,
+            reason = "the wait for the turn is not the question"
+        )]
         let question: Question<GetPeersScrapeResult> = Box::new(move |node, info_hash| {
             let client = client.clone();
             Box::pin(async move {
