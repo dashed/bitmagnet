@@ -1,8 +1,15 @@
 import { ESLint } from "eslint";
 
+const eslint = new ESLint({
+  // These rules need no types. With types, CI would read the first text from the disk and not from here.
+  overrideConfig: {
+    languageOptions: { parserOptions: { project: null, projectService: false } },
+  },
+  ruleFilter: ({ ruleId }) => ruleId.startsWith("no-restricted-"),
+});
+
 /** Pretends that a page has this text, and says which rules refuse it. */
 async function refusedBy(text: string) {
-  const eslint = new ESLint({ ruleFilter: ({ ruleId }) => ruleId.startsWith("no-restricted-") });
   const [result] = await eslint.lintText(text, { filePath: "src/routes/HealthPage.tsx" });
 
   return result?.messages.map(({ message, ruleId }) => ruleId ?? message);

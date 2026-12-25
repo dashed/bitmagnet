@@ -283,7 +283,7 @@ export async function start(container: HTMLElement, bug?: string) {
 
   act(() =>
     root.render(
-      <ApiProvider client={client} queryClient={queryClient}>
+      <ApiProvider with={{ client, queryClient }}>
         <App client={client} isByHand={isByHand} />
       </ApiProvider>,
     ),

@@ -249,17 +249,17 @@ impl Database {
             torrent.tags = TAGS[..at % 3].iter().copied().collect();
             for (source, row) in &mut torrent.sources {
                 row.seeders = (source % 2 == 0).then_some(at as u32);
-                row.leechers = (at % 2 == 0).then_some(3);
+                row.leechers = at.is_multiple_of(2).then_some(3);
                 row.published_at = Some(TIMES[at % 7]);
                 row.seen = at as u32;
             }
             let content = &mut torrent.contents[0];
             content.kind = kind;
             content.languages = LANGUAGES[..at % 3].iter().copied().collect();
-            content.resolution = (at % 2 == 0).then_some(RESOLUTIONS[at % 3]);
-            content.source = (at % 3 == 0).then_some(VIDEO_SOURCES[at / 3 % 3]);
-            content.seeders = (at % 4 != 0).then_some(at as u32 / 2);
-            content.leechers = (at % 3 != 0).then_some(at as u32);
+            content.resolution = at.is_multiple_of(2).then_some(RESOLUTIONS[at % 3]);
+            content.source = at.is_multiple_of(3).then_some(VIDEO_SOURCES[at / 3 % 3]);
+            content.seeders = (!at.is_multiple_of(4)).then_some(at as u32 / 2);
+            content.leechers = (!at.is_multiple_of(3)).then_some(at as u32);
             content.published_at = TIMES[at % 7];
             torrent
         });

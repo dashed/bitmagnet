@@ -14,11 +14,16 @@ import {
   parseTorrentSearchParams,
   TORRENT_SEARCH_FACET_KEYS,
 } from "../routes/searchParams";
-import recording from "./recorded/answers.json";
+import recorded from "./recorded/answers.json?raw";
 
 type Answer = { body: unknown; status: number };
 
-const answers = recording.answers as Record<string, { graphql: Answer; json: Answer }>;
+type Answers = { graphql: Answer; json: Answer };
+
+const { answers, from_the_other_server: fromTheOtherServer } = JSON.parse(recorded) as {
+  answers: Record<string, Answers>;
+  from_the_other_server: Answers;
+};
 
 /** What the address of a page says, and whether all panels with filters are open. */
 const ADDRESSES: Record<string, [address: Record<string, unknown>, isOpen?: "open"]> = {
@@ -48,7 +53,9 @@ const ADDRESSES: Record<string, [address: Record<string, unknown>, isOpen?: "ope
   ],
   "what is no content": [{ content_type: "null" }],
   words: [{ query: "ubuntu" }, "open"],
-  "words with a size": [{ max_size: "2", max_size_unit: "GB", min_size: "1", query: "ubuntu" }],
+  "words with a size that none has": [
+    { max_size: "2", max_size_unit: "GB", min_size: "1", query: "ubuntu" },
+  ],
   ...Object.fromEntries(
     ORDER_OPTIONS.flatMap(({ field }) =>
       // A search by relevance has the best first. JSON knows no other.
@@ -154,6 +161,7 @@ describe("the two servers", () => {
     expect(found.filter(({ page }) => page.items.length === 0).map(({ name }) => name)).toEqual([
       "a page after the end",
       "nothing",
+      "words with a size that none has",
     ]);
     expect(found.some(({ page }) => page.hasNextPage)).toBe(true);
 
@@ -166,8 +174,8 @@ describe("the two servers", () => {
   });
 
   it.each([
-    [graphql, recording.from_the_other_server.graphql],
-    [json, recording.from_the_other_server.json],
+    [graphql, fromTheOtherServer.graphql],
+    [json, fromTheOtherServer.json],
   ])("tell the app when they are not the one it was made for", async (backend, answer) => {
     const client = clientWith(backend, answer);
 
