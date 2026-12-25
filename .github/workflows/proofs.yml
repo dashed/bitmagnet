@@ -141,7 +141,7 @@ jobs:
           done | sort -u)"
           case "$RUN" in
             campaigns.py*) about="$(echo "$about" | cut -d/ -f1-3 | sort -u) bitmagnet-rs/Cargo.toml" ;;
-            *) about="$about docs/dev/rust-rewrite/spec/kani_controls.py" ;;
+            *) about="$about docs/dev/rust-rewrite/spec/kani_controls.py docs/dev/rust-rewrite/spec/controls.py" ;;
           esac
           if git diff --quiet "$base" HEAD -- $about \
             docs/dev/rust-rewrite/spec/campaigns.py .github/workflows/proofs.yml &&

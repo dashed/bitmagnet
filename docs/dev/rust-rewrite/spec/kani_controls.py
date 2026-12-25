@@ -15,15 +15,10 @@ It works on copies of the workspace, as many at a time as KANI_JOBS says.
 
 import json
 import os
-import shutil
 import sys
-import tempfile
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
-from pathlib import Path
-from queue import SimpleQueue
 
 import campaigns
+from controls import copies, each, part_of, planted, verdict, with_bug
 
 BLOOM = "bitmagnet-bloom", "src/lib.rs", "proofs"
 ADDRESS = "bitmagnet-dht", "src/compact.rs", "compact::proofs"
@@ -356,47 +351,15 @@ def kani(crate, harness, workspace):
     return ["no verdict"]
 
 
-def planted(text, edits):
-    for old, new in edits:
-        if text.count(old) != 1:
-            raise SystemExit(f"`{old}` is {text.count(old)} times in the code, so this control needs a change")
-        text = text.replace(old, new)
-    return text
-
-
-def refused(place, control, workspace):
+def refused(planting, workspace):
     """Whether this bug is refused as predicted, in this copy of the workspace."""
-    (crate, file, module), (bug, harness, check, *edits) = place, control
-    path = workspace / "crates" / crate / file
-    original = path.read_text()
-    try:
-        path.write_text(planted(original, edits))
+    (crate, file, module), (bug, harness, check, *edits) = planting
+    with with_bug(workspace / "crates" / crate / file, edits):
         failed = kani(crate, f"{module}::{harness}", workspace)
-    finally:
-        path.write_text(original)
     caught = failed is not None and any(check in one for one in failed)
     print(f"{'refused' if caught else 'NOT AS PREDICTED'}: {bug}\n  {harness}: "
           + ("proven" if failed is None else "; ".join(failed)), flush=True)
     return caught
-
-
-@contextmanager
-def copies(count):
-    """Copies of the workspace, with what Kani has built there, beside all else that the repository has."""
-    def other_builds(folder, names):
-        return set(names) - {"kani"} if Path(folder) == campaigns.WORKSPACE / "target" else ()
-
-    with tempfile.TemporaryDirectory() as scratch:
-        made = []
-        for number in range(count):
-            here = Path(scratch) / str(number)
-            here.mkdir()
-            for entry in campaigns.WORKSPACE.parent.iterdir():
-                if entry != campaigns.WORKSPACE:
-                    (here / entry.name).symlink_to(entry)
-            made.append(shutil.copytree(campaigns.WORKSPACE, here / campaigns.WORKSPACE.name,
-                                        symlinks=True, ignore=other_builds))
-        yield made
 
 
 def main():
@@ -408,29 +371,10 @@ def main():
         return 0
     crates = sys.argv[1:]
     part = crates.pop() if crates and "/" in crates[-1] else "1/1"
-    first, step = map(int, part.split("/"))
-    # Each job gets as many as the others, from all files together.
-    mine = [(place, control) for place, controls in CONTROLS.items() if not crates or place[0] in crates
-            for control in controls][first - 1::step]
-    if not mine:
-        sys.exit("no bug is planted in this part")
-    at_once = min(int(os.environ.get("KANI_JOBS", "2")), len(mine))
-    free = SimpleQueue()
-
-    def one(planting):
-        workspace = free.get()
-        try:
-            return refused(*planting, workspace)
-        finally:
-            free.put(workspace)
-
-    with copies(at_once) as made, ThreadPoolExecutor(at_once) as pool:
-        for workspace in made:
-            free.put(workspace)
-        wrong = [control[0] for (_, control), caught in zip(mine, pool.map(one, mine)) if not caught]
-    print(*(["", "Not as predicted:", *wrong] if wrong else
-            [f"Each of the {len(mine)} was refused, for the reason that was predicted."]), sep="\n")
-    return 1 if wrong else 0
+    mine = part_of([(place, control) for place, controls in CONTROLS.items()
+                    if not crates or place[0] in crates for control in controls], part)
+    with copies(min(int(os.environ.get("KANI_JOBS", "2")), len(mine)), "kani") as made:
+        return verdict([control[0] for _, control in mine], each(mine, refused, made))
 
 
 if __name__ == "__main__":
