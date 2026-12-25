@@ -29,6 +29,7 @@ ANSWER = "bitmagnet-dht", "src/inbound.rs", "inbound::answer_proofs"
 SKIP = "bitmagnet-dht", "src/inbound.rs", "inbound::skip_proofs"
 RECEIVE = "bitmagnet-dht", "src/failed_receive.rs", "failed_receive::proofs"
 TABLE = "bitmagnet-dht", "src/transaction/table.rs", "transaction::table::proofs"
+ORDER = "bitmagnet-program", "src/order.rs", "order::proofs"
 WAIT = "bitmagnet-common", "src/backoff.rs", "backoff::proofs"
 BACKOFF = "bitmagnet-queue", "src/backoff.rs", "backoff::proofs"
 COURSE = "bitmagnet-dht-crawler", "src/course.rs", "course::proofs"
@@ -341,6 +342,36 @@ CONTROLS = {
          ("if *asked == from && now < *until => Answer::Late,", "if *asked == from => Answer::Late,")),
         ("an ID that rests counts as open", "the_count_is_that_of_the_open_queries",
          "table.count_open() == expected", ("filter(|slot| slot.is_open())", "filter(|slot| !matches!(slot, Slot::Free))")),
+    ],
+    ORDER: [
+        ("closers go while the work may still use them", "nothing_is_closed_while_somebody_may_use_it",
+         "nobody may use it any more",
+         ("so_far.is_gone && so_far.http != HttpEnd::StillThere", "so_far.http != HttpEnd::StillThere")),
+        ("closers go while a handler may still use them", "nothing_is_closed_while_somebody_may_use_it",
+         "nobody may use it any more",
+         ("so_far.is_gone && so_far.http != HttpEnd::StillThere", "so_far.is_gone")),
+        ("what was opened first is closed first", "nothing_is_closed_while_somebody_may_use_it",
+         "the last one first", ("self.left.next_back()", "self.left.next()")),
+        ("a closer that panics is the last", "each_closer_comes_after_the_one_that_was_registered_behind_it",
+         "none is left out", ("self.next(closed != Closed::NotInTime)", "self.next(closed == Closed::Well)")),
+        ("it goes on closing when the time is over", "each_closer_comes_after_the_one_that_was_registered_behind_it",
+         "only while there is time", ("self.next(closed != Closed::NotInTime)", "self.next(true)")),
+        ("only the last closer counts", "each_closer_comes_after_the_one_that_was_registered_behind_it",
+         "a closer that failed is not forgotten",
+         ("self.so_far.closed_well &= closed", "self.so_far.closed_well = closed")),
+        ("a start that fails leaves everything open", "a_start_that_fails_closes_what_it_has_opened",
+         "none is left out", ("            is_gone: true,\n", "            is_gone: false,\n")),
+        ("work that had to be dropped is a clean end", "a_program_is_clean_exactly_if_nothing_was_lost",
+         "clean exactly if nothing was lost",
+         ("WorkEnd::NeverBegan | WorkEnd::Ended)", "WorkEnd::NeverBegan | WorkEnd::Ended | WorkEnd::Dropped)")),
+        ("a request that was cut is a clean end", "a_program_is_clean_exactly_if_nothing_was_lost",
+         "clean exactly if nothing was lost",
+         ("HttpEnd::Cut => !so_far.clients_are_the_work,", "HttpEnd::Cut => true,")),
+        ("no end is clean", "a_program_is_clean_exactly_if_nothing_was_lost",
+         "clean exactly if nothing was lost", ("        by_a_signal\n            && was_well\n", "        false\n            && by_a_signal\n            && was_well\n")),
+        ("a part that is still there hides how the work ended", "a_program_is_clean_exactly_if_nothing_was_lost",
+         "nothing hides how the work ended",
+         ("            work: self.work,\n", "            work: if is_gone { self.work } else { WorkEnd::Dropped },\n")),
     ],
     WAIT: [
         ("the first failure waits twice as long", "the_first_failure_waits_the_first_wait",

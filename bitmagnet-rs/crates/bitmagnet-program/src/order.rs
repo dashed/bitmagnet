@@ -193,3 +193,6 @@ impl Over {
             && self.metrics_ended
     }
 }
+
+#[cfg(kani)]
+mod proofs;
