@@ -42,15 +42,15 @@ use crate::batch_write::DhtBatchWriter;
 use crate::get_peers::DhtGetPeersWorkerCore;
 use crate::persist_source_route::dht_persist_source_channel_with_capacity;
 use crate::persist_torrent_route::dht_persist_torrent_channel_with_capacity;
+use crate::request_meta_info::DhtRequestMetaInfoWorkerConfig;
 use crate::scrape::DhtScrapeWorkerCore;
 use crate::{
     dht_request_meta_info_channel_with_capacity, DhtGetPeersWorkerStatsHandle,
     DhtInfoHashBlockFilter, DhtInfoHashBlocker, DhtInfoHashTriageConfig, DhtInfoHashTriageWorker,
     DhtMetaInfoBanningChecker, DhtMetaInfoRequester, DhtPersistSourceWorker,
     DhtPersistSourceWorkerConfig, DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig,
-    DhtRequestMetaInfoWorker, DhtRequestMetaInfoWorkerConfig, DhtScrapeWorkerStatsHandle,
-    DhtSourceWrite, DhtTorrentTriageLookup, DhtTorrentTriageRow, DhtTorrentV2Lookup,
-    DhtTorrentWrite, SystemDhtInfoHashTriageClock,
+    DhtRequestMetaInfoWorker, DhtScrapeWorkerStatsHandle, DhtSourceWrite, DhtTorrentTriageLookup,
+    DhtTorrentTriageRow, DhtTorrentV2Lookup, DhtTorrentWrite, SystemDhtInfoHashTriageClock,
 };
 
 #[path = "crawler_stages_histories.rs"]
