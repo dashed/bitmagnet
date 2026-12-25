@@ -383,6 +383,7 @@ impl DhtInfoHashTriageWorker {
         let batches = Batches {
             size: triage.config.batch_limit,
             within: triage.config.batch_interval,
+            early: None,
         };
         let ended = stage::run(triage, &mut input, batches, &items, shutdown).await;
         let counts = items.counts();

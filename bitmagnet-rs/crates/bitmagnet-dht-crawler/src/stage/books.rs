@@ -112,19 +112,6 @@ impl<R: Reason> ItemCounts<R> {
     }
 }
 
-#[cfg(test)]
-impl<R> ItemCounts<R> {
-    /// For how many something has gone to the next stage.
-    pub(crate) const fn went_on(&self) -> u64 {
-        self.worked.went_on
-    }
-
-    /// How many have left the crawler here for any reason.
-    pub(crate) fn all_left(&self) -> u64 {
-        self.worked.left.iter().sum()
-    }
-}
-
 impl<R> Deref for ItemCounts<R> {
     type Target = Counts;
 
