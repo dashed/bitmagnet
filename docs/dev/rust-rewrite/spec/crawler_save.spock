@@ -69,6 +69,8 @@ type OnSilence =
     | GivesUp
 
 const ON_SILENCE: OnSilence;
+// The question about a batch can go without an answer.
+const CAN_BE_SILENT: Bool;
 // How often a crawler tries to save the same torrents before they are to blame.
 const ATTEMPTS: Nat;
 // Whether it divides a batch before it gives it up.
@@ -454,7 +456,7 @@ impl State {
 
     // The database doesn't answer the question about a new batch, however often it is asked.
     action save_unanswered(self, c: Crawler, batch: Set<Torrent>) -> State {
-        require self.can_save(c, batch) && self.faults < FAULTS;
+        require CAN_BE_SILENT && self.can_save(c, batch) && self.faults < FAULTS;
         let s = Self {
             ..self.takes(c),
             faults: self.faults + 1,
@@ -812,6 +814,7 @@ model crawler_save {
     const LAST_LOOK = false;
     const REJECTS_ALL = false;
     const ON_SILENCE = AsksAgain;
+    const CAN_BE_SILENT = true;
     const ATTEMPTS = 3;
     const DIVIDES = true;
     const ASKS = AfterTheTry;
@@ -840,6 +843,8 @@ model a_batch_that_keeps_failing {
     const SAVES = 2;
     const FAULTS = 3;
     const FAILURES = 0;
+    // `crawler_save` has that, and this one is the largest without it.
+    const CAN_BE_SILENT = false;
 }
 
 model everything_is_read_once_the_crawlers_stop {

@@ -375,15 +375,18 @@ mod tests {
     fn a_limit_is_never_sent_as_none() {
         assert_eq!(
             settings(Duration::from_nanos(1), None),
-            "SET LOCAL statement_timeout = 1"
+            "SET LOCAL statement_timeout = 1; \
+             SET LOCAL idle_in_transaction_session_timeout = 1"
         );
         assert_eq!(
             settings(Duration::MAX, Some(130_011)),
-            "SET LOCAL statement_timeout = 2147483647"
+            "SET LOCAL statement_timeout = 2147483647; \
+             SET LOCAL idle_in_transaction_session_timeout = 2147483647"
         );
         assert_eq!(
             settings(Duration::from_millis(20_000), Some(160_009)),
             "SET LOCAL statement_timeout = 20000; \
+             SET LOCAL idle_in_transaction_session_timeout = 20000; \
              SET LOCAL client_connection_check_interval = 1000"
         );
     }
