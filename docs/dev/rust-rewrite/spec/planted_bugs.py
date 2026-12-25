@@ -16,6 +16,11 @@ A list is planted/LIST.toml. It says for each bug what catches it, from before i
 Nothing else is good enough, such as another message, a driver that does not start or a test that runs out of
 time. Each test and driver first has to pass without a bug, on the same machine.
 
+A driver has to leave its model within the first tenth of its runs, or in the first run if there are few. Later
+is luck: any change of the model picks other steps. Give such a bug a path of its own, a `test` in the spec
+whose model takes only the steps that lead to it. If it only needs so many runs because of numbers, such as a
+limit that few runs reach, say so in words: `late_because = "…"`.
+
 A program with a database gets a new one for each run, made from the one in POSTGRES_DSN. HELPERS is the
 folder with the programs that `helpers` built.
 """
@@ -87,6 +92,8 @@ class Leaves(NamedTuple):
     driver: str
     ends: str
     at: str
+    # Why it may be late, if it may.
+    late_because: str | None = None
 
     @property
     def test(self):
@@ -146,7 +153,7 @@ def read(name):
                 wrong.append(f"{bug.name}: {catch.program} is not among the programs")
             elif isinstance(catch, Leaves) != bool(programs[catch.program].spec):
                 wrong.append(f"{bug.name}: a program with a `spec` is for drivers, and only for those")
-            if not all(part.strip() for part in catch):
+            if not all(part.strip() for part in catch if part is not None):
                 wrong.append(f"{bug.name}: say what {catch.test} fails with")
             if isinstance(catch, Leaves) and not re.fullmatch(ENDS, catch.ends):
                 wrong.append(f"{bug.name}: a driver can't end with `{catch.ends}` because of a bug")
@@ -307,7 +314,8 @@ def panics(printed, test):
 
 
 def departure(printed):
-    """How the driver left its model, at which action, and what Spock says of that. Nothing if it fits."""
+    """How the driver left its model, at which action, what Spock says of that, and in which run. Nothing if
+    it fits."""
     try:
         [report] = json.loads(printed)
     except ValueError:
@@ -317,7 +325,8 @@ def departure(printed):
     detail = report.get("detail") or ""
     # If more than one field differs, the first is on the next line.
     said = re.search(r"^(?:the spec's|the closest step) .*(?:(?<=:)\n.*)?", detail, re.M) or re.match(r".*", detail)
-    return [ended, (campaigns.place(detail)[0] or "no action").split("::")[-1], short(in_one_line(said[0]))]
+    return [ended, (campaigns.place(detail)[0] or "no action").split("::")[-1], short(in_one_line(said[0])),
+            report["seeds_run"]]
 
 
 def failure(catch, printed):
@@ -325,15 +334,27 @@ def failure(catch, printed):
     return departure(printed) if isinstance(catch, Leaves) else panics(printed, catch.test)
 
 
-def catch_it(catch, printed):
-    """How it failed, in a line, if that is what was predicted."""
+def in_time(catch, run, runs):
+    """In which run it left its model, if that is no luck, or if the list says why it is late."""
+    when = f"in run {run} of {runs}"
+    if not campaigns.is_late(run, runs):
+        return when
+    if not catch.late_because:
+        raise NotCaught(f"noticed only {when}, which is luck: any change of the model picks other steps. Give this "
+                        "bug a path of its own, a `test` in the spec whose model takes only the steps that lead to "
+                        "it. If it is only a matter of numbers, say so in `late_because`")
+    return f"{when} (late, because {catch.late_because})"
+
+
+def catch_it(catch, printed, runs=None):
+    """How it failed, in a line, if that is what was predicted. `runs` is how many a driver may take."""
     if not (failed := failure(catch, printed)):
         raise NotCaught("the test passes")
     if isinstance(catch, Leaves):
-        ended, action, said = failed
+        ended, action, said, run = failed
         if (ended, action) != (catch.ends, catch.at):
             raise NotCaught(f"the driver ends in another way: {ended} at {action}: {said}")
-        return f"{ended} at {action}: {said}"
+        return f"{ended} at {action} {in_time(catch, run, runs)}: {said}"
     first = short(in_one_line(failed[0].strip().split("\n")[0]))
     message = in_one_line(catch.message)
     if not any(message in in_one_line(text) for text in failed):
@@ -372,7 +393,7 @@ def run(name, part="1/1", file=None):
                     built[cargo] = {build(cargo, workspace)}
                 if not isinstance(catch, Refused) and (
                         failed := failure(catch, printed_by(program, catch, workspace))):
-                    raise NotCaught(f"it fails: {' '.join(failed)}")
+                    raise NotCaught(f"it fails: {' '.join(map(str, failed))}")
             except NotCaught as why:
                 sys.exit(f"Without a bug, {catch.program} {catch.test}: {why}")
             print(f"passes without a bug: {catch.program} {catch.test}", flush=True)
@@ -398,7 +419,8 @@ def run(name, part="1/1", file=None):
                         seen.add(cargo)
                         began = time.monotonic()
                         printed = printed_by(program, catch, workspace)
-                        row["said"] = catch_it(catch, printed)
+                        runs = driver(program.spec, catch.driver)["seeds"] if program.spec else None
+                        row["said"] = catch_it(catch, printed, runs)
                     row["caught"] = True
                 except NotCaught as why:
                     row["said"] = str(why)
