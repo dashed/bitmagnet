@@ -17,14 +17,14 @@ use sqlx::PgPool;
 use tokio::time::{Duration, Instant};
 
 /// PostgreSQL looks at the plan for all values after the fifth time.
-const TIMES: usize = 10;
+const TIMES: usize = 12;
 
 const REMOVE: &str = "DELETE FROM torrents WHERE name = 'plans_pg nebula'";
 /// For a word in so many torrents the plan for all values looks cheaper, as PostgreSQL guesses that a
 /// word is in one of 200.
 const INSERT: &str = "WITH added AS (
     INSERT INTO torrents (info_hash, name, size, private, files_status, created_at, updated_at)
-    SELECT decode(lpad(to_hex(n), 40, 'f8'), 'hex'), 'plans_pg nebula', 1, false, 'single', now(), now()
+    SELECT substring(sha256(n::text::bytea) FOR 20), 'plans_pg nebula', 1, false, 'single', now(), now()
     FROM generate_series(1, 300) n RETURNING info_hash
 )
 INSERT INTO torrent_contents
