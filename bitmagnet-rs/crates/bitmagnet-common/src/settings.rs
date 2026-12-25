@@ -1,0 +1,164 @@
+//! The one way in which a program gets its settings: from its arguments and its environment, once,
+//! when it starts.
+
+use std::error::Error as _;
+
+use clap::error::{ContextKind, ContextValue, ErrorKind};
+use clap::{Command, Error, Parser};
+
+/// Reads all settings of a program. If one is bad, the program ends here with exit code 2.
+///
+/// The message names the setting and says what is allowed, but not what was there: that can be a
+/// password in the wrong variable. So a `value_parser` says what it wants, and leaves the value out.
+#[must_use]
+pub fn read<Settings: Parser>() -> Settings {
+    read_from(std::env::args_os()).unwrap_or_else(|error| error.exit())
+}
+
+fn read_from<Settings: Parser>(
+    arguments: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Result<Settings, Error> {
+    Settings::try_parse_from(arguments).map_err(|error| {
+        let mut command = Settings::command();
+        match without_value(&command, &error) {
+            Some(message) => command.error(error.kind(), message),
+            None => error,
+        }
+    })
+}
+
+/// What to say of an error about a value. `None` if it is about something else.
+fn without_value(command: &Command, error: &Error) -> Option<String> {
+    let text = |kind| match error.get(kind) {
+        Some(ContextValue::String(text)) => Some(text.as_str()),
+        _ => None,
+    };
+    let settings = settings(command);
+    if error.kind() == ErrorKind::InvalidUtf8 {
+        let unreadable =
+            |name: &&str| std::env::var_os(name).is_some_and(|value| value.to_str().is_none());
+        let names: Vec<&str> = settings
+            .iter()
+            .filter_map(|(_, variable)| *variable)
+            .filter(unreadable)
+            .collect();
+        return (!names.is_empty())
+            .then(|| format!("{} has a value that isn't UTF-8", names.join(", ")));
+    }
+    let (setting, value) = (
+        text(ContextKind::InvalidArg)?,
+        text(ContextKind::InvalidValue)?,
+    );
+    let variable = settings
+        .iter()
+        .find(|(name, _)| name == setting)
+        .and_then(|(_, variable)| *variable);
+    let allowed = match error.get(ContextKind::ValidValue) {
+        Some(ContextValue::Strings(allowed)) if !allowed.is_empty() => {
+            format!("allowed: {}", allowed.join(", "))
+        }
+        _ => error.source().map(ToString::to_string).unwrap_or_default(),
+    };
+    // A parser of a library may repeat the value. What is shorter is no secret, and may be a part of
+    // a number.
+    let allowed = if value.chars().count() > 3 {
+        allowed.replace(value, "it")
+    } else {
+        allowed
+    };
+    Some(match variable {
+        Some(variable) => format!("bad value for {setting} or {variable}: {allowed}"),
+        None => format!("bad value for {setting}: {allowed}"),
+    })
+}
+
+/// Each setting of a program and its commands, as `--name <VALUE>`, with its variable.
+fn settings(command: &Command) -> Vec<(String, Option<&str>)> {
+    let own = command.get_arguments().map(|setting| {
+        (
+            setting.to_string(),
+            setting.get_env().and_then(|variable| variable.to_str()),
+        )
+    });
+    own.chain(command.get_subcommands().flat_map(settings))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug, Parser)]
+    struct Settings {
+        #[arg(long, env = "SETTINGS_TEST_PLACES", default_value_t = 1, value_parser = 1..=100)]
+        places: i64,
+        #[arg(long, default_value = "a", value_parser = ["a", "b"])]
+        kind: String,
+        #[command(subcommand)]
+        command: Option<Commands>,
+    }
+
+    #[derive(Debug, clap::Subcommand)]
+    enum Commands {
+        Wait {
+            #[arg(long, env = "SETTINGS_TEST_FOR", value_parser = seconds)]
+            seconds: u64,
+        },
+    }
+
+    fn seconds(text: &str) -> Result<u64, String> {
+        text.parse()
+            .map_err(|_| format!("{text} isn't a number of seconds"))
+    }
+
+    /// The settings, or the first line of the message.
+    fn read_line(arguments: &str) -> Result<Settings, String> {
+        let arguments = std::iter::once("program").chain(arguments.split_whitespace());
+        read_from(arguments.map(Into::into))
+            .map_err(|error| error.to_string().lines().next().unwrap().to_owned())
+    }
+
+    #[test]
+    fn good_settings_are_read() {
+        let settings = read_line("--places 7 wait --seconds 3").unwrap();
+        assert_eq!((settings.places, settings.kind.as_str()), (7, "a"));
+        assert!(matches!(
+            settings.command,
+            Some(Commands::Wait { seconds: 3 })
+        ));
+    }
+
+    #[test]
+    fn a_bad_value_is_refused_with_the_name_of_its_setting_and_without_the_value() {
+        for (arguments, message) in [
+            (
+                "--places hunter2",
+                "error: bad value for --places <PLACES> or SETTINGS_TEST_PLACES: invalid digit found in string",
+            ),
+            (
+                "--places 5000",
+                "error: bad value for --places <PLACES> or SETTINGS_TEST_PLACES: it is not in 1..=100",
+            ),
+            (
+                "--kind hunter2",
+                "error: bad value for --kind <KIND>: allowed: a, b",
+            ),
+            (
+                "wait --seconds hunter2",
+                "error: bad value for --seconds <SECONDS> or SETTINGS_TEST_FOR: it isn't a number of seconds",
+            ),
+        ] {
+            assert_eq!(read_line(arguments).unwrap_err(), message);
+        }
+    }
+
+    #[test]
+    fn what_is_no_bad_value_is_said_as_always() {
+        let message = read_line("--no-such-setting").unwrap_err();
+        assert_eq!(
+            message,
+            "error: unexpected argument '--no-such-setting' found"
+        );
+        assert!(read_line("--help").is_err());
+    }
+}
