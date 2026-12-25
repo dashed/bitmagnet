@@ -283,10 +283,11 @@ func (m *transition) schema() []string {
 func (m *transition) rows() []string {
 	m.t.Helper()
 
-	var sums []string
+	tables := m.strings(`SELECT tablename::text FROM pg_tables
+		WHERE schemaname = 'public' AND tablename <> 'goose_db_version' ORDER BY 1`)
+	sums := make([]string, 0, len(tables))
 
-	for _, table := range m.strings(`SELECT tablename::text FROM pg_tables
-		WHERE schemaname = 'public' AND tablename <> 'goose_db_version' ORDER BY 1`) {
+	for _, table := range tables {
 		sums = append(sums, table+m.strings(
 			`SELECT ' ' || count(*) || ' ' || coalesce(md5(string_agg(r::text, E'\n' ORDER BY r::text)), '')
 			FROM public."` + table + `" AS r`)[0])
