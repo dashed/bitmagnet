@@ -18,4 +18,4 @@ mod service;
 mod xml;
 
 pub use config::{Config, Profile};
-pub use pg::{admit_pg, pg_router, PgAdmissionError};
+pub use pg::pg_router;

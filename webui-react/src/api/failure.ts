@@ -6,12 +6,29 @@ export type Failure = {
   message: string;
   reason: /** The server isn't the one that this page was made for. A new page is. */
     | "other_server"
-    /** It answered, but not with what was asked for. */
+    /** The server says no. */
     | "refused"
+    /** A login in front of the server has expired, so nothing gets through to it. A new page asks for it. */
+    | "signed_out"
     | "timed_out"
+    /** Something answered, but not in a way that says what became of the request. */
+    | "unclear"
     | "unreachable";
   /** The same request can work a moment later. */
   temporary: boolean;
+};
+
+/**
+ * Whether the server itself has said that it didn't do what it was asked for. After any other failure of
+ * a change nobody knows: only the answer was lost, or the server is still at it.
+ */
+export const IS_A_NO: Record<Failure["reason"], boolean> = {
+  other_server: true,
+  refused: true,
+  signed_out: true,
+  timed_out: false,
+  unclear: false,
+  unreachable: false,
 };
 
 /** The only error that the client gives to the app, except for the end that the app asked for. */
@@ -38,3 +55,16 @@ export const OTHER_SERVER: Failure = {
   reason: "other_server",
   temporary: false,
 };
+
+/** Neither API sends anybody elsewhere, nor asks who somebody is. So something in front of them did. */
+export const SIGNED_OUT: Failure = {
+  message: "The login has expired. Reload the page.",
+  reason: "signed_out",
+  temporary: false,
+};
+
+/** After these no request of this page can work any more. */
+export type EndOfPage = Extract<Failure["reason"], "other_server" | "signed_out">;
+
+export const endsPage = (reason: Failure["reason"]): reason is EndOfPage =>
+  reason === "other_server" || reason === "signed_out";

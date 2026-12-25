@@ -37,6 +37,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | DHT crawler | [A program hears every signal, closes what it opened in order, ends within its limit whatever its work or a client does, and says that all went well only if that is true. A stop leaves each request the time that it may take](#program-end) | L1, L2, L3 | L5 | P1 |
 | DHT crawler | [A stop takes no longer than its limit, the work has its share of it, and a pod is asked for a grace period that is enough](#stop-times) | L5 | L5 | P1 |
 | DHT crawler | [A batch of torrents is saved together with jobs that will read it, or not at all](#crawler-save) | L1, L2, L3 | L5 | P0 |
+| DHT crawler | [Metadata from a peer is put together completely and in order, or not at all, and it is compared with the hash that this peer was asked for](#metadata-exchange) | L2, L3, L4 | L5 | P1 |
 | DHT crawler | [A torrent with two info hashes is saved once, is not asked for again, and does not come back under one hash after it was blocked under the other](#torrent-two-names) | L1, L2 | L3 | P1 |
 | DHT crawler | [Metadata is taken only if it has the hash that was asked for](#crawler-metadata) | L4, L5 | L5 | P1 |
 | DHT crawler | [The ID of a node is never taken for the hash of a torrent, nor the other way round](#identities) | none | L4 | P2 |
@@ -48,7 +49,8 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Queue | [A batch plans each torrent that it selects exactly once, and ends](#batch-plan) | L1, L3 | L5 | P1 |
 | Queue | [After a batch is requested, a job reads every torrent that it selects, also if equal jobs wait or run](#batch-jobs) | L1, L2, L3 | L3 | P1 |
 | Queue | [Each queue worker does its work with the rights that are listed for it, and no others](#worker-rights) | none | L3 | P1 |
-| Queue | [A finished job is deleted once its time is up, no other job ever is, and somebody does it in every step of the switch from Go to Rust and back](#queue-cleanup) | L1, L2, L3 | L3 | P1 |
+| Queue | [The cleanup deletes a finished job once its time is up and never another one, and somebody does it in every step of the switch from Go to Rust and back](#queue-cleanup) | L1, L2, L3 | L3 | P1 |
+| Queue | [A sweep of the cleanup is said to have got through only if it did, the next batch follows without a pause only after one that deleted something, and an error is reported as what it was](#cleanup-sweep) | L5 | L5 | P1 |
 | Queue | [The wait before a retry stays within its limits for every number of retries](#backoff) | L5 | L5 | P2 |
 | Queue | [A claimed job runs unless it is late or can't be counted. What its handler says decides how it ends, and each new try leaves one less](#job-settlement) | L5 | L5 | P0 |
 | Classification and deletion | [A commit whose reply is lost counts as unknown, never as done or as rolled back](#commit-outcome) | L1, L2 | L4 | P0 |
@@ -58,7 +60,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Classification and deletion | [The hash of a deleted torrent is in the filter once the deletion is reported, whoever else writes it and whatever is killed](#blocked-stays-blocked) | L1, L2, L3 | L4 | P1 |
 | Classification and deletion | [A write to a cell of the filter changes no other cell, a cell never goes below zero, and right after an entry is added it is found](#filter-cells) | L5 | L5 | P0 |
 | Classification and deletion | [The parsers and the classifier answer as Go's do](#parsers) | none | L3 | P2 |
-| Search and storage | [A search index has every change up to its watermark, also after a power cut or once old deletions are pruned, and catches up with a backlog of any size](#index-follows) | L1 | L5 | P2 |
+| Search and storage | [A search index has every change up to its watermark, also after a power cut or once old deletions are pruned, and catches up with a backlog of any size](#index-follows) | L1, L2, L3 | L5 | P2 |
 | Search and storage | [A follower whose rounds fail always pauses, and never longer than five minutes, whatever its interval and however often it fails](#follower-wait) | L5 | L5 | P2 |
 | Search and storage | [What the manifest names is complete and on disk, whenever the power fails](#parquet-publish) | L1, L2, L3, L4 | L4 | P1 |
 | Search and storage | [Folding layers of the file search never changes an answer, and a deleted torrent never comes back](#parquet-layers) | none | L3 | P1 |
@@ -94,35 +96,34 @@ Addresses, nodes and IDs are read from and written to exactly the bytes that BEP
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-dht/src/compact.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`, `bitmagnet-dht-observe`
 - **Ways around it:** none known
-- **Now:** L5. Proven for every single value, and a string of any other length is an error. In every list that fits in a datagram, each entry is read from its place. Lists as a whole, read or written, are proven for up to 8 entries.
+- **Now:** L5. Proven for every single value, and a string of any other length is an error. In every list that fits in a datagram, each entry is read from its place. Lists of up to 8 entries and of 20 IDs are proven as a whole, read or written, and lists of 40 nodes with IPv4 as they are read. For every other length that fits in a datagram, each step of the loops is.
 - **Evidence:** `harness bitmagnet_dht::compact::proofs::*`
-- **Proven:** Each address and port of IPv4 is written as specified, and read back (`harness bitmagnet_dht::compact::proofs::an_ipv4_address_is_written_as_specified_and_read_back`); Each address and port of IPv6 is written as specified, and read back (`harness bitmagnet_dht::compact::proofs::an_ipv6_address_is_written_as_specified_and_read_back`); A string of any other length is no address, but an error (`harness bitmagnet_dht::compact::proofs::only_strings_of_6_or_18_bytes_are_addresses`); Each node with an address of IPv4 is written as specified, and read back (`harness bitmagnet_dht::compact::proofs::a_node_with_ipv4_is_written_as_specified_and_read_back`); Each node with an address of IPv6 is written as specified, and read back (`harness bitmagnet_dht::compact::proofs::a_node_with_ipv6_is_written_as_specified_and_read_back`); A string of any other length is no node, but an error (`harness bitmagnet_dht::compact::proofs::only_strings_of_26_or_38_bytes_are_nodes`); A string of any other length is no ID, but an error (`harness bitmagnet_dht::compact::proofs::only_strings_of_20_bytes_are_ids`); In each list that fits in a datagram, entry n with IPv4 is the bytes n widths from the start (`harness bitmagnet_dht::compact::proofs::each_ipv4_node_of_a_list_is_read_from_its_place`); In each list that fits in a datagram, entry n with IPv6 is the bytes n widths from the start (`harness bitmagnet_dht::compact::proofs::each_ipv6_node_of_a_list_is_read_from_its_place`); In each list that fits in a datagram, ID n is the bytes n widths from the start (`harness bitmagnet_dht::compact::proofs::each_id_of_a_list_is_read_from_its_place`); A list of up to 8 nodes with IPv4 is read as specified (`harness bitmagnet_dht::compact::proofs::up_to_8_ipv4_nodes_are_read_as_specified`); A list of up to 8 nodes with IPv6 is read as specified (`harness bitmagnet_dht::compact::proofs::up_to_8_ipv6_nodes_are_read_as_specified`); A list of up to 8 IDs is read as specified (`harness bitmagnet_dht::compact::proofs::up_to_8_ids_are_read_as_specified`); A list of up to 8 nodes with IPv4 is written as specified (`harness bitmagnet_dht::compact::proofs::up_to_8_ipv4_nodes_are_written_as_specified`); A list of up to 8 nodes with IPv6 is written as specified (`harness bitmagnet_dht::compact::proofs::up_to_8_ipv6_nodes_are_written_as_specified`); A list of up to 8 IDs is written as specified (`harness bitmagnet_dht::compact::proofs::up_to_8_ids_are_written_as_specified`)
-- **Refused:** 15 bugs planted in the code by [`kani_controls.py`](spec/kani_controls.py), in CI
-- **Bounds:** Level 5 is not for every list as a whole. That the loops which read and write 8 entries treat more in the same way is not proven. The text of an ID is proven as an array of digits, and not as a `String`. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself).
-- **Missing:** For level 5 of all lists: reading and writing one of any length. A responder writes up to 40 nodes and 20 IDs. One attempt with a loop contract failed: Kani 0.69's contracts don't know `ChunksExact`, their slice iterator hands out values where Rust hands out references, and over a range of numbers there was no verdict after ten minutes.
-- **Architecture:** Done: both kinds of lists are read through one function.
+- **Proven:** Each address and port of IPv4 is written as specified, and read back (`harness bitmagnet_dht::compact::proofs::an_ipv4_address_is_written_as_specified_and_read_back`); Each address and port of IPv6 is written as specified, and read back (`harness bitmagnet_dht::compact::proofs::an_ipv6_address_is_written_as_specified_and_read_back`); A string of any other length is no address, but an error (`harness bitmagnet_dht::compact::proofs::only_strings_of_6_or_18_bytes_are_addresses`); Each node with an address of IPv4 is written as specified, and read back (`harness bitmagnet_dht::compact::proofs::a_node_with_ipv4_is_written_as_specified_and_read_back`); Each node with an address of IPv6 is written as specified, and read back (`harness bitmagnet_dht::compact::proofs::a_node_with_ipv6_is_written_as_specified_and_read_back`); A string of any other length is no node, but an error (`harness bitmagnet_dht::compact::proofs::only_strings_of_26_or_38_bytes_are_nodes`); A string of any other length is no ID, but an error (`harness bitmagnet_dht::compact::proofs::only_strings_of_20_bytes_are_ids`); In each list that fits in a datagram, entry n with IPv4 is the bytes n widths from the start (`harness bitmagnet_dht::compact::proofs::each_ipv4_node_of_a_list_is_read_from_its_place`); In each list that fits in a datagram, entry n with IPv6 is the bytes n widths from the start (`harness bitmagnet_dht::compact::proofs::each_ipv6_node_of_a_list_is_read_from_its_place`); In each list that fits in a datagram, ID n is the bytes n widths from the start (`harness bitmagnet_dht::compact::proofs::each_id_of_a_list_is_read_from_its_place`); A list of up to 8 nodes with IPv4 is read as specified (`harness bitmagnet_dht::compact::proofs::up_to_8_ipv4_nodes_are_read_as_specified`); A list of up to 8 nodes with IPv6 is read as specified (`harness bitmagnet_dht::compact::proofs::up_to_8_ipv6_nodes_are_read_as_specified`); A list of up to 8 IDs is read as specified (`harness bitmagnet_dht::compact::proofs::up_to_8_ids_are_read_as_specified`); A list of up to 8 nodes with IPv4 is written as specified (`harness bitmagnet_dht::compact::proofs::up_to_8_ipv4_nodes_are_written_as_specified`); A list of up to 8 nodes with IPv6 is written as specified (`harness bitmagnet_dht::compact::proofs::up_to_8_ipv6_nodes_are_written_as_specified`); A list of up to 8 IDs is written as specified (`harness bitmagnet_dht::compact::proofs::up_to_8_ids_are_written_as_specified`); A list of 40 nodes with IPv4 is read as 40 nodes in their order, each as if it stood alone (`harness bitmagnet_dht::compact::proofs::forty_ipv4_nodes_are_read_one_by_one`); A list of 20 IDs is read as specified (`harness bitmagnet_dht::compact::proofs::twenty_ids_are_read_as_specified`); A list of 20 IDs is written as specified (`harness bitmagnet_dht::compact::proofs::twenty_ids_are_written_as_specified`); In each list that fits in a datagram, a step reads the next node with IPv4, puts it behind the others and leaves those as they are (`harness bitmagnet_dht::compact::proofs::the_next_ipv4_node_is_read_behind_the_others`); In each list that fits in a datagram, a step reads the next node with IPv6, puts it behind the others and leaves those as they are (`harness bitmagnet_dht::compact::proofs::the_next_ipv6_node_is_read_behind_the_others`); In each list that fits in a datagram, a step reads the next ID, puts it behind the others and leaves those as they are (`harness bitmagnet_dht::compact::proofs::the_next_id_is_read_behind_the_others`); In each list that fits in a datagram, a step writes the 26 bytes of a node with IPv4 behind the others as specified, and changes nothing before them (`harness bitmagnet_dht::compact::proofs::an_ipv4_node_is_written_behind_the_others`); In each list that fits in a datagram, the address of a node with IPv6 is written behind the others as specified, and nothing before it changes (`harness bitmagnet_dht::compact::proofs::an_ipv6_address_is_written_behind_the_others`); In each list that fits in a datagram, a step writes the 20 bytes of an ID behind the others as specified, and changes nothing before them (`harness bitmagnet_dht::compact::proofs::an_id_is_written_behind_the_others`); One entry with a byte too few or too many, or a single byte, is an error (`harness bitmagnet_dht::compact::proofs::a_list_with_a_part_of_an_entry_is_an_error`)
+- **Refused:** 27 bugs planted in the code by [`kani_controls.py`](spec/kani_controls.py), in CI
+- **Bounds:** Any other list is proven one step at a time, among them the 40 nodes that this node writes. By hand is that right steps make a right list, and for longer lists that a node of IPv6 is its ID and then its address. The text of an ID is proven as an array of digits, and not as a `String`. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself).
+- **Missing:** Nothing for level 5.
+- **Architecture:** Done: both kinds of lists are read through one function, and each loop takes one step that is a function of its own.
 - **Way to L5:** Kani, for every value.
-- **Done when:** The harnesses run in CI, and a wrong width, a wrong order and a lost entry are each refused.
-- **Depends on:** [#217](https://github.com/dashed/bitmagnet/issues/217)
+- **Done when:** The harnesses run in CI, and a wrong width, a wrong order, a lost entry and a byte too many are each refused, also behind the eighth entry.
 
 ### dht-loop
 
 No packet ends the loop that takes every datagram, and a reply that cannot be sent costs no other peer its answer. A socket that is gone ends the loop.
 
-- **Owner:** `bitmagnet-rs/crates/bitmagnet-dht/src/dht_concurrent_supervisor.rs`, `bitmagnet-rs/crates/bitmagnet-dht/src/failed_receive.rs`
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-dht/src/dht_concurrent_supervisor.rs`, `bitmagnet-rs/crates/bitmagnet-dht/src/dht_concurrent_supervisor/step.rs`, `bitmagnet-rs/crates/bitmagnet-dht/src/failed_receive.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`, `bitmagnet-dht-observe`
 - **Choke points:** `send_dht_reply\(` only in `bitmagnet-dht/src/dht_concurrent_supervisor.rs`; `DhtConcurrentSupervisor::new\(` only in `bitmagnet-dht/src/dht_runtime.rs`
 - **Ways around it:** A panic in the loop or in the responder ends it, on purpose.
-- **Now:** L1, L2, L3. A failed reply has no way to the end of the loop: the one function that sends replies returns nothing. How long the loop waits after a failed receive, and that it ends after the fifth in a row, is proven for every number of failures.
+- **Now:** L1, L2, L3. A failed reply has no way to the end of the loop: the one function that sends replies returns nothing. What ends the loop, how long it waits after a failed receive, and who gets one of its places is proven, for everything that can happen.
 - **Specification:** `docs/dev/rust-rewrite/spec/dht_loop.spock`
-- **Evidence:** `model dht_loop::*`, `driver dht_loop::*`, `harness bitmagnet_dht::failed_receive::proofs::*`
+- **Evidence:** `model dht_loop::*`, `driver dht_loop::*`, `harness bitmagnet_dht::dht_concurrent_supervisor::step::proofs::*`, `harness bitmagnet_dht::failed_receive::proofs::*`
 - **Refused:** L2: 13 in the same campaigns; L3: 2 in the same campaigns
 - **Bounds:** 12 queries, 12 failed receives, 2 replies and 2 refusals at a time, with a scripted socket and a paused clock. Real sockets have a few fixed cases.
-- **Missing:** A proof that the responder and the decoder never panic.
-- **Architecture:** None for the waits: `failed_receive.rs` has no clock and no error in it.
-- **Way to L5:** Kani. The waits are done. The panics belong to `dht-decoder` and to the responder.
-- **Done when:** The harness runs in CI, and a wait of nothing and a loop that never gives up are refused.
-- **Depends on:** [#222](https://github.com/dashed/bitmagnet/issues/222), dht-decoder
+- **Missing:** Proofs that the responder and the decoder never panic.
+- **Architecture:** Done: `step.rs` decides what the loop does next, without a socket, a task or a clock.
+- **Way to L5:** Kani. The steps and the waits are done. The panics belong to `dht-decoder` and to the responder.
+- **Done when:** The harnesses run in CI. A loop that ends at a datagram, one that never gives up, a wait of nothing and a place that is never free again are each refused.
+- **Depends on:** [#221](https://github.com/dashed/bitmagnet/issues/221), dht-decoder
 
 ### dht-routing-tree
 
@@ -338,6 +339,26 @@ A batch of torrents is saved together with jobs that will read it, or not at all
 - **Done when:** Theorems for batches of every size and answers in every order: a torrent counts as saved only after an answer that says so, one whose commit was not heard is never reported as not saved, none is forgotten when a batch is halved, and it comes to an end. The writer decides nothing by itself. `INSERT INTO queue_jobs` is left in one file of the workspace.
 - **Depends on:** [#230](https://github.com/dashed/bitmagnet/issues/230), [#231](https://github.com/dashed/bitmagnet/issues/231), queue-covers-change, [#39](https://github.com/dashed/bitmagnet/issues/39)
 
+### metadata-exchange
+
+Metadata from a peer is put together completely and in order, or not at all, and it is compared with the hash that this peer was asked for.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-metadata-exchange/src/lib.rs`
+- **Programs:** `bitmagnet-dht-crawler-app`
+- **Choke points:** `\bAsked::new\(` only in `bitmagnet-dht-crawler/src/peer_wire_meta_info_requester.rs`; `\bAssembly \{` only in `bitmagnet-metadata-exchange/src/lib.rs`
+- **Ways around it:** none known
+- **Now:** L2, L3, L4. All decisions between the first bytes to a peer and the comparison are in one crate without I/O. There are theorems about its translated code, for every size, every message and every order: no panic, no more bytes than the metadata has, each piece in its place, and a peer that sends each piece once is heard. They rest on Charon and Aeneas for the translation, which nothing proves. Recorded answers of Go run through the crate too.
+- **Specification:** `docs/dev/rust-rewrite/spec/metadata_exchange.spock`, `bitmagnet-proofs/MetadataExchange/Spec.lean`
+- **Evidence:** `model metadata_exchange::*`, `driver metadata_exchange::*`, `proof bitmagnet_metadata_exchange.*`
+- **Runs too, and counts for no level:** `generated metadata_exchange`
+- **Refused:** L2: 12 in the same campaigns; L3: 2 in the same campaigns
+- **Bounds:** The theorems have none for the crate. Sockets, time limits, bencode and the length of a message are outside of it, and only driven: metadata with one to three pieces and up to six messages in the model, up to four pieces in the histories.
+- **Missing:** Level 5 is not claimed yet. Lean and the tests of the crate have refused 24 bugs that were planted in it, but only once, and CI does not plant them yet. How many peers are asked for one hash is still decided in `request_meta_info.rs`.
+- **Architecture:** The crate is new.
+- **Way to L5:** Aeneas translates the real code into Lean. Spock drives the real requester with a peer that lies, and Ephyra cuts what the peer sends anywhere.
+- **Done when:** Official Lean accepts the proofs in CI, the translation is made again and compared there, and each planted bug in the Rust code breaks a proof.
+- **Depends on:** [#228](https://github.com/dashed/bitmagnet/issues/228)
+
 ### torrent-two-names
 
 A torrent with two info hashes is saved once, is not asked for again, and does not come back under one hash after it was blocked under the other.
@@ -548,23 +569,41 @@ Each queue worker does its work with the rights that are listed for it, and no o
 
 ### queue-cleanup
 
-A finished job is deleted once its time is up, no other job ever is, and somebody does it in every step of the switch from Go to Rust and back.
+The cleanup deletes a finished job once its time is up and never another one, and somebody does it in every step of the switch from Go to Rust and back.
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-queue/src/cleanup.rs`
 - **Programs:** `bitmagnet-processor`
-- **Choke points:** `DELETE FROM (public\.)?queue_jobs` only in `bitmagnet-graphql/src/schema/queue_mutations.rs`; `FROM public\.queue_delete_overdue_jobs` only in `bitmagnet-queue/src/cleanup.rs`
-- **Ways around it:** A user can delete jobs over GraphQL.
+- **Choke points:** `DELETE FROM (public\.)?queue_jobs` only in `bitmagnet-graphql/src/schema/queue_mutations.rs`; `TRUNCATE (TABLE )?(public\.)?queue_jobs` only in `bitmagnet-graphql/src/schema/queue_mutations.rs`; `FROM public\.queue_delete_overdue_jobs` only in `bitmagnet-queue/src/cleanup.rs`
+- **Ways around it:** A user can delete jobs over GraphQL. That is no cleanup: it takes the queues and statuses that the user names, also jobs that still wait, and without a choice it empties the table. So does a reprocessing with `purge`.
 - **Now:** L1, L2, L3. The batch worker does it if `--cleanup` is on, which it is not by default. The database chooses the jobs.
 - **Specification:** `docs/dev/rust-rewrite/spec/queue_cleanup.spock`, `docs/dev/rust-rewrite/spec/cleanup_owner.spock`
 - **Evidence:** `model queue_cleanup::*`, `model cleanup_owner::*`, `driver queue_cleanup::*`
 - **Runs too, and counts for no level:** `generated cleanup_parity`
 - **Refused:** L2: 11 in the same campaigns; L3: 4 in the same campaigns
 - **Bounds:** Two jobs, and in the model four switches, a kill and an error. The drivers take 120 runs of 40 steps, the comparison 600 generated tables.
-- **Missing:** Somebody has to do the switch in the order that the contract says. Nothing in the programs keeps both cleaners from being off.
+- **Missing:** Which jobs go is SQL, so no proof covers it. The generated tables and the drivers do. Somebody has to do the switch in the order that the contract says. Nothing in the programs keeps both cleaners from being off.
 - **Architecture:** None.
 - **Way to L3:** Spock drives both real cleaners through the switch. Ephyra compares them.
 - **Done when:** Go's queue server is off, and the metric shows a sweep every ten minutes.
 - **Depends on:** [#33](https://github.com/dashed/bitmagnet/issues/33)
+
+### cleanup-sweep
+
+A sweep of the cleanup is said to have got through only if it did, the next batch follows without a pause only after one that deleted something, and an error is reported as what it was.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-queue/src/cleanup/sweep.rs`, `bitmagnet-rs/crates/bitmagnet-queue/src/cleanup.rs`
+- **Programs:** `bitmagnet-processor`
+- **Ways around it:** none known
+- **Now:** L5. Proven for every state of a sweep, every answer of the database and every kind of failure. Which jobs go is `queue-cleanup`.
+- **Evidence:** `harness bitmagnet_queue::cleanup::sweep::proofs::*`, `harness bitmagnet_queue::cleanup::proofs::*`
+- **Proven:** A sweep is said to have got through if and only if its last batch was committed and was not a full one (`harness bitmagnet_queue::cleanup::sweep::proofs::a_sweep_got_through_if_and_only_if_its_last_batch_is_committed_and_not_full`); The next batch follows without a pause only after one that was full and deleted something, and otherwise after ten minutes (`harness bitmagnet_queue::cleanup::sweep::proofs::the_next_batch_follows_at_once_only_if_this_one_was_full_and_deleted_something`); An answer of fewer than no jobs, or of a full batch without a job, is an error, and any other is taken as it is (`harness bitmagnet_queue::cleanup::sweep::proofs::an_answer_is_taken_as_it_is_unless_it_contradicts_itself`); Each kind of error is called unknown if and only if the batch can have been committed, and timed out only if its time was up (`harness bitmagnet_queue::cleanup::proofs::a_failure_is_unknown_if_and_only_if_the_batch_can_have_been_committed`); Each failure ends the sweep, and is reported as the kind that it was (`harness bitmagnet_queue::cleanup::sweep::proofs::a_failure_is_reported_as_what_it_was`); How overdue a job was is said for all batches of this sweep, and for no earlier one (`harness bitmagnet_queue::cleanup::sweep::proofs::the_most_overdue_job_is_that_of_all_batches_of_this_sweep_and_of_no_other`); A batch has at least a second, and at most half of the time that a stop leaves if that is two seconds or more (`harness bitmagnet_queue::cleanup::sweep::proofs::a_batch_is_over_before_the_grace_is_if_that_is_two_seconds_or_more`)
+- **Refused:** 10 bugs planted in the code by [`kani_controls.py`](spec/kani_controls.py), in CI
+- **Bounds:** One batch at a time, from any state. The clock, the loop that waits, the transaction and the metrics are outside. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself).
+- **Missing:** Nothing for level 5.
+- **Architecture:** Done: the decision is a module of its own, without a clock and a database. An answer of the database that contradicts itself is an error. Before, a full batch without a job would have been repeated without a pause. The function never answers that, but nothing in Rust said so.
+- **Way to L5:** Kani, for every value.
+- **Done when:** The harness runs in CI, and each planted bug is refused.
+- **Depends on:** [#254](https://github.com/dashed/bitmagnet/issues/254)
 
 ### backoff
 
@@ -749,16 +788,16 @@ A search index has every change up to its watermark, also after a power cut or o
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-search/src/writer.rs`
 - **Programs:** `bitmagnet-search`
 - **Ways around it:** none known
-- **Now:** L1. It does **not** hold today. `merge-base` prunes old deletions and does not look at how far an index is, so one that has not read them keeps those torrents and moves its watermark on (`known_limit_pruned_before_it_is_read`). As long as nothing is pruned too early, the evidence below establishes levels 2 and 3. No other model prunes, and no driver or generated history does.
+- **Now:** L1, L2, L3. PostgreSQL remembers how far old deletions were pruned, whoever does it. An index that has missed one stops, and its log asks for a new index.
 - **Specification:** `docs/dev/rust-rewrite/spec/index_follow.spock`, `docs/dev/rust-rewrite/spec/index_follow/IndexFollow.tla`
 - **Evidence:** `model index_follow::*`, `chart index_follow/*`, `driver index_follow::*`
 - **Runs too, and counts for no level:** `generated index_follow_*`, `test follow_pg::*`
-- **Refused:** L2: 14 in the same campaigns; L3: 6 in the same campaigns
-- **Bounds:** `merge-base` keeps the deletions of the last day before the cut of its base, unless `--prune-margin-secs` says otherwise. So only an index that is further behind loses any, such as one that was stopped for long or comes from an old copy. No commit is later than the lag of 30 seconds (`known_limit_a_commit_later_than_the_lag`).
-- **Missing:** A follower that notices that such deletions are gone, and refuses to go on. A design without the assumption about late commits, and a proof of the windows for every page size.
+- **Refused:** L2: 20 in the same campaigns; L3: 9 in the same campaigns
+- **Bounds:** Before migration 44, the follower can't tell whether it has missed a deletion. It goes on, and its log says so (`before_prunes_are_noticed`). No commit is later than the lag of 30 seconds (`known_limit_a_commit_later_than_the_lag`).
+- **Missing:** A design without the assumption about late commits, and a proof of the windows for every page size.
 - **Architecture:** The next window and page are chosen by a function without a database.
 - **Way to L5:** Aeneas on that function: windows leave no gap, and pages with equal times skip nothing.
-- **Done when:** `known_limit_pruned_before_it_is_read` is gone from campaigns.txt, theorems about the real function, and the limit of late commits gone or decided.
+- **Done when:** Theorems about the real function, and the limit of late commits gone or decided.
 - **Depends on:** [#213](https://github.com/dashed/bitmagnet/issues/213), [#56](https://github.com/dashed/bitmagnet/issues/56), [#101](https://github.com/dashed/bitmagnet/issues/101)
 
 ### follower-wait
@@ -892,12 +931,12 @@ A page never shows an old answer as if it were the one to its question, and neve
 - **Owner:** `webui-react/src/api/client.ts`, `webui-react/src/api/questions.ts`, `webui-react/src/api/hooks.ts`
 - **Programs:** `webui-react`
 - **Ways around it:** A page that asks by itself. ESLint refuses `fetch`, React Query and the generated types outside `src/api`, and `src/api/bypass.test.ts` tries each of these. Someone could still switch the rule off for a line.
-- **Now:** L1, L2, L3. One client asks for all pages, over GraphQL or JSON. It gives up what nobody waits for, has the time limit, and asks again after a change.
+- **Now:** L1, L2, L3. One client asks for all pages, over GraphQL or JSON. It gives up what nobody waits for, has the time limit, and asks again after a change, however that has ended. If the answer to a change is lost, it says that nobody knows.
 - **Specification:** `docs/dev/rust-rewrite/spec/webui_question.spock`
 - **Evidence:** `model webui_question::*`, `driver webui_question::*`
-- **Refused:** L2: 4 in the same campaigns; L3: 4 in the same campaigns
-- **Bounds:** One page, 3 questions and 5 requests in the model. 100 histories of 40 steps for the real client, with its GraphQL side. What an answer says is not in here.
-- **Missing:** Two pages with the same question at once. A change that ends in an error, although the server has made it.
+- **Refused:** L2: 6 in the same campaigns; L3: 6 in the same campaigns
+- **Bounds:** One page, 3 questions, 4 requests and one change at a time in the model. 100 histories of 40 steps for the real client, with its GraphQL side. What an answer says is not in here.
+- **Missing:** Two pages with the same question at once. A change that the server makes only after the app has given up on it and asked again: the page says that this can be, but doesn't show it.
 - **Architecture:** None.
 - **Way to L3:** None beyond this.
 - **Done when:** It holds now, for one page.
