@@ -62,19 +62,16 @@ func TestGenerateDHTTokioIPv4UDPParity(t *testing.T) {
 	reconcileTokioIPv4UDPFixtures(t, fixtures)
 }
 
-func TestDHTProductionIPv4SocketRejectsIPv6Families(t *testing.T) {
+func TestDHTProductionIPv4SocketRejectsIPv6(t *testing.T) {
 	sender := newSocket().(*socket)
 	t.Cleanup(func() { _ = sender.Close() })
 	if err := sender.Open(netip.MustParseAddrPort("127.0.0.1:0")); err != nil {
 		t.Fatal(err)
 	}
-	for _, destination := range []netip.AddrPort{
-		netip.MustParseAddrPort("[::1]:6881"),
-		netip.MustParseAddrPort("[::ffff:127.0.0.1]:6881"),
-	} {
-		if err := sender.Send(destination, []byte("family")); err == nil {
-			t.Fatalf("AF_INET production socket unexpectedly accepted %s", destination)
-		}
+	// An address that stands for one of IPv4 is accepted, see TestSocketSendsToAnAddressOfNumbers.
+	destination := netip.MustParseAddrPort("[::1]:6881")
+	if err := sender.Send(destination, []byte("family")); err == nil {
+		t.Fatalf("AF_INET production socket unexpectedly accepted %s", destination)
 	}
 }
 

@@ -24,7 +24,17 @@ unsafe impl Send for Digests {}
 
 static DIGESTS: Mutex<Option<Digests>> = Mutex::new(None);
 
-fn any_digests(raw: &[u8]) -> ([u8; 20], [u8; 32]) {
+/// From now on the digests of `raw` are these.
+pub(crate) fn digests_are(raw: &[u8], v1: [u8; 20], v2: [u8; 32]) {
+    *DIGESTS.lock().unwrap() = Some(Digests {
+        start: raw.as_ptr(),
+        length: raw.len(),
+        v1,
+        v2,
+    });
+}
+
+pub(crate) fn any_digests(raw: &[u8]) -> ([u8; 20], [u8; 32]) {
     let digests = DIGESTS.lock().unwrap();
     let digests = digests.as_ref().unwrap();
     assert!(digests.start == raw.as_ptr(), "a digest of the metadata");
@@ -32,16 +42,17 @@ fn any_digests(raw: &[u8]) -> ([u8; 20], [u8; 32]) {
     (digests.v1, digests.v2)
 }
 
-fn any_sha1(raw: &[u8]) -> [u8; 20] {
+pub(crate) fn any_sha1(raw: &[u8]) -> [u8; 20] {
     any_digests(raw).0
 }
 
-fn any_sha256(raw: &[u8]) -> [u8; 32] {
+pub(crate) fn any_sha256(raw: &[u8]) -> [u8; 32] {
     any_digests(raw).1
 }
 
-fn starts_with(hash: &[u8; 32], short: &[u8; 20]) -> bool {
-    (0..20).all(|place| hash[place] == short[place])
+/// What the BEPs say: one of the two digests is the hash, the longer one with its first 20 bytes.
+pub(crate) fn has_the_hash(requested: &[u8; 20], v1: &[u8; 20], v2: &[u8; 32]) -> bool {
+    v1 == requested || (0..20).all(|place| v2[place] == requested[place])
 }
 
 /// The bytes are taken if and only if they have the hash that was asked for, and unchanged. With them come
@@ -53,18 +64,12 @@ fn starts_with(hash: &[u8; 32], short: &[u8; 20]) -> bool {
 fn metadata_is_taken_exactly_if_it_has_the_hash_that_was_asked_for() {
     let raw: &[u8] = kani::arbitrary::any_slice_ref_unbounded();
     let (requested, v1, v2) = (kani::any(), kani::any(), kani::any());
-    *DIGESTS.lock().unwrap() = Some(Digests {
-        start: raw.as_ptr(),
-        length: raw.len(),
-        v1,
-        v2,
-    });
+    digests_are(raw, v1, v2);
 
     let verified = VerifiedInfo::new(requested, raw);
 
-    let has_the_hash = v1 == requested || starts_with(&v2, &requested);
     assert!(
-        verified.is_some() == has_the_hash,
+        verified.is_some() == has_the_hash(&requested, &v1, &v2),
         "taken exactly if it has the hash"
     );
     if let Some(verified) = &verified {

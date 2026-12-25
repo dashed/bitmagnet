@@ -118,17 +118,19 @@ theorem subset_iff {p x : BitVec w} :
     have := h j hj
     cases hp : p.getMsbD j <;> simp_all
 
+variable {α : Type}
+
 /-- `r` is what the order `R` puts first in `l`, at most `n` of them. -/
-def Top (R : BitVec w → BitVec w → Prop) (l : List (BitVec w)) (n : Nat) (r : List (BitVec w)) :
+def Top (R : α → α → Prop) (l : List α) (n : Nat) (r : List α) :
     Prop :=
   ∃ rest, (r ++ rest).Perm l ∧ r.Pairwise R ∧ (∀ x ∈ r, ∀ y ∈ rest, R x y) ∧
     r.length = min n l.length
 
-theorem Top.length {R : BitVec w → BitVec w → Prop} {l r : List (BitVec w)} {n : Nat}
+theorem Top.length {R : α → α → Prop} {l r : List α} {n : Nat}
     (h : Top R l n r) : r.length = min n l.length := by obtain ⟨_, _, _, _, e⟩ := h; exact e
 
-theorem Top.append {R : BitVec w → BitVec w → Prop} {a b : List (BitVec w)} {n : Nat}
-    {r s : List (BitVec w)} (ha : Top R a n r) (hb : Top R b (n - r.length) s)
+theorem Top.append {R : α → α → Prop} {a b : List α} {n : Nat}
+    {r s : List α} (ha : Top R a n r) (hb : Top R b (n - r.length) s)
     (h : ∀ x ∈ a, ∀ y ∈ b, R x y) : Top R (a ++ b) n (r ++ s) := by
   obtain ⟨ra, pa, oa, ca, la⟩ := ha
   obtain ⟨rb, pb, ob, cb, lb⟩ := hb
@@ -156,28 +158,28 @@ theorem Top.append {R : BitVec w → BitVec w → Prop} {a b : List (BitVec w)} 
     · rw [hs x hx] at hy; simp at hy
     · exact cb x hx y hy
 
-theorem Top.mono {R Q : BitVec w → BitVec w → Prop} {l r : List (BitVec w)} {n : Nat}
+theorem Top.mono {R Q : α → α → Prop} {l r : List α} {n : Nat}
     (h : Top R l n r) (hq : ∀ x ∈ l, ∀ y ∈ l, R x y → Q x y) : Top Q l n r := by
   obtain ⟨rest, p, o, c, e⟩ := h
   have mem : ∀ x, x ∈ r ∨ x ∈ rest → x ∈ l := fun x hx => p.mem_iff.1 (List.mem_append.2 hx)
   exact ⟨rest, p, o.imp_of_mem fun hx hy hr => hq _ (mem _ (.inl hx)) _ (mem _ (.inl hy)) hr,
     fun x hx y hy => hq x (mem x (.inl hx)) y (mem y (.inr hy)) (c x hx y hy), e⟩
 
-theorem Top.swap {R : BitVec w → BitVec w → Prop} {a b r : List (BitVec w)} {n : Nat}
+theorem Top.swap {R : α → α → Prop} {a b r : List α} {n : Nat}
     (h : Top R (a ++ b) n r) : Top R (b ++ a) n r := by
   obtain ⟨rest, p, o, c, e⟩ := h
   exact ⟨rest, p.trans List.perm_append_comm, o, c, by simpa [Nat.add_comm] using e⟩
 
-theorem Top.nil {R : BitVec w → BitVec w → Prop} (n : Nat) : Top R [] n [] := ⟨[], by simp⟩
+theorem Top.nil {R : α → α → Prop} (n : Nat) : Top R [] n [] := ⟨[], by simp⟩
 
-theorem Top.zero {R : BitVec w → BitVec w → Prop} (l : List (BitVec w)) : Top R l 0 [] :=
+theorem Top.zero {R : α → α → Prop} (l : List α) : Top R l 0 [] :=
   ⟨l, by simp⟩
 
-theorem Top.single {R : BitVec w → BitVec w → Prop} (x : BitVec w) {n : Nat} (h : 0 < n) :
+theorem Top.single {R : α → α → Prop} (x : α) {n : Nat} (h : 0 < n) :
     Top R [x] n [x] := ⟨[], by simp; omega⟩
 
 /-- If the first part is long enough, the second has nothing to add. -/
-theorem Top.enough {R : BitVec w → BitVec w → Prop} {a b r : List (BitVec w)} {n : Nat}
+theorem Top.enough {R : α → α → Prop} {a b r : List α} {n : Nat}
     (ha : Top R a n r) (hn : n ≤ r.length) (h : ∀ x ∈ a, ∀ y ∈ b, R x y) : Top R (a ++ b) n r := by
   have := Top.append (s := []) ha (by rw [Nat.sub_eq_zero_of_le hn]; exact Top.zero b) h
   simpa using this

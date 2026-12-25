@@ -91,7 +91,8 @@ def is_in(name, path):
                for file in (CRATES / path.split("/")[2] / "src").glob("**/*.rs")):
         return True
     # Another module of the program is not this one, although its name begins in the same way.
-    return bool(re.search(rf"#\[cfg\([^\n]*\b(?:test|kani)\b[^\n]*\n(?:#\[[^\n]*\n)*mod {inner};",
+    return bool(re.search(rf"#\[cfg\([^\n]*\b(?:test|kani)\b[^\n]*\n(?:#\[[^\n]*\n)*(?:pub(?:\([^)\n]*\))? )?"
+                          rf"mod {inner};",
                           (ROOT / path).read_text()))
 
 
