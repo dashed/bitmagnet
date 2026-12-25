@@ -91,17 +91,14 @@ guarantees = ["backoff", "follower-wait", "dht-loop"]
 name = "The frame of a program"
 owner = "bitmagnet-rs/crates/bitmagnet-program/src/frame.rs"
 rules_out = "A signal that is missed, a metrics server that keeps a program from ending, a stop without a limit"
-state = "The DHT crawler, the DHT observer, the JSON API, Torznab and the batch worker run in it. All others wait for a signal by themselves, without a limit for their stop."
-next = "The programs of the queue. Then one program out of all, see [#41](https://github.com/dashed/bitmagnet/issues/41), whose parts are the work of one frame."
+state = "The DHT crawler, the DHT observer, the JSON API, Torznab, the batch worker and the three search services run in it. GraphQL, the export to Parquet and the `process_torrent` worker wait for a signal by themselves, without a limit for their stop."
+next = "The `process_torrent` worker. Then one program out of all, see [#41](https://github.com/dashed/bitmagnet/issues/41), whose parts are the work of one frame."
 instead_of = 'shutdown_signal\('
 left = [
   "bitmagnet-common/src/serve.rs",
-  "bitmagnet-filesearch/src/main.rs",
   "bitmagnet-graphql/src/main.rs",
   "bitmagnet-parquet/src/bin/bitmagnet-parquet.rs",
   "bitmagnet-processor/src/bin/bitmagnet-process-torrent-worker.rs",
-  "bitmagnet-search/src/bin/bitmagnet-pathsearch.rs",
-  "bitmagnet-search/src/main.rs",
 ]
 guarantees = ["program-end", "crawler-stop", "worker-loop"]
 
@@ -238,19 +235,24 @@ needs = ["[#219](https://github.com/dashed/bitmagnet/issues/219)", "[#38](https:
 [[guarantee]]
 id = "dht-table"
 part = "DHT messages"
-promise = "The node table, the hash table and the map by address agree with each other after every change"
+promise = "After every change, what the map by address names is there, and a hash has at most 50 peers, the ones that were named last"
 owner = ["bitmagnet-rs/crates/bitmagnet-dht/src/ktable_core.rs"]
+spec = ["docs/dev/rust-rewrite/spec/dht_table.spock"]
 programs = ["bitmagnet-dht-crawler-app"]
-state = "Fixed cases, and recorded answers of Go. Each tree keeps what belongs to its IDs, so there is no map beside it that could miss a node or a hash."
-missing = "A model of the two tables and the map by address together."
-change = "None yet. All three are private to one type already."
+levels = [1, 2, 3]
+evidence = ["model dht_table::*", "driver dht_table::*"]
+planted = ["planted/dht-table.toml"]
+bounds = "4 IDs for nodes, 4 for hashes, 3 addresses and 2 ports, but not all in one model. None of the IDs is all zeros. The limit is 1 or 2 peers. In the driver, other IDs fill one bucket of each real tree up to the last place."
+state = "Spock drives the real `KTableCore` through all of its changes. Recorded answers of Go beside that. Each tree keeps what belongs to its IDs, so there is no map beside it that could miss a node or a hash. The planted bugs have not run yet."
+missing = "A proof for every size. The lock around the core, and what others do meanwhile, are only tested."
+change = "None. All three are private to one type already."
 technique = "Spock drives the real `KTableCore`. The model takes the theorems about the tree as its rules. Then `spock prove` for every size."
-accept = "The driver runs in CI, a table that refuses everything is refused, and so are planted bugs in each of the three maps."
+accept = "The driver runs in CI, a table that refuses everything is refused, and so are planted bugs in both tables and the map by address."
 priority = "P1"
 target = 5
 needs = ["[#219](https://github.com/dashed/bitmagnet/issues/219)", "dht-routing-tree"]
 [guarantee.only_in]
-'KTableCore::new\(' = ["bitmagnet-dht/src/ktable.rs"]
+'KTableCore::(new|with_max_peers)\(' = ["bitmagnet-dht/src/ktable.rs"]
 
 [[guarantee]]
 id = "dht-transactions"
@@ -328,12 +330,12 @@ needs = ["[#225](https://github.com/dashed/bitmagnet/issues/225)", "[#235](https
 [[guarantee]]
 id = "stage-books"
 part = "DHT crawler"
-promise = "The books of a stage count each hash and each result once, and let no more batches work than its limit"
+promise = "The books of a stage count each hash and each result once, and what each of its places does"
 owner = ["bitmagnet-rs/crates/bitmagnet-stage-ledger/src/lib.rs"]
 spec = ["docs/dev/rust-rewrite/spec/stage_ledger.spock", "bitmagnet-proofs/StageLedger/Spec.lean"]
 programs = ["bitmagnet-dht-crawler-app"]
 levels = [1, 2, 3, 4]
-state = "CI checks theorems about the translated code. For every limit and every history of calls: no call panics or overflows, each answers like the specification, and each number is how many hashes or results have that fate. **They give no level 5 yet**, because nothing in CI shows that they refuse a bug."
+state = "CI checks theorems about the translated code. For every limit and every history of calls: no call panics or overflows, each answers like the specification, and each number is how many hashes, results or places have that fate. So no more batches work than the limit. **They give no level 5 yet**, because nothing in CI shows that they refuse a bug."
 evidence = ["model stage_ledger::*", "inductive stage_ledger::*", "driver stage_ledger::*", "proof bitmagnet_stage_ledger.*"]
 controls = "For the proofs, bugs planted in the Rust code by hand. CI plants none of them, so they give no level 5."
 by_construction = "Only the ledger makes an `Entry`, and its end uses it up. In the crawler, `Held` gets an entry together with the books that it is from, and both are private to `stage/books.rs`. Books that have begun keep their ledger."
@@ -404,11 +406,11 @@ part = "DHT crawler"
 promise = "A program hears every signal, closes what it opened in order, ends within its limit whatever its work or a client does, and says that all went well only if that is true. A stop leaves each request the time that it may take"
 owner = ["bitmagnet-rs/crates/bitmagnet-program/src/frame.rs"]
 spec = ["docs/dev/rust-rewrite/spec/program_frame.spock"]
-programs = ["bitmagnet-api", "bitmagnet-dht-crawler-app", "bitmagnet-dht-observe", "bitmagnet-processor", "bitmagnet-torznab"]
+programs = ["bitmagnet-api", "bitmagnet-dht-crawler-app", "bitmagnet-dht-observe", "bitmagnet-filesearch", "bitmagnet-processor", "bitmagnet-search", "bitmagnet-torznab"]
 levels = [1, 2, 3]
 evidence = ["model program_frame::*", "driver program_frame::*"]
-bounds = "3 signals, 2 closers and 2 stops that the work asks for, with a paused clock and real sockets for HTTP. The metrics server and the signals are played by the driver. Real signals have a few fixed cases, and so has the comparison of a request's limit with the stop."
-bypasses = "All other programs, also the `process_torrent` worker of `bitmagnet-processor`. Work that blocks every thread of tokio, and a start that blocks its own thread, stop the clock."
+bounds = "3 signals, 2 closers and 2 stops that the work asks for, with a paused clock and real sockets for HTTP. The metrics server and the signals are played by the driver. Real signals have a few fixed cases, and so have the gRPC server and the comparison of a request's limit with the stop."
+bypasses = "All other programs, also the `process_torrent` worker of `bitmagnet-processor`. Work that blocks every thread of tokio, and a start that blocks its own thread, stop the clock. For such a start there is `Start::blocking`. A task that blocks its thread also holds up the one that it woke last, as tokio gives that to no other thread. The frame itself is not such a task."
 state = "Work can't be made without the stop, and `main` can only return an end that the frame has made."
 missing = "For level 5, a proof about the code that decides what the frame does next. How it shares out the time is proven, see `stop-times`."
 change = "What the frame does after a signal, an end or a limit becomes a function without Tokio. The other programs move in one after the other."
@@ -1137,6 +1139,41 @@ accept = "A server that always sends an empty feed is refused, and so is the old
 priority = "P1"
 target = 3
 needs = ["[#37](https://github.com/dashed/bitmagnet/issues/37)", "[#90](https://github.com/dashed/bitmagnet/pull/90)"]
+
+# ---- Importer ----
+
+[[guarantee]]
+id = "import-lines"
+part = "Importer"
+promise = "The bytes of an import become the same lines wherever a piece of them ends, and no more than one line is held"
+owner = ["bitmagnet-rs/crates/bitmagnet-import-lines/src/lib.rs"]
+programs = ["bitmagnet-importer"]
+state = "Taking one byte at a time makes the pieces irrelevant. CI checks theorems about the crate's translation, for texts and lines of any length: each line comes out once, in order and with its newline, no more is held than the limit, and where a piece ends makes no difference. They rest on Charon and Aeneas, which nothing proves. A test compares the lines of every text of up to seven bytes with the standard library's."
+bounds = "The theorems have none. The loop that reads the pieces is around the crate, and only tested."
+missing = "A run of the planted bugs. For level 5, that CI has the proofs refuse them too."
+change = "None: it is a crate of its own without dependencies."
+technique = "Aeneas on that crate."
+accept = "Official Lean accepts the proofs in CI, and planted bugs in the crate each break one."
+priority = "P1"
+target = 5
+needs = ["[#40](https://github.com/dashed/bitmagnet/issues/40)"]
+
+[[guarantee]]
+id = "import-record"
+part = "Importer"
+promise = "A line of an import becomes the torrent that Go makes of it, or is refused with a reason that names the field"
+owner = ["bitmagnet-rs/crates/bitmagnet-importer/src/record.rs", "bitmagnet-rs/crates/bitmagnet-importer/src/json.rs"]
+programs = ["bitmagnet-importer"]
+state = "20,000 generated lines are compared with Go in CI. The test has the list of what Rust refuses and Go takes, such as a hint that the worker can't read. What Rust takes and Go doesn't is a whole number where a text belongs."
+missing = "Planted bugs that the comparison has to find."
+change = "None: `Record::read` is the only way to an item."
+technique = "Ephyra, against the running Go code."
+accept = "A reader that refuses everything is refused, and so is one that takes every hint."
+priority = "P1"
+target = 3
+needs = ["[#40](https://github.com/dashed/bitmagnet/issues/40)"]
+[guarantee.only_in]
+'\bitem: Item \{' = ["bitmagnet-importer/src/record.rs"]
 
 # ---- Web app ----
 
