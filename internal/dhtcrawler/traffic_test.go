@@ -3,12 +3,8 @@ package dhtcrawler
 import (
 	"context"
 	"crypto/sha1"
-	"encoding/binary"
-	"errors"
 	"fmt"
-	"io"
 	"math/rand"
-	"net"
 	"net/netip"
 	"strings"
 	"testing"
@@ -49,78 +45,37 @@ func infoWithFiles(seed int64, files int) string {
 	return b.String()
 }
 
-// servePeer answers requests for the metadata as a peer does, on an address of this machine.
-func servePeer(t *testing.T, addr string, info string) netip.AddrPort {
-	t.Helper()
-
-	listener, err := net.Listen("tcp4", addr)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = listener.Close() })
-
-	message := func(id byte, body string) []byte {
-		return append(binary.BigEndian.AppendUint32(nil, uint32(len(body)+2)), string([]byte{20, id})+body...)
-	}
-
-	answer := func(conn net.Conn) {
-		defer func() { _ = conn.Close() }()
-
-		hello := make([]byte, 68)
-		if _, err := io.ReadFull(conn, hello); err != nil {
-			return
-		}
-
-		_, _ = conn.Write(hello)
-		_, _ = conn.Write(message(0, fmt.Sprintf("d1:md11:ut_metadatai1ee13:metadata_sizei%dee", len(info))))
-
-		for piece := 0; piece*16*1024 < len(info); piece++ {
-			part := info[piece*16*1024 : min(len(info), (piece+1)*16*1024)]
-			_, _ = conn.Write(message(1, fmt.Sprintf("d8:msg_typei1e5:piecei%dee%s", piece, part)))
-		}
-
-		_, _ = io.Copy(io.Discard, conn)
-	}
-
-	go func() {
-		for {
-			conn, err := listener.Accept()
-			if err != nil {
-				return
-			}
-
-			go answer(conn)
-		}
-	}()
-
-	return listener.Addr().(*net.TCPAddr).AddrPort()
+// oneInfoEach has the info of each torrent, and takes the same room for it as the requester does: first for the
+// pieces that arrive, and then for the info. It returns no info, so that the test only has to hold the shares.
+type oneInfoEach struct {
+	t      *testing.T
+	budget *untrusted.Budget
+	infos  map[protocol.ID]string
 }
 
-// forgetful returns what the requester does, without the info. So the test only has to hold the shares. It asks
-// until there is an answer, because this machine can be too busy for the time limits of a request. But it never
-// asks again for want of memory.
-type forgetful struct {
-	metainforequester.Requester
-	t *testing.T
-}
-
-func (f forgetful) Request(
+func (o oneInfoEach) Request(
 	ctx context.Context,
 	hash protocol.ID,
-	addr netip.AddrPort,
+	_ netip.AddrPort,
 ) (metainforequester.Response, error) {
-	for {
-		res, err := f.Requester.Request(ctx, hash, addr)
-		if err == nil || ctx.Err() != nil {
-			res.ParsedInfo = metainfo.ParsedInfo{}
-			return res, err
-		}
+	info, share := []byte(o.infos[hash]), o.budget.Share()
 
-		if errors.Is(err, untrusted.ErrNoRoom) || errors.Is(err, untrusted.ErrNeverFits) {
-			f.t.Error(err)
-			return res, err
-		}
-
-		f.t.Log("asks again:", err)
+	err := share.Resize(ctx, 2*len(info))
+	if err == nil {
+		_, err = metainfo.ParseMetaInfoWithin(hash, info, func(size int) error { return share.Resize(ctx, size) })
 	}
+
+	if err != nil {
+		share.Release()
+
+		if ctx.Err() == nil {
+			o.t.Error(err)
+		}
+
+		return metainforequester.Response{}, err
+	}
+
+	return metainforequester.Response{Held: share}, nil
 }
 
 // Three batches with five torrents of 30,000 files each fit into the memory at once, and nobody has to wait.
@@ -133,16 +88,15 @@ func TestBusyMinutesFit(t *testing.T) {
 		Config: metainforequester.Config{RequestTimeout: time.Minute},
 		Logger: zap.NewNop().Sugar(),
 	})
+
+	infos := make(map[protocol.ID]string, batches*(large+ordinary))
 	c, _ := replyCrawler(replies{})
-	c.metainfoRequester = forgetful{Requester: requester.Requester, t: t}
+	c.metainfoRequester = oneInfoEach{t: t, budget: requester.Budget, infos: infos}
 	c.banningChecker = banAll{}
 	c.requestMetaInfo = concurrency.NewBufferedConcurrentChannel[infoHashWithPeers](100, 5)
 	c.persistTorrents = concurrency.NewBatchingChannel[infoHashWithMetaInfo](1_000, large+ordinary, time.Hour)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	go c.runRequestMetaInfo(ctx)
+	hashes := make([]protocol.ID, 0, batches*(large+ordinary))
 
 	for i := range batches * (large + ordinary) {
 		files := 1 + i%40
@@ -151,10 +105,20 @@ func TestBusyMinutesFit(t *testing.T) {
 		}
 
 		info := infoWithFiles(int64(i), files)
+		hash := protocol.ID(sha1.Sum([]byte(info)))
+		infos[hash] = info
+		hashes = append(hashes, hash)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	go c.runRequestMetaInfo(ctx)
+
+	for _, hash := range hashes {
 		c.requestMetaInfo.In() <- infoHashWithPeers{
-			nodeHasPeersForHash: nodeHasPeersForHash{infoHash: sha1.Sum([]byte(info))},
-			// Each has an address of its own, since there is a limit for how often we ask one.
-			peers: []netip.AddrPort{servePeer(t, fmt.Sprintf("127.0.1.%d:0", i+1), info)},
+			nodeHasPeersForHash: nodeHasPeersForHash{infoHash: hash},
+			peers:               []netip.AddrPort{netip.MustParseAddrPort("192.0.2.1:6881")},
 		}
 	}
 

@@ -453,7 +453,7 @@ What all peers together have sent stays within one limit of memory until it is s
 - **Specification:** `docs/dev/rust-rewrite/spec/dht_memory_budget.spock`
 - **Evidence:** `model dht_memory_budget::*`
 - **Refused:** L2: 15 in the same campaigns
-- **Bounds:** 4 requests and 5 units of memory in the model, and 700 random histories of the budget. The estimate is only measured for the infos of the test. Counted is what a request holds, not the one message that it reads at the moment.
+- **Bounds:** 4 requests and 5 units of memory in the model, and 700 random histories of the budget. The estimate is only measured for the infos of the test, which have 2.7 to 4 MB, and it may be 1 MiB too low there. Counted is what a request holds, and not the one message that it reads at the moment, of up to 64 KiB. **Not counted either is what the writer copies:** a statement has up to 100 torrents, and the driver of the database copies its values twice.
 - **Missing:** For level 3, only a check that looks at each driver by itself. For level 5, a proof about the arithmetic of the budget, and one that the estimate is never too low.
 - **Architecture:** The decision, `State::take`, and the estimate move into a crate that the proofs can read.
 - **Way to L5:** Aeneas or Kani for the budget. For the estimate, a proof by the shape of the info.

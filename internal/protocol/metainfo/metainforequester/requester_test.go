@@ -81,18 +81,23 @@ func requestWithin(
 		_, _ = io.Copy(io.Discard, conn)
 	}()
 
-	res, err := requester{
-		timeout: timeout,
-		dialer:  &net.Dialer{},
-		budget:  budget,
-		pass:    func(addr netip.AddrPort) (netip.AddrPort, error) { return addr, nil },
-	}.Request(context.Background(), infoHash, listener.Addr().(*net.TCPAddr).AddrPort())
+	res, err := requesterOfThisMachine(timeout, budget).Request(context.Background(), infoHash, listener.Addr().(*net.TCPAddr).AddrPort())
 
 	_ = listener.Close()
 
 	<-done
 
 	return res, err
+}
+
+// requesterOfThisMachine asks peers on this machine too, which the door would refuse.
+func requesterOfThisMachine(timeout time.Duration, budget *untrusted.Budget) requester {
+	return requester{
+		timeout: timeout,
+		dialer:  &net.Dialer{},
+		budget:  budget,
+		pass:    func(addr netip.AddrPort) (netip.AddrPort, error) { return addr, nil },
+	}
 }
 
 func extensionMessage(id byte, body string) []byte {
@@ -374,11 +379,7 @@ func TestSlowPeer(t *testing.T) {
 	}()
 
 	start := time.Now()
-	_, err = requester{
-		timeout: timeout,
-		dialer:  &net.Dialer{},
-		budget:  budget,
-	}.Request(context.Background(), protocol.ID{}, listener.Addr().(*net.TCPAddr).AddrPort())
+	_, err = requesterOfThisMachine(timeout, budget).Request(context.Background(), protocol.ID{}, listener.Addr().(*net.TCPAddr).AddrPort())
 
 	require.Error(t, err)
 	assert.GreaterOrEqual(t, time.Since(start), timeout)

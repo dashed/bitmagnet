@@ -2011,6 +2011,10 @@ saved. All of it comes out of one budget (`untrusted.Budget` in Go, `budget.rs` 
   hash of such a torrent is looked up again when it comes with another sample.
 - When a quarter of the budget is taken, torrents are saved within a second, and don't wait for a full batch.
 
+Outside of the budget are the message that a request reads at the moment, which has 64 KiB at most, and what the
+driver of the database copies for a statement, which has up to 100 torrents. An error has next to nothing of what a
+peer has sent: in Rust, that goes into a `ShortText`, which is cut after 80 bytes.
+
 `dht_memory_budget.spock` is the model of the first four. A unit is a piece there, and saving can take any time. In
 all states of `budget`, with 4 requests, no more is held than the limit, and nothing is taken for what has not come.
 Whoever waits can go on, or somebody else has room who isn't waiting: so they never all wait for each other. No
