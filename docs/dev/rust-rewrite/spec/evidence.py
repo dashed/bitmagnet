@@ -302,7 +302,8 @@ def bugs_for_tests(name):
         for catch in bug.unproven:
             folder = proof_controls.folder_of(bug)
             lines |= {f"proof {proof_controls.promises(folder)[name]}" for name in catch.loses}
-        yield f"bitmagnet-rs/{bug.file}", lines
+        # A migration is beside the workspace.
+        yield os.path.normpath(f"bitmagnet-rs/{bug.file}"), lines
 
 
 @cache

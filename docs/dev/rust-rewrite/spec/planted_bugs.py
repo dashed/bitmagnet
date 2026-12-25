@@ -29,6 +29,9 @@ A bug with a proof needs a test too: a proof also stops at right code that is wr
 
 A program with a database gets a new one for each run, made from the one in POSTGRES_DSN. HELPERS is the
 folder with the programs that `helpers` built.
+
+A bug in a function of the database has the migration as its `file`, which has to be the newest one that creates
+this function. It changes the function in the new database, and the code of the program stays as it is.
 """
 
 import functools
@@ -42,6 +45,7 @@ import subprocess
 import sys
 import time
 import tomllib
+from contextlib import nullcontext
 from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import urlsplit
@@ -188,12 +192,30 @@ def that_fit(name):
     """The same, if every bug still fits the code. A list that no longer does says so at once."""
     listed = read(name)
     for bug in listed.bugs:
-        planted((campaigns.WORKSPACE / bug.file).read_text(), bug.edits)
+        if not in_the_database(bug):
+            planted((campaigns.WORKSPACE / bug.file).read_text(), bug.edits)
     return listed
 
 
 class NotCaught(Exception):
     """What happened instead."""
+
+
+def in_the_database(bug):
+    """The function of a migration with the bug, as SQL, or None if the bug is in Rust."""
+    path = Path(bug.file)
+    if path.parts[:2] != ("..", "migrations"):
+        return None
+    up = (campaigns.WORKSPACE / path).read_text().split("-- +goose Down")[0]
+    created = re.findall(r"^CREATE FUNCTION (\S+?)\(.*?^\$function\$;$", up, re.M | re.S)
+    if len(created) != 1:
+        sys.exit(f"{path.name} creates {len(created)} functions, and a bug needs one")
+    newer = [other.name for other in (campaigns.WORKSPACE / path).parent.glob("*.sql") if other.name > path.name and
+             re.search(rf"FUNCTION {re.escape(created[0])}\(", other.read_text().split("-- +goose Down")[0])]
+    if newer:
+        sys.exit(f"{bug.name}: {created[0]} is another one since {', '.join(sorted(newer))}")
+    function = re.search(r"^CREATE FUNCTION .*?^\$function\$;$", up, re.M | re.S)[0]
+    return planted(function, bug.edits).replace("CREATE FUNCTION", "CREATE OR REPLACE FUNCTION", 1)
 
 
 class DoesNotBuild(NotCaught):
@@ -284,8 +306,8 @@ def built_helper(name):
     return str(path)
 
 
-def fresh(database):
-    """The address of a new database with this name, a copy of the one in POSTGRES_DSN."""
+def fresh(database, change=None):
+    """The address of a new database with this name, a copy of the one in POSTGRES_DSN with this change."""
     if not (address := os.environ.get("POSTGRES_DSN")):
         sys.exit("POSTGRES_DSN has to name a migrated database, to copy for the tests")
     server = urlsplit(address)
@@ -297,16 +319,19 @@ def fresh(database):
                     "-c", "SET client_min_messages = warning",
                     "-c", f'DROP DATABASE IF EXISTS "{database}" WITH (FORCE)',
                     "-c", f'CREATE DATABASE "{database}" TEMPLATE "{template}"'], check=True)
-    return server._replace(path=f"/{database}").geturl()
+    address = server._replace(path=f"/{database}").geturl()
+    if change:
+        subprocess.run(["psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", address, "-c", change], check=True)
+    return address
 
 
-def printed_by(program, catch, workspace):
-    """What the test or the driver prints on this code."""
+def printed_by(program, catch, workspace, change=None):
+    """What the test or the driver prints on this code, with this change of the database."""
     environment = os.environ | {"RUST_BACKTRACE": "0"}
     for variable, helper in program.helpers.items():
         environment[variable] = built_helper(helper)
     for variable, database in program.databases.items():
-        environment[variable] = fresh(database)
+        environment[variable] = fresh(database, change)
     if isinstance(catch, Leaves):
         repository = workspace.parent
         spec = repository / campaigns.SPEC.relative_to(campaigns.WORKSPACE.parent) / f"{program.spec}.spock"
@@ -421,8 +446,8 @@ def run(name, part="1/1", file=None):
             print(f"passes without a bug: {catch.program} {catch.test}", flush=True)
 
     def caught(bug, workspace):
-        before, seen = len(rows), set()
-        with with_bug(workspace / bug.file, bug.edits):
+        before, seen, change = len(rows), set(), in_the_database(bug)
+        with nullcontext() if change else with_bug(workspace / bug.file, bug.edits):
             for catch in bug.caught_by:
                 row = {"bug": bug.name, "program": catch.program, "test": catch.test, "caught": False}
                 program, began, printed = programs[catch.program], time.monotonic(), ""
@@ -435,12 +460,12 @@ def run(name, part="1/1", file=None):
                         row["build"] = time.monotonic() - began
                         # The first use of this program shows whether the bug is in it: cargo compares only
                         # the times of the files.
-                        if cargo not in seen and which in built[cargo]:
+                        if not change and cargo not in seen and which in built[cargo]:
                             raise NotCaught("the program is the same as without this bug")
                         built[cargo].add(which)
                         seen.add(cargo)
                         began = time.monotonic()
-                        printed = printed_by(program, catch, workspace)
+                        printed = printed_by(program, catch, workspace, change)
                         runs = driver(program.spec, catch.driver)["seeds"] if program.spec else None
                         row["said"] = catch_it(catch, printed, runs)
                     row["caught"] = True

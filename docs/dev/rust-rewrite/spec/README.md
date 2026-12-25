@@ -143,7 +143,8 @@ test can pass, and nobody knows why. Push the list, start
 `gh workflow run planted-bugs.yml --ref BRANCH -f list=NAME`, and paste the table from the summary of that
 run into the pull request. Everybody can read both, so a list says nothing about a weakness that is still
 open. If a test starts a program that is not Rust, such as Go's server, the list asks for it by its name in
-`HELPERS` in `planted_bugs.py`.
+`HELPERS` in `planted_bugs.py`. A bug in a function of the database has the migration as its `file`, see
+[`ensure-job`](planted/ensure-job.toml).
 
 In a crate that Aeneas translates, a bug can also name the proof that has to stop. `proof_controls.py` plants those
 in the job for the Lean proofs, see [`bitmagnet-proofs`](../../../../bitmagnet-proofs/README.md#planted-bugs). The
