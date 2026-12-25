@@ -1,12 +1,10 @@
 //! How values are shown: labels, their order, and links. The same for every transport.
 
-use std::cmp::Ordering;
-
 use bitmagnet_model::{file_extension_from_path, FilesStatus, Torrent, UnixMicros};
 use chrono::{DateTime, SecondsFormat, Utc};
 
 use bitmagnet_search_query::{
-    AggregationItem, Aggregations, Episodes, SearchResultItem, TorrentContentFacet,
+    natural_cmp, AggregationItem, Aggregations, Episodes, SearchResultItem, TorrentContentFacet,
 };
 
 /// The extensions of a torrent's files, each once. A torrent that is a file has no list of files,
@@ -18,42 +16,6 @@ pub fn file_extensions(torrent: &Torrent) -> Vec<String> {
             .into_iter()
             .collect(),
         _ => torrent.file_extensions.clone(),
-    }
-}
-
-/// Compares labels as Go's `natsort` does: runs of digits by their value.
-#[must_use]
-pub fn natural_cmp(left: &str, right: &str) -> Ordering {
-    let mut left = left.chars().peekable();
-    let mut right = right.chars().peekable();
-    loop {
-        match (left.peek(), right.peek()) {
-            (None, None) => return Ordering::Equal,
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
-            (Some(a), Some(b)) if a.is_ascii_digit() && b.is_ascii_digit() => {
-                let a = take_digit_run(&mut left);
-                let b = take_digit_run(&mut right);
-                let a_trimmed = a.trim_start_matches('0');
-                let b_trimmed = b.trim_start_matches('0');
-                let order = a_trimmed
-                    .len()
-                    .cmp(&b_trimmed.len())
-                    .then_with(|| a_trimmed.cmp(b_trimmed))
-                    .then_with(|| a.len().cmp(&b.len()));
-                if order != Ordering::Equal {
-                    return order;
-                }
-            }
-            (Some(_), Some(_)) => {
-                let a = left.next().expect("peeked character");
-                let b = right.next().expect("peeked character");
-                let order = a.cmp(&b);
-                if order != Ordering::Equal {
-                    return order;
-                }
-            }
-        }
     }
 }
 
@@ -77,14 +39,6 @@ pub fn by_label(
             .then_with(|| natural_cmp(&left_item.label, &right_item.label))
     });
     Some(values)
-}
-
-fn take_digit_run(iter: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
-    let mut out = String::new();
-    while iter.peek().is_some_and(char::is_ascii_digit) {
-        out.push(iter.next().expect("peeked digit"));
-    }
-    out
 }
 
 /// The magnet link of a torrent, with its v1 and v2 identities.

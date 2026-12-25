@@ -1,18 +1,8 @@
+import type { Changes, ContentLookup } from "../api";
+
 export const TAG_SUGGEST_DEBOUNCE_MS = 300;
 
-export type TagMutationKind = "delete" | "put" | "set";
-
-export type ReprocessOptions = {
-  apisDisabled: boolean;
-  classifierRematch: boolean;
-  localSearchDisabled: boolean;
-};
-
-export const DEFAULT_REPROCESS_OPTIONS: ReprocessOptions = {
-  apisDisabled: true,
-  classifierRematch: false,
-  localSearchDisabled: true,
-};
+export type TagMutationKind = Changes["changeTags"]["change"];
 
 export function getErrorMessage(error: unknown) {
   return error instanceof Error ? error.message : String(error);
@@ -83,28 +73,15 @@ export function canConfirmDelete(infoHashCount: number, acknowledged: boolean, i
   return infoHashCount > 0 && acknowledged && !isPending;
 }
 
-export function getNextReprocessOptions(
-  current: ReprocessOptions,
-  field: "apis" | "classifier" | "local",
+/** Two checkboxes for one choice: whoever wants the APIs also wants what is here already. */
+export function getNextLookup(
+  current: ContentLookup,
+  checkbox: "apis" | "local",
   checked: boolean,
-): ReprocessOptions {
-  switch (field) {
-    case "apis":
-      return {
-        ...current,
-        apisDisabled: !checked,
-        localSearchDisabled: checked ? false : current.localSearchDisabled,
-      };
-    case "classifier":
-      return {
-        ...current,
-        classifierRematch: checked,
-      };
-    case "local":
-      return {
-        ...current,
-        apisDisabled: checked ? current.apisDisabled : true,
-        localSearchDisabled: !checked,
-      };
+): ContentLookup {
+  if (checkbox === "apis") {
+    return checked ? "apis" : current === "apis" ? "local" : current;
   }
+
+  return !checked ? "none" : current === "none" ? "local" : current;
 }

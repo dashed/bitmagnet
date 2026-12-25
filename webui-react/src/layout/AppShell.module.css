@@ -227,3 +227,13 @@
       color-mix(in srgb, var(--mantine-primary-color-filled), transparent 62%);
   }
 }
+
+.reloadButton {
+  background: var(--mantine-primary-color-filled);
+  border: 0;
+  border-radius: var(--mantine-radius-sm);
+  color: var(--mantine-color-white);
+  cursor: pointer;
+  min-height: 44px;
+  padding: 0 16px;
+}

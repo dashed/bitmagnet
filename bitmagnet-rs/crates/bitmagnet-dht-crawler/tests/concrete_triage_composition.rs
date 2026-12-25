@@ -4,14 +4,14 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bitmagnet_blocking::BlockingManager;
 use bitmagnet_dht::{
     dht_get_peers_channel, dht_info_hash_triage_channel, dht_scrape_channel,
     DhtInfoHashTriageRequest, Id20, DHT_INFO_HASH_TRIAGE_DEFAULT_CAPACITY,
 };
 use bitmagnet_dht_crawler::{
     DhtInfoHashBlockFilter, DhtInfoHashTriageStats, DhtInfoHashTriageWorker,
-    DhtInfoHashTriageWorkerExit, DhtTorrentTriageLookup, PgDhtTorrentTriageLookup,
+    DhtInfoHashTriageWorkerExit, DhtTorrentTriageLookup, PgBlockedTorrents,
+    PgDhtTorrentTriageLookup,
 };
 use sqlx::postgres::PgPoolOptions;
 use tokio::sync::mpsc::error::TryRecvError;
@@ -37,8 +37,7 @@ async fn concrete_triage_composition_honors_pre_ready_shutdown_without_polling_c
         .unwrap();
     assert_eq!(pool.size(), 0);
 
-    let manager = Arc::new(BlockingManager::new(pool.clone()));
-    let filter: Arc<dyn DhtInfoHashBlockFilter> = manager.clone();
+    let filter: Arc<dyn DhtInfoHashBlockFilter> = Arc::new(PgBlockedTorrents::new(pool.clone()));
     let lookup = Arc::new(PgDhtTorrentTriageLookup::new(pool.clone()));
     let lookup_collaborator: Arc<dyn DhtTorrentTriageLookup> = lookup.clone();
 
@@ -92,13 +91,9 @@ async fn concrete_triage_composition_honors_pre_ready_shutdown_without_polling_c
     assert_eq!(pool.size(), 0);
 
     assert!(!pool.is_closed());
-    manager.flush().await.unwrap();
-    assert!(!pool.is_closed());
-    assert_eq!(pool.size(), 0);
-    assert_eq!(Arc::strong_count(&manager), 1);
     assert_eq!(Arc::strong_count(&lookup), 1);
 
-    drop((get_peers_receiver, scrape_receiver, lookup, manager));
+    drop((get_peers_receiver, scrape_receiver, lookup));
     pool.close().await;
     assert!(pool.is_closed());
 }
