@@ -1,0 +1,65 @@
+# Two limits that Go's crawler has too: 200 peers of one reply and 20 new hashes of a sample, both at random.
+
+[programs.dht]
+cargo = "-p bitmagnet-dht --lib"
+
+[[bugs]]
+name = "a reply gives 201 peers"
+file = "crates/bitmagnet-dht/src/dht_client.rs"
+edits = [
+  { old = "const MOST_PEERS: usize = 200;", new = "const MOST_PEERS: usize = 201;" },
+]
+caught_by = [
+  { program = "dht", test = "dht_client::tests::a_response_gives_200_peers_at_most", message = "201 peers left: 201 right: 200" },
+]
+
+[[bugs]]
+name = "the first 200 peers are taken"
+file = "crates/bitmagnet-dht/src/dht_client.rs"
+edits = [
+  { old = "fn some_peers(mut peers: Vec<CompactAddr>)", new = "fn some_peers(peers: Vec<CompactAddr>)" },
+  { old = "    fastrand::shuffle(&mut peers);\n", new = "" },
+]
+caught_by = [
+  { program = "dht", test = "dht_client::tests::no_order_of_a_response_decides_which_peers_are_taken", message = "0 of 4000 are from the second half" },
+]
+
+[[bugs]]
+name = "200 peers are taken, and only then put in a random order"
+file = "crates/bitmagnet-dht/src/dht_client.rs"
+edits = [
+  { old = "    fastrand::shuffle(&mut peers);\n", new = "    peers.truncate(MOST_PEERS);\n    fastrand::shuffle(&mut peers);\n" },
+]
+caught_by = [
+  { program = "dht", test = "dht_client::tests::no_order_of_a_response_decides_which_peers_are_taken", message = "0 of 4000 are from the second half" },
+]
+
+[[bugs]]
+name = "a sample gives 21 new hashes"
+file = "crates/bitmagnet-dht/src/dht_sample_infohashes_worker.rs"
+edits = [
+  { old = "const MOST_NEW_HASHES: usize = 20;", new = "const MOST_NEW_HASHES: usize = 21;" },
+]
+caught_by = [
+  { program = "dht", test = "dht_sample_infohashes_worker::tests::a_sample_gives_20_new_hashes_at_most", message = "21 hashes, 1 of 256 known" },
+]
+
+[[bugs]]
+name = "the first 20 hashes of a sample are taken, new or not"
+file = "crates/bitmagnet-dht/src/dht_sample_infohashes_worker.rs"
+edits = [
+  { old = "for info_hash in samples.by_ref() {", new = "for info_hash in samples.by_ref().take(MOST_NEW_HASHES) {" },
+]
+caught_by = [
+  { program = "dht", test = "dht_sample_infohashes_worker::tests::a_sample_gives_20_new_hashes_at_most", message = "30 hashes, 1 of 2 known" },
+]
+
+[[bugs]]
+name = "the hashes of a sample keep their order"
+file = "crates/bitmagnet-dht/src/dht_client.rs"
+edits = [
+  { old = "            fastrand::shuffle(samples);\n", new = "            let _ = samples;\n" },
+]
+caught_by = [
+  { program = "dht", test = "dht_client::tests::samples_come_in_a_random_order", message = "assertion `left != right` failed" },
+]

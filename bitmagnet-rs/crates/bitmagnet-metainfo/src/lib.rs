@@ -12,6 +12,8 @@ use bendy::decoding::{Decoder, FromBencode};
 use bendy::value::Value;
 use thiserror::Error;
 
+#[cfg(kani)]
+mod proofs;
 mod verified;
 
 use verified::VerifiedInfo;
