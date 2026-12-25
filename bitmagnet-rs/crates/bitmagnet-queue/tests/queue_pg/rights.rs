@@ -233,3 +233,75 @@ async fn a_worker_is_refused_what_is_not_its_own() {
     assert_eq!(open, Vec::<String>::new());
     transaction.rollback().await.unwrap();
 }
+
+/// Queues a job for a torrent as `role`, and the same job again while the first one waits. Leaves no
+/// trace.
+async fn queue_twice(
+    connection: &mut sqlx::PgConnection,
+    role: &str,
+    due_now: bool,
+) -> Result<(), sqlx::Error> {
+    let params = ProcessTorrentParams {
+        info_hashes: ProtocolId::zero().into(),
+        ..ProcessTorrentParams::default()
+    };
+    let jobs = [process_torrent_job(&params, QueueJobOptions::default()).expect("a job")];
+    let mut transaction = connection.begin().await?;
+    let as_role = format!("SET LOCAL SESSION AUTHORIZATION {role}");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(as_role))
+        .execute(&mut *transaction)
+        .await?;
+    let mut queued = Ok(());
+    for _ in 0..2 {
+        if queued.is_ok() {
+            queued = if due_now {
+                ensure_jobs_due_now(&mut transaction, &jobs).await
+            } else {
+                ensure_jobs_after_commit(&mut transaction, &jobs).await
+            };
+        }
+    }
+    transaction.rollback().await?;
+    queued.map_err(|error| match error {
+        QueuePgError::Database(error) => error,
+        other => panic!("{other}"),
+    })
+}
+
+/// Whoever changes a torrent queues a job for it with three rights, and those are not enough to make
+/// a job due that waits. The rights are the ones in CONTRACT.md. `UPDATE` of one column is for the lock
+/// on a job that waits, and which column that is doesn't matter.
+#[tokio::test]
+#[ignore = "requires the disposable migrated PostgreSQL database"]
+async fn a_producer_needs_its_rights_and_no_more() {
+    let pool = connect().await;
+    reset(&pool).await;
+    let mut transaction = pool.begin().await.unwrap();
+    sqlx::raw_sql(
+        "CREATE ROLE rights_test_producer; \
+         GRANT SELECT, INSERT, UPDATE (status) ON public.queue_jobs TO rights_test_producer; \
+         CREATE ROLE rights_test_asker; \
+         GRANT SELECT, INSERT, UPDATE (status, retries, run_after, priority) \
+           ON public.queue_jobs TO rights_test_asker",
+    )
+    .execute(&mut *transaction)
+    .await
+    .unwrap();
+
+    for (role, due_now, rights) in [
+        ("rights_test_producer", false, 3),
+        ("rights_test_asker", true, 6),
+    ] {
+        let work = async |connection: &mut sqlx::PgConnection| {
+            queue_twice(connection, role, due_now).await
+        };
+        work(&mut transaction).await.expect("the rights are enough");
+        let (all, needless) = needless_rights(&mut transaction, &[role], work).await;
+        assert_eq!((all, needless), (rights, Vec::new()), "{role}");
+    }
+    let error = queue_twice(&mut transaction, "rights_test_producer", true)
+        .await
+        .expect_err("a program may not give a job its tries back");
+    assert_database_code(error, "42501");
+    transaction.rollback().await.unwrap();
+}
