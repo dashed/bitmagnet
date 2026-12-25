@@ -1331,6 +1331,7 @@ test racer_pg::both_connections_come_back                         ok
 test racer_pg::both_statements_have_one_limit                     ok
 test racer_pg::a_loser_that_ignores_a_cancel_keeps_no_connection  ok
 test racer_pg::a_pool_of_one_connection_has_no_second_statement   ok
+test racer_pg::a_setting_is_off_for_one_read_only                 ok
 
 # prune_pg is bitmagnet-db's too.
 test prune_pg::a_prune_and_a_deletion_never_wait_in_a_circle  ok

@@ -136,3 +136,13 @@ caught_by = [
   { program = "racer", driver = "the_racer", ends = "diverges", at = "answers_it" },
   { program = "left_behind", test = "both_connections_come_back", message = "pg_sleep(0.5), SELECT 1 AS answer FROM pg_sleep(600)" },
 ]
+
+[[bugs]]
+name = "what the planner may not use for one statement stays off for the next user of the connection"
+file = "crates/bitmagnet-db/src/racer.rs"
+edits = [
+  { old = "set_config(name, 'off', true)", new = "set_config(name, 'off', false)" },
+]
+caught_by = [
+  { program = "left_behind", test = "a_setting_is_off_for_one_read_only", message = "the settings of each read" },
+]
