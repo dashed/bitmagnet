@@ -626,6 +626,13 @@ def harnesses():
 # The list, and the comparison.
 
 
+def without_comments(text):
+    """The lines of the list that say something. A comment begins at the start of a line or after a
+    space: Spock numbers the parts of a rule, as in `State::the_limit_holds#2`."""
+    lines = [re.sub(r"(^|\s)#.*", "", line).strip() for line in text.splitlines()]
+    return [line for line in lines if line]
+
+
 def split(line):
     """The campaign, how it must end, and for a driver how it spends its time, if the line says so."""
     kind, name, ended = line.split(None, 2)
@@ -638,11 +645,10 @@ def split(line):
 def sections(text):
     """{job: {campaign: how it must end}}"""
     jobs, current = {}, None
-    for line in text.splitlines():
-        line = line.partition("#")[0].strip()
+    for line in without_comments(text):
         if line.startswith("["):
             current = jobs.setdefault(line.strip("[]"), {})
-        elif line:
+        else:
             campaign, ended, _ = split(line)
             if current is None or campaign in current:
                 raise NoVerdict(f"{LIST.name}: a line outside a job, or a second one: {line}")
@@ -652,7 +658,7 @@ def sections(text):
 
 def time_of_drivers():
     """{driver: WORKS or WAITS}. Each line has to say it, so that whoever adds one thinks of it."""
-    lines = [line.partition("#")[0].strip() for line in LIST.read_text().splitlines()]
+    lines = without_comments(LIST.read_text())
     drivers = [split(line) for line in lines if line.startswith("driver ")]
     if silent := [f"{driver}  {WORKS}  {ended}" for driver, ended, time in drivers if not time]:
         raise NoVerdict("\n".join((
