@@ -1321,14 +1321,15 @@ about. The supervisor also uses it when another stage has failed.
 
 ### The loop of a stage
 
-Get-peers, scrape, request-metainfo and source persistence do not receive, collect
-batches, limit, stop or count by themselves. That is `stage.rs`, whose
+Get-peers, scrape, request-metainfo and both persistence stages do not receive,
+collect batches, limit, stop or count by themselves. That is `stage.rs`, whose
 documentation has the rules. A stage says what to do with a request or a batch and
 where the results go.
 
 The numbers are in a crate of their own, `bitmagnet-stage-ledger`, which has no I/O,
-no tasks and no clock. `stage.rs` tells it what happens and can't write a number
-itself. Its model `stage_ledger.spock` is proven for every number of requests.
+no tasks and no clock. Only `stage/books.rs` talks to it. It says what happens, and
+can't write a number itself. A batch at work can't get into the books of another
+stage: the rest of `stage.rs` can reach neither its entry nor its books. Its model `stage_ledger.spock` is proven for every number of requests.
 
 - **The limit** covers a request until its result is in the next route. So the
   results that wait for room there are no more than `max_inflight`.

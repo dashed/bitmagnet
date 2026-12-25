@@ -11,7 +11,7 @@ use tokio::sync::oneshot;
 use crate::http::{serve, HttpEnd};
 use crate::stop::{Reason, Stop};
 use crate::task::{BoxFuture, SaysThatItEnded, Task};
-use crate::{Start, Work};
+use crate::{Clients, Start, Work};
 
 /// What the frame gets from outside before it starts anything.
 pub(crate) struct Outside<S> {
@@ -62,7 +62,8 @@ pub(crate) enum WorkEnd {
 
 impl Report {
     /// Whether a signal stopped the program, and nothing was lost or left behind. A client that
-    /// does not end its request does not count: it is not in the program's hands.
+    /// asks how the work is and does not end its request does not count: it is not in the program's
+    /// hands.
     pub(crate) fn is_clean(&self) -> bool {
         matches!(self.reason, Reason::Signal(_))
             && matches!(self.work, WorkEnd::NeverBegan | WorkEnd::Ended(Ok(())))
@@ -111,8 +112,8 @@ where
     };
 
     let (work, http, judge) = match started {
-        Some(Work { http, begin, judge }) => {
-            let (work, http) = run_work(outside.name, &stop, outside.http, http, begin).await;
+        Some(work) => {
+            let (work, http, judge) = run_work(outside.name, &stop, outside.http, work).await;
             (work, http, Some(judge))
         }
         None => {
@@ -154,19 +155,21 @@ where
     }
 }
 
+type Judge = Box<dyn FnOnce() -> anyhow::Result<()> + Send>;
+
 /// Runs the work until it ends or is dropped, and the HTTP server for as long as the work.
 async fn run_work(
     name: &'static str,
     stop: &Stop,
     connections: Connections,
-    router: axum::Router,
-    begin: Box<dyn FnOnce(Stop) -> Task<()> + Send>,
-) -> (WorkEnd, HttpEnd) {
+    work: Work,
+) -> (WorkEnd, HttpEnd, Judge) {
     let (tell_http, told) = oneshot::channel();
     tracing::info!("{name} started");
     let says = SaysThatItEnded::new(stop, Reason::HttpEnded);
-    let mut http = Task::spawn(serve(connections, router, told, says));
-    let mut work = begin(stop.clone());
+    let (clients, judge) = (work.clients, work.judge);
+    let mut http = Task::spawn(serve(connections, clients, work.http, told, says));
+    let mut work = (work.begin)(stop.clone());
 
     let in_time = work.ends_before(stop.time_to_drop()).await;
     // Before the rest: this is a reason to stop, if nobody had one.
@@ -175,7 +178,10 @@ async fn run_work(
         work.abort();
     }
     // It has answered until now, so that whoever asks for the program's health sees the stop.
-    let _ = tell_http.send(tokio::time::Instant::now() + stop.times().http);
+    let _ = tell_http.send(match clients {
+        Clients::AfterTheWork => Box::pin(tokio::time::sleep(stop.times().http)),
+        Clients::AreTheWork => Box::pin(stop.time_is_up()),
+    });
     let (work, http) = tokio::join!(
         async {
             match in_time {
@@ -191,7 +197,11 @@ async fn run_work(
     );
     // If the server itself has panicked, nobody has waited for its handlers.
     let http = http.and_then(Result::ok).unwrap_or(HttpEnd::StillThere);
-    (work, http)
+    let work = match (clients, http) {
+        (Clients::AreTheWork, HttpEnd::Cut) => WorkEnd::Dropped,
+        _ => work,
+    };
+    (work, http, judge)
 }
 
 impl WorkEnd {
@@ -204,7 +214,7 @@ impl WorkEnd {
     }
 
     /// The program says itself whether its work ended as it should.
-    fn judged(self, judge: Box<dyn FnOnce() -> anyhow::Result<()> + Send>) -> Self {
+    fn judged(self, judge: Judge) -> Self {
         let verdict = judge();
         match self {
             Self::Ended(_) => Self::Ended(verdict),

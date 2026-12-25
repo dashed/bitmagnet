@@ -38,7 +38,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `maintenance_stop.spock` | Does the crawler's maintenance tell a stop from a child that ended by itself, whoever hears the stop first? | Yes. See [below](#the-end-of-the-crawlers-maintenance) |
 | `crawler_stages.spock` | Does each hash get through the stages of the crawler, or leave for a reason that is counted, also at a stop? | Yes, also if the stop takes too long. See [below](#the-stages-of-the-crawler) |
 | `stage_ledger.spock` | Do the numbers of one stage add up after every step, whatever its limit and however many hashes it takes? | Yes. Proven for every size, but for what is [below](#the-books-of-one-stage) |
-| `program_frame.spock` | Does a program hear every signal, close things in order, and end within its limit whatever its work, a client or a closer does? | Yes, for the two DHT programs. See [below](#how-a-program-starts-runs-and-ends) |
+| `program_frame.spock` | Does a program hear every signal, close things in order, and end within its limit whatever its work, a client or a closer does? | Yes, for the two DHT programs and the JSON API. See [below](#how-a-program-starts-runs-and-ends) |
 
 ## What is established, and what isn't
 
@@ -1480,6 +1480,11 @@ does all it can. These hold in all of the 227,952 states of `program`, with 3 si
   has panicked.
 - The program ends within its limit. It says that all went well if that is true, and only then.
 
+A program such as the JSON API has no other work than its clients. After a stop it takes no new request, and
+those that are under way get the time to finish that other work has. If one of them is cut then, the program
+does not say that all went well. A handler that panics costs only its own connection. The model
+`clients_are_the_work` has these rules, and a part of the driver's runs takes it.
+
 Each `bug_` model breaks one of these in one way, and is refused by the rule that it names. For example, in
 `bug_only_a_signal_starts_the_clock` a program whose work asks for a stop itself never ends.
 
@@ -1601,10 +1606,11 @@ The line of a harness in `campaigns.txt` ends with the number of its covers and 
 reach. Without one, an assumption that nothing satisfies would make every assertion hold. So these fail the job,
 whatever the list says: a harness without a cover, a cover that is not reached, an assertion of a harness that is not
 reached, and a run without one of Kani's checks. The list has names and not statements, so a proof can get weaker under
-its old name. For that there are the planted bugs: `kani_controls.py` changes the code in 78 places, one at a time, and
+its old name. For that there are the planted bugs: `kani_controls.py` changes the code in 85 places, one at a time, and
 names for each the proof and the check in it that has to fail. A proof that runs out of time or memory has not refused
-anything. CI runs them again if a proof or the code that it is about changes. It gives the crates to two machines, and
-a crate with a harness that is in none of the jobs fails them.
+anything. CI runs them again if a proof or the code that it is about changes. It divides the modules with harnesses among
+several jobs, and a module that none of them names fails them. The planted bugs are divided too, and
+`campaigns_test.py` checks that the jobs plant each one once.
 
 ### The filter of the blocked torrents
 
@@ -1673,8 +1679,11 @@ Of the messages themselves, this much is proven, with any content in strings of 
 
 - From a list of up to three `values`, each address comes out, in order. An entry that is no address costs no other one.
 - An `ip` without a port costs nothing: the message comes out as if it had none.
+- `ping`, `find_node`, `get_peers`, `sample_infohashes` and `announce_peer` bring exactly what was in them: `t`, who asks,
+  the target or the hash, and the token. An announcement is proven only for the port 6881. With any digits in the port,
+  Kani doesn't know where the number ends, nor where anything behind it is, and needs more than 4 GB.
 
-Other messages are not proven yet.
+Answers are not proven yet, and neither are messages with other keys or in another order.
 
 ### The wait before a job runs again
 
