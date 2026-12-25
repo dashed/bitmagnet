@@ -595,10 +595,10 @@ driver stale_results::a_job_that_fails_runs_again                 works  ok in 3
 driver stale_results::a_job_beside_a_running_one                  works  ok in 3 runs
 driver stale_results::a_torrent_that_fails_twice                  works  ok in 1 runs
 driver stale_results::a_changed_torrent_beside_a_good_one         works  ok in 1 runs
-driver stale_results::compares                                    works  diverges
+driver stale_results::compares                                    works  diverges at State::commits in rows
 driver stale_results::is_not_refused_in_silence                   works  diverges
-driver stale_results::puts_back_only_what_changed                 works  diverges
-driver stale_results::queues_what_failed                          works  diverges
+driver stale_results::puts_back_only_what_changed                 works  diverges at State::compares in step
+driver stale_results::queues_what_failed                          works  diverges at State::ends in jobs
 driver stale_results::bug_saves_nothing                           works  diverges
 
 driver dht_loop::dht_loop                                  works  ok in 150 runs
@@ -712,8 +712,8 @@ driver delete_jobs::is_not_as_before                              works  diverge
 driver delete_jobs::replaces_only_what_is_done                    works  diverges
 driver delete_jobs::looks_twice                                   works  diverges
 driver delete_jobs::blocks_only_what_is_gone                      works  diverges
-driver delete_jobs::does_block                                    works  diverges
-driver delete_jobs::knows_what_it_deleted                         works  diverges
+driver delete_jobs::does_block                                    works  diverges at State::write in filter
+driver delete_jobs::knows_what_it_deleted                         works  diverges at State::write in jobs
 
 driver shared_filter::ours_and_go                                 works  ok in 30 runs
 driver shared_filter::two_of_ours                                 works  ok in 30 runs
