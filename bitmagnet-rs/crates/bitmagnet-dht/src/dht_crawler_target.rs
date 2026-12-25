@@ -85,6 +85,7 @@ impl DhtCrawlerTargetRotator {
     /// ahead of a simultaneously ready timer. Once a timer wins, entropy is
     /// obtained synchronously and the whole ID is replaced; an entropy failure
     /// returns without changing the last published target.
+    #[expect(clippy::disallowed_methods, reason = "the same interval each time")]
     pub async fn run<F>(self, shutdown: F) -> Result<(), DhtCrawlerTargetError>
     where
         F: Future<Output = ()>,
