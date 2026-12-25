@@ -1347,6 +1347,8 @@ caught_by = [{ program = "p", test = "a::b", message = "it is 2" }, { program = 
             (bug + "edits = []\n" + caught, "it needs an edit"),
             (bug + edit + 'caught_by = [{ proof = "a_spec", loses = ["it_adds"] }]\n', "a test has to notice the bug too"),
             (bug + edit + caught + 'no_test_yet = "no driver gets there yet"\n', "a proof notices and no test"),
+            (bug + edit + caught.replace("[{", '[{ proof = "a_spec", loses = ["it_adds"] }, {') +
+             'no_test_yet = "no driver gets there yet"\n', "a proof notices and no test"),
             (bug + edit + 'caught_by = []\nno_test_yet = "no driver gets there yet"\n', "a proof notices and no test"),
             (bug + edit + 'caught_by = [{ proof = "a_spec", loses = ["it_adds"] }]\nno_test_yet = "not yet"\n',
              "and says why"),
@@ -1375,9 +1377,9 @@ caught_by = [{ program = "p", test = "a::b", message = "it is 2" }, { program = 
 
     def test_what_no_test_notices_yet_does_not_run(self):
         self.assertEqual(self.plant(*map(str, range(6)), also=self.ONLY_A_PROOF, command="parts")[1], '["1/1"]\n')
-        ended, printed, *_ = self.plant("it is 2", also=self.ONLY_A_PROOF)
-        self.assertEqual(ended, self.plant("it is 2")[0], printed)
-        self.assertNotIn("nobody sees it", printed)
+        ended, printed, *_ = self.plant("two", also=self.ONLY_A_PROOF)
+        self.assertEqual(ended, 0, printed)
+        self.assertIn("Each of the 1 was refused", printed)
 
     def test_the_table_misses_what_did_not_run(self):
         bugs = [planted_bugs.Bug(name, "f", [], [planted_bugs.Fails("p", "t", "m")]) for name in ("one", "two")]
@@ -1642,6 +1644,15 @@ for line in lines:
                 with self.subTest(name):
                     catch = f'proof = "{name}", loses = ["it_adds"]'
                     self.assertEqual(self.plant({"a bug": self.BREAKS}, catch=catch)[0], ended)
+
+    def test_the_full_name_of_a_theorem(self):
+        text = ("theorem a : x\nnamespace One.Two\nprivate theorem b : x\nsection\n@[simp]\ntheorem c : x\nend\n"
+                "noncomputable section More\ntheorem d : x\nend More\nmutual\ntheorem e : x\nend\ntheorem f : x\n"
+                "end One.Two\ntheorem T.g : x\ninstance : x := y\n")
+        found = [name for line, (_, name) in zip(text.splitlines(), proof_controls.declared(text), strict=True)
+                 if " : " in line]
+        self.assertEqual(found, ["a", "One.Two.b", "One.Two.c", "One.Two.d", "One.Two.e", "One.Two.f", "T.g",
+                                 "instance"])
 
     def test_a_folder_without_a_bug_is_named(self):
         test = '{ program = "p", test = "a", message = "b" }'
