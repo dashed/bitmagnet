@@ -1,7 +1,7 @@
 //! The two real servers, on one database.
 
 use std::fs::File;
-use std::net::TcpListener;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -9,6 +9,8 @@ use std::time::Duration;
 use anyhow::{bail, ensure, Context as _, Result};
 use reqwest::{Client, StatusCode};
 use serde_json::{json, Value};
+
+use crate::address::a_free_address;
 
 use crate::recorded::{Answer, Request};
 
@@ -41,22 +43,21 @@ pub(crate) struct Servers {
     rust: Server,
 }
 
-struct Server {
+pub(crate) struct Server {
     process: Child,
-    address: String,
+    address: SocketAddr,
     /// What it writes, for the case that it fails.
     log: PathBuf,
 }
 
 impl Server {
-    fn start(command: &mut Command, listen: &str) -> Result<Self> {
-        // Free now, and nobody else asks for it before the server does.
-        let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
-        let address = format!("127.0.0.1:{port}");
-        let log = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("go_parity_{port}.log"));
+    pub(crate) fn start(command: &mut Command, listen: &str) -> Result<Self> {
+        let address = a_free_address();
+        let log = format!("go_parity_{}.log", address.port());
+        let log = Path::new(env!("CARGO_TARGET_TMPDIR")).join(log);
         let output = File::create(&log)?;
         let process = command
-            .env(listen, &address)
+            .env(listen, address.to_string())
             .stdin(Stdio::null())
             .stdout(output.try_clone()?)
             .stderr(output)
@@ -69,8 +70,21 @@ impl Server {
         })
     }
 
+    pub(crate) const fn address(&self) -> SocketAddr {
+        self.address
+    }
+
+    /// The most memory that it has had, in bytes.
+    pub(crate) fn peak_memory(&self) -> Result<u64> {
+        let status = std::fs::read_to_string(format!("/proc/{}/status", self.process.id()))?;
+        let peak = status.lines().find_map(|line| line.strip_prefix("VmHWM:"));
+        let peak = peak.and_then(|peak| peak.trim().strip_suffix(" kB"));
+        let peak: u64 = peak.context("Linux does not say it")?.parse()?;
+        Ok(peak * 1024)
+    }
+
     /// The end of what it wrote.
-    fn last_words(&self) -> String {
+    pub(crate) fn last_words(&self) -> String {
         let log = std::fs::read(&self.log).unwrap_or_default();
         let log = String::from_utf8_lossy(&log);
         let lines: Vec<_> = log.lines().collect();

@@ -29,7 +29,10 @@ ANSWER = "bitmagnet-dht", "src/inbound.rs", "inbound::answer_proofs"
 SKIP = "bitmagnet-dht", "src/inbound.rs", "inbound::skip_proofs"
 RECEIVE = "bitmagnet-dht", "src/failed_receive.rs", "failed_receive::proofs"
 TABLE = "bitmagnet-dht", "src/transaction/table.rs", "transaction::table::proofs"
+ENDS = "bitmagnet-dht", "src/dht_crawler_maintenance_supervisor/ends.rs", "dht_crawler_maintenance_supervisor::ends::proofs"
 WAIT = "bitmagnet-common", "src/backoff.rs", "backoff::proofs"
+PARSER = "bitmagnet-metainfo", "src/lib.rs", "proofs"
+VERIFIED = "bitmagnet-metainfo", "src/verified.rs", "verified::proofs"
 BACKOFF = "bitmagnet-queue", "src/backoff.rs", "backoff::proofs"
 TIMES = "bitmagnet-program", "src/stop.rs", "stop::proofs"
 REQUESTS = "bitmagnet-program", "src/lib.rs", "stop::proofs"
@@ -308,6 +311,67 @@ CONTROLS = {
          "wait == expected", ("if in_a_row >= GONE_AFTER {", "if in_a_row == GONE_AFTER {")),
         ("the socket gets one more try", "the_socket_is_gone_one_and_a_half_seconds_after_the_first_failure",
          "waited == ", ("GONE_AFTER: u32 = 5;", "GONE_AFTER: u32 = 6;")),
+    ],
+    PARSER: [
+        ("the hash that was asked for is not compared", "metadata_is_parsed_exactly_if_it_has_the_hash_that_was_asked_for",
+         "parsed exactly if it has the hash that was asked for",
+         ("VerifiedInfo::new(requested, raw_info)", "VerifiedInfo::new([0; 20], raw_info)")),
+        ("the metadata says itself which hash was asked for",
+         "metadata_is_parsed_exactly_if_it_has_the_hash_that_was_asked_for",
+         "parsed exactly if it has the hash that was asked for",
+         ("VerifiedInfo::new(requested, raw_info)",
+          "VerifiedInfo::new(raw_info.first_chunk().copied().unwrap_or(requested), raw_info)")),
+        ("a wrong hash is taken for something else", "metadata_is_parsed_exactly_if_it_has_the_hash_that_was_asked_for",
+         "or else the hash is wrong", (".ok_or(ParseInfoError::WrongHash)?", ".ok_or(ParseInfoError::PathsTooLong)?")),
+        ("only the start of the metadata is compared", "metadata_is_parsed_exactly_if_it_has_the_hash_that_was_asked_for",
+         "a digest of all of it",
+         ("VerifiedInfo::new(requested, raw_info)",
+          "VerifiedInfo::new(requested, &raw_info[..raw_info.len().min(1 << 20)])")),
+    ],
+    VERIFIED: [
+        ("any metadata is taken", "metadata_is_taken_exactly_if_it_has_the_hash_that_was_asked_for",
+         "taken exactly if it has the hash", ("(requested == v1 || requested == v2[..20])", "(true)")),
+        ("no metadata is taken", "metadata_is_taken_exactly_if_it_has_the_hash_that_was_asked_for",
+         "taken exactly if it has the hash", ("(requested == v1 || requested == v2[..20])", "(false)")),
+        ("only the first byte of a hash counts", "metadata_is_taken_exactly_if_it_has_the_hash_that_was_asked_for",
+         "taken exactly if it has the hash", ("requested == v1", "requested[0] == v1[0]")),
+        ("the last bytes of SHA-256 are the hash", "metadata_is_taken_exactly_if_it_has_the_hash_that_was_asked_for",
+         "taken exactly if it has the hash", ("v2[..20]", "v2[12..]")),
+        ("both digests have to be right", "metadata_is_taken_exactly_if_it_has_the_hash_that_was_asked_for",
+         "taken exactly if it has the hash", ("requested == v1 ||", "requested == v1 &&")),
+        ("a digest leaves out the last byte", "metadata_is_taken_exactly_if_it_has_the_hash_that_was_asked_for",
+         "a digest of all of it", ("let v1 = sha1(raw);", "let v1 = sha1(&raw[..raw.len().saturating_sub(1)]);")),
+        ("the hash that was asked for is taken for the SHA-1",
+         "metadata_is_taken_exactly_if_it_has_the_hash_that_was_asked_for", "with their own digests",
+         ("Self { raw, v1, v2 }", "Self { raw, v1: requested, v2 }")),
+        ("the parser gets fewer bytes than were compared",
+         "metadata_is_taken_exactly_if_it_has_the_hash_that_was_asked_for", "the same bytes",
+         ("        self.raw\n", "        &self.raw[..self.raw.len().min(1 << 20)]\n")),
+    ],
+    ENDS: [
+        ("whoever had ended when the stop came is not noticed",
+         "an_end_is_good_exactly_if_a_stop_from_outside_ended_every_task", "good exactly if it was stopped",
+         ("if !self.is_told {", "if false {")),
+        ("whoever hears the stop has ended by itself",
+         "an_end_is_good_exactly_if_a_stop_from_outside_ended_every_task", "good exactly if it was stopped",
+         ("if !self.is_told {", "if true {")),
+        ("every stop from outside is a good end",
+         "an_end_is_good_exactly_if_a_stop_from_outside_ended_every_task", "good exactly if it was stopped",
+         ("first.is_none() && ended_early.is_empty() && !has_failed",
+          "first.is_none() && !(ended_early.is_empty() && has_failed)")),
+        ("a task that failed is hidden", "an_end_is_good_exactly_if_a_stop_from_outside_ended_every_task",
+         "good exactly if it was stopped", (" && !has_failed", " && (has_failed || !has_failed)")),
+        ("no end is good", "an_end_is_good_exactly_if_a_stop_from_outside_ended_every_task",
+         "good exactly if it was stopped", ("first.is_none() &&", "first.is_some() &&")),
+        ("a panic is hidden", "an_end_is_good_exactly_if_a_stop_from_outside_ended_every_task",
+         "a panic is no end", ("(!self.is_one_lost).then(", "true.then(")),
+        ("a task is named as the reason for a stop from outside",
+         "an_end_names_who_ended_by_itself_and_who_was_first", "who was first",
+         ("Some(child) if !self.is_asked =>", "Some(child) =>")),
+        ("the last one is named as the first", "an_end_names_who_ended_by_itself_and_who_was_first",
+         "who was first", ("self.ended_early.first()", "self.ended_early.last()")),
+        ("only one task is named", "an_end_names_who_ended_by_itself_and_who_was_first", "each is named once",
+         ("if !self.is_told {", "if !self.is_told && self.ended_early.is_empty() {")),
     ],
     TABLE: [
         ("an ID is free as soon as its query has ended", "the_id_rests_after_a_query_that_was_sent_and_is_free_after_another",
