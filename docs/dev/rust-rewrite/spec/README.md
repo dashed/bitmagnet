@@ -35,6 +35,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `parquet_fold.spock` | Does a backlog of sealed segments shrink, although a fold that needs too much memory is killed? | Yes, since a fold takes only what fits. See [below](#the-files-of-the-parquet-store) |
 | `torznab_feed.spock` | Is each page of the Torznab feed right or an error, and does a client that reads page by page see each torrent once? | Yes, as far as an offset can promise it. See [below](#the-torznab-feed) |
 | `dht_loop.spock` | Does the loop that takes every datagram of the DHT go on whatever a peer does, and end if its socket is gone? | Yes. See [below](#the-loop-that-takes-every-datagram) |
+| `dht_transactions.spock` | Does each query to another node end once, with that node's answer or error or because its time is up? | Yes, with one known limit. See [below](#the-open-queries-of-the-dht) |
 | `maintenance_stop.spock` | Does the crawler's maintenance tell a stop from a child that ended by itself, whoever hears the stop first? | Yes. See [below](#the-end-of-the-crawlers-maintenance) |
 | `crawler_stages.spock` | Does each hash get through the stages of the crawler, or leave for a reason that is counted, also at a stop? | Yes, also if the stop takes too long. See [below](#the-stages-of-the-crawler) |
 | `stage_ledger.spock` | Do the numbers of one stage add up after every step, whatever its limit and however many hashes it takes? | Yes. Proven for every size, but for what is [below](#the-books-of-one-stage) |
@@ -1418,6 +1419,40 @@ own: four failures in a row, then a query, and all of it once more; and exactly 
 
 ```sh
 spock test docs/dev/rust-rewrite/spec/dht_loop.spock     # needs no database
+```
+
+## The open queries of the DHT
+
+A query to another node gets an ID of two bytes, and the answer brings it back. `TransactionRegistry` has the
+open queries by their ID. All that it knows of an answer is that ID and where it comes from.
+
+`dht_transactions.spock` is the model of that. A step is a call of the registry, or a look of the task that waits
+for an answer. Calls come from many tasks, so the model takes them in any order. These hold in all of the
+335,833 states of `transactions`, with 3 queries, 2 messages, 2 nodes and 2 free IDs:
+
+- A query ends once: with an answer or an error of the node that was asked, because its time is up, because
+  nobody waits for it any more, or because the registry was closed.
+- The first answer counts. A second one, one from another node and one after the end change nothing, but for the
+  limit below.
+- An answer in time is never overlooked. If it is there when the time is up, it still counts.
+- Nobody waits longer than the timeout.
+- No two open queries have the same ID. An ID is free as soon as its query has ended, however it ended. If
+  none is free, a new query gets none, and the others keep theirs.
+
+Each `bug_` model breaks one of these rules, and one of them overlooks every answer.
+
+**One limit is known.** An ID is free again as soon as its query has ended. If the same node is asked again and
+gets the same ID by chance, a late answer to the first query ends the second one. IDs are random, so a new query
+gets that ID in one of 65,536 cases. `known_limit_a_late_answer_ends_the_next_query` is that in the model, and
+`known_limit_a_late_answer_on_the_real_registry` shows it in the real registry, with a chosen ID.
+
+The `test` blocks run the real registry (`bitmagnet-dht/src/transaction/drive.rs`) on a clock that only a step
+moves. A step says which ID comes up next. In one of the blocks all other 65,534 IDs are taken, so that the
+registry really is full. The driver runs in one thread. So a message that arrives just between the end of a wait
+and the release of its ID is in no test here.
+
+```sh
+spock test docs/dev/rust-rewrite/spec/dht_transactions.spock     # needs no database
 ```
 
 ## The end of the crawler's maintenance

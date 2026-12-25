@@ -287,7 +287,7 @@ impl State {
     // The node that was asked sends something with the ID of this query. That can be the answer, another
     // one, or one that comes after the end of the query.
     action answer_arrives(self, n: Nat, what: What) -> State {
-        require self.arrived < MESSAGES && n < self.queries.len();
+        require self.arrived < MESSAGES;
         self.arrive(self.queries[n].to, self.queries[n].id, what, Some(n))
     }
 
@@ -300,6 +300,10 @@ impl State {
         self.arrive(from, id, Reply, None)
     }
 
+    fn is_waiting(self, n: Nat) -> Bool {
+        self.queries[n].age != None
+    }
+
     fn time_is_up(self, n: Nat) -> Bool {
         match self.queries[n].age {
             Some(age) => age >= TIMEOUT,
@@ -309,7 +313,7 @@ impl State {
 
     // Who waits for this query looks if it has ended. An answer counts even if the time is up as well.
     action looks(self, n: Nat) -> State {
-        require self.is_open(n) && self.queries[n].age != None;
+        require self.is_waiting(n);
         require self.queries[n].holds != None
         || self.is_closed
         || (self.time_is_up(n) && !(WaitsForEver in FLAWS));
@@ -324,10 +328,6 @@ impl State {
         self.finish(n, GivenUp)
     }
 
-    fn is_waiting(self, n: Nat) -> Bool {
-        self.is_open(n) && self.queries[n].age != None
-    }
-
     // Whoever waits has looked before the next one.
     action tick(self) -> State {
         require exists n in self.numbers() {
@@ -336,7 +336,7 @@ impl State {
         require WaitsForEver in FLAWS
         || !(
             exists n in self.numbers() {
-                self.is_waiting(n) && self.time_is_up(n)
+                self.time_is_up(n)
             }
         );
         Self {
@@ -661,9 +661,11 @@ test dht_transactions_in_a_full_table {
 test known_limit_a_late_answer_on_the_real_registry {
     ..dht_transactions;
     model = known_limit_the_same_node_is_asked_again;
-    seeds = 2;
+    seeds = 1;
     steps = 9;
     disabled_every = 0;
+    shrink = false;
+    expect = invariant(State::an_answer_ends_only_its_own_query);
 }
 
 test bug_dht_transactions_takes_answers_of_other_nodes {

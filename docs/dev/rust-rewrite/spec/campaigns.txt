@@ -519,7 +519,7 @@ driver dht_loop::bug_dht_loop_refuses_everything           refused_enabled befor
 driver dht_transactions::dht_transactions                                   ok in 150 runs
 driver dht_transactions::dht_transactions_to_every_corner                   ok in 50 runs
 driver dht_transactions::dht_transactions_in_a_full_table                   ok in 10 runs
-driver dht_transactions::known_limit_a_late_answer_on_the_real_registry     ok in 2 runs
+driver dht_transactions::known_limit_a_late_answer_on_the_real_registry     invariant(State::an_answer_ends_only_its_own_query)
 driver dht_transactions::bug_dht_transactions_takes_answers_of_other_nodes  diverges
 driver dht_transactions::bug_dht_transactions_never_times_out               diverges
 driver dht_transactions::bug_dht_transactions_refuses_everything            refused_enabled before its first step
