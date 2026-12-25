@@ -2029,6 +2029,9 @@ Outside of the budget are the message that a request reads at the moment, which 
 driver of the database copies for a statement, which has up to 100 torrents. An error has next to nothing of what a
 peer has sent: in Rust, that goes into a `ShortText`, which is cut after 80 bytes.
 
+`cost_test.go` and `persist_torrent_cost.rs` measure what infos of many kinds take until they are saved. In Go that
+has to stay below the estimate. In Rust it may be 256 KiB above it, for what doesn't grow with the info.
+
 `dht_memory_budget.spock` is the model of the first four. A unit is a piece there, and saving can take any time. In
 all states of `budget`, with 4 requests, no more is held than the limit, and nothing is taken for what has not come.
 Whoever waits can go on, or somebody else has room who isn't waiting: so they never all wait for each other. No
