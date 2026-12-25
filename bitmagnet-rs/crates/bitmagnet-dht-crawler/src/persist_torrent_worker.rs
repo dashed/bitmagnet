@@ -689,6 +689,7 @@ mod tests {
         let (worker, stats) = DhtPersistTorrentWorker::with_config(
             receiver,
             scrape,
+            blocked(&[]),
             database.clone(),
             database.clone(),
             DhtPersistTorrentWorkerConfig {

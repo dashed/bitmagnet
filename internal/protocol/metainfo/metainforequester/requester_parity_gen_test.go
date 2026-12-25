@@ -1257,7 +1257,7 @@ func metaInfoRequesterValidateFixture(t *testing.T, index int, fixture metaInfoR
 			t.Fatal("extension-handshake row optional branch drift")
 		}
 	case 3:
-		if fixture.Expected.Source != nil || fixture.Expected.ExtensionBits != nil || fixture.Expected.Parser != nil || len(fixture.Expected.PieceRequests) != 3 || len(fixture.Expected.Messages) != 2 {
+		if fixture.Expected.Source != nil || fixture.Expected.ExtensionBits != nil || fixture.Expected.Parser != nil || len(fixture.Expected.PieceRequests) != 3 || len(fixture.Expected.Messages) != 3 {
 			t.Fatal("piece-request/message row optional branch drift")
 		}
 	case 4:

@@ -99,6 +99,7 @@ func TestSlowSavesThatFail(t *testing.T) {
 
 	close(database.letGo)
 	soon(func() bool { return budget.Held() == 2_500 })
-	assert.Equal(t, int64(3), database.saves.Load())
+	// There were three batches, and each of them is tried three times.
+	assert.Equal(t, int64(3*3), database.saves.Load())
 	assert.Equal(t, int64(1), database.most.Load())
 }
