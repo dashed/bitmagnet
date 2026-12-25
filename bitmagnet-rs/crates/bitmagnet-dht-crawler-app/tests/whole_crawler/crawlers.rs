@@ -5,7 +5,6 @@ use std::path::PathBuf;
 
 use bitmagnet_db::NEWEST_MIGRATION;
 
-use super::database::Database;
 use super::enclosed::Enclosed;
 use super::support::{a_free_address, Running};
 
@@ -25,7 +24,7 @@ impl Program {
     pub(crate) fn start(
         self,
         _: &Enclosed,
-        database: &Database,
+        database: &str,
         first_node: SocketAddrV4,
         port: u16,
     ) -> Running {
@@ -36,10 +35,10 @@ impl Program {
     }
 }
 
-fn start_rust(database: &Database, first_node: SocketAddrV4, port: u16) -> Running {
+fn start_rust(database: &str, first_node: SocketAddrV4, port: u16) -> Running {
     Running::start(env!("CARGO_BIN_EXE_bitmagnet-dht-crawler"), |command| {
         command
-            .env("BITMAGNET_POSTGRES_DSN", database.address())
+            .env("BITMAGNET_POSTGRES_DSN", database)
             .env("BITMAGNET_METRICS_ADDR", a_free_address().to_string())
             .args(["--expected-goose-version", &NEWEST_MIGRATION.to_string()])
             .args(["--http-server-local-address", &a_free_address().to_string()])
@@ -48,7 +47,7 @@ fn start_rust(database: &Database, first_node: SocketAddrV4, port: u16) -> Runni
     })
 }
 
-fn start_go(database: &Database, first_node: SocketAddrV4, port: u16) -> Running {
+fn start_go(database: &str, first_node: SocketAddrV4, port: u16) -> Running {
     let program = std::env::var(GO).unwrap_or_else(|_| panic!("{GO} must name Go's program"));
     // It reads settings from the directory in which it starts, and from the user's.
     let empty = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("go-{port}"));
@@ -58,7 +57,7 @@ fn start_go(database: &Database, first_node: SocketAddrV4, port: u16) -> Running
         command
             .current_dir(&empty)
             .env("HOME", &empty)
-            .env("POSTGRES_DSN", database.address())
+            .env("POSTGRES_DSN", database)
             .env("TMDB_ENABLED", "false")
             .env("HTTP_SERVER_LOCAL_ADDRESS", a_free_address().to_string())
             .env("DHT_SERVER_PORT", port.to_string())

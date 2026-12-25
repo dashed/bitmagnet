@@ -6,9 +6,13 @@
 #![cfg(target_os = "linux")]
 
 mod client;
+#[path = "../../../bitmagnet-processor/tests/worker_pg/commit_proxy.rs"]
+#[allow(dead_code)] // Its other users need more of it.
+mod commit_proxy;
 mod crawlers;
 mod database;
 mod enclosed;
+mod generated;
 mod network;
 mod peer;
 mod run;
@@ -27,7 +31,7 @@ use bitmagnet_crawler_network::{
 };
 use crawlers::Program;
 use network::{Asks, Event, Network, Places};
-use run::Wanted;
+use run::{Case, Trouble, Wanted};
 use tokio::runtime::Runtime;
 
 fn runtime() -> Runtime {
@@ -267,8 +271,12 @@ fn both_crawlers_save_the_same_torrents() {
             "{number}"
         );
     }
-    let outcomes = run::crawl(std::slice::from_ref(&world));
-    run::compare(&world, &outcomes[0]).unwrap();
+    let case = Case {
+        world,
+        trouble: Trouble::None,
+    };
+    let outcomes = run::crawl(std::slice::from_ref(&case));
+    run::compare(&case, &outcomes[0]).unwrap();
     for (program, outcome) in Program::BOTH.iter().zip(&outcomes[0]) {
         let gave = outcome.seen.count(|event| matches!(event, Event::Gave(..)));
         let connected = outcome
