@@ -1153,6 +1153,45 @@ priority = "P2"
 target = 5
 
 [[guarantee]]
+id = "queue-job-list"
+part = "Search and storage"
+promise = "The list of the queue jobs has each job that was asked for once, in the order that was asked for, and counts those of every queue"
+owner = ["bitmagnet-rs/crates/bitmagnet-service/src/catalog/queue_jobs.rs"]
+programs = ["bitmagnet-api", "bitmagnet-graphql"]
+levels = []
+evidence = ["generated queue_jobs_parity", "test go_parity::jobs::both_list_the_same_jobs"]
+planted = ["planted/jobs.toml"]
+state = "The real server and Go's give the same answers, and all 8 bugs in `planted/jobs.toml` are noticed. **That gives no level 3 yet**: the comparison asks over HTTP, and a line counts only if its test uses a public item of the owner."
+bounds = "300 generated databases with up to 12 jobs and 1,200 requests, on the real servers, beside Go's. Nothing changes between two pages."
+missing = "For level 3, a line that counts for the owner although its test asks over HTTP. No model, because this only reads. Pages while jobs come and go: a job that changes its place can be on two pages or on none."
+change = "None."
+technique = "Ephyra, against Go's server."
+accept = "The bugs in `planted/jobs.toml` are noticed."
+priority = "P2"
+target = 3
+[guarantee.elsewhere]
+"generated queue_jobs_parity" = "The real server answers over HTTP, and all that it says of the jobs is from this file"
+"test go_parity::jobs::both_list_the_same_jobs" = "The test that makes these databases and requests, and reads the answers of the real server"
+
+[[guarantee]]
+id = "server-health"
+part = "Search and storage"
+promise = "A server says `up` only of what was up a short time ago, and answers in time, whatever PostgreSQL and the other servers do"
+owner = ["bitmagnet-rs/crates/bitmagnet-service/src/health.rs"]
+spec = ["docs/dev/rust-rewrite/spec/health.spock"]
+programs = ["bitmagnet-api", "bitmagnet-graphql"]
+levels = [1, 2, 3]
+evidence = ["model health::*", "driver health::*"]
+planted = ["planted/health.toml"]
+bounds = "Two other servers, and up to five faults in a run of 60 steps. The clock stands still while the real code works."
+missing = "The time that the program itself needs, as when the processor is busy."
+change = "None."
+technique = "Spock takes the steps with the real check, on a real PostgreSQL behind a relay."
+accept = "The bugs in `planted/health.toml` are noticed, those of the old check among them."
+priority = "P2"
+target = 3
+
+[[guarantee]]
 id = "search-pages"
 rules = ["search-pages"]
 part = "Search and storage"

@@ -67,6 +67,8 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Search and storage | [What the manifest names is complete and on disk, whenever the power fails](#parquet-publish) | L1, L2, L3, L4 | L4 | P1 |
 | Search and storage | [Folding layers of the file search never changes an answer, and a deleted torrent never comes back](#parquet-layers) | none | L3 | P1 |
 | Search and storage | [Each torrent search gets one answer in time, an error is never an empty page, and a path index that recovered is asked again](#search-answers) | L1, L2, L3 | L5 | P2 |
+| Search and storage | [The list of the queue jobs has each job that was asked for once, in the order that was asked for, and counts those of every queue](#queue-job-list) | none | L3 | P2 |
+| Search and storage | [A server says `up` only of what was up a short time ago, and answers in time, whatever PostgreSQL and the other servers do](#server-health) | L1, L2, L3 | L3 | P2 |
 | Search and storage | [The pages of a torrent search neither skip nor repeat a torrent while nothing changes](#search-pages) | none | L3 | P2 |
 | Search and storage | [Equal candidates of the path index keep their order when it writes a torrent again or merges its files](#path-index-order) | L1, L3 | L5 | P2 |
 | Search and storage | [Each page of the Torznab feed is right or an error, and pages neither skip nor repeat a torrent while none is added or deleted](#torznab-pages) | none | L3 | P1 |
@@ -915,6 +917,40 @@ Each torrent search gets one answer in time, an error is never an empty page, an
 - **Architecture:** The choice becomes a function without I/O, of what the index said and the time that is left.
 - **Way to L5:** Kani on that function, for every answer of the index and every error.
 - **Done when:** The routers that the model refuses are refused by the proof as well.
+
+### queue-job-list
+
+The list of the queue jobs has each job that was asked for once, in the order that was asked for, and counts those of every queue.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-service/src/catalog/queue_jobs.rs`
+- **Programs:** `bitmagnet-api`, `bitmagnet-graphql`
+- **Ways around it:** none known
+- **Now:** none. The real server and Go's give the same answers, and all 8 bugs in `planted/jobs.toml` are noticed. **That gives no level 3 yet**: the comparison asks over HTTP, and a line counts only if its test uses a public item of the owner.
+- **Evidence:** none that gives a level
+- **Evidence from elsewhere:** `generated queue_jobs_parity`: The real server answers over HTTP, and all that it says of the jobs is from this file; `test go_parity::jobs::both_list_the_same_jobs`: The test that makes these databases and requests, and reads the answers of the real server
+- **Refused:** 7 bugs planted in the code by [`planted/jobs.toml`](spec/planted/jobs.toml), when somebody starts them
+- **Bounds:** 300 generated databases with up to 12 jobs and 1,200 requests, on the real servers, beside Go's. Nothing changes between two pages.
+- **Missing:** For level 3, a line that counts for the owner although its test asks over HTTP. No model, because this only reads. Pages while jobs come and go: a job that changes its place can be on two pages or on none.
+- **Architecture:** None.
+- **Way to L3:** Ephyra, against Go's server.
+- **Done when:** The bugs in `planted/jobs.toml` are noticed.
+
+### server-health
+
+A server says `up` only of what was up a short time ago, and answers in time, whatever PostgreSQL and the other servers do.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-service/src/health.rs`
+- **Programs:** `bitmagnet-api`, `bitmagnet-graphql`
+- **Ways around it:** none known
+- **Now:** L1, L2, L3.
+- **Specification:** `docs/dev/rust-rewrite/spec/health.spock`
+- **Evidence:** `model health::*`, `driver health::*`
+- **Refused:** L2: 6 in the same campaigns; 6 bugs planted in the code by [`planted/health.toml`](spec/planted/health.toml), when somebody starts them
+- **Bounds:** Two other servers, and up to five faults in a run of 60 steps. The clock stands still while the real code works.
+- **Missing:** The time that the program itself needs, as when the processor is busy.
+- **Architecture:** None.
+- **Way to L3:** Spock takes the steps with the real check, on a real PostgreSQL behind a relay.
+- **Done when:** The bugs in `planted/health.toml` are noticed, those of the old check among them.
 
 ### search-pages
 
