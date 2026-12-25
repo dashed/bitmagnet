@@ -1,6 +1,8 @@
 module
 public import Triage.Spec
 public import Mathlib.Data.List.Perm.Basic
+public import Mathlib.Data.List.Induction
+import Mathlib.Order.Basic
 /-! Lemmas about the specification alone. -/
 
 @[expose] public section
@@ -34,9 +36,9 @@ def what (rules : Rules) (row : Option (Row Hash)) (underOther : Bool) : Becomes
   match row with
   | none => if underOther then .knownOtherName else .goesOn .torrent
   | some row => match row.lacksOfFiles rules with
-    | some files => .goesOn files
+    | some lacks => .goesOn lacks
     | none => match row.lacksOfCounts rules with
-      | some counts => .goesOn counts
+      | some lacks => .goesOn lacks
       | none => .known
 
 theorem Row.lacksOfFiles_eq_none {rules : Rules} {row : Row Hash} :
@@ -63,13 +65,13 @@ theorem Row.lacksOfCounts_eq_some {rules : Rules} {row : Row Hash} {lacks : Lack
       cases lacks <;> simp [Is, Lacks.NeedsAPeer, this, counts, new, files]
     · have some' : row.lacksOfCounts rules = some .newCounts := by
         have ne := mt lacksOfCounts_eq_none.1 new
-        unfold lacksOfCounts at ne ⊢
-        rw [if_pos counts] at ne ⊢
-        split
-        · rfl
-        · split
-          · rfl
-          · rename_i h _ h'; simp [h, h'] at ne
+        rcases row with ⟨_, _, _, _, at_⟩
+        cases at_ with
+        | none => simp_all [lacksOfCounts]
+        | some moment =>
+          by_cases old : moment < rules.oldBefore
+          · simp_all [lacksOfCounts]
+          · simp_all [lacksOfCounts]
       cases lacks <;> simp [Is, Lacks.NeedsAPeer, some', counts, new, files, has]
   · have : row.lacksOfCounts rules = some .counts := by simp [lacksOfCounts, counts]
     cases lacks <;> simp [Is, Lacks.NeedsAPeer, this, counts, files, has]
@@ -142,7 +144,7 @@ theorem firsts_concat (batch : List Hash) (hash : Hash) :
     have lt : p < batch.length := by
       have := List.mem_zipIdx mem
       simpa using this.2.1
-    rw [List.take_append_of_le_length lt.le]
+    simp only [List.take_append_of_le_length (Nat.le_of_lt lt)]
   · by_cases mem : hash ∈ batch <;> simp [mem]
 
 theorem hashes_of_firsts {batch : List Hash} {hash : Hash} :
@@ -152,7 +154,7 @@ theorem hashes_of_firsts {batch : List Hash} {hash : Hash} :
   | append_singleton batch last ih =>
     rw [firsts_concat, List.map_append, List.mem_append, ih]
     by_cases mem : last ∈ batch
-    · simp only [mem, if_true, List.map_nil, List.not_mem_nil, or_false, List.mem_append, List.mem_singleton]
+    · simp only [mem, ite_true, List.map_nil, List.not_mem_nil, or_false, List.mem_append, List.mem_singleton]
       constructor
       · exact Or.inl
       · rintro (h | rfl); exacts [h, mem]
@@ -166,7 +168,7 @@ theorem firsts_nodup (batch : List Hash) : ((firsts batch).map (·.1)).Nodup := 
     by_cases mem : last ∈ batch
     · simpa [mem] using ih
     · refine List.Nodup.append ih (by simp [mem]) ?_
-      simp only [mem, if_false, List.map_cons, List.map_nil, List.disjoint_singleton]
+      simp only [mem, ite_false, List.map_cons, List.map_nil, List.disjoint_singleton]
       exact fun h => mem (hashes_of_firsts.1 h)
 
 /-- They come in the order of the batch. -/
@@ -188,7 +190,7 @@ theorem rowOf_concat (rows : List (Row Hash)) (row : Row Hash) (hash : Hash) :
 
 theorem rowOf_eq_none {rows : List (Row Hash)} {hash : Hash} :
     rowOf rows hash = none ↔ ∀ row ∈ rows, row.hash ≠ hash := by
-  simp [rowOf, List.getLast?_eq_none_iff, List.filter_eq_nil_iff]
+  simp [rowOf]
 
 /-- The order of the rows doesn't matter, if there is one for a hash. -/
 theorem rowOf_perm {rows others : List (Row Hash)} (perm : rows.Perm others) (one : (rows.map (·.hash)).Nodup)
@@ -197,14 +199,16 @@ theorem rowOf_perm {rows others : List (Row Hash)} (perm : rows.Perm others) (on
     have nodup : ((rows.filter (·.hash = hash)).map (·.hash)).Nodup := one.sublist (List.filter_sublist.map _)
     have same : (rows.filter (·.hash = hash)).map (·.hash) =
         List.replicate (rows.filter (·.hash = hash)).length hash := by
-      rw [List.eq_replicate_iff]; simp
+      refine List.eq_replicate_iff.2 ⟨by simp, fun h mem => ?_⟩
+      obtain ⟨row, kept, rfl⟩ := List.mem_map.1 mem
+      simpa using (List.mem_filter.1 kept).2
     rw [same, List.nodup_replicate] at nodup
     exact nodup
   have perm' := perm.filter (·.hash = hash)
   unfold rowOf
   match eq : rows.filter (·.hash = hash) with
-  | [] => rw [eq] at perm'; rw [perm'.nil_eq]
-  | [row] => rw [eq] at perm'; rw [List.singleton_perm.1 perm']
+  | [] => rw [eq] at perm'; rw [eq, ← perm'.nil_eq]
+  | [row] => rw [eq] at perm'; rw [eq, ← List.singleton_perm.1 perm']
   | _ :: _ :: _ => simp [eq] at few
 
 /-- Rows of other hashes don't matter. -/
