@@ -2341,7 +2341,9 @@ those, so a crawler that doesn't get its places back saves none of them.
 - Load, and how fast a crawler is. The worlds are small.
 - A crawler that is stopped or killed on the way, and a database that goes away.
 - How long a crawler takes. In a network of a few nodes, both can take minutes until they ask a node for
-  hashes again. The campaign waits for that, and prints who was late and what it asked in that time.
+  hashes again: only a node that hasn't answered for five seconds is asked, and an answer about its
+  neighbours counts too. The campaign waits for that, and prints who was late and what it asked
+  in that time.
 
 ## Reading the standby counter
 
