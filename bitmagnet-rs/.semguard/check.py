@@ -18,9 +18,11 @@ DOOR = re.compile(r'^door\("([^"]+)", "([^"]+)"\)\.$', re.M)
 NOBODY = "nobody"
 # No such thing exists, so the check has to say so each time. If it doesn't, it wouldn't about the others either.
 MISSING = ("bitmagnet_common::on_disk::no_such_place", "crates/bitmagnet-common/src/accept.rs")
+MISSING_ELSEWHERE = ("std::process::no_such_place", NOBODY)
 ASKS = {
     "asks-uses": "names(From, To, File, Line)",
     "asks-homes": "defined_at(To, File, Line)",
+    "asks-names": "ref(From, To, _, File, Line)",
 }
 
 
@@ -36,6 +38,12 @@ def doors():
             sys.exit(f"{rule.name}: cannot read its doors, one on each line")
         found[rule.stem] = places
     return found or sys.exit("there are no rules")
+
+
+def owner(root, place):
+    """The crate that defines a place, or nothing if it isn't one of ours."""
+    crate = root / "crates" / re.match(r"<?(\w+)", place)[1].replace("_", "-")
+    return crate if crate.is_dir() else None
 
 
 def bypass(place, crate):
@@ -57,7 +65,7 @@ def plant(copy, rules):
     for rule, places in rules.items():
         for place, files in places.items():
             homes = [copy / "/".join(Path(file).parts[:2]) for file in sorted(files - {NOBODY})]
-            homes = homes or [copy / "crates" / re.match(r"<?(\w+)", place)[1].replace("_", "-")]
+            homes += [owner(copy, place) or copy / "crates/bitmagnet-common"]
             roots = [home / "src" / name for home in homes for name in ("lib.rs", "main.rs")]
             root = next((root for root in roots if root.exists()), None)
             if not root:
@@ -72,7 +80,7 @@ def plant(copy, rules):
 
 def ask(copy, rules):
     """Rules of its own, that find every use of a place and where it is defined."""
-    places = {place for places in rules.values() for place in places} | {MISSING[0]}
+    places = {place for places in rules.values() for place in places} | {MISSING[0], MISSING_ELSEWHERE[0]}
     facts = "".join(f'asked("{place}").\n' for place in sorted(places))
     for name, body in ASKS.items():
         (copy / f".semguard/rules/{name}.dl").write_text(f"% Asks.\n{facts}asked(To), {body}\n")
@@ -88,12 +96,15 @@ def run(semguard, copy):
 
 
 def problems(rules, planted, report):
-    found, uses, homes = set(), {}, {}
+    found, uses, homes, named = set(), {}, {}, set()
     for violation in report["violations"]:
         rule, file, line = violation["rule"], violation["file"], violation["line"]
         place, planted_here = violation["bindings"]["To"], Path(file).stem in planted
         if rule == "asks-homes":
             homes.setdefault(place, set()).add(file)
+        elif rule == "asks-names":
+            if not planted_here:
+                named.add(place)
         elif rule == "asks-uses":
             if not planted_here:
                 uses.setdefault(place, set()).add(file)
@@ -109,8 +120,10 @@ def problems(rules, planted, report):
             yield f"{rule}: finds {place} in {name}, where another place is planted"
     for rule, places in rules.items():
         for place, files in places.items():
-            if files == {NOBODY} and not homes.get(place):
+            if files == {NOBODY} and owner(ROOT, place) and not homes.get(place):
                 yield f"{rule}: there is no {place}"
+            if files == {NOBODY} and not owner(ROOT, place) and place not in named:
+                yield f"{rule}: no code here names {place}, not even a test, so nothing says that it exists"
             for file in sorted(files - {NOBODY} - uses.get(place, set())):
                 yield f"{rule}: {file} doesn't use {place} any more, so take it off the list"
 
@@ -134,10 +147,10 @@ def main():
     unread = sum(file.startswith("crates/") and file.endswith(".rs") for file in files) - read
     if unread > 0:
         wrong.append(f"semguard has read {read} files, {unread} fewer than there are")
-    missing = {"no-such-rule": {MISSING[0]: {MISSING[1]}}}
-    if len(list(problems(missing, {}, report | {"violations": [
-            v for v in report["violations"] if v["rule"] in ASKS]}))) != 1:
-        wrong.append("a place that doesn't exist isn't noticed, so this check says nothing")
+    answers = report | {"violations": [v for v in report["violations"] if v["rule"] in ASKS]}
+    for place, file in (MISSING, MISSING_ELSEWHERE):
+        if len(list(problems({"no-such-rule": {place: {file}}}, {}, answers))) != 1:
+            wrong.append(f"{place} doesn't exist, and that isn't noticed, so this check says nothing")
     if wrong:
         sys.exit("\n".join(wrong))
     print(f"{len(rules)} rules hold in {read} files, and each finds the bypasses to its places, "

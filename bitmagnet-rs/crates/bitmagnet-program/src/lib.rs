@@ -19,12 +19,14 @@
 //! signal either.
 
 mod frame;
+mod grpc;
 mod http;
 mod measures;
 mod stop;
 mod task;
 
 use std::future::Future;
+use std::io::Write as _;
 use std::net::SocketAddr;
 use std::process::{ExitCode, Termination};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -173,6 +175,7 @@ const TO_SEND_AN_ANSWER: Duration = Duration::from_secs(1);
 pub struct Work<R = Router> {
     http: R,
     clients: Clients,
+    parts: Vec<(&'static str, BoxFuture<()>)>,
     begin: Box<dyn FnOnce(Stop) -> Task<()> + Send>,
     judge: Box<dyn FnOnce() -> anyhow::Result<()> + Send>,
 }
@@ -218,9 +221,26 @@ impl<R: sealed::Routes> Work<R> {
         Ok(Work {
             http: self.http.router(),
             clients: self.clients,
+            parts: self.parts,
             begin: self.begin,
             judge: self.judge,
         })
+    }
+
+    /// Runs `part` too, if there is one, from when the work begins until a stop is asked for. It is
+    /// dropped then.
+    ///
+    /// If it ends by itself, also by a panic, that is a reason to stop. So nobody goes on with an old
+    /// index because what keeps it up to date is gone. `what` names it in the log.
+    pub fn beside(
+        mut self,
+        what: &'static str,
+        part: Option<impl Future<Output = ()> + Send + 'static>,
+    ) -> Self {
+        if let Some(part) = part {
+            self.parts.push((what, Box::pin(part)));
+        }
+        self
     }
 
     /// `http` answers while the work runs, also during its stop.
@@ -245,6 +265,7 @@ impl<R: sealed::Routes> Work<R> {
         Self {
             http,
             clients: Clients::AfterTheWork,
+            parts: Vec::new(),
             begin: Box::new(|stop| {
                 Task::spawn(async move {
                     let exit = run(stop).await;
@@ -280,6 +301,19 @@ impl Start {
         self.closers.push((what, Box::pin(close)));
     }
 
+    /// Runs something that blocks its thread, such as opening an index. The start needs this for it.
+    /// Without, neither a signal nor the limit of the start could end the program meanwhile.
+    ///
+    /// # Errors
+    /// Returns the error of `block`, or says that it panicked.
+    pub async fn blocking<T: Send + 'static>(
+        &self,
+        block: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+    ) -> anyhow::Result<T> {
+        let ended = tokio::task::spawn_blocking(block).await;
+        ended.context("a part of the start panicked")?
+    }
+
     /// Shows what `gather` returns on the page of the metrics, beside the metrics of the process.
     /// It runs for each request, and not any more when the closers run.
     pub fn measure<F>(&mut self, gather: impl Fn() -> F + Send + Sync + 'static)
@@ -292,7 +326,8 @@ impl Start {
 
 /// The end of a program. `main` returns it, and the process gets its exit code from it.
 ///
-/// Only [`run`] makes one:
+/// [`run`] makes one, and [`Ended::after_printing`] for a command that doesn't run the program. Nobody
+/// else can:
 ///
 /// ```compile_fail
 /// fn main() -> bitmagnet_program::Ended {
@@ -303,6 +338,20 @@ impl Start {
 #[must_use = "`main` has to return it, or the process says that all went well"]
 pub struct Ended {
     is_clean: bool,
+}
+
+impl Ended {
+    /// For a command that only prints something about the program. All went well if somebody got it.
+    pub fn after_printing(text: &str) -> Self {
+        let mut output = std::io::stdout().lock();
+        let printed = writeln!(output, "{text}").and_then(|()| output.flush());
+        if let Err(error) = &printed {
+            eprintln!("could not print it: {error}");
+        }
+        Self {
+            is_clean: printed.is_ok(),
+        }
+    }
 }
 
 impl Termination for Ended {

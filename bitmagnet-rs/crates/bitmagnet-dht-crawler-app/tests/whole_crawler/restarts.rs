@@ -307,7 +307,8 @@ fn what_a_crawler_says_it_saved_outlives_it() {
     let lives = |g: &mut Source| {
         let shape = Shape {
             seed: g.draw(&gens::int(0..=u64::MAX)),
-            nodes: 14,
+            // With only a few, both crawlers may take minutes until they ask a node for hashes again.
+            nodes: 70,
             torrents: 60,
             hybrids: 200,
             asking_nodes: 300,

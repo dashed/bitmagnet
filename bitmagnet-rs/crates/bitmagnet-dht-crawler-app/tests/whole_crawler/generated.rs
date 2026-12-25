@@ -238,9 +238,8 @@ fn met(case: &Case, outcome: &Outcome) -> BTreeSet<&'static str> {
                         let names = is.names.iter().filter(|name| there(name.torrent));
                         named_by.extend(names.map(|name| (*name, node)));
                     }
-                    (Asks::GetPeers, Some(hash)) if is.is_forgetful => {
+                    (Asks::GetPeers, Some(_)) if is.is_forgetful => {
                         add("a node without the peers of a hash that it named");
-                        let _ = hash;
                     }
                     (Asks::GetPeers, Some(hash)) => drop(asked.insert(hash)),
                     (Asks::Scrape, _) if is.is_plain => add("a node without counts"),
