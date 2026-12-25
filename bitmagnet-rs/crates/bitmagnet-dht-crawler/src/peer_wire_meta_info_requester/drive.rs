@@ -34,10 +34,9 @@ const PEER: [u8; 20] = *b"-YY0001-peer01234567";
 /// What the peer says it is, before its hash and its ID. It knows the extension protocol.
 const GREETING: &[u8; 28] = b"\x13BitTorrent protocol\0\0\0\0\0\x10\0\0";
 
-/// A torrent whose metadata has exactly this size.
+/// A torrent whose metadata has exactly this size. The key of its padding sorts after all others, as it has to.
 pub(super) fn metadata(size: usize) -> Vec<u8> {
-    let start =
-        "d6:lengthi1e4:name4:name12:piece lengthi16384e6:pieces20:aaaaaaaaaaaaaaaaaaaa7:padding";
+    let start = "d6:lengthi1e4:name4:name12:piece lengthi16384e6:pieces20:aaaaaaaaaaaaaaaaaaaa2:zz";
     let all = |padding: usize| start.len() + padding.to_string().len() + 1 + padding + 1;
     let padding = (0..size).find(|padding| all(*padding) == size);
     let padding = padding.expect("no size here is one that a longer number skips");
