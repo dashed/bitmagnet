@@ -317,7 +317,7 @@ def departure(printed):
     detail = report.get("detail") or ""
     # If more than one field differs, the first is on the next line.
     said = re.search(r"^(?:the spec's|the closest step) .*(?:(?<=:)\n.*)?", detail, re.M) or re.match(r".*", detail)
-    return [ended, (campaigns.left_at(detail) or "no action").split("::")[-1], short(in_one_line(said[0]))]
+    return [ended, (campaigns.place(detail)[0] or "no action").split("::")[-1], short(in_one_line(said[0]))]
 
 
 def failure(catch, printed):
