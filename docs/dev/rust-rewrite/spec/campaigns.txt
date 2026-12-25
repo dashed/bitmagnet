@@ -195,6 +195,16 @@ model dht_transactions::bug_takes_the_one_that_rests_longest             step_pr
 model dht_transactions::driven                                           ok in only 1 states
 model dht_transactions::known_limit_the_same_node_is_asked_again         invariant State::an_answer_ends_only_its_own_query
 
+model dht_table::dht_table                                     ok
+model dht_table::more_hashes                                   ok
+model dht_table::more_peers                                    ok
+model dht_table::bug_a_dropped_node_is_still_known             invariant State::who_is_known_at_an_address_is_there
+model dht_table::bug_a_node_is_still_known_where_it_was        invariant State::who_is_known_at_an_address_is_there
+model dht_table::bug_a_refused_torrent_becomes_known           invariant State::a_hash_known_at_an_address_has_a_peer_there
+model dht_table::bug_a_peer_too_many_stays                     invariant State::the_limit_holds
+model dht_table::bug_a_hash_is_still_known_where_its_peer_was  invariant State::a_hash_known_at_an_address_has_a_peer_there
+model dht_table::bug_an_empty_address_stays                    invariant State::each_known_address_has_a_node_or_a_peer
+
 model maintenance_stop::maintenance                              ok
 model maintenance_stop::bug_takes_a_closed_queue_for_an_own_end  invariant State::a_stop_from_outside_is_a_good_end
 model maintenance_stop::bug_is_clean_after_every_signal          invariant State::a_good_end_is_true
@@ -747,6 +757,16 @@ driver dht_transactions::bug_dht_transactions_takes_answers_of_other_nodes  work
 driver dht_transactions::bug_dht_transactions_never_times_out               works  diverges
 driver dht_transactions::bug_dht_transactions_refuses_everything            works  refused_enabled before its first step
 
+driver dht_table::real_dht_table                                 works  ok in 200 runs
+driver dht_table::real_dht_table_more_hashes                     works  ok in 200 runs
+driver dht_table::real_dht_table_more_peers                      works  ok in 200 runs
+driver dht_table::bug_real_dht_table_still_knows_a_dropped_node  works  diverges
+driver dht_table::bug_real_dht_table_takes_one_peer              works  diverges
+driver dht_table::bug_real_dht_table_loses_the_newest_peer       works  diverges
+driver dht_table::bug_real_dht_table_keeps_a_peer_too_many       works  diverges
+driver dht_table::bug_real_dht_table_has_one_more_place          works  diverges
+driver dht_table::bug_real_dht_table_refuses_everything          works  diverges before its first step
+
 driver maintenance_stop::maintenance_stop                                          works  ok in 300 runs
 driver maintenance_stop::maintenance_stop_to_every_corner                          works  ok in 50 runs
 driver maintenance_stop::bug_maintenance_stop_takes_a_closed_queue_for_an_own_end  works  diverges
@@ -1116,6 +1136,8 @@ test importer.test::TestARolledBackSourceIsCreatedAgain                         
 test importer.test::TestADeadlockIsNoLostGroup                                        ok
 test importer.test::TestAGroupThatMeetsAnActiveJob                                    ok
 test importer.test::TestGeneratedImports                                              ok
+test importer.test::TestLiveImportAnswers                                             ok
+test importer.test::TestLiveImport                                                    skipped
 test importer.test::TestSpockDrive                                                    skipped
 
 test httpserver.test::TestImport                                                      ok
@@ -1257,6 +1279,7 @@ generated file_extension       passed 20000 tests
 generated title_distance       passed 20000 tests
 generated best_title_match     passed 20000 tests
 generated classification       passed 20000 tests
+generated import_line          passed 20000 tests
 
 [lean]
 
@@ -1351,6 +1374,12 @@ proof bitmagnet_batch_plan.next_chunk_starts_after_the_last_torrent  Classical.c
 proof bitmagnet_batch_plan.page_becomes_one_plan                     Classical.choice, Quot.sound, propext
 proof bitmagnet_batch_plan.page_is_taken_iff                         Classical.choice, Quot.sound, propext
 proof bitmagnet_batch_plan.the_first_different_byte_decides          Classical.choice, Quot.sound, propext
+
+proof Bitmagnet.Import.every_text_has_one_cut                    Quot.sound, propext
+proof bitmagnet_import_lines.a_line_comes_out_with_its_newline   Classical.choice, Quot.sound, propext
+proof bitmagnet_import_lines.no_more_is_held_than_the_limit      Classical.choice, Quot.sound, propext
+proof bitmagnet_import_lines.the_lines_are_those_of_the_text     Classical.choice, Quot.sound, propext
+proof bitmagnet_import_lines.where_a_piece_ends_does_not_matter  Classical.choice, Quot.sound, propext
 
 proof bitmagnet_metadata_exchange.a_peer_that_has_the_metadata_is_heard        Classical.choice, Quot.sound, propext
 proof bitmagnet_metadata_exchange.an_offer_begins_with_nothing                 Classical.choice, Quot.sound, propext
@@ -1557,6 +1586,10 @@ harness bitmagnet_queue::cleanup::sweep::proofs::a_sweep_got_through_if_and_only
 harness bitmagnet_queue::cleanup::sweep::proofs::an_answer_is_taken_as_it_is_unless_it_contradicts_itself                        2 covers
 harness bitmagnet_queue::cleanup::sweep::proofs::the_most_overdue_job_is_that_of_all_batches_of_this_sweep_and_of_no_other       2 covers
 harness bitmagnet_queue::cleanup::sweep::proofs::the_next_batch_follows_at_once_only_if_this_one_was_full_and_deleted_something  2 covers
+
+harness bitmagnet_queue::settlement::proofs::a_job_runs_unless_it_is_late_or_miscounted  5 covers
+harness bitmagnet_queue::settlement::proofs::every_retry_leaves_one_run_less             3 covers
+harness bitmagnet_queue::settlement::proofs::the_answer_of_the_handler_settles_the_job   4 covers
 
 # In webui-react-client.yml.
 [drive-webui]
