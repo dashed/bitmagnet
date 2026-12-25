@@ -1536,6 +1536,13 @@ proof bitmagnet_metadata_rules.blocked_iff                                    Cl
 proof bitmagnet_metadata_rules.every_metadata_ends_as_it_should               Classical.choice, Quot.sound, propext
 proof bitmagnet_metadata_rules.saved_iff                                      Classical.choice, Quot.sound, propext
 
+proof bitmagnet_node_answers.a_hash_ends_once_and_last            Classical.choice, Quot.sound, propext
+proof bitmagnet_node_answers.each_named_node_goes_back            Classical.choice, Quot.sound, propext
+proof bitmagnet_node_answers.get_peers_does_exactly_this          Classical.choice, Quot.sound, propext
+proof bitmagnet_node_answers.it_is_about_what_was_asked           Classical.choice, Quot.sound, propext
+proof bitmagnet_node_answers.only_an_answer_goes_on               Classical.choice, Quot.sound, propext
+proof bitmagnet_node_answers.only_silence_is_held_against_a_node  Classical.choice, Quot.sound, propext
+proof bitmagnet_node_answers.scrape_does_exactly_this             Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.admission_rule               Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.all_is_every_member          Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.at_most_160_levels           Classical.choice, Quot.sound, propext

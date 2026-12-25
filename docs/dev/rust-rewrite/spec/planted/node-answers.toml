@@ -1,0 +1,101 @@
+# What the crawler does after it has asked a node about a hash. The proofs are in bitmagnet-proofs/NodeAnswers.
+
+[programs.answers]
+cargo = "-p bitmagnet-node-answers --lib"
+
+[[bugs]]
+name = "the hash that goes on is the name of the node"
+file = "crates/bitmagnet-node-answers/src/lib.rs"
+edits = [
+  { old = "Becomes::GoesOn(found(question, answer.knows))\n            };", new = "Becomes::GoesOn(found(Question { hash: answer.id, ..question }, answer.knows))\n            };" },
+]
+caught_by = [
+  { program = "answers", test = "tests::who_has_a_torrent", message = "GoesOn(Found { hash: [2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2], node: \"asked\", knows: [\"b\", \"a\", \"b\"] })) right:" },
+  { proof = "get_peers_does_exactly_this", loses = ["a_hash_ends_once_and_last", "each_named_node_goes_back", "it_is_about_what_was_asked", "only_an_answer_goes_on", "only_silence_is_held_against_a_node"] },
+]
+
+[[bugs]]
+name = "the counts that go on belong to the name of the node"
+file = "crates/bitmagnet-node-answers/src/lib.rs"
+edits = [
+  { old = "becomes: Becomes::GoesOn(found(question, answer.knows)),", new = "becomes: Becomes::GoesOn(found(Question { hash: answer.id, ..question }, answer.knows))," },
+]
+caught_by = [
+  { program = "answers", test = "tests::how_many_have_a_torrent", message = "GoesOn(Found { hash: [2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2], node: \"asked\", knows: 0 })) right:" },
+  { proof = "scrape_does_exactly_this", loses = ["a_hash_ends_once_and_last", "each_named_node_goes_back", "it_is_about_what_was_asked", "only_an_answer_goes_on", "only_silence_is_held_against_a_node"] },
+]
+
+[[bugs]]
+name = "a hash goes on without a peer"
+file = "crates/bitmagnet-node-answers/src/lib.rs"
+edits = [
+  { old = "if answer.knows.len() == 0 {", new = "if answer.knows.len() == usize::MAX {" },
+]
+caught_by = [
+  { program = "answers", test = "tests::who_has_a_torrent", message = "left: ([\"one\", \"two\", \"one\"], GoesOn(Found {" },
+  { proof = "get_peers_does_exactly_this", loses = ["a_hash_ends_once_and_last", "each_named_node_goes_back", "it_is_about_what_was_asked", "only_an_answer_goes_on", "only_silence_is_held_against_a_node"] },
+]
+
+[[bugs]]
+name = "the nodes of an answer without a peer are lost"
+file = "crates/bitmagnet-node-answers/src/lib.rs"
+edits = [
+  { old = """
+            let becomes = if answer.knows.len() == 0 {
+                Becomes::Leaves(NoPeer::NoPeers)
+            } else {
+""", new = """
+            let becomes = if answer.knows.len() == 0 {
+                return without_nodes(Becomes::Leaves(NoPeer::NoPeers));
+            } else {
+""" },
+]
+caught_by = [
+  { program = "answers", test = "tests::who_has_a_torrent", message = "left: ([], Leaves(NoPeers)) right: ([\"one\", \"two\", \"one\"], Leaves(NoPeers))" },
+  { proof = "get_peers_does_exactly_this", loses = ["a_hash_ends_once_and_last", "each_named_node_goes_back", "it_is_about_what_was_asked", "only_an_answer_goes_on", "only_silence_is_held_against_a_node"] },
+]
+
+[[bugs]]
+name = "a hash whose node was silent is given up without a reason"
+file = "crates/bitmagnet-node-answers/src/lib.rs"
+edits = [
+  { old = "Asked::NoAnswer => without_nodes(Becomes::Leaves(NoCounts::NoAnswer)),", new = "Asked::NoAnswer => without_nodes(Becomes::IsGivenUp)," },
+]
+caught_by = [
+  { program = "answers", test = "tests::how_many_have_a_torrent", message = "left: ([], IsGivenUp) right: ([], Leaves(NoAnswer))" },
+  { proof = "scrape_does_exactly_this", loses = ["a_hash_ends_once_and_last", "each_named_node_goes_back", "it_is_about_what_was_asked", "only_an_answer_goes_on", "only_silence_is_held_against_a_node"] },
+]
+
+[[bugs]]
+name = "the table forgets a node because the crawler stops"
+file = "crates/bitmagnet-node-answers/src/lib.rs"
+edits = [
+  { old = """
+        Asked::NoAnswer => Learns::IsSilent { node },
+        Asked::NotSent | Asked::Stopped => Learns::Nothing,
+""", new = """
+        Asked::NoAnswer | Asked::Stopped => Learns::IsSilent { node },
+        Asked::NotSent => Learns::Nothing,
+""" },
+]
+caught_by = [
+  { program = "answers", test = "tests::the_table_forgets_a_node_only_if_it_was_silent", message = "left: IsSilent { node: \"asked\" } right: Nothing" },
+  { proof = "get_peers_does_exactly_this", loses = ["a_hash_ends_once_and_last", "each_named_node_goes_back", "it_is_about_what_was_asked", "only_an_answer_goes_on", "only_silence_is_held_against_a_node", "scrape_does_exactly_this"] },
+]
+
+[[bugs]]
+name = "the table forgets a node that was not asked"
+file = "crates/bitmagnet-node-answers/src/lib.rs"
+edits = [
+  { old = """
+        Asked::NoAnswer => Learns::IsSilent { node },
+        Asked::NotSent | Asked::Stopped => Learns::Nothing,
+""", new = """
+        Asked::NoAnswer | Asked::NotSent => Learns::IsSilent { node },
+        Asked::Stopped => Learns::Nothing,
+""" },
+]
+caught_by = [
+  { program = "answers", test = "tests::the_table_forgets_a_node_only_if_it_was_silent", message = "left: IsSilent { node: \"asked\" } right: Nothing" },
+  { proof = "get_peers_does_exactly_this", loses = ["a_hash_ends_once_and_last", "each_named_node_goes_back", "it_is_about_what_was_asked", "only_an_answer_goes_on", "only_silence_is_held_against_a_node", "scrape_does_exactly_this"] },
+]

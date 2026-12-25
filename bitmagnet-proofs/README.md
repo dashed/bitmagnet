@@ -318,6 +318,39 @@ gives each torrent exactly one end, and that some torrent of each version is sav
   **It doesn't ask the crate yet.**
 - **That these are the right rules** is no question for a proof. The three that block a hash are those of the Go app.
 
+## What follows from an answer
+
+Two stages of the crawler ask a node about a hash: who has the torrent, and how many have it. `bitmagnet-node-answers`
+says what follows from what became of the question. `Spec.lean` has all of that as one list, in the order in which it is
+done: what the routing table hears, which nodes go back to the maintenance, and how the hash ends. It is written without
+the code. IDs, addresses, nodes and counts are any types there, so nothing can depend on what is in them.
+
+`Promises.lean` reads what the code gives as such a list. The theorems are about every question and everything that can
+become of it:
+
+| Promise                                                                                                    | Theorem                                                   |
+| ---------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
+| 1. What is done is the list of the specification, and nothing panics.                                      | `get_peers_does_exactly_this`, `scrape_does_exactly_this` |
+| 2. It is about the hash and the node of the question.                                                      | `it_is_about_what_was_asked`                              |
+| 3. The hash ends once: it goes on, leaves for a reason, or is given up because of a stop. That comes last. | `a_hash_ends_once_and_last`                               |
+| 4. Exactly the nodes that the answer names go back, in their order and as often as they are named.         | `each_named_node_goes_back`                               |
+| 5. A hash goes on only with an answer, and with what the answer said. Without a peer it doesn't.           | `only_an_answer_goes_on`                                  |
+| 6. A node counts as silent exactly if it was asked and didn't answer.                                      | `only_silence_is_held_against_a_node`                     |
+
+The first line says all, and the others follow from it. They are there because they are easier to compare with what the
+crawler should do.
+
+**Bounds and assumptions:**
+
+- **No program uses the crate yet.** So nothing in the crawler rests on these theorems, and the matrix has no row for
+  them.
+- Once it is used, a stage still has to tell the crate the truth about the question, and to do what it says. No theorem
+  is about that.
+- That the nodes that go back find room, and that a stop ends the way back, belongs to the loop of the stage.
+
+The planted bugs are those of [`node-answers.toml`](../docs/dev/rust-rewrite/spec/planted/node-answers.toml), see
+[above](#planted-bugs).
+
 ## The routing tree
 
 `Spec.lean` has a finite set of IDs with a value for each, the rule that says which ID may join it, and the order
