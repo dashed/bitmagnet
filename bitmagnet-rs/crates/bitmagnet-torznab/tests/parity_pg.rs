@@ -17,7 +17,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::TcpListener;
-use std::process::Output;
+use std::process::Stdio;
 use std::time::Duration;
 
 use axum::body::{to_bytes, Body};
@@ -26,6 +26,8 @@ use axum::Router;
 use bitmagnet_db::{GooseHeadMismatch, PgPool};
 use bitmagnet_torznab::{admit_pg, pg_router, Config, PgAdmissionError};
 use sqlx::postgres::PgPoolOptions;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::TcpStream;
 use tower::ServiceExt;
 
 mod parity_support;
@@ -94,7 +96,7 @@ async fn real_pg_router_matches_go_goldens_without_mutation() {
         Err(PgAdmissionError::Head(GooseHeadMismatch::Unexpected { required, actual }))
             if required == EXPECTED_GOOSE_VERSION - 1 && actual == EXPECTED_GOOSE_VERSION
     ));
-    assert_goose_mismatch_precedes_listener_bind(&reader_dsn).await;
+    assert_a_wrong_schema_answers_nobody(&reader_dsn).await;
 
     let app = pg_router(
         Config::default().merge_defaults(),
@@ -353,43 +355,50 @@ async fn table_fingerprints(pool: &PgPool) -> BTreeMap<&'static str, (i64, Strin
     fingerprints
 }
 
-async fn assert_goose_mismatch_precedes_listener_bind(dsn: &str) {
-    let occupied = TcpListener::bind("127.0.0.1:0").expect("reserve a loopback listener");
-    let listen_addr = occupied
-        .local_addr()
-        .expect("reserved listener has an address");
-    let output = mismatch_process(dsn, &listen_addr.to_string()).await;
-    assert!(
-        !output.status.success(),
-        "a process that requires an older schema must fail"
-    );
-
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains(&format!(
-            "Goose migration head is {EXPECTED_GOOSE_VERSION}; required version {}",
-            EXPECTED_GOOSE_VERSION - 1
-        )),
-        "typed Goose mismatch must be the process failure: {stderr}"
-    );
-    assert!(
-        !stderr.contains("Address already in use"),
-        "the HTTP bind must not run before Goose admission: {stderr}"
-    );
-
-    drop(occupied);
-}
-
-async fn mismatch_process(dsn: &str, listen_addr: &str) -> Output {
-    tokio::process::Command::new(env!("CARGO_BIN_EXE_bitmagnet-torznab"))
+/// The program has its address before it knows the schema, so a client may wait in line.
+async fn assert_a_wrong_schema_answers_nobody(dsn: &str) {
+    let free = TcpListener::bind("127.0.0.1:0").expect("reserve a loopback listener");
+    let address = free.local_addr().expect("the listener has an address");
+    drop(free);
+    let mut program = tokio::process::Command::new(env!("CARGO_BIN_EXE_bitmagnet-torznab"))
         .env_clear()
         .env("BITMAGNET_POSTGRES_DSN", dsn)
         .env("BITMAGNET_POSTGRES_MAX_CONNECTIONS", "1")
         .arg("--listen-addr")
-        .arg(listen_addr)
+        .arg(address.to_string())
         .arg("--expected-goose-version")
         .arg((EXPECTED_GOOSE_VERSION - 1).to_string())
-        .output()
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("run Torznab binary against the newest schema");
+
+    let mut answers = Vec::new();
+    let until_it_ends = async {
+        while program.try_wait().expect("ask for its end").is_none() {
+            if let Ok(mut client) = TcpStream::connect(address).await {
+                let request =
+                    b"GET /healthz HTTP/1.1\r\nhost: torznab\r\nconnection: close\r\n\r\n";
+                let _ = client.write_all(request).await;
+                let _ = client.read_to_end(&mut answers).await;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), until_it_ends)
         .await
-        .expect("run Torznab binary against the newest schema")
+        .expect("a program that requires an older schema ends");
+    let answers = String::from_utf8_lossy(&answers);
+    assert!(answers.is_empty(), "it has answered: {answers}");
+
+    let output = program.wait_with_output().await.expect("its output");
+    assert_eq!(output.status.code(), Some(1));
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        said.contains(&format!(
+            "Goose migration head is {EXPECTED_GOOSE_VERSION}; required version {}",
+            EXPECTED_GOOSE_VERSION - 1
+        )),
+        "typed Goose mismatch must be the process failure: {said}"
+    );
 }
