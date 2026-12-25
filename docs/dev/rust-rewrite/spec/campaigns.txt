@@ -203,6 +203,16 @@ model dht_transactions::bug_takes_the_one_that_rests_longest             step_pr
 model dht_transactions::driven                                           ok in only 1 states
 model dht_transactions::known_limit_the_same_node_is_asked_again         invariant State::an_answer_ends_only_its_own_query
 
+model dht_table::dht_table                                     ok
+model dht_table::more_hashes                                   ok
+model dht_table::more_peers                                    ok
+model dht_table::bug_a_dropped_node_is_still_known             invariant State::who_is_known_at_an_address_is_there
+model dht_table::bug_a_node_is_still_known_where_it_was        invariant State::who_is_known_at_an_address_is_there
+model dht_table::bug_a_refused_torrent_becomes_known           invariant State::a_hash_known_at_an_address_has_a_peer_there
+model dht_table::bug_a_peer_too_many_stays                     invariant State::the_limit_holds
+model dht_table::bug_a_hash_is_still_known_where_its_peer_was  invariant State::a_hash_known_at_an_address_has_a_peer_there
+model dht_table::bug_an_empty_address_stays                    invariant State::each_known_address_has_a_node_or_a_peer
+
 model maintenance_stop::maintenance                              ok
 model maintenance_stop::bug_takes_a_closed_queue_for_an_own_end  invariant State::a_stop_from_outside_is_a_good_end
 model maintenance_stop::bug_is_clean_after_every_signal          invariant State::a_good_end_is_true
@@ -282,16 +292,23 @@ model stage_ledger::a_closed_stage_ends                           ok
 model stage_ledger::bug_drops_uncounted                           invariant State::no_hash_is_lost
 model stage_ledger::bug_forgets_results                           invariant State::no_result_is_lost
 model stage_ledger::bug_ends_twice                                invariant State::sums_are_right
-model stage_ledger::bug_ignores_the_limit                         invariant State::the_limit_holds
+model stage_ledger::bug_ignores_the_limit                         invariant State::each_place_does_one_thing
 model stage_ledger::bug_takes_when_closed                         step_property State::nothing_starts_once_closed
 model stage_ledger::bug_starts_when_closed                        step_property State::nothing_starts_once_closed
 model stage_ledger::bug_is_too_sure                               step_property State::is_not_too_sure
+model stage_ledger::bug_keeps_its_place                           invariant State::each_place_does_one_thing
+model stage_ledger::bug_forgets_its_work                          invariant State::no_work_is_lost
+model stage_ledger::bug_forgets_what_it_did                       invariant State::sums_are_right
+model stage_ledger::bug_waits_as_work                             invariant State::sums_are_right
+model stage_ledger::bug_hands_on_twice                            invariant State::sums_are_right
 model stage_ledger::driven                                        ok in only 1 states
 model stage_ledger::driven_one_at_a_time                          ok in only 1 states
 # spock prove, for every size. `~FLAW` puts that flaw into the model, and its proof has to fail.
-inductive stage_ledger::any_size                                  proved 144 obligations
+inductive stage_ledger::any_size                                  proved 253 obligations
 inductive stage_ledger::any_size~DropsUncounted                   refused State::end preserves State::no_hash_is_lost
-inductive stage_ledger::any_size~IgnoresTheLimit                  refused State::start preserves State::the_limit_holds
+inductive stage_ledger::any_size~IgnoresTheLimit                  refused State::start preserves State::each_place_does_one_thing#1
+inductive stage_ledger::any_size~KeepsItsPlace                    refused State::end preserves State::each_place_does_one_thing#2
+inductive stage_ledger::any_size~ForgetsItsWork                   refused State::end preserves State::no_work_is_lost
 inductive stage_ledger::any_size~StartsWhenClosed                 refused State::start satisfies State::nothing_starts_once_closed
 
 model program_frame::program                                              ok
@@ -748,6 +765,16 @@ driver dht_transactions::bug_dht_transactions_takes_answers_of_other_nodes  work
 driver dht_transactions::bug_dht_transactions_never_times_out               works  diverges
 driver dht_transactions::bug_dht_transactions_refuses_everything            works  refused_enabled before its first step
 
+driver dht_table::real_dht_table                                 works  ok in 200 runs
+driver dht_table::real_dht_table_more_hashes                     works  ok in 200 runs
+driver dht_table::real_dht_table_more_peers                      works  ok in 200 runs
+driver dht_table::bug_real_dht_table_still_knows_a_dropped_node  works  diverges
+driver dht_table::bug_real_dht_table_takes_one_peer              works  diverges
+driver dht_table::bug_real_dht_table_loses_the_newest_peer       works  diverges
+driver dht_table::bug_real_dht_table_keeps_a_peer_too_many       works  diverges
+driver dht_table::bug_real_dht_table_has_one_more_place          works  diverges
+driver dht_table::bug_real_dht_table_refuses_everything          works  diverges before its first step
+
 driver maintenance_stop::maintenance_stop                                          works  ok in 300 runs
 driver maintenance_stop::maintenance_stop_to_every_corner                          works  ok in 50 runs
 driver maintenance_stop::bug_maintenance_stop_takes_a_closed_queue_for_an_own_end  works  diverges
@@ -811,8 +838,8 @@ driver stage_ledger::real_ledger                                  works  ok in 2
 driver stage_ledger::real_ledger_one_at_a_time                    works  ok in 200 runs
 driver stage_ledger::bug_refuses_everything                       works  refused_enabled before its first step
 driver stage_ledger::bug_forgets_a_batch                          works  diverges
-driver stage_ledger::bug_has_a_higher_limit                       works  diverges
-driver stage_ledger::bug_has_a_lower_limit                        works  refused_enabled
+driver stage_ledger::bug_has_a_higher_limit                       works  diverges before its first step
+driver stage_ledger::bug_has_a_lower_limit                        works  diverges before its first step
 
 driver program_frame::frame                                               works  ok in 150 runs
 driver program_frame::frame_cuts_a_client                                 works  ok in 1 runs
@@ -1117,6 +1144,8 @@ test importer.test::TestARolledBackSourceIsCreatedAgain                         
 test importer.test::TestADeadlockIsNoLostGroup                                        ok
 test importer.test::TestAGroupThatMeetsAnActiveJob                                    ok
 test importer.test::TestGeneratedImports                                              ok
+test importer.test::TestLiveImportAnswers                                             ok
+test importer.test::TestLiveImport                                                    skipped
 test importer.test::TestSpockDrive                                                    skipped
 
 test httpserver.test::TestImport                                                      ok
@@ -1250,6 +1279,7 @@ generated file_extension       passed 20000 tests
 generated title_distance       passed 20000 tests
 generated best_title_match     passed 20000 tests
 generated classification       passed 20000 tests
+generated import_line          passed 20000 tests
 
 [lean]
 
@@ -1345,6 +1375,12 @@ proof bitmagnet_batch_plan.page_becomes_one_plan                     Classical.c
 proof bitmagnet_batch_plan.page_is_taken_iff                         Classical.choice, Quot.sound, propext
 proof bitmagnet_batch_plan.the_first_different_byte_decides          Classical.choice, Quot.sound, propext
 
+proof Bitmagnet.Import.every_text_has_one_cut                    Quot.sound, propext
+proof bitmagnet_import_lines.a_line_comes_out_with_its_newline   Classical.choice, Quot.sound, propext
+proof bitmagnet_import_lines.no_more_is_held_than_the_limit      Classical.choice, Quot.sound, propext
+proof bitmagnet_import_lines.the_lines_are_those_of_the_text     Classical.choice, Quot.sound, propext
+proof bitmagnet_import_lines.where_a_piece_ends_does_not_matter  Classical.choice, Quot.sound, propext
+
 proof bitmagnet_metadata_exchange.a_peer_that_has_the_metadata_is_heard        Classical.choice, Quot.sound, propext
 proof bitmagnet_metadata_exchange.an_offer_begins_with_nothing                 Classical.choice, Quot.sound, propext
 proof bitmagnet_metadata_exchange.every_exchange                               Classical.choice, Quot.sound, propext
@@ -1379,15 +1415,17 @@ proof bitmagnet_routing_tree.gets_in_while_there_is_room  Classical.choice, Quot
 proof bitmagnet_routing_tree.origin_never_gets_in         Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.put_adds_or_changes_nothing  Classical.choice, Quot.sound, propext
 
+proof bitmagnet_stage_ledger.each_place_does_one_thing    Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_ledger.every_history                 Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_ledger.every_place_is_free           propext
 proof bitmagnet_stage_ledger.has_room_is_true              Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_ledger.items_is_what_is_left         Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_ledger.no_item_is_lost               Quot.sound, propext
 proof bitmagnet_stage_ledger.no_result_is_lost             Quot.sound, propext
+proof bitmagnet_stage_ledger.no_work_is_lost               Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_ledger.nothing_is_left               Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_ledger.nothing_starts_after_the_end  Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_ledger.starts_while_there_is_room    Classical.choice, Quot.sound, propext
-proof bitmagnet_stage_ledger.the_limit_holds               propext
 
 proof StagePlaces.a_rate_limit_is_a_number_of_places                  Classical.choice, Quot.sound, propext
 proof StagePlaces.more_places_change_nothing_iff_another_is_as_tight  Classical.choice, Quot.sound, propext

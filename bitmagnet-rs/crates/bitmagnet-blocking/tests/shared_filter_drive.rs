@@ -180,28 +180,34 @@ impl SharedFilter {
                 process.hear(Duration::ZERO).await?;
             }
             // Whoever gets a lock has it as soon as the other lets go. So who doesn't have it here
-            // does wait.
-            let waits: Vec<(String, String)> = sqlx::query_as(
-                "SELECT a.application_name, CASE WHEN l.locktype <> 'advisory' THEN 'ForATorrent' \
+            // does wait. But PostgreSQL tells a client of an error before it lets go of the locks of
+            // that transaction. So who has answered is only done when it has none left.
+            let locks: Vec<(String, Option<String>)> = sqlx::query_as(
+                "SELECT a.application_name, CASE WHEN l.granted THEN NULL \
+                 WHEN l.locktype <> 'advisory' THEN 'ForATorrent' \
                  WHEN l.objsubid = 2 THEN 'ToCommit' ELSE 'ForTheFilter' END \
                  FROM pg_locks l JOIN pg_stat_activity a USING (pid) \
-                 WHERE a.datname = current_database() AND NOT l.granted",
+                 WHERE a.datname = current_database()",
             )
             .fetch_all(&mut self.admin)
             .await?;
-            let waits: BTreeMap<String, String> = waits.into_iter().collect();
+            let has_locks: BTreeSet<&str> = locks.iter().map(|(name, _)| name.as_str()).collect();
+            let waits: BTreeMap<&str, &String> = locks
+                .iter()
+                .filter_map(|(name, wait)| Some((name.as_str(), wait.as_ref()?)))
+                .collect();
             let mut at = BTreeMap::new();
             for (name, process) in &self.processes {
-                match (process.asked.is_some(), waits.get(*name)) {
-                    (false, _) => at.insert(*name, "Idle".to_owned()),
-                    (true, Some(wait)) => at.insert(*name, wait.clone()),
-                    (true, None) => None,
+                match (process.asked.is_some(), waits.get(name)) {
+                    (false, _) if !has_locks.contains(name) => at.insert(*name, "Idle".to_owned()),
+                    (true, Some(wait)) => at.insert(*name, (*wait).clone()),
+                    _ => None,
                 };
             }
             if at.len() == self.processes.len() {
                 return Ok(at);
             }
-            ensure!(Instant::now() < deadline, "still busy: {waits:?}");
+            ensure!(Instant::now() < deadline, "still busy: {locks:?}");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
