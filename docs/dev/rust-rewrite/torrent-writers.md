@@ -6,6 +6,12 @@ A torrent gets its content from a `process_torrent` job. So whoever changes some
 
 **How a program asks:** with the function `ensure_process_torrent_jobs` in PostgreSQL. In Go that is `queue.EnsureJobsAfterCommit`, in Rust `bitmagnet-queue`. An insert into `queue_jobs` isn't enough: an equal job may have read the torrent already, and still be running.
 
+**That nothing is saved if the job can't be made** has a test for each program that asks for one, on a real PostgreSQL:
+
+- Go's crawler: `TestATorrentWithoutItsJobIsNotSaved` lets each insert of a job fail.
+- Go's importer: the drivers of [`import_stream.spock`](spec/import_stream.spock) have storage that writes everything but the job.
+- Rust's crawler: the generated runs `crawler_saves` let the statement for any table fail, also the one for the jobs.
+
 ## Changes without a job
 
 These are all that there are. Each has a reason, or an end.
@@ -44,6 +50,16 @@ These are all that there are. Each has a reason, or an end.
 | `internal/database/query/query.go` | 1 | a setting for one read | the reader's | none |
 | `internal/database/databasetest/databasetest.go` | 3 | databases for tests | none | none |
 | `internal/protocol/dht/server/health_collector.go` | 2 | numbers in memory, not the database | none | none |
+
+## Migrations
+
+No function and no trigger in the database changes what a job reads. But a migration can do it while it runs, and then it has to ask for the jobs itself, or somebody has to run `reprocess` after it. The same test compares this table with the migrations.
+
+| File | Places | What they change |
+| --- | --- | --- |
+| `migrations/00002_files_status.sql` | 2 | fills the new `files_status` from `single_file`, and back |
+| `migrations/00014_content_types.sql` | 2 | names the type `book` in the hints `ebook`, and back |
+| `migrations/00023_v2_infohash.sql` | 1 | fills the new `info_hash_v1` and `meta_version` |
 
 ## Rust
 

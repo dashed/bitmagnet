@@ -34,7 +34,11 @@ var (
 	// Any other method can run such a text too, and it can stand far from there.
 	writeSQL = regexp.MustCompile(`(?i)\b(insert\s+into|update|delete\s+from|merge\s+into|truncate(\s+table)?|copy)\s+` +
 		`(only\s+)?(public\.)?"?(torrent|content|queue_jobs|bloom_filters)`)
-	inventoryEntry = regexp.MustCompile("(?m)^\\| `([^`]+\\.go)` +\\| +(\\d+) +\\| ")
+	// What a migration changes of the tables that a job reads.
+	changeSQL = regexp.MustCompile(`(?i)\b(insert\s+into|update|merge\s+into|copy)\s+(only\s+)?(public\.)?` +
+		`"?(torrents|torrent_hints|torrents_torrent_sources)\b`)
+	comment        = regexp.MustCompile(`(?m)--.*$`)
+	inventoryEntry = regexp.MustCompile("(?m)^\\| `([^`]+\\.(?:go|sql))` +\\| +(\\d+) +\\| ")
 )
 
 // writesIn counts what in a Go file may write to the database: calls by their name, and texts in SQL.
@@ -49,7 +53,15 @@ func writesIn(t *testing.T, name string, source []byte) int {
 	ast.Inspect(file, func(node ast.Node) bool {
 		switch node := node.(type) {
 		case *ast.BasicLit:
-			if node.Kind == token.STRING && writeSQL.MatchString(node.Value) {
+			if node.Kind != token.STRING {
+				break
+			}
+
+			// Without its quotes, and with `\"` and `\n` as what they stand for.
+			text, err := strconv.Unquote(node.Value)
+			require.NoError(t, err)
+
+			if writeSQL.MatchString(text) {
 				writes++
 			}
 		case *ast.CallExpr:
@@ -80,6 +92,7 @@ func TestTheFinderSeesEachWayToWrite(t *testing.T) {
 		`db.Exec(text)`: 1,
 		`db.Exec("UPDATE torrents SET name = ''")`:                             2,
 		"db.Raw(`\n  insert into\n    public.torrents values (1)`).Scan(&row)": 1,
+		`db.Raw("DELETE FROM\ntorrents RETURNING name").Scan(&row)`:            1,
 		`builder.WriteString("DELETE FROM \"torrent_hints\"")`:                 1,
 		`db.Raw("SELECT update_torrents FROM torrents").Scan(&row)`:            0,
 		`os.Create(path)`:                    0,
@@ -126,6 +139,19 @@ func TestEachPlaceThatWritesIsInTheInventory(t *testing.T) {
 
 			return err
 		}))
+	}
+
+	migrations, err := filepath.Glob(filepath.Join(repository, "migrations", "*.sql"))
+	require.NoError(t, err)
+	require.NotEmpty(t, migrations)
+
+	for _, path := range migrations {
+		source, err := os.ReadFile(path)
+		require.NoError(t, err)
+
+		if changes := changeSQL.FindAll(comment.ReplaceAll(source, nil), -1); len(changes) > 0 {
+			found["migrations/"+filepath.Base(path)] = len(changes)
+		}
 	}
 
 	assert.Equal(t, listed, found, "say in %s what the new place changes, and who asks for the job", inventory)
