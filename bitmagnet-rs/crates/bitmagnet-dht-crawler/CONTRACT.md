@@ -491,9 +491,13 @@ is how one sees it.
 
 **`can_save` saves nothing.** It has PostgreSQL write a message to its log that
 nobody reads, `pg_logical_emit_message(true, 'bitmagnet', '')`. That needs no right
-and no table, and its commit waits for the disk like any other. On PostgreSQL 16
-with a slow WAL writer it was on the disk each time, where `pg_current_xact_id()`
-never was.
+and no table. Its commit waits for the disk, also where `synchronous_commit` is off
+for all others. On PostgreSQL 16 with a slow WAL writer it was on the disk each time,
+where `pg_current_xact_id()` never was.
+
+**`Saved` says that PostgreSQL has answered the `COMMIT`.** Whether that is on the
+disk by then is for `synchronous_commit` to say. The crawler leaves that as it is, and
+so does Go's.
 
 **Saving again changes nothing if the plan was saved:** the inserts meet their own
 rows. Go's crawler does the same.

@@ -33,9 +33,9 @@ impl Table {
     async fn new(name: &'static str) -> Self {
         let dsn = std::env::var("BITMAGNET_POSTGRES_DSN").expect("set BITMAGNET_POSTGRES_DSN");
         let options: PgConnectOptions = dsn.parse().expect("a DSN");
-        // The server of the tests may be told not to wait for the disk, which is faster.
-        let options = options.options([("synchronous_commit", "on")]);
-        let (proxy, proxied) = Proxy::start(options.clone().application_name(name)).await;
+        // Whoever needs the disk has to ask for it, whatever the server of the tests is told.
+        let without_disk = options.clone().options([("synchronous_commit", "off")]);
+        let (proxy, proxied) = Proxy::start(without_disk.application_name(name)).await;
         let connect = |options| {
             PgPoolOptions::new()
                 .max_connections(1)

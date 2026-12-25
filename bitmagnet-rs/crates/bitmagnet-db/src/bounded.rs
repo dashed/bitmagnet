@@ -246,9 +246,10 @@ impl<T> BoundedTransaction<T> {
 
 /// Has PostgreSQL save something that nobody needs, so `Ok` says that it can save at the moment.
 ///
-/// It writes a message into the log that PostgreSQL saves its changes with, and waits as long as any
-/// commit does: until that is on the disk, unless `synchronous_commit` is off. A transaction that only
-/// takes a number would not wait. This needs no table and no right.
+/// It writes a message into the log that PostgreSQL saves its changes with, and waits until that is on
+/// the disk, and on that of a standby that commits wait for. It asks for that itself, as a server, a
+/// database or a role can be told that commits don't wait. A transaction that only takes a number
+/// would not wait either way. This needs no table and no right.
 ///
 /// # Errors
 ///
@@ -258,7 +259,8 @@ pub async fn save_nothing(pool: &PgPool, until: Instant) -> Result<(), BoundedEr
     let left = until.saturating_duration_since(Instant::now());
     // One message is one transaction.
     let sql = format!(
-        "{}; SELECT pg_logical_emit_message(true, 'bitmagnet', '')",
+        "{}; SET LOCAL synchronous_commit = on; \
+         SELECT pg_logical_emit_message(true, 'bitmagnet', '')",
         settings(left, connection.server_version_num())
     );
     run(&mut connection, until, sqlx::AssertSqlSafe(sql)).await?;

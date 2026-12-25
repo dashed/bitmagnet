@@ -519,7 +519,17 @@ edits = [
   { old = "SELECT pg_logical_emit_message(true, 'bitmagnet', '')", new = "SELECT pg_current_xact_id()" },
 ]
 caught_by = [
-  { program = "bounded_pg", test = "nothing_is_saved_only_if_something_could_be", message = 'assertion failed: on_disk.expect("a position") >= written.expect("a position")' },
+  { program = "bounded_pg", test = "nothing_is_saved_only_if_something_could_be", message = "is on the disk, and" },
+]
+
+[[bugs]]
+name = "the question waits for the disk only if the server is told to"
+file = "crates/bitmagnet-db/src/bounded.rs"
+edits = [
+  { old = "SET LOCAL synchronous_commit = on; ", new = "" },
+]
+caught_by = [
+  { program = "bounded_pg", test = "nothing_is_saved_only_if_something_could_be", message = "is on the disk, and" },
 ]
 
 # The jobs that read the torrents of a batch.

@@ -1532,7 +1532,7 @@ async fn exact_default_triple_ban_blocks_original_hash_false_and_ignores_error()
         .iter()
         .map(|hash| BlockCall {
             hashes: vec![encode_hex(hash.as_bytes())],
-            // Go keeps the hash for a later flush. Ours is durable at once.
+            // Go keeps the hash for a later flush. Ours is committed at once.
             flush: false,
         })
         .collect::<Vec<_>>();
