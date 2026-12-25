@@ -1073,6 +1073,7 @@ test bounded_pg::a_commit_without_an_answer_is_unknown                          
 test bounded_pg::work_is_there_as_a_whole_or_not_at_all                               ok
 test bounded_pg::a_write_says_what_became_of_it                                       ok
 test bounded_pg::a_part_of_a_step_can_be_taken_back                                   ok
+test bounded_pg::a_part_can_have_parts_of_its_own                                     ok
 
 # reader_pg is bitmagnet-db's, and has nothing to do with the module `reader` above.
 test reader_pg::after_the_limit_the_query_is_gone                                     ok

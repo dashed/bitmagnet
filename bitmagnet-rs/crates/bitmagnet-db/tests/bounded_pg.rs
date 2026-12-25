@@ -62,6 +62,14 @@ impl Table {
         sqlx::AssertSqlSafe(sql.replace("NAME", self.name))
     }
 
+    async fn insert(&self, part: &mut OpenTransaction<'_>, number: i32) -> sqlx::Result<()> {
+        sqlx::query(self.sql("INSERT INTO NAME VALUES ($1)"))
+            .bind(number)
+            .execute(&mut **part)
+            .await
+            .map(drop)
+    }
+
     async fn numbers(&self) -> Vec<i32> {
         sqlx::query_scalar(self.sql("SELECT number FROM NAME ORDER BY number"))
             .fetch_all(&self.admin)
@@ -331,7 +339,7 @@ async fn a_part_of_a_step_can_be_taken_back() {
                 let mut part = transaction.begin().await?;
                 sqlx::query(table.sql("INSERT INTO NAME VALUES ($1)"))
                     .bind(number)
-                    .execute(&mut *part)
+                    .execute(&mut **part)
                     .await?;
                 if stays {
                     part.commit().await?;
@@ -348,5 +356,47 @@ async fn a_part_of_a_step_can_be_taken_back() {
         .await;
     assert!(matches!(committed, Commit::Done(())), "{committed:?}");
     assert_eq!(table.numbers().await, [1, 3]);
+    table.drop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]
+async fn a_part_can_have_parts_of_its_own() {
+    let table = Table::new("bounded_part_of_part").await;
+    let committed = Write::begin(&table.pool, Instant::now() + SOON)
+        .await
+        .expect("begin")
+        .step(Torrents, async |mut transaction, ()| {
+            for (number, outer_stays, inner_stays) in [
+                (10, true, true),
+                (20, true, false),
+                (30, false, true),
+                (40, false, false),
+            ] {
+                let mut outer = transaction.begin().await?;
+                table.insert(&mut outer, number).await?;
+                let mut inner = outer.begin().await?;
+                table.insert(&mut inner, number + 1).await?;
+                if inner_stays {
+                    inner.commit().await?;
+                } else {
+                    inner.rollback().await?;
+                }
+                table.insert(&mut outer, number + 2).await?;
+                if outer_stays {
+                    outer.commit().await?;
+                } else {
+                    outer.rollback().await?;
+                }
+                assert!(table.numbers().await.is_empty(), "there is no commit yet");
+            }
+            Ok::<_, BoundedError>(())
+        })
+        .await
+        .expect("the step")
+        .commit()
+        .await;
+    assert!(matches!(committed, Commit::Done(())), "{committed:?}");
+    assert_eq!(table.numbers().await, [10, 11, 12, 20, 22]);
     table.drop().await;
 }
