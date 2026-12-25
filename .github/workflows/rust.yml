@@ -1828,6 +1828,66 @@ jobs:
 
   # `cargo test` leaves out what needs a database, or minutes, and passes. Each of those tests has to
   # have passed in one of the jobs here.
+  crawler-network:
+    name: whole crawlers on a made-up DHT
+    runs-on: ubuntu-latest
+    # A test that hangs would hold it for 6 hours.
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: "1.99.1"
+      # The tests only copy it. It exists in the enclosed network and nowhere else.
+      BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/bitmagnet
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # One step compares campaigns.txt with the base of a pull request.
+          fetch-depth: 2
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23.6"
+      - uses: ./.github/actions/enclosed-network
+      - name: Apply goose migrations (the Go schema is the source of truth), and build Go's program
+        working-directory: ${{ github.workspace }}
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          go install github.com/pressly/goose/v3/cmd/goose@v3.24.1
+          enclosed "$(go env GOPATH)/bin/goose" -dir migrations postgres \
+            "$BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL?sslmode=disable" up
+          go build -o "$RUNNER_TEMP/bitmagnet" .
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: ./.github/actions/protoc
+      - uses: ./.github/actions/optimised-dependencies
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bitmagnet-rs
+          save-if: ${{ github.event_name == 'push' }}
+      # From here on, a test binary in which no test runs fails its step.
+      - name: Start the record of what runs
+        working-directory: ${{ github.workspace }}
+        run: docs/dev/rust-rewrite/spec/campaigns.py start "$RUNNER_TEMP/campaigns" >> "$GITHUB_ENV"
+      # Whoever compiles may use the network, and whoever runs a crawler may not.
+      - name: Build the crawler and its tests
+        run: cargo test --locked -p bitmagnet-dht-crawler-app --test whole_crawler --no-run
+      - name: Let both crawlers find the same torrents, where they can reach nobody else
+        env:
+          BITMAGNET_GO_PROGRAM: ${{ runner.temp }}/bitmagnet
+        run: >-
+          enclosed cargo test --locked --offline -p bitmagnet-dht-crawler-app --test whole_crawler
+          -- --ignored --nocapture
+      - name: Compare what ran with campaigns.txt
+        if: ${{ !cancelled() }}
+        working-directory: ${{ github.workspace }}
+        run: docs/dev/rust-rewrite/spec/campaigns.py verdict
+      - name: Keep the record for every-test-ran
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ran-crawler-network
+          path: ${{ env.CAMPAIGNS }}/tests
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
   every-test-ran:
     name: every ignored test ran in a job
     needs:
@@ -1835,6 +1895,7 @@ jobs:
       - test-long
       - test-search-pg
       - search-service-pg
+      - crawler-network
       - live-go-parity
       - lean
       - drive-pg
