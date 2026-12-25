@@ -207,7 +207,7 @@ needs = ["[#222](https://github.com/dashed/bitmagnet/issues/222)", "dht-decoder"
 [[guarantee]]
 id = "dht-routing-tree"
 part = "DHT messages"
-promise = "The routing tree is exactly the set of IDs that were admitted and not dropped, and its counts are true"
+promise = "The routing tree is exactly the set of IDs that were admitted and not dropped, each with its own value, and its counts are true"
 owner = ["bitmagnet-rs/crates/bitmagnet-routing-tree/src/lib.rs"]
 programs = ["bitmagnet-dht-crawler-app"]
 spec = ["bitmagnet-proofs/RoutingTree/Spec.lean"]
@@ -235,6 +235,9 @@ needs = ["[#219](https://github.com/dashed/bitmagnet/issues/219)", "[#38](https:
 "proof bitmagnet_routing_tree.bucket_counts_are_true" = "Each bucket counts the IDs that share so many first bits with the origin"
 "proof bitmagnet_routing_tree.closest_is_distinct_members" = "`closest` gives distinct IDs of the set, as many as are asked for or as there are"
 "proof bitmagnet_routing_tree.closest_is_the_first" = "`closest` gives the first ones in the written order"
+"proof bitmagnet_routing_tree.all_is_every_member" = "`all` gives every ID of the set, once"
+"proof bitmagnet_routing_tree.get_is_the_value" = "`get` gives the value that was put in for this ID, and nothing if the ID is not there"
+"proof bitmagnet_routing_tree.get_mut_changes_one_value" = "A change through `get_mut` changes the value of this ID and nothing else"
 [guarantee.only_in]
 'RoutingTree::new\(' = ["bitmagnet-dht/src/routing_tree.rs", "bitmagnet-dht/src/ktable_core.rs", "bitmagnet-dht/src/node_table.rs"]
 
@@ -244,8 +247,8 @@ part = "DHT messages"
 promise = "The node table, the hash table and the map by address agree with each other after every change"
 owner = ["bitmagnet-rs/crates/bitmagnet-dht/src/ktable_core.rs"]
 programs = ["bitmagnet-dht-crawler-app"]
-state = "Fixed cases, and recorded answers of Go."
-missing = "A model of the three together."
+state = "Fixed cases, and recorded answers of Go. Each tree keeps what belongs to its IDs, so there is no map beside it that could miss a node or a hash."
+missing = "A model of the two tables and the map by address together."
 change = "None yet. All three are private to one type already."
 technique = "Spock drives the real `KTableCore`. The model takes the theorems about the tree as its rules. Then `spock prove` for every size."
 accept = "The driver runs in CI, a table that refuses everything is refused, and so are planted bugs in each of the three maps."

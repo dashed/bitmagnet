@@ -186,8 +186,9 @@ node keyspace that directly consumes `RoutingTree`:
   endpoint independently;
 - the origin is rejected. A new accepted ID installs its address; an existing
   ID returns `AlreadyExists` and updates its address even when the bucket is
-  full; a capacity rejection changes neither routing nor payload state. Drop
-  removes both states and a successful drop reopens capacity;
+  full; a capacity rejection changes nothing. The tree keeps the address with
+  its ID, so neither can be there without the other. Drop removes both and
+  reopens capacity;
 - an exact closest target returns only that node, matching Go's keyspace
   shortcut. An absent target uses the routing tree's exact traversal and
   returns at most eight payloads; and

@@ -1,5 +1,5 @@
-//! The tree against `bitmagnet-proofs/RoutingTree/Spec.lean`, written out in Rust: a set of IDs, the rule
-//! that says which one may join it, and the order of `closest`.
+//! The tree against `bitmagnet-proofs/RoutingTree/Spec.lean`, written out in Rust: a set of IDs with a value
+//! for each, the rule that says which one may join it, and the order of `closest`.
 //!
 //! The proofs say more than this test, and are about every history. It is here for the bugs of
 //! `planted/routing-tree.toml`: a proof also stops at right code that is written in another way, and here
@@ -72,7 +72,7 @@ struct Specification {
     origin: Id,
     capacity: usize,
     splitting: bool,
-    members: BTreeSet<Id>,
+    members: BTreeMap<Id, u64>,
 }
 
 impl Specification {
@@ -83,14 +83,14 @@ impl Specification {
         let is_closer = |member: &Id| {
             let of_member = xor(*member, self.origin);
             let is_alone = |other: &Id| other == member || shared(*other, id) < shared(*member, id);
-            if self.members.iter().all(is_alone) {
+            if self.members.keys().all(is_alone) {
                 (0..20).all(|byte| distance[byte] & of_member[byte] == distance[byte])
             } else {
                 of_member < distance
             }
         };
         self.members
-            .iter()
+            .keys()
             .filter(|member| is_closer(member))
             .count()
     }
@@ -99,14 +99,18 @@ impl Specification {
     fn has_room(&self, id: Id) -> (bool, bool) {
         let bucket = shared(id, self.origin);
         let in_bucket = |member: &&Id| shared(**member, self.origin) == bucket;
-        let bucket_has_room = self.members.iter().filter(in_bucket).count() < self.capacity;
+        let bucket_has_room = self.members.keys().filter(in_bucket).count() < self.capacity;
         let may_join = bucket_has_room || self.splitting && self.closer(id) < self.capacity;
         (bucket_has_room, may_join)
     }
 
-    fn closest(&self, target: Id, limit: usize) -> Vec<Id> {
-        let mut closest: Vec<Id> = self.members.iter().copied().collect();
-        closest.sort_by_key(|id| (u32::MAX - shared(*id, target), xor(*id, self.origin)));
+    fn closest(&self, target: Id, limit: usize) -> Vec<(Id, &u64)> {
+        let mut closest: Vec<_> = self
+            .members
+            .iter()
+            .map(|(id, value)| (*id, value))
+            .collect();
+        closest.sort_by_key(|(id, _)| (u32::MAX - shared(*id, target), xor(*id, self.origin)));
         closest.truncate(limit);
         closest
     }
@@ -114,17 +118,19 @@ impl Specification {
 
 /// One call of the tree. What went well, or which theorem of `Promises.lean` is wrong about the answer.
 fn step(
-    tree: &mut RoutingTree,
+    tree: &mut RoutingTree<u64>,
     of: &mut Specification,
     numbers: &mut Numbers,
     id: Id,
 ) -> Result<&'static str, &'static str> {
-    let kind = match numbers.below(4) {
+    let kind = match numbers.below(5) {
         0 | 1 => {
-            let is_member = of.members.contains(&id);
+            let is_member = of.members.contains_key(&id);
             let (bucket_has_room, may_join) = of.has_room(id);
             let is_new = id != of.origin && !is_member;
-            let put = tree.put(id);
+            // A member keeps the value that it has.
+            let value = numbers.next();
+            let put = tree.put(id, value);
             if id == of.origin && put != RoutingPutResult::Rejected {
                 return Err("origin_never_gets_in");
             }
@@ -139,7 +145,7 @@ fn step(
                 return Err("admission_rule");
             }
             if accepted {
-                of.members.insert(id);
+                of.members.insert(id, value);
             }
             match put {
                 RoutingPutResult::Accepted => "accepted",
@@ -148,23 +154,36 @@ fn step(
             }
         }
         2 => {
-            let was_there = of.members.remove(&id);
-            if tree.drop(id) != was_there {
+            let expected = of.members.remove(&id);
+            if tree.drop(id) != expected {
                 return Err("drop_removes_exactly");
             }
-            if was_there {
+            if expected.is_some() {
                 "dropped"
             } else {
                 "nothing to drop"
             }
         }
+        3 => {
+            let value = numbers.next();
+            let (there, expected) = (tree.get_mut(id), of.members.get_mut(&id));
+            if there.is_some() != expected.is_some() {
+                return Err("get_mut_changes_one_value");
+            }
+            if let (Some(there), Some(expected)) = (there, expected) {
+                (*there, *expected) = (value, value);
+                "changed"
+            } else {
+                "nothing to change"
+            }
+        }
         _ => {
             let limit = numbers.pick(&[0, 1, 3, 8, usize::MAX]);
             let (closest, expected) = (tree.closest(id, limit), of.closest(id, limit));
-            let distinct: BTreeSet<Id> = closest.iter().copied().collect();
+            let distinct: BTreeSet<Id> = closest.iter().map(|(id, _)| *id).collect();
             if distinct.len() != closest.len()
                 || closest.len() != expected.len()
-                || !distinct.is_subset(&of.members)
+                || !distinct.iter().all(|id| of.members.contains_key(id))
             {
                 return Err("closest_is_distinct_members");
             }
@@ -177,10 +196,21 @@ fn step(
     if tree.count() != of.members.len() {
         return Err("count_is_true");
     }
-    if tree.contains(id) != of.members.contains(&id)
-        || !of.members.iter().all(|member| tree.contains(*member))
+    if tree.contains(id) != of.members.contains_key(&id)
+        || !of.members.keys().all(|member| tree.contains(*member))
     {
         return Err("contains_is_membership");
+    }
+    if tree.get(id) != of.members.get(&id)
+        || !of
+            .members
+            .iter()
+            .all(|(member, value)| tree.get(*member) == Some(value))
+    {
+        return Err("get_is_the_value");
+    }
+    if tree.all() != of.closest(of.origin, usize::MAX) {
+        return Err("all_is_every_member");
     }
     Ok(kind)
 }
@@ -200,7 +230,7 @@ fn each_answer_is_that_of_the_specification() {
             origin,
             capacity: numbers.pick(&[0, 1, 2, 4, 8, usize::MAX]),
             splitting: numbers.below(2) == 0,
-            members: BTreeSet::new(),
+            members: BTreeMap::new(),
         };
         let mut tree = RoutingTree::new(origin, of.capacity, of.splitting);
         for call in 1..=numbers.below(120) {
@@ -223,6 +253,8 @@ fn each_answer_is_that_of_the_specification() {
         "there already",
         "dropped",
         "nothing to drop",
+        "changed",
+        "nothing to change",
         "closest",
     ] {
         assert!(kinds.get(kind) > Some(&1_000), "{kind}: {kinds:?}");

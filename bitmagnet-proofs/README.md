@@ -197,20 +197,21 @@ CI doesn't run these three.
 
 ## The routing tree
 
-`Spec.lean` has a finite set of IDs, the rule that says which ID may join it, and the order of `closest`. It
-knows of no tree. `every_history` ties the crate to it: after `RoutingTree::new` with any origin and capacity,
-with or without splitting, and any calls of `put` and `drop`, no call has panicked or overflowed, each has
-answered like the set, and the tree stands for that set (`Stands`). The code has 20 bytes for an ID and
-the specification a number of 160 bits: `each_id_has_its_bytes` says that these are the same. The other theorems
-are about each tree that stands for a set:
+`Spec.lean` has a finite set of IDs with a value for each, the rule that says which ID may join it, and the order
+of `closest`. It knows of no tree. `every_history` ties the crate to it: after `RoutingTree::new` with any origin
+and capacity, with or without splitting, and any calls of `put`, `get_mut` and `drop`, no call has panicked or
+overflowed, each has answered like the set, and the tree stands for that set (`Stands`). The code has 20 bytes for
+an ID and the specification a number of 160 bits: `each_id_has_its_bytes` says that these are the same. The other
+theorems are about each tree that stands for a set:
 
-| Promise                                            | Theorems                                                                        |
-| -------------------------------------------------- | ------------------------------------------------------------------------------- |
-| 1. It is a set.                                    | `contains_is_membership`, `put_adds_or_changes_nothing`, `drop_removes_exactly` |
-| 2. The cached counts are true.                     | `count_is_true`, `branch_counts_are_true`, `bucket_counts_are_true`             |
-| 3. Nothing panics, and a leaf is at most 160 deep. | `every_history`, `at_most_160_levels`, and `⦃ ⦄` in each of the others          |
-| 4. `closest` is right.                             | `closest_is_distinct_members`, `closest_is_the_first`                           |
-| 5. The rule of admission is the written one.       | `admission_rule`, `origin_never_gets_in`, `gets_in_while_there_is_room`         |
+| Promise                                             | Theorems                                                                        |
+| --------------------------------------------------- | ------------------------------------------------------------------------------- |
+| 1. It is a set.                                     | `contains_is_membership`, `put_adds_or_changes_nothing`, `drop_removes_exactly` |
+| 2. Each member has its own value.                   | `get_is_the_value`, `get_mut_changes_one_value`, and those of 1                 |
+| 3. The cached counts are true.                      | `count_is_true`, `branch_counts_are_true`, `bucket_counts_are_true`             |
+| 4. Nothing panics, and a leaf is at most 160 deep.  | `every_history`, `at_most_160_levels`, and `⦃ ⦄` in each of the others          |
+| 5. `closest` is right, and `all` leaves nobody out. | `closest_is_distinct_members`, `closest_is_the_first`, `all_is_every_member`    |
+| 6. The rule of admission is the written one.        | `admission_rule`, `origin_never_gets_in`, `gets_in_while_there_is_room`         |
 
 **Left out of the translation:** the derived `Debug` of the crate's types. The one of a type that contains itself
 does not compile in Lean. No function that is translated calls it: Aeneas refuses to translate a call of
@@ -243,6 +244,8 @@ written out in Rust. The last column has the first wrong answer.
 | `contains` stays one level behind after the first branch         | `contains_spec`                       | put, `contains_is_membership` | a member is not found                 |
 | `closest` asks the second child for the whole limit              | `closest_spec`                        | `closest`                     | more than the limit                   |
 | `closest` starts with the branch away from the target            | `closest_spec`                        | `closest`                     | not the first ones                    |
+| `get` gives the value of whatever leaf it ends at                | `get_spec`                            | `get_is_the_value`            | the value of another ID               |
+| `closest` gives the distance to the origin in place of the ID    | `closest_spec`                        | `closest`                     | an ID that is no member               |
 
 - **put** stands for `every_history`, `put_adds_or_changes_nothing`, `admission_rule`, `origin_never_gets_in` and
   `gets_in_while_there_is_room`. All five rest on one lemma, `put_spec`, and fall together. Only the histories
@@ -250,7 +253,8 @@ written out in Rust. The last column has the first wrong answer.
 - **drop** stands for `every_history` and `drop_removes_exactly`. `count_is_true` keeps its proof even if a drop
   leaves a wrong count: it speaks of a tree that stands for a set, and after such a drop nothing says any more
   that the tree does.
-- **`closest`** stands for `closest_is_distinct_members` and `closest_is_the_first`.
+- **`closest`** stands for `closest_is_distinct_members` and `closest_is_the_first`, and for
+  `all_is_every_member` where the answer names a wrong ID.
 
 Two mistakes in `Spec.lean`, with the right code, stop `put_spec` too: a bucket that never has room, and one with
 room for one more than its capacity. CI doesn't run these two.

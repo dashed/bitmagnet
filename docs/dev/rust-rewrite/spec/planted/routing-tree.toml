@@ -9,13 +9,9 @@ name = "a drop leaves the cached count of the branch as it was"
 file = "crates/bitmagnet-routing-tree/src/lib.rs"
 edits = [
   { old = '''
-                    return false;
-                }
                 counts[branch] = children[branch].count();
-''', new = '''
-                    return false;
-                }
-''' },
+                let total''', new = '''
+                let total''' },
 ]
 caught_by = [
   { proof = "remove_spec", loses = ["every_history", "drop_removes_exactly"] },
@@ -38,10 +34,10 @@ name = "a drop leaves the count of the bucket as it was"
 file = "crates/bitmagnet-routing-tree/src/lib.rs"
 edits = [
   { old = '''
-        self.bucket_counts[bucket] -= 1;
-        true''', new = '''
-        let _ = bucket;
-        true''' },
+                self.bucket_counts[bucket] -= 1;
+                Some(*value)''', new = '''
+                let _ = bucket;
+                Some(*value)''' },
 ]
 caught_by = [
   { proof = "drop_spec", loses = ["every_history", "drop_removes_exactly"] },
@@ -69,25 +65,7 @@ caught_by = [
 name = "the second child is asked for the whole limit"
 file = "crates/bitmagnet-routing-tree/src/lib.rs"
 edits = [
-  { old = '''
-.closest_without_path(limit - result.len());
-                    result.extend_from_slice(&more);
-                }
-                result
-            }
-        }
-    }
-
-    fn closest_without_path''', new = '''
-.closest_without_path(limit);
-                    result.extend_from_slice(&more);
-                }
-                result
-            }
-        }
-    }
-
-    fn closest_without_path''' },
+  { old = "children[1 - branch].closest_without_path(origin, limit, found);", new = "children[1 - branch].closest_without_path(origin, limit + found.len(), found);" },
 ]
 caught_by = [
   { proof = "closest_spec", loses = ["closest_is_distinct_members", "closest_is_the_first"] },
@@ -119,8 +97,8 @@ caught_by = [
 name = "closest starts with the branch away from the target"
 file = "crates/bitmagnet-routing-tree/src/lib.rs"
 edits = [
-  { old = "let mut result = children[branch].closest_to_subpath(path, next_depth, limit);", new = "let mut result = children[1 - branch].closest_to_subpath(path, next_depth, limit);" },
-  { old = "let more = children[1 - branch].closest_without_path(", new = "let more = children[branch].closest_without_path(" },
+  { old = "children[branch].closest_to_subpath(path, depth + 1, origin, limit, found);", new = "children[1 - branch].closest_to_subpath(path, depth + 1, origin, limit, found);" },
+  { old = "children[1 - branch].closest_without_path(origin, limit, found);", new = "children[branch].closest_without_path(origin, limit, found);" },
 ]
 caught_by = [
   { proof = "closest_spec", loses = ["closest_is_distinct_members", "closest_is_the_first"] },
@@ -173,26 +151,12 @@ name = "a refused ID still raises the count of its bucket"
 file = "crates/bitmagnet-routing-tree/src/lib.rs"
 edits = [
   { old = '''
-        if self.bucket_counts[bucket] >= self.bucket_capacity
-            && (!self.splitting_enabled
                 || self.root.count_closer_than_subpath(distance, 0) >= self.bucket_capacity)
         {
-            return RoutingPutResult::Rejected;
-        }
 ''', new = '''
-        self.bucket_counts[bucket] += 1;
-        if self.bucket_counts[bucket] > self.bucket_capacity
-            && (!self.splitting_enabled
                 || self.root.count_closer_than_subpath(distance, 0) >= self.bucket_capacity)
         {
-            return RoutingPutResult::Rejected;
-        }
-''' },
-  { old = '''
-        self.root.insert_unique(distance, 0);
-        self.bucket_counts[bucket] += 1;
-''', new = '''
-        self.root.insert_unique(distance, 0);
+            self.bucket_counts[bucket] += 1;
 ''' },
 ]
 caught_by = [
@@ -239,4 +203,46 @@ edits = [
 caught_by = [
   { proof = "leaf_closer_spec", loses = ["every_history", "put_adds_or_changes_nothing", "admission_rule", "origin_never_gets_in", "gets_in_while_there_is_room"] },
   { program = "specification", test = "each_answer_is_that_of_the_specification", message = "not as admission_rule says" },
+]
+
+[[bugs]]
+name = "get gives the value of the leaf that it ends at, whatever its ID"
+file = "crates/bitmagnet-routing-tree/src/lib.rs"
+edits = [
+  { old = '''
+            Self::Leaf(existing, value) => {
+                if *existing == id {
+                    Some(value)
+                } else {
+                    None
+                }
+            }
+            Self::Branch { children, .. } => {
+                let branch = usize::from(bit(id, depth));
+                children[branch].get(id, depth + 1)''', new = '''
+            Self::Leaf(_, value) => Some(value),
+            Self::Branch { children, .. } => {
+                let branch = usize::from(bit(id, depth));
+                children[branch].get(id, depth + 1)''' },
+]
+caught_by = [
+  { proof = "get_spec", loses = ["get_is_the_value"] },
+  { program = "specification", test = "each_answer_is_that_of_the_specification", message = "not as get_is_the_value says" },
+]
+
+[[bugs]]
+name = "closest gives the distance to the origin in place of the ID"
+file = "crates/bitmagnet-routing-tree/src/lib.rs"
+edits = [
+  { old = '''
+            Self::Leaf(id, value) => found.push((xor(*id, origin), value)),
+            Self::Branch { children, .. } => {
+                let branch''', new = '''
+            Self::Leaf(id, value) => found.push((*id, value)),
+            Self::Branch { children, .. } => {
+                let branch''' },
+]
+caught_by = [
+  { proof = "closest_spec", loses = ["closest_is_distinct_members", "closest_is_the_first", "all_is_every_member"] },
+  { program = "specification", test = "each_answer_is_that_of_the_specification", message = "not as closest_is_distinct_members says" },
 ]
