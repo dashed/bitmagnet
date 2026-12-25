@@ -7,6 +7,7 @@ use bitmagnet_queue::{ensure_jobs_after_commit, QueueJob, QueuePgError};
 use sqlx::{PgPool, Postgres, QueryBuilder, Transaction};
 
 use crate::batch_write::DhtBatchWriteError;
+use crate::chunks::chunks;
 
 /// How often [`save_again`] tries.
 const ATTEMPTS: usize = 3;
@@ -84,13 +85,10 @@ pub(crate) fn inserts<'a, R>(
     at_most: usize,
     query: fn(&[R]) -> QueryBuilder<Postgres>,
 ) -> impl Iterator<Item = Insert> + use<'a, R> {
-    rows.chunks(at_most).enumerate().map(move |(index, chunk)| {
-        let first = index * at_most;
-        Insert {
-            table,
-            rows: first..first + chunk.len(),
-            query: query(chunk),
-        }
+    chunks(rows, at_most).map(move |(rows, chunk)| Insert {
+        table,
+        rows,
+        query: query(chunk),
     })
 }
 

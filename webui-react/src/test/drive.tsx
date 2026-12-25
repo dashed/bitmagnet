@@ -1,7 +1,7 @@
 // A page that asks through the real `useQuestion` and `useChange`, for `scripts/drive.mjs`. The server
 // and the time are the driver's, and do only what the steps say.
 
-import { act, useEffect, useState } from "react";
+import { act, createContext, useContext, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 
 import { ApiProvider, type TorrentPage, type TorrentSearch, useChange, useQuestion } from "../api";
@@ -20,6 +20,7 @@ const PAUSE_MS = 1000;
 declare const setImmediate: (run: () => void) => void;
 
 type Shown = { nr: number; of: string };
+type End = "Done" | "NotDone" | "Unknown";
 
 const searchFor = (query: string): TorrentSearch => ({
   facets: ["content_type"],
@@ -38,11 +39,34 @@ class Server {
     end?: (how: "answer" | "deny" | "fail") => void;
     isGivenUp: boolean;
     of: string;
+    /** The time limit of the app. */
+    timer: number | undefined;
   }[] = [];
-  changedAt = 0;
+  /** The last one. */
+  change?: {
+    /** Until the server has done it or said no. */
+    isHere: boolean;
+    isDone: boolean;
+    reply: (response: Response) => void;
+    /** The connection breaks. */
+    tear: () => void;
+    timer: number | undefined;
+  };
+  changes = 0;
 
   /** `isDeaf`: an answer still arrives after the app has ended its request. */
-  constructor(private readonly isDeaf: boolean) {}
+  constructor(
+    private readonly clock: Clock,
+    private readonly isDeaf: boolean,
+  ) {}
+
+  /** The timer for the request that is just being sent. Without a time limit it has none. */
+  private timer() {
+    const timer = this.clock.newest(TIME_LIMIT_MS);
+    const isTaken = [...this.requests, this.change].some((one) => one?.timer === timer);
+
+    return isTaken ? undefined : timer;
+  }
 
   readonly send = (_url: string, init: RequestInit) =>
     new Promise<Response>((resolve, reject) => {
@@ -52,13 +76,19 @@ class Server {
       };
 
       if (query.trimStart().startsWith("mutation")) {
-        this.changedAt = this.requests.length;
-        resolve(Response.json({ data: { torrent: { putTags: null } } }));
+        const tear = () => reject(new TypeError("Failed to fetch"));
+        this.changes += 1;
+        this.change = { isDone: false, isHere: true, reply: resolve, tear, timer: this.timer() };
+        init.signal?.addEventListener("abort", tear);
 
         return;
       }
 
-      const request: Server["requests"][number] = { isGivenUp: false, of: variables.queryString };
+      const request: Server["requests"][number] = {
+        isGivenUp: false,
+        of: variables.queryString,
+        timer: this.timer(),
+      };
       const nr = this.requests.push(request);
 
       request.end = (how) => {
@@ -148,8 +178,11 @@ type Found = {
   refetch: () => Promise<unknown>;
 };
 
+/** `null` while it waits for a change. */
+const ChangeContext = createContext<(() => void) | null>(null);
+
 function Page({ found, query }: { found: Found; query: string }) {
-  const { send } = useChange("changeTags");
+  const change = useContext(ChangeContext);
 
   return (
     <main data-query={query}>
@@ -159,23 +192,35 @@ function Page({ found, query }: { found: Found; query: string }) {
       {found.isError ? <p role="alert" /> : null}
       {found.isFetching ? <progress /> : null}
       <button disabled={found.isFetching} id="again" onClick={() => void found.refetch()} />
-      <button id="change" onClick={() => send({ change: "put", infoHashes: [], tags: [] })} />
+      <button disabled={!change} id="change" onClick={() => change?.()} />
     </main>
   );
 }
 
 function App({ client, isByHand }: { client: Client; isByHand: boolean }) {
   const [query, setQuery] = useState<string>();
+  const [told, setTold] = useState<End>();
   const PageHere = isByHand ? PageByHand : PageWithTheHook;
+  const { isPending, send } = useChange("changeTags", {
+    onDone: () => setTold("Done"),
+    onError: () => setTold("NotDone"),
+    onUnknown: () => setTold("Unknown"),
+  });
+
+  function change() {
+    setTold(undefined);
+    send({ change: "put", infoHashes: [], tags: [] });
+  }
 
   return (
-    <>
+    <ChangeContext value={isPending ? null : change}>
       {QUESTIONS.map((of) => (
         <button id={`ask-${of}`} key={of} onClick={() => setQuery(of)} />
       ))}
       <button id="leave" onClick={() => setQuery(undefined)} />
       {query ? <PageHere client={client} query={query} /> : null}
-    </>
+      <aside data-changing={isPending} data-told={told} />
+    </ChangeContext>
   );
 }
 
@@ -184,11 +229,12 @@ export async function start(container: HTMLElement, bug?: string) {
   clock.install();
 
   const isByHand = bug === "last-answer-wins";
-  const server = new Server(isByHand);
+  const server = new Server(clock, isByHand);
   const client = createClient({ ...graphql, timeLimitMs: TIME_LIMIT_MS }, "", server.send);
   const queryClient = createQueryClient();
   const root = createRoot(container);
   let before: string | null = null;
+  let changedAt = 0;
 
   const find = <E extends HTMLElement>(selector: string) => container.querySelector<E>(selector);
   const page = () => find("main")?.dataset["query"] ?? null;
@@ -240,6 +286,34 @@ export async function start(container: HTMLElement, bug?: string) {
     return true;
   }
 
+  const isChanging = () => find("aside")?.dataset["changing"] === "true";
+
+  /** The app hears of its change, or gives up waiting. */
+  function endChange(how: "lose" | "no" | "yes"): boolean {
+    const { change } = server;
+
+    if (!change || !isChanging()) {
+      return false;
+    }
+
+    changedAt = server.requests.length;
+
+    if (how === "yes") {
+      change.reply(Response.json({ data: { torrent: { putTags: null } } }));
+    } else if (how === "no") {
+      change.isHere = false;
+      change.reply(Response.json({ data: null, errors: [{ message: "No." }] }));
+    } else if (server.changes % 3 === 0) {
+      return clock.end(change.timer);
+    } else if (server.changes % 3 === 1) {
+      change.tear();
+    } else {
+      change.reply(new Response("<html>", { status: 502 }));
+    }
+
+    return true;
+  }
+
   /** `false` if there is nothing to do it with. */
   function take(action: string, [argument]: unknown[]): boolean {
     switch (action) {
@@ -259,23 +333,32 @@ export async function start(container: HTMLElement, bug?: string) {
         return end !== undefined;
       }
       case "pause_ends":
-        if (!pauses()) {
+        return pauses() && clock.end(clock.newest(PAUSE_MS));
+      case "time_is_up": {
+        const waiting = server.waiting(false);
+
+        return (
+          waiting.length > 0 && waiting.every((nr) => clock.end(server.requests[nr - 1]?.timer))
+        );
+      }
+      case "do_change": {
+        const { change } = server;
+
+        if (!change?.isHere) {
           return false;
         }
 
-        clock.goOn(PAUSE_MS);
+        change.isHere = false;
+        change.isDone = true;
 
         return true;
-      case "time_is_up": {
-        if (server.waiting(false).length === 0) {
-          return false;
-        }
-
-        clock.goOn(TIME_LIMIT_MS);
-        clock.runDue();
-
-        return server.waiting(false).length === 0;
       }
+      case "say_done":
+        return server.change?.isDone === true && endChange("yes");
+      case "say_no":
+        return server.change?.isHere === true && endChange("no");
+      case "lose_the_end":
+        return endChange("lose");
       default:
         throw new Error(`${action} is no action.`);
     }
@@ -304,11 +387,14 @@ export async function start(container: HTMLElement, bug?: string) {
 
       return {
         asked: server.requests.map((request) => request.of),
+        at_server: server.change?.isHere ?? false,
         before,
-        changed_at: server.changedAt,
+        changed_at: changedAt,
         failed: those((state) => state?.status === "error"),
         has_error: find("[role=alert]") !== null,
         is_busy: find("progress") !== null,
+        is_changing: isChanging(),
+        is_done: server.change?.isDone ?? false,
         known: each((q) => cached(q)?.data?.answer.total.count ?? 0),
         late: server.waiting(true),
         open: server.waiting(false),
@@ -317,6 +403,7 @@ export async function start(container: HTMLElement, bug?: string) {
         sent: server.requests.length,
         shown: shown(),
         stale: those((state) => state?.isInvalidated === true),
+        told: find("aside")?.dataset["told"] ?? null,
         tried: isWaiting() && !pauses() && (cached(of ?? "")?.fetchFailureCount ?? 0) > 0,
       };
     },

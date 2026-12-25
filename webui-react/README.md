@@ -12,6 +12,9 @@ pnpm build && pnpm size
 
 Only through [`src/api`](src/api/index.ts). A page asks with `useQuestion` and changes something with
 `useChange`, in the words of [`types.ts`](src/api/types.ts). ESLint refuses every other way.
+
+A change has three ends: done, refused by the server, or unknown, if its answer was lost. A page has to say
+something in each case. The app never sends a change twice, and asks its questions again after each end.
 [`client.ts`](src/api/client.ts) sends all requests, with one time limit and one kind of error. Each
 server has a file that only translates: [`graphql.ts`](src/api/graphql.ts) for Go and
 [`json.ts`](src/api/json.ts) for Rust, which can't do everything yet.
@@ -38,6 +41,7 @@ page **with the replaced value**, since the same build is delivered with either.
 have a hash in their names and can be kept forever.
 
 In a tab that stays open during the switch, the old API is gone. The app then shows once that the page has
-to be reloaded. It never changes to the other API by itself.
+to be reloaded. It never changes to the other API by itself. It says the same if a login in front of the
+server has expired: the client follows no redirect, since neither API sends any.
 
 `VITE_API=json pnpm dev` uses the JSON API with what it can do so far.

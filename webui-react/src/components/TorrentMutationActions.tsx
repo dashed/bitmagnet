@@ -162,13 +162,16 @@ function TagActions({ infoHashes }: { infoHashes: readonly string[] }) {
         tone: "error",
       });
     },
-    onSuccess: ({ change, infoHashes: changed, tags }) => {
+    onDone: ({ change, infoHashes: changed, tags }) => {
       notify({
         message: t(`actions.tags.${change}Success`, {
           count: changed.length,
           tagCount: tags.length,
         }),
       });
+    },
+    onUnknown: () => {
+      notify({ message: t("changes.unknown"), tone: "error" });
     },
   });
 
@@ -380,8 +383,11 @@ function ReprocessActions({ infoHashes }: { infoHashes: readonly string[] }) {
         tone: "error",
       });
     },
-    onSuccess: ({ infoHashes: queued }) => {
+    onDone: ({ infoHashes: queued }) => {
       notify({ message: t("actions.reprocess.success", { count: queued.length }) });
+    },
+    onUnknown: () => {
+      notify({ message: t("changes.unknown"), tone: "error" });
     },
   });
 
@@ -458,11 +464,16 @@ function DeleteActions({
         tone: "error",
       });
     },
-    onSuccess: ({ infoHashes: deleted }) => {
+    onDone: ({ infoHashes: deleted }) => {
       setDialogOpen(false);
       setAcknowledged(false);
       notify({ message: t("actions.delete.success", { count: deleted.length }) });
       onDeleteSuccess?.();
+    },
+    onUnknown: () => {
+      setDialogOpen(false);
+      setAcknowledged(false);
+      notify({ message: t("changes.unknown"), tone: "error" });
     },
   });
 
