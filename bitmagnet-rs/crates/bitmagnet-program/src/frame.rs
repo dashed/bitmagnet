@@ -232,7 +232,7 @@ async fn run_work(
         },
     );
     let work = match (clients, http) {
-        (Clients::AreTheWork { .. }, HttpEnd::Cut) => WorkEnd::Dropped,
+        (Clients::AreTheWork { .. }, HttpEnd::Cut) if !work.may_still_run() => WorkEnd::Dropped,
         _ => work,
     };
     (work, http, judge)
