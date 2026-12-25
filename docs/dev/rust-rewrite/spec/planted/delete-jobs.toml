@@ -6,6 +6,16 @@
 cargo = "-p bitmagnet-processor --test worker_pg"
 databases = { BITMAGNET_PROCESSOR_TEST_DATABASE_URL = "bitmagnet_processor_writer_load_test" }
 
+[programs.delete_jobs]
+spec = "delete_jobs"
+databases = { BITMAGNET_PROCESSOR_TEST_DATABASE_URL = "bitmagnet_delete_jobs" }
+
+# The same jobs in Go and in the worker. Whether a hash is blocked is a question to the filter, beside
+# Spock's replay: the filter is in no table that the replay reads.
+[programs.job_parity]
+cargo = "-p bitmagnet-live-parity --test job_parity"
+helpers = { BITMAGNET_JOB_ORACLE = "go-jobs" }
+
 # Those that lose a torrent.
 
 [[bugs]]
@@ -62,6 +72,19 @@ edits = [
 ]
 caught_by = [
   { program = "worker_pg", test = "a_sole_worker_splits_a_job_that_postgresql_refuses_to_save", message = "the jobs failed with []" },
+]
+
+# One that forgets that it deleted a torrent. The crawler would bring it back.
+
+[[bugs]]
+name = "a torrent is deleted, and its hash is not blocked"
+file = "crates/bitmagnet-blocking/src/filter.rs"
+edits = [
+  { old = "    if !info_hashes.is_empty() {\n        write(", new = "    if false {\n        write(" },
+]
+caught_by = [
+  { program = "job_parity", test = "controls::a_deletion_does_not_depend_on_its_neighbours", message = 'alone: deleted, not blocked: ["' },
+  { program = "delete_jobs", driver = "a_second_run", ends = "diverges", at = "write" },
 ]
 
 # Those that fail or repeat more than they should.
