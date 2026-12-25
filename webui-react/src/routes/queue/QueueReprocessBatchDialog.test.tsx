@@ -19,12 +19,12 @@ function openDialog() {
 
   return {
     /** Ticks only what has to be ticked. */
-    confirm() {
+    confirm: () => {
       fireEvent.click(screen.getByRole("checkbox", { name: /I understand/ }));
       fireEvent.click(screen.getByRole("button", { name: "Enqueue jobs" }));
     },
     onConfirm,
-    openAgain() {
+    openAgain: () => {
       rerender(dialog(false));
       rerender(dialog(true));
     },
