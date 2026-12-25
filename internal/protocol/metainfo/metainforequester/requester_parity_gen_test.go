@@ -40,7 +40,7 @@ var updateMetaInfoRequesterParity = flag.Bool(
 const (
 	metaInfoRequesterSubsystem     = "metainfo_requester"
 	metaInfoRequesterPieceSize     = 16 * 1024
-	metaInfoRequesterFixtureSHA256 = "a4413e8b7d0d0ecab197b6e524f18f0617d320910a11ff186bdd3a4a843710bf"
+	metaInfoRequesterFixtureSHA256 = "759df1c66a6501a09f8e3bda9879ecbe7c2a88cfa9d7e2d077bc263d640a51ff"
 )
 
 var metaInfoRequesterFixtureIDs = [...]string{
@@ -154,7 +154,6 @@ type metaInfoRequesterExHandshake struct {
 	MetadataSize                  uint64   `json:"metadataSize"`
 	UTMetadata                    uint64   `json:"utMetadata"`
 	WriteErrorInjected            bool     `json:"writeErrorInjected"`
-	WriteErrorIgnored             bool     `json:"writeErrorIgnored"`
 	Error                         string   `json:"error"`
 }
 
@@ -241,14 +240,6 @@ type metaInfoRequesterHazard struct {
 	InputByteLength          uint64                          `json:"inputByteLength"`
 	InputSHA256              string                          `json:"inputSha256"`
 	MetadataSize             uint64                          `json:"metadataSize"`
-	Returned                 bool                            `json:"returned"`
-	ReturnedLength           uint64                          `json:"returnedLength"`
-	ReturnedSHA256           string                          `json:"returnedSha256"`
-	DuplicateAggregateCount  uint64                          `json:"duplicateAggregateCount"`
-	DistinctPieceIndexes     uint64                          `json:"distinctPieceIndexes"`
-	HoleOffset               uint64                          `json:"holeOffset"`
-	HoleLength               uint64                          `json:"holeLength"`
-	HoleAllZero              bool                            `json:"holeAllZero"`
 	RustMayReject            bool                            `json:"rustMayReject"`
 }
 
@@ -303,7 +294,7 @@ func TestGenerateMetaInfoRequesterParity(t *testing.T) {
 	wantClassifications := [...]string{
 		"SOURCE_ONLY",
 		"RUNTIME_EXACT",
-		"RUNTIME_EXACT_WITH_CONTROLLED_GO_HAZARD",
+		"RUNTIME_EXACT",
 		"RUNTIME_EXACT",
 		"RUNTIME_EXACT",
 		"RUNTIME_EXACT",
@@ -312,11 +303,11 @@ func TestGenerateMetaInfoRequesterParity(t *testing.T) {
 	wantExecutions := [...]string{
 		"SOURCE_INSPECTION_ONLY",
 		"ACTUAL_EXTENSION_BIT_AND_BT_HANDSHAKE_HELPERS",
-		"ACTUAL_EXTENSION_HANDSHAKE_HELPERS_AND_IGNORED_WRITE_ERROR",
+		"ACTUAL_EXTENSION_HANDSHAKE_HELPERS_AND_WRITE_ERROR",
 		"ACTUAL_REQUEST_ALL_PIECES_AND_READ_MESSAGE_HELPERS",
 		"ACTUAL_READ_ALL_PIECES_MESSAGE_FILTER_AND_ERROR_HELPERS",
 		"ACTUAL_PARSE_META_INFO_BYTES_REQUESTED_HASH_VERIFICATION",
-		"CONTROLLED_RECOVERY_AROUND_ACTUAL_GO_PANIC_AND_HOLE_BEHAVIORS",
+		"CONTROLLED_RECOVERY_AROUND_AN_ACTUAL_GO_PANIC",
 	}
 	if len(fixtures) != len(metaInfoRequesterFixtureIDs) {
 		t.Fatalf("fixture count = %d, want %d", len(fixtures), len(metaInfoRequesterFixtureIDs))
@@ -387,7 +378,6 @@ func metaInfoRequesterNonclaims() []string {
 		"no_live_network_or_remote_peer",
 		"no_Request_or_connect_end_to_end_execution",
 		"no_transport_fragmentation_backpressure_or_concurrency_claim",
-		"out_of_order_success_is_proven_only_for_full_sized_pieces_not_an_early_short_final_piece",
 		"direct_requestAllPieces_helper_boundary_proves_outbound_ut_metadata_ID_1_and_254_only",
 		"no_integrated_runtime_proof_that_exHandshake_peer_advertised_ut_metadata_ID_is_forwarded_to_requestAllPieces",
 		"incoming_response_filtering_is_runtime_proven_only_for_locally_advertised_ut_metadata_ID_1",
@@ -432,15 +422,10 @@ func metaInfoRequesterSourceFixture(t *testing.T) metaInfoRequesterFixture {
 		},
 		NormalizedASTSHA256: metaInfoRequesterNormalizedASTDigests(t),
 		ControlledGoHazards: []string{
-			"extension_handshake_write_error_is_ignored_due_to_named_error_check",
 			"short_bt_handshake_write_panics",
-			"duplicate_piece_bytes_can_complete_aggregate_with_a_hole",
 		},
 		RustHardeningAllowed: []string{
-			"propagate_extension_handshake_write_error",
 			"complete_partial_writes_without_panicking_and_type_actual_write_failures",
-			"validate_piece_index_and_piece_coverage",
-			"track_unique_piece_completion_instead_of_aggregate_bytes",
 		},
 	}
 	return fixture
@@ -540,8 +525,8 @@ func metaInfoRequesterExtensionHandshakeFixture(
 ) metaInfoRequesterFixture {
 	t.Helper()
 	fixture := metaInfoRequesterBaseFixture(
-		metaInfoRequesterFixtureIDs[2], "RUNTIME_EXACT_WITH_CONTROLLED_GO_HAZARD",
-		"ACTUAL_EXTENSION_HANDSHAKE_HELPERS_AND_IGNORED_WRITE_ERROR", "extension_handshake_boundaries",
+		metaInfoRequesterFixtureIDs[2], "RUNTIME_EXACT",
+		"ACTUAL_EXTENSION_HANDSHAKE_HELPERS_AND_WRITE_ERROR", "extension_handshake_boundaries",
 		infoHash, clientID, peerID, []string{"exHandshake", "readExMessage"},
 	)
 	keepalive := metaInfoRequesterMessageWire(nil)
@@ -555,10 +540,8 @@ func metaInfoRequesterExtensionHandshakeFixture(
 		metaInfoRequesterRunExHandshake("ut_metadata_255_is_exclusive", 1, 255, nil, nil),
 	)
 	writeSentinel := errors.New("extension handshake write sentinel")
-	ignoredWrite := metaInfoRequesterRunExHandshake("write_error_is_ignored", 1, 1, nil, writeSentinel)
-	ignoredWrite.ReplayDisposition = "GO_HAZARD_RUST_HARDENING"
-	ignoredWrite.WriteErrorIgnored = ignoredWrite.Error == "" && ignoredWrite.MetadataSize == 1 && ignoredWrite.UTMetadata == 1
-	fixture.Expected.ExtensionHandshakes = append(fixture.Expected.ExtensionHandshakes, ignoredWrite)
+	fixture.Expected.ExtensionHandshakes = append(fixture.Expected.ExtensionHandshakes,
+		metaInfoRequesterRunExHandshake("write_error", 1, 1, nil, writeSentinel))
 
 	notHandshake := metaInfoRequesterMessageWire([]byte{byte(peer_protocol.Extended), 1})
 	rw := &metaInfoRequesterScriptedReadWriter{reader: bytes.NewReader(notHandshake), shortWriteAt: -1}
@@ -769,6 +752,24 @@ func metaInfoRequesterPieceReaderFixture(
 			metaInfoRequesterRepeatPayloadPattern("piece_1", overflowPiece1, 0xb2, metaInfoRequesterPieceSize),
 		}, "MUST_MATCH",
 	))
+	lastPiece := metaInfoRequesterUTMetadataWire(1, 1, []byte{0xc3})
+	fixture.Expected.PieceReads = append(fixture.Expected.PieceReads, metaInfoRequesterRunPieceRead(
+		"short_last_piece_first", metaInfoRequesterPieceSize+1,
+		[][]byte{lastPiece, outOfOrderPiece0},
+		[]metaInfoRequesterFramePattern{
+			metaInfoRequesterLiteralPayloadPattern("piece_1", lastPiece, []byte{0xc3}),
+			metaInfoRequesterRepeatPayloadPattern("piece_0", outOfOrderPiece0, 0xa1, metaInfoRequesterPieceSize),
+		}, "MUST_MATCH",
+	))
+	otherPiece0 := metaInfoRequesterUTMetadataWire(1, 0, pieceB)
+	fixture.Expected.PieceReads = append(fixture.Expected.PieceReads, metaInfoRequesterRunPieceRead(
+		"piece_twice", 2*metaInfoRequesterPieceSize,
+		[][]byte{outOfOrderPiece0, otherPiece0},
+		[]metaInfoRequesterFramePattern{
+			metaInfoRequesterRepeatPayloadPattern("piece_0", outOfOrderPiece0, 0xa1, metaInfoRequesterPieceSize),
+			metaInfoRequesterRepeatPayloadPattern("piece_0_again", otherPiece0, 0xb2, metaInfoRequesterPieceSize),
+		}, "MUST_MATCH",
+	))
 	return fixture
 }
 
@@ -902,7 +903,7 @@ func metaInfoRequesterHazardFixture(
 	t.Helper()
 	fixture := metaInfoRequesterBaseFixture(
 		metaInfoRequesterFixtureIDs[6], "GO_UNSAFE_CONTROLLED",
-		"CONTROLLED_RECOVERY_AROUND_ACTUAL_GO_PANIC_AND_HOLE_BEHAVIORS", "controlled_go_hazards",
+		"CONTROLLED_RECOVERY_AROUND_AN_ACTUAL_GO_PANIC", "controlled_go_hazards",
 		infoHash, clientID, peerID,
 		[]string{"btHandshake", "readAllPieces", "readUmMessage", "readExMessage"},
 	)
@@ -935,35 +936,6 @@ func metaInfoRequesterHazardFixture(
 		InputByteLength: uint64(len(badIndexWire)), InputSHA256: metaInfoRequesterSHA256(badIndexWire),
 		MetadataSize:  1,
 		RustMayReject: true,
-	})
-
-	pieceA := bytes.Repeat([]byte{0xa1}, metaInfoRequesterPieceSize)
-	pieceB := bytes.Repeat([]byte{0xb2}, metaInfoRequesterPieceSize)
-	duplicateWire := append(
-		metaInfoRequesterUTMetadataWire(1, 0, pieceA),
-		metaInfoRequesterUTMetadataWire(1, 0, pieceB)...,
-	)
-	duplicateResult, duplicateErr := metaInfoRequesterReadPieces(duplicateWire, 2*metaInfoRequesterPieceSize)
-	if duplicateErr != nil {
-		t.Fatal(duplicateErr)
-	}
-	hole := duplicateResult[metaInfoRequesterPieceSize:]
-	fixture.Expected.Hazards = append(fixture.Expected.Hazards, metaInfoRequesterHazard{
-		ReplayDisposition: "GO_HAZARD_RUST_HARDENING", Label: "duplicate_piece_aggregate_completion_leaves_hole",
-		InputPatterns: []metaInfoRequesterFramePattern{
-			metaInfoRequesterRepeatPayloadPattern(
-				"piece_0_first", duplicateWire[:len(duplicateWire)/2], 0xa1, metaInfoRequesterPieceSize,
-			),
-			metaInfoRequesterRepeatPayloadPattern(
-				"piece_0_duplicate", duplicateWire[len(duplicateWire)/2:], 0xb2, metaInfoRequesterPieceSize,
-			),
-		},
-		InputByteLength: uint64(len(duplicateWire)), InputSHA256: metaInfoRequesterSHA256(duplicateWire),
-		MetadataSize: 2 * metaInfoRequesterPieceSize,
-		Returned:     true, ReturnedLength: uint64(len(duplicateResult)),
-		ReturnedSHA256: metaInfoRequesterSHA256(duplicateResult), DuplicateAggregateCount: 2,
-		DistinctPieceIndexes: 1, HoleOffset: metaInfoRequesterPieceSize, HoleLength: uint64(len(hole)),
-		HoleAllZero: bytes.Equal(hole, make([]byte, len(hole))), RustMayReject: true,
 	})
 	return fixture
 }
@@ -1261,7 +1233,7 @@ func metaInfoRequesterValidateFixture(t *testing.T, index int, fixture metaInfoR
 			t.Fatal("piece-request/message row optional branch drift")
 		}
 	case 4:
-		if fixture.Expected.Source != nil || fixture.Expected.ExtensionBits != nil || fixture.Expected.Parser != nil || len(fixture.Expected.PieceReads) != 6 {
+		if fixture.Expected.Source != nil || fixture.Expected.ExtensionBits != nil || fixture.Expected.Parser != nil || len(fixture.Expected.PieceReads) != 8 {
 			t.Fatal("piece-reader row optional branch drift")
 		}
 	case 5:
@@ -1269,7 +1241,7 @@ func metaInfoRequesterValidateFixture(t *testing.T, index int, fixture metaInfoR
 			t.Fatal("parser row optional branch drift")
 		}
 	case 6:
-		if fixture.Expected.Source != nil || fixture.Expected.ExtensionBits != nil || fixture.Expected.Parser != nil || len(fixture.Expected.Hazards) != 3 {
+		if fixture.Expected.Source != nil || fixture.Expected.ExtensionBits != nil || fixture.Expected.Parser != nil || len(fixture.Expected.Hazards) != 2 {
 			t.Fatal("hazard row optional branch drift")
 		}
 	}
@@ -1415,7 +1387,7 @@ func metaInfoRequesterValidateExactOutcomes(t *testing.T, fixture metaInfoReques
 		wantErrors := []string{
 			"", "", "metadata too big or its size is less than or equal zero",
 			"metadata too big or its size is less than or equal zero",
-			"ut_metadata is not an uint8", "ut_metadata is not an uint8", "",
+			"ut_metadata is not an uint8", "ut_metadata is not an uint8", "extension handshake write sentinel",
 			"first extension message is not an extension handshake",
 		}
 		if len(fixture.Expected.ExtensionHandshakes) != len(wantErrors) {
@@ -1426,11 +1398,10 @@ func metaInfoRequesterValidateExactOutcomes(t *testing.T, fixture metaInfoReques
 				t.Fatalf("extension handshake %d error = %q, want %q", index, fixture.Expected.ExtensionHandshakes[index].Error, want)
 			}
 		}
-		ignoredWrite := fixture.Expected.ExtensionHandshakes[6]
-		if ignoredWrite.ReplayDisposition != "GO_HAZARD_RUST_HARDENING" ||
-			!ignoredWrite.WriteErrorInjected || !ignoredWrite.WriteErrorIgnored || ignoredWrite.ReportedWrittenBytes != 0 ||
-			ignoredWrite.MetadataSize != 1 || ignoredWrite.UTMetadata != 1 {
-			t.Fatal("ignored extension-handshake write error drift")
+		failedWrite := fixture.Expected.ExtensionHandshakes[6]
+		if !failedWrite.WriteErrorInjected || failedWrite.ReportedWrittenBytes != 0 ||
+			failedWrite.MetadataSize != 0 || failedWrite.UTMetadata != 0 {
+			t.Fatal("extension-handshake write error drift")
 		}
 	case "piece_request_and_message_boundaries":
 		wantSizes := []uint64{1, 16384, 16385}
@@ -1454,8 +1425,9 @@ func metaInfoRequesterValidateExactOutcomes(t *testing.T, fixture metaInfoReques
 		}
 	case "piece_reader_matrix":
 		wantErrors := []string{
-			"", "", "remote peer rejected sending metadataBytes", "metadataPiece > 16kiB",
-			"metadataPiece < 16 kiB but incomplete", "receivedSize > metadataSize",
+			"", "", "remote peer rejected sending metadataBytes", "metadataPiece has a wrong length",
+			"metadataPiece has a wrong length", "metadataPiece has a wrong length",
+			"", "metadataPiece has come before",
 		}
 		for index, want := range wantErrors {
 			if fixture.Expected.PieceReads[index].Error != want {
@@ -1484,12 +1456,6 @@ func metaInfoRequesterValidateExactOutcomes(t *testing.T, fixture metaInfoReques
 		if badIndex.PanicObserved || badIndex.Error != "metadataPiece is outside of the metadata" ||
 			badIndex.PanicClass != "" || badIndex.MetadataSize != 1 {
 			t.Fatal("refused piece-index drift")
-		}
-		duplicate := fixture.Expected.Hazards[2]
-		if !duplicate.Returned || duplicate.ReturnedSHA256 != "37ea201d13607d087ccbed5457975c05a7414677cdd595112e788bb795eba240" ||
-			duplicate.DuplicateAggregateCount != 2 || duplicate.DistinctPieceIndexes != 1 ||
-			duplicate.HoleOffset != 16384 || duplicate.HoleLength != 16384 || !duplicate.HoleAllZero {
-			t.Fatal("duplicate-piece aggregate hole drift")
 		}
 	}
 }
@@ -1526,7 +1492,7 @@ func metaInfoRequesterValidateSource(t *testing.T, source metaInfoRequesterSourc
 	for key, digest := range source.NormalizedASTSHA256 {
 		metaInfoRequesterRequireHex(t, digest, 32, key+" normalized AST SHA-256", false)
 	}
-	if len(source.DependencyLines) != 3 || len(source.ControlledGoHazards) != 3 || len(source.RustHardeningAllowed) != 4 {
+	if len(source.DependencyLines) != 3 || len(source.ControlledGoHazards) != 1 || len(source.RustHardeningAllowed) != 1 {
 		t.Fatal("source dependency or hazard inventory cardinality drift")
 	}
 	if source.LocallyAdvertisedUTMetadataID != 1 || source.IncomingResponseUTMetadataID != 1 ||
