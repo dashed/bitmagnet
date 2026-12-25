@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"testing"
 	"time"
@@ -392,7 +393,7 @@ func ktableTemporalProjectSample(table *table, sample SampleHashesAndNodesResult
 		}
 		hashIDs[id] = struct{}{}
 		stored, exists := table.hashes.items[id]
-		if !exists || stored.public() != value {
+		if !exists || !slices.Equal(stored.Peers(), value.Peers()) {
 			hashesAreSubset = false
 		}
 	}

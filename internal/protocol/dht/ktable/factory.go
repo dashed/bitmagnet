@@ -23,6 +23,7 @@ type Result struct {
 	HashesCountGauge     prometheus.Collector `group:"prometheus_collectors"`
 	HashesAddedCounter   prometheus.Collector `group:"prometheus_collectors"`
 	HashesDroppedCounter prometheus.Collector `group:"prometheus_collectors"`
+	OverLimitCounter     prometheus.Collector `group:"prometheus_collectors"`
 }
 
 const (
@@ -32,6 +33,13 @@ const (
 
 func New(p Params) Result {
 	rm := &reverseMap{addrs: make(map[string]*infoForAddr)}
+	overLimit := prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Subsystem: subsystem,
+		Name:      "over_limit_total",
+		Help:      "Total number of peers of a hash that were replaced, because there were too many.",
+	}, []string{"entity"})
+	replacedPeers := overLimit.WithLabelValues("peer")
 	nodes := nodeKeyspace{
 		keyspace: newKeyspace[netip.AddrPort, NodeOption, Node, *node](
 			p.NodeID,
@@ -54,17 +62,15 @@ func New(p Params) Result {
 			p.NodeID,
 			hashesK,
 			func(id ID, peers []HashPeer) *hash {
-				peersMap := make(map[string]HashPeer, len(peers))
-				for _, p := range peers {
-					peersMap[p.Addr.Addr().String()] = p
-					rm.putAddrHashes(p.Addr.Addr(), id)
+				h := &hash{
+					id:            id,
+					discoveredAt:  time.Now(),
+					reverseMap:    rm,
+					replacedPeers: replacedPeers,
 				}
-				return &hash{
-					id:           id,
-					peers:        peersMap,
-					discoveredAt: time.Now(),
-					reverseMap:   rm,
-				}
+				h.update(peers)
+
+				return h
 			},
 		),
 	}
@@ -85,6 +91,7 @@ func New(p Params) Result {
 		HashesCountGauge:     hashesCollector.CountGauge,
 		HashesAddedCounter:   hashesCollector.AddedCounter,
 		HashesDroppedCounter: hashesCollector.DroppedCounter,
+		OverLimitCounter:     overLimit,
 	}
 }
 
