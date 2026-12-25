@@ -68,6 +68,13 @@ model cleanup_owner::bug_sweeps_only_in_a_pause                           proper
 model cleanup_owner::bug_deletes_everything_first                         property Owner::every_job_is_taken
 model cleanup_owner::bug_tries_again_at_once                              invariant Owner::waits_after_an_error
 
+model job_due_now::due_now                                                ok
+model job_due_now::every_user_gets_a_worker                               ok
+model job_due_now::bug_a_pull_before_the_look                             invariant State::an_answer_means_now
+model job_due_now::bug_a_pull_after_the_look                              invariant State::an_answer_means_now
+model job_due_now::before_the_next_try_is_soon_enough                     invariant State::an_answer_means_now
+model job_due_now::limit_one_copy_for_a_lock                              invariant State::a_number_needs_a_worker
+
 model ensure_job::ensure_job                                              ok
 model ensure_job::a_job_for_each_torrent                                  ok
 model ensure_job::everything_is_read_once_the_calls_stop                  ok
@@ -674,6 +681,13 @@ driver ensure_job::bug_real_ensure_job_only_inserts            works  diverges
 driver ensure_job::bug_real_ensure_job_only_inserts_beside_go  works  diverges
 driver ensure_job::bug_real_ensure_job_does_nothing            works  diverges before its first step
 
+driver job_due_now::real_due_now                           works  ok in 60 runs
+driver job_due_now::real_due_now_beside_go                 works  ok in 60 runs
+driver job_due_now::bug_real_pull_before_the_look          works  diverges at State::looks in caller
+driver job_due_now::bug_real_pull_after_the_look           works  diverges at State::looks in caller
+driver job_due_now::bug_real_call_without_due_now          works  diverges before its first step
+driver job_due_now::bug_real_refuses_everything            works  refused_enabled before its first step
+
 driver queue_worker::batch_worker                                   waits  ok in 4 runs
 driver queue_worker::batch_worker_with_errors                       waits  ok in 2 runs
 driver queue_worker::batch_worker_with_stops                        waits  ok in 4 runs
@@ -1141,6 +1155,17 @@ proof bitmagnet_stage_ledger.no_work_is_lost               Classical.choice, Quo
 proof bitmagnet_stage_ledger.nothing_is_left               Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_ledger.nothing_starts_after_the_end  Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_ledger.starts_while_there_is_room    Classical.choice, Quot.sound, propext
+
+proof StagePlaces.more_places_change_nothing_iff_another_is_as_tight  Classical.choice, Quot.sound, propext
+proof StagePlaces.more_places_for_the_tightest_help                   propext
+proof StagePlaces.more_places_help_only_up_to_the_second              Classical.choice, Quot.sound, propext
+proof StagePlaces.no_run_saves_more_than_a_stage_lets_through         Classical.choice, Quot.sound, propext
+proof StagePlaces.no_split_saves_more_than_the_budget_allows          Classical.choice, Quot.sound, propext
+proof StagePlaces.places_in_proportion_are_the_best                   Classical.choice, Quot.sound, propext
+proof StagePlaces.what_the_places_let_through_is_reached              Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_places.places_has_an_answer_iff_there_is_one    Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_places.the_places_save_what_the_budget_allows   Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_places.the_places_stay_within_the_budget        Classical.choice, Quot.sound, propext
 
 [kani]
 
