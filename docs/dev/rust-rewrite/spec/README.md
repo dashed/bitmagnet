@@ -100,6 +100,18 @@ how it must end. The last step of a job compares that with what the tools report
 - a line did not run, or ended in another way: another rule, another step, fewer runs
 - something ran that has no line, or ran twice
 - a tool or a recording was missing or broken
+- a driver took another number of actions than its line says, or none. One that fails for want of a
+  database refuses every action too. So a driver that has to fail before its first step needs a line that
+  says where, such as `refused_enabled at State::take`
+- an action that a driver doesn't reach has no reason in the list: `never STEP: WHY`, below the line
+- a generated campaign had another seed or didn't get to a label: `reached LABEL; LABEL`, below the line
+
+**Generated campaigns run through `bitmagnet-campaign`.** No other crate may depend on Ephyra, and what this
+one passes on can generate, but not run. The function that judges a case returns either what the code was
+seen to do, which are the labels, or a refusal with a reason. **A label comes from the code's answer, from
+what it wrote or from what it asked for.** One that counts what was generated is there too if the code does
+nothing. A smaller case is taken only if it is refused for the same reason as the first one. Ephyra alone
+takes each that fails, so that a rare bug can end as a common one.
 
 `campaigns.txt` covers the models and what is tested against them. For all other tests: `cargo test` leaves the
 `#[ignore]`d ones out and passes. So the job `test` lists them all, each job that runs some uploads which ones as
