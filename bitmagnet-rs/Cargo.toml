@@ -41,9 +41,13 @@ members = [
     "crates/bitmagnet-metainfo",
     "crates/bitmagnet-routing-tree",
     "crates/bitmagnet-dht",
+    # Which finds of a batch the crawler saves. Without I/O, so that it can be proven.
+    "crates/bitmagnet-save-plan",
     # What a crawler stage holds, in numbers. Without I/O, so that it can be proven.
     "crates/bitmagnet-stage-ledger",
     "crates/bitmagnet-stage-places",
+    # What a peer sends for a torrent. Without I/O too, for the same reason.
+    "crates/bitmagnet-metadata-exchange",
     # Test support: a made-up DHT for whole crawlers; see its lib.rs.
     "crates/bitmagnet-crawler-network",
     "crates/bitmagnet-dht-crawler",
@@ -194,7 +198,9 @@ unreachable_pub = "warn"
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 
 [workspace.lints.clippy]
-all = "warn"
+all = { level = "warn", priority = -1 }
+# For tests. CI denies it for libraries and programs, see clippy.toml.
+disallowed_methods = "allow"
 
 # What the proofs use of `cargo kani` beyond its stable part. It reads this from the folder that it is
 # started in, so start it here.

@@ -146,6 +146,10 @@ async fn run_postgres_health_probe(
     pool: bitmagnet_db::PgPool,
     tx: watch::Sender<HealthCheckSnapshot>,
 ) {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a steady beat, also while Postgres is down"
+    )]
     let mut interval = tokio::time::interval(POSTGRES_CHECK_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 

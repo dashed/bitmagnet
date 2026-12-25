@@ -38,16 +38,12 @@ pub(super) async fn resolve(
 
     let mut files = Vec::new();
     for info_hash in info_hashes {
-        let stored = catalog.files(info_hash).await;
-        let Some(stored) = stored.map_err(|error| Error::new(error.to_string()))? else {
+        // All of them, as they are sorted with those of the other torrents.
+        let list = catalog.files(info_hash, |stored| stored.files).await;
+        let Some(list) = list.map_err(|error| Error::new(error.to_string()))? else {
             continue;
         };
-        files.extend(
-            stored
-                .files
-                .into_iter()
-                .map(|file| map_file(info_hash, file)),
-        );
+        files.extend(list.into_iter().map(|file| map_file(info_hash, file)));
         if files.len() > MOST_FILES {
             return Err(Error::new(
                 "these torrents have too many files to list them",

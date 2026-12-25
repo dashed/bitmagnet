@@ -13,6 +13,13 @@ disallowed-methods = [
   { path = "bitmagnet_common::on_disk::Synced::rename", reason = "see src/publish.rs" },
   { path = "bitmagnet_common::on_disk::replace", reason = "see src/publish.rs" },
   { path = "bitmagnet_common::on_disk::replace_link", reason = "see src/publish.rs" },
+  # This file takes the place of the one for all crates, so it has what that one has.
+  { path = "std::thread::park_timeout", reason = "say why this waits, see ../../clippy.toml" },
+  { path = "std::thread::sleep", reason = "say why this waits, see ../../clippy.toml" },
+  { path = "tokio::time::interval", reason = "say why this waits, see ../../clippy.toml" },
+  { path = "tokio::time::interval_at", reason = "say why this waits, see ../../clippy.toml" },
+  { path = "tokio::time::sleep", reason = "say why this waits, see ../../clippy.toml" },
+  { path = "tokio::time::sleep_until", reason = "say why this waits, see ../../clippy.toml" },
 ]
 # This file takes the place of the one for all crates, so it has what that one has.
 disallowed-types = [
