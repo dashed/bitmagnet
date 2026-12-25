@@ -532,6 +532,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 #[cfg(test)]
+mod drive;
+
+#[cfg(test)]
 mod tests {
     use std::collections::{HashSet, VecDeque};
     use std::net::{Ipv4Addr, Ipv6Addr};
@@ -812,6 +815,38 @@ mod tests {
             pending.wait(Duration::from_secs(1)).await,
             TransactionWaitOutcome::RegistryClosed
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_after_the_timeout_changes_nothing() {
+        let registry = TransactionRegistry::new(scripted([*b"A1"]));
+        let remote: SocketAddr = "1.2.3.4:6881".parse().unwrap();
+        let pending = registry
+            .register(remote, query_name(), query_args())
+            .unwrap()
+            .mark_sent();
+        let waiter = tokio::spawn(pending.wait(Duration::from_secs(10)));
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(10)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            registry.deliver(remote, message(b"A1", b"r", true)),
+            DeliveryOutcome::UnknownTransaction
+        );
+        assert_eq!(waiter.await.unwrap(), TransactionWaitOutcome::Timeout);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_that_is_here_counts_even_if_the_time_is_up() {
+        let registry = TransactionRegistry::new(scripted([*b"A1"]));
+        let remote: SocketAddr = "1.2.3.4:6881".parse().unwrap();
+        let pending = registry
+            .register(remote, query_name(), query_args())
+            .unwrap()
+            .mark_sent();
+        registry.deliver(remote, message(b"A1", b"r", true));
+        let outcome = pending.wait(Duration::ZERO).await;
+        assert!(matches!(outcome, TransactionWaitOutcome::Response { .. }));
     }
 
     #[tokio::test]

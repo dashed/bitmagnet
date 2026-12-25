@@ -27,16 +27,37 @@ jobs:
   divide:
     name: divide the list
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
     outputs:
       parts: ${{ steps.divide.outputs.parts }}
+      helpers: ${{ steps.divide.outputs.helpers }}
     steps:
       - uses: actions/checkout@v4
       # Also fails if a bug no longer fits the code.
       - id: divide
         run: |
           parts="$(docs/dev/rust-rewrite/spec/planted_bugs.py parts "$LIST")"
-          echo "parts=$parts" >> "$GITHUB_OUTPUT"
+          helpers="$(docs/dev/rust-rewrite/spec/planted_bugs.py helpers "$LIST")"
+          printf '%s\n' "parts=$parts" "helpers=$helpers" >> "$GITHUB_OUTPUT"
+      # What the tests of this list start, once for all machines. HELPERS in planted_bugs.py has the names.
+      - if: ${{ contains(steps.divide.outputs.helpers, '"go-') }}
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23.6"
+      - if: ${{ contains(steps.divide.outputs.helpers, '"lean-') }}
+        uses: ./.github/actions/lean
+      - name: Build what the tests start
+        if: ${{ steps.divide.outputs.helpers != '[]' }}
+        run: docs/dev/rust-rewrite/spec/planted_bugs.py helpers "$LIST" "$RUNNER_TEMP/helpers"
+      - name: Hand it to the machines that plant
+        if: ${{ steps.divide.outputs.helpers != '[]' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: helpers
+          path: ${{ runner.temp }}/helpers
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
 
   plant:
     name: plant ${{ matrix.part }}
@@ -85,11 +106,19 @@ jobs:
           # What that job of rust.yml saves on the main line. Nothing is saved here.
           shared-key: test-pg
           save-if: false
-      # worker_pg asks it whether the model allows each run of the worker.
-      - run: npm install --global --ignore-scripts everystate@0.4.6
+      # The drivers need Spock, and worker_pg asks everystate whether the model allows each run of the worker.
+      - run: |
+          npm install --global --ignore-scripts everystate@0.4.6
+          npm install --global spock-cli@0.18.0
+      - if: ${{ needs.divide.outputs.helpers != '[]' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: helpers
+          path: ${{ runner.temp }}/helpers
       - name: Plant the bugs, one at a time
         env:
           PART: ${{ matrix.part }}
+          HELPERS: ${{ runner.temp }}/helpers
         run: docs/dev/rust-rewrite/spec/planted_bugs.py run "$LIST" "$PART" "$RUNNER_TEMP/results.json"
       - name: Keep the results for the table
         if: ${{ !cancelled() }}
