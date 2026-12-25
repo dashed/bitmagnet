@@ -34,13 +34,7 @@ jobs:
         with:
           workspaces: bitmagnet-rs
           cache-on-failure: true
-      - name: Lints
-        working-directory: bitmagnet-rs
-        run: |
-          cargo fmt --all --check
-          cargo clippy --locked -p bitmagnet-crawler-network -p bitmagnet-dht-crawler-app --all-targets -- -D warnings
       - name: The network alone
-        if: ${{ !cancelled() }}
         working-directory: bitmagnet-rs
         run: |
           cargo test --locked -p bitmagnet-crawler-network
@@ -59,3 +53,9 @@ jobs:
         run: |
           BITMAGNET_GO_PROGRAM="$RUNNER_TEMP/bitmagnet" enclosed \
             cargo test --offline --locked -p bitmagnet-dht-crawler-app --test whole_crawler -- --ignored --nocapture
+      - name: Lints
+        if: ${{ !cancelled() }}
+        working-directory: bitmagnet-rs
+        run: |
+          cargo fmt --all --check
+          cargo clippy --locked -p bitmagnet-crawler-network -p bitmagnet-dht-crawler-app --all-targets --keep-going -- -D warnings
