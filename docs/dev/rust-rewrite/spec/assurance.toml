@@ -937,14 +937,34 @@ part = "Search and storage"
 promise = "The pages of a torrent search neither skip nor repeat a torrent while nothing changes"
 owner = ["bitmagnet-rs/crates/bitmagnet-search-query/src/order.rs"]
 programs = ["bitmagnet-api", "bitmagnet-graphql"]
-missing = "The path index gives equal candidates in the order of their place in its files, which an update can change. And a client that reads page by page, in a model and against the real server."
-change = "The index orders equal candidates by their info hash."
-technique = "Spock updates the real index while a client reads page by page."
-accept = "An order that depends on the place in the index is refused."
+missing = "A client that reads the real server page by page, while the database and the index change. For the index alone there is one, see [path-index-order](#path-index-order)."
+change = "None."
+technique = "Spock updates the database while a client reads the real server page by page."
+accept = "An order without the last key is refused, for PostgreSQL and for the index."
 priority = "P2"
 target = 3
 [guarantee.only_in]
 '\btotal_order\(' = ["bitmagnet-search-query/src/order.rs", "bitmagnet-search-query/src/query.rs", "bitmagnet-search-query/src/search.rs"]
+
+[[guarantee]]
+id = "path-index-order"
+part = "Search and storage"
+promise = "Equal candidates of the path index keep their order when it writes a torrent again or merges its files"
+owner = ["bitmagnet-rs/crates/bitmagnet-search/src/pathsearch/best.rs"]
+spec = ["docs/dev/rust-rewrite/spec/path_pages.spock"]
+programs = ["bitmagnet-search"]
+levels = [1, 2, 3]
+evidence = ["model path_pages::*", "driver path_pages::*", "test follow_pg::cases::a_torrent_that_is_written_again_keeps_its_place_in_the_path_index"]
+bounds = "Four torrents with one text. Scores are rounded to about a thousandth, and two of the same text can still lie on both sides of a step. Relevance changes as the index grows. See [the README](spec/README.md#pages-of-the-path-index)."
+bypasses = "The main index still sorts with Tantivy's own collector."
+missing = "The order for every set of documents, sizes and limits."
+change = "Which documents are kept is decided by a function that knows no Tantivy."
+technique = "Kani or Aeneas on that function."
+accept = "A limit that is applied before the info hashes are compared is refused by the proof."
+priority = "P2"
+target = 5
+[guarantee.only_in]
+'\bTopDocs\b' = ["bitmagnet-search/src/query.rs"]
 
 [[guarantee]]
 id = "torznab-pages"
