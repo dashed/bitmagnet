@@ -581,7 +581,7 @@ async fn a_torrent_that_someone_is_writing_is_not_deleted() {
             } else {
                 writer.rollback().await.expect("take the change back");
             }
-            let changed = held.commit().await.expect("delete the torrents");
+            let changed = held.commit().await.expect("delete the torrents").changed;
 
             // Only the seeders are no part of what the job read.
             let is_spared = change.name != "a source's seeders";
@@ -598,11 +598,85 @@ async fn a_torrent_that_someone_is_writing_is_not_deleted() {
     }
 }
 
-/// A worker's role can have few rights. PostgreSQL asks for `UPDATE` on a column of a
-/// table to lock its rows, though a deletion updates neither of these two.
+/// What Go's crawler sends for a scrape of one torrent, without the values that don't matter
+/// here. It has no lock on the torrent.
+async fn scrape(crawler: &mut PgConnection, info_hash: &str) -> sqlx::Result<u64> {
+    let done = sqlx::query(
+        "INSERT INTO torrents_torrent_sources \
+         (source, info_hash, seeders, leechers, seen_count, created_at, updated_at) \
+         SELECT 'dht', t.info_hash, 8, 4, 1, now(), now() FROM torrents t \
+         WHERE t.info_hash = decode($1, 'hex') \
+         ON CONFLICT (info_hash, source) DO UPDATE SET seeders = excluded.seeders, \
+         seen_count = torrents_torrent_sources.seen_count + 1",
+    )
+    .bind(info_hash)
+    .execute(crawler)
+    .await?;
+    Ok(done.rows_affected())
+}
+
+/// A crawler writes the seeders of many torrents in one transaction, and Go's in the order
+/// in which they arrived. Whatever that order is, neither of the two is a deadlock's victim.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
-async fn a_deletion_needs_update_on_one_column_of_torrents_and_of_their_hints() {
+async fn a_deletion_and_a_scrape_never_wait_for_each_other() {
+    let pool = connect().await;
+    let outside = connect().await;
+    for [first, second] in [[HASH_DOOMED, HASH_A], [HASH_A, HASH_DOOMED]] {
+        let name = format!("{first} is scraped first");
+        seed_with_doomed(&pool).await;
+        let read = versions(&pool, &[HASH_A, HASH_DOOMED]).await;
+        let held = UnchangedTorrents::begin(&pool, &BTreeMap::new(), &read)
+            .await
+            .expect("lock the torrents");
+        let mut crawler = outside.begin().await.expect("begin the scrape");
+        let rows = scrape(&mut crawler, first).await.expect("the first one");
+        assert_eq!(rows, 1, "{name}");
+
+        // The scrape goes on when the deletion is over, or waits for it.
+        let over = AtomicBool::new(false);
+        let deletion = async {
+            let written = held.commit().await;
+            over.store(true, Ordering::SeqCst);
+            written
+        };
+        let rest = async {
+            while !over.load(Ordering::SeqCst) && !somebody_waits(&outside).await {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let rows = scrape(&mut crawler, second).await?;
+            crawler.commit().await?;
+            Ok::<_, sqlx::Error>(rows)
+        };
+        let (written, scraped) = tokio::join!(deletion, rest);
+
+        let written = written.expect("the deletion is no victim");
+        let rows = scraped.expect("the scrape is no victim");
+        assert_eq!(rows, 0, "{name}: the torrent is gone");
+        let hash = |torrent: &str| torrent.parse::<InfoHash>().expect("info hash");
+        assert_eq!(written.deleted, [hash(second)], "{name}");
+        assert_eq!(written.changed, [hash(first)], "{name}");
+        assert_eq!(left(second).await, DELETED, "{name}");
+        assert!(left(first).await.torrent, "{name}");
+    }
+}
+
+/// Whether a transaction in this database waits for another one.
+async fn somebody_waits(outside: &PgPool) -> bool {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database() \
+         AND cardinality(pg_blocking_pids(pid)) > 0)",
+    )
+    .fetch_one(outside)
+    .await
+    .expect("read who waits")
+}
+
+/// A worker's role can have few rights. PostgreSQL asks for `UPDATE` on a column of a
+/// table to lock its rows, though a deletion updates none of these three.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
+async fn a_deletion_needs_update_on_one_column_of_each_table_that_it_locks() {
     let pool = connect().await;
     seed_with_doomed(&pool).await;
     // The filter is there, and the role doesn't own it.
@@ -614,6 +688,8 @@ async fn a_deletion_needs_update_on_one_column_of_torrents_and_of_their_hints() 
         &[
             "GRANT SELECT, DELETE, UPDATE (updated_at) ON torrents TO bitmagnet_blocking_probe",
             "GRANT SELECT, UPDATE (updated_at) ON torrent_hints TO bitmagnet_blocking_probe",
+            "GRANT SELECT, UPDATE (updated_at) ON torrents_torrent_sources \
+             TO bitmagnet_blocking_probe",
             // The worker writes these two for other reasons.
             "GRANT SELECT, UPDATE ON torrent_contents TO bitmagnet_blocking_probe",
             "GRANT SELECT, INSERT, UPDATE ON deleted_torrents TO bitmagnet_blocking_probe",
@@ -623,7 +699,10 @@ async fn a_deletion_needs_update_on_one_column_of_torrents_and_of_their_hints() 
     .await;
     grant_the_filter(&pool).await;
     let doomed = versions(&pool, &[HASH_DOOMED]).await;
-    let begin = async || UnchangedTorrents::begin(&probe, &BTreeMap::new(), &doomed).await;
+    let delete = async || {
+        let held = UnchangedTorrents::begin(&probe, &BTreeMap::new(), &doomed).await?;
+        held.commit().await
+    };
 
     for (table, revoke, grant) in [
         (
@@ -636,9 +715,14 @@ async fn a_deletion_needs_update_on_one_column_of_torrents_and_of_their_hints() 
             "REVOKE UPDATE (updated_at) ON torrent_hints FROM bitmagnet_blocking_probe",
             "GRANT UPDATE (updated_at) ON torrent_hints TO bitmagnet_blocking_probe",
         ),
+        (
+            "torrents_torrent_sources",
+            "REVOKE UPDATE (updated_at) ON torrents_torrent_sources FROM bitmagnet_blocking_probe",
+            "GRANT UPDATE (updated_at) ON torrents_torrent_sources TO bitmagnet_blocking_probe",
+        ),
     ] {
         sqlx::query(revoke).execute(&pool).await.expect("revoke it");
-        let error = begin().await.expect_err("a deletion without it");
+        let error = delete().await.expect_err("a deletion without it");
         sqlx::query(grant).execute(&pool).await.expect("grant it");
         assert_eq!(error.step(), BlockStep::DeleteTorrents);
         let BlockError::Hold(error) = error else {
@@ -653,8 +737,8 @@ async fn a_deletion_needs_update_on_one_column_of_torrents_and_of_their_hints() 
         assert_eq!(left(HASH_DOOMED).await, kept(1), "{table}");
     }
 
-    let held = begin().await.expect("lock the torrent");
-    assert_eq!(held.commit().await.expect("delete the torrent"), []);
+    let written = delete().await.expect("delete the torrent");
+    assert_eq!(written.deleted, Vec::from_iter(doomed.into_keys()));
     assert_eq!(left(HASH_DOOMED).await, DELETED);
     probe.close().await;
     drop_probe_role(&pool).await;

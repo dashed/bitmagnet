@@ -13,6 +13,7 @@ bitmagnet-db = { path = "../bitmagnet-db" }
 bitmagnet-model = { path = "../bitmagnet-model" }
 sqlx.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
@@ -23,7 +24,6 @@ futures.workspace = true
 # Only for its URLs.
 reqwest.workspace = true
 serde_json.workspace = true
-tokio.workspace = true
 
 [[test]]
 name = "shared_filter_drive"
