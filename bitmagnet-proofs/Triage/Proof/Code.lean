@@ -121,6 +121,7 @@ theorem was_asked_spec (hash : RawHash) (asked : Slice Placed) :
     (fun i => i.val ≤ asked.val.length ∧ hash ∉ (asked.val.take i.val).map (·.hash))
   · rintro i ⟨le, before⟩
     unfold was_asked_loop.body
+    dsimp only
     split <;> rename_i more
     · have lt : i.val < asked.val.length := by simpa using more
       apply spec_bind (Slice.index_usize_spec asked i lt)
@@ -153,6 +154,7 @@ theorem foreign_spec (answer : Slice RawHash) (asked : Slice Placed) :
   · rintro ⟨n, i⟩ ⟨le, before⟩
     dsimp only at le before ⊢
     unfold foreign_loop.body
+    dsimp only
     split <;> rename_i more
     · have lt : i.val < answer.val.length := by simpa using more
       have few : n.val ≤ i.val := by
@@ -167,7 +169,9 @@ theorem foreign_spec (answer : Slice RawHash) (asked : Slice Placed) :
         intro j hj
         simp only [spec_ok, hj]
         refine ⟨⟨by omega, ?_⟩, by omega⟩
-        rw [take_next lt, List.countP_append, before]; simp [known]
+        rw [take_next lt, List.countP_append, before]
+        simp only [List.countP_cons, List.countP_nil, known, not_true_eq_false, decide_false,
+          Bool.false_eq_true, ite_false, Nat.add_zero]
       · simp only [known, decide_false, Bool.false_eq_true, ite_false]
         apply spec_bind (next_spec n (by omega : n.val < answer.val.length) (slice_length answer))
         intro m hm
@@ -175,7 +179,9 @@ theorem foreign_spec (answer : Slice RawHash) (asked : Slice Placed) :
         intro j hj
         simp only [spec_ok, hj]
         refine ⟨⟨by omega, ?_⟩, by omega⟩
-        rw [take_next lt, List.countP_append, hm, before]; simp [known]
+        rw [take_next lt, List.countP_append, hm, before]
+        simp only [List.countP_cons, List.countP_nil, known, not_false_eq_true, decide_true, ite_true,
+          Nat.zero_add]
     · have : ¬ i.val < answer.val.length := by simpa using more
       simp only [spec_ok]
       rw [List.take_of_length_le (by omega)] at before
@@ -191,6 +197,7 @@ theorem row_of_spec (hash : RawHash) (rows : Slice Row) :
   · rintro ⟨found, i⟩ ⟨le, before⟩
     dsimp only at le before ⊢
     unfold row_of_loop.body
+    dsimp only
     split <;> rename_i more
     · have lt : i.val < rows.val.length := by simpa using more
       apply spec_bind (Slice.index_usize_spec rows i lt)
@@ -226,6 +233,7 @@ theorem hashes_of_spec (placed : Slice Placed) :
   · rintro ⟨hashes, i⟩ ⟨le, before⟩
     dsimp only at le before ⊢
     unfold hashes_of_loop.body
+    dsimp only
     split <;> rename_i more
     · have lt : i.val < placed.val.length := by simpa using more
       have room : hashes.val.length < Usize.max := by
@@ -258,6 +266,7 @@ theorem Batch.of_spec (hashes : Slice RawHash) :
     · rintro ⟨firsts, i⟩ ⟨le, before⟩
       dsimp only at le before ⊢
       unfold Batch.of_loop.body
+      dsimp only
       split <;> rename_i more
       · have lt : i.val < hashes.val.length := by simpa using more
         have room : firsts.val.length < Usize.max := by
@@ -331,6 +340,7 @@ theorem Batch.allow_spec (batch : Batch) (answer : Slice RawHash) :
       · rintro ⟨hashes, i⟩ ⟨le, few, before⟩
         dsimp only at le few before ⊢
         unfold Batch.allow_loop.body
+        dsimp only
         split <;> rename_i more
         · have lt : i.val < batch.firsts.val.length := by simpa using more
           have room : hashes.val.length < Usize.max := by have := vec_length batch.firsts; omega
