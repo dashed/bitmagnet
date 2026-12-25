@@ -98,7 +98,7 @@ pub use dht_discovery::{
     DhtDiscoveryReserveError, DhtDiscoverySender, DhtDiscoveryStats, DhtDiscoveryStatsHandle,
 };
 pub use dht_dispatch::{DhtDispatchOutcome, DhtDispatcher};
-pub use dht_inbound_stats::{DhtInboundStats, DhtInboundStatsSnapshot};
+pub use dht_inbound_stats::{register_inbound_metrics, DhtInboundStats, DhtInboundStatsSnapshot};
 pub use dht_info_hash_deduper::DhtInfoHashDeduper;
 pub use dht_info_hash_triage::{
     dht_info_hash_triage_channel, DhtInfoHashTriageInput, DhtInfoHashTriageInputClosed,

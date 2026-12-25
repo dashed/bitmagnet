@@ -643,7 +643,9 @@ fn the_work(
             }));
             loop {
                 match steps.recv().await.expect("the driver is there") {
-                    WorkStep::Asks => stop.begin("a part of the work has ended"),
+                    WorkStep::Asks => {
+                        stop.begin("a part of the work has ended");
+                    }
                     WorkStep::Ends { ok } => {
                         in_work.see().work = WorkSeen::Ended { ok };
                         return ok;

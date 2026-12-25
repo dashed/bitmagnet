@@ -1010,6 +1010,7 @@ dependencies = [
  "async-trait",
  "bendy",
  "bitmagnet-blocking",
+ "bitmagnet-commit-trace",
  "bitmagnet-db",
  "bitmagnet-dht",
  "bitmagnet-metainfo",
@@ -1035,19 +1036,15 @@ name = "bitmagnet-dht-crawler-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "axum",
- "bitmagnet-blocking",
  "bitmagnet-common",
  "bitmagnet-db",
  "bitmagnet-dht",
  "bitmagnet-dht-crawler",
+ "bitmagnet-program",
  "clap",
- "hyper",
- "hyper-util",
  "serde",
  "serde_json",
- "sqlx",
  "thiserror 2.0.18",
  "tokio",
  "tower",
@@ -1276,6 +1273,7 @@ dependencies = [
  "hyper-util",
  "serde_json",
  "tokio",
+ "tower",
  "tracing",
 ]
 
