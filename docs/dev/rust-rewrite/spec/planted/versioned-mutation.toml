@@ -4,6 +4,7 @@
 [programs.blocking]
 cargo = "-p bitmagnet-blocking --lib"
 databases = { BITMAGNET_BLOCKING_TEST_DATABASE_URL = "bitmagnet_blocking_test" }
+helpers = { BITMAGNET_LEAN_VERSIONS = "lean-versions" }
 
 [programs.loader]
 cargo = "-p bitmagnet-processor --test writer_load_pg"
