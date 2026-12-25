@@ -18,6 +18,10 @@ pub fn read<Settings: Parser>() -> Settings {
 fn read_from<Settings: Parser>(
     arguments: impl IntoIterator<Item = std::ffi::OsString>,
 ) -> Result<Settings, Error> {
+    debug_assert!(
+        reads_variables_once(&Settings::command()),
+        "a `global` setting has a variable, and clap reads that again in the command, whatever the flag before it says"
+    );
     Settings::try_parse_from(arguments).map_err(|error| {
         let mut command = Settings::command();
         // Before this, a setting can't say its name.
@@ -27,6 +31,12 @@ fn read_from<Settings: Parser>(
             None => error,
         }
     })
+}
+
+fn reads_variables_once(command: &Command) -> bool {
+    let mut settings = command.get_arguments();
+    settings.all(|setting| !setting.is_global_set() || setting.get_env().is_none())
+        && command.get_subcommands().all(reads_variables_once)
 }
 
 /// What to say of an error about a value. `None` if it is about something else.
@@ -148,6 +158,17 @@ mod tests {
         ] {
             assert_eq!(read_line(arguments).unwrap_err(), message);
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "a `global` setting has a variable")]
+    fn a_global_setting_has_no_variable() {
+        #[derive(Debug, Parser)]
+        struct Global {
+            #[arg(long, env = "SETTINGS_TEST_GLOBAL", global = true)]
+            _places: Option<i64>,
+        }
+        let _ = read_from::<Global>(["program".into()]);
     }
 
     #[test]

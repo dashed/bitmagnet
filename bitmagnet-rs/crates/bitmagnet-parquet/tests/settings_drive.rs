@@ -114,7 +114,9 @@ impl Program {
         let ran = match self.bug.as_deref() {
             None => ended.status.success(),
             Some("runs-with-anything") => true,
-            Some("refuses-everything") => false,
+            Some("refuses-everything") => {
+                return json!({ "Refused": { "names": "Memory", "shows_the_value": false } });
+            }
             Some(other) => panic!("{other} is no bug"),
         };
         if ran {

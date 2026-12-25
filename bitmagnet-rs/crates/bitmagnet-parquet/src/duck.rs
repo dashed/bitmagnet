@@ -22,8 +22,7 @@ pub struct SortLimits {
         env = "BITMAGNET_SORT_MEMORY",
         value_parser = memory_in,
         default_value = "",
-        hide_default_value = true,
-        global = true
+        hide_default_value = true
     )]
     memory: Most,
     /// The most threads for that. It never takes more than its memory is enough for.
@@ -32,8 +31,7 @@ pub struct SortLimits {
         env = "BITMAGNET_SORT_THREADS",
         value_parser = threads_in,
         default_value = "",
-        hide_default_value = true,
-        global = true
+        hide_default_value = true
     )]
     threads: Most,
 }

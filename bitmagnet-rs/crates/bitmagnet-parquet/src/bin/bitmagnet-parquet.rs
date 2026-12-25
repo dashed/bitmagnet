@@ -54,8 +54,8 @@ enum SortArg {
     /// Buffer + sort by (extension, size) in memory (bounded inputs ONLY).
     Memory,
     /// Spilling DuckDB post-pass sort (full-corpus safe; production image only
-    /// — needs the `duckdb-sort` feature). `--sort-memory` and `--sort-threads`
-    /// can lower what it takes.
+    /// — needs the `duckdb-sort` feature). `--sort-memory` and `--sort-threads`,
+    /// before the command, can lower what it takes.
     External,
 }
 
