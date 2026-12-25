@@ -255,6 +255,14 @@ impl Stopped {
         }
     }
 
+    /// The commit failed, and nobody knows whether everything is written.
+    fn by_commit(error: &dyn std::fmt::Display) -> Self {
+        Self {
+            stop: Stop::Unknown,
+            ..Self::for_now(error)
+        }
+    }
+
     /// No other job can be done either, so the job has nothing to do with it.
     const fn not_now(reason: AbstainReason, text: String) -> Self {
         Self {
@@ -784,6 +792,7 @@ impl ProcessTorrentWorker {
                     consumer,
                 ));
             }
+            Err(PersistError::Commit(error)) => return Err(Stopped::by_commit(&error)),
             Err(error) => return Err(Stopped::for_now(&error)),
         };
         if let Verdict::Done(children) = ended.verdict() {
@@ -831,7 +840,8 @@ impl ProcessTorrentWorker {
         Ok(())
     }
 
-    /// Nothing was deleted, blocked or written. Go's text leaves out the cause.
+    /// Nothing was deleted, blocked or written, or nobody knows whether it was. Go's text
+    /// leaves out the cause.
     fn deletion_failure(&self, job_id: &str, error: &BlockError, notes: &JobNotes) -> Stopped {
         let (cause, sqlstate) = blocking_cause(error);
         let op = self.count_blocking_failure(error, sqlstate.as_deref());
@@ -846,7 +856,11 @@ impl ProcessTorrentWorker {
             "blocking whole-torrent deletes failed"
         );
         let _ = notes.deletion_failed.set(());
-        Stopped::for_now(&format!("blocking whole-torrent deletes failed: {cause}"))
+        let text = format!("blocking whole-torrent deletes failed: {cause}");
+        match error {
+            BlockError::Commit(_) => Stopped::by_commit(&text),
+            _ => Stopped::for_now(&text),
+        }
     }
 
     /// Count `error` by its step and SQLSTATE class. Returns its `op` label.

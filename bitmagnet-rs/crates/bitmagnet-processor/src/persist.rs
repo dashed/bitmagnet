@@ -261,6 +261,10 @@ pub enum PersistError {
     Blocking(#[source] BlockError),
     #[error(transparent)]
     Database(#[from] sqlx::Error),
+    /// The commit of a job that deletes nothing has failed. If the server didn't say why,
+    /// nobody knows whether everything is written.
+    #[error(transparent)]
+    Commit(sqlx::Error),
     #[error(transparent)]
     InvalidInfoHash(#[from] super::MaterializeError),
 }
@@ -277,14 +281,12 @@ impl PersistError {
     /// failed to delete.
     fn of(error: BlockError, deletes: bool) -> Self {
         match error {
-            BlockError::Begin(source)
-            | BlockError::Hold(source)
-            | BlockError::Commit(source)
-            | BlockError::TimedOut(source)
+            BlockError::Begin(source) | BlockError::Hold(source) | BlockError::TimedOut(source)
                 if !deletes =>
             {
                 Self::Database(source)
             }
+            BlockError::Commit(source) if !deletes => Self::Commit(source),
             error => Self::Blocking(error),
         }
     }
@@ -293,7 +295,7 @@ impl PersistError {
     /// PostgreSQL doesn't say which torrent it was.
     pub(crate) fn is_about_the_data(&self) -> bool {
         match self {
-            Self::Database(error) => (error.as_database_error())
+            Self::Database(error) | Self::Commit(error) => (error.as_database_error())
                 .and_then(sqlx::error::DatabaseError::code)
                 .is_some_and(|code| {
                     // A value that the type or an index can't hold, a missing one, and one
@@ -1087,16 +1089,21 @@ mod tests {
     #[test]
     fn only_a_job_that_deletes_fails_to_delete() {
         type Fails = fn(sqlx::Error) -> BlockError;
-        for (fails, step) in [
-            (BlockError::Begin as Fails, BlockStep::Transaction),
-            (BlockError::Hold, BlockStep::DeleteTorrents),
-            (BlockError::Commit, BlockStep::Transaction),
-            (BlockError::TimedOut, BlockStep::Transaction),
+        for (fails, step, fails_to_commit) in [
+            (BlockError::Begin as Fails, BlockStep::Transaction, false),
+            (BlockError::Hold, BlockStep::DeleteTorrents, false),
+            (BlockError::Commit, BlockStep::Transaction, true),
+            (BlockError::TimedOut, BlockStep::Transaction, false),
         ] {
             let error = fails(sqlx::Error::PoolTimedOut);
             assert_eq!(error.step(), step);
             let error = PersistError::of(error, false);
-            assert!(matches!(error, PersistError::Database(_)), "{error:?}");
+            let is_commit = matches!(error, PersistError::Commit(_));
+            assert!(
+                is_commit || matches!(error, PersistError::Database(_)),
+                "{error:?}"
+            );
+            assert_eq!(is_commit, fails_to_commit, "{error:?}");
             let error = PersistError::of(fails(sqlx::Error::PoolTimedOut), true);
             assert!(matches!(error, PersistError::Blocking(_)), "{error:?}");
         }
