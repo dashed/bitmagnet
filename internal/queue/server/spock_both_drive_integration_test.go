@@ -38,6 +38,8 @@ const (
 	// Names the claims' connections, so that the driver can break them.
 	bothGoClaims = "drive-go-claims"
 	bothRust     = "drive-rust"
+	// A step of each model whose jobs come one by one.
+	stepEnqueue = "enqueue"
 	// Starts each line that the Rust worker's driver writes.
 	bothRustReply = "@beside-go "
 	bothTimeout   = 30 * time.Second
@@ -241,7 +243,7 @@ func (d *bothDrive) stop() error {
 
 func (d *bothDrive) step(action string, args []json.RawMessage) error {
 	switch strings.TrimPrefix(action, "State::") {
-	case "enqueue":
+	case stepEnqueue:
 		var (
 			job             string
 			priority        int
