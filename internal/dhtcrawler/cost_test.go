@@ -25,7 +25,7 @@ import (
 //
 //nolint:paralleltest
 func TestCostIsAboveTheMemory(t *testing.T) {
-	const size = 4_000_000
+	const size = 1_000_000
 
 	defer debug.SetGCPercent(debug.SetGCPercent(10))
 
@@ -69,8 +69,8 @@ func TestCostIsAboveTheMemory(t *testing.T) {
 				cost, peak := costAndPeak(t, []byte(raw))
 				t.Logf("info %d, cost %d, at the peak %d, left %d", len(raw), cost, peak, cost-peak)
 
-				if limit := cost + 2*1024*1024; peak < limit || try == 10 {
-					assert.Less(t, peak, limit)
+				if peak < cost || try == 30 {
+					assert.Less(t, peak, cost)
 					return
 				}
 			}

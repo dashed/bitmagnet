@@ -771,7 +771,7 @@ fn an_error_is_short_whatever_the_names_are() {
     for name in ["x", "\n", "\u{1b}[2J", "é", "🖖"] {
         let name = name.repeat(1_000_000 / name.len());
         let raw = format!(
-            "d9:file treed{}:{name}d0:d6:length1:xeeee12:meta versioni2ee",
+            "d9:file treed{}:{name}d0:d6:length1:xeee12:meta versioni2ee",
             name.len()
         );
         let error = parse_info_bytes(sha1(raw.as_bytes()), raw.as_bytes()).unwrap_err();

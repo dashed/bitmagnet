@@ -14,7 +14,7 @@ use crate::counted_memory::peak_of;
 
 const SIZE: usize = 4_000_000;
 /// For what doesn't grow with the info.
-const SLACK: isize = 1024 * 1024;
+const SLACK: isize = 256 * 1024;
 
 /// As many of them as fit into this many bytes.
 fn numbered(size: usize, mut write: impl FnMut(&mut String, usize)) -> String {
@@ -122,13 +122,14 @@ fn infos() -> Vec<(&'static str, String)> {
         (
             "v2, small dirs",
             v2(&many!(
-                SIZE / 2,
-                "7:dir{n:04}d1:ad0:d6:lengthi123456eee1:bd0:d6:lengthi1234eeee"
+                SIZE,
+                "8:dir{n:05}d1:ad0:d6:lengthi123456eee1:bd0:d6:lengthi1234eeee"
             )),
         ),
         (
             "v2, nested dirs",
-            v2(&numbered(SIZE / 2, |text, n| {
+            // Its many directories cost much for its size, and a larger one is refused.
+            v2(&numbered(500_000, |text, n| {
                 write!(
                     text,
                     "6:{n:06}d1:ad1:bd1:cd1:dd0:d6:lengthi123456e{ROOT}eeeeee"

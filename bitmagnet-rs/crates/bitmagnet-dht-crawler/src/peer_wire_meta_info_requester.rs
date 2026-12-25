@@ -867,7 +867,7 @@ mod tests {
         };
         let cases: [(Id20, Vec<u8>, &str); 3] = {
             let (tree, tree_bytes) = with_info(format!(
-                "d9:file treed{long}:{}d0:d6:length1:xeeee12:meta versioni2ee",
+                "d9:file treed{long}:{}d0:d6:length1:xeee12:meta versioni2ee",
                 "x".repeat(long)
             ));
             let (number, number_bytes) = with_info(format!("d6:lengthi{}ee", "9".repeat(long)));
