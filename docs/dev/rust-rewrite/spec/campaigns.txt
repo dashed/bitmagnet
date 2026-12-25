@@ -1182,7 +1182,7 @@ generated cleanup_parity          passed 600 tests, seed 20261224
     reached undated, and stays; waits, and stays, as old as one that goes
 generated feed_parity             passed 5000 tests, seed 20261224
     reached a failed search; a later page; an error of the protocol; capabilities
-    reached no such profile; no torrent; one torrent; several torrents
+    reached no such path; no such profile; no torrent; one torrent; several torrents
 generated feed_text               passed 5000 tests, seed 20261224
     reached a character that XML can't hold is replaced; markup is escaped
 
@@ -1412,8 +1412,8 @@ driver search_route::bug_hides_the_fallback                       works  diverge
 driver search_route::bug_hides_lost_facets                        works  diverges
 
 # spock test, with the real health check, PostgreSQL and two other servers.
-driver health::the_real_health_check                    works  ok in 60 runs
-driver health::the_real_health_check_without_an_end     works  ok in 60 runs
+driver health::the_real_health_check                    works  ok in 60 runs, 8 of 8 actions
+driver health::the_real_health_check_without_an_end     works  ok in 60 runs, 7 of 7 actions
 
 # spock test, with the real changes of the web app and the real worker.
 driver user_changes::as_before            works  ok in 30 runs, 12 of 15 actions
@@ -1422,7 +1422,11 @@ driver user_changes::a_purge_waits        works  refused_enabled at State::commi
 driver user_changes::a_server_classifies  works  diverges at State::commit in contents
 
 # Ephyra, with the JSON API beside Go's GraphQL server.
-generated queue_jobs_parity  passed 300 tests
+generated queue_jobs_parity  passed 300 tests, seed 20261225
+    reached a job that has not run; a page after the last job
+    reached a queue that is asked for and has no job; another page of jobs; jobs by createdAt
+    reached jobs by priority; jobs by ranAt; jobs on the page; jobs that are level
+    reached jobs that only their id tells apart; no job matches; the last page of several
 generated search_parity  passed 500 tests, seed 20261224
     reached a page after the end; a query that finds something; another page
     reached contentType counts; contentType filters; contentType filters alone; genre counts
@@ -1483,7 +1487,8 @@ generated best_title_match     passed 20000 tests, seed 20261223
 generated classification       passed 20000 tests, seed 20261223
     reached classified; date; deleted; no type; type audiobook; type comic; type ebook
     reached type movie; type music; type software; type tv_show; type xxx
-generated import_line          passed 20000 tests
+generated import_line          passed 20000 tests, seed 20261225
+    reached a hint; a time; both refuse; only Rust refuses
 
 [lean]
 

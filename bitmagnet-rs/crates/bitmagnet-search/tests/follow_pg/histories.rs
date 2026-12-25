@@ -157,16 +157,16 @@ fn wrong<I: Subject, T>(what: &str, shown: String) -> Result<T, Refusal> {
 /// Without more errors, the backlog ends, and the index is what a backfill builds.
 ///
 /// If a deletion after the watermark was `pruned`, the follower stays there and says why, and
-/// the backfill is what helps. Returns whether that was so.
+/// the backfill is what helps. Returns whether that was so, and what each tick did.
 async fn check_end<I: Subject>(
     lane: &mut Lane<I>,
     now: i64,
     torrents: &Truth,
     pruned: Option<i64>,
-) -> Result<bool, Refusal> {
+) -> Result<(bool, Vec<Vec<Event>>), Refusal> {
     let before = lane.watermark();
     if pruned.is_some_and(|newest| newest > before) {
-        lane.tick(now, Trouble::None).await;
+        let events = lane.tick(now, Trouble::None).await;
         let said = lane.deletions();
         if lane.watermark() != before || !matches!(said, Some(DeletionsAfter::Pruned { .. })) {
             return wrong::<I, _>("goes on without a deletion", format!("it says {said:?}"));
@@ -177,16 +177,15 @@ async fn check_end<I: Subject>(
             let shown = format!("finds {rebuilt:?}, wants {wants:?}");
             return wrong::<I, _>("a new index is not as PostgreSQL", shown);
         }
-        return Ok(true);
+        return Ok((true, vec![events]));
     }
 
-    let mut ticks = 0;
+    let mut ticks = Vec::new();
     while lane.watermark() != now - LAG {
-        ticks += 1;
-        if ticks > 200 {
-            return wrong::<I, _>("the backlog does not end", format!("{ticks} ticks"));
+        if ticks.len() >= 200 {
+            return wrong::<I, _>("the backlog does not end", format!("{} ticks", ticks.len()));
         }
-        lane.tick(now, Trouble::None).await;
+        ticks.push(lane.tick(now, Trouble::None).await);
     }
     let (finds, wants) = (lane.index().finds(torrents).await, I::wants(torrents));
     if finds != wants {
@@ -198,7 +197,7 @@ async fn check_end<I: Subject>(
         let shown = format!("finds {finds:?}, a clean one {rebuilt:?}");
         return wrong::<I, _>("the index is not a clean one in the end", shown);
     }
-    Ok(false)
+    Ok((false, ticks))
 }
 
 /// What a search finds in an index that the real backfill builds from nothing.
@@ -240,6 +239,14 @@ fn pages(events: &[Event]) -> impl Iterator<Item = &Vec<InfoHash>> {
     events.iter().filter_map(|event| match event {
         Event::Page(page) | Event::PageUnanswered(page) => Some(page),
         _ => None,
+    })
+}
+
+/// Whether one follower took several pages in one tick for a deletion that does not fit in one.
+fn takes_several_pages(deletions: &[Vec<InfoHash>], tick: &[Event], batch_size: usize) -> bool {
+    deletions.iter().any(|gone| {
+        let has_some = |page: &&Vec<InfoHash>| gone.iter().any(|hash| page.contains(hash));
+        gone.len() > batch_size && pages(tick).filter(has_some).count() > 1
     })
 }
 
@@ -315,14 +322,8 @@ async fn run(history: &History) -> Result<Seen, Refusal> {
                     lanes.main.tick(now, *trouble).await,
                     lanes.path.tick(now, *trouble).await,
                 ] {
-                    let in_several = |gone: &Vec<InfoHash>| {
-                        let has_some =
-                            |page: &&Vec<InfoHash>| gone.iter().any(|hash| page.contains(hash));
-                        gone.len() > history.batch_size
-                            && pages(&events_of_tick).filter(has_some).count() > 1
-                    };
                     seen.mark(
-                        deletions.iter().any(in_several),
+                        takes_several_pages(&deletions, &events_of_tick, history.batch_size),
                         "a deletion takes several pages",
                     );
                     events.append(&mut events_of_tick);
@@ -351,9 +352,16 @@ async fn run(history: &History) -> Result<Seen, Refusal> {
 
     now += LAG + 1;
     let torrents = truth(&pool).await;
-    let main = check_end(&mut lanes.main, now, &torrents, pruned).await?;
-    let path = check_end(&mut lanes.path, now, &torrents, pruned).await?;
+    let (main, ticks_of_main) = check_end(&mut lanes.main, now, &torrents, pruned).await?;
+    let (path, ticks_of_path) = check_end(&mut lanes.path, now, &torrents, pruned).await?;
     seen.mark(main || path, "an index that missed a deletion");
+    for mut events_of_tick in ticks_of_main.into_iter().chain(ticks_of_path) {
+        seen.mark(
+            takes_several_pages(&deletions, &events_of_tick, history.batch_size),
+            "a deletion takes several pages",
+        );
+        events.append(&mut events_of_tick);
+    }
 
     // Memory is bounded by a page, whatever the window holds.
     assert!(pages(&events).all(|page| page.len() <= history.batch_size));
