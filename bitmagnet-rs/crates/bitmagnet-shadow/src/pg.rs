@@ -27,16 +27,16 @@ use crate::{resolved_sort, FileRowN, GroupN, PairSpec, Shape, ShapeResult, SortF
 
 /// A bound parameter (PG `$n`).
 #[derive(Debug, Clone, PartialEq)]
-pub enum Bind {
+enum Bind {
     Text(String),
     I64(i64),
 }
 
 /// SQL text + ordered binds.
 #[derive(Debug, Clone, PartialEq)]
-pub struct PgQuery {
-    pub sql: String,
-    pub binds: Vec<Bind>,
+struct PgQuery {
+    sql: String,
+    binds: Vec<Bind>,
 }
 
 /// `ILIKE`-escape, byte-identical to `bitmagnet-filesearch::sql::escape_like`.
@@ -126,7 +126,7 @@ fn order_by(field: SortField, desc: bool) -> String {
 }
 
 /// Build the mirror query for `spec`. Pure — unit-tested without a database.
-pub fn build(spec: &PairSpec) -> PgQuery {
+fn build(spec: &PairSpec) -> PgQuery {
     let mut binds = Vec::new();
     let pred = predicate(spec, &mut binds);
     let wh = where_clause(&pred);
