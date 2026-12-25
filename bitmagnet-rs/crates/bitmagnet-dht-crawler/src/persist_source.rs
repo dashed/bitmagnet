@@ -85,13 +85,11 @@ pub struct DhtPersistSourceWorkerStatsHandle {
 /// One snapshot of the worker's counters.
 ///
 /// At a terminal snapshot, every dequeued occurrence is classified by exactly
-/// one of `input_duplicates_dropped`, `sources_persisted`,
+/// one of `input_duplicates_dropped`, `sources_persisted`, `sources_without_torrent`,
 /// `writer_rejected_sources`, `writer_too_slow_sources`, `writer_outcome_unknown_sources`,
 /// `shutdown_batch_dropped`, or `shutdown_write_abandoned`. Queued shutdown
-/// drops were never dequeued and are tracked separately. Persisted counts are
-/// records in confirmed-success writer calls, matching Go's logical metric;
-/// they do not claim PostgreSQL rows affected after a parent-existence
-/// predicate.
+/// drops were never dequeued and are tracked separately. Go counts sources without a
+/// torrent as persisted too.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DhtPersistSourceWorkerStats {
     /// Raw input occurrences removed from the route.
@@ -118,7 +116,10 @@ pub struct DhtPersistSourceWorkerStats {
     pub not_saving_for: Option<Duration>,
     /// Unique projected records in all batches.
     pub writer_sources_submitted: u64,
+    /// Each has its row in PostgreSQL.
     pub sources_persisted: u64,
+    /// The writer has left them out, as the database doesn't have the torrent, or not any more.
+    pub sources_without_torrent: u64,
     pub writer_rejected_sources: u64,
     pub writer_too_slow_sources: u64,
     pub writer_outcome_unknown_sources: u64,
@@ -154,6 +155,7 @@ impl DhtPersistSourceWorkerStatsHandle {
             not_saving_for: writes.not_saving_since.map(|since| since.elapsed()),
             writer_sources_submitted: writes.sent.items,
             sources_persisted: writes.saved.items,
+            sources_without_torrent: writes.without_torrent,
             writer_rejected_sources: writes.rejected.items,
             writer_too_slow_sources: writes.too_slow.items,
             writer_outcome_unknown_sources: writes.unknown.items,
@@ -324,6 +326,7 @@ mod tests {
 
     enum Step {
         Ok,
+        LeftOut(Id20),
         Rejected(&'static str),
         OutcomeUnknown(&'static str),
         Busy,
@@ -352,7 +355,7 @@ mod tests {
         async fn write_batch(
             &self,
             sources: &Vec<DhtSourceWrite>,
-        ) -> Result<(), DhtBatchWriteError> {
+        ) -> Result<Vec<Id20>, DhtBatchWriteError> {
             self.calls.lock().unwrap().push(sources.clone());
             match self
                 .steps
@@ -361,7 +364,8 @@ mod tests {
                 .pop_front()
                 .expect("scripted writer step")
             {
-                Step::Ok => Ok(()),
+                Step::Ok => Ok(vec![]),
+                Step::LeftOut(torrent) => Ok(vec![torrent]),
                 Step::Rejected(message) => {
                     Err(DhtBatchWriteError::rejected(io::Error::other(message)))
                 }
@@ -398,7 +402,7 @@ mod tests {
         async fn write_batch(
             &self,
             sources: &Vec<DhtSourceWrite>,
-        ) -> Result<(), DhtBatchWriteError> {
+        ) -> Result<Vec<Id20>, DhtBatchWriteError> {
             self.calls.lock().unwrap().push(sources.clone());
             let _drop_flag = DropFlag(Arc::clone(&self.dropped));
             self.entered.notify_one();
@@ -420,12 +424,12 @@ mod tests {
         async fn write_batch(
             &self,
             _sources: &Vec<DhtSourceWrite>,
-        ) -> Result<(), DhtBatchWriteError> {
+        ) -> Result<Vec<Id20>, DhtBatchWriteError> {
             self.calls.fetch_add(1, Ordering::Relaxed);
             if let Some(signal) = self.signal.lock().unwrap().take() {
                 let _ = signal.send(());
             }
-            Ok(())
+            Ok(vec![])
         }
 
         async fn can_save(&self) -> bool {
@@ -505,6 +509,7 @@ mod tests {
             stats.dequeued,
             stats.input_duplicates_dropped
                 + stats.sources_persisted
+                + stats.sources_without_torrent
                 + stats.writer_rejected_sources
                 + stats.writer_too_slow_sources
                 + stats.writer_outcome_unknown_sources
@@ -515,6 +520,7 @@ mod tests {
         assert_eq!(
             stats.writer_sources_submitted,
             stats.sources_persisted
+                + stats.sources_without_torrent
                 + stats.writer_rejected_sources
                 + stats.writer_too_slow_sources
                 + stats.writer_outcome_unknown_sources
@@ -879,6 +885,33 @@ mod tests {
                 writer_sources_submitted: 2,
                 sources_persisted: 1,
                 writer_outcome_unknown_sources: 1,
+                ..DhtPersistSourceWorkerStats::default()
+            }
+        );
+        assert_conserved(snapshot);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_source_without_a_torrent_is_counted_apart() {
+        let writer = ScriptWriter::new([Step::LeftOut(id(2))]);
+        let (input, receiver) = dht_persist_source_channel();
+        let (worker, stats) =
+            DhtPersistSourceWorker::with_config(receiver, writer.clone(), config(3));
+        send_all(&input, (1..=3).map(request)).await;
+        drop(input);
+        worker.run(pending()).await;
+
+        let snapshot = stats.snapshot();
+        assert_eq!(
+            snapshot,
+            DhtPersistSourceWorkerStats {
+                dequeued: 3,
+                batches: 1,
+                writer_calls: 1,
+                writer_successes: 1,
+                writer_sources_submitted: 3,
+                sources_persisted: 2,
+                sources_without_torrent: 1,
                 ..DhtPersistSourceWorkerStats::default()
             }
         );

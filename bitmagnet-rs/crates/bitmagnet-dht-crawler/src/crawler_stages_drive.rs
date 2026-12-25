@@ -351,9 +351,10 @@ impl DhtBatchWriter<DhtTorrentTransactionPlan> for Database {
     async fn write_batch(
         &self,
         plan: &DhtTorrentTransactionPlan,
-    ) -> Result<(), DhtBatchWriteError> {
+    ) -> Result<Vec<Id20>, DhtBatchWriteError> {
         let items = plan.torrents.iter().map(|row| self.items[&row.info_hash]);
-        self.torrent_writes.write(items.collect(), 3).await
+        self.torrent_writes.write(items.collect(), 3).await?;
+        Ok(vec![])
     }
 
     async fn can_save(&self) -> bool {
@@ -363,9 +364,13 @@ impl DhtBatchWriter<DhtTorrentTransactionPlan> for Database {
 
 #[async_trait::async_trait]
 impl DhtBatchWriter<Vec<DhtSourceWrite>> for Database {
-    async fn write_batch(&self, rows: &Vec<DhtSourceWrite>) -> Result<(), DhtBatchWriteError> {
+    async fn write_batch(
+        &self,
+        rows: &Vec<DhtSourceWrite>,
+    ) -> Result<Vec<Id20>, DhtBatchWriteError> {
         let items = rows.iter().map(|row| self.items[&row.info_hash]);
-        self.source_writes.write(items.collect(), 1).await
+        self.source_writes.write(items.collect(), 1).await?;
+        Ok(vec![])
     }
 
     async fn can_save(&self) -> bool {

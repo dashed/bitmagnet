@@ -74,12 +74,13 @@ impl DhtBatchWriteError {
 /// Saves batches of one kind.
 #[async_trait]
 pub trait DhtBatchWriter<B>: Send + Sync {
-    /// Tries once to save the batch. All of it is saved, or nothing. `Ok` says that it is saved. A row
-    /// that the database leaves out by its own rules is no error.
+    /// Tries once to save the batch. All of it is saved, or nothing. `Ok` says that it is saved, but for
+    /// the torrents that it names: the database doesn't have them, or not any more, and what belongs to a
+    /// torrent can't be saved without it.
     ///
     /// Every batch gets a call, also an empty one. When the time is up, the call is dropped wherever it
     /// waits.
-    async fn write_batch(&self, batch: &B) -> Result<(), DhtBatchWriteError>;
+    async fn write_batch(&self, batch: &B) -> Result<Vec<Id20>, DhtBatchWriteError>;
 
     /// Has the database save something that has nothing to do with a batch, and says whether it can.
     async fn can_save(&self) -> bool;
@@ -129,6 +130,8 @@ pub(crate) struct WriteCounts {
     pub(crate) sent: Tally,
     pub(crate) halved: u64,
     pub(crate) saved: Tally,
+    /// Items of saved parts that were left out, as the database doesn't have the torrent.
+    pub(crate) without_torrent: u64,
     /// The database refuses it, or each try has failed.
     pub(crate) rejected: Tally,
     /// One item took too long by itself.
@@ -142,9 +145,10 @@ pub(crate) struct WriteCounts {
 }
 
 /// How a try ends for the items of a part.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 enum End {
-    Saved,
+    /// But for these torrents.
+    Saved(Vec<Id20>),
     Halved,
     Rejected,
     TooSlow,
@@ -183,20 +187,28 @@ impl Writes {
                 continue;
             }
             held.done(torrents.len());
-            {
-                let mut counts = self.lock();
-                counts.not_saving_since = None;
-                let tally = match end {
-                    End::Saved => &mut counts.saved,
-                    End::Rejected => &mut counts.rejected,
-                    End::TooSlow => &mut counts.too_slow,
-                    End::Unknown | End::Halved => &mut counts.unknown,
-                };
-                tally.add(torrents.len());
-            }
-            if end == End::Saved {
-                on_saved(held, &Saved(torrents.into_iter().collect()));
-            } else if let [info_hash] = torrents[..] {
+            let mut counts = self.lock();
+            counts.not_saving_since = None;
+            let tally = match end {
+                End::Saved(left_out) => {
+                    let mut saved = BTreeSet::from_iter(torrents);
+                    let all = saved.len();
+                    for torrent in &left_out {
+                        saved.remove(torrent);
+                    }
+                    counts.saved.add(saved.len());
+                    counts.without_torrent += (all - saved.len()) as u64;
+                    drop(counts);
+                    on_saved(held, &Saved(saved));
+                    continue;
+                }
+                End::Rejected => &mut counts.rejected,
+                End::TooSlow => &mut counts.too_slow,
+                End::Unknown | End::Halved => &mut counts.unknown,
+            };
+            tally.add(torrents.len());
+            drop(counts);
+            if let [info_hash] = torrents[..] {
                 tracing::warn!(%info_hash, ?end, "a torrent of the crawler is given up");
             } else {
                 tracing::warn!(
@@ -223,8 +235,9 @@ impl Writes {
         let first = u64::try_from(pause.as_millis()).unwrap_or(u64::MAX);
         let mut tries = 0;
         loop {
-            let Err(error) = held.act(writer.write_batch(part)).await else {
-                return End::Saved;
+            let error = match held.act(writer.write_batch(part)).await {
+                Ok(left_out) => return End::Saved(left_out),
+                Err(error) => error,
             };
             tracing::warn!(items, %error, "a batch of the crawler");
             maybe_saved |= matches!(error, DhtBatchWriteError::OutcomeUnknown { .. });

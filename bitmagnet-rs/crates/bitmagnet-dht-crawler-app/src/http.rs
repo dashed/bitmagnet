@@ -144,6 +144,8 @@ pub struct DhtCrawlerWriterWriteStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub torrents_not_saved_for_seconds: Option<f64>,
     pub sources_persisted: u64,
+    /// Left out, as their torrents are not in the database, or not any more.
+    pub sources_without_torrent: u64,
     pub source_writer_rejections: u64,
     pub source_writer_outcomes_unknown: u64,
     pub sources_too_slow: u64,
@@ -196,6 +198,7 @@ impl DhtCrawlerWriterStatusResponse {
                 torrent_writer_busy: torrents.writer_busy,
                 torrents_not_saved_for_seconds: duration_seconds(torrents.not_saving_for),
                 sources_persisted: sources.sources_persisted,
+                sources_without_torrent: sources.sources_without_torrent,
                 source_writer_rejections: sources.writer_rejections,
                 source_writer_outcomes_unknown: sources.writer_outcomes_unknown,
                 sources_too_slow: sources.writer_too_slow_sources,
@@ -266,8 +269,14 @@ fn register_writer_metrics_from_source(source: WriterSnapshotSource) {
     register_snapshot_gauge(
         &source,
         "bitmagnet_dht_crawler_sources_persisted",
-        "Source records in confirmed-success writer calls.",
+        "Sources that are saved.",
         |snapshot| snapshot.downstream.persist_source.sources_persisted as f64,
+    );
+    register_snapshot_gauge(
+        &source,
+        "bitmagnet_dht_crawler_sources_without_torrent",
+        "Sources left out, as their torrents are not in the database, or not any more.",
+        |snapshot| snapshot.downstream.persist_source.sources_without_torrent as f64,
     );
     register_snapshot_gauge(
         &source,
@@ -441,6 +450,7 @@ mod tests {
                 },
                 persist_source: DhtPersistSourceWorkerStats {
                     sources_persisted: 13,
+                    sources_without_torrent: 5,
                     writer_rejections: 5,
                     writer_outcomes_unknown: 7,
                     ..DhtPersistSourceWorkerStats::default()
@@ -502,6 +512,7 @@ mod tests {
         assert_eq!(json["writes"]["info_hashes_triaged"], 17);
         assert_eq!(json["writes"]["torrents_persisted"], 11);
         assert_eq!(json["writes"]["sources_persisted"], 13);
+        assert_eq!(json["writes"]["sources_without_torrent"], 5);
         let serialized = String::from_utf8(body.to_vec()).unwrap();
         for forbidden in [
             "postgres://",
@@ -611,6 +622,7 @@ mod tests {
             "bitmagnet_dht_crawler_torrents_persisted 11",
             "bitmagnet_dht_crawler_torrent_writer_outcomes_unknown 3",
             "bitmagnet_dht_crawler_sources_persisted 13",
+            "bitmagnet_dht_crawler_sources_without_torrent 5",
             "bitmagnet_dht_crawler_source_writer_outcomes_unknown 7",
             "bitmagnet_dht_crawler_torrents_rejected 19",
             "bitmagnet_dht_crawler_torrents_too_slow 23",

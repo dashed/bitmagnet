@@ -520,9 +520,12 @@ impl ScriptWriter {
 
 #[async_trait]
 impl DhtBatchWriter<Vec<DhtSourceWrite>> for ScriptWriter {
-    async fn write_batch(&self, sources: &Vec<DhtSourceWrite>) -> Result<(), DhtBatchWriteError> {
+    async fn write_batch(
+        &self,
+        sources: &Vec<DhtSourceWrite>,
+    ) -> Result<Vec<Id20>, DhtBatchWriteError> {
         self.calls.lock().unwrap().push(sources.clone());
-        Ok(())
+        Ok(vec![])
     }
 
     async fn can_save(&self) -> bool {

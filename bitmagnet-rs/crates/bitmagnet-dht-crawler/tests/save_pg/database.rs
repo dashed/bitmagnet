@@ -336,6 +336,26 @@ impl Database {
         jobs.into_iter().map(|job| job.id).collect()
     }
 
+    /// Waits until PostgreSQL has ended every session of the program with this name.
+    pub(super) async fn no_session_of(&self, name: &str) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let is_there: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT FROM pg_stat_activity \
+                 WHERE application_name = $1 AND datname = current_database())",
+            )
+            .bind(name)
+            .fetch_one(&self.pool)
+            .await
+            .expect("ask for sessions");
+            if !is_there {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{name} left a session open");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
     /// Waits until PostgreSQL has ended every transaction of the program with this
     /// name. It takes a moment to notice that a connection is gone.
     pub(super) async fn no_transaction_of(&self, name: &str) {
@@ -360,21 +380,31 @@ impl Database {
 
     /// Waits until a statement of the program with this name sleeps.
     pub(super) async fn sleeps(&self, name: &str) {
+        self.waits(name, "PgSleep").await;
+    }
+
+    /// Waits until a statement of the program with this name waits for somebody else's transaction.
+    pub(super) async fn is_blocked(&self, name: &str) {
+        self.waits(name, "transactionid").await;
+    }
+
+    async fn waits(&self, name: &str, event: &str) {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            let sleeps: bool = sqlx::query_scalar(
+            let waits: bool = sqlx::query_scalar(
                 "SELECT EXISTS (SELECT FROM pg_stat_activity \
                  WHERE application_name = $1 AND datname = current_database() \
-                 AND wait_event = 'PgSleep')",
+                 AND wait_event = $2)",
             )
             .bind(name)
+            .bind(event)
             .fetch_one(&self.pool)
             .await
-            .expect("ask who sleeps");
-            if sleeps {
+            .expect("ask who waits");
+            if waits {
                 return;
             }
-            assert!(Instant::now() < deadline, "{name} does not sleep");
+            assert!(Instant::now() < deadline, "{name} has no {event}");
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     }

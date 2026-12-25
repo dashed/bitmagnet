@@ -4,16 +4,21 @@
 //! It never saves a batch again that may be saved, as each time counts as one more time that the torrent
 //! was seen.
 
+use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use bitmagnet_blocking::{input_versions, UnchangedTorrents};
 use bitmagnet_db::PgPool;
 use bitmagnet_dht::{Id20, ScrapeBloomFilter};
 use bitmagnet_dht_crawler::{
     dht_persist_source_channel, DhtPersistSourceRequest, DhtPersistSourceWorker,
     DhtPersistSourceWorkerStats, PgDhtSourceBatchWriter, PgSaveLimits,
 };
+use bitmagnet_model::InfoHash;
+use sqlx::postgres::PgPoolOptions;
+use sqlx::Row as _;
 use tokio::task::JoinHandle;
 
 use super::commit_proxy::{CommitProxy, Fate};
@@ -70,19 +75,18 @@ async fn seen(database: &Database) -> Vec<(i32, bool)> {
 /// What has become of a batch of three, by the crawler's own count.
 #[derive(Debug, PartialEq, Eq)]
 enum Counted {
+    /// Two of them, as the third is not in the database.
     Saved,
-    Rejected,
     Unknown,
 }
 
 fn counted(stats: &DhtPersistSourceWorkerStats) -> Counted {
     match (
         stats.sources_persisted,
-        stats.writer_rejected_sources,
+        stats.sources_without_torrent,
         stats.writer_outcome_unknown_sources,
     ) {
-        (3, 0, 0) => Counted::Saved,
-        (0, 3, 0) => Counted::Rejected,
+        (2, 1, 0) => Counted::Saved,
         (0, 0, 3) => Counted::Unknown,
         _ => panic!("{stats:?}"),
     }
@@ -177,10 +181,222 @@ async fn a_batch_that_was_not_saved_is_saved_later_or_rejected() {
     let stats = save(database.pool.clone(), PgSaveLimits::default(), &hashes).await;
     let stats = stats.await.expect("the crawler");
     assert_eq!(
-        (stats.writer_rejected_sources, stats.sources_persisted),
+        (stats.writer_rejected_sources, stats.sources_without_torrent),
         (2, 1),
         "{stats:?}"
     );
     assert_eq!(seen(&database).await, once_more);
+    database.drop().await;
+}
+
+/// Connections of a crawler that only saves sources.
+fn pool(database: &Database) -> PgPool {
+    let options = database.options.clone().application_name(NAME);
+    PgPoolOptions::new()
+        .max_connections(2)
+        .connect_lazy_with(options)
+}
+
+/// Saves torrents with one source each, and returns them in the order of their info hashes.
+async fn saved<const N: usize>(database: &Database) -> [Id20; N] {
+    let batch: [_; N] = std::array::from_fn(|index| torrent(&format!("number {index}")));
+    let stats = save_directly(database, &batch).await;
+    assert_eq!(stats.projected_persisted, N as u64, "{stats:?}");
+    let mut hashes = batch.map(|torrent| torrent.info_hash);
+    hashes.sort();
+    hashes
+}
+
+/// A job of the worker that deletes these torrents, up to where it holds all of them.
+async fn begin_to_delete(pool: &PgPool, hashes: &[Id20]) -> UnchangedTorrents {
+    let hashes: Vec<_> = hashes
+        .iter()
+        .map(|id| InfoHash::new(*id.as_bytes()))
+        .collect();
+    let mut connection = pool.acquire().await.expect("a connection");
+    let versions = input_versions(&mut connection, &hashes)
+        .await
+        .expect("read the versions");
+    UnchangedTorrents::begin(pool, &BTreeMap::new(), &versions)
+        .await
+        .expect("lock the torrents")
+}
+
+/// The torrents whose rows in this table nobody has locked, in the order of their info hashes.
+async fn free(database: &Database, table: &str) -> Vec<Id20> {
+    let mut transaction = database.pool.begin().await.expect("begin");
+    let sql = format!("SELECT info_hash FROM {table} ORDER BY info_hash FOR UPDATE SKIP LOCKED");
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .fetch_all(&mut *transaction)
+        .await
+        .expect("read the free rows");
+    transaction.rollback().await.expect("roll back");
+    rows.iter()
+        .map(|row| Id20::from_slice(row.get("info_hash")).expect("an info hash"))
+        .collect()
+}
+
+/// A deletion takes the sources along. So if a scrape had written one of them before it waits, both would
+/// wait for each other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
+async fn a_scrape_that_waits_for_a_deletion_is_not_in_its_way() {
+    let database = Database::copy("scrape_and_deletion").await;
+    let [first, second, third] = saved(&database).await;
+    // The scrape renews the source of the first one, and adds one to the second.
+    sqlx::query("DELETE FROM torrents_torrent_sources WHERE info_hash = $1")
+        .bind(second.as_bytes().as_slice())
+        .execute(&database.pool)
+        .await
+        .expect("remove a source");
+
+    let deletion = begin_to_delete(&database.pool, &[first, second]).await;
+    let limits = PgSaveLimits::default();
+    let scrape = save(pool(&database), limits, &[third, second, first]).await;
+    database.is_blocked(NAME).await;
+    assert_eq!(
+        free(&database, "torrents_torrent_sources").await,
+        [first, third],
+        "the scrape has written a source, and waits"
+    );
+    let left_out = deletion.commit().await.expect("the deletion");
+    assert!(left_out.is_empty(), "{left_out:?}");
+
+    let stats = scrape.await.expect("the scrape");
+    assert_eq!(
+        (stats.sources_persisted, stats.sources_without_torrent),
+        (1, 2),
+        "{stats:?}"
+    );
+    // Not even the first try has failed because of them.
+    assert_eq!((stats.writer_halvings, stats.writer_busy), (0, 0));
+    assert_eq!(seen(&database).await, [(2, true)]);
+    database.drop().await;
+}
+
+/// Whoever takes several torrents, or several sources, takes them in this order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
+async fn a_scrape_goes_by_the_order_of_the_info_hashes() {
+    let database = Database::copy("scrape_order").await;
+    let all: [Id20; 5] = saved(&database).await;
+    let [first, second, _, fourth, fifth] = all;
+    for (table, are_free) in [
+        // It has locked the torrents before the one that it waits for, and written nothing.
+        ("torrents", [vec![fourth, fifth], all.to_vec()]),
+        // It has all torrents, and has written the sources before the one that it waits for.
+        ("torrents_torrent_sources", [vec![], vec![fourth, fifth]]),
+    ] {
+        let mut other = database.pool.begin().await.expect("begin");
+        let sql = format!("SELECT FROM {table} WHERE info_hash = $1 FOR UPDATE");
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(all[2].as_bytes().as_slice())
+            .execute(&mut *other)
+            .await
+            .expect("lock the third");
+        let given = [fourth, first, fifth, all[2], second];
+        let scrape = save(pool(&database), PgSaveLimits::default(), &given).await;
+        database.is_blocked(NAME).await;
+        assert_eq!(
+            [
+                free(&database, "torrents").await,
+                free(&database, "torrents_torrent_sources").await
+            ],
+            are_free,
+            "waits for {table}"
+        );
+        other.rollback().await.expect("let go");
+        let stats = scrape.await.expect("the scrape");
+        assert_eq!(stats.sources_persisted, 5, "{stats:?}");
+        database.no_transaction_of(NAME).await;
+    }
+    database.drop().await;
+}
+
+/// Some torrents, another choice each time.
+fn some(all: &[Id20], at_most: usize, state: &mut u64) -> Vec<Id20> {
+    let mut left = all.to_vec();
+    (0..at_most)
+        .map(|_| {
+            // Marsaglia's xorshift.
+            *state ^= *state << 13;
+            *state ^= *state >> 7;
+            *state ^= *state << 17;
+            left.swap_remove((*state % left.len() as u64) as usize)
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
+async fn scrapes_and_deletions_at_once_have_no_deadlock() {
+    const TORRENTS: usize = 30;
+    let database = Database::copy("scrapes_and_deletions").await;
+    let all: [Id20; TORRENTS] = saved(&database).await;
+    let until = Instant::now() + Duration::from_secs(5);
+
+    let scrapes = (1..=3).map(|number| {
+        let pool = pool(&database);
+        tokio::spawn(async move {
+            let mut state = number;
+            let (mut persisted, mut left_out) = (0, 0);
+            while Instant::now() < until {
+                let batch = some(&all, 12, &mut state);
+                let stats = save(pool.clone(), PgSaveLimits::default(), &batch).await;
+                let stats = stats.await.expect("the scrape");
+                assert_eq!(stats.sources_persisted + stats.sources_without_torrent, 12);
+                assert_eq!(stats.writer_halvings, 0, "{stats:?}");
+                persisted += stats.sources_persisted;
+                left_out += stats.sources_without_torrent;
+            }
+            pool.close().await;
+            (persisted, left_out)
+        })
+    });
+    let deletions = (11..=12).map(|number| {
+        let pool = pool(&database);
+        tokio::spawn(async move {
+            let mut state = number;
+            while Instant::now() < until {
+                let batch = some(&all, 6, &mut state);
+                let deletion = begin_to_delete(&pool, &batch).await;
+                deletion.commit().await.expect("the deletion");
+                // A crawler finds them again.
+                let mut batch: Vec<_> = batch.iter().map(|id| id.as_bytes().to_vec()).collect();
+                batch.sort();
+                sqlx::query(
+                    "INSERT INTO torrents (info_hash, name, size, private, files_status, \
+                     created_at, updated_at) SELECT info_hash, 'again', 1, false, 'single', now(), \
+                     now() FROM unnest($1::bytea[]) AS info_hash ON CONFLICT DO NOTHING",
+                )
+                .bind(batch)
+                .execute(&pool)
+                .await
+                .expect("the torrents again");
+            }
+            pool.close().await;
+        })
+    });
+    let (scrapes, deletions): (Vec<_>, Vec<_>) = (scrapes.collect(), deletions.collect());
+    let (mut persisted, mut left_out) = (0, 0);
+    for scrape in scrapes {
+        let counted = scrape.await.expect("the scrapes");
+        persisted += counted.0;
+        left_out += counted.1;
+    }
+    for deletion in deletions {
+        deletion.await.expect("the deletions");
+    }
+    assert!(persisted > 0 && left_out > 0, "{persisted} {left_out}");
+
+    // A session that has ended has told of its deadlocks.
+    database.no_session_of(NAME).await;
+    let deadlocks: i64 = sqlx::query_scalar(
+        "SELECT deadlocks FROM pg_stat_database WHERE datname = current_database()",
+    )
+    .fetch_one(&database.pool)
+    .await
+    .expect("ask for deadlocks");
+    assert_eq!(deadlocks, 0);
     database.drop().await;
 }
