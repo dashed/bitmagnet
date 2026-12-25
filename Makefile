@@ -12,15 +12,23 @@ test:
 schema-migrator-check:
 	go test -count=1 ./internal/schemamigrator ./cmd/bitmagnet-schema-migrator ./internal/database/migrations
 
+# Needs POSTGRES_DSN: a server on which the test may create databases.
+.PHONY: schema-migrator-transition-check
+schema-migrator-transition-check:
+	@[ -n "$$POSTGRES_DSN" ] || { echo "POSTGRES_DSN is not set"; exit 1; }
+	go test -count=1 -tags integration -run Transition -v ./cmd/bitmagnet-schema-migrator
+
 .PHONY: schema-migrator-image-check
 schema-migrator-image-check: schema-migrator-check
 	@set -eu; \
 	revision="$$(git rev-parse HEAD)"; \
 	tree="$$(git rev-parse 'HEAD^{tree}')"; \
+	contract="$$(go run ./cmd/bitmagnet-schema-migrator version | jq -er .contract)"; \
 	docker build \
 		--file bitmagnet-rs/docker/Dockerfile.schema-migrator \
 		--build-arg "REVISION=$$revision" \
 		--build-arg "SOURCE_TREE=$$tree" \
+		--build-arg "CONTRACT=$$contract" \
 		--tag "$(SCHEMA_MIGRATOR_IMAGE)" .; \
 	docker run --rm --network none --read-only --cap-drop ALL \
 		--security-opt no-new-privileges --user 65532:65532 \

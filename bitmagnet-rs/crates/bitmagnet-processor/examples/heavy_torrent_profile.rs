@@ -21,11 +21,10 @@ use bitmagnet_model::{serialize_files, BlobFile};
 use bitmagnet_processor::load::HintAdmission;
 use bitmagnet_processor::{
     compare_write_set, compose_writer_plan, load_torrents, load_writer_torrents,
-    persist_writer_plan, project_unattached_persistence, read_live_snapshot, BlockingManager,
-    BoxError, DeleteTarget, LoadedTorrent, Materializer, TorrentSnapshot,
+    persist_writer_plan, project_unattached_persistence, read_live_snapshot, LoadedTorrent,
+    Materializer, TorrentSnapshot,
 };
 use bitmagnet_queue::{ProcessTorrentParams, ProtocolId};
-use futures::future::BoxFuture;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::postgres::PgPoolOptions;
@@ -258,15 +257,6 @@ fn cpu(count: usize, reps: usize, seed: u64) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The no-op side effects a single classified, non-deleted torrent never uses.
-struct Unused;
-
-impl BlockingManager for Unused {
-    fn block<'a>(&'a self, _targets: &'a [DeleteTarget]) -> BoxFuture<'a, Result<(), BoxError>> {
-        Box::pin(async { Err("the profile blocks nothing".into()) })
-    }
-}
-
 async fn db(dsn: &str, count: usize, seed: u64) -> anyhow::Result<()> {
     let pool = PgPoolOptions::new().max_connections(2).connect(dsn).await?;
     let database: String = sqlx::query_scalar("SELECT current_database()")
@@ -290,7 +280,7 @@ async fn db(dsn: &str, count: usize, seed: u64) -> anyhow::Result<()> {
     let plan = compose_writer_plan(&materializer, &params, &loaded)?;
     let worker_compose = start.elapsed();
     let start = Instant::now();
-    let receipt = persist_writer_plan(&pool, &params, &plan, &Unused).await?;
+    let receipt = persist_writer_plan(&pool, &params, &plan).await?;
     let worker_persist = start.elapsed();
     anyhow::ensure!(receipt.persisted, "the profile torrent was not persisted");
     // The compose step's classification alone, on the same input.
