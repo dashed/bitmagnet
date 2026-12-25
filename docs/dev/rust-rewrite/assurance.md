@@ -52,6 +52,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Queue | [The cleanup deletes a finished job once its time is up and never another one, and somebody does it in every step of the switch from Go to Rust and back](#queue-cleanup) | L1, L2, L3 | L3 | P1 |
 | Queue | [A sweep of the cleanup is said to have got through only if it did, the next batch follows without a pause only after one that deleted something, and an error is reported as what it was](#cleanup-sweep) | L5 | L5 | P1 |
 | Queue | [The wait before a retry stays within its limits for every number of retries](#backoff) | L5 | L5 | P2 |
+| Queue | [A claimed job runs unless it is late or can't be counted. What its handler says decides how it ends, and each new try leaves one less](#job-settlement) | L5 | L5 | P0 |
 | Classification and deletion | [A commit whose reply is lost counts as unknown, never as done or as rolled back](#commit-outcome) | L1, L2 | L4 | P0 |
 | Classification and deletion | [Transactions that are written with `Write` never wait for each other in a circle](#lock-order) | L1, L2, L3 | L5 | P1 |
 | Classification and deletion | [A torrent that the classifier deletes goes away, and no other, nor one that changed since it was read](#deletions) | L1, L2, L3 | L4 | P1 |
@@ -625,6 +626,23 @@ The wait before a retry stays within its limits for every number of retries.
 - **Architecture:** Done: the wait has a limit. It differs from Go from 310 retries on, where Go's overflows. No job gets there with today's limit of two retries.
 - **Way to L5:** Kani, for every value.
 - **Done when:** The harness runs in CI, and an overflow planted in the code is refused.
+
+### job-settlement
+
+A claimed job runs unless it is late or can't be counted. What its handler says decides how it ends, and each new try leaves one less.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-queue/src/settlement.rs`
+- **Programs:** `bitmagnet-processor`
+- **Ways around it:** none known
+- **Now:** L5. Proven for every row, every answer and every draw. `claim.rs` writes what comes out, and makes no settlement of its own.
+- **Evidence:** `harness bitmagnet_queue::settlement::proofs::*`
+- **Proven:** A job runs exactly if its deadline hasn't passed and its counts can be written back. One that doesn't run fails for good, and its count stays (`harness bitmagnet_queue::settlement::proofs::a_job_runs_unless_it_is_late_or_miscounted`); Each answer of the handler leads to its one settlement with the count of this run, and only a job with tries left waits for another (`harness bitmagnet_queue::settlement::proofs::the_answer_of_the_handler_settles_the_job`); Each new try leaves one run less, so no job is retried for ever (`harness bitmagnet_queue::settlement::proofs::every_retry_leaves_one_run_less`)
+- **Refused:** 11 bugs planted in the code by [`kani_controls.py`](spec/kani_controls.py), in CI
+- **Bounds:** None for the row, the answer and the draw. What PostgreSQL does with the settlement is outside, and so is the clock that says whether the deadline has passed. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself).
+- **Missing:** Nothing for level 5. Go decides the same in code of its own, which only the drivers check.
+- **Architecture:** Done: one function without I/O decides, and `claim.rs` writes what it says.
+- **Way to L5:** Kani, for every value.
+- **Done when:** The harnesses run in CI, and each planted bug is refused.
 
 ## Classification and deletion
 

@@ -118,9 +118,9 @@ caught_by = [
 name = "a job is done before the job for the rest is there"
 file = "crates/bitmagnet-queue/src/claim.rs"
 edits = [
-  { old = "        ensure_jobs_after_commit(&mut tx, children).await?;\n", new = """
-        sqlx::raw_sql("COMMIT; BEGIN").execute(&mut *tx).await?;
-        ensure_jobs_after_commit(&mut tx, children).await?;
+  { old = "                ensure_jobs_after_commit(&mut self.claim, children).await?;\n", new = """
+                sqlx::raw_sql("COMMIT; BEGIN").execute(&mut *self.claim).await?;
+                ensure_jobs_after_commit(&mut self.claim, children).await?;
 """ },
 ]
 caught_by = [
@@ -131,14 +131,17 @@ caught_by = [
 name = "a job takes itself for the new one, which is identical"
 file = "crates/bitmagnet-queue/src/claim.rs"
 edits = [
-  { old = "pub(super) struct Held(Transaction<'static, Postgres>);", new = "pub(super) struct Held(pub(super) Transaction<'static, Postgres>);" },
   { old = """
-        let (mut tx, _) = self.mark(End::Processed).await?;
-        ensure_jobs_after_commit(&mut tx, children).await?;
+            statement.execute(&mut *self.claim).await?;
+            // Not every worker may call the function for it.
+            if !children.is_empty() {
+                ensure_jobs_after_commit(&mut self.claim, children).await?;
+            }
 """, new = """
-        let mut unmarked = self;
-        ensure_jobs_after_commit(&mut unmarked.held.0, children).await?;
-        let (tx, _) = unmarked.mark(End::Processed).await?;
+            if !children.is_empty() {
+                ensure_jobs_after_commit(&mut self.claim, children).await?;
+            }
+            statement.execute(&mut *self.claim).await?;
 """ },
 ]
 caught_by = [
@@ -149,10 +152,10 @@ caught_by = [
 name = "an identical job that runs takes the place of the new one"
 file = "crates/bitmagnet-queue/src/claim.rs"
 edits = [
-  { old = "        ensure_jobs_after_commit(&mut tx, children).await?;\n", new = """
-        for child in children {
-            crate::insert_job_idempotent_with_executor(&mut *tx, child).await?;
-        }
+  { old = "                ensure_jobs_after_commit(&mut self.claim, children).await?;\n", new = """
+                for child in children {
+                    crate::insert_job_idempotent_with_executor(&mut *self.claim, child).await?;
+                }
 """ },
 ]
 caught_by = [
