@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Owned BitTorrent v1/v2 info-dictionary parsing and identity verification."
 
 [dependencies]
+bitmagnet-metadata-rules = { path = "../bitmagnet-metadata-rules" }
 bendy.workspace = true
 sha1.workspace = true
 sha2.workspace = true

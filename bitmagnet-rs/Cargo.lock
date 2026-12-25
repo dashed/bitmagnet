@@ -1183,10 +1183,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "bitmagnet-metadata-rules"
+version = "0.1.0"
+
+[[package]]
 name = "bitmagnet-metainfo"
 version = "0.1.0"
 dependencies = [
  "bendy",
+ "bitmagnet-metadata-rules",
  "sha1 0.10.7",
  "sha2 0.10.9",
  "thiserror 2.0.18",

@@ -12,8 +12,11 @@ use bendy::decoding::{Decoder, FromBencode};
 use bendy::value::Value;
 use thiserror::Error;
 
+mod admitted;
 mod verified;
 
+pub use admitted::Admitted;
+pub use bitmagnet_metadata_rules::{Broken, Reason, Then, Unreadable};
 use verified::VerifiedInfo;
 
 /// Maximum nested list/dictionary depth accepted from an untrusted peer.
