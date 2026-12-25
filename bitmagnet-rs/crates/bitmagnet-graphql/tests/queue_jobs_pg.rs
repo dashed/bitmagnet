@@ -192,10 +192,7 @@ fn assert_sqlstate_42501(error: sqlx::Error, operation: &str) {
 
 async fn assert_input_bounds_fail_closed(schema: &bitmagnet_graphql::Schema) {
     let oversized = schema
-        .execute(format!(
-            "{{ queue {{ jobs(input: {{ limit: {} }}) {{ totalCount }} }} }}",
-            101
-        ))
+        .execute("{ queue { jobs(input: { limit: 101 }) { totalCount } } }")
         .await;
     assert_eq!(oversized.errors.len(), 1);
     assert!(oversized.errors[0]
