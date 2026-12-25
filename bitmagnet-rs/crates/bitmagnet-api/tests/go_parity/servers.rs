@@ -1,7 +1,7 @@
 //! The two real servers, on one database.
 
 use std::fs::File;
-use std::net::TcpListener;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -9,6 +9,8 @@ use std::time::Duration;
 use anyhow::{bail, ensure, Context as _, Result};
 use reqwest::{Client, StatusCode};
 use serde_json::{json, Value};
+
+use crate::address::a_free_address;
 
 use crate::recorded::{Answer, Request};
 
@@ -43,20 +45,19 @@ pub(crate) struct Servers {
 
 struct Server {
     process: Child,
-    address: String,
+    address: SocketAddr,
     /// What it writes, for the case that it fails.
     log: PathBuf,
 }
 
 impl Server {
     fn start(command: &mut Command, listen: &str) -> Result<Self> {
-        // Free now, and nobody else asks for it before the server does.
-        let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
-        let address = format!("127.0.0.1:{port}");
-        let log = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("go_parity_{port}.log"));
+        let address = a_free_address();
+        let log = format!("go_parity_{}.log", address.port());
+        let log = Path::new(env!("CARGO_TARGET_TMPDIR")).join(log);
         let output = File::create(&log)?;
         let process = command
-            .env(listen, &address)
+            .env(listen, address.to_string())
             .stdin(Stdio::null())
             .stdout(output.try_clone()?)
             .stderr(output)

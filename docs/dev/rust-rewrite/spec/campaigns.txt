@@ -1399,7 +1399,7 @@ harness bitmagnet_queue::backoff::proofs::every_draw_is_below_its_limit         
 harness bitmagnet_queue::backoff::proofs::every_wait_lies_within_its_envelope             2 covers
 harness bitmagnet_queue::backoff::proofs::the_wait_is_the_formula_up_to_the_longest_wait  4 covers
 
-# In webui-react.yml.
+# In webui-react-client.yml.
 [drive-webui]
 
 tool spock  0.18.0

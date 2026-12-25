@@ -16,7 +16,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::net::TcpListener;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -30,8 +29,11 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tower::ServiceExt;
 
+#[path = "../../bitmagnet-common/tests/support/address.rs"]
+mod address;
 mod parity_support;
 
+use address::a_free_address;
 use parity_support::{first_diff, goldens_dir, load_corpus, normalize};
 
 const EXPECTED_GOOSE_VERSION: i64 = bitmagnet_db::NEWEST_MIGRATION;
@@ -357,9 +359,7 @@ async fn table_fingerprints(pool: &PgPool) -> BTreeMap<&'static str, (i64, Strin
 
 /// The program has its address before it knows the schema, so a client may wait in line.
 async fn assert_a_wrong_schema_answers_nobody(dsn: &str) {
-    let free = TcpListener::bind("127.0.0.1:0").expect("reserve a loopback listener");
-    let address = free.local_addr().expect("the listener has an address");
-    drop(free);
+    let address = a_free_address();
     let mut program = tokio::process::Command::new(env!("CARGO_BIN_EXE_bitmagnet-torznab"))
         .env_clear()
         .env("BITMAGNET_POSTGRES_DSN", dsn)
