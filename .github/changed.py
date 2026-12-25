@@ -442,8 +442,9 @@ PROOF_PATHS = [
     ([MANIFEST], [], True, ["harnesses"]),
     ([f"{SPEC}/kani_controls.py"], [], False, ["kani_controls.py"]),
     ([f"{SPEC}/controls.py"], [], False, ["kani_controls.py"]),
-    # A file without a harness, and one with.
-    ([f"{CRATES}/bitmagnet-dht/src/receive.rs"], [], False, ["harnesses bitmagnet-dht"]),
+    # A file without a harness, and one with. The crawler is built from the DHT, and its proofs are in the
+    # first run.
+    ([f"{CRATES}/bitmagnet-dht/src/receive.rs"], [], False, ["harnesses bitmagnet-dht", "harnesses bitmagnet-bloom"]),
     ([f"{CRATES}/bitmagnet-dht/src/inbound.rs"], [], False, ["bitmagnet-dht"]),
     # The DHT is built from this one, and not from the next.
     ([f"{CRATES}/bitmagnet-common/src/backoff.rs"], [], False, ["bitmagnet"]),

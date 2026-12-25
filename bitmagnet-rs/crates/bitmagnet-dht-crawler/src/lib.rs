@@ -14,6 +14,7 @@
 mod app_config;
 mod batch_write;
 mod blocked_torrents;
+mod chunks;
 mod course;
 mod downstream_composition;
 mod get_peers;
