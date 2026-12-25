@@ -5,9 +5,8 @@
 //!
 //! What is real: `ProcessTorrentWorker::run_once` of both, with its claim,
 //! loader, classifier, writer and settle. What stands in: TMDB, which
-//! knows nothing and fails what the driver says, and the blocking filter, which
-//! `delete_drive` has. The driver makes jobs due at once, and gives each the
-//! model's number of retries.
+//! knows nothing and fails what the driver says. The driver makes jobs due at
+//! once, and gives each the model's number of retries.
 //!
 //! A worker stops at each [`Step`] of the model, at an advisory lock that the
 //! driver holds. Triggers take it, so the worker is stopped by PostgreSQL in the
@@ -21,6 +20,7 @@
 mod drive;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -29,16 +29,12 @@ use async_trait::async_trait;
 use bitmagnet_classifier::resolver::tmdb;
 use bitmagnet_classifier::{ContentResolver, ContentResultItem, ResolveError};
 use bitmagnet_model::{Content, ContentType};
-use bitmagnet_processor::{
-    BlockingManager, BoxError, DeleteTarget, Materializer, ProcessTorrentWorker,
-    ProcessTorrentWorkerConfig,
-};
+use bitmagnet_processor::{Materializer, ProcessTorrentWorker, ProcessTorrentWorkerConfig};
 use bitmagnet_queue::{
     ensure_jobs_after_commit, fingerprint, process_torrent_job, AdmittedConsumeOutcome,
     ProcessTorrentParams, ProtocolId, QueueJobOptions, QueueStore, PROCESS_TORRENT,
 };
 use drive::{Database, Drive};
-use futures::future::BoxFuture;
 use serde_json::{json, Value};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgRow};
 use sqlx::{Connection as _, PgConnection, PgPool, Postgres, Row as _, Transaction};
@@ -97,7 +93,8 @@ enum Step {
     /// At its first request to TMDB, or if it needs none, before the first thing
     /// that it does with its answers.
     Asking = 1,
-    /// In the commit of what it saves and deletes.
+    /// In the commit of what it saves, or in the statement that deletes. After that
+    /// one it takes the filter of blocked torrents, which the other worker may need.
     Writing,
     /// In the statement that marks its job, before the row changes.
     Written,
@@ -128,18 +125,51 @@ CREATE TRIGGER drive_retry_job BEFORE INSERT ON queue_jobs \
   FOR EACH ROW EXECUTE FUNCTION drive_stop(1); \
 CREATE CONSTRAINT TRIGGER drive_save AFTER INSERT OR UPDATE OR DELETE ON torrent_contents \
   DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION drive_stop(2); \
-CREATE CONSTRAINT TRIGGER drive_delete AFTER DELETE ON torrents \
-  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION drive_stop(2); \
+CREATE TRIGGER drive_delete AFTER DELETE ON torrents \
+  FOR EACH ROW EXECUTE FUNCTION drive_stop(2); \
 CREATE TRIGGER drive_done BEFORE UPDATE ON queue_jobs FOR EACH ROW \
   WHEN (NEW.status = 'processed') EXECUTE FUNCTION drive_stop(3); \
 CREATE TRIGGER drive_failed BEFORE UPDATE ON queue_jobs FOR EACH ROW \
   WHEN (NEW.status IN ('retry', 'failed')) EXECUTE FUNCTION drive_stop(4)";
 
-async fn stop_at_asking(pool: &PgPool) -> Result<(), sqlx::Error> {
+async fn stop_at_asking(connection: &mut PgConnection) -> Result<(), sqlx::Error> {
     sqlx::query("SELECT drive_stop_at(1)")
-        .execute(pool)
+        .execute(connection)
         .await
         .map(drop)
+}
+
+/// A worker's connections. In each poll it takes one to claim a job, and one to read
+/// the torrents. It gets no other one before the driver lets it go on from
+/// [`Step::Asking`]. `taken` counts them.
+async fn worker_pool(options: PgConnectOptions, taken: &Arc<AtomicUsize>) -> Result<PgPool> {
+    let counts = |taken: &Arc<AtomicUsize>| {
+        let taken = Arc::clone(taken);
+        move || taken.fetch_add(1, Ordering::SeqCst) >= 2
+    };
+    let (is_new, is_idle) = (counts(taken), counts(taken));
+    let pool = PgPoolOptions::new()
+        .max_connections(4)
+        .acquire_timeout(TIMEOUT)
+        .after_connect(move |connection, _| {
+            let stops = is_new();
+            Box::pin(async move {
+                if stops {
+                    stop_at_asking(connection).await?;
+                }
+                Ok(())
+            })
+        })
+        .before_acquire(move |connection, _| {
+            let stops = is_idle();
+            Box::pin(async move {
+                if stops {
+                    stop_at_asking(connection).await?;
+                }
+                Ok(true)
+            })
+        });
+    Ok(pool.connect_with(options).await?)
 }
 
 /// TMDB and the local search know nothing.
@@ -159,9 +189,9 @@ struct Failures {
 impl Tmdb {
     async fn answer<T: Default>(&self, query: &str) -> Result<T, ResolveError> {
         if !self.failures.lock().expect("the failures").all {
-            stop_at_asking(&self.pool)
-                .await
-                .map_err(|error| ResolveError::Tmdb(error.to_string()))?;
+            let failed = |error: sqlx::Error| ResolveError::Tmdb(error.to_string());
+            // To get the connection is the stop.
+            self.pool.acquire().await.map(drop).map_err(failed)?;
         }
         let failures = self.failures.lock().expect("the failures");
         if failures.all || failures.titles.iter().any(|title| query.contains(title)) {
@@ -227,15 +257,6 @@ impl ContentResolver for Tmdb {
     }
 }
 
-/// Leaves the filter alone. The worker's own transaction deletes the torrents.
-struct NoFilter(PgPool);
-
-impl BlockingManager for NoFilter {
-    fn block<'a>(&'a self, _: &'a [DeleteTarget]) -> BoxFuture<'a, Result<(), BoxError>> {
-        Box::pin(async { Ok(stop_at_asking(&self.0).await?) })
-    }
-}
-
 /// A job as the model has it.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Job {
@@ -256,6 +277,8 @@ struct Side {
     /// The first key of its locks.
     key: i32,
     pool: PgPool,
+    /// The connections that the worker has taken in this poll.
+    taken: Arc<AtomicUsize>,
     worker: Arc<ProcessTorrentWorker>,
     failures: Arc<Mutex<Failures>>,
     /// What TMDB fails in the run that the worker has now, if it is too slow.
@@ -267,15 +290,15 @@ struct Side {
 impl Side {
     async fn new(index: usize, options: &PgConnectOptions) -> Result<Self> {
         let name = WORKERS[index];
-        let pool = PgPoolOptions::new()
-            .max_connections(4)
-            .connect_with(options.clone().application_name(&format!("drive-{name}")))
-            .await?;
+        let taken = Arc::default();
+        let options = options.clone().application_name(&format!("drive-{name}"));
+        let pool = worker_pool(options, &taken).await?;
         let (worker, failures) = worker(&pool, ProcessTorrentWorkerConfig::default().job_timeout)?;
         Ok(Self {
             name,
             key: i32::try_from(index)? + 1,
             pool,
+            taken,
             worker,
             failures,
             slow: None,
@@ -299,7 +322,6 @@ fn worker(
             }),
             tokio::runtime::Handle::current(),
         )?,
-        Arc::new(NoFilter(pool.clone())),
         ProcessTorrentWorkerConfig {
             sole: true,
             job_timeout,
@@ -522,6 +544,7 @@ impl Workers {
         } else {
             Arc::clone(&side.worker)
         };
+        side.taken.store(0, Ordering::SeqCst);
         side.poll = Some(tokio::spawn(async move {
             worker.run_once().await.map_err(|error| error.to_string())
         }));
@@ -542,7 +565,19 @@ impl Workers {
             .filter(|(id, _)| !now_free.contains_key(id));
         let (_, job) = taken.next().context("the worker has taken no job")?;
         ensure!(taken.next().is_none(), "the worker has taken two jobs");
+        let torrents: Vec<_> = (job.torrents.iter()).map(|name| self.hash(name)).collect();
         self.sides[index].has = Some(job);
+        // If none of them is there, it asks only the filter, and nobody else decides
+        // how that ends.
+        let some_are_there: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM torrents WHERE encode(info_hash, 'hex') = ANY ($1))",
+        )
+        .bind(torrents)
+        .fetch_one(&self.pool)
+        .await?;
+        if reached == Some(Step::Asking) && !some_are_there {
+            self.pass(index, Step::Asking).await?;
+        }
         Ok(())
     }
 
