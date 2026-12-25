@@ -188,8 +188,9 @@ impl WriterPlan {
     }
 
     /// What became of the torrents of the job, once `written` is committed. A torrent of which
-    /// neither says anything is not in here either, and then it counts as failed.
-    fn seen(&self, written: &Written) -> Vec<(Hash, Seen)> {
+    /// neither says anything is not in here either, and then it counts as failed. Two answers about
+    /// one torrent are an error: the job would end by the first of them.
+    fn seen(&self, written: &Written) -> Result<Vec<(Hash, Seen)>, PersistError> {
         let parsed = |info_hash: &str| -> InfoHash {
             info_hash.parse().expect("the hex of a requested hash")
         };
@@ -204,9 +205,13 @@ impl WriterPlan {
             .flat_map(|(torrents, seen)| torrents.iter().map(move |torrent| (*torrent, seen)));
         // Missing and blocked, so nobody is to bring them back.
         let blocked = self.done.iter().map(|torrent| (*torrent, Seen::Gone));
-        (failed.chain(written).chain(blocked))
-            .map(|(torrent, seen)| (*torrent.as_bytes(), seen))
-            .collect()
+        let mut all = BTreeMap::new();
+        for (torrent, seen) in failed.chain(written).chain(blocked) {
+            if all.insert(*torrent.as_bytes(), seen).is_some() {
+                return Err(PersistError::TwoAnswers(torrent));
+            }
+        }
+        Ok(all.into_iter().collect())
     }
 }
 
@@ -311,7 +316,7 @@ pub(crate) async fn persist_for_job<O>(
     } else {
         Written::default()
     };
-    Ok(job.after_write(&plan.seen(&written)))
+    Ok(job.after_write(&plan.seen(&written)?))
 }
 
 /// Why a writer plan was not persisted, or not all of it.
@@ -1013,7 +1018,8 @@ mod tests {
         plan: &WriterPlan,
         written: &Written,
     ) -> Vec<QueueJob> {
-        jobs_of(&job_plan(params, priority).after_write(&plan.seen(written)))
+        let seen = plan.seen(written).expect("one answer for each torrent");
+        jobs_of(&job_plan(params, priority).after_write(&seen))
     }
 
     /// The first torrent of the job is saved, and the second is missing.
@@ -1132,6 +1138,58 @@ mod tests {
         plan.are_done(&BTreeSet::from([hash(HASH_B)]));
         assert_eq!(plan.failures().to_string(), "classifier failed");
         assert_eq!(plan.missing(), []);
+    }
+
+    /// Otherwise the job would be done with a torrent that failed, or the other way round.
+    #[test]
+    fn a_torrent_with_two_answers_is_an_error() {
+        let hash = |hash: &str| hash.parse::<InfoHash>().expect("fixture hash");
+        let mut failed = plan(WriteSet::default());
+        failed.failures = WriterFailures {
+            causes: vec![WriterFailureCause::MissingHashes {
+                info_hashes: vec![HASH_B.to_owned()],
+            }],
+        };
+        failed.done = BTreeSet::from([hash(HASH_C)]);
+        let only_a = Written {
+            saved: vec![hash(HASH_A)],
+            ..Written::default()
+        };
+        assert_eq!(failed.seen(&only_a).expect("one answer each").len(), 3);
+
+        let and = |more: Written| Written {
+            saved: [&only_a.saved[..], &more.saved].concat(),
+            ..more
+        };
+        for (twice, written) in [
+            (HASH_A, and(only_a.clone())),
+            (
+                HASH_A,
+                and(Written {
+                    changed: vec![hash(HASH_A)],
+                    ..Written::default()
+                }),
+            ),
+            (
+                HASH_B,
+                and(Written {
+                    saved: vec![hash(HASH_B)],
+                    ..Written::default()
+                }),
+            ),
+            (
+                HASH_C,
+                and(Written {
+                    deleted: vec![hash(HASH_C)],
+                    ..Written::default()
+                }),
+            ),
+        ] {
+            match failed.seen(&written) {
+                Err(PersistError::TwoAnswers(torrent)) => assert_eq!(torrent, hash(twice)),
+                other => panic!("{written:?}: {other:?}"),
+            }
+        }
     }
 
     #[test]
