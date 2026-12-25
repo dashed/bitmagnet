@@ -938,7 +938,8 @@ a behavior that matches lines 1 to 11, 11 states:
 ends = {
     "fine": ("ok", None),
     "leaves": ("diverges", STEP),
-    "leaves elsewhere": ("diverges", STEP.replace("up", "down")),
+    "leaves elsewhere": ("diverges", STEP.replace("up", "down").replace(" gives n = 2, and the line says n = 1",
+        " differs from the line:\n  n: the line says 1, the spec gives 2\n  m: the line says 4, the spec gives 0")),
     "starts elsewhere": ("diverges", '''error: no behavior of count matches line 1 of t#seed=0
  --> t#seed=0:1:1
   |
@@ -1047,7 +1048,8 @@ cat crates/one/src/lib.rs
                                    "breaks a rule", "dies", "hangs", "silent")
         self.assertEqual((ended, {row["bug"]: row["said"] for row in rows}), (1, {
             "leaves": f"diverges at up: {gives}",
-            "leaves elsewhere": f"the driver ends in another way: diverges at down: {gives.replace('up', 'down')}",
+            "leaves elsewhere": "the driver ends in another way: diverges at down: the spec's State::down(2) differs "
+                                "from the line: n: the line says 1, the spec gives 2",
             "starts elsewhere": "the driver ends in another way: diverges at no action: "
                                 "the spec's State::init gives n = 0, and the line says n = 3",
             "refuses": f"the driver ends in another way: refused_enabled at up: {refuses}",
