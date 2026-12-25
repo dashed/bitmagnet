@@ -109,7 +109,7 @@ where
             stop.begin_for(Reason::StartTookTooLong);
             None
         }
-        work = start(&mut at_the_end) => match work.and_then(|work| work.that_fits(stop.times())) {
+        work = start(&mut at_the_end) => match work.and_then(|work| work.that_fits(&stop.times())) {
             Ok(work) => Some(work),
             Err(error) => {
                 tracing::error!(error = format!("{error:#}"), "could not start");
