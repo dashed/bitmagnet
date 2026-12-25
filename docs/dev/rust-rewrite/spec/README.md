@@ -200,6 +200,29 @@ What this does not show:
   have taken at least one step first, and the job prints how many.
 - That a recorded run is complete, beyond its number of lines.
 
+### When a commit is verified
+
+A commit is verified if every check that it needs has run on it and passed. `.github/verified.py` says so, and the
+workflow `Verified` writes it down as the status `verified`. These are a no:
+
+- a workflow that should have started and didn't, or that is cancelled or still runs
+- a skipped job without a reason. `changed.py` leaves a notice with what it leaves out, and nothing else counts
+- a run on another commit. Only a merge that takes in the main line can go without one, if git makes the same merge
+  without help and nothing has failed on it
+
+Several merges in a row get one complete run, on the last of them. A commit in the middle is covered by a later one
+that contains it and is verified, so nothing has to run for it. It isn't verified itself, because the later one can
+repair what this one breaks. So deploy the later one.
+
+On the main line GitHub doesn't drop a run by itself because a newer one waits. The proofs there leave out what hasn't changed since the last verified
+commit, and not since the one before, which may have lost its run.
+
+```sh
+.github/verified.py head COMMIT    # may this head of a pull request be merged?
+.github/verified.py line COMMIT    # has this commit of the main line had its complete run?
+.github/verified.py controls       # takes a check away, cancels one, leaves out its reason, and so on
+```
+
 ## The rights of each program
 
 A superuser may do everything, so a driver that connects as one can't notice a right that the
