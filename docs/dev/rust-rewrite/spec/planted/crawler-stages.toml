@@ -449,7 +449,7 @@ edits = [
 """ },
 ]
 caught_by = [
-  { program = "crawler", test = "info_hash_triage::tests::first_duplicate_filter_lookup_and_lazy_decision_matrix_are_exact", message = "scraped: 2, known: 0, blocked: 0" },
+  { program = "crawler", test = "info_hash_triage::tests::first_duplicate_filter_lookup_and_lazy_decision_matrix_are_exact", message = "scraped: 2, known: 0, known_other_name: 0, blocked: 0" },
 ]
 
 [[bugs]]
