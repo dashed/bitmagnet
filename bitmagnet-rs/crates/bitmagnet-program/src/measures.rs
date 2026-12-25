@@ -38,3 +38,30 @@ impl Measures {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_end_drops_what_is_being_gathered() {
+        let measures = Measures::default();
+        assert!(measures.gather().await.unwrap().is_empty(), "nothing yet");
+        let used = Arc::new(());
+        let uses = Arc::clone(&used);
+        measures.begin(Arc::new(move || {
+            let used = Arc::clone(&uses);
+            Box::pin(async move {
+                let _used = used;
+                std::future::pending().await
+            })
+        }));
+        let page = tokio::spawn(measures.gather());
+        while Arc::strong_count(&used) < 3 {
+            tokio::task::yield_now().await;
+        }
+        measures.end();
+        assert!(page.await.unwrap().unwrap().is_empty());
+        assert_eq!(Arc::strong_count(&used), 1);
+    }
+}

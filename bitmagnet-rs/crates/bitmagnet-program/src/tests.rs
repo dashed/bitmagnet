@@ -377,6 +377,23 @@ fn nothing_closes_beside_what_is_still_there() {
 }
 
 #[test]
+fn nothing_is_gathered_for_the_metrics_while_the_rest_closes() {
+    let report = run_with(Duration::ZERO, UNHURRIED, async |start| {
+        let used = Arc::new(());
+        let gathers = Arc::clone(&used);
+        start.measure(move || {
+            let _uses = Arc::clone(&gathers);
+            async { Ok(Vec::new()) }
+        });
+        start.close_at_the_end("what it uses", async move {
+            assert_eq!(Arc::strong_count(&used), 1, "nobody else has it");
+        });
+        Ok(waits_for_its_stop())
+    });
+    assert!(report.is_clean(), "{report:?}");
+}
+
+#[test]
 fn a_closer_that_panics_does_not_keep_the_next_from_closing() {
     let closed = Arc::new(AtomicBool::new(false));
     let closes = Arc::clone(&closed);
