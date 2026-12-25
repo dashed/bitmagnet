@@ -6,6 +6,7 @@ bitmagnet_dht_server_query_concurrency{query}
 bitmagnet_dht_server_query_duration_seconds{query}
 bitmagnet_dht_server_query_error_total{query}
 bitmagnet_dht_server_query_success_total{query}
+bitmagnet_dht_server_refused_addresses_total{}
 bitmagnet_dht_server_response_dropped_total{reason}
 bitmagnet_dht_server_unreadable_total{}
 bitmagnet_graphql_shadow_admitted_total{}
@@ -31,6 +32,7 @@ bitmagnet_meta_info_requester_duration_seconds{}
 bitmagnet_meta_info_requester_error_total{}
 bitmagnet_meta_info_requester_held_bytes{}
 bitmagnet_meta_info_requester_no_room_total{reason}
+bitmagnet_meta_info_requester_refused_addresses_total{}
 bitmagnet_meta_info_requester_success_total{}
 bitmagnet_meta_info_requester_waits_total{}
 bitmagnet_queue_cleanup_last_success_timestamp_seconds{}

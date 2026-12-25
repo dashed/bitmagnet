@@ -9,6 +9,7 @@ import (
 
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol/metainfo/metainforequester"
+	"github.com/bitmagnet-io/bitmagnet/internal/protocol/outbound"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol/untrusted"
 	"github.com/prometheus/client_golang/prometheus"
 )
@@ -73,9 +74,14 @@ func (c *crawler) doRequestMetaInfo(
 			break
 		}
 
+		res, err := c.metainfoRequester.Request(requestCtx, hash, p)
+		if errors.Is(err, outbound.ErrRefused) {
+			addErr(err)
+			continue
+		}
+
 		asked++
 
-		res, err := c.metainfoRequester.Request(requestCtx, hash, p)
 		if errors.Is(err, untrusted.ErrNoRoom) {
 			noRoom++
 		}

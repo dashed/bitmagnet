@@ -1,28 +1,38 @@
 //! One limit for the memory of what all peers together have sent, until their torrents are saved.
 
+use std::error::Error;
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use bitmagnet_metadata_exchange::TOO_LARGE;
 use bitmagnet_metainfo::Admitted;
-use thiserror::Error;
 use tokio::sync::Notify;
 use tokio::time::{timeout_at, Instant};
-
-use crate::peer_wire_meta_info_requester::DHT_PEER_WIRE_MAX_METADATA_SIZE;
 
 /// How many bytes we hold at most. A torrent with 30,000 files takes about 32 MiB of it.
 pub(crate) const HELD_LIMIT: usize = 1024 * 1024 * 1024;
 
 // The bytes of an info always fit into one share, and with them the copy that is made when the last piece
 // has arrived. So [`BudgetError::NeverFits`] says something about a torrent, and not about one of its peers.
-const _: () = assert!(2 * DHT_PEER_WIRE_MAX_METADATA_SIZE <= HELD_LIMIT / 4);
+const _: () = assert!(2 * TOO_LARGE <= HELD_LIMIT / 4);
 
-#[derive(Clone, Copy, Debug, Error, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, thiserror::Error, Eq, PartialEq)]
 pub(crate) enum BudgetError {
     #[error("too much is held of what others have sent")]
     NoRoom,
     #[error("more than one sender may ever make us hold")]
     NeverFits,
+}
+
+impl BudgetError {
+    /// The one that is behind an error, if it is about memory at all.
+    pub(crate) fn behind(error: &(dyn Error + 'static)) -> Option<Self> {
+        let mut causes = std::iter::successors(Some(error), |error| (*error).source());
+        causes.find_map(|cause| match cause.downcast_ref() {
+            Some(ParseInfoError::TooLarge) => Some(Self::NeverFits),
+            _ => cause.downcast_ref().copied(),
+        })
+    }
 }
 
 /// How many bytes we hold at most of what others send. Each of them has a [`Share`], which only grows with

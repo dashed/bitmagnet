@@ -803,6 +803,7 @@ mod tests {
             .unwrap();
         let mut runtime = DhtRuntime::start(DhtRuntimeConfig {
             bind_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            reach: bitmagnet_dht::Reach::Anybody,
             ..DhtRuntimeConfig::default()
         })
         .await
@@ -911,6 +912,7 @@ mod tests {
             .unwrap();
         let runtime = DhtRuntime::start(DhtRuntimeConfig {
             bind_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            reach: bitmagnet_dht::Reach::Anybody,
             ..DhtRuntimeConfig::default()
         })
         .await
@@ -1005,6 +1007,7 @@ mod tests {
         for is_scrape in [false, true] {
             let runtime = DhtRuntime::start(DhtRuntimeConfig {
                 bind_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+                reach: bitmagnet_dht::Reach::Anybody,
                 query_timeout: Duration::from_secs(60),
                 ..DhtRuntimeConfig::default()
             })
@@ -1087,6 +1090,7 @@ mod tests {
 
         let mut runtime = DhtRuntime::start(DhtRuntimeConfig {
             bind_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            reach: bitmagnet_dht::Reach::Anybody,
             ..DhtRuntimeConfig::default()
         })
         .await

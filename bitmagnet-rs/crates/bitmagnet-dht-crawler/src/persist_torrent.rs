@@ -503,7 +503,8 @@ fn project_request(
                 if index > i32::MAX as usize {
                     return Err(DhtTorrentProjectionError::FileIndexOutOfRange(index));
                 }
-                let mut components = Vec::with_capacity(file.path.len());
+                let text: usize = file.path.iter().map(|component| component.len() + 1).sum();
+                let mut path = String::with_capacity(text);
                 for (component_index, component) in file.path.iter().enumerate() {
                     let component_index =
                         u64::try_from(component_index).expect("usize fits in u64");
@@ -519,9 +520,11 @@ fn project_request(
                             component_index,
                         });
                     }
-                    components.push(component);
+                    if component_index > 0 {
+                        path.push('/');
+                    }
+                    path.push_str(component);
                 }
-                let path = components.join("/");
                 if path.contains('\0') {
                     return Err(DhtTorrentProjectionError::PathContainsNul {
                         file_index: index_u64,

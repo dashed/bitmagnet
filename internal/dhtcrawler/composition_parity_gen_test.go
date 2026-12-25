@@ -29,7 +29,7 @@ var updateDHTCrawlerCompositionParity = flag.Bool(
 	"rewrite the Rust DHT crawler composition source fixture",
 )
 
-const crawlerCompositionFixtureSHA256 = "8820dbbc3f380d5aeafdc66feb03877eba5b04e013b152843b5786f92b772fdc"
+const crawlerCompositionFixtureSHA256 = "b88e451c21be02af4f4a6cf74ae12368dafea11acf89d93a56c9359ae1a546b7"
 
 const crawlerCompositionFixtureID = "production_construction_and_lifecycle_source_contract"
 
@@ -478,10 +478,10 @@ func crawlerCompositionPrerequisiteDigests(t *testing.T) map[string]string {
 		"testdata/parity/dht/dht_crawler_info_hash_triage.jsonl":  "b9c53bdf0ed13a48b33bf09b526d236d83854d002bac72beb6c4c5195d0dedd9",
 		"testdata/parity/dht/dht_crawler_get_peers.jsonl":         "f907c79a122ce445a154bbe137c1a2d03d8682b7e5d42e0b731eb0eed551d083",
 		"testdata/parity/dht/dht_crawler_scrape.jsonl":            "1716ce1623ea9d669f1b265a230e0efdc0e60f882498baa8c7bc28e5b9cbb889",
-		"testdata/parity/dht/dht_crawler_request_meta_info.jsonl": "038d90165af3ab0bd7a5867e804858f3170597d8b06c39a752a5f9b39efd3a22",
+		"testdata/parity/dht/dht_crawler_request_meta_info.jsonl": "c67245fec06bf02811e892808e271c398ef866cf462d54ace796f61962e94a26",
 		"testdata/parity/dht/dht_crawler_persist_sources.jsonl":   "082df0ef657f65335b5de2702f5416fbc11f3eabe7c5cd50bbdef73f12c68dc1",
-		"testdata/parity/dht/dht_crawler_persist_torrents.jsonl":  "fee6c2ee54b6a7adfa019e90284f6b4552cd6ae0cbf51ae4c571f7cb60919fa0",
-		"testdata/parity/dht/metainfo_requester.jsonl":            "9615b4c48fd3d81d27316d87fd2db40824745482123f6f22a3c6cd9ca609d624",
+		"testdata/parity/dht/dht_crawler_persist_torrents.jsonl":  "bf2dba8e18abb30469524dcecf9976548905102cc01d6766bd0b78dcdc8aa01f",
+		"testdata/parity/dht/metainfo_requester.jsonl":            "a4413e8b7d0d0ecab197b6e524f18f0617d320910a11ff186bdd3a4a843710bf",
 		"testdata/parity/dht/keyed_limiter.jsonl":                 "53787bb82f1b4c51519a4e412848ead5d9e03a316bc8403a928004f2446bfac8",
 		"testdata/parity/dht/dht_info_hash_block_filter.jsonl":    "9c9fe0ccae23fbfec3602d4701f7472fbf8383687d09b95140401a2a6024e3f2",
 	}

@@ -32,7 +32,6 @@ fn metadata_is_read_exactly_if_it_has_the_hash_that_was_asked_for() {
 
     let is_read = matches!(checked, Err(ParseInfoError::Empty));
     let is_refused = matches!(checked, Err(ParseInfoError::WrongHash));
-    mem::forget(checked);
     assert!(
         is_read == has_the_hash(&requested, &v1, &v2),
         "read exactly if it has the hash that was asked for"
