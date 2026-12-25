@@ -803,21 +803,61 @@ class KaniControls(unittest.TestCase):
     def test_the_jobs_plant_each_once(self):
         planted = []
 
-        def run(crate, _, module, controls):
-            self.assertTrue(controls)
-            planted.extend((crate, module, bug) for bug, *_ in controls)
-            return []
+        def refused(place, control, _):
+            planted.append((place, control[0]))
+            return True
+
+        def run(*arguments):
+            made = contextlib.nullcontext([Path("one"), Path("two")])
+            with (mock.patch.multiple(kani_controls, refused=refused, copies=lambda _: made),
+                  mock.patch.object(sys, "argv", ["kani_controls.py", *arguments]),
+                  contextlib.redirect_stdout(io.StringIO())):
+                return kani_controls.main()
 
         jobs = [job for file in campaigns.WORKFLOWS.glob("*.yml")
-                for job in re.findall(r"- kani_controls\.py ([a-z-]+) (\d+/\d+)$", file.read_text(), re.M)]
-        with mock.patch.object(kani_controls, "run", run), contextlib.redirect_stdout(io.StringIO()):
-            for job in jobs:
-                with mock.patch.object(sys, "argv", ["kani_controls.py", *job]):
-                    self.assertEqual(kani_controls.main(), 0)
-            self.assertCountEqual(planted, [(crate, module, bug) for (crate, _, module), controls
-                                            in kani_controls.CONTROLS.items() for bug, *_ in controls])
-            with mock.patch.object(sys, "argv", ["kani_controls.py", "bitmagnet-queue", "99/99"]):
-                self.assertRaises(SystemExit, kani_controls.main)
+                for job in re.findall(r"- kani_controls\.py(( [a-z0-9/-]+)*)$", file.read_text(), re.M)]
+        for job, _ in jobs:
+            self.assertEqual(run(*job.split()), 0)
+        self.assertCountEqual(planted, [(place, bug) for place, controls in kani_controls.CONTROLS.items()
+                                        for bug, *_ in controls])
+        self.assertRaises(SystemExit, run, "bitmagnet-queue", "99/99")
+
+    def test_each_is_planted_in_a_copy_and_nothing_else_is_there(self):
+        """With a stand-in for Kani: it looks at the code, and finds the second bug and no other."""
+        place = ("one", "src/lib.rs", "proofs")
+        report = json.dumps({"harnesses": [{"name": "proofs::x", "outcome": {"kind": "COMPLETED", "verdict": "FAILURE"},
+                                            "failed_properties": [{"description": "it is 2", "id": "f.1"}]}]})
+        proven = json.dumps({"harnesses": [{"name": "proofs::x",
+                                            "outcome": {"kind": "COMPLETED", "verdict": "SUCCESS"}}]})
+        seen = []
+
+        def kani(crates, *_, workspace):
+            code = (workspace / "crates/one/src/lib.rs").read_text()
+            seen.append(code)
+            self.assertNotEqual(workspace, campaigns.WORKSPACE)
+            self.assertEqual((workspace.parent / "beside").read_text(), "beside")
+            self.assertEqual([entry.name for entry in (workspace / "target").iterdir()], ["kani"])
+            if "3" in code:
+                raise campaigns.NoVerdict
+            return report if "2" in code else proven
+
+        with tempfile.TemporaryDirectory() as scratch:
+            workspace = Path(scratch) / "bitmagnet-rs"
+            for folder in ("crates/one/src", "target/kani", "target/debug"):
+                (workspace / folder).mkdir(parents=True)
+            (workspace / "crates/one/src/lib.rs").write_text("0 1")
+            (Path(scratch) / "beside").write_text("beside")
+            controls = {place: [("two", "x", "it is 2", ("1", "2")), ("none", "x", "it is 2", ("1", "4")),
+                                ("another", "x", "it is 5", ("0", "2")), ("broken", "x", "it is 2", ("1", "3"))]}
+            with (mock.patch.multiple(campaigns, WORKSPACE=workspace, kani=kani),
+                  mock.patch.object(kani_controls, "CONTROLS", controls),
+                  mock.patch.object(sys, "argv", ["kani_controls.py", "one"]),
+                  contextlib.redirect_stdout(io.StringIO()) as printed):
+                self.assertEqual(kani_controls.main(), 1)
+            self.assertEqual((workspace / "crates/one/src/lib.rs").read_text(), "0 1")
+        # One that runs out of time is not refused, and neither is one that another check refuses.
+        self.assertCountEqual(seen, ["0 2", "0 4", "2 1", "0 3"])
+        self.assertEqual(printed.getvalue().split("\nNot as predicted:\n")[1], "none\nanother\nbroken\n")
 
 
 class TestBinaries(unittest.TestCase):
