@@ -106,6 +106,8 @@ pub(crate) struct Played {
 
 pub(crate) struct Network {
     pub(crate) played: Arc<Played>,
+    /// Those of the nodes, by their numbers.
+    sockets: Vec<Arc<UdpSocket>>,
     /// They end with the network.
     _tasks: JoinSet<()>,
 }
@@ -120,10 +122,11 @@ impl Network {
             began: Instant::now(),
             seen: Mutex::default(),
         });
-        let mut tasks = JoinSet::new();
+        let (mut tasks, mut sockets) = (JoinSet::new(), Vec::new());
         for number in 0..played.world.nodes.len() {
-            let socket = UdpSocket::bind(places.nodes.address(number)).await?;
-            tasks.spawn(node(played.clone(), number, Arc::new(socket)));
+            let socket = Arc::new(UdpSocket::bind(places.nodes.address(number)).await?);
+            tasks.spawn(node(played.clone(), number, socket.clone()));
+            sockets.push(socket);
         }
         for (torrent, is) in played.world.torrents.iter().enumerate() {
             for (number, does) in is.peers.iter().enumerate() {
@@ -136,12 +139,25 @@ impl Network {
         }
         Ok(Self {
             played,
+            sockets,
             _tasks: tasks,
         })
     }
 
     pub(crate) fn first_node(&self) -> SocketAddrV4 {
         self.played.places.nodes.address(0)
+    }
+
+    /// This node asks the crawler whether it is there. The answer is an [`Event::Answers`]. Before a
+    /// crawler has asked anybody, nobody knows where it is, and nothing happens.
+    pub(crate) async fn ping(&self, node: usize) -> bool {
+        let is = &self.played.world.nodes[node];
+        assert!(is.asks_too, "its network takes no answers for node {node}");
+        let crawler = self.played.seen.lock().unwrap().askers.first().copied();
+        let Some(crawler) = crawler else {
+            return false;
+        };
+        (self.sockets[node].send_to(&a_ping(&is.id), crawler).await).is_ok()
     }
 
     /// How long it has been there. The times in [`Seen`] count from the same moment.
@@ -211,16 +227,7 @@ async fn node(played: Arc<Played>, number: usize, socket: Arc<UdpSocket>) {
             Speaks::Garbles => b"d1:t2:".to_vec(),
         };
         let (socket, is_late) = (socket.clone(), is.speaks == Speaks::Late);
-        let question = (is.asks_too && questions == 1).then(|| {
-            let id = Value::dictionary([("id", Value::bytes(is.id))]);
-            Value::dictionary([
-                ("a", id),
-                ("q", Value::bytes("ping")),
-                ("t", Value::bytes("zz")),
-                ("y", Value::bytes("q")),
-            ])
-            .encode()
-        });
+        let question = (is.asks_too && questions == 1).then(|| a_ping(&is.id));
         tokio::spawn(async move {
             if is_late {
                 sleep(LATE).await;
@@ -231,6 +238,17 @@ async fn node(played: Arc<Played>, number: usize, socket: Arc<UdpSocket>) {
             }
         });
     }
+}
+
+fn a_ping(id: &Hash) -> Vec<u8> {
+    let id = Value::dictionary([("id", Value::bytes(*id))]);
+    Value::dictionary([
+        ("a", id),
+        ("q", Value::bytes("ping")),
+        ("t", Value::bytes("zz")),
+        ("y", Value::bytes("q")),
+    ])
+    .encode()
 }
 
 impl Played {

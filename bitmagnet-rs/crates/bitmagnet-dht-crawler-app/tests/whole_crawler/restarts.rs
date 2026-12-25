@@ -24,7 +24,7 @@ use super::door::Door;
 use super::enclosed::Enclosed;
 use super::network::{Event, Network};
 use super::run::{is_a_save, is_welcome, missing, name, names, story, SCALING_FACTOR};
-use super::{in_the_namespace, runtime};
+use super::{in_the_namespace, runtime, what_it_said};
 
 const BETWEEN_LOOKS: Duration = Duration::from_millis(500);
 const A_SAVE_TAKES: Duration = Duration::from_secs(2);
@@ -339,15 +339,26 @@ fn what_a_crawler_says_it_saved_outlives_it() {
         for torrent in world.torrents.iter_mut().step_by(3) {
             torrent.appears_at = Duration::ZERO;
         }
-        std::thread::scope(|scope| {
+        let wrong: Vec<String> = std::thread::scope(|scope| {
             let (enclosed, runtime, world) = (&enclosed, &runtime, &world);
             let all = (lives.iter()).flat_map(|ends| Program::BOTH.map(|program| (program, ends)));
-            for (number, (program, ends)) in (0..).zip(all) {
-                scope.spawn(move || live(enclosed, runtime, number, program, world, ends));
-            }
+            let lives: Vec<_> = (0..)
+                .zip(all)
+                .map(|(number, (program, ends))| {
+                    scope.spawn(move || live(enclosed, runtime, number, program, world, ends))
+                })
+                .collect();
+            // All of them come to their end, also if one fails.
+            (lives.into_iter())
+                .filter_map(|life| life.join().err().map(what_it_said))
+                .collect()
         });
         enclosed.nobody_had_a_way_out();
-        TestResult::Pass
+        if wrong.is_empty() {
+            TestResult::Pass
+        } else {
+            TestResult::fail(wrong.join("\n\n"))
+        }
     });
     println!("{report}");
     report.assert_passed();

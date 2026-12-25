@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# Takes the steps `spock test` picks from both_workers.spock, or from same_torrent.spock, with
-# the real Go queue server and the real Rust worker, on one PostgreSQL database.
+# Takes the steps `spock test` picks from both_workers.spock, same_torrent.spock or
+# expired_jobs.spock, with the real Go queue server and the real Rust worker, on one PostgreSQL
+# database.
 # POSTGRES_DSN names a PostgreSQL server. The driver uses a database of its own there.
 #
-#   drive-both-workers.sh [beside-go | sole | same-torrent] [MISTAKE]
+#   drive-both-workers.sh [beside-go | sole | same-torrent | expired] [MISTAKE]
 #
 # It starts with the worker beside Go, or with Go off and the worker sole, or takes the steps of
-# same_torrent.spock. MISTAKE misconfigures one of them: short-lag, high-priority-bound,
-# forgets-refusals, ignores-sole or ignores-off.
+# same_torrent.spock or expired_jobs.spock. MISTAKE misconfigures one of them: short-lag,
+# high-priority-bound, forgets-refusals, ignores-sole or ignores-off.
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../../../.."
