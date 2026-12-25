@@ -1,0 +1,55 @@
+name: Go's limit for every answer (trial)
+on:
+  push:
+    branches: [try/go-answers]
+permissions:
+  contents: read
+jobs:
+  answers:
+    name: a silent PostgreSQL
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      POSTGRES_DSN: postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23.6"
+      - name: It holds
+        run: go test -race -tags integration -count=1 -v ./internal/database/... ./internal/app/cmd/blobmigrationcmd
+      - name: The programs around it
+        if: ${{ !cancelled() }}
+        run: |
+          go build ./...
+          go test -tags integration -count=1 ./internal/queue ./internal/queue/server ./internal/processor/batch/queue \
+            ./internal/dhtcrawler ./internal/metrics/... ./internal/blocking ./internal/schemamigrator/...
+      - name: Three planted bugs, each caught by its own test
+        if: ${{ !cancelled() }}
+        run: |
+          file=internal/database/postgres/silence.go
+          planted() { # what, how, which test
+            sed -i "$2" "$file"
+            if git diff --quiet -- "$file"; then echo "::error::$1: nothing planted"; exit 1; fi
+            go vet "./internal/database/postgres"
+            go test -tags integration -count=1 -timeout 120s ./internal/database/postgres > out 2>&1 || true
+            git checkout -q -- "$file"
+            echo "== $1"; grep -E '^\s*--- FAIL|panic: test timed out|running tests|^\s+Test' out | sort -u || true
+            grep -qE "(--- FAIL: |^\s+)$3" out || { cat out; echo "::error::$1 was not caught by $3"; exit 1; }
+          }
+          planted "a statement's context does not lift the limit" 's/setLimit(conn, 0)/setLimit(conn, l.atWork)/; s/^func (lifter) TraceQueryStart/func (l lifter) TraceQueryStart/' TestAStatementEndsAtTheLimitUnlessItsContextLiftsIt
+          planted "resting connections get the long limit" 's/setLimit(conn, limits.atRest)/setLimit(conn, limits.atWork)/' TestSilentConnectionsInThePoolAreNoticedQuickly
+          planted "our limit looks like a timeout of pgx" 's/return errSilent$/return err/' TestSilenceEndsAtTheLimit
+      - uses: golangci/golangci-lint-action@v8
+        if: ${{ !cancelled() }}
+        with:
+          version: v2.1.6
+          args: --timeout=10m
