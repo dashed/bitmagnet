@@ -173,3 +173,25 @@ edits = [
 caught_by = [
   { program = "crawler", test = "persist_torrent_worker::tests::whatever_becomes_of_a_batch_each_request_is_counted_once", message = "failed: refused" },
 ]
+
+# The jobs.
+
+[[bugs]]
+name = "the last torrent of a job is left out"
+file = "crates/bitmagnet-dht-crawler/src/persist_torrent.rs"
+edits = [
+  { old = "let hashes = group.iter().map(|torrent| *torrent.info_hash.as_bytes());", new = "let group = &group[..group.len().max(2) - 1];\n            let hashes = group.iter().map(|torrent| *torrent.info_hash.as_bytes());" },
+]
+caught_by = [
+  { program = "crawler", test = "pg_torrent_batch_writer::tests::the_jobs_read_exactly_the_torrents_that_are_written", message = "written [" },
+]
+
+[[bugs]]
+name = "a job reads the first torrent of the batch in place of its own"
+file = "crates/bitmagnet-dht-crawler/src/persist_torrent.rs"
+edits = [
+  { old = "let hashes = group.iter().map(|torrent| *torrent.info_hash.as_bytes());", new = "let hashes = group.iter().map(|_| *torrents[0].info_hash.as_bytes());" },
+]
+caught_by = [
+  { program = "crawler", test = "pg_torrent_batch_writer::tests::the_jobs_read_exactly_the_torrents_that_are_written", message = "written [" },
+]

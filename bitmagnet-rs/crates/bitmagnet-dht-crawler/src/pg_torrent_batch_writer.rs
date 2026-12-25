@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use async_trait::async_trait;
 use bitmagnet_db::{PgPool, SaveError};
 use bitmagnet_dht::Id20;
+use bitmagnet_queue::{JobError, QueueJob};
 use sqlx::{Postgres, QueryBuilder};
 
 use crate::batch_write::DhtBatchWriter;
@@ -60,6 +61,9 @@ pub(crate) enum PgDhtTorrentBatchWriterError {
         field: &'static str,
         element_index: Option<usize>,
     },
+    /// With info hashes this can't happen.
+    #[error("a job can't be built: {0}")]
+    Job(#[from] JobError),
     #[error("torrent {torrent_index} ({info_hash}) has mismatched files_data ({files_data_present}) and file_extensions ({file_extensions_present}) presence")]
     BlobExtensionPresenceMismatch {
         torrent_index: usize,
@@ -138,9 +142,8 @@ impl PgDhtTorrentBatchWriter {
 #[async_trait]
 impl DhtBatchWriter<DhtTorrentWrite> for PgDhtTorrentBatchWriter {
     async fn write_batch(&self, torrents: &[DhtTorrentWrite]) -> Result<Vec<Id20>, SaveError> {
-        let jobs = classifier_jobs(torrents).map_err(|error| SaveError::Rejected(error.into()))?;
-        let rows = Rows::of(torrents).map_err(|error| SaveError::Rejected(error.into()))?;
-        self.saver.save(rows.inserts(), &jobs).await?;
+        let prepared = Prepared::of(torrents).map_err(|error| SaveError::Rejected(error.into()))?;
+        self.saver.save(prepared.inserts(), &prepared.jobs).await?;
         // It brings each torrent along.
         Ok(vec![])
     }
@@ -150,22 +153,25 @@ impl DhtBatchWriter<DhtTorrentWrite> for PgDhtTorrentBatchWriter {
     }
 }
 
-/// The rows of a batch, as PostgreSQL takes them. Each says to which torrent it belongs.
-struct Rows<'a> {
+/// All that is saved of a batch. The rows are as PostgreSQL takes them, each with its torrent. They and the
+/// jobs come from the same torrents, so none is written that no job reads.
+struct Prepared<'a> {
     /// In the order of their info hashes. Each has a source as well.
     torrents: Vec<PreparedTorrent<'a>>,
     files: Vec<PreparedFile<'a>>,
     summaries: Vec<PreparedSummary<'a>>,
     pieces: Vec<PreparedPieces<'a>>,
+    jobs: Vec<QueueJob>,
 }
 
-impl<'a> Rows<'a> {
+impl<'a> Prepared<'a> {
     fn of(torrents: &'a [DhtTorrentWrite]) -> Result<Self, PgDhtTorrentBatchWriterError> {
         Ok(Self {
             torrents: prepare_torrents(torrents)?,
             files: prepare_files(torrents)?,
             summaries: prepare_summaries(torrents)?,
             pieces: prepare_pieces(torrents)?,
+            jobs: classifier_jobs(torrents)?,
         })
     }
 
@@ -626,6 +632,9 @@ mod tests {
 
     use bitmagnet_db::BoundedError;
     use bitmagnet_model::FilesStatus;
+    use ephyra::prelude::*;
+    use ephyra::{gens, TestResult};
+    use serde_json::Value;
     use sqlx::postgres::PgPoolOptions;
     use sqlx::{Arguments, Execute, Type, TypeInfo};
 
@@ -740,7 +749,7 @@ mod tests {
     #[test]
     fn all_queries_have_exact_sql_bind_counts_conflicts_and_clock_shape() {
         let torrents = [torrent(1)];
-        let prepared = Rows::of(&torrents).unwrap();
+        let prepared = Prepared::of(&torrents).unwrap();
         let queries = [
             inspect_query(build_torrents_query(&prepared.torrents)),
             inspect_query(build_files_query(&prepared.files)),
@@ -938,7 +947,7 @@ mod tests {
         let mut two_files = torrent(1);
         two_files.files.push(file(4));
         let torrents = [torrent(2), bare, two_files];
-        let prepared = Rows::of(&torrents).unwrap();
+        let prepared = Prepared::of(&torrents).unwrap();
 
         let sorted = prepared.torrents.iter().map(|row| row.row.info_hash);
         assert_eq!(sorted.collect::<Vec<_>>(), [id(1), id(2), id(3)]);
@@ -973,7 +982,7 @@ mod tests {
     #[test]
     fn every_row_goes_into_one_statement_of_a_limited_size() {
         let torrents: Vec<_> = (0..101).map(torrent).collect();
-        let prepared = Rows::of(&torrents).unwrap();
+        let prepared = Prepared::of(&torrents).unwrap();
         let many = [(0, 100, 11), (100, 1, 11)];
         let mut expected: Vec<_> = many
             .map(|(first, rows, binds)| (TORRENTS, first, rows, binds))
@@ -1110,7 +1119,7 @@ mod tests {
         cases.push((packed, SUMMARIES, "compressed_bytes"));
         for (torrent, expected_stage, expected_field) in cases {
             assert!(matches!(
-                Rows::of(&[torrent]),
+                Prepared::of(&[torrent]),
                 Err(PgDhtTorrentBatchWriterError::IntegerOutOfRange {
                     table,
                     row_index: 0,
@@ -1129,7 +1138,7 @@ mod tests {
         maximum.files[0].index = i32::MAX as u32;
         maximum.files[0].size = i64::MAX as u64;
         let maximum = [maximum];
-        let prepared = Rows::of(&maximum).unwrap();
+        let prepared = Prepared::of(&maximum).unwrap();
         assert_eq!(prepared.torrents[0].size, i64::MAX);
         assert_eq!(prepared.torrents[0].files_count, Some(i32::MAX));
         assert_eq!(prepared.files[0].index, i32::MAX);
@@ -1150,7 +1159,7 @@ mod tests {
             (negative_pieces, PIECES, "piece_length", -3),
         ] {
             assert!(matches!(
-                Rows::of(&[torrent]),
+                Prepared::of(&[torrent]),
                 Err(PgDhtTorrentBatchWriterError::NegativeInteger {
                     table: actual_table,
                     row_index: 0,
@@ -1174,7 +1183,7 @@ mod tests {
         nul_cases.push((extension, SUMMARIES, "extensions", Some(0)));
         for (torrent, table, field, element_index) in nul_cases {
             assert!(matches!(
-                Rows::of(&[torrent]),
+                Prepared::of(&[torrent]),
                 Err(PgDhtTorrentBatchWriterError::TextContainsNul {
                     table: actual_table,
                     row_index: 0,
@@ -1183,6 +1192,51 @@ mod tests {
                 }) if actual_table == table && actual_field == field && actual_element == element_index
             ));
         }
+    }
+
+    /// The info hashes that the jobs read, and those of the torrents that are written, both sorted.
+    fn read_and_written(torrents: &[DhtTorrentWrite]) -> (Vec<String>, Vec<String>) {
+        let prepared = Prepared::of(torrents).unwrap();
+        let hashes = |job: &QueueJob| -> Vec<String> {
+            let payload: Value = serde_json::from_str(&job.payload).unwrap();
+            serde_json::from_value(payload["InfoHashes"].clone()).unwrap()
+        };
+        let mut read: Vec<_> = prepared.jobs.iter().flat_map(hashes).collect();
+        read.sort();
+        let written = prepared.torrents.iter();
+        (
+            read,
+            written.map(|it| it.row.info_hash.to_string()).collect(),
+        )
+    }
+
+    /// Also after a batch is cut. No torrent is written twice, so each is read once.
+    #[test]
+    fn the_jobs_read_exactly_the_torrents_that_are_written() {
+        let numbers = gens::vec(gens::int(0..=9_999usize)).len(0..=250);
+        let config = Config::default()
+            .name("crawler_jobs")
+            .seed(20_261_225)
+            .tests(300)
+            .no_regressions();
+        let report = check(
+            &config,
+            (numbers, gens::int(0..=250usize)),
+            |(mut numbers, cut): (Vec<usize>, usize)| {
+                let mut seen = std::collections::HashSet::new();
+                numbers.retain(|number| seen.insert(*number));
+                let torrents: Vec<_> = numbers.into_iter().map(torrent).collect();
+                let (first, second) = torrents.split_at(cut.min(torrents.len()));
+                for part in [&torrents[..], first, second] {
+                    let (read, written) = read_and_written(part);
+                    if read != written || written.len() != part.len() {
+                        return TestResult::fail(format!("read {read:?}, written {written:?}"));
+                    }
+                }
+                TestResult::Pass
+            },
+        );
+        report.assert_passed();
     }
 
     #[tokio::test]
