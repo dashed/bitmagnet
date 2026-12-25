@@ -17,6 +17,7 @@ import (
 	"github.com/bitmagnet-io/bitmagnet/internal/model"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol"
 	pmetainfo "github.com/bitmagnet-io/bitmagnet/internal/protocol/metainfo"
+	"github.com/bitmagnet-io/bitmagnet/internal/protocol/untrusted"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
@@ -80,6 +81,8 @@ func TestRunPersistTorrentsRefused(t *testing.T) {
 
 			var hashes []protocol.ID
 
+			budget := untrusted.NewBudget(1_000_000)
+
 			for i := range size {
 				var hash protocol.ID
 
@@ -91,7 +94,11 @@ func TestRunPersistTorrentsRefused(t *testing.T) {
 					name, path = refused.name, refused.path
 				}
 
+				held := budget.Share()
+				require.NoError(t, held.Resize(ctx, 1_000))
+
 				c.persistTorrents.In() <- infoHashWithMetaInfo{
+					held:                held,
 					nodeHasPeersForHash: nodeHasPeersForHash{infoHash: hash},
 					metaInfo: pmetainfo.ParsedInfo{MetaVersion: 1, Info: metainfo.Info{
 						Name:        name,
@@ -114,6 +121,11 @@ func TestRunPersistTorrentsRefused(t *testing.T) {
 			}
 
 			assert.InDelta(t, 1, testutil.ToFloat64(dropped), 0)
+
+			// All are released, whether they were persisted or not.
+			require.Eventually(t, func() bool {
+				return budget.Held() == 0
+			}, 10*time.Second, 10*time.Millisecond)
 
 			for i, hash := range hashes {
 				var torrents, files, jobs int64
