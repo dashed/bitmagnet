@@ -265,6 +265,29 @@ needs = ["stage-books", "[#38](https://github.com/dashed/bitmagnet/issues/38)"]
 'JoinSet::new\(' = ["bitmagnet-dht-crawler/src/stage.rs", "bitmagnet-dht-crawler/src/pipeline_supervisor.rs", "bitmagnet-dht-crawler/src/observe_only_supervisor.rs", "bitmagnet-program/src/http.rs", "bitmagnet-dht/src/dht_concurrent_supervisor.rs", "bitmagnet-dht/src/dht_crawler_maintenance_supervisor.rs", "bitmagnet-dht/src/dht_discovered_node_find_worker.rs", "bitmagnet-dht/src/dht_discovered_node_ping_worker.rs", "bitmagnet-dht/src/dht_sample_infohashes_worker.rs"]
 
 [[guarantee]]
+id = "stage-places"
+part = "DHT crawler"
+promise = "If a budget is set, the places of three stages stay within it, and each stage has at least one"
+owner = ["bitmagnet-rs/crates/bitmagnet-stage-places/src/lib.rs", "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage_places.rs"]
+spec = ["bitmagnet-proofs/StagePlaces/Spec.lean"]
+programs = ["bitmagnet-dht-crawler-app"]
+levels = [1, 5]
+evidence = ["proof bitmagnet_stage_places.*", "proof StagePlaces.*"]
+controls = "Bugs planted in the crate, each translated and refused by a proof, see [#192](https://github.com/dashed/bitmagnet/pull/192). For the code around it: the list `stage-places` of `planted_bugs.py`."
+state = "Level 5 is for the crate `bitmagnet-stage-places`, which divides the budget: theorems about the translated code, for every budget and any number of stages. They rest on Charon and Aeneas for the translation, which nothing proves. What the crawler calls it with, and that the three stages get the answer, is at level 1: the tests in `stage_places.rs` and `app_config.rs`. Without a budget, each stage has as many places as in Go, or the number that somebody sets for it. With a budget and such a number, the program does not start."
+bounds = "The theorems have none. The tests compare with Go's numbers for 20,000 scaling factors."
+missing = "Nothing for level 5. Whether the split is a good one is not known: how long a torrent holds places in each stage has not been measured."
+change = "Done: the split is a crate of its own without dependencies."
+technique = "Aeneas on that crate."
+accept = "Official Lean accepts the proofs in CI, the translation is made again and compared there, and planted bugs in the crate each break a proof."
+priority = "P2"
+target = 5
+needs = []
+[guarantee.only_in]
+'\bplaces\([a-z]+, &STAGES\)' = ["bitmagnet-dht-crawler/src/stage_places.rs"]
+'\bStagePlaces \{' = ["bitmagnet-dht-crawler/src/stage_places.rs"]
+
+[[guarantee]]
 id = "stage-books"
 part = "DHT crawler"
 promise = "The books of a stage count each hash and each result once, and let no more batches work than its limit"
@@ -437,13 +460,13 @@ needs = ["[#53](https://github.com/dashed/bitmagnet/issues/53)"]
 id = "queue-covers-change"
 part = "Queue"
 promise = "After a change of a torrent whose transaction calls `ensure_process_torrent_jobs`, a job reads it"
-owner = ["migrations/00038_ensure_process_torrent_jobs.sql", "bitmagnet-rs/crates/bitmagnet-queue/src/producer_pg.rs"]
-spec = ["docs/dev/rust-rewrite/spec/ensure_job.spock", "bitmagnet-lean/Bitmagnet/Queue/EnsureJob.lean"]
+owner = ["migrations/00043_ensure_process_torrent_jobs_due_now.sql", "bitmagnet-rs/crates/bitmagnet-queue/src/producer_pg.rs"]
+spec = ["docs/dev/rust-rewrite/spec/ensure_job.spock", "docs/dev/rust-rewrite/spec/job_due_now.spock", "bitmagnet-lean/Bitmagnet/Queue/EnsureJob.lean"]
 programs = ["bitmagnet-processor", "bitmagnet-dht-crawler-app"]
 levels = [1, 2, 3]
-evidence = ["model ensure_job::*", "driver ensure_job::*", "theorem Bitmagnet.Queue.EnsureJob.*", "generated ensure_job"]
-bounds = "None for the theorems. Two torrents and three transactions in the model, 60 runs of the driver in each of three setups, and 3,000 generated calls that nobody disturbs."
-state = "The `process_torrent` worker calls it when it splits a job, and so do the batch job, Go's importer, and the crawlers of Go and Rust when they save torrents. That every program does is `every-change-asks`."
+evidence = ["model ensure_job::*", "driver ensure_job::*", "model job_due_now::*", "driver job_due_now::*", "theorem Bitmagnet.Queue.EnsureJob.*", "generated ensure_job"]
+bounds = "None for the theorems. Two torrents and three transactions in the model, 60 runs of the driver in each of three setups, and 3,000 generated calls that nobody disturbs. For a job that is due now, one torrent, two users and the crawler."
+state = "The `process_torrent` worker calls it when it splits a job, and so do the batch job, Go's importer, and the crawlers of Go and Rust when they save torrents. That every program does is `every-change-asks`. With `due_now`, the job is due at the commit too. No program asks for that yet. The JSON API's reprocess is to be the first ([#36](https://github.com/dashed/bitmagnet/issues/36))."
 missing = "A proof about the function itself. It is written in PL/pgSQL, and the theorems are about a definition in Lean."
 change = "None. One function in the database adds a job, or holds one that waits."
 technique = "Spock drives the real function. Lean proves the rule for any number of jobs, workers and changes, about a definition that is compared with the function."
@@ -452,12 +475,14 @@ priority = "P0"
 target = 3
 [guarantee.only_in]
 'ensure_process_torrent_jobs\(' = ["bitmagnet-queue/src/producer_pg.rs"]
+# It gives a job new tries, which is right only if a person has asked. So no crawler and no worker may be here.
+'ensure_jobs_due_now\(' = ["bitmagnet-queue/src/producer_pg.rs"]
 
 [[guarantee]]
 id = "every-change-asks"
 part = "Queue"
 promise = "Every program that changes a torrent calls `ensure_process_torrent_jobs` in the same transaction"
-owner = ["migrations/00038_ensure_process_torrent_jobs.sql"]
+owner = ["migrations/00043_ensure_process_torrent_jobs_due_now.sql"]
 programs = ["bitmagnet-dht-crawler-app"]
 state = "Go's crawler and importer do ([#117](https://github.com/dashed/bitmagnet/pull/117)), and so does Rust's crawler ([#89](https://github.com/dashed/bitmagnet/pull/89)). Only the Rust programs are searched for new writers. New counts of seeders and leechers ask for no job on purpose: the built-in workflow doesn't look at them, and each scrape would add a job. So a content row shows the counts of its last processing, as with Go. A workflow of one's own could look at them."
 bypasses = "Go's blob migration and its `extfix` write `files_data` without a job, and both can change what the classifier sees: the one gives a torrent the list of files that stood only in `torrent_files`, the other fills in missing extensions. The switch to Rust ends both. A reprocess, from the command line or the web UI, changes no torrent, but inserts its batch job itself."
@@ -524,7 +549,7 @@ spec = ["bitmagnet-lean/Bitmagnet/Queue/BatchPlan.lean", "bitmagnet-lean/Bitmagn
 programs = ["bitmagnet-processor"]
 levels = [1, 2, 3, 5]
 evidence = ["proof bitmagnet_batch_plan.*", "theorem Bitmagnet.Queue.batch_*", "theorem Bitmagnet.Queue.chunk_*", "generated batch_planner", "generated batch_runs"]
-controls = "22 bugs planted in the crate, one at a time, see [`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md#planted-bugs-in-the-batch-planner). Each stops a proof, 16 of them only because the proof no longer fits the changed code; for 20 of the 22 programs find a wrong answer, and for the 2 near 2^64 Lean proves that the lemma is false. Those in the planner around it are listed in [#102](https://github.com/dashed/bitmagnet/pull/102)."
+controls = "22 bugs planted in the crate, one at a time, see [`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md#planted-bugs-in-the-batch-planner). Each stops a proof, 16 of them only because the proof no longer fits the changed code; for 20 of the 22 programs find a wrong answer, and for the 2 near 2^64 Lean proves that the lemma is false. 18 more are planted in the planner around it, see [`batch-planner`](spec/planted/batch-planner.toml). Each fails the comparison with the definition in Lean, with the message that was written down before."
 state = "Level 5 is for the crate `bitmagnet-batch-plan`, which decides everything about a page: theorems about the translated code, see [`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md#the-batch-planner). They rest on Charon and Aeneas for the translation, which nothing proves. The planner around it, which turns the decisions into jobs, is at level 3."
 bounds = "The theorems have none, but some of them need a page size and a chunk size above 0. The comparison runs 20,000 generated cases."
 missing = "Nothing for level 5. Outside of the proof: the JSON of a job, the job for the next chunk, and the loop of the handler with the database in it. The comparison and the driver of the real worker cover them."

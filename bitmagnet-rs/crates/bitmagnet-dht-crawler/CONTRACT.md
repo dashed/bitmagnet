@@ -1251,6 +1251,25 @@ these limits is reached.
 
 ## Lifecycle, cancellation, and accounting
 
+### How many places the stages have
+
+Three stages do most of the waiting: asking nodes for hashes, looking up peers, and
+fetching metadata. They get their places out of one budget, `DHT_CRAWLER_PLACES`.
+`src/stage_places.rs` divides it with `bitmagnet-stage-places`, in the proportions
+1 : 2 : 4. Those are the proportions of Go's numbers, not measured ones.
+
+Without a budget each stage gets what Go gives it, which is 10, 20 and 40 places for
+each unit of `DHT_CRAWLER_SCALING_FACTOR`. The queues and all other stages follow the
+scaling factor in any case.
+
+A number for one stage replaces Go's, and the other stages keep theirs:
+`DHT_CRAWLER_SAMPLE_INFOHASHES_PLACES`, `DHT_CRAWLER_GET_PEERS_PLACES` and
+`DHT_CRAWLER_REQUEST_META_INFO_PLACES`.
+
+The program refuses to start with a budget and one of these numbers, so the three never
+take more than a budget that is set. It also refuses a budget of fewer than three. The
+budget counts places, not sockets or memory.
+
 ### How the pipeline stops
 
 A stop of the supervisor means that no node and no peer is asked any more
