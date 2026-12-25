@@ -113,6 +113,25 @@ model ensure_job::bug_no_lock_on_the_job_that_waits                       invari
 model ensure_job::bug_the_own_job_is_not_marked_first                     invariant State::every_change_is_read
 model ensure_job::bug_no_fixed_order                                      invariant State::no_deadlock
 
+model metadata_admission::metadata_admission                              ok
+model metadata_admission::metadata_admission_and_its_end                  ok
+model metadata_admission::bug_refuses_everything                          invariant State::what_comes_gets_what_it_deserves
+model metadata_admission::bug_overlooks_a_short_name                      invariant State::only_what_keeps_all_rules_is_saved
+model metadata_admission::bug_overlooks_a_wrong_text                      invariant State::only_what_keeps_all_rules_is_saved
+model metadata_admission::bug_overlooks_the_other_hash                    invariant State::only_what_keeps_all_rules_is_saved
+model metadata_admission::bug_overlooks_the_other_hash_and_blocks         invariant State::a_block_is_only_for_what_we_do_not_want
+model metadata_admission::bug_refuses_what_is_just_allowed                invariant State::what_comes_gets_what_it_deserves
+model metadata_admission::bug_blocks_what_cant_be_saved                   invariant State::a_block_is_only_for_what_we_do_not_want
+model metadata_admission::bug_blocks_what_it_cant_read                    invariant State::a_block_is_only_for_what_we_do_not_want
+model metadata_admission::bug_loses_a_torrent_over_our_mistake            property State::a_good_torrent_is_saved_at_last
+model metadata_admission::bug_blocks_for_a_peer                           invariant State::a_block_is_only_for_what_we_do_not_want
+model metadata_admission::bug_wants_before_it_can_save                    invariant State::a_block_is_only_for_what_we_do_not_want
+model metadata_admission::bug_blocks_nothing                              invariant State::what_comes_gets_what_it_deserves
+model metadata_admission::bug_blocks_nothing_for_ever                     property State::what_we_do_not_want_is_blocked_at_last
+model metadata_admission::bug_asks_the_next_peer_after_a_refusal          invariant State::nobody_is_asked_for_the_same_again
+model metadata_admission::bug_gives_up_after_one_peer                     invariant State::a_failed_peer_is_not_the_end
+model metadata_admission::bug_counts_a_refusal_as_a_failed_peer           invariant State::each_end_has_its_name
+
 model crawler_save::crawler_save                                         ok
 model crawler_save::a_batch_that_keeps_failing                           ok
 model crawler_save::everything_is_read_once_the_crawlers_stop            ok
@@ -1390,6 +1409,12 @@ proof bitmagnet_metadata_exchange.metadata_is_for_the_hash_that_was_asked_for  C
 proof bitmagnet_metadata_exchange.metadata_is_the_pieces_in_order              Classical.choice, Quot.sound, propext
 proof bitmagnet_metadata_exchange.never_more_than_the_metadata                 Classical.choice, Quot.sound, propext
 proof bitmagnet_metadata_exchange.we_greet_as_the_protocol_says                Classical.choice, Quot.sound, propext
+
+proof bitmagnet_metadata_rules.a_blocked_hash_breaks_one_of_the_three_rules   Classical.choice, Quot.sound, propext
+proof bitmagnet_metadata_rules.asks_another_iff                               Classical.choice, Quot.sound, propext
+proof bitmagnet_metadata_rules.blocked_iff                                    Classical.choice, Quot.sound, propext
+proof bitmagnet_metadata_rules.every_metadata_ends_as_it_should               Classical.choice, Quot.sound, propext
+proof bitmagnet_metadata_rules.saved_iff                                      Classical.choice, Quot.sound, propext
 
 proof bitmagnet_routing_tree.admission_rule               Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.all_is_every_member          Classical.choice, Quot.sound, propext
