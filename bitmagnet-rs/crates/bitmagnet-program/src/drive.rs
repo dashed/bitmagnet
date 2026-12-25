@@ -253,6 +253,7 @@ impl Frame {
 
         let inside = runtime.enter();
         shared.see().epoch = Some(Instant::now());
+        #[expect(clippy::disallowed_types, reason = "the frame gets this listener")]
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let http = listener.local_addr().unwrap();

@@ -58,6 +58,23 @@ async fn the_path_index_passes_as_many_deletions_as_its_limit_and_more() {
     }
 }
 
+/// Whoever reads page by page counts on it. The time of the last update would put the torrent first.
+#[tokio::test]
+#[ignore = "requires BITMAGNET_SEARCH_TEST_DATABASE_URL, a disposable migrated database"]
+async fn a_torrent_that_is_written_again_keeps_its_place_in_the_path_index() {
+    let pool = empty_database().await;
+    let mut lane = four_torrents::<PathSearchServer>(&pool).await;
+    let before: Vec<_> = (1..=4).map(|number| (hash(number), BEGIN as u64)).collect();
+    assert_eq!(times(lane.index()).await, before);
+
+    put_torrent(&pool, 3, "old3", BEGIN + 10).await;
+    lane.tick(BEGIN + 20, Trouble::None).await;
+    assert_eq!(times(lane.index()).await, before, "after the follower");
+
+    let rebuilt = backfilled::<PathSearchServer>(&pool).await;
+    assert_eq!(times(rebuilt.index()).await, before, "after a backfill");
+}
+
 /// A known limit. A change that becomes visible after its window has been read stays
 /// out of the index, until the torrent changes again or the watermark is set back.
 #[tokio::test]
