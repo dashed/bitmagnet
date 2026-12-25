@@ -13,6 +13,9 @@ use tokio::time::Instant;
 use crate::task::BoxFuture;
 use crate::StopLimit;
 
+#[cfg(kani)]
+mod proofs;
+
 /// Why a program stops. The first reason counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Reason {
