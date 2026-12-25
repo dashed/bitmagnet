@@ -417,7 +417,7 @@ impl Stage for GetPeersStage {
     async fn work(&self, request: Self::Input, held: &mut Held<Self::Found>) -> Option<()> {
         let GetPeersResult { nodes, values, .. } = match self.node.ask(&request, held).await {
             Asked::Answer(answer) => answer,
-            Asked::NoAnswer | Asked::NotAsked => return Some(()),
+            Asked::NoAnswer | Asked::NotSent => return Some(()),
             Asked::Stopped => return None,
         };
         if values.is_empty() {

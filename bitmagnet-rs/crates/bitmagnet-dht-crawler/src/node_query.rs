@@ -85,7 +85,7 @@ pub(crate) enum Asked<A> {
     Answer(A),
     NoAnswer,
     /// It was not this question's turn soon enough. That says nothing about the node.
-    NotAsked,
+    NotSent,
     /// The crawler stops.
     Stopped,
 }
@@ -128,7 +128,7 @@ impl<A: NodeAnswer> NodeQuery<A> {
             }
             Some(DhtAsked::NotSent) => {
                 self.counts.not_sent.one();
-                Asked::NotAsked
+                Asked::NotSent
             }
             None => {
                 self.counts.stopped.one();

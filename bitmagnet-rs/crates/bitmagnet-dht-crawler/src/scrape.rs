@@ -401,7 +401,7 @@ impl Stage for ScrapeStage {
     async fn work(&self, request: Self::Input, held: &mut Held<Self::Found>) -> Option<()> {
         let answer = match self.node.ask(&request, held).await {
             Asked::Answer(answer) => answer,
-            Asked::NoAnswer | Asked::NotAsked => return Some(()),
+            Asked::NoAnswer | Asked::NotSent => return Some(()),
             Asked::Stopped => return None,
         };
         self.peer_values_ignored.add(answer.values.len());
