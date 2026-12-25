@@ -350,11 +350,11 @@ A torrent with two info hashes is saved once, is not asked for again, and does n
 - **Evidence:** `model torrent_two_names::*`
 - **Refused:** L2: 11 in the same campaigns
 - **Bounds:** One or two torrents and one crawler, in the model and in the driver.
-- **Missing:** For level 3, only a check that looks at each driver by itself. Two crawlers that save at the same time can still save a torrent under both of its hashes: the database has no rule against it, and no run tries it.
+- **Missing:** **Before the Rust crawler goes into production:** a torrent that somebody deletes and blocks while its batch waits for the database is saved all the same, because the save asks only once, before its first try. The save has to ask in each try, inside its own transaction. For level 3, only a check that looks at each driver by itself. Two crawlers that save at the same time can still save a torrent under both of its hashes: the database has no rule against it, and no run tries it.
 - **Architecture:** None.
 - **Way to L3:** Spock drives the real triage, the real save and the real filter on PostgreSQL, with the model that also holds the Go crawler.
 - **Done when:** The driver refuses the triage and the save as they were, and a save that blocks a torrent which is here.
-- **Depends on:** crawler-save
+- **Depends on:** crawler-save, [#230](https://github.com/dashed/bitmagnet/issues/230)
 
 ### crawler-metadata
 

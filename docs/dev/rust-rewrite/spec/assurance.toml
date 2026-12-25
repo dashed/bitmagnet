@@ -473,13 +473,13 @@ levels = [1, 2]
 evidence = ["model torrent_two_names::*"]
 state = "Drivers run the Rust crawler beside the model in CI, and four broken ones are refused (`torrent_two_names::*rust_crawler*`). **They give no level 3 yet**, because the check of this page asks for a crate that all drivers of a model start, and this model has drivers for Go too."
 bounds = "One or two torrents and one crawler, in the model and in the driver."
-missing = "For level 3, only a check that looks at each driver by itself. Two crawlers that save at the same time can still save a torrent under both of its hashes: the database has no rule against it, and no run tries it."
+missing = "**Before the Rust crawler goes into production:** a torrent that somebody deletes and blocks while its batch waits for the database is saved all the same, because the save asks only once, before its first try. The save has to ask in each try, inside its own transaction. For level 3, only a check that looks at each driver by itself. Two crawlers that save at the same time can still save a torrent under both of its hashes: the database has no rule against it, and no run tries it."
 change = "None."
 technique = "Spock drives the real triage, the real save and the real filter on PostgreSQL, with the model that also holds the Go crawler."
 accept = "The driver refuses the triage and the save as they were, and a save that blocks a torrent which is here."
 priority = "P1"
 target = 3
-needs = ["crawler-save"]
+needs = ["crawler-save", "[#230](https://github.com/dashed/bitmagnet/issues/230)"]
 [guarantee.only_in]
 # One place asks for the other hash, and one takes out what is blocked under it.
 '\bsaved_under_other_hash\(' = ["bitmagnet-dht-crawler/src/info_hash_triage.rs", "bitmagnet-dht-crawler/src/pg_torrent_triage_lookup.rs"]
