@@ -277,6 +277,28 @@ needs = ["[#220](https://github.com/dashed/bitmagnet/issues/220)", "[#38](https:
 [guarantee.only_in]
 'TransactionRegistry::(new|default)\(' = ["bitmagnet-dht/src/dht_runtime.rs"]
 
+[[guarantee]]
+id = "dht-addresses"
+part = "DHT messages"
+promise = "Queries and connections of our own go only to addresses that somebody on the public network can have. Whoever asks us gets a reply, wherever the query came from"
+owner = ["bitmagnet-rs/crates/bitmagnet-dht/src/outbound.rs"]
+spec = ["docs/dev/rust-rewrite/spec/dht_addresses.spock"]
+programs = ["bitmagnet-dht-crawler-app", "bitmagnet-dht-observe"]
+levels = [1, 2, 3]
+evidence = ["model dht_addresses::*", "driver dht_addresses::*"]
+planted = ["planted/dht-addresses.toml"]
+bounds = "2 nodes and 5 kinds of addresses. In the driver, 12 queries and connections of our own and 4 queries of others in a run, one after another."
+state = "There are two ways out, both in one file: the sender for a query comes with the address that has passed, and connections are opened there. A Semguard rule finds whoever goes around them. Unit tests go through both edges of each range that isn't public, and compare the list with a recording of Go's. The planted bugs have not run yet."
+missing = "A proof about the list of ranges, for every address. The rule doesn't see the sockets of the standard library. Go counts the refused addresses, and Rust doesn't yet."
+change = "Done: `QueryWayOut` and `Reach::connect`."
+technique = "Kani for `Reach::pass`: every address and port gets the answer of a definition that is written another way."
+accept = "The harness runs in CI, and a range that ends one address too early is refused."
+priority = "P1"
+target = 5
+[guarantee.only_in]
+'QueryWayOut::new\(' = ["bitmagnet-dht/src/dht_runtime.rs"]
+'Reach::Public\.connect\(' = ["bitmagnet-dht-crawler/src/peer_wire_meta_info_requester.rs"]
+
 # ---- Crawler ----
 
 [[guarantee]]
@@ -368,12 +390,44 @@ change = "All stages use the module, so none can miss the stop. What is left is 
 technique = "Types, as in crawler-stages. Aeneas and Lean for `Ledger::next`. Kani for how the time of a stop is shared out, see [#205](https://github.com/dashed/bitmagnet/pull/205). That a task ends when it is dropped, and that the clock is heard, is up to Tokio and stays at level 3."
 accept = "A stage can't be started without the stop and its clock. A theorem for every history: once a stage is closed nothing starts, and its loop ends when nobody can send any more and each batch at work has ended or was dropped. A proof for every limit that the parts of a stop add up to it."
 priority = "P1"
-needs = ["[#232](https://github.com/dashed/bitmagnet/issues/232)", "crawler-stages"]
+needs = ["crawler-stages", "crawler-order"]
 target = 5
 [guarantee.only_in]
 # A sender that keeps its place in a queue holds up a stage that ends. No input of a stage gives one out: these
 # are the routes of the maintenance, and the way back to it.
 'OwnedPermit|mpsc::Permit' = ["bitmagnet-dht/src/dht_discovered_node_scheduler.rs", "bitmagnet-dht/src/dht_discovery.rs"]
+
+[[guarantee]]
+id = "crawler-order"
+part = "DHT crawler"
+promise = "The crawler is ready only while all its parts run. What ends it first starts the one clock of its stop, nothing is closed while a part may need it, and whatever still runs has been told to end"
+owner = ["bitmagnet-rs/crates/bitmagnet-dht-crawler/src/course.rs"]
+spec = ["docs/dev/rust-rewrite/spec/crawler_stages.spock"]
+programs = ["bitmagnet-dht-crawler-app"]
+levels = [1, 2, 3, 5]
+evidence = ["model crawler_stages::*", "driver crawler_stages::*", "harness bitmagnet_dht_crawler::course::proofs::*"]
+planted = ["kani_controls.py"]
+controls = "Bugs in the supervisor that carries the orders out are in the registry: `planted/crawler-stages.toml`."
+state = "The decisions are a machine without tokio. It hears what has happened and answers with orders, and the supervisor has one loop that carries them out. The proofs are about every state that the machine can be in, so they hold for a history of any length and in any order."
+bounds = "None for the decisions. The supervisor around them is driven with 60 histories for each setup, a paused clock and one stop for each."
+bypasses = "The proofs believe what the supervisor says has happened. That it says so, and that an order does what its name says, is only driven and tested. The order of the stages comes from their queues: each ends once the one before has let go of its queue, see `crawler-stages`."
+missing = "Nothing for the decisions. Whether what was at work counts as saved, lost or unsure when the time is up belongs to the books of the stages."
+change = "Done: one machine, and one loop in place of three."
+technique = "Kani, with an invariant that each step keeps."
+accept = "A queue that is closed early, a second clock and a part that nobody told to end are each refused by a proof, and in the real supervisor by a test."
+priority = "P0"
+target = 5
+[guarantee.states]
+"harness bitmagnet_dht_crawler::course::proofs::it_is_ready_exactly_while_all_parts_have_started_and_none_has_ended" = "The crawler is ready if and only if all parts have started and nothing has ended it"
+"harness bitmagnet_dht_crawler::course::proofs::a_stop_begins_once_with_the_first_thing_that_ends_the_crawler" = "Whatever ends the crawler first gives the order to start the clock, and nothing after it does so again"
+"harness bitmagnet_dht_crawler::course::proofs::each_order_is_given_once" = "No order is given twice"
+"harness bitmagnet_dht_crawler::course::proofs::the_first_queue_is_closed_exactly_when_the_maintenance_has_ended" = "The first queue is closed once the maintenance has ended, and not before"
+"harness bitmagnet_dht_crawler::course::proofs::the_network_is_told_to_end_exactly_after_all_parts_have" = "The network is told to end once all parts have ended, and not before"
+"harness bitmagnet_dht_crawler::course::proofs::nothing_is_dropped_without_a_reason" = "The maintenance is dropped only once the time is up. The stages drop their work only then, or after something in the crawler has failed"
+"harness bitmagnet_dht_crawler::course::proofs::whatever_still_runs_has_been_told_to_end" = "In a stop, whatever has not ended has been told all that it needs to end"
+"harness bitmagnet_dht_crawler::course::proofs::it_is_over_exactly_when_everything_has_ended" = "The crawler is over if and only if everything in it has ended"
+"harness bitmagnet_dht_crawler::course::proofs::whatever_happens_leads_to_a_possible_state" = "All of this is proven for the states that the invariant allows, and each step from one of them leads to another one"
+"harness bitmagnet_dht_crawler::course::proofs::a_course_begins_in_a_possible_state_and_has_told_nothing" = "The first state is one of them, and no order has been given in it"
 
 [[guarantee]]
 id = "maintenance-end"
@@ -867,7 +921,6 @@ needs = ["[#52](https://github.com/dashed/bitmagnet/issues/52)"]
   "bitmagnet-content-search/src/pg.rs",
   "bitmagnet-dht-crawler/src/pg_save.rs",
   "bitmagnet-graphql/src/schema/metrics.rs",
-  "bitmagnet-graphql/src/schema/queue_jobs.rs",
   "bitmagnet-graphql/src/schema/queue_mutations.rs",
   "bitmagnet-graphql/src/schema/torrent_tag_mutations.rs",
   "bitmagnet-processor/src/load.rs",
