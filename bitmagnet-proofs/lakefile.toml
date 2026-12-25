@@ -1,5 +1,5 @@
 name = "bitmagnet-proofs"
-defaultTargets = ["BatchPlan", "ImportLines", "LockOrder", "MetadataExchange", "MetadataRules", "RoutingTree", "StageLedger", "StagePlaces"]
+defaultTargets = ["BatchPlan", "ImportLines", "LockOrder", "MemoryBudget", "MetadataExchange", "MetadataRules", "RoutingTree", "StageLedger", "StagePlaces"]
 
 [leanOptions]
 autoImplicit = false
@@ -28,6 +28,10 @@ globs = ["ImportLines.+"]
 [[lean_lib]]
 name = "LockOrder"
 globs = ["LockOrder.+"]
+
+[[lean_lib]]
+name = "MemoryBudget"
+globs = ["MemoryBudget.+"]
 
 [[lean_lib]]
 name = "MetadataExchange"

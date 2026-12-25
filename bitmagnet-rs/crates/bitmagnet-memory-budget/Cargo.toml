@@ -1,0 +1,15 @@
+[package]
+name = "bitmagnet-memory-budget"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+description = "How the memory for what peers send is shared out. Without I/O, small enough to be proven."
+
+# No dependency, ever: Aeneas translates this crate into Lean, and the proofs are about all of it.
+[dependencies]
+
+[lints]
+workspace = true

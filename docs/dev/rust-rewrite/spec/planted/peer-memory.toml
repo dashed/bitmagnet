@@ -1,5 +1,5 @@
-# The budget for what peers send in the Rust crawler: how it is shared out, who may wait, when it goes back, and what
-# is held beside it. Then what a failed request means for the next peer, and for the hash.
+# The budget for what peers send in the Rust crawler: what goes back, who hears of it, and what is held beside it. How it
+# is shared out is in memory-budget.toml. Then what a failed request means for the next peer, and for the hash.
 # No test here needs a database.
 
 [programs.crawler]
@@ -10,38 +10,6 @@ cargo = "-p bitmagnet-metainfo --test parse"
 
 [programs.budget]
 spec = "dht_memory_budget"
-
-# The limits.
-
-[[bugs]]
-name = "large shares may take all of the budget"
-file = "crates/bitmagnet-dht-crawler/src/budget.rs"
-edits = [
-  { old = "(limits.growing, 1)", new = "(limits.all, 1)" },
-]
-caught_by = [
-  { program = "crawler", test = "budget::tests::large_ones_leave_half_of_it_to_the_small_ones", message = "left: Some(Ok(())) right: None" },
-]
-
-[[bugs]]
-name = "one share may take all of the budget"
-file = "crates/bitmagnet-dht-crawler/src/budget.rs"
-edits = [
-  { old = "if size > limits.share {", new = "if size > limits.all {" },
-]
-caught_by = [
-  { program = "crawler", test = "budget::tests::one_share_gets_a_quarter_at_most", message = "right: Some(Err(NeverFits))" },
-]
-
-[[bugs]]
-name = "what a share has already counts twice"
-file = "crates/bitmagnet-dht-crawler/src/budget.rs"
-edits = [
-  { old = "let held = self.held - has + size;", new = "let held = self.held + size;" },
-]
-caught_by = [
-  { program = "crawler", test = "budget::tests::a_share_gives_back_what_it_has", message = "left: 270 right: 70" },
-]
 
 # What goes back.
 
@@ -85,34 +53,14 @@ caught_by = [
 # Who may wait.
 
 [[bugs]]
-name = "everybody waits with what they have"
-file = "crates/bitmagnet-dht-crawler/src/budget.rs"
-edits = [
-  { old = "if self.waiting[kind].is_some_and(|other| other != id) {", new = "if false {" },
-]
-caught_by = [
-  { program = "crawler", test = "budget::tests::one_small_and_one_large_share_wait_with_what_they_have", message = "left: None right: Some(Err(NoRoom))" },
-]
-
-[[bugs]]
 name = "whoever went away still waits"
 file = "crates/bitmagnet-dht-crawler/src/budget.rs"
 edits = [
-  { old = "        self.budget.lock().forget(self.id);\n", new = "" },
+  { old = "        budget.lock().books.stops_waiting(part);\n", new = "        let _ = (budget, part);\n" },
 ]
 caught_by = [
   { program = "crawler", test = "budget::tests::one_small_and_one_large_share_wait_with_what_they_have", message = "left: Some(Err(NoRoom)) right: None" },
   { program = "budget", driver = "rust_budget_in_a_long_jam", ends = "diverges", at = "piece_comes" },
-]
-
-[[bugs]]
-name = "a share with nothing counts as the one that waits"
-file = "crates/bitmagnet-dht-crawler/src/budget.rs"
-edits = [
-  { old = "        if has > 0 {\n", new = "        {\n" },
-]
-caught_by = [
-  { program = "budget", driver = "rust_budget_in_a_jam", ends = "diverges", at = "piece_comes" },
 ]
 
 # The requester.

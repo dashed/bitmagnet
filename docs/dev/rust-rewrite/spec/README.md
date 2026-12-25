@@ -2064,6 +2064,9 @@ them, `fills_up` only those that take room, `jam` those without the time, so tha
 run reaches it. [`planted/peer-memory.toml`](planted/peer-memory.toml) has more mistakes, in the real code of the Rust
 budget, of the request, and of what a failed request means for the hash.
 
+Who gets how much in Rust is decided in the crate `bitmagnet-memory-budget`, without a lock or a clock. That is
+[proven](../../../../bitmagnet-proofs/README.md#the-memory-for-what-peers-send) for every history of calls.
+
 ```sh
 spock test docs/dev/rust-rewrite/spec/dht_memory_budget.spock     # needs no database
 docs/dev/rust-rewrite/spec/planted_bugs.py run peer-memory

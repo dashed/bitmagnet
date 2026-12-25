@@ -1576,6 +1576,13 @@ proof bitmagnet_lock_order.one_comes_first            Classical.choice, Quot.sou
 proof bitmagnet_lock_order.somebody_can_wait          Classical.choice, Quot.sound, propext
 proof bitmagnet_lock_order.somebody_waits_for_nobody  Classical.choice, Quot.sound, propext
 
+proof bitmagnet_memory_budget.a_large_part_leaves_room         Classical.choice, Quot.sound, propext
+proof bitmagnet_memory_budget.a_part_gets_it_if_there_is_room  Classical.choice, Quot.sound, propext
+proof bitmagnet_memory_budget.a_part_has_its_limit             Classical.choice, Quot.sound, propext
+proof bitmagnet_memory_budget.every_history                    Classical.choice, Quot.sound, propext
+proof bitmagnet_memory_budget.never_do_all_wait                Classical.choice, Quot.sound, propext
+proof bitmagnet_memory_budget.the_budget_holds                 Classical.choice, Quot.sound, propext
+
 proof bitmagnet_metadata_exchange.a_peer_that_has_the_metadata_is_heard        Classical.choice, Quot.sound, propext
 proof bitmagnet_metadata_exchange.an_offer_begins_with_nothing                 Classical.choice, Quot.sound, propext
 proof bitmagnet_metadata_exchange.every_exchange                               Classical.choice, Quot.sound, propext

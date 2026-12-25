@@ -4,6 +4,7 @@ use std::ops::Deref;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use bitmagnet_memory_budget::{Answer, Books, Limits, Part};
 use bitmagnet_metadata_exchange::TOO_LARGE;
 use bitmagnet_metainfo::ParsedInfo;
 use tokio::sync::futures::Notified;
@@ -16,6 +17,22 @@ pub(crate) const HELD_LIMIT: usize = 1024 * 1024 * 1024;
 // The bytes of an info always fit into one share, and with them the copy that is made when the last piece
 // has arrived. So [`BudgetError::NeverFits`] says something about a torrent, and not about one of its peers.
 const _: () = assert!(2 * TOO_LARGE <= HELD_LIMIT / 4);
+
+// What is proven about the budget needs this: a small share and any other one fit into what the large ones may have.
+const _: () = {
+    let limits = limits(HELD_LIMIT);
+    assert!(limits.small + limits.part <= limits.growing && limits.growing <= limits.all);
+};
+
+const fn limits(all: usize) -> Limits {
+    let all = all as u64;
+    Limits {
+        all,
+        growing: all / 2,
+        part: all / 4,
+        small: all / 128,
+    }
+}
 
 #[derive(Clone, Copy, Debug, thiserror::Error, Eq, PartialEq)]
 pub(crate) enum BudgetError {
@@ -33,38 +50,23 @@ pub(crate) enum BudgetError {
 ///
 /// If there is no room, a share that has nothing yet waits. Of those that have something already, one small
 /// and one large one can wait. The others get [`BudgetError::NoRoom`] at once, and give back what they have,
-/// so they never all wait for each other.
-/// `docs/dev/rust-rewrite/spec/dht_memory_budget.spock` is the model of this.
+/// so they never all wait for each other. [`Books`] decides that, and `bitmagnet-proofs/MemoryBudget` proves it.
+/// `docs/dev/rust-rewrite/spec/dht_memory_budget.spock` is the model of the requests around it.
 #[derive(Clone, Debug)]
 pub(crate) struct Budget(Arc<Inner>);
 
 #[derive(Debug)]
 struct Inner {
-    limits: Limits,
+    all: u64,
     state: Mutex<State>,
     /// Wakes all who wait as soon as somebody gives something back.
     freed: Notify,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct Limits {
-    /// For all shares together.
-    all: usize,
-    /// How much all may have together after a large one has grown.
-    growing: usize,
-    /// For each of them.
-    share: usize,
-    /// Up to here a share is not a large one.
-    small: usize,
-}
-
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct State {
-    held: usize,
+    books: Books,
     waits: u64,
-    shares: u64,
-    /// The share that waits although it has something: a small one, and a large one.
-    waiting: [Option<u64>; 2],
     /// When the log last said that somebody got nothing.
     said: Option<Instant>,
 }
@@ -80,37 +82,29 @@ pub struct DhtBudgetStats {
 
 impl Budget {
     pub(crate) fn new(limit: usize) -> Self {
-        Self::with_limits(Limits {
-            all: limit,
-            growing: limit / 2,
-            share: limit / 4,
-            small: limit / 128,
-        })
+        Self::with_limits(limits(limit))
     }
 
     fn with_limits(limits: Limits) -> Self {
         Self(Arc::new(Inner {
-            limits,
-            state: Mutex::default(),
+            all: limits.all,
+            state: Mutex::new(State::new(limits)),
             freed: Notify::new(),
         }))
     }
 
     /// An empty share.
     pub(crate) fn share(&self) -> Share {
-        let mut state = self.0.lock();
-        state.shares += 1;
         Share {
             budget: Arc::clone(&self.0),
-            id: state.shares,
-            held: 0,
+            part: self.0.lock().books.part(),
         }
     }
 
     pub(crate) fn stats(&self) -> DhtBudgetStats {
         let state = self.0.lock();
         DhtBudgetStats {
-            held: state.held,
+            held: state.books.has() as usize,
             waits: state.waits,
         }
     }
@@ -118,7 +112,7 @@ impl Budget {
     /// Whether a quarter is taken. The large shares can have twice as much together, so there is still time to
     /// give something back before anybody has to wait.
     pub(crate) fn is_filling(&self) -> bool {
-        self.stats().held >= self.0.limits.all / 4
+        self.0.lock().books.has() >= self.0.all / 4
     }
 }
 
@@ -131,11 +125,11 @@ impl Inner {
     fn say_that_it_is_full(&self) {
         let mut state = self.lock();
         if state.is_worth_a_line(Instant::now()) {
-            let held = state.held;
+            let held = state.books.has();
             drop(state);
             tracing::warn!(
                 held,
-                limit = self.limits.all,
+                limit = self.all,
                 "there is no memory left for the metadata that a peer sends"
             );
         }
@@ -146,8 +140,7 @@ impl Inner {
 #[derive(Debug)]
 pub(crate) struct Share {
     budget: Arc<Inner>,
-    id: u64,
-    held: usize,
+    part: Part,
 }
 
 impl Share {
@@ -163,13 +156,9 @@ impl Share {
 
     async fn resize_or_wait(&mut self, size: usize, until: Instant) -> Result<(), BudgetError> {
         let budget = Arc::clone(&self.budget);
-        // It stops waiting in any case, also if whoever asked has gone away.
-        let _waits = StopWaiting {
-            budget: &budget,
-            id: self.id,
-        };
+        let waits = Waits(self);
         let mut has_waited = false;
-        while let Some(freed) = self.take(&budget, size)? {
+        while let Some(freed) = waits.0.take(&budget, size)? {
             if !has_waited {
                 has_waited = true;
                 budget.lock().waits += 1;
@@ -187,15 +176,17 @@ impl Share {
         budget: &'a Inner,
         size: usize,
     ) -> Result<Option<Notified<'a>>, BudgetError> {
+        let has = self.part.has();
         let mut state = budget.lock();
-        if !state.take(&budget.limits, self.id, self.held, size)? {
+        match state.books.take(&mut self.part, size as u64) {
+            Answer::Taken => {}
             // Nobody can give anything back without the lock, so this hears of all that is given back later.
-            return Ok(Some(budget.freed.notified()));
+            Answer::Waits => return Ok(Some(budget.freed.notified())),
+            Answer::NoRoom => return Err(BudgetError::NoRoom),
+            Answer::NeverFits => return Err(BudgetError::NeverFits),
         }
         drop(state);
-        let gives_back = size < self.held;
-        self.held = size;
-        if gives_back {
+        if self.part.has() < has {
             budget.freed.notify_waiters();
         }
         Ok(None)
@@ -203,35 +194,12 @@ impl Share {
 }
 
 impl State {
-    /// Decides whether the share `id`, which has `has` bytes, gets `size` instead. See [`Share::take`].
-    fn take(
-        &mut self,
-        limits: &Limits,
-        id: u64,
-        has: usize,
-        size: usize,
-    ) -> Result<bool, BudgetError> {
-        if size > limits.share {
-            return Err(BudgetError::NeverFits);
+    fn new(limits: Limits) -> Self {
+        Self {
+            books: Books::new(limits),
+            waits: 0,
+            said: None,
         }
-        let (limit, kind) = if size > limits.small {
-            (limits.growing, 1)
-        } else {
-            (limits.all, 0)
-        };
-        let held = self.held - has + size;
-        if size <= has || held <= limit {
-            self.forget(id);
-            self.held = held;
-            return Ok(true);
-        }
-        if has > 0 {
-            if self.waiting[kind].is_some_and(|other| other != id) {
-                return Err(BudgetError::NoRoom);
-            }
-            self.waiting[kind] = Some(id);
-        }
-        Ok(false)
     }
 
     /// One line a minute.
@@ -244,25 +212,15 @@ impl State {
         }
         is_worth_it
     }
-
-    /// Lets another share wait in place of this one, if it does.
-    fn forget(&mut self, id: u64) {
-        for waiting in &mut self.waiting {
-            if *waiting == Some(id) {
-                *waiting = None;
-            }
-        }
-    }
 }
 
-struct StopWaiting<'a> {
-    budget: &'a Inner,
-    id: u64,
-}
+/// It stops waiting in any case, also if whoever asked has gone away.
+struct Waits<'a>(&'a mut Share);
 
-impl Drop for StopWaiting<'_> {
+impl Drop for Waits<'_> {
     fn drop(&mut self) {
-        self.budget.lock().forget(self.id);
+        let Share { budget, part } = &*self.0;
+        budget.lock().books.stops_waiting(part);
     }
 }
 
@@ -330,7 +288,7 @@ mod tests {
 
     #[test]
     fn it_says_once_a_minute_that_it_is_full() {
-        let (mut state, start) = (State::default(), Instant::now());
+        let (mut state, start) = (State::new(limits(LIMIT)), Instant::now());
         let says = [0, 1, 59, 60, 61, 119, 120, 1_000, 1_059, 1_060].map(|second| {
             let now = start + Duration::from_secs(second);
             state.is_worth_a_line(now).then_some(second)

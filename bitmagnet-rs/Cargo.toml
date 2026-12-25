@@ -51,6 +51,8 @@ members = [
     "crates/bitmagnet-stage-places",
     # What a peer sends for a torrent. Without I/O too, for the same reason.
     "crates/bitmagnet-metadata-exchange",
+    # How the memory for what peers send is shared out. Without I/O too, for the same reason.
+    "crates/bitmagnet-memory-budget",
     # Test support: a made-up DHT for whole crawlers; see its lib.rs.
     "crates/bitmagnet-crawler-network",
     "crates/bitmagnet-dht-crawler",

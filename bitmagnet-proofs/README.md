@@ -10,6 +10,7 @@ compare them with the code. `BatchPlan` uses one of those definitions as its spe
 | `bitmagnet-batch-plan`        | Each torrent of a batch is planned once, a chunk is bounded, and a batch ends                              | [`BatchPlan`](BatchPlan) ([below](#the-batch-planner))                     |
 | `bitmagnet-import-lines`      | The bytes of an import become its lines, however they arrive, and no more is held than the limit of a line | [`ImportLines`](ImportLines) ([below](#the-lines-of-an-import))            |
 | `bitmagnet-lock-order`        | Transactions that take their locks in this order never wait for each other in a circle                     | [`LockOrder`](LockOrder) ([below](#the-order-of-the-locks))                |
+| `bitmagnet-memory-budget`     | Requests never get more than the budget together, and those who wait never all wait for each other         | [`MemoryBudget`](MemoryBudget) ([below](#the-memory-for-what-peers-send))  |
 | `bitmagnet-metadata-exchange` | Metadata from a peer is the pieces that it sent, in order, for the torrent that it was asked for           | [`MetadataExchange`](MetadataExchange) ([below](#metadata-from-a-peer))    |
 | `bitmagnet-metadata-rules`    | A torrent is saved exactly if it keeps the rules, and a hash is blocked only for what blocks it in Go      | [`MetadataRules`](MetadataRules) ([below](#which-metadata-is-saved))       |
 | `bitmagnet-routing-tree`      | The tree is the set of the IDs that were admitted and not dropped, and answers like that set               | [`RoutingTree`](RoutingTree) ([below](#the-routing-tree))                  |
@@ -251,6 +252,38 @@ for the others.
 - **All of them have to keep to it.** Go's transactions don't, nor does a statement that somebody types in.
 - **It is about locks of the database.** A program that waits for a free connection, or for a queue in its memory,
   waits outside of this.
+
+## The memory for what peers send
+
+The crawler holds what peers send until a torrent is saved, and all of it comes out of one budget. Each request has a part
+of it. The crate decides who gets more, who may wait for it, and who has to give back what he has. It only keeps the sum
+of all parts and at most two numbers of parts that wait. `Spec.lean` has every part by itself, with what it has and what it
+waits for.
+
+`calls` in `Proof/Office.lean` calls the translated functions. Any calls in any order are an input of the first theorem.
+The others are about any books that can come out of that (`Shows`).
+
+| Promise                                                                                    | Theorems                          |
+| ------------------------------------------------------------------------------------------ | --------------------------------- |
+| 1. No call panics or overflows, and each gets an answer that the specification allows.     | `every_history`                   |
+| 2. The books say what all parts have together, and that is never more than the budget.     | `the_budget_holds`                |
+| 3. A part says what it has, and that is never more than one part may have.                 | `a_part_has_its_limit`            |
+| 4. A part gets what it asks for if and only if there is room.                              | `a_part_gets_it_if_there_is_room` |
+| 5. After a large part has grown, the rest of the budget is still there for the small ones. | `a_large_part_leaves_room`        |
+| 6. If every part that has something waits, there is room for each of them.                 | `never_do_all_wait`               |
+
+4 is there so that books that refuse everything would not pass.
+
+**Left out of the translation:** the derived `Debug`, `Clone`, `Copy`, `Eq` and `PartialEq`.
+
+**Bounds and assumptions:**
+
+- **The limits:** a small part and any other one have to fit into what the large ones may have, and that is not more than
+  the budget. `budget.rs` has an assertion about its own limits, and doesn't compile without that.
+- **At most 2^64 calls** in one history.
+- **A part belongs to the books that made it.** The crawler has one budget, and a rule of Semguard keeps it that way.
+- **Waking up whoever waits, the time limits and the lock** are in `budget.rs`. `dht_memory_budget.spock` drives that.
+- **What an info takes once it is decoded** is an estimate, and only measured.
 
 ## Metadata from a peer
 

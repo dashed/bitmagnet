@@ -23,7 +23,7 @@ use super::*;
 const LIMITS: Limits = Limits {
     all: 5,
     growing: 4,
-    share: 3,
+    part: 3,
     small: 2,
 };
 const TIME: u32 = 2;
@@ -101,7 +101,7 @@ impl One {
     fn held(&self) -> usize {
         match &self.room {
             Room::Nobody => 0,
-            Room::Request(share) => share.held,
+            Room::Request(share) => share.part.has() as usize,
             // The one who waits has the share. The sum shows whether it is as it was.
             Room::Waiting(_) => self.pieces,
         }
@@ -144,11 +144,11 @@ impl Driven {
         match mistake {
             "right" | "refuses-everything" | "keeps-the-room-of-a-failed-one" => {}
             "goes-on-without-room" => {
-                limits.all = usize::MAX;
-                limits.growing = usize::MAX;
+                limits.all = u64::MAX;
+                limits.growing = u64::MAX;
             }
             "large-ones-may-take-all" => limits.growing = limits.all,
-            "one-may-take-all" => limits.share = limits.all,
+            "one-may-take-all" => limits.part = limits.all,
             "nobody-is-small" => limits.small = 0,
             _ => panic!("{mistake} is no mistake"),
         }

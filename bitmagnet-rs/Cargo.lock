@@ -1040,6 +1040,7 @@ dependencies = [
  "bitmagnet-commit-trace",
  "bitmagnet-db",
  "bitmagnet-dht",
+ "bitmagnet-memory-budget",
  "bitmagnet-metadata-exchange",
  "bitmagnet-metainfo",
  "bitmagnet-model",
@@ -1242,6 +1243,10 @@ dependencies = [
 
 [[package]]
 name = "bitmagnet-lock-order"
+version = "0.1.0"
+
+[[package]]
+name = "bitmagnet-memory-budget"
 version = "0.1.0"
 
 [[package]]

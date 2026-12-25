@@ -666,6 +666,34 @@ needs = ["[#228](https://github.com/dashed/bitmagnet/issues/228)", "[#229](https
 "harness bitmagnet_metainfo::verified::proofs::metadata_is_taken_exactly_if_it_has_the_hash_that_was_asked_for" = "The comparison takes metadata if and only if its SHA-1 is the hash that it is given, or the first 20 bytes of its SHA-256 are. The parser gets the same bytes, with their own digests"
 
 [[guarantee]]
+id = "memory-books"
+part = "DHT crawler"
+promise = "Whatever the requests ask for, all together never get more than the budget and none more than its limit, small ones have room of their own, and those who wait never all wait for each other"
+owner = ["bitmagnet-rs/crates/bitmagnet-memory-budget/src/lib.rs"]
+spec = ["bitmagnet-proofs/MemoryBudget/Spec.lean"]
+programs = ["bitmagnet-dht-crawler-app"]
+levels = [1, 5]
+evidence = ["proof bitmagnet_memory_budget.*"]
+planted = ["planted/memory-budget.toml"]
+controls = "CI plants 15 bugs in the crate, translates it again, and Lean refuses the proofs about each. A test has to notice each of them too, and that run is started by hand."
+state = "CI checks theorems about the translated crate, for every history of calls and any number of requests. They rest on Charon and Aeneas, which nothing proves."
+bounds = "The limits have to leave room for a small part beside any other one. `budget.rs` doesn't compile with others. The test compares 400 generated histories with a list of all parts."
+missing = "Outside of the proof: the lock, the time limits and the waking up of those who wait, and whether what is asked for is what is really held. See `peer-memory`."
+change = "Done: the decision is a crate of its own without dependencies."
+technique = "Aeneas on that crate."
+accept = "Official Lean accepts the proofs in CI, the translation is made again and compared there, and planted bugs in the crate each break a proof."
+priority = "P1"
+target = 5
+needs = ["[#38](https://github.com/dashed/bitmagnet/issues/38)"]
+[guarantee.states]
+"proof bitmagnet_memory_budget.every_history" = "Whatever calls come after each other, none panics or overflows, and each gets an answer that the specification allows"
+"proof bitmagnet_memory_budget.the_budget_holds" = "The books say what all parts have together, and that is never more than the budget"
+"proof bitmagnet_memory_budget.a_part_has_its_limit" = "A part says what it has, and that is never more than one part may have"
+"proof bitmagnet_memory_budget.a_part_gets_it_if_there_is_room" = "A part gets what it asks for if and only if there is room"
+"proof bitmagnet_memory_budget.a_large_part_leaves_room" = "After a large part has grown, all have no more than the large ones may have"
+"proof bitmagnet_memory_budget.never_do_all_wait" = "If every part that has something waits, there is room for each of them"
+
+[[guarantee]]
 id = "peer-memory"
 rules = ["peer-memory"]
 part = "DHT crawler"
@@ -677,13 +705,13 @@ levels = [1, 2]
 state = "A request takes its part of 1 GiB before it reads on, and before it decodes the info. The part belongs to the info and goes back when that is dropped. Drivers run the real budget beside the model in CI, and six broken ones are refused (`dht_memory_budget::*rust_budget*`). **They give no level 3 yet**, because the check of this page asks for a crate that all drivers of a model start, and Go's budget has drivers for the same one. What a decoded info needs is an estimate from its bytes. One test measures infos of many kinds and finds the estimate above what they take."
 evidence = ["model dht_memory_budget::*"]
 bounds = "4 requests and 5 units of memory in the model, and 1,400 random histories of the budget. The estimate is only measured for the infos of the test, which have 0.5 to 4 MB, and it may be 256 KiB too low there. Counted is what a request holds, and not the one message that it reads at the moment, of up to 64 KiB. **Not counted either is what the writer copies:** a statement has up to 100 torrents, and the driver of the database copies its values twice."
-missing = "For level 3, only a check that looks at each driver by itself. For level 5, a proof about the arithmetic of the budget, and one that the estimate is never too low."
-change = "The decision, `State::take`, and the estimate move into a crate that the proofs can read."
-technique = "Aeneas or Kani for the budget. For the estimate, a proof by the shape of the info."
-accept = "No two requests get the same room, for every sequence of calls and every limit, and an info whose estimate is too low is refused by the proof."
+missing = "For level 3, only a check that looks at each driver by itself. For level 5, a proof that the estimate is never too low. Who gets how much is proven, see `memory-books`."
+change = "The estimate moves into a crate that the proofs can read."
+technique = "For the estimate, a proof by the shape of the info."
+accept = "An info whose estimate is too low is refused by the proof."
 priority = "P1"
 target = 5
-needs = ["crawler-metadata", "[#38](https://github.com/dashed/bitmagnet/issues/38)"]
+needs = ["memory-books", "crawler-metadata", "[#38](https://github.com/dashed/bitmagnet/issues/38)"]
 
 [[guarantee]]
 id = "identities"

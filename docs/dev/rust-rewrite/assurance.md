@@ -44,6 +44,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | DHT crawler | [Metadata from a peer is put together completely and in order, or not at all, and it is compared with the hash that this peer was asked for](#metadata-exchange) | L2, L3, L4 | L5 | P1 |
 | DHT crawler | [A torrent with two info hashes is saved once, is not asked for again, and does not come back under one hash after it was blocked under the other](#torrent-two-names) | L1, L2, L3 | L3 | P1 |
 | DHT crawler | [Metadata is taken only if it has the hash that was asked for](#crawler-metadata) | L4, L5 | L5 | P1 |
+| DHT crawler | [Whatever the requests ask for, all together never get more than the budget and none more than its limit, small ones have room of their own, and those who wait never all wait for each other](#memory-books) | L1, L5 | L5 | P1 |
 | DHT crawler | [What all peers together have sent stays within one limit of memory until it is saved, and the requests never all wait for each other](#peer-memory) | L1, L2 | L5 | P1 |
 | DHT crawler | [The ID of a node is never taken for the hash of a torrent, nor the other way round](#identities) | none | L4 | P2 |
 | Queue | [Each job settles once, whoever fails, disconnects or dies, with Go beside it, through the handoff and back. A job past its deadline fails for good](#queue-one-owner) | L1, L2, L3 | L4 | P1 |
@@ -485,6 +486,26 @@ Metadata is taken only if it has the hash that was asked for.
 - **Done when:** The harnesses run in CI, and so do 12 planted bugs. Each is refused: among them a comparison that is left out, one of a part of the hash, one with another hash than the one that was asked for, and one that takes nothing.
 - **Depends on:** [#228](https://github.com/dashed/bitmagnet/issues/228), [#229](https://github.com/dashed/bitmagnet/issues/229), dht-decoder
 
+### memory-books
+
+Whatever the requests ask for, all together never get more than the budget and none more than its limit, small ones have room of their own, and those who wait never all wait for each other.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-memory-budget/src/lib.rs`
+- **Programs:** `bitmagnet-dht-crawler-app`
+- **Ways around it:** none known
+- **Now:** L1, L5. CI checks theorems about the translated crate, for every history of calls and any number of requests. They rest on Charon and Aeneas, which nothing proves.
+- **Specification:** `bitmagnet-proofs/MemoryBudget/Spec.lean`
+- **Evidence:** `proof bitmagnet_memory_budget.*`
+- **Proven:** Whatever calls come after each other, none panics or overflows, and each gets an answer that the specification allows (`proof bitmagnet_memory_budget.every_history`); The books say what all parts have together, and that is never more than the budget (`proof bitmagnet_memory_budget.the_budget_holds`); A part says what it has, and that is never more than one part may have (`proof bitmagnet_memory_budget.a_part_has_its_limit`); A part gets what it asks for if and only if there is room (`proof bitmagnet_memory_budget.a_part_gets_it_if_there_is_room`); After a large part has grown, all have no more than the large ones may have (`proof bitmagnet_memory_budget.a_large_part_leaves_room`); If every part that has something waits, there is room for each of them (`proof bitmagnet_memory_budget.never_do_all_wait`)
+- **Refused:** 15 bugs planted in the code by [`planted/memory-budget.toml`](spec/planted/memory-budget.toml), when somebody starts them
+- **About the controls:** CI plants 15 bugs in the crate, translates it again, and Lean refuses the proofs about each. A test has to notice each of them too, and that run is started by hand.
+- **Bounds:** The limits have to leave room for a small part beside any other one. `budget.rs` doesn't compile with others. The test compares 400 generated histories with a list of all parts.
+- **Missing:** Outside of the proof: the lock, the time limits and the waking up of those who wait, and whether what is asked for is what is really held. See `peer-memory`.
+- **Architecture:** Done: the decision is a crate of its own without dependencies.
+- **Way to L5:** Aeneas on that crate.
+- **Done when:** Official Lean accepts the proofs in CI, the translation is made again and compared there, and planted bugs in the crate each break a proof.
+- **Depends on:** [#38](https://github.com/dashed/bitmagnet/issues/38)
+
 ### peer-memory
 
 What all peers together have sent stays within one limit of memory until it is saved, and the requests never all wait for each other.
@@ -498,11 +519,11 @@ What all peers together have sent stays within one limit of memory until it is s
 - **Evidence:** `model dht_memory_budget::*`
 - **Refused:** L2: 15 in the same campaigns
 - **Bounds:** 4 requests and 5 units of memory in the model, and 1,400 random histories of the budget. The estimate is only measured for the infos of the test, which have 0.5 to 4 MB, and it may be 256 KiB too low there. Counted is what a request holds, and not the one message that it reads at the moment, of up to 64 KiB. **Not counted either is what the writer copies:** a statement has up to 100 torrents, and the driver of the database copies its values twice.
-- **Missing:** For level 3, only a check that looks at each driver by itself. For level 5, a proof about the arithmetic of the budget, and one that the estimate is never too low.
-- **Architecture:** The decision, `State::take`, and the estimate move into a crate that the proofs can read.
-- **Way to L5:** Aeneas or Kani for the budget. For the estimate, a proof by the shape of the info.
-- **Done when:** No two requests get the same room, for every sequence of calls and every limit, and an info whose estimate is too low is refused by the proof.
-- **Depends on:** crawler-metadata, [#38](https://github.com/dashed/bitmagnet/issues/38)
+- **Missing:** For level 3, only a check that looks at each driver by itself. For level 5, a proof that the estimate is never too low. Who gets how much is proven, see `memory-books`.
+- **Architecture:** The estimate moves into a crate that the proofs can read.
+- **Way to L5:** For the estimate, a proof by the shape of the info.
+- **Done when:** An info whose estimate is too low is refused by the proof.
+- **Depends on:** memory-books, crawler-metadata, [#38](https://github.com/dashed/bitmagnet/issues/38)
 
 ### identities
 

@@ -1,0 +1,204 @@
+# How the memory for what peers send is shared out. The proofs in bitmagnet-proofs/MemoryBudget have to stop at each of
+# these bugs, and so does the test with generated histories. What uses the crate is in peer-memory.toml.
+
+[programs.books]
+cargo = "-p bitmagnet-memory-budget --test specification"
+
+[[bugs]]
+name = "a large part may have what is kept for small ones"
+file = "crates/bitmagnet-memory-budget/src/lib.rs"
+edits = [
+  { old = "            self.limits.growing\n", new = "            self.limits.all\n" },
+]
+caught_by = [
+  { proof = "take_spec", loses = ["every_history", "a_part_gets_it_if_there_is_room", "a_large_part_leaves_room"] },
+  { program = "books", test = "each_answer_is_that_of_the_specification", message = "left: Taken right:" },
+]
+
+[[bugs]]
+name = "one part may have all"
+file = "crates/bitmagnet-memory-budget/src/lib.rs"
+edits = [
+  { old = "if size > self.limits.part {", new = "if size > self.limits.all {" },
+]
+caught_by = [
+  { proof = "take_spec", loses = ["every_history", "a_part_gets_it_if_there_is_room", "a_large_part_leaves_room"] },
+  { program = "books", test = "each_answer_is_that_of_the_specification", message = "right: NeverFits" },
+]
+
+[[bugs]]
+name = "what a part has already counts twice"
+file = "crates/bitmagnet-memory-budget/src/lib.rs"
+edits = [
+  { old = "let others = self.has - part.has;", new = "let others = self.has;" },
+]
+caught_by = [
+  { proof = "take_spec", loses = ["every_history", "a_part_gets_it_if_there_is_room", "a_large_part_leaves_room"] },
+  { program = "books", test = "each_answer_is_that_of_the_specification", message = "right: Taken" },
+]
+
+[[bugs]]
+name = "nobody gets the last of it"
+file = "crates/bitmagnet-memory-budget/src/lib.rs"
+edits = [
+  { old = "size <= limit - others", new = "size < limit - others" },
+]
+caught_by = [
+  { proof = "take_spec", loses = ["every_history", "a_part_gets_it_if_there_is_room", "a_large_part_leaves_room"] },
+  { program = "books", test = "each_answer_is_that_of_the_specification", message = "right: Taken" },
+]
+
+[[bugs]]
+name = "a part that stays as it is needs room"
+file = "crates/bitmagnet-memory-budget/src/lib.rs"
+edits = [
+  { old = "if size <= part.has {", new = "if size < part.has {" },
+]
+caught_by = [
+  { proof = "take_spec", loses = ["every_history", "a_part_gets_it_if_there_is_room", "a_large_part_leaves_room"] },
+  { program = "books", test = "each_answer_is_that_of_the_specification", message = "right: Taken" },
+]
+
+[[bugs]]
+name = "everybody waits with what they have"
+file = "crates/bitmagnet-memory-budget/src/lib.rs"
+edits = [
+  { old = "if waits != 0 && waits != part.number {", new = "if false && waits != part.number {" },
+]
+caught_by = [
+  { proof = "take_spec", loses = ["every_history", "a_part_gets_it_if_there_is_room", "a_large_part_leaves_room"] },
+  { program = "books", test = "each_answer_is_that_of_the_specification", message = "left: Waits right: NoRoom" },
+]
+
+[[bugs]]
+name = "whoever waits may not ask again"
+file = "crates/bitmagnet-memory-budget/src/lib.rs"
+edits = [
+  { old = "if waits != 0 && waits != part.number {", new = "if waits != 0 {" },
+]
+caught_by = [
+  { proof = "take_spec", loses = ["every_history", "a_part_gets_it_if_there_is_room", "a_large_part_leaves_room"] },
+  { program = "books", test = "each_answer_is_that_of_the_specification", message = "left: NoRoom right: Waits" },
+]
+
+[[bugs]]
+name = "a part with nothing counts as the one that waits"
+file = "crates/bitmagnet-memory-budget/src/lib.rs"
+edits = [
+  { old = '''
+        if part.has == 0 {
+            return Answer::Waits;
+        }
+''', new = "" },
+]
+caught_by = [
+  { proof = "take_spec", loses = ["every_history", "a_part_gets_it_if_there_is_room", "a_large_part_leaves_room"] },
+  { program = "books", test = "each_answer_is_that_of_the_specification", message = "left: NoRoom right: Waits" },
+]
+
+[[bugs]]
+name = "one part waits in both places"
+file = "crates/bitmagnet-memory-budget/src/lib.rs"
+edits = [
+  { old = '''
+        // It may have waited for the other kind of size until now.
+        self.stops_waiting(part);
+''', new = "" },
+]
+caught_by = [
+  { proof = "take_spec", loses = ["every_history", "a_part_gets_it_if_there_is_room", "a_large_part_leaves_room"] },
+  { program = "books", test = "each_answer_is_that_of_the_specification", message = "left: NoRoom right: Waits" },
+]
+
+[[bugs]]
+name = "whoever got room still waits"
+file = "crates/bitmagnet-memory-budget/src/lib.rs"
+edits = [
+  { old = '''
+        part.has = size;
+        self.stops_waiting(part);
+''', new = "        part.has = size;\n" },
+]
+caught_by = [
+  { proof = "now_has_spec", loses = ["every_history", "a_part_gets_it_if_there_is_room", "a_large_part_leaves_room"] },
+  { program = "books", test = "each_answer_is_that_of_the_specification", message = "left: NoRoom right: Waits" },
+]
+
+[[bugs]]
+name = "what a part had stays in the sum"
+file = "crates/bitmagnet-memory-budget/src/lib.rs"
+edits = [
+  { old = "self.has = self.has - part.has + size;", new = "self.has += size;" },
+]
+caught_by = [
+  { proof = "now_has_spec", loses = ["every_history", "a_part_gets_it_if_there_is_room", "a_large_part_leaves_room"] },
+  { program = "books", test = "each_answer_is_that_of_the_specification", message = "what all have together" },
+]
+
+[[bugs]]
+name = "a large part that went away still waits"
+file = "crates/bitmagnet-memory-budget/src/lib.rs"
+edits = [
+  { old = '''
+        if self.large_waits == part.number {
+            self.large_waits = 0;
+        }
+''', new = "" },
+]
+caught_by = [
+  { proof = "stops_waiting_spec", loses = ["every_history", "a_part_gets_it_if_there_is_room", "a_large_part_leaves_room"] },
+  { program = "books", test = "each_answer_is_that_of_the_specification", message = "left: NoRoom right: Waits" },
+]
+
+[[bugs]]
+name = "no part has a number"
+file = "crates/bitmagnet-memory-budget/src/lib.rs"
+edits = [
+  { old = "        self.parts += 1;\n", new = "" },
+]
+caught_by = [
+  { proof = "part_spec", loses = ["every_history"] },
+  { program = "books", test = "each_answer_is_that_of_the_specification", message = "left: Waits right: NoRoom" },
+]
+
+[[bugs]]
+name = "the books say less than all have"
+file = "crates/bitmagnet-memory-budget/src/lib.rs"
+edits = [
+  { old = '''
+    /// How much all parts have together.
+    #[must_use]
+    pub fn has(&self) -> u64 {
+        self.has
+''', new = '''
+    /// How much all parts have together.
+    #[must_use]
+    pub fn has(&self) -> u64 {
+        self.has / 2
+''' },
+]
+caught_by = [
+  { proof = "the_budget_holds", loses = ["the_budget_holds"] },
+  { program = "books", test = "each_answer_is_that_of_the_specification", message = "what all have together" },
+]
+
+[[bugs]]
+name = "a part says less than it has"
+file = "crates/bitmagnet-memory-budget/src/lib.rs"
+edits = [
+  { old = '''
+impl Part {
+    #[must_use]
+    pub fn has(&self) -> u64 {
+        self.has
+''', new = '''
+impl Part {
+    #[must_use]
+    pub fn has(&self) -> u64 {
+        self.has / 2
+''' },
+]
+caught_by = [
+  { proof = "a_part_has_its_limit", loses = ["a_part_has_its_limit"] },
+  { program = "books", test = "each_answer_is_that_of_the_specification", message = "what a part has" },
+]
