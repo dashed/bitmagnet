@@ -25,7 +25,7 @@ var updateDHTCrawlerIgnoreHashesParity = flag.Bool(
 	"rewrite the Rust DHT crawler ignore-hashes parity fixture",
 )
 
-const crawlerIgnoreHashesFixtureSHA256 = "04611d86655bc844bd41fb9fb9ff4e514008af06416a5cf0cb598b68a5ce7ed7"
+const crawlerIgnoreHashesFixtureSHA256 = "13f5eec7e3749d79732f8d2181d65b36ec3b8ebff486240e3aca8e84ad8610b7"
 
 const (
 	crawlerIgnoreHashesCells             = uint(10_000_000)

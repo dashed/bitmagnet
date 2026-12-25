@@ -31,7 +31,7 @@ const FIXTURE_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../testdata/parity/dht/metainfo_requester.jsonl"
 ));
-const FIXTURE_SHA256: &str = "6c517c2d64b4b91849a94b68f4643df458865179312d57bf1b82fd7492f54bd2";
+const FIXTURE_SHA256: &str = "266239c65cb9b3c0920ce7922dda82dfb612fb35ad89d578f3af9a300d5a0c8c";
 const FIXTURE_BYTE_LENGTH: usize = 35_519;
 
 const IDS: [&str; 7] = [
@@ -851,7 +851,7 @@ fn fixture_envelope_source_and_execution_partition_are_exact() {
     for (key, digest) in [
         (
             "metainfo.ParseMetaInfoBytes",
-            "e424ae2db7c96a222833c34a02cd79bfa4824f465ccd50d0671949b2f1039fca",
+            "b741ed6a44a2205ff87fab600006f8657de5271942ad9380cb1af5069b52ad72",
         ),
         (
             "requester.NewPeerExtensionBits",
@@ -871,15 +871,15 @@ fn fixture_envelope_source_and_execution_partition_are_exact() {
         ),
         (
             "requester.exHandshake",
-            "047297379ba59ed1193d4962df84bef07ba5e7330af816ac4da4e744b1ff1626",
+            "b9ce259f90cf12486d6247200357e07acd01a4bde9fdb3b3a0bc44c3e4ab2e42",
         ),
         (
             "requester.readAllPieces",
-            "c820397c223a620360071ed0c730ac703aa78020b6a2421cc34a376db0eabd9a",
+            "46e37109c6ad7d086c4a8247286a1c6e85b3dbed4ebe3279ca0028d7d2827451",
         ),
         (
             "requester.readExMessage",
-            "88bede931c9c6d1d6799dfc405aae4367be571b26bbbf77a517fc1517131c190",
+            "b8cf1d04e06bc9a74946c9930ef3ad542b306b9849c2d45e4bc874ad02a713e2",
         ),
         (
             "requester.readUmMessage",

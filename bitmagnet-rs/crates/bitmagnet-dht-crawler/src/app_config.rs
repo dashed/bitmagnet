@@ -934,7 +934,7 @@ mod tests {
             "--dht-crawler-bootstrap-nodes",
             "router.utorrent.com:6881,router.bittorrent.com:6881,dht.transmissionbt.com:6881,dht.aelitis.com:6881,router.silotis.us:6881,dht.libtorrent.org:25401",
             "--dht-crawler-reseed-bootstrap-nodes-interval",
-            "1m",
+            "10m",
             "--dht-crawler-save-files-threshold",
             "100",
             "--dht-crawler-save-pieces",
