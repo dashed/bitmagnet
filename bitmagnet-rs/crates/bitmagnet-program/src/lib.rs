@@ -66,7 +66,7 @@ pub enum StopLimit {
 }
 
 impl StopLimit {
-    /// For [`Work::http_only`], if a request has its answer within `limit`.
+    /// For [`Work::http_only`], if a request has its answer within `limit`, which is less than a day.
     #[must_use]
     pub fn for_requests_within(limit: Duration) -> Self {
         Self::OfTheWork(limit.saturating_add(TO_SEND_AN_ANSWER))
@@ -114,7 +114,8 @@ impl Work {
     /// panics costs only its own connection.
     ///
     /// `limit` is the longest time that the router takes for any request. If a stop leaves less, the
-    /// program doesn't start. [`StopLimit::for_requests_within`] gives one that fits.
+    /// program doesn't start. [`StopLimit::for_requests_within`] gives one that fits, for a limit of
+    /// less than a day.
     pub fn http_only(router: Router, limit: Duration) -> Self {
         let waits = |stop: Stop| async move { stop.asked().await };
         Self {

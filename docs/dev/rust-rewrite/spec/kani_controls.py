@@ -33,6 +33,8 @@ ENDS = "bitmagnet-dht", "src/dht_crawler_maintenance_supervisor/ends.rs", "dht_c
 WAIT = "bitmagnet-common", "src/backoff.rs", "backoff::proofs"
 VERIFIED = "bitmagnet-metainfo", "src/verified.rs", "verified::proofs"
 BACKOFF = "bitmagnet-queue", "src/backoff.rs", "backoff::proofs"
+TIMES = "bitmagnet-program", "src/stop.rs", "stop::proofs"
+REQUESTS = "bitmagnet-program", "src/lib.rs", "stop::proofs"
 
 # The bug, the harness that refuses it, what the failed check says, and the edits that plant it.
 CONTROLS = {
@@ -402,6 +404,44 @@ CONTROLS = {
         ("the first failure keeps a long interval",
          "a_loop_always_pauses_and_after_a_failure_at_most_five_minutes", "wait <= 300",
          ("if failures == 0 {", "if failures <= 1 {")),
+    ],
+    TIMES: [
+        ("a short stop has no time for the work", "a_stop_takes_its_whole_limit_and_the_work_has_the_greater_part",
+         "the work has three quarters", ("(stop / 4).min(RESERVE)", "(stop / 4).max(RESERVE)")),
+        ("a short stop leaves too little for its end",
+         "a_stop_takes_its_whole_limit_and_the_work_has_the_greater_part", "and no more",
+         ("(stop / 4).min(RESERVE)", "(stop / 5).min(RESERVE)")),
+        ("a stop can take longer than a day", "a_stop_takes_its_whole_limit_and_the_work_has_the_greater_part",
+         "the parts add up to the limit", ("let stop = stop.min(DAY);", "")),
+        ("a nanosecond is lost", "a_stop_takes_its_whole_limit_and_the_work_has_the_greater_part",
+         "the parts add up to the limit", ("let last = reserve - count;", "let last = count;")),
+        ("the work's own time has no limit", "the_work_can_have_a_time_of_its_own", "the work has its time",
+         ("(finish.min(DAY), RESERVE)", "(finish, RESERVE)")),
+        ("the end is taken from the work's own time", "the_work_can_have_a_time_of_its_own", "the work has its time",
+         ("(finish.min(DAY), RESERVE)", "(finish.min(DAY).saturating_sub(RESERVE), RESERVE)")),
+        ("the start has no limit", "each_part_of_the_end_has_its_share", "the start has its limit",
+         ("start: start_within.min(DAY)", "start: start_within")),
+        ("a client can take the whole last share", "each_part_of_the_end_has_its_share",
+         "a client has half of the last share", ("http: last / 2", "http: last")),
+        ("the grace period is rounded down", "the_grace_period_is_the_shortest_that_is_enough", "it is enough",
+         ("needed.as_secs() + u64::from(needed.subsec_nanos() > 0)", "needed.as_secs()")),
+        ("the grace period is rounded up when it is whole", "the_grace_period_is_the_shortest_that_is_enough",
+         "and no longer than it has to be", ("u64::from(needed.subsec_nanos() > 0)", "1")),
+        ("a pod is told what it has anyway", "the_grace_period_is_the_shortest_that_is_enough",
+         "30 seconds are there anyway", ("(seconds > 30)", "(seconds >= 30)")),
+        ("the second signal is not heard", "a_second_signal_can_only_shorten_the_time_to_finish", "at the signal",
+         ("|hurried| hurried.min(self.finish)", "|_| self.finish")),
+        ("a late second signal makes the stop longer", "a_second_signal_can_only_shorten_the_time_to_finish",
+         "when its limit is over", ("|hurried| hurried.min(self.finish)", "|hurried| hurried")),
+    ],
+    REQUESTS: [
+        ("no time is left to send the answer", "a_stop_leaves_a_request_its_time_if_that_is_less_than_a_day",
+         "with a second for the answer",
+         ("Self::OfTheWork(limit.saturating_add(TO_SEND_AN_ANSWER))", "Self::OfTheWork(limit)")),
+        ("the end is taken from the requests", "a_stop_leaves_a_request_its_time_if_that_is_less_than_a_day",
+         "with a second for the answer",
+         ("Self::OfTheWork(limit.saturating_add(TO_SEND_AN_ANSWER))",
+          "Self::Whole(limit.saturating_add(TO_SEND_AN_ANSWER))")),
     ],
     BACKOFF: [
         ("the wait has no limit, as it was", "the_wait_is_the_formula_up_to_the_longest_wait",
