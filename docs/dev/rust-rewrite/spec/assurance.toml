@@ -260,7 +260,7 @@ priority = "P0"
 target = 5
 needs = ["stage-books", "[#38](https://github.com/dashed/bitmagnet/issues/38)"]
 [guarantee.only_in]
-'\bOption<Entry>' = ["bitmagnet-dht-crawler/src/stage.rs", "bitmagnet-stage-ledger/src/lib.rs"]
+'\bOption<Entry>' = ["bitmagnet-dht-crawler/src/stage/books.rs", "bitmagnet-stage-ledger/src/lib.rs"]
 # No stage has tasks of its own. These are the module, what runs whole programs, and the DHT's own workers.
 'JoinSet::new\(' = ["bitmagnet-dht-crawler/src/stage.rs", "bitmagnet-dht-crawler/src/pipeline_supervisor.rs", "bitmagnet-dht-crawler/src/observe_only_supervisor.rs", "bitmagnet-program/src/http.rs", "bitmagnet-dht/src/dht_concurrent_supervisor.rs", "bitmagnet-dht/src/dht_crawler_maintenance_supervisor.rs", "bitmagnet-dht/src/dht_discovered_node_find_worker.rs", "bitmagnet-dht/src/dht_discovered_node_ping_worker.rs", "bitmagnet-dht/src/dht_sample_infohashes_worker.rs"]
 
@@ -271,13 +271,13 @@ promise = "The books of a stage count each hash and each result once, and let no
 owner = ["bitmagnet-rs/crates/bitmagnet-stage-ledger/src/lib.rs"]
 spec = ["docs/dev/rust-rewrite/spec/stage_ledger.spock", "bitmagnet-proofs/StageLedger/Spec.lean"]
 programs = ["bitmagnet-dht-crawler-app"]
-levels = [1, 2, 3, 5]
+levels = [1, 2, 3, 4, 5]
 state = "For every limit and every history of calls: no call panics or overflows, each answers like the specification, and each number is how many hashes or results have that fate."
 evidence = ["model stage_ledger::*", "inductive stage_ledger::*", "driver stage_ledger::*", "proof bitmagnet_stage_ledger.*"]
 controls = "Planted bugs in the Rust code, each translated and refused by a proof, see the pull request."
-bypasses = "A batch could go back to the books of another stage. `Held` in `stage.rs` is the only one that has both."
+by_construction = "Only the ledger makes an `Entry`, and its end uses it up. In the crawler, `Held` gets an entry together with the books that it is from, and both are private to `stage/books.rs`. Books that have begun keep their ledger."
 bounds = "Fewer than 2^64 calls. `Ledger::new` is not translated: it is one line that gives its `NonZeroU64` to `with_limit`. The translation by Charon and Aeneas is trusted."
-missing = "For level 4, a type that ties a batch to its books."
+missing = "Nothing for this level. Inside `stage/books.rs`, whoever changes it has to keep the two together."
 change = "None."
 technique = "Aeneas translates the real code into Lean. The specification has each hash by itself, and the theorems say that the numbers of the code are the counts."
 accept = "Official Lean accepts the proofs in CI, the translation is made again and compared there, and each planted bug in the Rust code breaks a proof."
@@ -285,7 +285,7 @@ priority = "P0"
 target = 5
 needs = ["[#38](https://github.com/dashed/bitmagnet/issues/38)"]
 [guarantee.only_in]
-'\bLedger::new\(' = ["bitmagnet-dht-crawler/src/stage.rs"]
+'\bLedger::new\(' = ["bitmagnet-dht-crawler/src/stage/books.rs"]
 '\bEntry \{' = ["bitmagnet-stage-ledger/src/lib.rs"]
 
 [[guarantee]]
