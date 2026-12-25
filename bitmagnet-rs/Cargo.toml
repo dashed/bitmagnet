@@ -192,7 +192,9 @@ unreachable_pub = "warn"
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 
 [workspace.lints.clippy]
-all = "warn"
+all = { level = "warn", priority = -1 }
+# For tests. CI denies it for libraries and programs, see clippy.toml.
+disallowed_methods = "allow"
 
 # What the proofs use of `cargo kani` beyond its stable part. It reads this from the folder that it is
 # started in, so start it here.

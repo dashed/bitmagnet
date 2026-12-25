@@ -616,6 +616,10 @@ async fn read_deleted_for_window(
 /// Keep this select local: the shared signal helper owns OS signal detection,
 /// while this loop must finish an in-flight delta tick and only consume the
 /// completed signal at its between-tick sleep boundary.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the interval, or the shared wait after a failure"
+)]
 async fn wait_for_follow_sleep(
     duration: Duration,
     shutdown_task: &mut tokio::task::JoinHandle<()>,

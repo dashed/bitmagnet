@@ -683,9 +683,11 @@ async fn finish_sample_work<T, Q, QF, E, D, N, FD, BT, BR>(
             before_recursive_reserve(index, &node);
             discovery.reserve().await
         };
+        #[expect(clippy::disallowed_methods, reason = "a time limit")]
+        let time_is_up = tokio::time::sleep_until(deadline);
         let permit = tokio::select! {
             biased;
-            () = tokio::time::sleep_until(deadline) => {
+            () = time_is_up => {
                 fanout.timed_out();
                 break;
             }
