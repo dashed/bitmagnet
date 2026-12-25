@@ -3,12 +3,17 @@
 
   changed.py images NAME...    of these images, a JSON list of the ones to build
   changed.py jobs WORKFLOW     the same for the jobs of checks.yml, or the languages of codeql.yml
+  changed.py proofs            for proofs.yml: which of its proofs have nothing new to say
   changed.py controls          whether this script itself gives the right answers
 
 A pull request is checked out as a merge, so its changes are those against the merge's first
 parent. Everywhere else, and whenever something is unclear, everything runs.
 
 JOBS has the paths that a job does not read. Any other path makes it run, a new one too.
+
+The proofs are about a few files, so there it is the other way round: they run if one of these has
+changed. That also holds on the main line, where a push is compared with what was there before it.
+The answer only takes runs away. Without an answer, proofs.yml runs all of them.
 
 What an image is made of stands in its Dockerfile: the packages behind `cargo build -p`, and what
 `COPY` takes from outside of `bitmagnet-rs`. Of the files that all images share, only the part
@@ -212,6 +217,107 @@ def jobs_to_run(workflow):
     return to_run(workflow, changed[1])
 
 
+SPEC = "docs/dev/rust-rewrite/spec"
+PROOFS = ".github/workflows/proofs.yml"
+# This script is not one of these: its controls say whether it decides well, and no proof does.
+ABOUT_LEAN = ["bitmagnet-proofs/*", "bitmagnet-lean/Theorems.lean", "bitmagnet-lean/Bitmagnet/*",
+              "bitmagnet-lean/lakefile.toml", MANIFEST, f"{SPEC}/campaigns.py", PROOFS]
+ABOUT_KANI = [f"{SPEC}/campaigns.py", PROOFS]
+ABOUT_HARNESSES = [MANIFEST]
+ABOUT_PLANTED_BUGS = [f"{SPEC}/kani_controls.py", f"{SPEC}/controls.py"]
+
+
+def lean_has_to_run(files, sections):
+    """`files` have changed, and so have these `sections` of campaigns.txt."""
+    translated = [f"bitmagnet-rs/crates/{line.split()[0]}/*"
+                  for line in (ROOT / "bitmagnet-proofs/crates.txt").read_text().splitlines()
+                  if line.strip() and not line.startswith("#")]
+    return "proofs" in sections or any(
+        fnmatchcase(file, pattern) for file in files for pattern in ABOUT_LEAN + translated)
+
+
+def kani_runs():
+    """The runs that proofs.yml has, one for each machine."""
+    return re.findall(r"(?m)^ +- ((?:campaigns|kani_controls)\.py .+)$", (ROOT / PROOFS).read_text())
+
+
+def built_from(names, workspace):
+    """The directories of these crates, and of all in the workspace that they need."""
+    todo, found = list(names), {}
+    while todo:
+        name = todo.pop()
+        if name in workspace and name not in found:
+            found[name], needs = workspace[name]
+            todo += needs
+    return set(found.values())
+
+
+def kani_has_to_run(run, files, sections, proven, workspace):
+    """`proven` are the files with a harness, now or before: one that is gone has to be missed.
+
+    The harnesses of a crate run if anything in it has changed, or in a crate with harnesses that it
+    is built from. The planted bugs say something about the proofs, so there only files with a
+    harness count."""
+    script, *words = run.split()
+    crates = {word.partition("::")[0] for word in words if word.startswith("bitmagnet-")}
+    if "kani" in sections or not crates or not crates <= workspace.keys():
+        return True
+    inside = tuple(f"bitmagnet-rs/crates/{name}/" for name in built_from(crates, workspace))
+    if script == "campaigns.py":
+        others = ABOUT_KANI + ABOUT_HARNESSES
+        of_crates = tuple({"/".join(file.split("/")[:3]) + "/" for file in proven if file.startswith(inside)})
+        return any(file in others or file.startswith(of_crates) for file in files)
+    others = ABOUT_KANI + ABOUT_PLANTED_BUGS
+    return any(file in others or file in proven and file.startswith(inside) for file in files)
+
+
+def before_this():
+    """The commit to compare with for the proofs, also on the main line. None if it isn't here.
+
+    proofs.yml fetches it. This doesn't, as that would cut off the history of a whole clone."""
+    if os.environ.get("GITHUB_EVENT_NAME") != "push":
+        return (changes() or [None])[0]
+    try:
+        return git("rev-parse", "--verify", f"{os.environ.get('BEFORE', '')}^{{commit}}").strip()
+    except subprocess.CalledProcessError:
+        return None
+
+
+def section(text, name):
+    """The lines of campaigns.txt for one job."""
+    return [line for part in re.split(r"(?m)^(?=\[)", text) if part.startswith(f"[{name}]\n")
+            for line in part.splitlines()]
+
+
+def with_harness(commit):
+    found = subprocess.run(["git", "-C", str(ROOT), "grep", "-lE", r"(kani::proof|cfg\(kani\))", commit,
+                            "--", "bitmagnet-rs/crates/*.rs"], capture_output=True, text=True, check=False)
+    if found.returncode > 1:
+        raise SystemExit(found.stderr)
+    return {line.partition(":")[2] for line in found.stdout.splitlines()}
+
+
+def proofs_to_run():
+    """What proofs.yml asks for. A line that is missing there means that it all runs."""
+    if not (base := before_this()):
+        print("nothing to compare with, so all of it runs", file=sys.stderr)
+        return
+    files = git("diff", "--name-only", "--no-renames", "-z", base, "HEAD").split("\0")[:-1]
+    campaigns = [git("show", f"{commit}:{SPEC}/campaigns.txt") for commit in (base, "HEAD")]
+    sections = {name for name in ("proofs", "kani")
+                if section(campaigns[0], name) != section(campaigns[1], name)}
+    proven, workspace = with_harness(base) | with_harness("HEAD"), crates()
+    runs = kani_runs()
+    without = [run for run in runs if not kani_has_to_run(run, files, sections, proven, workspace)]
+    print(f"{len(files)} files have changed, and {len(without)} of {len(runs)} runs of Kani are left out",
+          file=sys.stderr)
+    if not lean_has_to_run(files, sections):
+        yield "lean=unchanged"
+    if runs and without == runs:
+        yield "kani=unchanged"
+    yield "without=" + json.dumps([{"run": run} for run in without])
+
+
 ALL = ["search", "filesearch", "graphql", "process-torrent-batch", "process-torrent-worker",
        "dht-observe"]
 WORKERS = ["process-torrent-batch", "process-torrent-worker"]
@@ -277,6 +383,32 @@ PATHS = [
     ([".github/changed.py"], GO_JOBS, ["go", *SCRIPTS]),
     ([], [], []),
 ]
+CRATES = "bitmagnet-rs/crates"
+# Changed files, changed sections of campaigns.txt, whether the proofs of Lean run then, and which
+# runs of Kani do: all, or those that have one of these words.
+PROOF_PATHS = [
+    (["README.md", f"{CRATES}/bitmagnet-graphql/src/lib.rs", "docs/dev/rust-rewrite/spec/README.md"],
+     [], False, []),
+    ([".github/workflows/rust.yml", ".github/changed.py", LOCK, f"{SPEC}/batch_queue.spock"], [], False, []),
+    ([], ["drive-pg"], False, []),
+    ([], ["proofs"], True, []),
+    ([], ["kani"], False, ["bitmagnet"]),
+    ([PROOFS], [], True, ["bitmagnet"]),
+    ([f"{SPEC}/campaigns.py"], [], True, ["bitmagnet"]),
+    ([MANIFEST], [], True, ["harnesses"]),
+    ([f"{SPEC}/kani_controls.py"], [], False, ["kani_controls.py"]),
+    ([f"{SPEC}/controls.py"], [], False, ["kani_controls.py"]),
+    # A file without a harness, and one with.
+    ([f"{CRATES}/bitmagnet-dht/src/receive.rs"], [], False, ["harnesses bitmagnet-dht"]),
+    ([f"{CRATES}/bitmagnet-dht/src/inbound.rs"], [], False, ["bitmagnet-dht"]),
+    # The DHT is built from this one, and not from the next.
+    ([f"{CRATES}/bitmagnet-common/src/backoff.rs"], [], False, ["bitmagnet"]),
+    ([f"{CRATES}/bitmagnet-queue/src/backoff.rs"], [], False, ["bitmagnet-queue"]),
+    ([f"{CRATES}/bitmagnet-queue/src/worker.rs"], [], False, ["harnesses bitmagnet-bloom"]),
+    ([f"{CRATES}/bitmagnet-routing-tree/src/lib.rs"], [], True, []),
+    (["bitmagnet-proofs/Theorems.lean"], [], True, []),
+    (["bitmagnet-lean/README.md"], [], False, []),
+]
 # What each language of CodeQL is written in, and every such file has to make it run.
 WRITTEN_IN = {
     "go": ("*.go",),
@@ -320,9 +452,73 @@ def control_paths():
                 yield f"{workflow} does not ask whether {job} has to run"
 
 
+def control_proofs():
+    """What is wrong with the choice of the proofs, or with how proofs.yml takes it."""
+    runs, workspace, proven = kani_runs(), crates(), with_harness("HEAD")
+    for files, sections, lean, words in PROOF_PATHS:
+        if lean_has_to_run(files, sections) != lean:
+            yield f"{files} {sections}: the proofs of Lean " + ("do not run" if lean else "run")
+        expected = [run for run in runs if any(word in run for word in words)]
+        found = [run for run in runs if kani_has_to_run(run, files, sections, proven, workspace)]
+        if found != expected or words and not found:
+            yield f"{files} {sections}: expected {expected}, found {found}"
+    # A harness that is gone, and a crate that is.
+    gone = f"{CRATES}/bitmagnet-bloom/src/old.rs"
+    if not kani_has_to_run("campaigns.py harnesses bitmagnet-dht", [gone], [], {gone}, workspace):
+        yield "a harness that is gone starts nothing"
+    if not kani_has_to_run("campaigns.py harnesses bitmagnet-gone", [], [], set(), workspace):
+        yield "a crate that is gone starts nothing"
+
+    text = (ROOT / PROOFS).read_text()
+    # An output is empty if the first job has failed, and a job that needs that one then only runs with
+    # `!cancelled()`.
+    for asks in ("if: ${{ !cancelled() && needs.changes.outputs.lean != 'unchanged' }}\n",
+                 "if: ${{ !cancelled() && needs.changes.outputs.kani != 'unchanged' }}\n",
+                 "exclude: ${{ fromJSON(needs.changes.outputs.without || '[]') }}\n"):
+        if text.count(asks) != 1:
+            yield f"proofs.yml has no line {asks!r}"
+
+
+# Changed files, and whether rust.yml starts for them. Semguard has a workflow of its own.
+STARTS_RUST = [
+    (["bitmagnet-rs/semguard.toml", "bitmagnet-rs/.semguard/check.py",
+      "bitmagnet-rs/.semguard/rules/dht-loop.dl", ".github/workflows/semguard.yml"], False),
+    (["bitmagnet-rs/.semguard/rules/dht-loop.dl", f"{CRATES}/bitmagnet-dht/src/lib.rs"], True),
+    (["bitmagnet-rs/Cargo.lock"], True),
+    (["bitmagnet-rs/README.md"], True),
+    ([f"{SPEC}/assurance.toml"], True),
+    (["internal/importer/importer.go"], True),
+    (["webui/src/app/app.component.ts"], False),
+]
+
+
+def starts(paths, files):
+    """Whether GitHub starts a workflow with these `paths`: the last one that fits a file decides."""
+    def fits(file):
+        last = False
+        for path in paths:
+            pattern = re.escape(path.removeprefix("!")).replace(r"\*\*/", "(?:.*/)?").replace(r"\*\*", ".*")
+            if re.fullmatch(pattern.replace(r"\*", "[^/]*"), file):
+                last = not path.startswith("!")
+        return last
+
+    return any(fits(file) for file in files)
+
+
+def control_starts():
+    """What is wrong with the `paths` of rust.yml."""
+    lists = [re.findall(r'- "(.+)"\n', part) for part in re.findall(
+        r'(?m)^    paths:\n((?:      - ".+"\n)+)', (ROOT / WORKFLOW).read_text())]
+    if len(lists) != 2 or lists[0] != lists[1]:
+        yield "rust.yml has not the same paths for a push and for a pull request"
+    for files, expected in STARTS_RUST:
+        if any(starts(paths, files) != expected for paths in lists):
+            yield f"{files}: rust.yml " + ("does not start" if expected else "starts")
+
+
 def controls():
     wrong = 0
-    for why in control_paths():
+    for why in (*control_paths(), *control_proofs(), *control_starts()):
         wrong += 1
         print(why)
     for file, change, expected in CONTROLS:
@@ -339,7 +535,7 @@ def controls():
         if found != expected:
             wrong += 1
             print(f"{file} {change or ''}: expected {expected}, found {found}")
-    print(f"{len(CONTROLS) + len(PATHS)} controls, {wrong} wrong")
+    print(f"{len(CONTROLS) + len(PATHS) + len(PROOF_PATHS) + len(STARTS_RUST)} controls, {wrong} wrong")
     return wrong
 
 
@@ -349,6 +545,8 @@ if __name__ == "__main__":
             sys.exit(1 if controls() else 0)
         case ["images", *images] if images:
             print(json.dumps(images_to_build(images)))
+        case ["proofs"]:
+            print("\n".join(proofs_to_run()))
         case ["jobs", workflow] if workflow in JOBS:
             print(json.dumps(jobs_to_run(workflow)))
         case _:
