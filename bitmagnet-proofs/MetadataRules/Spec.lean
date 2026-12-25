@@ -76,28 +76,56 @@ theorem some_metadata_is_saved (v1 v2 : Prop) (known : v1 ∨ v2) :
 
 /-! ## A whole lookup
 
-The peers of a hash are asked one after another, until one of them has the metadata. -/
+The peers of a hash get their turns one after another, until one of them has the metadata. -/
 
-/-- What a peer gives when it is asked. -/
+/-- What comes of the turn of a peer. -/
 inductive Gift where
   /-- Nothing that has the hash: it can't be reached, breaks off, or sends something else. -/
   | nothing
   /-- More than there was room for at that time. So nobody knows what it was. -/
   | tooMuch
+  /-- Too many others wait for its address, so it was not asked. -/
+  | busy
   /-- Bytes that have the hash, and that we can't read. -/
   | unreadable
   | metadata (m : Metadata)
 
 /-- It has the hash. Then every other peer has the same. -/
 def Gift.HasTheHash : Gift → Prop
-  | .nothing | .tooMuch => False
+  | .nothing | .tooMuch | .busy => False
   | .unreadable | .metadata _ => True
+
+def Gift.isBusy : Gift → Bool
+  | .busy => true
+  | _ => false
 
 /-- What becomes of the hash after this gift. -/
 def Gift.Ends : Gift → End → Prop
-  | .nothing, e | .tooMuch, e => e = .goesOn
+  | .nothing, e | .tooMuch, e | .busy, e => e = .goesOn
   | .unreadable, e => e = .rests
   | .metadata m, e => m.Ends e
+
+/-- What a peer gives in its turn, and what it would give in another one. -/
+structure Peer where
+  first : Gift
+  second : Gift
+
+structure Turn where
+  /-- The place of the peer among the others. -/
+  place : Nat
+  gift : Gift
+  /-- It had one before. -/
+  isSecond : Bool
+
+/-- All turns that these peers get as long as none of them has the metadata: each has one, in their order. Then those
+that were busy have another one, in the same order. -/
+def turns (peers : List Peer) : List Turn :=
+  peers.zipIdx.map (fun (peer, place) => ⟨place, peer.first, false⟩) ++
+    (peers.zipIdx.filter fun (peer, _) => peer.first.isBusy).map fun (peer, place) => ⟨place, peer.second, true⟩
+
+/-- With three peers, of which the first and the last are busy. -/
+example (a b c : Gift) : turns [⟨.busy, a⟩, ⟨.nothing, b⟩, ⟨.busy, c⟩] =
+    [⟨0, .busy, false⟩, ⟨1, .nothing, false⟩, ⟨2, .busy, false⟩, ⟨0, a, true⟩, ⟨2, c, true⟩] := rfl
 
 /-- How a lookup ends. -/
 inductive Close where
@@ -107,12 +135,20 @@ inductive Close where
   | nobody
   /-- No peer had it as far as we know, but we had no room for what one of them sent. -/
   | noRoom
+  /-- No peer had it as far as we know, but one was busy in both of its turns. There was room for all others. -/
+  | busy
 
-/-- The lookup with these peers has asked those at the places `asked`, one after another, and has ended like this. -/
-def Looks (peers : List Gift) (asked : List Nat) : Close → Prop
-  | .settled e => ∃ before gift after, peers = before ++ gift :: after ∧ (∀ g ∈ before, ¬ g.HasTheHash) ∧
-      gift.HasTheHash ∧ gift.Ends e ∧ asked = List.range (before.length + 1)
-  | .nobody => (∀ g ∈ peers, ¬ g.HasTheHash) ∧ .tooMuch ∉ peers ∧ asked = List.range peers.length
-  | .noRoom => (∀ g ∈ peers, ¬ g.HasTheHash) ∧ .tooMuch ∈ peers ∧ asked = List.range peers.length
+/-- A lookup for which these turns are left has taken the turns `had` and has ended like this. -/
+def Looks (turns had : List Turn) : Close → Prop
+  | .settled e => ∃ before turn after, turns = before ++ turn :: after ∧ (∀ t ∈ before, ¬ t.gift.HasTheHash) ∧
+      turn.gift.HasTheHash ∧ turn.gift.Ends e ∧ had = before ++ [turn]
+  | .nobody => (∀ t ∈ turns, ¬ t.gift.HasTheHash ∧ t.gift ≠ .tooMuch ∧ ¬ (t.isSecond ∧ t.gift = .busy)) ∧ had = turns
+  | .noRoom => (∀ t ∈ turns, ¬ t.gift.HasTheHash) ∧ (∃ t ∈ turns, t.gift = .tooMuch) ∧ had = turns
+  | .busy => (∀ t ∈ turns, ¬ t.gift.HasTheHash ∧ t.gift ≠ .tooMuch) ∧ (∃ t ∈ turns, t.isSecond ∧ t.gift = .busy) ∧
+      had = turns
+
+/-- The places of the peers that were really asked. -/
+def asked (had : List Turn) : List Nat :=
+  (had.filter fun t => !t.gift.isBusy).map Turn.place
 
 end MetadataRules
