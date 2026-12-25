@@ -987,6 +987,7 @@ model bug_ignores_the_limit {
 model bug_takes_when_closed {
     ..small;
     const FLAWS = {TakesWhenClosed};
+    invariants = [];
     expect = step_property(State::nothing_starts_once_closed);
 }
 
@@ -1043,6 +1044,7 @@ model bug_always_waits {
 model bug_always_waits_and_never_ends {
     ..obedient_loop;
     const FLAWS = {AlwaysWaits};
+    invariants = [];
     expect = property(State::it_ends);
 }
 
