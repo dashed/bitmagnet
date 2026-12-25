@@ -284,6 +284,7 @@ inductive stage_ledger::any_size~StartsWhenClosed                 refused State:
 
 model program_frame::program                                              ok
 model program_frame::cuts_a_client                                        ok in only 7 states
+model program_frame::waits_for_who_still_reads                            ok in only 8 states
 model program_frame::stops_during_the_start                               ok in only 5 states
 model program_frame::drops_the_work                                       ok in only 12 states
 model program_frame::loses_its_http_server                                ok in only 7 states
@@ -301,6 +302,8 @@ model program_frame::bug_leaves_no_time_to_count                          invari
 model program_frame::bug_waits_for_the_work                               invariant State::the_work_is_dropped_in_time
 model program_frame::bug_waits_for_clients                                invariant State::a_client_holds_nothing_up_for_long
 model program_frame::bug_cuts_clients_at_once                             step_property State::a_client_has_time
+model program_frame::bug_forgets_who_still_reads                          invariant State::closed_means_that_every_client_has_its_answer
+model program_frame::bug_says_clean_to_who_still_reads                    invariant State::a_clean_report_is_true
 model program_frame::bug_closes_http_first                                invariant State::http_answers_while_the_work_runs
 model program_frame::bug_closes_beside_the_work                           invariant State::nothing_closes_beside_the_work
 model program_frame::bug_closes_in_order                                  invariant State::what_was_opened_last_closes_first
@@ -804,6 +807,7 @@ driver stage_ledger::bug_has_a_lower_limit                        works  diverge
 
 driver program_frame::frame                                               works  ok in 150 runs
 driver program_frame::frame_cuts_a_client                                 works  ok in 1 runs
+driver program_frame::frame_waits_for_who_still_reads                     works  ok in 1 runs
 driver program_frame::frame_stops_during_the_start                        works  ok in 1 runs
 driver program_frame::frame_drops_the_work                                works  ok in 1 runs
 driver program_frame::frame_loses_its_http_server                         works  ok in 1 runs

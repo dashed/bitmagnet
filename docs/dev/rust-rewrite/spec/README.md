@@ -1899,8 +1899,8 @@ the order in which all of that ends. The copies had drifted apart. Now `bitmagne
 and a program brings only its start, its work and what has to be closed.
 
 `program_frame.spock` is the model of that crate. A step is something that happens to the program: time
-passes, a signal comes, the start or the work ends, a client begins a request. After each step the frame
-does all it can. These hold in all of the 227,952 states of `program`, with 3 signals, 2 closers and
+passes, a signal comes, the start or the work ends, a client asks or reads. After each step the frame
+does all it can. These hold in all of the 243,279 states of `program`, with 3 signals, 2 closers and
 2 stops that the work asks for:
 
 - The first reason to stop starts the only clock. Nothing starts it again, and a second signal ends the
@@ -1908,6 +1908,8 @@ does all it can. These hold in all of the 227,952 states of `program`, with 3 si
 - The work hears that its time is up before it is dropped, and has time in between to count what it leaves.
 - The HTTP server answers as long as the work runs. A client that does not end its request is dropped after
   a part of the time, and that alone is no failure.
+- A client also counts while its answer is still being written. If the server says that it was closed in
+  time, every client that it had taken has its whole answer.
 - Nothing is closed while the work or a request still uses it. What was opened last is closed first, and
   the metrics server ends after everything else.
 - What is left open is left because the time was over. Nothing else is an excuse, also not a handler that
@@ -1930,11 +1932,12 @@ loss. Beside it a follower keeps the index up to date. When such a part ends, th
 For the model it is the same as work that asks for a stop, and the driver does both: at an even time the
 work asks, and at an odd time the part ends.
 
-Chance finds some ends seldom or never. So the driver has a path of its own to each of these five:
+Chance finds some ends seldom or never. So the driver has a path of its own to each of these six:
 
 | Test | The end |
 | --- | --- |
 | `frame_cuts_a_client` | A client that only asks how the work is gets cut, and all else is good. That is a good end |
+| `frame_waits_for_who_still_reads` | The handler is done during the stop, and its client reads only after that. It gets the whole answer, and that is a good end |
 | `frame_stops_during_the_start` | A signal comes before the work begins, and what was opened is closed. That is a good end |
 | `frame_drops_the_work` | The time is up, and the work is dropped. Two closers wait until it has gone |
 | `frame_loses_its_http_server` | A handler panics. What was opened is closed all the same |
@@ -1949,6 +1952,13 @@ panic of a handler it took the HTTP server for one that still runs, and closed n
 The `test` blocks run the real frame (`bitmagnet-program/src/drive.rs`). Its HTTP server has real sockets
 and clients. The clock stands still until a step moves it. What the driver plays is the rest: the start, the
 work, the closers and the metrics server do what a step says, and say when the frame calls or drops them.
+
+A short answer is with the kernel as soon as its handler is done. With only such answers nobody would see a
+server that waits for its handlers and not for its clients. So the answer of the driver is longer than all that
+the kernel takes for a connection, and the server can't get rid of it before the client reads.
+
+The metrics server is the exception. It ends last and waits for nobody, so whoever asks for the metrics at
+that moment may get a closed connection.
 
 Two things are not in here. If the work blocks every thread of the process, no signal is heard and no time
 passes. And a start that blocks its own thread cannot be given up.
