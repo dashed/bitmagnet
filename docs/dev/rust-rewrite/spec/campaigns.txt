@@ -104,6 +104,21 @@ model crawler_save::driven                                               ok in o
 model crawler_save::driven_as_before                                     ok in only 1 states
 model crawler_save::driven_with_several_jobs                             ok in only 1 states
 
+model torrent_two_names::two_names                                     ok
+model torrent_two_names::wrong_filter                                  ok
+model torrent_two_names::wrong_about_a_row                             ok in only 51 states
+model torrent_two_names::torrents_are_saved                            invariant State::nothing_is_ever_saved
+model torrent_two_names::bug_triage_knows_one_name                     invariant State::what_we_have_is_not_asked_for
+model torrent_two_names::bug_an_unwanted_one_comes_back                invariant State::what_is_not_wanted_stays_away
+model torrent_two_names::bug_saves_it_under_both                       invariant State::a_torrent_is_here_once
+model torrent_two_names::bug_blocks_only_in_memory                     invariant State::what_is_not_wanted_stays_away
+model torrent_two_names::bug_blocks_although_there_is_a_row            invariant State::a_row_only_goes_if_somebody_deletes_it
+model torrent_two_names::bug_blocks_the_row_that_the_answer_is_about    invariant State::a_row_only_goes_if_somebody_deletes_it
+model torrent_two_names::bug_blocks_whatever_is_deleted                invariant State::what_we_do_not_have_is_asked_for
+model torrent_two_names::bug_remembers_before_it_is_saved              invariant State::what_we_do_not_have_is_asked_for
+model torrent_two_names::bug_never_asks_for_more_files                 invariant State::missing_files_are_asked_for
+model torrent_two_names::bug_skips_everything                          invariant State::what_we_do_not_have_is_asked_for
+
 model dht_loop::dht                                  ok
 model dht_loop::bug_ends_at_a_failed_reply           invariant State::only_a_socket_that_is_gone_ends_it
 model dht_loop::bug_ends_at_a_failed_refusal         invariant State::only_a_socket_that_is_gone_ends_it
@@ -603,6 +618,14 @@ driver crawler_save::bug_real_crawler_fails_the_batch          works  diverges
 driver crawler_save::bug_real_crawler_saves_nothing            works  diverges
 driver crawler_save::bug_real_crawler_takes_silence_for_success  works  diverges
 driver crawler_save::bug_real_crawler_takes_success_for_silence  works  diverges
+
+driver torrent_two_names::real_crawler                                     works  ok in 60 runs
+driver torrent_two_names::real_crawler_with_a_wrong_filter                 works  ok in 200 runs
+driver torrent_two_names::real_crawler_with_a_wrong_answer_about_a_row     works  ok in 60 runs
+driver torrent_two_names::bug_real_crawler_knows_one_name                  works  diverges
+driver torrent_two_names::bug_real_crawler_asks_about_one_name             works  diverges
+driver torrent_two_names::bug_real_crawler_blocks_although_there_is_a_row  works  diverges
+driver torrent_two_names::bug_real_crawler_refuses_everything              works  refused_enabled before its first step
 
 driver crawler_stages::real_crawler                                     works  ok in 60 runs
 driver crawler_stages::real_crawler_with_room_for_two                   works  ok in 60 runs
