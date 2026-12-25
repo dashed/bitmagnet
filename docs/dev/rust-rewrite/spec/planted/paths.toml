@@ -101,7 +101,7 @@ caught_by = [
 name = "a reply keeps its place after its end"
 file = "crates/bitmagnet-dht/src/dht_concurrent_supervisor.rs"
 edits = [
-  { old = "let _permit = permit;", new = "std::mem::forget(permit);" },
+  { old = "let _place = place;", new = "std::mem::forget(place);" },
 ]
 caught_by = [
   { program = "dht_loop", driver = "dht_loop_replies_fail", ends = "diverges", at = "reply_ends" },

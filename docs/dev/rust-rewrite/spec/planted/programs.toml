@@ -6,6 +6,10 @@ cargo = "-p bitmagnet-program --lib"
 [programs.api]
 cargo = "-p bitmagnet-api --test process"
 
+[programs.api_pg]
+cargo = "-p bitmagnet-api --test program_pg"
+databases = { BITMAGNET_SEARCH_TEST_DATABASE_URL = "bitmagnet_api_program" }
+
 [programs.api_requests]
 cargo = "-p bitmagnet-api --test requests"
 
@@ -62,7 +66,17 @@ edits = [
   { old = "stop: StopLimit::for_requests_within(serve.time_limit),", new = "stop: StopLimit::Whole(Duration::from_secs(25))," },
 ]
 caught_by = [
-  { program = "api", test = "a_stop_waits_for_a_request_that_takes_nearly_its_whole_limit", message = "it ended before: it answers" },
+  { program = "api_pg", test = "a_stop_waits_for_a_request_that_takes_nearly_its_whole_limit", message = "it ended before: it answers" },
+]
+
+[[bugs]]
+name = "the API starts with any schema"
+file = "crates/bitmagnet-api/src/main.rs"
+edits = [
+  { old = "admit_pg(&pool, expected)", new = "admit_pg(&pool, bitmagnet_db::NEWEST_MIGRATION.max(expected))" },
+]
+caught_by = [
+  { program = "api_pg", test = "a_server_for_another_schema_does_not_start", message = "it does not end" },
 ]
 
 [[bugs]]
