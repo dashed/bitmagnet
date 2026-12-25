@@ -10,7 +10,6 @@ use bitmagnet_common::signals::Signal;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use crate::task::BoxFuture;
 use crate::StopLimit;
 
 #[cfg(kani)]
@@ -129,7 +128,7 @@ pub struct Stop {
 ///
 /// The work then drops what it still has, counts that, and ends. It has a little time for that, and
 /// is then dropped itself. [`Stop::begin`] is the only way to one.
-pub struct TimeIsUp(BoxFuture<()>);
+pub struct TimeIsUp(Pin<Box<dyn Future<Output = ()> + Send>>);
 
 impl Future for TimeIsUp {
     type Output = ();
