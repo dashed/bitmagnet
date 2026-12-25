@@ -4,7 +4,10 @@
 //! it truncates or seeds any row. It never targets the production database.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
+use bitmagnet_blocking::input_versions;
+use bitmagnet_model::InfoHash;
 use bitmagnet_processor::load::HintAdmission;
 use bitmagnet_processor::{
     load_writer_plan, load_writer_torrents, project_unattached_persistence, Materializer,
@@ -527,4 +530,72 @@ async fn raw_snapshots_share_the_loaded_keyset_and_preserve_database_values() {
     .try_get::<i64, _>("count")
     .expect("decode source count");
     assert_eq!(source_count, 2);
+}
+
+/// A torrent is saved only if it is still the version that was loaded. If someone
+/// writes it while it is being loaded, that must be the version of the rows that
+/// were classified, and not a newer one. Then the change would never show.
+#[tokio::test]
+#[ignore = "requires BITMAGNET_PROCESSOR_WRITER_LOAD_TEST_DATABASE_URL pointing at a disposable, fully migrated PostgreSQL"]
+async fn the_version_is_that_of_the_rows_that_were_loaded() {
+    let pool = connect_disposable_database().await;
+    sqlx::query("TRUNCATE torrents CASCADE")
+        .execute(&pool)
+        .await
+        .expect("reset the torrents");
+    sqlx::query(
+        "INSERT INTO torrents (info_hash, name, size, private, created_at, updated_at) \
+         VALUES (decode($1, 'hex'), 'written while it is loaded', 1, false, NOW(), NOW())",
+    )
+    .bind(HASH_A)
+    .execute(&pool)
+    .await
+    .expect("add a torrent");
+    let id = ProtocolId::from_hex(HASH_A).expect("a hash");
+    let info_hash = InfoHash::new(*id.as_bytes());
+    let mut reader = pool.acquire().await.expect("connect");
+    let before = input_versions(&mut reader, &[info_hash]).await;
+    let before = before.expect("the version before").remove(&info_hash);
+
+    // The associations are loaded before the hints. Here the loader has to wait.
+    let mut writer = pool.begin().await.expect("begin");
+    sqlx::query("LOCK TABLE torrent_hints IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *writer)
+        .await
+        .expect("lock the hints");
+    let load = tokio::spawn({
+        let pool = pool.clone();
+        async move { load_writer_torrents(&pool, &supported_params(vec![id])).await }
+    });
+    let waits = async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT FROM pg_locks \
+             WHERE relation = 'torrent_hints'::regclass AND NOT granted)",
+        )
+        .fetch_one(&mut *reader)
+        .await
+        .expect("look at the locks")
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), waits)
+        .await
+        .expect("the loader comes to the hints");
+    sqlx::query(
+        "INSERT INTO torrent_contents (info_hash, content_type, created_at, updated_at) \
+         VALUES (decode($1, 'hex'), 'movie', NOW(), NOW())",
+    )
+    .bind(HASH_A)
+    .execute(&mut *writer)
+    .await
+    .expect("add an association");
+    writer.commit().await.expect("commit");
+
+    let loaded = load.await.expect("no panic").expect("load the torrent");
+    assert_eq!(loaded.len(), 1);
+    let after = input_versions(&mut reader, &[info_hash]).await;
+    let after = after.expect("the version after").remove(&info_hash);
+    assert_eq!(Some(&loaded[0].input_version), before.as_ref());
+    assert_ne!(before, after);
 }

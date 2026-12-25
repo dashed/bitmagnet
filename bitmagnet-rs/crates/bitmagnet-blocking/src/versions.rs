@@ -343,3 +343,6 @@ fn info_hash(row: &sqlx::postgres::PgRow) -> Result<InfoHash, sqlx::Error> {
         source: Box::new(error),
     })
 }
+
+#[cfg(test)]
+mod beside_lean;
