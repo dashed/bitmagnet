@@ -29,7 +29,7 @@ var updateDHTCrawlerCompositionParity = flag.Bool(
 	"rewrite the Rust DHT crawler composition source fixture",
 )
 
-const crawlerCompositionFixtureSHA256 = "d68bb5aefbb27d875c4a162bc2c11be02b82bc829f96334e182b74a91f7b35a2"
+const crawlerCompositionFixtureSHA256 = "d13e8bb763c4987a5a65a5254110cf272840ada7aeb4438f207d1999e196e415"
 
 const crawlerCompositionFixtureID = "production_construction_and_lifecycle_source_contract"
 
@@ -475,12 +475,12 @@ func crawlerCompositionSourceDigests(t *testing.T) map[string]string {
 func crawlerCompositionPrerequisiteDigests(t *testing.T) map[string]string {
 	t.Helper()
 	want := map[string]string{
-		"testdata/parity/dht/dht_crawler_info_hash_triage.jsonl":  "cc17c0525288c47dfeb7637292cfc1def6e047263fa4b14b0de6f8cc2bb26e60",
-		"testdata/parity/dht/dht_crawler_get_peers.jsonl":         "ef17b77d030a40a7fd79c1fddd4c4b88fd0ba10153472497178e53508bdb3bdc",
-		"testdata/parity/dht/dht_crawler_scrape.jsonl":            "49cb17dc7cb557429a841dfc6da24d293c20a765215586f1f15ab44d11b49f97",
-		"testdata/parity/dht/dht_crawler_request_meta_info.jsonl": "88fe01731568a627012c507fc2c0a58a7761092a346d4ab3b0bdade96def38a8",
-		"testdata/parity/dht/dht_crawler_persist_sources.jsonl":   "9a8d2ff2d82439ae012cf37614304e24da52ecc2d7d923fa5e4acbad01f52ffb",
-		"testdata/parity/dht/dht_crawler_persist_torrents.jsonl":  "f411c632306098c548d56a6984070b3b652089504362863273df843542c21aa2",
+		"testdata/parity/dht/dht_crawler_info_hash_triage.jsonl":  "75cb4e88f58d26f44c58b5f8ce62fd52b10b3714d09616241663a8d686e418e6",
+		"testdata/parity/dht/dht_crawler_get_peers.jsonl":         "353266239805b932abb55dc5cd1c8e6a4abf0b750fe2c00c53862af5002f2d14",
+		"testdata/parity/dht/dht_crawler_scrape.jsonl":            "a17d135e6e32ba265fb075dabc1a5537c8b4b1cdf1e1a90834202ddb69179cdd",
+		"testdata/parity/dht/dht_crawler_request_meta_info.jsonl": "1f076ab16fc1f01e2846e1f390bf406eaf176644a30f01001b1f51ade725e0aa",
+		"testdata/parity/dht/dht_crawler_persist_sources.jsonl":   "456d51e46e46be84619503544d918425134ef50b69fc3f99fbf9dc36e9370cf0",
+		"testdata/parity/dht/dht_crawler_persist_torrents.jsonl":  "f2fa948ef593ba4c5c58f9abccbfb61ea58e1252a417b8f07a061ebee23cf324",
 		"testdata/parity/dht/metainfo_requester.jsonl":            "6c517c2d64b4b91849a94b68f4643df458865179312d57bf1b82fd7492f54bd2",
 		"testdata/parity/dht/keyed_limiter.jsonl":                 "53787bb82f1b4c51519a4e412848ead5d9e03a316bc8403a928004f2446bfac8",
 		"testdata/parity/dht/dht_info_hash_block_filter.jsonl":    "9c9fe0ccae23fbfec3602d4701f7472fbf8383687d09b95140401a2a6024e3f2",

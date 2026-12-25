@@ -16,34 +16,37 @@ use bitmagnet_dht::{
     dht_get_peers_channel_with_capacity, dht_info_hash_triage_channel,
     dht_scrape_channel_with_capacity, DhtDiscoverySender, DhtGetPeersInput, DhtGetPeersReceiver,
     DhtInfoHashTriageInput, DhtInfoHashTriageReceiver, DhtRuntimeClient, DhtScrapeInput,
-    DhtScrapeReceiver, Id20, KTable, DHT_CHANNEL_MAX_CAPACITY, DHT_GET_PEERS_ROUTE_CAPACITY,
-    DHT_INFO_HASH_TRIAGE_DEFAULT_CAPACITY, DHT_SCRAPE_ROUTE_CAPACITY,
+    DhtScrapeReceiver, DhtStagePlaces, GetPeersStage, Id20, KTable, RequestMetaInfoStage,
+    DHT_CHANNEL_MAX_CAPACITY, DHT_GET_PEERS_ROUTE_CAPACITY, DHT_INFO_HASH_TRIAGE_DEFAULT_CAPACITY,
+    DHT_SCRAPE_ROUTE_CAPACITY,
 };
 
+use crate::get_peers::DhtGetPeersWorkerConfig;
 use crate::rate_limited_meta_info_requester::DhtRateLimitedMetaInfoRequester;
+use crate::request_meta_info::DhtRequestMetaInfoWorkerConfig;
 use crate::{
     dht_persist_source_channel, dht_persist_torrent_channel,
     dht_request_meta_info_channel_with_capacity, DefaultDhtMetaInfoBanningChecker,
-    DhtGetPeersWorker, DhtGetPeersWorkerConfig, DhtGetPeersWorkerStatsHandle,
-    DhtInfoHashBlockFilter, DhtInfoHashBlocker, DhtInfoHashTriageConfig,
-    DhtInfoHashTriageStatsHandle, DhtInfoHashTriageWorker, DhtMetaInfoBanningChecker,
-    DhtMetaInfoRequester, DhtPeerWireMetaInfoRequester, DhtPeerWireMetaInfoRequesterConfig,
-    DhtPersistSourceInput, DhtPersistSourceReceiver, DhtPersistSourceWorker,
-    DhtPersistSourceWorkerStatsHandle, DhtPersistTorrentInput, DhtPersistTorrentReceiver,
-    DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig, DhtPersistTorrentWorkerStatsHandle,
-    DhtRequestMetaInfoInput, DhtRequestMetaInfoReceiver, DhtRequestMetaInfoWorker,
-    DhtRequestMetaInfoWorkerConfig, DhtRequestMetaInfoWorkerStatsHandle, DhtScrapeWorker,
+    DhtGetPeersWorker, DhtGetPeersWorkerStatsHandle, DhtInfoHashBlockFilter, DhtInfoHashBlocker,
+    DhtInfoHashTriageConfig, DhtInfoHashTriageStatsHandle, DhtInfoHashTriageWorker,
+    DhtMetaInfoBanningChecker, DhtMetaInfoRequester, DhtPeerWireMetaInfoRequester,
+    DhtPeerWireMetaInfoRequesterConfig, DhtPersistSourceInput, DhtPersistSourceReceiver,
+    DhtPersistSourceWorker, DhtPersistSourceWorkerStatsHandle, DhtPersistTorrentInput,
+    DhtPersistTorrentReceiver, DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig,
+    DhtPersistTorrentWorkerStatsHandle, DhtRequestMetaInfoInput, DhtRequestMetaInfoReceiver,
+    DhtRequestMetaInfoWorker, DhtRequestMetaInfoWorkerStatsHandle, DhtSaveFilter, DhtScrapeWorker,
     DhtScrapeWorkerConfig, DhtScrapeWorkerStatsHandle, DhtSourceBatchWriter, DhtTorrentBatchWriter,
     DhtTorrentTriageLookup, DhtTorrentV2Lookup, PgBlockedTorrents, PgDhtSourceBatchWriter,
     PgDhtTorrentBatchWriter, PgDhtTorrentTriageLookup, PgDhtTorrentV2Lookup,
     SystemDhtInfoHashTriageClock, DHT_REQUEST_META_INFO_ROUTE_CAPACITY,
 };
 
-/// One downstream route budget and its matching owned worker concurrency.
+/// One downstream route budget and its matching owned worker concurrency. A stage that gets its
+/// places out of the budget has `Places` of a type of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DhtCrawlerDownstreamLaneConfig {
+pub struct DhtCrawlerDownstreamLaneConfig<Places = NonZeroUsize> {
     pub route_capacity: NonZeroUsize,
-    pub worker_max_inflight: NonZeroUsize,
+    pub worker_max_inflight: Places,
 }
 
 /// Policy knobs consumed by the concrete downstream crawler composition.
@@ -54,9 +57,10 @@ pub struct DhtCrawlerDownstreamLaneConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DhtCrawlerDownstreamConfig {
     pub root_triage_capacity: NonZeroUsize,
-    pub get_peers_lane: DhtCrawlerDownstreamLaneConfig,
+    pub get_peers_lane: DhtCrawlerDownstreamLaneConfig<DhtStagePlaces<GetPeersStage>>,
     pub scrape_lane: DhtCrawlerDownstreamLaneConfig,
-    pub request_meta_info_lane: DhtCrawlerDownstreamLaneConfig,
+    pub request_meta_info_lane:
+        DhtCrawlerDownstreamLaneConfig<DhtStagePlaces<RequestMetaInfoStage>>,
     pub triage: DhtInfoHashTriageConfig,
     pub persist_torrent: DhtPersistTorrentWorkerConfig,
     pub metainfo_requester: DhtPeerWireMetaInfoRequesterConfig,
@@ -68,7 +72,9 @@ impl Default for DhtCrawlerDownstreamConfig {
             root_triage_capacity: NonZeroUsize::new(DHT_INFO_HASH_TRIAGE_DEFAULT_CAPACITY).unwrap(),
             get_peers_lane: DhtCrawlerDownstreamLaneConfig {
                 route_capacity: NonZeroUsize::new(DHT_GET_PEERS_ROUTE_CAPACITY).unwrap(),
-                worker_max_inflight: DhtGetPeersWorkerConfig::default().max_inflight,
+                worker_max_inflight: DhtStagePlaces::new(
+                    DhtGetPeersWorkerConfig::default().max_inflight,
+                ),
             },
             scrape_lane: DhtCrawlerDownstreamLaneConfig {
                 route_capacity: NonZeroUsize::new(DHT_SCRAPE_ROUTE_CAPACITY).unwrap(),
@@ -76,7 +82,9 @@ impl Default for DhtCrawlerDownstreamConfig {
             },
             request_meta_info_lane: DhtCrawlerDownstreamLaneConfig {
                 route_capacity: NonZeroUsize::new(DHT_REQUEST_META_INFO_ROUTE_CAPACITY).unwrap(),
-                worker_max_inflight: DhtRequestMetaInfoWorkerConfig::default().max_inflight,
+                worker_max_inflight: DhtStagePlaces::new(
+                    DhtRequestMetaInfoWorkerConfig::default().max_inflight,
+                ),
             },
             triage: DhtInfoHashTriageConfig::default(),
             persist_torrent: DhtPersistTorrentWorkerConfig::default(),
@@ -393,6 +401,8 @@ impl DhtCrawlerDownstreamComposition {
         let checker: Arc<dyn DhtMetaInfoBanningChecker> =
             Arc::new(DefaultDhtMetaInfoBanningChecker);
 
+        let save_filter =
+            DhtSaveFilter::new(block_filter.clone(), blocker.clone(), triage_lookup.clone());
         let (triage, triage_stats) = DhtInfoHashTriageWorker::with_config(
             triage_receiver,
             get_peers_input,
@@ -409,7 +419,7 @@ impl DhtCrawlerDownstreamComposition {
             request_meta_info_input,
             discovery,
             DhtGetPeersWorkerConfig {
-                max_inflight: config.get_peers_lane.worker_max_inflight,
+                max_inflight: config.get_peers_lane.worker_max_inflight.get(),
             },
         );
         let (request_meta_info, request_meta_info_stats) = DhtRequestMetaInfoWorker::with_config(
@@ -419,12 +429,13 @@ impl DhtCrawlerDownstreamComposition {
             checker,
             blocker,
             DhtRequestMetaInfoWorkerConfig {
-                max_inflight: config.request_meta_info_lane.worker_max_inflight,
+                max_inflight: config.request_meta_info_lane.worker_max_inflight.get(),
             },
         );
         let (persist_torrent, persist_torrent_stats) = DhtPersistTorrentWorker::with_config(
             persist_torrent_receiver,
             persist_torrent_scrape_input,
+            save_filter,
             torrent_lookup,
             torrent_writer,
             config.persist_torrent,
@@ -554,7 +565,7 @@ mod tests {
             defaults.get_peers_lane,
             DhtCrawlerDownstreamLaneConfig {
                 route_capacity: NonZeroUsize::new(100).unwrap(),
-                worker_max_inflight: NonZeroUsize::new(200).unwrap(),
+                worker_max_inflight: DhtStagePlaces::new(NonZeroUsize::new(200).unwrap()),
             }
         );
         assert_eq!(
@@ -568,7 +579,7 @@ mod tests {
             defaults.request_meta_info_lane,
             DhtCrawlerDownstreamLaneConfig {
                 route_capacity: NonZeroUsize::new(100).unwrap(),
-                worker_max_inflight: NonZeroUsize::new(400).unwrap(),
+                worker_max_inflight: DhtStagePlaces::new(NonZeroUsize::new(400).unwrap()),
             }
         );
         assert_eq!(DHT_PERSIST_TORRENT_ROUTE_CAPACITY, 1_000);
@@ -685,7 +696,7 @@ mod tests {
             root_triage_capacity: NonZeroUsize::new(2).unwrap(),
             get_peers_lane: DhtCrawlerDownstreamLaneConfig {
                 route_capacity: NonZeroUsize::new(2).unwrap(),
-                worker_max_inflight: NonZeroUsize::MIN,
+                worker_max_inflight: DhtStagePlaces::new(NonZeroUsize::MIN),
             },
             scrape_lane: DhtCrawlerDownstreamLaneConfig {
                 route_capacity: NonZeroUsize::new(3).unwrap(),
@@ -693,7 +704,7 @@ mod tests {
             },
             request_meta_info_lane: DhtCrawlerDownstreamLaneConfig {
                 route_capacity: NonZeroUsize::new(4).unwrap(),
-                worker_max_inflight: NonZeroUsize::MIN,
+                worker_max_inflight: DhtStagePlaces::new(NonZeroUsize::MIN),
             },
             ..DhtCrawlerDownstreamConfig::default()
         };
@@ -784,7 +795,7 @@ mod tests {
             root_triage_capacity: NonZeroUsize::new(2).unwrap(),
             get_peers_lane: DhtCrawlerDownstreamLaneConfig {
                 route_capacity: NonZeroUsize::new(3).unwrap(),
-                worker_max_inflight: NonZeroUsize::new(5).unwrap(),
+                worker_max_inflight: DhtStagePlaces::new(NonZeroUsize::new(5).unwrap()),
             },
             scrape_lane: DhtCrawlerDownstreamLaneConfig {
                 route_capacity: NonZeroUsize::new(7).unwrap(),
@@ -792,7 +803,7 @@ mod tests {
             },
             request_meta_info_lane: DhtCrawlerDownstreamLaneConfig {
                 route_capacity: NonZeroUsize::new(13).unwrap(),
-                worker_max_inflight: NonZeroUsize::new(17).unwrap(),
+                worker_max_inflight: DhtStagePlaces::new(NonZeroUsize::new(17).unwrap()),
             },
             triage: DhtInfoHashTriageConfig {
                 save_files_threshold: 500_000,
@@ -830,7 +841,7 @@ mod tests {
         assert_eq!(composition.workers.triage.config_for_test(), config.triage);
         assert_eq!(
             composition.workers.get_peers.config_for_test().max_inflight,
-            config.get_peers_lane.worker_max_inflight
+            config.get_peers_lane.worker_max_inflight.get()
         );
         assert_eq!(
             composition.workers.scrape.config_for_test().max_inflight,
@@ -842,7 +853,7 @@ mod tests {
                 .request_meta_info
                 .config_for_test()
                 .max_inflight,
-            config.request_meta_info_lane.worker_max_inflight
+            config.request_meta_info_lane.worker_max_inflight.get()
         );
         assert_eq!(
             composition.workers.persist_torrent.config_for_test(),

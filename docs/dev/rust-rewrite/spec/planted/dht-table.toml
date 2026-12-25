@@ -65,9 +65,9 @@ caught_by = [
 name = "a peer that is named again stays where it was"
 file = "crates/bitmagnet-dht/src/ktable_core.rs"
 edits = [
-  { old = "        let known = entry.peers.iter().chain(&told).copied();\n", new = """
-        let is_new = |peer: &&KTableHashPeer| !entry.peers.iter().any(|known| is_same_host(known, peer));
-        let known = (entry.peers.iter().chain(told.iter().filter(is_new)).copied()).collect::<Vec<_>>();
+  { old = "        let known = there.iter().chain(&told).copied();\n", new = """
+        let is_new = |peer: &&KTableHashPeer| !there.iter().any(|known| is_same_host(known, peer));
+        let known = (there.iter().chain(told.iter().filter(is_new)).copied()).collect::<Vec<_>>();
         let known = known.into_iter();
 """ },
 ]
@@ -106,14 +106,15 @@ caught_by = [
 ]
 
 [[bugs]]
-name = "a hash that is refused is kept"
+name = "a hash that is refused becomes known at the addresses of its peers"
 file = "crates/bitmagnet-dht/src/ktable_core.rs"
 edits = [
-  { old = """
-            RoutingPutResult::Rejected => return result,
-            RoutingPutResult::Accepted => {
-""", new = """
-            RoutingPutResult::Accepted | RoutingPutResult::Rejected => {
+  { old = "        let Some(there) = self.hashes.get_mut(id) else {\n", new = """
+        for peer in peers.iter().filter(|_| result == RoutingPutResult::Rejected) {
+            let key = ReverseAddress::from_socket_addr(peer.addr);
+            self.reverse.entry(key).or_default().hashes.insert(id);
+        }
+        let Some(there) = self.hashes.get_mut(id) else {
 """ },
 ]
 caught_by = [

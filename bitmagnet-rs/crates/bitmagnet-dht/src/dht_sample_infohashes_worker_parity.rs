@@ -25,7 +25,7 @@ const FIXTURE_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../testdata/parity/dht/dht_crawler_sample_infohashes_worker.jsonl"
 ));
-const FIXTURE_SHA256: &str = "47fb47e8af3dbb010bbbd2c9f4966953974483d37122c560c6de350fbcca6fa9";
+const FIXTURE_SHA256: &str = "2b4da79db2bfabeb88f02c5794548526a26f77cb2e4e214bff4a78d2300bfdfe";
 const FIXTURE_IDS: [&str; 5] = [
     "production_source_callback_interval_put_and_fanout_contract",
     "actual_buffered_lane_mutated_interface_node_candidate_skipped",
@@ -101,7 +101,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 17] = [
     (
         "internal/dhtcrawler/config.go",
         include_bytes!("../../../../internal/dhtcrawler/config.go"),
-        "b3cac15378cdca0f21c5f21f37aeb0679815d5bacd16bfa0c3bac2af56db87ef",
+        "a3a40dac688addedf02bcceda6f085e314cf2ad90d83a9fef6773aff7f4e34a3",
     ),
     (
         "internal/dhtcrawler/crawler.go",
@@ -181,7 +181,7 @@ const PREREQUISITE_FIXTURES: [(&str, &[u8], &str); 4] = [
         include_bytes!(
             "../../../../testdata/parity/dht/dht_crawler_sample_infohashes_producer.jsonl"
         ),
-        "fb17c677f6e012326d5723010526960e97b48e58c2fd5e85f96322d0e21a7741",
+        "7e9c2f5512eec3a5ac7d88636d65c05091f132de38b682b8924e3a4714f8c89f",
     ),
     (
         "testdata/parity/dht/ktable_temporal.jsonl",
@@ -480,6 +480,7 @@ fn assert_shutdown_conservation(stats: DhtSampleInfoHashesWorkerStats) {
         stats
             .sample_hashes_suppressed
             .saturating_add(stats.sample_hashes_novel)
+            .saturating_add(stats.sample_hashes_left_out)
     );
     assert_eq!(
         stats.sample_hashes_novel,
@@ -687,8 +688,8 @@ fn assert_source_contract(source: &Source) {
     assert!(source.response_id_ignored);
     assert!(source.error_drops_advertised_id);
     assert!(source.error_reason_wraps_cause);
-    // Go takes at most 20 new hashes of a reply, in a random order. This port takes all of them, in the
-    // order of the reply.
+    // Go takes at most 20 new hashes of a reply, in a random order. In this port the client puts them in
+    // that order, before the worker sees them.
     assert!(!source.samples_processed_in_response_order);
     assert!(!source.deduper_called_for_every_sample);
     assert!(source.deduper_completes_before_triage);

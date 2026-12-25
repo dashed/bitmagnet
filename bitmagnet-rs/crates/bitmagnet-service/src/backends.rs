@@ -79,7 +79,7 @@ impl From<SearchQueryError> for Error {
             SearchQueryError::InvalidParams(_) => {
                 Self::Refused(format!("Lane-S search failed: {error}"))
             }
-            SearchQueryError::Db(_) => Self::Unavailable(format!("Lane-S search failed: {error}")),
+            SearchQueryError::Db(error) => error.into(),
         }
     }
 }
@@ -128,8 +128,13 @@ mod tests {
             ),
             (
                 SearchQueryError::Db(sqlx::Error::PoolClosed).into(),
-                "Lane-S search failed: attempted to acquire a connection on a closed pool",
+                "PostgreSQL failed: attempted to acquire a connection on a closed pool",
                 true,
+            ),
+            (
+                SearchQueryError::Db(sqlx::Error::ColumnNotFound(boom())).into(),
+                "the database is damaged",
+                false,
             ),
         ] {
             let error: Error = error;

@@ -3,15 +3,14 @@
 //
 // Code: bitmagnet-dht, ktable_core.rs (KTableCore) and node_table.rs.
 //
-// Nodes and hashes each have a routing tree, and beside it a map with what belongs to an ID. An ID has
-// to be in both or in neither. The third map is by IP address, without the port: the node there, and
-// the hashes that have a peer there.
+// Nodes and hashes each have a routing tree, which keeps what belongs to an ID. Beside them is a map by
+// IP address, without the port: the node there, and the hashes that have a peer there.
 //
-// A routing tree is a set here, with a rule that says which ID may join it. That is no assumption:
+// A routing tree is a map here, with a rule that says which ID may join it. That is no assumption:
 // they are theorems about the tree's own code, in bitmagnet-proofs, for trees of any size. The names
 // of the functions below say which theorem each of them stands for.
 //
-// The rules are about what the third map says. What it doesn't have to say is left open: there a step
+// The rules are about what the map by address says. What it doesn't have to say is left open: there a step
 // can go either way.
 //
 // `spock test` picks the steps, and the real KTableCore takes them (drive-dht-table.sh, ktable_core_drive.rs).
@@ -34,10 +33,8 @@ type Bug =
     // A dropped node is still known at its address, or a node that moved at its old one.
     | StillKnown
     | StillKnownWhereItWas
-    // A torrent that the tree refuses gets its peers.
-    | RefusedButKept
-    // The node leaves the map and not the tree.
-    | StillInTheTree
+    // A torrent that the tree refuses becomes known at the addresses of its peers.
+    | RefusedButKnown
     // A hash keeps a peer too many.
     | OneTooMany
     // A hash is still known where its peer had to go.
@@ -75,21 +72,16 @@ fn has_room(tree: Set<Id>, id: Id) -> Bool {
 }
 
 // `origin_never_gets_in`, `put_adds_or_changes_nothing`, `gets_in_while_there_is_room`.
-fn put_adds_or_changes_nothing(tree: Set<Id>, id: Id) -> (Answer, Set<Id>) {
+fn put_adds_or_changes_nothing(tree: Set<Id>, id: Id) -> Answer {
     if id == 0 {
-        (Rejected, tree)
+        Rejected
     } else if id in tree {
-        (AlreadyExists, tree)
+        AlreadyExists
     } else if has_room(tree, id) {
-        (Accepted, tree | {id})
+        Accepted
     } else {
-        (Rejected, tree)
+        Rejected
     }
-}
-
-// `drop_removes_exactly`.
-fn drop_removes_exactly(tree: Set<Id>, id: Id) -> (Bool, Set<Id>) {
-    (id in tree, tree - {id})
 }
 
 fn ips(peers: Seq<(Ip, Port)>) -> Set<Ip> {
@@ -107,9 +99,7 @@ fn told() -> Set<Seq<(Ip, Port)>> {
 }
 
 struct State {
-    node_tree: Set<Id>,
     nodes: Map<Id, (Ip, Port)>,
-    hash_tree: Set<Id>,
     // The peer that was not heard of for the longest comes first.
     hashes: Map<Id, Seq<(Ip, Port)>>,
     known: Map<Ip, Known>,
@@ -118,7 +108,7 @@ struct State {
 
 impl State {
     action init() -> State {
-        State { node_tree: {}, nodes: {}, hash_tree: {}, hashes: {}, known: {}, answer: Nothing, }
+        State { nodes: {}, hashes: {}, known: {}, answer: Nothing, }
     }
 
     fn answered(self, answer: Answer) -> State {
@@ -138,7 +128,7 @@ impl State {
     }
 
     fn with_node(self, id: Id, at: (Ip, Port), more: Bool) -> State {
-        let (answer, tree) = put_adds_or_changes_nothing(self.node_tree, id);
+        let answer = put_adds_or_changes_nothing(self.nodes.keys(), id);
         let named = answer == AlreadyExists || more;
         if answer == Rejected {
             self.answered(answer)
@@ -152,7 +142,6 @@ impl State {
             };
             Self {
                 ..left.answered(answer),
-                node_tree: tree,
                 nodes: self.nodes.update(id, at),
                 known:
                     if named {
@@ -191,9 +180,9 @@ impl State {
         }
     }
 
+    // `drop_removes_exactly`.
     fn without_node(self, id: Id, more: Bool) -> State {
-        let (there, tree) = drop_removes_exactly(self.node_tree, id);
-        if there {
+        if id in self.nodes.keys() {
             let left = if BUG == StillKnown {
                 self
             } else {
@@ -201,7 +190,6 @@ impl State {
             };
             Self {
                 ..left.answered(Dropped),
-                node_tree: if BUG == StillInTheTree { self.node_tree } else { tree },
                 nodes: self.nodes.remove(id),
             }
         } else {
@@ -224,8 +212,8 @@ impl State {
     // Peers have a torrent. All of them become known, each at the end of the torrent's list. If the
     // list is too long then, the first ones go, and with them what their address knows of the torrent.
     action put_hash(self, id: Id, peers: Seq<(Ip, Port)>) -> State {
-        let (answer, tree) = put_adds_or_changes_nothing(self.hash_tree, id);
-        if answer == Rejected && BUG != RefusedButKept {
+        let answer = put_adds_or_changes_nothing(self.hashes.keys(), id);
+        if answer == Rejected && BUG != RefusedButKnown {
             self.answered(answer)
         } else {
             let before = if id in self.hashes.keys() { self.hashes[id] } else { [] };
@@ -258,8 +246,7 @@ impl State {
             let empty = {ip for ip in leave if after[ip].node == None && after[ip].hashes == {}};
             Self {
                 ..self,
-                hash_tree: tree,
-                hashes: self.hashes.update(id, stay),
+                hashes: if answer == Rejected { self.hashes } else { self.hashes.update(id, stay) },
                 known:
                     if BUG == EmptyStays {
                         after
@@ -292,11 +279,6 @@ impl State {
     }
 
     // The rules.
-
-    // `closest` looks up what the tree gives it, and drops what the maps give it.
-    fn trees_and_maps_have_the_same_ids(self) -> Bool {
-        self.node_tree == self.nodes.keys() && self.hash_tree == self.hashes.keys()
-    }
 
     fn the_origin_is_nowhere(self) -> Bool {
         !(0 in self.nodes.keys()) && !(0 in self.hashes.keys())
@@ -348,7 +330,6 @@ model dht_table {
     init = State::init;
     next = State::next;
     invariants = [
-        State::trees_and_maps_have_the_same_ids,
         State::the_origin_is_nowhere,
         State::who_is_known_at_an_address_is_there,
         State::a_hash_known_at_an_address_has_a_peer_there,
@@ -388,16 +369,10 @@ model bug_a_node_is_still_known_where_it_was {
     expect = invariant(State::who_is_known_at_an_address_is_there);
 }
 
-model bug_a_refused_torrent_gets_peers {
+model bug_a_refused_torrent_becomes_known {
     ..more_hashes;
-    const BUG = RefusedButKept;
-    expect = invariant(State::trees_and_maps_have_the_same_ids);
-}
-
-model bug_a_dropped_node_stays_in_the_tree {
-    ..dht_table;
-    const BUG = StillInTheTree;
-    expect = invariant(State::trees_and_maps_have_the_same_ids);
+    const BUG = RefusedButKnown;
+    expect = invariant(State::a_hash_known_at_an_address_has_a_peer_there);
 }
 
 model bug_a_peer_too_many_stays {
@@ -446,12 +421,6 @@ test real_dht_table_more_peers {
 test bug_real_dht_table_still_knows_a_dropped_node {
     ..real_dht_table;
     args = ["1", "still-known"];
-    expect = diverges;
-}
-
-test bug_real_dht_table_leaves_a_node_in_the_tree {
-    ..real_dht_table;
-    args = ["1", "still-in-the-tree"];
     expect = diverges;
 }
 

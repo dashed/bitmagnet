@@ -15,7 +15,7 @@ const FIXTURE_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../testdata/parity/dht/dht_crawler_composition.jsonl"
 ));
-const FIXTURE_SHA256: &str = "d68bb5aefbb27d875c4a162bc2c11be02b82bc829f96334e182b74a91f7b35a2";
+const FIXTURE_SHA256: &str = "d13e8bb763c4987a5a65a5254110cf272840ada7aeb4438f207d1999e196e415";
 const FIXTURE_BYTE_LENGTH: usize = 14_725;
 const FIXTURE_ID: &str = "production_construction_and_lifecycle_source_contract";
 
@@ -293,7 +293,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 17] = [
     (
         "internal/dhtcrawler/config.go",
         include_bytes!("../../../../internal/dhtcrawler/config.go"),
-        "b3cac15378cdca0f21c5f21f37aeb0679815d5bacd16bfa0c3bac2af56db87ef",
+        "a3a40dac688addedf02bcceda6f085e314cf2ad90d83a9fef6773aff7f4e34a3",
     ),
     (
         "internal/dhtcrawler/crawler.go",
@@ -318,7 +318,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 17] = [
     (
         "internal/dhtcrawler/persist.go",
         include_bytes!("../../../../internal/dhtcrawler/persist.go"),
-        "eec1ddb6407260dd442379912974c8a456ecb0443b9df4bcf018fa32b41c2d68",
+        "4e10204734c1f75ca002a9c04efc98500dc02f07f5bd1dc000d4fc13254c87c8",
     ),
     (
         "internal/dhtcrawler/request_meta_info.go",
@@ -368,32 +368,32 @@ const PREREQUISITES: [(&str, &[u8], &str); 9] = [
     (
         "testdata/parity/dht/dht_crawler_get_peers.jsonl",
         include_bytes!("../../../../testdata/parity/dht/dht_crawler_get_peers.jsonl"),
-        "ef17b77d030a40a7fd79c1fddd4c4b88fd0ba10153472497178e53508bdb3bdc",
+        "353266239805b932abb55dc5cd1c8e6a4abf0b750fe2c00c53862af5002f2d14",
     ),
     (
         "testdata/parity/dht/dht_crawler_info_hash_triage.jsonl",
         include_bytes!("../../../../testdata/parity/dht/dht_crawler_info_hash_triage.jsonl"),
-        "cc17c0525288c47dfeb7637292cfc1def6e047263fa4b14b0de6f8cc2bb26e60",
+        "75cb4e88f58d26f44c58b5f8ce62fd52b10b3714d09616241663a8d686e418e6",
     ),
     (
         "testdata/parity/dht/dht_crawler_persist_sources.jsonl",
         include_bytes!("../../../../testdata/parity/dht/dht_crawler_persist_sources.jsonl"),
-        "9a8d2ff2d82439ae012cf37614304e24da52ecc2d7d923fa5e4acbad01f52ffb",
+        "456d51e46e46be84619503544d918425134ef50b69fc3f99fbf9dc36e9370cf0",
     ),
     (
         "testdata/parity/dht/dht_crawler_persist_torrents.jsonl",
         include_bytes!("../../../../testdata/parity/dht/dht_crawler_persist_torrents.jsonl"),
-        "f411c632306098c548d56a6984070b3b652089504362863273df843542c21aa2",
+        "f2fa948ef593ba4c5c58f9abccbfb61ea58e1252a417b8f07a061ebee23cf324",
     ),
     (
         "testdata/parity/dht/dht_crawler_request_meta_info.jsonl",
         include_bytes!("../../../../testdata/parity/dht/dht_crawler_request_meta_info.jsonl"),
-        "88fe01731568a627012c507fc2c0a58a7761092a346d4ab3b0bdade96def38a8",
+        "1f076ab16fc1f01e2846e1f390bf406eaf176644a30f01001b1f51ade725e0aa",
     ),
     (
         "testdata/parity/dht/dht_crawler_scrape.jsonl",
         include_bytes!("../../../../testdata/parity/dht/dht_crawler_scrape.jsonl"),
-        "49cb17dc7cb557429a841dfc6da24d293c20a765215586f1f15ab44d11b49f97",
+        "a17d135e6e32ba265fb075dabc1a5537c8b4b1cdf1e1a90834202ddb69179cdd",
     ),
     (
         "testdata/parity/dht/dht_info_hash_block_filter.jsonl",
@@ -1213,7 +1213,7 @@ mod tests {
                 vector.sample_infohashes_capacity
             );
             assert_eq!(
-                i64::try_from(projection.maintenance.sample_infohashes_places.get()).unwrap(),
+                i64::try_from(projection.maintenance.sample_infohashes_places.get().get()).unwrap(),
                 vector.sample_infohashes_concurrency
             );
             assert_eq!(
@@ -1230,6 +1230,7 @@ mod tests {
                         .downstream
                         .get_peers_lane
                         .worker_max_inflight
+                        .get()
                         .get()
                 )
                 .unwrap(),
@@ -1260,6 +1261,7 @@ mod tests {
                         .downstream
                         .request_meta_info_lane
                         .worker_max_inflight
+                        .get()
                         .get()
                 )
                 .unwrap(),

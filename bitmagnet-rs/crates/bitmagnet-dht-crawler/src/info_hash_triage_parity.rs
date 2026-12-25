@@ -29,7 +29,7 @@ const FIXTURE_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../testdata/parity/dht/dht_crawler_info_hash_triage.jsonl"
 ));
-const FIXTURE_SHA256: &str = "cc17c0525288c47dfeb7637292cfc1def6e047263fa4b14b0de6f8cc2bb26e60";
+const FIXTURE_SHA256: &str = "75cb4e88f58d26f44c58b5f8ce62fd52b10b3714d09616241663a8d686e418e6";
 const FIXTURE_IDS: [&str; 7] = [
     "production_source_factory_and_lifecycle_contract",
     "dedup_filter_lookup_and_decision_matrix",
@@ -136,7 +136,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 15] = [
     (
         "internal/dhtcrawler/config.go",
         include_bytes!("../../../../internal/dhtcrawler/config.go"),
-        "b3cac15378cdca0f21c5f21f37aeb0679815d5bacd16bfa0c3bac2af56db87ef",
+        "a3a40dac688addedf02bcceda6f085e314cf2ad90d83a9fef6773aff7f4e34a3",
     ),
     (
         "internal/dhtcrawler/crawler.go",
@@ -383,6 +383,13 @@ impl DhtTorrentTriageLookup for ScriptLookup {
             Step::Ok(result) => Ok(result),
             Step::Err(message) => Err(Box::new(io::Error::other(message))),
         }
+    }
+
+    async fn saved_under_other_hash(
+        &self,
+        _: &[Id20],
+    ) -> Result<HashSet<Id20>, TriageCollaboratorError> {
+        Ok(HashSet::new())
     }
 }
 
@@ -1243,7 +1250,9 @@ async fn replay_blocked_route(fixture: &Fixture, expected_route: Route) -> Repla
     let prefix_len = match expected_route {
         Route::New => DHT_GET_PEERS_ROUTE_CAPACITY,
         Route::Scraped => DHT_SCRAPE_ROUTE_CAPACITY,
-        Route::Known | Route::Blocked => unreachable!("nothing holds it up"),
+        Route::Known | Route::KnownOtherName | Route::Blocked => {
+            unreachable!("nothing holds it up")
+        }
     };
     for index in 0..prefix_len {
         let value = DhtInfoHashTriageRequest {

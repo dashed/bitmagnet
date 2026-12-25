@@ -1,9 +1,9 @@
 //! Takes the steps `spock test` picks from `docs/dev/rust-rewrite/spec/dht_table.spock` with the
 //! real [`KTableCore`]. `drive-dht-table.sh` starts it.
 //!
-//! What is reported is read from the core after each call: both trees, both maps, and what is known
-//! at each address. Other IDs fill one bucket of each tree, all but one place, so that the rule of
-//! admission is the real one, with its real capacity.
+//! What is reported is read from the core after each call: the nodes, the hashes with their peers, and
+//! what is known at each address. Other IDs fill one bucket of each tree, all but one place, so that
+//! the rule of admission is the real one, with its real capacity.
 
 use std::io::{BufRead as _, Write as _};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -132,9 +132,6 @@ impl Driver {
                     let key = ReverseAddress::from_socket_addr(was.unwrap().addr);
                     self.core.reverse.entry(key).or_default().peer_id = id;
                 }
-                if self.bug == "still-in-the-tree" && there {
-                    self.core.nodes.parts().0.put(id);
-                }
                 dropped(there)
             }
             "drop_addr" => {
@@ -155,8 +152,8 @@ impl Driver {
                     peers.truncate(1);
                 }
                 if self.bug == "newest-goes" {
-                    if let Some(entry) = self.core.hashes.get_mut(&id) {
-                        entry.peers.reverse();
+                    if let Some(peers) = self.core.hashes.get_mut(id) {
+                        peers.reverse();
                     }
                 }
                 answer(self.core.put_hash(id, &peers))
@@ -165,46 +162,22 @@ impl Driver {
         };
     }
 
-    fn state(&mut self) -> Value {
+    fn state(&self) -> Value {
         let numbers = || (0..DISTANCES.len()).map(|number| (number, id(&json!(number))));
-        let filled = self.filled;
+        let (core, filled) = (&self.core, self.filled);
+        assert!(others(filled).all(|id| core.node(id).is_some() && core.hash(id).is_some()));
 
-        let (tree, map) = self.core.nodes.parts();
-        let node_tree: Vec<_> = numbers()
-            .filter(|(_, id)| tree.contains(*id))
-            .map(|(number, _)| number)
+        let nodes: Vec<_> = numbers()
+            .filter_map(|(number, id)| Some(json!([number, place(core.node(id)?.addr)])))
             .collect();
-        assert_eq!(tree.count(), filled + node_tree.len());
-        assert!(others(filled).all(|id| tree.contains(id) && map.contains_key(&id)));
-        let in_map: Vec<_> = numbers()
-            .filter_map(|(number, id)| Some((number, *map.get(&id)?)))
-            .collect();
-        let core = &self.core;
-        assert!(others(filled).all(|id| core.hash(id).is_some()));
-        assert_eq!(core.node_count(), filled + in_map.len());
-        // `node` goes through the tree, and stops the program if the tree has more than the map.
-        if in_map.iter().map(|(number, _)| number).eq(&node_tree) {
-            for (number, id) in numbers() {
-                let there = in_map.iter().find(|(other, _)| *other == number);
-                assert_eq!(core.node(id), there.map(|(_, node)| *node));
-            }
-        }
-        let nodes: Vec<_> = in_map
-            .iter()
-            .map(|(number, node)| json!([number, place(node.addr)]))
-            .collect();
+        assert_eq!(core.node_count(), filled + nodes.len());
 
-        let hash_tree: Vec<_> = numbers()
-            .filter(|(_, id)| core.hash_routing.contains(*id))
-            .map(|(number, _)| number)
-            .collect();
-        assert_eq!(core.hash_routing.count(), filled + hash_tree.len());
         let hashes: Vec<_> = numbers()
             .filter_map(|(number, id)| {
                 // In the order in which they go. What `hash` returns is sorted.
-                let peers = core.hashes.get(&id)?.peers.iter();
-                let peers: Vec<_> = peers.map(|peer| place(peer.addr)).collect();
+                let peers = core.hashes.get(id)?;
                 assert_eq!(core.hash(id)?.peers.len(), peers.len());
+                let peers: Vec<_> = peers.iter().map(|peer| place(peer.addr)).collect();
                 Some(json!([number, peers]))
             })
             .collect();
@@ -223,9 +196,7 @@ impl Driver {
         assert_eq!(core.reverse_address_count(), known.len());
 
         json!({
-            "node_tree": node_tree,
             "nodes": nodes,
-            "hash_tree": hash_tree,
             "hashes": hashes,
             "known": known,
             "answer": self.answer,

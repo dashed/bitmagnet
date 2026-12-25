@@ -29,7 +29,7 @@ const FIXTURE_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../testdata/parity/dht/dht_crawler_get_peers.jsonl"
 ));
-const FIXTURE_SHA256: &str = "ef17b77d030a40a7fd79c1fddd4c4b88fd0ba10153472497178e53508bdb3bdc";
+const FIXTURE_SHA256: &str = "353266239805b932abb55dc5cd1c8e6a4abf0b750fe2c00c53862af5002f2d14";
 
 const FIXTURE_IDS: [&str; 8] = [
     "production_source_factory_and_lifecycle_contract",
@@ -202,7 +202,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 16] = [
     (
         "internal/dhtcrawler/config.go",
         include_bytes!("../../../../internal/dhtcrawler/config.go"),
-        "b3cac15378cdca0f21c5f21f37aeb0679815d5bacd16bfa0c3bac2af56db87ef",
+        "a3a40dac688addedf02bcceda6f085e314cf2ad90d83a9fef6773aff7f4e34a3",
     ),
     (
         "internal/dhtcrawler/crawler.go",
@@ -242,7 +242,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 16] = [
     (
         "internal/protocol/dht/ktable/hash.go",
         include_bytes!("../../../../internal/protocol/dht/ktable/hash.go"),
-        "c47c7c11cf41070d92f6106d5c2c70e1a97d16331f8e816751b041bf6834691f",
+        "12912556b9db35ec23864850ac16769dc8565bf02a3564e1b21f6b3cb86916c7",
     ),
     (
         "internal/protocol/dht/ktable/keyspace.go",
@@ -278,7 +278,7 @@ const PREREQUISITE_FIXTURES: [(&str, &[u8], &str); 5] = [
             env!("CARGO_MANIFEST_DIR"),
             "/../../../testdata/parity/dht/dht_crawler_discovered_nodes.jsonl"
         )),
-        "095b4b6ff14a912149689192989c6f75fe528d38035859e345163229edb70024",
+        "94902987c68877ce128c406c578816cd3ec61c25a99bc2be946d97e4b34c2cb3",
     ),
     (
         "testdata/parity/dht/dht_crawler_info_hash_triage.jsonl",
@@ -286,7 +286,7 @@ const PREREQUISITE_FIXTURES: [(&str, &[u8], &str); 5] = [
             env!("CARGO_MANIFEST_DIR"),
             "/../../../testdata/parity/dht/dht_crawler_info_hash_triage.jsonl"
         )),
-        "cc17c0525288c47dfeb7637292cfc1def6e047263fa4b14b0de6f8cc2bb26e60",
+        "75cb4e88f58d26f44c58b5f8ce62fd52b10b3714d09616241663a8d686e418e6",
     ),
     (
         "testdata/parity/dht/ktable_core.jsonl",
@@ -622,8 +622,8 @@ fn assert_source_contract(source: &Source) {
     assert!(source.discovery_cancellation_retains_prefix);
     assert!(source.discovery_cancellation_scans_suffix);
     assert!(source.discovery_in_accessor_evaluated_for_suffix);
-    // Go takes at most 200 peers of a reply, in a random order. This port takes all of them, in the order
-    // of the reply.
+    // Go takes at most 200 peers of a reply, in a random order. In this port the client does that, before
+    // the worker sees the reply.
     assert!(!source.peer_order_and_duplicates_preserved);
     assert!(source.put_hash_precedes_metadata);
     assert!(source.metadata_cancellation_preserves_put_hash);

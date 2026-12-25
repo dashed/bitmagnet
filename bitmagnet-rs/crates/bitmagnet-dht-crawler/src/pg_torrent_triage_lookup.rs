@@ -1,5 +1,7 @@
 //! PostgreSQL adapter for the info-hash-triage database projection.
 
+use std::collections::HashSet;
+
 use async_trait::async_trait;
 use bitmagnet_db::{DbError, PgPool, Result as DbResult};
 use bitmagnet_dht::Id20;
@@ -28,6 +30,16 @@ LEFT JOIN torrents_torrent_sources \
 ON torrents.info_hash = torrents_torrent_sources.info_hash \
 AND torrents_torrent_sources.source = $1 \
 WHERE torrents.info_hash = ANY($2::bytea[])";
+
+/// The row of a torrent has its hash of version 1 and the whole one of version 2, of which the DHT uses
+/// the first 20 bytes. So this looks for the first one that is not smaller, and compares these. With the
+/// limits PostgreSQL reads one entry of an index for each hash. Without them it may decide to read the
+/// whole table. The Go crawler asks the same.
+const OTHER_HASH_SQL: &str = "\
+SELECT asked.hash FROM unnest($1::bytea[]) AS asked(hash) \
+WHERE (SELECT true FROM torrents WHERE info_hash_v1 = asked.hash LIMIT 1) \
+OR substring((SELECT info_hash_v2 FROM torrents WHERE info_hash_v2 >= asked.hash \
+ORDER BY info_hash_v2 LIMIT 1) FROM 1 FOR 20) = asked.hash";
 
 #[derive(Debug, sqlx::FromRow)]
 struct RawTriageRow {
@@ -89,6 +101,18 @@ impl PgDhtTorrentTriageLookup {
             .await?;
         rows.into_iter().map(decode_row).collect()
     }
+
+    async fn other_hash_db(&self, info_hashes: &[Id20]) -> DbResult<HashSet<Id20>> {
+        if info_hashes.is_empty() {
+            return Ok(HashSet::new());
+        }
+
+        let rows: Vec<Vec<u8>> = sqlx::query_scalar(OTHER_HASH_SQL)
+            .bind(lookup_bindings(info_hashes))
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter().map(|hash| decode_hash(hash)).collect()
+    }
 }
 
 #[async_trait]
@@ -101,6 +125,15 @@ impl DhtTorrentTriageLookup for PgDhtTorrentTriageLookup {
             .await
             .map_err(|error| Box::new(error) as TriageCollaboratorError)
     }
+
+    async fn saved_under_other_hash(
+        &self,
+        info_hashes: &[Id20],
+    ) -> Result<HashSet<Id20>, TriageCollaboratorError> {
+        self.other_hash_db(info_hashes)
+            .await
+            .map_err(|error| Box::new(error) as TriageCollaboratorError)
+    }
 }
 
 fn lookup_bindings(info_hashes: &[Id20]) -> Vec<Vec<u8>> {
@@ -110,13 +143,17 @@ fn lookup_bindings(info_hashes: &[Id20]) -> Vec<Vec<u8>> {
         .collect()
 }
 
-fn decode_row(row: RawTriageRow) -> DbResult<DhtTorrentTriageRow> {
-    let info_hash = Id20::from_slice(&row.info_hash).map_err(|error| {
+fn decode_hash(hash: &[u8]) -> DbResult<Id20> {
+    Id20::from_slice(hash).map_err(|error| {
         DbError::Decode(format!(
             "DHT triage info_hash ({} bytes): {error}",
-            row.info_hash.len()
+            hash.len()
         ))
-    })?;
+    })
+}
+
+fn decode_row(row: RawTriageRow) -> DbResult<DhtTorrentTriageRow> {
+    let info_hash = decode_hash(&row.info_hash)?;
     let files_status = row.files_status.parse::<FilesStatus>().map_err(|error| {
         DbError::Decode(format!(
             "DHT triage files_status {:?}: {error}",

@@ -12,6 +12,7 @@ bendy.workspace = true
 bitmagnet-bloom = { path = "../bitmagnet-bloom" }
 bitmagnet-common = { path = "../bitmagnet-common" }
 bitmagnet-routing-tree = { path = "../bitmagnet-routing-tree" }
+fastrand.workspace = true
 getrandom.workspace = true
 hex.workspace = true
 md-5.workspace = true
