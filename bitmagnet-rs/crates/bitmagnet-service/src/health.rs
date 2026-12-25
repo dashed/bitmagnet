@@ -242,6 +242,10 @@ async fn ask_postgresql(
     limit: Duration,
     says: watch::Sender<Heard>,
 ) {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a steady beat, also while PostgreSQL is down"
+    )]
     let mut turns = interval(every);
     turns.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
