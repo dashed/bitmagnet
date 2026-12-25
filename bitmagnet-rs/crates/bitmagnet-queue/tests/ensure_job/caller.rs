@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context as _, Result};
 use bitmagnet_queue::{
-    ensure_jobs_after_commit, insert_job_idempotent_with_executor, process_torrent_job,
-    ProcessTorrentParams, ProtocolId, QueueJob, QueueJobOptions, QueuePgError,
+    ensure_jobs_after_commit, ensure_jobs_due_now, insert_job_idempotent_with_executor,
+    process_torrent_job, ProcessTorrentParams, ProtocolId, QueueJob, QueueJobOptions, QueuePgError,
 };
 use serde_json::json;
 use sqlx::postgres::PgConnectOptions;
@@ -40,6 +40,12 @@ pub(super) enum Insert {
 pub(super) enum Asks {
     /// The real code.
     EnsuresJobs,
+    /// The real code, for jobs that are due as well.
+    EnsuresDueJobs,
+    /// The same in two statements: whatever waits and is free becomes due before the
+    /// jobs are ensured, or after that.
+    PullsThenEnsures,
+    EnsuresThenPulls,
     /// Go's real code, in a program of its own.
     EnsuresJobsInGo,
     /// An insert that skips active jobs, which was all there was before.
@@ -79,6 +85,37 @@ async fn insert_all(
     Ok(())
 }
 
+async fn pull(
+    transaction: &mut Transaction<'_, Postgres>,
+    jobs: &[QueueJob],
+) -> Result<(), QueuePgError> {
+    for job in jobs {
+        sqlx::query(
+            "UPDATE queue_jobs SET status = 'pending', retries = 0, run_after = now() \
+             WHERE id IN (SELECT id FROM queue_jobs \
+                          WHERE payload = $1::jsonb AND status IN ('pending', 'retry') \
+                          FOR UPDATE SKIP LOCKED)",
+        )
+        .bind(&job.payload)
+        .execute(&mut **transaction)
+        .await?;
+    }
+    Ok(())
+}
+
+async fn in_two_statements(
+    transaction: &mut Transaction<'_, Postgres>,
+    jobs: &[QueueJob],
+    pulls_first: bool,
+) -> Result<(), QueuePgError> {
+    if pulls_first {
+        pull(transaction, jobs).await?;
+        return ensure_jobs_after_commit(transaction, jobs).await;
+    }
+    ensure_jobs_after_commit(transaction, jobs).await?;
+    pull(transaction, jobs).await
+}
+
 /// `asked` hears when all jobs were asked for. If `may_commit` ends without a
 /// word, the transaction is rolled back.
 async fn run(
@@ -97,6 +134,9 @@ async fn run(
     let jobs: Vec<_> = jobs.iter().map(|torrents| job(torrents)).collect();
     let result = match asks {
         Asks::EnsuresJobs => ensure_jobs_after_commit(&mut transaction, &jobs).await,
+        Asks::EnsuresDueJobs => ensure_jobs_due_now(&mut transaction, &jobs).await,
+        Asks::PullsThenEnsures => in_two_statements(&mut transaction, &jobs, true).await,
+        Asks::EnsuresThenPulls => in_two_statements(&mut transaction, &jobs, false).await,
         Asks::InsertsJobs => insert_all(&mut transaction, &jobs).await,
         Asks::Nothing => Ok(()),
         Asks::EnsuresJobsInGo => bail!("Go does that"),

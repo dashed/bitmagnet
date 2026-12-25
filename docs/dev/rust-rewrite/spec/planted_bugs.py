@@ -57,6 +57,7 @@ HELPERS = {
     "go-feed": 'CGO_ENABLED=0 go test -tags integration -c -o "$OUT" ./internal/torznab',
     "lean-batch-planner": LAKE.format("batch-planner"),
     "lean-ensure-job": LAKE.format("ensure-job"),
+    "lean-versions": LAKE.format("versions"),
 }
 
 
