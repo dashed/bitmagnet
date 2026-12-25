@@ -122,6 +122,7 @@ model dht_loop::real_limit                           ok
 model dht_loop::driven                               ok in only 1 states
 model dht_loop::driven_one_failure_less              ok in only 1 states
 model dht_loop::driven_exactly_the_limit             ok in only 1 states
+model dht_loop::driven_replies_fail                  ok in only 1 states
 
 model dht_transactions::transactions                                     ok
 model dht_transactions::none_is_free                                     ok
@@ -208,6 +209,10 @@ inductive stage_ledger::any_size~StartsWhenClosed                 refused State:
 
 model program_frame::program                                              ok
 model program_frame::cuts_a_client                                        ok in only 7 states
+model program_frame::stops_during_the_start                               ok in only 5 states
+model program_frame::drops_the_work                                       ok in only 12 states
+model program_frame::loses_its_http_server                                ok in only 7 states
+model program_frame::leaves_the_metrics                                   ok in only 9 states
 model program_frame::clients_are_the_work                                 ok
 model program_frame::bug_never_runs_the_work                              invariant State::it_runs_the_work
 model program_frame::bug_misses_a_signal_during_the_start                 invariant State::hears_every_reason_to_stop
@@ -564,6 +569,7 @@ driver dht_loop::dht_loop                                  works  ok in 150 runs
 driver dht_loop::dht_loop_to_every_corner                  works  ok in 50 runs
 driver dht_loop::dht_loop_one_failure_less_than_the_limit  works  ok in 5 runs
 driver dht_loop::dht_loop_exactly_the_limit                works  ok in 2 runs
+driver dht_loop::dht_loop_replies_fail                     works  ok in 1 runs
 driver dht_loop::bug_dht_loop_stops_at_a_failed_reply      works  diverges
 driver dht_loop::bug_dht_loop_never_tries_again            works  diverges
 driver dht_loop::bug_dht_loop_refuses_everything           works  refused_enabled before its first step
@@ -619,6 +625,10 @@ driver stage_ledger::bug_has_a_lower_limit                        works  refused
 
 driver program_frame::frame                                               works  ok in 150 runs
 driver program_frame::frame_cuts_a_client                                 works  ok in 1 runs
+driver program_frame::frame_stops_during_the_start                        works  ok in 1 runs
+driver program_frame::frame_drops_the_work                                works  ok in 1 runs
+driver program_frame::frame_loses_its_http_server                         works  ok in 1 runs
+driver program_frame::frame_leaves_the_metrics                            works  ok in 1 runs
 driver program_frame::frame_to_every_corner                               works  ok in 50 runs
 driver program_frame::clients_are_the_work_of_the_frame                   works  ok in 100 runs
 driver program_frame::bug_frame_misses_the_second_signal                  works  diverges
@@ -794,6 +804,8 @@ generated feed_text               passed 5000 tests
 # Tests with a verdict of their own. Every test in the module or the Go package of one that is listed
 # needs a line. A skipped one ran no test.
 test queue_pg::rights::the_batch_worker_needs_all_its_rights_and_no_more  ok
+test writer_load_pg::the_version_is_that_of_the_rows_that_were_loaded              ok
+test writer_load_pg::raw_snapshots_share_the_loaded_keyset_and_preserve_database_values  ok
 test worker_pg::worker_loop::the_hard_cases_follow_the_model     ok
 test worker_pg::worker_loop::an_altered_run_is_refused           ok
 test worker_pg::worker_loop::the_workers_loop_follows_its_model  ok
@@ -817,6 +829,7 @@ test worker_pg::deletes::a_torrent_that_changed_after_the_last_look_is_not_delet
 test worker_pg::deletes::deletions_follow_the_model_of_sole_mode  ok
 test worker_pg::deletes::a_torrent_ends_the_same_in_any_grouping_of_jobs  ok
 test worker_pg::stale::a_torrent_that_changed_since_it_was_read_is_classified_again  ok
+test worker_pg::stale::a_job_does_not_wait_for_whoever_writes_one_of_its_torrents  ok
 test worker_pg::stale::the_new_job_keeps_the_request  ok
 test worker_pg::stale::a_busy_torrent_is_left_alone_for_a_while  ok
 test worker_pg::stale::only_what_is_written_is_locked_and_no_more_than_it_takes  ok
@@ -1024,10 +1037,35 @@ theorem Bitmagnet.Queue.EnsureJob.without_a_lock_a_change_is_lost               
 theorem Bitmagnet.Queue.EnsureJob.without_a_look_a_change_is_lost                 Quot.sound, propext
 theorem Bitmagnet.Queue.EnsureJob.without_the_lock_until_the_end_a_change_is_lost  Quot.sound, propext
 
+theorem Bitmagnet.Blocking.Versions.a_held_torrent_is_as_it_was_read                        Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Blocking.Versions.a_torrent_that_nobody_touches_is_unchanged              Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Blocking.Versions.a_version_never_comes_back                              Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Blocking.Versions.alone_it_is_held                                        Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Blocking.Versions.alone_it_is_held_to_delete                              Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Blocking.Versions.each_round_has_fewer_torrents                           Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Blocking.Versions.each_torrent_gets_one_answer                            Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Blocking.Versions.known_limit_a_hint_gets_into_a_save                     Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Blocking.Versions.known_limit_a_source_is_written_before_the_delete       Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Blocking.Versions.known_limit_go_adds_an_association                      Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Blocking.Versions.known_limit_what_comes_and_goes_is_not_noticed          Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Blocking.Versions.nobody_adds_to_a_torrent_to_delete                      Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Blocking.Versions.without_a_lock_on_the_associations_a_change_is_missed   Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Blocking.Versions.without_a_second_read_a_change_is_missed                Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Blocking.Versions.without_comparing_the_locks_a_change_is_missed          Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Blocking.Versions.without_for_update_a_hint_gets_in                       Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Blocking.Versions.without_one_snapshot_a_change_is_missed                 Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Blocking.Versions.without_the_locks_first_a_change_is_missed              Classical.choice, Quot.sound, propext
+
 # The definitions that the theorems are about, beside the real code.
 generated batch_planner  passed 10000 tests
 generated batch_runs     passed 10000 tests
 generated ensure_job     passed 3000 tests
+generated versions       passed 1500 tests
+
+# Each weaker rule's run, against the real code, and what a vacuum does to the versions.
+test bitmagnet_blocking::versions::beside_lean::each_step_is_as_in_the_lean_definition  ok
+test bitmagnet_blocking::versions::beside_lean::the_runs_that_a_weaker_rule_misses      ok
+test bitmagnet_blocking::versions::beside_lean::a_freeze_is_no_change_and_every_update_is  ok
 
 [proofs]
 
