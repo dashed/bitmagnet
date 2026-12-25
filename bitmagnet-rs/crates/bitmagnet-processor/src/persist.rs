@@ -312,6 +312,27 @@ pub enum PersistError {
     InvalidInfoHash(#[from] super::MaterializeError),
 }
 
+impl PersistError {
+    /// Whether this is about what was to be written, so that a retry meets it again.
+    /// PostgreSQL doesn't say which torrent it was.
+    pub(crate) fn is_about_the_data(&self) -> bool {
+        match self {
+            Self::Database(error) => (error.as_database_error())
+                .and_then(sqlx::error::DatabaseError::code)
+                .is_some_and(|code| {
+                    // A value that the type or an index can't hold, a missing one, and one
+                    // that a check refuses. Not all of class 23: a duplicate key or a missing
+                    // reference can come from someone who writes at the same time.
+                    code.starts_with("22")
+                        || code.starts_with("54")
+                        || matches!(&*code, "23502" | "23514")
+                }),
+            Self::Blocking(_) => false,
+            _ => true,
+        }
+    }
+}
+
 /// The cause of a [`PersistError::Blocking`], which Go's job text
 /// (`blocking whole-torrent deletes failed`) leaves out.
 #[derive(Clone, Debug, PartialEq, Eq)]

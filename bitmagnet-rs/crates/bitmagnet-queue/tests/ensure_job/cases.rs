@@ -539,7 +539,7 @@ async fn an_invalid_job_is_refused_before_the_first_statement() {
 async fn a_transaction_that_asks_twice_adds_one_job() {
     let database = Database::copy("twice").await;
     let params = ProcessTorrentParams {
-        info_hashes: vec![ProtocolId::from_hex(A).unwrap()],
+        info_hashes: ProtocolId::from_hex(A).unwrap().into(),
         ..ProcessTorrentParams::default()
     };
     let options = QueueJobOptions {

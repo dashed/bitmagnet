@@ -202,6 +202,10 @@ reads the torrents of each of `jobs`:
   that makes copies, and every other producer insists on `hex(sha256(queue || payload))`.
   Nobody who claims a job, in Go or here, compares its fingerprint with its payload.
 
+Two `process_torrent` jobs for the same torrents are the same only if both name them in the same
+order and as often. In Rust a job names each once: `ProcessTorrentParams::info_hashes` is a
+`JobTorrents`, which drops repeats, also those of a job that Go queued. The order stays.
+
 The rule is one function in PostgreSQL, `ensure_process_torrent_jobs` of migrations 38 and 43, which
 Go and the functions of the batch queue can call too. It is only for the queue
 `process_torrent`, and takes the payload as text, since the fingerprint comes from the text. It
@@ -231,8 +235,9 @@ after 1,000 such rounds for one job it raises `QJ001`. Contention does not get t
 `queue_jobs` that drops the insert without an error does.
 
 What it does not promise: when the job runs, since a job that has failed waits for its next
-try (see [below](#a-job-that-is-due-now)), and that only one job has a torrent. If number 1 has ended while a copy waits, the next
-caller adds number 1 once more, which costs a run and nothing else.
+try (see [below](#a-job-that-is-due-now)), and that only one job has a torrent. If number 1 has
+ended while a copy waits, the next caller adds number 1 once more, which costs a run and nothing
+else.
 
 Two transactions can still deadlock. An insert also waits for a worker that has settled the same
 job and has not committed yet. So a worker that has settled B and asks for A, and a call for A and

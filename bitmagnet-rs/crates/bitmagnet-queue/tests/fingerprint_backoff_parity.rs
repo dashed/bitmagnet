@@ -80,7 +80,7 @@ fn build_job(input: &Value) -> Result<QueueJob> {
                 classify_mode: i32_field(input, "classifyMode"),
                 classifier_workflow: str_field(input, "classifierWorkflow"),
                 classifier_flags: flags(input),
-                info_hashes,
+                info_hashes: info_hashes.into(),
             };
             let opts = QueueJobOptions::default().with_priority(i32_field(input, "priority"));
             Ok(process_torrent_job(&params, opts)?)
