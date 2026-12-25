@@ -84,8 +84,8 @@ guarantees = ["backoff", "follower-wait", "dht-loop"]
 name = "The frame of a program"
 owner = "bitmagnet-rs/crates/bitmagnet-program/src/frame.rs"
 rules_out = "A signal that is missed, a metrics server that keeps a program from ending, a stop without a limit"
-state = "The DHT observer runs in it. The DHT crawler still has its own, of about 680 lines. All others wait for a signal by themselves, without a limit for their stop."
-next = "The crawler. Then one program out of all, see [#41](https://github.com/dashed/bitmagnet/issues/41), whose parts are the work of one frame."
+state = "The DHT crawler and the DHT observer run in it. All others wait for a signal by themselves, without a limit for their stop."
+next = "The programs of the queue. Then one program out of all, see [#41](https://github.com/dashed/bitmagnet/issues/41), whose parts are the work of one frame."
 instead_of = 'shutdown_signal\('
 left = [
   "bitmagnet-api/src/main.rs",
@@ -100,6 +100,16 @@ left = [
   "bitmagnet-torznab/src/main.rs",
 ]
 guarantees = ["program-end", "crawler-stop", "worker-loop"]
+
+[[abstraction]]
+name = "The HTTP server of a program"
+owner = "bitmagnet-rs/crates/bitmagnet-program/src/http.rs"
+rules_out = "A client that keeps a connection by sending nothing, or keeps a program from ending. A server that spins if the process has no file descriptor left"
+state = "The frame makes it, so the two DHT programs have it. The others call `axum::serve`, which sets no limit for a request's head."
+next = "The JSON API, see [#84](https://github.com/dashed/bitmagnet/pull/84), then Torznab. GraphQL keeps its gap, because it goes away with [#44](https://github.com/dashed/bitmagnet/issues/44)."
+instead_of = 'axum::serve\('
+left = ["bitmagnet-api/src/main.rs", "bitmagnet-graphql/src/main.rs", "bitmagnet-torznab/src/main.rs"]
+guarantees = ["program-end"]
 
 [[abstraction]]
 name = "A decision without I/O"
@@ -117,10 +127,10 @@ part = "DHT messages"
 promise = "Every packet from the network becomes a message that keeps the rules, or an error"
 owner = ["bitmagnet-rs/crates/bitmagnet-dht/src/inbound.rs"]
 programs = ["bitmagnet-dht-crawler-app"]
-state = "Whole messages: fixed cases, and recorded answers of Go. The smallest parts are proven for every input: what a string, a number and an ID are, and where a container starts and ends."
+state = "Whole messages: fixed cases, and recorded answers of Go. The smallest parts are proven for every input: what a string, a number and an ID are, and where a container starts and ends. So is that an odd entry in `values` costs no other one, and an `ip` without a port nothing."
 evidence = ["harness bitmagnet_dht::inbound::proofs::*"]
-controls = "21 bugs planted in the Rust code, one at a time, in CI: `kani_controls.py bitmagnet-dht`"
-missing = "A proof about whole messages, so this has no level 5 yet."
+controls = "26 bugs planted in the Rust code, one at a time, in CI: `kani_controls.py bitmagnet-dht`"
+missing = "Proofs about the other messages, so this has no level 5 yet."
 change = "None before the proof: `decode_inbound` is the only way in."
 technique = "Kani on the real decoder: for every packet up to a stated length it ends, stays inside its input and accepts only what keeps the rules. Contracts on the small functions for every length."
 accept = "The harnesses run in CI, each kind of message is shown to be reachable, and two planted bugs for each rule are refused."
@@ -252,7 +262,7 @@ needs = ["stage-books", "[#38](https://github.com/dashed/bitmagnet/issues/38)"]
 [guarantee.only_in]
 '\bOption<Entry>' = ["bitmagnet-dht-crawler/src/stage/books.rs", "bitmagnet-stage-ledger/src/lib.rs"]
 # No stage has tasks of its own. These are the module, what runs whole programs, and the DHT's own workers.
-'JoinSet::new\(' = ["bitmagnet-dht-crawler/src/stage.rs", "bitmagnet-dht-crawler/src/pipeline_supervisor.rs", "bitmagnet-dht-crawler/src/observe_only_supervisor.rs", "bitmagnet-dht-crawler-app/src/process.rs", "bitmagnet-program/src/http.rs", "bitmagnet-dht/src/dht_concurrent_supervisor.rs", "bitmagnet-dht/src/dht_crawler_maintenance_supervisor.rs", "bitmagnet-dht/src/dht_discovered_node_find_worker.rs", "bitmagnet-dht/src/dht_discovered_node_ping_worker.rs", "bitmagnet-dht/src/dht_sample_infohashes_worker.rs"]
+'JoinSet::new\(' = ["bitmagnet-dht-crawler/src/stage.rs", "bitmagnet-dht-crawler/src/pipeline_supervisor.rs", "bitmagnet-dht-crawler/src/observe_only_supervisor.rs", "bitmagnet-program/src/http.rs", "bitmagnet-dht/src/dht_concurrent_supervisor.rs", "bitmagnet-dht/src/dht_crawler_maintenance_supervisor.rs", "bitmagnet-dht/src/dht_discovered_node_find_worker.rs", "bitmagnet-dht/src/dht_discovered_node_ping_worker.rs", "bitmagnet-dht/src/dht_sample_infohashes_worker.rs"]
 
 [[guarantee]]
 id = "stage-books"
@@ -282,11 +292,11 @@ needs = ["[#38](https://github.com/dashed/bitmagnet/issues/38)"]
 id = "crawler-stop"
 part = "DHT crawler"
 promise = "A stop ends the crawler in time, from outside or inside, also with a silent database, and says what it cut off"
-owner = ["bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pipeline_supervisor.rs", "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs", "bitmagnet-rs/crates/bitmagnet-stage-ledger/src/lib.rs", "bitmagnet-rs/crates/bitmagnet-dht-crawler-app/src/process.rs"]
+owner = ["bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pipeline_supervisor.rs", "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs", "bitmagnet-rs/crates/bitmagnet-stage-ledger/src/lib.rs"]
 spec = ["docs/dev/rust-rewrite/spec/crawler_stages.spock", "docs/dev/rust-rewrite/spec/stage_ledger.spock"]
 programs = ["bitmagnet-dht-crawler-app"]
 levels = [1, 2, 3]
-state = "The clock starts in one place for all three triggers. A stage on the module ends in one place, and the books refuse a hash or a batch after that, whatever its loop does."
+state = "The clock starts in one place for all three triggers. It is the clock of the program, which also hears the second signal. A stage on the module ends in one place, and the books refuse a hash or a batch after that, whatever its loop does."
 evidence = ["model crawler_stages::*", "driver crawler_stages::*", "generated crawler_histories", "generated crawler_histories::*", "inductive stage_ledger::*", "driver stage_ledger::*"]
 bypasses = "A stage takes any future for its stop, also one that never ends."
 bounds = "One stop for each run, with a paused clock. That nothing starts once a stage is closed holds for every size. That a closed stage ends is checked for two batches."
@@ -327,20 +337,21 @@ part = "DHT crawler"
 promise = "A program hears every signal, closes what it opened in order, ends within its limit whatever its work or a client does, and says that all went well only if that is true"
 owner = ["bitmagnet-rs/crates/bitmagnet-program/src/frame.rs"]
 spec = ["docs/dev/rust-rewrite/spec/program_frame.spock"]
-programs = ["bitmagnet-dht-observe"]
+programs = ["bitmagnet-dht-crawler-app", "bitmagnet-dht-observe"]
 levels = [1, 2, 3]
 evidence = ["model program_frame::*", "driver program_frame::*"]
 bounds = "3 signals, 2 closers and 2 stops that the work asks for, with a paused clock and real sockets for HTTP. The metrics server and the signals are played by the driver. Real signals have a few fixed cases."
-bypasses = "`bitmagnet-dht-crawler-app` has a copy of its own. Work that blocks every thread of tokio, and a start that blocks its own thread, stop the clock."
+bypasses = "All other programs. Work that blocks every thread of tokio, and a start that blocks its own thread, stop the clock."
 state = "Work can't be made without the stop, and `main` can only return an end that the frame has made."
-missing = "The crawler in the frame, and a proof of the arithmetic of the limit for every limit."
-change = "The crawler moves in, and its supervisor takes the frame's clock."
+missing = "A proof of the arithmetic of the limit for every limit."
+change = "None is needed for the proof. The other programs move in one after the other."
 technique = "Types for the ways around it. Kani for the arithmetic, which has no I/O."
-accept = "No program with a stop of its own is left among the DHT programs, and a proof covers every limit."
+accept = "A proof covers every limit."
 priority = "P1"
 target = 4
 [guarantee.only_in]
-'SignalKind::terminate|signal::ctrl_c\(' = ["bitmagnet-common/src/signals.rs", "bitmagnet-dht-crawler-app/src/process.rs"]
+'SignalKind::terminate|signal::ctrl_c\(' = ["bitmagnet-common/src/signals.rs"]
+'hyper(_util)?::server|serve_connection\(' = ["bitmagnet-program/src/http.rs"]
 
 [[guarantee]]
 id = "crawler-save"
