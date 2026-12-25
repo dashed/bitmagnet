@@ -380,7 +380,8 @@ mod tests {
             let saves = &saves;
             async move {
                 sleep(Duration::from_millis(after)).await;
-                saves.in_the_way().waiting_since
+                let since = saves.in_the_way().waiting_since;
+                since.map(|since| since.duration_since(began))
             }
         };
         let ((), before, after) = tokio::join!(
@@ -388,7 +389,7 @@ mod tests {
             look(3_500),
             look(4_500)
         );
-        assert_eq!((before, after), (Some(began), None));
+        assert_eq!((before, after), (Some(Duration::ZERO), None));
         assert_eq!(began.elapsed(), Duration::from_secs(1 + 2 + 1 + 1));
         assert_eq!(numbers.ended.len(), 2);
     }
@@ -442,6 +443,10 @@ mod tests {
             ..Numbers::default()
         };
         let began = Instant::now();
+        let since = || {
+            let since = saves.in_the_way().waiting_since;
+            since.map(|since| since.duration_since(began))
+        };
         let (mut one, mut other) = (busy(), busy());
         let first = saves.save(&mut one, vec![0], &stuck);
         let second = async {
@@ -450,22 +455,21 @@ mod tests {
         };
         let look = async {
             sleep(Duration::from_secs(60)).await;
-            assert_eq!(saves.in_the_way().waiting_since, Some(began));
+            assert_eq!(since(), Some(Duration::ZERO));
         };
         let first = timeout(Duration::from_secs(100), first);
         let second = timeout(Duration::from_secs(200), second);
         let (first, second, ()) = tokio::join!(
             async {
                 let ended = first.await;
-                let since = saves.in_the_way().waiting_since;
-                assert_eq!(since, Some(began + Duration::from_secs(10)));
+                assert_eq!(since(), Some(Duration::from_secs(10)));
                 ended
             },
             second,
             look
         );
         assert!(first.is_err() && second.is_err());
-        assert_eq!(saves.in_the_way().waiting_since, None);
+        assert_eq!(since(), None);
         assert!(one.ended.is_empty() && other.ended.is_empty());
         // After 1, 2, 4, 8, 16 and then 30 seconds each time.
         assert_eq!(one.tried.len(), 8);

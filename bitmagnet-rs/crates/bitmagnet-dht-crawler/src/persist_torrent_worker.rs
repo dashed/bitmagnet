@@ -912,7 +912,16 @@ mod tests {
         for (writes, dropped, unsure) in [
             (busy.clone().collect::<Vec<_>>(), 3, 0),
             // It may be saved.
-            (std::iter::once(Unheard).chain(busy).collect(), 0, 3),
+            (std::iter::once(Unheard).chain(busy.clone()).collect(), 0, 3),
+            // The first torrent may be saved, and has ended. The others wait, and are not saved.
+            (
+                [Fails("no"), Unheard, Unheard, Unheard]
+                    .into_iter()
+                    .chain(busy)
+                    .collect(),
+                2,
+                0,
+            ),
         ] {
             let database = Database::new([], writes);
             let end = run(&database, requests.clone(), 3, Some(10)).await;
@@ -934,7 +943,7 @@ mod tests {
             );
             assert_eq!(end.stats.not_saving_for, None, "nothing waits any more");
             let waits = end.not_saving_for.expect("a batch waits");
-            assert!((HOUR - Duration::from_secs(1)..=HOUR).contains(&waits));
+            assert!((HOUR - Duration::from_secs(3)..=HOUR).contains(&waits));
         }
     }
 
