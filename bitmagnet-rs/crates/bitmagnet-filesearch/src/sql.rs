@@ -1030,7 +1030,9 @@ mod tests {
         let sq = build_facet_ext(&f, &paths());
         assert!(sq.sql.contains("WITH att AS"));
         assert!(!sq.sql.contains("/fact.parquet"));
-        assert!(sq.sql.contains("sum(file_count) AS c, sum(total_size) AS ts"));
+        assert!(sq
+            .sql
+            .contains("sum(file_count) AS c, sum(total_size) AS ts"));
         assert!(sq.sql.contains("GROUP BY extension"));
         assert_eq!(sq.params, vec![Param::Text("mkv".into())]);
     }
