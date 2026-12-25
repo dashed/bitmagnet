@@ -198,5 +198,6 @@ all = "warn"
 # What the proofs use of `cargo kani` beyond its stable part. It reads this from the folder that it is
 # started in, so start it here.
 [workspace.metadata.kani.unstable]
+function-contracts = true
 loop-contracts = true
 stubbing = true

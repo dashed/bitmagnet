@@ -101,24 +101,26 @@ jobs:
           - campaigns.py harnesses bitmagnet-dht::inbound::answer_proofs
           - campaigns.py harnesses bitmagnet-dht::inbound::message_proofs
           - campaigns.py harnesses bitmagnet-dht::inbound::proofs
+          - campaigns.py harnesses bitmagnet-dht::inbound::skip_proofs
           # Bugs planted in the code, a part of them on each machine.
           - kani_controls.py bitmagnet-bloom 1/3
           - kani_controls.py bitmagnet-bloom 2/3
           - kani_controls.py bitmagnet-bloom 3/3
-          - kani_controls.py bitmagnet-dht 1/14
-          - kani_controls.py bitmagnet-dht 2/14
-          - kani_controls.py bitmagnet-dht 3/14
-          - kani_controls.py bitmagnet-dht 4/14
-          - kani_controls.py bitmagnet-dht 5/14
-          - kani_controls.py bitmagnet-dht 6/14
-          - kani_controls.py bitmagnet-dht 7/14
-          - kani_controls.py bitmagnet-dht 8/14
-          - kani_controls.py bitmagnet-dht 9/14
-          - kani_controls.py bitmagnet-dht 10/14
-          - kani_controls.py bitmagnet-dht 11/14
-          - kani_controls.py bitmagnet-dht 12/14
-          - kani_controls.py bitmagnet-dht 13/14
-          - kani_controls.py bitmagnet-dht 14/14
+          - kani_controls.py bitmagnet-dht 1/15
+          - kani_controls.py bitmagnet-dht 2/15
+          - kani_controls.py bitmagnet-dht 3/15
+          - kani_controls.py bitmagnet-dht 4/15
+          - kani_controls.py bitmagnet-dht 5/15
+          - kani_controls.py bitmagnet-dht 6/15
+          - kani_controls.py bitmagnet-dht 7/15
+          - kani_controls.py bitmagnet-dht 8/15
+          - kani_controls.py bitmagnet-dht 9/15
+          - kani_controls.py bitmagnet-dht 10/15
+          - kani_controls.py bitmagnet-dht 11/15
+          - kani_controls.py bitmagnet-dht 12/15
+          - kani_controls.py bitmagnet-dht 13/15
+          - kani_controls.py bitmagnet-dht 14/15
+          - kani_controls.py bitmagnet-dht 15/15
           - kani_controls.py bitmagnet-common 1/1
           - kani_controls.py bitmagnet-queue 1/1
     env:

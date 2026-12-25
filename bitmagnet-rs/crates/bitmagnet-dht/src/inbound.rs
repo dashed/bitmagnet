@@ -436,6 +436,12 @@ impl<'a> Cursor<'a> {
     /// Validate and discard one generic interface value. Generic dictionaries
     /// intentionally require strictly increasing byte-string keys, matching
     /// anacrolix's interface decoder rather than its typed struct decoder.
+    // For Kani: what holds one level deeper, when a value is skipped that holds others.
+    #[cfg_attr(kani, kani::recursion)]
+    #[cfg_attr(kani, kani::requires(self.offset <= self.input.len()))]
+    #[cfg_attr(kani, kani::ensures(|skipped| self.offset <= self.input.len()
+        && (skipped.is_err() || self.offset > old(self.offset))))]
+    #[cfg_attr(kani, kani::modifies(&self.offset))]
     fn skip_generic(&mut self, depth: usize) -> Result<(), InboundError> {
         match self.peek()? {
             b'0'..=b'9' => {
@@ -486,6 +492,12 @@ impl<'a> Cursor<'a> {
     /// rules as anacrolix `bencode.Bytes`. In particular, raw dictionaries do
     /// not interpret key/value pairs or impose key ordering, and raw integers
     /// are only required to have a terminating `e`.
+    // For Kani: what holds one level deeper, when a value is skipped that holds others.
+    #[cfg_attr(kani, kani::recursion)]
+    #[cfg_attr(kani, kani::requires(self.offset <= self.input.len()))]
+    #[cfg_attr(kani, kani::ensures(|skipped| self.offset <= self.input.len()
+        && (skipped.is_err() || self.offset > old(self.offset))))]
+    #[cfg_attr(kani, kani::modifies(&self.offset))]
     fn skip_raw(&mut self, depth: usize) -> Result<(), InboundError> {
         match self.peek()? {
             b'0'..=b'9' => {
@@ -780,6 +792,8 @@ mod answer_proofs;
 mod message_proofs;
 #[cfg(kani)]
 mod proofs;
+#[cfg(kani)]
+mod skip_proofs;
 
 #[cfg(test)]
 mod tests {
