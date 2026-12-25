@@ -1910,8 +1910,8 @@ read in a new session:
 A torrent of both versions has two hashes, and both crawlers save it under the one that comes first.
 So torrents are compared by their place in the world, not by their hash.
 
-A run takes four minutes, because both programs wait up to 20 and 60 seconds for a full batch, and
-no setting changes that.
+A run takes about four minutes, because both programs wait up to 20 and 60 seconds for a full batch,
+and no setting changes that.
 
 The network alone can be tried on any Linux machine, where a small client asks it and no crawler runs:
 
