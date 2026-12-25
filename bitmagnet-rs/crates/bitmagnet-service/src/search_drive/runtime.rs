@@ -172,7 +172,7 @@ impl Watched {
     }
 
     /// The path index's answer to a search for `text`, unless a bug makes another one of it.
-    async fn from_the_path_index<T: Default + Send>(
+    async fn ask_the_path_index<T: Default + Send>(
         &self,
         text: String,
         answer: impl Future<Output = Result<PathAnswer<T>, Error>> + Send,
@@ -208,13 +208,13 @@ impl Backends for Watched {
 
     async fn path_index(&self, request: PathRequest) -> Result<PathAnswer<SearchResult>, Error> {
         let text = request.filters.query.clone();
-        self.from_the_path_index(text, self.backends.path_index(request))
+        self.ask_the_path_index(text, self.backends.path_index(request))
             .await
     }
 
     async fn paths_of_files(&self, query: &FileQuery) -> Result<PathAnswer<FilePage>, Error> {
         let text = query.filters.query.clone();
-        self.from_the_path_index(text, self.backends.paths_of_files(query))
+        self.ask_the_path_index(text, self.backends.paths_of_files(query))
             .await
     }
 
