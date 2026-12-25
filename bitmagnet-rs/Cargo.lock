@@ -883,6 +883,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bitmagnet-bloom",
+ "bitmagnet-db",
  "bitmagnet-model",
  "ephyra",
  "futures",
@@ -986,9 +987,13 @@ dependencies = [
 name = "bitmagnet-db"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "bitmagnet-common",
+ "bitmagnet-lock-order",
  "bitmagnet-model",
  "bitmagnet-save-tries",
+ "reqwest",
+ "serde_json",
  "sqlx",
  "thiserror 2.0.18",
  "tokio",
@@ -1228,6 +1233,10 @@ dependencies = [
  "sqlx",
  "tokio",
 ]
+
+[[package]]
+name = "bitmagnet-lock-order"
+version = "0.1.0"
 
 [[package]]
 name = "bitmagnet-metadata-exchange"

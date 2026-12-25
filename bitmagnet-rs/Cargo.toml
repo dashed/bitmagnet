@@ -42,6 +42,8 @@ members = [
     "crates/bitmagnet-metadata-rules",
     "crates/bitmagnet-routing-tree",
     "crates/bitmagnet-dht",
+    # In which order transactions take locks. Without I/O, so that it can be proven.
+    "crates/bitmagnet-lock-order",
     # Which finds of a batch the crawler saves. Without I/O, so that it can be proven.
     "crates/bitmagnet-save-plan",
     # What a crawler stage holds, in numbers. Without I/O, so that it can be proven.
