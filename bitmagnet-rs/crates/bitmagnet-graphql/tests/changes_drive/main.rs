@@ -1,5 +1,6 @@
 //! Takes the steps `spock test` picks from `docs/dev/rust-rewrite/spec/user_changes.spock` with
-//! the real changes of the web app and the real sole worker, on PostgreSQL.
+//! the real changes of the web app and the real sole worker, on PostgreSQL. With `--endpoints`
+//! these are the requests of the JSON API, and otherwise the mutations of GraphQL.
 //! `docs/dev/rust-rewrite/spec/drive-changes.sh` starts it.
 //!
 //! What stands in: the search for films, which finds one for every name.
@@ -16,9 +17,11 @@
 //!
 //! Go's importer is not here. What it leaves in the database is written in its place.
 //!
-//! With `--each-happens`, it writes the file that `SPOCK_DRIVE_HAPPENED` names, but only if all that
-//! [`Happened`] lists came up. It removes the file first, so an old one says nothing. Whoever runs
-//! the test has to look for that file: spock does not mind how a driver ends.
+//! With `--each-happens`, it writes the file that `SPOCK_DRIVE_HAPPENED` names, with [`Ways`] at the
+//! end of the name, but only if all that [`Happened`] lists came up. With `--puts-back`, the file has
+//! `PutsBack` at the end of its name, and only that has to have come up. It removes the file first, so
+//! an old one says nothing. Whoever runs the test has to look for that file: spock does not mind how a
+//! driver ends.
 
 mod gate;
 
@@ -33,6 +36,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context as _, Result};
 use async_trait::async_trait;
+use axum::Router;
+use bitmagnet_api::{Api, Server};
 use bitmagnet_blocking::{blocked, delete_and_block};
 use bitmagnet_classifier::resolver::tmdb;
 use bitmagnet_classifier::{ContentResolver, ContentResultItem, ResolveError};
@@ -49,6 +54,10 @@ use bitmagnet_queue::{
     process_torrent_job, AdmittedConsumeOutcome, ConsumeOutcome, ProcessTorrentParams, ProtocolId,
     QueueJob, QueueJobOptions, QueueStore,
 };
+use bitmagnet_service::catalog::Catalog;
+use bitmagnet_service::health::{Health, HealthConfig};
+use bitmagnet_service::present::rfc3339;
+use bitmagnet_service::{TorrentAnswer, TorrentQuery, TorrentSearch};
 use chrono::{DateTime, Utc};
 use drive::{Database, Drive};
 use gate::Gate;
@@ -56,6 +65,7 @@ use serde_json::{json, Value};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::PgPool;
 use tokio::task::JoinHandle;
+use tower::ServiceExt as _;
 
 /// Names a migrated database. The driver works in a copy of it.
 const TEMPLATE_URL: &str = "BITMAGNET_PROCESSOR_TEST_DATABASE_URL";
@@ -87,21 +97,40 @@ fn main() -> Result<()> {
 
 async fn serve() -> Result<()> {
     let mut database = Database::copy(TEMPLATE_URL, "bitmagnet_changes_drive").await?;
-    let evidence = std::env::var("SPOCK_DRIVE_CHANGES")
-        .is_ok_and(|args| args == "--each-happens")
-        .then(|| std::env::var_os("SPOCK_DRIVE_HAPPENED").map(PathBuf::from))
-        .flatten();
+    let args = std::env::var("SPOCK_DRIVE_CHANGES")?;
+    let args: Vec<_> = args.split_whitespace().collect();
+    let has = |arg| args.contains(&arg);
+    let ways = match (has("--endpoints"), has("--read-only")) {
+        (false, _) => Ways::Mutations,
+        (true, false) => Ways::Endpoints,
+        (true, true) => Ways::EndpointsThatOnlyRead,
+    };
+    let shows = if has("--each-happens") {
+        Some(format!("{ways:?}"))
+    } else if has("--puts-back") {
+        Some("PutsBack".to_owned())
+    } else {
+        None
+    };
+    let evidence = shows.and_then(|what| {
+        let file = std::env::var("SPOCK_DRIVE_HAPPENED").ok()?;
+        Some(PathBuf::from(format!("{file}.{what}")))
+    });
     if let Some(file) = evidence.as_deref().filter(|file| file.exists()) {
         std::fs::remove_file(file)?;
     }
     let answered = async {
         let worker = database.roles("process_torrent.sql").await?;
-        let mut world = World::start(&database.url, &worker).await?;
+        let mut world = World::start(&database.url, &worker, ways).await?;
         let answered = drive::answer(&mut world).await;
         world.stop().await?;
         answered?;
         if let Some(file) = evidence {
-            world.happened.each()?;
+            if has("--each-happens") {
+                world.happened.each(ways)?;
+            } else {
+                ensure!(world.happened.put_back, "the worker put nothing back");
+            }
             std::fs::write(file, format!("{:?}\n", world.happened))?;
         }
         Ok(())
@@ -113,8 +142,9 @@ async fn serve() -> Result<()> {
 
 /// What a test has to come across, or it has shown little.
 ///
-/// That a purge has to wait is not in this list, and can't be. The model of `as_before` does not allow
-/// that step, so it comes up only if spock tries it anyway. The test `a_purge_waits` shows it each time.
+/// That a purge of GraphQL has to wait is not in this list, and can't be. The model of `as_before` does
+/// not allow that step, so it comes up only if spock tries it anyway. The test `a_purge_waits` shows it
+/// each time.
 #[derive(Debug, Default)]
 struct Happened {
     /// These were committed between the worker's read and its write.
@@ -123,8 +153,9 @@ struct Happened {
     repeated: BTreeSet<Change>,
     not_found: bool,
     failed: bool,
-    /// A deletion was repeated after someone had imported the torrent.
-    an_import_was_deleted: bool,
+    /// A deletion was repeated after someone had imported the torrent. A mutation deletes the import,
+    /// and the JSON API leaves it alone.
+    met_an_import: bool,
     /// A reprocess met a job that waits for its next try.
     met_a_delayed_job: bool,
     /// The worker put a torrent back that had changed.
@@ -136,12 +167,15 @@ struct Happened {
 }
 
 impl Happened {
-    fn each(&self) -> Result<()> {
+    fn each(&self, ways: Ways) -> Result<()> {
         eprintln!("{self:?}");
-        // Today's purge can't be committed while a job runs.
+        // The purge of GraphQL can't be committed while a job runs. Its reprocess writes the torrent, and
+        // then the worker puts that back. With the endpoints it takes a deletion and an import, which have
+        // a test of their own.
+        let mutates = ways == Ways::Mutations;
         let between = Change::ALL
             .into_iter()
-            .filter(|change| *change != Change::Purge);
+            .filter(|change| !mutates || *change != Change::Purge);
         ensure!(
             between.clone().all(|change| self.between.contains(&change))
                 && Change::ALL
@@ -149,9 +183,9 @@ impl Happened {
                     .all(|change| self.repeated.contains(change))
                 && self.not_found
                 && self.failed
-                && self.an_import_was_deleted
+                && self.met_an_import
                 && self.met_a_delayed_job
-                && self.put_back
+                && (self.put_back || !mutates)
                 && self.lost_a_connection
                 && self.found_no_film,
             "something did not come up: {self:?}"
@@ -273,6 +307,8 @@ impl Change {
 enum Answer {
     Done,
     NotFound,
+    /// There is a newer one than the user saw.
+    Changed,
     Failed,
 }
 
@@ -281,8 +317,9 @@ enum Answer {
 struct Request {
     change: Change,
     hash: InfoHash,
-    /// How often the torrent had been imported when the user saw it.
+    /// How often the torrent had been imported when the user saw it, and when it was created.
     saw: u32,
+    created: DateTime<Utc>,
 }
 
 enum Phase {
@@ -293,8 +330,31 @@ enum Phase {
     Answered(Change, Answer),
 }
 
-/// The changes as the server has them, with their own way to the database.
+/// How a change gets into the database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ways {
+    /// The mutations of GraphQL.
+    Mutations,
+    /// The requests of the JSON API.
+    Endpoints,
+    /// The same, of a server that has no role for changes.
+    EndpointsThatOnlyRead,
+}
+
+/// Nobody searches here.
+struct NoSearch;
+
+#[async_trait]
+impl TorrentSearch for NoSearch {
+    async fn search(&self, _: TorrentQuery) -> bitmagnet_service::Result<TorrentAnswer> {
+        unreachable!("only changes are sent")
+    }
+}
+
+/// The changes as the servers have them, with their own way to the database.
 struct Changes {
+    /// The JSON API.
+    endpoints: Option<Router>,
     delete: PgTorrentDeleteMutationsRuntime,
     tags: PgTorrentTagMutationsRuntime,
     reprocess: PgTorrentReprocessMutationsRuntime,
@@ -302,7 +362,38 @@ struct Changes {
 }
 
 impl Changes {
-    async fn make(&self, Request { change, hash, .. }: Request) -> Answer {
+    fn new(ways: Ways, pool: PgPool) -> Result<Self> {
+        // Nobody asks for it here, so it gets no connection to this database.
+        let nobody = PgPool::connect_lazy("postgres://127.0.0.1:1/nobody")?;
+        let health = Health::start(nobody, HealthConfig::default());
+        let endpoints = (ways != Ways::Mutations).then(|| {
+            let changes = bitmagnet_service::Changes::new(pool.clone(), TIMEOUT / 2);
+            Api::new().serve(Server {
+                torrents: Arc::new(NoSearch),
+                catalog: Catalog::new(pool.clone(), TIMEOUT),
+                changes: (ways == Ways::Endpoints).then_some(changes),
+                health,
+                version: String::new(),
+                time_limit: TIMEOUT,
+            })
+        });
+        Ok(Self {
+            endpoints,
+            delete: PgTorrentDeleteMutationsRuntime::new(pool.clone()),
+            tags: PgTorrentTagMutationsRuntime::new(pool.clone()),
+            reprocess: PgTorrentReprocessMutationsRuntime::new(pool.clone())?,
+            queue: PgQueueMutationsRuntime::new(pool),
+        })
+    }
+
+    async fn make(&self, request: Request) -> Answer {
+        match &self.endpoints {
+            Some(api) => ask(api.clone(), request).await,
+            None => self.mutate(request).await,
+        }
+    }
+
+    async fn mutate(&self, Request { change, hash, .. }: Request) -> Answer {
         let info_hashes = vec![hash];
         let tag_names = vec![TAG.to_owned()];
         let error = match change {
@@ -384,6 +475,66 @@ impl Changes {
     }
 }
 
+/// Sends a change to the JSON API, as the web app does.
+async fn ask(api: Router, request: Request) -> Answer {
+    let Request {
+        change,
+        hash,
+        saw,
+        created,
+    } = request;
+    let info_hashes = [hash.to_string()];
+    // Both ways to a tag, by turns.
+    let tag = if saw.is_multiple_of(2) { "add" } else { "set" };
+    let (path, body) = match change {
+        Change::Delete => {
+            let seen = json!({ "infoHash": info_hashes[0], "createdAt": rfc3339(created) });
+            ("/api/torrents/delete", json!({ "torrents": [seen] }))
+        }
+        Change::Tag => (
+            "/api/torrents/tags",
+            json!({ "infoHashes": info_hashes, "change": { tag: [TAG] } }),
+        ),
+        Change::Untag => (
+            "/api/torrents/tags",
+            json!({ "infoHashes": info_hashes, "change": { "remove": [TAG] } }),
+        ),
+        // With this search the job is the one that the crawler and the importer ask for.
+        Change::Reprocess => (
+            "/api/torrents/reprocess",
+            json!({ "infoHashes": info_hashes, "search": "apis" }),
+        ),
+        Change::Purge => (
+            "/api/queue/purge",
+            json!({ "queues": null, "statuses": null }),
+        ),
+    };
+    let sent = axum::http::Request::post(path)
+        .header("Content-Type", "application/json")
+        .body(axum::body::Body::from(body.to_string()))
+        .expect("a request");
+    let answer = api.oneshot(sent).await.expect("it always answers");
+    let is_done = answer.status().is_success();
+    let answer = axum::body::to_bytes(answer.into_body(), usize::MAX).await;
+    let answer: Value =
+        serde_json::from_slice(&answer.expect("a body")).expect("the answer is JSON");
+    match answer["error"]["code"].as_str() {
+        None if is_done && change != Change::Purge => Answer::Done,
+        // One request may delete more jobs than there are here.
+        None if is_done && answer["done"] == true => Answer::Done,
+        Some("torrents_not_found") if answer["error"]["infoHashes"] == json!(info_hashes) => {
+            Answer::NotFound
+        }
+        Some("torrents_replaced") if answer["error"]["infoHashes"] == json!(info_hashes) => {
+            Answer::Changed
+        }
+        _ => {
+            eprintln!("{change:?}: {answer}");
+            Answer::Failed
+        }
+    }
+}
+
 struct Client {
     name: &'static str,
     gate: Arc<Gate>,
@@ -392,14 +543,9 @@ struct Client {
 }
 
 impl Client {
-    async fn start(name: &'static str, database: &PgConnectOptions) -> Result<Self> {
+    async fn start(name: &'static str, database: &PgConnectOptions, ways: Ways) -> Result<Self> {
         let (gate, pool) = behind_a_gate(name, database).await?;
-        let changes = Changes {
-            delete: PgTorrentDeleteMutationsRuntime::new(pool.clone()),
-            tags: PgTorrentTagMutationsRuntime::new(pool.clone()),
-            reprocess: PgTorrentReprocessMutationsRuntime::new(pool.clone())?,
-            queue: PgQueueMutationsRuntime::new(pool),
-        };
+        let changes = Changes::new(ways, pool)?;
         Ok(Self {
             name,
             gate,
@@ -525,6 +671,8 @@ struct World {
     /// Sets the info hashes of a run apart.
     run: u32,
     imports: u32,
+    /// When the last import created the torrent. Whoever has seen it knows that.
+    created: DateTime<Utc>,
     repeats: u32,
     kills: u32,
     /// How many steps this run had.
@@ -572,7 +720,7 @@ async fn until(what: &str, mut is_so: impl AsyncFnMut() -> Result<bool>) -> Resu
 impl World {
     /// The worker connects to `worker`, with its rights in a deployment. The driver and the
     /// requests connect to `url`, as a superuser.
-    async fn start(url: &str, worker: &str) -> Result<Self> {
+    async fn start(url: &str, worker: &str, ways: Ways) -> Result<Self> {
         let database: PgConnectOptions = url.parse()?;
         let pool = PgPoolOptions::new()
             .max_connections(4)
@@ -603,7 +751,7 @@ impl World {
 
         let mut clients = BTreeMap::new();
         for name in REQUESTS {
-            clients.insert(name, Client::start(name, &database).await?);
+            clients.insert(name, Client::start(name, &database, ways).await?);
         }
         // Whoever makes the filter of deleted torrents owns its large object. If a request made
         // it, the worker could not ask it what a user has deleted.
@@ -633,6 +781,7 @@ impl World {
             blocked: false,
             run: 0,
             imports: 0,
+            created: DateTime::UNIX_EPOCH,
             repeats: 0,
             kills: 0,
             steps: 0,
@@ -768,11 +917,12 @@ impl World {
         let imports = self.imports;
         let happened = &mut self.happened;
         happened.not_found |= answer == Some(Answer::NotFound);
+        happened.met_an_import |= answer == Some(Answer::Changed);
         if answer == Some(Answer::Done) {
             if between {
                 happened.between.insert(change);
             }
-            happened.an_import_was_deleted |= change == Change::Delete && there && saw < imports;
+            happened.met_an_import |= change == Change::Delete && there && saw < imports;
             happened.met_a_delayed_job |= change == Change::Reprocess && delayed;
         }
         if change == Change::Delete {
@@ -784,16 +934,19 @@ impl World {
     async fn roll_back(&mut self, name: &Value) -> Result<bool> {
         let there = self.is_there().await?;
         let runs = self.job.is_some();
+        let imports = self.imports;
         let pool = self.pool.clone();
         let client = self.client(name)?;
-        let Phase::Sent(Request { change, .. }, _) = client.phase else {
+        let Phase::Sent(Request { change, saw, .. }, _) = client.phase else {
             return Ok(false);
         };
         // These would find nothing to write, or not get to it.
         let writes = match change {
             Change::Tag | Change::Reprocess => there,
             Change::Purge => !runs,
-            Change::Delete | Change::Untag => true,
+            // The JSON API has looked before it deletes.
+            Change::Delete => client.changes.endpoints.is_none() || (there && saw == imports),
+            Change::Untag => true,
         };
         if writes {
             sqlx::query("INSERT INTO drive_fault VALUES ($1)")
@@ -922,23 +1075,25 @@ impl World {
         Ok(true)
     }
 
-    /// Its next try comes when the model says so, and not while this looks elsewhere.
+    /// Its next try comes when the model says so, and not while this looks elsewhere. Of several, the
+    /// one with the smallest number is due first, as in the model.
     async fn has_failed(&mut self) -> Result<()> {
         let job = self.job.take().context("a job")?;
         match job.poll.await? {
             Ok(AdmittedConsumeOutcome::Settled(ConsumeOutcome::RetryScheduled { .. })) => {}
             other => bail!("the job ended without a settle: {other:?}"),
         }
-        let delayed = sqlx::query(
-            "UPDATE queue_jobs SET run_after = now() + interval '1 day' \
-             WHERE status = 'retry' AND run_after > now()",
-        )
-        .execute(&self.pool)
-        .await?;
-        ensure!(
-            delayed.rows_affected() > 0,
-            "a job that failed is due at once"
-        );
+        let jobs = self.jobs().await?;
+        ensure!(!jobs.delayed.is_empty(), "a job that failed is due at once");
+        for number in &jobs.delayed {
+            sqlx::query(
+                "UPDATE queue_jobs SET run_after = now() + $2 * interval '1 day' WHERE id = $1",
+            )
+            .bind(&jobs.waiting[number])
+            .bind(number)
+            .execute(&self.pool)
+            .await?;
+        }
         Ok(())
     }
 
@@ -967,14 +1122,15 @@ impl World {
         Ok(true)
     }
 
-    async fn add_the_torrent(&self) -> Result<()> {
-        sqlx::query(
+    async fn add_the_torrent(&mut self) -> Result<()> {
+        self.created = sqlx::query_scalar(
             "INSERT INTO torrents (info_hash, name, size, private, files_status, created_at, \
-             updated_at) VALUES (decode($1, 'hex'), $2, 1000000000, false, 'single', now(), now())",
+             updated_at) VALUES (decode($1, 'hex'), $2, 1000000000, false, 'single', now(), now()) \
+             RETURNING created_at",
         )
         .bind(self.hash())
         .bind(NAME)
-        .execute(&self.pool)
+        .fetch_one(&self.pool)
         .await?;
         Ok(())
     }
@@ -1038,14 +1194,20 @@ impl Drive for World {
 
     async fn step(&mut self, action: &str, args: &Value) -> Result<&'static str> {
         self.steps += 1;
-        let (hash, saw) = (self.info_hash()?, self.imports);
+        let (hash, saw, created) = (self.info_hash()?, self.imports, self.created);
         let took = match action {
             "send" => {
                 let change = Change::parse(&args[1])?;
                 let client = self.client(&args[0])?;
                 let is_new = matches!(client.phase, Phase::New);
                 if is_new {
-                    client.send(Request { change, hash, saw }).await?;
+                    let request = Request {
+                        change,
+                        hash,
+                        saw,
+                        created,
+                    };
+                    client.send(request).await?;
                 }
                 is_new
             }
@@ -1074,7 +1236,7 @@ impl Drive for World {
                 }
                 left
             }
-            // Today's purge takes everything.
+            // One request takes everything here.
             "ask_again" => false,
             "import" => self.import().await?,
             "wait_for_a_try" => self.wait_for_a_try(&args[0]).await?,

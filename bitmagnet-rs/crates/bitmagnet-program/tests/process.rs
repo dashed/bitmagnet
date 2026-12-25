@@ -196,9 +196,8 @@ fn nobody_answers_who_asks_for_the_metrics_at_the_very_end() {
     let mut program = Running::start_with("work-waits", &[(METRICS, metrics)]);
     program.says("starting");
     program.says("working");
-    // Half a request, so that it is still under way at the end, however fast the program is.
+    // It hasn't said anything yet when the end comes, however slow the program is.
     let mut late = TcpStream::connect(metrics).unwrap();
-    late.write_all(b"GET /metrics HTTP/1.1\r\n").unwrap();
     program.signal();
     assert_eq!(program.exit_code(), Some(0));
     let mut answer = Vec::new();

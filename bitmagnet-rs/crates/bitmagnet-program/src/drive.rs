@@ -66,6 +66,8 @@ struct Setup {
     signals: u64,
     asks: u64,
     clients_are_the_work: bool,
+    /// What a client says that it wants after its answer, or the driver changes that.
+    connection: Option<String>,
     bug: Option<String>,
 }
 
@@ -84,6 +86,7 @@ impl Setup {
             signals: 0,
             asks: 0,
             clients_are_the_work: false,
+            connection: None,
             bug: None,
         };
         for word in words.split_whitespace() {
@@ -100,6 +103,7 @@ impl Setup {
                 "signals" => setup.signals = number().into(),
                 "asks" => setup.asks = number().into(),
                 "clients-are-the-work" => setup.clients_are_the_work = number() == 1,
+                "connection" => setup.connection = Some(value.to_owned()),
                 "bug" => setup.bug = Some(value.to_owned()),
                 _ => panic!("{name} is no setting"),
             }
@@ -408,7 +412,7 @@ impl Frame {
         self.report.is_some()
     }
 
-    fn request(&self, path: &str) -> Option<TcpStream> {
+    fn request(&self, path: &str, connection: &str) -> Option<TcpStream> {
         let mut stream = match TcpStream::connect(self.http) {
             Ok(stream) => stream,
             Err(error) if error.kind() == ErrorKind::ConnectionRefused => return None,
@@ -416,7 +420,7 @@ impl Frame {
         };
         write!(
             stream,
-            "GET {path} HTTP/1.1\r\nhost: frame\r\nconnection: close\r\n\r\n"
+            "GET {path} HTTP/1.1\r\nhost: frame\r\nconnection: {connection}\r\n\r\n"
         )
         .unwrap();
         stream.set_nonblocking(true).unwrap();
@@ -442,14 +446,16 @@ impl Frame {
         None
     }
 
-    /// What a client reads if it takes all that there is.
+    /// What a client reads until it has the long answer, or until there is no more.
     fn whole_answer(&self, mut stream: TcpStream) -> Vec<u8> {
         let began = std::time::Instant::now();
         let mut answer = Vec::with_capacity(LONG.len() + 1024);
         while began.elapsed() < PATIENCE {
             // The kernel has room again, so the server can go on.
             self.turn();
-            match stream.read_to_end(&mut answer) {
+            let read = stream.read_to_end(&mut answer);
+            match read {
+                _ if answer.ends_with(&LONG) => return answer,
                 Ok(_) => return answer,
                 Err(error) if error.kind() == ErrorKind::WouldBlock => {}
                 Err(error) => panic!("after {} bytes: {error}", answer.len()),
@@ -459,7 +465,7 @@ impl Frame {
     }
 
     fn http(&mut self) -> Value {
-        if let Some(mut probe) = self.request("/probe") {
+        if let Some(mut probe) = self.request("/probe", "close") {
             return match self.answer(&mut probe) {
                 Some(answer) => {
                     assert!(answer.starts_with("HTTP/1.1 200"), "{answer:?}");
@@ -621,7 +627,13 @@ impl Frame {
                 if self.http() != json!("Open") || self.shared.see().client != ClientSeen::Nobody {
                     return false;
                 }
-                self.client = self.request("/slow");
+                // For the model both are the same. For hyper they are not.
+                let connection = match &self.setup.connection {
+                    Some(connection) => connection,
+                    None if self.now % 2 == 0 => "close",
+                    None => "keep-alive",
+                };
+                self.client = self.request("/slow", connection);
                 self.settle();
                 assert_eq!(self.shared.see().client, ClientSeen::Asks);
                 true
@@ -649,7 +661,7 @@ impl Frame {
                 if self.http() != json!("Open") {
                     return false;
                 }
-                let mut panics = self.request("/panic").expect("it is open");
+                let mut panics = self.request("/panic", "close").expect("it is open");
                 if self.setup.clients_are_the_work {
                     let answer = self.answer(&mut panics);
                     assert_eq!(answer.as_deref(), Some(""), "its connection is closed");

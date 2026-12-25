@@ -600,7 +600,33 @@ impl State {
         }
     }
 
-    // Each of the next six has only the steps to one end, which chance finds seldom or never.
+    // The start succeeds. Otherwise most runs are over before anything has happened.
+    action next_once_it_works(self) -> State {
+        any {
+            self.open(),
+            self.start_works(),
+            {
+                require self.work != NotYet;
+                any {
+                    self.tick(),
+                    self.signal(),
+                    self.work_asks_for_a_stop(),
+                    any ok in {true, false} {
+                        self.work_ends(ok)
+                    },
+                    self.dropped_work_goes(),
+                    self.client_begins(),
+                    self.handler_answers(),
+                    self.client_reads(),
+                    self.a_handler_panics(),
+                    self.closer_ends(),
+                    self.metrics_end(),
+                }
+            },
+        }
+    }
+
+    // Each of the next eight has only the steps to one end, which chance finds seldom or never.
 
     // A signal comes before the work begins, and after something was opened. All ends well.
     action next_stops_during_the_start(self) -> State {
@@ -714,6 +740,56 @@ impl State {
             },
             {
                 require self.http == Cut;
+                self.metrics_end()
+            },
+        }
+    }
+
+    // The start fails after something was opened.
+    action next_fails_to_start(self) -> State {
+        any {
+            {
+                require self.waiting_closers() == {};
+                self.open()
+            },
+            {
+                require self.waiting_closers() != {};
+                self.start_fails()
+            },
+            self.closer_ends(),
+            {
+                require self.metrics == Told;
+                self.metrics_end()
+            },
+        }
+    }
+
+    // The handler was done before the stop, and its client reads only after the work. All ends well.
+    action next_waits_for_who_already_reads(self) -> State {
+        any {
+            self.start_works(),
+            {
+                require self.stop == None;
+                self.client_begins()
+            },
+            {
+                require self.stop == None;
+                self.handler_answers()
+            },
+            {
+                require self.client == Reads && self.stop == None;
+                self.signal()
+            },
+            {
+                require self.stop != None;
+                self.work_ends(true)
+            },
+            {
+                require self.work == Ended { ok: true };
+                self.client_reads()
+            },
+            {
+                require self.metrics == Told;
                 self.metrics_end()
             },
         }
@@ -1084,6 +1160,21 @@ model cuts_a_client {
     next = State::next_cuts_a_client;
 }
 
+model once_it_works {
+    ..program;
+    next = State::next_once_it_works;
+}
+
+model fails_to_start {
+    ..program;
+    next = State::next_fails_to_start;
+}
+
+model waits_for_who_already_reads {
+    ..program;
+    next = State::next_waits_for_who_already_reads;
+}
+
 model waits_for_who_still_reads {
     ..program;
     next = State::next_waits_for_who_still_reads;
@@ -1128,16 +1219,54 @@ test frame {
     seeds = 150;
     steps = 30;
     strategy = random;
+    coverage = partial;
     disabled_every = 8;
 }
 
-// These six refuse other steps only to keep to their path, and the real frame is right to take them.
+// Three of four runs of the last one never get to the work, as the start fails or a signal comes. These all do.
+// So here every step has to come, and `frame_fails_to_start` has the one that can't.
+test frame_once_it_works {
+    ..frame;
+    model = once_it_works;
+    coverage = strict;
+}
+
+// These refuse other steps only to keep to their path, and the real frame is right to take them.
 test frame_cuts_a_client {
     ..frame;
     model = cuts_a_client;
     seeds = 1;
     steps = 10;
+    coverage = strict;
     disabled_every = 0;
+}
+
+test frame_fails_to_start {
+    ..frame_cuts_a_client;
+    model = fails_to_start;
+}
+
+// Before hyper 1.11 the server closed the connection here, without the end of the answer.
+test frame_waits_for_who_already_reads {
+    ..frame_cuts_a_client;
+    model = waits_for_who_already_reads;
+}
+
+// The same for a client that would like to ask again.
+test frame_waits_for_who_already_reads_and_stays {
+    ..frame_waits_for_who_already_reads;
+    args = [
+        "start=2",
+        "finish=2",
+        "count=1",
+        "last=2",
+        "http=1",
+        "horizon=8",
+        "closers=2",
+        "signals=3",
+        "asks=2",
+        "connection=keep-alive"
+    ];
 }
 
 test frame_waits_for_who_still_reads {
@@ -1166,8 +1295,7 @@ test frame_leaves_the_metrics {
     model = leaves_the_metrics;
 }
 
-// It looks for new states. In 75 runs it never took `dropped_work_goes`. The runs above have to take every
-// step.
+// It looks for new states. In 75 runs it never took `dropped_work_goes`. `frame_once_it_works` has to take it.
 test frame_to_every_corner {
     ..frame;
     strategy = coverage;
