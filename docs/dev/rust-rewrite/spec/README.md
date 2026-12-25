@@ -443,6 +443,12 @@ the connection that holds the job, after the worker has written and before the j
 the job. No job of its own names that torrent yet, so the old job has to come back. In
 `a_job_that_runs_out_of_time` TMDB does not answer, and the worker drops the run.
 
+Two tests have only one way through, because chance seldom finds what they do. In
+`a_torrent_that_fails_twice` the torrent that failed fails in the second run too, and gets a job of
+its own. In `a_changed_torrent_beside_a_good_one` something writes one of two torrents after the worker
+has read them. The other one is saved, and the first is put back. On these two ways the real worker
+must not fit the models of a worker that forgets what failed, saves everything or puts everything back.
+
 ```sh
 export BITMAGNET_PROCESSOR_TEST_DATABASE_URL=...   # migrated, and used by nothing else
 spock test docs/dev/rust-rewrite/spec/stale_results.spock
@@ -798,6 +804,9 @@ The URL names a migrated database that nothing else is connected to. The driver 
 - `delete_worker` must match the model. 27 seeds give the three torrents every mix of kinds.
 - `a_change` must match too. It aims at steps that random runs seldom take in this order: a job reads a
   torrent to delete it, the torrent is renamed or written again, and then the job goes on.
+- `a_second_run` must match too, and has only one way through: a job deletes its torrent, the settle
+  fails, and the job runs again. The models that block nothing or miss what they have deleted take the
+  same way.
 - `bug_deletes_nothing` and `bug_needs_a_neighbour` break the deletion in the database, and must
   fail. The second is Go's rule, and the worker's before
   [#47](https://github.com/dashed/bitmagnet/issues/47).
@@ -2107,7 +2116,7 @@ time or memory.
   beside it.
 - `stale_results.spock` has two torrents, two workers, and at most three jobs from outside, one write
   by something else, one new source, one failure of TMDB, one timeout, one split and one crash, not
-  all of them in one model. One model has two failures, and only the steps around a crash. It has no
+  all of them in one model. Two models have two failures, and only the steps around a crash. It has no
   pause before a new job, no priorities and no flags, and each commit is one step. `worker_pg/stale.rs`
   has the pause, the priority and the flags. The driver never splits a job.
 - `delete_jobs.spock` has three torrents and one job at a time. A write is one step, so it can't see
