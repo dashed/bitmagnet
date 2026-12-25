@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context as _, Result};
 use async_trait::async_trait;
-use bitmagnet_blocking::{blocked, delete_and_block};
+use bitmagnet_blocking::{blocked, delete_and_block, Doomed};
 use bitmagnet_classifier::resolver::tmdb;
 use bitmagnet_classifier::{ContentResolver, ContentResultItem, ResolveError};
 use bitmagnet_graphql::schema::{
@@ -608,7 +608,7 @@ impl World {
         // Whoever makes the filter of deleted torrents owns its large object. If a request made
         // it, the worker could not ask it what a user has deleted.
         let owner = PgPool::connect(worker).await?;
-        delete_and_block(&owner, &[InfoHash::new([0; 20])]).await?;
+        delete_and_block(&owner, Doomed::AskedFor(&[InfoHash::new([0; 20])])).await?;
         owner.close().await;
         let (gate, worker_pool) = behind_a_gate("worker", &worker.parse()?).await?;
         let films = Arc::new(Films::default());

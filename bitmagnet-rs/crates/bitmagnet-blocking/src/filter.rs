@@ -18,7 +18,7 @@ use bitmagnet_bloom::{
 use bitmagnet_db::{BoundedError, OpenTransaction};
 use bitmagnet_model::InfoHash;
 use sqlx::postgres::types::Oid;
-use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
+use sqlx::{PgConnection, PgPool, Row};
 use thiserror::Error;
 
 const KEY: &str = "blocked_torrents";
@@ -28,20 +28,17 @@ const PAGE_BYTES: usize = 2_048;
 /// each of its five cells.
 const SMALL_PART_BYTES: usize = 128;
 
-/// Here each statement sees what was committed before it. The one that reads the
-/// filter must see what others wrote while we waited for its lock.
-const BEGIN_SQL: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
 /// Go's flush waits for whoever has the filter's lock, and so do we. The server
 /// ends a statement that waits or runs for too long, and a transaction whose client
 /// is stuck. Whoever has set a limit for the session keeps it.
-const LIMITS_SQL: &str = "SELECT pg_catalog.set_config(l.name, l.value, true) FROM (VALUES \
+pub(crate) const LIMITS_SQL: &str =
+    "SELECT pg_catalog.set_config(l.name, l.value, true) FROM (VALUES \
      ('lock_timeout', '5s'), ('statement_timeout', '10s'), \
      ('idle_in_transaction_session_timeout', '10s')) AS l(name, value) \
      WHERE pg_catalog.current_setting(l.name) = '0'";
 /// Byte for byte what Go's `blockedTorrentsBloomFilterLockSQL` is.
 const LOCK_SQL: &str = "SELECT pg_catalog.pg_advisory_xact_lock(\
      pg_catalog.hashtextextended('bloom_filters:blocked_torrents', 0))";
-pub(crate) const DELETE_SQL: &str = "DELETE FROM public.torrents WHERE info_hash = $1::bytea";
 const READ_SQL: &str = "SELECT f.oid, p.part, \
      pg_catalog.lo_get(f.oid, p.part * $2::bigint, $2::integer) AS bytes \
      FROM public.bloom_filters f CROSS JOIN unnest($3::bigint[]) AS p(part) \
@@ -197,44 +194,6 @@ pub async fn check_rights(pool: &PgPool) -> Result<(), BlockError> {
         .await
         .map(drop)
         .map_err(BlockError::filter("open"))
-}
-
-/// Deletes the torrents with these hashes, if there are any, and blocks the hashes.
-/// All of it is committed at once.
-pub async fn delete_and_block(pool: &PgPool, info_hashes: &[InfoHash]) -> Result<(), BlockError> {
-    let info_hashes: BTreeSet<InfoHash> = info_hashes.iter().copied().collect();
-    let mut transaction = pool
-        .begin_with(BEGIN_SQL)
-        .await
-        .map_err(BlockError::Begin)?;
-    sqlx::query(LIMITS_SQL)
-        .execute(&mut *transaction)
-        .await
-        .map_err(BlockError::Begin)?;
-    // One after the other, since one statement for all would lock them in an order
-    // that PostgreSQL chooses. Two of us would then be able to wait for each other.
-    for info_hash in &info_hashes {
-        sqlx::query(DELETE_SQL)
-            .bind(info_hash.as_slice())
-            .execute(&mut *transaction)
-            .await
-            .map_err(BlockError::delete)?;
-    }
-    block_and_commit(transaction, info_hashes).await
-}
-
-/// Blocks these hashes, and commits what the transaction has done.
-///
-/// The transaction must be `READ COMMITTED`. It takes the filter's lock here, after
-/// all its other locks, and then does nothing but write the filter.
-pub(crate) async fn block_and_commit(
-    mut transaction: Transaction<'static, Postgres>,
-    info_hashes: BTreeSet<InfoHash>,
-) -> Result<(), BlockError> {
-    if !info_hashes.is_empty() {
-        block(OpenTransaction::from(&mut transaction), &info_hashes).await?;
-    }
-    transaction.commit().await.map_err(BlockError::Commit)
 }
 
 /// Blocks these hashes, as the last thing that `transaction` does. Nothing else writes the filter.

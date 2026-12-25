@@ -16,6 +16,7 @@ use bitmagnet_model::InfoHash;
 use sqlx::{PgConnection, PgPool, Row};
 use tokio::time::Instant;
 
+use crate::deletion::delete;
 use crate::filter::{block, BlockError};
 
 /// Nothing that is written here takes nearly as long. It ends a transaction whose program is stuck,
@@ -160,11 +161,7 @@ where
                         .execute(&mut *transaction)
                         .await
                         .map_err(BlockError::delete)?;
-                    sqlx::query(DELETE_SQL)
-                        .bind(raw(&held.deleted))
-                        .execute(&mut *transaction)
-                        .await
-                        .map_err(BlockError::delete)?;
+                    delete(&mut transaction, &held.deleted).await?;
                 }
                 Ok::<_, BlockError>(held)
             });
@@ -249,7 +246,6 @@ impl Hold {
 /// Whoever has set a limit for the session keeps it.
 const LOCK_LIMIT_SQL: &str = "SELECT pg_catalog.set_config('lock_timeout', '5s', true) \
      WHERE pg_catalog.current_setting('lock_timeout') = '0'";
-const DELETE_SQL: &str = "DELETE FROM public.torrents WHERE info_hash = ANY($1::bytea[])";
 const LOCK_SOURCES_SQL: &str = "SELECT info_hash, source FROM public.torrents_torrent_sources \
      WHERE info_hash = ANY($1::bytea[]) ORDER BY info_hash, source FOR UPDATE SKIP LOCKED";
 const OTHER_SOURCES_SQL: &str = "SELECT DISTINCT info_hash FROM public.torrents_torrent_sources \

@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bitmagnet_blocking::{blocked, delete_and_block};
+use bitmagnet_blocking::{blocked, delete_and_block, Doomed};
 use bitmagnet_classifier::resolver::tmdb;
 use bitmagnet_classifier::{ContentResolver, ContentResultItem, ResolveError};
 use bitmagnet_content_search::PgContentSearch;
@@ -1945,7 +1945,7 @@ async fn a_failed_deletion_names_its_cause() {
     let pool = connect().await;
     reset(&pool).await;
     let id = enqueue_blocking_job(&pool, HASH_A, HASH_B).await;
-    delete_and_block(&pool, &[HASH_MISSING.parse().unwrap()])
+    delete_and_block(&pool, Doomed::AskedFor(&[HASH_MISSING.parse().unwrap()]))
         .await
         .expect("the owner makes the filter");
     let oid: i64 =

@@ -12,7 +12,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use bitmagnet_blocking::{
-    delete_and_block, input_versions, BlockError, InputVersion, UnchangedTorrents,
+    delete_and_block, input_versions, BlockError, Doomed, InputVersion, UnchangedTorrents,
 };
 use bitmagnet_bloom::{PartLayout, StableBloomGeometry};
 use bitmagnet_model::InfoHash;
@@ -150,9 +150,12 @@ impl World {
                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION at_the_commit()",
         )
         .await;
-        delete_and_block(&pool, &["ff".repeat(20).parse().expect("an info hash")])
-            .await
-            .expect("make the filter");
+        delete_and_block(
+            &pool,
+            Doomed::AskedFor(&["ff".repeat(20).parse().expect("an info hash")]),
+        )
+        .await
+        .expect("make the filter");
         let mut deleting = Vec::new();
         for at in 0..AT_ONCE {
             let options = (*pool.connect_options()).clone();
@@ -246,7 +249,7 @@ async fn delete(
     read: BTreeMap<InfoHash, InputVersion>,
 ) -> Ended {
     match who {
-        Who::Anyone => delete_and_block(&pool, &torrents)
+        Who::Anyone => delete_and_block(&pool, Doomed::AskedFor(&torrents))
             .await
             .map(|()| BTreeSet::new()),
         Who::Job => {

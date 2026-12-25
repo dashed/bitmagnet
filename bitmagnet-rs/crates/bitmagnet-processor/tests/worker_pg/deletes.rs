@@ -684,9 +684,12 @@ async fn a_deletion_needs_update_on_one_column_of_each_table_that_it_locks() {
     let pool = connect().await;
     seed_with_doomed(&pool).await;
     // The filter is there, and the role doesn't own it.
-    delete_and_block(&pool, &[HASH_A.parse().expect("info hash")])
-        .await
-        .expect("make the filter");
+    delete_and_block(
+        &pool,
+        Doomed::AskedFor(&[HASH_A.parse().expect("info hash")]),
+    )
+    .await
+    .expect("make the filter");
     let probe = probe_role_pool(
         &pool,
         &[

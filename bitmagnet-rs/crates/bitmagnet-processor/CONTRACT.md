@@ -1761,7 +1761,8 @@ Without it on `torrents`, every job does (Milestone 16). All its rights are list
 [Rights in the database](#rights-in-the-database).
 
 Go's manager, and the worker before this, deleted and blocked whatever had the hash by
-then. `delete_and_block`, which takes a bare hash, still does. `torrent.delete`
+then. `delete_and_block`, which takes no version, still does. So its parameter says who decided (`Doomed`),
+and a classifier is not among them. `torrent.delete`
 and the crawler's ban of a torrent's metadata use it, and mean the hash itself.
 
 **A failed deletion** fails the attempt, whatever step fails. The job is retried,
@@ -1950,8 +1951,8 @@ torrent at once, but its hash waited in memory for a flush, for up to five minut
 - If the settle failed after the deletion, the job ran again, missed the torrent, and failed.
 
 **The rule.** The transaction that deletes a torrent also writes its hash into the filter. Both
-happen or neither. `block_and_commit` in `bitmagnet-blocking` is the only code that writes the filter.
-It takes the transaction, and commits it as its last act:
+happen or neither. `block` in `bitmagnet-blocking` is the only code that writes the filter.
+It is the last thing that the transaction does before its commit:
 
 1. It takes the advisory lock that Go's manager takes. The lock is the last one of the transaction,
    because Go deletes its torrents first too. The other way round, the two could wait for each other.

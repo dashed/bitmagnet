@@ -920,10 +920,11 @@ torrents there are and what is blocked, as PostgreSQL has them. Ours is broken o
 tests: it reads the filter before it waits, takes the filter before the torrents, deletes later what
 it has reported as failed, or refuses.
 
-In Rust, `block_and_commit` in `bitmagnet-blocking` is the only way to write the filter. It takes the
-transaction that has deleted the torrents, and commits it. So the filter's lock is always the last one,
-and nobody can delete with it and forget to block. `UnchangedTorrents` in `versions.rs` does that for
-a job. Nothing waits in memory, so there is no flush, on a timer or at the end. A worker that does not
+In Rust, `block` in `bitmagnet-blocking` is the only way to write the filter, and the last thing that the
+transaction does which has deleted the torrents. So the filter's lock is always the last one. The
+statement that deletes is private to `deletion.rs` in the same crate, and has two callers. Both block what
+they delete: `delete_and_block`, for whoever means the hash itself, and `UnchangedTorrents` in
+`versions.rs`, for a job. Nothing waits in memory, so there is no flush, on a timer or at the end. A worker that does not
 find a torrent of its job asks the filter: a blocked one is done, and only the others have failed.
 
 Go stays as it is. Its own deletions can still be forgotten, and a job that Go takes over after Rust
