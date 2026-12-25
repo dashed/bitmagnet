@@ -106,7 +106,11 @@ pub async fn observe(graph: DhtCrawlerObserveOnlyConfig) -> anyhow::Result<Work>
     register_observe_only_metrics(observability.clone());
     Ok(Work::new(
         observe_only_http_router(observability),
-        |stop| supervisor.run(stop.asked()),
+        |stop| {
+            supervisor.run(stop.asked(), move || {
+                stop.begin("a part of the observer has ended");
+            })
+        },
         |exit| match exit {
             Some(exit) if exit.is_clean_external_shutdown() => Ok(()),
             exit => anyhow::bail!("the observer did not stop in order: {exit:?}"),

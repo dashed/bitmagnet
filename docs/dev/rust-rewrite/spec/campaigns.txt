@@ -117,6 +117,8 @@ model dht_loop::bug_drops_the_siblings               invariant State::every_quer
 model dht_loop::bug_leaves_a_send_behind             invariant State::no_send_outlives_it
 model dht_loop::real_limit                           ok
 model dht_loop::driven                               ok in only 1 states
+model dht_loop::driven_one_failure_less              ok in only 1 states
+model dht_loop::driven_exactly_the_limit             ok in only 1 states
 
 model maintenance_stop::maintenance                              ok
 model maintenance_stop::bug_takes_a_closed_queue_for_an_own_end  invariant State::a_stop_from_outside_is_a_good_end
@@ -216,9 +218,9 @@ model queue_standby::driven                                               ok
 model queue_worker::one_loop                                              ok
 model queue_worker::one_loop_stops                                        ok
 model queue_worker::one_loop_gets_everything_done                         ok
-model queue_worker::one_loop_without_stalls                               ok
 model queue_worker::one_loop_with_errors                                  ok
 model queue_worker::one_loop_with_stops                                   ok
+model queue_worker::one_loop_with_a_stalled_claim                         ok in only 74 states
 model queue_worker::one_loop_with_hanging_commits                         ok
 model queue_worker::bug_ends_on_an_error                                  invariant State::no_error_ends_it
 model queue_worker::bug_waits_for_its_job                                 property State::a_stop_ends
@@ -226,7 +228,6 @@ model queue_worker::bug_dies_of_a_stop                                    step_p
 model queue_worker::bug_claims_after_a_stop                               invariant State::takes_nothing_after_a_stop
 model queue_worker::bug_polls_at_once                                     invariant State::waits_after_an_error
 model queue_worker::bug_refuses_everything                                property State::every_job_is_processed
-model queue_worker::process_torrent_today                                 invariant State::takes_nothing_after_a_stop
 
 model same_torrent::known_limit_two_rows_for_one_torrent                  invariant State::at_most_one_row
 model same_torrent::one_worker_keeps_one_row                              ok in only 59 states
@@ -499,11 +500,13 @@ driver stale_results::puts_back_only_what_changed                 diverges
 driver stale_results::queues_what_failed                          diverges
 driver stale_results::bug_saves_nothing                           diverges
 
-driver dht_loop::dht_loop                              ok in 150 runs
-driver dht_loop::dht_loop_to_every_corner              ok in 50 runs
-driver dht_loop::bug_dht_loop_stops_at_a_failed_reply  diverges
-driver dht_loop::bug_dht_loop_never_tries_again        diverges
-driver dht_loop::bug_dht_loop_refuses_everything       refused_enabled before its first step
+driver dht_loop::dht_loop                                  ok in 150 runs
+driver dht_loop::dht_loop_to_every_corner                  ok in 50 runs
+driver dht_loop::dht_loop_one_failure_less_than_the_limit  ok in 5 runs
+driver dht_loop::dht_loop_exactly_the_limit                ok in 2 runs
+driver dht_loop::bug_dht_loop_stops_at_a_failed_reply      diverges
+driver dht_loop::bug_dht_loop_never_tries_again            diverges
+driver dht_loop::bug_dht_loop_refuses_everything           refused_enabled before its first step
 
 driver maintenance_stop::maintenance_stop                                          ok in 300 runs
 driver maintenance_stop::maintenance_stop_to_every_corner                          ok in 50 runs
@@ -570,7 +573,8 @@ driver queue_worker::bug_batch_is_restarted_at_once                 diverges
 driver queue_worker::process_torrent_worker                         ok in 4 runs
 driver queue_worker::process_torrent_worker_with_errors             ok in 4 runs
 driver queue_worker::process_torrent_worker_with_stops              ok in 4 runs
-driver queue_worker::known_bug_process_torrent_claims_after_a_stop  invariant(State::takes_nothing_after_a_stop)
+driver queue_worker::process_torrent_worker_with_a_stalled_claim    ok in 4 runs
+driver queue_worker::bug_process_torrent_waits_for_its_claim        diverges
 driver queue_worker::bug_process_torrent_refuses_everything         refused_enabled
 
 driver queue_cleanup::cleaners                                    ok in 40 runs
@@ -786,6 +790,10 @@ test bitmagnet_torznab::xml::writer::tests::text_is_escaped_as_go_escapes_it    
 
 [drive-pg]
 
+generated crawler_histories       passed 1000 tests
+
+test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::every_history_of_the_crawler_is_one_of_the_model  ok
+
 test importer.test::TestGroupsAreSaved                                                ok
 test importer.test::TestTheCallersContextIsLeftAlone                                  ok
 test importer.test::TestCloseSavesWhatImportTook                                      ok
@@ -832,8 +840,10 @@ test follow_pg::loop_pg::classified_long_after_the_torrent_was_added            
 test follow_pg::loop_pg::a_deleted_v2_torrent                                         ok
 
 test publish_pg::cases::what_a_command_named_survives_a_power_cut                ok
+test publish_pg::cases::a_rename_that_the_disk_kept_leads_to_whole_files         ok
 test publish_pg::cases::a_command_fails_if_a_sync_or_a_rename_fails              ok
 test publish_pg::cases::a_seal_goes_on_from_a_manifest_that_is_on_disk           ok
+test publish_pg::cases::a_late_delta_goes_on_from_a_seal_that_was_killed         ok
 test publish_pg::cases::a_compaction_replaces_the_segments_too                   ok
 test publish_pg::cases::a_compaction_never_writes_to_files_that_have_a_name      ok
 test publish_pg::cases::a_prune_deletes_nothing_that_a_power_cut_can_name_again  ok
@@ -968,6 +978,7 @@ proof bitmagnet_routing_tree.put_adds_or_changes_nothing  Classical.choice, Quot
 
 proof bitmagnet_stage_ledger.every_history                 Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_ledger.has_room_is_true              Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_ledger.items_is_what_is_left         Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_ledger.no_item_is_lost               Quot.sound, propext
 proof bitmagnet_stage_ledger.no_result_is_lost             Quot.sound, propext
 proof bitmagnet_stage_ledger.nothing_is_left               Classical.choice, Quot.sound, propext
@@ -1004,15 +1015,54 @@ harness bitmagnet_bloom::proofs::test_and_add_answers_like_test_and_leaves_what_
 harness bitmagnet_bloom::proofs::test_finds_an_entry_if_and_only_if_none_of_its_cells_is_zero          2 covers, any_cell_of for bloom_index, take_one_from_the_run for decrement_adjacent, held for get_cell, name_of for hash_kernel, hold for set_cell
 harness bitmagnet_bloom::proofs::writing_a_cell_changes_its_bits_and_no_others                         3 covers
 
+harness bitmagnet_common::backoff::proofs::a_loop_always_pauses_and_after_a_failure_at_most_five_minutes  3 covers
+harness bitmagnet_common::backoff::proofs::each_further_failure_doubles_the_wait_up_to_the_longest        4 covers
+harness bitmagnet_common::backoff::proofs::the_first_failure_waits_the_first_wait                         3 covers
+
+harness bitmagnet_dht::compact::proofs::a_list_with_a_part_of_an_entry_is_an_error              3 covers
+harness bitmagnet_dht::compact::proofs::a_node_of_ipv4_in_a_list_of_ipv6_is_an_error            2 covers
+harness bitmagnet_dht::compact::proofs::a_node_of_ipv6_in_a_list_of_ipv4_is_an_error            2 covers
 harness bitmagnet_dht::compact::proofs::a_node_with_ipv4_is_written_as_specified_and_read_back  1 covers
 harness bitmagnet_dht::compact::proofs::a_node_with_ipv6_is_written_as_specified_and_read_back  1 covers
 harness bitmagnet_dht::compact::proofs::an_id_is_40_lowercase_hexadecimal_digits_and_read_back  1 covers
 harness bitmagnet_dht::compact::proofs::an_ipv4_address_is_written_as_specified_and_read_back   1 covers
 harness bitmagnet_dht::compact::proofs::an_ipv6_address_is_written_as_specified_and_read_back   1 covers
+harness bitmagnet_dht::compact::proofs::each_id_of_a_list_is_read_from_its_place                3 covers
+harness bitmagnet_dht::compact::proofs::each_ipv4_node_of_a_list_is_read_from_its_place         3 covers
+harness bitmagnet_dht::compact::proofs::each_ipv6_node_of_a_list_is_read_from_its_place         3 covers
 harness bitmagnet_dht::compact::proofs::only_40_lowercase_hexadecimal_digits_are_an_id          3 covers
 harness bitmagnet_dht::compact::proofs::only_strings_of_20_bytes_are_ids                        3 covers
 harness bitmagnet_dht::compact::proofs::only_strings_of_26_or_38_bytes_are_nodes                3 covers
 harness bitmagnet_dht::compact::proofs::only_strings_of_6_or_18_bytes_are_addresses             4 covers
+harness bitmagnet_dht::compact::proofs::up_to_8_ids_are_read_as_specified                       2 covers
+harness bitmagnet_dht::compact::proofs::up_to_8_ids_are_written_as_specified                    2 covers
+harness bitmagnet_dht::compact::proofs::up_to_8_ipv4_nodes_are_read_as_specified                2 covers
+harness bitmagnet_dht::compact::proofs::up_to_8_ipv4_nodes_are_written_as_specified             2 covers
+harness bitmagnet_dht::compact::proofs::up_to_8_ipv6_nodes_are_read_as_specified                2 covers
+harness bitmagnet_dht::compact::proofs::up_to_8_ipv6_nodes_are_written_as_specified             2 covers
+
+harness bitmagnet_dht::inbound::proofs::a_container_ends_at_its_e_and_nowhere_else                      3 covers
+harness bitmagnet_dht::inbound::proofs::a_container_starts_with_its_letter_down_to_the_deepest_level    3 covers
+harness bitmagnet_dht::inbound::proofs::a_key_needs_a_value_before_the_dictionary_ends                  3 covers
+harness bitmagnet_dht::inbound::proofs::a_length_is_the_number_that_its_digits_write_or_nothing         3 covers
+harness bitmagnet_dht::inbound::proofs::a_look_ahead_is_the_next_byte                                   2 covers
+harness bitmagnet_dht::inbound::proofs::a_number_is_what_the_standard_library_reads_between_i_and_e     4 covers, the_length_and_a_byte for from_str_radix, ascii_is_text for from_utf8
+harness bitmagnet_dht::inbound::proofs::a_number_of_up_to_5_digits_comes_out_as_it_is_written           3 covers, ascii_is_text for from_utf8
+harness bitmagnet_dht::inbound::proofs::a_raw_string_is_what_follows_its_length_or_an_error             3 covers
+harness bitmagnet_dht::inbound::proofs::a_raw_string_with_a_long_length_is_an_error_unless_it_is_there  3 covers
+harness bitmagnet_dht::inbound::proofs::a_string_is_what_follows_its_length_or_an_error                 3 covers
+harness bitmagnet_dht::inbound::proofs::a_string_of_20_bytes_is_read_as_an_id                           2 covers
+harness bitmagnet_dht::inbound::proofs::a_string_with_a_long_length_is_an_error_unless_it_is_there      3 covers
+harness bitmagnet_dht::inbound::proofs::only_numbers_as_bep_3_writes_them_are_numbers                   5 covers
+harness bitmagnet_dht::inbound::proofs::the_text_of_a_number_ends_at_the_first_e                        3 covers
+
+harness bitmagnet_dht::inbound::proofs::message::a_list_of_one_address_brings_it              2 covers
+harness bitmagnet_dht::inbound::proofs::message::an_ip_without_a_port_costs_nothing           2 covers
+harness bitmagnet_dht::inbound::proofs::message::an_odd_entry_costs_no_other_address          1 covers
+harness bitmagnet_dht::inbound::proofs::message::three_addresses_of_a_list_come_out_in_order  1 covers
+
+harness bitmagnet_dht::scrape::proofs::an_index_sets_its_own_bit_and_no_other        4 covers
+harness bitmagnet_dht::scrape::proofs::only_strings_of_256_bytes_are_scrape_filters  3 covers
 
 harness bitmagnet_queue::backoff::proofs::every_draw_is_below_its_limit                   2 covers
 harness bitmagnet_queue::backoff::proofs::every_wait_lies_within_its_envelope             2 covers

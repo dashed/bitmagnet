@@ -145,6 +145,8 @@ struct Seen {
     /// Whether that is its only end, the exclusion list being too short.
     endless: bool,
     stopped: bool,
+    /// Whether the loop knows of the stop.
+    told: bool,
     /// Whether a claimed job has not ended yet, and when one last did.
     busy: bool,
     ended_at: Option<Instant>,
@@ -274,9 +276,14 @@ impl Recorder {
                 Self::stop_now(&mut seen);
             }
             if seen.stopped {
+                seen.told = true;
                 return;
             }
         }
+    }
+
+    fn told(&self) -> bool {
+        self.seen.lock().expect("seen lock").told
     }
 }
 
@@ -310,6 +317,10 @@ struct Watched {
     recorder: Arc<Recorder>,
     manager: PersistentBlockingManager,
     failures: Vec<usize>,
+    /// Whether the flush after the stop fails.
+    last_flush_fails: bool,
+    /// How that flush went.
+    last_flush: Mutex<Option<BlockingFinalizeOutcome>>,
     calls: AtomicUsize,
     /// Whether `bloom_filters` is out of the way.
     away: Arc<tokio::sync::Mutex<bool>>,
@@ -386,6 +397,14 @@ impl BlockingManager for Watched {
 #[async_trait]
 impl BlockingFinalizer for Watched {
     async fn finalize(&self) -> Result<BlockingFinalizeOutcome, BlockingError> {
+        // After a stop only the last flush starts, which the run's exit reports.
+        if self.recorder.told() {
+            let outcome = self
+                .run(self.last_flush_fails, self.manager.finalize())
+                .await;
+            *self.last_flush.lock().expect("outcome lock") = outcome.as_ref().ok().copied();
+            return outcome;
+        }
         let phase = self.recorder.phase();
         self.recorder
             .saw_with_torrents("SawFlushStart", json!([]), Some(phase))
@@ -398,16 +417,6 @@ impl BlockingFinalizer for Watched {
         self.recorder.saw_with_torrents(action, params, None).await;
         self.set_away(false).await;
         outcome
-    }
-}
-
-/// The shutdown flush, which the run's exit reports.
-struct LastFlush<'a>(&'a Watched, bool);
-
-#[async_trait]
-impl BlockingFinalizer for LastFlush<'_> {
-    async fn finalize(&self) -> Result<BlockingFinalizeOutcome, BlockingError> {
-        self.0.run(self.1, self.0.manager.finalize()).await
     }
 }
 
@@ -517,7 +526,7 @@ async fn record(schedule: &Schedule) -> Vec<Value> {
         if again {
             {
                 let mut seen = recorder.seen.lock().expect("seen lock");
-                (seen.stop, seen.stopped) = (None, false);
+                (seen.stop, seen.stopped, seen.told) = (None, false, false);
                 seen.last_step = seen.lines.len() + MAX_STEPS;
                 (seen.busy, seen.ended_at) = (false, Some(Instant::now()));
             }
@@ -537,6 +546,8 @@ async fn record(schedule: &Schedule) -> Vec<Value> {
             } else {
                 schedule.failures.clone()
             },
+            last_flush_fails: schedule.last_flush_fails && !again,
+            last_flush: Mutex::new(None),
             calls: AtomicUsize::new(0),
             away: Arc::default(),
         });
@@ -556,7 +567,7 @@ async fn record(schedule: &Schedule) -> Vec<Value> {
                 ..ProcessTorrentWorkerConfig::default()
             },
         )
-        .with_timed_blocking_flush(
+        .with_blocking_flush(
             watched.clone(),
             if schedule.timed_flush {
                 Duration::from_millis(1)
@@ -565,17 +576,18 @@ async fn record(schedule: &Schedule) -> Vec<Value> {
             },
         );
         *recorder.liveness.lock().expect("liveness lock") = Some(worker.liveness());
-        let last_flush = LastFlush(&watched, schedule.last_flush_fails && !again);
         let exit = tokio::time::timeout(
             Duration::from_secs(60),
-            worker.run_then_flush(recorder.until_stopped(), &last_flush),
+            worker.run_until(recorder.until_stopped()),
         )
         .await
         .expect("the worker stops when told");
-        let result = match exit {
-            Ok(BlockingFinalizeOutcome::NothingPending) => json!(["nothing", 0]),
-            Ok(outcome) => json!(["flushed", flushed_hashes(outcome)]),
-            Err(_) => json!(["failed", 0]),
+        let last_flush = watched.last_flush.lock().expect("outcome lock").take();
+        assert_eq!(exit.is_ok(), last_flush.is_some(), "{exit:?}");
+        let result = match last_flush {
+            Some(BlockingFinalizeOutcome::NothingPending) => json!(["nothing", 0]),
+            Some(outcome) => json!(["flushed", flushed_hashes(outcome)]),
+            None => json!(["failed", 0]),
         };
         drop(worker);
         pool.close().await;
@@ -608,12 +620,11 @@ fn conforms(schedule: &Schedule, run: &[Value]) -> Result<(), String> {
             .collect();
         format!("{{{}}}", of_kind.join(", "))
     };
-    // Today's worker may take a job with a claim that was on its way at the stop (#53).
     let config = format!(
         "INIT TraceInit\nNEXT TraceNext\nCONSTANTS\n Blocking = {}\n Stuck = {}\n Plain = {}\n \
          MaxExcluded = {}\n ForgetsOldest = FALSE\n NoTimedFlush = FALSE\n NoFinalFlush = FALSE\n \
          DropsFailedFlush = FALSE\n PollsAfterStop = FALSE\n SkipsDeletes = FALSE\n \
-         WaitsForItsJob = FALSE\n ClaimsAfterStop = TRUE\n RetriesAtOnce = FALSE\n MayStall = FALSE\n\
+         WaitsForItsJob = FALSE\n ClaimsAfterStop = FALSE\n RetriesAtOnce = FALSE\n MayStall = FALSE\n\
          INVARIANTS TypeOK DeletedIsRemembered ProcessedMeansDeleted CleanExitFlushesAll NoSpin\n\
          PROPERTY NoPollAfterStop\n",
         numbers(Job::blocks),

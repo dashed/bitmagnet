@@ -298,8 +298,9 @@ the cross-language parity corpus before its digest can be accepted in a soak.
 ## Milestone 6: persisting `process_torrent` worker
 
 `ProcessTorrentWorker` and the non-deployed `bitmagnet-process-torrent-worker`
-binary are the first runtime that calls `persist_writer_plan`. Each iteration
-claims one job through `QueueStore::consume_admitted_process_torrent`, composes
+binary are the first runtime that calls `persist_writer_plan`. The worker runs on
+the loop of all queue workers (`bitmagnet_queue::worker::work`), which decides when
+to claim, wait, flush and stop. Each poll claims one job, composes
 the plan with `load_writer_plan`, persists it (retry publication, blocker,
 transaction kernel), and settles the row while still holding the claim lock.
 Go's handler defaults are kept: concurrency one, a ten-minute job timeout, a
@@ -427,9 +428,9 @@ the already-deleted torrents is a no-op. Deliberate differences from Go:
   flush interval`, with the step, SQLSTATE and cause chain but no job ID, and
   counted in `bitmagnet_process_torrent_worker_blocking_failures_total`.
 - Shutdown never cuts a timed flush short. One in flight when `SIGTERM`
-  arrives completes (or times out, below), nothing more is claimed, and
-  `run_until` returns. The binary's shutdown flush (`run_then_flush`) then
-  finds only what is still buffered; the worker never runs the two at once.
+  arrives completes (or times out, below), and nothing more is claimed. The last
+  flush then finds only what is still buffered; the loop never runs the two at
+  once.
 - Every blocking-store transaction (a job's `block` flush, a timed flush, or
   the shutdown flush) bounds its statements with `lock_timeout` 5 s and
   `statement_timeout` 10 s, set for that transaction only; the role's settings

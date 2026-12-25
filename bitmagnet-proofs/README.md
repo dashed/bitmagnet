@@ -107,10 +107,59 @@ it.
 - The assumptions about the table are in [`bitmagnet-lean`](../bitmagnet-lean/README.md#the-batch-planner): a
   table that changes meanwhile, and a hash of zeros.
 
-**Planted bugs:** three mistakes in the definition, with the right Rust code, each stop a proof. One takes a hash
-that is equal to the last one (`ascend_spec`), one ends a chunk at a full page (`page_spec`), and one wants a page
-too many (`wants_a_page_spec`). Bugs in the Rust code have not been tried yet, so the matrix doesn't count these
-proofs.
+### Planted bugs in the batch planner
+
+Each of these bugs was put into `src/lib.rs` of the crate, one at a time. The crate was translated again, and Lean
+checked the proofs against that translation. An unmodified copy went the same way, and all of it passes.
+
+A proof that stops doesn't say that a promise is false. So each copy also ran in two programs, which have the rules
+written out in Rust. One gives 20,000 random histories to a chunk and prints the first wrong answer. The other checks
+each promise by itself, 20,000 times. The numbers are those of the promises above.
+
+| Bug in the Rust code                                              | Proof that stops      | Promises that are false | First wrong answer                                 |
+| ----------------------------------------------------------------- | --------------------- | ----------------------- | -------------------------------------------------- |
+| A hash counts as above an equal one                               | `is_below_spec`       | 1, 4, 7                 | a page that doesn't ascend is taken                |
+| Bytes are compared as signed numbers                              | `is_below_spec`\*     | 1, 4, 6, 7              | a page in order is refused                         |
+| The last byte that differs decides                                | `is_below_spec`\*     | 1, 4, 6, 7              | a page in order is refused                         |
+| The last byte is not compared                                     | `is_below_spec`\*     | 1, 6, 7                 | a page in order is refused                         |
+| Each hash is compared with the cursor, not with the one before it | `ascend_spec`         | 1, 4                    | a page that doesn't ascend is taken                |
+| The first hash of a page is not checked                           | `ascend_spec`         | 1, 4                    | a page that doesn't ascend is taken                |
+| A page may have one torrent more than its size                    | `page_spec`\*         | 1, 5                    | a page that is too large is taken                  |
+| A full page is refused                                            | `page_spec`\*         | 1, 6                    | a page in order is refused                         |
+| With a page size of 0, every page with torrents is refused        | `page_spec`\*         | 1                       | a page in order is refused                         |
+| The next page starts after the first torrent of this one          | `page_spec`\*         | 2, 4, 6                 | the next page doesn't start after the last torrent |
+| A full page ends the batch                                        | `ends_after_spec`     | 2, 6                    | it ends too early                                  |
+| A page that is not full does not end the batch                    | `ends_after_spec`\*   | 2                       | the end is missed                                  |
+| An empty page does not end the batch                              | `page_spec`           | 2, 3, 6                 | the end is missed                                  |
+| A full page after the end starts the batch again                  | `ends_after_spec`\*   | 2                       | the end is missed                                  |
+| The count starts again at 0 after 2<sup>64</sup> torrents         | `add_spec`\*          | none found              | none                                               |
+| The count overflows after 2<sup>64</sup> torrents                 | `add_spec`\*          | none found              | none                                               |
+| A chunk counts its pages, not its torrents                        | `page_spec`\*         | 5                       | the count is wrong                                 |
+| A chunk that has reached its size asks for one page more          | `wants_a_page_spec`   | 3, 5, 6                 | it wants a page too many                           |
+| With a chunk size of 0 no page is asked for                       | `wants_a_page_spec`\* | none                    | it wants a page too few                            |
+| The two priorities are swapped                                    | `page_spec`\*         | 2                       | the priority                                       |
+| Every page with torrents is refused                               | `page_spec`\*         | 1, 6                    | a page in order is refused                         |
+| The plan of a page has no torrents                                | `page_spec`\*         | 2, 4, 5, 6              | the plan has other torrents                        |
+
+\* The proof stops at the changed code, but only because its next step doesn't fit there any more. Right code in
+another form would stop it too. This is so for 16 of the 22. For 14 of them the programs are the evidence, and not the
+stop. The other two are those near 2<sup>64</sup>.
+
+- **The histories can't find the two bugs near 2<sup>64</sup>**, because it takes that many torrents. There Lean
+  proves instead that `add_spec` is false for the planted code: the largest count and one more torrent refute it.
+  The same proof fails for the right code.
+- **`every_history`** has no number. It is false for each of the others but one, and with a chunk size of 0 it is the
+  only one that is false.
+- **The one exception shows why `page_becomes_one_plan` is needed.** A chunk that has ended asks for no page, so no
+  loop gets to "A full page after the end starts the batch again". Only promise 2 says what a
+  page does to such a chunk.
+- **More promises lose their proof than are false.** All of 1 to 6 rest on `page_spec`, which rests on the other
+  lemmas. Only a bug that stops `wants_a_page_spec` leaves the proofs of 1 and 2 alone.
+
+Three mistakes in the definition, with the right code, stop a proof too: it takes a hash that is equal to the last
+one (`ascend_spec`), it ends a chunk at a full page (`page_spec`), it wants a page too many (`wants_a_page_spec`).
+
+CI doesn't run any of this again.
 
 ## The routing tree
 
@@ -193,6 +242,7 @@ items or results have that fate. The other theorems are about books that are tho
 | ------------------------------------------------------------------------ | ------------------------------------------------------------------- |
 | 1. No item and no result is lost or counted twice.                       | `no_item_is_lost`, `no_result_is_lost`                              |
 | 2. No more batches work than the limit, and one starts if there is room. | `the_limit_holds`, `starts_while_there_is_room`, `has_room_is_true` |
+| 2. A batch can say how many of its items are not done yet.               | `items_is_what_is_left`                                             |
 | 3. After the end nothing starts, and in the end nothing is left.         | `nothing_starts_after_the_end`, `nothing_is_left`                   |
 
 **Left out of the translation:** the derived `Debug`, and `Ledger::new`. It is one line, which gives the number in
