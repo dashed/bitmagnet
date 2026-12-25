@@ -185,18 +185,17 @@ impl Greeted {
         if size < 1 || size >= TOO_LARGE as i64 {
             return Err(Refused::Size(size));
         }
-        let Some(id) = id else {
-            return Err(Refused::NoId);
+        let id = match id {
+            None => return Err(Refused::NoId),
+            Some(id @ 1..=254) => id as u8,
+            Some(id) => return Err(Refused::Id(id)),
         };
-        if id < 1 || id > 254 {
-            return Err(Refused::Id(id));
-        }
         let assembly = Assembly {
             hash: self.hash,
             size: size as usize,
             pieces: Vec::new(),
         };
-        Ok((assembly, id as u8))
+        Ok((assembly, id))
     }
 }
 
@@ -217,33 +216,17 @@ impl Assembly {
     ///
     /// # Errors
     /// If the peer won't send a piece, or has sent something that is not the one it says.
-    pub fn take(mut self, header: Header, bytes: &[u8]) -> Result<Next, Refused> {
+    pub fn take(self, header: Header, bytes: &[u8]) -> Result<Next, Refused> {
         if header.kind == REJECTED {
             return Err(Refused::Rejected(header.piece));
         }
         if header.kind != PIECE {
             return Ok(Next::More(self));
         }
-        if let Some(said) = header.size {
-            if said != self.size as i64 {
-                return Err(Refused::OtherSize {
-                    said,
-                    before: self.size,
-                });
-            }
-        }
-        let count = count_of(self.size);
-        if header.piece < 0 || header.piece >= count as i64 {
-            return Err(Refused::NoSuchPiece {
-                piece: header.piece,
-                count,
-            });
-        }
-        let number = header.piece as usize;
-        let place = place_of(&self.pieces, number);
-        if place < self.pieces.len() && self.pieces[place].number == number {
+        let number = number_of(self.size, header)?;
+        let Some(place) = place_for(&self.pieces, number) else {
             return Err(Refused::Twice(number));
-        }
+        };
         let expected = length_of(self.size, number);
         if bytes.len() != expected {
             return Err(Refused::Length {
@@ -256,18 +239,18 @@ impl Assembly {
             number,
             bytes: bytes.to_vec(),
         };
-        if place < self.pieces.len() {
-            self.pieces.insert(place, piece);
-        } else {
-            self.pieces.push(piece);
-        }
-        if self.pieces.len() < count {
-            return Ok(Next::More(self));
+        let pieces = insert(self.pieces, place, piece);
+        if pieces.len() < count_of(self.size) {
+            return Ok(Next::More(Self {
+                hash: self.hash,
+                size: self.size,
+                pieces,
+            }));
         }
         Ok(Next::Complete(Complete {
             hash: self.hash,
             size: self.size,
-            pieces: self.pieces,
+            pieces,
         }))
     }
 }
@@ -305,11 +288,28 @@ impl Metadata {
 /// How many pieces metadata of this size has.
 const fn count_of(size: usize) -> usize {
     let whole = size / PIECE_SIZE;
-    if size % PIECE_SIZE == 0 {
+    if whole * PIECE_SIZE == size {
         whole
     } else {
         whole + 1
     }
+}
+
+/// The number of the piece that this message says it brings.
+fn number_of(size: usize, header: Header) -> Result<usize, Refused> {
+    if let Some(said) = header.size {
+        if said != size as i64 {
+            return Err(Refused::OtherSize { said, before: size });
+        }
+    }
+    let count = count_of(size);
+    if header.piece < 0 || header.piece >= count as i64 {
+        return Err(Refused::NoSuchPiece {
+            piece: header.piece,
+            count,
+        });
+    }
+    Ok(header.piece as usize)
 }
 
 /// How long this piece is. There has to be one with this number.
@@ -322,17 +322,30 @@ const fn length_of(size: usize, number: usize) -> usize {
     }
 }
 
-/// How many of the pieces come before this one. They usually arrive in order, so it begins at the
-/// end.
-fn place_of(pieces: &[Piece], number: usize) -> usize {
+/// How many of the pieces come before the one with this number. Nothing if it is there already.
+/// They usually arrive in order, so it begins at the end.
+fn place_for(pieces: &[Piece], number: usize) -> Option<usize> {
     let mut place = pieces.len();
     while place > 0 {
-        if pieces[place - 1].number < number {
-            return place;
+        let before = pieces[place - 1].number;
+        if before == number {
+            return None;
+        }
+        if before < number {
+            return Some(place);
         }
         place -= 1;
     }
-    0
+    Some(0)
+}
+
+fn insert(mut pieces: Vec<Piece>, place: usize, piece: Piece) -> Vec<Piece> {
+    if place < pieces.len() {
+        pieces.insert(place, piece);
+    } else {
+        pieces.push(piece);
+    }
+    pieces
 }
 
 fn put(hello: &mut [u8; HELLO_SIZE], at: usize, id: &Id) {
