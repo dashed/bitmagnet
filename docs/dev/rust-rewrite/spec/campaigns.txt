@@ -138,6 +138,8 @@ model metadata_admission::bug_asks_the_next_peer_after_a_refusal          invari
 model metadata_admission::bug_gives_up_after_one_peer                     invariant State::a_failed_peer_is_not_the_end
 model metadata_admission::bug_asks_one_too_many                           invariant State::no_peer_is_asked_twice
 model metadata_admission::bug_forgets_that_it_lacked_room                 invariant State::each_end_has_its_name
+model metadata_admission::bug_asks_on_when_it_is_too_late                 invariant State::nobody_is_asked_once_it_is_too_late
+model metadata_admission::bug_forgets_the_room_when_it_is_too_late        invariant State::each_end_has_its_name
 model metadata_admission::bug_counts_a_refusal_as_a_failed_peer           invariant State::each_end_has_its_name
 
 model crawler_save::crawler_save                                         ok

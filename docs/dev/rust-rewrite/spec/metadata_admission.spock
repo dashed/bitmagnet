@@ -30,6 +30,10 @@ type Flaw =
     | AsksOneTooMany
     // It only knows of the last peer if there was room for what it sent.
     | ForgetsThatItLackedRoom
+    // The time for the hash is up, and it asks the next peer all the same.
+    | AsksOnWhenItIsTooLate
+    // It ends then, and does not say that it had no room for what a peer sent.
+    | ForgetsTheRoomWhenItIsTooLate
     | CountsARefusalAsAFailedPeer
 
 const FLAWS: Set<Flaw>;
@@ -93,6 +97,8 @@ struct State {
     asked: Nat,
     // Some peer sent more than there was room for.
     was_full: Bool,
+    // How many peers had been asked when the time for the hash was up.
+    in_time: Option<Nat>,
     was_cut_short: Bool,
 }
 
@@ -145,6 +151,7 @@ impl State {
                 peers: 0,
                 asked: 0,
                 was_full: false,
+                in_time: None,
                 was_cut_short: false,
             }
         }
@@ -164,6 +171,7 @@ impl State {
             peers: peers,
             asked: 0,
             was_full: false,
+            in_time: None,
             was_cut_short: false,
         }
     }
@@ -211,6 +219,7 @@ impl State {
     }
 
     action asks(self, answer: Answer) -> State {
+        require self.in_time == None || AsksOnWhenItIsTooLate in FLAWS;
         match self.phase {
             Asks { left, lacked_room } => {
                 let next = Self {
@@ -237,6 +246,34 @@ impl State {
                         }
                     },
                 }
+            },
+            _ => {
+                require false;
+                self
+            },
+        }
+    }
+
+    action time_is_up(self) -> State {
+        require self.in_time == None && !(self.phase in {Idle, Blocks});
+        Self {
+            ..self,
+            in_time: Some(self.asked),
+        }
+    }
+
+    // The next peer is not asked any more.
+    action is_too_late(self) -> State {
+        require self.in_time != None;
+        match self.phase {
+            Asks { left, lacked_room } => {
+                self.ends(
+                    if lacked_room && !(ForgetsTheRoomWhenItIsTooLate in FLAWS) {
+                        NoRoom
+                    } else {
+                        NoPeer
+                    }
+                )
             },
             _ => {
                 require false;
@@ -282,6 +319,8 @@ impl State {
             any answer: Answer {
                 self.asks(answer)
             },
+            self.time_is_up(),
+            self.is_too_late(),
             any works: Bool {
                 self.blocks(works)
             },
@@ -322,11 +361,18 @@ impl State {
     }
 
     fn a_failed_peer_is_not_the_end(self) -> Bool {
-        self.has_ended() && self.came == None ==> self.asked == self.peers
+        self.has_ended() && self.came == None ==> self.asked == self.peers || self.in_time != None
     }
 
     fn no_peer_is_asked_twice(self) -> Bool {
         self.asked <= self.peers
+    }
+
+    fn nobody_is_asked_once_it_is_too_late(self) -> Bool {
+        match self.in_time {
+            None => true,
+            Some(asked) => self.asked == asked,
+        }
     }
 
     fn each_end_has_its_name(self) -> Bool {
@@ -369,6 +415,7 @@ model metadata_admission {
         State::nobody_is_asked_for_the_same_again,
         State::a_failed_peer_is_not_the_end,
         State::no_peer_is_asked_twice,
+        State::nobody_is_asked_once_it_is_too_late,
         State::each_end_has_its_name,
     ];
     deadlock = false;
@@ -385,6 +432,7 @@ model metadata_admission_and_its_end {
     fairness = [
         weakly_fair(fn(s: State) { s.finds(1) }),
         strongly_fair(fn(s: State) { s.asks(TheMetadata) }),
+        weakly_fair(fn(s: State) { s.is_too_late() }),
         strongly_fair(fn(s: State) { s.blocks(true) }),
         strongly_fair(fn(s: State) { s.is_mended() }),
     ];
@@ -509,6 +557,20 @@ model bug_asks_one_too_many {
 model bug_forgets_that_it_lacked_room {
     ..metadata_admission;
     const FLAWS = {ForgetsThatItLackedRoom};
+    invariants = [State::each_end_has_its_name];
+    expect = invariant(State::each_end_has_its_name);
+}
+
+model bug_asks_on_when_it_is_too_late {
+    ..metadata_admission;
+    const FLAWS = {AsksOnWhenItIsTooLate};
+    invariants = [State::nobody_is_asked_once_it_is_too_late];
+    expect = invariant(State::nobody_is_asked_once_it_is_too_late);
+}
+
+model bug_forgets_the_room_when_it_is_too_late {
+    ..metadata_admission;
+    const FLAWS = {ForgetsTheRoomWhenItIsTooLate};
     invariants = [State::each_end_has_its_name];
     expect = invariant(State::each_end_has_its_name);
 }
