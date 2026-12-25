@@ -13,7 +13,6 @@ pub mod prefix;
 pub mod query;
 pub mod schema;
 pub mod server;
-pub mod watermark;
 
 pub use document::PathDocument;
 pub use prefix::{

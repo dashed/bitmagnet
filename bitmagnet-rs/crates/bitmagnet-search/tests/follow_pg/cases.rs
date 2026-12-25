@@ -5,8 +5,8 @@ use std::path::Path;
 use std::process::Command;
 
 use bitmagnet_search::follow::{FollowConfig, Follower};
-use bitmagnet_search::pathsearch::watermark::current_epoch;
 use bitmagnet_search::pathsearch::PathSearchServer;
+use bitmagnet_search::watermark::current_epoch;
 use bitmagnet_search::SearchServer;
 use sqlx::PgPool;
 

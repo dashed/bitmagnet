@@ -14,8 +14,8 @@ use bitmagnet_search::follow::{
     DEFAULT_FOLLOW_BATCH_SIZE, DEFAULT_FOLLOW_INTERVAL_SECS, DEFAULT_FOLLOW_MAX_WINDOW_SECS,
     DEFAULT_KEY_PAGE_SIZE,
 };
-use bitmagnet_search::pathsearch::watermark::current_epoch;
 use bitmagnet_search::proto::search_service_server::SearchServiceServer;
+use bitmagnet_search::watermark::current_epoch;
 use bitmagnet_search::SearchServer;
 use clap::Parser;
 use tonic::server::NamedService;

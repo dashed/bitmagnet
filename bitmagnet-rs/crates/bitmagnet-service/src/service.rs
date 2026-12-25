@@ -13,40 +13,16 @@ use bitmagnet_search_serve::{
 use tokio::task::JoinHandle;
 
 use crate::backends::Connections;
+use crate::error::Result;
 use crate::file_search_client::{
-    DisabledFileSearchBackend, FileSearchClientConfig, L2FileSearchBackend, TonicFileSearchClient,
+    DisabledFileSearchBackend, L2FileSearchBackend, TonicFileSearchClient,
 };
 use crate::files::{
     self, FileFacetsRequest, FileFacetsResult, FilePathTypeaheadRequest, FileRowSort,
     FileRowsResult, FileSearchRequest, Filters, PathGroup, SearchFeatures, SearchRuntime,
 };
-use crate::settings::Settings;
-use crate::torrents::{self, Result, Rules, TorrentAnswer, TorrentQuery, TorrentSearch};
-
-/// What [`Settings`] mean for each part of a [`Service`].
-#[derive(Debug)]
-pub(crate) struct Wiring {
-    pub(crate) rules: Rules,
-    /// Without one, PostgreSQL answers every search.
-    pub(crate) path_index: Option<PathIndexSettings>,
-    /// What the GraphQL server offers for files.
-    pub(crate) features: SearchFeatures,
-    /// The index of files, which only the GraphQL server uses.
-    pub(crate) file_index: Option<FileSearchClientConfig>,
-}
-
-/// Where the path index is, when to trust it, and how much one search may read.
-#[derive(Debug, Clone)]
-pub(crate) struct PathIndexSettings {
-    pub(crate) client: ClientConfig,
-    pub(crate) health: HealthConfig,
-    pub(crate) bounds: ComposerConfig,
-}
-
-/// Settings that no search can start with.
-#[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-pub struct StartError(pub(crate) String);
+use crate::settings::{PathIndexSettings, Settings, StartError, Wiring};
+use crate::torrents::{self, Rules, TorrentAnswer, TorrentQuery, TorrentSearch};
 
 /// The searches of one server. Its health check of the path index ends with it.
 pub struct Service {
@@ -289,7 +265,7 @@ mod tests {
     use bitmagnet_search_serve::Reason;
 
     use super::*;
-    use crate::torrents::Error;
+    use crate::error::Error;
 
     fn start(path_index: Option<PathIndexSettings>) -> std::result::Result<Service, StartError> {
         let pool = PgPool::connect_lazy("postgres://127.0.0.1:1/nothing").expect("a valid address");

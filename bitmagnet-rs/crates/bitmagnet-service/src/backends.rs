@@ -11,7 +11,7 @@ use bitmagnet_search_query::{
 use bitmagnet_search_serve::{Filters, PathAnswer, QueryOptions, SearchServe};
 use tokio::time::Instant;
 
-use crate::torrents::{Error, Result};
+use crate::error::{Error, Result};
 
 /// What the path index is asked for one page of torrents.
 #[derive(Debug, Clone)]

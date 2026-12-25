@@ -8,5 +8,5 @@ door("std::fs::rename", "crates/bitmagnet-search/src/pathsearch/prefix.rs").
 door("bitmagnet_common::on_disk::Synced", "crates/bitmagnet-parquet/src/publish.rs").
 door("bitmagnet_common::on_disk::replace_link", "crates/bitmagnet-parquet/src/publish.rs").
 door("bitmagnet_common::on_disk::replace", "crates/bitmagnet-parquet/src/publish.rs").
-door("bitmagnet_common::on_disk::replace", "crates/bitmagnet-search/src/pathsearch/watermark.rs").
+door("bitmagnet_common::on_disk::replace", "crates/bitmagnet-search/src/watermark.rs").
 names(From, To, File, Line), door(To, _), !door(To, File), !at_home(To, File)

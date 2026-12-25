@@ -12,10 +12,10 @@ use bitmagnet_model::BlobFile;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
 use crate::duck::Limits;
-use crate::export::Sinks;
 use crate::fact::SortMode;
 use crate::generation::Layer;
 use crate::schema::col;
+use crate::sinks::Sinks;
 
 /// Of all layers together, compressed.
 const MAX_BYTES: u64 = 64 << 20;

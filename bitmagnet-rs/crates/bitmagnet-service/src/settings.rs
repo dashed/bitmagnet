@@ -8,9 +8,33 @@ use bitmagnet_search_serve::{ClientConfig, ComposerConfig, HealthConfig};
 
 use crate::file_search_client::FileSearchClientConfig;
 use crate::files::SearchFeatures;
-use crate::service::{PathIndexSettings, StartError, Wiring};
 use crate::times::SearchTimes;
 use crate::torrents::Rules;
+
+/// What [`Settings`] mean for each part of a [`crate::Service`].
+#[derive(Debug)]
+pub(crate) struct Wiring {
+    pub(crate) rules: Rules,
+    /// Without one, PostgreSQL answers every search.
+    pub(crate) path_index: Option<PathIndexSettings>,
+    /// What the GraphQL server offers for files.
+    pub(crate) features: SearchFeatures,
+    /// The index of files, which only the GraphQL server uses.
+    pub(crate) file_index: Option<FileSearchClientConfig>,
+}
+
+/// Where the path index is, when to trust it, and how much one search may read.
+#[derive(Debug, Clone)]
+pub(crate) struct PathIndexSettings {
+    pub(crate) client: ClientConfig,
+    pub(crate) health: HealthConfig,
+    pub(crate) bounds: ComposerConfig,
+}
+
+/// Settings that no search can start with.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct StartError(pub(crate) String);
 
 /// What a server searches with, and for how long. A server flattens this into its own arguments.
 ///

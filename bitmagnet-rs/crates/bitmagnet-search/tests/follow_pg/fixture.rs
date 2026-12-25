@@ -7,9 +7,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bitmagnet_search::follow::{spawn_follow_loop, FollowConfig};
-use bitmagnet_search::pathsearch::watermark::{read_watermark, write_watermark};
 use bitmagnet_search::proto::search_service_server::SearchService;
 use bitmagnet_search::proto::{Pagination, SearchRequest, TorrentDocument};
+use bitmagnet_search::watermark::{read_watermark, write_watermark};
 use bitmagnet_search::SearchServer;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Row};

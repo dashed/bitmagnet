@@ -13,7 +13,7 @@ use bitmagnet_proto::FileSearchServiceClient;
 use tonic::transport::{Channel, Endpoint};
 use tonic::Status;
 
-use crate::files::{
+use crate::file_requests::{
     FileFacet, FileFacetBucket, FileFacetsRequest, FileFacetsResult, FilePathTypeaheadRequest,
     FileSearchRequest,
 };
@@ -129,7 +129,7 @@ pub(crate) enum FileSearchClientError {
 /// Result alias for L2 client operations.
 pub(crate) type Result<T> = std::result::Result<T, FileSearchClientError>;
 
-impl From<FileSearchClientError> for crate::torrents::Error {
+impl From<FileSearchClientError> for crate::error::Error {
     fn from(error: FileSearchClientError) -> Self {
         let message = error.to_string();
         match error {
@@ -536,7 +536,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::files::{FileRowSort, FileSearchRequest};
+    use bitmagnet_search_serve::FileRowSort;
 
     #[derive(Default)]
     struct FakeRpc {

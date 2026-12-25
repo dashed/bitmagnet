@@ -5,6 +5,8 @@
 //! fails is decided here: a transport cannot choose it, and sees only what the answer says of it.
 
 mod backends;
+mod error;
+mod file_requests;
 mod file_search_client;
 #[cfg(test)]
 mod search_drive;
@@ -18,6 +20,7 @@ pub mod present;
 pub mod query;
 
 pub use bitmagnet_search_serve::{Missing, PathsearchMetrics, Reason};
-pub use service::{Service, StartError};
-pub use settings::Settings;
-pub use torrents::{Error, PageSize, Result, Source, TorrentAnswer, TorrentQuery, TorrentSearch};
+pub use error::{Error, Result};
+pub use service::Service;
+pub use settings::{Settings, StartError};
+pub use torrents::{PageSize, Source, TorrentAnswer, TorrentQuery, TorrentSearch};
