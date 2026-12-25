@@ -926,7 +926,9 @@ runtime client without changing its existing convenience surface:
   `DhtAsked`: an answer, no answer, or that the query was not sent. So nobody can
   take a refused turn for the silence of a node;
 - controlled calls return the exhaustive
-  `DhtRuntimeControlledQueryError::{Admission, Query}` boundary.
+  `DhtRuntimeControlledQueryError::{Admission, Refused, Query}` boundary.
+  `Refused` means that nothing was sent, because the address isn't public, see
+  `outbound.rs`;
   `Admission` retains the exact typed `DhtRateLimitWaitError`; `Query` retains
   the existing concrete `DhtRuntimeClientError`, including registration,
   encode, weak-transport, remote-envelope, semantic, timeout, and registry-close
