@@ -8,6 +8,9 @@
 //! Nothing else has to be written then: a blocked torrent is in the database when
 //! its stage has ended.
 //!
+//! What ends after what is decided in `course.rs`, and proven there. Here is what carries it
+//! out, with the tasks, the channels and the clock.
+//!
 //! This is a Rust lifecycle hardening, not a whole-crawler lossless guarantee.
 //! Maintenance shutdown may report discarded work, and a downstream
 //! `InputClosed` exit means only that every accepted item reached the worker's
@@ -20,7 +23,7 @@
 //! may still finish internally after its owning child is aborted.
 
 use std::collections::HashMap;
-use std::future::{poll_fn, Future};
+use std::future::{pending, poll_fn, Future};
 use std::net::SocketAddrV4;
 use std::pin::Pin;
 use std::task::Poll;
@@ -41,6 +44,10 @@ use bitmagnet_dht::{
 use tokio::sync::{mpsc, watch};
 use tokio::task::{AbortHandle, Id, JoinError, JoinSet};
 
+use crate::course::{
+    Course, DhtCrawlerPipelineDownstreamChild, DhtCrawlerPipelineLifecycle,
+    DhtCrawlerPipelineTrigger, Happened, Orders, Part,
+};
 use crate::search::{Search, SearchEnd};
 use crate::{
     random_metainfo_peer_id, DhtCrawlerAppProjection, DhtCrawlerAppProjectionError,
@@ -51,28 +58,7 @@ use crate::{
     DhtRequestMetaInfoWorkerStats, DhtScrapeWorkerExit, DhtScrapeWorkerStats,
 };
 
-/// One downstream child with a stable identity in terminal evidence.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DhtCrawlerPipelineDownstreamChild {
-    Triage,
-    GetPeers,
-    RequestMetaInfo,
-    PersistTorrent,
-    Scrape,
-    PersistSource,
-}
-
-/// The first terminal trigger observed by the supervisor.
-///
-/// This is deliberately not called a root cause: concurrently ready events and
-/// failures observed during cleanup remain represented in the full exit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DhtCrawlerPipelineTrigger {
-    ExternalShutdown,
-    Runtime,
-    Maintenance,
-    Downstream(DhtCrawlerPipelineDownstreamChild),
-}
+use DhtCrawlerPipelineDownstreamChild as Stage;
 
 /// Exact fixed-shape results from the six downstream tasks.
 ///
@@ -203,26 +189,6 @@ impl DhtCrawlerPipelineExit {
             }
         }
     }
-}
-
-/// Observable one-shot lifecycle of a crawler pipeline run.
-///
-/// `Ready` is published only after all six downstream workers and all nine
-/// nested maintenance children have entered their run futures while no
-/// terminal event is observable at either supervisor boundary.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DhtCrawlerPipelineLifecycle {
-    /// The supervisor has been constructed but has not proved every child
-    /// entered its run future.
-    Starting,
-    /// Every required child entered its run future and the supervisor had not
-    /// observed shutdown or a component terminal result at that boundary.
-    Ready,
-    /// A terminal trigger began staged cleanup, or cancellation invalidated a
-    /// previously ready run.
-    Stopping,
-    /// Staged cleanup and runtime shutdown completed.
-    Stopped,
 }
 
 /// Lifecycle projected with channel closure made explicit.
@@ -903,31 +869,6 @@ impl PipelineFactories {
     }
 }
 
-/// What ends a stop that takes too long. Its clock runs from the start.
-struct TimeIsUp {
-    /// `None` once it has come.
-    signal: Option<BoxFuture<()>>,
-}
-
-impl TimeIsUp {
-    fn after(clock: StopClockFactory) -> Self {
-        Self {
-            signal: Some(clock()),
-        }
-    }
-
-    const fn is_here(&self) -> bool {
-        self.signal.is_none()
-    }
-
-    async fn comes(&mut self) {
-        if let Some(signal) = &mut self.signal {
-            signal.await;
-            self.signal = None;
-        }
-    }
-}
-
 struct LifecyclePublisher {
     sender: Option<watch::Sender<DhtCrawlerPipelineLifecycle>>,
 }
@@ -939,12 +880,14 @@ impl LifecyclePublisher {
         }
     }
 
+    /// Tells whoever watches, if it is new.
     fn publish(&self, state: DhtCrawlerPipelineLifecycle) {
         if let Some(sender) = &self.sender {
-            sender.send_replace(state);
+            sender.send_if_modified(|told| std::mem::replace(told, state) != state);
         }
     }
 
+    /// After this, nobody can take a stop for a crawler that was dropped.
     fn finish(mut self) {
         self.publish(DhtCrawlerPipelineLifecycle::Stopped);
         self.sender.take();
@@ -973,71 +916,6 @@ async fn wait_for_stop(mut stop: watch::Receiver<bool>) {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TaskKind {
-    Maintenance,
-    Triage,
-    GetPeers,
-    RequestMetaInfo,
-    PersistTorrent,
-    Scrape,
-    PersistSource,
-}
-
-impl TaskKind {
-    fn downstream(self) -> Option<DhtCrawlerPipelineDownstreamChild> {
-        match self {
-            Self::Maintenance => None,
-            Self::Triage => Some(DhtCrawlerPipelineDownstreamChild::Triage),
-            Self::GetPeers => Some(DhtCrawlerPipelineDownstreamChild::GetPeers),
-            Self::RequestMetaInfo => Some(DhtCrawlerPipelineDownstreamChild::RequestMetaInfo),
-            Self::PersistTorrent => Some(DhtCrawlerPipelineDownstreamChild::PersistTorrent),
-            Self::Scrape => Some(DhtCrawlerPipelineDownstreamChild::Scrape),
-            Self::PersistSource => Some(DhtCrawlerPipelineDownstreamChild::PersistSource),
-        }
-    }
-}
-
-#[derive(Default)]
-struct PipelineStartCollector {
-    maintenance: bool,
-    triage: bool,
-    get_peers: bool,
-    request_meta_info: bool,
-    persist_torrent: bool,
-    scrape: bool,
-    persist_source: bool,
-}
-
-impl PipelineStartCollector {
-    fn record(&mut self, kind: TaskKind) -> bool {
-        let slot = match kind {
-            TaskKind::Maintenance => &mut self.maintenance,
-            TaskKind::Triage => &mut self.triage,
-            TaskKind::GetPeers => &mut self.get_peers,
-            TaskKind::RequestMetaInfo => &mut self.request_meta_info,
-            TaskKind::PersistTorrent => &mut self.persist_torrent,
-            TaskKind::Scrape => &mut self.scrape,
-            TaskKind::PersistSource => &mut self.persist_source,
-        };
-        if *slot {
-            return false;
-        }
-        *slot = true;
-        self.complete()
-    }
-
-    fn complete(&self) -> bool {
-        self.maintenance
-            && self.triage
-            && self.get_peers
-            && self.request_meta_info
-            && self.persist_torrent
-            && self.scrape
-            && self.persist_source
-    }
-}
-
 enum TaskOutput {
     Maintenance(DhtCrawlerMaintenanceSupervisorExit),
     Triage(DhtInfoHashTriageWorkerExit),
@@ -1060,9 +938,10 @@ struct TaskCollector {
 }
 
 impl TaskCollector {
-    fn record(&mut self, kind: TaskKind, result: Result<TaskOutput, JoinError>) -> bool {
-        let abnormal = match kind {
-            TaskKind::Maintenance => {
+    /// Whether a stage ended badly, see [`Happened::Ended`].
+    fn record(&mut self, part: Part, result: Result<TaskOutput, JoinError>) -> bool {
+        match part {
+            Part::Maintenance => {
                 self.maintenance = Some(match result {
                     Ok(TaskOutput::Maintenance(exit)) => Ok(exit),
                     Ok(_) => panic!("maintenance task returned a mismatched output"),
@@ -1070,7 +949,7 @@ impl TaskCollector {
                 });
                 false
             }
-            TaskKind::Triage => {
+            Part::Stage(Stage::Triage) => {
                 let result = match result {
                     Ok(TaskOutput::Triage(exit)) => Ok(exit),
                     Ok(_) => panic!("triage task returned a mismatched output"),
@@ -1080,7 +959,7 @@ impl TaskCollector {
                 self.triage = Some(result);
                 abnormal
             }
-            TaskKind::GetPeers => {
+            Part::Stage(Stage::GetPeers) => {
                 let result = match result {
                     Ok(TaskOutput::GetPeers(exit)) => Ok(exit),
                     Ok(_) => panic!("get-peers task returned a mismatched output"),
@@ -1090,7 +969,7 @@ impl TaskCollector {
                 self.get_peers = Some(result);
                 abnormal
             }
-            TaskKind::RequestMetaInfo => {
+            Part::Stage(Stage::RequestMetaInfo) => {
                 let result = match result {
                     Ok(TaskOutput::RequestMetaInfo(exit)) => Ok(exit),
                     Ok(_) => panic!("request-metainfo task returned a mismatched output"),
@@ -1100,7 +979,7 @@ impl TaskCollector {
                 self.request_meta_info = Some(result);
                 abnormal
             }
-            TaskKind::PersistTorrent => {
+            Part::Stage(Stage::PersistTorrent) => {
                 let result = match result {
                     Ok(TaskOutput::PersistTorrent(exit)) => Ok(exit),
                     Ok(_) => panic!("persist-torrent task returned a mismatched output"),
@@ -1110,7 +989,7 @@ impl TaskCollector {
                 self.persist_torrent = Some(result);
                 abnormal
             }
-            TaskKind::Scrape => {
+            Part::Stage(Stage::Scrape) => {
                 let result = match result {
                     Ok(TaskOutput::Scrape(exit)) => Ok(exit),
                     Ok(_) => panic!("scrape task returned a mismatched output"),
@@ -1120,7 +999,7 @@ impl TaskCollector {
                 self.scrape = Some(result);
                 abnormal
             }
-            TaskKind::PersistSource => {
+            Part::Stage(Stage::PersistSource) => {
                 let result = match result {
                     Ok(TaskOutput::PersistSource(exit)) => Ok(exit),
                     Ok(_) => panic!("persist-source task returned a mismatched output"),
@@ -1130,21 +1009,7 @@ impl TaskCollector {
                 self.persist_source = Some(result);
                 abnormal
             }
-        };
-        abnormal
-    }
-
-    fn maintenance_done(&self) -> bool {
-        self.maintenance.is_some()
-    }
-
-    fn downstream_done(&self) -> bool {
-        self.triage.is_some()
-            && self.get_peers.is_some()
-            && self.request_meta_info.is_some()
-            && self.persist_torrent.is_some()
-            && self.scrape.is_some()
-            && self.persist_source.is_some()
+        }
     }
 
     fn finish(
@@ -1173,60 +1038,142 @@ impl TaskCollector {
     }
 }
 
-fn spawn_task<F>(
-    tasks: &mut JoinSet<TaskOutput>,
-    task_kinds: &mut HashMap<Id, TaskKind>,
-    kind: TaskKind,
-    future: F,
-) -> AbortHandle
-where
-    F: Future<Output = TaskOutput> + Send + 'static,
-{
-    let task = tasks.spawn(future);
-    let previous = task_kinds.insert(task.id(), kind);
-    assert!(
-        previous.is_none(),
-        "Tokio task IDs are unique within the set"
-    );
-    task
+/// The maintenance and the stages at work, and what became of them.
+struct Tasks {
+    running: JoinSet<TaskOutput>,
+    parts: HashMap<Id, Part>,
+    ended: TaskCollector,
 }
 
-async fn join_next_task(
-    tasks: &mut JoinSet<TaskOutput>,
-    task_kinds: &mut HashMap<Id, TaskKind>,
-) -> (TaskKind, Result<TaskOutput, JoinError>) {
-    let joined = tasks
-        .join_next_with_id()
-        .await
-        .expect("maintenance or downstream task remains");
-    match joined {
-        Ok((id, output)) => {
-            let kind = task_kinds
-                .remove(&id)
-                .expect("successful task has a registered identity");
-            (kind, Ok(output))
+impl Tasks {
+    fn new() -> Self {
+        Self {
+            running: JoinSet::new(),
+            parts: HashMap::new(),
+            ended: TaskCollector::default(),
         }
-        Err(error) => {
-            let kind = task_kinds
-                .remove(&error.id())
-                .expect("failed task has a registered identity");
-            (kind, Err(error))
-        }
+    }
+
+    fn spawn(
+        &mut self,
+        part: Part,
+        task: impl Future<Output = TaskOutput> + Send + 'static,
+    ) -> AbortHandle {
+        let task = self.running.spawn(task);
+        let previous = self.parts.insert(task.id(), part);
+        assert!(
+            previous.is_none(),
+            "Tokio task IDs are unique within the set"
+        );
+        task
+    }
+
+    /// Waits for the next end of one, and keeps its result.
+    async fn end(&mut self) -> Happened {
+        let joined = self
+            .running
+            .join_next_with_id()
+            .await
+            .expect("maintenance or downstream task remains");
+        let (id, result) = match joined {
+            Ok((id, output)) => (id, Ok(output)),
+            Err(error) => (error.id(), Err(error)),
+        };
+        let part = self
+            .parts
+            .remove(&id)
+            .expect("an ended task has a registered identity");
+        let badly = self.ended.record(part, result);
+        Happened::Ended { part, badly }
     }
 }
 
-/// The runtime has no limit here, and needs none. Once it is told to stop, it receives
-/// nothing more and aborts its tasks, and those wait for nothing but the socket. Two
-/// tests of `DhtConcurrentSupervisor` hold a reply back for ever and stop it then:
-/// `shutdown_aborts_and_fully_drains_blocked_handler` and
-/// `blocked_rejection_keeps_response_delivery_and_allowed_query_live`.
-async fn finish_runtime(
-    runtime: BoxFuture<Result<DhtRuntimeExit, JoinError>>,
-    ended: Option<Result<DhtRuntimeExit, JoinError>>,
-) -> Result<DhtRuntimeExit, JoinError> {
-    match ended {
-        Some(result) => result,
-        None => runtime.await,
+/// Spawns stages that all hear one stop, and that say when they have begun.
+struct Stages<'a> {
+    tasks: &'a mut Tasks,
+    stop: watch::Receiver<bool>,
+    started: mpsc::UnboundedSender<Part>,
+}
+
+impl Stages<'_> {
+    fn spawn<E: 'static>(
+        &mut self,
+        stage: Stage,
+        run: impl FnOnce(watch::Receiver<bool>) -> BoxFuture<E> + Send + 'static,
+        output: fn(E) -> TaskOutput,
+    ) {
+        let (stop, started) = (self.stop.clone(), self.started.clone());
+        let part = Part::Stage(stage);
+        self.tasks.spawn(part, async move {
+            let future = run(stop);
+            let _ = started.send(part);
+            output(future.await)
+        });
+    }
+}
+
+/// What the supervisor holds while the crawler runs, and lets go of when the course says so.
+struct Controls {
+    /// This is the one place where the clock of the stop starts, and [`Course`] orders it once.
+    stop_clock: Option<StopClockFactory>,
+    time: Option<BoxFuture<()>>,
+    search_end: SearchEnd,
+    maintenance_stop: watch::Sender<bool>,
+    /// `None` if it never began.
+    maintenance: Option<AbortHandle>,
+    root_drop: Option<Box<dyn FnOnce() + Send>>,
+    stages_stop: watch::Sender<bool>,
+    runtime_stop: watch::Sender<bool>,
+}
+
+impl Controls {
+    /// All of them, in this order. An order that this forgets does not compile.
+    fn carry_out(&mut self, orders: Orders) {
+        let Orders {
+            begin,
+            drop_maintenance,
+            close_first_queue,
+            stop_stages,
+            stop_runtime,
+        } = orders;
+        if begin {
+            self.time = self.stop_clock.take().map(|start| start());
+            self.search_end.end();
+            self.maintenance_stop.send_replace(true);
+        }
+        if drop_maintenance {
+            if let Some(maintenance) = &self.maintenance {
+                maintenance.abort();
+            }
+        }
+        if close_first_queue {
+            if let Some(root_drop) = self.root_drop.take() {
+                root_drop();
+            }
+        }
+        if stop_stages {
+            self.stages_stop.send_replace(true);
+        }
+        if stop_runtime {
+            self.runtime_stop.send_replace(true);
+        }
+    }
+
+    /// Comes once, and never if no clock runs.
+    async fn time_is_up(&mut self) -> Happened {
+        match &mut self.time {
+            Some(time) => time.await,
+            None => pending().await,
+        }
+        self.time = None;
+        Happened::TimeIsUp
+    }
+}
+
+/// Comes if `said` is true, and never if nobody can say it any more.
+async fn once_said(said: BoxFuture<bool>) {
+    if !said.await {
+        pending::<()>().await;
     }
 }
 
@@ -1249,7 +1196,7 @@ where
 {
     let lifecycle = LifecyclePublisher::new(lifecycle);
     tokio::pin!(shutdown);
-    let pre_ready =
+    let is_told_before =
         poll_fn(|context| Poll::Ready(matches!(shutdown.as_mut().poll(context), Poll::Ready(()))))
             .await;
 
@@ -1266,9 +1213,32 @@ where
         scrape,
         persist_source,
     } = factories;
+    let (maintenance_stop, maintenance_stop_rx) = watch::channel(false);
+    let (stages_stop, stages_stop_rx) = watch::channel(false);
+    let (runtime_stop, runtime_stop_rx) = watch::channel(false);
+    let mut controls = Controls {
+        stop_clock: Some(stop_clock),
+        time: None,
+        search_end,
+        maintenance_stop,
+        maintenance: None,
+        root_drop: Some(root_drop),
+        stages_stop,
+        runtime_stop,
+    };
+    // It has no limit, and needs none. Once it is told to stop, it receives nothing more and
+    // aborts its tasks, and those wait for nothing but the socket. Two tests of
+    // `DhtConcurrentSupervisor` hold a reply back for ever and stop it then:
+    // `shutdown_aborts_and_fully_drains_blocked_handler` and
+    // `blocked_rejection_keeps_response_delivery_and_allowed_query_live`.
+    let mut runtime = runtime(runtime_stop_rx);
+    let mut runtime_result = None;
+    let mut tasks = Tasks::new();
+    let (started_tx, mut started) = mpsc::unbounded_channel();
+    let mut maintenance_started: BoxFuture<()> = Box::pin(pending());
+    let mut maintenance_stops: BoxFuture<()> = Box::pin(pending());
 
-    if pre_ready {
-        lifecycle.publish(DhtCrawlerPipelineLifecycle::Stopping);
+    let mut course = if is_told_before {
         drop((
             maintenance,
             triage,
@@ -1278,229 +1248,80 @@ where
             scrape,
             persist_source,
         ));
-        root_drop();
-        let (_runtime_stop, runtime_stop) = watch::channel(true);
-        let runtime = finish_runtime(runtime(runtime_stop), None).await;
-        let exit = DhtCrawlerPipelineExit::ShutdownBeforeStart { runtime };
-        lifecycle.finish();
-        return exit;
-    }
-
-    let (maintenance_stop, maintenance_stop_rx) = watch::channel(false);
-    let (downstream_stop, downstream_stop_rx) = watch::channel(false);
-    let (runtime_stop, runtime_stop_rx) = watch::channel(false);
-    let mut runtime = runtime(runtime_stop_rx);
-    let mut root_drop = Some(root_drop);
-
-    let MaintenanceRun {
-        future: maintenance,
-        started: mut maintenance_started,
-        stopping: mut maintenance_stopping,
-    } = maintenance(maintenance_stop_rx);
-    let mut maintenance_start_open = true;
-    let mut maintenance_stopping_open = true;
-    let (downstream_started_tx, mut downstream_started_rx) = mpsc::unbounded_channel();
-    let mut downstream_start_open = true;
-    let mut tasks = JoinSet::new();
-    let mut task_kinds = HashMap::new();
-    let maintenance_task = spawn_task(
-        &mut tasks,
-        &mut task_kinds,
-        TaskKind::Maintenance,
-        async move { TaskOutput::Maintenance(maintenance.await) },
-    );
-    spawn_task(&mut tasks, &mut task_kinds, TaskKind::Triage, {
-        let stop = downstream_stop_rx.clone();
-        let started = downstream_started_tx.clone();
-        async move {
-            let future = triage(stop);
-            let _ = started.send(TaskKind::Triage);
-            TaskOutput::Triage(future.await)
-        }
-    });
-    spawn_task(&mut tasks, &mut task_kinds, TaskKind::GetPeers, {
-        let stop = downstream_stop_rx.clone();
-        let started = downstream_started_tx.clone();
-        async move {
-            let future = get_peers(stop);
-            let _ = started.send(TaskKind::GetPeers);
-            TaskOutput::GetPeers(future.await)
-        }
-    });
-    spawn_task(&mut tasks, &mut task_kinds, TaskKind::RequestMetaInfo, {
-        let stop = downstream_stop_rx.clone();
-        let started = downstream_started_tx.clone();
-        async move {
-            let future = request_meta_info(stop);
-            let _ = started.send(TaskKind::RequestMetaInfo);
-            TaskOutput::RequestMetaInfo(future.await)
-        }
-    });
-    spawn_task(&mut tasks, &mut task_kinds, TaskKind::PersistTorrent, {
-        let stop = downstream_stop_rx.clone();
-        let started = downstream_started_tx.clone();
-        async move {
-            let future = persist_torrent(stop);
-            let _ = started.send(TaskKind::PersistTorrent);
-            TaskOutput::PersistTorrent(future.await)
-        }
-    });
-    spawn_task(&mut tasks, &mut task_kinds, TaskKind::Scrape, {
-        let stop = downstream_stop_rx.clone();
-        let started = downstream_started_tx.clone();
-        async move {
-            let future = scrape(stop);
-            let _ = started.send(TaskKind::Scrape);
-            TaskOutput::Scrape(future.await)
-        }
-    });
-    spawn_task(
-        &mut tasks,
-        &mut task_kinds,
-        TaskKind::PersistSource,
-        async move {
-            let future = persist_source(downstream_stop_rx);
-            let _ = downstream_started_tx.send(TaskKind::PersistSource);
-            TaskOutput::PersistSource(future.await)
-        },
-    );
-
-    let mut collector = TaskCollector::default();
-    let mut starts = PipelineStartCollector::default();
-    let mut runtime_result = None;
-    enum FirstEvent {
-        Trigger(DhtCrawlerPipelineTrigger),
-        MaintenanceStarted(bool),
-        MaintenanceStopping(bool),
-        DownstreamStarted(Option<TaskKind>),
-    }
-    let first_trigger = loop {
-        let event = tokio::select! {
-            biased;
-            () = &mut shutdown => {
-                FirstEvent::Trigger(DhtCrawlerPipelineTrigger::ExternalShutdown)
-            }
-            result = runtime.as_mut() => {
-                runtime_result = Some(result);
-                FirstEvent::Trigger(DhtCrawlerPipelineTrigger::Runtime)
-            }
-            joined = join_next_task(&mut tasks, &mut task_kinds) => {
-                let (kind, result) = joined;
-                let child = kind.downstream();
-                let _abnormal = collector.record(kind, result);
-                FirstEvent::Trigger(match child {
-                    Some(child) => DhtCrawlerPipelineTrigger::Downstream(child),
-                    None => DhtCrawlerPipelineTrigger::Maintenance,
-                })
-            }
-            stopping = maintenance_stopping.as_mut(), if maintenance_stopping_open => {
-                FirstEvent::MaintenanceStopping(stopping)
-            }
-            started = maintenance_started.as_mut(),
-                if maintenance_start_open && !starts.complete() =>
-            {
-                FirstEvent::MaintenanceStarted(started)
-            }
-            started = downstream_started_rx.recv(),
-                if downstream_start_open && !starts.complete() =>
-            {
-                FirstEvent::DownstreamStarted(started)
-            }
+        Course::without_parts()
+    } else {
+        let run = maintenance(maintenance_stop_rx);
+        maintenance_started = Box::pin(once_said(run.started));
+        maintenance_stops = Box::pin(once_said(run.stopping));
+        let task = async move { TaskOutput::Maintenance(run.future.await) };
+        controls.maintenance = Some(tasks.spawn(Part::Maintenance, task));
+        let mut stages = Stages {
+            tasks: &mut tasks,
+            stop: stages_stop_rx,
+            started: started_tx,
         };
-        match event {
-            FirstEvent::Trigger(trigger) => break trigger,
-            FirstEvent::MaintenanceStopping(true) => {
-                break DhtCrawlerPipelineTrigger::Maintenance;
-            }
-            FirstEvent::MaintenanceStopping(false) => maintenance_stopping_open = false,
-            FirstEvent::MaintenanceStarted(true) => {
-                maintenance_start_open = false;
-                if starts.record(TaskKind::Maintenance) {
-                    lifecycle.publish(DhtCrawlerPipelineLifecycle::Ready);
-                }
-            }
-            FirstEvent::MaintenanceStarted(false) => maintenance_start_open = false,
-            FirstEvent::DownstreamStarted(Some(kind)) => {
-                if starts.record(kind) {
-                    lifecycle.publish(DhtCrawlerPipelineLifecycle::Ready);
-                }
-            }
-            FirstEvent::DownstreamStarted(None) => downstream_start_open = false,
-        }
+        stages.spawn(Stage::Triage, triage, TaskOutput::Triage);
+        stages.spawn(Stage::GetPeers, get_peers, TaskOutput::GetPeers);
+        stages.spawn(
+            Stage::RequestMetaInfo,
+            request_meta_info,
+            TaskOutput::RequestMetaInfo,
+        );
+        stages.spawn(
+            Stage::PersistTorrent,
+            persist_torrent,
+            TaskOutput::PersistTorrent,
+        );
+        stages.spawn(Stage::Scrape, scrape, TaskOutput::Scrape);
+        stages.spawn(
+            Stage::PersistSource,
+            persist_source,
+            TaskOutput::PersistSource,
+        );
+        Course::new()
     };
-    lifecycle.publish(DhtCrawlerPipelineLifecycle::Stopping);
-    let mut time_is_up = TimeIsUp::after(stop_clock);
 
-    search_end.end();
-    let _ = maintenance_stop.send(true);
-    let mut downstream_stop_sent =
-        matches!(first_trigger, DhtCrawlerPipelineTrigger::Downstream(_));
-    if downstream_stop_sent {
-        let _ = downstream_stop.send(true);
-    }
-
-    while !collector.maintenance_done() {
-        tokio::select! {
-            biased;
-            result = runtime.as_mut(), if runtime_result.is_none() => {
-                runtime_result = Some(result);
-            }
-            () = time_is_up.comes(), if !time_is_up.is_here() => {
-                maintenance_task.abort();
-                let _ = downstream_stop.send(true);
-                downstream_stop_sent = true;
-            }
-            joined = join_next_task(&mut tasks, &mut task_kinds) => {
-                let (kind, result) = joined;
-                let is_downstream = kind.downstream().is_some();
-                let abnormal = collector.record(kind, result);
-                if is_downstream && (root_drop.is_some() || abnormal) && !downstream_stop_sent {
-                    let _ = downstream_stop.send(true);
-                    downstream_stop_sent = true;
+    let mut has_heard = is_told_before.then_some(Happened::StopAsked);
+    let mut maintenance_has_started = false;
+    while !course.is_over() {
+        let runs = !course.has_begun_to_end();
+        let happened = match has_heard.take() {
+            Some(happened) => happened,
+            // If several are there at once, the first in this list goes first.
+            None => tokio::select! {
+                biased;
+                () = &mut shutdown, if runs => Happened::StopAsked,
+                result = runtime.as_mut(), if runtime_result.is_none() => {
+                    runtime_result = Some(result);
+                    Happened::RuntimeEnded
                 }
-            }
-        }
-    }
-
-    root_drop.take().expect("root input is dropped once")();
-
-    while !collector.downstream_done() {
-        tokio::select! {
-            biased;
-            result = runtime.as_mut(), if runtime_result.is_none() => {
-                runtime_result = Some(result);
-            }
-            () = time_is_up.comes(), if !time_is_up.is_here() => {
-                let _ = downstream_stop.send(true);
-                downstream_stop_sent = true;
-            }
-            joined = join_next_task(&mut tasks, &mut task_kinds) => {
-                let (kind, result) = joined;
-                let abnormal = collector.record(kind, result);
-                if abnormal && !downstream_stop_sent {
-                    let _ = downstream_stop.send(true);
-                    downstream_stop_sent = true;
+                happened = controls.time_is_up() => happened,
+                happened = tasks.end(), if !tasks.running.is_empty() => happened,
+                () = maintenance_stops.as_mut(), if runs => Happened::MaintenanceStops,
+                () = maintenance_started.as_mut(), if runs && !maintenance_has_started => {
+                    maintenance_has_started = true;
+                    Happened::Started(Part::Maintenance)
                 }
-            }
-        }
+                Some(part) = started.recv(), if runs => Happened::Started(part),
+            },
+        };
+        let orders = course.after(happened);
+        lifecycle.publish(course.lifecycle());
+        controls.carry_out(orders);
     }
 
-    assert!(
-        tasks.is_empty(),
-        "all maintenance and downstream tasks joined"
-    );
-    assert!(task_kinds.is_empty(), "all task identities were consumed");
-    let (maintenance, downstream) = collector.finish();
-
-    let _ = runtime_stop.send(true);
-    let runtime = finish_runtime(runtime, runtime_result).await;
-
-    let exit = DhtCrawlerPipelineExit::Completed(Box::new(DhtCrawlerPipelineCompletedExit {
-        first_trigger,
-        maintenance,
-        downstream,
-        runtime,
-    }));
+    let runtime = runtime_result.expect("the course is over once the runtime has ended");
+    let exit = if is_told_before {
+        DhtCrawlerPipelineExit::ShutdownBeforeStart { runtime }
+    } else {
+        let (maintenance, downstream) = tasks.ended.finish();
+        DhtCrawlerPipelineExit::Completed(Box::new(DhtCrawlerPipelineCompletedExit {
+            first_trigger: course.trigger().expect("something has ended the crawler"),
+            maintenance,
+            downstream,
+            runtime,
+        }))
+    };
     lifecycle.finish();
     exit
 }
@@ -2365,25 +2186,6 @@ mod tests {
         assert_eq!(lifecycle.snapshot(), DhtCrawlerPipelineLifecycle::Stopped);
     }
 
-    #[test]
-    fn duplicate_pipeline_start_does_not_replace_a_missing_identity() {
-        let mut starts = PipelineStartCollector::default();
-        for kind in [
-            TaskKind::Maintenance,
-            TaskKind::Triage,
-            TaskKind::GetPeers,
-            TaskKind::RequestMetaInfo,
-            TaskKind::PersistTorrent,
-            TaskKind::Scrape,
-        ] {
-            assert!(!starts.record(kind));
-        }
-        assert!(!starts.record(TaskKind::Triage));
-        assert!(!starts.complete());
-        assert!(starts.record(TaskKind::PersistSource));
-        assert!(starts.complete());
-    }
-
     #[tokio::test]
     async fn external_equal_ready_is_biased() {
         let mut factories = normal_factories(EventLog::default(), Arc::new(StartGate::default()));
@@ -2483,6 +2285,47 @@ mod tests {
         ] {
             assert!(events.contains(&stopped), "{events:?}");
         }
+    }
+
+    /// They still have work, but nobody is left to save it. They are told to drop it, and count it.
+    #[tokio::test]
+    async fn a_stage_that_fails_during_the_stop_stops_the_others() {
+        let mut factories = scripted_factories(
+            EventLog::default(),
+            Arc::new(StartGate::default()),
+            MaintenanceMode::Stop,
+            TriageMode::Natural,
+            PersistSourceMode::Panic,
+        );
+        factories.scrape = Box::new(|stop| {
+            Box::pin(async move {
+                wait_for_stop(stop).await;
+                DhtScrapeWorkerExit::Shutdown {
+                    queued_dropped: 1,
+                    tasks_cancelled: 0,
+                    recursive_nodes_dropped: 0,
+                    persist_source_requests_dropped: 0,
+                }
+            })
+        });
+
+        let exit = completed(run_bounded(PendingThenReady(false), factories).await);
+
+        assert_eq!(
+            exit.first_trigger,
+            DhtCrawlerPipelineTrigger::ExternalShutdown
+        );
+        assert!(exit
+            .downstream
+            .persist_source
+            .is_err_and(|error| error.is_panic()));
+        assert!(matches!(
+            exit.downstream.scrape,
+            Ok(DhtScrapeWorkerExit::Shutdown {
+                queued_dropped: 1,
+                ..
+            })
+        ));
     }
 
     #[tokio::test]
