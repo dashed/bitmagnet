@@ -497,7 +497,10 @@ impl Film {
                 "content_collection_id": id,
             });
             let row = with(row, self.key("content_"));
-            insert(to, "content_collections_content", row, now).await?;
+            // The only table without times.
+            let link = "INSERT INTO content_collections_content SELECT * \
+                        FROM jsonb_populate_record(NULL::content_collections_content, $1)";
+            run(to, link, row).await?;
         }
         Ok(())
     }

@@ -118,6 +118,7 @@ are equal but for this, which is meant:
   all that is known without the classifier is there.
 - **A torrent that is a file has itself in its list.** Go's list is empty.
 - **If a torrent has two contents, the one that was saved last is shown.** Go gives any of them.
+- **Sources are in the order of their keys.** Go leaves it to PostgreSQL, so they can change places.
 
 A torrent can have more files than are stored: the crawler has a limit. Then `total` is larger than
 `listed`, the number of files on all pages together. The list can be empty too, with a `total`. That is

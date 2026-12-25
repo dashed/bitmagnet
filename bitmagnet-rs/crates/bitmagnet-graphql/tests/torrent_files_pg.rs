@@ -18,7 +18,6 @@ use bitmagnet_graphql::{admit_pg, build_runtime_schema, PgAdmissionError, Runtim
 use serde::Deserialize;
 use serde_json::Value;
 use sqlx::postgres::PgPoolOptions;
-use sqlx::Row;
 
 const EXPECTED_GOOSE_VERSION: i64 = bitmagnet_db::NEWEST_MIGRATION;
 const READER_ROLE: &str = "bitmagnet_graphql_reader_ci";

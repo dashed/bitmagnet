@@ -96,12 +96,6 @@ impl From<BoundedError> for Error {
     }
 }
 
-impl From<sqlx::Error> for Error {
-    fn from(error: sqlx::Error) -> Self {
-        Self::Unavailable(format!("PostgreSQL failed: {error}"))
-    }
-}
-
 /// The log says which torrent it is, and what is wrong with it.
 fn damaged(info_hash: InfoHash, what: impl std::fmt::Display) -> Error {
     tracing::error!(%info_hash, "a torrent is damaged in the database: {what}");

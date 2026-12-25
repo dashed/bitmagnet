@@ -62,7 +62,7 @@ pub struct ExternalLink {
 /// One statement, so it sees one moment. If a torrent has two contents, it takes the one that was
 /// saved last.
 const DETAIL: &str = r#"
-SELECT t.name, t.size, t.files_status, t.files_count::bigint AS files_count, t.extension,
+SELECT t.name, t.size, t.files_status::text AS files_status, t.files_count::bigint AS files_count, t.extension,
        t.info_hash_v1, t.info_hash_v2,
        (EXTRACT(EPOCH FROM t.created_at) * 1000000)::bigint AS created_at,
        (SELECT coalesce(jsonb_agg(jsonb_build_object(

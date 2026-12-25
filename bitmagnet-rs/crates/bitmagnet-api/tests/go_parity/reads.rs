@@ -359,6 +359,9 @@ fn detail(item: &Value) -> Value {
         fields.insert(field.to_owned(), item[field].take());
     }
     fields.extend(torrent.as_object().expect("a torrent").clone());
+    // Go leaves this order to PostgreSQL.
+    let sources = fields["sources"].as_array_mut().expect("sources");
+    sources.sort_by_key(|source| source["key"].to_string());
     detail
 }
 
@@ -370,6 +373,9 @@ fn content(mut content: Value) -> Value {
     let collections = content["collections"].as_array_mut().expect("collections");
     // Go has them by the number of their id.
     collections.sort_by_key(sort_key);
+    // Go leaves this order to PostgreSQL.
+    let attributes = content["attributes"].as_array_mut().expect("attributes");
+    attributes.sort_by_key(|one| (one["source"].to_string(), one["key"].to_string()));
     let links = content["externalLinks"].as_array().expect("links").iter();
     let links = links.map(|link| {
         let source = &link["metadataSource"];

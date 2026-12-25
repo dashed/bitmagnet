@@ -14,6 +14,8 @@ on:
     branches: [main, develop, alberto/my-fork]
     paths:
       - "bitmagnet-rs/**"
+      - "!bitmagnet-rs/.semguard/**"
+      - "!bitmagnet-rs/semguard.toml"
       - "bitmagnet-lean/**"
       - "docs/dev/rust-rewrite/spec/**"
       - "go.mod"
@@ -48,6 +50,8 @@ on:
   pull_request:
     paths:
       - "bitmagnet-rs/**"
+      - "!bitmagnet-rs/.semguard/**"
+      - "!bitmagnet-rs/semguard.toml"
       - "bitmagnet-lean/**"
       - "docs/dev/rust-rewrite/spec/**"
       - "go.mod"
