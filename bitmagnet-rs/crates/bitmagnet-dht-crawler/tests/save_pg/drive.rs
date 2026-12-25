@@ -110,8 +110,8 @@ impl Fault {
             // A character that a name can't have.
             "IsRefused" => "22021",
             "TakesTooLong" => "57014",
-            // A deadlock.
-            "Breaks" => "40P01",
+            // The disk fails, once.
+            "Breaks" => "58030",
             other => bail!("unknown cause {other:?}"),
         })
     }

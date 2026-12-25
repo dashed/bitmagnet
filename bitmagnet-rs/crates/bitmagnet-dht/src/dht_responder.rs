@@ -351,6 +351,7 @@ mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     use super::*;
+    use crate::ktable_core::MAX_HASH_PEERS;
     use crate::RoutingPutResult;
 
     const SECRET: [u8; 20] = [0x11; 20];
@@ -571,6 +572,30 @@ mod tests {
             .respond(source(), &message(b"announce_peer", Some(announce_args)))
             .unwrap();
         assert_eq!(table.hash(id(4)).unwrap().peers[0].addr.port(), 6881);
+    }
+
+    #[test]
+    fn a_reply_with_all_peers_fits_one_packet() {
+        let table = KTable::new(id(1));
+        let peers = (0..200)
+            .map(|n| KTableHashPeer {
+                addr: SocketAddr::new(Ipv6Addr::new(0x2001, 0, 0, 0, 0, 0, 0, n).into(), 6881),
+            })
+            .collect::<Vec<_>>();
+        table.put_hash(id(4), &peers);
+        let mut get_args = args();
+        get_args.info_hash = Some(id(4));
+        let response = responder(&table, 10)
+            .respond(source(), &message(b"get_peers", Some(get_args)))
+            .unwrap();
+        assert_eq!(response.values.as_ref().unwrap().len(), MAX_HASH_PEERS);
+
+        // Others choose the transaction ID, and don't make it long.
+        let mut reply = message(b"", None);
+        reply.transaction_id = ByteString::new(b"transaction id".to_vec());
+        reply.message_type = ByteString::new(b"r".to_vec());
+        reply.response = Some(response);
+        assert!(reply.encode().unwrap().len() < 1280);
     }
 
     #[test]

@@ -11,7 +11,8 @@
 //! A difference doesn't end the test. It goes on with the other parts of the answers, and gives for
 //! each part that differs the shortest search that shows it.
 //!
-//! `reads` does the same for what is known about one torrent, its files and the tags.
+//! `reads` does the same for what is known about one torrent, its files and the tags, and `jobs` for
+//! the jobs of the queues.
 //!
 //! The web app's tests get their answers from here as well, see [`recorded`].
 //!
@@ -26,7 +27,10 @@
 #[path = "../../../bitmagnet-common/tests/support/address.rs"]
 mod address;
 mod database;
+mod health;
+mod jobs;
 mod library;
+mod lists;
 mod reads;
 mod recorded;
 mod request;
@@ -59,6 +63,8 @@ struct Sides {
     runtime: Runtime,
     pool: PgPool,
     servers: Option<Servers>,
+    /// The database for the JSON API, with the rights that it has.
+    for_rust: String,
     /// To drop the copy, and the role that has its name.
     template: PgConnectOptions,
     /// How many searches both have answered, with every part of the answers looked at.
@@ -89,6 +95,7 @@ impl Sides {
             now,
             runtime,
             servers: None,
+            for_rust: String::new(),
             copy,
             template,
             compared: AtomicU64::new(0),
@@ -108,7 +115,8 @@ impl Sides {
         let who = sides.runtime.block_on(who_is(&as_role))?;
         ensure!(who == *role, "the JSON API would run as {who}");
 
-        let servers = Servers::start(&for_go, address.as_str());
+        sides.for_rust = address.to_string();
+        let servers = Servers::start(&for_go, &sides.for_rust);
         let servers = sides.runtime.block_on(servers)?;
         sides.servers = Some(servers);
         Ok(sides)
@@ -205,6 +213,19 @@ fn differences(part: &str, go: &Value, rust: &Value, found: &mut Differences) {
             .entry(part.to_owned())
             .or_insert_with(|| format!("  go:   {go}\n  rust: {rust}\n"));
     }
+}
+
+/// Prints how many of the cases were of each kind, and fails if there were too few of one.
+fn reached(report: &Report, at_least: &[(&str, u64)]) {
+    let mut too_few = Vec::new();
+    for (label, minimum) in at_least {
+        let seen = report.labels.get(*label).copied().unwrap_or_default();
+        println!("{seen:5} {label}, of at least {minimum}");
+        if seen < *minimum {
+            too_few.push(label);
+        }
+    }
+    assert!(too_few.is_empty(), "too few with {too_few:?}");
 }
 
 async fn compare(sides: &Sides, search: &Search) -> Result<Differences> {

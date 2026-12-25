@@ -856,10 +856,12 @@ dependencies = [
  "bitmagnet-fts",
  "bitmagnet-model",
  "bitmagnet-program",
+ "bitmagnet-queue",
  "bitmagnet-service",
  "clap",
  "ephyra",
  "futures",
+ "prometheus",
  "reqwest",
  "schemars",
  "serde",
@@ -1003,6 +1005,7 @@ dependencies = [
  "bitmagnet-bloom",
  "bitmagnet-common",
  "bitmagnet-routing-tree",
+ "ephyra",
  "fastrand",
  "getrandom 0.3.4",
  "hex",
@@ -1029,9 +1032,11 @@ dependencies = [
  "bitmagnet-common",
  "bitmagnet-db",
  "bitmagnet-dht",
+ "bitmagnet-metadata-exchange",
  "bitmagnet-metainfo",
  "bitmagnet-model",
  "bitmagnet-queue",
+ "bitmagnet-save-plan",
  "bitmagnet-stage-ledger",
  "bitmagnet-stage-places",
  "clap",
@@ -1111,6 +1116,7 @@ dependencies = [
  "bitmagnet-common",
  "bitmagnet-model",
  "bitmagnet-parquet",
+ "bitmagnet-program",
  "bitmagnet-proto",
  "clap",
  "duckdb",
@@ -1124,6 +1130,7 @@ dependencies = [
  "tonic",
  "tonic-prost",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -1170,6 +1177,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "bitmagnet-import-lines"
+version = "0.1.0"
+
+[[package]]
+name = "bitmagnet-importer"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bitmagnet-import-lines",
+ "bitmagnet-model",
+ "bitmagnet-processor",
+ "bitmagnet-release",
+ "chrono",
+ "clap",
+ "hex",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "bitmagnet-live-parity"
 version = "0.1.0"
 dependencies = [
@@ -1180,6 +1208,8 @@ dependencies = [
  "bitmagnet-commit-trace",
  "bitmagnet-content-search",
  "bitmagnet-fts",
+ "bitmagnet-import-lines",
+ "bitmagnet-importer",
  "bitmagnet-model",
  "bitmagnet-processor",
  "bitmagnet-queue",
@@ -1188,14 +1218,24 @@ dependencies = [
  "bitmagnet-textmatch",
  "bitmagnet-tmdb",
  "bitmagnet-torznab",
+ "chrono",
  "ephyra",
  "futures",
+ "hex",
  "prometheus",
  "serde",
  "serde_json",
  "sqlx",
  "tokio",
 ]
+
+[[package]]
+name = "bitmagnet-metadata-exchange"
+version = "0.1.0"
+
+[[package]]
+name = "bitmagnet-metadata-rules"
+version = "0.1.0"
 
 [[package]]
 name = "bitmagnet-metainfo"
@@ -1294,7 +1334,10 @@ dependencies = [
  "prometheus",
  "serde_json",
  "tokio",
+ "tonic",
+ "tonic-health",
  "tower",
+ "tower-service",
  "tracing",
 ]
 
@@ -1356,6 +1399,10 @@ name = "bitmagnet-routing-tree"
 version = "0.1.0"
 
 [[package]]
+name = "bitmagnet-save-plan"
+version = "0.1.0"
+
+[[package]]
 name = "bitmagnet-save-tries"
 version = "0.1.0"
 
@@ -1368,6 +1415,7 @@ dependencies = [
  "bitmagnet-db",
  "bitmagnet-fts",
  "bitmagnet-model",
+ "bitmagnet-program",
  "bitmagnet-proto",
  "clap",
  "ephyra",
@@ -1441,10 +1489,13 @@ dependencies = [
  "bitmagnet-model",
  "bitmagnet-processor",
  "bitmagnet-proto",
+ "bitmagnet-queue",
  "bitmagnet-search-query",
  "bitmagnet-search-serve",
  "chrono",
  "clap",
+ "futures",
+ "reqwest",
  "serde",
  "serde_json",
  "sqlx",

@@ -5,10 +5,12 @@ use std::time::Duration;
 
 use bitmagnet_db::{save_nothing, BoundedError, BoundedTransaction, CommitError};
 use bitmagnet_queue::{ensure_jobs_statement, QueueJob, QueuePgError};
+use sqlx::postgres::PgRow;
 use sqlx::{PgPool, Postgres, QueryBuilder};
 use tokio::time::Instant;
 
 use crate::batch_write::DhtBatchWriteError;
+use crate::chunks::chunks;
 
 /// How long one try to save a batch may take. Each limit means something else when it is reached.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,12 +72,17 @@ fn code_says(code: &str) -> Says {
         "53200" | "53400" | "57014" => Says::TooMuch,
         // Somebody keeps a lock.
         "55P03" => Says::Busy,
+        // A constraint that is checked at the end.
+        "40002" => Says::Rejected,
+        // It is not known what became of the statement.
+        "40003" => Says::Little,
         _ => match code.get(..2) {
             // A value or a constraint, and the limits for a row and an index.
             Some("22" | "23" | "54") => Says::Rejected,
             // The server is read-only, has no room, shuts down or starts, or the crawler lacks a right, a
-            // table or a column. Every batch meets that.
-            Some("25" | "28" | "3D" | "42" | "53" | "57") => Says::Busy,
+            // table or a column. Every batch meets that. Or it was a deadlock or a conflict with somebody
+            // who was there at the same time (`40`).
+            Some("25" | "28" | "3D" | "40" | "42" | "53" | "57") => Says::Busy,
             _ => Says::Little,
         },
     }
@@ -118,9 +125,9 @@ impl From<PgSaveError> for DhtBatchWriteError {
 
 /// Inserts some rows of a batch.
 pub(crate) struct Insert {
-    table: &'static str,
-    rows: Range<usize>,
-    query: QueryBuilder<Postgres>,
+    pub(crate) table: &'static str,
+    pub(crate) rows: Range<usize>,
+    pub(crate) query: QueryBuilder<Postgres>,
 }
 
 /// Inserts `rows`, at most so many with one statement.
@@ -130,13 +137,10 @@ pub(crate) fn inserts<'a, R>(
     at_most: usize,
     query: fn(&[R]) -> QueryBuilder<Postgres>,
 ) -> impl Iterator<Item = Insert> + use<'a, R> {
-    rows.chunks(at_most).enumerate().map(move |(index, chunk)| {
-        let first = index * at_most;
-        Insert {
-            table,
-            rows: first..first + chunk.len(),
-            query: query(chunk),
-        }
+    chunks(rows, at_most).map(move |(rows, chunk)| Insert {
+        table,
+        rows,
+        query: query(chunk),
     })
 }
 
@@ -168,6 +172,14 @@ impl PgSaver {
         Ok(self.attempt(inserts, jobs).await?)
     }
 
+    /// Saves with one statement, and gives out the rows that it returns once they are saved.
+    pub(crate) async fn save_at_once(
+        &self,
+        insert: Insert,
+    ) -> Result<Vec<PgRow>, DhtBatchWriteError> {
+        Ok(self.attempt_at_once(insert).await?)
+    }
+
     /// Whether PostgreSQL can save anything at the moment.
     pub(crate) async fn can_save(&self) -> bool {
         let saved = save_nothing(&self.pool, Instant::now() + self.limits.answer).await;
@@ -177,12 +189,10 @@ impl PgSaver {
         saved.is_ok()
     }
 
+    /// The transaction, and until when its statements may take.
+    ///
     /// Until the `COMMIT`, an error says that nothing is saved, whether PostgreSQL hears of it or not.
-    async fn attempt(
-        &self,
-        inserts: impl Iterator<Item = Insert> + Send,
-        jobs: &[QueueJob],
-    ) -> Result<(), PgSaveError> {
+    async fn begin(&self) -> Result<(BoundedTransaction, Instant), PgSaveError> {
         let PgSaveLimits { work, lock, answer } = self.limits;
         // One `answer` is for the connection, and one for the last statement.
         let until = Instant::now() + answer + work + answer;
@@ -192,9 +202,18 @@ impl PgSaver {
                 .with_limits(work, lock)
                 .await
         };
-        let mut transaction = begun.await.map_err(PgSaveError::Begin)?;
+        let transaction = begun.await.map_err(PgSaveError::Begin)?;
+        Ok((transaction, (Instant::now() + work).min(until - answer)))
+    }
+
+    async fn attempt(
+        &self,
+        inserts: impl Iterator<Item = Insert> + Send,
+        jobs: &[QueueJob],
+    ) -> Result<(), PgSaveError> {
         // PostgreSQL has a limit for each statement, and none for all of them.
-        let work_until = (Instant::now() + work).min(until - answer);
+        let (mut transaction, work_until) = self.begin().await?;
+        let work = self.limits.work;
         let in_time = || match Instant::now() < work_until {
             true => Ok(()),
             false => Err(PgSaveError::TooLong(work)),
@@ -215,6 +234,24 @@ impl PgSaver {
         in_time()?;
         let jobs = ensure_jobs_statement(jobs).map_err(PgSaveError::InvalidJob)?;
         transaction = transaction.execute(jobs).await.map_err(PgSaveError::Jobs)?;
+        Ok(transaction.commit().await?)
+    }
+
+    async fn attempt_at_once(&self, insert: Insert) -> Result<Vec<PgRow>, PgSaveError> {
+        let Insert {
+            table,
+            rows,
+            mut query,
+        } = insert;
+        let (transaction, _) = self.begin().await?;
+        let transaction = transaction
+            .fetch_all(query.build().persistent(false))
+            .await
+            .map_err(|source| PgSaveError::Insert {
+                table,
+                rows,
+                source,
+            })?;
         Ok(transaction.commit().await?)
     }
 }
@@ -238,17 +275,21 @@ mod tests {
     #[test]
     fn a_code_says_whether_the_batch_is_to_blame() {
         for (says, codes) in [
-            (Says::Rejected, &["22001", "22021", "23505", "54000"][..]),
+            (
+                Says::Rejected,
+                &["22001", "22021", "23505", "40002", "54000"][..],
+            ),
             (Says::TooMuch, &["53200", "53400", "57014"]),
             (
                 Says::Busy,
                 &[
-                    "55P03", "53100", "53300", "57P01", "57P03", "25006", "42501", "42P01",
+                    "55P03", "40P01", "40001", "53100", "53300", "57P01", "57P03", "25006",
+                    "42501", "42P01",
                 ],
             ),
             (
                 Says::Little,
-                &["40P01", "40001", "08006", "58030", "XX000", "P0001", ""],
+                &["40003", "08006", "58030", "XX000", "P0001", ""],
             ),
         ] {
             for code in codes {

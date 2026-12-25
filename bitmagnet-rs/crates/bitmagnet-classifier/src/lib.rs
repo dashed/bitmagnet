@@ -46,7 +46,6 @@ use bitmagnet_tape::ActionEntry;
 use cel::to_value;
 use serde_json::Value as Json;
 
-pub use errors::FlowError;
 pub use model::{ClassifierInput, ContentType, InputContent, InputFile, InputHint};
 pub use resolver::{ContentResolver, ContentResultItem, NullContentResolver, ResolveError};
 pub use result::{Classification, NormalizedClassifierDate, NormalizedClassifierResult, Outcome};
@@ -227,7 +226,7 @@ impl Classifier {
     /// This is the action-level half of the production tape gate. It is kept as
     /// a sibling of [`Self::run`] so normal classifier callers do not acquire a
     /// tape-shaped return type merely because the evidence harness needs one.
-    pub async fn run_with_action_entries(
+    pub(crate) async fn run_with_action_entries(
         &self,
         workflow: &str,
         flags: &Flags,

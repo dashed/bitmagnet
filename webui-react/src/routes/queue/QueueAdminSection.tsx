@@ -105,11 +105,15 @@ export function QueueAdminSection() {
         tone: "error",
       });
     },
-    onSuccess: () => {
+    onDone: () => {
       setPurgeDialogOpen(false);
       notify({
         message: t("queue.admin.purgeSuccess"),
       });
+    },
+    onUnknown: () => {
+      setPurgeDialogOpen(false);
+      notify({ message: t("changes.unknown"), tone: "error" });
     },
   });
   const reprocess = useChange("reprocessMany", {
@@ -121,11 +125,15 @@ export function QueueAdminSection() {
         tone: "error",
       });
     },
-    onSuccess: () => {
+    onDone: () => {
       setReprocessDialogOpen(false);
       notify({
         message: t("queue.admin.reprocessSuccess"),
       });
+    },
+    onUnknown: () => {
+      setReprocessDialogOpen(false);
+      notify({ message: t("changes.unknown"), tone: "error" });
     },
   });
 

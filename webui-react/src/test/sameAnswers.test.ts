@@ -180,6 +180,6 @@ describe("the two servers", () => {
     const client = clientWith(backend, answer);
 
     await expect(client.ask("version", null)).rejects.toMatchObject({ reason: "other_server" });
-    expect(client.isOutdated()).toBe(true);
+    expect(client.endOfPage()).toBe("other_server");
   });
 });

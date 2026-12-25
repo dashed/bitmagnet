@@ -16,6 +16,7 @@ use bitmagnet_dht::{DhtInfoHashTriageRequest, DhtScrapeInput, Id20};
 use bitmagnet_stage_ledger::HandedOn;
 
 use crate::batch_write::{self, DhtBatchWriter, Writes};
+use crate::chunks::chunks;
 use crate::persist_torrent::{
     DhtResolvedExistingV2, DhtTorrentPersistPlan, DhtTorrentPlanConfig, DhtTorrentPlanDiagnostic,
     DhtTorrentPlanner, DhtTorrentTransactionPlan,
@@ -378,7 +379,7 @@ impl SaveTorrentStage {
     async fn existing_v2(&self, batch: &[DhtPersistTorrentRequest]) -> DhtResolvedExistingV2 {
         let mut existing = DhtResolvedExistingV2::new();
         let asked = self.planner.v2_lookup_keys(batch);
-        for asked in asked.chunks(self.lookup_chunk_limit.get()) {
+        for (_, asked) in chunks(&asked, self.lookup_chunk_limit.get()) {
             let was_asked = |row: &DhtExistingV2Row| asked.binary_search(&row.info_hash_v2).is_ok();
             let rows = match self.lookup.lookup_existing_v2(asked).await {
                 Ok(rows) if rows.iter().all(was_asked) => rows,
@@ -588,12 +589,12 @@ mod tests {
         async fn write_batch(
             &self,
             plan: &DhtTorrentTransactionPlan,
-        ) -> Result<(), DhtBatchWriteError> {
+        ) -> Result<Vec<Id20>, DhtBatchWriteError> {
             let torrents = plan.torrents.iter().map(|torrent| torrent.info_hash);
             self.written.lock().unwrap().push(torrents.collect());
             let source = "no".into();
             Err(match self.writes.next().await {
-                Gives(()) => return Ok(()),
+                Gives(()) => return Ok(vec![]),
                 Fails(why) => DhtBatchWriteError::rejected(why),
                 Busy => DhtBatchWriteError::Busy { source },
                 TooMuch => DhtBatchWriteError::TooMuch { source },

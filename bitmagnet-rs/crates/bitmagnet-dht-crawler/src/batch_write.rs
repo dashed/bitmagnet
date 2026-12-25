@@ -3,9 +3,9 @@
 //! The two stages that save share this. A writer tries once and says why that has failed
 //! ([`DhtBatchWriteError`]). [`Writes::run`] decides what follows from it:
 //!
-//! - **It says nothing about the batch**, such as a lock that somebody keeps. The same batch again, for
-//!   as long as it takes. Meanwhile the stage's queue fills up, and [`WriteCounts::not_saving_since`]
-//!   says why.
+//! - **It says nothing about the batch**, such as a lock that somebody keeps, or a deadlock. The same
+//!   batch again, for as long as it takes. Meanwhile the stage's queue fills up, and
+//!   [`WriteCounts::not_saving_since`] says why.
 //! - **The batch is to blame**, and maybe only one item in it. It is halved, down to one item, so no item
 //!   is lost because of another one.
 //! - **It doesn't say**, such as a broken connection. The same batch again. After three times the batch is
@@ -13,7 +13,7 @@
 //!
 //! Before an item is given up that the database has not refused, the database has to save something else.
 //! If it can't, that was the reason, and the item stays. A batch that may be saved already is not halved,
-//! and what becomes of it is unknown from then on, whatever a later try says.
+//! and if no later try succeeds, what became of it stays unknown.
 //!
 //! A stage can't say how many items it has saved: they are taken from the stage's books, and sorted by
 //! the writer's answer. What may only follow a save that is confirmed takes a [`Saved`], and there is no
@@ -74,12 +74,13 @@ impl DhtBatchWriteError {
 /// Saves batches of one kind.
 #[async_trait]
 pub trait DhtBatchWriter<B>: Send + Sync {
-    /// Tries once to save the batch. All of it is saved, or nothing. `Ok` says that it is saved. A row
-    /// that the database leaves out by its own rules is no error.
+    /// Tries once to save the batch. All of it is saved, or nothing. `Ok` says that it is saved, but for
+    /// the torrents that it names: the database doesn't have them, or not any more, and what belongs to a
+    /// torrent can't be saved without it.
     ///
     /// Every batch gets a call, also an empty one. When the time is up, the call is dropped wherever it
     /// waits.
-    async fn write_batch(&self, batch: &B) -> Result<(), DhtBatchWriteError>;
+    async fn write_batch(&self, batch: &B) -> Result<Vec<Id20>, DhtBatchWriteError>;
 
     /// Has the database save something that has nothing to do with a batch, and says whether it can.
     async fn can_save(&self) -> bool;
@@ -129,6 +130,8 @@ pub(crate) struct WriteCounts {
     pub(crate) sent: Tally,
     pub(crate) halved: u64,
     pub(crate) saved: Tally,
+    /// Items of saved parts that were left out, as the database doesn't have the torrent.
+    pub(crate) without_torrent: u64,
     /// The database refuses it, or each try has failed.
     pub(crate) rejected: Tally,
     /// One item took too long by itself.
@@ -142,9 +145,10 @@ pub(crate) struct WriteCounts {
 }
 
 /// How a try ends for the items of a part.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 enum End {
-    Saved,
+    /// But for these torrents.
+    Saved(Vec<Id20>),
     Halved,
     Rejected,
     TooSlow,
@@ -183,20 +187,28 @@ impl Writes {
                 continue;
             }
             held.done(torrents.len());
-            {
-                let mut counts = self.lock();
-                counts.not_saving_since = None;
-                let tally = match end {
-                    End::Saved => &mut counts.saved,
-                    End::Rejected => &mut counts.rejected,
-                    End::TooSlow => &mut counts.too_slow,
-                    End::Unknown | End::Halved => &mut counts.unknown,
-                };
-                tally.add(torrents.len());
-            }
-            if end == End::Saved {
-                on_saved(held, &Saved(torrents.into_iter().collect()));
-            } else if let [info_hash] = torrents[..] {
+            let mut counts = self.lock();
+            counts.not_saving_since = None;
+            let tally = match end {
+                End::Saved(left_out) => {
+                    let mut saved = BTreeSet::from_iter(torrents);
+                    let all = saved.len();
+                    for torrent in &left_out {
+                        saved.remove(torrent);
+                    }
+                    counts.saved.add(saved.len());
+                    counts.without_torrent += (all - saved.len()) as u64;
+                    drop(counts);
+                    on_saved(held, &Saved(saved));
+                    continue;
+                }
+                End::Rejected => &mut counts.rejected,
+                End::TooSlow => &mut counts.too_slow,
+                End::Unknown | End::Halved => &mut counts.unknown,
+            };
+            tally.add(torrents.len());
+            drop(counts);
+            if let [info_hash] = torrents[..] {
                 tracing::warn!(%info_hash, ?end, "a torrent of the crawler is given up");
             } else {
                 tracing::warn!(
@@ -223,8 +235,9 @@ impl Writes {
         let first = u64::try_from(pause.as_millis()).unwrap_or(u64::MAX);
         let mut tries = 0;
         loop {
-            let Err(error) = held.act(writer.write_batch(part)).await else {
-                return End::Saved;
+            let error = match held.act(writer.write_batch(part)).await {
+                Ok(left_out) => return End::Saved(left_out),
+                Err(error) => error,
             };
             tracing::warn!(items, %error, "a batch of the crawler");
             maybe_saved |= matches!(error, DhtBatchWriteError::OutcomeUnknown { .. });
