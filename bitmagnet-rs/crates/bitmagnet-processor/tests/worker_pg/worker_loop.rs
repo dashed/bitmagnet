@@ -224,7 +224,7 @@ impl Recorder {
             seen.ids.iter().position(|id| id == job_id)
         };
         // A blocking job that was abandoned after its flush finds its torrent
-        // gone when it runs again, and queues Go's retry job for it. The model
+        // gone when it runs again, and queues a job for it. The model
         // has no such job.
         if let Some(job) = job {
             self.saw(action, json!([job + 1]), state);
