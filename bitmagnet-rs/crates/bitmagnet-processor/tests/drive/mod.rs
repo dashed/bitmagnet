@@ -95,7 +95,14 @@ impl Database {
 
     /// Makes the roles of `testdata/roles/FILE`, and returns the URL that the
     /// deployed program connects with.
+    ///
+    /// A filter of deleted torrents that came with the copy belongs to somebody else,
+    /// and the program may not use it. So it goes, and the program makes its own.
     pub(crate) async fn roles(&mut self, file: &str) -> Result<String> {
+        let mut admin = PgConnection::connect(&self.url).await?;
+        sqlx::raw_sql("TRUNCATE bloom_filters")
+            .execute(&mut admin)
+            .await?;
         let (roles, url) = Roles::make(&self.url, file).await?;
         self.roles = Some(roles);
         Ok(url)

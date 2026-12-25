@@ -7,7 +7,7 @@ use sqlx::{AssertSqlSafe, PgConnection};
 ///
 /// `connection` is a superuser's, in a transaction. `work` leaves no trace, and says what PostgreSQL
 /// refused.
-pub async fn needless_rights(
+pub(crate) async fn needless_rights(
     connection: &mut PgConnection,
     roles: &[&str],
     mut work: impl AsyncFnMut(&mut PgConnection) -> Result<(), sqlx::Error>,
@@ -54,7 +54,7 @@ pub async fn needless_rights(
 
 /// What else `roles` have: rights on something that is no table, column or function, what they own
 /// but for functions, the roles that they are in, and what a role itself can be allowed.
-pub async fn rights_elsewhere(connection: &mut PgConnection, roles: &[&str]) -> Vec<String> {
+pub(crate) async fn rights_elsewhere(connection: &mut PgConnection, roles: &[&str]) -> Vec<String> {
     sqlx::query_scalar(
         "WITH these AS (SELECT * FROM pg_roles WHERE rolname = ANY($1)) \
          SELECT r.rolname || CASE d.deptype WHEN 'o' THEN ' owns ' ELSE ' has rights on ' END \

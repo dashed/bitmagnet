@@ -53,10 +53,20 @@ async fn statements_at_the_start(worker: &str) -> BTreeSet<String> {
     proxy.statements()
 }
 
-/// All that a worker asks PostgreSQL for a job that saves, deletes, fails and is split.
-async fn statements_of_a_job(worker: &str) -> BTreeSet<String> {
+/// All that a worker asks PostgreSQL for a job that saves, deletes, fails and is split, and for one
+/// whose film is in the database already. `row` is what the table of filters holds before.
+async fn statements_of_the_jobs(worker: &str, row: &str) -> BTreeSet<String> {
     let pool = connect().await;
     seed_job(&pool).await;
+    enqueue(
+        &QueueStore::new(pool.clone()),
+        &flags_on_params(&[HASH_LOCAL]),
+    )
+    .await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(row))
+        .execute(&pool)
+        .await
+        .expect("seed the table of filters");
     let options = PgConnectOptions::from_str(worker).expect("the worker's URL");
     let mut driven = Driven::start(options, found_answers()).await;
     driven.run_all(&pool).await;
@@ -95,7 +105,7 @@ async fn asks(
 }
 
 /// The rights in `testdata/roles/process_torrent.sql` are enough for the real worker, and it needs
-/// each of them. The worker runs with them once, for a job that takes it through all of its
+/// each of them. The worker runs with them for jobs that take it through all that it reads and
 /// writes. Its statements are then asked again without each of the rights.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
@@ -109,7 +119,12 @@ async fn the_worker_needs_all_its_rights_and_no_more() {
     let role = format!("{TEST_DATABASE_NAME}_runtime");
 
     let mut statements = statements_at_the_start(&worker).await;
-    statements.extend(statements_of_a_job(&worker).await);
+    // The worker makes the filter, with its row or for a row that has none.
+    let empty_row = "INSERT INTO bloom_filters (key, created_at, updated_at) \
+                     VALUES ('blocked_torrents', now(), now())";
+    for row in ["", empty_row] {
+        statements.extend(statements_of_the_jobs(&worker, row).await);
+    }
     // Without a table there is nothing to have a right on.
     statements.retain(|sql| {
         let verb = sql.split_whitespace().next().unwrap_or_default();
@@ -125,16 +140,18 @@ async fn the_worker_needs_all_its_rights_and_no_more() {
         async |connection: &mut sqlx::PgConnection| asks(connection, &role, &statements).await;
     let (rights, needless) = needless_rights(&mut transaction, &roles_of, &without).await;
     assert_eq!(needless, Vec::<String>::new(), "of {rights}");
-    // The filter belongs to whoever made it, here the worker.
+    // A filter belongs to whoever made it, here the worker, twice.
     let elsewhere = rights_elsewhere(&mut transaction, &roles_of).await;
-    let [filter, schema] = &elsewhere[..] else {
+    let [first, second, schema] = &elsewhere[..] else {
         panic!("{elsewhere:?}");
     };
     assert_eq!(*schema, format!("{role} has rights on schema public"));
-    assert!(
-        filter.starts_with(&format!("{role} owns large object ")),
-        "{filter}"
-    );
+    for filter in [first, second] {
+        assert!(
+            filter.starts_with(&format!("{role} owns large object ")),
+            "{filter}"
+        );
+    }
 
     // One that is too much is noticed.
     let more = format!(
