@@ -1908,7 +1908,7 @@ The line of a harness in `campaigns.txt` ends with the number of its covers and 
 reach. Without one, an assumption that nothing satisfies would make every assertion hold. So these fail the job,
 whatever the list says: a harness without a cover, a cover that is not reached, an assertion of a harness that is not
 reached, and a run without one of Kani's checks. The list has names and not statements, so a proof can get weaker under
-its old name. For that there are the planted bugs: `kani_controls.py` changes the code in 162 places, one at a time, and
+its old name. For that there are the planted bugs: `kani_controls.py` changes the code in 165 places, one at a time, and
 names for each the proof and the check in it that has to fail. A proof that runs out of time or memory has not refused
 anything. CI runs them again if a proof or the code that it is about changes. It divides the modules with harnesses among
 several jobs, and a module that none of them names fails them. The planted bugs are divided too, and
@@ -2011,6 +2011,8 @@ Messages with other keys or in another order are not proven yet.
 - The stages are told to drop what they have only if the time is up, or if one of them has ended too early or badly. The
   maintenance is dropped only if the time is up.
 - Whatever still runs has been told all that it needs to end. It is over exactly when everything has ended.
+- The end is clean if and only if somebody outside asked for it and everything has ended well. A failure is not forgotten,
+  whatever ends well after it.
 
 A proof begins with any state that keeps an invariant. Two more say that the machine begins in such a state, and that
 each step leads to one. So nothing here has a bound.
@@ -2068,6 +2070,22 @@ check that.
   second less than a day. With a longer one the program refuses to start.
 
 That the frame keeps to these times is for [its model and driver](#how-a-program-starts-runs-and-ends).
+
+### What a program does after what
+
+`order.rs` in `bitmagnet-program`, for every way in which the work, the HTTP server and a closer can end:
+
+- What was registered last is closed first, and each one once. A panic of one keeps none of the others from closing. If
+  the time is over, the rest stays as it is.
+- Nothing is closed while the work, a part beside it or a handler may still use it.
+- A program whose start fails closes what it had registered until then.
+- A program is clean if and only if a signal stopped it, its work ended well or never began, nothing of it was left, no
+  request was lost, all closers ended well and the metrics server too. This one is proven for up to four closers, the
+  others for any number.
+- Nothing that ends later hides how the work or the server ended.
+
+Each step can be answered once, and only its answer leads to the next. So a frame that leaves one out does not compile.
+What the frame answers, for example that a closer has panicked, is for its model and driver.
 
 ### What is trusted
 

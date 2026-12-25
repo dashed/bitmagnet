@@ -31,7 +31,7 @@ Go's behaviour is no specification of a guarantee. Only the parsers and the clas
 | DHT crawler | [A stop ends the crawler in time, from outside or inside, also with a silent database, and says what it cut off](#crawler-stop) | L1, L2, L3 | L4 | P1 |
 | DHT crawler | [The crawler is ready only while all its parts run. What ends it first starts the one clock of its stop, nothing is closed while a part may need it, and whatever still runs has been told to end](#crawler-order) | L1, L2, L3, L5 | L5 | P0 |
 | DHT crawler | [A stop from outside is a good end for the crawler's maintenance, in whatever order its tasks hear it. A task that had ended by itself, failed or panicked is reported](#maintenance-end) | L1, L2, L3 | L3 | P2 |
-| DHT crawler | [A program hears every signal, closes what it opened in order, ends within its limit whatever its work or a client does, and says that all went well only if that is true. A stop leaves each request the time that it may take](#program-end) | L1, L2, L3 | L5 | P1 |
+| DHT crawler | [A program hears every signal, closes what it opened in order, ends within its limit whatever its work or a client does, and says that all went well only if that is true. A stop leaves each request the time that it may take](#program-end) | L1, L2, L3, L5 | L5 | P1 |
 | DHT crawler | [A stop takes no longer than its limit, the work has its share of it, and a pod is asked for a grace period that is enough](#stop-times) | L5 | L5 | P1 |
 | DHT crawler | [A batch of torrents is saved together with jobs that will read it, or not at all](#crawler-save) | L1, L2, L3 | L3 | P0 |
 | DHT crawler | [Metadata is taken only if it has the hash that was asked for](#crawler-metadata) | none | L5 | P1 |
@@ -255,10 +255,10 @@ The crawler is ready only while all its parts run. What ends it first starts the
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/course.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`
 - **Ways around it:** The proofs believe what the supervisor says has happened. That it says so, and that an order does what its name says, is only driven and tested. The order of the stages comes from their queues: each ends once the one before has let go of its queue, see `crawler-stages`.
-- **Now:** L1, L2, L3, L5. The decisions are a machine without tokio. It hears what has happened and answers with orders, and the supervisor has one loop that carries them out. The proofs are about every state that the machine can be in, so they hold for a history of any length and in any order.
+- **Now:** L1, L2, L3, L5. The decisions are a machine without tokio. It hears what has happened and answers with orders, and the supervisor has one loop that carries them out. It also says whether the end was clean, and the exit of the program is that. The proofs are about every state that the machine can be in, so they hold for a history of any length and in any order.
 - **Specification:** `docs/dev/rust-rewrite/spec/crawler_stages.spock`
 - **Evidence:** `model crawler_stages::*`, `driver crawler_stages::*`, `harness bitmagnet_dht_crawler::course::proofs::*`
-- **Controls:** 20 bugs planted in the decisions, one at a time, in CI: `kani_controls.py bitmagnet-dht-crawler`. Those of the wiring are in the registry: `planted/crawler-stages.toml`.
+- **Controls:** 23 bugs planted in the decisions, one at a time, in CI: `kani_controls.py bitmagnet-dht-crawler`. Those of the wiring are in the registry: `planted/crawler-stages.toml`.
 - **Bounds:** None for the decisions. The supervisor around them is driven with 60 histories for each setup, a paused clock and one stop for each.
 - **Missing:** Nothing for the decisions. Whether what was at work counts as saved, lost or unsure when the time is up belongs to the books of the stages.
 - **Architecture:** Done: one machine, and one loop in place of three.
@@ -286,17 +286,17 @@ A stop from outside is a good end for the crawler's maintenance, in whatever ord
 
 A program hears every signal, closes what it opened in order, ends within its limit whatever its work or a client does, and says that all went well only if that is true. A stop leaves each request the time that it may take.
 
-- **Owner:** `bitmagnet-rs/crates/bitmagnet-program/src/frame.rs`
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-program/src/frame.rs`, `bitmagnet-rs/crates/bitmagnet-program/src/order.rs`
 - **Programs:** `bitmagnet-api`, `bitmagnet-dht-crawler-app`, `bitmagnet-dht-observe`, `bitmagnet-filesearch`, `bitmagnet-processor`, `bitmagnet-search`, `bitmagnet-torznab`
 - **Choke points:** `SignalKind::terminate|signal::ctrl_c\(` only in `bitmagnet-common/src/signals.rs`; `hyper(_util)?::server|serve_connection\(` only in `bitmagnet-program/src/http.rs`; `\.accept\(\)|TcpListenerStream|UnixListenerStream|TcpIncoming|\.serve_with_shutdown\(` only in `bitmagnet-common/src/accept.rs`
 - **Ways around it:** All other programs, also the `process_torrent` worker of `bitmagnet-processor`. Work that blocks every thread of tokio, and a start that blocks its own thread, stop the clock. For such a start there is `Start::blocking`. A task that blocks its thread also holds up the one that it woke last, as tokio gives that to no other thread. The frame itself is not such a task.
-- **Now:** L1, L2, L3. Work can't be made without the stop, and `main` can only return an end that the frame has made.
+- **Now:** L1, L2, L3, L5. Work can't be made without the stop, and `main` can only return an end that the frame has made. What comes after what is decided without tokio: each step can be answered once, and only its answer leads on. Kani proves those decisions for every answer. The frame carries them out.
 - **Specification:** `docs/dev/rust-rewrite/spec/program_frame.spock`
-- **Evidence:** `model program_frame::*`, `driver program_frame::*`
-- **Controls:** in the same campaigns
-- **Bounds:** 3 signals, 2 closers and 2 stops that the work asks for, with a paused clock and real sockets for HTTP. The metrics server and the signals are played by the driver. Real signals have a few fixed cases, and so have the gRPC server and the comparison of a request's limit with the stop.
-- **Missing:** For level 5, a proof about the code that decides what the frame does next. How it shares out the time is proven, see `stop-times`.
-- **Architecture:** What comes next is decided by a function without tokio, as with the stages. The other programs move in one after the other.
+- **Evidence:** `model program_frame::*`, `driver program_frame::*`, `harness bitmagnet_program::order::proofs::*`
+- **Controls:** Bugs planted in the decisions, one at a time, in CI: `kani_controls.py bitmagnet-program`. Those of the frame are in the registry: `planted/programs.toml`, `planted/paths.toml`.
+- **Bounds:** The proof about whole programs has up to 4 closers, those about one step any number. The driver has: 3 signals, 2 closers and 2 stops that the work asks for, with a paused clock and real sockets for HTTP. The metrics server and the signals are played by the driver. Real signals have a few fixed cases, and so have the gRPC server and the comparison of a request's limit with the stop.
+- **Missing:** A proof that the frame gives the right answers: what it waits for, and how it tells a panic from a drop, is only driven.
+- **Architecture:** Done for the decisions. The other programs move in one after the other.
 - **Way to L5:** Types for the ways around it, and Kani for that function.
 - **Done when:** The function is proven for every order of what can happen, and a frame that hides a loss is refused.
 - **Depends on:** stop-times
