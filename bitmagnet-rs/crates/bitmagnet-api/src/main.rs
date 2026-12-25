@@ -35,11 +35,12 @@ struct Serve {
     #[arg(long, env = "LISTEN_ADDR", default_value = "0.0.0.0:3338")]
     listen_addr: SocketAddr,
 
-    /// The longest that any request may take. It must be longer than `SEARCH_TIME_LIMIT`.
+    /// The longest that any request may take. It must be longer than `SEARCH_TIME_LIMIT`. A stop
+    /// takes up to six seconds more, and a pod's grace period another two.
     #[arg(
         long,
         env = "BITMAGNET_API_TIME_LIMIT",
-        default_value = "30s",
+        default_value = "22s",
         value_parser = parse_go_duration
     )]
     time_limit: Duration,
@@ -50,9 +51,6 @@ struct Serve {
 
 /// PostgreSQL has to answer in this time.
 const START_WITHIN: Duration = Duration::from_secs(30);
-/// Kubernetes kills a program 30 seconds after it has asked for its end. Of these 25, the requests
-/// that are under way have 20.
-const STOP_WITHIN: Duration = Duration::from_secs(25);
 
 fn main() -> Result<Ended> {
     let Args { command, serve } = Args::parse();
@@ -68,7 +66,7 @@ fn main() -> Result<Ended> {
         name: "bitmagnet-api",
         http: serve.listen_addr,
         start_within: START_WITHIN,
-        stop_within: STOP_WITHIN,
+        stop_within: Program::stop_for_requests_within(serve.time_limit),
     };
     Ok(run(program, async |start| answer(api, serve, start).await))
 }
@@ -91,9 +89,10 @@ async fn answer(api: Api, serve: Serve, start: &mut Start) -> Result<Work> {
     );
     let version =
         std::env::var("BITMAGNET_VERSION").unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_owned());
-    Ok(Work::http_only(api.serve(Server {
+    let router = api.serve(Server {
         torrents: Arc::new(searches),
         version,
         time_limit: serve.time_limit,
-    })))
+    });
+    Ok(Work::http_only(router, serve.time_limit))
 }

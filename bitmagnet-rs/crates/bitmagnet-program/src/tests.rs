@@ -41,6 +41,57 @@ fn a_stop_shares_out_its_whole_limit() {
 }
 
 #[test]
+fn a_stop_can_leave_requests_their_whole_limit() {
+    let seconds = Duration::from_secs;
+    assert_eq!(Program::stop_for_requests_within(seconds(22)), seconds(28));
+    for limit in [0, 1, 2, 3, 1_000, 13_999, 14_000, 14_001, 22_000, 3_600_000] {
+        let limit = Duration::from_millis(limit);
+        let fits = |stop_within| {
+            Work::http_only(Router::new(), limit)
+                .that_fits(&Times::new(LONG, stop_within))
+                .is_ok()
+        };
+        let stop_within = Program::stop_for_requests_within(limit);
+        assert!(fits(stop_within), "{limit:?}");
+        assert!(!fits(stop_within - Duration::from_millis(1)), "{limit:?}");
+    }
+    let endless = Work::http_only(Router::new(), Duration::MAX);
+    let stop_within = Program::stop_for_requests_within(Duration::MAX);
+    assert!(endless.that_fits(&Times::new(LONG, stop_within)).is_err());
+}
+
+#[test]
+fn a_program_whose_requests_outlast_its_stop_does_not_start() {
+    let limit = Duration::from_secs(22);
+    let run = |stop_within| {
+        run_with(Duration::from_secs(1), stop_within, async move |_| {
+            Ok(Work::http_only(Router::new(), limit))
+        })
+    };
+    let report = run(Duration::from_secs(28));
+    assert!(report.is_clean(), "{report:?}");
+    let report = run(Duration::from_secs(27));
+    assert_eq!(report.reason, Reason::StartFailed);
+}
+
+#[test]
+fn a_long_stop_needs_a_longer_grace_period_than_kubernetes_gives() {
+    let needs = |stop_within| {
+        let program = Program {
+            name: "a program",
+            http: SocketAddr::from(([127, 0, 0, 1], 0)),
+            start_within: LONG,
+            stop_within,
+        };
+        program.needs_a_grace_period_of()
+    };
+    assert_eq!(needs(Duration::from_secs(28)), None);
+    assert_eq!(needs(Duration::from_millis(28_001)), Some(31));
+    assert_eq!(needs(Duration::from_secs(36)), Some(38));
+    assert_eq!(needs(Duration::MAX), Some(u64::MAX));
+}
+
+#[test]
 fn a_second_signal_can_only_shorten_the_time_to_finish() {
     let times = Times::new(Duration::ZERO, Duration::from_secs(20));
     let after = |hurried: Option<u64>| {

@@ -96,7 +96,6 @@ left = [
   "bitmagnet-processor/src/bin/bitmagnet-process-torrent-worker.rs",
   "bitmagnet-search/src/bin/bitmagnet-pathsearch.rs",
   "bitmagnet-search/src/main.rs",
-  "bitmagnet-torznab/src/main.rs",
 ]
 guarantees = ["program-end", "crawler-stop", "worker-loop"]
 
@@ -104,10 +103,10 @@ guarantees = ["program-end", "crawler-stop", "worker-loop"]
 name = "The HTTP server of a program"
 owner = "bitmagnet-rs/crates/bitmagnet-program/src/http.rs"
 rules_out = "A client that keeps a connection by sending nothing, or keeps a program from ending. A server that spins if the process has no file descriptor left"
-state = "The frame makes it, so its three programs have it. The others call `axum::serve`, which sets no limit for a request's head."
-next = "Torznab. GraphQL keeps its gap, because it goes away with [#44](https://github.com/dashed/bitmagnet/issues/44)."
+state = "The frame makes it, so its four programs have it. GraphQL calls `axum::serve`, which sets no limit for a request's head."
+next = "None. GraphQL keeps its gap, because it goes away with [#44](https://github.com/dashed/bitmagnet/issues/44)."
 instead_of = 'axum::serve\('
-left = ["bitmagnet-graphql/src/main.rs", "bitmagnet-torznab/src/main.rs"]
+left = ["bitmagnet-graphql/src/main.rs"]
 guarantees = ["program-end"]
 
 [[abstraction]]
@@ -333,13 +332,13 @@ target = 3
 [[guarantee]]
 id = "program-end"
 part = "DHT crawler"
-promise = "A program hears every signal, closes what it opened in order, ends within its limit whatever its work or a client does, and says that all went well only if that is true"
+promise = "A program hears every signal, closes what it opened in order, ends within its limit whatever its work or a client does, and says that all went well only if that is true. A stop leaves each request the time that it may take"
 owner = ["bitmagnet-rs/crates/bitmagnet-program/src/frame.rs"]
 spec = ["docs/dev/rust-rewrite/spec/program_frame.spock"]
-programs = ["bitmagnet-api", "bitmagnet-dht-crawler-app", "bitmagnet-dht-observe"]
+programs = ["bitmagnet-api", "bitmagnet-dht-crawler-app", "bitmagnet-dht-observe", "bitmagnet-torznab"]
 levels = [1, 2, 3]
 evidence = ["model program_frame::*", "driver program_frame::*"]
-bounds = "3 signals, 2 closers and 2 stops that the work asks for, with a paused clock and real sockets for HTTP. The metrics server and the signals are played by the driver. Real signals have a few fixed cases."
+bounds = "3 signals, 2 closers and 2 stops that the work asks for, with a paused clock and real sockets for HTTP. The metrics server and the signals are played by the driver. Real signals have a few fixed cases, and so has the comparison of a request's limit with the stop."
 bypasses = "All other programs. Work that blocks every thread of tokio, and a start that blocks its own thread, stop the clock."
 state = "Work can't be made without the stop, and `main` can only return an end that the frame has made."
 missing = "A proof of the arithmetic of the limit for every limit."

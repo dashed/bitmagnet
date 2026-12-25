@@ -101,7 +101,7 @@ where
             stop.begin_for(Reason::StartTookTooLong);
             None
         }
-        work = start(&mut at_the_end) => match work {
+        work = start(&mut at_the_end) => match work.and_then(|work| work.that_fits(stop.times())) {
             Ok(work) => Some(work),
             Err(error) => {
                 tracing::error!(error = format!("{error:#}"), "could not start");
@@ -180,7 +180,7 @@ async fn run_work(
     // It has answered until now, so that whoever asks for the program's health sees the stop.
     let _ = tell_http.send(match clients {
         Clients::AfterTheWork => Box::pin(tokio::time::sleep(stop.times().http)),
-        Clients::AreTheWork => Box::pin(stop.time_is_up()),
+        Clients::AreTheWork { .. } => Box::pin(stop.time_is_up()),
     });
     let (work, http) = tokio::join!(
         async {
@@ -198,7 +198,7 @@ async fn run_work(
     // If the server itself has panicked, nobody has waited for its handlers.
     let http = http.and_then(Result::ok).unwrap_or(HttpEnd::StillThere);
     let work = match (clients, http) {
-        (Clients::AreTheWork, HttpEnd::Cut) => WorkEnd::Dropped,
+        (Clients::AreTheWork { .. }, HttpEnd::Cut) => WorkEnd::Dropped,
         _ => work,
     };
     (work, http, judge)

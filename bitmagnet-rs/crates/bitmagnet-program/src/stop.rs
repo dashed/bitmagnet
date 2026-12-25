@@ -54,12 +54,21 @@ pub(crate) struct Times {
 }
 
 impl Times {
+    /// What a long stop keeps for the time after the work. A short one keeps a quarter.
+    const RESERVE: Duration = Duration::from_secs(5);
+
+    /// The shortest `stop_within` that leaves `time` to finish, for a stop of up to a day. It is the
+    /// inverse of [`Self::new`].
+    pub(crate) fn stop_that_leaves(time: Duration) -> Duration {
+        time.saturating_add((time / 3).min(Self::RESERVE))
+    }
+
     /// Of a stop within 20 seconds the work has 15, and 2.5 more to count what is left.
     pub(crate) fn new(start_within: Duration, stop_within: Duration) -> Self {
         // An `Instant` can't be moved by any number of seconds. Nobody waits longer than this.
         const DAY: Duration = Duration::from_secs(24 * 60 * 60);
         let stop = stop_within.min(DAY);
-        let reserve = (stop / 4).min(Duration::from_secs(5));
+        let reserve = (stop / 4).min(Self::RESERVE);
         let count = reserve / 2;
         let last = reserve - count;
         Self {

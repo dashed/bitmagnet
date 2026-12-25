@@ -106,7 +106,7 @@ impl Clients {
     /// where the requests are the work, one of them must not end the others.
     fn take(self, ended: Result<(), JoinError>) -> Result<(), JoinError> {
         match (self, ended) {
-            (Self::AreTheWork, Err(panic)) => {
+            (Self::AreTheWork { .. }, Err(panic)) => {
                 tracing::error!(%panic, "a request got no answer, because its handler panicked");
                 Ok(())
             }

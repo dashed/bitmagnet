@@ -351,11 +351,17 @@ async fn a_failure_is_never_an_empty_page() {
 
 #[tokio::test(start_paused = true)]
 async fn no_endpoint_can_take_longer_than_the_limit() {
-    let since = tokio::time::Instant::now();
-    let (status, _, answer) = search(server(None).0, "{}").await;
-    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
-    assert_eq!(answer["error"]["code"], "timed_out");
-    assert_eq!(since.elapsed().as_secs(), 30);
+    // One search never ends, and one request never comes to its own end.
+    let never = Body::from_stream(futures::stream::pending::<std::io::Result<Vec<u8>>>());
+    for body in [Body::from("{}"), never] {
+        let since = tokio::time::Instant::now();
+        let answer = search(server(None).0, body);
+        let answer = tokio::time::timeout(Duration::from_secs(60), answer).await;
+        let (status, _, answer) = answer.expect("an answer");
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(answer["error"]["code"], "timed_out");
+        assert_eq!(since.elapsed().as_secs(), 30);
+    }
 }
 
 #[tokio::test]

@@ -58,6 +58,28 @@ pub struct Program {
     pub stop_within: Duration,
 }
 
+impl Program {
+    /// The shortest [`Self::stop_within`] that lets every request end which may take `limit`, for
+    /// [`Work::http_only`].
+    #[must_use]
+    pub fn stop_for_requests_within(limit: Duration) -> Duration {
+        Times::stop_that_leaves(limit.saturating_add(TO_SEND_AN_ANSWER))
+    }
+
+    /// The grace period in seconds that Kubernetes has to give, if its default of 30 is too short.
+    /// It counts from before the signal arrives, which is what the two seconds are for.
+    fn needs_a_grace_period_of(&self) -> Option<u64> {
+        let needed = self.stop_within.saturating_add(Duration::from_secs(2));
+        let seconds = needed
+            .as_secs()
+            .saturating_add((needed.subsec_nanos() > 0).into());
+        (seconds > 30).then_some(seconds)
+    }
+}
+
+/// A request has its answer after its limit at the latest, and the client gets it after that.
+const TO_SEND_AN_ANSWER: Duration = Duration::from_secs(1);
+
 /// What a program does between its start and its end.
 ///
 /// The work gets the program's [`Stop`]. There is no way to run any without it:
@@ -85,20 +107,36 @@ enum Clients {
     /// They ask how the work is. They have a small part of the limit once that is over, and it is no
     /// loss to cut them.
     AfterTheWork,
-    /// There is no other work, so they have its time to finish, and to cut them is a loss.
-    AreTheWork,
+    /// There is no other work, so they have its time to finish, and to cut them is a loss. Each of
+    /// them has its answer within `limit`.
+    AreTheWork { limit: Duration },
 }
 
 impl Work {
     /// For a program that does nothing but answer its clients. After a stop it takes no new request,
     /// and those that are under way have the time to finish that other work has. A handler that
     /// panics costs only its own connection.
-    pub fn http_only(router: Router) -> Self {
+    ///
+    /// `limit` is the longest time that the router takes for any request. If a stop leaves less, the
+    /// program doesn't start. [`Program::stop_for_requests_within`] gives a stop that fits.
+    pub fn http_only(router: Router, limit: Duration) -> Self {
         let waits = |stop: Stop| async move { stop.asked().await };
         Self {
-            clients: Clients::AreTheWork,
+            clients: Clients::AreTheWork { limit },
             ..Self::new(router, waits, |_| Ok(()))
         }
+    }
+
+    /// Requests that are allowed to run must not be cut by a stop.
+    fn that_fits(self, times: &Times) -> anyhow::Result<Self> {
+        if let Clients::AreTheWork { limit } = self.clients {
+            anyhow::ensure!(
+                limit.saturating_add(TO_SEND_AN_ANSWER) <= times.finish,
+                "a request may take {limit:?}, but a stop leaves only {:?} to requests",
+                times.finish
+            );
+        }
+        Ok(self)
     }
 
     /// `http` answers while the work runs, also during its stop.
@@ -255,6 +293,12 @@ where
             .context("could not start the metrics server")?;
         let metrics_address = metrics.as_ref().map(|(_, address)| *address);
         tracing::info!(%http, metrics = ?metrics_address, "{} is starting", program.name);
+        if let Some(seconds) = program.needs_a_grace_period_of() {
+            tracing::warn!(
+                "a stop may take {:?}, so a pod needs a terminationGracePeriodSeconds of {seconds}",
+                program.stop_within
+            );
+        }
         let outside = Outside {
             name: program.name,
             signals,
