@@ -10,10 +10,10 @@ use bitmagnet_dht::Id20;
 use bitmagnet_save_plan::Names;
 use bitmagnet_stage_ledger::HandedOn;
 
-use crate::batch_write::{DhtBatchWriteError, Writes};
+use crate::batch_write::{Answer, DhtBatchWriteError, Writes};
 use crate::persist_source_route::{DhtPersistSourceReceiver, DhtPersistSourceRequest};
 use crate::stage::{
-    self, as_usize, Batch, Batches, Books, Counter, DhtCrawlerStagePlaces, Ended, Held, Stage,
+    self, as_usize, reasons, Batch, Batches, Books, DhtCrawlerStagePlaces, Ended, Held, Rest, Stage,
 };
 
 /// Go production's maximum number of raw scrape observations in one batch.
@@ -80,12 +80,33 @@ impl Default for DhtPersistSourceWorkerConfig {
     }
 }
 
+reasons! {
+    /// Why a source leaves the crawler. It is the last stage, so each one does.
+    enum Why {
+        /// The batch had this hash already.
+        Double,
+        Saved,
+        Rejected,
+        /// Saved or not.
+        Unknown,
+    }
+}
+
+impl From<Answer> for Why {
+    fn from(answer: Answer) -> Self {
+        match answer {
+            Answer::Saved => Self::Saved,
+            Answer::Rejected => Self::Rejected,
+            Answer::Unknown => Self::Unknown,
+        }
+    }
+}
+
 /// Cloneable sender-free view of source-persistence counters.
 #[derive(Clone, Default)]
 pub struct DhtPersistSourceWorkerStatsHandle {
-    items: Books,
+    items: Books<Why>,
     writes: Arc<Writes>,
-    duplicates: Arc<Counter>,
 }
 
 /// One snapshot of the worker's counters.
@@ -154,16 +175,16 @@ impl DhtPersistSourceWorkerStatsHandle {
         let writes = self.writes.counts();
         DhtPersistSourceWorkerStats {
             dequeued: items.taken,
-            batches: writes.sent.batches,
-            input_duplicates_dropped: self.duplicates.get(),
-            writer_calls: writes.sent.batches,
-            writer_successes: writes.saved.batches,
-            writer_rejections: writes.rejected.batches,
-            writer_outcomes_unknown: writes.unknown.batches,
-            writer_sources_submitted: writes.sent.items,
-            sources_persisted: writes.saved.items,
-            writer_rejected_sources: writes.rejected.items,
-            writer_outcome_unknown_sources: writes.unknown.items,
+            batches: writes.sent,
+            input_duplicates_dropped: items.left(Why::Double),
+            writer_calls: writes.sent,
+            writer_successes: writes.saved,
+            writer_rejections: writes.rejected,
+            writer_outcomes_unknown: writes.unknown,
+            writer_sources_submitted: writes.items_sent,
+            sources_persisted: items.left(Why::Saved),
+            writer_rejected_sources: items.left(Why::Rejected),
+            writer_outcome_unknown_sources: items.left(Why::Unknown),
             shutdown_queued_dropped: items.queue_dropped,
             shutdown_batch_dropped: items.dropped,
             shutdown_write_abandoned: items.unsure,
@@ -250,7 +271,6 @@ impl DhtPersistSourceWorker {
         let stage = SaveSourceStage {
             writer: Arc::clone(&self.writer),
             writes: Arc::clone(&self.stats.writes),
-            duplicates: Arc::clone(&self.stats.duplicates),
         };
         let batches = Batches {
             size: self.config.batch_limit,
@@ -274,21 +294,20 @@ impl DhtPersistSourceWorker {
 struct SaveSourceStage {
     writer: Arc<dyn DhtSourceBatchWriter>,
     writes: Arc<Writes>,
-    duplicates: Arc<Counter>,
 }
 
 impl Stage for SaveSourceStage {
     type Input = Batch<DhtPersistSourceRequest>;
     /// It is the last stage.
     type Found = std::convert::Infallible;
+    type Reason = Why;
 
-    async fn work(&self, batch: Self::Input, held: &mut Held<Self::Found>) -> Option<()> {
+    async fn work(&self, batch: Self::Input, held: &mut Held<Self>) -> Rest<Why> {
         let mut names = Names::none();
         let mut sources = Vec::with_capacity(batch.len());
         for request in batch {
             if !names.is_new(request.info_hash.as_bytes()) {
-                self.duplicates.one();
-                held.done(1);
+                held.leave(1, Why::Double);
                 continue;
             }
             sources.push(DhtSourceWrite {
@@ -299,8 +318,8 @@ impl Stage for SaveSourceStage {
         }
 
         let write = self.writer.write_batch(&sources);
-        self.writes.run(held, write).await;
-        Some(())
+        let (_, rest) = self.writes.run(held, write).await;
+        rest
     }
 
     async fn hand_on(&self, found: Self::Found) -> HandedOn {

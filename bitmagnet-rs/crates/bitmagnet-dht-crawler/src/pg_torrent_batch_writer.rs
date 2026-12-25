@@ -231,7 +231,11 @@ fn prepare_plan(
         files: prepare_files(&plan.files)?,
         file_summaries: prepare_summaries(&plan.file_summaries)?,
         sources: prepare_sources(&plan.sources)?,
-        pieces: prepare_pieces(&plan.pieces)?,
+        pieces: plan
+            .pieces
+            .iter()
+            .map(|row| PreparedPieces { row })
+            .collect(),
     })
 }
 
@@ -354,26 +358,6 @@ fn prepare_sources(
     // The other writer adds sources too, and holds no torrent.
     prepared.sort_by_key(|source| source.row.info_hash);
     Ok(prepared)
-}
-
-fn prepare_pieces(
-    rows: &[DhtTorrentPiecesWrite],
-) -> Result<Vec<PreparedPieces<'_>>, PgDhtTorrentBatchWriterError> {
-    let table = PIECES;
-    rows.iter()
-        .enumerate()
-        .map(|(row_index, row)| {
-            if row.piece_length < 0 {
-                return Err(PgDhtTorrentBatchWriterError::NegativeInteger {
-                    table,
-                    row_index,
-                    field: "piece_length",
-                    value: row.piece_length,
-                });
-            }
-            Ok(PreparedPieces { row })
-        })
-        .collect()
 }
 
 fn validate_identity(
@@ -1249,12 +1233,13 @@ mod tests {
         negative_total.file_summaries[0].summary.total_size = -1;
         let mut negative_largest = valid_plan();
         negative_largest.file_summaries[0].summary.largest_file_size = -2;
+        // As in Go. Nothing reads it, and the hash says that it is the real one.
         let mut negative_pieces = valid_plan();
         negative_pieces.pieces[0].piece_length = -3;
+        assert!(prepare_plan(&negative_pieces).is_ok());
         for (plan, table, field, value) in [
             (negative_total, SUMMARIES, "total_size", -1),
             (negative_largest, SUMMARIES, "largest_file_size", -2),
-            (negative_pieces, PIECES, "piece_length", -3),
         ] {
             assert!(matches!(
                 prepare_plan(&plan),

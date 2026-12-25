@@ -1,6 +1,5 @@
 //! One limit for the memory of what all peers together have sent, until their torrents are saved.
 
-use std::error::Error;
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -22,17 +21,6 @@ pub(crate) enum BudgetError {
     NoRoom,
     #[error("more than one sender may ever make us hold")]
     NeverFits,
-}
-
-impl BudgetError {
-    /// The one that is behind an error, if it is about memory at all.
-    pub(crate) fn behind(error: &(dyn Error + 'static)) -> Option<Self> {
-        let mut causes = std::iter::successors(Some(error), |error| (*error).source());
-        causes.find_map(|cause| match cause.downcast_ref() {
-            Some(ParseInfoError::TooLarge) => Some(Self::NeverFits),
-            _ => cause.downcast_ref().copied(),
-        })
-    }
 }
 
 /// How many bytes we hold at most of what others send. Each of them has a [`Share`], which only grows with

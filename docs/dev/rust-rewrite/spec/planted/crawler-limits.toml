@@ -223,25 +223,13 @@ caught_by = [
 ]
 
 [[bugs]]
-name = "a hash whose time is up has no reason"
+name = "a hash whose time is up counts as one whose peers all failed"
 file = "crates/bitmagnet-dht-crawler/src/request_meta_info.rs"
 edits = [
-  { old = """
-            let end = if out_of_time {
-                &self.peers.out_of_time
-            } else {
-                &self.peers.all_failed
-            };
-            end.one();
-""", new = """
-            if !out_of_time {
-                self.peers.all_failed.one();
-            }
-""" },
+  { old = "                Why::OutOfTime\n", new = "                Why::AllFailed\n" },
 ]
 caught_by = [
-  { program = "crawler", test = "request_meta_info::tests::no_hash_takes_longer_than_its_time", message = "left: 1 right: 0" },
-  { program = "drivers", driver = "real_crawler", ends = "diverges", at = "five_minutes_pass" },
+  { program = "crawler", test = "request_meta_info::tests::no_hash_takes_longer_than_its_time", message = "left: 0 right: 1" },
 ]
 
 [[bugs]]

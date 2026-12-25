@@ -128,7 +128,7 @@ mod tests {
     use std::pin::Pin;
     use std::task::Poll;
 
-    use bitmagnet_metainfo::parse_info_bytes;
+    use bitmagnet_metainfo::CheckedInfo;
 
     use super::*;
 
@@ -159,7 +159,8 @@ mod tests {
                 .to_vec();
         raw.extend_from_slice(&[0; 20]);
         raw.push(b'e');
-        Arc::new(parse_info_bytes(SYNTHETIC_V1_HASH, &raw).unwrap().into())
+        let checked = CheckedInfo::new(SYNTHETIC_V1_HASH, &raw).unwrap();
+        Arc::new(checked.admit().unwrap().into())
     }
 
     fn request(value: u16) -> DhtPersistTorrentRequest {

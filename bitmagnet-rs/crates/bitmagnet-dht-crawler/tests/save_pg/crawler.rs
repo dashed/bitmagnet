@@ -16,7 +16,7 @@ use bitmagnet_dht_crawler::{
     DhtPersistTorrentWorkerStats, DhtPersistTorrentWorkerStatsHandle, DhtTorrentPlanConfig,
     PgDhtTorrentBatchWriter, PgDhtTorrentV2Lookup,
 };
-use bitmagnet_metainfo::parse_info_bytes;
+use bitmagnet_metainfo::CheckedInfo;
 use sha1::{Digest as _, Sha1};
 use sqlx::postgres::{PgPoolOptions, PgSslMode};
 use tokio::task::JoinHandle;
@@ -260,8 +260,9 @@ pub(super) fn request_as(hash: [u8; 20], raw_info: &[u8]) -> DhtPersistTorrentRe
         info_hash: Id20::from_slice(&hash).expect("20 bytes"),
         source_node_addr: SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 6_881)),
         meta_info: Arc::new(
-            parse_info_bytes(hash, raw_info)
-                .expect("valid metainfo")
+            CheckedInfo::new(hash, raw_info)
+                .and_then(CheckedInfo::admit)
+                .expect("a torrent that may be saved")
                 .into(),
         ),
     }
