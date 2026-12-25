@@ -14,6 +14,8 @@
 mod app_config;
 mod batch_write;
 mod blocked_torrents;
+mod chunks;
+mod course;
 mod downstream_composition;
 mod get_peers;
 mod info_hash_triage;
@@ -65,6 +67,7 @@ pub use app_config::{
     DhtCrawlerObserveOnlyAppConfig,
 };
 pub use blocked_torrents::PgBlockedTorrents;
+pub use course::DhtCrawlerPipelineLifecycle;
 pub use info_hash_triage::{
     DhtInfoHashBlockFilter, DhtInfoHashTriageStats, DhtInfoHashTriageWorker,
     DhtInfoHashTriageWorkerExit, DhtTorrentTriageLookup,
@@ -93,11 +96,11 @@ pub use pg_torrent_triage_lookup::PgDhtTorrentTriageLookup;
 pub use pg_torrent_v2_lookup::PgDhtTorrentV2Lookup;
 pub use pipeline_supervisor::{
     DhtCrawlerPipelineDownstreamObservabilitySnapshot, DhtCrawlerPipelineExit,
-    DhtCrawlerPipelineHandles, DhtCrawlerPipelineLifecycle,
-    DhtCrawlerPipelineMaintenanceObservabilitySnapshot, DhtCrawlerPipelineObservabilityHandle,
-    DhtCrawlerPipelineObservabilitySnapshot, DhtCrawlerPipelineObservedLifecycle,
-    DhtCrawlerPipelinePlaces, DhtCrawlerPipelineRuntimeObservabilitySnapshot,
-    DhtCrawlerPipelineStartError, DhtCrawlerPipelineSupervisor,
+    DhtCrawlerPipelineHandles, DhtCrawlerPipelineMaintenanceObservabilitySnapshot,
+    DhtCrawlerPipelineObservabilityHandle, DhtCrawlerPipelineObservabilitySnapshot,
+    DhtCrawlerPipelineObservedLifecycle, DhtCrawlerPipelinePlaces,
+    DhtCrawlerPipelineRuntimeObservabilitySnapshot, DhtCrawlerPipelineStartError,
+    DhtCrawlerPipelineSupervisor,
 };
 pub use routes::{
     dht_persist_source_channel, dht_persist_torrent_channel, DhtPersistSourceRequest,

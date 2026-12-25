@@ -8,9 +8,12 @@
 //!    runs the (sync) engine call on a `spawn_blocking` thread with a deadline,
 //! 4. maps engine rows → the proto response (overfetch → `has_next`).
 
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
+use bitmagnet_common::serve::Listen;
+use bitmagnet_program::Work;
 use tokio::sync::Semaphore;
 use tonic::{Request, Response, Status};
 
@@ -55,6 +58,21 @@ impl<E: Engine + 'static> FileSearchServer<E> {
             sem,
             cfg,
         }
+    }
+
+    /// Answers at `listen`. A service that finds no new generation any more looks healthy from outside,
+    /// so the end of `reloads` is the end of the service.
+    ///
+    /// # Errors
+    /// Returns an error if it can't have the address.
+    pub async fn serve(
+        self,
+        reloads: Option<impl Future<Output = ()> + Send + 'static>,
+        listen: &Listen,
+    ) -> anyhow::Result<Work<()>> {
+        let service = proto::file_search_service_server::FileSearchServiceServer::new(self);
+        let work = Work::grpc(service, listen).await?;
+        Ok(work.beside("the reload loop", reloads))
     }
 
     /// Acquire a permit and run `f` (a sync engine call) on a blocking thread.
@@ -327,6 +345,10 @@ impl<E: Engine + 'static> proto::file_search_service_server::FileSearchService
 }
 
 #[cfg(test)]
+#[path = "../../bitmagnet-program/tests/support/parts.rs"]
+mod parts;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::engine::{FacetBucketRow, FileHitRow, InMemoryEngine, PreviewRows};
@@ -363,6 +385,14 @@ mod tests {
     }
 
     use proto::file_search_service_server::FileSearchService as _;
+
+    #[test]
+    fn the_end_of_the_reload_loop_is_the_end_of_the_service() {
+        parts::the_program_ends_with("the reload loop", |part, listen| async move {
+            let (server, _tree) = server();
+            server.serve(Some(part), &listen).await
+        });
+    }
 
     #[test]
     fn engine_deadline_maps_to_deadline_exceeded_status() {

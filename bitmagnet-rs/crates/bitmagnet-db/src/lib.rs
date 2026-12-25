@@ -41,11 +41,11 @@ pub use agg::{batch_torrent_files_ext_agg, FileExtAgg};
 pub use bounded::{BoundedError, BoundedTransaction, CommitError};
 pub use changes::{read_changed_torrent_keys, ChangeSource, ChangedTorrentKey};
 pub use config::DbConfig;
-pub use deleted::{prune_deleted_torrents, read_deleted_torrents};
+pub use deleted::{deletions_after, prune_deleted_torrents, read_deleted_torrents, DeletionsAfter};
 pub use error::{DbError, Result};
 pub use goose::{
-    assert_goose_applied_head, read_goose_applied_head, GooseAppliedHead, GooseHeadMismatch,
-    GOOSE_VERSION_HISTORY_SQL, NEWEST_MIGRATION,
+    admit_pg, assert_goose_applied_head, read_goose_applied_head, GooseAppliedHead,
+    GooseHeadMismatch, PgAdmissionError, GOOSE_VERSION_HISTORY_SQL, NEWEST_MIGRATION,
 };
 pub use pool::{connect, ping};
 pub use reader::{Reader, Snapshot};
