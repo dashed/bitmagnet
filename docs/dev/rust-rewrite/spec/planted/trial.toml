@@ -1,0 +1,27 @@
+# One bug that the lives have to notice. The metrics count the batch at once, and each commit takes two seconds in
+# this test. It reads the metrics twice a second, and then the rows. The prediction is from before the first run.
+bugs_on_a_machine = 1
+
+[programs.whole_crawler]
+cargo = "-p bitmagnet-dht-crawler-app --test whole_crawler"
+enclosed = true
+limit = 1800
+helpers = { BITMAGNET_GO_PROGRAM = "go-server" }
+
+[[bugs]]
+name = "a batch counts as saved before its commit"
+file = "crates/bitmagnet-dht-crawler/src/pg_save.rs"
+edits = [
+  { old = """
+    transaction.commit().await.map_err(|error| NotSaved {
+        maybe_saved: true,
+        error: PgSaveError::Commit(error),
+    })
+}""", new = """
+    tokio::spawn(transaction.commit());
+    Ok(())
+}""" },
+]
+caught_by = [
+  { program = "whole_crawler", test = "restarts::what_a_crawler_says_it_saved_outlives_it", message = "Rust says that it saved" },
+]

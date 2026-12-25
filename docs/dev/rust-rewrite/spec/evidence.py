@@ -1,0 +1,303 @@
+"""What a line of campaigns.txt says, and for which guarantee. assurance.py asks.
+
+A line counts for a guarantee only if it is about it: about its specification, or about the code of its
+owner. The name of the line says that. For a test that has no such name, the guarantee says what of the
+owner it runs. A line counts as a control only if something ran and was refused.
+"""
+
+import re
+import tomllib
+from fnmatch import fnmatchcase
+from functools import cache
+from pathlib import Path
+
+import campaigns
+
+SPEC = campaigns.SPEC
+ROOT = SPEC.parents[3]
+CRATES = campaigns.WORKSPACE / "crates"
+# The web app counts like a crate that needs no other.
+WEB = "webui-react"
+
+SOME = r"[1-9]\d*"
+AXIOM = r"(?:propext|Classical\.choice|Quot\.sound)"
+AXIOMS = rf"no axioms|{AXIOM}(?:, {AXIOM})*"
+# How a line ends if it holds, and if it was refused. Every other end says neither, such as that of a
+# skipped test, of a model with hardly any states, or of a driver that never took a step.
+ENDS = {
+    "model": ("ok", r"(?:invariant|property|step_property) .+"),
+    "chart": ("ok", r"(?:invariant|liveness|action-property) .+"),
+    "inductive": (rf"proved {SOME} obligations", "refused .+"),
+    "theorem": (AXIOMS, None),
+    "proof": (AXIOMS, None),
+    "driver": (rf"ok in {SOME} runs(?:, {SOME} of {SOME} actions\b.*)?",
+               r"(?:diverges|refused_enabled|invariant\(\S+\))(?: at (?!State::init\b).+)?"),
+    "trace": (rf"matches all {SOME} lines", rf"diverges at line {SOME}"),
+    "generated": (rf"passed {SOME} tests(?:, .+)?", r"failed \d+ tests(?:, .+)?"),
+    "test": ("ok", "FAILED"),
+    "harness": (rf"{SOME} covers(?:, .+)?", "refuted: .+"),
+}
+
+
+def judged(campaign, ended):
+    """True if the line holds, False if it was refused, and None if it says neither."""
+    kind, _, name = campaign.partition(" ")
+    holds, refused = ENDS.get(kind, (None, None))
+    # That the rule can be broken in this way is known. So it doesn't show that a mistake is noticed.
+    if "known_limit" in name:
+        return None
+    if holds and re.fullmatch(holds, ended, re.S):
+        return True
+    return False if refused and re.fullmatch(refused, ended, re.S) else None
+
+
+# What a line is about.
+
+
+@cache
+def built_from(crate):
+    """The crates of the workspace that end up in a program, with itself."""
+    if crate == WEB:
+        return {WEB}
+    manifest = CRATES / crate / "Cargo.toml"
+    if not manifest.exists():
+        return set()
+    names = tomllib.loads(manifest.read_text()).get("dependencies", {})
+    return {crate}.union(*(built_from(name) for name in names if (CRATES / name).is_dir()))
+
+
+def crates_of(owner):
+    return ({path.split("/")[2] for path in owner if path.startswith("bitmagnet-rs/crates/")}
+            | {WEB for path in owner if path.startswith(f"{WEB}/src/")})
+
+
+@cache
+def module_of(path):
+    """The module that a Rust file is, as its tests and proofs name it. Nothing for any other file."""
+    if not (found := re.fullmatch(r"bitmagnet-rs/crates/([\w-]+)/src/(.+)\.rs", str(path))):
+        return None
+    inside = [part for part in found[2].split("/") if part not in ("lib", "main", "mod")]
+    return "::".join([found[1].replace("-", "_"), *inside])
+
+
+@cache
+def is_in(name, path):
+    """Whether a test or a proof is in this Rust file, or in a file of its own that only it has."""
+    module = module_of(path)
+    if not module or not name.startswith(f"{module}::"):
+        return False
+    inner = name.removeprefix(f"{module}::").partition("::")[0]
+    if not any(module_of(file.relative_to(ROOT)) == f"{module}::{inner}"
+               for file in (CRATES / path.split("/")[2] / "src").glob("**/*.rs")):
+        return True
+    # Another module of the program is not this one, although its name begins in the same way.
+    return bool(re.search(rf"#\[cfg\([^\n]*\b(?:test|kani)\b[^\n]*\n(?:#\[[^\n]*\n)*(?:pub(?:\([^)\n]*\))? )?"
+                          rf"mod {inner};",
+                          (ROOT / path).read_text()))
+
+
+def starts_web(text):
+    """Whether a script ends as the driver of the web app: in its folder, where drive.mjs loads its code."""
+    code = [line for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+    return (any(re.fullmatch(rf'cd ".*/{WEB}"', line) for line in code)
+            and bool(re.fullmatch(r'exec node (?:--\S+ )*scripts/drive\.mjs "\$@"', code[-1])))
+
+
+@cache
+def driven(spec):
+    """The crates that all drivers of a spec are built from."""
+    entries = re.findall(r'^ *entry = "([^"]+)"', (SPEC / f"{spec}.spock").read_text(), re.M)
+    of_each = []
+    for entry in entries:
+        packages = re.findall(r"-p (\S+)", " ".join(campaigns.cargo_builds(ROOT / entry)))
+        web = [WEB] if starts_web((ROOT / entry).read_text()) else []
+        of_each.append(set().union(*map(built_from, packages + web)))
+    return set.intersection(*of_each) if of_each else set()
+
+
+@cache
+def theorems(path):
+    """The names of the theorems in a file of Lean."""
+    inside, names = [], set()
+    for line in (ROOT / path).read_text().splitlines():
+        if found := re.match(r"(namespace|section|end)\b *(\S*)", line):
+            if found[1] == "end":
+                inside = inside[:-1]
+            else:
+                inside.append(found[2] if found[1] == "namespace" else "")
+        elif found := re.match(r"(?:@\[[^\]]*\] *)?(?:protected )?theorem (\S+)", line):
+            names.add(".".join([*filter(None, inside), found[1]]))
+    return names
+
+
+@cache
+def translated():
+    """{name: crate} of the crates with proofs about their translation. A proof has the name of the crate in
+    it, or that of the folder with the proofs."""
+    listed = (campaigns.PROOFS / "crates.txt").read_text().splitlines()
+    pairs = [line.split()[:2] for line in listed if line.strip() and not line.startswith("#")]
+    return {name: crate for crate, folder in pairs for name in (crate.replace("-", "_"), folder)}
+
+
+@cache
+def test_programs():
+    """{name: (its crate, its files)} of the Rust tests: the library of each crate, and what is in `tests`."""
+    programs = {}
+    for crate in sorted(CRATES.iterdir()):
+        programs[crate.name.replace("-", "_")] = crate.name, sorted(crate.glob("src/**/*.rs"))
+        for file in crate.glob("tests/*.rs"):
+            programs[file.stem] = crate.name, [file, *sorted(file.with_suffix("").glob("**/*.rs"))]
+        for file in crate.glob("tests/*/main.rs"):
+            programs[file.parent.name] = crate.name, sorted(file.parent.glob("**/*.rs"))
+    return programs
+
+
+@cache
+def behind(campaign):
+    """(program, crate, files) of a `test` or a `generated` line. In a library, only the file that has it."""
+    kind, _, name = campaign.partition(" ")
+    found = []
+    for program, (crate, files) in test_programs().items():
+        if kind == "test":
+            module = name.rpartition("::")[0]
+            if module.partition("::")[0] != program:
+                continue
+            here = [file for file in files if module_of(file.relative_to(ROOT)) == module]
+        else:
+            # A property says its name to Ephyra, and `NAME::VARIANT` is the same one for other code.
+            says = rf'(?:\.name|\bconfig)\(\s*"{re.escape(name.partition("::")[0])}"'
+            here = [file for file in files if re.search(says, file.read_text())]
+        is_library = crate.replace("-", "_") == program
+        if here or (kind == "test" and not is_library):
+            found.append((program, crate, here if is_library else files))
+    # If two have the name, nobody can tell which one ran.
+    return found[0] if len(found) == 1 else (None, None, [])
+
+
+ITEM = re.compile(r"^pub(?:\([a-z]+\))? (?:const |async |unsafe )*"
+                  r"(?:fn|struct|enum|trait|const|type|static) (\w+)", re.M)
+
+
+def not_run(campaign, item, owner):
+    """Why the test doesn't run this item of the owner: a public one of a Rust file, or a file that is no
+    Rust, such as the rights of a role."""
+    program, _, files = behind(campaign)
+    if not files:
+        return "no Rust test has this name, or more than one"
+    if item in owner and not module_of(item):
+        item = Path(item).name
+    elif not any(item in ITEM.findall((ROOT / path).read_text()) for path in owner if module_of(path)):
+        return f"no file of its `owner` offers `{item}`"
+    text = "\n".join(line for file in files for line in file.read_text().splitlines()
+                     if not line.lstrip().startswith("//"))
+    # To name something in a `use` is not to use it.
+    text = re.sub(r"^\s*(?:pub )?use [^;]*;", "", text, flags=re.M)
+    return None if re.search(rf"\b{re.escape(item)}\b", text) else f"`{program}` does not use `{item}`"
+
+
+def source(campaign, guarantee):
+    """(what the line is about, nothing), or (nothing, why it is not about this guarantee). A control has to
+    be about the same as what it is a control for: a specification, a module, a crate or a test program."""
+    kind, _, name = campaign.partition(" ")
+    owner, specs = guarantee["owner"], guarantee.get("spec", [])
+    crates, top = crates_of(owner), re.split(r"::|/", name)[0]
+    if kind == "chart":
+        if top not in {Path(path).parent.name for path in specs if path.endswith(".tla")}:
+            return None, f"no chart of {top} is in its `spec`"
+        return f"{top}/", None
+    if kind in ("model", "inductive", "trace", "driver"):
+        if top not in {Path(path).stem for path in specs if path.endswith(".spock")}:
+            return None, f"{top}.spock is not in its `spec`"
+        if kind == "driver" and not crates & driven(top):
+            return None, f"none of its owner's crates is in what the drivers of {top}.spock start"
+        return top, None
+    if kind == "theorem":
+        found = [path for path in specs if path.endswith(".lean") and name in theorems(path)]
+        return (found[0], None) if found else (None, "no file of its `spec` has this theorem")
+    if kind == "proof":
+        crate = translated().get(name.partition(".")[0])
+        if crate not in crates:
+            return None, f"{crate or name} is not a translated crate of its `owner`"
+        return crate, None
+    if kind in ("harness", "test"):
+        if own := [module_of(path) for path in owner if is_in(name, path)]:
+            return max(own, key=len), None
+        if kind == "harness":
+            return None, "it is not in a module of its `owner`"
+    for pattern, item in guarantee.get("runs", {}).items():
+        if fnmatchcase(campaign, pattern):
+            why = not_run(campaign, item, owner)
+            return (None, why) if why else (behind(campaign)[0], None)
+    return None, "`runs` does not say what of its `owner` this runs"
+
+
+def crates_run(campaign):
+    """The crates that the line says something about, if it ran real code."""
+    kind, _, name = campaign.partition(" ")
+    if kind == "driver":
+        return driven(name.partition("::")[0])
+    return built_from(behind(campaign)[1] or "") if kind in ("generated", "test") else set()
+
+
+# Lists of planted bugs. A bug is (its file, the lines that notice it).
+
+
+def all_planted_in_ci(crate):
+    """Whether the jobs plant all of Kani's controls for a crate, which can be in parts."""
+    named = [words.split() for file in campaigns.WORKFLOWS.glob("*.yml") for words in re.findall(
+        r"kani_controls\.py((?: [\w/-]+)*)$", file.read_text(), re.M)]
+    parts = {words[-1] if words and "/" in words[-1] else "1/1" for words in named
+             if crate in words or not [word for word in words if "/" not in word]}
+    return any({f"{part}/{of}" for part in range(1, int(of) + 1)} <= parts
+               for of in {part.partition("/")[2] for part in parts})
+
+
+def bugs_for_kani():
+    import kani_controls
+    for (crate, file, module), bugs in kani_controls.CONTROLS.items():
+        path = f"bitmagnet-rs/crates/{crate}/{file}"
+        if not all_planted_in_ci(crate):
+            raise SystemExit(f"no job plants all the bugs of {crate}")
+        for _, harness, _, *edits in bugs:
+            kani_controls.planted((ROOT / path).read_text(), edits)
+            yield path, {f"harness {crate.replace('-', '_')}::{module}::{harness}"}
+
+
+def bugs_for_tests(name):
+    import planted_bugs
+    if not any("planted_bugs.py run" in file.read_text() for file in campaigns.WORKFLOWS.glob("*.yml")):
+        raise SystemExit("no workflow plants its bugs")
+    programs, bugs, _ = planted_bugs.that_fit(name)
+    for bug in bugs:
+        lines = set()
+        for catch in bug.caught_by:
+            program = programs[catch.program]
+            if isinstance(catch, planted_bugs.Leaves):
+                lines.add(f"driver {program.spec}::{catch.driver}")
+            elif isinstance(catch, planted_bugs.Fails):
+                named = re.search(r"--test (\S+)", program.cargo)
+                binary = named[1] if named else re.search(r"-p (\S+)", program.cargo)[1].replace("-", "_")
+                # A property has a line by its own name, so there the program has to do.
+                lines |= {f"test {binary}::{catch.test}", f"generated in {binary}"}
+        yield f"bitmagnet-rs/{bug.file}", lines
+
+
+@cache
+def planted(listed):
+    """(the bugs of a list, nothing), or (none, why they don't count)."""
+    try:
+        if listed == "kani_controls.py":
+            bugs = tuple(bugs_for_kani())
+        elif found := re.fullmatch(r"planted/([a-z0-9-]+)\.toml", listed):
+            bugs = tuple(bugs_for_tests(found[1]))
+        else:
+            return (), "it is no list of planted bugs"
+    except SystemExit as why:
+        return (), str(why)
+    return (bugs, None) if bugs else ((), "it is empty")
+
+
+def noticed(listed, files, lines):
+    """How many bugs of a list are in one of these files, and noticed by one of these lines."""
+    lines = {f"generated in {behind(line)[0]}" if line.startswith("generated ") else line for line in lines}
+    return sum(file in files and bool(by & lines) for file, by in planted(listed)[0])

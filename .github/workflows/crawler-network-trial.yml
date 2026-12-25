@@ -54,8 +54,9 @@ jobs:
           go install github.com/pressly/goose/v3/cmd/goose@v3.24.1
           enclosed "$(go env GOPATH)/bin/goose" -dir migrations postgres \
             "$BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL?sslmode=disable" up
-      - name: Whole crawlers
-        working-directory: bitmagnet-rs
+      - name: What a planted bug does
+        env:
+          HELPERS: ${{ runner.temp }}/helpers
         run: |
-          BITMAGNET_GO_PROGRAM="$RUNNER_TEMP/bitmagnet" enclosed \
-            cargo test --offline --locked -p bitmagnet-dht-crawler-app --test whole_crawler -- --ignored --nocapture --test-threads=1 what_a_crawler_says
+          docs/dev/rust-rewrite/spec/planted_bugs.py helpers trial "$HELPERS"
+          docs/dev/rust-rewrite/spec/planted_bugs.py run trial 1/1 "$RUNNER_TEMP/results.json"
