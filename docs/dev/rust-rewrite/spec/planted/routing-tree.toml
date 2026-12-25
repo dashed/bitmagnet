@@ -61,7 +61,8 @@ edits = [
 ]
 caught_by = [
   { proof = "put_spec", loses = ["every_history", "put_adds_or_changes_nothing", "admission_rule", "origin_never_gets_in", "gets_in_while_there_is_room"] },
-  { program = "specification", test = "each_answer_is_that_of_the_specification", message = "not as put_adds_or_changes_nothing says" },
+  # The crate says it before the test does, by an assertion that a released program doesn't have.
+  { program = "specification", test = "each_answer_is_that_of_the_specification", message = "assertion `left != right` failed" },
 ]
 
 [[bugs]]

@@ -33,7 +33,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: schema-migrator-${{ github.ref }}
+  # Each commit of the main line keeps its own run. In one group, GitHub cancels a run that waits as soon as
+  # the next one does.
+  group: schema-migrator-${{ github.event_name == 'push' && github.sha || github.ref }}
   cancel-in-progress: true
 
 jobs:
