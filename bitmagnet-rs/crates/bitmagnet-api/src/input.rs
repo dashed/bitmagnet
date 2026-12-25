@@ -418,39 +418,6 @@ impl<F: Fixed> JsonSchema for ValueOf<F> {
     }
 }
 
-/// A moment, as RFC 3339 writes it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Moment(pub(crate) DateTime<Utc>);
-
-impl<'de> Deserialize<'de> for Moment {
-    fn deserialize<D: Deserializer<'de>>(json: D) -> Result<Self, D::Error> {
-        let Text(text) = Text::<LONGEST_MOMENT>::deserialize(json)?;
-        let moment = DateTime::parse_from_rfc3339(&text).map_err(|error| {
-            D::Error::custom(format!("not a time such as 2024-01-31T23:59:59Z: {error}"))
-        })?;
-        Ok(Self(moment.to_utc()))
-    }
-}
-
-/// With nanoseconds and an offset it is 35 characters long.
-const LONGEST_MOMENT: usize = 40;
-
-impl JsonSchema for Moment {
-    fn schema_name() -> Cow<'static, str> {
-        "Moment".into()
-    }
-
-    fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        json_schema!({
-            "description": "A moment, as RFC 3339 writes it.",
-            "type": "string",
-            "format": "date-time",
-            "maxLength": LONGEST_MOMENT,
-            "examples": ["2024-01-31T23:59:59Z"],
-        })
-    }
-}
-
 /// When something was published, in words such as `7d`, `last month` or
 /// `2024-01-01 to 2024-01-31`.
 #[derive(Debug, Clone, PartialEq, Eq)]
