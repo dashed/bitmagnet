@@ -431,14 +431,14 @@ impl Sides {
             .expect("record the jobs");
         let mut objections = Vec::new();
         if around.commit_fails && split {
-            self.fail_a_commit(&mut recorder, expected, poll, &mut objections);
+            self.fail_a_commit(&mut recorder, poll, &mut objections);
         }
 
         let before = jobs(&recorder);
         let (fate, text) = poll()
             .expect("poll the queue")
             .expect("the worker did not claim the job");
-        let known = self.record(&mut recorder, reply(Some(fate)), expected, &mut objections);
+        let known = self.record(&mut recorder, reply(Some(fate)), &mut objections);
         let run = Run {
             error: self.error_of(&job, fate),
             committed: self.runtime.block_on(store::read(&self.rust_db, &job)),
@@ -497,7 +497,6 @@ impl Sides {
         &self,
         recorder: &mut Recorder,
         reply: Reply,
-        expected: &Expected,
         objections: &mut Vec<Objection>,
     ) -> BTreeSet<String> {
         match self.runtime.block_on(recorder.polled(reply)) {
@@ -546,7 +545,6 @@ impl Sides {
     fn fail_a_commit(
         &self,
         recorder: &mut Recorder,
-        expected: &Expected,
         poll: &dyn Fn() -> Polled,
         objections: &mut Vec<Objection>,
     ) {
@@ -562,7 +560,7 @@ impl Sides {
         self.outside("DROP FUNCTION no_commit() CASCADE");
         let error = outcome.expect_err("the settle fails");
         assert!(error.contains("the settle does not commit"), "{error}");
-        self.record(recorder, Reply::Failed, expected, objections);
+        self.record(recorder, Reply::Failed, objections);
         if *recorder.image() != before {
             objections.push(Objection::Job(vec!["written by a rollback".to_owned()]));
         }
@@ -595,7 +593,6 @@ impl Sides {
             self.record(
                 recorder,
                 reply(polled.as_ref().map(|(fate, _)| *fate)),
-                expected,
                 objections,
             );
             if polled.is_none() || !objections.is_empty() {
