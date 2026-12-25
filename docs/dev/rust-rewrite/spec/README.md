@@ -48,6 +48,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `torznab_feed.spock` | Is each page of the Torznab feed right or an error, and does a client that reads page by page see each torrent once? | Yes, as far as an offset can promise it. See [below](#the-torznab-feed) |
 | `dht_loop.spock` | Does the loop that takes every datagram of the DHT go on whatever a peer does, and end if its socket is gone? | Yes. See [below](#the-loop-that-takes-every-datagram) |
 | `dht_transactions.spock` | Does each query to another node end once, with that node's answer or error or because its time is up? | Yes, with two known limits. See [below](#the-open-queries-of-the-dht) |
+| `dht_addresses.spock` | Do our own queries and connections go to public addresses only, whatever others name, and does whoever asks us get a reply? | Yes. See [below](#whom-the-dht-programs-send-something-to) |
 | `dht_table.spock` | Is every node and hash that the map by address names there, after every change, and does a hash keep the last 50 peers? | Yes. See [below](#the-table-of-the-dht) |
 | `maintenance_stop.spock` | Does the crawler's maintenance tell a stop from a child that ended by itself, whoever hears the stop first? | Yes. See [below](#the-end-of-the-crawlers-maintenance) |
 | `crawler_stages.spock` | Does each hash get through the stages of the crawler, or leave for a reason that is counted, also at a stop? | Yes, also if the stop takes too long. See [below](#the-stages-of-the-crawler) |
@@ -191,6 +192,7 @@ in `late_because`. For the broken models in `campaigns.txt`, CI only shows which
 | The followers of the search indexes | `bitmagnet-search`, `bitmagnet-db` | `index_follow.spock`, `index_follow/`, histories and schedules in `follow_pg/` | `drive-index-follower.sh`, `follow_drive.rs`, `follow_pg/` | `campaigns.py drivers` and `charts`, `cargo test --test follow_pg` |
 | The order of the path index | `bitmagnet-search` | `path_pages.spock` | `drive-path-pages.sh`, `pages_drive.rs`, `pathsearch_order.rs` | `campaigns.py drivers`, `cargo test --test pathsearch_order` |
 | The open queries of the DHT | `bitmagnet-dht` | `dht_transactions.spock` | `drive-dht-transactions.sh`, `bitmagnet-dht/src/transaction/drive.rs` | `campaigns.py drivers` |
+| Whom the DHT programs send something to | `bitmagnet-dht` | `dht_addresses.spock` | `drive-dht-addresses.sh`, `bitmagnet-dht/src/outbound_drive.rs` | `campaigns.py drivers`, and Semguard for the ways around it |
 | The table of the DHT | `bitmagnet-dht` | `dht_table.spock` | `drive-dht-table.sh`, `bitmagnet-dht/src/ktable_core_drive.rs` | `campaigns.py drivers` |
 | The stages of the crawler | `bitmagnet-dht-crawler` | `crawler_stages.spock`, histories in `crawler_stages_histories.rs` | `drive-crawler-stages.sh`, `crawler_stages_drive.rs`, `crawler_stages_histories.rs` | `campaigns.py drivers`, `cargo test -p bitmagnet-dht-crawler --lib histories` |
 | Metadata from one peer | `bitmagnet-metadata-exchange`, `bitmagnet-dht-crawler` | `metadata_exchange.spock`, histories in `peer_wire_meta_info_requester/histories.rs` | `drive-metadata-exchange.sh`, `peer_wire_meta_info_requester/drive.rs` | `campaigns.py drivers`, `cargo test -p bitmagnet-dht-crawler --lib histories` |
@@ -2034,6 +2036,32 @@ a clock. That is [proven](#the-ids-of-the-open-queries) for every table of three
 
 ```sh
 spock test docs/dev/rust-rewrite/spec/dht_transactions.spock     # needs no database
+```
+
+## Whom the DHT programs send something to
+
+Other nodes name the nodes and peers that we ask. Go and Rust send a query, or open a connection, only to an
+address that somebody on the public network can have. IPv6 addresses and port 0 are out as well, as there is no
+socket for them. Whoever is refused gets nothing, and a refused node leaves the table like one that doesn't answer.
+A reply is no request of our own: it goes to where the query came from.
+
+A node can get another address after somebody has named it. So the address is checked right before something is
+sent. In Rust there are two ways out, both in `bitmagnet-dht/src/outbound.rs`: `QueryWayOut` gives out the sender
+for a query together with the address that has passed, and `Reach::connect` opens connections. In Go each query and
+each connection passes `outbound.Door`, which also counts the refused ones: `refused_addresses_total`.
+
+`dht_addresses.spock` is the model of that, and each `bug_` model breaks it in one way. In
+`bug_checks_an_address_when_it_is_named`, a node moves after the check. The `test` blocks run the real runtime,
+the worker that asks nodes, the table and `Reach::connect` (`outbound_drive.rs`). Somebody listens at each address
+on this machine that a step names, and must hear nothing. All sockets are bound to this machine, so that no packet
+of the driver leaves it, and the system's error shows that a public address got as far as the socket.
+
+Which addresses are public is a list of ranges. The unit tests go through both edges of each. That nobody goes
+around the two ways out is a [Semguard rule](../../../../bitmagnet-rs/.semguard/rules/dht-addresses.dl). It sees the
+sockets of tokio, and not those of the standard library.
+
+```sh
+spock test docs/dev/rust-rewrite/spec/dht_addresses.spock     # needs no database
 ```
 
 ## The table of the DHT

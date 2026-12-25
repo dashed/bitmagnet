@@ -220,6 +220,16 @@ model dht_transactions::bug_takes_the_one_that_rests_longest             step_pr
 model dht_transactions::driven                                           ok in only 1 states
 model dht_transactions::known_limit_the_same_node_is_asked_again         invariant State::an_answer_ends_only_its_own_query
 
+model dht_addresses::dht_addresses                           ok
+model dht_addresses::bug_checks_an_address_when_it_is_named  invariant State::only_public_addresses_get_something
+model dht_addresses::bug_connects_to_anybody                 invariant State::only_public_addresses_get_something
+model dht_addresses::bug_takes_the_long_form                 invariant State::only_public_addresses_get_something
+model dht_addresses::bug_takes_no_port                       invariant State::only_public_addresses_get_something
+model dht_addresses::bug_refuses_everybody                   invariant State::who_is_public_is_asked
+model dht_addresses::bug_keeps_who_is_refused                invariant State::who_is_refused_leaves_the_table
+model dht_addresses::bug_checks_replies                      invariant State::who_asks_gets_a_reply
+model dht_addresses::driven                                  ok
+
 model dht_table::dht_table                                     ok
 model dht_table::more_hashes                                   ok
 model dht_table::more_peers                                    ok
@@ -832,6 +842,13 @@ driver dht_transactions::known_limit_a_slower_answer_on_the_real_registry   work
 driver dht_transactions::bug_dht_transactions_takes_answers_of_other_nodes  works  diverges
 driver dht_transactions::bug_dht_transactions_never_times_out               works  diverges
 driver dht_transactions::bug_dht_transactions_refuses_everything            works  refused_enabled before its first step
+
+driver dht_addresses::real_dht_addresses                           works  ok in 60 runs
+driver dht_addresses::bug_real_dht_addresses_asks_anybody          works  diverges
+driver dht_addresses::bug_real_dht_addresses_connects_to_anybody   works  diverges
+driver dht_addresses::bug_real_dht_addresses_keeps_who_is_refused  works  diverges
+driver dht_addresses::bug_real_dht_addresses_refuses_everybody     works  diverges
+driver dht_addresses::bug_real_dht_addresses_answers_nobody        works  diverges before its first step
 
 driver dht_table::real_dht_table                                 works  ok in 200 runs
 driver dht_table::real_dht_table_more_hashes                     works  ok in 200 runs
