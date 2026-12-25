@@ -8,12 +8,12 @@
 sqlx waits for an answer as long as it takes. If PostgreSQL falls silent, that is for ever, and a `statement_timeout`
 doesn't help, because the silent server is the one that keeps it. So a program asks through `Reader` or
 `BoundedTransaction` of bitmagnet-db, which wait until a given time. It neither hands a pool of connections to sqlx
-itself, nor opens a connection without a pool. pool_calls.txt has the places from before this check, and nobody adds one.
+itself, nor opens a connection without a pool. pool_calls.txt has the places from before this check. Nobody adds one.
 
-The compiler says what each call gets: cargo builds the libraries and the programs with `--emit=mir`, and there
-`fetch_one::<&Pool<Postgres>>` stands for a pool under any name, also behind a field, an alias or a function that takes
-any executor. The compiler doesn't promise to write it like that for ever. So bitmagnet-db has an example with one call
-of each kind, `pool_calls`, and in every run the check has to recognise exactly those.
+The compiler says what each call gets: cargo checks the libraries and the programs, and has the compiler write down its
+MIR. There `fetch_one::<&Pool<Postgres>>` stands for a pool under any name, also behind a field, an alias or a function
+that takes any executor. The compiler doesn't promise to write it like that for ever. So bitmagnet-db has an example
+with one call of each kind, `pool_calls`, and in every run the check has to recognise exactly those.
 
 It doesn't see what somebody does with a connection from `PoolConnection::detach`, but it sees where that one comes
 from. Tests may ask as they like.
@@ -111,31 +111,35 @@ def given_a_pool(line):
 
 
 def calls(text):
-    """Each call that gets a pool: (the function that it's in, what it calls)."""
+    """Each call that can wait for ever: (the function that it's in, what it calls, where)."""
     inside = ""
     for line in text.splitlines():
+        # In a comment is where that stands in the code.
+        line, _, comment = line.partition("//")
         if header := re.match(r"fn (.+?)\(", line):
             inside = re.sub(r"<impl at [^>]*>::|::\{[^}]*\}(?=::|$)", "", header[1])
             continue
-        # In braces are closures and futures. A future is named after the call that has made it, so that would count twice.
+        # In braces are closures and futures. A future is named after the call that made it, and would count again.
         while line != (line := re.sub(r"\{[^{}]*\}", "", line)):
             pass
-        yield from ((inside, name) for name in OWN.findall(line)
-                    if name not in HARMLESS and not name.startswith("connect"))
+        found = [name for name in OWN.findall(line) if name not in HARMLESS and not name.startswith("connect")]
         # On the right of `=` is the call, and on its left what comes back.
-        yield from ((inside, "::".join(alone)) for alone in ALONE.findall(line.partition(" = ")[2]))
-        yield from ((inside, name) for name in [*AS_TRAIT.findall(line), *given_a_pool(line)])
+        found += map("::".join, ALONE.findall(line.partition(" = ")[2]))
+        if found := [*found, *AS_TRAIT.findall(line), *given_a_pool(line)]:
+            place = re.search(r" at (\S+?:\d+:\d+):", comment)
+            yield from ((inside, name, place[1] if place else "somewhere") for name in found)
 
 
 def ask():
-    """All places, by crate, and those of the example."""
-    found, example = defaultdict(Counter), Counter()
+    """All those calls, by crate, and those of the example: {crate: {"function call": {where}}}."""
+    # An async closure is there twice, so a place counts once.
+    found, example = defaultdict(lambda: defaultdict(set)), set()
     for package, target, kind, text in compiled():
-        for inside, called in calls(text):
+        for inside, called, place in calls(text):
             if kind == "example":
-                example[f"{inside} {called}"] += 1
+                example.add(f"{inside} {called}")
             elif not (package == LIMITED[0] and inside.startswith(LIMITED[1])):
-                found[package][f"{target}::{inside} {called}" if kind == "bin" else f"{inside} {called}"] += 1
+                found[package][f"{target}::{inside} {called}" if kind == "bin" else f"{inside} {called}"].add(place)
     return found, example
 
 
@@ -146,7 +150,7 @@ def misread(example):
               for called in finds.split(", ")}
     if not wanted:
         yield "it has nothing to find"
-    for call in sorted(wanted ^ set(example)):
+    for call in sorted(wanted ^ example):
         yield f"{'misses' if call in wanted else 'also finds'} {call}"
 
 
@@ -154,7 +158,7 @@ def compare(known, found):
     """The places that aren't on the list, and the list without those that are gone."""
     new, kept = {}, {}
     for crate in {*known, *found}:
-        now = found.get(crate, Counter())
+        now = Counter({name: len(places) for name, places in found.get(crate, {}).items()})
         kept[crate] = known[crate] & now
         if known[crate][old_list.ALL]:
             kept[crate][old_list.ALL] = min(1, now.total())
@@ -163,41 +167,57 @@ def compare(known, found):
     return new, kept
 
 
+def fail(new, found):
+    print("New calls that hand a pool to sqlx, or open a connection without one. If PostgreSQL falls silent, they wait "
+          "for ever. Use `Reader` or `BoundedTransaction` of bitmagnet-db.")
+    for crate, names in sorted(new.items()):
+        for name in sorted(names):
+            for place in sorted(found[crate][name]):
+                print(f"  {crate} {name}  {place}")
+                if os.environ.get("GITHUB_ACTIONS"):
+                    file, line, _ = place.split(":")
+                    print(f"::error file=bitmagnet-rs/{file},line={line}::This can wait for PostgreSQL for ever")
+    sys.exit(1)
+
+
 def main():
     command = sys.argv[1] if len(sys.argv) > 1 else "check"
     if command not in ("check", "write", "show") or len(sys.argv) > 2:
         sys.exit(__doc__)
     if features := unseen_features():
-        sys.exit(f"New features: {', '.join(sorted(features))}. If their code asks PostgreSQL, this check has to build it "
-                 "with them. Otherwise add them to FEATURES.")
+        sys.exit(f"New features: {', '.join(sorted(features))}. If their code asks PostgreSQL, this check has to build "
+                 "it with them. Otherwise add them to FEATURES.")
     found, example = ask()
     if wrong := list(misread(example)):
         rust = subprocess.run(["rustc", "--version"], cwd=ROOT, capture_output=True, text=True, check=False).stdout
         sys.exit("This check no longer recognises the calls in its own example, so it says nothing about the code.\n"
                  f"  {EXAMPLE}.rs: {', '.join(wrong)}\n"
                  f"If the example is as it was, look for no mistake there: {rust.strip()} writes a call in another way "
-                 "than the one before. See what it writes with `cargo rustc -p bitmagnet-db --example pool_calls -- "
-                 "--emit=mir`, and change the patterns in pool_calls.py.")
+                 "than the one before. See what it writes with `RUSTC_BOOTSTRAP=1 cargo rustc -p bitmagnet-db "
+                 "--example pool_calls -- --emit=mir`, and change the patterns in pool_calls.py.")
     if command == "show":
         for crate, names in sorted(found.items()):
-            print("\n".join(f"{crate} {name}" for name in sorted(names.elements())))
+            for name, places in sorted(names.items()):
+                print("\n".join(f"{crate} {name}  # {place}" for place in sorted(places)))
         return
     known = old_list.read(LIST)
     new, kept = compare(known, found)
     if new:
-        print("New calls that hand a pool to sqlx, or open a connection without one. If PostgreSQL falls silent, they wait "
-              "for ever. Use `Reader` or `BoundedTransaction` of bitmagnet-db.")
-        sys.exit("\n".join(f"  {crate} {name}" for crate in sorted(new) for name in sorted(new[crate].elements())))
+        fail(new, found)
     left = sum(names.total() for names in kept.values())
     if command == "write":
         old_list.write(LIST, kept)
     elif gone := sum(names.total() for names in known.values()) - left:
         print(f"{gone} lines of the list are about calls that are gone. `pool_calls.py write` takes them off.")
-    print(f"No new call without a limit. {left} lines are left, for {sum(map(Counter.total, found.values()))} calls.")
+    print(f"No new call without a limit. {left} lines are left, for "
+          f"{sum(len(places) for names in found.values() for places in names.values())} calls.")
 
 
 if __name__ == "__main__":
     # Cargo calls this in place of the compiler: with its path, and all that it is to do.
     if len(sys.argv) > 1 and Path(sys.argv[1]).name == "rustc":
-        os.execvp(sys.argv[1], [*sys.argv[1:], "--emit=mir"])
+        # What `cargo check` keeps of other crates isn't enough to generate code, and the MIR comes with that. It takes
+        # an option for nightly to leave the code out. One more says where each call stands.
+        os.environ["RUSTC_BOOTSTRAP"] = "1"
+        os.execvp(sys.argv[1], [*sys.argv[1:], "--emit=mir", "-Zno-codegen", "-Zmir-include-spans=on"])
     main()
