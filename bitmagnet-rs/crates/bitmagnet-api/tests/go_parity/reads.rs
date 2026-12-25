@@ -16,7 +16,7 @@ use bitmagnet_campaign::{assert_seen, run, Refusal, Seen};
 use serde_json::{json, Map, Value};
 
 use crate::library::{hash, library, page, suggest, Library, Page, Suggest};
-use crate::{differences, reached, Differences, Sides};
+use crate::{differences, Differences, Sides};
 
 /// What the React app selects, and the `id`.
 const DETAIL: &str = "query($input: TorrentContentSearchQueryInput!) {
