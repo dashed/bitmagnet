@@ -1036,6 +1036,7 @@ test bug_real_crawler_takes_success_for_silence {
 model whole_crawler {
     ..crawler_save;
     type Torrent = {g1, g2, g3, g4, g5, g6, g7, g8, g9, g10, g11, g12};
+    const FIRST = g1;
     type Crawler = {one};
     const SAVES = 24;
     const REQUESTS = 0;
