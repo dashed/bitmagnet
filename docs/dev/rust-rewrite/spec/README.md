@@ -47,6 +47,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `dht_transactions.spock` | Does each query to another node end once, with that node's answer or error or because its time is up? | Yes, with two known limits. See [below](#the-open-queries-of-the-dht) |
 | `maintenance_stop.spock` | Does the crawler's maintenance tell a stop from a child that ended by itself, whoever hears the stop first? | Yes. See [below](#the-end-of-the-crawlers-maintenance) |
 | `crawler_stages.spock` | Does each hash get through the stages of the crawler, or leave for a reason that is counted, also at a stop? | Yes, also if the stop takes too long. See [below](#the-stages-of-the-crawler) |
+| `metadata_exchange.spock` | Does the crawler take metadata from a peer only if it is what it asked for, and does it hear every peer that has it? | Yes. The code between the greeting and the comparison is proven for every size, the rest is driven. See [below](#metadata-from-one-peer) |
 | `stage_ledger.spock` | Do the numbers of one stage add up after every step, whatever its limit and however many hashes it takes? | Yes. Proven for every size, but for what is [below](#the-books-of-one-stage) |
 | `program_frame.spock` | Does a program hear every signal, close things in order, and end within its limit whatever its work, a client or a closer does? | Yes, for the two DHT programs and the JSON API. See [below](#how-a-program-starts-runs-and-ends) |
 | `webui_question.spock` | Does a page of the web app ever show an old answer as if it were the one to its question, or wait forever, whatever the server and the person do? | No. **Before #41 it could, after a change.** See [below](#what-the-web-app-asks) |
@@ -184,6 +185,7 @@ in `late_because`. For the broken models in `campaigns.txt`, CI only shows which
 | The order of the path index | `bitmagnet-search` | `path_pages.spock` | `drive-path-pages.sh`, `pages_drive.rs`, `pathsearch_order.rs` | `campaigns.py drivers`, `cargo test --test pathsearch_order` |
 | The open queries of the DHT | `bitmagnet-dht` | `dht_transactions.spock` | `drive-dht-transactions.sh`, `bitmagnet-dht/src/transaction/drive.rs` | `campaigns.py drivers` |
 | The stages of the crawler | `bitmagnet-dht-crawler` | `crawler_stages.spock`, histories in `crawler_stages_histories.rs` | `drive-crawler-stages.sh`, `crawler_stages_drive.rs`, `crawler_stages_histories.rs` | `campaigns.py drivers`, `cargo test -p bitmagnet-dht-crawler --lib histories` |
+| Metadata from one peer | `bitmagnet-metadata-exchange`, `bitmagnet-dht-crawler` | `metadata_exchange.spock`, histories in `peer_wire_meta_info_requester/histories.rs` | `drive-metadata-exchange.sh`, `peer_wire_meta_info_requester/drive.rs` | `campaigns.py drivers`, `cargo test -p bitmagnet-dht-crawler --lib histories` |
 | What whole crawlers find and save | `internal/dhtcrawler`, `bitmagnet-dht-crawler-app` and all that they are made of | worlds of `bitmagnet-crawler-network` | `bitmagnet-dht-crawler-app/tests/whole_crawler/`, which starts both programs | `cargo test --test whole_crawler`, in the job `crawler-network` |
 | The books of one stage | `bitmagnet-stage-ledger` | `stage_ledger.spock` | `drive-stage-ledger.sh`, `bitmagnet-stage-ledger/src/drive.rs` | `campaigns.py models` and `drivers` |
 | How a torrent search picks its backend | `bitmagnet-service`, `bitmagnet-search-serve`, `bitmagnet-search-query` | `search_route.spock` | `drive-search.sh`, `bitmagnet-service/src/search_drive` | `campaigns.py drivers` |
@@ -1698,6 +1700,44 @@ every size. It says nothing about the Rust code: that is what the `test` blocks 
 same steps with the real ledger and compare every number. `any_size~DropsUncounted` is the same proof of a
 model with that flaw. `campaigns.py` puts the flaw in, and the proof has to fail at the step that the line
 names.
+
+## Metadata from one peer
+
+A hash says nothing about a torrent. Its name and its files are in the metadata, which the crawler gets from a peer
+that has the torrent, in pieces of 16 KiB. The peer may be anybody, and may send anything.
+
+In `metadata_exchange.spock` a peer greets, makes an offer, and sends messages in any order: any piece, whole, too
+short or too long, true or false, with the right size, another one or none, a rejection, or something that has nothing
+to do with it. These hold in every state, for metadata with one, two and three pieces:
+
+- What comes out is what was asked for.
+- A peer that sends each piece once is heard, in whatever order and whatever else it says.
+- The first thing that is wrong ends the exchange, and after its end nothing changes any more.
+- The crawler asks for pieces only after an offer that it can take: 1 byte up to 10 MiB less one, and a number for
+  the messages that fits into a byte and is neither 0 nor 255.
+- It keeps no more bytes than the metadata has.
+
+Each `bug_` model breaks one of these rules, among them one that takes the short piece only if it comes last, and one
+that refuses everything.
+
+The `test` blocks play the steps to the real requester (`peer_wire_meta_info_requester/drive.rs`), over TCP on
+127.0.0.1. Each step plays the whole conversation again with one message more, and then the peer closes its side.
+A requester that wants to hear more finds the end of the stream. So no step has to guess how long to wait for it.
+Three kinds of peers play: one that greets and offers anything, one that begins well and then lies about the pieces,
+and one that has the metadata. With the last two every kind of message has to come up, or the test fails.
+
+The model knows no bytes. `peer_wire_meta_info_requester/histories.rs` has 1,000 conversations of Ephyra with torrents
+of other sizes, messages that are cut anywhere, numbers out of range, a peer that falls silent, and a request that
+somebody gives up. The connection has to end with the request each time. The test fails if one of the 15 ways to end
+never came up.
+
+The decisions are in a crate of their own, `bitmagnet-metadata-exchange`, and
+[proven](../../../../bitmagnet-proofs/README.md#metadata-from-a-peer) for every size and every message. The driver and
+the histories are for the code around it, which reads the socket.
+
+```sh
+spock test docs/dev/rust-rewrite/spec/metadata_exchange.spock     # needs no database
+```
 
 ## The loop that takes every datagram
 
