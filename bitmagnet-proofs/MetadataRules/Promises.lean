@@ -11,8 +11,9 @@ without a panic and without an overflow, and that its result has the property `P
 
 The theorems are about every combination of the facts. That the facts are true of the metadata is not proven here.
 
-`lookupOf` calls the code as the crawler does: it asks whoever the code names. What the peers give is an input, so the
-theorems are about any peers.
+`lookupOf` calls the code as the crawler does: it asks whoever the code names, and says so when the time is up. What the
+peers give is an input, and so is `inTime`, the number of peers for which there is time. So the theorems are about any
+peers, however long each of them takes.
 -/
 
 @[expose] public section
@@ -90,13 +91,15 @@ theorem a_blocked_hash_breaks_one_of_the_three_rules (f : Facts) : outcome f ⦃
 
 /-! ## A whole lookup -/
 
-variable {peers : List Answer} {n : Usize} (hn : n.val = peers.length)
+variable {peers : List Answer} {n : Usize} (hn : n.val = peers.length) (inTime : Nat)
 include hn
 
 /-- **Every lookup.** Whatever the peers give, a lookup ends, and it goes as the specification says: the peers are asked
-in their order, each at most once, until one has the metadata. -/
-theorem every_lookup_goes_as_it_should : lookupOf peers n ⦃ r => Looks (peers.map Answer.gift) r.1 r.2 ⦄ :=
-  lookupOf_spec peers n hn
+in their order, each at most once, until one has the metadata. If the time is up before that, it goes as if there were
+only the peers for which there was time. -/
+theorem every_lookup_goes_as_it_should :
+    lookupOf peers n inTime ⦃ r => Looks ((peers.take inTime).map Answer.gift) r.1 r.2 ⦄ :=
+  lookupOf_spec peers n hn inTime
 
 omit hn in
 /-- The specification leaves nothing open: whatever the peers give, it allows one way to go, and only one. -/
@@ -106,61 +109,63 @@ theorem a_lookup_has_one_way (gifts : List Gift) : ∃! way : List Nat × Close,
   obtain ⟨a, c⟩ := looks_one_way h' h
   exact Prod.ext a c
 
-/-- **No attempt too many.** The peers that are asked are the first ones, each of them once. -/
-theorem no_peer_is_asked_twice : lookupOf peers n ⦃ r =>
-    r.1 = List.range r.1.length ∧ r.1.length ≤ peers.length ⦄ := by
-  apply spec_mono (lookupOf_spec peers n hn)
+/-- **No attempt too many.** The peers that are asked are the first ones, each of them once, and no one is asked when the
+time is up. -/
+theorem no_peer_is_asked_twice : lookupOf peers n inTime ⦃ r =>
+    r.1 = List.range r.1.length ∧ r.1.length ≤ peers.length ∧ r.1.length ≤ inTime ⦄ := by
+  apply spec_mono (lookupOf_spec peers n hn inTime)
   rintro ⟨asked, close⟩ h
   cases close with
   | settled e =>
     obtain ⟨before, gift, after, q, _, _, _, rfl⟩ := h
     have := congrArg List.length q
-    simp only [List.length_map, List.length_append, List.length_cons] at this
+    simp only [List.length_map, List.length_take, List.length_append, List.length_cons] at this
     simp only [List.length_range, true_and]
     omega
   | nobody | noRoom =>
     have e : asked = _ := h.2.2
     simp [e]
 
-/-- **No attempt too few.** If nothing came of it, all peers have been asked. It is said if there was no room for what
-one of them sent. -/
-theorem without_metadata_all_have_been_asked : lookupOf peers n ⦃ r => (∀ e, r.2 ≠ .settled e) →
-    r.1.length = peers.length ∧ (∀ a ∈ peers, ¬ a.gift.HasTheHash) ∧ (r.2 = .noRoom ↔ .tooMuch ∈ peers) ⦄ := by
-  apply spec_mono (lookupOf_spec peers n hn)
+/-- **No attempt too few.** If nothing came of it, all peers have been asked for which there was time. It is said if there
+was no room for what one of them sent. -/
+theorem without_metadata_all_have_been_asked : lookupOf peers n inTime ⦃ r => (∀ e, r.2 ≠ .settled e) →
+    r.1.length = min inTime peers.length ∧ (∀ a ∈ peers.take inTime, ¬ a.gift.HasTheHash) ∧
+      (r.2 = .noRoom ↔ .tooMuch ∈ peers.take inTime) ⦄ := by
+  apply spec_mono (lookupOf_spec peers n hn inTime)
   rintro ⟨asked, close⟩ h over
   cases close with
   | settled e => exact absurd rfl (over e)
   | nobody => exact ⟨by simp [show asked = _ from h.2.2], fun a ha => h.1 _ (List.mem_map_of_mem ha),
-      by simpa using fun x => h.2.1 ((too_much_mem peers).2 x)⟩
+      by simpa using fun x => h.2.1 ((too_much_mem _).2 x)⟩
   | noRoom => exact ⟨by simp [show asked = _ from h.2.2], fun a ha => h.1 _ (List.mem_map_of_mem ha),
-      by simpa using (too_much_mem peers).1 h.2.1⟩
+      by simpa using (too_much_mem _).1 h.2.1⟩
 
-/-- **A torrent that one peer has is saved**, wherever that peer is in the list and whatever the others do, if it keeps
-the rules. All who have the hash have the same metadata. So neither code that refuses everything nor code that gives up
-early could have this theorem. -/
-theorem what_one_peer_has_is_saved {f : Facts} (has : .metadata f ∈ peers) (can : f.metadata.CanBeSaved)
+/-- **A torrent that one peer has is saved**, wherever that peer is among those for which there is time, and whatever the
+others do, if it keeps the rules. All who have the hash have the same metadata. So neither code that refuses everything
+nor code that gives up early could have this theorem. -/
+theorem what_one_peer_has_is_saved {f : Facts} (has : .metadata f ∈ peers.take inTime) (can : f.metadata.CanBeSaved)
     (want : f.metadata.IsWanted) (same : ∀ a ∈ peers, a.gift.HasTheHash → a = .metadata f) :
-    lookupOf peers n ⦃ r => r.2 = .settled (.saved f.size.val) ⦄ := by
-  apply spec_mono (lookupOf_spec peers n hn)
+    lookupOf peers n inTime ⦃ r => r.2 = .settled (.saved f.size.val) ⦄ := by
+  apply spec_mono (lookupOf_spec peers n hn inTime)
   rintro ⟨asked, close⟩ h
   cases close with
   | settled e =>
     obtain ⟨before, gift, after, q, _, it, x, _⟩ := h
-    obtain ⟨a, ha, rfl⟩ := List.mem_map.1 (show gift ∈ peers.map Answer.gift by rw [q]; simp)
-    obtain rfl := same a ha it
+    obtain ⟨a, ha, rfl⟩ := List.mem_map.1 (show gift ∈ (peers.take inTime).map Answer.gift by rw [q]; simp)
+    obtain rfl := same a (List.mem_of_mem_take ha) it
     exact congrArg Close.settled (Metadata.has_one_end x ⟨can, want, rfl⟩)
   | nobody | noRoom => exact absurd trivial (h.1 _ (List.mem_map_of_mem has))
 
 /-- **A lookup blocks a hash only for its metadata**: some peer has sent it, it could be saved, and we don't want it. -/
-theorem a_lookup_blocks_only_for_the_metadata : lookupOf peers n ⦃ r => r.2 = .settled .blocked →
+theorem a_lookup_blocks_only_for_the_metadata : lookupOf peers n inTime ⦃ r => r.2 = .settled .blocked →
     ∃ f, .metadata f ∈ peers ∧ f.metadata.CanBeSaved ∧ ¬ f.metadata.IsWanted ⦄ := by
-  apply spec_mono (lookupOf_spec peers n hn)
+  apply spec_mono (lookupOf_spec peers n hn inTime)
   rintro ⟨asked, close⟩ h rfl
   obtain ⟨before, gift, after, q, _, it, x, _⟩ := h
-  obtain ⟨a, ha, rfl⟩ := List.mem_map.1 (show gift ∈ peers.map Answer.gift by rw [q]; simp)
+  obtain ⟨a, ha, rfl⟩ := List.mem_map.1 (show gift ∈ (peers.take inTime).map Answer.gift by rw [q]; simp)
   cases a with
   | nothing | tooMuch => exact it.elim
   | unreadable _ => cases x
-  | metadata f => exact ⟨f, ha, x⟩
+  | metadata f => exact ⟨f, List.mem_of_mem_take ha, x⟩
 
 end bitmagnet_metadata_rules

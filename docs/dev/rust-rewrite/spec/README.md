@@ -1814,12 +1814,13 @@ the parser loses no torrent for good. Only what Go blocks is blocked, and only i
 `metadata_admission.spock` has one hash, metadata with any of these defects, and lookups with up to three peers that
 have the metadata, fail, or send more than there is room for. The rules are that only what keeps all rules is saved,
 that nothing else is blocked than what we don't want, that nobody is asked for the same bytes again, that no peer is
-asked twice, that a failed peer isn't the end while others are left, and that each lookup is counted under what became
-of it. As long as the hash is found again and somebody has the
-metadata, a good torrent is saved at last, also if a later version of the parser has to mend a mistake first.
+asked twice, that a failed peer isn't the end while others are left and there is time, that nobody is asked once it is
+too late, and that each lookup is counted under what became of it. As long as the hash is found again and somebody has
+the metadata, a good torrent is saved at last, also if a later version of the parser has to mend a mistake first.
 
 Each `bug_` model breaks one of them, among them one that refuses everything, one that overlooks a name that is one
-byte too short, one where one reason more blocks a hash, and one that makes one attempt too many.
+byte too short, one where one reason more blocks a hash, one that makes one attempt too many, and one that asks on when
+it is too late.
 
 The decision is in a crate of its own, `bitmagnet-metadata-rules`, and
 [proven](../../../../bitmagnet-proofs/README.md#which-metadata-is-saved) for all facts. So is the order in which the

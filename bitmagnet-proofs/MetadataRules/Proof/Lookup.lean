@@ -42,30 +42,36 @@ def overFor : Reason → Close
   | _ => .settled .rests
 
 /-- Asks as long as the code names a peer. `asked` are the places of those that have been asked, and a place without a
-peer is a panic. It has no bound of its own: that it ends is for the code to see to. -/
-def lookupFrom (peers : List Answer) (asked : List Nat) (next : lookup.Next) : Result (List Nat × Close) :=
+peer is a panic. The time is up after `inTime` peers. It has no bound of its own: that it ends is for the code to see
+to. -/
+def lookupFrom (peers : List Answer) (inTime : Nat) (asked : List Nat) (next : lookup.Next) :
+    Result (List Nat × Close) :=
   match next with
   | .Over reason => ok (asked, overFor reason)
   | .Block _ => ok (asked, .settled .blocked)
-  | .Ask turn => do
-    let place ← lookup.Asked.impl.peer turn
-    match peers[place.val]? with
-    | none => fail .panic
-    | some answer =>
-      let judged ← answer.judged
-      match judged with
-      | .Ok kept =>
-        let size ← Kept.impl.size kept
-        ok (asked ++ [place.val], .settled (.saved size.val))
-      | .Err reason =>
-        let next ← lookup.Asked.failed turn reason
-        lookupFrom peers (asked ++ [place.val]) next
+  | .Ask turn =>
+    if asked.length < inTime then do
+      let place ← lookup.Asked.impl.peer turn
+      match peers[place.val]? with
+      | none => fail .panic
+      | some answer =>
+        let judged ← answer.judged
+        match judged with
+        | .Ok kept =>
+          let size ← Kept.impl.size kept
+          ok (asked ++ [place.val], .settled (.saved size.val))
+        | .Err reason =>
+          let next ← lookup.Asked.failed turn reason
+          lookupFrom peers inTime (asked ++ [place.val]) next
+    else do
+      let reason ← lookup.Asked.too_late turn
+      ok (asked, overFor reason)
 partial_fixpoint
 
-/-- The lookup with these peers, whose number is `n`. -/
-def lookupOf (peers : List Answer) (n : Usize) : Result (List Nat × Close) := do
+/-- The lookup with these peers, whose number is `n`, if there is time for `inTime` of them. -/
+def lookupOf (peers : List Answer) (n : Usize) (inTime : Nat) : Result (List Nat × Close) := do
   let next ← lookup.begin n
-  lookupFrom peers [] next
+  lookupFrom peers inTime [] next
 
 def Answer.isTooMuch : Answer → Bool
   | .tooMuch => true
@@ -80,27 +86,32 @@ structure Before (peers : List Answer) (place : Nat) (lackedRoom : Bool) : Prop 
   without : ∀ a ∈ peers.take place, ¬ a.gift.HasTheHash
   room : lackedRoom = true ↔ .tooMuch ∈ peers.take place
 
+/-- What the code has to say if nobody had the metadata. -/
+def whyNot : Bool → Reason
+  | true => .NoRoom
+  | false => .Peer
+
+theorem without_eq (lackedRoom : Bool) : lookup.without_metadata lackedRoom = ok (whyNot lackedRoom) := by
+  cases lackedRoom <;> rfl
+
 theorem ask_eq (place n : Usize) (lackedRoom : Bool) : lookup.ask place n lackedRoom = ok (
-    if place.val < n.val then .Ask ⟨place, n, lackedRoom⟩
-    else match lackedRoom with
-      | true => .Over .NoRoom
-      | false => .Over .Peer) := by
+    if place.val < n.val then .Ask ⟨place, n, lackedRoom⟩ else .Over (whyNot lackedRoom)) := by
   unfold lookup.ask
   by_cases h : place.val < n.val
   · have : place < n := by scalar_tac
     simp [h, this]
   · have : ¬ place < n := by scalar_tac
-    cases lackedRoom <;> simp [h, this]
+    simp [h, this, without_eq]
 
 /-- After an answer without the hash, it is the turn of the next place. -/
 theorem failed_spec (turn : lookup.Asked) (h : turn.peer.val < turn.peers.val) (room : Bool) :
-    lookup.Asked.failed turn (match room with | true => .NoRoom | false => .Peer) ⦃ next =>
+    lookup.Asked.failed turn (whyNot room) ⦃ next =>
       ∃ place : Usize, place.val = turn.peer.val + 1 ∧
         lookup.ask place turn.peers (turn.lacked_room || room) = ok next ⦄ := by
   obtain ⟨peer, peers, lacked⟩ := turn
   simp only at h
   unfold lookup.Asked.failed
-  cases room <;> cases lacked <;> simp only [«then», bind_ok, Bool.false_eq_true, ite_true, ite_false] <;>
+  cases room <;> cases lacked <;> simp only [whyNot, «then», bind_ok, Bool.false_eq_true, ite_true, ite_false] <;>
     (apply spec_bind (Usize.add_spec (x := peer) (y := 1#usize) (by scalar_tac))
      intro place v
      rw [ask_eq, spec_ok]
@@ -138,41 +149,53 @@ theorem Before.next {peers : List Answer} {place : Nat} {room : Bool} (b : Befor
     · rwa [List.mem_singleton.1 h]
   · rw [t, Bool.or_eq_true, b.room, List.mem_append, List.mem_singleton, isTooMuch_iff]
 
-/-- From any peer on, if no one before it had the metadata. -/
-theorem lookupFrom_spec (peers : List Answer) (n : Usize) (hn : n.val = peers.length) (left : Nat) :
-    ∀ (place : Usize) (room : Bool), Before peers place.val room → left + place.val = peers.length →
-      (do let next ← lookup.ask place n room; lookupFrom peers (List.range place.val) next) ⦃ r =>
-        Looks (peers.map Answer.gift) r.1 r.2 ⦄ := by
+/-- All peers for which there was time have been asked, and no one had the metadata. -/
+theorem nobody_had_it {seen : List Answer} {place : Nat} {room : Bool} (b : Before seen place room)
+    (all : place = seen.length) : Looks (seen.map Answer.gift) (List.range place) (overFor (whyNot room)) := by
+  subst all
+  have none_ : ∀ g ∈ seen.map Answer.gift, ¬ g.HasTheHash := by
+    intro g hg
+    obtain ⟨a, ha, rfl⟩ := List.mem_map.1 hg
+    exact b.without a (by rwa [List.take_length])
+  have r := b.room
+  rw [List.take_length, ← too_much_mem] at r
+  cases room
+  · exact ⟨none_, by simpa using r, by rw [List.length_map]⟩
+  · exact ⟨none_, r.1 rfl, by rw [List.length_map]⟩
+
+/-- From any peer on, if no one before it had the metadata. The peers for which there is no time make no difference. -/
+theorem lookupFrom_spec (peers : List Answer) (n : Usize) (hn : n.val = peers.length) (inTime left : Nat) :
+    ∀ (place : Usize) (room : Bool), Before (peers.take inTime) place.val room →
+      left + place.val = (peers.take inTime).length →
+      (do let next ← lookup.ask place n room; lookupFrom peers inTime (List.range place.val) next) ⦃ r =>
+        Looks ((peers.take inTime).map Answer.gift) r.1 r.2 ⦄ := by
   induction left with
   | zero =>
     intro place room b e
-    have all : peers.take place.val = peers := List.take_of_length_le (by omega)
-    have none_ : ∀ g ∈ peers.map Answer.gift, ¬ g.HasTheHash := by
-      intro g hg
-      obtain ⟨a, ha, rfl⟩ := List.mem_map.1 hg
-      exact b.without a (by rwa [all])
-    have r := b.room
-    rw [all, ← too_much_mem] at r
-    have len : (peers.map Answer.gift).length = place.val := by simp; omega
-    rw [ask_eq, ite_eq_right (by omega), bind_ok]
-    cases room
-    · rw [lookupFrom]
-      exact (spec_ok _).2 ⟨none_, by simpa using r, by rw [len]⟩
-    · rw [lookupFrom]
-      exact (spec_ok _).2 ⟨none_, r.1 rfl, by rw [len]⟩
+    have all : place.val = (peers.take inTime).length := by omega
+    by_cases more : place.val < n.val
+    · -- There is another peer, and no time for it.
+      have late : ¬ (List.range place.val).length < inTime := by
+        rw [List.length_take] at all; rw [List.length_range]; omega
+      rw [ask_eq, ite_eq_left more, bind_ok, lookupFrom]
+      simp only [ite_eq_right late, lookup.Asked.too_late, without_eq, bind_ok, spec_ok]
+      exact nobody_had_it b all
+    · rw [ask_eq, ite_eq_right more, bind_ok, lookupFrom]
+      simp only [spec_ok]
+      exact nobody_had_it b all
   | succ left ih =>
     intro place room b e
-    have lt : place.val < peers.length := by omega
-    have at_ := List.getElem?_eq_getElem lt
+    have lt : place.val < inTime ∧ place.val < peers.length := by rw [List.length_take] at e; omega
+    have at_ := List.getElem?_eq_getElem lt.2
     generalize peers[place.val] = answer at at_
     rw [ask_eq, ite_eq_left (by omega), bind_ok, lookupFrom]
-    simp only [lookup.Asked.impl.peer, bind_ok, at_, ← List.range_succ]
+    simp only [List.length_range, lt.1, ite_true, lookup.Asked.impl.peer, bind_ok, at_, ← List.range_succ]
+    replace at_ : (peers.take inTime)[place.val]? = some answer := by rwa [List.getElem?_take_of_lt lt.1]
     -- Without the hash it goes on.
     have goes (without : ¬ answer.gift.HasTheHash) :
-        (do let next ← lookup.Asked.failed ⟨place, n, room⟩
-              (match answer.isTooMuch with | true => .NoRoom | false => .Peer)
-            lookupFrom peers (List.range (place.val + 1)) next) ⦃ r =>
-          Looks (peers.map Answer.gift) r.1 r.2 ⦄ := by
+        (do let next ← lookup.Asked.failed ⟨place, n, room⟩ (whyNot answer.isTooMuch)
+            lookupFrom peers inTime (List.range (place.val + 1)) next) ⦃ r =>
+          Looks ((peers.take inTime).map Answer.gift) r.1 r.2 ⦄ := by
       apply spec_bind (failed_spec ⟨place, n, room⟩ (by simp only; omega) answer.isTooMuch)
       rintro next ⟨place', v, eq⟩
       simp only at v eq
@@ -214,8 +237,8 @@ theorem lookupFrom_spec (peers : List Answer) (n : Usize) (hn : n.val = peers.le
           simp only [spec_ok]
           exact settles b at_ trivial ⟨h.1, h.2.1⟩
 
-theorem lookupOf_spec (peers : List Answer) (n : Usize) (hn : n.val = peers.length) :
-    lookupOf peers n ⦃ r => Looks (peers.map Answer.gift) r.1 r.2 ⦄ :=
-  lookupFrom_spec peers n hn peers.length 0#usize false ⟨by simp, by simp, by simp⟩ (by simp)
+theorem lookupOf_spec (peers : List Answer) (n : Usize) (hn : n.val = peers.length) (inTime : Nat) :
+    lookupOf peers n inTime ⦃ r => Looks ((peers.take inTime).map Answer.gift) r.1 r.2 ⦄ :=
+  lookupFrom_spec peers n hn inTime _ 0#usize false ⟨by simp, by simp, by simp⟩ rfl
 
 end bitmagnet_metadata_rules

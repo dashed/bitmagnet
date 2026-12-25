@@ -1,7 +1,7 @@
 //! Whom to ask for the metadata of a hash, and when to stop asking.
 //!
 //! The peers of a hash are asked one after another, in the order in which they are given and each of them once. That
-//! ends with the first one that settles what becomes of the hash, or when nobody is left.
+//! ends with the first one that settles what becomes of the hash, or when nobody is left, or when the time is up.
 //!
 //! ```
 //! use bitmagnet_metadata_rules::{begin, Next, Reason};
@@ -27,7 +27,7 @@ pub enum Next {
     Block(Reason),
 }
 
-/// The peer whose turn it is. It gives one answer: whoever says that it failed gives this away.
+/// The peer whose turn it is. It gives one answer: whoever says that it failed, or that it is too late, gives this away.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Asked {
     peer: usize,
@@ -48,10 +48,16 @@ const fn ask(peer: usize, peers: usize, lacked_room: bool) -> Next {
             peers,
             lacked_room,
         })
-    } else if lacked_room {
-        Next::Over(Reason::NoRoom)
     } else {
-        Next::Over(Reason::Peer)
+        Next::Over(without_metadata(lacked_room))
+    }
+}
+
+const fn without_metadata(lacked_room: bool) -> Reason {
+    if lacked_room {
+        Reason::NoRoom
+    } else {
+        Reason::Peer
     }
 }
 
@@ -74,6 +80,13 @@ impl Asked {
             Then::Block => Next::Block(reason),
         }
     }
+
+    /// The time for this hash is up, and neither this peer nor another one is asked. It is over, for the same reason
+    /// as if there were no other peer.
+    #[must_use]
+    pub const fn too_late(self) -> Reason {
+        without_metadata(self.lacked_room)
+    }
 }
 
 #[cfg(test)]
@@ -95,9 +108,17 @@ mod tests {
 
     /// Which peers are asked if they answer like this, and how it ends.
     fn asks(answers: &[Reason]) -> (Vec<usize>, Next) {
+        asks_until(answers.len(), answers)
+    }
+
+    /// The same if there is only time for this many.
+    fn asks_until(in_time: usize, answers: &[Reason]) -> (Vec<usize>, Next) {
         let mut asked = Vec::new();
         let mut next = begin(answers.len());
         while let Next::Ask(peer) = next {
+            if peer.peer() == in_time {
+                return (asked, Next::Over(peer.too_late()));
+            }
             assert!(asked.len() < answers.len(), "{asked:?} and still not over");
             asked.push(peer.peer());
             let answer = answers[peer.peer()];
@@ -140,6 +161,20 @@ mod tests {
         ] {
             let answers = [Reason::NoRoom, answer, Reason::Peer];
             assert_eq!(asks(&answers), (vec![0, 1], end));
+        }
+    }
+
+    #[test]
+    fn nobody_is_asked_once_it_is_too_late() {
+        for (answers, asked, end) in [
+            ([Reason::Peer; 3], vec![0], Reason::Peer),
+            ([Reason::NoRoom; 3], vec![0, 1], Reason::NoRoom),
+            // What the others would have sent makes no difference.
+            ([Reason::Peer, Reason::NoRoom, ODD], vec![0], Reason::Peer),
+            ([Reason::NoRoom; 3], vec![], Reason::Peer),
+        ] {
+            let end = Next::Over(end);
+            assert_eq!(asks_until(asked.len(), &answers), (asked, end));
         }
     }
 

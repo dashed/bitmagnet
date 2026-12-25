@@ -474,18 +474,24 @@ def lookup.Asked.Insts.CoreCmpEq.assert_fields_are_eq
   (self : lookup.Asked) : Result Unit := do
   ok ()
 
+/-- [bitmagnet_metadata_rules::lookup::without_metadata]:
+    Source: 'crates/bitmagnet-metadata-rules/src/lookup.rs', lines 56:0-62:1 -/
+def lookup.without_metadata (lacked_room : Bool) : Result Reason := do
+  if lacked_room
+  then ok Reason.NoRoom
+  else ok Reason.Peer
+
 /-- [bitmagnet_metadata_rules::lookup::ask]:
-    Source: 'crates/bitmagnet-metadata-rules/src/lookup.rs', lines 44:0-56:1 -/
+    Source: 'crates/bitmagnet-metadata-rules/src/lookup.rs', lines 44:0-54:1 -/
 def lookup.ask
   (peer : Std.Usize) (peers : Std.Usize) (lacked_room : Bool) :
   Result lookup.Next
   := do
   if peer < peers
   then ok (lookup.Next.Ask { peer, peers, lacked_room })
-  else
-    if lacked_room
-    then ok (lookup.Next.Over Reason.NoRoom)
-    else ok (lookup.Next.Over Reason.Peer)
+  else do
+    let r ← lookup.without_metadata lacked_room
+    ok (lookup.Next.Over r)
 
 /-- [bitmagnet_metadata_rules::lookup::begin]:
     Source: 'crates/bitmagnet-metadata-rules/src/lookup.rs', lines 40:0-42:1
@@ -494,13 +500,13 @@ def lookup.begin (peers : Std.Usize) : Result lookup.Next := do
   lookup.ask 0#usize peers false
 
 /-- [bitmagnet_metadata_rules::lookup::{bitmagnet_metadata_rules::lookup::Asked}::peer]:
-    Source: 'crates/bitmagnet-metadata-rules/src/lookup.rs', lines 61:4-63:5
+    Source: 'crates/bitmagnet-metadata-rules/src/lookup.rs', lines 67:4-69:5
     Visibility: public -/
 def lookup.Asked.impl.peer (self : lookup.Asked) : Result Std.Usize := do
   ok self.peer
 
 /-- [bitmagnet_metadata_rules::lookup::{bitmagnet_metadata_rules::lookup::Asked}::failed]:
-    Source: 'crates/bitmagnet-metadata-rules/src/lookup.rs', lines 67:4-76:5
+    Source: 'crates/bitmagnet-metadata-rules/src/lookup.rs', lines 73:4-82:5
     Visibility: public -/
 def lookup.Asked.failed
   (self : lookup.Asked) (reason : Reason) : Result lookup.Next := do
@@ -521,5 +527,11 @@ def lookup.Asked.failed
     lookup.ask i self.peers lacked_room
   | Then.Rest => ok (lookup.Next.Over reason)
   | Then.Block => ok (lookup.Next.Block reason)
+
+/-- [bitmagnet_metadata_rules::lookup::{bitmagnet_metadata_rules::lookup::Asked}::too_late]:
+    Source: 'crates/bitmagnet-metadata-rules/src/lookup.rs', lines 87:4-89:5
+    Visibility: public -/
+def lookup.Asked.too_late (self : lookup.Asked) : Result Reason := do
+  lookup.without_metadata self.lacked_room
 
 end bitmagnet_metadata_rules

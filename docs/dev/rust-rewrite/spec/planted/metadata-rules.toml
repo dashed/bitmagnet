@@ -287,22 +287,31 @@ caught_by = [
 name = "a lack of room is not said"
 file = "crates/bitmagnet-metadata-rules/src/lookup.rs"
 edits = [
-  { old = '''        Next::Over(Reason::NoRoom)
-''', new = '''        Next::Over(Reason::Peer)
+  { old = '''        Reason::NoRoom
+''', new = '''        Reason::Peer
 ''' },
 ]
 caught_by = [
-  { proof = "ask_eq", loses = ["every_lookup_goes_as_it_should", "without_metadata_all_have_been_asked"] },
+  { proof = "without_eq", loses = ["every_lookup_goes_as_it_should", "without_metadata_all_have_been_asked"] },
   { program = "crate", test = "lookup::tests::it_says_if_there_was_no_room_for_any_of_them", message = 'left: Over(Peer)' },
+]
+
+[[bugs]]
+name = "a lack of room is forgotten when it is too late"
+file = "crates/bitmagnet-metadata-rules/src/lookup.rs"
+edits = [
+  { old = 'without_metadata(self.lacked_room)', new = 'without_metadata(false)' },
+]
+caught_by = [
+  { proof = "lookupFrom_spec", loses = ["every_lookup_goes_as_it_should", "without_metadata_all_have_been_asked"] },
+  { program = "crate", test = "lookup::tests::nobody_is_asked_once_it_is_too_late", message = 'left: ([0, 1], Over(Peer))' },
 ]
 
 [[bugs]]
 name = "a hash is blocked because no peer has it"
 file = "crates/bitmagnet-metadata-rules/src/lookup.rs"
 edits = [
-  { old = '''        Next::Over(Reason::Peer)
-    }''', new = '''        Next::Block(Reason::Peer)
-    }''' },
+  { old = 'Next::Over(without_metadata(lacked_room))', new = 'Next::Block(without_metadata(lacked_room))' },
 ]
 caught_by = [
   { proof = "ask_eq", loses = ["every_lookup_goes_as_it_should", "a_lookup_blocks_only_for_the_metadata"] },
