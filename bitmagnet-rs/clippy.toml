@@ -1,0 +1,7 @@
+# `bitmagnet-campaign` runs the generated campaigns, so that a smaller case fails for the same reason
+# and labels come with the verdict. Most crates don't have Ephyra, hence `allow-invalid`.
+disallowed-methods = [
+  { path = "ephyra::check", reason = "use bitmagnet_campaign::run", allow-invalid = true },
+  { path = "ephyra::label", reason = "return bitmagnet_campaign::Seen", allow-invalid = true },
+  { path = "ephyra::classify", reason = "return bitmagnet_campaign::Seen", allow-invalid = true },
+]

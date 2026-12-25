@@ -33,6 +33,7 @@ tokio = { workspace = true }
 tracing.workspace = true
 
 [dev-dependencies]
+bitmagnet-campaign = { path = "../bitmagnet-campaign" }
 # The tests read what the crate writes, and bring it into the form of the goldens (a Rust port of
 # `internal/parity/torznab_xml.go`). The crate writes its XML by hand, byte for byte as Go does.
 quick-xml = "0.39"

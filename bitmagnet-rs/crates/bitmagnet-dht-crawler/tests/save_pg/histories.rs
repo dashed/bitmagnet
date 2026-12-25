@@ -14,12 +14,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use bitmagnet_campaign::{assert_seen, Refusal};
 use bitmagnet_dht_crawler::DhtPersistTorrentRequest;
 use bitmagnet_queue::{
     AdmittedConsumeOutcome, ConsumeOutcome, JobVerdict, ProcessTorrentAdmission, QueueStore,
 };
+use ephyra::gens;
 use ephyra::prelude::*;
-use ephyra::{gens, TestResult};
 
 use super::cases::PARTS;
 use super::commit_proxy::Fate;
@@ -202,7 +203,7 @@ impl Stage {
         crawler: &mut Crawler,
         save: &Save,
         seen: &Mutex<Seen>,
-    ) -> Result<Option<Answer>, String> {
+    ) -> Result<Option<Answer>, Refusal> {
         let database = &self.database;
         let mut batch = self.batch(&save.groups);
         if save.is_reversed {
@@ -231,7 +232,8 @@ impl Stage {
                 is_last |= !passes;
             } else {
                 if stop != Stop::Commits {
-                    return Err(format!("attempt {attempt} of {save:?} ends with {stop:?}"));
+                    let shown = format!("attempt {attempt} of {save:?} ends with {stop:?}");
+                    return Err(Refusal::new("a save does not get to its commit", shown));
                 }
                 tokio::time::sleep(Duration::from_millis(save.pause)).await;
                 let fate = match trouble {
@@ -251,7 +253,8 @@ impl Stage {
                     return if stop == Stop::Ended(Answer::Saved) {
                         Ok(Some(Answer::Saved))
                     } else {
-                        Err(format!("a commit of {save:?} ends with {stop:?}"))
+                        let shown = format!("a commit of {save:?} ends with {stop:?}");
+                        Err(Refusal::new("a commit ends otherwise", shown))
                     };
                 }
                 unheard = true;
@@ -262,9 +265,10 @@ impl Stage {
                 (true, true) => Stop::Ended(Answer::Unknown),
             };
             if stop != expected {
-                return Err(format!(
+                let shown = format!(
                     "attempt {attempt} of {save:?} ends with {stop:?} and not with {expected:?}"
-                ));
+                );
+                return Err(Refusal::new("an attempt ends otherwise", shown));
             }
             if let Stop::Ended(answer) = stop {
                 return Ok(Some(answer));
@@ -327,7 +331,7 @@ impl Stage {
         }
     }
 
-    async fn run(&self, history: &History) -> Result<Seen, String> {
+    async fn run(&self, history: &History) -> Result<Seen, Refusal> {
         self.database.empty().await;
         let (seen, read) = (Mutex::new(Seen::default()), Mutex::new(Read::new()));
         let is_over = AtomicBool::new(false);
@@ -361,26 +365,29 @@ impl Stage {
         Ok(seen)
     }
 
-    async fn check(&self, seen: &Seen, read: &Read) -> Result<(), String> {
+    async fn check(&self, seen: &Seen, read: &Read) -> Result<(), Refusal> {
         let torrents = self.database.reconnected().await.torrents().await;
         let saved: usize = seen.commits.len() * GROUP;
         if torrents.len() != saved {
-            return Err(format!(
-                "{} torrents are there, not {saved}",
-                torrents.len()
-            ));
+            let shown = format!("{} torrents are there, not {saved}", torrents.len());
+            return Err(Refusal::new("another number of torrents is there", shown));
         }
         for (group, commits) in &seen.commits {
             for hash in hashes(&self.torrents[*group]) {
-                let torrent = (torrents.get(&hash)).ok_or(format!("{hash} is not saved"))?;
+                let Some(torrent) = torrents.get(&hash) else {
+                    return Err(Refusal::new("a torrent is not saved", hash));
+                };
                 if torrent.version != *commits || torrent.parts != PARTS {
-                    return Err(format!("{commits} commits, and {hash} is {torrent:?}"));
+                    let shown = format!("{commits} commits, and {hash} is {torrent:?}");
+                    return Err(Refusal::new(
+                        "a torrent is not as its commits left it",
+                        shown,
+                    ));
                 }
                 let newest = read.get(&hash).copied().unwrap_or(0);
                 if newest != *commits {
-                    return Err(format!(
-                        "a job has read version {newest} of {hash}, which has {commits}"
-                    ));
+                    let shown = format!("version {newest} of {hash}, which has {commits}");
+                    return Err(Refusal::new("no job has read the last version", shown));
                 }
             }
         }
@@ -416,34 +423,21 @@ fn every_change_is_read_in_the_end() {
         .tests(histories)
         .timeout(Duration::from_secs(300))
         .no_regressions();
-    let report = check(
-        &config,
-        history.with_shrink(shrink),
-        |history: History| match runtime.block_on(stage.run(&history)) {
-            Ok(seen) => {
-                classify(seen.waited, "a crawler waits for the other");
-                for answer in seen.answers {
-                    classify(true, answer);
-                }
-                TestResult::Pass
-            }
-            Err(why) => TestResult::fail(why),
-        },
-    );
-    println!("{report}");
-    report.assert_passed();
-    for common in [
+    let report =
+        bitmagnet_campaign::run(&config, history.with_shrink(shrink), |history: History| {
+            let seen = runtime.block_on(stage.run(&history))?;
+            let mut labels = bitmagnet_campaign::Seen::from_iter(seen.answers);
+            labels.mark(seen.waited, "a crawler waits for the other");
+            Ok(labels)
+        });
+    let labels = [
         "a crawler waits for the other",
         "a batch is saved",
         "a batch is rejected",
         "an unknown outcome",
         "a crawler is killed",
-    ] {
-        assert!(
-            report.labels.contains_key(common),
-            "no history had {common}"
-        );
-    }
+    ];
+    assert_seen(&report, labels.map(|label| (label, 1)));
     let stage = Arc::into_inner(stage).expect("nothing uses it any more");
     runtime.block_on(stage.database.drop());
 }

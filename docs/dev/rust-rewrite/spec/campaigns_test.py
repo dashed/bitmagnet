@@ -67,6 +67,15 @@ TRACE = '{"outcome":{"kind":"matches"},"matched":6}'
 TRACE_BROKEN = '{"outcome":{"kind":"invariant","name":"State::no_torrent_lost","line":4},"matched":3}'
 TRACE_ALTERED = '{"outcome":{"kind":"diverges","line":6},"matched":5}'
 EPHYRA = '{"name":"worker_loop","status":"Passed","seed":20261223,"tests":60,"labels":{"a flush, and a stop":3,"a job settles":58,"the list is full":9},"failure":null}\n'
+
+
+def ephyra_failed(message):
+    """What `bitmagnet-campaign` writes: the reason, and below it the smallest case."""
+    failure = {"kind": "Error", "iteration": 7, "message": message}
+    return json.dumps({"name": "worker_loop", "status": "Failed", "seed": 20261223, "tests": 7,
+                       "labels": {"a job settles": 7}, "failure": failure}) + "\n"
+
+
 WORKER_PG = """
 running 2 tests
 test a_sole_worker_splits_a_job_the_loader_refuses_whole ... ok
@@ -216,13 +225,16 @@ CASES = [
     ("Ephyra got to something new", "ephyra", '"the list is full":9', '"the list is full":9,"a retry":1', 1,
      "WRONG END   generated worker_loop: the run has `reached a retry`, and its line has not"),
     ("a label does not fit into the list", "ephyra", '"the list is full":9', '"the list; is full":9', 2,
-     "NO VERDICT  generated worker_loop: error: the list can't have the labels ['the list; is full']"),
+     "NO VERDICT  generated worker_loop: error: the list can't have ['the list; is full'], of a run that passed 60 tests"),
     ("Ephyra ran out of time", "ephyra", '"status":"Passed","seed":20261223,"tests":60', '"status":"TimedOut","seed":20261223,"tests":53', 2,
      "NO VERDICT  generated worker_loop: error TimedOut after 53 tests"),
-    ("Ephyra found a failure", "ephyra", '"status":"Passed","seed":20261223,"tests":60', '"status":"Failed","failures":[{"signature":"it hangs",'
-     '"failure":{"iteration":7}}],"seed":20261223,"tests":60', 1,
+    ("Ephyra found a failure", "ephyra", EPHYRA, ephyra_failed("it hangs\n[3, 4]; # and so on"), 1,
      "WRONG END   generated worker_loop: `failed 7 tests, seed 20261223`, not `passed 60 tests, seed 20261223`; "
      "its line has `reached a flush, and a stop`, and the run has not; "),
+    ("Ephyra found a failure without a message", "ephyra", EPHYRA, ephyra_failed(None), 1,
+     "WRONG END   generated worker_loop: `failed 7 tests, seed 20261223`, not `passed 60 tests"),
+    ("Ephyra found a failure with an odd reason", "ephyra", EPHYRA, ephyra_failed("it; hangs\n"), 2,
+     "error: the list can't have ['it; hangs'], of a run that failed 7 tests"),
     ("Ephyra ran twice", "ephyra", EPHYRA, EPHYRA * 2, 2, "RAN TWICE   generated worker_loop"),
     ("Ephyra never ran", "ephyra", EPHYRA, None, 2, "DID NOT RUN generated worker_loop"),
     ("the filter matched nothing", "worker_pg", WORKER_PG, "running 0 tests\n", 2,

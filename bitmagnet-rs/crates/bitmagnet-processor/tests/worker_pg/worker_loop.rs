@@ -11,14 +11,14 @@
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::OnceLock;
 use std::time::Instant;
 
 use bitmagnet_blocking::BlockingError;
+use bitmagnet_campaign::everystate::Model;
+use bitmagnet_campaign::{assert_seen, Refusal, Seen as Labels};
 use bitmagnet_processor::{BlockingManager, BoxError, DeleteTarget, WorkerLiveness};
+use ephyra::gens;
 use ephyra::prelude::*;
-use ephyra::{gens, TestResult};
 use futures::future::BoxFuture;
 use serde_json::json;
 use tokio::sync::Notify;
@@ -603,15 +603,8 @@ fn spec_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../docs/dev/rust-rewrite/spec/worker_loop")
 }
 
-/// Whether the model allows the run, or why not and where the run was kept.
-fn conforms(schedule: &Schedule, run: &[Value]) -> Result<(), String> {
-    static RUNS: OnceLock<PathBuf> = OnceLock::new();
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let runs = RUNS.get_or_init(|| {
-        std::env::temp_dir().join(format!("bitmagnet-worker-loop-{}", std::process::id()))
-    });
-    let dir = runs.join(NEXT.fetch_add(1, Ordering::Relaxed).to_string());
-    std::fs::create_dir_all(&dir).expect("create the run's directory");
+/// Whether the model allows the run.
+fn conforms(schedule: &Schedule, run: &[Value]) -> Result<(), Refusal> {
     let numbers = |kind: fn(Job) -> bool| {
         let jobs = schedule.jobs.iter().enumerate();
         let of_kind: Vec<String> = jobs
@@ -632,37 +625,14 @@ fn conforms(schedule: &Schedule, run: &[Value]) -> Result<(), String> {
         numbers(|job| job == Job::Plain),
         schedule.max_excluded,
     );
-    let lines: String = run.iter().map(|line| format!("{line}\n")).collect();
-    std::fs::write(dir.join("run.cfg"), config).expect("write the run's constants");
-    std::fs::write(dir.join("run.jsonl"), lines).expect("write the run");
-    let binary = std::env::var_os("EVERYSTATE").unwrap_or_else(|| "everystate".into());
-    let output = Command::new(&binary)
-        .args(["conform", "-hidden", "5", "-config"])
-        .arg(dir.join("run.cfg"))
-        .arg("-trace")
-        .arg(dir.join("run.jsonl"))
-        .arg(spec_dir().join("WorkerLoopTrace.tla"))
-        .output()
-        .unwrap_or_else(|error| {
-            panic!("run {binary:?}: {error}. Install it with `npm install -g everystate@0.4.6`.")
-        });
-    match output.status.code() {
-        Some(0) => {
-            std::fs::remove_dir_all(&dir).expect("remove the run");
-            Ok(())
-        }
-        // Refused by the model, or a rule broken on the way.
-        Some(12 | 13 | 20) => Err(format!(
-            "{}\nthe run: {}",
-            String::from_utf8_lossy(&output.stdout),
-            dir.display()
-        )),
-        code => panic!(
-            "everystate gave no verdict ({code:?}): {}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        ),
-    }
+    let model = Model {
+        name: "worker-loop",
+        module: spec_dir().join("WorkerLoopTrace.tla"),
+        config,
+        files: Vec::new(),
+        hidden: 5,
+    };
+    model.allows(run)
 }
 
 fn run(schedule: &Schedule) -> Vec<Value> {
@@ -821,52 +791,73 @@ fn the_workers_loop_follows_its_model() {
         .seed(20_261_223)
         .tests(60)
         .timeout(Duration::from_secs(300))
-        // A refusal is one kind of failure, at whatever step: shrink through them.
-        .signature(|_| "refused by the model".to_owned())
         .no_regressions();
-    let report = check(
+    let report = bitmagnet_campaign::run(
         &config,
         schedule.with_shrink(shrink),
         |schedule: Schedule| {
             let run = run(&schedule);
-            let actions = actions(&run);
-            let refused = schedule.jobs.iter().filter(|job| **job == Job::Refused);
-            classify(refused.count() > schedule.max_excluded, "list overflows");
-            for (action, name) in [
-                ("SawBlockFail", "block fails"),
-                ("SawFlushFail", "timed flush fails"),
-                ("SawSettle", "a job settles"),
-            ] {
-                classify(actions.contains(&action), name);
-            }
-            classify(schedule.jobs.contains(&Job::Deletes), "a job only deletes");
-            classify(
-                in_order(&actions, "SawStop", "SawExit") && !schedule.grace,
-                "stopped without grace",
-            );
-            classify(
-                in_order(&actions, "SawFlushStart", "SawStop"),
-                "stop in a flush",
-            );
-            match conforms(&schedule, &run) {
-                Ok(()) => TestResult::Pass,
-                Err(why) => TestResult::fail(why),
-            }
+            conforms(&schedule, &run)?;
+            Ok(what_happened(&schedule, &run))
         },
     );
-    println!("{report}");
-    report.assert_passed();
-    for common in [
-        "list overflows",
-        "a job settles",
-        "a job only deletes",
-        "stopped without grace",
-    ] {
-        assert!(
-            report.labels.contains_key(common),
-            "no run covered: {common}"
-        );
+    let once = |label| (label, 1);
+    assert_seen(
+        &report,
+        [
+            CLAIMS_AGAIN,
+            "a job settles",
+            "a job that only deletes has deleted",
+            ABANDONS,
+        ]
+        .map(once),
+    );
+}
+
+const CLAIMS_AGAIN: &str = "a refused job is claimed again, as the list is full";
+const ABANDONS: &str = "a stop abandons a job";
+
+/// What the worker did in a run, which is two processes.
+fn what_happened(schedule: &Schedule, run: &[Value]) -> Labels {
+    let actions = actions(run);
+    let number_of = |line: &Value| line["params"][0].as_u64().expect("a job's number") as usize;
+    let mut seen = Labels::nothing();
+    for (number, job) in (1..).zip(&schedule.jobs) {
+        let claims = run
+            .iter()
+            .filter(|line| line["action"] == "SawClaim" && number_of(line) == number);
+        // Each process claims it once if it can keep it on its list.
+        seen.mark(*job == Job::Refused && claims.count() > 2, CLAIMS_AGAIN);
     }
+    for (action, name) in [
+        ("SawBlockFail", "block fails"),
+        ("SawFlushFail", "timed flush fails"),
+        ("SawSettle", "a job settles"),
+    ] {
+        seen.mark(actions.contains(&action), name);
+    }
+    let exits = run.iter().filter(|line| line["action"] == "SawExit");
+    let gone = exits.flat_map(|exit| exit["state"]["gone"].as_array().expect("jobs"));
+    let mut gone = gone.map(|job| schedule.jobs[job.as_u64().expect("a number") as usize - 1]);
+    seen.mark(
+        gone.any(|job| job == Job::Deletes),
+        "a job that only deletes has deleted",
+    );
+    let first = actions.iter().position(|action| *action == "SawExit");
+    let first = &actions[..first.expect("an exit")];
+    let count = |wanted: &[&str]| {
+        first
+            .iter()
+            .filter(|action| wanted.contains(action))
+            .count()
+    };
+    let ended = count(&["SawSettle", "SawFailure", "SawRefusal"]);
+    seen.mark(count(&["SawClaim"]) > ended, ABANDONS);
+    seen.mark(
+        in_order(&actions, "SawFlushStart", "SawStop"),
+        "stop in a flush",
+    );
+    seen
 }
 
 /// The check can say no: a run with one step missing, or one fact changed, is
@@ -916,7 +907,7 @@ fn an_altered_run_is_refused() {
         ("a settled job is still pending", unsettled, exit),
         ("the exit reports nothing to flush", silent_exit, exit),
     ] {
-        let why = conforms(&schedule, &run).expect_err(name);
+        let why = conforms(&schedule, &run).expect_err(name).to_string();
         let line = format!("line {} (observation", step + 1);
         assert!(why.contains(&line), "{name}: not at {line}: {why}");
     }

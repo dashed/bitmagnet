@@ -45,6 +45,7 @@ futures = "0.3"
 tokio-stream = { version = "0.1", features = ["net"] }
 
 [dev-dependencies]
+bitmagnet-campaign = { path = "../bitmagnet-campaign" }
 # tests/tokenizer_parity.rs parses the Go-generated ground-truth corpus
 # (tests/fixtures/tokenizer_fixtures.json) as a `serde_json::Value` to assert
 # byte-for-byte parity of the `TokenizeFlat` port.

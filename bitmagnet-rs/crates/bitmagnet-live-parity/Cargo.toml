@@ -21,6 +21,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+bitmagnet-campaign = { path = "../bitmagnet-campaign" }
 # tests/job_parity runs whole jobs: the real worker, over the scenario's TMDB.
 axum = "0.8"
 bitmagnet-blocking = { path = "../bitmagnet-blocking" }

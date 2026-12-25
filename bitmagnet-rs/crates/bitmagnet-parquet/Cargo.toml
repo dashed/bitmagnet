@@ -37,6 +37,7 @@ hex.workspace = true
 duckdb = { workspace = true, optional = true }
 
 [dev-dependencies]
+bitmagnet-campaign = { path = "../bitmagnet-campaign" }
 # tests/publish_pg and tests/publish_drive.rs run the program on a disk that loses what was not
 # synced.
 ephyra = "=0.0.1"

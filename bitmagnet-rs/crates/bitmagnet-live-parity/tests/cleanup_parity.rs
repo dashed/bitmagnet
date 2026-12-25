@@ -22,11 +22,11 @@ use std::ops::ControlFlow;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use bitmagnet_campaign::{assert_seen, run, Refusal, Seen};
 use bitmagnet_live_parity::oracle::GoProcess;
 use bitmagnet_queue::worker::{work, Pace, QueueWork, WorkerCounts};
 use bitmagnet_queue::{Claim, Cleanup, DequeuedJob, JobVerdict, PROCESS_TORRENT_BATCH};
 use ephyra::prelude::*;
-use ephyra::TestResult;
 use prometheus::Registry;
 use sqlx::postgres::types::PgInterval;
 use sqlx::postgres::PgPoolOptions;
@@ -460,8 +460,10 @@ fn has_to_say(gone: &[&Job]) -> (f64, Option<f64>) {
     (deleted, (!in_years).then(|| overdue.fold(0.0, f64::max)))
 }
 
-/// What is wrong with the sweeps of the two sides, or nothing.
-fn judge(sides: &Sides, jobs: &[Job]) -> String {
+const GO_IS_WRONG: &str = "Go leaves other jobs";
+
+/// What the worker did, if both sides left the jobs that have to be left.
+fn judge(sides: &Sides, jobs: &[Job]) -> Result<Seen, Refusal> {
     let expected = [
         without(jobs, |job| job.goes() && !job.locked),
         without(jobs, Job::goes),
@@ -473,12 +475,14 @@ fn judge(sides: &Sides, jobs: &[Job]) -> String {
         }
     });
     if go != expected {
-        wrong.push(format!("Go left {go:?}, not {expected:?}"));
+        let left = format!("{go:?}, not {expected:?}");
+        wrong.push(Refusal::new(GO_IS_WRONG, left));
     }
     let said = Mutex::new(Vec::new());
     let rust = sides.sweep_twice(jobs, &|| said.lock().unwrap().push(sides.rust_sweeps()));
     if rust != expected {
-        wrong.push(format!("Rust left {rust:?}, not {expected:?}"));
+        let left = format!("{rust:?}, not {expected:?}");
+        wrong.push(Refusal::new("Rust leaves other jobs", left));
     }
     for (said, locked) in said.into_inner().unwrap().iter().zip([false, true]) {
         let gone: Vec<&Job> = (jobs.iter())
@@ -488,62 +492,101 @@ fn judge(sides: &Sides, jobs: &[Job]) -> String {
         let is_oldest = |oldest: f64| (said.oldest_overdue - oldest).abs() <= oldest * 1e-9;
         let is_right = said.failures == 0.0 && said.deleted == deleted;
         if !is_right || !oldest.is_none_or(is_oldest) {
-            wrong.push(format!("Rust said {said:?}, not {deleted}, {oldest:?}"));
+            let said = format!("{said:?}, not {deleted}, {oldest:?}");
+            wrong.push(Refusal::new("Rust says something else of a sweep", said));
         }
     }
-    wrong.join("\n")
+    Refusal::of(wrong)?;
+    Ok(describe(jobs, &rust))
 }
 
-/// What the jobs of a run have to include often enough.
-fn describe(jobs: &[Job]) {
-    let any = |is: &dyn Fn(&Job) -> bool| jobs.iter().any(is);
-    let all: i32 = jobs.iter().filter(|j| j.goes()).map(|j| j.times).sum();
-    classify(any(&Job::goes), "a job goes");
-    classify(any(&|j| j.overdue() == Some(0)), "due right now");
-    classify(any(&|j| j.overdue() == Some(1)), "a microsecond overdue");
-    classify(any(&|j| j.overdue() == Some(-1)), "a microsecond early");
-    let is_undated = |j: &Job| j.ran_at.is_none();
-    classify(any(&|j| is_undated(j) && j.goes()), "undated, and goes");
-    let stays = |j: &Job| j.overdue().is_some_and(|overdue| overdue <= 0);
-    classify(any(&|j| is_undated(j) && stays(j)), "undated, and stays");
-    classify(
-        any(&|j| {
-            let waits = Job {
-                status: "processed",
-                ..j.clone()
-            };
-            matches!(j.status, "pending" | "retry") && waits.goes()
-        }),
-        "waits, as old as one that goes",
-    );
-    let is_finished = |j: &Job| matches!(j.status, "processed" | "failed");
-    let is_endless = |j: &Job| !matches!(j.finished_at(), Time::At(_));
-    classify(any(&|j| is_finished(j) && is_endless(j)), "no real time");
-    classify(any(&|j| j.goes() && j.locked), "goes only once it is free");
-    classify(any(&|j| j.goes() && j.kept.months > 0), "kept for months");
-    classify(
-        any(&|j| is_finished(j) && j.kept.months > 3_000_000),
-        "kept for longer than time",
-    );
-    classify(all == 1_000, "exactly a batch");
-    classify(all > 1_000, "more than a batch");
+/// What the worker did with the jobs, by what each of its two sweeps left of them.
+fn describe(jobs: &[Job], [first, second]: &[Left; 2]) -> Seen {
+    let are = |left: &Left, wanted: fn(&Job) -> i64, is: &dyn Fn(&Job) -> bool| {
+        let left = |number| left.get(&number).copied().unwrap_or_default();
+        (0..)
+            .zip(jobs)
+            .any(|(number, job)| is(job) && left(number) == wanted(job))
+    };
+    let all = |job: &Job| i64::from(job.times);
+    let goes = |is: &dyn Fn(&Job) -> bool| are(second, |_| 0, is);
+    let stays = |is: &dyn Fn(&Job) -> bool| are(second, all, is);
+
+    let undated = |job: &Job| job.ran_at.is_none();
+    let finished = |job: &Job| matches!(job.status, "processed" | "failed");
+    let endless = |job: &Job| !matches!(job.finished_at(), Time::At(_));
+    let as_old_as_one_that_goes = |job: &Job| {
+        let finished = Job {
+            status: "processed",
+            ..job.clone()
+        };
+        matches!(job.status, "pending" | "retry") && finished.goes()
+    };
+    let mut seen = Seen::nothing();
+    for (happened, what) in [
+        (goes(&|_| true), "a job goes"),
+        (
+            stays(&|job| job.overdue() == Some(0)),
+            "due right now, and stays",
+        ),
+        (
+            goes(&|job| job.overdue() == Some(1)),
+            "a microsecond overdue, and goes",
+        ),
+        (
+            stays(&|job| job.overdue() == Some(-1)),
+            "a microsecond early, and stays",
+        ),
+        (goes(&undated), "undated, and goes"),
+        (
+            stays(&|job| undated(job) && finished(job) && !endless(job)),
+            "undated, and stays",
+        ),
+        (
+            stays(&as_old_as_one_that_goes),
+            "waits, and stays, as old as one that goes",
+        ),
+        (
+            stays(&|job| finished(job) && endless(job)),
+            "no real time, and stays",
+        ),
+        (
+            goes(&|job| job.kept.months > 0),
+            "kept for months, and goes",
+        ),
+        (
+            stays(&|job| finished(job) && job.kept.months > 3_000_000),
+            "kept for longer than time, and stays",
+        ),
+    ] {
+        seen.mark(happened, what);
+    }
+    let locked = (0..).zip(jobs).any(|(number, job)| {
+        job.locked && first.contains_key(&number) && !second.contains_key(&number)
+    });
+    seen.mark(locked, "goes only once it is free");
+    let left = |left: &Left| left.values().sum::<i64>();
+    let deleted = jobs.iter().map(all).sum::<i64>() - left(first);
+    seen.mark(deleted == 1_000, "deletes exactly a batch");
+    seen.mark(deleted > 1_000, "deletes more than a batch");
+    seen
 }
 
 /// Each with the share of runs in 1,000 that must have it.
 const REACHED: &[(&str, u64)] = &[
     ("a job goes", 100),
-    ("due right now", 50),
-    ("a microsecond overdue", 50),
-    ("a microsecond early", 50),
+    ("due right now, and stays", 50),
+    ("a microsecond overdue, and goes", 50),
+    ("a microsecond early, and stays", 50),
     ("undated, and goes", 50),
     ("undated, and stays", 50),
-    ("waits, as old as one that goes", 50),
-    ("no real time", 50),
+    ("waits, and stays, as old as one that goes", 50),
+    ("no real time, and stays", 50),
     ("goes only once it is free", 50),
-    ("kept for months", 50),
-    ("kept for longer than time", 50),
-    ("exactly a batch", 1),
-    ("more than a batch", 10),
+    ("kept for months, and goes", 50),
+    ("kept for longer than time, and stays", 50),
+    ("deletes exactly a batch", 1),
+    ("deletes more than a batch", 10),
 ];
 
 #[test]
@@ -555,21 +598,13 @@ fn go_and_the_worker_delete_the_same_jobs() {
         .seed(20_261_224)
         .tests(600)
         .no_regressions();
-    let report = check(
-        &config,
-        jobs.with_shrink(|jobs: &Vec<Job>, visit| shrink_jobs(jobs, visit)),
-        |jobs: Vec<Job>| {
-            describe(&jobs);
-            let wrong = judge(&sides, &jobs);
-            TestResult::check(wrong.is_empty(), wrong)
-        },
-    );
-    println!("{report}");
-    report.assert_passed();
-    for (label, share) in REACHED {
-        let seen = report.labels.get(*label).copied().unwrap_or_default();
-        assert!(seen * 1_000 >= report.tests * share, "{label}: {seen} runs");
-    }
+    let jobs = jobs.with_shrink(|jobs: &Vec<Job>, visit| shrink_jobs(jobs, visit));
+    let report = run(&config, jobs, |jobs: Vec<Job>| judge(&sides, &jobs));
+    let share = |(label, share): &(&'static str, u64)| {
+        let runs = (report.tests * share).div_ceil(1_000);
+        (*label, runs)
+    };
+    assert_seen(&report, REACHED.iter().map(share));
 }
 
 /// What was true when a sweep began does not count, but what is true when it
@@ -693,9 +728,11 @@ fn a_wrong_cleanup_is_noticed() {
     ] {
         sides.define(&changed(&sides.sweep, from, to));
         let noticed = (0..600).find(|seed| {
-            let wrong = judge(&sides, &jobs(&mut Source::new(*seed, 100)));
-            assert!(!wrong.contains("Go left"), "{wrong}");
-            !wrong.is_empty()
+            let judged = judge(&sides, &jobs(&mut Source::new(*seed, 100)));
+            judged.is_err_and(|refusal| {
+                assert_ne!(refusal.reason(), GO_IS_WRONG, "{refusal}");
+                true
+            })
         });
         let run = noticed.unwrap_or_else(|| panic!("nothing shows that Rust {mistake}"));
         println!("Rust {mistake}: seen in run {run}");

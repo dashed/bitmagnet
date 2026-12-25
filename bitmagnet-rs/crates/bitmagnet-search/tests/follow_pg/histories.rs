@@ -10,11 +10,13 @@ use std::ops::ControlFlow;
 use std::process::Command;
 use std::time::Duration;
 
+use bitmagnet_campaign::{assert_seen, Refusal, Seen};
+use bitmagnet_model::InfoHash;
 use bitmagnet_search::follow::FollowConfig;
 use bitmagnet_search::pathsearch::PathSearchServer;
 use bitmagnet_search::SearchServer;
+use ephyra::gens;
 use ephyra::prelude::*;
-use ephyra::{gens, TestResult};
 use sqlx::PgPool;
 
 use super::disk::Disk;
@@ -122,21 +124,22 @@ async fn check_promise<I: Subject>(
     lane: &Lane<I>,
     changed: &BTreeMap<u32, i64>,
     torrents: &Truth,
-) -> Result<(), String> {
+) -> Result<(), Refusal> {
     let saved = lane.watermark();
     let (finds, wants) = (lane.index().finds(torrents).await, I::wants(torrents));
     for (number, at) in changed {
         let hash = hash(*number);
         if *at <= saved && finds.get(&hash) != wants.get(&hash) {
-            return Err(format!(
-                "{}: torrent {number} changed at {}, the watermark is {}, a search finds {:?}, \
+            let shown = format!(
+                "torrent {number} changed at {}, the watermark is {}, a search finds {:?}, \
                  and PostgreSQL has {:?}",
-                I::NAME,
                 at - BEGIN,
                 saved - BEGIN,
                 finds.get(&hash),
                 wants.get(&hash)
-            ));
+            );
+            let reason = format!("{}: a change before the watermark is missing", I::NAME);
+            return Err(Refusal::new(reason, shown));
         }
     }
     Ok(())
@@ -147,18 +150,23 @@ async fn check_end<I: Subject>(
     lane: &mut Lane<I>,
     now: i64,
     torrents: &Truth,
-) -> Result<(), String> {
+) -> Result<(), Refusal> {
+    let wrong = |what: &str, shown: String| {
+        let reason = format!("{}: {what}", I::NAME);
+        Err(Refusal::new(reason, shown))
+    };
     let mut ticks = 0;
     while lane.watermark() != now - LAG {
         ticks += 1;
         if ticks > 200 {
-            return Err(format!("{}: the backlog does not end", I::NAME));
+            return wrong("the backlog does not end", format!("{ticks} ticks"));
         }
         lane.tick(now, Trouble::None).await;
     }
     let (finds, wants) = (lane.index().finds(torrents).await, I::wants(torrents));
     if finds != wants {
-        return Err(format!("{}: finds {finds:?}, wants {wants:?}", I::NAME));
+        let shown = format!("finds {finds:?}, wants {wants:?}");
+        return wrong("the index is not as PostgreSQL in the end", shown);
     }
 
     let clean = lane.dir.path().join("clean");
@@ -171,15 +179,13 @@ async fn check_end<I: Subject>(
         .output()
         .expect("run the backfill");
     if !output.status.success() {
-        return Err(format!("{}: the backfill failed: {output:?}", I::NAME));
+        return wrong("the backfill fails", format!("{output:?}"));
     }
     let clean = Disk::open(&clean).expect("the clean index");
     let rebuilt = I::open(clean).finds(torrents).await;
     if finds != rebuilt {
-        return Err(format!(
-            "{}: finds {finds:?}, a clean one {rebuilt:?}",
-            I::NAME
-        ));
+        let shown = format!("finds {finds:?}, a clean one {rebuilt:?}");
+        return wrong("the index is not a clean one in the end", shown);
     }
     Ok(())
 }
@@ -191,15 +197,15 @@ struct Lanes {
 }
 
 impl Lanes {
-    async fn check(&self, pool: &PgPool, changed: &BTreeMap<u32, i64>) -> Result<(), String> {
+    async fn check(&self, pool: &PgPool, changed: &BTreeMap<u32, i64>) -> Result<(), Refusal> {
         let torrents = truth(pool).await;
         check_promise(&self.main, changed, &torrents).await?;
         check_promise(&self.path, changed, &torrents).await
     }
 }
 
-/// Run a history, and return what the indexes saw of its ticks.
-async fn run(history: &History) -> Result<Vec<Event>, String> {
+/// Runs a history, and returns what the followers did.
+async fn run(history: &History) -> Result<Seen, Refusal> {
     let pool = empty_database().await;
     let config = FollowConfig {
         max_window_secs: history.max_window_secs,
@@ -212,6 +218,8 @@ async fn run(history: &History) -> Result<Vec<Event>, String> {
         path: Lane::new(&pool, BEGIN, config),
     };
     let mut events = Vec::new();
+    let mut deletions: Vec<Vec<InfoHash>> = Vec::new();
+    let mut seen = Seen::nothing();
     let mut now = BEGIN + 1;
     let mut version = 0;
     // When each torrent last changed, and which exist.
@@ -235,6 +243,10 @@ async fn run(history: &History) -> Result<Vec<Event>, String> {
             Op::Delete(numbers) => {
                 let gone: Vec<u32> = numbers.intersection(&live).copied().collect();
                 delete(&pool, &gone, now).await;
+                let hashes = gone
+                    .iter()
+                    .map(|number| InfoHash::from_slice(&hash(*number)));
+                deletions.push(hashes.collect::<Result<Vec<_>, _>>().expect("20 bytes"));
                 for number in gone {
                     live.remove(&number);
                     changed.insert(number, now);
@@ -243,11 +255,11 @@ async fn run(history: &History) -> Result<Vec<Event>, String> {
             Op::PassTime(seconds) => now += seconds,
             Op::Tick(later, trouble) => {
                 now += later;
-                for mut seen in [
+                for mut events_of_tick in [
                     lanes.main.tick(now, *trouble).await,
                     lanes.path.tick(now, *trouble).await,
                 ] {
-                    events.append(&mut seen);
+                    events.append(&mut events_of_tick);
                 }
                 lanes.main.start_if_down();
                 lanes.path.start_if_down();
@@ -259,9 +271,13 @@ async fn run(history: &History) -> Result<Vec<Event>, String> {
                 lanes.check(&pool, &changed).await?;
             }
             Op::CutPower(forgets) => {
+                let torrents = truth(&pool).await;
+                let before = lanes.main.index().finds(&torrents).await;
                 lanes.main.cut_power(*forgets);
                 lanes.path.cut_power(*forgets);
                 lanes.check(&pool, &changed).await?;
+                let after = lanes.main.index().finds(&torrents).await;
+                seen.mark(before != after, "a power cut takes back a change");
             }
         }
     }
@@ -270,24 +286,29 @@ async fn run(history: &History) -> Result<Vec<Event>, String> {
     let torrents = truth(&pool).await;
     check_end(&mut lanes.main, now, &torrents).await?;
     check_end(&mut lanes.path, now, &torrents).await?;
-    Ok(events)
-}
 
-/// Whether one deletion names more torrents than fit in a page.
-fn has_a_large_deletion(history: &History) -> bool {
-    let mut live = BTreeSet::new();
-    history.ops.iter().any(|op| match op {
-        Op::Put(number) => {
-            live.insert(*number);
-            false
-        }
-        Op::Delete(numbers) => {
-            let gone: Vec<u32> = numbers.intersection(&live).copied().collect();
-            live.retain(|number| !gone.contains(number));
-            gone.len() as i64 > history.batch_size as i64
-        }
-        _ => false,
-    })
+    // Memory is bounded by a page, whatever the window holds.
+    let pages = events.iter().filter_map(|event| match event {
+        Event::Page(page) | Event::PageUnanswered(page) => Some(page),
+        _ => None,
+    });
+    let pages: Vec<&Vec<InfoHash>> = pages.collect();
+    assert!(pages.iter().all(|page| page.len() <= history.batch_size));
+    let has_some = |page: &[InfoHash], of: &[InfoHash]| of.iter().any(|hash| page.contains(hash));
+    let takes_pages =
+        |gone: &Vec<InfoHash>| pages.iter().filter(|page| has_some(page, gone)).count() > 1;
+    seen.mark(
+        deletions.iter().any(takes_pages),
+        "a deletion takes several pages",
+    );
+    let saw = |wanted: fn(&Event) -> bool| events.iter().any(wanted);
+    seen.mark(saw(|event| *event == Event::Killed), "killed in a tick");
+    seen.mark(saw(|event| *event == Event::PageFailed), "a failed page");
+    seen.mark(
+        saw(|event| matches!(event, Event::PageUnanswered(_))),
+        "a lost answer",
+    );
+    Ok(seen)
 }
 
 #[test]
@@ -301,42 +322,16 @@ fn every_history_ends_in_a_clean_rebuild() {
         .tests(histories)
         .timeout(Duration::from_secs(300))
         .no_regressions();
-    let report = check(&config, history.with_shrink(shrink), |history: History| {
-        classify(has_a_large_deletion(&history), "a deletion of many batches");
-        let has = |wanted: fn(&Op) -> bool| history.ops.iter().any(wanted);
-        classify(has(|op| matches!(op, Op::CutPower(_))), "a power cut");
-        match block_on(run(&history)) {
-            Ok(events) => {
-                // Memory is bounded by a page, whatever the window holds.
-                let largest = events.iter().map(|event| match event {
-                    Event::Page(page) | Event::PageUnanswered(page) => page.len(),
-                    _ => 0,
-                });
-                assert!(largest.max().unwrap_or(0) <= history.batch_size);
-                let saw = |wanted: fn(&Event) -> bool| events.iter().any(wanted);
-                classify(saw(|event| *event == Event::Killed), "killed in a tick");
-                classify(saw(|event| *event == Event::PageFailed), "a failed page");
-                classify(
-                    saw(|event| matches!(event, Event::PageUnanswered(_))),
-                    "a lost answer",
-                );
-                TestResult::Pass
-            }
-            Err(why) => TestResult::fail(why),
-        }
-    });
-    println!("{report}");
-    report.assert_passed();
-    for common in [
-        "a deletion of many batches",
-        "a power cut",
+    let report =
+        bitmagnet_campaign::run(&config, history.with_shrink(shrink), |history: History| {
+            block_on(run(&history))
+        });
+    let labels = [
+        "a deletion takes several pages",
+        "a power cut takes back a change",
         "killed in a tick",
         "a failed page",
         "a lost answer",
-    ] {
-        assert!(
-            report.labels.contains_key(common),
-            "no history had {common}"
-        );
-    }
+    ];
+    assert_seen(&report, labels.map(|label| (label, 1)));
 }

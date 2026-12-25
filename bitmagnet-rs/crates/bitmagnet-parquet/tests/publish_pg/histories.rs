@@ -11,13 +11,13 @@ use std::ops::ControlFlow;
 use std::time::Duration;
 
 use anyhow::{bail, ensure, Context as _, Result};
+use bitmagnet_campaign::{assert_seen, Refusal, Seen};
+use ephyra::gens;
 use ephyra::prelude::*;
-use ephyra::{gens, TestResult};
 use sqlx::postgres::PgConnectOptions;
 
 use super::cases::{COMPACT, DELTA, FOLD, MERGE_BASE, PRUNE, SEAL};
 use super::disk::Contents;
-use super::seen::Seen;
 use super::traced::{Stop, Traced};
 use super::tree::{self, Segment};
 use super::world::{time_of, World};
@@ -231,11 +231,11 @@ impl Run<'_> {
                     matches!(stop, Stop::Ended(status) if !status.success()),
                     "{job:?} went on after an error"
                 );
-                self.seen.count(FAILED, true);
+                self.seen.mark(true, FAILED);
             }
             Trouble::Killed => {
                 program.kill()?;
-                self.seen.count(KILLED, true);
+                self.seen.mark(true, KILLED);
             }
             Trouble::PowerCut(kept, contents) | Trouble::PowerCutAfterARename(kept, contents) => {
                 if matches!(trouble, Trouble::PowerCutAfterARename(..)) {
@@ -255,8 +255,8 @@ impl Run<'_> {
                     .filter(|(at, _)| kept & 1 << at != 0)
                     .map(|(_, name)| *name)
                     .collect();
-                self.seen.count(POWER_CUT, true);
-                self.seen.count(LOST_A_RENAME, kept.len() < pending.len());
+                self.seen.mark(true, POWER_CUT);
+                self.seen.mark(kept.len() < pending.len(), LOST_A_RENAME);
                 self.world.cut_power(&kept, contents)?;
             }
         }
@@ -280,8 +280,8 @@ impl Run<'_> {
         );
         for segment in after.iter().filter(|segment| !before.contains(segment)) {
             let is_raised = before.iter().any(|old| old.version == segment.version);
-            self.seen.count(RAISED, is_raised);
-            self.seen.count(FOLDED, !is_raised);
+            self.seen.mark(is_raised, RAISED);
+            self.seen.mark(!is_raised, FOLDED);
         }
         Ok(())
     }
@@ -303,7 +303,7 @@ impl Run<'_> {
             if !matches!(stop, Stop::Ended(_)) {
                 *stop = program.run()?;
             }
-            self.seen.count(WAITED, matches!(stop, Stop::Locked));
+            self.seen.mark(matches!(stop, Stop::Locked), WAITED);
             let is_stuck = |(_, stop): &(Traced, Stop)| matches!(stop, Stop::Locked);
             ensure!(!programs.iter().all(is_stuck), "both wait for a lock");
         }
@@ -348,6 +348,12 @@ async fn run(database: &PgConnectOptions, ops: &[Op], seen: &mut Seen) -> Result
     run.end().await.context("at the end")
 }
 
+/// The cause is the reason. Where in the history it was is not.
+pub(super) fn refusal(error: anyhow::Error) -> Refusal {
+    let reason = Refusal::from_message(error.root_cause());
+    Refusal::new(reason.reason(), format!("{error:#}"))
+}
+
 #[test]
 #[ignore = "requires BITMAGNET_PARQUET_TEST_DATABASE_URL, a migrated database"]
 fn every_history_ends_with_what_postgresql_has() {
@@ -371,25 +377,17 @@ fn every_history_ends_with_what_postgresql_has() {
                 .enable_all()
                 .build()
                 .expect("a runtime");
-            let mut all = Seen::default();
-            let report = check(&config, history.with_shrink(shrink), |ops: Vec<Op>| {
-                let mut seen = Seen::default();
+            let history = history.with_shrink(shrink);
+            bitmagnet_campaign::run(&config, history, |ops: Vec<Op>| {
+                let mut seen = Seen::nothing();
                 let ran = runtime.block_on(run(&database, &ops, &mut seen));
-                all.add(&seen);
-                match ran {
-                    Ok(()) => TestResult::Pass,
-                    Err(error) => TestResult::fail(format!("{error:#}")),
-                }
-            });
-            (report, all)
+                ran.map(|()| seen).map_err(refusal)
+            })
         })
         .await
         .context("the histories")
     }));
-    let (report, seen) = checked.expect("a database");
-    println!("{report}");
-    report.assert_passed();
-    seen.assert_all(&[
+    let labels = [
         FOLDED,
         RAISED,
         FAILED,
@@ -397,5 +395,7 @@ fn every_history_ends_with_what_postgresql_has() {
         POWER_CUT,
         LOST_A_RENAME,
         WAITED,
-    ]);
+    ];
+    let report = checked.expect("a database");
+    assert_seen(&report, labels.map(|label| (label, 1)));
 }

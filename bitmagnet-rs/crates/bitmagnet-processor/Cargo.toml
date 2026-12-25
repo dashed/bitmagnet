@@ -47,6 +47,7 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+bitmagnet-campaign = { path = "../bitmagnet-campaign" }
 fastrand.workspace = true
 # Reads the persisted filter of blocked torrents without the manager under test.
 bitmagnet-bloom = { path = "../bitmagnet-bloom" }

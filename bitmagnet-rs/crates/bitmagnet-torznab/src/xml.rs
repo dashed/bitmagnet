@@ -223,9 +223,10 @@ fn render_error(error: &TorznabError) -> Result<Vec<u8>, XmlError> {
 
 #[cfg(test)]
 mod tests {
+    use bitmagnet_campaign::{assert_seen, run, Refusal, Seen};
     use chrono::DateTime;
+    use ephyra::gens;
     use ephyra::prelude::*;
-    use ephyra::{gens, TestResult};
 
     use super::writer::tests::held;
     use crate::response::{
@@ -461,14 +462,9 @@ mod tests {
             .seed(20_261_224)
             .tests(5_000)
             .no_regressions();
-        let report = check(&config, texts(), |texts| {
+        let report = run(&config, texts(), |texts| {
             let feed = feed_with(&texts).to_xml().expect("search XML renders");
             let feed = String::from_utf8(feed).expect("rendered XML is UTF-8");
-            classify(
-                texts.concat().chars().any(|character| character < '\t'),
-                "a control character",
-            );
-            classify(texts.concat().contains('<'), "markup");
             // A feed leaves an empty text out, or has it empty. A client can't tell them apart.
             let mut expected: Vec<String> = texts.iter().map(|text| held(text)).collect();
             expected.retain(|text| !text.is_empty());
@@ -476,17 +472,27 @@ mod tests {
                 found.retain(|text| !text.is_empty());
                 found
             });
-            TestResult::check(
-                found.as_ref() == Ok(&expected),
-                format!("{found:?}\nand not\n{expected:?}\nin {feed}"),
-            )
+            let reason = match &found {
+                Err(_) => "no strict parser reads the feed",
+                Ok(found) if *found != expected => "a text reads as another one",
+                Ok(_) => {
+                    let has = |wanted: char| texts.iter().any(|text| text.contains(wanted));
+                    let mut seen = Seen::nothing();
+                    let replaced = feed.contains('\u{fffd}') && !has('\u{fffd}');
+                    seen.mark(replaced, "a character that XML can't hold is replaced");
+                    seen.mark(has('<') && feed.contains("&lt;"), "markup is escaped");
+                    return Ok(seen);
+                }
+            };
+            let shown = format!("{found:?}\nand not\n{expected:?}\nin {feed}");
+            Err(Refusal::new(reason, shown))
         });
-        println!("{report}");
-        report.assert_passed();
-        for label in ["a control character", "markup"] {
-            let seen = report.labels.get(label).copied().unwrap_or_default();
-            assert!(seen * 10 >= report.tests, "{label}: {seen} feeds");
-        }
+        let ten_percent = report.tests.div_ceil(10);
+        let labels = [
+            "a character that XML can't hold is replaced",
+            "markup is escaped",
+        ];
+        assert_seen(&report, labels.map(|label| (label, ten_percent)));
     }
 
     #[test]

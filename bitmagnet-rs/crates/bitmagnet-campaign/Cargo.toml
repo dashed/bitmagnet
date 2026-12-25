@@ -1,0 +1,17 @@
+[package]
+name = "bitmagnet-campaign"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+description = "Test support: runs a generated campaign so that its end is evidence."
+
+# Only tests may depend on this crate, as a dev-dependency.
+[dependencies]
+ephyra = "=0.0.1"
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

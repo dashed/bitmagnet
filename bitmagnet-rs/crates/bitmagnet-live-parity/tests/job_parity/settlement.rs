@@ -8,7 +8,6 @@
 //! Nothing here is taken from the worker's receipts.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
 use std::sync::Mutex;
 
 use bitmagnet_commit_trace::process_torrent::{
@@ -130,7 +129,7 @@ fn part(row: &Value, column: &str) -> String {
 }
 
 /// What the job that has just run filed the torrent under.
-fn filed(committed: &Committed, hash: &str) -> Option<String> {
+pub(crate) fn filed(committed: &Committed, hash: &str) -> Option<String> {
     let rows = committed["torrent_contents"].iter().map(|row| parsed(row));
     let mut new = rows
         .filter(|row| row["info_hash"] == format!("\\x{hash}") && row["updated_at"] == "now")
@@ -344,7 +343,7 @@ pub(crate) enum Objection {
     /// Tables that a job with this end leaves alone.
     Wrote(BTreeSet<String>),
     /// After the queued jobs ran too, the rows are not Go's.
-    After(String),
+    After { reason: String, shown: String },
     /// The model does not allow what was committed.
     Model {
         refusal: Refusal,
@@ -352,20 +351,39 @@ pub(crate) enum Objection {
     },
 }
 
-impl fmt::Display for Objection {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Model { refusal, lines } => {
-                writeln!(
-                    f,
-                    "the model refuses line {}: {:?}",
-                    refusal.line, refusal.reason
-                )?;
-                write!(f, "{}\nthe run:\n{}", refusal.report, lines.join("\n"))
+impl Objection {
+    /// The same for a generated campaign.
+    pub(crate) fn refusal(&self) -> bitmagnet_campaign::Refusal {
+        let reason = match self {
+            Self::Reply {
+                expected, found, ..
+            } => {
+                format!("the job is {}, not {}", found.label(), expected.label())
             }
-            Self::After(differences) => write!(f, "after the queued jobs:\n{differences}"),
-            other => write!(f, "{other:#?}"),
-        }
+            Self::Contradicted(_) => {
+                "the worker says one thing, and the database shows another".into()
+            }
+            Self::NoWords(_) => "a commit that no job leads to".into(),
+            Self::Job(_) => "the row of the job is wrong".into(),
+            Self::Queue { .. } => "other jobs are queued".into(),
+            Self::Wrote(tables) => {
+                let tables: Vec<&str> = tables.iter().map(String::as_str).collect();
+                format!("it wrote to {}", tables.join(", "))
+            }
+            Self::After { reason, .. } => format!("after the queued jobs: {reason}"),
+            Self::Model { refusal, .. } => format!("the model refuses it: {:?}", refusal.reason),
+        };
+        let shown = match self {
+            Self::After { shown, .. } => shown.clone(),
+            Self::Model { refusal, lines } => format!(
+                "line {}: {}\nthe run:\n{}",
+                refusal.line,
+                refusal.report,
+                lines.join("\n")
+            ),
+            other => format!("{other:#?}"),
+        };
+        bitmagnet_campaign::Refusal::new(reason, shown)
     }
 }
 
@@ -628,8 +646,11 @@ impl Sides {
             ..go.clone()
         };
         let differences = differences(&without_jobs(go), &without_jobs(&rust));
-        if !differences.is_empty() {
-            objections.push(Objection::After(differences));
+        if let Err(refusal) = bitmagnet_campaign::Refusal::of(differences) {
+            objections.push(Objection::After {
+                reason: refusal.reason().to_owned(),
+                shown: refusal.to_string(),
+            });
         }
     }
 

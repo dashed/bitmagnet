@@ -17,6 +17,7 @@ thiserror.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+bitmagnet-campaign = { path = "../bitmagnet-campaign" }
 # src/versions/beside_lean.rs: generated histories, for the code and its Lean definition.
 ephyra = "=0.0.1"
 serde_json.workspace = true
