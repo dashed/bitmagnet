@@ -31,6 +31,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `delete_jobs.spock` | Does each torrent that the classifier deletes go away, and no other? | Yes in Rust. **No in Go.** See [below](#driving-the-real-worker-through-deletions) |
 | `blocked_hashes.spock` | Is the hash of a deleted torrent safe from the moment of the deletion, and who hears of it when? | Yes in Rust, where the transaction that deletes the torrent also writes the hash. **No in Go.** See [below](#where-a-blocked-hash-is-kept) |
 | `deletion_locks.spock` | Can transactions that delete torrents wait for each other? | Not ours: they take the torrents in the order of their hashes, and the filter last. Go's flush can still take two torrents in another order. See [below](#where-a-blocked-hash-is-kept) |
+| `lock_order.spock` | Can transactions wait for each other in a circle? | Not if each waits only for kinds of locks that come later than all it holds, takes several of one kind sorted and in one go, and counts what it took without waiting, and the claim on its other connection, as held. Without any one of these they can |
 | `shared_filter.spock` | Can real processes, ours and Go's, delete and block side by side without undoing each other's work or waiting for each other? | Yes, also if they are killed. Nobody deletes later what it reported as failed. See [below](#where-a-blocked-hash-is-kept) |
 | `stable_filter.spock` | Is a blocked hash found in the filter from then on? | **No.** The filter has a fixed size and forgets. See [below](#where-a-blocked-hash-is-kept) |
 | `queue_worker.spock` | Does a queue worker outlive a database error, wait before it polls again, take nothing after a stop, and stop in time? | Yes, both programs do. See [below](#one-loop-for-the-queue-workers) |
@@ -70,12 +71,14 @@ with `campaigns.txt`. It fails if
 - nothing shows that such a check can fail. That takes a campaign that must be refused, or a list of planted
   bugs. A sentence, a known limit and a skipped test show nothing
 - another file does what only the owner may do, for example `INSERT INTO queue_jobs`
+- a guarantee names a rule of [Semguard](../../../../bitmagnet-rs/.semguard/README.md) that doesn't exist, or no guarantee names one that does
 - a module is used by no program and isn't on the list of those
 
 **To move a guarantee up, or to close a way around its owner, change its block in `assurance.toml` and
-run `assurance.py write`.** These are searches in the text of the code: they find a new way around that
-looks like the old ones, not every one that can be written. The fields are explained at the top of that file,
-and `evidence.py` says what a campaign is about.
+run `assurance.py write`.** Guard the place with a rule of Semguard if you can: that resolves names, so it
+also finds a way around under another name. The patterns under `only_in` are searches in the text of the
+code: they find a new way around that looks like the old ones, not every one that can be written. The fields
+are explained at the top of that file, and `evidence.py` says what a campaign is about.
 
 **What it can't see:** whether a theorem or a model says what the promise means, and whether a driver gets to
 the owner's code or only has it built in. For level 5 a row says in words what each proof states, so that a
@@ -153,6 +156,10 @@ test can pass, and nobody knows why. Push the list, start
 run into the pull request. Everybody can read both, so a list says nothing about a weakness that is still
 open. If a test starts a program that is not Rust, such as Go's server, the list asks for it by its name in
 `HELPERS` in `planted_bugs.py`.
+
+In a crate that Aeneas translates, a bug can also name the proof that has to stop. `proof_controls.py` plants those
+in the job for the Lean proofs, see [`bitmagnet-proofs`](../../../../bitmagnet-proofs/README.md#planted-bugs). The
+same bug still needs a test that notices it: a proof also stops at right code that is written in another way.
 
 A driver has to notice the bug within the first tenth of its runs, or in the first one if there are few, and
 the table says in which run it did. Later is luck: the seeds are always the same, but with any change of the
@@ -332,7 +339,9 @@ The parts are in `bitmagnet-commit-trace`, which only tests use:
   sequence, which a rollback does not turn back, counts the writes that were undone. While a
   transaction is still open, its outcome is reported as unknown.
 - **`process_torrent`** puts rows in the model's terms: which torrents a job names from its payload,
-  what became of each row by its id, and whether a torrent has the content that the test expects.
+  what became of each row by its id, and whether a torrent has the content that the test expects. No row
+  shows whether a hash is blocked. The filter is asked at the end of each poll, and the last line of the
+  poll has the answer.
 - **`reader`** gives the trace to `spock_trace`, and compares its last state with what a new
   connection reads. A run can conform, be refused at a line for a reason, end before the database
   does, or be no trace at all, and these are different answers.
@@ -342,10 +351,11 @@ The parts are in `bitmagnet-commit-trace`, which only tests use:
 | The settle deletes the job's row | Refused at the split: `rows` |
 | One child is not inserted | Refused at the split: `active`, `rows` |
 | A torrent gets another film | Refused at the persist: `misfiled`, `persisted` |
+| A deleted torrent's hash is not blocked | Refused at the end of the poll: `blocked` |
 | The last commit is cut off | The model allows it. The database ends elsewhere |
 | A field is missing or has a bad value | Malformed, not refused |
 
-The first three are done by a trigger beneath the real worker, which reports success each time. To
+The first four are done by a trigger beneath the real worker, which reports success each time. To
 check another program, write its projection and use the other two parts as they are.
 
 What this does not show:
@@ -2228,8 +2238,11 @@ beside a torrent that is gone. In some, a child is already waiting, or the first
 The same run is also recorded [commit by commit](#checking-each-commit-of-the-worker) and must be a
 run of the model `generated`, or of `generated_beside_go`. A job is left out only if a torrent of a
 split job fares otherwise after its neighbours than alone, for which the model has no words. Its rows
-are compared all the same. The test prints how many jobs were replayed, and how many were not. It fails if any kind of ending is rarer than
-one job in a hundred.
+are compared all the same. The test prints how many jobs were replayed, and how many were not. It
+fails if any kind of ending is rarer than one job in a hundred.
+
+After each job the test also asks the filter whether every torrent that is gone is blocked. The replay
+does that too, but not for a job that is left out.
 
 `job_parity/controls.rs` has one fixed job for each ending, and one for a deletion beside each kind
 of neighbour. With `SPOCK_TRACE_DIR` set, those of the endings are recorded by name, and
