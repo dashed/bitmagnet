@@ -232,7 +232,7 @@ jobs:
       github.ref == 'refs/heads/alberto/my-fork'
     needs: [test, transition, docker]
     runs-on: ubuntu-latest
-    timeout-minutes: 10 # the longest took 0.2
+    timeout-minutes: 10 # the longest took 2.1
     permissions:
       packages: write
     env:

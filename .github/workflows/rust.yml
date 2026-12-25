@@ -221,7 +221,7 @@ jobs:
   test-long:
     name: long tests (release)
     runs-on: ubuntu-latest
-    timeout-minutes: 20 # the longest took 8.0
+    timeout-minutes: 30 # the longest took 13.2
     env:
       RUSTUP_TOOLCHAIN: "1.99.1"
     steps:
@@ -350,7 +350,7 @@ jobs:
   live-go-parity:
     name: live Go parity (generated inputs)
     runs-on: ubuntu-latest
-    timeout-minutes: 10 # the longest took 4.1
+    timeout-minutes: 10 # the longest took 4.2
     env:
       RUSTUP_TOOLCHAIN: "1.99.1"
     steps:
@@ -502,7 +502,7 @@ jobs:
     needs: images
     if: contains(fromJSON(needs.images.outputs.build), 'api')
     runs-on: ubuntu-latest
-    timeout-minutes: 10 # the longest took 4.2
+    timeout-minutes: 10 # the longest took 4.3
     steps:
       - uses: actions/checkout@v4
       - name: Say what the image is built from
@@ -681,7 +681,7 @@ jobs:
       - lean
       - crawler-network
     runs-on: ubuntu-latest
-    timeout-minutes: 10 # the longest took 0.4
+    timeout-minutes: 10 # the longest took 1.0
     permissions:
       packages: write
     env:
@@ -907,7 +907,7 @@ jobs:
     needs: images
     if: contains(fromJSON(needs.images.outputs.build), 'process-torrent-worker')
     runs-on: ubuntu-latest
-    timeout-minutes: 15 # the longest took 6.5
+    timeout-minutes: 15 # the longest took 6.6
     steps:
       - uses: actions/checkout@v4
       - name: Resolve exact source identity
@@ -1225,7 +1225,7 @@ jobs:
   drive-pg:
     name: live-PG programs (Spock drives them through their models)
     runs-on: ubuntu-latest
-    timeout-minutes: 50 # the longest took 22.8
+    timeout-minutes: 70 # the longest took 33.1
     services:
       postgres:
         image: postgres:16-alpine
@@ -1415,7 +1415,7 @@ jobs:
   search-service-pg:
     name: live-PG search service (Spock drives it, and Ephyra compares it with Go)
     runs-on: ubuntu-latest
-    timeout-minutes: 45 # the longest took 20.2
+    timeout-minutes: 45 # the longest took 20.9
     services:
       postgres:
         image: postgres:16-alpine
@@ -1523,7 +1523,8 @@ jobs:
   test-pg:
     name: live-PG integration (db + queue + processor + DHT + GraphQL reads/mutations + Torznab)
     runs-on: ubuntu-latest
-    timeout-minutes: 55 # the longest took 25.4
+    # That was with a cache. Without one it compiles for 6 minutes more, and for 9 on a slow machine.
+    timeout-minutes: 70 # the longest took 25.4
     services:
       postgres:
         image: postgres:16-alpine

@@ -90,10 +90,12 @@ WORKS, WAITS = "works", "waits"
 WAITING_AT_ONCE = 2
 
 # Whatever takes longer has stopped moving. It is ended and named, because GitHub ends a whole job without a word
-# about what it was doing. The slowest driver takes 2 minutes, and `spock check` for all models 4.
-# .github/limits.py compares the first with the limits of the jobs.
-DRIVER_MINUTES = 5
-TOOL_MINUTES = 10
+# about what it was doing. In CI the slowest driver has taken 3 minutes, `spock check` for all models 4, and all
+# charts together 11. .github/limits.py compares the first with the limits of the jobs.
+DRIVER_MINUTES = 8
+TOOL_MINUTES = 30
+# Elsewhere a machine does other work beside it.
+PATIENCE = 1 if os.environ.get("CI") else 4
 
 
 class NoVerdict(Exception):
@@ -398,6 +400,7 @@ def end_all_with_this():
 def run(*command, cwd=SPEC, verdicts=(), minutes=TOOL_MINUTES):
     """What a tool prints. `verdicts` are the exit codes, other than 0, that come with a report."""
     called = " ".join(map(str, command))
+    minutes = minutes and minutes * PATIENCE
     try:
         printed, code = within(minutes and 60 * minutes, command, cwd=cwd)
     except OSError as error:
@@ -632,7 +635,7 @@ def built(project, files):
     if subprocess.run([LAKE, "build", "--wfail"], cwd=project).returncode != 0:
         raise NoVerdict("`lake build` failed")
     modules = [".".join(file.relative_to(project).with_suffix("").parts) for file in files]
-    return run(LAKE, "env", "lean", "--run", str(LEAN / "Theorems.lean"), *modules, cwd=project)
+    return run(LAKE, "env", "lean", "--run", str(LEAN / "Theorems.lean"), *modules, cwd=project, minutes=5)
 
 
 def theorems():

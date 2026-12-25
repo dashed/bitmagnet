@@ -74,7 +74,7 @@ jobs:
   docker:
     name: Build Docker images
     runs-on: ubuntu-latest
-    timeout-minutes: 10 # the longest took 2.6
+    timeout-minutes: 10 # the longest took 2.8
     strategy:
       fail-fast: true
       matrix:

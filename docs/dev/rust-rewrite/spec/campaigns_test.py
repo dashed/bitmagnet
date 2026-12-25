@@ -759,7 +759,7 @@ esac
             (scratch / "spock").chmod(0o755)
             began = time.monotonic()
             with mock.patch.multiple(campaigns, SPEC=scratch, LIST=scratch / "campaigns.txt", SPOCK=scratch / "spock",
-                                     DRIVER_MINUTES=0.05):
+                                     DRIVER_MINUTES=0.05, PATIENCE=1):
                 results, broken = campaigns.collect(campaigns.drivers())
             self.assertLess(time.monotonic() - began, 40)
             self.assertEqual([name for name, *_ in results], ["tool spock", "driver s::goes_on"])

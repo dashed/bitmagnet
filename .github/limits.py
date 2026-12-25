@@ -6,7 +6,9 @@ each job has a limit of its own, in minutes, with the longest successful run bes
 
     timeout-minutes: 15 # the longest took 6.4
 
-About twice that is right, and never less than 10. A job that has become slower needs both numbers anew.
+The limit is at least twice that, and never less than 10. A job that has become slower needs both numbers anew.
+Measure a run that found no cache: it compiles everything, and on a slow machine that takes half as long again. A
+limit that is too short makes a good run red, which is worse than ten more minutes.
 
 A job that its limit ends doesn't say what stood still. Whatever runs in it has to:
 
@@ -24,10 +26,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SHORTEST, LONGEST_UNKNOWN = 10, 60
+# So much is never too much.
+ENOUGH = 20
 # What `go test` takes if nothing is said.
 GO_TAKES = 10
 DRIVERS = "docs/dev/rust-rewrite/spec/campaigns.py"
-HOW = "Give it about twice what its longest run took, at least 10: `timeout-minutes: 15 # the longest took 6.4`"
+HOW = "Give it twice what its longest run took, at least 10: `timeout-minutes: 15 # the longest took 6.4`"
 
 
 def jobs_of(text):
@@ -82,9 +86,9 @@ def judge_job(text, job, files, driver):
         yield f"has the limit `{limits[0].strip()}`, and not a number with what was measured. {HOW}"
         return
     limit, longest = int(said[1]), float(said[2] or 0)
-    if limit < max(SHORTEST, 1.5 * longest):
+    if limit < max(SHORTEST, 2 * longest):
         yield f"has only {limit} minutes. {HOW}"
-    if limit > (max(SHORTEST, 3 * longest) if said[2] else LONGEST_UNKNOWN):
+    if limit > (max(ENOUGH, 3 * longest) if said[2] else LONGEST_UNKNOWN):
         yield f"has {limit} minutes, which is too much. {HOW}"
     if "campaigns.py drivers" in job and 2 * driver > limit:
         yield (f"has {limit} minutes, and campaigns.py gives each driver {driver}, see DRIVER_MINUTES there. "
@@ -147,8 +151,10 @@ CASES = [
     ("it says so", workflow(JOB.replace("the longest took 6.4", "not measured")), None),
     ("not measured, and too much", workflow(JOB.replace("15 # the longest took 6.4", "90 # not measured")), "too much"),
     ("shorter than 10", workflow(JOB.replace("15 # the longest took 6.4", "5 # the longest took 0.2")), "only 5"),
+    ("short, and with 20", workflow(JOB.replace("15 # the longest took 6.4", "20 # the longest took 0.2")), None),
+    ("short, and with more", workflow(JOB.replace("15 # the longest took 6.4", "25 # the longest took 0.2")), "too much"),
+    ("just below twice the longest", workflow(JOB.replace("6.4", "7.6")), "only 15 minutes"),
     ("exactly 10", workflow(JOB.replace("15 # the longest took 6.4", "10 # the longest took 0.2")), None),
-    ("too close to the longest", workflow(JOB.replace("6.4", "10.1")), "only 15 minutes"),
     ("far too much", workflow(JOB.replace("15 #", "360 #")), "360 minutes, which is too much"),
     ("a workflow of ours is called", workflow("    uses: ./.github/workflows/a.yml\n"), None),
     ("one that isn't there", workflow("    uses: ./.github/workflows/b.yml\n"), "nobody knows"),

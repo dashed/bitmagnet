@@ -38,7 +38,7 @@ jobs:
 
   lint:
     runs-on: ubuntu-latest
-    timeout-minutes: 15 # the longest took 5.6
+    timeout-minutes: 15 # the longest took 5.8
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -136,7 +136,7 @@ jobs:
     if: contains(fromJSON(needs.changes.outputs.run), 'golden-files')
     name: parity golden files
     runs-on: ubuntu-latest
-    timeout-minutes: 10 # the longest took 0.6
+    timeout-minutes: 10 # the longest took 2.1
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
