@@ -39,7 +39,7 @@ var updateDHTCrawlerScrapeParity = flag.Bool(
 	"rewrite the Rust DHT crawler scrape parity fixture",
 )
 
-const crawlerScrapeFixtureSHA256 = "e695e26353a5eb2aef8cded740881bd93ba71e39525f8539fa646434b98ed86f"
+const crawlerScrapeFixtureSHA256 = "49cb17dc7cb557429a841dfc6da24d293c20a765215586f1f15ab44d11b49f97"
 
 var crawlerScrapeFixtureIDs = [...]string{
 	"production_source_factory_and_lifecycle_contract",
@@ -70,7 +70,7 @@ var crawlerScrapeExpectedNormalizedASTSHA256 = map[string]string{
 	"discovery.NewDiscoveredNodes":          "8fcfcd3864cc5e815edbc40e3dd96393bddeb97ccf7c8eaa7fb30c7ad6382a17",
 	"factory.New":                           "925b78c06c8551627d9332adb8adb6d0cb80229723a59d659a567b0c22c56b23",
 	"ktable.DropAddr":                       "ab8ca0a52e22a72b0e37325cbccccf98de5211fc415e0ae139015ccdc9e91cd3",
-	"ktable.NodeResponded":                  "52c5c68a8e6125a6d89839181e4dcb69bd62a1c857d2cf33c2f935d9c521e3d4",
+	"ktable.NodeResponded":                  "d941aca8cb4aee9283dd9ab81c2e86d64a74d71dd3b20e867c0933d537fde542",
 	"ktable.PutNode":                        "f85a3fc30b4e45d98dadc9b26ff08b34a49e97d01757e4aa8d69757b0cacdc00",
 	"scrape.requestScrape":                  "3297aebade7eb496f8237209a38118e3af0cbc163877293dbe0720e28ca0c600",
 	"scrape.runScrape":                      "04ce2add767cc7d213a74aa0aef46409abbaaa622ad4f7d1c21cef9df6b84e97",
@@ -983,7 +983,7 @@ func crawlerScrapePrerequisiteDigests(t *testing.T) map[string]string {
 		"testdata/parity/dht/ktable_temporal.jsonl":              "03178e62efbc40519ccc0496204a081469ef49cf6b1a2336cff39b474a745444",
 		"testdata/parity/dht/dht_crawler_info_hash_triage.jsonl": "cc17c0525288c47dfeb7637292cfc1def6e047263fa4b14b0de6f8cc2bb26e60",
 		"testdata/parity/dht/dht_crawler_discovered_nodes.jsonl": "095b4b6ff14a912149689192989c6f75fe528d38035859e345163229edb70024",
-		"testdata/parity/dht/dht_crawler_get_peers.jsonl":        "1e59d6e9118d3b0895c0cda0dbcf9ecf0c0a392aa975528c5443a3cc249ba89e",
+		"testdata/parity/dht/dht_crawler_get_peers.jsonl":        "ef17b77d030a40a7fd79c1fddd4c4b88fd0ba10153472497178e53508bdb3bdc",
 	}
 	crawlerScrapeValidateDigests(t, want)
 	return want
@@ -1006,9 +1006,9 @@ func crawlerScrapeSourceDigests(t *testing.T) map[string]string {
 		"internal/protocol/dht/client/server_adapter.go":      "51334196660c0baeb730b1968f70db06af2622ea706de3e093fad39420539afa",
 		"internal/protocol/dht/ktable/command.go":             "575e58a01856db0746281c3a66a95d6d5483452fb8ab20dc6379ffbc45cedf11",
 		"internal/protocol/dht/ktable/keyspace.go":            "fe0894e7df90dcfc85b10c72bba3c55d639fff3030735d78172d0b9fdf761573",
-		"internal/protocol/dht/ktable/node.go":                "93ed9a76a7cd0f50ee3ad255c6e77a8d19e5fe17081edc6238c5efab4983b3c3",
+		"internal/protocol/dht/ktable/node.go":                "2d70d938c88d4338c89fa01dd63e4b64be52e49feca3c395d66e947bc85dae81",
 		"internal/protocol/dht/ktable/query.go":               "103ec27a7904bdbbbd91f3ea1dae1f4d6ea3b3d6652757a6ab8ddbf598a7060e",
-		"internal/protocol/dht/ktable/reverse_map.go":         "31e65f7b3b108e13c11772d375f97d7973b00dfc4df490d676a458d4f9a05213",
+		"internal/protocol/dht/ktable/reverse_map.go":         "0ad289b3485fb12f8efcd1e9e5e27927b4850c7f36367a9038d010dd0555abb2",
 		"internal/protocol/dht/ktable/table.go":               "68e3caf4394b2692fd9358224cce2b70ae3d90d920097bd28885b6b3bb77848f",
 	}
 	crawlerScrapeValidateDigests(t, want)

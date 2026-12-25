@@ -29,7 +29,7 @@ const FIXTURE_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../testdata/parity/dht/dht_crawler_scrape.jsonl"
 ));
-const FIXTURE_SHA256: &str = "e695e26353a5eb2aef8cded740881bd93ba71e39525f8539fa646434b98ed86f";
+const FIXTURE_SHA256: &str = "49cb17dc7cb557429a841dfc6da24d293c20a765215586f1f15ab44d11b49f97";
 
 const FIXTURE_IDS: [&str; 8] = [
     "production_source_factory_and_lifecycle_contract",
@@ -194,7 +194,7 @@ const NORMALIZED_AST: [(&str, &str); 21] = [
     ),
     (
         "ktable.NodeResponded",
-        "52c5c68a8e6125a6d89839181e4dcb69bd62a1c857d2cf33c2f935d9c521e3d4",
+        "d941aca8cb4aee9283dd9ab81c2e86d64a74d71dd3b20e867c0933d537fde542",
     ),
     (
         "ktable.PutNode",
@@ -284,7 +284,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 18] = [
     (
         "internal/protocol/dht/ktable/node.go",
         include_bytes!("../../../../internal/protocol/dht/ktable/node.go"),
-        "93ed9a76a7cd0f50ee3ad255c6e77a8d19e5fe17081edc6238c5efab4983b3c3",
+        "2d70d938c88d4338c89fa01dd63e4b64be52e49feca3c395d66e947bc85dae81",
     ),
     (
         "internal/protocol/dht/ktable/query.go",
@@ -294,7 +294,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 18] = [
     (
         "internal/protocol/dht/ktable/reverse_map.go",
         include_bytes!("../../../../internal/protocol/dht/ktable/reverse_map.go"),
-        "31e65f7b3b108e13c11772d375f97d7973b00dfc4df490d676a458d4f9a05213",
+        "0ad289b3485fb12f8efcd1e9e5e27927b4850c7f36367a9038d010dd0555abb2",
     ),
     (
         "internal/protocol/dht/ktable/table.go",
@@ -358,7 +358,7 @@ const PREREQUISITE_FIXTURES: [(&str, &[u8], &str); 7] = [
             env!("CARGO_MANIFEST_DIR"),
             "/../../../testdata/parity/dht/dht_crawler_get_peers.jsonl"
         )),
-        "1e59d6e9118d3b0895c0cda0dbcf9ecf0c0a392aa975528c5443a3cc249ba89e",
+        "ef17b77d030a40a7fd79c1fddd4c4b88fd0ba10153472497178e53508bdb3bdc",
     ),
 ];
 

@@ -18,7 +18,7 @@ const FIXTURE_TEXT: &str =
     include_str!("../../../../testdata/parity/dht/dht_crawler_sample_infohashes_producer.jsonl");
 const FIXTURE_BYTES: &[u8] =
     include_bytes!("../../../../testdata/parity/dht/dht_crawler_sample_infohashes_producer.jsonl");
-const FIXTURE_SHA256: &str = "02128783dc7576ee5fd643e4fbc64c6e31ee86ee93ba61d1da90974a6c2d2872";
+const FIXTURE_SHA256: &str = "fb17c677f6e012326d5723010526960e97b48e58c2fd5e85f96322d0e21a7741";
 const FIXTURE_IDS: [&str; 3] = [
     "production_source_factory_and_lifecycle_contract",
     "already_cancelled_still_queries_before_first_send",
@@ -152,7 +152,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 9] = [
     (
         "internal/protocol/dht/ktable/node.go",
         include_bytes!("../../../../internal/protocol/dht/ktable/node.go"),
-        "93ed9a76a7cd0f50ee3ad255c6e77a8d19e5fe17081edc6238c5efab4983b3c3",
+        "2d70d938c88d4338c89fa01dd63e4b64be52e49feca3c395d66e947bc85dae81",
     ),
     (
         "internal/protocol/dht/ktable/query.go",

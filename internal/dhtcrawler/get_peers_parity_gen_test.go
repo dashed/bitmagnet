@@ -35,7 +35,7 @@ var updateDHTCrawlerGetPeersParity = flag.Bool(
 	"rewrite the Rust DHT crawler get-peers parity fixture",
 )
 
-const crawlerGetPeersFixtureSHA256 = "1e59d6e9118d3b0895c0cda0dbcf9ecf0c0a392aa975528c5443a3cc249ba89e"
+const crawlerGetPeersFixtureSHA256 = "ef17b77d030a40a7fd79c1fddd4c4b88fd0ba10153472497178e53508bdb3bdc"
 
 const crawlerGetPeersOrderSeed = 16
 
@@ -64,7 +64,7 @@ var crawlerGetPeersExpectedNormalizedASTSHA256 = map[string]string{
 	"getpeers.runGetPeers":                  "82b1c5e9584e838a171a2d40acd1e5a0719d49a010d0e15076ea6d5e3d21a3b0",
 	"ktable.DropAddr":                       "ab8ca0a52e22a72b0e37325cbccccf98de5211fc415e0ae139015ccdc9e91cd3",
 	"ktable.HashPeer":                       "96c1c2acc982e6c5e6ded04aa22dcb83e7a49fe49032519fbad0a5c18f32f378",
-	"ktable.NodeResponded":                  "52c5c68a8e6125a6d89839181e4dcb69bd62a1c857d2cf33c2f935d9c521e3d4",
+	"ktable.NodeResponded":                  "d941aca8cb4aee9283dd9ab81c2e86d64a74d71dd3b20e867c0933d537fde542",
 	"ktable.PutHash":                        "75d31635e1942347ecffd0e0d7e3084c822a9526d6b34737ba954fc3c03250dd",
 	"ktable.PutNode":                        "f85a3fc30b4e45d98dadc9b26ff08b34a49e97d01757e4aa8d69757b0cacdc00",
 }
@@ -996,11 +996,11 @@ func crawlerGetPeersSourceDigests(t *testing.T) map[string]string {
 		"internal/protocol/id.go":                             "e1947e2b4af4cc008f5bb8cf5000ebfe784a82e119cb0418c2a74c3ed5f8c26f",
 		"internal/protocol/dht/client/interface.go":           "477139d727ea685538bccfb0be114ab4fa43556cbdb70d5492a074f24482389f",
 		"internal/protocol/dht/ktable/command.go":             "575e58a01856db0746281c3a66a95d6d5483452fb8ab20dc6379ffbc45cedf11",
-		"internal/protocol/dht/ktable/hash.go":                "05a350f23a2d21aa5b6fee431b9d065f912c0874b7f145ca59a90cf9dc9b3b8a",
+		"internal/protocol/dht/ktable/hash.go":                "c47c7c11cf41070d92f6106d5c2c70e1a97d16331f8e816751b041bf6834691f",
 		"internal/protocol/dht/ktable/keyspace.go":            "fe0894e7df90dcfc85b10c72bba3c55d639fff3030735d78172d0b9fdf761573",
-		"internal/protocol/dht/ktable/node.go":                "93ed9a76a7cd0f50ee3ad255c6e77a8d19e5fe17081edc6238c5efab4983b3c3",
+		"internal/protocol/dht/ktable/node.go":                "2d70d938c88d4338c89fa01dd63e4b64be52e49feca3c395d66e947bc85dae81",
 		"internal/protocol/dht/ktable/query.go":               "103ec27a7904bdbbbd91f3ea1dae1f4d6ea3b3d6652757a6ab8ddbf598a7060e",
-		"internal/protocol/dht/ktable/reverse_map.go":         "31e65f7b3b108e13c11772d375f97d7973b00dfc4df490d676a458d4f9a05213",
+		"internal/protocol/dht/ktable/reverse_map.go":         "0ad289b3485fb12f8efcd1e9e5e27927b4850c7f36367a9038d010dd0555abb2",
 		"internal/protocol/dht/ktable/table.go":               "68e3caf4394b2692fd9358224cce2b70ae3d90d920097bd28885b6b3bb77848f",
 	}
 	crawlerGetPeersValidateDigests(t, want)

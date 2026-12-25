@@ -16,7 +16,7 @@ const FIXTURE_TEXT: &str =
     include_str!("../../../../testdata/parity/dht/dht_crawler_bootstrap_ping_producer.jsonl");
 const FIXTURE_BYTES: &[u8] =
     include_bytes!("../../../../testdata/parity/dht/dht_crawler_bootstrap_ping_producer.jsonl");
-const FIXTURE_SHA256: &str = "cbfb4fa9ce8c6fdaf9e78e664ad8c628bffe4568541e8fb78c2f8f18eaa3f3e4";
+const FIXTURE_SHA256: &str = "50fd12cee38ac557df77ee126fc8771261f663fd6fd947770bff7dc6692637ce";
 const FIXTURE_IDS: [&str; 4] = [
     "production_source_factory_defaults_and_lifecycle_contract",
     "ordered_numeric_ipv4_ipv6_delivery_then_cancel_before_second_round",
@@ -152,7 +152,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 7] = [
     (
         "internal/protocol/dht/ktable/node.go",
         include_bytes!("../../../../internal/protocol/dht/ktable/node.go"),
-        "93ed9a76a7cd0f50ee3ad255c6e77a8d19e5fe17081edc6238c5efab4983b3c3",
+        "2d70d938c88d4338c89fa01dd63e4b64be52e49feca3c395d66e947bc85dae81",
     ),
 ];
 
