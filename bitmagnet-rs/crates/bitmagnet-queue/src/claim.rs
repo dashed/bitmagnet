@@ -43,7 +43,7 @@ mod held {
     use sqlx::{Postgres, Transaction};
 
     use super::SettleSql;
-    use crate::producer_pg::ensure_jobs_after_commit;
+    use crate::producer_pg::ensure_jobs_beside_claim;
     use crate::settlement::Settlement;
     use crate::{QueueJob, QueuePgError};
 
@@ -52,29 +52,33 @@ mod held {
     pub(super) struct Held {
         claim: Transaction<'static, Postgres>,
         settle: &'static SettleSql,
+        /// The ID of the claimed job.
+        id: String,
     }
 
     impl Held {
         pub(super) const fn new(
             claim: Transaction<'static, Postgres>,
             settle: &'static SettleSql,
+            id: String,
         ) -> Self {
-            Self { claim, settle }
+            Self { claim, settle, id }
         }
 
-        /// Write the settlement of the job `id`, make sure that `children` run in
-        /// its place, and commit all of it at once.
+        /// Make sure that `children` run in place of the job, write its settlement,
+        /// and commit all of it at once.
         ///
-        /// The job is marked first. Until then, [`ensure_jobs_after_commit`] would
-        /// take it for one that waits, since it cannot tell this transaction's own
-        /// lock from none. The job would end, and nobody would do what it left.
+        /// The settlement comes last, because others can wait for it. Whoever adds
+        /// a job waits for a transaction that has settled the same one and is still
+        /// open. If that one asked for jobs afterwards, the two could wait for each
+        /// other. So a statement after the settlement must not wait for anybody.
         pub(super) async fn end(
             mut self,
-            id: &str,
             settlement: Settlement,
             error: &str,
             children: &[QueueJob],
         ) -> Result<(), QueuePgError> {
+            let id = self.id.as_str();
             let statement = match settlement {
                 Settlement::Processed { retries } => {
                     sqlx::query(self.settle.processed).bind(id).bind(retries)
@@ -93,11 +97,11 @@ mod held {
                     .bind(error),
                 Settlement::Unchanged => return Ok(self.claim.rollback().await?),
             };
-            statement.execute(&mut *self.claim).await?;
             // Not every worker may call the function for it.
             if !children.is_empty() {
-                ensure_jobs_after_commit(&mut self.claim, children).await?;
+                ensure_jobs_beside_claim(&mut self.claim, children, id).await?;
             }
+            statement.execute(&mut *self.claim).await?;
             Ok(self.claim.commit().await?)
         }
     }
@@ -256,7 +260,7 @@ impl Claimed {
             priority: row.try_get("priority")?,
         };
         Ok(Some(Self {
-            held: Held::new(tx, settle),
+            held: Held::new(tx, settle, job.id.clone()),
             job,
             seen,
         }))
@@ -291,7 +295,7 @@ impl Claimed {
                         seen.retries, seen.max_retries
                     ),
                 };
-                held.end(&job.id, settlement, &error, &[]).await?;
+                held.end(settlement, &error, &[]).await?;
                 let failed = ConsumeOutcome::Failed { job, error };
                 return Ok(AdmittedConsumeOutcome::Settled(failed));
             }
@@ -306,13 +310,8 @@ impl Claimed {
             JobVerdict::Abstain(reason) => (Said::Leave, reason, None),
         };
         let settlement = attempt.settle(said, Jitter::draw());
-        held.end(
-            &job.id,
-            settlement,
-            &text,
-            children.as_deref().unwrap_or_default(),
-        )
-        .await?;
+        held.end(settlement, &text, children.as_deref().unwrap_or_default())
+            .await?;
         Ok(match settlement {
             Settlement::Processed { .. } => match children {
                 Some(jobs) => AdmittedConsumeOutcome::Split {

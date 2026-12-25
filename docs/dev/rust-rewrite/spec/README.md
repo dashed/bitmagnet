@@ -23,6 +23,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `stale_results.spock` | Two Rust workers have jobs that share torrents. Does each torrent end with the row for what it is now, without running the others again? | Yes, with 2 torrents, up to 3 jobs from outside and a crash. See [below](#two-jobs-for-one-torrent). |
 | `batch_queue.spock` | Does a `process_torrent_batch` job queue every torrent it selected, so that a job reads it after the request? | Yes, unless its insert fails three times in a row. See [below](#a-batch-that-meets-an-active-job) |
 | `job_due_now.spock` | If a user asks for a job, is one due after the commit, also if the crawler or a worker holds the one that waits for its next try? | Yes, with 2 users beside the crawler. In two statements, no. See [below](#a-job-that-is-due-now) |
+| `job_splits.spock` | Two workers replace their jobs by others while somebody adds the same ones. Can they wait for each other, or lose one? | No, since a worker settles its job last and names it, with 3 transactions and 2 jobs, or 2 and 3. Until migration 45 they waited for each other. See [below](#a-job-that-is-replaced-by-others) |
 | `ensure_job.spock` | If a transaction changes a torrent and asks for a job, does a job read the change, also if one for the same torrents waits, runs or ends just then? | Yes, with 2 torrents, 2 transactions at a time and 3 in all. See [below](#a-job-for-a-change) |
 | `crawler_save.spock` | Are the torrents that the crawler takes saved with a job that reads them, or counted as lost, whatever happens to the save? | Yes, with 2 crawlers and 2 torrents. See [below](#what-the-crawler-saves) |
 | `torrent_two_names.spock` | A torrent of versions 1 and 2 at once has two info hashes. Is it asked for again once we have it, and does it come back under one of them after somebody has deleted it under the other? | No, neither, since the crawler looks for both hashes. See [below](#a-torrent-with-two-info-hashes) |
@@ -551,7 +552,7 @@ the transaction that makes the change:
 with jobs that are claimed, end, fail, and put back what they did not do. The look is one statement,
 but PostgreSQL reads the queue first and locks the rows afterwards, one by one. So it is several steps
 too, and workers go on in between. Each `bug_` model leaves out one thing: the look, the lock, the
-fixed order of the jobs, or settling a job before its own transaction asks for the same one again.
+fixed order of the jobs, or saying which job is its own when a job asks for the same one again.
 `bug_all_before_a_copy_run_at_once` is a rule that asks too much instead. One worker that ends number 1
 and claims number 2 during a look gets the caller to add number 3.
 
@@ -581,6 +582,20 @@ workers. It must fail.
 export BITMAGNET_QUEUE_TEST_DATABASE_URL=...   # migrated, and used by nothing else
 spock test docs/dev/rust-rewrite/spec/ensure_job.spock
 ```
+
+### A job that is replaced by others
+
+A worker that can't do its job in one go asks for others in its place, in the transaction that ends
+it. An insert waits for a transaction that has ended the same job and is still open. The worker used to
+end its job first, because the look would have found the job itself, which seems to wait: a transaction
+doesn't notice its own lock. So two workers that replaced their jobs by each other's waited for each
+other, until PostgreSQL ended one of them with a deadlock.
+
+Now the new jobs come first and the end of the job last, and the worker says which job is its own
+(migration 45). `job_splits.spock` has the statements one by one, and its two `bug_` models are the old
+order, and the new one without the name of the job. `tests/queue_pg/splits.rs` in `bitmagnet-queue`
+brings the real worker into both circles that were possible, beside another worker and beside a save of
+the crawler: a third transaction holds a job that both want, until both wait for it.
 
 ### A job that is due now
 
@@ -2102,6 +2117,9 @@ time or memory.
   waits, however long that takes. When a job puts torrents back, that and its end are one step, with
   the look in it. The limits of 100 copies and 1,000 rounds are not in the model, but in the cases of
   `tests/ensure_job`.
+- `job_splits.spock` lets each transaction run once, from any set of jobs that wait at the start, with up to
+  two copies of each. The look is one step with the insert before it. Nothing drives the code through its
+  steps. The tests in `tests/queue_pg/splits.rs` take the two paths that led to a circle.
 - `job_due_now.spock` has one torrent, one crawler, two users and one failure. A look is one step. Due
   is yes or no, so priorities and the order of the claims are not in it, but in a case of
   `tests/ensure_job/due_now.rs`.

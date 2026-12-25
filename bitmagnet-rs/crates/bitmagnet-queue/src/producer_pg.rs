@@ -377,7 +377,7 @@ where
 ///   this takes the one that is due first
 /// - if one runs, this adds a copy: the same job under a fingerprint of its own
 ///
-/// The rule is in PostgreSQL, in `ensure_process_torrent_jobs` of migration 43, so
+/// The rule is in PostgreSQL, in `ensure_process_torrent_jobs` of migration 45, so
 /// that Go and other functions in the database follow it too.
 ///
 /// It does not wait for a job that runs. So two jobs for one torrent can run at
@@ -396,7 +396,7 @@ where
 /// - It must not have claimed one of these jobs itself. A transaction does not
 ///   notice its own lock, so the job would count as one that waits. Nobody can do
 ///   this by accident: a handler has no access to the transaction of its claim,
-///   and [`JobVerdict::Split`](crate::JobVerdict::Split) settles the job first. A
+///   and [`JobVerdict::Split`](crate::JobVerdict::Split) names the claimed job. A
 ///   job that is claimed on another connection counts as running.
 /// - An insert waits for a transaction that has added the same job and is still
 ///   open. Therefore this takes the jobs in a fixed order. A caller that needs
@@ -422,6 +422,29 @@ pub async fn ensure_jobs_after_commit(
         "SELECT public.ensure_process_torrent_jobs(\
            $1::text[], $2::timestamptz[], $3::integer[], $4::integer[], $5::timestamptz\
          )",
+        None,
+    )
+    .await
+}
+
+/// [`ensure_jobs_after_commit`] for a transaction that has claimed the job with the
+/// ID `claimed`, and settles it afterwards. That job counts as one that runs, so a
+/// new one that is the same gets a copy. Needs migration 45.
+///
+/// Only the claim itself calls it, because it knows which job it holds.
+pub(crate) async fn ensure_jobs_beside_claim(
+    transaction: &mut Transaction<'_, Postgres>,
+    jobs: &[QueueJob],
+    claimed: &str,
+) -> Result<(), QueuePgError> {
+    ensure(
+        transaction,
+        jobs,
+        "SELECT public.ensure_process_torrent_jobs(\
+           $1::text[], $2::timestamptz[], $3::integer[], $4::integer[], $5::timestamptz, \
+           claimed => $6::text\
+         )",
+        Some(claimed),
     )
     .await
 }
@@ -470,14 +493,17 @@ pub async fn ensure_jobs_due_now(
            $1::text[], $2::timestamptz[], $3::integer[], $4::integer[], $5::timestamptz, \
            due_now => true\
          )",
+        None,
     )
     .await
 }
 
+/// `claimed` is the sixth parameter of a `statement` that has one.
 async fn ensure(
     transaction: &mut Transaction<'_, Postgres>,
     jobs: &[QueueJob],
     statement: &'static str,
+    claimed: Option<&str>,
 ) -> Result<(), QueuePgError> {
     let now = Utc::now();
     // PostgreSQL counts microseconds, so no two of them are due at the same time.
@@ -498,14 +524,16 @@ async fn ensure(
         priorities.push(job.priority);
         max_retries.push(values.max_retries);
     }
-    sqlx::query(statement)
+    let mut call = sqlx::query(statement)
         .bind(payloads)
         .bind(run_afters)
         .bind(priorities)
         .bind(max_retries)
-        .bind(now)
-        .execute(&mut **transaction)
-        .await?;
+        .bind(now);
+    if let Some(claimed) = claimed {
+        call = call.bind(claimed);
+    }
+    call.execute(&mut **transaction).await?;
     Ok(())
 }
 

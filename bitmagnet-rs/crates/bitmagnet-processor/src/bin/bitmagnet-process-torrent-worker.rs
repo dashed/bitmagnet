@@ -48,10 +48,10 @@ use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 
 /// Oldest Goose head the worker runs against: the function that replaces a job by
-/// others (`00038_ensure_process_torrent_jobs.sql`). The claims need the partial
+/// others (`00045_ensure_process_torrent_jobs_beside_a_claim.sql`). The claims need the partial
 /// indexes of migrations 35 and 36, without which every poll reads the whole
 /// `process_torrent` backlog.
-const MIN_GOOSE_VERSION: i64 = 38;
+const MIN_GOOSE_VERSION: i64 = 45;
 
 const DEFAULT_CLASSIFY_PARALLELISM: usize = 4;
 

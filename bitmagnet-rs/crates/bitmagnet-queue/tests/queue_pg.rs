@@ -15,7 +15,7 @@ use bitmagnet_queue::worker::{work, Event, Pace, QueueWork, WorkerCounts};
 use bitmagnet_queue::{
     fingerprint, new_queue_job, ActiveJobInsertReceipt, AdmittedConsumeOutcome, Claim, Cleanup,
     ConsumeOutcome, DequeuedJob, JobVerdict, PreparedQueueJob, ProcessTorrentAdmission, ProtocolId,
-    QueueJobOptions, QueueJobStatus, QueuePgError, QueueStore, PROCESS_TORRENT,
+    QueueJob, QueueJobOptions, QueueJobStatus, QueuePgError, QueueStore, PROCESS_TORRENT,
     PROCESS_TORRENT_BATCH, PROCESS_TORRENT_SHADOW,
 };
 use chrono::Utc;
@@ -29,6 +29,8 @@ use tokio::sync::{oneshot, Mutex};
 
 #[path = "queue_pg/rights.rs"]
 mod rights;
+#[path = "queue_pg/splits.rs"]
+mod splits;
 
 const TEST_DATABASE_NAME: &str = "bitmagnet_queue_test";
 

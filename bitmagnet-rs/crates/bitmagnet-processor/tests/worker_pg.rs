@@ -6645,10 +6645,10 @@ async fn a_sole_worker_splits_a_job_the_loader_refuses_whole() {
     assert_eq!(queue_job_count(&pool).await, 4);
 }
 
-/// The split's jobs are inserted in the claim transaction, after the settle: a
-/// crash between them (here the last insert fails) leaves neither, and the job
-/// is claimed again as it was. A replacement already pending is kept rather
-/// than duplicated, and each torrent is then processed exactly once.
+/// The split's jobs are inserted in the claim transaction, before the settle: a
+/// crash at the last of them, or at the settle, leaves neither, and the job is
+/// claimed again as it was. A replacement already pending is kept rather than
+/// duplicated, and each torrent is then processed exactly once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
 async fn a_split_commits_with_its_settle_or_not_at_all() {
@@ -6686,37 +6686,37 @@ async fn a_split_commits_with_its_settle_or_not_at_all() {
     let before = job_row(&pool, &id).await;
     let image_before = live_image(&pool).await;
 
-    // The last insert fails, after the settle.
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "CREATE FUNCTION fail_split() RETURNS trigger LANGUAGE plpgsql AS $$ \
-         BEGIN \
-           IF (SELECT status FROM public.queue_jobs WHERE id = '{id}') = 'processed' \
-             AND (SELECT count(*) FROM public.queue_jobs) = 3 THEN \
-             RAISE EXCEPTION 'crash after the settle'; \
-           END IF; \
-           RETURN NEW; \
-         END $$; \
-         CREATE TRIGGER fail_split AFTER INSERT ON queue_jobs \
-         FOR EACH ROW EXECUTE FUNCTION fail_split();"
-    )))
-    .execute(&pool)
-    .await
-    .expect("install the failing insert");
-    let error = worker
-        .run_once()
-        .await
-        .expect_err("the split fails")
-        .to_string();
-    trace.polled(&pool).await;
-    assert!(error.contains("crash after the settle"), "{error}");
-    assert_eq!(job_row(&pool, &id).await, before);
-    assert_eq!(queue_job_count(&pool).await, 1);
-    assert_eq!(metrics.with_label_values(&["error", ""]).get(), 1);
-    assert_eq!(sole_counts(&registry), BTreeMap::new());
-    sqlx::raw_sql("DROP TRIGGER fail_split ON queue_jobs; DROP FUNCTION fail_split();")
+    for (errors, (place, change)) in (1..).zip([("last job", "INSERT"), ("settle", "UPDATE")]) {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "CREATE FUNCTION fail_split() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN \
+               IF (SELECT count(*) FROM public.queue_jobs) = 3 THEN \
+                 RAISE EXCEPTION 'crash at the {place}'; \
+               END IF; \
+               RETURN NEW; \
+             END $$; \
+             CREATE TRIGGER fail_split AFTER {change} ON queue_jobs \
+             FOR EACH ROW EXECUTE FUNCTION fail_split();"
+        )))
         .execute(&pool)
         .await
-        .expect("remove the failing insert");
+        .expect("install the failure");
+        let error = worker
+            .run_once()
+            .await
+            .expect_err("the split fails")
+            .to_string();
+        trace.polled(&pool).await;
+        assert!(error.contains(&format!("crash at the {place}")), "{error}");
+        assert_eq!(job_row(&pool, &id).await, before);
+        assert_eq!(queue_job_count(&pool).await, 1);
+        assert_eq!(metrics.with_label_values(&["error", ""]).get(), errors);
+        assert_eq!(sole_counts(&registry), BTreeMap::new());
+        sqlx::raw_sql("DROP TRIGGER fail_split ON queue_jobs; DROP FUNCTION fail_split();")
+            .execute(&pool)
+            .await
+            .expect("remove the failure");
+    }
 
     // One replacement is already pending, as a producer could have queued it.
     let expected = split_children(&[HASH_LOCAL, HASH_FOUND]);

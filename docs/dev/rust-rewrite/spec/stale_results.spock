@@ -555,13 +555,13 @@ impl State {
             ..job,
             torrents: if MISTAKE == DropsTheFailed || work.failed { {} } else { work.left },
         };
-        // Its own job is out of the way by now.
-        let running = self.running() - {job};
-        let left = self.with(self.jobs.remove(job), running, retry);
+        // Its own job keeps its place until it ends, so a new one that is the same is a copy.
+        let left = self.with(self.jobs, self.running(), retry);
         let is_taken = MISTAKE == TakesItsOwnJob && self.same({job -> 0}, again) != {};
+        let after = if is_taken { left } else { self.with(left, self.running(), again) };
         Self {
             ..self.let_go(w),
-            jobs: if is_taken { left } else { self.with(left, running, again) },
+            jobs: after.remove(job),
             #given_up: self.#given_up | given_up,
             #owed: self.#owed - if job.rematch && work.failed { job.torrents } else { {} },
         }
