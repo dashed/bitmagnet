@@ -15,9 +15,8 @@ GRANT SELECT ON public.goose_db_version TO {runtime};
 -- of one column.
 GRANT SELECT (info_hash, created_at), UPDATE (updated_at), DELETE ON public.torrents TO {runtime};
 
--- A deletion also locks what a worker or an importer writes of a torrent.
-GRANT SELECT (info_hash), UPDATE (updated_at) ON public.torrent_hints TO {runtime};
-GRANT SELECT (info_hash, id), UPDATE (updated_at) ON public.torrent_contents TO {runtime};
+-- A deletion also locks the sources of its torrents, which a crawler writes without a lock on those.
+GRANT SELECT (info_hash, source), UPDATE (updated_at) ON public.torrents_torrent_sources TO {runtime};
 
 -- A trigger on torrents keeps a record of each deletion, with the rights of whoever deletes.
 GRANT

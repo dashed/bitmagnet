@@ -1196,7 +1196,6 @@ test bounded_pg::a_commit_gives_out_what_it_has_written                         
 test bounded_pg::a_commit_that_fails_gives_out_the_error                              ok
 test bounded_pg::without_a_commit_nothing_is_written                                  ok
 test bounded_pg::a_commit_without_an_answer_is_unknown                                ok
-test bounded_pg::work_is_there_as_a_whole_or_not_at_all                               ok
 test bounded_pg::a_write_says_what_became_of_it                                       ok
 test bounded_pg::a_part_of_a_step_can_be_taken_back                                   ok
 test bounded_pg::a_part_can_have_parts_of_its_own                                     ok
@@ -1369,6 +1368,7 @@ driver user_changes::bug_real_endpoints_only_read  works  diverges at State::sen
 test limit_pg::after_the_answer_no_search_still_runs  ok
 
 # What one change of the web app does alone.
+test changes_pg::a_deletion_and_a_scrape_never_wait_for_each_other  ok
 test changes_pg::a_deletion_takes_the_torrents_that_were_seen_and_blocks_them  ok
 test changes_pg::a_deletion_looks_after_it_has_waited  ok
 test changes_pg::tags_change_on_all_torrents_or_on_none                 ok

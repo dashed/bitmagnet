@@ -595,6 +595,51 @@ async fn blocked(world: &World) -> Vec<u32> {
         .collect()
 }
 
+/// A crawler writes the seeders of several torrents in the order in which they arrived, and has no lock
+/// on the torrents.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_PROCESSOR_TEST_DATABASE_URL)"]
+async fn a_deletion_and_a_scrape_never_wait_for_each_other() -> Result<()> {
+    with_a_database_set_up("api_delete_and_scrape", CIRCLES_STAY, async |world| {
+        const SCRAPE: &str = "UPDATE torrents_torrent_sources SET seeders = 7, updated_at = now() \
+             WHERE source = 'dht' \
+               AND info_hash = (SELECT info_hash FROM torrents WHERE name = $1)";
+        for order in [["torrent 1", "torrent 2"], ["torrent 2", "torrent 1"]] {
+            world
+                .sql(
+                    "INSERT INTO torrents (info_hash, name, size, private, created_at, updated_at) \
+                     SELECT decode(lpad(n::text, 40, '0'), 'hex'), 'torrent ' || n, 1, false, now(), \
+                       now() FROM generate_series(1, 2) AS n ON CONFLICT DO NOTHING; \
+                     INSERT INTO torrent_sources (key, name, created_at, updated_at) \
+                     VALUES ('dht', 'DHT', now(), now()) ON CONFLICT DO NOTHING; \
+                     INSERT INTO torrents_torrent_sources (source, info_hash, created_at, updated_at) \
+                     SELECT 'dht', info_hash, now(), now() FROM torrents ON CONFLICT DO NOTHING",
+                )
+                .await;
+            let created = world.rows(CREATED).await;
+            let seen = [1, 2].map(|n: u32| {
+                json!({ "infoHash": hash(n), "createdAt": created[n as usize - 1] })
+            });
+            let seen = json!({ "torrents": seen });
+            let mut crawler = world.admin.begin().await.expect("begin");
+            let first = sqlx::query(SCRAPE).bind(order[0]);
+            first.execute(&mut *crawler).await.expect("a scrape");
+            let scrapes = async {
+                // Long enough for a deletion to get to the sources, and to wait for this one if it does.
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let second = sqlx::query(SCRAPE).bind(order[1]);
+                second.execute(&mut *crawler).await.expect("a scrape");
+                crawler.commit().await.expect("commit");
+            };
+            let (deleted, ()) = tokio::join!(world.done("/api/torrents/delete", &seen), scrapes);
+            // It started again until the scrape was over.
+            assert_eq!(deleted, json!({ "deleted": 2 }), "{order:?}");
+            assert_eq!(world.rows(NAMES).await, ["torrent 3"]);
+        }
+    })
+    .await
+}
+
 const NAMES: &str = "SELECT name FROM torrents ORDER BY name";
 /// As the answers have it.
 const CREATED: &str =

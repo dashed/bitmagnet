@@ -2,7 +2,6 @@
 
 use std::future::Future;
 use std::ops::{Deref, DerefMut};
-use std::pin::Pin;
 use std::time::Duration;
 
 use sqlx::pool::PoolConnection;
@@ -59,7 +58,7 @@ pub enum CommitError {
 /// second or so, and rolls back.
 ///
 /// Every step uses the transaction up. After an error there is nothing left to commit, and no step
-/// but the commit gives out rows. [`Self::check`] can look at them before:
+/// but the commit gives out rows:
 ///
 /// ```no_run
 /// # async fn delete(pool: &sqlx::PgPool) -> Result<usize, Box<dyn std::error::Error>> {
@@ -150,55 +149,6 @@ impl<T> BoundedTransaction<T> {
         }
     }
 
-    /// Has `work` run its statements, such as those of another crate. The commit gives out what it
-    /// returns.
-    ///
-    /// # Errors
-    ///
-    /// What `work` says, or that the time is over. The transaction is rolled back.
-    pub async fn work<U, E: From<BoundedError>>(
-        mut self,
-        work: impl for<'c> FnOnce(OpenTransaction<'c>) -> Working<'c, U, E>,
-    ) -> Result<BoundedTransaction<U>, E> {
-        let done = timeout_at(self.until, work(OpenTransaction(&mut self.connection)))
-            .await
-            .map_err(|_| BoundedError::TimedOut)?;
-        match done {
-            Ok(returned) => Ok(BoundedTransaction {
-                connection: self.connection,
-                until: self.until,
-                returned,
-            }),
-            Err(error) => {
-                roll_back(self.connection, self.until).await;
-                Err(error)
-            }
-        }
-    }
-
-    /// Looks at what the last query returned, and says what the commit gives out in its place, or
-    /// why there is none.
-    ///
-    /// # Errors
-    ///
-    /// What `check` says. The transaction is rolled back.
-    pub async fn check<U, E>(
-        self,
-        check: impl FnOnce(T) -> Result<U, E>,
-    ) -> Result<BoundedTransaction<U>, E> {
-        match check(self.returned) {
-            Ok(returned) => Ok(BoundedTransaction {
-                connection: self.connection,
-                until: self.until,
-                returned,
-            }),
-            Err(refused) => {
-                roll_back(self.connection, self.until).await;
-                Err(refused)
-            }
-        }
-    }
-
     /// Commits, and gives out the rows of the last query.
     ///
     /// # Errors
@@ -241,7 +191,8 @@ impl<T> BoundedTransaction<T> {
         })
     }
 
-    /// As [`Self::work`], for [`crate::Write`]: `work` also gets what this has returned so far.
+    /// Has `work` run its statements, for [`crate::Write`]. It gets what this has returned so far, and the
+    /// commit gives out what it returns.
     pub(crate) async fn step<U, E: From<BoundedError>>(
         mut self,
         work: impl AsyncFnOnce(OpenTransaction<'_>, T) -> Result<U, E>,
@@ -351,9 +302,6 @@ impl DerefMut for OpenTransaction<'_> {
         self.0
     }
 }
-
-/// What [`BoundedTransaction::work`] waits for.
-pub type Working<'c, T, E> = Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'c>>;
 
 /// Gives the connection back if it still works, and closes it otherwise.
 async fn roll_back(mut connection: ClosedIfDropped, until: Instant) {
