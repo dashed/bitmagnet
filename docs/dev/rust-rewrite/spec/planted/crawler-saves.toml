@@ -83,38 +83,38 @@ caught_by = [
   { program = "crate", test = "pipeline_supervisor::crawler_stages_drive::a_stop_ends_when_the_time_is_up_and_counts_what_it_drops", message = "left: 6200 right: 7200" },
 ]
 
-# The compiler refuses these two, which nothing here can judge yet.
-#
-# [[bugs]]
-# name = "a stage finds the scrapes of a batch without an answer"
-# file = "crates/bitmagnet-dht-crawler/src/persist_torrent_worker.rs"
-# edits = [
-#   { old = """
-#         if let Some(saved) = self.writes.run(held, write).await {
-#             for scrape in plan.into_scrapes(saved) {
-#                 held.found(scrape);
-#             }
-#         }
-# """, new = """
-#         self.writes.run(held, write).await;
-#         for scrape in plan.into_scrapes(crate::batch_write::Saved(())) {
-#             held.found(scrape);
-#         }
-# """ },
-# ]
-# It says: tuple struct constructor `Saved` is private
-#
-# [[bugs]]
-# name = "a stage finds the scrapes before it writes the batch"
-# file = "crates/bitmagnet-dht-crawler/src/persist_torrent_worker.rs"
-# edits = [
-#   { old = "        let write = self.writer", new = """
-#         for scrape in &plan.scrape_candidates {
-#             held.found(*scrape);
-#         }
-#         let write = self.writer""" },
-# ]
-# It says: field `scrape_candidates` of struct `DhtTorrentPersistPlan` is private
+# The compiler refuses these two.
+
+[[bugs]]
+name = "a stage finds the scrapes of a batch without an answer"
+file = "crates/bitmagnet-dht-crawler/src/persist_torrent_worker.rs"
+edits = [
+  { old = """
+        if let Some(saved) = self.writes.run(held, write).await {
+            for scrape in plan.into_scrapes(saved) {
+                held.found(scrape);
+            }
+        }
+""", new = """
+        self.writes.run(held, write).await;
+        for scrape in plan.into_scrapes(crate::batch_write::Saved(())) {
+            held.found(scrape);
+        }
+""" },
+]
+caught_by = [{ program = "crate", refused = "tuple struct constructor `Saved` is private" }]
+
+[[bugs]]
+name = "a stage finds the scrapes before it writes the batch"
+file = "crates/bitmagnet-dht-crawler/src/persist_torrent_worker.rs"
+edits = [
+  { old = "        let write = self.writer", new = """
+        for scrape in &plan.scrape_candidates {
+            held.found(*scrape);
+        }
+        let write = self.writer""" },
+]
+caught_by = [{ program = "crate", refused = "field `scrape_candidates` of struct `DhtTorrentPersistPlan` is private" }]
 
 # The books of the stage.
 
