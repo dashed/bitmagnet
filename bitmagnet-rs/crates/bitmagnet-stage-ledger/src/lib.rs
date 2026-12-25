@@ -28,9 +28,9 @@
 //! ```
 //!
 //! ```compile_fail,E0451
-//! # use bitmagnet_stage_ledger::{Ending, Entry, Ledger, Place};
-//! # let mut ledger = Ledger::new(core::num::NonZeroU64::MIN);
-//! ledger.end(Entry { items: 1, waiting: 0, acts: false, place: Place::Works }, Ending::Worked);
+//! # use bitmagnet_stage_ledger::{Ending, Entry, Ledger};
+//! # let mut ledger = Ledger::new(core::num::NonZeroU64::MIN); let batch = ledger.start().unwrap();
+//! ledger.end(Entry { items: 1, ..batch }, Ending::Worked);
 //! ```
 //!
 //! After every step, for any number of items and in any order:
@@ -42,7 +42,7 @@
 //! ```
 //!
 //! The last one is about the places. Each batch at work has one, and it does one thing at a
-//! time ([`Place`]). So a stage that is held up, by others or by a limit of its own, looks
+//! time. So a stage that is held up, by others or by a limit of its own, looks
 //! different from one that has too few places.
 //!
 //! Once the ledger is closed, nothing goes to work any more. The model is
@@ -69,7 +69,7 @@ use core::num::NonZeroU64;
 pub struct Counts {
     /// The places for more batches.
     pub free: u64,
-    /// The places by what they do ([`Place`]).
+    /// The places by what they do. The batch is worked on.
     pub working: u64,
     pub held_back: u64,
     pub handing_on: u64,
@@ -129,7 +129,7 @@ pub struct Entry {
 
 /// What the place of a batch does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Place {
+enum Place {
     /// The batch is worked on. That takes as long with more places as with fewer.
     Works,
     /// The work waits for a limit that the program has set itself, and goes on after that.

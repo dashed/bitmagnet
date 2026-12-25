@@ -268,10 +268,12 @@ impl DhtOutboundRateLimiter {
         let deadline = deadline.map_or(longest, |deadline| deadline.min(longest));
         let bucket = self.per_ip.get_at(rate_limit_key(addr), now);
         let mut reservation = bucket.reserve_at(now, deadline)?;
+        #[expect(clippy::disallowed_methods, reason = "a rate limit")]
+        let its_turn = sleep_until(reservation.time_to_act);
         tokio::select! {
             biased;
             () = &mut cancellation => Err(DhtRateLimitWaitError::Cancelled),
-            () = sleep_until(reservation.time_to_act) => {
+            () = its_turn => {
                 reservation.commit();
                 Ok(())
             }
