@@ -36,9 +36,9 @@ pub struct Stage {
     pub held: u32,
     /// The most places that this stage can use, because of a rate limit. `None` without one.
     ///
-    /// A stage that may start `L` pieces of work a second, each of which holds its place for
-    /// `t` seconds, never has more than `L * t` of them at work, rounded up. More places
-    /// would stay empty.
+    /// A stage that may start `L` pieces of work a second, one by one, and is done with each
+    /// after `t` seconds at most, never has more than `L * t` of them at work, rounded up. If
+    /// it may start some at once, add their number. More places would stay empty.
     pub most: Option<u64>,
 }
 
@@ -153,8 +153,7 @@ fn can_use(stage: Stage, need: u128) -> bool {
 ///
 /// It is less than 2^96. So even with the highest `cost` its price is less than 2^128.
 fn need(stage: Stage, rate: Rate) -> u128 {
-    let ticks = rate.ticks as u128;
-    let places = (rate.saved as u128 * stage.held as u128 + (ticks - 1)) / ticks;
+    let places = (rate.saved as u128 * stage.held as u128).div_ceil(rate.ticks as u128);
     if places == 0 {
         1
     } else {
@@ -202,7 +201,16 @@ mod tests {
     }
 
     #[test]
+    fn as_many_places_as_the_budget_pays_for() {
+        assert_eq!(divide(1, [(1, 1)]), Some([1]));
+        assert_eq!(divide(2, [(1, 1)]), Some([2]));
+        assert_eq!(divide(3, [(1, 1), (1, 2)]), Some([1, 2]));
+    }
+
+    #[test]
     fn what_would_not_help_stays_unused() {
+        // The second stage could have a third place, but then the first is the brake.
+        assert_eq!(divide(4, [(1, 1), (1, 2)]), Some([1, 2]));
         // For more, all three need a place more.
         assert_eq!(divide(8, [(1, 5), (1, 5), (1, 5)]), Some([2, 2, 2]));
         assert_eq!(divide(9, [(1, 5), (1, 5), (1, 5)]), Some([3, 3, 3]));
@@ -224,11 +232,23 @@ mod tests {
     }
 
     #[test]
+    fn a_rate_limit_holds_for_its_own_stage() {
+        assert_eq!(places(1, &[stage(1, 1, Some(0))]), None);
+        let second = [stage(1, 1, None), stage(1, 2, Some(1))];
+        assert_eq!(places(3, &second), Some([1, 1]));
+    }
+
+    #[test]
     fn without_a_place_for_each_stage_there_is_no_answer() {
+        assert_eq!(divide(0, [(1, 1)]), None);
         assert_eq!(divide(2, [(1, 4), (2, 1)]), None);
-        assert_eq!(divide(100, [(1, 4), (0, 1)]), None);
-        assert_eq!(divide(100, [(1, 0), (2, 1)]), None);
         assert_eq!(divide(0, []), Some([]));
+    }
+
+    #[test]
+    fn a_stage_that_nobody_measured_is_refused() {
+        assert_eq!(divide(100, [(1, 0), (2, 1)]), None);
+        assert_eq!(divide(100, [(1, 4), (0, 1)]), None);
     }
 
     #[test]
@@ -238,6 +258,7 @@ mod tests {
         assert_eq!(divide(u64::MAX, [most; 3]), Some([each; 3]));
         assert_eq!(divide(u64::MAX, [(1, u32::MAX)]), Some([u64::MAX]));
         assert_eq!(divide(u64::MAX, [(1, 1)]), Some([u64::MAX]));
+        assert_eq!(divide(u64::MAX, [(1, 2)]), Some([u64::MAX]));
         // The first attempt is a rate of 2^64 - 1, at which the second stage costs nearly 2^128.
         let uneven = divide(u64::MAX, [(1, 1), (u32::MAX, u32::MAX)]);
         assert_eq!(uneven, Some([2, 1 << 32]));
