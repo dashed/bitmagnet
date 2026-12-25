@@ -674,7 +674,7 @@ driver dht_table::bug_real_dht_table_takes_one_peer              works  diverges
 driver dht_table::bug_real_dht_table_loses_the_newest_peer       works  diverges
 driver dht_table::bug_real_dht_table_keeps_a_peer_too_many       works  diverges
 driver dht_table::bug_real_dht_table_has_one_more_place          works  diverges
-driver dht_table::bug_real_dht_table_refuses_everything          works  diverges
+driver dht_table::bug_real_dht_table_refuses_everything          works  diverges before its first step
 
 driver maintenance_stop::maintenance_stop                                          works  ok in 300 runs
 driver maintenance_stop::maintenance_stop_to_every_corner                          works  ok in 50 runs
