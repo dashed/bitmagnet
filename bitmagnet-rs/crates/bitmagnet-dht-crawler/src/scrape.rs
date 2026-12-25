@@ -268,9 +268,7 @@ impl DhtScrapeWorker {
                 Ok(answer)
             })
         });
-        self.core
-            .run(time.into(), question, Probes::default(), None)
-            .await
+        self.core.run(time, question, Probes::default(), None).await
     }
 }
 
@@ -348,13 +346,12 @@ impl DhtScrapeWorkerCore {
         };
         let before_hand_on: BeforeHandOn =
             Box::new(move |request| Box::pin(before_persist_source_send(request)));
-        self.run(time.into(), question, probes, Some(before_hand_on))
-            .await
+        self.run(time, question, probes, Some(before_hand_on)).await
     }
 
     async fn run(
         &mut self,
-        time: TimeLeft,
+        time: impl Into<TimeLeft>,
         question: Question<GetPeersScrapeResult>,
         probes: Probes,
         before_hand_on: Option<BeforeHandOn>,

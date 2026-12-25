@@ -415,7 +415,7 @@ impl DhtRequestMetaInfoWorker {
             peers: Arc::clone(&self.stats.peers),
         };
         let books = &self.stats.items;
-        let ended = stage::run(stage, &mut self.input, Singles, books, time.into()).await;
+        let ended = stage::run(stage, &mut self.input, Singles, books, time).await;
         let (items, peers) = (books.counts(), &self.stats.peers);
         match ended {
             Ended::Done => DhtRequestMetaInfoWorkerExit::InputClosed,

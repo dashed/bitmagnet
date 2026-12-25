@@ -1516,9 +1516,9 @@ mod tests {
                 });
             }
             // The database never says a word.
-            factories.persist_torrent = Box::new(|stop| {
+            factories.persist_torrent = Box::new(|mut time| {
                 Box::pin(async move {
-                    stop.is_up().await;
+                    time.is_up().await;
                     DhtPersistTorrentWorkerExit::Shutdown {
                         queued_dropped: 0,
                         preplan_dropped: 0,
@@ -1774,7 +1774,7 @@ mod tests {
                 log.push("root_dropped");
                 let _ = root_closed.send(true);
             }),
-            triage: Box::new(move |stop| {
+            triage: Box::new(move |mut time| {
                 Box::pin(async move {
                     triage_gate.mark(&triage_log, "triage_started");
                     match triage_mode {
@@ -1788,7 +1788,7 @@ mod tests {
                         TriageMode::Natural => {
                             tokio::select! {
                                 biased;
-                                () = stop.is_up() => {
+                                () = time.is_up() => {
                                     triage_log.push("triage_cooperative_stop");
                                     DhtInfoHashTriageWorkerExit::Shutdown {
                                         queued_dropped: 0,
@@ -1804,12 +1804,12 @@ mod tests {
                     }
                 })
             }),
-            get_peers: Box::new(move |stop| {
+            get_peers: Box::new(move |mut time| {
                 Box::pin(async move {
                     get_peers_gate.mark(&get_peers_log, "get_peers_started");
                     tokio::select! {
                         biased;
-                        () = stop.is_up() => {
+                        () = time.is_up() => {
                             get_peers_log.push("get_peers_cooperative_stop");
                             DhtGetPeersWorkerExit::Shutdown {
                                 queued_dropped: 0,
@@ -1825,12 +1825,12 @@ mod tests {
                     }
                 })
             }),
-            request_meta_info: Box::new(move |stop| {
+            request_meta_info: Box::new(move |mut time| {
                 Box::pin(async move {
                     request_gate.mark(&request_log, "request_started");
                     tokio::select! {
                         biased;
-                        () = stop.is_up() => {
+                        () = time.is_up() => {
                             request_log.push("request_cooperative_stop");
                             DhtRequestMetaInfoWorkerExit::Shutdown {
                                 queued_dropped: 0,
@@ -1848,12 +1848,12 @@ mod tests {
                     }
                 })
             }),
-            persist_torrent: Box::new(move |stop| {
+            persist_torrent: Box::new(move |mut time| {
                 Box::pin(async move {
                     torrent_gate.mark(&torrent_log, "torrent_started");
                     tokio::select! {
                         biased;
-                        () = stop.is_up() => {
+                        () = time.is_up() => {
                             torrent_log.push("torrent_cooperative_stop");
                             DhtPersistTorrentWorkerExit::Shutdown {
                                 queued_dropped: 0,
@@ -1869,12 +1869,12 @@ mod tests {
                     }
                 })
             }),
-            scrape: Box::new(move |stop| {
+            scrape: Box::new(move |mut time| {
                 Box::pin(async move {
                     scrape_gate.mark(&scrape_log, "scrape_started");
                     tokio::select! {
                         biased;
-                        () = stop.is_up() => {
+                        () = time.is_up() => {
                             scrape_log.push("scrape_cooperative_stop");
                             DhtScrapeWorkerExit::Shutdown {
                                 queued_dropped: 0,
@@ -1890,7 +1890,7 @@ mod tests {
                     }
                 })
             }),
-            persist_source: Box::new(move |stop| {
+            persist_source: Box::new(move |mut time| {
                 Box::pin(async move {
                     source_gate.mark(&source_log, "source_started");
                     match persist_source_mode {
@@ -1901,7 +1901,7 @@ mod tests {
                         PersistSourceMode::Natural => {
                             tokio::select! {
                                 biased;
-                                () = stop.is_up() => {
+                                () = time.is_up() => {
                                     source_log.push("source_cooperative_stop");
                                     DhtPersistSourceWorkerExit::Shutdown {
                                         queued_dropped: 0,
@@ -2310,9 +2310,9 @@ mod tests {
             TriageMode::Natural,
             PersistSourceMode::Panic,
         );
-        factories.scrape = Box::new(|stop| {
+        factories.scrape = Box::new(|mut time| {
             Box::pin(async move {
-                stop.is_up().await;
+                time.is_up().await;
                 DhtScrapeWorkerExit::Shutdown {
                     queued_dropped: 1,
                     tasks_cancelled: 0,

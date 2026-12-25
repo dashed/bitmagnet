@@ -275,7 +275,7 @@ impl DhtPersistSourceWorker {
             within: self.config.batch_interval,
         };
         let books = &self.stats.items;
-        let ended = stage::run(stage, &mut self.input, batches, books, time.into()).await;
+        let ended = stage::run(stage, &mut self.input, batches, books, time).await;
         let items = books.counts();
         match ended {
             Ended::Done => DhtPersistSourceWorkerExit::InputClosed,

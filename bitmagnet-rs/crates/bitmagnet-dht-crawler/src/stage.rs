@@ -38,7 +38,6 @@ use std::future::Future;
 use std::num::NonZeroUsize;
 use std::ops::Deref;
 use std::panic::resume_unwind;
-use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -47,7 +46,6 @@ use bitmagnet_dht::{
     DhtGetPeersReceiver, DhtInfoHashTriageReceiver, DhtInfoHashTriageRequest, DhtScrapeReceiver,
 };
 use bitmagnet_stage_ledger::{Ended as HowItEnded, HandedOn, Next};
-use futures::FutureExt as _;
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::{sleep_until, Instant};
@@ -275,7 +273,7 @@ pub(crate) async fn run<S, Q, T>(
     queue: &mut Q,
     takes: T,
     books: &Books<S::Reason>,
-    time: TimeLeft,
+    time: impl Into<TimeLeft>,
 ) -> Ended
 where
     S: Stage,
@@ -283,8 +281,7 @@ where
     T: Takes<Q::Item, Input = S::Input>,
 {
     let stage = Arc::new(stage);
-    // The tasks are still waited for after it, so it is asked again then.
-    let mut time_is_up = pin!(time.is_up().fuse());
+    let mut time = time.into();
     let mut intake = Intake::new(queue, takes.within(), books);
     let mut tasks = JoinSet::new();
     let mut first_panic = None;
@@ -303,7 +300,7 @@ where
                 let batch_is_due = sleep_until(intake.due);
                 tokio::select! {
                     biased;
-                    () = &mut time_is_up => books.time_is_up(),
+                    () = time.is_up() => books.time_is_up(),
                     Some(ended) = tasks.join_next(), if wait.is_for_a_task() => {
                         let panic = ended.err().filter(JoinError::is_panic);
                         books.task_ended(panic.is_some());
@@ -894,7 +891,7 @@ mod tests {
         let books = Books::default();
         books.begin(NonZeroUsize::MIN, NonZeroUsize::new(3).unwrap());
         let mut polls = 0;
-        let after_one_item = poll_fn(|_| {
+        let after_one_item = poll_fn(move |_| {
             polls += 1;
             if polls == 2 {
                 Poll::Ready(())

@@ -315,13 +315,13 @@ impl DhtPersistTorrentWorker {
         )
     }
 
-    /// Saves torrents until nobody can send any more, or until `time_is_up`.
+    /// Saves torrents until nobody can send any more, or until its time is up.
     pub async fn run(mut self, time: impl Into<TimeLeft>) -> DhtPersistTorrentWorkerExit {
         let batches = Batches {
             within: self.config.batch_interval,
         };
         let books = &self.stats.items;
-        let ended = stage::run(self.stage, &mut self.input, batches, books, time.into()).await;
+        let ended = stage::run(self.stage, &mut self.input, batches, books, time).await;
         let items = books.counts();
         match ended {
             Ended::Done => DhtPersistTorrentWorkerExit::InputClosed,

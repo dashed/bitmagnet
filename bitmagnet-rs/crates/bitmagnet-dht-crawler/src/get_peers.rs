@@ -285,9 +285,7 @@ impl DhtGetPeersWorker {
                 Ok(answer)
             })
         });
-        self.core
-            .run(time.into(), question, Probes::default(), None)
-            .await
+        self.core.run(time, question, Probes::default(), None).await
     }
 }
 
@@ -365,13 +363,12 @@ impl DhtGetPeersWorkerCore {
         };
         let before_hand_on: BeforeHandOn =
             Box::new(move |request| Box::pin(before_meta_info_send(request)));
-        self.run(time.into(), question, probes, Some(before_hand_on))
-            .await
+        self.run(time, question, probes, Some(before_hand_on)).await
     }
 
     async fn run(
         &mut self,
-        time: TimeLeft,
+        time: impl Into<TimeLeft>,
         question: Question<GetPeersResult>,
         probes: Probes,
         before_hand_on: Option<BeforeHandOn>,

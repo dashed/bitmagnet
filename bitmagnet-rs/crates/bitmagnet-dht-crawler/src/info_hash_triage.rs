@@ -371,8 +371,8 @@ impl DhtInfoHashTriageWorker {
         )
     }
 
-    /// Runs until nobody can send it a hash any more, or until `shutdown` resolves: then the
-    /// time is up, and it drops what it has.
+    /// Runs until nobody can send it a hash any more, or until its time is up: then it
+    /// drops what it has.
     pub async fn run(self, time: impl Into<TimeLeft>) -> DhtInfoHashTriageWorkerExit {
         let Self {
             mut input,
@@ -382,7 +382,7 @@ impl DhtInfoHashTriageWorker {
         let batches = Batches {
             within: triage.config.batch_interval,
         };
-        let ended = stage::run(triage, &mut input, batches, &items, time.into()).await;
+        let ended = stage::run(triage, &mut input, batches, &items, time).await;
         let counts = items.counts();
         match ended {
             Ended::Done => DhtInfoHashTriageWorkerExit::InputClosed,

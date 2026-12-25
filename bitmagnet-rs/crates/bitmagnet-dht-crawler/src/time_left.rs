@@ -5,18 +5,23 @@
 //! run, only a [`Deadline`] makes one, and the supervisor of the pipeline has the only
 //! deadline. So no stage starts without an end.
 
-use std::future::Future;
+use std::future::{pending, Future};
 use std::pin::Pin;
 
 use tokio::sync::watch;
 
 /// What a stage needs to run: it tells when the time is up.
 #[must_use = "a stage runs only with it"]
-pub struct TimeLeft(Pin<Box<dyn Future<Output = ()> + Send>>);
+pub struct TimeLeft(Option<Pin<Box<dyn Future<Output = ()> + Send>>>);
 
 impl TimeLeft {
-    pub(crate) async fn is_up(self) {
-        self.0.await;
+    /// Comes once, and never again after that.
+    pub(crate) async fn is_up(&mut self) {
+        match &mut self.0 {
+            Some(end) => end.await,
+            None => pending().await,
+        }
+        self.0 = None;
     }
 }
 
@@ -28,7 +33,7 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     fn from(end: F) -> Self {
-        Self(Box::pin(end))
+        Self(Some(Box::pin(end)))
     }
 }
 
@@ -45,10 +50,10 @@ impl Deadline {
 
     pub(crate) fn time_left(&self) -> TimeLeft {
         let mut is_over = self.is_over.subscribe();
-        TimeLeft(Box::pin(async move {
+        TimeLeft(Some(Box::pin(async move {
             // It is an error if the deadline is gone, and then the time is up as well.
             let _ = is_over.wait_for(|is_over| *is_over).await;
-        }))
+        })))
     }
 
     pub(crate) fn end(&self) {
@@ -64,25 +69,26 @@ mod tests {
 
     use super::*;
 
-    #[tokio::test]
-    async fn the_time_of_every_stage_ends_at_once() {
+    #[test]
+    fn the_time_of_every_stage_ends_at_once_and_only_once() {
         let deadline = Deadline::new();
-        let mut early = Box::pin(deadline.time_left().is_up());
-        assert_eq!(early.as_mut().now_or_never(), None);
+        let mut early = deadline.time_left();
+        assert_eq!(early.is_up().now_or_never(), None);
 
         deadline.end();
-        assert_eq!(early.now_or_never(), Some(()));
+        assert_eq!(early.is_up().now_or_never(), Some(()));
+        assert_eq!(early.is_up().now_or_never(), None);
         // One that begins only now has no time at all.
         assert_eq!(deadline.time_left().is_up().now_or_never(), Some(()));
     }
 
-    #[tokio::test]
-    async fn no_stage_goes_on_without_its_deadline() {
+    #[test]
+    fn no_stage_goes_on_without_its_deadline() {
         let deadline = Deadline::new();
-        let mut left = Box::pin(deadline.time_left().is_up());
-        assert_eq!(left.as_mut().now_or_never(), None);
+        let mut left = deadline.time_left();
+        assert_eq!(left.is_up().now_or_never(), None);
         drop(deadline);
-        assert_eq!(left.now_or_never(), Some(()));
+        assert_eq!(left.is_up().now_or_never(), Some(()));
     }
 
     #[test]
