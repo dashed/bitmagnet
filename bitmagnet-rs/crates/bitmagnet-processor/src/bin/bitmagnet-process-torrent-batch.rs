@@ -1,12 +1,13 @@
 //! Standalone, non-deployed Rust `process_torrent_batch` queue worker.
 
-use std::convert::Infallible;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use bitmagnet_queue::worker::{work, Pace, QueueWork, WorkerCounts};
+use bitmagnet_program::{run, Ended, Program, Start, StopLimit, Work};
+use bitmagnet_queue::worker::{work_until, Pace, QueueWork, WorkerCounts};
 use bitmagnet_queue::{Claim, Cleanup, DequeuedJob, JobVerdict, QueueStore, PROCESS_TORRENT_BATCH};
 use clap::Parser;
+use futures::FutureExt as _;
 use sqlx::postgres::PgPoolOptions;
 
 #[derive(Debug, Parser)]
@@ -27,8 +28,8 @@ struct Args {
     #[arg(long, default_value_t = 600)]
     job_timeout_seconds: u64,
     /// How long an in-flight job may run after SIGTERM before it is abandoned
-    /// (0 abandons it at once). Keep it under the pod's
-    /// `terminationGracePeriodSeconds`.
+    /// (0 abandons it at once). A second SIGTERM abandons it too. The pod's
+    /// `terminationGracePeriodSeconds` has to be at least 7 seconds longer.
     #[arg(long, default_value_t = 20)]
     shutdown_grace_seconds: u64,
     /// Also delete the finished jobs of all queues once they have been kept for
@@ -44,8 +45,6 @@ struct Batch {
 }
 
 impl QueueWork for Batch {
-    type FlushError = Infallible;
-
     fn claim(&self) -> Claim<'_> {
         Claim::Next(PROCESS_TORRENT_BATCH)
     }
@@ -77,20 +76,41 @@ impl QueueWork for Batch {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+/// What the start does beside the wait for a connection.
+const TO_START: Duration = Duration::from_secs(5);
+
+fn main() -> Result<Ended> {
     bitmagnet_common::init_tracing();
     let args = Args::parse();
     validate_args(&args)?;
+    let program = Program {
+        name: "bitmagnet-process-torrent-batch",
+        // Whoever asks how it is asks the metrics server.
+        http: (),
+        start_within: Duration::from_secs(args.postgres_acquire_timeout_seconds) + TO_START,
+        stop: StopLimit::OfTheWork(Duration::from_secs(args.shutdown_grace_seconds)),
+    };
+    Ok(run(program, async |start| start_worker(&args, start).await))
+}
 
+async fn start_worker(args: &Args, start: &mut Start) -> Result<Work<()>> {
     let pool = PgPoolOptions::new()
         .max_connections(args.postgres_max_connections)
         .acquire_timeout(Duration::from_secs(args.postgres_acquire_timeout_seconds))
         .connect(&args.postgres_dsn)
         .await
         .context("connecting batch worker to PostgreSQL")?;
+    let closes = pool.clone();
+    start.close_at_the_end("the PostgreSQL pool", async move {
+        // A COMMIT that never had an answer keeps its connection. That is no loss.
+        let _ = tokio::time::timeout(Duration::from_secs(1), closes.close()).await;
+    });
     let store = QueueStore::new(pool.clone());
     let metrics_store = store.clone();
+    start.measure(move || {
+        let store = metrics_store.clone();
+        async move { Ok(store.status_metric_families().await?) }
+    });
     let counts =
         WorkerCounts::register(bitmagnet_common::metrics::registry(), PROCESS_TORRENT_BATCH)
             .context("registering batch worker metrics")?;
@@ -99,21 +119,11 @@ async fn main() -> Result<()> {
         .then(|| Cleanup::register(bitmagnet_common::metrics::registry()))
         .transpose()
         .context("registering cleanup metrics")?;
-    let _metrics_server =
-        bitmagnet_common::metrics::maybe_spawn_metrics_server_with_async_gatherer(move || {
-            let store = metrics_store.clone();
-            async move { store.status_metric_families().await }
-        })
-        .await
-        .context("starting batch worker metrics listener")?;
     let pace = Pace {
         check_interval: Duration::from_secs(args.check_interval_seconds),
         check_jitter: Duration::ZERO,
         job_timeout: Duration::from_secs(args.job_timeout_seconds),
         stop_grace: Duration::from_secs(args.shutdown_grace_seconds),
-        // The batch queue has nothing to flush.
-        flush_every: None,
-        flush_timeout: Duration::ZERO,
     };
 
     tracing::info!(
@@ -126,17 +136,21 @@ async fn main() -> Result<()> {
         cleanup = args.cleanup,
         "starting standalone Rust batch worker"
     );
-    work(
-        &pool,
-        &Batch { store },
-        &pace,
-        &counts,
-        cleanup.as_ref(),
-        bitmagnet_common::serve::shutdown_signal(),
-    )
-    .await
-    .flushed
-    .context("Rust batch worker stopped")
+    Ok(Work::new(
+        (),
+        |stop| async move {
+            let asked = stop.asked().map(|()| stop.time_is_up());
+            let batch = Batch { store };
+            work_until(&pool, &batch, &pace, &counts, cleanup.as_ref(), asked).await
+        },
+        ended_well,
+    ))
+}
+
+/// A job that was dropped is still in the queue, so that is no failure.
+fn ended_well(dropped: Option<&Option<String>>) -> Result<()> {
+    dropped.context("the loop did not end")?;
+    Ok(())
 }
 
 fn validate_args(args: &Args) -> Result<()> {

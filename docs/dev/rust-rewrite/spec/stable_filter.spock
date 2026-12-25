@@ -1,0 +1,159 @@
+// The filter of blocked torrents as it really is, in small (#34). It has a fixed size, so it has to
+// forget. Each addition lowers a run of cells by 1, from a cell that is chosen at random, and then
+// sets the cells of the new hash to the highest value. A hash is blocked while none of its cells is 0.
+//
+// blocked_hashes.spock and shared_filter.spock have a set in its place: the hashes that were added.
+// This one shows what they leave out, and why their rules still say something. Whoever writes the
+// filter under its lock leaves what everyone has added so far, aged as if one process had done it all.
+//
+// Code: bitmagnet-bloom, whose tests compare pages with a whole filter byte by byte, and
+// github.com/tylertreat/BoomFilters for Go.
+
+type Writer;
+
+// The real one has 100,000,000 cells from 0 to 3, 5 for each hash, and lowers 49 at a time.
+const CELLS: Nat;
+const HIGHEST: Nat;
+const RUN: Nat;
+// How many additions there are in all.
+const ADDITIONS: Nat;
+// Whether a writer takes the lock before it reads the filter.
+const LOCKS: Bool;
+
+type Hash =
+    | A
+    | B
+    | C
+
+struct Addition {
+    hash: Hash,
+    start: Nat,
+}
+
+type At =
+    | Idle
+    | Writing { read: Map<Nat, Nat>, addition: Addition }
+
+struct State {
+    cells: Map<Nat, Nat>,
+    at: Map<Writer, At>,
+    // Only rules read it: every addition that was written, in this order.
+    added: Seq<Addition>,
+}
+
+// A shares a cell with B, and none with C.
+fn cells_of(hash: Hash) -> Set<Nat> {
+    match hash {
+        A => ({0, 1}),
+        B => ({1, 2}),
+        C => ({3, 4}),
+    }
+}
+
+fn empty() -> Map<Nat, Nat> {
+    {cell -> 0 for cell in 0..CELLS}
+}
+
+fn with(cells: Map<Nat, Nat>, addition: Addition) -> Map<Nat, Nat> {
+    let lowered = {(addition.start + offset) % CELLS for offset in 0..RUN};
+    {
+        cell -> if cell in cells_of(addition.hash) {
+            HIGHEST
+        } else if cell in lowered && cells[cell] > 0 {
+            cells[cell] - 1
+        } else {
+            cells[cell]
+        } for cell in 0..CELLS
+    }
+}
+
+impl State {
+    action init() -> State {
+        State { cells: empty(), at: {w -> Idle for w: Writer}, added: [], }
+    }
+
+    action read(self, w: Writer, addition: Addition) -> State {
+        require self.at[w] == Idle && self.added.len() < ADDITIONS;
+        require !LOCKS
+        || all other: Writer {
+            self.at[other] == Idle
+        };
+        Self {
+            ..self,
+            at: self.at.update(w, Writing { read: self.cells, addition }),
+        }
+    }
+
+    action write(self, w: Writer) -> State {
+        require let Writing { read, addition } = self.at[w];
+        Self {
+            cells: with(read, addition),
+            at: self.at.update(w, Idle),
+            added: self.added.push(addition),
+        }
+    }
+
+    action next(self) -> State {
+        any w: Writer {
+            any hash: Hash {
+                any start in 0..CELLS {
+                    self.read(w, Addition { hash, start })
+                }
+            },
+            self.write(w),
+        }
+    }
+
+    // The filter is the one before plus this writer's addition, with its ageing. So nobody undoes
+    // what someone else has written.
+    fn everyones_additions_are_there(self) -> Bool {
+        self.cells == self.added.fold(empty(), with)
+    }
+
+    fn a_hash_that_was_added_is_found(self) -> Bool {
+        self.added.all(
+            fn(addition) {
+                all cell in cells_of(addition.hash) {
+                    self.cells[cell] > 0
+                }
+            }
+        )
+    }
+}
+
+model stable_filter {
+    type Writer = {rust, go};
+    const CELLS = 5;
+    const HIGHEST = 3;
+    const RUN = 2;
+    const ADDITIONS = 3;
+    const LOCKS = true;
+    init = State::init;
+    next = State::next;
+    // Two later additions are not enough to forget a hash.
+    invariants = [
+        State::everyones_additions_are_there,
+        State::a_hash_that_was_added_is_found,
+    ];
+    symmetry = [Writer];
+    deadlock = false;
+}
+
+// A is added, and then three others lower the same cell of A. Go's filter does it too, whoever writes
+// it and in whatever design.
+model known_limit_a_hash_that_was_added_is_forgotten {
+    ..stable_filter;
+    type Writer = {rust};
+    const ADDITIONS = 4;
+    invariants = [State::a_hash_that_was_added_is_found];
+    symmetry = [];
+    expect = invariant(State::a_hash_that_was_added_is_found);
+}
+
+// What it isn't: without the lock, an addition is gone at once.
+model bug_a_writer_undoes_another {
+    ..stable_filter;
+    const LOCKS = false;
+    invariants = [State::everyones_additions_are_there];
+    expect = invariant(State::everyones_additions_are_there);
+}

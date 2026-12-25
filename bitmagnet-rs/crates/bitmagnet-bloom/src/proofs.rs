@@ -138,6 +138,9 @@ static mut CELLS: [usize; 6] = [usize::MAX; 6];
 static mut HELD: [u8; 6] = [0; 6];
 static mut CELL_COUNT: usize = 0;
 
+/// What the stand-ins get instead of the packed cells, which they do not look at.
+const NO_BYTES: &[u8] = &[];
+
 /// Looks at these cells, whatever they hold.
 fn look_at(cells: &[usize], bits_per_cell: u8) {
     for (place, &index) in cells.iter().enumerate() {
@@ -149,7 +152,7 @@ fn look_at(cells: &[usize], bits_per_cell: u8) {
 }
 
 /// Stands for `get_cell`. It refuses what the proofs about `get_cell` leave out.
-fn held(_: &[u8], bits_per_cell: u8, index: usize) -> u8 {
+fn held(_: &(impl Bytes + ?Sized), bits_per_cell: u8, index: usize) -> u8 {
     unsafe {
         assert!(index < CELL_COUNT);
         let mut place = 0;
@@ -165,7 +168,7 @@ fn held(_: &[u8], bits_per_cell: u8, index: usize) -> u8 {
 
 /// Stands for `set_cell`. It refuses what the proof about `set_cell` leaves out. An entry can have a
 /// cell twice, so this goes through all.
-fn hold(_: &mut [u8], bits_per_cell: u8, index: usize, value: u8) {
+fn hold(_: &mut (impl Bytes + ?Sized), bits_per_cell: u8, index: usize, value: u8) {
     unsafe {
         assert!(index < CELL_COUNT && value <= u8::MAX >> (8 - bits_per_cell));
         let mut place = 0;
@@ -180,7 +183,7 @@ fn hold(_: &mut [u8], bits_per_cell: u8, index: usize, value: u8) {
 
 /// [`held`] for a proof that looks at one cell. Kani refuses a loop in what the body of a loop with an
 /// invariant calls.
-fn first_held_at(_: &[u8], bits_per_cell: u8, index: usize) -> u8 {
+fn first_held_at(_: &(impl Bytes + ?Sized), bits_per_cell: u8, index: usize) -> u8 {
     unsafe {
         assert!(index < CELL_COUNT);
         if CELLS[0] == index {
@@ -192,7 +195,7 @@ fn first_held_at(_: &[u8], bits_per_cell: u8, index: usize) -> u8 {
 }
 
 /// [`hold`] for a proof that looks at one cell.
-fn hold_first_at(_: &mut [u8], bits_per_cell: u8, index: usize, value: u8) {
+fn hold_first_at(_: &mut (impl Bytes + ?Sized), bits_per_cell: u8, index: usize, value: u8) {
     unsafe {
         assert!(index < CELL_COUNT && value <= u8::MAX >> (8 - bits_per_cell));
         if CELLS[0] == index {
@@ -235,7 +238,13 @@ pub(super) fn run_is_decremented(
 
 /// Stands for `decrement_adjacent`, and does what
 /// [`a_decrement_takes_one_from_each_cell_of_its_run_down_to_zero`] says.
-fn take_one_from_the_run(_: &mut [u8], _: u8, start: usize, count: usize, cell_count: usize) {
+fn take_one_from_the_run(
+    _: &mut (impl Bytes + ?Sized),
+    _: u8,
+    start: usize,
+    count: usize,
+    cell_count: usize,
+) {
     unsafe {
         assert!(cell_count == CELL_COUNT && start < cell_count && count <= cell_count);
         for place in 0..6 {
@@ -435,11 +444,11 @@ fn add_fills_the_cells_of_the_entry_and_decrements_one_run() {
     let entry = any_entries(geometry)[0];
     let (start, index) = (any_index(geometry), any_index(geometry));
     look_at(&[index], geometry.bits_per_cell());
-    let before = held(&[], geometry.bits_per_cell(), index);
+    let before = held(NO_BYTES, geometry.bits_per_cell(), index);
 
     filter.add(&[0], &mut Start(start));
 
-    let after = held(&[], geometry.bits_per_cell(), index);
+    let after = held(NO_BYTES, geometry.bits_per_cell(), index);
     assert_eq!(after, after_an_add(&filter, &entry, start, index, before));
     kani::cover!(after == before && before != 0, "a cell that stays");
     kani::cover!(after < before, "a cell of the run");
@@ -460,13 +469,13 @@ fn test_and_add_answers_like_test_and_leaves_what_add_leaves() {
     let (start, index) = (any_index(geometry), any_index(geometry));
     let [a, b, c, d, e] = entry;
     look_at(&[a, b, c, d, e, index], geometry.bits_per_cell());
-    let before = held(&[], geometry.bits_per_cell(), index);
+    let before = held(NO_BYTES, geometry.bits_per_cell(), index);
     let found = filter.test(&[0]);
 
     let answer = filter.test_and_add(&[0], &mut Start(start));
 
     assert_eq!(answer, found);
-    let after = held(&[], geometry.bits_per_cell(), index);
+    let after = held(NO_BYTES, geometry.bits_per_cell(), index);
     assert_eq!(after, after_an_add(&filter, &entry, start, index, before));
     kani::cover!(answer, "an entry that is found");
     kani::cover!(!answer, "an entry that is not");
@@ -489,7 +498,7 @@ fn test_finds_an_entry_if_and_only_if_none_of_its_cells_is_zero() {
     let width = filter.geometry.bits_per_cell();
     let zeros = entry
         .iter()
-        .filter(|&&index| held(&[], width, index) == 0)
+        .filter(|&&index| held(NO_BYTES, width, index) == 0)
         .count();
     assert_eq!(found, zeros == 0);
     kani::cover!(found, "found");
