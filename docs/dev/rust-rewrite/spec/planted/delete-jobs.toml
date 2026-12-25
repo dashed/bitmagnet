@@ -10,8 +10,7 @@ databases = { BITMAGNET_PROCESSOR_TEST_DATABASE_URL = "bitmagnet_processor_write
 spec = "delete_jobs"
 databases = { BITMAGNET_PROCESSOR_TEST_DATABASE_URL = "bitmagnet_delete_jobs" }
 
-# The same jobs in Go and in the worker. Whether a hash is blocked is a question to the filter, beside
-# Spock's replay: the filter is in no table that the replay reads.
+# The same jobs in Go and in the worker. Spock replays what the worker commits.
 [programs.job_parity]
 cargo = "-p bitmagnet-live-parity --test job_parity"
 helpers = { BITMAGNET_JOB_ORACLE = "go-jobs" }
@@ -83,7 +82,7 @@ edits = [
   { old = "    if !info_hashes.is_empty() {\n        write(", new = "    if false {\n        write(" },
 ]
 caught_by = [
-  { program = "job_parity", test = "controls::a_deletion_does_not_depend_on_its_neighbours", message = 'alone: deleted, not blocked: ["' },
+  { program = "job_parity", test = "controls::a_deletion_does_not_depend_on_its_neighbours", message = 'alone: the model refuses line 5: Fields({"blocked"})' },
   { program = "delete_jobs", driver = "a_second_run", ends = "diverges", at = "write" },
 ]
 

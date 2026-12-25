@@ -355,6 +355,7 @@ model sole_settlement::bug_delete_needs_a_neighbour                       invari
 model sole_settlement::bug_delete_fails_with_its_neighbour                invariant State::good_torrents_never_fail
 model sole_settlement::bug_deletes_a_changed_torrent                      invariant State::deletes_what_it_read
 model sole_settlement::bug_misses_what_it_deleted                         invariant State::deleted_never_fail
+model sole_settlement::bug_blocks_nothing                                 invariant State::blocks_what_is_gone
 model sole_settlement::traces_delete_needs_a_neighbour                    ok in only 0 states
 model sole_settlement::traces_deletes_a_changed_torrent                   ok in only 0 states
 model sole_settlement::traces_misses_what_it_deleted                      ok in only 0 states
@@ -848,6 +849,7 @@ trace sole_settlement/commits-missing-child::commits                         div
 trace sole_settlement/commits-wrong-association::commits                     diverges at line 10
 trace sole_settlement/commits-skips-a-delete-alone::commits                  diverges at line 3
 trace sole_settlement/commits-skips-a-delete-beside-good::commits            diverges at line 3
+trace sole_settlement/commits-does-not-block::commits                        diverges at line 5
 
 # The fixed jobs of job_parity, commit by commit. The models of the last two are of the other mode.
 trace sole_settlement/generated-failed-in-part::generated                    matches all 5 lines
@@ -892,6 +894,7 @@ test worker_pg::committed_effects::an_error_is_no_evidence_of_a_rollback  ok
 test worker_pg::committed_effects::a_worker_that_loses_or_misplaces_something_is_refused  ok
 test worker_pg::committed_effects::a_cut_or_malformed_run_is_told_from_a_refused_one  ok
 test worker_pg::committed_effects::a_deletion_is_part_of_a_run_and_a_skipped_one_is_refused  ok
+test worker_pg::committed_effects::a_deletion_that_does_not_block_the_hash_is_refused  ok
 test worker_pg::committed_effects::a_stop_during_a_split_leaves_all_of_it_or_nothing  ok
 test worker_pg::deletes::a_deletion_does_not_depend_on_the_other_torrents_of_its_job  ok
 test worker_pg::deletes::a_failed_deletion_is_tried_again_and_then_reported  ok

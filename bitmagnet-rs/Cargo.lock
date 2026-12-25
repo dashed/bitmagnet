@@ -933,6 +933,8 @@ dependencies = [
 name = "bitmagnet-commit-trace"
 version = "0.1.0"
 dependencies = [
+ "bitmagnet-blocking",
+ "bitmagnet-model",
  "serde_json",
  "spock_engine",
  "spock_ir",

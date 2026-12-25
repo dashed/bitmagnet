@@ -761,6 +761,40 @@ async fn a_deletion_is_part_of_a_run_and_a_skipped_one_is_refused() {
     }
 }
 
+/// The transaction that deletes a torrent has to block its hash too. No row shows that, so the run is
+/// refused at the end of the poll.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
+async fn a_deletion_that_does_not_block_the_hash_is_refused() {
+    let pool = connect().await;
+    remove_fault(&pool).await;
+    seed_torrent(&pool, HASH_A, BANNED_NAME, 1_000).await;
+    // An earlier test may have blocked it.
+    let forget = "UPDATE bloom_filters SET oid = NULL;";
+    sqlx::raw_sql(forget)
+        .execute(&pool)
+        .await
+        .expect("an empty filter");
+    let torrents = vec![torrent(HASH_A, "Doomed", None)];
+    let mut stage = Stage::set("commits-does-not-block", pool, torrents, vec![]).await;
+    stage.enqueue(&[HASH_A]).await;
+    stage
+        .fault("AFTER DELETE", "torrents", "true", forget)
+        .await;
+    stage.poll().await.0.expect("the worker sees no error");
+    stage.repair().await;
+    let run = stage.end().await;
+    let Verdict::Refused(refusal) = COMMITS.read(&run.recording) else {
+        panic!("{}", COMMITS.read(&run.recording));
+    };
+    assert_eq!(
+        (refusal.line, &refusal.reason),
+        (5, &Reason::fields(["blocked"])),
+        "{}",
+        refusal.report
+    );
+}
+
 /// A good run, spoilt afterwards. Without its last commit it is still a run of the model, so
 /// only the database can tell. A line that says nothing the model knows is no refusal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
