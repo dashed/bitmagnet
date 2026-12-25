@@ -55,6 +55,17 @@ impl Worker {
     /// Has it claim this job. `false` if the queue does not give it out.
     pub(super) async fn claim(&mut self, database: &Database, id: &str) -> Result<bool> {
         make_due(database, id).await?;
+        self.claim_as_it_is(database, id, Vec::new()).await
+    }
+
+    /// The same, but the job has to be due already. The Rust queue passes over
+    /// `excluded`.
+    pub(super) async fn claim_as_it_is(
+        &mut self,
+        database: &Database,
+        id: &str,
+        excluded: Vec<String>,
+    ) -> Result<bool> {
         match self {
             Self::Go(go) => Ok(go.ask(&json!({ "claim": id }))?["took"] == true),
             Self::Rust(jobs) => {
@@ -65,7 +76,7 @@ impl Worker {
                     consume_process_torrent(
                         &store,
                         ProcessTorrentAdmission::Sole,
-                        &[],
+                        &excluded,
                         |job| async move {
                             let _ = claimed.send(job.id);
                             ended.await.expect("the test ends the job")
