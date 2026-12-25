@@ -327,23 +327,38 @@ impl State {
         PRUNES && upto + MARGIN <= self.now && self.old(upto) != {}
     }
 
-    fn mark(self, upto: Time) -> Time {
-        let newest = choose time in {self.deleted[t] for t in self.old(upto)} {
-            all t in self.old(upto) {
+    fn mark(self, rows: Set<Torrent>) -> Time {
+        let newest = choose time in {self.deleted[t] for t in rows} {
+            all t in rows {
                 self.deleted[t] <= time
             }
         };
         if newest > self.pruned { newest } else { self.pruned }
     }
 
+    fn pruned_by(self, rows: Set<Torrent>) -> State {
+        Self {
+            ..self,
+            deleted: {t -> self.deleted[t] for t in self.deleted.keys() - rows},
+            pruned: self.mark(rows),
+        }
+    }
+
     // One statement deletes the rows up to a time, whoever sends it.
     action prune(self, upto: Time) -> State {
         require self.may_prune(upto);
         Self {
-            ..self,
-            deleted: {t -> self.deleted[t] for t in self.deleted.keys() - self.old(upto)},
-            pruned: self.mark(upto),
+            ..self.pruned_by(self.old(upto)),
             #gone: self.#gone | {self.deleted[t] for t in self.old(upto)},
+        }
+    }
+
+    // It may leave out a row that somebody else is writing, so an older one than the mark can stay.
+    action prune_but(self, upto: Time, left: Torrent) -> State {
+        require self.may_prune(upto) && left in self.old(upto) && self.old(upto) != {left};
+        Self {
+            ..self.pruned_by(self.old(upto) - {left}),
+            #gone: self.#gone | {self.deleted[t] for t in self.old(upto) - {left}},
         }
     }
 
@@ -352,7 +367,7 @@ impl State {
         require self.may_prune(upto);
         Self {
             ..self,
-            pruned: if DESIGN == MarksOutside { self.mark(upto) } else { self.pruned },
+            pruned: if DESIGN == MarksOutside { self.mark(self.old(upto)) } else { self.pruned },
         }
     }
 
@@ -619,6 +634,10 @@ impl State {
             any t: Torrent,
             stamp: Time { self.put(t, stamp), self.classify(t, stamp), self.delete(t, stamp), },
             any upto: Time { self.prune(upto), self.prune_in_vain(upto), },
+            any upto: Time,
+            left: Torrent {
+                self.prune_but(upto, left)
+            },
             self.pass_time(),
         }
     }
@@ -724,7 +743,6 @@ impl State {
             any stamp: Time {
                 self.delete_all(stamp)
             },
-            any upto: Time { self.prune(upto), self.prune_in_vain(upto), },
             self.take_up(),
             self.refresh(),
             any how: Failure {
@@ -732,6 +750,10 @@ impl State {
             },
             self.restart(),
         }
+    }
+
+    action drive_with_prunes(self) -> State {
+        any { self.drive(), any upto: Time { self.prune(upto), self.prune_in_vain(upto), }, }
     }
 
     // The driver loses what it can, except for the watermark. Before the first window there is
@@ -1035,6 +1057,7 @@ model driven_prunes {
     const TORRENTS = 2;
     const PAGE = 1;
     const PRUNES = true;
+    next = State::drive_with_prunes;
 }
 
 model driven_path_prunes {
