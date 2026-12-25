@@ -11,17 +11,12 @@ bitmagnet-bloom StableBloomGeometry::max_cell_value
 bitmagnet-bloom StableBloomGeometry::packed_bytes
 bitmagnet-commit-trace Image::apply
 bitmagnet-common Config
-bitmagnet-common LIVENESS_PATH
-bitmagnet-common LONGEST_WAIT_SECS
 bitmagnet-common Layered
 bitmagnet-common Layered::defaults
 bitmagnet-common Layered::merge_env
 bitmagnet-common Layered::merge_yaml_file
 bitmagnet-common env_key
-bitmagnet-common register_gauge
-bitmagnet-common register_int_gauge
 bitmagnet-db DbConfig::from_compatible_lookup
-bitmagnet-db GOOSE_VERSION_HISTORY_SQL
 bitmagnet-dht DHT_DISCOVERY_QUEUE_CAPACITY
 bitmagnet-dht DHT_RUNTIME_HEALTH_INITIAL_GRACE
 bitmagnet-dht DHT_RUNTIME_HEALTH_SUCCESS_FRESHNESS
@@ -117,14 +112,6 @@ bitmagnet-dht-crawler-app DhtCrawlerWriterStatusResponse
 bitmagnet-dht-crawler-app DhtCrawlerWriterWriteStatus
 bitmagnet-dht-crawler-app register_writer_metrics
 bitmagnet-dht-crawler-app writer_http_router
-bitmagnet-dht-observe DHT_OBSERVE_MAX_SHUTDOWN_TIMEOUT_SECONDS
-bitmagnet-dht-observe DhtCrawlerObserveOnlyObservationStatus
-bitmagnet-dht-observe DhtCrawlerObserveOnlyRuntimeStatus
-bitmagnet-dht-observe DhtCrawlerObserveOnlyStatusResponse
-bitmagnet-dht-observe DhtObserveShutdownTimeout::from_seconds
-bitmagnet-dht-observe observe_only_http_router
-bitmagnet-dht-observe register_observe_only_metrics
-bitmagnet-diff load_jsonl
 bitmagnet-filesearch Cell
 bitmagnet-filesearch CompareOutcome
 bitmagnet-filesearch DEFAULT_DEADLINE_SECS
@@ -165,9 +152,6 @@ bitmagnet-filesearch files_cte
 bitmagnet-filesearch quote_literal
 bitmagnet-filesearch rollup_plan
 bitmagnet-filesearch run_case_pair
-bitmagnet-fts MAX_LEXEME_BYTES
-bitmagnet-fts Tsvector::labels
-bitmagnet-fts TsvectorWeight::as_char
 bitmagnet-graphql MAX_QUEUE_JOBS_FILTER_VALUES
 bitmagnet-graphql MAX_QUEUE_JOBS_OFFSET
 bitmagnet-graphql MAX_QUEUE_NAME_CHARS
@@ -214,7 +198,6 @@ bitmagnet-graphql TorrentTagMutationsRuntimeData::new
 bitmagnet-graphql Version
 bitmagnet-graphql build_runtime_search_schema_with_tag_mutations
 bitmagnet-graphql build_search_schema
-bitmagnet-live-parity ORACLE_ENV
 bitmagnet-metadata-rules *  # 229
 bitmagnet-metainfo FileTree
 bitmagnet-metainfo FileTree::file
@@ -238,8 +221,6 @@ bitmagnet-queue GoTime::zero
 bitmagnet-queue MAX_BACKOFF_SECONDS
 bitmagnet-queue ProcessTorrentBatchParams::apis_disabled
 bitmagnet-queue deterministic_seconds
-bitmagnet-release pin_letter_class
-bitmagnet-release rex_tokens_from_keywords
 bitmagnet-search BOOST_A
 bitmagnet-search BOOST_B
 bitmagnet-search BOOST_C
@@ -321,7 +302,3 @@ bitmagnet-search-serve paginate
 bitmagnet-search-serve poll_once_with_metrics
 bitmagnet-search-serve spawn_health_poller
 bitmagnet-search-serve torrent_matches
-bitmagnet-tape GoFormatter
-bitmagnet-tape OUTCOME_ERROR
-bitmagnet-tape Session::subject
-bitmagnet-textmatch word_token_regex

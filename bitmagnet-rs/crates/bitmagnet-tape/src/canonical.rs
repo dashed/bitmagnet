@@ -60,7 +60,7 @@ pub fn marshal<T: Serialize + ?Sized>(value: &T) -> Result<String, serde_json::E
 /// Only string escaping is overridden; numbers, structure and key order already
 /// agree (see the module docs).
 #[derive(Clone, Copy, Debug)]
-pub struct GoFormatter;
+struct GoFormatter;
 
 impl Formatter for GoFormatter {
     /// serde_json hands us the runs of characters it decided need no escaping.

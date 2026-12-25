@@ -60,7 +60,7 @@ pub fn is_letter(c: char) -> bool {
 /// The body carries no brackets, so this works for both the positive
 /// (`[\p{L}0-9]`) and negated (`[^\p{L}0-9]`) forms the Go emitter produces.
 #[must_use]
-pub fn pin_letter_class(pattern: &str) -> String {
+pub(crate) fn pin_letter_class(pattern: &str) -> String {
     pattern.replace(r"\p{L}", LETTER_CLASS_BODY)
 }
 
