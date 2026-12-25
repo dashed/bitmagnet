@@ -570,10 +570,10 @@ def faults(lines, sources):
     # It has the routes of the crate, but the answers are made up.
     yield "`requests` does not start the program bitmagnet-api", over_http(
         real, line="test requests::an_empty_request_is_for_the_newest_torrents")
-    # No bug, one in another file, and those that only another test has noticed.
+    # No bug, those in a file of another owner, and those that only another test has noticed.
     unnoticed = "that this very line notices"
     yield unnoticed, over_http(real, planted=[])
-    yield unnoticed, over_http(real, planted=["planted/health.toml"])
+    yield unnoticed, over_http(real, owner=["bitmagnet-rs/crates/bitmagnet-service/src/health.rs"])
     yield unnoticed, over_http(real, line="test go_parity::jobs::a_job_that_is_kept_for_days_hides_no_other")
     yield "it is in `asks`, but not in `evidence`", over_http(real, evidence=[])
 
