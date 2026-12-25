@@ -29,11 +29,11 @@ Go's behaviour is no specification of a guarantee. Only the parsers and the clas
 | DHT crawler | [If a budget is set, the places of three stages stay within it, and each stage has at least one](#stage-places) | L1, L5 | L5 | P2 |
 | DHT crawler | [The books of a stage count each hash and each result once, and what each of its places does](#stage-books) | L1, L2, L3, L4, L5 | L5 | P0 |
 | DHT crawler | [A stop ends the crawler in time, from outside or inside, also with a silent database, and says what it cut off](#crawler-stop) | L1, L2, L3 | L4 | P1 |
-| DHT crawler | [A stop from outside is a good end for the crawler's maintenance, in whatever order its tasks hear it. A task that had ended by itself, failed or panicked is reported](#maintenance-end) | L1, L2, L3 | L3 | P2 |
+| DHT crawler | [A stop from outside is a good end for the crawler's maintenance, in whatever order its tasks hear it. A task that had ended by itself, failed or panicked is reported](#maintenance-end) | L1, L2, L3, L5 | L5 | P2 |
 | DHT crawler | [A program hears every signal, closes what it opened in order, ends within its limit whatever its work or a client does, and says that all went well only if that is true. A stop leaves each request the time that it may take](#program-end) | L1, L2, L3 | L5 | P1 |
 | DHT crawler | [A stop takes no longer than its limit, the work has its share of it, and a pod is asked for a grace period that is enough](#stop-times) | L5 | L5 | P1 |
 | DHT crawler | [A batch of torrents is saved together with jobs that will read it, or not at all](#crawler-save) | L1, L2, L3 | L3 | P0 |
-| DHT crawler | [Metadata is taken only if it has the hash that was asked for](#crawler-metadata) | none | L5 | P1 |
+| DHT crawler | [Metadata is taken only if it has the hash that was asked for](#crawler-metadata) | L4, L5 | L5 | P1 |
 | DHT crawler | [The ID of a node is never taken for the hash of a torrent, nor the other way round](#identities) | none | L4 | P2 |
 | Queue | [Each job settles once, whoever fails, disconnects or dies, with Go beside it, through the handoff and back](#queue-one-owner) | L1, L2, L3 | L4 | P1 |
 | Queue | [After a change of a torrent whose transaction calls `ensure_process_torrent_jobs`, a job reads it](#queue-covers-change) | L1, L2, L3 | L3 | P0 |
@@ -59,6 +59,7 @@ Go's behaviour is no specification of a guarantee. Only the parsers and the clas
 | Search and storage | [Each torrent search gets one answer in time, an error is never an empty page, and a path index that recovered is asked again](#search-answers) | L1, L2, L3 | L5 | P2 |
 | Search and storage | [The pages of a torrent search neither skip nor repeat a torrent while nothing changes](#search-pages) | none | L3 | P2 |
 | Search and storage | [Each page of the Torznab feed is right or an error, and pages neither skip nor repeat a torrent while none is added or deleted](#torznab-pages) | none | L3 | P1 |
+| Web app | [A page never shows an old answer as if it were the one to its question, and never waits forever](#webui-answers) | L1, L2, L3 | L3 | P2 |
 
 ## DHT messages
 
@@ -253,15 +254,15 @@ A stop from outside is a good end for the crawler's maintenance, in whatever ord
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-dht/src/dht_crawler_maintenance_supervisor.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`, `bitmagnet-dht-observe`
 - **Ways around it:** A task that ends by itself in the moment between the supervisor's look and its word to the others counts as stopped. Its cause is still reported if it is a panic, a failed target or the end of the network.
-- **Now:** L1, L2, L3. One function says whether an end was good, and both programs use it.
+- **Now:** L1, L2, L3, L5. One function says whether an end was good, and both programs use it. It is proven to say so exactly if a stop from outside ended every task and none failed.
 - **Specification:** `docs/dev/rust-rewrite/spec/maintenance_stop.spock`
-- **Evidence:** `model maintenance_stop::*`, `driver maintenance_stop::*`
-- **Controls:** in the same campaigns
-- **Bounds:** The model has 4 tasks, the driver all 9, on one thread and with tasks that only end. The race of the real tasks is tried 400 times on several threads.
-- **Missing:** Nothing for this level.
-- **Architecture:** None.
-- **Way to L3:** None.
-- **Done when:** No higher target.
+- **Evidence:** `model maintenance_stop::*`, `driver maintenance_stop::*`, `harness bitmagnet_dht::dht_crawler_maintenance_supervisor::ends::proofs::*`
+- **Controls:** 9 bugs planted in the Rust code, one at a time, in CI: `kani_controls.py bitmagnet-dht`
+- **Bounds:** The proof is for all 9 tasks, in any order. The model has 4 tasks, the driver all 9, on one thread and with tasks that only end. The race of the real tasks is tried 400 times on several threads.
+- **Missing:** Nothing for level 5. Outside of the proof: tokio, which gives the supervisor each task's end once, and that the supervisor passes on a panic and looks who has ended before it tells the others. The model and the driver cover the last two.
+- **Architecture:** Done: what the ends say is decided without a task or a channel.
+- **Way to L5:** Kani, for every order of the ends.
+- **Done when:** The harnesses run in CI. An end that hides who ended by itself, a failure or a panic is refused, and so is one that is never good.
 
 ### program-end
 
@@ -321,18 +322,18 @@ A batch of torrents is saved together with jobs that will read it, or not at all
 
 Metadata is taken only if it has the hash that was asked for.
 
-- **Owner:** `bitmagnet-rs/crates/bitmagnet-metainfo/src/lib.rs`
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-metainfo/src/lib.rs`, `bitmagnet-rs/crates/bitmagnet-metainfo/src/verified.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`
-- **Choke points:** `\bparse_info_bytes\(` only in `bitmagnet-dht-crawler/src/peer_wire_meta_info_requester.rs`, `bitmagnet-metainfo/src/lib.rs`
+- **Choke points:** `\bparse_info_bytes\(` only in `bitmagnet-dht-crawler/src/peer_wire_meta_info_requester.rs`, `bitmagnet-metainfo/src/lib.rs`; `\bVerifiedInfo::new\(|\bParsedInfo \{` only in `bitmagnet-metainfo/src/lib.rs`
 - **Ways around it:** none known
-- **Now:** none. Fixed cases, and recorded answers of Go.
-- **Evidence:** none that gives a level
-- **Controls:** none yet
-- **Missing:** Anything that holds for every input.
-- **Architecture:** The parser gives out a type that only it can make, after it has compared the hash.
-- **Way to L5:** Types for the comparison, and Kani for the parser.
-- **Done when:** Code that has parsed metadata has proof of the comparison in its type, and a parser without the comparison is refused.
-- **Depends on:** dht-decoder
+- **Now:** L4, L5. Proven for metadata of any length and any hash: it is taken if and only if its SHA-1 is that hash, or the first 20 bytes of its SHA-256 are.
+- **Evidence:** `harness bitmagnet_metainfo::verified::proofs::*`
+- **Controls:** 8 bugs planted in the Rust code, one at a time, in CI: `kani_controls.py bitmagnet-metainfo`
+- **Bounds:** Any 20 and any 32 bytes stand for the two digests. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself).
+- **Missing:** Nothing for level 5. Assumed: `sha1` and `sha2` compute what they say, and nobody finds other metadata with the same digest. Outside of the proof: the sockets, and what the parser makes of the bytes.
+- **Architecture:** Done: the comparison makes a value that nothing else can make, and the parser takes only that.
+- **Way to L5:** Types for the ways around it, and Kani for the comparison.
+- **Done when:** The harness runs in CI. A comparison that is left out, one of a part of the hash, and one that takes nothing are each refused.
 
 ### identities
 
@@ -781,6 +782,26 @@ Each page of the Torznab feed is right or an error, and pages neither skip nor r
 - **Way to L3:** Spock drives the real server over HTTP. Generated requests are compared with Go.
 - **Done when:** A server that always sends an empty feed is refused, and so is the old order.
 - **Depends on:** [#37](https://github.com/dashed/bitmagnet/issues/37), [#90](https://github.com/dashed/bitmagnet/pull/90)
+
+## Web app
+
+### webui-answers
+
+A page never shows an old answer as if it were the one to its question, and never waits forever.
+
+- **Owner:** `webui-react/src/api/client.ts`, `webui-react/src/api/questions.ts`, `webui-react/src/api/hooks.ts`
+- **Programs:** `webui-react`
+- **Ways around it:** A page that asks by itself. ESLint refuses `fetch`, React Query and the generated types outside `src/api`, and `src/api/bypass.test.ts` tries each of these. Someone could still switch the rule off for a line.
+- **Now:** L1, L2, L3. One client asks for all pages, over GraphQL or JSON. It gives up what nobody waits for, has the time limit, and asks again after a change.
+- **Specification:** `docs/dev/rust-rewrite/spec/webui_question.spock`
+- **Evidence:** `model webui_question::*`, `driver webui_question::*`
+- **Controls:** in the same campaigns
+- **Bounds:** One page, 3 questions and 5 requests in the model. 100 histories of 40 steps for the real client, with its GraphQL side. What an answer says is not in here.
+- **Missing:** Two pages with the same question at once. A change that ends in an error, although the server has made it.
+- **Architecture:** None.
+- **Way to L3:** None beyond this.
+- **Done when:** It holds now, for one page.
+- **Depends on:** [#41](https://github.com/dashed/bitmagnet/issues/41)
 
 ## One abstraction for each class of defects
 

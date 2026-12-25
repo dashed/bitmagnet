@@ -1,22 +1,15 @@
-import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { lazy, Suspense, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 
-import { execute } from "../../graphql/client";
-import {
-  TorrentMetricsDocument,
-  type MetricsBucketDuration,
-  type TorrentMetricsQueryVariables,
-} from "../../graphql/generated/graphql";
+import { type MetricsBucketDuration, type TorrentMetricsBucket, useQuestion } from "../../api";
 import { MetricsControls } from "../../metrics/MetricsControls";
 import {
+  getTimeframeSeconds,
   metricAutoRefreshSeconds,
-  metricTimeframeSeconds,
   normalizeTorrentMetrics,
   type MetricAutoRefreshInterval,
   type MetricBucketMultiplier,
   type MetricTimeframe,
-  type RawTorrentMetricsBucket,
   type TorrentMetricEvent,
 } from "../../metrics/normalize";
 import styles from "../DashboardPage.module.css";
@@ -27,7 +20,7 @@ const TimelineChart = lazy(() =>
   })),
 );
 
-const EMPTY_TORRENT_METRIC_BUCKETS: RawTorrentMetricsBucket[] = [];
+const EMPTY_TORRENT_METRIC_BUCKETS: TorrentMetricsBucket[] = [];
 const TORRENT_METRIC_TIMEFRAMES = [
   "minutes_15",
   "minutes_30",
@@ -37,24 +30,6 @@ const TORRENT_METRIC_TIMEFRAMES = [
   "days_1",
   "weeks_1",
 ] as const satisfies readonly MetricTimeframe[];
-
-function createTorrentMetricsVariables(
-  bucketDuration: MetricsBucketDuration,
-  timeframe: MetricTimeframe,
-  source: string | null,
-): TorrentMetricsQueryVariables {
-  const timeframeSeconds = metricTimeframeSeconds[timeframe];
-
-  return {
-    input: {
-      bucketDuration,
-      sources: source ? [source] : undefined,
-      startTime: Number.isFinite(timeframeSeconds)
-        ? new Date(Date.now() - timeframeSeconds * 1000).toISOString()
-        : undefined,
-    },
-  };
-}
 
 function getErrorMessage(error: unknown) {
   if (error instanceof Error) {
@@ -76,35 +51,28 @@ export function TorrentMetricsSection() {
   const [selectedSource, setSelectedSource] = useState<string | null>(null);
   const [selectedEvent, setSelectedEvent] = useState<TorrentMetricEvent | null>(null);
   const [autoRefresh, setAutoRefresh] = useState<MetricAutoRefreshInterval>("seconds_10");
-  const autoRefreshSeconds = metricAutoRefreshSeconds[autoRefresh];
   const {
-    data: metricsData,
-    dataUpdatedAt,
+    answer: metrics,
+    answeredAt,
     error: metricsError,
     isError: isMetricsError,
     isFetching: isMetricsFetching,
     isPending: isMetricsPending,
     refetch: refetchMetrics,
-  } = useQuery({
-    placeholderData: keepPreviousData,
-    queryFn: ({ signal }) =>
-      execute(
-        TorrentMetricsDocument,
-        createTorrentMetricsVariables(bucketDuration, timeframe, selectedSource),
-        signal,
-      ),
-    queryKey: ["torrentMetrics", bucketDuration, timeframe, selectedSource],
-    refetchInterval: autoRefreshSeconds ? autoRefreshSeconds * 1000 : false,
-  });
-  const metricsUpdatedAt = dataUpdatedAt > 0 ? dataUpdatedAt : undefined;
+  } = useQuestion(
+    "torrentMetrics",
+    { bucketDuration, lastSeconds: getTimeframeSeconds(timeframe), source: selectedSource },
+    { keepPrevious: true, refreshSeconds: metricAutoRefreshSeconds[autoRefresh] },
+  );
+  const metricsUpdatedAt = answeredAt > 0 ? answeredAt : undefined;
   const lastUpdatedAt = metricsUpdatedAt ? new Date(metricsUpdatedAt) : undefined;
   const sourceOptions = useMemo(
     () =>
-      (metricsData?.torrent.listSources.sources ?? []).map((source) => ({
+      (metrics?.sources ?? []).map((source) => ({
         label: source.name,
         value: source.key,
       })),
-    [metricsData],
+    [metrics],
   );
   const eventOptions = useMemo(
     () =>
@@ -123,7 +91,7 @@ export function TorrentMetricsSection() {
       })),
     [t],
   );
-  const rawBuckets = metricsData?.torrent.metrics.buckets ?? EMPTY_TORRENT_METRIC_BUCKETS;
+  const rawBuckets = metrics?.buckets ?? EMPTY_TORRENT_METRIC_BUCKETS;
   const normalizedMetrics = useMemo(
     () =>
       normalizeTorrentMetrics(rawBuckets, {
@@ -163,7 +131,7 @@ export function TorrentMetricsSection() {
         bucketDuration={bucketDuration}
         bucketMultiplier={bucketMultiplier}
         bucketMultiplierPlaceholder={normalizedMetrics.bucketParams.multiplier}
-        disabled={isMetricsPending && !metricsData}
+        disabled={isMetricsPending && !metrics}
         eventFilter={{
           allLabel: t("metrics.controls.allEvents"),
           label: t("metrics.controls.event"),
