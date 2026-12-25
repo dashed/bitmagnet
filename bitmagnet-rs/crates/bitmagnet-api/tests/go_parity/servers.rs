@@ -165,6 +165,13 @@ impl Servers {
     pub(crate) async fn ask_rust(&self, path: &str, body: &Value) -> Result<(StatusCode, Value)> {
         let url = format!("http://{}{path}", self.rust.address);
         let answer = self.http.post(url).json(body).send().await?;
-        Ok((answer.status(), answer.json().await?))
+        let status = answer.status();
+        let answer = answer.json().await?;
+        ensure!(
+            !status.is_server_error(),
+            "{path} {body}: {status} {answer}\n{}",
+            self.rust.last_words()
+        );
+        Ok((status, answer))
     }
 }

@@ -117,7 +117,7 @@ fn place(file: &BlobFile) -> (u32, &str) {
 
 /// Does not read a list that is too large.
 const TORRENT: &str = "\
-SELECT name, size, files_status, files_count::bigint AS files_count,
+SELECT name, size, files_status::text AS files_status, files_count::bigint AS files_count,
        octet_length(files_data) > $2 AS too_large,
        CASE WHEN octet_length(files_data) <= $2 THEN files_data END AS files_data,
        to_regclass('torrent_files') IS NOT NULL AS has_rows
