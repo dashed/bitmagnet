@@ -27,6 +27,7 @@ use crate::stage::{
     self, as_usize, handed_on, reasons, Batch, Batches, Books, Counter, DhtCrawlerStagePlaces,
     Ended, Held, Rest, Stage,
 };
+use crate::time_left::TimeLeft;
 
 /// Maximum raw requests in one production torrent-persistence batch.
 pub(crate) const DHT_PERSIST_TORRENT_BATCH_LIMIT: usize = 1_000;
@@ -315,15 +316,12 @@ impl DhtPersistTorrentWorker {
     }
 
     /// Saves torrents until nobody can send any more, or until `time_is_up`.
-    pub async fn run<F>(mut self, time_is_up: F) -> DhtPersistTorrentWorkerExit
-    where
-        F: Future<Output = ()>,
-    {
+    pub async fn run(mut self, time: impl Into<TimeLeft>) -> DhtPersistTorrentWorkerExit {
         let batches = Batches {
             within: self.config.batch_interval,
         };
         let books = &self.stats.items;
-        let ended = stage::run(self.stage, &mut self.input, batches, books, time_is_up).await;
+        let ended = stage::run(self.stage, &mut self.input, batches, books, time.into()).await;
         let items = books.counts();
         match ended {
             Ended::Done => DhtPersistTorrentWorkerExit::InputClosed,

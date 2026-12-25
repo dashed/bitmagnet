@@ -52,6 +52,7 @@ use tokio::sync::mpsc::error::TryRecvError;
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::{sleep_until, Instant};
 
+use crate::time_left::TimeLeft;
 use crate::{
     DhtMetaInfoRequest, DhtPersistSourceReceiver, DhtPersistSourceRequest,
     DhtPersistTorrentReceiver, DhtPersistTorrentRequest, DhtRequestMetaInfoReceiver,
@@ -266,7 +267,7 @@ pub(crate) fn as_usize(count: u64) -> usize {
     usize::try_from(count).unwrap_or(usize::MAX)
 }
 
-/// Runs a stage until its queue closes or `time_is_up` resolves, as the module's
+/// Runs a stage until its queue closes or its `time` is up, as the module's
 /// documentation says. How much it works on at once, and what it does next, is up to its
 /// `books`.
 pub(crate) async fn run<S, Q, T>(
@@ -274,7 +275,7 @@ pub(crate) async fn run<S, Q, T>(
     queue: &mut Q,
     takes: T,
     books: &Books<S::Reason>,
-    time_is_up: impl Future<Output = ()>,
+    time: TimeLeft,
 ) -> Ended
 where
     S: Stage,
@@ -283,7 +284,7 @@ where
 {
     let stage = Arc::new(stage);
     // The tasks are still waited for after it, so it is asked again then.
-    let mut time_is_up = pin!(time_is_up.fuse());
+    let mut time_is_up = pin!(time.is_up().fuse());
     let mut intake = Intake::new(queue, takes.within(), books);
     let mut tasks = JoinSet::new();
     let mut first_panic = None;

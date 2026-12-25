@@ -15,6 +15,7 @@ use crate::persist_source_route::{DhtPersistSourceReceiver, DhtPersistSourceRequ
 use crate::stage::{
     self, as_usize, reasons, Batch, Batches, Books, DhtCrawlerStagePlaces, Ended, Held, Rest, Stage,
 };
+use crate::time_left::TimeLeft;
 
 /// Go production's maximum number of raw scrape observations in one batch.
 pub(crate) const DHT_PERSIST_SOURCE_BATCH_LIMIT: usize = 1_000;
@@ -265,10 +266,7 @@ impl DhtPersistSourceWorker {
     }
 
     /// Run until input EOF or caller shutdown.
-    pub async fn run<F>(mut self, shutdown: F) -> DhtPersistSourceWorkerExit
-    where
-        F: Future<Output = ()>,
-    {
+    pub async fn run(mut self, time: impl Into<TimeLeft>) -> DhtPersistSourceWorkerExit {
         let stage = SaveSourceStage {
             writer: Arc::clone(&self.writer),
             writes: Arc::clone(&self.stats.writes),
@@ -277,7 +275,7 @@ impl DhtPersistSourceWorker {
             within: self.config.batch_interval,
         };
         let books = &self.stats.items;
-        let ended = stage::run(stage, &mut self.input, batches, books, shutdown).await;
+        let ended = stage::run(stage, &mut self.input, batches, books, time.into()).await;
         let items = books.counts();
         match ended {
             Ended::Done => DhtPersistSourceWorkerExit::InputClosed,

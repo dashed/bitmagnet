@@ -42,6 +42,7 @@ mod scrape;
 mod search;
 mod stage;
 mod stage_places;
+mod time_left;
 
 #[cfg(test)]
 mod composition_parity;

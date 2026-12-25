@@ -22,6 +22,7 @@ use crate::stage::{
     self, as_usize, handed_on, reasons, Books, Counter, DhtCrawlerStagePlaces, Ended, Held, Rest,
     Singles, Stage,
 };
+use crate::time_left::TimeLeft;
 use crate::{DhtMetaInfoRequest, DhtRequestMetaInfoInput};
 
 const DEFAULT_MAX_INFLIGHT: NonZeroUsize = NonZeroUsize::new(200).unwrap();
@@ -273,10 +274,7 @@ impl DhtGetPeersWorker {
     /// already-started runtime query stops awaiting it, but cannot retract a
     /// UDP datagram that may already have been sent. Downstream receiver
     /// closure is counted by the child and does not stop later input work.
-    pub async fn run<F>(mut self, shutdown: F) -> DhtGetPeersWorkerExit
-    where
-        F: Future<Output = ()>,
-    {
+    pub async fn run(mut self, time: impl Into<TimeLeft>) -> DhtGetPeersWorkerExit {
         let client = self.client.clone();
         let question: Question<GetPeersResult> = Box::new(move |node, info_hash| {
             let client = client.clone();
@@ -288,7 +286,7 @@ impl DhtGetPeersWorker {
             })
         });
         self.core
-            .run(shutdown, question, Probes::default(), None)
+            .run(time.into(), question, Probes::default(), None)
             .await
     }
 }
@@ -333,9 +331,9 @@ impl DhtGetPeersWorkerCore {
 
     /// The stage with a question of the test's own, and points to hold it up.
     #[cfg(test)]
-    pub(super) async fn run_with<F, Q, QF, E, FD, BR, BRF, BM, BMF, OC>(
+    pub(super) async fn run_with<Q, QF, E, FD, BR, BRF, BM, BMF, OC>(
         &mut self,
-        shutdown: F,
+        time: impl Into<TimeLeft>,
         query: Q,
         fanout_deadline: FD,
         before_recursive_reserve: BR,
@@ -343,7 +341,6 @@ impl DhtGetPeersWorkerCore {
         observe_command: OC,
     ) -> DhtGetPeersWorkerExit
     where
-        F: Future<Output = ()>,
         Q: Fn(SocketAddr, Id20) -> QF + Clone + Send + Sync + 'static,
         QF: Future<Output = Result<GetPeersResult, E>> + Send + 'static,
         E: Send + 'static,
@@ -368,13 +365,13 @@ impl DhtGetPeersWorkerCore {
         };
         let before_hand_on: BeforeHandOn =
             Box::new(move |request| Box::pin(before_meta_info_send(request)));
-        self.run(shutdown, question, probes, Some(before_hand_on))
+        self.run(time.into(), question, probes, Some(before_hand_on))
             .await
     }
 
     async fn run(
         &mut self,
-        time_is_up: impl Future<Output = ()>,
+        time: TimeLeft,
         question: Question<GetPeersResult>,
         probes: Probes,
         before_hand_on: Option<BeforeHandOn>,
@@ -392,14 +389,7 @@ impl DhtGetPeersWorkerCore {
             before_hand_on,
             answers: Arc::clone(&self.stats.answers),
         };
-        let ended = stage::run(
-            stage,
-            &mut self.input,
-            Singles,
-            &self.stats.items,
-            time_is_up,
-        )
-        .await;
+        let ended = stage::run(stage, &mut self.input, Singles, &self.stats.items, time).await;
         let counts = self.stats.items.counts();
         let nodes = &self.stats.nodes;
         match ended {

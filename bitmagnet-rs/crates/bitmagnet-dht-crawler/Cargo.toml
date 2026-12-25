@@ -7,6 +7,10 @@ authors.workspace = true
 repository.workspace = true
 description = "Owned DHT crawler policy workers above the protocol/runtime layer."
 
+[features]
+# A stage takes any future for its end. Only the tests in `tests/` turn it on, see `src/time_left.rs`.
+test-support = []
+
 [dependencies]
 bitmagnet-blocking = { path = "../bitmagnet-blocking" }
 bitmagnet-db = { path = "../bitmagnet-db" }
@@ -30,6 +34,7 @@ tracing.workspace = true
 [dev-dependencies]
 anyhow.workspace = true
 bitmagnet-commit-trace = { path = "../bitmagnet-commit-trace" }
+bitmagnet-dht-crawler = { path = "../bitmagnet-dht-crawler", features = ["test-support"] }
 ephyra = "=0.0.1"
 futures.workspace = true
 serde.workspace = true

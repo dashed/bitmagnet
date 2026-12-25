@@ -18,6 +18,7 @@ use crate::stage::{
     self, as_usize, handed_on, reasons, Batch, Batches, Books, Counter, DhtCrawlerStagePlaces,
     Ended, Held, Rest, Stage,
 };
+use crate::time_left::TimeLeft;
 
 /// Go production's maximum number of requests in one triage batch.
 pub(crate) const DHT_INFO_HASH_TRIAGE_BATCH_LIMIT: usize = 1_000;
@@ -372,10 +373,7 @@ impl DhtInfoHashTriageWorker {
 
     /// Runs until nobody can send it a hash any more, or until `shutdown` resolves: then the
     /// time is up, and it drops what it has.
-    pub async fn run<F>(self, shutdown: F) -> DhtInfoHashTriageWorkerExit
-    where
-        F: Future<Output = ()>,
-    {
+    pub async fn run(self, time: impl Into<TimeLeft>) -> DhtInfoHashTriageWorkerExit {
         let Self {
             mut input,
             triage,
@@ -384,7 +382,7 @@ impl DhtInfoHashTriageWorker {
         let batches = Batches {
             within: triage.config.batch_interval,
         };
-        let ended = stage::run(triage, &mut input, batches, &items, shutdown).await;
+        let ended = stage::run(triage, &mut input, batches, &items, time.into()).await;
         let counts = items.counts();
         match ended {
             Ended::Done => DhtInfoHashTriageWorkerExit::InputClosed,
@@ -397,9 +395,12 @@ impl DhtInfoHashTriageWorker {
 
     /// `before_send` sees each hash that has a route, with its number.
     #[cfg(test)]
-    async fn run_with<F, O>(mut self, shutdown: F, before_send: O) -> DhtInfoHashTriageWorkerExit
+    async fn run_with<O>(
+        mut self,
+        time: impl Into<TimeLeft>,
+        before_send: O,
+    ) -> DhtInfoHashTriageWorkerExit
     where
-        F: Future<Output = ()>,
         O: Fn(usize, Route, &DhtInfoHashTriageRequest) + Send + Sync + 'static,
     {
         let sent = Counter::default();
@@ -407,7 +408,7 @@ impl DhtInfoHashTriageWorker {
             sent.one();
             before_send(sent.as_usize(), route, request);
         }));
-        self.run(shutdown).await
+        self.run(time).await
     }
 }
 

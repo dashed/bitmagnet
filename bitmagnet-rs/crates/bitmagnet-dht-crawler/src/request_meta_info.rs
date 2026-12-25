@@ -20,6 +20,7 @@ use crate::stage::{
     self, as_usize, handed_on, reasons, Books, Counter, DhtCrawlerStagePlaces, Ended, Held, Rest,
     Singles, Stage,
 };
+use crate::time_left::TimeLeft;
 use crate::{
     DhtMetaInfoRequest, DhtPersistTorrentInput, DhtPersistTorrentRequest,
     DhtRequestMetaInfoReceiver,
@@ -404,10 +405,7 @@ impl DhtRequestMetaInfoWorker {
     /// The input is not polled at capacity. EOF joins all accepted tasks.
     /// Shutdown closes and drains input, aborts and joins every task, then
     /// resumes the first child panic if one was observed.
-    pub async fn run<F>(mut self, shutdown: F) -> DhtRequestMetaInfoWorkerExit
-    where
-        F: Future<Output = ()>,
-    {
+    pub async fn run(mut self, time: impl Into<TimeLeft>) -> DhtRequestMetaInfoWorkerExit {
         let stage = MetaInfoStage {
             persist_torrent: self.persist_torrent.clone(),
             requester: Arc::clone(&self.requester),
@@ -417,7 +415,7 @@ impl DhtRequestMetaInfoWorker {
             peers: Arc::clone(&self.stats.peers),
         };
         let books = &self.stats.items;
-        let ended = stage::run(stage, &mut self.input, Singles, books, shutdown).await;
+        let ended = stage::run(stage, &mut self.input, Singles, books, time.into()).await;
         let (items, peers) = (books.counts(), &self.stats.peers);
         match ended {
             Ended::Done => DhtRequestMetaInfoWorkerExit::InputClosed,
