@@ -302,6 +302,47 @@ target = 5
 # ---- Crawler ----
 
 [[guarantee]]
+id = "dht-limits"
+part = "DHT messages"
+promise = "One address gets no more than its share of our answers and of our queries, and all addresses together have a limit for answers too. A query that is refused uses up nothing"
+owner = ["bitmagnet-rs/crates/bitmagnet-dht/src/rate_limit.rs"]
+spec = ["docs/dev/rust-rewrite/spec/dht_limits.spock"]
+programs = ["bitmagnet-dht-crawler-app"]
+levels = [1, 2]
+evidence = ["model dht_limits::*", "driver dht_limits::*"]
+bounds = "2 addresses, a few tokens each, and a paused clock. A share is for one address."
+state = "Both limiters of the real node follow the model, and Go's limiter gives the same answers in a recorded run. No wait is given up in that run: the token is used up in Go then, and Rust gives it back if nobody has asked for a later one."
+missing = "Anything about any number of addresses. Rust has no counter yet, so nobody would see that an address is refused all the time."
+change = "None yet. Both limiters are one table of buckets with different numbers."
+technique = "A proof about one bucket, for every rate and every moment. `spock prove` for every number of addresses."
+accept = "Both run in CI, and a table that forgets a busy address and a refusal that costs something are refused."
+priority = "P2"
+target = 5
+needs = []
+[guarantee.only_in]
+'DhtInboundRateLimiter::new\(' = ["bitmagnet-dht/src/dht_runtime.rs"]
+'DhtOutboundRateLimiter::new\(' = ["bitmagnet-dht/src/dht_runtime.rs"]
+
+[[guarantee]]
+id = "dht-busy-address"
+part = "DHT messages"
+promise = "Requests that wait for a busy address leave the places of the workers to the others"
+owner = ["bitmagnet-rs/crates/bitmagnet-dht/src/rate_limit.rs"]
+spec = ["docs/dev/rust-rewrite/spec/dht_busy_address.spock"]
+programs = ["bitmagnet-dht-crawler-app"]
+levels = [1, 2]
+evidence = ["model dht_busy_address::*"]
+bounds = "7 places, 2 busy addresses, and one tick for each request. The limit is for each address."
+state = "The longest wait belongs to the limiter, so no caller can leave it out."
+missing = "The model doesn't drive the Rust requester."
+change = "None yet."
+technique = "Drive the requester with the model."
+accept = "It runs in CI, and a limiter without a longest wait is refused."
+priority = "P2"
+target = 3
+needs = []
+
+[[guarantee]]
 id = "crawler-stages"
 part = "DHT crawler"
 promise = "Each hash gets through the stages, or leaves for a reason that is counted"

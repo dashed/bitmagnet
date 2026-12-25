@@ -30,6 +30,8 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | DHT messages | [After every change, what the map by address names is there, and a hash has at most 50 peers, the ones that were named last](#dht-table) | L1, L2, L3 | L5 | P1 |
 | DHT messages | [Each query ends exactly once: with the answer of the node that was asked, with its error, or with the timeout](#dht-transactions) | L1, L2, L3 | L5 | P1 |
 | DHT messages | [Queries and connections of our own go only to addresses that somebody on the public network can have. Whoever asks us gets a reply, wherever the query came from](#dht-addresses) | L1, L2, L3 | L5 | P1 |
+| DHT messages | [One address gets no more than its share of our answers and of our queries, and all addresses together have a limit for answers too. A query that is refused uses up nothing](#dht-limits) | L1, L2 | L5 | P2 |
+| DHT messages | [Requests that wait for a busy address leave the places of the workers to the others](#dht-busy-address) | L1, L2 | L3 | P2 |
 | DHT crawler | [Each hash gets through the stages, or leaves for a reason that is counted](#crawler-stages) | L1, L2, L3 | L5 | P0 |
 | DHT crawler | [If a budget is set, the places of three stages stay within it, each stage has at least one, and no other split of it is faster for the proportions that the crawler assumes](#stage-places) | L1 | L5 | P2 |
 | DHT crawler | [The books of a stage count each hash and each result once, and what each of its places does](#stage-books) | L1, L2, L3, L4 | L5 | P0 |
@@ -205,6 +207,41 @@ Queries and connections of our own go only to addresses that somebody on the pub
 - **Architecture:** Done: `QueryWayOut` and `Reach::connect`.
 - **Way to L5:** Kani for `Reach::pass`: every address and port gets the answer of a definition that is written another way.
 - **Done when:** The harness runs in CI, and a range that ends one address too early is refused.
+
+### dht-limits
+
+One address gets no more than its share of our answers and of our queries, and all addresses together have a limit for answers too. A query that is refused uses up nothing.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-dht/src/rate_limit.rs`
+- **Programs:** `bitmagnet-dht-crawler-app`
+- **Choke points:** `DhtInboundRateLimiter::new\(` only in `bitmagnet-dht/src/dht_runtime.rs`; `DhtOutboundRateLimiter::new\(` only in `bitmagnet-dht/src/dht_runtime.rs`
+- **Ways around it:** none known
+- **Now:** L1, L2. Both limiters of the real node follow the model, and Go's limiter gives the same answers in a recorded run. No wait is given up in that run: the token is used up in Go then, and Rust gives it back if nobody has asked for a later one.
+- **Specification:** `docs/dev/rust-rewrite/spec/dht_limits.spock`
+- **Evidence:** `model dht_limits::*`, `driver dht_limits::*`
+- **Refused:** L2: 4 in the same campaigns; L3: 4 in the same campaigns
+- **Bounds:** 2 addresses, a few tokens each, and a paused clock. A share is for one address.
+- **Missing:** Anything about any number of addresses. Rust has no counter yet, so nobody would see that an address is refused all the time.
+- **Architecture:** None yet. Both limiters are one table of buckets with different numbers.
+- **Way to L5:** A proof about one bucket, for every rate and every moment. `spock prove` for every number of addresses.
+- **Done when:** Both run in CI, and a table that forgets a busy address and a refusal that costs something are refused.
+
+### dht-busy-address
+
+Requests that wait for a busy address leave the places of the workers to the others.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-dht/src/rate_limit.rs`
+- **Programs:** `bitmagnet-dht-crawler-app`
+- **Ways around it:** none known
+- **Now:** L1, L2. The longest wait belongs to the limiter, so no caller can leave it out.
+- **Specification:** `docs/dev/rust-rewrite/spec/dht_busy_address.spock`
+- **Evidence:** `model dht_busy_address::*`
+- **Refused:** L2: 3 in the same campaigns
+- **Bounds:** 7 places, 2 busy addresses, and one tick for each request. The limit is for each address.
+- **Missing:** The model doesn't drive the Rust requester.
+- **Architecture:** None yet.
+- **Way to L3:** Drive the requester with the model.
+- **Done when:** It runs in CI, and a limiter without a longest wait is refused.
 
 ## DHT crawler
 
