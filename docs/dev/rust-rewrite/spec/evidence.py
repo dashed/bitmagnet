@@ -249,11 +249,29 @@ def bugs_for_kani():
             yield path, {f"harness {crate.replace('-', '_')}::{module}::{harness}"}
 
 
+def in_a_job(script):
+    return any(re.search(rf"^[^#\n]*\b{re.escape(script)}", file.read_text(), re.M)
+               for file in campaigns.WORKFLOWS.glob("*.yml"))
+
+
+def runs_property(binary, test, name):
+    """Whether this test of a program says this name to Ephyra."""
+    program, _, files = behind(f"generated {name}")
+    # The test itself, up to its last line.
+    written = rf'(?ms)^( *)(?:async )?fn {test.rpartition("::")[2]}\(.*?^\1}}'
+    return program == binary and any(re.search(f'"{re.escape(name)}"', body[0]) for file in files
+                                     for body in re.finditer(written, file.read_text()))
+
+
 def bugs_for_tests(name):
+    """What notices each bug of a list: tests, drivers, and the promises that lose their proof."""
     import planted_bugs
-    if not any("planted_bugs.py run" in file.read_text() for file in campaigns.WORKFLOWS.glob("*.yml")):
+    import proof_controls
+    if not in_a_job("planted_bugs.py run"):
         raise SystemExit("no workflow plants its bugs")
     programs, bugs, _ = planted_bugs.that_fit(name)
+    if any(bug.unproven for bug in bugs) and not in_a_job("proof_controls.py"):
+        raise SystemExit("no workflow plants its bugs for the proofs")
     for bug in bugs:
         lines = set()
         for catch in bug.caught_by:
@@ -263,8 +281,14 @@ def bugs_for_tests(name):
             elif isinstance(catch, planted_bugs.Fails):
                 named = re.search(r"--test (\S+)", program.cargo)
                 binary = named[1] if named else re.search(r"-p (\S+)", program.cargo)[1].replace("-", "_")
-                # A property has a line by its own name, so there the program has to do.
-                lines |= {f"test {binary}::{catch.test}", f"generated in {binary}"}
+                lines.add(f"test {binary}::{catch.test}")
+                if catch.property:
+                    if not runs_property(binary, catch.test, catch.property):
+                        raise SystemExit(f"{catch.test} in {binary} does not run {catch.property}")
+                    lines.add(f"generated {catch.property}")
+        for catch in bug.unproven:
+            folder = proof_controls.folder_of(bug)
+            lines |= {f"proof {proof_controls.promises(folder)[name]}" for name in catch.loses}
         yield f"bitmagnet-rs/{bug.file}", lines
 
 
@@ -285,5 +309,4 @@ def planted(listed):
 
 def noticed(listed, files, lines):
     """How many bugs of a list are in one of these files, and noticed by one of these lines."""
-    lines = {f"generated in {behind(line)[0]}" if line.startswith("generated ") else line for line in lines}
-    return sum(file in files and bool(by & lines) for file, by in planted(listed)[0])
+    return sum(file in files and bool(by & set(lines)) for file, by in planted(listed)[0])

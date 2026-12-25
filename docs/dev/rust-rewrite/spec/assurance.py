@@ -530,6 +530,15 @@ def faults(lines, sources):
     yield "level 2 needs something that is refused", on(
         "queue-one-owner", levels=[2], evidence=["model both_workers::both", "model queue_standby::bug_*"])
     yield "level 5 needs something that is refused", proven({DECODER: LOOKS}, planted=[])
+    # The bugs of this list are noticed by `batch_planner`, which is in the same program.
+    runs = "generated batch_runs"
+    yield "level 3 needs something that is refused", on(
+        "batch-plan", levels=[3], evidence=[runs], runs={runs: "BatchPlanner"}, planted=["planted/batch-planner.toml"])
+    # No bug of the list takes the proof of this one.
+    counts = "proof bitmagnet_routing_tree.count_is_true"
+    yield "level 5 needs something that is refused", on(
+        "dht-routing-tree", levels=[5], evidence=[counts], states={counts: "The number of its IDs is right"},
+        planted=["planted/routing-tree.toml"])
     # It is about the same module, but shows only that a test can fail, and no proof.
     failing = "test bitmagnet_dht::inbound::tests::fails"
 

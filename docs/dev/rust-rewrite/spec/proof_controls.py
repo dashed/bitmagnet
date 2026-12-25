@@ -45,20 +45,28 @@ def crates():
     return {folder: crate for crate, folder, *_ in map(str.split, lines) if crate and crate[0] != "#"}
 
 
+def folder_of(bug):
+    """The folder with the proofs about the crate that has the bug, which has to have what the bug names."""
+    folder = next((folder for folder, crate in crates().items() if bug.file.startswith(f"crates/{crate}/")), None)
+    if not folder:
+        sys.exit(f"{bug.name}: Aeneas does not translate {bug.file}, so no proof is about it")
+    [catch] = bug.unproven
+    if not any(is_named(name, catch.proof) for name in theorems(folder)):
+        sys.exit(f"{bug.name}: {folder} has no theorem {catch.proof}")
+    if unknown := set(catch.loses) - set(promises(folder)):
+        sys.exit(f"{bug.name}: {folder} has no promise {', '.join(sorted(unknown))}")
+    return folder
+
+
 @functools.cache
-def of_folder(folder):
-    """The bugs that a proof of this folder has to refuse."""
-    inside = f"crates/{crates()[folder]}/"
-    bugs = [bug for path in sorted(planted_bugs.LISTS.glob("*.toml"))
-            for bug in planted_bugs.that_fit(path.stem).bugs if bug.unproven and bug.file.startswith(inside)]
-    written = {name for module in modules(folder) for kind, name in declarations(source(module)) if kind == "theorem"}
-    has = set(promises(folder))
-    for bug in bugs:
-        [catch] = bug.unproven
-        for name in [name for name in (catch.proof,) if not any(is_named(one, name) for one in written)] + [
-                name for name in catch.loses if name not in has]:
-            sys.exit(f"{bug.name}: {folder} has no {'theorem' if name == catch.proof else 'promise'} {name}")
-    return bugs
+def planted():
+    """{folder: the bugs that its proofs have to refuse}"""
+    found = {folder: [] for folder in crates()}
+    for path in sorted(planted_bugs.LISTS.glob("*.toml")):
+        for bug in planted_bugs.that_fit(path.stem).bugs:
+            if bug.unproven:
+                found[folder_of(bug)].append(bug)
+    return found
 
 
 # The proofs of a folder as one file. Lean goes on after a refused theorem and takes it as given, so it also
@@ -101,8 +109,11 @@ def promises(folder):
     return {name.rpartition(".")[2]: name for name in sorted(names)}
 
 
-def declarations(text):
-    return [(found[1], found[2]) for line in text.splitlines() if (found := DECLARATION.match(line))]
+@functools.cache
+def theorems(folder):
+    """All that the folder proves, as it is named in the files."""
+    return {found[2] for module in modules(folder) for line in source(module).splitlines()
+            if (found := DECLARATION.match(line)) and found[1] in ("theorem", "lemma")}
 
 
 def is_named(written, name):
@@ -211,7 +222,7 @@ def without_a_bug(folder, workspace, scratch):
 
 def plant(folder, workspaces, rows):
     """Whether all bugs of the folder were refused as predicted."""
-    bugs = of_folder(folder)
+    bugs = planted()[folder]
     with tempfile.TemporaryDirectory() as scratch:
         began = time.monotonic()
         without_a_bug(folder, workspaces[0], scratch)
@@ -241,7 +252,7 @@ def main():
     known = crates()
     if unknown := set(sys.argv[1:]) - set(known):
         sys.exit(f"crates.txt has no {', '.join(sorted(unknown))}\n{__doc__}")
-    folders = [folder for folder in sys.argv[1:] or known if of_folder(folder)]
+    folders = [folder for folder in sys.argv[1:] or known if planted()[folder]]
     if not folders:
         print("no list has a bug for these proofs")
         return 0

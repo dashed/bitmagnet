@@ -8,7 +8,8 @@
 
 A list is planted/LIST.toml. It says for each bug what catches it, from before it ran:
 
-    { program = "p", test = "a::b", message = "it is 2" }            a test, and a part of its panic
+    { program = "p", test = "a::b", message = "it is 2" }            a test, and a part of its panic. With
+                                                                     `property` if it runs one for Ephyra
     { program = "p", driver = "t", ends = "diverges", at = "claim" } a driver of a Spock spec, how it ends
                                                                      and at which action
     { program = "p", refused = "is private" }                        the compiler, and a part of its errors
@@ -90,6 +91,8 @@ class Fails(NamedTuple):
     program: str
     test: str
     message: str
+    # Its name in campaigns.txt. The bug is a control for this one, and for no other in the program.
+    property: str | None = None
 
 
 class Leaves(NamedTuple):
@@ -129,7 +132,7 @@ class Bug(NamedTuple):
     edits: list
     caught_by: list
     # What proof_controls.py checks. In the file these are in `caught_by` too.
-    unproven: list
+    unproven: list = []
 
 
 class Listed(NamedTuple):
