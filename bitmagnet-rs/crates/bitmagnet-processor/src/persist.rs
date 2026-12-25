@@ -267,6 +267,9 @@ pub enum PersistError {
     Commit(sqlx::Error),
     #[error(transparent)]
     InvalidInfoHash(#[from] super::MaterializeError),
+    /// What there was to write is written, but it isn't clear what became of this torrent.
+    #[error("torrent {0} has two answers")]
+    TwoAnswers(InfoHash),
 }
 
 impl From<BoundedError> for PersistError {
@@ -305,7 +308,8 @@ impl PersistError {
                         || code.starts_with("54")
                         || matches!(&*code, "23502" | "23514")
                 }),
-            Self::Blocking(_) => false,
+            // The write has gone through, and it does no harm to run the job again.
+            Self::Blocking(_) | Self::TwoAnswers(_) => false,
             _ => true,
         }
     }

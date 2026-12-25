@@ -2037,7 +2037,8 @@ what it saw, and does what the plan says:
 | has written nothing, because it can't do the job, or not for some torrents | `Stop::Refused`, with those torrents if it knows them |
 
 `UnchangedTorrents::commit` names each torrent that it was given: saved, deleted, changed or gone. A torrent that it
-left out was gone before, and nothing said so. Now the worker tells the plan only what the transaction said.
+left out was gone before, and nothing said so. Now the worker tells the plan only what the transaction said. If there
+are two answers about one torrent, that is an error, and the job runs again.
 
 A job settles as `processed` only with a plan, and only the crate can make one. For jobs of any size it is proven
 that each torrent of the job is done or in exactly one job that follows, and that splitting ends

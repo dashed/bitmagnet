@@ -197,12 +197,7 @@ caught_by = [
 name = "a torrent that is gone has changed"
 file = "crates/bitmagnet-blocking/src/versions.rs"
 edits = [
-  { old = '''
-let Some(current) = current.remove(info_hash) else {
-''', new = '''
-let Some(current) = current.remove(info_hash) else {
-            changed.push(*info_hash);
-''' },
+  { old = "held.gone.push(*info_hash);", new = "held.changed.push(*info_hash);" },
 ]
 caught_by = [
   { program = "blocking", test = "versions::beside_lean::the_runs_that_a_weaker_rule_misses", message = "reads, deletes torrent, commits, save, next, next, next: real: Answers { saves: [], deletes: [], changed: [7], gone: [] }" },

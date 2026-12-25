@@ -1633,8 +1633,8 @@ mod tests {
         ] {
             for (payload, text) in &refused {
                 let notes = JobNotes::new();
-                let verdict = worker.process(&job(payload.clone()), admission, &notes);
-                let verdict = verdict.await;
+                let claimed = job(payload.clone());
+                let verdict = worker.process(&claimed, admission, &notes).await;
                 assert_eq!(notes.refused.get(), Some(&AbstainReason::Payload));
                 match (verdict, admission) {
                     (JobVerdict::FailNow(failed), ProcessTorrentAdmission::Sole) => {
