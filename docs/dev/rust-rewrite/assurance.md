@@ -67,7 +67,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Search and storage | [The pages of a torrent search neither skip nor repeat a torrent while nothing changes](#search-pages) | none | L3 | P2 |
 | Search and storage | [Equal candidates of the path index keep their order when it writes a torrent again or merges its files](#path-index-order) | L1, L3 | L5 | P2 |
 | Search and storage | [Each page of the Torznab feed is right or an error, and pages neither skip nor repeat a torrent while none is added or deleted](#torznab-pages) | none | L3 | P1 |
-| Importer | [The bytes of an import become the same lines wherever a piece of them ends, and no more than one line is held](#import-lines) | none | L5 | P1 |
+| Importer | [The bytes of an import become the same lines wherever a piece of them ends, and no more than one line is held](#import-lines) | L1 | L5 | P1 |
 | Importer | [A line of an import becomes the torrent that Go makes of it, or is refused with a reason that names the field](#import-record) | none | L3 | P1 |
 | Importer | [Each line of an import ends as saved, as refused with its reason, or as unknown because no reply came to the commit, and whoever goes on from the line that the importer names loses none](#import-saves) | none | L3 | P1 |
 | Web app | [A page never shows an old answer as if it were the one to its question, and never waits forever](#webui-answers) | L1, L2, L3 | L3 | P2 |
@@ -918,11 +918,12 @@ The bytes of an import become the same lines wherever a piece of them ends, and 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-import-lines/src/lib.rs`
 - **Programs:** `bitmagnet-importer`
 - **Ways around it:** none known
-- **Now:** none. Taking one byte at a time makes the pieces irrelevant. CI checks theorems about the crate's translation, for texts and lines of any length: each line comes out once, in order and with its newline, no more is held than the limit, and where a piece ends makes no difference. They rest on Charon and Aeneas, which nothing proves. A test compares the lines of every text of up to seven bytes with the standard library's.
-- **Evidence:** none that gives a level
+- **Now:** L1. Taking one byte at a time makes the pieces irrelevant. CI checks theorems about the crate's translation, for texts and lines of any length: each line comes out once, in order and with its newline, no more is held than the limit, and where a piece ends makes no difference. They rest on Charon and Aeneas, which nothing proves. **They give no level 5 yet**, because nothing in CI shows that they refuse a bug. A test compares the lines of every text of up to seven bytes with the standard library's, and notices the three bugs of `planted/import-check.toml` in this crate.
+- **Specification:** `bitmagnet-proofs/ImportLines/Spec.lean`
+- **Evidence:** `proof bitmagnet_import_lines.a_line_comes_out_with_its_newline`, `proof bitmagnet_import_lines.no_more_is_held_than_the_limit`, `proof bitmagnet_import_lines.the_lines_are_those_of_the_text`, `proof bitmagnet_import_lines.where_a_piece_ends_does_not_matter`
 - **Refused:** nothing yet
 - **Bounds:** The theorems have none. The loop that reads the pieces is around the crate, and only tested.
-- **Missing:** A run of the planted bugs. For level 5, that CI has the proofs refuse them too.
+- **Missing:** For level 5, that CI has the proofs refuse planted bugs, and which theorem states which part of the promise.
 - **Architecture:** None: it is a crate of its own without dependencies.
 - **Way to L5:** Aeneas on that crate.
 - **Done when:** Official Lean accepts the proofs in CI, and planted bugs in the crate each break one.
@@ -936,10 +937,11 @@ A line of an import becomes the torrent that Go makes of it, or is refused with 
 - **Programs:** `bitmagnet-importer`
 - **Choke points:** `\bitem: Item \{` only in `bitmagnet-importer/src/record.rs`
 - **Ways around it:** none known
-- **Now:** none. 20,000 generated lines are compared with Go in CI. The test has the list of what Rust refuses and Go takes, such as a hint that the worker can't read. What Rust takes and Go doesn't is a whole number where a text belongs.
-- **Evidence:** none that gives a level
-- **Refused:** nothing yet
-- **Missing:** Planted bugs that the comparison has to find.
+- **Now:** none. 20,000 generated lines are compared with Go in CI. Here Go is the specification. The test has the list of what Rust refuses and Go takes, such as a hint that the worker can't read. What Rust takes and Go doesn't is a whole number where a text belongs. The comparison has found two planted bugs, and tests of the crate four others.
+- **Evidence:** `generated import_line`
+- **Refused:** 2 bugs planted in the code by [`planted/import-check.toml`](spec/planted/import-check.toml), when somebody starts them
+- **Bounds:** 20,000 lines in each run. A fault that both have is not found.
+- **Missing:** `assurance.py` doesn't see yet that the comparison runs this crate, which is only a dependency of the tests.
 - **Architecture:** None: `Record::read` is the only way to an item.
 - **Way to L3:** Ephyra, against the running Go code.
 - **Done when:** A reader that refuses everything is refused, and so is one that takes every hint.

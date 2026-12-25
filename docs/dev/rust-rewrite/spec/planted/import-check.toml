@@ -118,7 +118,7 @@ caught_by = [
 name = "a file with refused lines ends like a good one"
 file = "crates/bitmagnet-importer/src/main.rs"
 edits = [
-  { old = "Ok(if checked.refused == 0 {", new = "Ok(if checked.refused < u64::MAX {" },
+  { old = "            checked.refused == 0\n", new = "            checked.refused < u64::MAX\n" },
 ]
 caught_by = [
   { program = "check", test = "every_bad_line_is_named_and_costs_no_other", message = "left: Some(0) right: Some(3)" },
