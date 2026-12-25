@@ -14,12 +14,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use bitmagnet_campaign::prelude::gens;
+use bitmagnet_campaign::prelude::*;
+use bitmagnet_campaign::{assert_seen, Refusal};
 use bitmagnet_dht_crawler::DhtPersistTorrentRequest;
 use bitmagnet_queue::{
     AdmittedConsumeOutcome, ConsumeOutcome, JobVerdict, ProcessTorrentAdmission, QueueStore,
 };
-use ephyra::prelude::*;
-use ephyra::{gens, TestResult};
 
 use super::cases::PARTS;
 use super::commit_proxy::Fate;
@@ -263,7 +264,7 @@ impl Stage {
         history: &History,
         saves: &[Save],
         seen: &Mutex<Seen>,
-    ) -> Result<(), String> {
+    ) -> Result<(), Refusal> {
         let limit = GROUPS * GROUP;
         let refused = self.refused(history);
         let mut crawler = Crawler::start(&self.database, name, limit).await;
@@ -294,7 +295,7 @@ impl Stage {
         save: &Save,
         refused: &BTreeSet<String>,
         seen: &Mutex<Seen>,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, Refusal> {
         let database = &self.database;
         let happened = |what| {
             seen.lock().expect("seen").happened.insert(what);
@@ -342,7 +343,8 @@ impl Stage {
                 _ if is_refused => part.ends(None),
                 _ => {
                     if stop != Stop::Commits {
-                        return Err(format!("a try of {save:?} ends with {stop:?}"));
+                        let shown = format!("a try of {save:?} ends with {stop:?}");
+                        return Err(Refusal::new("a save does not get to its commit", shown));
                     }
                     tokio::time::sleep(Duration::from_millis(save.pause)).await;
                     let fate = match trouble {
@@ -400,10 +402,11 @@ impl Stage {
                 ..crawler.counted()
             };
             if (stop, counted) != (next, expected) {
-                return Err(format!(
+                let shown = format!(
                     "{trouble:?} of {save:?} should end with {end:?}, {next:?} and {expected:?}, \
                      and not with {stop:?} and {counted:?}"
-                ));
+                );
+                return Err(Refusal::new("a try ends otherwise", shown));
             }
         }
         Ok(true)
@@ -463,7 +466,7 @@ impl Stage {
         }
     }
 
-    async fn run(&self, history: &History) -> Result<Seen, String> {
+    async fn run(&self, history: &History) -> Result<Seen, Refusal> {
         self.database.empty().await;
         let refused: Vec<_> = self.refused(history).into_iter().collect();
         self.database.refuse(&refused).await;
@@ -499,25 +502,28 @@ impl Stage {
         Ok(seen)
     }
 
-    async fn check(&self, seen: &Seen, read: &Read) -> Result<(), String> {
+    async fn check(&self, seen: &Seen, read: &Read) -> Result<(), Refusal> {
         let torrents = self.database.reconnected().await.torrents().await;
         if torrents.len() != seen.commits.len() {
-            return Err(format!(
-                "{} torrents are there, not {}",
-                torrents.len(),
-                seen.commits.len()
-            ));
+            let (there, saved) = (torrents.len(), seen.commits.len());
+            let shown = format!("{there} torrents are there, not {saved}");
+            return Err(Refusal::new("another number of torrents is there", shown));
         }
         for (hash, commits) in &seen.commits {
-            let torrent = (torrents.get(hash)).ok_or(format!("{hash} is not saved"))?;
+            let Some(torrent) = torrents.get(hash) else {
+                return Err(Refusal::new("a torrent is not saved", hash));
+            };
             if torrent.version != *commits || torrent.parts != PARTS {
-                return Err(format!("{commits} commits, and {hash} is {torrent:?}"));
+                let shown = format!("{commits} commits, and {hash} is {torrent:?}");
+                return Err(Refusal::new(
+                    "a torrent is not as its commits left it",
+                    shown,
+                ));
             }
             let newest = read.get(hash).copied().unwrap_or(0);
             if newest != *commits {
-                return Err(format!(
-                    "a job has read version {newest} of {hash}, which has {commits}"
-                ));
+                let shown = format!("version {newest} of {hash}, which has {commits}");
+                return Err(Refusal::new("no job has read the last version", shown));
             }
         }
         Ok(())
@@ -552,35 +558,22 @@ fn every_change_is_read_in_the_end() {
         .tests(histories)
         .timeout(Duration::from_secs(600))
         .no_regressions();
-    let report = check(
-        &config,
-        history.with_shrink(shrink),
-        |history: History| match runtime.block_on(stage.run(&history)) {
-            Ok(seen) => {
-                classify(seen.waited, "a crawler waits for the other");
-                for what in seen.happened {
-                    classify(true, what);
-                }
-                TestResult::Pass
-            }
-            Err(why) => TestResult::fail(why),
-        },
-    );
-    println!("{report}");
-    report.assert_passed();
-    for common in [
+    let report =
+        bitmagnet_campaign::run(&config, history.with_shrink(shrink), |history: History| {
+            let seen = runtime.block_on(stage.run(&history))?;
+            let mut labels = bitmagnet_campaign::Seen::from_iter(seen.happened);
+            labels.mark(seen.waited, "a crawler waits for the other");
+            Ok(labels)
+        });
+    let labels = [
         "a crawler waits for the other",
         "a batch is saved",
         "a batch is halved",
         "a torrent is refused",
         "an unknown outcome",
         "a crawler is killed",
-    ] {
-        assert!(
-            report.labels.contains_key(common),
-            "no history had {common}"
-        );
-    }
+    ];
+    assert_seen(&report, labels.map(|label| (label, 1)));
     let stage = Arc::into_inner(stage).expect("nothing uses it any more");
     runtime.block_on(stage.database.drop());
 }
