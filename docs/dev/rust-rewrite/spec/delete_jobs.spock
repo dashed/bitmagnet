@@ -3,11 +3,11 @@
 //
 // The steps are the points at which the driver can stop the worker without knowing how it works:
 // when it has read a job's torrents, and when it is about to settle the job. sole_settlement.spock
-// has the parts that this leaves out: splitting, and refused hints.
+// has the parts that this leaves out: splitting, and refused hints. blocked_hashes.spock has the filter
+// with several writers, and kills.
 //
 // Code: bitmagnet-processor writer_plan.rs (persist_writer_plan), persist.rs
-// (persist_write_set), rerun.rs, worker.rs, and bitmagnet-blocking (delete, flush_locked,
-// versions.rs).
+// (persist_write_set), rerun.rs, worker.rs, and bitmagnet-blocking (versions.rs, filter.rs).
 
 type Torrent;
 
@@ -19,10 +19,9 @@ const JOBS: Nat;
 const CHANGES: Nat;
 const FAILED_COMMITS: Nat;
 const FAILED_SETTLES: Nat;
-// Each job that deletes flushes at once. Otherwise its hashes wait in the worker's memory for the
-// timed flush. A hash whose flush failed waits in either case.
-const FLUSHES: Bool;
-const FLUSH: Flush;
+const BLOCKS: Blocks;
+// A job takes a torrent for done that is not there, but blocked.
+const KNOWS_THE_BLOCKED: Bool;
 // A torrent to delete is work, whatever its neighbours do. Go deletes it only beside one that it
 // classifies.
 const DELETES_ALONE: Bool;
@@ -40,16 +39,13 @@ type Kind =
     | Broken
     | Gone
 
-// What a flush does with the hashes that waited.
-type Flush =
-// It deletes the torrents that are still as the worker read them, and blocks what is gone.
-    | Careful
-    // Go, and the worker before #34: it deletes and blocks whatever has the hash by now.
-    | Blind
-    // Broken: it keeps a torrent that has changed, and blocks it.
-    | BlocksAll
-    // Broken: it forgets the hashes.
-    | Forgetful
+// Which hashes the transaction blocks that deletes the job's torrents.
+type Blocks =
+    | WhatItDeletes
+    // Broken: also that of a torrent that it leaves alone, because it has changed.
+    | WhatItRead
+    // Broken: none, so that a later job doesn't know what became of the torrent.
+    | Nothing
 
 type Worker =
     | Idle
@@ -76,16 +72,13 @@ struct State {
     failed: Set<Torrent>,
     // Rows of deleted_torrents, which a trigger writes for every deletion, whoever does it.
     audited: Set<Torrent>,
-    // The persisted filter, and the hashes that wait in the worker's memory.
+    // The filter of blocked torrents.
     filter: Set<Torrent>,
-    buffer: Set<Torrent>,
-    // Those whose torrent is there, but was written since the worker read it.
-    stale: Set<Torrent>,
     changes: 0..=CHANGES,
     failed_commits: 0..=FAILED_COMMITS,
     failed_settles: 0..=FAILED_SETTLES,
     // Torrents that some job named since anyone else wrote them; those deleted for what they no
-    // longer were; those that a flush blocked although they are there; and those that failed
+    // longer were; those that were blocked although they are there; and those that failed
     // although nothing was wrong with them. Only rules read these.
     wanted: Set<Torrent>,
     wrongly_deleted: Set<Torrent>,
@@ -108,8 +101,6 @@ impl State {
             failed: {},
             audited: {},
             filter: {},
-            buffer: {},
-            stale: {},
             changes: 0,
             failed_commits: 0,
             failed_settles: 0,
@@ -160,14 +151,8 @@ impl State {
             touched: if is_read { self.touched | {t} } else { self.touched },
             classified: if kind == Gone { self.classified - {t} } else { self.classified },
             audited: if kind == Gone { self.audited | {t} } else { self.audited },
-            stale: if kind == Gone { self.stale - {t} } else { self.stale | (self.buffer & {t}) },
             changes: self.changes + 1,
-            wanted:
-                if is_read && (kind != Gone || self.read[t] == Banned) {
-                    self.wanted
-                } else {
-                    self.wanted - {t}
-                },
+            wanted: if is_read && kind != Gone { self.wanted } else { self.wanted - {t} },
         }
     }
 
@@ -179,9 +164,14 @@ impl State {
         {t for t in torrents if self.torrent[t] != Gone}
     }
 
+    // An earlier run has deleted these, or another job.
+    fn done(self) -> Set<Torrent> {
+        if KNOWS_THE_BLOCKED { self.was(Gone) & self.filter } else { {} }
+    }
+
     // Go's error for a missing torrent, and TMDB's for a broken one.
     fn failures(self) -> Set<Torrent> {
-        self.was(Gone) | self.was(Broken)
+        (self.was(Gone) - self.done()) | self.was(Broken)
     }
 
     fn has_work(self) -> Bool {
@@ -239,7 +229,9 @@ impl State {
                 jobs: self.jobs.remove(job),
                 failed: self.failed | job,
                 wrongly_failed:
-                    self.wrongly_failed | {t for t in job if self.torrent[t] in {Banned, Plain}},
+                    self.wrongly_failed | {
+                        t for t in job if self.torrent[t] in {Banned, Plain} || t in self.filter
+                    },
             }
         };
         left.release()
@@ -248,9 +240,9 @@ impl State {
     // The worker does what it read, up to the settle, or it gives the job back.
     action write(self) -> State {
         require self.worker == Reading;
-        if !self.has_work() && self.failures() != {} {
+        if !self.has_work() && self.done() == {} && self.failures() != {} {
             self.retry_or_fail()
-        } else if !self.has_work() {
+        } else if !self.has_work() && self.done() == {} {
             Self {
                 ..self,
                 worker: Settling,
@@ -262,58 +254,24 @@ impl State {
         }
     }
 
-    // The worker's memory has the torrents to delete, as the job read them.
-    fn hand_over(self) -> State {
-        let banned = self.was(Banned) - self.put_back();
-        Self {
-            ..self,
-            buffer: self.buffer | banned,
-            stale: (self.stale - banned) | (self.there(banned) & self.touched),
-        }
-    }
-
-    fn delete(self, torrents: Set<Torrent>) -> State {
-        Self {
-            ..self,
-            torrent: {t -> if t in torrents { Gone } else { self.torrent[t] } for t: Torrent},
-            classified: self.classified - torrents,
-            audited: self.audited | torrents,
-            stale: self.stale - torrents,
-            wrongly_deleted: self.wrongly_deleted | (torrents & (self.touched | self.stale)),
-        }
-    }
-
-    // In one transaction.
-    fn flushed(self) -> State {
-        let left = self.delete(
-            match FLUSH {
-                Blind => self.there(self.buffer),
-                Forgetful => ({}),
-                _ => self.there(self.buffer) - self.stale,
-            }
-        );
-        let kept = left.there(self.buffer);
-        let blocked = match FLUSH {
-            Careful => self.buffer - kept,
-            Forgetful => ({}),
-            _ => self.buffer,
-        };
-        Self {
-            ..left,
-            filter: self.filter | blocked,
-            buffer: {},
-            stale: {},
-            wrongly_blocked: self.wrongly_blocked | (blocked & kept),
-        }
-    }
-
+    // One transaction deletes, blocks and classifies.
     fn delete_and_classify(self) -> State {
         let left = self.put_back();
-        let banned = self.was(Banned) - left;
-        let handed_over = self.hand_over();
-        let flushed = if FLUSHES && banned != {} { handed_over.flushed() } else { handed_over };
-        // The job deletes its torrents too. After a flush there is nothing left to delete.
-        let deleted = flushed.delete(flushed.there(banned));
+        let doomed = self.there(self.was(Banned)) - left;
+        let blocked = match BLOCKS {
+            WhatItDeletes => doomed,
+            WhatItRead => self.was(Banned),
+            Nothing => ({}),
+        };
+        let deleted = Self {
+            ..self,
+            torrent: {t -> if t in doomed { Gone } else { self.torrent[t] } for t: Torrent},
+            classified: self.classified - doomed,
+            audited: self.audited | doomed,
+            filter: self.filter | blocked,
+            wrongly_deleted: self.wrongly_deleted | (doomed & self.touched),
+            wrongly_blocked: self.wrongly_blocked | (blocked & left),
+        };
         Self {
             ..deleted,
             worker: Settling,
@@ -324,33 +282,18 @@ impl State {
         }
     }
 
-    // As `write`, but PostgreSQL refuses the commit that deletes. The worker still has the hashes.
+    // As `write`, but PostgreSQL refuses the commit that deletes. So nothing is blocked either.
     action fail_to_write(self) -> State {
         require self.worker == Reading && self.failed_commits < FAILED_COMMITS;
         require self.there(self.was(Banned)) - self.put_back() != {};
         let failed = Self {
-            ..self.publish_failures().hand_over(),
+            ..self.publish_failures(),
             failed_commits: self.failed_commits + 1,
         };
         failed.retry_or_fail()
     }
 
-    // The worker's timed flush, between two jobs.
-    action flush(self) -> State {
-        require self.worker == Idle && self.buffer != {};
-        self.flushed()
-    }
-
-    // All of it is rolled back, and the hashes go on waiting.
-    action fail_to_flush(self) -> State {
-        require self.worker == Idle && self.buffer != {} && self.failed_commits < FAILED_COMMITS;
-        Self {
-            ..self,
-            failed_commits: self.failed_commits + 1,
-        }
-    }
-
-    fn done(self) -> State {
+    fn job_is_done(self) -> State {
         Self {
             ..self,
             jobs: self.jobs.remove(self.claimed),
@@ -359,14 +302,14 @@ impl State {
 
     action settle(self) -> State {
         require self.worker == Settling && self.again == {};
-        self.done().release()
+        self.job_is_done().release()
     }
 
     // The job is done, and in the same transaction new ones take its place: one for the torrents that
     // it left alone, and one for those that failed. If such a job is active already, that one will do.
     action settle_and_requeue(self) -> State {
         require self.worker == Settling && self.again != {};
-        self.done().insert(self.again).release()
+        self.job_is_done().insert(self.again).release()
     }
 
     // The job stays as it was before the claim, and what it wrote is committed.
@@ -402,34 +345,28 @@ impl State {
             },
             self.fail_to_write(),
             self.fail_to_settle(),
-            self.flush(),
-            self.fail_to_flush(),
         }
     }
 
-    // The way to a good torrent that could be deleted: a torrent changes while a job deletes it, or
-    // while its hash waits, with or without a failure. The torrent may be classified, and then comes
-    // the flush. Random runs of `next` seldom come across it.
-    action next_to_a_late_flush(self) -> State {
+    // The way to a good torrent that could be deleted or blocked, which random runs of `next` seldom
+    // come across: a torrent changes while a job deletes it.
+    action next_to_a_change(self) -> State {
         any {
             self.work(),
             any job in {t for t: Torrent}.subsets() {
                 {
                     require all t in job {
-                        if self.buffer == {} { self.torrent[t] == Banned } else { t in self.stale }
+                        self.torrent[t] == Banned
                     };
                     self.enqueue(job)
                 }
             },
-            any t in self.buffer | self.claimed,
+            any t in self.claimed,
             kind in {Banned, Plain} {
                 self.change(t, kind)
             },
             self.fail_to_write(),
-            {
-                require self.buffer & self.stale != {};
-                self.flush()
-            },
+            self.fail_to_settle(),
         }
     }
 
@@ -449,12 +386,13 @@ impl State {
         self.wrongly_deleted == {}
     }
 
-    // A flush never blocks a torrent that is there. The crawler would pass it over from then on.
+    // A torrent that is there is never blocked by a job. The crawler would pass it over from then on.
     fn blocks_what_is_gone(self) -> Bool {
         self.wrongly_blocked == {}
     }
 
-    // A torrent fails because TMDB fails it or because it is gone, never for a neighbour.
+    // A torrent fails because TMDB fails it, or because someone else removed it. It never fails for a
+    // neighbour, or because a job has deleted it.
     fn only_failures_fail(self) -> Bool {
         self.wrongly_failed == {}
     }
@@ -470,11 +408,11 @@ impl State {
         steps_to(self.write(), next) ==> next.jobs.keys() <= self.jobs.keys()
     }
 
-    // Once no job names a deleted torrent any more, its hash is in the filter or on its way there.
+    // Once no job names a deleted torrent any more, the crawler won't bring it back.
     fn deletions_are_blocked(self) -> Bool {
         all t in self.wanted - self.failed {
             self.torrent[t] != Gone
-            || t in self.filter | self.buffer
+            || t in self.filter
             || exists job in self.jobs.keys() {
                 t in job
             }
@@ -493,8 +431,8 @@ model delete_jobs {
     const CHANGES = 1;
     const FAILED_COMMITS = 0;
     const FAILED_SETTLES = 1;
-    const FLUSHES = true;
-    const FLUSH = Careful;
+    const BLOCKS = WhatItDeletes;
+    const KNOWS_THE_BLOCKED = true;
     const DELETES_ALONE = true;
     const FAILURES_FIRST = false;
     const RECHECKS = true;
@@ -514,7 +452,7 @@ model delete_jobs {
     deadlock = false;
 }
 
-// The tests below steer the real worker through these five. More can go wrong in them, which can
+// The tests below steer the real worker through these two. More can go wrong in them, which can
 // use up a job's runs, so a good torrent can fail.
 model driven {
     ..delete_jobs;
@@ -533,21 +471,9 @@ model driven {
     symmetry = [Torrent];
 }
 
-model driven_without_a_flush {
+model a_change {
     ..driven;
-    const FLUSHES = false;
-}
-
-model late_flush {
-    ..driven_without_a_flush;
-    const FAILED_SETTLES = 0;
-    next = State::next_to_a_late_flush;
-}
-
-model late_flush_after_a_failure {
-    ..driven;
-    const FAILED_SETTLES = 0;
-    next = State::next_to_a_late_flush;
+    next = State::next_to_a_change;
 }
 
 // Go, and the worker before #47: a job that only deletes ends as processed with nothing done.
@@ -567,35 +493,39 @@ model bug_failures_first {
 }
 
 model bug_no_second_look {
-    ..late_flush_after_a_failure;
-    const FAILED_COMMITS = 0;
+    ..a_change;
     const RECHECKS = false;
     expect = invariant(State::deletes_what_it_read);
 }
 
-// Go, and the worker before #34: by the time of the flush the hash belongs to another torrent.
-model bug_a_flush_deletes_what_is_there {
-    ..late_flush;
-    const FLUSH = Blind;
-    expect = invariant(State::deletes_what_it_read);
-}
-
-// It takes no failure. The torrent comes back while its hash waits.
-model bug_a_flush_deletes_what_came_back {
-    ..bug_a_flush_deletes_what_is_there;
-    const FAILED_COMMITS = 0;
-}
-
-model bug_a_flush_blocks_what_it_keeps {
-    ..late_flush;
-    const FLUSH = BlocksAll;
+model bug_blocks_what_it_keeps {
+    ..a_change;
+    const BLOCKS = WhatItRead;
     expect = invariant(State::blocks_what_is_gone);
 }
 
-model bug_a_flush_forgets {
-    ..late_flush;
-    const FLUSH = Forgetful;
+model bug_blocks_nothing {
+    ..a_change;
+    const BLOCKS = Nothing;
     expect = invariant(State::deletions_are_blocked);
+}
+
+// The worker before #34: a job that has deleted a torrent and runs again misses it, and fails.
+model bug_misses_what_it_deleted {
+    ..delete_jobs;
+    const CHANGES = 0;
+    const KNOWS_THE_BLOCKED = false;
+    invariants = [State::only_failures_fail];
+    properties = [];
+    fairness = [];
+    expect = invariant(State::only_failures_fail);
+}
+
+// For the test below. Without the rule, so that only the real worker can refuse it.
+model misses_what_it_deleted {
+    ..a_change;
+    const KNOWS_THE_BLOCKED = false;
+    invariants = [];
 }
 
 test delete_worker {
@@ -603,9 +533,7 @@ test delete_worker {
     mode = drive;
     runtime = exec;
     entry = "docs/dev/rust-rewrite/spec/drive-delete-worker.sh";
-    args = ["flush"];
-    // The driver can't give `stale` and `again`. It can't see `buffer` here either: to ask the worker for it
-    // would flush it.
+    // The driver can't give `again`.
     coverage = partial;
     // A seed picks what each torrent is, so these have every mix.
     seeds = 27;
@@ -614,35 +542,23 @@ test delete_worker {
     disabled_every = 10;
 }
 
-test delete_worker_without_a_flush {
+test a_change {
     ..delete_worker;
-    model = driven_without_a_flush;
-    args = ["buffer"];
-}
-
-test late_flush {
-    ..delete_worker_without_a_flush;
-    model = late_flush;
-    disabled_every = 0;
-}
-
-test late_flush_after_a_failure {
-    ..delete_worker;
-    model = late_flush_after_a_failure;
+    model = a_change;
     disabled_every = 0;
 }
 
 // Broken on purpose, so the tests must fail. A worker that deletes nothing and reports success:
 test bug_deletes_nothing {
-    ..delete_worker_without_a_flush;
-    args = ["buffer", "deletes-nothing"];
+    ..delete_worker;
+    args = ["deletes-nothing"];
     expect = diverges;
 }
 
 // One that deletes only beside a classified torrent:
 test bug_needs_a_neighbour {
-    ..delete_worker_without_a_flush;
-    args = ["buffer", "needs-a-neighbour"];
+    ..delete_worker;
+    args = ["needs-a-neighbour"];
     expect = diverges;
 }
 
@@ -661,25 +577,25 @@ test replaces_only_what_is_done {
 }
 
 test looks_twice {
-    ..late_flush_after_a_failure;
+    ..a_change;
     model = bug_no_second_look;
     expect = diverges;
 }
 
-test spares_what_came_back {
-    ..late_flush;
-    model = bug_a_flush_deletes_what_is_there;
-    expect = diverges;
-}
-
 test blocks_only_what_is_gone {
-    ..late_flush;
-    model = bug_a_flush_blocks_what_it_keeps;
+    ..a_change;
+    model = bug_blocks_what_it_keeps;
     expect = diverges;
 }
 
-test does_flush {
-    ..late_flush;
-    model = bug_a_flush_forgets;
+test does_block {
+    ..a_change;
+    model = bug_blocks_nothing;
+    expect = diverges;
+}
+
+test knows_what_it_deleted {
+    ..a_change;
+    model = misses_what_it_deleted;
     expect = diverges;
 }

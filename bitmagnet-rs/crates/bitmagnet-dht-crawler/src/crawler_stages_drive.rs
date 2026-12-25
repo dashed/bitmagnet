@@ -41,15 +41,16 @@ use crate::batch_write::DhtBatchWriteError;
 use crate::get_peers::DhtGetPeersWorkerCore;
 use crate::persist_source_route::dht_persist_source_channel_with_capacity;
 use crate::persist_torrent_route::dht_persist_torrent_channel_with_capacity;
+use crate::request_meta_info::DhtRequestMetaInfoWorkerConfig;
 use crate::scrape::DhtScrapeWorkerCore;
 use crate::{
     dht_request_meta_info_channel_with_capacity, DhtGetPeersWorkerStatsHandle,
     DhtInfoHashBlockFilter, DhtInfoHashBlocker, DhtInfoHashTriageConfig, DhtInfoHashTriageWorker,
     DhtMetaInfoBanningChecker, DhtMetaInfoRequester, DhtPersistSourceWorker,
     DhtPersistSourceWorkerConfig, DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig,
-    DhtRequestMetaInfoWorker, DhtRequestMetaInfoWorkerConfig, DhtScrapeWorkerStatsHandle,
-    DhtSourceBatchWriter, DhtSourceWrite, DhtTorrentBatchWriter, DhtTorrentTransactionPlan,
-    DhtTorrentTriageLookup, DhtTorrentTriageRow, DhtTorrentV2Lookup, SystemDhtInfoHashTriageClock,
+    DhtRequestMetaInfoWorker, DhtScrapeWorkerStatsHandle, DhtSourceBatchWriter, DhtSourceWrite,
+    DhtTorrentBatchWriter, DhtTorrentTransactionPlan, DhtTorrentTriageLookup, DhtTorrentTriageRow,
+    DhtTorrentV2Lookup, SystemDhtInfoHashTriageClock,
 };
 
 #[path = "crawler_stages_histories.rs"]
@@ -276,7 +277,7 @@ impl DhtTorrentTriageLookup for Database {
 
 #[async_trait::async_trait]
 impl DhtInfoHashBlocker for Database {
-    async fn block(&self, _: &[Id20], _: bool) -> Result<(), AnyError> {
+    async fn block(&self, _: Id20) -> Result<(), AnyError> {
         Ok(())
     }
 }
@@ -634,7 +635,6 @@ impl Crawler {
                 let over = Arc::clone(&over);
                 move |stop| noting(&over, STAGES[5], persist_source.run(wait_for_stop(stop)))
             }),
-            finalizer: Box::new(|| Box::pin(async { Ok(BlockingFinalizeOutcome::NothingPending) })),
         };
 
         let (publisher, lifecycle) = DhtCrawlerPipelineLifecycleHandle::channel();

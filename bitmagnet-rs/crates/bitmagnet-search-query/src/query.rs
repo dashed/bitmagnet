@@ -16,7 +16,7 @@ use crate::criteria::{
     ContentCollectionRef, ContentRef, Criteria, Episodes, TorrentContentAttribute, Video3D,
     VideoResolution,
 };
-use crate::facets::natural_cmp;
+use crate::natural::natural_cmp;
 use crate::order::{total_order, TorrentContentOrderField};
 use crate::params::TorznabSearchParams;
 use crate::result::{derive_title, dht_seen_stats, SearchResultItem, TorrentSourceInfo};

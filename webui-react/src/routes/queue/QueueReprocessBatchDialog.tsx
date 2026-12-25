@@ -1,11 +1,9 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
-import type {
-  ContentType,
-  QueueEnqueueReprocessTorrentsBatchInput,
-} from "../../graphql/generated/graphql";
+import type { Changes, ContentLookup, ContentType } from "../../api";
 import { useDialogFocus } from "../../utils/dialogFocus";
+import { getNextLookup } from "../../utils/torrentMutationActions";
 import { getErrorMessage } from "./format";
 import styles from "../QueuePage.module.css";
 
@@ -16,7 +14,7 @@ type QueueReprocessBatchDialogProps = {
   error: unknown;
   isPending: boolean;
   onClose: () => void;
-  onConfirm: (input: QueueEnqueueReprocessTorrentsBatchInput) => void;
+  onConfirm: (request: Changes["reprocessMany"]) => void;
   open: boolean;
 };
 
@@ -94,34 +92,6 @@ function toggleContentType(scope: ContentTypeScope, value: ContentTypeSelection)
   return [...scope, value];
 }
 
-function createReprocessBatchInput({
-  apisDisabled,
-  classifierRematch,
-  contentTypeScope,
-  localSearchDisabled,
-  orphans,
-  purge,
-}: {
-  apisDisabled: boolean;
-  classifierRematch: boolean;
-  contentTypeScope: ContentTypeScope;
-  localSearchDisabled: boolean;
-  orphans: boolean;
-  purge: boolean;
-}): QueueEnqueueReprocessTorrentsBatchInput {
-  return {
-    apisDisabled,
-    classifierRematch,
-    contentTypes:
-      contentTypeScope === "all"
-        ? undefined
-        : contentTypeScope.map((contentType) => (contentType === "null" ? null : contentType)),
-    localSearchDisabled,
-    orphans: orphans ? true : undefined,
-    purge,
-  };
-}
-
 export function QueueReprocessBatchDialog({
   error,
   isPending,
@@ -132,9 +102,8 @@ export function QueueReprocessBatchDialog({
   const { t } = useTranslation();
   const [acknowledged, setAcknowledged] = useState(false);
   const [purge, setPurge] = useState(true);
-  const [apisDisabled, setApisDisabled] = useState(true);
-  const [localSearchDisabled, setLocalSearchDisabled] = useState(true);
-  const [classifierRematch, setClassifierRematch] = useState(false);
+  const [lookup, setLookup] = useState<ContentLookup>("none");
+  const [rematch, setRematch] = useState(false);
   const [orphans, setOrphans] = useState(false);
   const [contentTypeScope, setContentTypeScope] = useState<ContentTypeScope>(resetContentTypeScope);
   const dialogRef = useDialogFocus(open, onClose);
@@ -146,9 +115,8 @@ export function QueueReprocessBatchDialog({
 
     setAcknowledged(false);
     setPurge(true);
-    setApisDisabled(true);
-    setLocalSearchDisabled(true);
-    setClassifierRematch(false);
+    setLookup("none");
+    setRematch(false);
     setOrphans(false);
     setContentTypeScope(resetContentTypeScope());
   }, [open]);
@@ -157,20 +125,17 @@ export function QueueReprocessBatchDialog({
     return null;
   }
 
-  const localSearchEnabled = !localSearchDisabled;
-  const apiSearchEnabled = !apisDisabled;
-
   function confirm() {
-    onConfirm(
-      createReprocessBatchInput({
-        apisDisabled,
-        classifierRematch,
-        contentTypeScope,
-        localSearchDisabled,
-        orphans,
-        purge,
-      }),
-    );
+    onConfirm({
+      lookup,
+      purge,
+      rematch,
+      torrents: orphans
+        ? "orphans"
+        : contentTypeScope === "all"
+          ? "all"
+          : contentTypeScope.map((contentType) => (contentType === "null" ? null : contentType)),
+    });
   }
 
   return (
@@ -209,33 +174,27 @@ export function QueueReprocessBatchDialog({
           </label>
           <label className={styles["checkboxRow"]}>
             <input
-              checked={localSearchEnabled}
+              checked={lookup !== "none"}
               disabled={isPending}
-              onChange={(event) => {
-                const checked = event.target.checked;
-                setLocalSearchDisabled(!checked);
-                if (!checked) {
-                  setApisDisabled(true);
-                }
-              }}
+              onChange={(event) => setLookup(getNextLookup(lookup, "local", event.target.checked))}
               type="checkbox"
             />
             <span>{t("queue.admin.reprocessLocalSearch")}</span>
           </label>
           <label className={styles["checkboxRow"]}>
             <input
-              checked={apiSearchEnabled}
+              checked={lookup === "apis"}
               disabled={isPending}
-              onChange={(event) => setApisDisabled(!event.target.checked)}
+              onChange={(event) => setLookup(getNextLookup(lookup, "apis", event.target.checked))}
               type="checkbox"
             />
             <span>{t("queue.admin.reprocessApiSearch")}</span>
           </label>
           <label className={styles["checkboxRow"]}>
             <input
-              checked={classifierRematch}
+              checked={rematch}
               disabled={isPending}
-              onChange={(event) => setClassifierRematch(event.target.checked)}
+              onChange={(event) => setRematch(event.target.checked)}
               type="checkbox"
             />
             <span>{t("queue.admin.reprocessForceRematch")}</span>

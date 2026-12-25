@@ -279,6 +279,7 @@ const en = {
     errorFallback: "Unknown error",
     key: "Key",
     lastChecked: "Last checked",
+    neverChecked: "Never",
     lastUpdated: "Updated {{time}}",
     loadFailed: "Health check failed",
     loading: "Loading health status",
@@ -371,6 +372,11 @@ const en = {
     classicUi: "Classic UI",
     dashboard: "Dashboard",
     torrents: "Torrents",
+  },
+  outdated: {
+    body: "The server was updated and doesn't answer this page any more.",
+    reload: "Reload",
+    title: "Reload this page",
   },
   palette: {
     close: "Close command palette",
