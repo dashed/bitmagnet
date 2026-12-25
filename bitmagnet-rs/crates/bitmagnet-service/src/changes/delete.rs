@@ -20,7 +20,7 @@ pub struct DeleteTorrents {
 }
 
 impl Steps for DeleteTorrents {
-    type Answer = usize;
+    type Told = usize;
     type End = Filter;
 
     async fn take(&self, write: Write) -> Result<Write<Filter, usize>, Stopped> {

@@ -52,7 +52,7 @@ pub enum TagChange {
 }
 
 impl Steps for ChangeTags {
-    type Answer = usize;
+    type Told = usize;
     /// Whoever has a torrent alone never waits for its tags.
     type End = Torrents;
 

@@ -26,7 +26,7 @@ pub struct Purged {
 }
 
 impl Steps for PurgeQueue {
-    type Answer = Purged;
+    type Told = Purged;
     type End = Jobs;
 
     async fn take(&self, write: Write) -> Result<Write<Jobs, Purged>, Stopped> {

@@ -76,7 +76,7 @@ pub struct ReprocessTorrents {
 }
 
 impl Steps for ReprocessTorrents {
-    type Answer = usize;
+    type Told = usize;
     type End = Jobs;
 
     async fn take(&self, write: Write) -> Result<Write<Jobs, usize>, Stopped> {
@@ -136,7 +136,7 @@ pub enum Which {
 }
 
 impl Steps for ReprocessMany {
-    type Answer = bool;
+    type Told = bool;
     type End = Jobs;
 
     async fn take(&self, write: Write) -> Result<Write<Jobs, bool>, Stopped> {

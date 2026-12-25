@@ -47,8 +47,13 @@ pub enum ChangeError {
 ///
 /// The same change can be made again, for example by whoever has lost the answer: it does nothing
 /// twice.
-pub trait Change: steps::Steps {}
-impl<T: steps::Steps> Change for T {}
+pub trait Change: Steps<Told = <Self as Change>::Answer> {
+    /// What whoever asked for it is told.
+    type Answer: Send;
+}
+impl<T: Steps> Change for T {
+    type Answer = T::Told;
+}
 
 mod steps {
     use std::future::Future;
@@ -59,8 +64,8 @@ mod steps {
 
     /// What a change does, for nobody outside.
     pub trait Steps: Send + Sync {
-        /// What whoever asked for it is told.
-        type Answer: Send;
+        /// As [`super::Change::Answer`].
+        type Told: Send;
         /// How far it goes in the order of the locks.
         type End: Place;
 
@@ -68,7 +73,7 @@ mod steps {
         fn take(
             &self,
             write: Write,
-        ) -> impl Future<Output = Result<Write<Self::End, Self::Answer>, Stopped>> + Send;
+        ) -> impl Future<Output = Result<Write<Self::End, Self::Told>, Stopped>> + Send;
     }
 }
 use steps::Steps;
