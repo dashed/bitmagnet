@@ -11,6 +11,8 @@ import type {
   VersionQuery,
 } from "../graphql/generated/graphql";
 
+export type SearchAnswer = TorrentContentSearchQuery;
+
 export const INFO_HASH = "0123456789abcdef0123456789abcdef01234567";
 
 export const healthAnswer = {

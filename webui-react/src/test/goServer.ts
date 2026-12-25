@@ -1,7 +1,8 @@
 import { vi } from "vitest";
 
 type Variables = Record<string, unknown>;
-type Answer = object | ((variables: Variables) => object | Promise<object>);
+type AnswerFor = (variables: Variables) => object | Promise<object>;
+type Answer = object | AnswerFor;
 
 export type GoServer = {
   /** Sets the answers to operations, by name. The others stay as they are. */
@@ -36,7 +37,7 @@ export function startGoServer(answers: Record<string, Answer> = {}): GoServer {
 
     const answer = known.get(operation);
     const body = answer
-      ? { data: typeof answer === "function" ? await answer(variables) : answer }
+      ? { data: typeof answer === "function" ? await (answer as AnswerFor)(variables) : answer }
       : { data: null, errors: [{ message: `This test has no answer to ${operation}` }] };
 
     return new Response(JSON.stringify(body), {
