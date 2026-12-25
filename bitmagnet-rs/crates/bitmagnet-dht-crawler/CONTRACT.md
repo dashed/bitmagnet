@@ -1332,8 +1332,7 @@ A place of a stage does one of four things, and the books have the number of eac
 - **working**: it asks a node, a peer or the database. That takes as long with more places as with
   fewer. The one exception is a wait for a free connection to the database, which nobody can tell from
   the query. Triage and the two stages that save have one place each.
-- **held back**: it waits for a rate limit of the crawler. An address may be asked four times at once.
-  After that it is a node's turn once a second, and a peer's every half second.
+- **held back**: it waits for one of the crawler's own rate limits.
 - **handing on**: its work is done, and it waits for somebody else to have room. That is the next
   stage, or the maintenance, which gets the nodes that a stage has heard of.
 
@@ -1351,9 +1350,7 @@ stage until you find it. If they work, it needs more places, or shorter work.
 This does not hold while a stage waits for the maintenance, since the brake can be there. That lasts a
 second at most, because the nodes are dropped then.
 
-If many places are held back, the limit for single addresses is the brake. More places don't get more out
-of a busy address. They help only as far as they reach hashes of other addresses in the queue. All hashes
-of one sample are asked at the node that named them, so a node that names 20 can hold back 16 places.
+If many places are held back, more places don't help much.
 
 - **The limit** covers a request until its result is in the next route. So the
   results that wait for room there are no more than `max_inflight`.

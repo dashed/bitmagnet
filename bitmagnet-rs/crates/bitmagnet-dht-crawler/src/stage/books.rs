@@ -24,9 +24,7 @@ use super::{as_usize, Stage};
 /// it, and all places of that one work or are held back. While they wait for the maintenance,
 /// for a second at most, the brake can be there.
 ///
-/// If many are held back, the limit for single addresses is the brake. More places don't get
-/// more out of a busy address. They help only as far as they reach hashes of other addresses
-/// in the queue.
+/// If many are held back, more places don't help much.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DhtCrawlerStagePlaces {
     pub free: u64,
@@ -34,8 +32,7 @@ pub struct DhtCrawlerStagePlaces {
     /// fewer. Waiting for an answer is work, and so is waiting for a free connection to the
     /// database: nobody can tell that from the query.
     pub working: u64,
-    /// Those of the batches whose work waits for a rate limit of the crawler, so for its turn
-    /// to ask an address that it has asked often.
+    /// Those of the batches whose work waits for one of the crawler's own rate limits.
     pub held_back: u64,
     /// Those of the batches that are through with their work, and only wait for somebody
     /// else to have room: the next stage, or the maintenance, which gets back the nodes of
