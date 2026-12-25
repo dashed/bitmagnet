@@ -66,6 +66,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Search and storage | [Equal candidates of the path index keep their order when it writes a torrent again or merges its files](#path-index-order) | L1, L3 | L5 | P2 |
 | Search and storage | [Each page of the Torznab feed is right or an error, and pages neither skip nor repeat a torrent while none is added or deleted](#torznab-pages) | none | L3 | P1 |
 | Web app | [A page never shows an old answer as if it were the one to its question, and never waits forever](#webui-answers) | L1, L2, L3 | L3 | P2 |
+| Every program | [A program takes all its settings at the start, or ends there and names one that is bad, without showing its value](#settings) | L1, L2, L3 | L3 | P2 |
 
 ## DHT messages
 
@@ -885,6 +886,26 @@ A page never shows an old answer as if it were the one to its question, and neve
 - **Done when:** It holds now, for one page.
 - **Depends on:** [#41](https://github.com/dashed/bitmagnet/issues/41)
 
+## Every program
+
+### settings
+
+A program takes all its settings at the start, or ends there and names one that is bad, without showing its value.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-common/src/settings.rs`
+- **Programs:** `bitmagnet-parquet`
+- **Ways around it:** All other programs. The rule in `.semguard/rules/settings.dl` names the files that still read the environment by themselves.
+- **Now:** L1, L2, L3.
+- **Specification:** `docs/dev/rust-rewrite/spec/program_settings.spock`
+- **Evidence:** `model program_settings::*`, `driver program_settings::*`
+- **Refused:** L2: 6 in the same campaigns; L3: 2 in the same campaigns
+- **Bounds:** Two settings, each with five kinds of values, as a variable and as a flag. The driver starts the real program. What it then does with a good value is in tests of its own.
+- **Missing:** The other programs. A parser of clap may repeat a bad value of up to three characters.
+- **Architecture:** The other programs move in one after the other, each with the list of its settings.
+- **Way to L3:** The same model and driver for each program.
+- **Done when:** The rule names no file but the owner's, and the driver runs with every program.
+- **Depends on:** [#272](https://github.com/dashed/bitmagnet/issues/272)
+
 ## One abstraction for each class of defects
 
 | Abstraction | Rules out | Now | Next |
@@ -904,6 +925,4 @@ A page never shows an old answer as if it were the one to its question, and neve
 
 CI fails if there is another one, or if one of these is wired up or gone.
 
-- `bitmagnet-common/src/config.rs`: Settings in layers, from the first days of the port. Each program reads its environment by itself. To be used by the one program of [#41](https://github.com/dashed/bitmagnet/issues/41) and [#59](https://github.com/dashed/bitmagnet/issues/59), or deleted there.
-- `bitmagnet-common/src/strcase.rs`: Goes with `config.rs`.
 - `bitmagnet-graphql/src/normalize.rs`: For one test. Goes with GraphQL, see [#44](https://github.com/dashed/bitmagnet/issues/44).

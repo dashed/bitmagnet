@@ -284,6 +284,14 @@ model program_frame::bug_waits_for_clients_that_are_the_work              invari
 model program_frame::bug_says_clean_for_work_that_it_cut                  invariant State::a_clean_report_is_true
 model program_frame::bug_one_request_ends_all                             invariant State::one_request_ends_no_other
 
+model program_settings::program                                           ok
+model program_settings::bug_runs_with_a_bad_value                         invariant State::it_runs_only_with_good_settings
+model program_settings::bug_shows_the_value                               invariant State::it_shows_no_value
+model program_settings::bug_refuses_everything                            invariant State::it_names_a_bad_setting
+model program_settings::bug_names_another_setting                         invariant State::it_names_a_bad_setting
+model program_settings::bug_takes_empty_for_bad                           invariant State::it_names_a_bad_setting
+model program_settings::bug_prefers_the_variable                          invariant State::it_runs_only_with_good_settings
+
 model queue_ownership::guarded_rollout                                    ok
 model queue_ownership::bug_wrong_order                                    invariant State::queue_is_served
 model queue_ownership::bug_wrong_order_strands_a_job                      property State::every_job_settles
@@ -763,6 +771,10 @@ driver program_frame::clients_are_the_work_of_the_frame                   works 
 driver program_frame::bug_frame_misses_the_second_signal                  works  diverges
 driver program_frame::bug_frame_misses_a_signal_during_the_start          works  diverges
 driver program_frame::bug_frame_refuses_everything                        works  refused_enabled before its first step
+
+driver program_settings::parquet                                            works  ok in 60 runs
+driver program_settings::bug_parquet_refuses_everything                     works  diverges
+driver program_settings::bug_parquet_runs_with_anything                     works  diverges
 
 driver ensure_job::real_ensure_job                             works  ok in 60 runs
 driver ensure_job::real_ensure_job_for_each_torrent            works  ok in 60 runs

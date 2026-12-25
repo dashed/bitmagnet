@@ -1,6 +1,6 @@
 //! Takes the steps that `spock test` picks from
 //! `docs/dev/rust-rewrite/spec/program_settings.spock` with the real program.
-//! `drive-program-settings.sh` starts it. Without spock there is nothing to do here.
+//! `drive-parquet-settings.sh` starts it. Without spock there is nothing to do here.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;

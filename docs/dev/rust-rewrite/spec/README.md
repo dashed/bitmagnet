@@ -49,6 +49,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `crawler_stages.spock` | Does each hash get through the stages of the crawler, or leave for a reason that is counted, also at a stop? | Yes, also if the stop takes too long. See [below](#the-stages-of-the-crawler) |
 | `stage_ledger.spock` | Do the numbers of one stage add up after every step, whatever its limit and however many hashes it takes? | Yes. Proven for every size, but for what is [below](#the-books-of-one-stage) |
 | `program_frame.spock` | Does a program hear every signal, close things in order, and end within its limit whatever its work, a client or a closer does? | Yes, for the two DHT programs and the JSON API. See [below](#how-a-program-starts-runs-and-ends) |
+| `program_settings.spock` | Does a program start only with good settings, and otherwise name a bad one without showing its value? | Yes, for `bitmagnet-parquet`. The other programs come one by one. See [below](#how-a-program-reads-its-settings) |
 | `webui_question.spock` | Does a page of the web app ever show an old answer as if it were the one to its question, or wait forever, whatever the server and the person do? | No. **Before #41 it could, after a change.** See [below](#what-the-web-app-asks) |
 
 ## What is established, and what isn't
@@ -1879,6 +1880,27 @@ passes. And a start that blocks its own thread cannot be given up.
 
 ```sh
 spock test docs/dev/rust-rewrite/spec/program_frame.spock     # needs no database
+```
+
+
+## How a program reads its settings
+
+`bitmagnet_common::settings::read` is the one way in: `main` calls it once, before anything else. A program
+takes all its settings there, or it ends with exit code 2 and says which one is bad and what is allowed. It
+leaves out what was there, because that can be a password in the wrong variable.
+
+In `program_settings.spock` somebody sets variables and flags and starts the program. A flag counts before its
+variable, and an empty value is the same as none. In `parquet` the real program gets them: a size or a number,
+nothing, a word that is no size, and bytes that are no text. The driver looks for that word in all that the
+program says.
+
+- **Before,** `bitmagnet-parquet` read `BITMAGNET_SORT_MEMORY` and `BITMAGNET_SORT_THREADS` each time it merged
+  or sorted. A bad one ended that command in the middle, and no other command noticed.
+- **What the model leaves out:** which value the program takes in the end. `publish_pg` folds with two sizes of
+  memory, and the tests of `duck.rs` have the arithmetic.
+
+```sh
+spock test docs/dev/rust-rewrite/spec/program_settings.spock     # needs no database
 ```
 
 ## Comparing whole jobs with Go

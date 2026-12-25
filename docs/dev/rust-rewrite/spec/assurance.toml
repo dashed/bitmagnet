@@ -20,8 +20,6 @@
 #   bypasses         known ways around the owner
 
 [unused]
-"bitmagnet-common/src/config.rs" = "Settings in layers, from the first days of the port. Each program reads its environment by itself. To be used by the one program of [#41](https://github.com/dashed/bitmagnet/issues/41) and [#59](https://github.com/dashed/bitmagnet/issues/59), or deleted there."
-"bitmagnet-common/src/strcase.rs" = "Goes with `config.rs`."
 "bitmagnet-graphql/src/normalize.rs" = "For one test. Goes with GraphQL, see [#44](https://github.com/dashed/bitmagnet/issues/44)."
 
 # ---- One abstraction for each class of defects ----
@@ -1099,3 +1097,22 @@ accept = "It holds now, for one page."
 priority = "P2"
 target = 3
 needs = ["[#41](https://github.com/dashed/bitmagnet/issues/41)"]
+
+[[guarantee]]
+id = "settings"
+part = "Every program"
+promise = "A program takes all its settings at the start, or ends there and names one that is bad, without showing its value"
+owner = ["bitmagnet-rs/crates/bitmagnet-common/src/settings.rs"]
+spec = ["docs/dev/rust-rewrite/spec/program_settings.spock"]
+programs = ["bitmagnet-parquet"]
+levels = [1, 2, 3]
+evidence = ["model program_settings::*", "driver program_settings::*"]
+bounds = "Two settings, each with five kinds of values, as a variable and as a flag. The driver starts the real program. What it then does with a good value is in tests of its own."
+bypasses = "All other programs. The rule in `.semguard/rules/settings.dl` names the files that still read the environment by themselves."
+missing = "The other programs. A parser of clap may repeat a bad value of up to three characters."
+change = "The other programs move in one after the other, each with the list of its settings."
+technique = "The same model and driver for each program."
+accept = "The rule names no file but the owner's, and the driver runs with every program."
+priority = "P2"
+target = 3
+needs = ["[#272](https://github.com/dashed/bitmagnet/issues/272)"]

@@ -206,23 +206,23 @@ test parquet {
     model = program;
     mode = drive;
     runtime = exec;
-    entry = "docs/dev/rust-rewrite/spec/drive-program-settings.sh";
-    args = ["program=bitmagnet-parquet"];
+    entry = "docs/dev/rust-rewrite/spec/drive-parquet-settings.sh";
+    args = [];
     seeds = 60;
     steps = 40;
     disabled_every = 0;
     expect = ok;
 }
 
-// Broken on purpose. The first two stand between the program and spock.
+// Broken on purpose, between the program and spock.
 test bug_parquet_refuses_everything {
     ..parquet;
-    args = ["program=bitmagnet-parquet", "bug=refuses-everything"];
+    args = ["bug=refuses-everything"];
     expect = diverges;
 }
 
 test bug_parquet_runs_with_anything {
     ..parquet;
-    args = ["program=bitmagnet-parquet", "bug=runs-with-anything"];
+    args = ["bug=runs-with-anything"];
     expect = diverges;
 }
