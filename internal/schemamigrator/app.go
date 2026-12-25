@@ -19,14 +19,21 @@ import (
 )
 
 // The program moves a schema between these two versions, and to no other, so that it does exactly what
-// was reviewed. It has no part in migrations after UpVersion: bitmagnet applies those when it starts.
+// was reviewed. UpVersion is the newest migration, and a test fails until a new one is entered here.
+// Nothing else has to change for it: Contract, and with it the image's label, follows from the two.
 const (
-	UpVersion   int64 = 36
-	DownVersion int64 = 29
+	UpVersion   int64 = 42
+	DownVersion int64 = 36
 
-	versionSchema = "bitmagnet.schema-migrator-version/v1"
+	versionSchema = "bitmagnet.schema-migrator-version/v2"
 	postgresDSN   = "POSTGRES_DSN"
 )
+
+// Contract names the transition. The image carries it as a label, so that whoever deploys it can tell
+// from the outside what it does.
+func Contract() string {
+	return fmt.Sprintf("goose-%d-%d/v1", DownVersion, UpVersion)
+}
 
 // BuildInfo is injected into the binary at build time and emitted by the
 // version command so deployment receipts can bind execution to exact source.
@@ -39,6 +46,7 @@ type BuildInfo struct {
 type versionReport struct {
 	Schema string `json:"schema"`
 	BuildInfo
+	Contract string `json:"contract"`
 }
 
 // Migrator is intentionally narrower than migrations.Migrator: the production
@@ -81,7 +89,7 @@ func NewApp(p Params) *cli.App {
 			migrationCommand(p),
 			{
 				Name:  "version",
-				Usage: "print exact build provenance as JSON",
+				Usage: "print exact build provenance and the transition as JSON",
 				Action: func(*cli.Context) error {
 					return writeVersion(p.Writer, p.BuildInfo)
 				},
@@ -163,6 +171,7 @@ func writeVersion(w io.Writer, build BuildInfo) error {
 	return json.NewEncoder(w).Encode(versionReport{
 		Schema:    versionSchema,
 		BuildInfo: build,
+		Contract:  Contract(),
 	})
 }
 
