@@ -1,0 +1,161 @@
+//! What a user can change: tags, a new classification, and the queue.
+
+mod queue;
+mod reprocess;
+mod tags;
+
+use std::collections::BTreeSet;
+use std::future::Future;
+use std::time::Duration;
+
+use bitmagnet_db::{BoundedError, BoundedTransaction, CommitError, PgPool};
+use bitmagnet_model::InfoHash;
+use sqlx::Row as _;
+use tokio::time::Instant;
+
+pub use queue::{PurgeQueue, Purged};
+pub use reprocess::{Classify, ContentSearch, ReprocessMany, ReprocessTorrents, Which};
+pub use tags::{ChangeTags, Tag, TagChange};
+
+/// Why a change was not made, or may not have been.
+#[derive(Debug, thiserror::Error)]
+pub enum ChangeError {
+    /// These torrents are not there. Nothing has changed.
+    #[error("{} torrents are not there", .0.len())]
+    NotFound(Vec<InfoHash>),
+    /// PostgreSQL refused, failed or took too long. Nothing has changed.
+    #[error("nothing has changed: {0}")]
+    Failed(#[from] BoundedError),
+    /// Nobody knows whether everything has changed, or nothing.
+    #[error("the commit has no answer: {0}")]
+    Unknown(#[source] BoundedError),
+}
+
+/// Something that [`Changes::make`] can make.
+///
+/// The same change can be made again, for example by whoever has lost the answer: it does nothing
+/// twice.
+pub trait Change: steps::Steps {}
+
+impl<C: steps::Steps> Change for C {}
+
+/// A trait that nobody outside can name, so nobody can take the steps without their commit.
+mod steps {
+    use super::{BoundedTransaction, ChangeError, Future};
+
+    pub trait Steps: Sync {
+        /// What whoever asked for it is told.
+        type Answer: Send;
+
+        /// Does all of it, and leaves the answer with the transaction. Only a commit gives that out.
+        fn take(
+            &self,
+            transaction: BoundedTransaction,
+        ) -> impl Future<Output = Result<BoundedTransaction<Self::Answer>, ChangeError>> + Send;
+    }
+}
+
+/// Makes changes, each as a whole or not at all.
+#[derive(Debug, Clone)]
+pub struct Changes {
+    pool: PgPool,
+    time_limit: Duration,
+}
+
+impl Changes {
+    /// `pool` has the rights to make them. None takes longer than `time_limit`.
+    #[must_use]
+    pub const fn new(pool: PgPool, time_limit: Duration) -> Self {
+        Self { pool, time_limit }
+    }
+
+    /// Makes one change, and answers when it is committed. There is no other way to one.
+    ///
+    /// # Errors
+    ///
+    /// Any but [`ChangeError::Unknown`] says that nothing has changed.
+    pub async fn make<C: Change>(&self, change: &C) -> Result<C::Answer, ChangeError> {
+        let until = Instant::now() + self.time_limit;
+        loop {
+            match self.try_once(change, until).await {
+                // It has met another transaction, such as one of the crawler. PostgreSQL has ended one
+                // of the two, and this one was it.
+                Err(ChangeError::Failed(BoundedError::Database(error))) if is_collision(&error) => {
+                    tracing::debug!(%error, "a change starts again");
+                }
+                made => return made,
+            }
+        }
+    }
+
+    async fn try_once<C: Change>(
+        &self,
+        change: &C,
+        until: Instant,
+    ) -> Result<C::Answer, ChangeError> {
+        let transaction = BoundedTransaction::begin(&self.pool, until).await?;
+        let made = change.take(transaction).await?;
+        made.commit().await.map_err(|error| match error {
+            CommitError::RolledBack(error) => ChangeError::Failed(error),
+            CommitError::Unknown(error) => ChangeError::Unknown(error),
+        })
+    }
+}
+
+/// A deadlock, or a serialization failure.
+fn is_collision(error: &sqlx::Error) -> bool {
+    let code = error.as_database_error().and_then(|error| error.code());
+    matches!(code.as_deref(), Some("40P01" | "40001"))
+}
+
+/// How others are kept from torrents until the transaction ends.
+#[derive(Debug, Clone, Copy)]
+enum Lock {
+    /// Nobody can delete them.
+    Stays,
+    /// Nor can anybody who wants this lock too have it.
+    Alone,
+}
+
+/// Locks these torrents, or says which are not there.
+async fn lock(
+    transaction: BoundedTransaction,
+    torrents: &[InfoHash],
+    lock: Lock,
+) -> Result<BoundedTransaction, ChangeError> {
+    // In one order for all, so that two requests do not wait for each other.
+    let query = match lock {
+        Lock::Stays => {
+            "SELECT info_hash FROM torrents WHERE info_hash = ANY($1::bytea[]) \
+             ORDER BY info_hash FOR KEY SHARE"
+        }
+        Lock::Alone => {
+            "SELECT info_hash FROM torrents WHERE info_hash = ANY($1::bytea[]) \
+             ORDER BY info_hash FOR NO KEY UPDATE"
+        }
+    };
+    let locked = transaction
+        .fetch_all(sqlx::query(query).bind(bytes(torrents)))
+        .await?;
+    locked
+        .check(|rows| {
+            let there: BTreeSet<Vec<u8>> = rows.iter().map(|row| row.get(0)).collect();
+            let gone = torrents.iter().filter(|one| !there.contains(one.as_slice()));
+            let gone: Vec<_> = gone.copied().collect();
+            if gone.is_empty() {
+                Ok(())
+            } else {
+                Err(ChangeError::NotFound(gone))
+            }
+        })
+        .await
+}
+
+fn bytes(torrents: &[InfoHash]) -> Vec<&[u8]> {
+    torrents.iter().map(InfoHash::as_slice).collect()
+}
+
+/// For a number of rows, which PostgreSQL counts with a sign.
+fn number(count: i64) -> u64 {
+    count.try_into().unwrap_or_default()
+}

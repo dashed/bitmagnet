@@ -48,7 +48,7 @@ pub enum CommitError {
 /// second or so, and rolls back.
 ///
 /// Every step uses the transaction up. After an error there is nothing left to commit, and no step
-/// but the commit gives out rows:
+/// but the commit gives out rows. [`Self::check`] can look at them before:
 ///
 /// ```no_run
 /// # async fn delete(pool: &sqlx::PgPool) -> Result<usize, Box<dyn std::error::Error>> {
@@ -140,6 +140,34 @@ impl<T> BoundedTransaction<T> {
                 Err(sqlx::Error::Database(error).into())
             }
             Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Looks at what the last query returned, and says what the commit gives out in its place, or
+    /// why there is none.
+    ///
+    /// # Errors
+    ///
+    /// What `check` says. The transaction is rolled back.
+    pub async fn check<U, E>(
+        mut self,
+        check: impl FnOnce(T) -> Result<U, E>,
+    ) -> Result<BoundedTransaction<U>, E> {
+        match check(self.returned) {
+            Ok(returned) => Ok(BoundedTransaction {
+                connection: self.connection,
+                until: self.until,
+                returned,
+            }),
+            Err(refused) => {
+                if run(&mut self.connection, self.until, "ROLLBACK")
+                    .await
+                    .is_ok()
+                {
+                    self.connection.give_back();
+                }
+                Err(refused)
+            }
         }
     }
 

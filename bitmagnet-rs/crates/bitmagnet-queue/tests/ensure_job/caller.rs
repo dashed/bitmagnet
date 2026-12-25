@@ -75,6 +75,16 @@ pub(super) fn job(torrents: &[String]) -> QueueJob {
     process_torrent_job(&params, QueueJobOptions::default()).expect("a job")
 }
 
+async fn due_now(
+    transaction: &mut Transaction<'_, Postgres>,
+    jobs: &[QueueJob],
+) -> Result<(), QueuePgError> {
+    ensure_jobs_due_now(jobs)?
+        .execute(&mut **transaction)
+        .await?;
+    Ok(())
+}
+
 async fn insert_all(
     transaction: &mut Transaction<'_, Postgres>,
     jobs: &[QueueJob],
@@ -134,7 +144,7 @@ async fn run(
     let jobs: Vec<_> = jobs.iter().map(|torrents| job(torrents)).collect();
     let result = match asks {
         Asks::EnsuresJobs => ensure_jobs_after_commit(&mut transaction, &jobs).await,
-        Asks::EnsuresDueJobs => ensure_jobs_due_now(&mut transaction, &jobs).await,
+        Asks::EnsuresDueJobs => due_now(&mut transaction, &jobs).await,
         Asks::PullsThenEnsures => in_two_statements(&mut transaction, &jobs, true).await,
         Asks::EnsuresThenPulls => in_two_statements(&mut transaction, &jobs, false).await,
         Asks::InsertsJobs => insert_all(&mut transaction, &jobs).await,
