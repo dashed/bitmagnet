@@ -1,0 +1,595 @@
+// Whether the split of the crawler's places changes, by what the stages have measured.
+//
+// This is a design: no program does it, and no code is checked against it. stage_tuner/ has it together
+// with the places, which are stage_gate.spock alone. What decides is a function of what it knows, what
+// was measured and the time. Its answer is a split of the budget, and nothing else: it touches no place
+// and none of the limits that the crawler sets itself.
+//
+// `any_size` is proven by induction, for any number of splits, any rates, any noise and any times.
+
+// Each of these breaks the design on purpose.
+type Flaw =
+    | NoWarmUp
+    | ShortWindow
+    | NoLeastTime
+    | ForgetsAFailure
+    | KeepsAnySplit
+    | KeepsAnEqualSplit
+    | ChangesInAStop
+    | FollowsFullPlaces
+    | NeverChanges
+
+const FLAWS: Set<Flaw>;
+
+type Split;
+
+// What the network can be like.
+type World;
+
+// A measured rate is at most so far from the true one, as long as the network stays the same.
+const NOISE: Int;
+// How long to wait after a change, and how long to measure.
+const WARM: Int;
+const WINDOW: Int;
+// The least time between two changes, and after one that was taken back.
+const LEAST: Int;
+const PAUSE: Int;
+// How many torrents each split saves in each world.
+const SAVES: Map<(Split, World), Int>;
+const FIRST: Split;
+const FIRST_WORLD: World;
+// How often the network changes.
+const DRIFTS: Int;
+// What a measurement can show.
+const SHOWN: Set<Int>;
+
+type Phase =
+    | WarmingUp
+    | Measuring
+    | Evaluating
+    | Stable
+    | Changing
+    | GoingBack
+    | Stopped
+
+struct Decision {
+    phase: Phase,
+    target: Split,
+    // The split before the change that is on trial, and the rate that was measured then.
+    before: Split,
+    on_trial: Bool,
+    base: Int,
+    shown: Int,
+    // Whether the window showed work that waits for a place: a stage has none free, its places work, and
+    // the stage before waits for room. Work that is held back by one of the crawler's own limits does
+    // not. No place helps it, and the limit is not for this function to change.
+    waited: Bool,
+    // How long it warms up or measures, and how long ago the last change ended.
+    age: Int,
+    since: Int,
+    has_failed: Bool,
+
+    // The network: what it is like, whether work really waits for a place, how often that has changed,
+    // and whether it is still what it was when the first number of a comparison was measured.
+    world: World,
+    is_crowded: Bool,
+    drifts: Int,
+    is_same: Bool,
+
+    // For the rules. How long the split has been in force, how long it had been when the window began,
+    // and the split that was taken back last.
+    #quiet: Int,
+    #quiet_before: Int,
+    #failed: Option<Split>,
+}
+
+impl Decision {
+    action init() -> Decision {
+        Self {
+            phase: WarmingUp,
+            target: FIRST,
+            before: FIRST,
+            on_trial: false,
+            base: 0,
+            shown: 0,
+            waited: false,
+            age: 0,
+            since: 0,
+            has_failed: false,
+            world: FIRST_WORLD,
+            is_crowded: true,
+            drifts: 0,
+            is_same: false,
+            #quiet: 0,
+            #quiet_before: 0,
+            #failed: None,
+        }
+    }
+
+    fn saves(self, s: Split) -> Int {
+        SAVES[(s, self.world)]
+    }
+
+    // Any change is possible here, also to what no real network is like, such as splits that differ
+    // although no work waits.
+    action drift(self, world: World, is_crowded: Bool) -> Decision {
+        require self.drifts < DRIFTS && self.phase != Stopped;
+        Self {
+            ..self,
+            world: world,
+            is_crowded: is_crowded,
+            drifts: self.drifts + 1,
+            is_same: false,
+        }
+    }
+
+    action tick(self) -> Decision {
+        require self.phase != Stopped;
+        let is_moving = self.phase == Changing || self.phase == GoingBack;
+        let counts = self.phase == WarmingUp || self.phase == Measuring;
+        Self {
+            ..self,
+            age: if counts { up_to(self.age + 1, WARM + WINDOW) } else { self.age },
+            since: if is_moving { self.since } else { up_to(self.since + 1, PAUSE) },
+            #quiet: if is_moving { 0 } else { up_to(self.#quiet + 1, WARM) },
+        }
+    }
+
+    // A window begins, after the warm-up or because nothing is to be done.
+    action measure(self) -> Decision {
+        require self.phase == Stable
+        || self.phase == WarmingUp && (self.age >= WARM || NoWarmUp in FLAWS);
+        Self {
+            ..self,
+            phase: Measuring,
+            age: 0,
+            is_same: self.is_same || !self.on_trial,
+            #quiet_before: self.#quiet,
+        }
+    }
+
+    action has_measured(self, shown: Int, waited: Bool) -> Decision {
+        require self.phase == Measuring;
+        require self.age >= WINDOW || ShortWindow in FLAWS && self.age == WINDOW - 1;
+        // If the network changed under way, a measurement can show anything.
+        require !self.is_same
+        || is_near(shown, self.saves(self.target)) && waited == self.is_crowded;
+        Self {
+            ..self,
+            phase: Evaluating,
+            shown: shown,
+            waited: waited,
+        }
+    }
+
+    fn may_change(self) -> Bool {
+        !(NeverChanges in FLAWS)
+        && (self.waited || FollowsFullPlaces in FLAWS)
+        && (
+            NoLeastTime in FLAWS
+            || self.since >= LEAST
+            && (!self.has_failed || ForgetsAFailure in FLAWS || self.since >= PAUSE)
+        )
+    }
+
+    // The allocator answers another split. That can be any, since it may have been asked with the wrong
+    // numbers.
+    action propose(self, to: Split) -> Decision {
+        require self.phase == Evaluating
+        && !self.on_trial
+        && self.may_change()
+        && to != self.target;
+        Self {
+            ..self,
+            phase: Changing,
+            target: to,
+            before: self.target,
+            on_trial: true,
+            base: self.shown,
+            shown: 0,
+            waited: false,
+            age: 0,
+            #quiet: 0,
+        }
+    }
+
+    // It answers this one, or one that isn't better by more than the noise, or it is too early.
+    action stay(self) -> Decision {
+        require self.phase == Evaluating && !self.on_trial;
+        Self {
+            ..self,
+            phase: Stable,
+            shown: 0,
+            waited: false,
+            age: 0,
+        }
+    }
+
+    fn is_better(self) -> Bool {
+        self.shown > self.base + 2 * NOISE
+        || KeepsAnySplit in FLAWS
+        || KeepsAnEqualSplit in FLAWS && self.shown == self.base + 2 * NOISE
+    }
+
+    action keep(self) -> Decision {
+        require self.phase == Evaluating && self.on_trial && self.is_better();
+        Self {
+            ..self,
+            phase: Stable,
+            before: self.target,
+            on_trial: false,
+            base: 0,
+            shown: 0,
+            waited: false,
+            age: 0,
+            has_failed: false,
+            #failed: None,
+        }
+    }
+
+    action take_back(self) -> Decision {
+        require self.phase == Evaluating && self.on_trial && !self.is_better();
+        Self {
+            ..self,
+            phase: GoingBack,
+            target: self.before,
+            on_trial: false,
+            base: 0,
+            shown: 0,
+            waited: false,
+            age: 0,
+            has_failed: true,
+            #quiet: 0,
+            #failed: Some(self.target),
+        }
+    }
+
+    // Each stage has the places that it should, and no work has one beyond them.
+    action has_changed(self) -> Decision {
+        require self.phase == Changing || self.phase == GoingBack;
+        Self {
+            ..self,
+            phase: WarmingUp,
+            age: 0,
+            since: 0,
+        }
+    }
+
+    action stop(self) -> Decision {
+        require self.phase != Stopped;
+        Self {
+            ..self,
+            phase: Stopped,
+        }
+    }
+
+    // With the flaw, a stop is noticed only after one more change.
+    action propose_in_a_stop(self, to: Split) -> Decision {
+        require ChangesInAStop in FLAWS && self.phase == Stopped && to != self.target;
+        Self {
+            ..self,
+            target: to,
+        }
+    }
+
+    // What the function decides or notices. The network and the clock are not in it.
+    action step(self) -> Decision {
+        any {
+            self.measure(),
+            any shown in SHOWN,
+            waited in {true, false} {
+                self.has_measured(shown, waited)
+            },
+            any to: Split {
+                self.propose(to)
+            },
+            self.stay(),
+            self.keep(),
+            self.take_back(),
+            self.has_changed(),
+        }
+    }
+
+    action next(self) -> Decision {
+        any {
+            self.step(),
+            self.tick(),
+            self.stop(),
+            any world: World,
+            is_crowded in {true, false} {
+                self.drift(world, is_crowded)
+            },
+            any to: Split {
+                self.propose_in_a_stop(to)
+            },
+        }
+    }
+
+    // The same function, if the allocator is always asked with the right numbers.
+    action step_as_advised(self) -> Decision {
+        any {
+            self.measure(),
+            any shown in SHOWN {
+                self.has_measured(shown, true)
+            },
+            any to: Split {
+                self.propose_as_advised(to)
+            },
+            self.stay_as_advised(),
+            self.keep(),
+            self.take_back(),
+            self.has_changed(),
+        }
+    }
+
+    // With the right numbers, the allocator answers the best split.
+    fn is_advised(self, to: Split) -> Bool {
+        self.saves(to) > self.shown + 2 * NOISE
+        && all other: Split {
+            self.saves(other) <= self.saves(to)
+        }
+    }
+
+    action propose_as_advised(self, to: Split) -> Decision {
+        require self.is_advised(to);
+        self.propose(to)
+    }
+
+    action stay_as_advised(self) -> Decision {
+        require !self.may_change()
+        || all to: Split {
+            !self.is_advised(to)
+        };
+        self.stay()
+    }
+
+    // The network changes too, but its work always waits for a place.
+    action next_as_advised(self) -> Decision {
+        any {
+            self.step_as_advised(),
+            self.tick(),
+            self.stop(),
+            any world: World {
+                self.drift(world, true)
+            },
+        }
+    }
+
+    // No decision on numbers from before the last change, or from too short a time.
+    fn numbers_are_fresh(self) -> Bool {
+        self.phase == Evaluating ==> self.#quiet_before >= WARM
+    }
+
+    fn numbers_are_enough(self) -> Bool {
+        self.phase == Evaluating ==> self.age >= WINDOW
+    }
+
+    fn a_change_waits_its_time(self, next: Decision) -> Bool {
+        begins(self, next) ==> self.since >= LEAST
+    }
+
+    fn a_failure_is_not_tried_again_at_once(self, next: Decision) -> Bool {
+        begins(self, next) && self.#failed == Some(next.target) ==> self.since >= PAUSE
+    }
+
+    // Unless the network changed meanwhile, a change is kept only if it is really better. So no split
+    // comes back that was left for a better one, and nothing swings, for however many splits.
+    fn only_a_better_split_is_kept(self, next: Decision) -> Bool {
+        self.phase == Evaluating
+        && self.on_trial
+        && next.phase == Stable
+        && self.is_same
+        ==> self.saves(self.target) > self.saves(self.before)
+    }
+
+    // If no work waits for a place, the brake is somewhere else, and no change begins.
+    fn a_change_needs_work_that_waits(self, next: Decision) -> Bool {
+        begins(self, next) && self.is_same ==> self.is_crowded
+    }
+
+    fn a_stop_changes_nothing(self, next: Decision) -> Bool {
+        self.phase == Stopped ==> next.phase == Stopped && next.target == self.target
+    }
+
+    // Why the rules above hold after each step.
+    fn what_it_knows_is_right(self) -> Bool {
+        self.age >= 0
+        && self.#quiet >= 0
+        && (self.phase == WarmingUp ==> up_to(self.age, WARM) <= self.#quiet)
+        && (self.phase == Stable ==> self.#quiet >= WARM)
+        && (
+            self.phase == Measuring || self.phase == Evaluating
+            ==> self.#quiet_before >= WARM && self.#quiet >= WARM
+        )
+        && (self.#failed != None ==> self.has_failed)
+        && (
+            self.phase == Evaluating && self.is_same
+            ==> is_near(self.shown, self.saves(self.target)) && self.waited == self.is_crowded
+        )
+        && (self.on_trial && self.is_same ==> is_near(self.base, self.saves(self.before)))
+    }
+
+    // No split beats this one by more than four times the noise.
+    fn is_good(self) -> Bool {
+        all other: Split {
+            self.saves(other) <= self.saves(self.target) + 4 * NOISE
+        }
+    }
+
+    // If time goes on and the function is asked again and again, a good split comes, and it stays.
+    fn a_good_split_comes() -> Temporal {
+        eventually(always(fn(s: Decision) { s.phase == Stopped || s.is_good() }))
+    }
+}
+
+fn begins(now: Decision, next: Decision) -> Bool {
+    now.phase != Changing && next.phase == Changing
+}
+
+fn is_near(a: Int, b: Int) -> Bool {
+    a <= b + NOISE && b <= a + NOISE
+}
+
+fn up_to(a: Int, most: Int) -> Int {
+    if a < most { a } else { most }
+}
+
+fn the_times_make_sense() -> Bool {
+    NOISE >= 0 && WARM >= 0 && WINDOW >= 1 && LEAST <= PAUSE && PAUSE >= 0
+}
+
+fn each_split_saves_something() -> Bool {
+    all s: Split,
+    w: World {
+        (s, w) in SAVES.keys()
+    }
+}
+
+// For any number of splits and worlds, any rates and any times.
+model any_size {
+    const FLAWS = {};
+    assumptions = [
+        the_times_make_sense,
+        each_split_saves_something,
+    ];
+    init = Decision::init;
+    next = Decision::next;
+    invariants = [
+        Decision::numbers_are_fresh,
+        Decision::numbers_are_enough,
+    ];
+    inductive = [
+        Decision::what_it_knows_is_right,
+        Decision::numbers_are_enough,
+    ];
+    step_properties = [
+        Decision::a_change_waits_its_time,
+        Decision::a_failure_is_not_tried_again_at_once,
+        Decision::only_a_better_split_is_kept,
+        Decision::a_change_needs_work_that_waits,
+        Decision::a_stop_changes_nothing,
+    ];
+    deadlock = false;
+}
+
+// The same rules for three splits in three worlds: all alike, Y a little and Z much better, and Y best.
+model decision {
+    type Split = {X, Y, Z};
+    type World = {Alike, ZIsBest, YIsBest};
+    const NOISE = 1;
+    const WARM = 1;
+    const WINDOW = 2;
+    const LEAST = 4;
+    const PAUSE = 5;
+    const FIRST = X;
+    const FIRST_WORLD = Alike;
+    const SAVES = {
+        (X, Alike) -> 10,
+        (Y, Alike) -> 10,
+        (Z, Alike) -> 10,
+        (X, ZIsBest) -> 10,
+        (Y, ZIsBest) -> 12,
+        (Z, ZIsBest) -> 15,
+        (X, YIsBest) -> 12,
+        (Y, YIsBest) -> 15,
+        (Z, YIsBest) -> 10,
+    };
+    const SHOWN = {9, 10, 11, 12, 13, 14, 15, 16};
+    const DRIFTS = 2;
+    const FLAWS = {};
+    assumptions = [
+        the_times_make_sense,
+        each_split_saves_something,
+    ];
+    init = Decision::init;
+    next = Decision::next;
+    invariants = [
+        Decision::numbers_are_fresh,
+        Decision::numbers_are_enough,
+        Decision::what_it_knows_is_right,
+    ];
+    step_properties = [
+        Decision::a_change_waits_its_time,
+        Decision::a_failure_is_not_tried_again_at_once,
+        Decision::only_a_better_split_is_kept,
+        Decision::a_change_needs_work_that_waits,
+        Decision::a_stop_changes_nothing,
+    ];
+    deadlock = false;
+}
+
+model a_good_split_comes {
+    ..decision;
+    next = Decision::next_as_advised;
+    invariants = [];
+    step_properties = [];
+    properties = [Decision::a_good_split_comes];
+    fairness = [
+        weakly_fair(fn(s: Decision) { s.step_as_advised() }),
+        weakly_fair(fn(s: Decision) { s.tick() }),
+    ];
+}
+
+model bug_no_warm_up {
+    ..decision;
+    const FLAWS = {NoWarmUp};
+    invariants = [
+        Decision::numbers_are_fresh,
+        Decision::numbers_are_enough,
+    ];
+    expect = invariant(Decision::numbers_are_fresh);
+}
+
+model bug_short_window {
+    ..decision;
+    const FLAWS = {ShortWindow};
+    invariants = [
+        Decision::numbers_are_fresh,
+        Decision::numbers_are_enough,
+    ];
+    expect = invariant(Decision::numbers_are_enough);
+}
+
+model bug_no_least_time {
+    ..decision;
+    const FLAWS = {NoLeastTime};
+    expect = step_property(Decision::a_change_waits_its_time);
+}
+
+model bug_forgets_a_failure {
+    ..decision;
+    const FLAWS = {ForgetsAFailure};
+    expect = step_property(Decision::a_failure_is_not_tried_again_at_once);
+}
+
+model bug_keeps_any_split {
+    ..decision;
+    const FLAWS = {KeepsAnySplit};
+    expect = step_property(Decision::only_a_better_split_is_kept);
+}
+
+model bug_keeps_an_equal_split {
+    ..decision;
+    const FLAWS = {KeepsAnEqualSplit};
+    expect = step_property(Decision::only_a_better_split_is_kept);
+}
+
+model bug_changes_in_a_stop {
+    ..decision;
+    const FLAWS = {ChangesInAStop};
+    expect = step_property(Decision::a_stop_changes_nothing);
+}
+
+// All places are taken, and so it tries another split, although nothing waits for a place.
+model bug_follows_full_places {
+    ..decision;
+    const FLAWS = {FollowsFullPlaces};
+    expect = step_property(Decision::a_change_needs_work_that_waits);
+}
+
+// It refuses every change, and so it breaks none of the other rules.
+model bug_never_changes {
+    ..a_good_split_comes;
+    const FLAWS = {NeverChanges};
+    expect = property(Decision::a_good_split_comes);
+}
