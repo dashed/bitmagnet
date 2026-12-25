@@ -63,7 +63,7 @@ caught_by = [
 name = "a silent peer keeps its place"
 file = "crates/bitmagnet-dht-crawler/src/peer_wire_meta_info_requester.rs"
 edits = [
-  { old = "timeout(self.config.request_timeout, async {", new = "timeout(Duration::from_secs(86_400), async {" },
+  { old = "let until = Instant::now() + self.config.request_timeout;", new = "let until = Instant::now() + Duration::from_secs(86_400);" },
 ]
 caught_by = [
   { program = "whole_crawler", test = "both_crawlers_save_the_same_torrents", message = "Rust has not saved torrent 60" },
