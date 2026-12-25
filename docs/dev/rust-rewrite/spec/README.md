@@ -2366,6 +2366,8 @@ and no step fits.
 
 - Anything about the real network: who is there, what they send, and how many of them answer.
 - Load, and how fast a crawler is. The worlds are small.
+- How often a crawler asks one node the same. `questions.rs` checks that, but it is switched off: it
+  needs a change that comes later.
 - A database that falls silent. One that goes away refuses connections here, so a crawler hears of it
   at once.
 - How long a crawler takes. In a network of a few nodes, both can take minutes until they ask a node for
