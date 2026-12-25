@@ -1238,6 +1238,10 @@ name = "bitmagnet-metadata-exchange"
 version = "0.1.0"
 
 [[package]]
+name = "bitmagnet-metadata-rules"
+version = "0.1.0"
+
+[[package]]
 name = "bitmagnet-metainfo"
 version = "0.1.0"
 dependencies = [

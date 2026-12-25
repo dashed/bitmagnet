@@ -1,0 +1,23 @@
+% Two modules side by side don't need each other, not even through others.
+%
+% None of a circle can be read, tested or moved without the rest. Move what they share into a module that they all use.
+% These circles are older than the rule, with one line for each step. The list only gets shorter: check.py fails if a
+% step is no longer part of a circle.
+known("bitmagnet_dht_crawler::app_config", "bitmagnet_dht_crawler::observe_only_supervisor").
+known("bitmagnet_dht_crawler::observe_only_supervisor", "bitmagnet_dht_crawler::pipeline_supervisor").
+known("bitmagnet_dht_crawler::pipeline_supervisor", "bitmagnet_dht_crawler::app_config").
+% #204 made this one, with the places of the whole pipeline in `pipeline_supervisor`.
+known("bitmagnet_dht_crawler::app_config", "bitmagnet_dht_crawler::downstream_composition").
+known("bitmagnet_dht_crawler::downstream_composition", "bitmagnet_dht_crawler::pipeline_supervisor").
+known("bitmagnet_dht_crawler::pipeline_supervisor", "bitmagnet_dht_crawler::downstream_composition").
+known("bitmagnet_parquet::export", "bitmagnet_parquet::publish").
+known("bitmagnet_parquet::publish", "bitmagnet_parquet::export").
+known("bitmagnet_search::follow", "bitmagnet_search::pathsearch").
+known("bitmagnet_search::pathsearch", "bitmagnet_search::follow").
+known("bitmagnet_service::backends", "bitmagnet_service::torrents").
+known("bitmagnet_service::torrents", "bitmagnet_service::backends").
+known("bitmagnet_service::file_search_client", "bitmagnet_service::files").
+known("bitmagnet_service::files", "bitmagnet_service::file_search_client").
+known("bitmagnet_service::service", "bitmagnet_service::settings").
+known("bitmagnet_service::settings", "bitmagnet_service::service").
+in_a_circle(From, To, File, Line), !known(From, To)
