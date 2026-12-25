@@ -8,6 +8,7 @@ pub(super) mod proofs;
 
 /// Bytes of an info dictionary that have the hash that was asked for. Only [`Self::new`] makes one, and
 /// the parser takes nothing else.
+#[derive(Clone, Copy, Debug)]
 pub(super) struct VerifiedInfo<'a> {
     raw: &'a [u8],
     v1: [u8; 20],
