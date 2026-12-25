@@ -165,12 +165,20 @@ def without_end(text, name, end):
 
 
 def place(detail):
-    """The step at which a run left its model, and the first field that differs."""
+    """The step at which a driver left its model, and the first field that differs, from the `detail` that
+    spock gives of a test that should end in another way. Nothing if it failed otherwise, such as before
+    its first step, and no field if there is none."""
     if refused := re.match(r"driver refused `([\w:]+)`", detail):
-        return f" at {refused[1]}"
-    if left := re.search(r"the spec's ([\w:]+).*? gives .*?, and the line says (\w+) = ", detail):
-        return f" at {left[1]} in {left[2]}"
-    raise NoVerdict(f"spock does not say where: {detail}")
+        return refused[1], None
+    line = re.search(r"^.* line (\d+)\b", detail)
+    if not line or line[1] == "1":
+        return None, None
+    if left := re.search(r"^ *the spec's ([\w:]+)", detail, re.M):
+        field = re.search(r"and the line says (\w+) = |differs from the line:\n *(\w+): ", detail)
+        return left[1], field and (field[1] or field[2])
+    # A rule that is broken. Then spock shows only the line.
+    step = re.search(rf'^ *{line[1]} \| {{"action":"([\w:]+)"', detail, re.M)
+    return step and step[1], None
 
 
 def driver(test):
@@ -186,7 +194,10 @@ def from_spock_test(text, placed=None):
         elif ended != "error" and not report["actions_covered"]:
             ended += " before its first step"
         if placed and ended in ("diverges", "refused_enabled"):
-            ended += place(report["detail"])
+            step, field = place(report["detail"])
+            if not step:
+                raise NoVerdict(f"spock does not say where: {report['detail']}")
+            ended += f" at {step} in {field}" if field else f" at {step}"
         elif not report["passed"]:
             ended += f"{UNLIKE_SPEC} {report['expected']}: {report.get('detail')}"
             if report.get("replay"):
@@ -197,18 +208,6 @@ def from_spock_test(text, placed=None):
         if report.get("shrunk_steps"):
             details += f", {report['shrunk_steps']} steps"
         yield placed or driver(report), ended, f"{details}, {report['seconds']:.0f} s"
-
-
-def left_at(detail):
-    """The action at which a driver left its model, from the `detail` that `spock test` gives of one that
-    should fit. Nothing if it failed in another way, or before its first step."""
-    if refused := re.match(r"driver refused `([\w:]+)`", detail):
-        return refused[1]
-    line = re.match(r"error: .* line (\d+) of ", detail)
-    if not line or line[1] == "1":
-        return None
-    step = re.search(rf'^ *{line[1]} \| {{"action":"([\w:]+)"', detail, re.M)
-    return step and step[1]
 
 
 def from_ephyra(text):
@@ -474,12 +473,12 @@ def drive_one(test, end):
     if " at " not in end:
         return (run(SPOCK, "test", test["spec"], *run_test, verdicts=(1,)),)
     spec = SPEC / test["spec"]
-    copy = spec.with_name(f"{spec.stem}_{test['name']}_without_its_end.spock")
-    try:
+    with tempfile.TemporaryDirectory() as scratch:
+        copy = Path(scratch) / spec.name
         copy.write_text(without_end(spec.read_text(), test["name"], end.split()[0]))
-        return run(SPOCK, "test", str(copy), *run_test, verdicts=(1,)), driver(test)
-    finally:
-        copy.unlink(missing_ok=True)
+        # Spock looks for the script from where the spec is.
+        script = f"{test['entry']}={WORKSPACE.parent / test['entry']}"
+        return run(SPOCK, "test", str(copy), *run_test, "--entry-bin", script, verdicts=(1,)), driver(test)
 
 
 def drivers():

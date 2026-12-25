@@ -362,6 +362,26 @@ esac
         self.assertIn("no `test` block starts drive-b.sh; ", broken[0])
         self.assertIn("s.spock --test b --json` gave no report (exit 150)", broken[0])
 
+    def test_the_place_at_which_a_driver_leaves_its_model(self):
+        """With what spock 0.18.0 says."""
+        for detail, where in (
+            ("error: no behavior of m matches line 2 of t#seed=0\n"
+             "the spec's State::up(2) gives n = 2, and the line says n = 1", ("State::up", "n")),
+            ("error: no behavior of m matches line 12 of t#seed=0\nthe spec's State::up(2) differs from the line:\n"
+             "  n: the line says 3, the spec gives 2\n  m: the line says 4, the spec gives 0", ("State::up", "n")),
+            ("error: no behavior of m matches line 7 of t#seed=0\nthe spec's State::up(1) isn't enabled",
+             ("State::up", None)),
+            ("error: no behavior of m matches line 1 of t#seed=0\n"
+             "the spec's State::init gives n = 0, and the line says n = 3", (None, None)),
+            ("driver refused `State::down`([]) which is enabled in every candidate model state", ("State::down", None)),
+            ('error: invariant State::few is violated at line 6 of t#seed=0\n --> t#seed=0:6:1\n  |\n'
+             '6 | {"action":"State::down","state":{"m":3,"n":1}}', ("State::down", None)),
+            ("driver step error on `State::down`: the database is gone", (None, None)),
+            ("driver exited before responding", (None, None)),
+        ):
+            with self.subTest(detail):
+                self.assertEqual(campaigns.place(detail), where)
+
     def test_a_line_can_say_where_a_driver_leaves_its_model(self):
         spec = """test good {
     model = m;
@@ -387,11 +407,11 @@ test other {
         def drive(ends, details):
             def run(_, command, *rest, **__):
                 if "--list" in rest:
-                    return json.dumps([{"spec": str(file), "name": name, "entry": "drive-a.sh"}
+                    return json.dumps([{"spec": str(file), "name": name, "entry": "docs/drive-a.sh"}
                                        for name in ("good", "waits", "other")])
                 text, name = Path(rest[0]).read_text(), rest[2]
                 block = text.split(f"test {name} {{")[1].split("}")[0]
-                started.append((name, Path(rest[0]).name, text.count("expect"), "expect" in block))
+                started.append((name, Path(rest[0]) == file, rest[4:], text.count("expect"), "expect" in block))
                 report = json.loads(SPOCK_TEST)[0] | {"spec": rest[0], "name": name}
                 if name in details:
                     kind = "diverges" if name == "other" else "refused_enabled"
@@ -409,9 +429,9 @@ test other {
             return {name.removeprefix("driver s::"): end for name, end, _ in results}, broken
 
         self.assertEqual(drive(ends, details), (ends, []))
+        script = "--entry-bin", f"docs/drive-a.sh={campaigns.WORKSPACE.parent}/docs/drive-a.sh"
         self.assertEqual(sorted(started), [
-            ("good", "s.spock", 2, False), ("other", "s_other_without_its_end.spock", 1, False),
-            ("waits", "s_waits_without_its_end.spock", 1, False)])
+            ("good", True, (), 2, False), ("other", False, script, 1, False), ("waits", False, script, 1, False)])
 
         elsewhere = details | {"waits": details["waits"].replace("commit", "write"),
                                "other": details["other"].replace("contents", "tagged")}
