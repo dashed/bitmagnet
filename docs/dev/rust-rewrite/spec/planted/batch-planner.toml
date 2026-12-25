@@ -214,7 +214,7 @@ caught_by = [
 ]
 
 [[bugs]]
-name = "a batch that asks for larger jobs leaves out what is above the limit"
+name = "a batch that asks for larger jobs ends after the first one, and leaves the rest to another batch"
 file = "crates/bitmagnet-queue/src/batch_handler.rs"
 edits = [
   { old = "message.batch_size = message.batch_size.min(MOST_TORRENTS_PER_JOB);", new = """
