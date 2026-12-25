@@ -253,7 +253,8 @@ const OTHER_SOURCES_SQL: &str = "SELECT DISTINCT info_hash FROM public.torrents_
      WHERE info_hash = ANY($1::bytea[]) \
      AND (info_hash, source) NOT IN (SELECT * FROM unnest($2::bytea[], $3::text[]))";
 /// [`Write`] gives a statement, and the wait for the next one, all the time that is left. That is too
-/// long for whoever has the filter's lock. Without limits, [`block`] sets its own.
+/// long for whoever has the filter's lock. Without limits, [`block`] sets its own, also if the session
+/// has others.
 const NO_LIMITS_SQL: &str =
     "SET LOCAL statement_timeout = 0; SET LOCAL idle_in_transaction_session_timeout = 0";
 

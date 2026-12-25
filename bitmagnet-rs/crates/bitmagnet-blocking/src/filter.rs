@@ -37,7 +37,7 @@ const BEGIN_SQL: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
 /// ends a statement that waits or runs for too long, and a transaction whose client
 /// is stuck. That is shorter than what a whole transaction may take: there is one lock for
 /// all, and everybody who blocks a torrent waits for it. Whoever has set a limit for the
-/// session keeps it.
+/// session keeps it, unless the transaction has lifted it before.
 const LIMITS_SQL: &str = "SELECT pg_catalog.set_config(l.name, l.value, true) FROM (VALUES \
      ('lock_timeout', '5s'), ('statement_timeout', '10s'), \
      ('idle_in_transaction_session_timeout', '10s')) AS l(name, value) \
