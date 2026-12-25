@@ -21,130 +21,282 @@ set_option maxRecDepth 2048
 namespace bitmagnet_stage_places
 
 /-- [bitmagnet_stage_places::Stage]
-    Source: 'crates/bitmagnet-stage-places/src/lib.rs', lines 27:0-40:1
+    Source: 'crates/bitmagnet-stage-places/src/lib.rs', lines 24:0-43:1
     Visibility: public -/
 structure Stage where
   cost : Std.U32
   held : Std.U32
+  most : Option Std.U64
 
 /-- [bitmagnet_stage_places::{impl core::clone::Clone for bitmagnet_stage_places::Stage}::clone]:
-    Source: 'crates/bitmagnet-stage-places/src/lib.rs', lines 26:9-26:14
+    Source: 'crates/bitmagnet-stage-places/src/lib.rs', lines 23:9-23:14
     Visibility: public -/
 def Stage.Insts.CoreCloneClone.clone (self : Stage) : Result Stage := do
   ok self
 
-/-- [bitmagnet_stage_places::Needs]
-    Source: 'crates/bitmagnet-stage-places/src/lib.rs', lines 75:0-80:1 -/
-structure Needs where
-  one_each : Std.U128
-  per_torrent : Std.U128
+/-- [bitmagnet_stage_places::Rate]
+    Source: 'crates/bitmagnet-stage-places/src/lib.rs', lines 70:0-73:1 -/
+structure Rate where
+  saved : Std.U64
+  ticks : Std.U32
 
-/-- [bitmagnet_stage_places::needs]: loop body 0:
-    Source: 'crates/bitmagnet-stage-places/src/lib.rs', lines 87:4-101:1 -/
+/-- [bitmagnet_stage_places::need]:
+    Source: 'crates/bitmagnet-stage-places/src/lib.rs', lines 155:0-162:1 -/
+def need (stage : Stage) (rate : Rate) : Result Std.U128 := do
+  let i ← lift (UScalar.cast .U128 rate.saved)
+  let i1 ← lift (UScalar.cast .U128 stage.held)
+  let i2 ← i * i1
+  let i3 ← lift (UScalar.cast .U128 rate.ticks)
+  let places1 ← core.num.U128.div_ceil i2 i3
+  if places1 = 0#u128
+  then ok 1#u128
+  else ok places1
+
+/-- [bitmagnet_stage_places::split]: loop body 0:
+    Source: 'crates/bitmagnet-stage-places/src/lib.rs', lines 169:4-172:5 -/
 @[rust_loop_body]
-def needs_loop.body
-  {N : Std.Usize} (stages : Array Stage N) (one_each : Std.U128)
-  (per_torrent : Std.U128) (i : Std.Usize) :
-  Result (ControlFlow (Std.U128 × Std.U128 × Std.Usize) (Option Needs))
-  := do
-  if i < N
-  then
-    let s ← Array.index_usize stages i
-    let cost ← lift (UScalar.cast .U128 s.cost)
-    let held ← lift (UScalar.cast .U128 s.held)
-    if cost = 0#u128
-    then ok (done none)
-    else
-      if held = 0#u128
-      then ok (done none)
-      else
-        let one_each1 ← one_each + cost
-        let i1 ← cost * held
-        let per_torrent1 ← per_torrent + i1
-        let i2 ← i + 1#usize
-        ok (cont (one_each1, per_torrent1, i2))
-  else ok (done (some { one_each, per_torrent }))
-
-/-- [bitmagnet_stage_places::needs]: loop 0:
-    Source: 'crates/bitmagnet-stage-places/src/lib.rs', lines 87:4-101:1 -/
-@[rust_loop]
-def needs_loop
-  {N : Std.Usize} (stages : Array Stage N) (one_each : Std.U128)
-  (per_torrent : Std.U128) (i : Std.Usize) :
-  Result (Option Needs)
-  := do
-  loop
-    (fun (one_each1, per_torrent1, i1) => needs_loop.body stages one_each1
-      per_torrent1 i1)
-    (one_each, per_torrent, i)
-
-/-- [bitmagnet_stage_places::needs]:
-    Source: 'crates/bitmagnet-stage-places/src/lib.rs', lines 83:0-101:1 -/
-@[reducible]
-def needs
-  {N : Std.Usize} (stages : Array Stage N) : Result (Option Needs) := do
-  needs_loop stages 0#u128 0#u128 0#usize
-
-/-- [bitmagnet_stage_places::divide]: loop body 0:
-    Source: 'crates/bitmagnet-stage-places/src/lib.rs', lines 68:4-71:5 -/
-@[rust_loop_body]
-def divide_loop.body
-  {N : Std.Usize} (rest : Std.U128) (per_torrent : Std.U128)
-  (stages : Array Stage N) (places1 : Array Std.U64 N) (i : Std.Usize) :
+def split_loop.body
+  {N : Std.Usize} (stages : Array Stage N) (rate : Rate)
+  (places1 : Array Std.U64 N) (i : Std.Usize) :
   Result (ControlFlow ((Array Std.U64 N) × Std.Usize) (Array Std.U64 N))
   := do
   if i < N
   then
     let s ← Array.index_usize stages i
-    let i1 ← lift (UScalar.cast .U128 s.held)
-    let i2 ← rest * i1
-    let i3 ← i2 / per_torrent
-    let i4 ← lift (UScalar.cast .U64 i3)
-    let i5 ← 1#u64 + i4
-    let a ← Array.update places1 i i5
-    let i6 ← i + 1#usize
-    ok (cont (a, i6))
+    let i1 ← need s rate
+    let i2 ← lift (UScalar.cast .U64 i1)
+    let a ← Array.update places1 i i2
+    let i3 ← i + 1#usize
+    ok (cont (a, i3))
   else ok (done places1)
 
-/-- [bitmagnet_stage_places::divide]: loop 0:
-    Source: 'crates/bitmagnet-stage-places/src/lib.rs', lines 68:4-71:5 -/
+/-- [bitmagnet_stage_places::split]: loop 0:
+    Source: 'crates/bitmagnet-stage-places/src/lib.rs', lines 169:4-172:5 -/
 @[rust_loop]
-def divide_loop
-  {N : Std.Usize} (rest : Std.U128) (per_torrent : Std.U128)
-  (stages : Array Stage N) (places1 : Array Std.U64 N) (i : Std.Usize) :
+def split_loop
+  {N : Std.Usize} (stages : Array Stage N) (rate : Rate)
+  (places1 : Array Std.U64 N) (i : Std.Usize) :
   Result (Array Std.U64 N)
   := do
   loop
-    (fun (places2, i1) => divide_loop.body rest per_torrent stages places2 i1)
+    (fun (places2, i1) => split_loop.body stages rate places2 i1)
     (places1, i)
 
-/-- [bitmagnet_stage_places::divide]:
-    Source: 'crates/bitmagnet-stage-places/src/lib.rs', lines 65:0-73:1 -/
-def divide
-  {N : Std.Usize} (rest : Std.U128) (per_torrent : Std.U128)
-  (stages : Array Stage N) :
+/-- [bitmagnet_stage_places::split]:
+    Source: 'crates/bitmagnet-stage-places/src/lib.rs', lines 166:0-174:1 -/
+def split
+  {N : Std.Usize} (stages : Array Stage N) (rate : Rate) :
   Result (Array Std.U64 N)
   := do
   let places1 := Array.repeat N 1#u64
-  divide_loop rest per_torrent stages places1 0#usize
+  split_loop stages rate places1 0#usize
+
+/-- [bitmagnet_stage_places::can_use]:
+    Source: 'crates/bitmagnet-stage-places/src/lib.rs', lines 145:0-150:1 -/
+def can_use (stage : Stage) (need1 : Std.U128) : Result Bool := do
+  match stage.most with
+  | none => ok true
+  | some most => let i ← lift (UScalar.cast .U128 most)
+                 ok (need1 <= i)
+
+/-- [bitmagnet_stage_places::fits]: loop body 0:
+    Source: 'crates/bitmagnet-stage-places/src/lib.rs', lines 133:4-143:1 -/
+@[rust_loop_body]
+def fits_loop.body
+  {N : Std.Usize} (stages : Array Stage N) (rate : Rate) (left : Std.U128)
+  (i : Std.Usize) :
+  Result (ControlFlow (Std.U128 × Std.Usize) Bool)
+  := do
+  if i < N
+  then
+    let s ← Array.index_usize stages i
+    let need1 ← need s rate
+    let i1 ← lift (UScalar.cast .U128 s.cost)
+    let price ← i1 * need1
+    if price > left
+    then ok (done false)
+    else
+      let b ← can_use s need1
+      if b
+      then
+        let left1 ← left - price
+        let i2 ← i + 1#usize
+        ok (cont (left1, i2))
+      else ok (done false)
+  else ok (done true)
+
+/-- [bitmagnet_stage_places::fits]: loop 0:
+    Source: 'crates/bitmagnet-stage-places/src/lib.rs', lines 133:4-143:1 -/
+@[rust_loop]
+def fits_loop
+  {N : Std.Usize} (stages : Array Stage N) (rate : Rate) (left : Std.U128)
+  (i : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun (left1, i1) => fits_loop.body stages rate left1 i1)
+    (left, i)
+
+/-- [bitmagnet_stage_places::fits]:
+    Source: 'crates/bitmagnet-stage-places/src/lib.rs', lines 130:0-143:1 -/
+def fits
+  {N : Std.Usize} (budget : Std.U64) (stages : Array Stage N) (rate : Rate) :
+  Result Bool
+  := do
+  let left ← lift (UScalar.cast .U128 budget)
+  fits_loop stages rate left 0#usize
+
+/-- [bitmagnet_stage_places::most_saved]: loop body 0:
+    Source: 'crates/bitmagnet-stage-places/src/lib.rs', lines 118:4-125:5 -/
+@[rust_loop_body]
+def most_saved_loop.body
+  {N : Std.Usize} (budget : Std.U64) (stages : Array Stage N) (ticks : Std.U32)
+  (fit : Std.U64) (most : Std.U64) :
+  Result (ControlFlow (Std.U64 × Std.U64) Std.U64)
+  := do
+  if fit < most
+  then
+    let i ← most - fit
+    let i1 ← i / 2#u64
+    let saved ← most - i1
+    let b ← fits budget stages { saved, ticks }
+    if b
+    then ok (cont (saved, most))
+    else let most1 ← saved - 1#u64
+         ok (cont (fit, most1))
+  else ok (done fit)
+
+/-- [bitmagnet_stage_places::most_saved]: loop 0:
+    Source: 'crates/bitmagnet-stage-places/src/lib.rs', lines 118:4-125:5 -/
+@[rust_loop]
+def most_saved_loop
+  {N : Std.Usize} (budget : Std.U64) (stages : Array Stage N) (ticks : Std.U32)
+  (fit : Std.U64) (most : Std.U64) :
+  Result Std.U64
+  := do
+  loop
+    (fun (fit1, most1) => most_saved_loop.body budget stages ticks fit1 most1)
+    (fit, most)
+
+/-- [bitmagnet_stage_places::most_saved]:
+    Source: 'crates/bitmagnet-stage-places/src/lib.rs', lines 115:0-127:1 -/
+@[reducible]
+def most_saved
+  {N : Std.Usize} (budget : Std.U64) (stages : Array Stage N) (ticks : Std.U32)
+  :
+  Result Std.U64
+  := do
+  most_saved_loop budget stages ticks 0#u64 budget
+
+/-- [bitmagnet_stage_places::faster]:
+    Source: 'crates/bitmagnet-stage-places/src/lib.rs', lines 102:0-108:1 -/
+def faster (one : Rate) (other : Rate) : Result Rate := do
+  let i ← lift (UScalar.cast .U128 one.saved)
+  let i1 ← lift (UScalar.cast .U128 other.ticks)
+  let i2 ← i * i1
+  let i3 ← lift (UScalar.cast .U128 other.saved)
+  let i4 ← lift (UScalar.cast .U128 one.ticks)
+  let i5 ← i3 * i4
+  if i2 < i5
+  then ok other
+  else ok one
+
+/-- [bitmagnet_stage_places::best_rate]: loop body 0:
+    Source: 'crates/bitmagnet-stage-places/src/lib.rs', lines 93:4-98:5 -/
+@[rust_loop_body]
+def best_rate_loop.body
+  {N : Std.Usize} (budget : Std.U64) (stages : Array Stage N) (best : Rate)
+  (i : Std.Usize) :
+  Result (ControlFlow (Rate × Std.Usize) Rate)
+  := do
+  if i < N
+  then
+    let s ← Array.index_usize stages i
+    let saved ← most_saved budget stages s.held
+    let best1 ← faster best { saved, ticks := s.held }
+    let i1 ← i + 1#usize
+    ok (cont (best1, i1))
+  else ok (done best)
+
+/-- [bitmagnet_stage_places::best_rate]: loop 0:
+    Source: 'crates/bitmagnet-stage-places/src/lib.rs', lines 93:4-98:5 -/
+@[rust_loop]
+def best_rate_loop
+  {N : Std.Usize} (budget : Std.U64) (stages : Array Stage N) (best : Rate)
+  (i : Std.Usize) :
+  Result Rate
+  := do
+  loop
+    (fun (best1, i1) => best_rate_loop.body budget stages best1 i1)
+    (best, i)
+
+/-- [bitmagnet_stage_places::best_rate]:
+    Source: 'crates/bitmagnet-stage-places/src/lib.rs', lines 90:0-100:1 -/
+@[reducible]
+def best_rate
+  {N : Std.Usize} (budget : Std.U64) (stages : Array Stage N) (nothing : Rate)
+  :
+  Result Rate
+  := do
+  best_rate_loop budget stages nothing 0#usize
+
+/-- [bitmagnet_stage_places::are_measured]: loop body 0:
+    Source: 'crates/bitmagnet-stage-places/src/lib.rs', lines 77:4-84:1 -/
+@[rust_loop_body]
+def are_measured_loop.body
+  {N : Std.Usize} (stages : Array Stage N) (i : Std.Usize) :
+  Result (ControlFlow Std.Usize Bool)
+  := do
+  if i < N
+  then
+    let s ← Array.index_usize stages i
+    if s.cost = 0#u32
+    then ok (done false)
+    else
+      if s.held = 0#u32
+      then ok (done false)
+      else let i1 ← i + 1#usize
+           ok (cont i1)
+  else ok (done true)
+
+/-- [bitmagnet_stage_places::are_measured]: loop 0:
+    Source: 'crates/bitmagnet-stage-places/src/lib.rs', lines 77:4-84:1 -/
+@[rust_loop]
+def are_measured_loop
+  {N : Std.Usize} (stages : Array Stage N) (i : Std.Usize) : Result Bool := do
+  loop
+    (fun i1 => are_measured_loop.body stages i1)
+    i
+
+/-- [bitmagnet_stage_places::are_measured]:
+    Source: 'crates/bitmagnet-stage-places/src/lib.rs', lines 75:0-84:1 -/
+@[reducible]
+def are_measured {N : Std.Usize} (stages : Array Stage N) : Result Bool := do
+  are_measured_loop stages 0#usize
 
 /-- [bitmagnet_stage_places::places]:
-    Source: 'crates/bitmagnet-stage-places/src/lib.rs', lines 53:0-62:1
+    Source: 'crates/bitmagnet-stage-places/src/lib.rs', lines 58:0-64:1
     Visibility: public -/
 def places
   {N : Std.Usize} (budget : Std.U64) (stages : Array Stage N) :
   Result (Option (Array Std.U64 N))
   := do
-  let budget1 ← lift (UScalar.cast .U128 budget)
-  let o ← needs stages
-  match o with
-  | none => ok none
-  | some needs1 =>
-    if needs1.one_each <= budget1
+  let b ← are_measured stages
+  if b
+  then
+    let b1 ← fits budget stages { saved := 0#u64, ticks := 1#u32 }
+    if b1
     then
-      let rest ← budget1 - needs1.one_each
-      let a ← divide rest needs1.per_torrent stages
+      let r ← best_rate budget stages { saved := 0#u64, ticks := 1#u32 }
+      let a ← split stages r
       ok (some a)
     else ok none
+  else ok none
+
+/-- [bitmagnet_stage_places::{impl core::clone::Clone for bitmagnet_stage_places::Rate}::clone]:
+    Source: 'crates/bitmagnet-stage-places/src/lib.rs', lines 69:9-69:14
+    Visibility: public -/
+def Rate.Insts.CoreCloneClone.clone (self : Rate) : Result Rate := do
+  ok self
 
 end bitmagnet_stage_places
