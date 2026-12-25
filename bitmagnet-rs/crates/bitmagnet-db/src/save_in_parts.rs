@@ -19,6 +19,7 @@ use std::time::Duration;
 use bitmagnet_common::backoff::doubled;
 use bitmagnet_save_tries::{Answer, End, Next, Step, Trying};
 use sqlx::PgPool;
+use tokio::task::yield_now;
 use tokio::time::{sleep, Instant};
 
 use crate::{save_nothing, SaveError};
@@ -173,6 +174,8 @@ impl SavesInParts {
                         waits.get_or_insert_with(|| self.waits());
                     }
                     pauses += 1;
+                    // Also without a pause: nobody can drop a future that never waits.
+                    yield_now().await;
                     #[expect(
                         clippy::disallowed_methods,
                         reason = "the shared wait after a failure"
@@ -477,5 +480,24 @@ mod tests {
         assert!(one.ended.is_empty() && other.ended.is_empty());
         // After 1, 2, 4, 8, 16 and then 30 seconds each time.
         assert_eq!(one.tried.len(), 8);
+    }
+
+    /// Its caller would wait for as long as the database is busy, and no stop would get through.
+    #[tokio::test]
+    async fn also_without_a_pause_it_can_be_dropped_between_two_tries() {
+        let tries = 100;
+        let mut numbers = Numbers::<true> {
+            says: vec![SaveError::Busy as Means; tries].into(),
+            ..Numbers::default()
+        };
+        let saves = SavesInParts::new(Duration::ZERO);
+        let stuck = Stuck(AtomicU32::new(0));
+        tokio::select! {
+            biased;
+            () = saves.save(&mut numbers, vec![0], &stuck) => {}
+            () = yield_now() => {}
+        }
+        assert!(numbers.ended.is_empty(), "{:?}", numbers.ended);
+        assert!(numbers.tried.len() < tries);
     }
 }
