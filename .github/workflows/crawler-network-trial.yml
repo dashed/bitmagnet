@@ -34,11 +34,6 @@ jobs:
         with:
           workspaces: bitmagnet-rs
           cache-on-failure: true
-      - name: Lints
-        working-directory: bitmagnet-rs
-        run: |
-          cargo fmt --all --check
-          cargo clippy --locked -p bitmagnet-processor -p bitmagnet-dht-crawler -p bitmagnet-crawler-network -p bitmagnet-dht-crawler-app --all-targets --keep-going -- -D warnings
       - name: The network alone
         if: ${{ !cancelled() }}
         working-directory: bitmagnet-rs
@@ -56,6 +51,7 @@ jobs:
             "$BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL?sslmode=disable" up
       # The same worlds again and again. What differs is time.
       - name: Whole crawlers, four times
+        if: ${{ !cancelled() }}
         working-directory: bitmagnet-rs
         run: |
           failed=0
@@ -65,3 +61,9 @@ jobs:
               cargo test --offline --locked -p bitmagnet-dht-crawler-app --test whole_crawler -- --ignored --nocapture --test-threads=1 generated:: || failed=1
           done
           exit "$failed"
+      - name: Lints
+        if: ${{ !cancelled() }}
+        working-directory: bitmagnet-rs
+        run: |
+          cargo fmt --all --check
+          cargo clippy --locked -p bitmagnet-processor -p bitmagnet-dht-crawler -p bitmagnet-crawler-network -p bitmagnet-dht-crawler-app --all-targets --keep-going -- -D warnings

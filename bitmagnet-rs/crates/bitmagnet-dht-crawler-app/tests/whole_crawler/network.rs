@@ -144,6 +144,11 @@ impl Network {
         self.played.places.nodes.address(0)
     }
 
+    /// How long it has been there. The times in [`Seen`] count from the same moment.
+    pub(crate) fn age(&self) -> Duration {
+        self.played.began.elapsed()
+    }
+
     /// How long ago the crawler last did something about a torrent of this world. Nothing means never.
     pub(crate) fn idle_for(&self) -> Option<Duration> {
         let is_about_one = |event: &Event| match event {
