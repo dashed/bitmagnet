@@ -422,6 +422,29 @@ impl State {
         }
     }
 
+    // Only what leads to a batch that ends with hashes in it. By chance that is seldom: a stage closes
+    // early, and most batches are empty or done by then.
+    action ends_with_hashes(self) -> State {
+        any {
+            self.take(),
+            any b: Batch {
+                self.start_with_hashes(b)
+            },
+            any b: Batch {
+                self.act(b)
+            },
+            any b: Batch,
+            how in {Worked, GaveUp, Dropped, Panicked} {
+                self.end(b, how)
+            },
+        }
+    }
+
+    action start_with_hashes(self, b: Batch) -> State {
+        require self.filling > 0;
+        self.start(b)
+    }
+
     // The books have at work what the batches have.
     fn sums_are_right(self) -> Bool {
         self.working == {b for b in self.batches if self.place[b] == Works}.len()
@@ -634,6 +657,11 @@ model driven_one_at_a_time {
     const LIMIT = 1;
 }
 
+model driven_to_end_with_hashes {
+    ..driven;
+    next = State::ends_with_hashes;
+}
+
 // The real ledger. Every fourth step is one that it has to refuse.
 test real_ledger {
     model = driven;
@@ -652,6 +680,18 @@ test real_ledger_one_at_a_time {
     ..real_ledger;
     model = driven_one_at_a_time;
     args = ["limit=1"];
+}
+
+// Batches still have hashes when they end, in each of the ways to end. The driver counts that, and
+// refuses run 10 if one of the ways was seldom until then.
+test real_ledger_ends_with_hashes {
+    ..real_ledger;
+    model = driven_to_end_with_hashes;
+    args = ["limit=2", "ends=10@10"];
+    seeds = 100;
+    // The ledger also lets a batch without hashes go to work, so it doesn't refuse what this model leaves out.
+    disabled_every = 0;
+    coverage = partial;
 }
 
 // Broken on purpose.

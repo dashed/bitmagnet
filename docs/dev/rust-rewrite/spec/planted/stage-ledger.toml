@@ -107,7 +107,7 @@ edits = [
   { old = "Ending::Dropped => self.counts.dropped += entry.items,", new = "Ending::Dropped => {}" },
 ]
 caught_by = [
-  { program = "ledger", driver = "real_ledger", ends = "diverges", at = "end" },
+  { program = "ledger", driver = "real_ledger_ends_with_hashes", ends = "diverges", at = "end" },
 ]
 
 [[bugs]]
@@ -117,7 +117,7 @@ edits = [
   { old = "_ if entry.acts => {", new = "_ if entry.acts && entry.items == 0 => {" },
 ]
 caught_by = [
-  { program = "ledger", driver = "real_ledger", ends = "diverges", at = "end" },
+  { program = "ledger", driver = "real_ledger_ends_with_hashes", ends = "diverges", at = "end" },
 ]
 
 [[bugs]]
