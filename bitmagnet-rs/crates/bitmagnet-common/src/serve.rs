@@ -98,9 +98,7 @@ pub async fn serve_router(
         Listen::Tcp(addr) => {
             let listener = TcpListener::bind(addr).await?;
             tracing::info!(%addr, "serving gRPC over TCP");
-            let connections = Connections::new("gRPC", listener).into_stream();
-            let streams = connections.map_ok(|(stream, _peer)| without_delay(stream));
-            serve_streams(router, streams, shutdown).await
+            serve_streams(router, tcp_streams(listener), shutdown).await
         }
         #[cfg(unix)]
         Listen::Unix(path) => {
@@ -134,16 +132,21 @@ where
         .map_err(|error| crate::Error::Other(error.to_string()))
 }
 
-fn without_delay(stream: TcpStream) -> TcpStream {
-    if let Err(error) = stream.set_nodelay(true) {
-        tracing::warn!(%error, "could not set TCP_NODELAY");
-    }
-    stream
+/// Each of them sends without delay.
+fn tcp_streams(listener: TcpListener) -> impl Stream<Item = Result<TcpStream, Infallible>> {
+    let connections = Connections::new("gRPC", listener).into_stream();
+    connections.map_ok(|(stream, _peer)| {
+        if let Err(error) = stream.set_nodelay(true) {
+            tracing::warn!(%error, "could not set TCP_NODELAY");
+        }
+        stream
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::pin::pin;
     use std::time::Duration;
 
     use tokio::time::Instant;
@@ -197,9 +200,13 @@ mod tests {
         let start = Instant::now();
         let streams = Connections::new("test", Exhausted).into_stream();
         let stop = tokio::time::sleep(Duration::from_millis(1300));
-        serve_streams(router(), streams, stop)
-            .await
-            .expect("the server stops");
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            serve_streams(router(), streams, stop),
+        )
+        .await
+        .expect("a stop ends it")
+        .expect("the server stops");
         assert_eq!(start.elapsed(), Duration::from_millis(1300));
     }
 
@@ -207,10 +214,11 @@ mod tests {
     async fn a_connection_sends_without_delay() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let _client = TcpStream::connect(address).await.unwrap();
-        let (stream, _) = Connections::new("test", listener).next().await;
-        assert!(!stream.nodelay().unwrap(), "the system's own setting");
-        assert!(without_delay(stream).nodelay().unwrap());
+        let client = TcpStream::connect(address).await.unwrap();
+        assert!(!client.nodelay().unwrap(), "the system's own setting");
+        let mut streams = pin!(tcp_streams(listener));
+        let stream = streams.try_next().await.unwrap().expect("it never ends");
+        assert!(stream.nodelay().unwrap());
     }
 
     /// For a while the process has no file descriptor for a connection. The server
