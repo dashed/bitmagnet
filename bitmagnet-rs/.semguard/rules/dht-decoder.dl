@@ -1,0 +1,5 @@
+% Only the receiver decodes messages from the network.
+%
+% The limits for foreign messages are at that place.
+door("bitmagnet_dht::krpc::KrpcMessage::decode_inbound", "crates/bitmagnet-dht/src/receive.rs").
+names(From, To, File, Line), door(To, _), !door(To, File), !at_home(To, File)

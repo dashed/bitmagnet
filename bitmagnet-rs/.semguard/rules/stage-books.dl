@@ -1,0 +1,7 @@
+% Only the books of a stage open a ledger or hold its entries.
+%
+% The proofs about batches, places and results are about this ledger. Whoever has one of their own goes around the
+% books, and nothing is proven about that.
+door("bitmagnet_stage_ledger::Ledger", "crates/bitmagnet-dht-crawler/src/stage/books.rs").
+door("bitmagnet_stage_ledger::Entry", "crates/bitmagnet-dht-crawler/src/stage/books.rs").
+names(From, To, File, Line), door(To, _), !door(To, File), !at_home(To, File)

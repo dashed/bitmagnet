@@ -1,0 +1,12 @@
+# The guarded places of the Rust code, see .semguard/README.md.
+
+[project]
+languages = ["rust"]
+
+[files]
+exclude = ["target/**"]
+
+[rules]
+packs = []
+# A comment in the code can't switch a rule off.
+inline_ignore = "never"

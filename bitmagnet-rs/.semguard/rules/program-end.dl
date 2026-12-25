@@ -1,0 +1,9 @@
+% Only the shared frame listens to signals and serves HTTP.
+%
+% Every program ends in the same way, with one time limit. A program that has its own way would be killed at work.
+door("tokio::signal::ctrl_c", "crates/bitmagnet-common/src/signals.rs").
+door("tokio::signal::unix::signal", "crates/bitmagnet-common/src/signals.rs").
+door("tokio::signal::unix::SignalKind", "crates/bitmagnet-common/src/signals.rs").
+door("hyper::server::conn::http1::Builder", "crates/bitmagnet-program/src/http.rs").
+door("std::process::exit", "crates/bitmagnet-api/src/main.rs").
+names(From, To, File, Line), door(To, _), !door(To, File), !at_home(To, File)
