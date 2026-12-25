@@ -324,11 +324,11 @@ name = "a question that the stop has ended counts as answered"
 file = "crates/bitmagnet-dht-crawler/src/request_meta_info.rs"
 edits = [
   { old = """
-                attempts.stopped();
-                return None;
+                    attempts.stopped();
+                    return None;
 """, new = """
-                attempts.stopped();
-                return Some(());
+                    attempts.stopped();
+                    return Some(());
 """ },
 ]
 caught_by = [

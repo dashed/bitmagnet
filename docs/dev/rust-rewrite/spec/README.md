@@ -2040,7 +2040,8 @@ saved. All of it comes out of one budget (`untrusted.Budget` in Go, `budget.rs` 
   out from its bytes. The part goes back when the torrent is saved, or when the request fails.
 - If there is no room, a request that has nothing yet waits, at most until its own time is up. Of those that have
   something already, one small and one large one can wait. The others fail at once and give back what they have. The
-  hash of such a torrent is looked up again when it comes with another sample.
+  hash of such a torrent is looked up again when it comes with another sample. While that happens, the log has a line
+  a minute about it.
 - When a quarter of the budget is taken, torrents are saved within a second, and don't wait for a full batch.
 
 Outside of the budget are the message that a request reads at the moment, which has 64 KiB at most, and what the
@@ -2057,10 +2058,15 @@ request ends for the sake of another one, and none takes longer than its time. T
 rules each.
 
 The `test` blocks run both budgets. The peers and the time are in the drivers. In Rust, a request that waits only
-looks for room again if it was woken up, so a lost wake-up would show.
+looks for room again if it was woken up, so a lost wake-up would show. Four models pick the steps: `budget` any of
+them, `fills_up` only those that take room, `jam` those without the time, so that nearly all is taken for long, and
+`long_jam` those where only the time makes room. The mistakes about a limit are looked for in `fills_up`, where each
+run reaches it. [`planted/peer-memory.toml`](planted/peer-memory.toml) has more mistakes, in the real code of the Rust
+budget, of the request, and of what a failed request means for the hash.
 
 ```sh
 spock test docs/dev/rust-rewrite/spec/dht_memory_budget.spock     # needs no database
+docs/dev/rust-rewrite/spec/planted_bugs.py run peer-memory
 ```
 
 ## The open queries of the DHT

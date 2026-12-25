@@ -348,6 +348,24 @@ impl State {
         }
     }
 
+    // Nobody is whole either, so it takes a few steps until a limit is reached.
+    action only_takes(self) -> State {
+        any r: Request { self.asks(r), self.piece_comes(r), }
+    }
+
+    // Nothing is saved. Only what runs out of time gives something back, also while it waits.
+    action step_in_a_long_jam(self) -> State {
+        any {
+            any r: Request {
+                self.asks(r),
+                self.piece_comes(r),
+                self.gets_room(r),
+                self.time_is_up(r),
+            },
+            self.time_passes(),
+        }
+    }
+
     // ---- Rules: when room is taken
 
     fn all_together_have_a_limit(self) -> Bool {
@@ -624,6 +642,16 @@ model jam {
     next = State::step_in_a_jam;
 }
 
+model fills_up {
+    ..budget;
+    next = State::only_takes;
+}
+
+model long_jam {
+    ..budget;
+    next = State::step_in_a_long_jam;
+}
+
 // There is room most of the time here, so whoever waits for it is left to the next one.
 test real_budget {
     model = budget;
@@ -645,6 +673,20 @@ test real_budget_in_a_jam {
     coverage = strict;
 }
 
+// Each limit is reached within a few steps.
+test real_budget_fills_up {
+    ..real_budget;
+    model = fills_up;
+    steps = 20;
+    coverage = strict;
+}
+
+// Whoever waits until its time is up gives back what it has, and the next one that waits gets it.
+test real_budget_in_a_long_jam {
+    ..real_budget_in_a_jam;
+    model = long_jam;
+}
+
 test bug_real_budget_refuses_everything {
     ..real_budget;
     args = ["refuses-everything"];
@@ -658,19 +700,19 @@ test bug_real_budget_keeps_the_room_of_a_failed_one {
 }
 
 test bug_real_budget_goes_on_without_room {
-    ..real_budget_in_a_jam;
+    ..real_budget_fills_up;
     args = ["goes-on-without-room"];
     expect = diverges;
 }
 
 test bug_real_budget_large_ones_may_take_all {
-    ..real_budget_in_a_jam;
+    ..real_budget_fills_up;
     args = ["large-ones-may-take-all"];
     expect = diverges;
 }
 
 test bug_real_budget_one_may_take_all {
-    ..real_budget_in_a_jam;
+    ..real_budget_fills_up;
     args = ["one-may-take-all"];
     expect = diverges;
 }
@@ -691,6 +733,16 @@ test rust_budget_in_a_jam {
     entry = "docs/dev/rust-rewrite/spec/drive-memory-budget-rust.sh";
 }
 
+test rust_budget_fills_up {
+    ..real_budget_fills_up;
+    entry = "docs/dev/rust-rewrite/spec/drive-memory-budget-rust.sh";
+}
+
+test rust_budget_in_a_long_jam {
+    ..real_budget_in_a_long_jam;
+    entry = "docs/dev/rust-rewrite/spec/drive-memory-budget-rust.sh";
+}
+
 test bug_rust_budget_refuses_everything {
     ..rust_budget;
     args = ["refuses-everything"];
@@ -704,19 +756,19 @@ test bug_rust_budget_keeps_the_room_of_a_failed_one {
 }
 
 test bug_rust_budget_goes_on_without_room {
-    ..rust_budget_in_a_jam;
+    ..rust_budget_fills_up;
     args = ["goes-on-without-room"];
     expect = diverges;
 }
 
 test bug_rust_budget_large_ones_may_take_all {
-    ..rust_budget_in_a_jam;
+    ..rust_budget_fills_up;
     args = ["large-ones-may-take-all"];
     expect = diverges;
 }
 
 test bug_rust_budget_one_may_take_all {
-    ..rust_budget_in_a_jam;
+    ..rust_budget_fills_up;
     args = ["one-may-take-all"];
     expect = diverges;
 }

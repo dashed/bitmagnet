@@ -196,6 +196,8 @@ model dht_memory_budget::bug_waiting_takes_no_time           invariant State::no
 model dht_memory_budget::waiting_helps                       invariant State::whoever_waited_is_never_saved
 model dht_memory_budget::bug_waiting_never_helps             ok
 model dht_memory_budget::jam                                 ok
+model dht_memory_budget::fills_up                            ok
+model dht_memory_budget::long_jam                            ok
 
 model dht_loop::dht                                  ok
 model dht_loop::bug_ends_at_a_failed_reply           invariant State::only_a_socket_that_is_gone_ends_it
@@ -879,6 +881,8 @@ driver dht_transactions::bug_dht_transactions_refuses_everything            work
 
 driver dht_memory_budget::real_budget                                     works  ok in 200 runs
 driver dht_memory_budget::real_budget_in_a_jam                            works  ok in 500 runs
+driver dht_memory_budget::real_budget_fills_up                            works  ok in 200 runs
+driver dht_memory_budget::real_budget_in_a_long_jam                       works  ok in 500 runs
 driver dht_memory_budget::bug_real_budget_refuses_everything              works  refused_enabled before its first step
 driver dht_memory_budget::bug_real_budget_keeps_the_room_of_a_failed_one  works  diverges
 driver dht_memory_budget::bug_real_budget_goes_on_without_room            works  diverges
@@ -887,6 +891,8 @@ driver dht_memory_budget::bug_real_budget_one_may_take_all                works 
 driver dht_memory_budget::bug_real_budget_nobody_is_small                 works  diverges
 driver dht_memory_budget::rust_budget                                     works  ok in 200 runs
 driver dht_memory_budget::rust_budget_in_a_jam                            works  ok in 500 runs
+driver dht_memory_budget::rust_budget_fills_up                            works  ok in 200 runs
+driver dht_memory_budget::rust_budget_in_a_long_jam                       works  ok in 500 runs
 driver dht_memory_budget::bug_rust_budget_refuses_everything              works  refused_enabled before its first step
 driver dht_memory_budget::bug_rust_budget_keeps_the_room_of_a_failed_one  works  diverges
 driver dht_memory_budget::bug_rust_budget_goes_on_without_room            works  diverges

@@ -63,6 +63,7 @@ edits = [
 ]
 caught_by = [
   { program = "crawler", test = "budget::tests::a_share_waits_until_there_is_room_or_its_time_is_up", message = "left: Err(NoRoom) right: Ok(())" },
+  { program = "budget", driver = "rust_budget_in_a_long_jam", ends = "refused_enabled", at = "gets_room" },
 ]
 
 [[bugs]]
@@ -78,7 +79,7 @@ edits = [
   { old = "pub(crate) const fn new(info: ParsedInfo, share: Share)", new = "pub(crate) fn new(info: ParsedInfo, share: Share)" },
 ]
 caught_by = [
-  { program = "crawler", test = "peer_wire_meta_info_requester::tests::an_info_has_its_part_of_the_memory_until_it_is_dropped", message = "TODO" },
+  { program = "crawler", test = "peer_wire_meta_info_requester::tests::an_info_has_its_part_of_the_memory_until_it_is_dropped", message = "left: 0 right:" },
 ]
 
 # Who may wait.
@@ -101,6 +102,7 @@ edits = [
 ]
 caught_by = [
   { program = "crawler", test = "budget::tests::one_small_and_one_large_share_wait_with_what_they_have", message = "left: Some(Err(NoRoom)) right: None" },
+  { program = "budget", driver = "rust_budget_in_a_long_jam", ends = "diverges", at = "piece_comes" },
 ]
 
 [[bugs]]
@@ -122,7 +124,7 @@ edits = [
   { old = "share.resize(2 * received, until).await?;", new = "share.resize(received, until).await?;" },
 ]
 caught_by = [
-  { program = "crawler", test = "peer_wire_meta_info_requester::tests::an_info_has_its_part_of_the_memory_until_it_is_dropped", message = "TODO" },
+  { program = "crawler", test = "peer_wire_meta_info_requester::tests::room_is_taken_for_what_has_arrived_and_not_for_what_is_claimed", message = "left: 49152 right: 98304" },
 ]
 
 [[bugs]]
@@ -132,7 +134,7 @@ edits = [
   { old = "    share.resize(checked.cost(), until).await?;\n", new = "" },
 ]
 caught_by = [
-  { program = "crawler", test = "peer_wire_meta_info_requester::tests::an_info_has_its_part_of_the_memory_until_it_is_dropped", message = "TODO" },
+  { program = "crawler", test = "peer_wire_meta_info_requester::tests::an_info_has_its_part_of_the_memory_until_it_is_dropped", message = "left: 22504 right:" },
 ]
 
 [[bugs]]
