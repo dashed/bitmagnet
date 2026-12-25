@@ -178,6 +178,14 @@ model crawler_stages::driven_with_room_for_two                   ok in only 1 st
 model crawler_stages::busy                                       ok in only 1 states
 model crawler_stages::busy_with_room_for_two                     ok in only 1 states
 
+model webui_question::question                                ok
+model webui_question::every_question_ends                     ok
+model webui_question::bug_never_cancels                       invariant State::waits_for_one_request
+model webui_question::bug_shows_whatever_comes                invariant State::nothing_old_looks_new
+model webui_question::before_a_change_keeps_the_old_request   invariant State::nothing_old_looks_new
+model webui_question::bug_waits_forever                       property State::every_question_ends
+model webui_question::driven                                  ok in only 1 states
+
 model stage_ledger::small                                         ok
 model stage_ledger::small_one_at_a_time                           ok
 model stage_ledger::a_closed_stage_ends                           ok
@@ -1169,3 +1177,15 @@ harness bitmagnet_dht::scrape::proofs::only_strings_of_256_bytes_are_scrape_filt
 harness bitmagnet_queue::backoff::proofs::every_draw_is_below_its_limit                   2 covers
 harness bitmagnet_queue::backoff::proofs::every_wait_lies_within_its_envelope             2 covers
 harness bitmagnet_queue::backoff::proofs::the_wait_is_the_formula_up_to_the_longest_wait  4 covers
+
+# In webui-react.yml.
+[drive-webui]
+
+tool spock  0.18.0
+
+driver webui_question::real_client                                   ok in 100 runs
+driver webui_question::bug_never_cancels_a_request                   diverges
+driver webui_question::before_an_old_answer_counts_after_a_change    diverges
+driver webui_question::bug_has_no_time_limit                         refused_enabled
+driver webui_question::bug_the_last_answer_wins                      diverges
+driver webui_question::bug_refuses_everything                        refused_enabled before its first step
