@@ -238,9 +238,7 @@ mod tests {
                 std::os::unix::net::UnixStream::connect(&path)
             })
             .await;
-            let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let address = free.local_addr().unwrap();
-            drop(free);
+            let address = crate::address::a_free_address();
             answers_after_a_shortage(Listen::Tcp(address), || {
                 std::net::TcpStream::connect(address)
             })
