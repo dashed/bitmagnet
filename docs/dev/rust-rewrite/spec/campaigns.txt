@@ -612,7 +612,7 @@ driver stage_ledger::real_ledger_one_at_a_time                    ok in 200 runs
 driver stage_ledger::bug_refuses_everything                       refused_enabled before its first step
 driver stage_ledger::bug_forgets_a_batch                          diverges
 driver stage_ledger::bug_has_a_higher_limit                       diverges
-driver stage_ledger::bug_has_a_lower_limit                        refused_enabled
+driver stage_ledger::bug_has_a_lower_limit                        diverges
 
 driver program_frame::frame                                               ok in 150 runs
 driver program_frame::frame_cuts_a_client                                 ok in 1 runs

@@ -675,9 +675,9 @@ test bug_has_a_higher_limit {
     expect = diverges;
 }
 
-// And one less.
+// And one less. Its first state shows it, by the places that are free.
 test bug_has_a_lower_limit {
     ..real_ledger;
     args = ["limit=1"];
-    expect = refused_enabled;
+    expect = diverges;
 }
