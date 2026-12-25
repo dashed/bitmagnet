@@ -38,7 +38,8 @@ violations.
 
 ## What it doesn't see
 
-- a method that is called on a value, such as `listener.accept()`: only the name of the method is known,
+- a method that is called on a value, such as `listener.accept()`: only the name of the method is known. Where the
+  type matters the compiler has to say it, as in [`checks/pool_calls.py`](../checks/pool_calls.py),
 - a path inside the body of a `macro_rules!`,
 - some calls inside `tokio::select!`,
 - SQL. The matrix still looks for these with patterns over the text.

@@ -165,6 +165,11 @@ jobs:
             xargs --no-run-if-empty --max-args 1 gh run cancel || echo "::warning::The proofs go on."
           # This job is in there as well, so it comes last.
           gh run cancel "$GITHUB_RUN_ID"
+      # Compiles our own crates once more, to see which calls get a pool of connections. It stops nothing: the
+      # tests have something to say, too.
+      - name: No new call to PostgreSQL without a limit
+        if: ${{ !cancelled() && steps.clippy.outcome == 'success' }}
+        run: checks/pool_calls.py
 
   # Whether each guarantee has the evidence that docs/dev/rust-rewrite/assurance.md claims, and
   # whether there is a new way around the code that owns it.
