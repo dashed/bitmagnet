@@ -55,7 +55,6 @@ import (
 	"time"
 
 	"github.com/bitmagnet-io/bitmagnet/internal/classifier"
-	"github.com/bitmagnet-io/bitmagnet/internal/database/dao"
 	"github.com/bitmagnet-io/bitmagnet/internal/lazy"
 	"github.com/bitmagnet-io/bitmagnet/internal/model"
 	"github.com/bitmagnet-io/bitmagnet/internal/processor"
@@ -809,8 +808,7 @@ func produceParent(ctx context.Context, slice organicSlice, dsn, bin, runDir str
 	}
 
 	m, err := manager.New(manager.Params{
-		Dao: lazy.New(func() (*dao.Query, error) { return dao.Use(db), nil }),
-		DB:  lazy.New(func() (*gorm.DB, error) { return db, nil }),
+		DB: lazy.New(func() (*gorm.DB, error) { return db, nil }),
 	}).Manager.Get()
 	if err != nil {
 		return err
