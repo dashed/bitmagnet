@@ -4,6 +4,100 @@
  */
 
 export interface paths {
+  "/api/health": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** What works, and which workers run. */
+    get: {
+      parameters: {
+        query?: never;
+        header?: never;
+        path?: never;
+        cookie?: never;
+      };
+      requestBody?: never;
+      responses: {
+        /** @description The answer. */
+        200: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            "application/json": components["schemas"]["Health"];
+          };
+        };
+        /** @description Why there is none. */
+        default: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            "application/json": components["schemas"]["ErrorAnswer"];
+          };
+        };
+      };
+    };
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/queue/jobs": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** One page of the jobs that match, with their number. */
+    post: {
+      parameters: {
+        query?: never;
+        header?: never;
+        path?: never;
+        cookie?: never;
+      };
+      requestBody: {
+        content: {
+          "application/json": components["schemas"]["QueueJobsRequest"];
+        };
+      };
+      responses: {
+        /** @description The answer. */
+        200: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            "application/json": components["schemas"]["QueueJobsAnswer"];
+          };
+        };
+        /** @description Why there is none. */
+        default: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            "application/json": components["schemas"]["ErrorAnswer"];
+          };
+        };
+      };
+    };
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/torrents/detail": {
     parameters: {
       query?: never;
@@ -396,8 +490,54 @@ export interface components {
       | "video";
     /** @description What is known about the files of a torrent. */
     FilesStatus: "no_info" | "single" | "multi" | "over_threshold";
+    /** @description This server and those that it asks about themselves. */
+    Health: {
+      /** @description By key. `status_peer` is there if another server did not say how it is. */
+      checks: components["schemas"]["HealthCheck"][];
+      /** @description Whether this server refuses every change, with the error `read_only`. */
+      readOnly: boolean;
+      /** @description `down` if one check is, otherwise `unknown` if one is, otherwise `up`. */
+      status: components["schemas"]["HealthStatus"];
+      /** @description By key. */
+      workers: components["schemas"]["Worker"][];
+    };
+    HealthCheck: {
+      /** @description `null` if it was never checked. */
+      checkedAt?: string | null;
+      error?: string | null;
+      /** @description For example `postgres`. */
+      key: string;
+      status: components["schemas"]["HealthStatus"];
+    };
+    HealthStatus: ("up" | "down") | "unknown" | "inactive";
     /** @example 0123456789abcdef0123456789abcdef01234567 */
     InfoHash: string;
+    /**
+     * @description How many jobs there are of each kind. Each list leaves its own filter out, so it says what one
+     *     would get with another value. A value of the filter is there even if it has no job.
+     */
+    JobCounts: {
+      /** @description By name. */
+      queue: components["schemas"]["QueueCount"][];
+      /** @description In the order `pending`, `retry`, `failed`, `processed`. */
+      status: components["schemas"]["StatusCount"][];
+    };
+    /** @description Several values of one filter mean "one of them". */
+    JobFilters: {
+      queue?: string[] | null;
+      status?: components["schemas"]["JobStatus"][] | null;
+    };
+    /**
+     * @description What comes first. Jobs that are level are in the order in which they were made, turned round as
+     *     well if this is.
+     */
+    JobOrder: {
+      by: components["schemas"]["JobOrderBy"];
+      /** @description The latest or the largest number first. */
+      descending?: boolean | null;
+    };
+    JobOrderBy: "createdAt" | "ranAt" | "priority";
+    JobStatus: "pending" | "retry" | "failed" | "processed";
     /** @enum {string} */
     Language:
       | "af"
@@ -482,10 +622,65 @@ export interface components {
     OrderBy:
       | ("publishedAt" | "updatedAt" | "size" | "filesCount" | "seeders" | "leechers" | "name")
       | "relevance";
+    QueueCount: {
+      /** Format: uint64 */
+      count: number;
+      value: string;
+    };
+    QueueJob: {
+      createdAt: string;
+      /** @description Why it failed the last time. A URL in it has no query. */
+      error?: string | null;
+      id: string;
+      /** Format: uint32 */
+      maxRetries: number;
+      /** @description What the job is about, as JSON in a text. */
+      payload: string;
+      /**
+       * Format: int32
+       * @description A small number is more urgent.
+       */
+      priority: number;
+      queue: string;
+      /** @description `null` if it has not run yet. */
+      ranAt?: string | null;
+      /** Format: uint32 */
+      retries: number;
+      /** @description Not before this time. */
+      runAfter: string;
+      status: components["schemas"]["JobStatus"];
+    };
+    /** @description One page, and what is known about the others. */
+    QueueJobsAnswer: {
+      counts: components["schemas"]["JobCounts"];
+      hasNextPage: boolean;
+      items: components["schemas"]["QueueJob"][];
+      /**
+       * Format: uint64
+       * @description How many jobs match on all pages together.
+       */
+      total: number;
+    };
+    /** @description Which jobs to list. Without anything it is the newest. */
+    QueueJobsRequest: {
+      /** @description A job has to match both. */
+      filters?: components["schemas"]["JobFilters"];
+      /** @description How many jobs a page has: 20 if this is left out. */
+      limit?: number | null;
+      /** @description The newest first if this is left out. */
+      order?: components["schemas"]["JobOrder"] | null;
+      /** @description The first page is 1. */
+      page?: number | null;
+    };
     /** @description Bytes. At least one end is needed, and both belong to the range. */
     SizeRange: {
       max?: number | null;
       min?: number | null;
+    };
+    StatusCount: {
+      /** Format: uint64 */
+      count: number;
+      value: components["schemas"]["JobStatus"];
     };
     TagSuggestion: {
       /**
@@ -739,6 +934,11 @@ export interface components {
       | "WEBDL"
       | "WEBRip"
       | "BluRay";
+    Worker: {
+      /** @description For example `dht_crawler`. */
+      key: string;
+      started: boolean;
+    };
   };
   responses: never;
   parameters: never;
