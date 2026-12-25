@@ -28,9 +28,9 @@
 //! ```
 //!
 //! ```compile_fail,E0451
-//! # use bitmagnet_stage_ledger::{Ending, Entry, Ledger};
+//! # use bitmagnet_stage_ledger::{Ending, Entry, Ledger, Place};
 //! # let mut ledger = Ledger::new(core::num::NonZeroU64::MIN);
-//! ledger.end(Entry { items: 1, waiting: 0, acts: false, hands_on: false }, Ending::Worked);
+//! ledger.end(Entry { items: 1, waiting: 0, acts: false, place: Place::Works }, Ending::Worked);
 //! ```
 //!
 //! After every step, for any number of items and in any order:
@@ -38,13 +38,12 @@
 //! ```text
 //! taken = filling + at_work + worked + gave_up + dropped + unsure + failed
 //! found = waiting + handed_on + refused + results_dropped
-//! limit = free + working + handing_on
+//! limit = free + working + held_back + handing_on
 //! ```
 //!
-//! The last one is about the places. Each batch at work has one. It is `working` while the
-//! batch is worked on, and `handing_on` once the batch only waits for somebody else to have
-//! room. So a stage that is held up by others looks different from one that has too few
-//! places.
+//! The last one is about the places. Each batch at work has one, and it does one thing at a
+//! time ([`Place`]). So a stage that is held up, by others or by a limit of its own, looks
+//! different from one that has too few places.
 //!
 //! Once the ledger is closed, nothing goes to work any more. The model is
 //! `stage_ledger.spock`: each function here is one of its actions.
@@ -70,10 +69,9 @@ use core::num::NonZeroU64;
 pub struct Counts {
     /// The places for more batches.
     pub free: u64,
-    /// The places of the batches that are worked on.
+    /// The places by what they do ([`Place`]).
     pub working: u64,
-    /// The places of the batches that are through with their work, and only wait for
-    /// somebody else. That is mostly the next stage.
+    pub held_back: u64,
     pub handing_on: u64,
     /// How many batches are through with their work, whichever way it ended.
     pub works_ended: u64,
@@ -126,8 +124,19 @@ pub struct Entry {
     waiting: u64,
     /// A side effect about all of them runs.
     acts: bool,
-    /// It only waits for somebody else.
-    hands_on: bool,
+    place: Place,
+}
+
+/// What the place of a batch does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// The batch is worked on. That takes as long with more places as with fewer.
+    Works,
+    /// The work waits for a limit that the program has set itself, and goes on after that.
+    HeldBack,
+    /// The work is through, and only waits for somebody else to have room. That is mostly
+    /// the next stage.
+    HandsOn,
 }
 
 /// Whether the next stage took a result.
@@ -207,7 +216,7 @@ impl Ledger {
             items,
             waiting: 0,
             acts: false,
-            hands_on: false,
+            place: Place::Works,
         })
     }
 
@@ -218,11 +227,31 @@ impl Ledger {
         self.counts.found += 1;
     }
 
+    /// The work on a batch has to wait for a limit. It may say so more than once. Nothing
+    /// happens if the work is through.
+    pub fn hold_back(&mut self, entry: &mut Entry) {
+        if let Place::Works = entry.place {
+            entry.place = Place::HeldBack;
+            self.counts.working -= 1;
+            self.counts.held_back += 1;
+        }
+    }
+
+    /// The wait is over, and the work goes on. Nothing happens if there was none.
+    pub fn go_on(&mut self, entry: &mut Entry) {
+        if let Place::HeldBack = entry.place {
+            entry.place = Place::Works;
+            self.counts.held_back -= 1;
+            self.counts.working += 1;
+        }
+    }
+
     /// The work on a batch is through, and from now on it only waits for somebody else. It
     /// may say so more than once.
     pub fn only_hands_on(&mut self, entry: &mut Entry) {
-        if !entry.hands_on {
-            entry.hands_on = true;
+        self.go_on(entry);
+        if let Place::Works = entry.place {
+            entry.place = Place::HandsOn;
             self.counts.working -= 1;
             self.counts.works_ended += 1;
             self.counts.handing_on += 1;

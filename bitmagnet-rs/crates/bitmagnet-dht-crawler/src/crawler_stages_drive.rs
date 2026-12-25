@@ -947,8 +947,9 @@ impl Crawler {
         let limits = [1, asks_nodes, asks_peers, 1, asks_nodes, 1];
         let places = self.stats.places().by_stage();
         for ((stage, places), limit) in places.iter().zip(limits) {
-            let all = places.free + places.working + places.handing_on;
-            assert_eq!(all, limit as u64, "{stage}: {places:?}");
+            // The questions here have no limit.
+            assert_eq!(places.held_back, 0, "{stage}");
+            assert_eq!(places.all(), limit as u64, "{stage}: {places:?}");
         }
         places.map(|(_, places)| places)
     }

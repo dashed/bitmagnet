@@ -26,8 +26,10 @@ pub(crate) const WAY_BACK_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub(crate) type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
-/// Sends a question about a hash to a node.
-pub(crate) type Question<A> = Box<dyn Fn(SocketAddr, Id20) -> BoxFuture<Option<A>> + Send + Sync>;
+/// Asks a node about a hash. The first future waits until the crawler may ask this address
+/// again. It gives the one that asks.
+pub(crate) type Question<A> =
+    Box<dyn Fn(SocketAddr, Id20) -> BoxFuture<BoxFuture<Option<A>>> + Send + Sync>;
 
 /// What became of the questions, and of the nodes that the answers named.
 ///
@@ -84,11 +86,16 @@ pub(crate) enum Asked<A> {
 }
 
 impl<A: NodeAnswer> NodeQuery<A> {
-    pub(crate) async fn ask(&self, request: &DhtInfoHashTriageRequest) -> Asked<A> {
+    pub(crate) async fn ask<F>(
+        &self,
+        request: &DhtInfoHashTriageRequest,
+        held: &mut Held<F>,
+    ) -> Asked<A> {
         self.counts.started.one();
         let addr = request.source_node_addr;
-        let question = (self.question)(addr, request.info_hash);
-        match self.search.ask(question).await {
+        let its_turn = (self.question)(addr, request.info_hash);
+        let answer = async { held.wait_its_turn(its_turn).await.await };
+        match self.search.ask(answer).await {
             Some(Some(answer)) => {
                 self.counts.succeeded.one();
                 self.tell_table(KTableCommand::PutNode {

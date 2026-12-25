@@ -26,7 +26,7 @@ Go's behaviour is no specification of a guarantee. Only the parsers and the clas
 | DHT messages | [The node table, the hash table and the map by address agree with each other after every change](#dht-table) | none | L5 | P1 |
 | DHT messages | [Each query ends exactly once: with the answer of the node that was asked, with its error, or with the timeout](#dht-transactions) | L1, L2, L3 | L5 | P1 |
 | DHT crawler | [Each hash gets through the stages, or leaves for a reason that is counted](#crawler-stages) | L1, L2, L3 | L5 | P0 |
-| DHT crawler | [The books of a stage count each hash and each result once, and each of its places as free, at work or handing on](#stage-books) | L1, L2, L3, L4, L5 | L5 | P0 |
+| DHT crawler | [The books of a stage count each hash and each result once, and what each of its places does](#stage-books) | L1, L2, L3, L4, L5 | L5 | P0 |
 | DHT crawler | [A stop ends the crawler in time, from outside or inside, also with a silent database, and says what it cut off](#crawler-stop) | L1, L2, L3 | L4 | P1 |
 | DHT crawler | [A stop from outside is a good end for the crawler's maintenance, in whatever order its tasks hear it. A task that had ended by itself, failed or panicked is reported](#maintenance-end) | L1, L2, L3 | L3 | P2 |
 | DHT crawler | [A program hears every signal, closes what it opened in order, ends within its limit whatever its work or a client does, and says that all went well only if that is true](#program-end) | L1, L2, L3 | L4 | P1 |
@@ -189,7 +189,7 @@ Each hash gets through the stages, or leaves for a reason that is counted.
 
 ### stage-books
 
-The books of a stage count each hash and each result once, and each of its places as free, at work or handing on.
+The books of a stage count each hash and each result once, and what each of its places does.
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-stage-ledger/src/lib.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`

@@ -19,6 +19,8 @@ theorem size_step (s : Stage) (x : Step) : (s.step limit x).2.size ≤ s.size + 
                 split <;> simp [size]
   | act b => simp only [step]; split <;> simp [size, put]
   | hasActed b => simp only [step]; split <;> simp [size, put]
+  | holdBack b => simp only [step]; split <;> simp [size, put]
+  | goOn b => simp only [step]; split <;> simp [size, put]
   | onlyHandsOn b => simp only [step]; split <;> simp [size, put]
   | finish b how =>
     simp only [step]; split

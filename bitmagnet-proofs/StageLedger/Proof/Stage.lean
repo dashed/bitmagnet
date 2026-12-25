@@ -169,12 +169,15 @@ theorem countP_end (q : Batch → Bool) {b : Nat} {x : Batch} (h : Sound limit s
       rw [List.filter_cons_of_pos (by simp [h]), List.countP_cons, List.countP_cons, ← ih hn.2 hb]
       omega
 
-/-- A batch at work works or hands on. -/
-theorem works_or_hands_on (l : List (Nat × Batch)) :
-    (l.countP fun x => !x.2.handsOn) + (l.countP fun x => x.2.handsOn) = l.length := by
+/-- The place of a batch at work does one of three things. -/
+theorem one_of_three (l : List (Nat × Batch)) :
+    (l.countP fun x => x.2.place = .works) + (l.countP fun x => x.2.place = .heldBack)
+        + (l.countP fun x => x.2.place = .handsOn) = l.length ∧
+    (l.countP fun x => x.2.place = .works) + (l.countP fun x => x.2.place = .heldBack)
+        = l.countP fun x => x.2.place ≠ .handsOn := by
   induction l with
-  | nil => rfl
-  | cons x l ih => cases h : x.2.handsOn <;> simp [h] <;> omega
+  | nil => exact ⟨rfl, rfl⟩
+  | cons x l ih => cases h : x.2.place <;> simp [h] at ih ⊢ <;> omega
 
 /-- The end of a batch frees one place. -/
 theorem length_filter_batch {a : Batch} {b : Nat} (h : Sound limit s) (hb : s.batch b = some a) :
@@ -272,6 +275,14 @@ theorem sound_step (h : Sound limit s) (x : Step) : Sound limit (s.step limit x)
     · exact h
     · exact sound_put h _ _
   | hasActed b =>
+    simp only [step]; split
+    · exact h
+    · exact sound_put h _ _
+  | holdBack b =>
+    simp only [step]; split
+    · exact h
+    · exact sound_put h _ _
+  | goOn b =>
     simp only [step]; split
     · exact h
     · exact sound_put h _ _

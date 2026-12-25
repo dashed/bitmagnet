@@ -69,6 +69,8 @@ impl Stage {
         };
         match action {
             "find" => self.ledger.find(entry),
+            "hold_back" => self.ledger.hold_back(entry),
+            "go_on" => self.ledger.go_on(entry),
             "only_hands_on" => self.ledger.only_hands_on(entry),
             "hand_on" => {
                 let how = if args[1].as_bool().expect("whether it is taken") {
@@ -114,6 +116,7 @@ impl Stage {
         let Counts {
             free,
             working,
+            held_back,
             handing_on,
             works_ended,
             taken,
@@ -137,10 +140,11 @@ impl Stage {
             "items": each(json!(0), |entry| json!(entry.items)),
             "waits": each(json!(0), |entry| json!(entry.waiting)),
             "acts": each(json!(false), |entry| json!(entry.acts)),
-            "hands_on": each(json!(false), |entry| json!(entry.hands_on)),
+            "place": each(json!("Works"), |entry| json!(format!("{:?}", entry.place))),
             "is_closed": self.ledger.is_closed,
             "free": free,
             "working": working,
+            "held_back": held_back,
             "handing_on": handing_on,
             "works_ended": works_ended,
             "taken": taken,

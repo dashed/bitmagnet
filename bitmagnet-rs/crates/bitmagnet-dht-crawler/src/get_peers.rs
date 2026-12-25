@@ -1,10 +1,10 @@
 //! Owned execution of the crawler's DHT `get_peers` stage.
 
 use std::future::Future;
-#[cfg(test)]
-use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+#[cfg(test)]
+use std::{future::ready, net::SocketAddr};
 
 #[cfg(test)]
 use bitmagnet_dht::RoutingNode;
@@ -265,7 +265,10 @@ impl DhtGetPeersWorker {
         let client = self.client.clone();
         let question: Question<GetPeersResult> = Box::new(move |node, info_hash| {
             let client = client.clone();
-            Box::pin(async move { client.get_peers(node, info_hash).await.ok() })
+            Box::pin(async move {
+                let may_ask = client.admit(node).await;
+                Box::pin(async move { may_ask.get_peers(info_hash).await.ok() }) as BoxFuture<_>
+            })
         });
         self.core
             .run(shutdown, question, Probes::default(), None)
@@ -336,7 +339,9 @@ impl DhtGetPeersWorkerCore {
     {
         let question: Question<GetPeersResult> = Box::new(move |node, info_hash| {
             let answer = query(node, info_hash);
-            Box::pin(async move { answer.await.ok() })
+            Box::pin(ready(
+                Box::pin(async move { answer.await.ok() }) as BoxFuture<_>
+            ))
         });
         let probes = Probes {
             way_back_deadline: Some(Box::new(fanout_deadline)),
@@ -405,7 +410,7 @@ impl Stage for GetPeersStage {
     type Found = DhtMetaInfoRequest;
 
     async fn work(&self, request: Self::Input, held: &mut Held<Self::Found>) -> Option<()> {
-        let GetPeersResult { nodes, values, .. } = match self.node.ask(&request).await {
+        let GetPeersResult { nodes, values, .. } = match self.node.ask(&request, held).await {
             Asked::Answer(answer) => answer,
             Asked::NoAnswer => return Some(()),
             Asked::Stopped => return None,

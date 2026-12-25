@@ -45,17 +45,17 @@ theorem no_result_is_lost (h : Shows limit t s) : t.counts.found.val = t.counts.
     + t.counts.handed_on.val + t.counts.refused.val + t.counts.results_dropped.val := by
   have := h.each; have := (Stage.numbers_sum s).2.1; omega
 
-/-- 2. Each place is free, working or handing on, and never two of these. So no more batches than the limit are
-at work. It holds after every call, also after the end of the stage and after the end of a batch that was
-dropped or panicked. -/
-theorem each_place_is_one_of_three (h : Shows limit t s) :
-    t.counts.free.val + t.counts.working.val + t.counts.handing_on.val = limit ∧
-    t.counts.working.val + t.counts.handing_on.val = s.batches.length := by
+/-- 2. Each place is free, works, is held back or hands on, and never two of these. So no more batches than the
+limit are at work. It holds after every call, also after the end of the stage and after the end of a batch that
+was dropped or panicked. -/
+theorem each_place_does_one_thing (h : Shows limit t s) :
+    t.counts.free.val + t.counts.working.val + t.counts.held_back.val + t.counts.handing_on.val = limit ∧
+    t.counts.working.val + t.counts.held_back.val + t.counts.handing_on.val = s.batches.length := by
   have := h.each; have := (Stage.places_sum h.sound).1; have := h.places; omega
 
-/-- 2. The work on each batch that started goes on, or it has ended once. -/
+/-- 2. The work on each batch that started goes on or is held back, or it has ended once. -/
 theorem no_work_is_lost (h : Shows limit t s) :
-    t.counts.working.val + t.counts.works_ended.val = s.started := by
+    t.counts.working.val + t.counts.held_back.val + t.counts.works_ended.val = s.started := by
   have := h.each; have := (Stage.places_sum h.sound).2; omega
 
 /-- 2. When no batch is at work any more, every place is free. -/
@@ -106,7 +106,7 @@ theorem nothing_starts_after_the_end {o : Office} (h : Stands limit o s) (hc : s
   rintro x ⟨_, h2⟩
   have h3 := closed_run (limit := limit) (cs.map Call.step) hc
   refine ⟨by rw [h2.started, h.started, h3.2.1], ?_⟩
-  rw [h2.shows.each.2.2.2.1, h.shows.each.2.2.2.1]
+  rw [h2.shows.each.2.2.2.2.1, h.shows.each.2.2.2.2.1]
   exact h3.2.2
 
 /-- 3. When the last batch has ended after the end of the stage, all that it took is worked, given up,

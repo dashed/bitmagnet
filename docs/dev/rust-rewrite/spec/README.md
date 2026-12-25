@@ -1381,9 +1381,10 @@ batches and the limit are left open. `spock prove` shows by induction that no st
 these hold for any number of hashes, results and batches and for every limit:
 
 - Every hash that was taken fills a batch, is at work, or is in one counter. The same goes for results.
-- Each place is free, works, or is through with its work and hands on. So no more batches are at work
-  than the limit allows, and a stage that is held up doesn't look like one that works.
-- Each work that began goes on or has ended.
+- Each place is free, works, waits for a limit of the crawler, or is through with its work and hands on. So
+  no more batches are at work than the limit allows, and a stage that is held up doesn't look like one
+  that works.
+- Each work that began goes on, waits for a limit or has ended.
 - Once the stage is closed, no hash is taken and no batch goes to work.
 - No counter goes down.
 - What a dropped side effect was about, such as a write, is never counted as done or as undone.

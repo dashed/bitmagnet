@@ -37,11 +37,12 @@ theorem numbers_sum (s : Stage) :
     s.size = s.numbers.taken + s.numbers.found + s.numbers.queueDropped + s.numbers.actsDropped + s.started :=
   ⟨items_sum _, results_sum _, rfl⟩
 
-/-- Each batch at work works or hands on, and each one that ever started works or is through with it. -/
+/-- The place of each batch at work does one thing, and the work on each one that ever started goes on, waits
+or is through. -/
 theorem places_sum {limit : Nat} {s : Stage} (h : Sound limit s) :
-    s.numbers.working + s.numbers.handingOn = s.batches.length ∧
-    s.numbers.working + s.numbers.worksEnded = s.started := by
-  have h1 := works_or_hands_on s.batches
+    s.numbers.working + s.numbers.heldBack + s.numbers.handingOn = s.batches.length ∧
+    s.numbers.working + s.numbers.heldBack + s.numbers.worksEnded = s.started := by
+  have h1 := one_of_three s.batches
   have h2 := h.begun
   simp only [numbers]
   omega
@@ -121,19 +122,24 @@ theorem numbers_start (h : ¬(s.isClosed = true ∨ limit ≤ s.batches.length))
 /-- What the numbers become if one batch does something else. -/
 theorem numbers_put {b : Nat} {x y : Batch} (h : Sound limit s) (hb : s.batch b = some x) :
     (s.put b y).numbers = { s.numbers with
-      working := s.numbers.working + (if y.handsOn then 0 else 1) - (if x.handsOn then 0 else 1)
-      handingOn := s.numbers.handingOn + (if y.handsOn then 1 else 0) - (if x.handsOn then 1 else 0)
-      worksEnded := s.numbers.worksEnded + (if x.handsOn then 0 else 1) - (if y.handsOn then 0 else 1) } := by
-  have h1 := countP_put (y := y) (fun x => !x.handsOn) h hb
-  have h2 := countP_put (y := y) (fun x => x.handsOn) h hb
+      working := s.numbers.working + (if y.place = .works then 1 else 0) - (if x.place = .works then 1 else 0)
+      heldBack := s.numbers.heldBack + (if y.place = .heldBack then 1 else 0)
+        - (if x.place = .heldBack then 1 else 0)
+      handingOn := s.numbers.handingOn + (if y.place = .handsOn then 1 else 0)
+        - (if x.place = .handsOn then 1 else 0)
+      worksEnded := s.numbers.worksEnded + (if x.place = .handsOn then 0 else 1)
+        - (if y.place = .handsOn then 0 else 1) } := by
+  have h1 := countP_put (y := y) (fun x => x.place = .works) h hb
+  have h2 := countP_put (y := y) (fun x => x.place = .heldBack) h hb
+  have h2' := countP_put (y := y) (fun x => x.place = .handsOn) h hb
   have h3 := h.begun
-  have h4 := works_or_hands_on s.batches
-  have h5 := works_or_hands_on (s.put b y).batches
+  have h4 := one_of_three s.batches
+  have h5 := one_of_three (s.put b y).batches
   have h6 : (s.put b y).batches.length = s.batches.length := by simp [put]
   simp only [numbers, show (s.put b y).items = s.items from rfl, show (s.put b y).results = s.results from rfl,
     show (s.put b y).started = s.started from rfl, show (s.put b y).queueDropped = s.queueDropped from rfl,
     show (s.put b y).actsDropped = s.actsDropped from rfl, Numbers.mk.injEq, and_true]
-  cases hx : x.handsOn <;> cases hy : y.handsOn <;> simp [hx, hy] at h1 h2 ⊢ <;> omega
+  cases hx : x.place <;> cases hy : y.place <;> simp [hx, hy] at h1 h2 h2' h4 h5 ⊢ <;> omega
 
 theorem numbers_done {b n : Nat} (hn : n ≤ s.items.count (.atWork b)) :
     ({ s with items := move (.atWork b) .worked n s.items } : Stage).numbers = { s.numbers with
@@ -171,9 +177,10 @@ theorem numbers_finish {b : Nat} {x : Batch} (h : Sound limit s) (hb : s.batch b
       results := moveAll (.waiting b) .dropped s.results
       batches := s.batches.filter fun x => x.1 ≠ b
       actsDropped := d } : Stage).numbers = { s.numbers with
-      working := s.numbers.working - if x.handsOn then 0 else 1
-      handingOn := s.numbers.handingOn - if x.handsOn then 1 else 0
-      worksEnded := s.numbers.worksEnded + if x.handsOn then 0 else 1
+      working := s.numbers.working - if x.place = .works then 1 else 0
+      heldBack := s.numbers.heldBack - if x.place = .heldBack then 1 else 0
+      handingOn := s.numbers.handingOn - if x.place = .handsOn then 1 else 0
+      worksEnded := s.numbers.worksEnded + if x.place = .handsOn then 0 else 1
       atWork := s.numbers.atWork - s.items.count (.atWork b)
       worked := s.numbers.worked + if fate a how = .worked then s.items.count (.atWork b) else 0
       gaveUp := s.numbers.gaveUp + if fate a how = .gaveUp then s.items.count (.atWork b) else 0
@@ -192,15 +199,16 @@ theorem numbers_finish {b : Nat} {x : Batch} (h : Sound limit s) (hb : s.batch b
   have r0 := r .handedOn; have r1 := r .refused; have r2 := r .dropped
   have hf := fate_cases a how
   have hw : Item.isAtWork (.atWork b) = true := rfl
-  have w := countP_end (fun x => !x.handsOn) h hb
-  have o := countP_end (fun x => x.handsOn) h hb
+  have w := countP_end (fun x => x.place = .works) h hb
+  have k := countP_end (fun x => x.place = .heldBack) h hb
+  have o := countP_end (fun x => x.place = .handsOn) h hb
   have hl := h.begun
-  have ho := works_or_hands_on s.batches
+  have ho := one_of_three s.batches
+  have hg := one_of_three (s.batches.filter fun x => x.1 ≠ b)
   simp [hf.1, hf.2, hw, Found.isWaiting] at p q m0 m1 m2 m3 m4 m5 r0 r1 r2
   simp only [numbers, length_moveAll, m0, m1, m2, m3, m4, m5, r0, r1, r2, ← p, ← q, Nat.add_sub_cancel,
     Numbers.mk.injEq, and_true]
-  cases hx : x.handsOn <;> simp only [hx, Bool.not_true, Bool.not_false, Bool.false_eq_true, ite_true, ite_false]
-    at w o ⊢ <;> omega
+  cases hx : x.place <;> simp [hx] at w k o ho hg ⊢ <;> omega
 
 theorem numbers_close : (s.step limit .close).2.numbers = { s.numbers with
     filling := 0, dropped := s.numbers.dropped + s.numbers.filling } := by

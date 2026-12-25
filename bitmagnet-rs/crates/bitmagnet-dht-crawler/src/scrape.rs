@@ -1,10 +1,10 @@
 //! Owned execution of the crawler's DHT BEP-33 scrape stage.
 
 use std::future::Future;
-#[cfg(test)]
-use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+#[cfg(test)]
+use std::{future::ready, net::SocketAddr};
 
 use bitmagnet_dht::{
     DhtDiscoverySender, DhtInfoHashTriageRequest, DhtRuntimeClient, DhtScrapeReceiver,
@@ -249,7 +249,11 @@ impl DhtScrapeWorker {
         let client = self.client.clone();
         let question: Question<GetPeersScrapeResult> = Box::new(move |node, info_hash| {
             let client = client.clone();
-            Box::pin(async move { client.get_peers_scrape(node, info_hash).await.ok() })
+            Box::pin(async move {
+                let may_ask = client.admit(node).await;
+                Box::pin(async move { may_ask.get_peers_scrape(info_hash).await.ok() })
+                    as BoxFuture<_>
+            })
         });
         self.core
             .run(shutdown, question, Probes::default(), None)
@@ -320,7 +324,9 @@ impl DhtScrapeWorkerCore {
     {
         let question: Question<GetPeersScrapeResult> = Box::new(move |node, info_hash| {
             let answer = query(node, info_hash);
-            Box::pin(async move { answer.await.ok() })
+            Box::pin(ready(
+                Box::pin(async move { answer.await.ok() }) as BoxFuture<_>
+            ))
         });
         let probes = Probes {
             way_back_deadline: Some(Box::new(fanout_deadline)),
@@ -389,7 +395,7 @@ impl Stage for ScrapeStage {
     type Found = DhtPersistSourceRequest;
 
     async fn work(&self, request: Self::Input, held: &mut Held<Self::Found>) -> Option<()> {
-        let answer = match self.node.ask(&request).await {
+        let answer = match self.node.ask(&request, held).await {
             Asked::Answer(answer) => answer,
             Asked::NoAnswer => return Some(()),
             Asked::Stopped => return None,

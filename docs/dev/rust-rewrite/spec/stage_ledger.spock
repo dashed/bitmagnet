@@ -7,9 +7,10 @@
 // results for the next stage. When it ends, its hashes are counted, and so are the results that
 // still wait. Once the stage is closed, nothing goes to work any more.
 //
-// Each batch has a place, and there are only so many. A place is working while the batch is worked
-// on. It is handing on once the batch only waits for somebody else to have room, such as the next
-// stage. Without that, a stage before a full one looks as busy as the full one.
+// Each batch has a place, and there are only so many. A place works while the batch is worked on. It
+// is held back while the work waits for a limit that the crawler has set itself, any number of times.
+// It hands on once the work is through and only waits for somebody else to have room, such as the
+// next stage. Without that, a stage that is held up looks like one that needs more places.
 //
 // `any_size` is proven by induction, for any number of batches, hashes and results and for every
 // limit. Two things are beyond such a proof, and are checked for small numbers only: that the books
@@ -42,12 +43,20 @@ type Flaw =
     | KeepsItsPlace
     // The work on a batch that ends before it hands on is not counted.
     | ForgetsItsWork
-    // Its place counts as one that worked until then.
-    | ForgetsThatItHandsOn
+    // Its place counts as one that worked until then, whatever it did.
+    | ForgetsWhatItDid
+    // A place that waits for a limit still counts as one that works.
+    | WaitsAsWork
     // Whoever says twice that a batch hands on has a second place do so.
     | HandsOnTwice
 
 const FLAWS: Set<Flaw>;
+
+// What the place of a batch does.
+type Place =
+    | Works
+    | HeldBack
+    | HandsOn
 
 type Ending =
     | Worked
@@ -57,18 +66,19 @@ type Ending =
 
 struct State {
     // The batches at work. For each its hashes that are not done yet, its results that wait for the
-    // next stage, whether a side effect about these hashes runs now, such as a write, and whether it
-    // is through with its work and only waits for somebody else.
+    // next stage, whether a side effect about these hashes runs now, such as a write, and what its
+    // place does.
     batches: Set<Batch>,
     items: Map<Batch, Int>,
     waits: Map<Batch, Int>,
     acts: Map<Batch, Bool>,
-    hands_on: Map<Batch, Bool>,
+    place: Map<Batch, Place>,
     is_closed: Bool,
 
     // The books. First the places, and how many batches are through with their work.
     free: Int,
     working: Int,
+    held_back: Int,
     handing_on: Int,
     works_ended: Int,
     taken: Int,
@@ -100,10 +110,11 @@ impl State {
             items: {b -> 0 for b: Batch},
             waits: {b -> 0 for b: Batch},
             acts: {b -> false for b: Batch},
-            hands_on: {b -> false for b: Batch},
+            place: {b -> Works for b: Batch},
             is_closed: false,
             free: LIMIT,
             working: 0,
+            held_back: 0,
             handing_on: 0,
             works_ended: 0,
             taken: 0,
@@ -152,7 +163,7 @@ impl State {
             items: self.items.update(b, self.filling),
             waits: self.waits.update(b, 0),
             acts: self.acts.update(b, false),
-            hands_on: self.hands_on.update(b, false),
+            place: self.place.update(b, Works),
             free: self.free - 1,
             working: self.working + 1,
             at_work: self.at_work + self.filling,
@@ -171,16 +182,49 @@ impl State {
         }
     }
 
-    // The work on a batch is through, and from now on it only waits for somebody else.
-    action only_hands_on(self, b: Batch) -> State {
+    // The work on a batch has to wait for a limit. That changes nothing once it is through.
+    action hold_back(self, b: Batch) -> State {
         require b in self.batches;
-        if self.hands_on[b] && !(HandsOnTwice in FLAWS) {
+        if self.place[b] != Works {
+            self
+        } else {
+            let waits_as_work = WaitsAsWork in FLAWS;
+            Self {
+                ..self,
+                place: self.place.update(b, HeldBack),
+                working: self.working - if waits_as_work { 0 } else { 1 },
+                held_back: self.held_back + if waits_as_work { 0 } else { 1 },
+            }
+        }
+    }
+
+    // The wait is over, and the work goes on.
+    action go_on(self, b: Batch) -> State {
+        require b in self.batches;
+        if self.place[b] != HeldBack {
             self
         } else {
             Self {
                 ..self,
-                hands_on: self.hands_on.update(b, true),
-                working: self.working - 1,
+                place: self.place.update(b, Works),
+                working: self.working + 1,
+                held_back: self.held_back - 1,
+            }
+        }
+    }
+
+    // The work on a batch is through, and from now on it only waits for somebody else.
+    action only_hands_on(self, b: Batch) -> State {
+        require b in self.batches;
+        if self.place[b] == HandsOn && !(HandsOnTwice in FLAWS) {
+            self
+        } else {
+            let was_held_back = self.place[b] == HeldBack;
+            Self {
+                ..self,
+                place: self.place.update(b, HandsOn),
+                working: self.working - if was_held_back { 0 } else { 1 },
+                held_back: self.held_back - if was_held_back { 1 } else { 0 },
                 handing_on: self.handing_on + 1,
                 works_ended: self.works_ended + 1,
             }
@@ -235,17 +279,19 @@ impl State {
         let is_unsure = self.acts[b] && how != Panicked && !(IsTooSure in FLAWS);
         let is_lost = how == Dropped && DropsUncounted in FLAWS;
         let stays = EndsTwice in FLAWS;
-        let handed_on = self.hands_on[b] && !(ForgetsThatItHandsOn in FLAWS);
-        let keeps = self.hands_on[b] && KeepsItsPlace in FLAWS;
+        let place = if ForgetsWhatItDid in FLAWS { Works } else { self.place[b] };
+        let handed_on = place == HandsOn;
+        let keeps = handed_on && KeepsItsPlace in FLAWS;
         Self {
             ..self,
             batches: if stays { self.batches } else { self.batches - {b} },
             items: self.items.update(b, if stays { items } else { 0 }),
             waits: self.waits.update(b, 0),
             acts: self.acts.update(b, false),
-            hands_on: self.hands_on.update(b, false),
+            place: self.place.update(b, Works),
             free: self.free + if keeps { 0 } else { 1 },
-            working: self.working - if handed_on { 0 } else { 1 },
+            working: self.working - if place == Works { 1 } else { 0 },
+            held_back: self.held_back - if place == HeldBack { 1 } else { 0 },
             handing_on: self.handing_on - if handed_on { 1 } else { 0 },
             works_ended:
                 self.works_ended + if handed_on || ForgetsItsWork in FLAWS { 0 } else { 1 },
@@ -283,6 +329,12 @@ impl State {
                 self.find(b)
             },
             any b: Batch {
+                self.hold_back(b)
+            },
+            any b: Batch {
+                self.go_on(b)
+            },
+            any b: Batch {
                 self.only_hands_on(b)
             },
             any b: Batch,
@@ -315,15 +367,15 @@ impl State {
         self.found == self.waiting + self.handed_on + self.refused + self.results_dropped
     }
 
-    // Each place is free, working or handing on, and never two of these. So no more batches are at
-    // work than there are places.
-    fn each_place_is_one_of_three(self) -> Bool {
-        self.free >= 0 && self.free + self.working + self.handing_on == LIMIT
+    // Each place is free, works, is held back or hands on, and never two of these. So no more
+    // batches are at work than there are places.
+    fn each_place_does_one_thing(self) -> Bool {
+        self.free >= 0 && self.free + self.working + self.held_back + self.handing_on == LIMIT
     }
 
     // The work on each batch ends once.
     fn no_work_is_lost(self) -> Bool {
-        self.#started == self.working + self.works_ended
+        self.#started == self.working + self.held_back + self.works_ended
     }
 
     fn no_batch_is_negative(self) -> Bool {
@@ -372,8 +424,9 @@ impl State {
 
     // The books have at work what the batches have.
     fn sums_are_right(self) -> Bool {
-        self.working == {b for b in self.batches if !self.hands_on[b]}.len()
-        && self.handing_on == {b for b in self.batches if self.hands_on[b]}.len()
+        self.working == {b for b in self.batches if self.place[b] == Works}.len()
+        && self.held_back == {b for b in self.batches if self.place[b] == HeldBack}.len()
+        && self.handing_on == {b for b in self.batches if self.place[b] == HandsOn}.len()
         && self.at_work == sum(self.items, self.batches)
         && self.waiting == sum(self.waits, self.batches)
     }
@@ -439,7 +492,7 @@ model any_size {
     invariants = [
         State::no_hash_is_lost,
         State::no_result_is_lost,
-        State::each_place_is_one_of_three,
+        State::each_place_does_one_thing,
         State::no_work_is_lost,
         State::no_batch_is_negative,
     ];
@@ -463,7 +516,7 @@ model small {
     invariants = [
         State::no_hash_is_lost,
         State::no_result_is_lost,
-        State::each_place_is_one_of_three,
+        State::each_place_does_one_thing,
         State::no_work_is_lost,
         State::no_batch_is_negative,
         State::sums_are_right,
@@ -514,7 +567,7 @@ model bug_ends_twice {
 model bug_ignores_the_limit {
     ..small_one_at_a_time;
     const FLAWS = {IgnoresTheLimit};
-    expect = invariant(State::each_place_is_one_of_three);
+    expect = invariant(State::each_place_does_one_thing);
 }
 
 model bug_takes_when_closed {
@@ -538,7 +591,7 @@ model bug_is_too_sure {
 model bug_keeps_its_place {
     ..small;
     const FLAWS = {KeepsItsPlace};
-    expect = invariant(State::each_place_is_one_of_three);
+    expect = invariant(State::each_place_does_one_thing);
 }
 
 model bug_forgets_its_work {
@@ -547,10 +600,16 @@ model bug_forgets_its_work {
     expect = invariant(State::no_work_is_lost);
 }
 
-// In these two the sums stay right, so only the batches tell.
-model bug_forgets_that_it_hands_on {
+// In these the sums stay right, so only the batches tell.
+model bug_forgets_what_it_did {
     ..small;
-    const FLAWS = {ForgetsThatItHandsOn};
+    const FLAWS = {ForgetsWhatItDid};
+    expect = invariant(State::sums_are_right);
+}
+
+model bug_waits_as_work {
+    ..small;
+    const FLAWS = {WaitsAsWork};
     expect = invariant(State::sums_are_right);
 }
 

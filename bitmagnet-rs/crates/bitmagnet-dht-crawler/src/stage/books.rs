@@ -18,16 +18,25 @@ use super::{as_usize, Stage};
 
 /// The places of a stage, each for one batch at work, and what they do.
 ///
-/// `free + working + handing_on` is how many it has, at every moment. If all of them hand on,
-/// more places would not help: the brake is a stage somewhere after it, and all places of
-/// that one work. While they wait for the maintenance, for a second at most, the brake can be
-/// there.
+/// `free + working + held_back + handing_on` is how many it has, at every moment.
+///
+/// If all of them hand on, more places would not help: the brake is a stage somewhere after
+/// it, and all places of that one work or are held back. While they wait for the maintenance,
+/// for a second at most, the brake can be there.
+///
+/// If many are held back, the limit for single addresses is the brake. More places don't get
+/// more out of a busy address. They help only as far as they reach hashes of other addresses
+/// in the queue.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DhtCrawlerStagePlaces {
     pub free: u64,
-    /// Those of the batches that are worked on. Waiting for an answer is work, and so is
-    /// waiting for one of the crawler's own rate limits.
+    /// Those of the batches that are worked on. That takes as long with more places as with
+    /// fewer. Waiting for an answer is work, and so is waiting for a free connection to the
+    /// database: nobody can tell that from the query.
     pub working: u64,
+    /// Those of the batches whose work waits for a rate limit of the crawler, so for its turn
+    /// to ask an address that it has asked often.
+    pub held_back: u64,
     /// Those of the batches that are through with their work, and only wait for somebody
     /// else to have room: the next stage, or the maintenance, which gets back the nodes of
     /// an answer.
@@ -37,6 +46,8 @@ pub struct DhtCrawlerStagePlaces {
     /// How long the places have worked, all together. Between two moments, this over
     /// `works_ended` is the average time of the work alone. The work that goes on is in it.
     pub work_time: Duration,
+    /// How long they were held back, all together.
+    pub held_back_time: Duration,
     /// How long they have handed on, all together.
     pub hand_on_time: Duration,
 }
@@ -57,6 +68,7 @@ struct Timed {
     /// The times are counted until here.
     until: Instant,
     work_time: Duration,
+    held_back_time: Duration,
     hand_on_time: Duration,
 }
 
@@ -66,6 +78,7 @@ impl Timed {
             ledger: Ledger::new(limit),
             until: Instant::now(),
             work_time: Duration::ZERO,
+            held_back_time: Duration::ZERO,
             hand_on_time: Duration::ZERO,
         }
     }
@@ -75,11 +88,13 @@ impl Timed {
         self.until += passed;
         let Counts {
             working,
+            held_back,
             handing_on,
             ..
         } = self.ledger.counts();
         for (time, places) in [
             (&mut self.work_time, working),
+            (&mut self.held_back_time, held_back),
             (&mut self.hand_on_time, handing_on),
         ] {
             let places = u32::try_from(places).unwrap_or(u32::MAX);
@@ -92,11 +107,21 @@ impl Timed {
         DhtCrawlerStagePlaces {
             free: counts.free,
             working: counts.working,
+            held_back: counts.held_back,
             handing_on: counts.handing_on,
             works_ended: counts.works_ended,
             work_time: self.work_time,
+            held_back_time: self.held_back_time,
             hand_on_time: self.hand_on_time,
         }
+    }
+}
+
+impl DhtCrawlerStagePlaces {
+    /// How many there are.
+    #[must_use]
+    pub const fn all(&self) -> u64 {
+        self.free + self.working + self.held_back + self.handing_on
     }
 }
 
@@ -200,6 +225,22 @@ impl<F> Held<F> {
     pub(crate) fn done(&mut self, items: usize) {
         let was_there = self.step(|ledger, entry| ledger.done(entry, items as u64));
         debug_assert_eq!(was_there, Some(true), "it has fewer than {items} items");
+    }
+
+    /// Waits for a limit of the crawler. The place is held back as long as this lives, so
+    /// also if it is dropped before the turn comes.
+    pub(crate) async fn wait_its_turn<T>(&mut self, turn: impl Future<Output = T>) -> T {
+        struct Waits<'a, F>(&'a mut Held<F>);
+
+        impl<F> Drop for Waits<'_, F> {
+            fn drop(&mut self) {
+                self.0.step(Ledger::go_on);
+            }
+        }
+
+        self.step(Ledger::hold_back);
+        let _waits = Waits(self);
+        turn.await
     }
 
     /// The work is through, and from now on it only waits for somebody else to have room.

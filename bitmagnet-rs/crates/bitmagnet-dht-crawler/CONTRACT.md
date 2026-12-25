@@ -1326,27 +1326,34 @@ no tasks and no clock. Only `stage/books.rs` talks to it. It says what happens, 
 can't write a number itself. A batch at work can't get into the books of another
 stage: the rest of `stage.rs` can reach neither its entry nor its books. Its model `stage_ledger.spock` is proven for every number of requests.
 
-A place of a stage does one of three things, and the books have the number of each:
+A place of a stage does one of four things, and the books have the number of each:
 
 - **free**: it could take more work.
-- **working**: it asks a node, a peer or the database. That includes its waits for a
-  rate limit of the crawler.
+- **working**: it asks a node, a peer or the database. That takes as long with more places as with
+  fewer. The one exception is a wait for a free connection to the database, which nobody can tell from
+  the query. Triage and the two stages that save have one place each.
+- **held back**: it waits for a rate limit of the crawler. An address may be asked four times at once.
+  After that it is a node's turn once a second, and a peer's every half second.
 - **handing on**: its work is done, and it waits for somebody else to have room. That is the next
   stage, or the maintenance, which gets the nodes that a stage has heard of.
 
 So a stage that is held up doesn't look like one that has too few places. The books also add up how
-long the places have worked and handed on. `work_time / works_ended` is the average time of
-the work alone, once the stage has run for long. A place that is dropped or panics ends its
+long the places have worked, were held back and have handed on. `work_time / works_ended` is the average
+time of the work alone, once the stage has run for long. A place that is dropped or panics ends its
 work at that moment. The metrics `bitmagnet_dht_crawler_free_places`, `…_working_places`,
-`…_handing_on_places`, `…_works_ended`, `…_work_seconds` and `…_hand_on_seconds` have all of
-it for each `stage`. The Go crawler has no such numbers.
+`…_held_back_places`, `…_handing_on_places`, `…_works_ended`, `…_work_seconds`, `…_held_back_seconds` and
+`…_hand_on_seconds` have all of it for each `stage`. The Go crawler has no such numbers.
 
 **How to read them.** If all places of a stage hand on, more places would not help it. There is a brake
-somewhere after it, and that is a stage whose places all work. So go on from stage to stage until you
-find it. It needs more places, or shorter work.
+somewhere after it, and that is a stage whose places all work or are held back. So go on from stage to
+stage until you find it. If they work, it needs more places, or shorter work.
 
 This does not hold while a stage waits for the maintenance, since the brake can be there. That lasts a
 second at most, because the nodes are dropped then.
+
+If many places are held back, the limit for single addresses is the brake. More places don't get more out
+of a busy address. They help only as far as they reach hashes of other addresses in the queue. All hashes
+of one sample are asked at the node that named them, so a node that names 20 can hold back 16 places.
 
 - **The limit** covers a request until its result is in the next route. So the
   results that wait for room there are no more than `max_inflight`.

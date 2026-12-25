@@ -26,6 +26,7 @@ namespace bitmagnet_stage_ledger
 structure Counts where
   free : Std.U64
   working : Std.U64
+  held_back : Std.U64
   handing_on : Std.U64
   works_ended : Std.U64
   taken : Std.U64
@@ -58,6 +59,7 @@ def Counts.Insts.CoreDefaultDefault.default : Result Counts := do
     {
       free := (core.default.DefaultU64.default),
       working := (core.default.DefaultU64.default),
+      held_back := (core.default.DefaultU64.default),
       handing_on := (core.default.DefaultU64.default),
       works_ended := (core.default.DefaultU64.default),
       taken := (core.default.DefaultU64.default),
@@ -140,6 +142,13 @@ structure Ledger where
   limit : Std.U64
   is_closed : Bool
 
+/-- [bitmagnet_stage_ledger::Place] -/
+@[discriminant isize]
+inductive Place where
+| Works : Place
+| HeldBack : Place
+| HandsOn : Place
+
 /-- [bitmagnet_stage_ledger::Entry]
     Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 109:0-115:1
     Visibility: public -/
@@ -147,7 +156,7 @@ structure Entry where
   items : Std.U64
   waiting : Std.U64
   acts : Bool
-  hands_on : Bool
+  place : Place
 
 /-- [bitmagnet_stage_ledger::HandedOn]
     Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 119:0-123:1
@@ -253,7 +262,7 @@ def Ledger.start (self : Ledger) : Result ((Option Entry) × Ledger) := do
         items := self.counts.filling,
         waiting := 0#u64,
         acts := false,
-        hands_on := false
+        place := Place.Works
       },
       {
         self
@@ -278,17 +287,43 @@ def Ledger.find
   ok ({ self with counts := { self.counts with found := i2, waiting := i1 } },
     { entry with waiting := i })
 
+/-- [bitmagnet_stage_ledger::{bitmagnet_stage_ledger::Ledger}::hold_back]: -/
+def Ledger.hold_back
+  (self : Ledger) (entry : Entry) : Result (Ledger × Entry) := do
+  match entry.place with
+  | Place.Works =>
+    let i ← self.counts.working - 1#u64
+    let i1 ← self.counts.held_back + 1#u64
+    ok ({ self with counts := { self.counts with working := i, held_back := i1 } },
+      { entry with place := Place.HeldBack })
+  | Place.HeldBack => ok (self, entry)
+  | Place.HandsOn => ok (self, entry)
+
+/-- [bitmagnet_stage_ledger::{bitmagnet_stage_ledger::Ledger}::go_on]: -/
+def Ledger.go_on
+  (self : Ledger) (entry : Entry) : Result (Ledger × Entry) := do
+  match entry.place with
+  | Place.Works => ok (self, entry)
+  | Place.HeldBack =>
+    let i ← self.counts.held_back - 1#u64
+    let i1 ← self.counts.working + 1#u64
+    ok ({ self with counts := { self.counts with working := i1, held_back := i } },
+      { entry with place := Place.Works })
+  | Place.HandsOn => ok (self, entry)
+
 /-- [bitmagnet_stage_ledger::{bitmagnet_stage_ledger::Ledger}::only_hands_on]: -/
 def Ledger.only_hands_on
   (self : Ledger) (entry : Entry) : Result (Ledger × Entry) := do
-  if entry.hands_on
-  then ok (self, entry)
-  else
-    let i ← self.counts.working - 1#u64
-    let i1 ← self.counts.works_ended + 1#u64
-    let i2 ← self.counts.handing_on + 1#u64
-    ok ({ self with counts := { self.counts with working := i, handing_on := i2, works_ended := i1 } },
-      { entry with hands_on := true })
+  let (self1, entry1) ← Ledger.go_on self entry
+  match entry1.place with
+  | Place.Works =>
+    let i ← self1.counts.working - 1#u64
+    let i1 ← self1.counts.works_ended + 1#u64
+    let i2 ← self1.counts.handing_on + 1#u64
+    ok ({ self1 with counts := { self1.counts with working := i, handing_on := i2, works_ended := i1 } },
+      { entry1 with place := Place.HandsOn })
+  | Place.HeldBack => ok (self1, entry1)
+  | Place.HandsOn => ok (self1, entry1)
 
 /-- [bitmagnet_stage_ledger::{bitmagnet_stage_ledger::Ledger}::hand_on]:
     Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 204:4-215:5

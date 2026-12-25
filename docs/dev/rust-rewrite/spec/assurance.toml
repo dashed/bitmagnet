@@ -271,7 +271,7 @@ needs = ["stage-books", "[#38](https://github.com/dashed/bitmagnet/issues/38)"]
 [[guarantee]]
 id = "stage-books"
 part = "DHT crawler"
-promise = "The books of a stage count each hash and each result once, and each of its places as free, at work or handing on"
+promise = "The books of a stage count each hash and each result once, and what each of its places does"
 owner = ["bitmagnet-rs/crates/bitmagnet-stage-ledger/src/lib.rs"]
 spec = ["docs/dev/rust-rewrite/spec/stage_ledger.spock", "bitmagnet-proofs/StageLedger/Spec.lean"]
 programs = ["bitmagnet-dht-crawler-app"]

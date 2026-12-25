@@ -258,13 +258,14 @@ fn register_writer_metrics_from_source(source: WriterSnapshotSource) {
     register_inbound_metrics(move || source.snapshot().runtime.inbound);
 }
 
-/// For each stage. Its three numbers of places are always as many as it has.
+/// For each stage. Its four numbers of places are always as many as it has.
 ///
 /// If all places of a stage hand on, the brake is a stage somewhere after it, and all places of
-/// that one work.
+/// that one work or are held back. If many are held back, the limit for single addresses is the brake
+/// ([`DhtCrawlerStagePlaces`]).
 fn register_places_metrics(source: &WriterSnapshotSource) {
     type Value = fn(DhtCrawlerStagePlaces) -> f64;
-    let metrics: [(&str, &str, Value); 6] = [
+    let metrics: [(&str, &str, Value); 8] = [
         (
             "bitmagnet_dht_crawler_free_places",
             "Places of a crawler stage that could take more work.",
@@ -272,12 +273,17 @@ fn register_places_metrics(source: &WriterSnapshotSource) {
         ),
         (
             "bitmagnet_dht_crawler_working_places",
-            "Places of a crawler stage that work, or wait for an answer or a rate limit.",
+            "Places of a crawler stage that work. Waiting for an answer or for a connection to the database is work.",
             |places| places.working as f64,
         ),
         (
+            "bitmagnet_dht_crawler_held_back_places",
+            "Places of a crawler stage that wait for their turn to ask an address again. If many do, the limit for single addresses is the brake. More places get no more out of a busy address, and help only as far as they reach hashes of other addresses in the queue.",
+            |places| places.held_back as f64,
+        ),
+        (
             "bitmagnet_dht_crawler_handing_on_places",
-            "Places of a crawler stage that are through with their work, and wait for somebody else to have room. If all do, some stage after this one is the brake, and there all places work.",
+            "Places of a crawler stage that are through with their work, and wait for somebody else to have room. If all do, some stage after this one is the brake, and there all places work or are held back.",
             |places| places.handing_on as f64,
         ),
         (
@@ -289,6 +295,11 @@ fn register_places_metrics(source: &WriterSnapshotSource) {
             "bitmagnet_dht_crawler_work_seconds",
             "How long the places of a crawler stage have worked, all together.",
             |places| places.work_time.as_secs_f64(),
+        ),
+        (
+            "bitmagnet_dht_crawler_held_back_seconds",
+            "How long the places of a crawler stage have waited for their turn to ask an address again, all together.",
+            |places| places.held_back_time.as_secs_f64(),
         ),
         (
             "bitmagnet_dht_crawler_hand_on_seconds",
@@ -438,9 +449,11 @@ mod tests {
                     request_meta_info: DhtCrawlerStagePlaces {
                         free: 23,
                         working: 29,
+                        held_back: 47,
                         handing_on: 31,
                         works_ended: 37,
                         work_time: Duration::from_millis(41_500),
+                        held_back_time: Duration::from_millis(53_750),
                         hand_on_time: Duration::from_millis(43_250),
                     },
                     ..DhtCrawlerPipelinePlaces::default()
@@ -577,9 +590,11 @@ mod tests {
             "bitmagnet_dht_crawler_source_writer_outcomes_unknown 7",
             "bitmagnet_dht_crawler_free_places{stage=\"request_meta_info\"} 23",
             "bitmagnet_dht_crawler_working_places{stage=\"request_meta_info\"} 29",
+            "bitmagnet_dht_crawler_held_back_places{stage=\"request_meta_info\"} 47",
             "bitmagnet_dht_crawler_handing_on_places{stage=\"request_meta_info\"} 31",
             "bitmagnet_dht_crawler_works_ended{stage=\"request_meta_info\"} 37",
             "bitmagnet_dht_crawler_work_seconds{stage=\"request_meta_info\"} 41.5",
+            "bitmagnet_dht_crawler_held_back_seconds{stage=\"request_meta_info\"} 53.75",
             "bitmagnet_dht_crawler_hand_on_seconds{stage=\"request_meta_info\"} 43.25",
             "bitmagnet_dht_crawler_working_places{stage=\"triage\"} 0",
             "bitmagnet_dht_inbound_total{outcome=\"reply_transport_failed\"} 19",

@@ -47,12 +47,20 @@ def move {α : Type} [DecidableEq α] (a b : α) : Nat → List α → List α
 /-- All of those with the fate `a` get the fate `b`. -/
 def moveAll {α : Type} [DecidableEq α] (a b : α) (l : List α) : List α := move a b (l.count a) l
 
+/-- What the place of a batch does. -/
+inductive Place where
+  | works
+  /-- The work waits for a limit that the program has set itself. -/
+  | heldBack
+  /-- The work is through, and only waits for somebody else to have room. -/
+  | handsOn
+deriving DecidableEq, Repr
+
 /-- What goes on with a batch at work. -/
 structure Batch where
   /-- A side effect about its items runs. -/
   acts : Bool := false
-  /-- It is through with its work, and only waits for somebody else to have room. -/
-  handsOn : Bool := false
+  place : Place := .works
 deriving DecidableEq, Repr
 
 /-- A stage. -/
@@ -80,6 +88,8 @@ inductive Step where
   | done (batch : Nat) (items : Nat)
   | act (batch : Nat)
   | hasActed (batch : Nat)
+  | holdBack (batch : Nat)
+  | goOn (batch : Nat)
   | onlyHandsOn (batch : Nat)
   | finish (batch : Nat) (how : Ending)
   | close
@@ -136,9 +146,15 @@ def step (limit : Nat) : Step → Bool × Stage
   | .hasActed b => match s.batch b with
     | none => (false, s)
     | some x => (true, s.put b { x with acts := false })
+  | .holdBack b => match s.batch b with
+    | none => (false, s)
+    | some x => (true, s.put b { x with place := if x.place = .works then .heldBack else x.place })
+  | .goOn b => match s.batch b with
+    | none => (false, s)
+    | some x => (true, s.put b { x with place := if x.place = .heldBack then .works else x.place })
   | .onlyHandsOn b => match s.batch b with
     | none => (false, s)
-    | some x => (true, s.put b { x with handsOn := true })
+    | some x => (true, s.put b { x with place := .handsOn })
   | .finish b how => match s.batch b with
     | none => (false, s)
     | some x => (true, { s with
@@ -160,6 +176,7 @@ def run (limit : Nat) (s : Stage) : List Step → List Bool × Stage
 books should show. -/
 structure Numbers where
   working : Nat
+  heldBack : Nat
   handingOn : Nat
   /-- How many batches are through with their work. -/
   worksEnded : Nat
@@ -181,9 +198,10 @@ structure Numbers where
 deriving DecidableEq, Repr
 
 def numbers : Numbers where
-  working := s.batches.countP fun x => !x.2.handsOn
-  handingOn := s.batches.countP fun x => x.2.handsOn
-  worksEnded := s.started - s.batches.countP fun x => !x.2.handsOn
+  working := s.batches.countP fun x => x.2.place = .works
+  heldBack := s.batches.countP fun x => x.2.place = .heldBack
+  handingOn := s.batches.countP fun x => x.2.place = .handsOn
+  worksEnded := s.started - s.batches.countP fun x => x.2.place ≠ .handsOn
   taken := s.items.length
   filling := s.items.count .filling
   atWork := s.items.countP Item.isAtWork
