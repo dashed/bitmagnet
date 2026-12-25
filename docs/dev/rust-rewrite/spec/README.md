@@ -1563,15 +1563,17 @@ database, sends both the same 5000 requests over HTTP, and compares status, cont
   come twice, broken escapes, and bytes that are no UTF-8. Ephyra shrinks a request that fails.
 - The smallest requests on which the two once differed are always sent (`DIFFERED` in `main.rs`).
 
-Go is right here by definition, with two exceptions (`Answer::allows`):
+Go is right here by definition, with these exceptions (`Answer::allows` and `Servers::ask`):
 
 - If both fail because of the database, the words after `failed to search:` may differ. They come from
   each language's driver.
 - For an `imdbid` that is no UTF-8, Rust answers that there is nothing. Go hands the bytes to
   PostgreSQL, which refuses them, and answers with status 500. No torrent has such an id.
-
-A request to Go with a broken escape in its path never reaches the feed: Go's HTTP server answers with
-status 400, and Rust with 404. No such path is generated.
+- For a torrent with a video codec that has no name in Go, Go answers with status 500, and Rust passes
+  the codec on. One of the torrents has such a codec.
+- A request with a broken escape in its path never reaches Go's feed: Go's HTTP server answers with
+  status 400. To Rust it is a profile that does not exist, so 404.
+- Go sends a client from `/torznab` to `/torznab/`. Rust answers at once, as Go does after that.
 
 The characters are compared once more without Go. A strict XML parser reads back every character that
 Rust has, and 5000 generated feeds with a text in each place that can have one (`bitmagnet-torznab`,
