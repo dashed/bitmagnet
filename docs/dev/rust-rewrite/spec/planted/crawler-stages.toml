@@ -362,13 +362,7 @@ caught_by = [
 name = "triage takes a new hash for one that only lacks its counts"
 file = "crates/bitmagnet-dht-crawler/src/info_hash_triage.rs"
 edits = [
-  { old = """
-            return Some(Route::New);
-        };
-""", new = """
-            return Some(Route::Scraped);
-        };
-""" },
+  { old = "return Some(Lacks::Torrent);", new = "return Some(Lacks::Counts);" },
 ]
 caught_by = [
   { program = "crawler", test = "info_hash_triage::tests::a_route_that_has_closed_refuses_each_hash_and_triage_goes_on", message = "left: 0 right: 3" },
@@ -406,7 +400,7 @@ edits = [
   { old = "i128::from(updated_at) < oldest", new = "i128::from(updated_at) > oldest" },
 ]
 caught_by = [
-  { program = "crawler", test = "info_hash_triage::tests::a_hash_goes_on_for_what_the_database_lacks_of_it", message = "left: None right: Some(NewCounts)" },
+  { program = "crawler", test = "info_hash_triage::tests::a_hash_goes_on_for_what_the_database_lacks_of_it", message = "left: Some(NewCounts) right: None" },
 ]
 
 [[bugs]]
