@@ -291,7 +291,7 @@ impl Lookups {
         let mut ends = Vec::new();
         let (mut to_save, mut to_block) = (BTreeSet::new(), Vec::new());
         let mut should = DhtRequestMetaInfoWorkerStats::default();
-        let mut labels = BTreeMap::new();
+        let mut labels: BTreeMap<&str, u64> = BTreeMap::new();
         for (looked, peers) in self.hashes.iter().zip(started) {
             let hash = looked.torrent.hash();
             let found = looked.peers.iter().position(|peer| *peer == PeerIs::Right);
@@ -353,7 +353,7 @@ impl Lookups {
         should.tasks_completed = should.dequeued;
 
         let mut stats = stats.snapshot();
-        let mut counted = BTreeMap::new();
+        let mut counted: BTreeMap<&str, u64> = BTreeMap::new();
         for (label, count) in std::mem::take(&mut stats.refusals).by_reason() {
             let label = match label {
                 "short_name" | "small" | "no_text" | "other_hash" => label,

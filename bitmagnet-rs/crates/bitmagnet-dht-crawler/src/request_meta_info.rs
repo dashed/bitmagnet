@@ -1147,7 +1147,7 @@ mod tests {
         let worker = worker.giving_another_turn(tried.clone());
         let request = request(1, vec![addr(20), addr(23), addr(24)]);
         let info_hash = request.info_hash;
-        tried.test_and_add(info_hash);
+        let _ = tried.test_and_add(info_hash);
         input.send(request).await.unwrap();
         drop(input);
         worker.run(pending()).await;

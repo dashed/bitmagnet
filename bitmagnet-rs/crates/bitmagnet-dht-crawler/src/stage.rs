@@ -999,7 +999,7 @@ mod tests {
         });
         let mut sizes = Vec::new();
         while sizes.len() < 3 {
-            if let Some((batch, held)) = intake.fill::<()>().await {
+            if let Some((batch, held)) = intake.fill::<InBatches>().await {
                 sizes.push((began.elapsed().as_secs(), batch.len()));
                 drop(held);
             }

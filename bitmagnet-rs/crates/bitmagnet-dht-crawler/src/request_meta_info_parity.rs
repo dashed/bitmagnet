@@ -1449,7 +1449,7 @@ async fn exact_default_triple_ban_blocks_original_hash_false_and_ignores_error()
     let name = &NOT_WANTED[NOT_WANTED.len() - 2..][..1];
     assert_eq!(String::from_utf8_lossy(name), row.expected.banning_calls[0]);
     assert_ne!(
-        sha1::Sha1::digest(NOT_WANTED).as_slice(),
+        &sha1::Sha1::digest(NOT_WANTED)[..],
         request.info_hash.as_bytes()
     );
     let requester_calls = Arc::new(Mutex::new(Vec::new()));

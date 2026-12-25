@@ -209,8 +209,6 @@ impl DhtPeerWireMetaInfoRequesterError {
             | Self::RequestTimeout { .. }
             | Self::ConnectTimeout { .. }
             | Self::Connect { .. }
-            | Self::SetNoDelay { .. }
-            | Self::SetLinger { .. }
             | Self::Io { .. }
             | Self::InvalidHandshakeProtocol
             | Self::ExtensionProtocolUnsupported
