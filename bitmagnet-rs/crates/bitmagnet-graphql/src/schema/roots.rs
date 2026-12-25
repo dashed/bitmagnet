@@ -1,4 +1,5 @@
 use async_graphql::{Context, Object};
+use bitmagnet_service::catalog::Catalog;
 
 use crate::health::{HealthRuntime, HealthSnapshot};
 
@@ -150,8 +151,7 @@ impl TorrentQuery {
         ctx: &Context<'_>,
         input: TorrentFilesQueryInput,
     ) -> async_graphql::Result<TorrentFilesQueryResult> {
-        let runtime = ctx.data::<super::torrent_files::TorrentFilesRuntimeData>()?;
-        super::torrent_files::resolve(runtime, input).await
+        super::torrent_files::resolve(ctx.data::<Catalog>()?, input).await
     }
 
     async fn list_sources(
@@ -176,8 +176,7 @@ impl TorrentQuery {
         ctx: &Context<'_>,
         input: Option<SuggestTagsQueryInput>,
     ) -> async_graphql::Result<TorrentSuggestTagsResult> {
-        let runtime = ctx.data::<super::torrent_tags::TorrentTagsRuntimeData>()?;
-        super::torrent_tags::resolve(runtime, input).await
+        super::torrent_tags::resolve(ctx.data::<Catalog>()?, input).await
     }
 }
 
