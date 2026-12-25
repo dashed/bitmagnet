@@ -64,7 +64,7 @@ fn content_row(torrent: &WriterLoadedTorrent) -> TorrentContentWrite {
 
 fn supported_params(info_hashes: Vec<ProtocolId>) -> ProcessTorrentParams {
     ProcessTorrentParams {
-        info_hashes,
+        info_hashes: info_hashes.into(),
         classifier_workflow: "default".to_owned(),
         classifier_flags: Some(BTreeMap::from([
             ("apis_enabled".to_owned(), Value::Bool(false)),
@@ -130,7 +130,7 @@ async fn raw_snapshots_share_the_loaded_keyset_and_preserve_database_values() {
         &ProcessTorrentParams {
             // The public request occurrence limit precedes deduplication; the
             // accepted duplicate still reaches PostgreSQL only once.
-            info_hashes: vec![id_d, id_a, id_c, id_b, id_a],
+            info_hashes: vec![id_d, id_a, id_c, id_b, id_a].into(),
             ..ProcessTorrentParams::default()
         },
     )
@@ -453,7 +453,7 @@ async fn raw_snapshots_share_the_loaded_keyset_and_preserve_database_values() {
     let error = load_writer_torrents(
         &pool,
         &ProcessTorrentParams {
-            info_hashes: vec![id_a],
+            info_hashes: id_a.into(),
             ..ProcessTorrentParams::default()
         },
     )
@@ -503,7 +503,7 @@ async fn raw_snapshots_share_the_loaded_keyset_and_preserve_database_values() {
     let source_limit_error = load_writer_torrents(
         &pool,
         &ProcessTorrentParams {
-            info_hashes: vec![ProtocolId::from_hex(HASH_E).expect("fixture hash E")],
+            info_hashes: ProtocolId::from_hex(HASH_E).expect("fixture hash E").into(),
             ..ProcessTorrentParams::default()
         },
     )

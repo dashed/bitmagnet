@@ -878,15 +878,15 @@ fn assert_conserved(stats: DhtInfoHashTriageStats) {
     assert_eq!(
         stats.dequeued,
         stats.input_duplicates_dropped
-            + stats.filter_suppressed
+            + stats.blocked
             + stats.filter_failure_dropped
             + stats.filter_contract_dropped
             + stats.lookup_failure_dropped
-            + stats.get_peers_queued
-            + stats.scrape_queued
-            + stats.discarded
+            + stats.new
+            + stats.scraped
+            + stats.known
             + stats.shutdown_batch_dropped
-            + stats.route_closed_batch_dropped,
+            + stats.route_closed_dropped,
         "every dequeued occurrence has one terminal classification: {stats:?}"
     );
 }
@@ -1138,11 +1138,11 @@ async fn decision_matrix_replays_through_actual_worker_as_an_action_multiset() {
             input_duplicates_dropped: 1,
             filter_calls: 2,
             filter_hashes_returned: 9,
-            filter_suppressed: 2,
+            blocked: 2,
             lookup_calls: 1,
-            get_peers_queued: 5,
-            scrape_queued: 2,
-            discarded: 2,
+            new: 5,
+            scraped: 2,
+            known: 2,
             ..DhtInfoHashTriageStats::default()
         }
     );
@@ -1168,7 +1168,7 @@ async fn empty_filter_replays_database_and_output_skip_then_continues_to_eof() {
             dequeued: 2,
             batches: 2,
             filter_calls: 2,
-            filter_suppressed: 2,
+            blocked: 2,
             ..DhtInfoHashTriageStats::default()
         }
     );
@@ -1195,7 +1195,7 @@ async fn filter_error_replays_batch_drop_and_continuation_to_eof() {
             batches: 2,
             filter_calls: 2,
             filter_failures: 1,
-            filter_suppressed: 1,
+            blocked: 1,
             filter_failure_dropped: 1,
             ..DhtInfoHashTriageStats::default()
         }
@@ -1223,7 +1223,7 @@ async fn database_error_replays_batch_drop_and_continuation_to_eof() {
             batches: 2,
             filter_calls: 2,
             filter_hashes_returned: 1,
-            filter_suppressed: 1,
+            blocked: 1,
             lookup_calls: 1,
             lookup_failures: 1,
             lookup_failure_dropped: 1,
@@ -1241,8 +1241,9 @@ async fn replay_blocked_route(fixture: &Fixture, expected_route: Route) -> Repla
     let (scrape, mut scrape_receiver) = dht_scrape_channel();
     let mut prefix = Vec::new();
     let prefix_len = match expected_route {
-        Route::GetPeers => DHT_GET_PEERS_ROUTE_CAPACITY,
-        Route::Scrape => DHT_SCRAPE_ROUTE_CAPACITY,
+        Route::New => DHT_GET_PEERS_ROUTE_CAPACITY,
+        Route::Scraped => DHT_SCRAPE_ROUTE_CAPACITY,
+        Route::Known | Route::Blocked => unreachable!("nothing holds it up"),
     };
     for index in 0..prefix_len {
         let value = DhtInfoHashTriageRequest {
@@ -1250,8 +1251,8 @@ async fn replay_blocked_route(fixture: &Fixture, expected_route: Route) -> Repla
             source_node_addr: format!("198.51.100.1:{}", 10_000 + index).parse().unwrap(),
         };
         match expected_route {
-            Route::GetPeers => get_peers.send(value).await.unwrap(),
-            Route::Scrape => scrape.send(value).await.unwrap(),
+            Route::New => get_peers.send(value).await.unwrap(),
+            _ => scrape.send(value).await.unwrap(),
         }
         prefix.push(value);
     }
@@ -1295,12 +1296,12 @@ async fn replay_blocked_route(fixture: &Fixture, expected_route: Route) -> Repla
     let exit = task.await.unwrap();
     assert_eq!(hook_calls.load(Ordering::Relaxed), 1);
     let observed_prefix = match expected_route {
-        Route::GetPeers => {
+        Route::New => {
             let values = drain_route(&mut get_peers_receiver);
             assert!(drain_route(&mut scrape_receiver).is_empty());
             values
         }
-        Route::Scrape => {
+        _ => {
             let values = drain_route(&mut scrape_receiver);
             assert!(drain_route(&mut get_peers_receiver).is_empty());
             values
@@ -1388,7 +1389,7 @@ async fn cancellation_at_blocked_get_peers_replays_through_run_with_hook() {
     assert_runtime_fixture_contract(&fixture);
     assert_eq!(fixture.expected.get_peers_in_calls, 1);
     assert_eq!(fixture.expected.scrape_in_calls, 0);
-    let replay = replay_blocked_route(&fixture, Route::GetPeers).await;
+    let replay = replay_blocked_route(&fixture, Route::New).await;
     assert_blocked_replay(&fixture, replay);
 }
 
@@ -1398,6 +1399,6 @@ async fn cancellation_at_blocked_scrape_replays_through_run_with_hook() {
     assert_runtime_fixture_contract(&fixture);
     assert_eq!(fixture.expected.get_peers_in_calls, 0);
     assert_eq!(fixture.expected.scrape_in_calls, 1);
-    let replay = replay_blocked_route(&fixture, Route::Scrape).await;
+    let replay = replay_blocked_route(&fixture, Route::Scraped).await;
     assert_blocked_replay(&fixture, replay);
 }
