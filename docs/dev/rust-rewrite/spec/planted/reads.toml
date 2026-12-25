@@ -1,0 +1,44 @@
+# A read ends in time and can't write: `bitmagnet_db::Reader`.
+
+[programs.reader]
+cargo = "-p bitmagnet-db --test reader_pg"
+databases = { BITMAGNET_POSTGRES_DSN = "bitmagnet_reader_test" }
+
+[[bugs]]
+name = "a read may write"
+file = "crates/bitmagnet-db/src/reader.rs"
+edits = [
+  { old = '"BEGIN READ ONLY"', new = '"BEGIN"' },
+]
+caught_by = [
+  { program = "reader", test = "a_read_cannot_write", message = "INSERT INTO reader_writes VALUES (2) RETURNING number: Ok(1)" },
+]
+
+[[bugs]]
+name = "a snapshot may write"
+file = "crates/bitmagnet-db/src/reader.rs"
+edits = [
+  { old = "REPEATABLE READ, READ ONLY", new = "REPEATABLE READ" },
+]
+caught_by = [
+  { program = "reader", test = "a_snapshot_sees_one_moment", message = "Ok((0, 0))" },
+]
+
+[[bugs]]
+name = "a read whose COMMIT fails is an answer"
+file = "crates/bitmagnet-db/src/bounded.rs"
+edits = [
+  { old = """
+    pub(crate) async fn end_read(self) -> Result<T, BoundedError> {
+        self.commit().await.map_err(|error| match error {
+            CommitError::RolledBack(error) | CommitError::Unknown(error) => error,
+        })
+    }""", new = """
+    pub(crate) async fn end_read(mut self) -> Result<T, BoundedError> {
+        let _ = run(&mut self.connection, self.until, "COMMIT").await;
+        Ok(self.returned)
+    }""" },
+]
+caught_by = [
+  { program = "reader", test = "a_commit_that_fails_is_an_error", message = "Ok(())" },
+]
