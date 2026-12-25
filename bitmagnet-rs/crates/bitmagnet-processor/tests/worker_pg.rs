@@ -46,14 +46,20 @@ mod claims_first;
 mod commit_proxy;
 #[path = "worker_pg/committed_effects.rs"]
 mod committed_effects;
+#[path = "../../bitmagnet-queue/tests/consume/mod.rs"]
+mod consume;
 #[path = "worker_pg/deletes.rs"]
 mod deletes;
 #[path = "worker_pg/lost_replies.rs"]
 mod lost_replies;
+#[path = "drive/roles.rs"]
+mod roles;
 #[path = "worker_pg/stale.rs"]
 mod stale;
 #[path = "worker_pg/worker_loop.rs"]
 mod worker_loop;
+
+use consume::{consume_one, consume_process_torrent};
 
 const TEST_DATABASE_URL: &str = "BITMAGNET_PROCESSOR_TEST_DATABASE_URL";
 const TEST_DATABASE_NAME: &str = "bitmagnet_processor_writer_load_test";
@@ -93,8 +99,10 @@ async fn reset(pool: &PgPool) {
 /// A copy of the test database for one driver, so that other tests can use the original.
 struct DatabaseCopy {
     options: PgConnectOptions,
+    url: Url,
     admin: sqlx::PgConnection,
     drop: String,
+    roles: Option<roles::Roles>,
 }
 
 impl DatabaseCopy {
@@ -121,9 +129,21 @@ impl DatabaseCopy {
         let options = PgConnectOptions::from_str(url.as_str()).expect("the copy's URL");
         Self {
             options,
+            url,
             admin,
             drop,
+            roles: None,
         }
+    }
+
+    /// Makes the roles of `testdata/roles/FILE` in the copy, and says how the
+    /// deployed program connects.
+    async fn role(&mut self, file: &str) -> PgConnectOptions {
+        let (roles, url) = roles::Roles::make(self.url.as_str(), file)
+            .await
+            .expect("make the program's roles");
+        self.roles = Some(roles);
+        PgConnectOptions::from_str(&url).expect("the program's URL")
     }
 
     async fn drop(mut self) {
@@ -131,6 +151,12 @@ impl DatabaseCopy {
             .execute(&mut self.admin)
             .await
             .expect("drop the copy");
+        if let Some(roles) = self.roles {
+            roles
+                .drop(&mut self.admin)
+                .await
+                .expect("drop the program's roles");
+        }
     }
 }
 
@@ -447,8 +473,7 @@ async fn non_admitted_payloads_are_never_claimed_and_stay_available_to_go() {
     let go = QueueStore::new(pool.clone());
     let mut claimed = Vec::new();
     for _ in 0..payloads.len() {
-        match go
-            .consume_one(PROCESS_TORRENT, |_| async { Ok::<_, String>(()) })
+        match consume_one(&go, PROCESS_TORRENT, |_| async { Ok::<_, String>(()) })
             .await
             .unwrap()
         {
@@ -496,13 +521,17 @@ async fn admitted_claim_order_matches_go() {
     }
     let mut order = Vec::new();
     loop {
-        match store
-            .consume_admitted_process_torrent(&[], |job| async move {
+        match consume_process_torrent(
+            &store,
+            ProcessTorrentAdmission::FlagsOff,
+            &[],
+            |job| async move {
                 assert_eq!(job.queue, PROCESS_TORRENT);
                 JobVerdict::Complete
-            })
-            .await
-            .unwrap()
+            },
+        )
+        .await
+        .unwrap()
         {
             AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { job }) => {
                 order.push(job.id);
@@ -609,8 +638,10 @@ async fn admitted_claim_reads_only_admitted_rows_behind_an_organic_backlog() {
     // The claim still takes the admitted rows, in Go's order, and leaves the
     // organic backlog to Go.
     let mut claimed = Vec::new();
-    while let AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { job }) = store
-        .consume_admitted_process_torrent(&[], |_| async { JobVerdict::Complete })
+    while let AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { job }) =
+        consume_process_torrent(&store, ProcessTorrentAdmission::FlagsOff, &[], |_| async {
+            JobVerdict::Complete
+        })
         .await
         .unwrap()
     {
@@ -778,7 +809,7 @@ async fn abstained_jobs_are_left_untouched_for_go() {
     // ...but its lock was released, so Go can claim it.
     let go = QueueStore::new(pool.clone());
     assert!(matches!(
-        go.consume_one(PROCESS_TORRENT, |_| async { Ok::<_, String>(()) })
+        consume_one(&go, PROCESS_TORRENT, |_| async { Ok::<_, String>(()) })
             .await
             .unwrap(),
         ConsumeOutcome::Processed { job } if job.id == id
@@ -921,13 +952,12 @@ async fn concurrent_rust_workers_and_gos_claim_never_double_claim() {
     let drain_go = async {
         let mut claimed = Vec::new();
         loop {
-            match go
-                .consume_one(PROCESS_TORRENT, |_| async {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                    Ok::<_, String>(())
-                })
-                .await
-                .expect("go stand-in")
+            match consume_one(&go, PROCESS_TORRENT, |_| async {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                Ok::<_, String>(())
+            })
+            .await
+            .expect("go stand-in")
             {
                 ConsumeOutcome::Processed { job } => claimed.push(job.id),
                 ConsumeOutcome::Empty => return claimed,
@@ -1292,18 +1322,12 @@ async fn database_errors_are_counted_and_the_worker_keeps_polling() {
     let store = QueueStore::new(pool.clone());
     let id = enqueue(&store, &supported_params(&[HASH_A])).await;
 
-    // A worker pool the test can exhaust: while it holds both connections,
-    // every poll fails with PoolTimedOut, as when PostgreSQL is unreachable.
+    // Until the pool gets the database's right name, PostgreSQL refuses every
+    // connection, so every poll fails, however fast or slow the server is.
+    let options = pool.connect_options();
     let worker_pool = PgPoolOptions::new()
         .max_connections(2)
-        .acquire_timeout(Duration::from_millis(100))
-        .connect(&std::env::var(TEST_DATABASE_URL).unwrap())
-        .await
-        .expect("connect worker pool");
-    let held = (
-        worker_pool.acquire().await.unwrap(),
-        worker_pool.acquire().await.unwrap(),
-    );
+        .connect_lazy_with((*options).clone().database("no_such_database"));
     let registry = prometheus::Registry::new();
     let metrics = bitmagnet_processor::register_worker_metrics(&registry).unwrap();
     let worker = worker(&worker_pool, fast_config()).with_metrics(metrics.clone());
@@ -1313,7 +1337,7 @@ async fn database_errors_are_counted_and_the_worker_keeps_polling() {
             metrics.with_label_values(&["error", ""]).get() >= 2
         })
         .await;
-        drop(held);
+        worker_pool.set_connect_options((*options).clone());
         eventually("the job to be processed", || {
             metrics.with_label_values(&["processed", ""]).get() == 1
         })
@@ -1612,14 +1636,10 @@ async fn progress_metrics_time_each_claimed_job_and_stamp_every_poll() {
     }
 }
 
-/// A pool whose acquire timeout, the claim's own liveness bound, is short.
-async fn short_acquire_pool() -> PgPool {
-    PgPoolOptions::new()
-        .max_connections(4)
-        .acquire_timeout(Duration::from_millis(100))
-        .connect(&std::env::var(TEST_DATABASE_URL).unwrap())
-        .await
-        .expect("connect worker pool")
+/// Whether the check is live and the loop waits for its next poll.
+fn idles(liveness: &bitmagnet_processor::WorkerLiveness) -> bool {
+    let check = liveness.check();
+    check.is_ok_and(|text| text.starts_with("ok: idle, "))
 }
 
 #[tokio::test]
@@ -1632,21 +1652,35 @@ async fn the_liveness_check_spans_a_stalled_job_and_catches_a_wedged_claim() {
     let id = enqueue(&store, &supported_params(&[HASH_A])).await;
     let registry = prometheus::Registry::new();
     let progress = bitmagnet_processor::register_progress_metrics(&registry).unwrap();
-    let worker_pool = short_acquire_pool().await;
-    let slack = Duration::from_millis(300);
+    // The claim's own liveness bound is the time to get a connection. The pool
+    // has all of them before the worker starts, and does not ask the server
+    // again, so no slow answer counts.
+    let bound = Duration::from_millis(100);
+    let worker_pool = PgPoolOptions::new()
+        .min_connections(4)
+        .max_connections(4)
+        .acquire_timeout(bound)
+        .test_before_acquire(false)
+        // Only a pool whose connections live for ever opens them at once.
+        .max_lifetime(None)
+        .idle_timeout(None)
+        .connect_lazy_with((*pool.connect_options()).clone());
+    eventually("the pool's connections", || worker_pool.num_idle() == 4).await;
+    // For the statements of a claim and a settle.
+    let slack = Duration::from_secs(1);
     let config = ProcessTorrentWorkerConfig {
         liveness_slack: slack,
         ..fast_config()
     };
 
-    // A job stalled on a table lock for a second, past the claim's bound
-    // (100 ms) plus the slack, but within its 1.5 s timeout, is live
-    // throughout: the claim armed it for the job timeout.
+    // A job stalled on a table lock past the claim's bound plus the slack, but
+    // within its own timeout, is live throughout: the claim armed it for that.
+    let job_timeout = Duration::from_secs(2);
     let lock = stall_handlers(&pool).await;
     let stalling = worker(
         &worker_pool,
         ProcessTorrentWorkerConfig {
-            job_timeout: Duration::from_millis(1_500),
+            job_timeout,
             ..config.clone()
         },
     )
@@ -1655,15 +1689,18 @@ async fn the_liveness_check_spans_a_stalled_job_and_catches_a_wedged_claim() {
     // The check names the claimed job.
     let named = format!("ok: job {id}, ");
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let names_it =
+        |check: &Result<String, String>| check.as_ref().is_ok_and(|text| text.starts_with(&named));
+    let began = std::time::Instant::now();
     let observe = async {
-        wait_until_a_handler_is_stalled(&pool).await;
-        // For as long as the job is the one it names, however slowly this runs.
+        eventually("the job to be claimed", || names_it(&liveness.check())).await;
+        // For as long as the job is the one it names.
         let since = std::time::Instant::now();
         let mut stalled = Vec::new();
         let mut live_for = Duration::ZERO;
         loop {
             let check = liveness.check();
-            let names_it = check.as_ref().is_ok_and(|text| text.starts_with(&named));
+            let names_it = names_it(&check);
             stalled.push(check);
             if !names_it {
                 break;
@@ -1679,12 +1716,11 @@ async fn the_liveness_check_spans_a_stalled_job_and_catches_a_wedged_claim() {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         lock.rollback().await.expect("release torrent_contents");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let after = liveness.check();
+        eventually("the loop to go on", || idles(&liveness)).await;
         stop.send(()).expect("worker is still running");
-        (stalled, live_for, after)
+        (stalled, live_for)
     };
-    let ((), (stalled, live_for, after)) = tokio::time::timeout(Duration::from_secs(20), async {
+    let ((), (stalled, live_for)) = tokio::time::timeout(Duration::from_secs(30), async {
         tokio::join!(
             stalling.run_until(async {
                 let _ = stopped.await;
@@ -1696,23 +1732,25 @@ async fn the_liveness_check_spans_a_stalled_job_and_catches_a_wedged_claim() {
     .expect("the stalled job times out and the worker stops");
     assert!(stalled.iter().all(Result::is_ok), "{stalled:?}");
     assert!(
-        live_for > Duration::from_millis(100) + slack,
+        live_for > bound + slack,
         "live for {live_for:?}: {stalled:?}"
     );
-    assert!(after.is_ok(), "{after:?}");
     let row = job_row(&pool, &id).await;
     assert_eq!(
         (row.status.as_str(), row.error.as_deref()),
         (
             "retry",
-            Some("job exceeded its 1.5s timeout: context deadline exceeded")
+            Some("job exceeded its 2s timeout: context deadline exceeded")
         )
     );
     // Timed from the claim through the stall to the settle.
     let metrics = scraped(&registry);
     assert_eq!(job_duration(&metrics, "count", "retry"), 1.0);
-    assert_eq!(job_duration_bucket(&metrics, "retry", "1"), 0.0);
-    assert_eq!(job_duration_bucket(&metrics, "retry", "2.5"), 1.0);
+    let timed = job_duration(&metrics, "sum", "retry");
+    assert!(
+        (job_timeout.as_secs_f64()..=began.elapsed().as_secs_f64()).contains(&timed),
+        "{timed} s"
+    );
 
     // A claim that waits on a table lock never ends by itself. Past the
     // pool's acquire timeout plus the slack it is stale, naming the claim,
@@ -1729,27 +1767,18 @@ async fn the_liveness_check_spans_a_stalled_job_and_catches_a_wedged_claim() {
     let observe = async {
         let first = liveness.check();
         wait_until_a_handler_is_stalled(&pool).await;
-        let mut stale = None;
-        for _ in 0..150 {
-            if let Err(text) = liveness.check() {
-                stale = Some((text, started.elapsed()));
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        let mut stale = String::new();
+        eventually("a wedged claim to go stale", || {
+            liveness.check().map_err(|text| stale = text).is_err()
+        })
+        .await;
+        let stale_at = started.elapsed();
         wedge.rollback().await.expect("release queue_jobs");
-        let mut recovered = Err(String::new());
-        for _ in 0..150 {
-            recovered = liveness.check();
-            if recovered.is_ok() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        eventually("the loop to go on", || idles(&liveness)).await;
         stop.send(()).expect("worker is still running");
-        (first, stale, recovered)
+        (first, stale, stale_at)
     };
-    let ((), (first, stale, recovered)) = tokio::time::timeout(Duration::from_secs(20), async {
+    let ((), (first, text, at)) = tokio::time::timeout(Duration::from_secs(30), async {
         tokio::join!(
             wedged.run_until(async {
                 let _ = stopped.await;
@@ -1760,19 +1789,11 @@ async fn the_liveness_check_spans_a_stalled_job_and_catches_a_wedged_claim() {
     .await
     .expect("the claim completes once the lock is released");
     assert!(first.is_ok(), "{first:?}");
-    let (text, at) = stale.expect("a wedged claim goes stale");
     assert!(
         text.starts_with("stale: claiming, progress overdue by "),
         "{text}"
     );
-    // Not before the claim's bound plus the slack.
-    assert!(at >= Duration::from_millis(400), "{at:?}");
-    assert!(
-        recovered
-            .as_ref()
-            .is_ok_and(|text| text.starts_with("ok: idle, ")),
-        "{recovered:?}"
-    );
+    assert!(at >= bound + slack, "{at:?}");
 }
 
 /// What Go and Rust run before they read the shared filter to change it.
@@ -2576,12 +2597,10 @@ async fn flags_on_admission_claims_both_explicit_subsets_and_nothing_else() {
         let store = &store;
         async move {
             let mut claimed = Vec::new();
-            while let AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { job }) = store
-                .consume_admitted_process_torrent_with(admission, &[], |_| async {
-                    JobVerdict::Complete
-                })
-                .await
-                .unwrap()
+            while let AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { job }) =
+                consume_process_torrent(store, admission, &[], |_| async { JobVerdict::Complete })
+                    .await
+                    .unwrap()
             {
                 claimed.push(job.id);
             }
@@ -2659,8 +2678,9 @@ async fn flags_on_claim_reads_only_admitted_rows_behind_an_organic_backlog() {
         assert!(plan.contains(ADMITTED_CLAIM_INDEX), "{plan}");
     }
     let mut claimed = Vec::new();
-    while let AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { job }) = store
-        .consume_admitted_process_torrent_with(
+    while let AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { job }) =
+        consume_process_torrent(
+            &store,
             ProcessTorrentAdmission::FlagsOffOrOn,
             &[],
             |_| async { JobVerdict::Complete },
@@ -2806,7 +2826,7 @@ async fn a_flags_on_resolver_failure_abstains_with_zero_writes() {
     ));
     let go = QueueStore::new(pool.clone());
     assert!(matches!(
-        go.consume_one(PROCESS_TORRENT, |_| async { Ok::<_, String>(()) })
+        consume_one(&go, PROCESS_TORRENT, |_| async { Ok::<_, String>(()) })
             .await
             .unwrap(),
         ConsumeOutcome::Processed { job } if job.id == id
@@ -4167,12 +4187,11 @@ async fn probe_claims(pool: &PgPool, admission: ProcessTorrentAdmission) -> Vec<
     let store = QueueStore::new(pool.clone());
     let mut claimed: Vec<String> = Vec::new();
     loop {
-        match store
-            .consume_admitted_process_torrent_with(admission, &claimed, |_| async {
-                JobVerdict::Abstain("probe".to_owned())
-            })
-            .await
-            .expect("probe claim")
+        match consume_process_torrent(&store, admission, &claimed, |_| async {
+            JobVerdict::Abstain("probe".to_owned())
+        })
+        .await
+        .expect("probe claim")
         {
             AdmittedConsumeOutcome::Abstained { job, .. } => {
                 assert!(
@@ -4546,14 +4565,14 @@ async fn organic_claim_steps_over_higher_bands_on_gos_claim_index() {
         report("20k DHT rows within the bound", generic, &plan);
     }
     let store = QueueStore::new(pool.clone());
-    let outcome = store
-        .consume_admitted_process_torrent_with(
-            ProcessTorrentAdmission::Organic { max_priority: 0 },
-            &excluded,
-            |_| async { JobVerdict::Abstain("probe".to_owned()) },
-        )
-        .await
-        .unwrap();
+    let outcome = consume_process_torrent(
+        &store,
+        ProcessTorrentAdmission::Organic { max_priority: 0 },
+        &excluded,
+        |_| async { JobVerdict::Abstain("probe".to_owned()) },
+    )
+    .await
+    .unwrap();
     let AdmittedConsumeOutcome::Abstained { job, .. } = outcome else {
         panic!("expected a claim, got {outcome:?}");
     };
@@ -5192,7 +5211,7 @@ async fn an_abstained_organic_job_is_excluded_and_counted_by_its_reason() {
     assert_eq!(job_row(&pool, &hinted).await, before);
     let go = QueueStore::new(pool.clone());
     assert!(matches!(
-        go.consume_one(PROCESS_TORRENT, |_| async { Ok::<_, String>(()) })
+        consume_one(&go, PROCESS_TORRENT, |_| async { Ok::<_, String>(()) })
             .await
             .unwrap(),
         ConsumeOutcome::Processed { job } if job.id == hinted
@@ -5341,7 +5360,7 @@ async fn an_extra_flag_under_an_explicit_admission_is_left_to_go() {
         assert_eq!(job_row(&pool, &refused).await, before, "live={live}");
         let go = QueueStore::new(pool.clone());
         assert!(matches!(
-            go.consume_one(PROCESS_TORRENT, |_| async { Ok::<_, String>(()) })
+            consume_one(&go, PROCESS_TORRENT, |_| async { Ok::<_, String>(()) })
                 .await
                 .unwrap(),
             ConsumeOutcome::Processed { job } if job.id == refused
@@ -5619,12 +5638,11 @@ async fn sole_claim_runs_on_gos_claim_index_whatever_the_payload() {
         (ProcessTorrentAdmission::Sole, true),
         (ProcessTorrentAdmission::Organic { max_priority: 20 }, false),
     ] {
-        let outcome = store
-            .consume_admitted_process_torrent_with(admission, &excluded, |_| async {
-                JobVerdict::Abstain("probe".to_owned())
-            })
-            .await
-            .unwrap();
+        let outcome = consume_process_torrent(&store, admission, &excluded, |_| async {
+            JobVerdict::Abstain("probe".to_owned())
+        })
+        .await
+        .unwrap();
         let AdmittedConsumeOutcome::Abstained { job, .. } = outcome else {
             panic!("{admission:?}: expected a claim, got {outcome:?}");
         };
@@ -6851,13 +6869,17 @@ async fn seed_401_backlog(pool: &PgPool) -> (Vec<String>, String) {
     (stuck, behind)
 }
 
+/// How soon a sole worker with a 401 would claim an abstained job again, if its
+/// exclusions ended.
+const COOLOFF: Duration = Duration::from_millis(100);
+
 /// A sole worker over a TMDB that answers every search for the stuck jobs'
-/// torrent 401, with `max_excluded`, a 100 ms cool-off and `check_interval`.
+/// torrent 401. Its check interval is longer than any test, so it takes no job
+/// after its first pause.
 fn sole_401_worker(
     pool: &PgPool,
     tmdb: &Arc<FakeTmdb>,
     max_excluded: usize,
-    check_interval: Duration,
 ) -> ProcessTorrentWorker {
     tmdb_worker_retrying(
         pool,
@@ -6865,8 +6887,8 @@ fn sole_401_worker(
         1,
         ProcessTorrentWorkerConfig {
             max_excluded,
-            abstain_cooloff: Duration::from_millis(100),
-            check_interval,
+            abstain_cooloff: COOLOFF,
+            check_interval: Duration::from_secs(3_600),
             ..sole_config()
         },
         Some(KeyCheckRetry {
@@ -6874,6 +6896,20 @@ fn sole_401_worker(
             max: Duration::ZERO,
         }),
     )
+}
+
+/// Runs `worker` until it pauses for the first time. That it waits for a pause,
+/// and not for a time, is why no result here depends on how fast the machine is.
+async fn run_until_it_pauses(worker: &ProcessTorrentWorker) {
+    let liveness = worker.liveness();
+    let pauses = async {
+        while !idles(&liveness) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), worker.run_until(pauses))
+        .await
+        .expect("the worker pauses");
 }
 
 /// Capture the log lines emitted on this thread while the guard lives.
@@ -6924,9 +6960,8 @@ impl Capture {
 /// Under sole a latched 401 lasts for the process, and so does the
 /// exclusion of a job it abstains: past the cool-off, each stuck job is
 /// claimed exactly once. Each abstention chains straight to the next claim,
-/// so the job behind is reached before the first sleep, and the loop then
-/// sleeps between empty polls. The list fills with the third job, which is
-/// reported once.
+/// so the job behind is reached before the first pause, and each empty poll
+/// ends in a pause. The list fills with the third job, which is reported once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
 async fn a_sole_worker_claims_each_job_a_401_abstains_once() {
@@ -6935,24 +6970,27 @@ async fn a_sole_worker_claims_each_job_a_401_abstains_once() {
     let tmdb = FakeTmdb::new(vec![("query=Unknown", answer(401, None, "{}"))]);
     let registry = prometheus::Registry::new();
     let metrics = bitmagnet_processor::register_worker_metrics(&registry).unwrap();
-    let worker =
-        sole_401_worker(&pool, &tmdb, 3, Duration::from_secs(2)).with_metrics(metrics.clone());
+    let worker = sole_401_worker(&pool, &tmdb, 3).with_metrics(metrics.clone());
     let (capture, logs) = capture_logs();
 
-    // Within 1.5 s, before the first 2 s sleep ends: the backlog, then the
-    // job behind, then an empty poll.
-    worker
-        .run_until(tokio::time::sleep(Duration::from_millis(1_500)))
-        .await;
+    // Without a pause: the backlog, then the job behind, then an empty poll.
+    run_until_it_pauses(&worker).await;
     let mut expected = stuck.clone();
     expected.push(behind.clone());
     assert_eq!(capture.claims(), expected, "{}", capture.text());
     assert_eq!(job_row(&pool, &behind).await.status, "retry");
 
-    // Past the cool-off, two more empty polls claim none of them again.
-    worker
-        .run_until(tokio::time::sleep(Duration::from_millis(3_000)))
-        .await;
+    // Past the cool-off, two more polls claim none of them again. The retry of
+    // the job behind is not due, however long this takes.
+    sqlx::query("UPDATE queue_jobs SET run_after = now() + interval '1 day' WHERE id = $1")
+        .bind(&behind)
+        .execute(&pool)
+        .await
+        .expect("put off the retry");
+    tokio::time::sleep(2 * COOLOFF).await;
+    for _ in 0..2 {
+        run_until_it_pauses(&worker).await;
+    }
     drop(logs);
     assert_eq!(capture.claims(), expected, "{}", capture.text());
     assert_eq!(
@@ -6966,7 +7004,7 @@ async fn a_sole_worker_claims_each_job_a_401_abstains_once() {
 }
 
 /// Under sole, with more jobs abstaining than the exclusion list holds, the
-/// list forgets none. An abstention it cannot record makes the loop sleep a
+/// list forgets none. An abstention it cannot record makes the loop pause for a
 /// check interval, as an empty poll does, so the abstentions are bounded by
 /// the list plus one per interval rather than looping. The job behind the
 /// unrecorded one waits for the key fix with the rest.
@@ -6978,23 +7016,19 @@ async fn a_sole_worker_past_its_exclusion_list_sleeps_instead_of_looping() {
     let tmdb = FakeTmdb::new(vec![("query=Unknown", answer(401, None, "{}"))]);
     let registry = prometheus::Registry::new();
     let metrics = bitmagnet_processor::register_worker_metrics(&registry).unwrap();
-    let interval = Duration::from_millis(300);
-    let span = Duration::from_millis(1_500);
-    let worker = sole_401_worker(&pool, &tmdb, 2, interval).with_metrics(metrics.clone());
+    let worker = sole_401_worker(&pool, &tmdb, 2).with_metrics(metrics.clone());
     let (capture, logs) = capture_logs();
-    worker.run_until(tokio::time::sleep(span)).await;
+    // The two that it records and the third, and after each pause the third again.
+    let mut expected = stuck.clone();
+    for _ in 0..3 {
+        run_until_it_pauses(&worker).await;
+        assert_eq!(capture.claims(), expected, "{}", capture.text());
+        expected.push(stuck[2].clone());
+    }
     drop(logs);
-
-    let claims = capture.claims();
-    // The two recorded, then the third once per interval: at most
-    // 2 + 1 + 1500 / 300.
-    assert!(claims.len() >= 3, "{claims:?}");
-    assert!(claims.len() <= 2 + 1 + 5, "{claims:?}");
-    assert_eq!(claims[..2], stuck[..2], "{claims:?}");
-    assert!(claims[2..].iter().all(|id| *id == stuck[2]), "{claims:?}");
     assert_eq!(
         metrics.with_label_values(&["abstained", "resolver"]).get(),
-        claims.len() as u64
+        5
     );
     assert_eq!(job_row(&pool, &behind).await.status, "pending");
     assert_eq!(capture.full_warnings(), 1, "{}", capture.text());

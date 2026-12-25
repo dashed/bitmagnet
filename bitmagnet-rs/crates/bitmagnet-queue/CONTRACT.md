@@ -71,7 +71,7 @@ fixed capability.
 The insert runs as its own database statement/transaction. This preserves Go's
 surprising parent/child boundary: child jobs may commit before the parent batch
 job is settled. A parent that runs again then meets its own jobs, skips them, and
-settles as processed. The Rust batch handler must therefore use a pool with at least two connections while `consume_one` retains the parent
+settles as processed. The Rust batch handler must therefore use a pool with at least two connections while the claim retains the parent
 row transaction, and it must materialize children immediately after each page
 instead of assigning every child the same `run_after` at final insertion.
 
@@ -129,8 +129,8 @@ rest of the HTTP 200 metrics response intact. At the minimum two-connection pool
 size a scrape can contend with a retained parent transaction plus handler query;
 the bounded acquisition failure degrades only that scrape's queue family.
 
-`QueueStore::consume_admitted_process_torrent` is the claim used by the
-persisting Rust `process_torrent` worker. It is Go's generic claim, ordering,
+`Claim::ProcessTorrent` is the claim of the persisting Rust `process_torrent`
+worker. It is Go's generic claim, ordering,
 deadline, retry-count, backoff, and settlement path with a fixed, hardcoded
 admission predicate (explicit `default` workflow, all three attach flags
 JSON `false`, and no top-level payload key beyond `MessageParams`' four exact
@@ -146,8 +146,8 @@ claim provably implies its predicate, so the two change together; the
 20,000-row organic backlog. Rows outside the predicate are never locked, so the
 Go worker keeps processing them.
 
-`consume_admitted_process_torrent_with(ProcessTorrentAdmission::FlagsOffOrOn,
-…)` is the same claim with a wider admission: the containment is two OR'd
+With `ProcessTorrentAdmission::FlagsOffOrOn` it is the same claim with a wider
+admission: the containment is two OR'd
 containments, explicit flags-off and explicit flags-on (all three attach flags
 JSON `true`), still nested in the `CASE` with the same key allow-list, so both
 subsets are claimed in one Go order. The worker uses it only with
@@ -159,12 +159,13 @@ byte-identical. A handler may return
 then rolls back and the row is left byte-identical and unlocked. A panic is
 always a failure, never an abstention.
 
-Every claim is made and settled in one place, `claim.rs`: the generic consumer,
-`process_torrent_batch`, whose role only has functions, and each
-`process_torrent` admission. The order of the steps is in the types. `Claimed` owns the open transaction, running the handler
-turns it into `Ran`, and settling, splitting or releasing the job takes `Ran` by
-value, so a job cannot be settled twice, before its handler ran, or after it was
-given back. Dropping either value rolls back.
+Every claim is made and settled in one place, `claim.rs`, whatever claims it: a
+queue by its name, `process_torrent_batch`, whose role only has functions, and
+each `process_torrent` admission. The order of the steps is in the types.
+`Claimed` owns the open transaction, running the handler turns it into `Ran`, and
+settling, splitting or releasing the job takes `Ran` by value, so a job cannot be
+settled twice, before its handler ran, or after it was given back. Dropping either
+value rolls back.
 
 The transaction starts with `SET LOCAL lock_timeout = '30s'`, as a statement of
 its own, so the claim SQL is unchanged. A claim or settle that waits on a lock
@@ -257,9 +258,8 @@ require concurrency greater than one, and deployment metrics plumbing. Go still
 
 `worker::work` decides when a worker claims, waits, cleans up and stops. A queue supplies
 what differs, as a `QueueWork`: which job to claim, what the handler does with it, and
-whether a refused job is remembered. The batch worker runs on it. The `process_torrent`
-worker still has a loop of its own
-([#53](https://github.com/dashed/bitmagnet/issues/53)).
+whether a refused job is remembered. The batch worker and the `process_torrent` worker
+run on it.
 
 - There is one claim, and it asks for the stop first. A stop drops a claim that is
   on its way, so no job starts after it.

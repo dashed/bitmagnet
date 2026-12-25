@@ -67,9 +67,10 @@ fn main() -> Result<()> {
 }
 
 async fn serve(variant: &str) -> Result<()> {
-    let database = Database::copy(TEMPLATE_URL, "bitmagnet_stale_drive").await?;
+    let mut database = Database::copy(TEMPLATE_URL, "bitmagnet_stale_drive").await?;
     let served = async {
-        let mut workers = Workers::new(variant, &database.url).await?;
+        let program = database.roles("process_torrent.sql").await?;
+        let mut workers = Workers::new(variant, &database.url, &program).await?;
         let answered = drive::answer(&mut workers).await;
         answered.and(workers.release().await)
     }
@@ -360,8 +361,9 @@ const COUNTS: [&str; 6] = [
 ];
 
 impl Workers {
-    /// `variant` is the model's MAX_RETRIES, and perhaps `busy`.
-    async fn new(variant: &str, url: &str) -> Result<Self> {
+    /// `variant` is the model's MAX_RETRIES, and perhaps `busy`. The two workers
+    /// connect with `program`, and the driver itself with `url`.
+    async fn new(variant: &str, url: &str, program: &str) -> Result<Self> {
         let mut words = variant.split_whitespace();
         let max_retries = words.next().context("the number of retries")?.parse()?;
         let is_busy = match words.next() {
@@ -369,9 +371,12 @@ impl Workers {
             Some("busy") => true,
             Some(other) => bail!("unknown variant {other}"),
         };
-        let options: PgConnectOptions = url.parse()?;
         // A lock that is too strong must end the test, not hold it up.
-        let options = options.options([("lock_timeout", "10s")]);
+        let impatient = |url: &str| {
+            let options: PgConnectOptions = url.parse()?;
+            anyhow::Ok(options.options([("lock_timeout", "10s")]))
+        };
+        let (options, program) = (impatient(url)?, impatient(program)?);
         let pool = PgPoolOptions::new()
             .max_connections(2)
             .connect_with(options.clone())
@@ -386,7 +391,7 @@ impl Workers {
         Ok(Self {
             pool,
             is_busy,
-            sides: [Side::new(0, &options).await?, Side::new(1, &options).await?],
+            sides: [Side::new(0, &program).await?, Side::new(1, &program).await?],
             options,
             gates,
             sources: BTreeMap::new(),

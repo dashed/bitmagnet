@@ -2,11 +2,14 @@
 //! stdin and stdout, and a database of their own.
 
 use std::io::{BufRead as _, Write as _};
-use std::path::Path;
 
 use anyhow::{bail, Context as _, Result};
 use serde_json::{json, Value};
 use sqlx::{Connection as _, PgConnection};
+
+mod roles;
+
+use roles::Roles;
 
 /// Real code whose steps spock picks.
 pub(crate) trait Drive {
@@ -53,8 +56,7 @@ pub(crate) struct Database {
     name: String,
     /// As a superuser. The program under test gets one from [`Database::roles`].
     pub(crate) url: String,
-    /// Roles belong to the whole server, so their names have to differ too.
-    roles: Vec<String>,
+    roles: Option<Roles>,
 }
 
 impl Database {
@@ -82,49 +84,16 @@ impl Database {
             server,
             name,
             url: url.to_string(),
-            roles: Vec::new(),
+            roles: None,
         })
     }
 
-    /// Makes the roles of a deployed program, as `testdata/roles/FILE` says, and
-    /// returns the URL that the program connects with.
-    ///
-    /// A superuser may do everything, so a right that the deployed program lacks
-    /// does not show when it runs as one.
-    #[allow(dead_code, reason = "not every program has its roles in a file yet")]
+    /// Makes the roles of `testdata/roles/FILE`, and returns the URL that the
+    /// deployed program connects with.
     pub(crate) async fn roles(&mut self, file: &str) -> Result<String> {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../testdata/roles")
-            .join(file);
-        let mut sql =
-            std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-        let mut runtime = String::new();
-        for role in ["owner", "runtime"] {
-            runtime = format!("{}_{role}", self.name);
-            let named = sql.replace(&format!("{{{role}}}"), &format!(r#""{runtime}""#));
-            if named != sql {
-                self.roles.push(runtime.clone());
-            }
-            sql = named;
-        }
-        let mut admin = PgConnection::connect(&self.url).await?;
-        for role in &self.roles {
-            // Left by a run that was killed.
-            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-                r#"DROP ROLE IF EXISTS "{role}""#
-            )))
-            .execute(&mut admin)
-            .await?;
-        }
-        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
-            .execute(&mut admin)
-            .await
-            .with_context(|| format!("make the roles of {file}"))?;
-        let mut url = reqwest::Url::parse(&self.url)?;
-        url.set_username(&runtime)
-            .and_then(|()| url.set_password(Some("test")))
-            .map_err(|()| anyhow::anyhow!("no user in the database's URL"))?;
-        Ok(url.to_string())
+        let (roles, url) = Roles::make(&self.url, file).await?;
+        self.roles = Some(roles);
+        Ok(url)
     }
 
     pub(crate) async fn drop(self) -> Result<()> {
@@ -135,12 +104,9 @@ impl Database {
         )))
         .execute(&mut admin)
         .await?;
-        // What they owned and were granted went with the database.
-        for role in self.roles {
-            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(r#"DROP ROLE "{role}""#)))
-                .execute(&mut admin)
-                .await?;
+        match self.roles {
+            Some(roles) => roles.drop(&mut admin).await,
+            None => Ok(()),
         }
-        Ok(())
     }
 }

@@ -16,10 +16,10 @@ pub const MAX_INBOUND_VALUES: usize = 32_768;
 impl KrpcMessage {
     /// Decode the permissive-but-bounded production inbound KRPC projection.
     ///
-    /// Unlike [`KrpcMessage::decode`], typed dictionaries accept unsorted and
-    /// duplicate fields like Go's struct decoder. Every occurrence is decoded
-    /// and the last successful one wins. Unknown values are validated and
-    /// discarded without constructing a generic value tree.
+    /// Typed dictionaries accept unsorted and duplicate fields like Go's struct
+    /// decoder. Every occurrence is decoded and the last successful one wins.
+    /// Unknown values are validated and discarded without constructing a
+    /// generic value tree.
     pub fn decode_inbound(input: &[u8]) -> Result<Self, InboundError> {
         Cursor::new(input)?.parse_message()
     }
@@ -797,6 +797,9 @@ fn valid_generic_integer(raw: &[u8]) -> bool {
         && (digits.len() == 1 || digits[0] != b'0')
         && !(raw.starts_with(b"-") && digits == b"0")
 }
+
+#[cfg(kani)]
+mod proofs;
 
 #[cfg(test)]
 mod tests {

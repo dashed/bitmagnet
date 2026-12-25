@@ -1,12 +1,12 @@
 ----------------------------- MODULE WorkerLoop -----------------------------
-\* The Rust process_torrent worker's own loop: polls, jobs, the exclusion list,
+\* The loop of the Rust process_torrent worker: polls, jobs, the exclusion list,
 \* shutdown and restart. A job deletes its torrent and blocks the hash in one
 \* transaction, so the loop has nothing in memory that it must write at the end.
 \* sole_settlement.spock covers what happens to the torrents inside a job, and
 \* blocked_hashes.spock how a hash gets into the filter.
 \*
 \* Variable   Written in the code by
-\* loop       ProcessTorrentWorker::run_until, drain (worker.rs)
+\* loop       worker::work (bitmagnet-queue worker.rs), as the batch worker's
 \* status     the claim transaction (claim.rs); retry backoff
 \* step       persist_for_job: one transaction (writer_plan.rs, persist.rs)
 \* deleted    the same transaction, with the hash in the filter
@@ -24,8 +24,8 @@ CONSTANTS
     \* Each of these, when TRUE, breaks the design on purpose.
     ForgetsOldest,      \* a full exclusion list drops its oldest entry and polls at once
     SkipsDeletes,       \* a job may be processed without deleting its torrent
-    WaitsForItsJob,     \* a stop waits until the job ends, however long that takes (Consumer, pg.rs)
-    ClaimsAfterStop,    \* a claim in flight at a stop may still take a job (run_until, worker.rs)
+    WaitsForItsJob,     \* a stop waits until the job ends, however long that takes
+    ClaimsAfterStop,    \* a claim in flight at a stop may still take a job
     RetriesAtOnce,      \* a job whose claim was lost with its connection is claimed again at once
     FilterLasts,        \* a job that the locked filter kept from its work is left alone for good
     \* These do not: they allow one outage of the database, and one long lock of the filter.

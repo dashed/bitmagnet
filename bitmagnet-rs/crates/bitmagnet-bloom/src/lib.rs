@@ -12,6 +12,8 @@
 //! geometry, and rejects mismatched headers, invalid cached indexes, truncated
 //! input, and trailing bytes before publishing a filter.
 
+#![cfg_attr(kani, feature(proc_macro_hygiene, stmt_expr_attributes))]
+
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::num::NonZeroUsize;
@@ -499,7 +501,8 @@ impl Addition {
     /// last one.
     fn decrements(&self, geometry: StableBloomGeometry) -> impl Iterator<Item = usize> {
         let start = self.decrement_start;
-        (0..geometry.decrement_cells()).map(move |offset| (start + offset) % geometry.cell_count())
+        (0..geometry.decrement_cells())
+            .map(move |offset| cell_of_run(start, offset, geometry.cell_count()))
     }
 
     /// Every cell that it reads or writes.
@@ -530,12 +533,13 @@ fn test_cells(cells: &(impl Bytes + ?Sized), geometry: StableBloomGeometry, data
 
 fn apply(cells: &mut (impl Bytes + ?Sized), geometry: StableBloomGeometry, addition: &Addition) {
     let bits_per_cell = geometry.bits_per_cell();
-    for index in addition.decrements(geometry) {
-        let value = get_cell(cells, bits_per_cell, index);
-        if value != 0 {
-            set_cell(cells, bits_per_cell, index, value - 1);
-        }
-    }
+    decrement_adjacent(
+        cells,
+        bits_per_cell,
+        addition.decrement_start,
+        geometry.decrement_cells(),
+        geometry.cell_count(),
+    );
     for &index in &addition.set {
         set_cell(cells, bits_per_cell, index, geometry.max_cell_value());
     }
@@ -599,6 +603,43 @@ fn set_bits(data: &mut (impl Bytes + ?Sized), mut offset: usize, mut length: u8,
         offset += usize::from(take);
         value = if take == 8 { 0 } else { value >> take };
         length -= take;
+    }
+}
+
+/// Takes one from each of the `count` cells from `start` on, unless it is zero.
+fn decrement_adjacent(
+    cells: &mut (impl Bytes + ?Sized),
+    bits_per_cell: u8,
+    start: usize,
+    count: usize,
+    cell_count: usize,
+) {
+    #[cfg_attr(
+        kani,
+        kani::loop_invariant(proofs::run_is_decremented(
+            on_entry(proofs::first_held()),
+            start,
+            kani::index,
+            cell_count
+        ))
+    )]
+    #[cfg_attr(kani, kani::loop_modifies(proofs::all_that_changes()))]
+    for offset in 0..count {
+        let index = cell_of_run(start, offset, cell_count);
+        let value = get_cell(cells, bits_per_cell, index);
+        if value != 0 {
+            set_cell(cells, bits_per_cell, index, value - 1);
+        }
+    }
+}
+
+const fn cell_of_run(start: usize, offset: usize, cell_count: usize) -> usize {
+    let ahead = start + offset;
+    // The cell after the last one is the first.
+    if ahead < cell_count {
+        ahead
+    } else {
+        ahead - cell_count
     }
 }
 
@@ -669,6 +710,9 @@ impl<'a> SliceCursor<'a> {
     }
 }
 
+#[cfg(kani)]
+mod proofs;
+
 #[cfg(test)]
 #[path = "block_filter_parity.rs"]
 mod block_filter_parity;
@@ -701,6 +745,25 @@ mod tests {
 
     fn assert_send_sync<T: Send + Sync>() {}
     fn assert_send<T: Send>() {}
+
+    /// The filter forgets, also in production: "once added, always found" is false. Three decrements
+    /// that hit the same cell of an entry are enough, with the 10 million cells of the DHT crawler.
+    #[test]
+    fn the_production_filter_can_forget_an_entry_after_three_more() {
+        let geometry = geometry(10_000_000, 2, 5, 49);
+        let (low, high) = hash_kernel(b"entry");
+        let hit = bloom_index(low, high, 0, geometry.cell_count());
+        let mut filter = StableBloomFilter::new(geometry);
+        let mut starts = ScriptedStarts::new([0, hit, hit, hit]);
+        filter.add(b"entry", &mut starts);
+
+        let found = [b"one", b"two", b"six"].map(|other| {
+            filter.add(other, &mut starts);
+            filter.test(b"entry")
+        });
+
+        assert_eq!(found, [true, true, false]);
+    }
 
     #[test]
     fn geometry_is_validated_and_lengths_are_bounded() {

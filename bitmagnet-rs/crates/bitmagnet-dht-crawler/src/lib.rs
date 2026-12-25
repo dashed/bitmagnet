@@ -12,6 +12,7 @@
 //! admission remain deferred.
 
 mod app_config;
+mod batch_write;
 mod blocked_torrents;
 mod downstream_composition;
 mod get_peers;
@@ -90,14 +91,8 @@ pub use persist_torrent_worker::{
     DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig, DhtPersistTorrentWorkerExit,
     DhtPersistTorrentWorkerStats, DhtPersistTorrentWorkerStatsHandle, DhtTorrentBatchWriter,
 };
-pub use pg_save::PgSaveError;
-pub use pg_source_batch_writer::{
-    PgDhtSourceBatchWriter, PgDhtSourceBatchWriterError, PG_DHT_SOURCE_WRITE_CHUNK_LIMIT,
-};
-pub use pg_torrent_batch_writer::{
-    PgDhtTorrentBatchWriter, PgDhtTorrentBatchWriterError, PG_DHT_TORRENT_SMALL_WRITE_CHUNK_LIMIT,
-    PG_DHT_TORRENT_WRITE_CHUNK_LIMIT,
-};
+pub use pg_source_batch_writer::PgDhtSourceBatchWriter;
+pub use pg_torrent_batch_writer::PgDhtTorrentBatchWriter;
 pub use pg_torrent_triage_lookup::PgDhtTorrentTriageLookup;
 pub use pg_torrent_v2_lookup::PgDhtTorrentV2Lookup;
 pub use pipeline_supervisor::{
@@ -130,17 +125,11 @@ pub(crate) use observe_only_supervisor::DhtCrawlerObserveOnlyConfigError;
 pub(crate) use peer_wire_meta_info_requester::{
     random_metainfo_peer_id, DhtPeerWireMetaInfoRequester, DhtPeerWireMetaInfoRequesterConfig,
 };
-pub(crate) use persist_source::{
-    DhtPersistSourceWorkerStatsHandle, DhtSourceBatchWriteError, DhtSourceWrite,
-};
+pub(crate) use persist_source::{DhtPersistSourceWorkerStatsHandle, DhtSourceWrite};
 pub(crate) use persist_source_route::{DhtPersistSourceInput, DhtPersistSourceReceiver};
-pub(crate) use persist_torrent::{
-    DhtTorrentPersistPlan, DhtTorrentPlanDiagnostic, DhtTorrentPlanner,
-};
 pub(crate) use persist_torrent_route::DhtPersistTorrentReceiver;
 pub(crate) use persist_torrent_worker::{
-    DhtExistingV2Row, DhtTorrentBatchWriteError, DhtTorrentV2Lookup,
-    PersistTorrentCollaboratorError,
+    DhtExistingV2Row, DhtTorrentV2Lookup, PersistTorrentCollaboratorError,
 };
 pub(crate) use pipeline_supervisor::DhtCrawlerPipelineLifecycleHandle;
 pub(crate) use request_meta_info::{

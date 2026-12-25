@@ -1,8 +1,7 @@
 // When a queue worker claims, waits, goes on after an error, and stops.
 //
-// Code: worker::work (bitmagnet-queue worker.rs), which the batch worker uses. `one_loop` is what it
-// has to do. One older loop is left, and #53 replaces it: ProcessTorrentWorker::run_until
-// (bitmagnet-processor worker.rs).
+// Code: worker::work (bitmagnet-queue worker.rs), which both workers use. `one_loop` is what it has to
+// do.
 //
 // What a job writes is not in here: see sole_settlement.spock and batch_queue.spock. The order of
 // the exclusion list is in worker_loop/WorkerLoop.tla.
@@ -18,17 +17,17 @@ const ERRORS: Nat;
 const STALLS: Nat;
 // The COMMIT of a job is not answered while its worker lives.
 const COMMITS_HANG: Bool;
-// Each of these is wrong. The comment says who does it today.
-// A database error in the claim or the settle ends the process. Nobody since #53.
+// Each of these is wrong. Before #53 there was a program that did it, but for the last two.
+// A database error in the claim or the settle ends the process.
 const ENDS_ON_ERROR: Bool;
-// A stop waits for the job for as long as it runs. Nobody since #53.
+// A stop waits for the job for as long as it runs.
 const WAITS_FOR_ITS_JOB: Bool;
-// SIGTERM kills the process, as nothing handles it. Nobody since #53.
+// SIGTERM kills the process, as nothing handles it.
 const DIES_OF_A_STOP: Bool;
 // A stop waits for a claim that hangs or is slow, and that claim may still take a job.
-// process_torrent.
 const WAITS_FOR_A_CLAIM: Bool;
-// It polls again at once after an error. Nobody, unless a supervisor restarts it at once.
+// It polls again at once after an error. A program that ends on its first error does so too, if
+// somebody starts it again at once.
 const POLLS_AT_ONCE: Bool;
 // It never takes a job.
 const REFUSES_EVERYTHING: Bool;
@@ -480,23 +479,29 @@ model one_loop_gets_everything_done {
     ];
 }
 
-// For a real worker that has a bug in what is left out.
-model one_loop_without_stalls {
-    ..one_loop;
-    const STALLS = 0;
-}
-
 // Short runs of these get as far as a COMMIT whose answer is lost, or that a stop does not wait for.
 model one_loop_with_errors {
-    ..one_loop_without_stalls;
+    ..one_loop;
     const STOPS = 0;
     const KILLS = 0;
     const ERRORS = 4;
+    const STALLS = 0;
 }
 
 model one_loop_with_stops {
-    ..one_loop_without_stalls;
+    ..one_loop;
     const STOPS = 6;
+    const KILLS = 0;
+    const STALLS = 0;
+    const BAD_POLLS = 0;
+    const ERRORS = 0;
+}
+
+// Smaller, so that a short run stops the worker while its claim has no answer.
+model one_loop_with_a_stalled_claim {
+    ..one_loop;
+    type Job = {a};
+    const STOPS = 1;
     const KILLS = 0;
     const BAD_POLLS = 0;
     const ERRORS = 0;
@@ -544,20 +549,6 @@ model bug_refuses_everything {
     ..one_loop_gets_everything_done;
     const REFUSES_EVERYTHING = true;
     expect = property(State::every_job_is_processed);
-}
-
-// ---- The program that is wrong today, as it is. The driver has to follow it through this.
-
-// Smaller, so that a short run gets to what is wrong.
-model process_torrent_today {
-    ..one_loop;
-    type Job = {a};
-    const STOPS = 1;
-    const KILLS = 0;
-    const BAD_POLLS = 0;
-    const ERRORS = 0;
-    const WAITS_FOR_A_CLAIM = true;
-    expect = invariant(State::takes_nothing_after_a_stop);
 }
 
 // ---- The real workers
@@ -621,12 +612,10 @@ test bug_batch_is_restarted_at_once {
     expect = diverges;
 }
 
-// The process_torrent worker already does all that one loop has to, unless a stop meets a claim. The
-// driver stops it between two claims.
+// The same loop with the other program, which also flushes, and may leave a job to Go.
 test process_torrent_worker {
     ..batch_worker;
-    model = one_loop_without_stalls;
-    args = ["process-torrent", "stops=2", "kills=1", "polls=1", "errors=2", "stalls=0"];
+    args = ["process-torrent", "stops=2", "kills=1", "polls=1", "errors=2", "stalls=1"];
 }
 
 test process_torrent_worker_with_errors {
@@ -643,14 +632,29 @@ test process_torrent_worker_with_stops {
     strategy = coverage;
 }
 
-// Then it takes a job after the stop:
-test known_bug_process_torrent_claims_after_a_stop {
-    ..batch_worker;
-    model = process_torrent_today;
+// A stop drops a claim that has no answer. Until #53 it waited for the claim, and ran its job.
+test process_torrent_worker_with_a_stalled_claim {
+    ..process_torrent_worker;
+    model = one_loop_with_a_stalled_claim;
     args = ["process-torrent", "stops=1", "kills=0", "polls=0", "errors=0", "stalls=1"];
+}
+
+// The worker hears of the stop only when its claim has an answer:
+test bug_process_torrent_waits_for_its_claim {
+    ..process_torrent_worker_with_a_stalled_claim;
+    args = [
+        "process-torrent",
+        "stops=1",
+        "kills=0",
+        "polls=0",
+        "errors=0",
+        "stalls=1",
+        "waits-for-its-claim"
+    ];
+    // It stops at the first.
     seeds = 30;
     shrink = false;
-    expect = invariant(State::takes_nothing_after_a_stop);
+    expect = diverges;
 }
 
 // The jobs are of a kind that this worker leaves to Go:
@@ -662,7 +666,7 @@ test bug_process_torrent_refuses_everything {
         "kills=1",
         "polls=1",
         "errors=2",
-        "stalls=0",
+        "stalls=1",
         "refuses-everything"
     ];
     shrink = false;

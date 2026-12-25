@@ -7,6 +7,10 @@
 //! failed lifecycle while still holding the claim lock. The torrents that failed
 //! and those that changed meanwhile go into new jobs, which that transaction queues.
 //!
+//! When to claim, wait and stop is not decided here but by the loop of
+//! all queue workers, [`bitmagnet_queue::worker::work`]. This module says what
+//! the worker claims, what a job does, and what is logged and counted.
+//!
 //! Go's handler (`internal/processor/queue/handler.go`) runs with concurrency
 //! one, a ten-minute job timeout, and the queue server's 30-second idle poll.
 //! The worker keeps those defaults and Go's error text:
@@ -22,7 +26,7 @@
 //!
 //! Only payloads that explicitly request the `default` workflow with all three
 //! attach flags false are ever claimed (see
-//! [`bitmagnet_queue::QueueStore::consume_admitted_process_torrent`]). A claimed
+//! [`ProcessTorrentAdmission::FlagsOff`]). A claimed
 //! job that the Rust kernel still cannot reproduce — for example a sourced
 //! explicit hint without a live resolver, a hint value Go would write back
 //! differently, or an input over the loader's bounds — is abstained
@@ -106,11 +110,6 @@
 //! A job can run again after it has deleted its torrents. A torrent that is
 //! missing and blocked is therefore done, not missing.
 //!
-//! A database error while claiming or settling never stops the worker. Like
-//! Go's `serverHandler`, it logs `error handling job`, waits one check
-//! interval, and polls again; the claim transaction rolls back, so the row is
-//! claimed again once the database recovers.
-//!
 //! Beside the counters, the worker exports when its last poll completed and
 //! when it last settled a job, and how long each job took from its claim
 //! ([`register_progress_metrics`]). Its loop also keeps a liveness check
@@ -120,15 +119,16 @@
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use bitmagnet_blocking::{blocked, BlockError};
+use bitmagnet_queue::worker::{poll_once, work, Event, Pace, QueueWork, Refused, WorkerCounts};
 use bitmagnet_queue::{
-    AdmittedConsumeOutcome, ConsumeOutcome, DequeuedJob, JobVerdict, ProcessTorrentAdmission,
-    ProcessTorrentParams, ProtocolId, QueueJob, QueuePgError, QueueStore,
+    AdmittedConsumeOutcome, Claim, ConsumeOutcome, DequeuedJob, JobVerdict,
+    ProcessTorrentAdmission, ProcessTorrentParams, ProtocolId, QueueJob, QueuePgError, QueueStore,
+    PROCESS_TORRENT,
 };
 use futures::FutureExt;
 use prometheus::{Gauge, HistogramVec, IntCounter, IntCounterVec};
@@ -287,15 +287,29 @@ const SOLE_UNSUPPORTED: &str = "unsupported";
 /// The sole-failure `class` of a job a retry would refuse again.
 const SOLE_DETERMINISTIC: &str = "deterministic";
 
-/// What a claimed job's handler noted for the poll's counters.
-#[derive(Default)]
+/// What is noted during a poll, for its counters.
 struct JobNotes {
+    polled: Instant,
+    /// When the job was claimed, if its handler ran.
+    claimed: OnceLock<Instant>,
     /// Why the job was refused, if it was.
     refused: OnceLock<AbstainReason>,
     /// How many torrents had changed and go into a new job, if there are any.
     put_back: OnceLock<usize>,
     /// The job's torrents could not be deleted, or their hashes not be blocked.
     deletion_failed: OnceLock<()>,
+}
+
+impl JobNotes {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            polled: Instant::now(),
+            claimed: OnceLock::new(),
+            refused: OnceLock::new(),
+            put_back: OnceLock::new(),
+            deletion_failed: OnceLock::new(),
+        })
+    }
 }
 
 /// Runtime knobs for [`ProcessTorrentWorker`].
@@ -362,6 +376,7 @@ pub struct ProcessTorrentWorker {
     put_back: Option<IntCounter>,
     already_blocked: Option<IntCounter>,
     progress: Option<ProgressMetrics>,
+    counts: WorkerCounts,
     liveness: Arc<WorkerLiveness>,
 }
 
@@ -382,8 +397,8 @@ pub struct ProgressMetrics {
 }
 
 impl ProgressMetrics {
-    /// A poll completed; `job` is its job's outcome label, claimed at
-    /// `claimed`, if it had one.
+    /// A poll completed; `job` is its job's outcome label, if it had one, and
+    /// ran since `claimed`.
     fn observe(&self, job: Option<&str>, claimed: Instant) {
         let now = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
@@ -419,6 +434,7 @@ impl ProcessTorrentWorker {
             put_back: None,
             already_blocked: None,
             progress: None,
+            counts: WorkerCounts::new(PROCESS_TORRENT),
             liveness,
         }
     }
@@ -429,6 +445,14 @@ impl ProcessTorrentWorker {
     #[must_use]
     pub fn liveness(&self) -> Arc<WorkerLiveness> {
         Arc::clone(&self.liveness)
+    }
+
+    /// Count database errors and dropped jobs in `counts`, which the program
+    /// registered.
+    #[must_use]
+    pub fn with_queue_counts(mut self, counts: WorkerCounts) -> Self {
+        self.counts = counts;
+        self
     }
 
     /// Count settled and abstained jobs by `outcome` label, and abstained ones
@@ -486,139 +510,49 @@ impl ProcessTorrentWorker {
         }
     }
 
-    /// Claim, run, and settle at most one admitted job.
+    /// Claim, run, and settle at most one admitted job, without the loop.
     ///
     /// A database error is logged and counted before it is returned.
-    ///
-    /// The liveness check is armed `claiming` for the pool's acquire timeout,
-    /// then `job` for the job timeout once a job is claimed, naming the job,
-    /// whose claim is logged at info.
     pub async fn run_once(&self) -> Result<AdmittedConsumeOutcome, QueuePgError> {
-        self.poll().await.0
+        poll_once(self.store.pool(), &self.polls(), &self.pace(), &self.counts).await
     }
 
-    /// [`Self::run_once`], and whether the loop sleeps before the next poll:
-    /// after an empty or failed poll, or an abstention that did not fit the
-    /// exclusion list.
-    async fn poll(&self) -> (Result<AdmittedConsumeOutcome, QueuePgError>, bool) {
-        let started = Instant::now();
-        self.liveness.arm(
-            WorkerPhase::Claiming,
-            self.store.pool().options().get_acquire_timeout(),
-        );
-        let excluded = self.excluded_ids();
-        let admission = self.admission();
-        let notes = JobNotes::default();
-        let claimed = OnceLock::new();
-        let outcome = self
-            .store
-            .consume_admitted_process_torrent_with(admission, &excluded, |job| {
-                let _ = claimed.set(Instant::now());
-                self.liveness.arm_job(&job.id, self.config.job_timeout);
-                tracing::info!(
-                    job_id = %job.id,
-                    priority = job.priority,
-                    retries = job.retries,
-                    "claimed process_torrent job"
-                );
-                self.handle(job, admission, &notes)
-            })
-            .await;
-        let sleep = match &outcome {
-            Ok(outcome) => {
-                let unexcluded = self.observe(outcome, &notes);
-                unexcluded
-                    || matches!(
-                        outcome,
-                        AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty)
-                    )
-            }
-            Err(error) => {
-                tracing::error!(%error, "error handling process_torrent job");
-                self.count("error", "");
-                true
-            }
-        };
-        if let Some(progress) = &self.progress {
-            // A job past its deadline settles without running its handler:
-            // its duration runs from the poll's start.
-            progress.observe(
-                outcome.as_ref().ok().and_then(job_outcome),
-                claimed.get().copied().unwrap_or(started),
-            );
-        }
-        (outcome, sleep)
-    }
-
-    /// Poll until `shutdown` resolves.
+    /// Take jobs until `shutdown` resolves, as [`work`] says.
     ///
-    /// The loop self-chains after a claim. When no admitted job was eligible
-    /// or the attempt failed with a database error it sleeps `check_interval`,
-    /// like Go's `serverHandler.start`, moved by a uniform draw within
-    /// `±check_jitter` (none by default). So it does after an abstention that
-    /// it could not exclude, the exclusion list being full. Errors never end
-    /// the loop.
-    ///
-    /// A job in flight when `shutdown` resolves gets `shutdown_grace` to
-    /// settle. After that it is dropped, which rolls back its claim
-    /// transaction: the row keeps its status, retries, and error, so it is
-    /// claimed again later. This is what Go does when its queue context is
-    /// cancelled on stop; side effects already committed by the writer stay,
-    /// and the next run of the job redoes them.
-    ///
-    /// The idle sleep arms the liveness check `idle` until its poll.
+    /// Side effects that a dropped job has already committed stay, and its next
+    /// run redoes them, as when Go cancels its queue context on a stop.
     pub async fn run_until<S>(&self, shutdown: S)
     where
         S: Future<Output = ()>,
     {
-        tokio::pin!(shutdown);
-        let mut rng = fastrand::Rng::new();
-        loop {
-            if (&mut shutdown).now_or_never().is_some() {
-                return;
-            }
-            let run = self.poll();
-            tokio::pin!(run);
-            let (_, sleep) = tokio::select! {
-                biased;
-                polled = &mut run => polled,
-                () = &mut shutdown => return self.drain(run).await,
-            };
-            if sleep {
-                let poll_at = tokio::time::Instant::now()
-                    + jittered(
-                        self.config.check_interval,
-                        self.config.check_jitter,
-                        &mut rng,
-                    );
-                self.liveness.arm_until(WorkerPhase::Idle, Some(poll_at));
-                tokio::select! {
-                    biased;
-                    () = &mut shutdown => return,
-                    () = tokio::time::sleep_until(poll_at) => {}
-                }
-            } else {
-                tokio::task::yield_now().await;
-            }
+        let (polls, pace) = (self.polls(), self.pace());
+        work(
+            self.store.pool(),
+            &polls,
+            &pace,
+            &self.counts,
+            None,
+            shutdown,
+        )
+        .await;
+    }
+
+    fn polls(&self) -> Polls<'_> {
+        Polls {
+            worker: self,
+            admission: self.admission(),
+            notes: Mutex::new(JobNotes::new()),
         }
     }
 
-    /// Let the in-flight `run` settle within `shutdown_grace`, else drop it.
-    async fn drain<F>(&self, run: Pin<&mut F>)
-    where
-        F: Future,
-    {
-        // `run_once` has already logged and counted a database error.
-        if tokio::time::timeout(self.config.shutdown_grace, run)
-            .await
-            .is_ok()
-        {
-            return;
+    fn pace(&self) -> Pace {
+        let config = &self.config;
+        Pace {
+            check_interval: config.check_interval,
+            check_jitter: config.check_jitter,
+            job_timeout: config.job_timeout,
+            stop_grace: config.shutdown_grace,
         }
-        tracing::warn!(
-            shutdown_grace = %go_duration(self.config.shutdown_grace),
-            "abandoning the in-flight process_torrent job at shutdown; its claim rolls back and the row stays queued"
-        );
     }
 
     /// Run `job`; on a refusal, record its reason in `notes`.
@@ -635,28 +569,24 @@ impl ProcessTorrentWorker {
         notes: &JobNotes,
     ) -> JobVerdict {
         let processed = AssertUnwindSafe(self.process(&job, admission, notes)).catch_unwind();
-        let verdict = match tokio::time::timeout(self.config.job_timeout, processed).await {
-            Ok(Ok(Ok(verdict))) => verdict,
-            Ok(Ok(Err(Refusal::Abstain(reason, text)))) => {
+        let verdict = match processed.await {
+            Ok(Ok(verdict)) => verdict,
+            Ok(Err(Refusal::Abstain(reason, text))) => {
                 let _ = notes.refused.set(reason);
                 JobVerdict::Abstain(text)
             }
-            Ok(Ok(Err(Refusal::Fail(reason, text)))) => {
+            Ok(Err(Refusal::Fail(reason, text))) => {
                 let _ = notes.refused.set(reason);
                 JobVerdict::FailNow(text)
             }
-            Ok(Ok(Err(Refusal::Split(reason, jobs)))) => {
+            Ok(Err(Refusal::Split(reason, jobs))) => {
                 let _ = notes.refused.set(reason);
                 JobVerdict::Split(jobs)
             }
-            Ok(Err(payload)) => JobVerdict::Fail(redact_api_key(&format!(
+            Err(payload) => JobVerdict::Fail(redact_api_key(&format!(
                 "job handler panicked: {}",
                 panic_message(&*payload)
             ))),
-            Err(_) => JobVerdict::Fail(format!(
-                "job exceeded its {} timeout: context deadline exceeded",
-                go_duration(self.config.job_timeout)
-            )),
         };
         redacted_for(admission, verdict)
     }
@@ -876,12 +806,27 @@ impl ProcessTorrentWorker {
         matches!(self.admission(), ProcessTorrentAdmission::Sole)
     }
 
-    /// Count and log `outcome`, and exclude an abstained job. `true` when the
-    /// abstained job could not be excluded.
-    fn observe(&self, outcome: &AdmittedConsumeOutcome, notes: &JobNotes) -> bool {
+    /// Count and log how a poll ended.
+    fn observe(&self, outcome: &Result<AdmittedConsumeOutcome, QueuePgError>, notes: &JobNotes) {
+        match outcome {
+            Ok(outcome) => self.observe_job(outcome, notes),
+            // The loop has logged it.
+            Err(_) => self.count("error", ""),
+        }
+        if let Some(progress) = &self.progress {
+            // A job past its deadline settles without running its handler:
+            // its duration runs from the poll's start.
+            progress.observe(
+                outcome.as_ref().ok().and_then(job_outcome),
+                notes.claimed.get().copied().unwrap_or(notes.polled),
+            );
+        }
+    }
+
+    fn observe_job(&self, outcome: &AdmittedConsumeOutcome, notes: &JobNotes) {
         let refused = notes.refused.get().copied();
         let label = match outcome {
-            AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty) => return false,
+            AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty) => return,
             AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { job }) => {
                 self.observe_processed(job, notes);
                 "processed"
@@ -919,17 +864,14 @@ impl ProcessTorrentWorker {
                 }
                 "failed"
             }
-            AdmittedConsumeOutcome::Abstained { job, .. } => {
+            AdmittedConsumeOutcome::Abstained { .. } => {
                 // Only the handler abstains, and it always records why.
                 let reason = refused.unwrap_or(AbstainReason::Unsupported);
-                let excluded = self.exclude(job, reason);
-                self.count("abstained", reason.label());
-                return !excluded;
+                return self.count("abstained", reason.label());
             }
         };
         let reason = notes.deletion_failed.get().map_or("", |()| DELETION);
         self.count(label, reason);
-        false
     }
 
     /// Count and log what a processed job has left for another one. A torrent that
@@ -952,6 +894,78 @@ impl ProcessTorrentWorker {
     fn count(&self, outcome: &str, reason: &str) {
         if let Some(metrics) = &self.metrics {
             metrics.with_label_values(&[outcome, reason]).inc();
+        }
+    }
+}
+
+/// What the loop asks of the worker, for one run of the loop.
+struct Polls<'a> {
+    worker: &'a ProcessTorrentWorker,
+    admission: ProcessTorrentAdmission,
+    /// The notes of the poll that runs now, or of the last one.
+    notes: Mutex<Arc<JobNotes>>,
+}
+
+impl Polls<'_> {
+    fn notes(&self) -> Arc<JobNotes> {
+        Arc::clone(&self.notes.lock().expect("notes lock"))
+    }
+}
+
+impl QueueWork for Polls<'_> {
+    fn claim(&self) -> Claim<'_> {
+        Claim::ProcessTorrent {
+            admission: self.admission,
+            excluded_ids: self.worker.excluded_ids(),
+        }
+    }
+
+    async fn handle(&self, job: DequeuedJob) -> JobVerdict {
+        let notes = self.notes();
+        self.worker.handle(job, self.admission, &notes).await
+    }
+
+    fn timed_out(&self, limit: Duration) -> String {
+        format!(
+            "job exceeded its {} timeout: context deadline exceeded",
+            go_duration(limit)
+        )
+    }
+
+    fn refused(&self, job: &DequeuedJob) -> Refused {
+        // The handler has just noted why, for this job and no other.
+        let reason = self.notes().refused.get().copied();
+        if (self.worker).exclude(job, reason.unwrap_or(AbstainReason::Unsupported)) {
+            Refused::Remembered
+        } else {
+            Refused::NotRemembered
+        }
+    }
+
+    fn seen(&self, event: Event<'_>) {
+        let ProcessTorrentWorker {
+            liveness, config, ..
+        } = self.worker;
+        match event {
+            Event::Polls => {
+                *self.notes.lock().expect("notes lock") = JobNotes::new();
+                let wait = self.worker.store.pool().options().get_acquire_timeout();
+                liveness.arm(WorkerPhase::Claiming, wait);
+            }
+            Event::Claimed(job) => {
+                let _ = self.notes().claimed.set(Instant::now());
+                liveness.arm_job(&job.id, config.job_timeout);
+                tracing::info!(
+                    job_id = %job.id,
+                    priority = job.priority,
+                    retries = job.retries,
+                    "claimed process_torrent job"
+                );
+            }
+            Event::Polled(outcome) => self.worker.observe(outcome, &self.notes()),
+            Event::Pauses { until } => liveness.arm_until(WorkerPhase::Idle, Some(until)),
+            // This worker does not delete the finished jobs.
+            Event::CleansUp => {}
         }
     }
 }
@@ -1126,18 +1140,6 @@ pub fn register_progress_metrics(
         last_settled,
         job_duration,
     })
-}
-
-/// `interval` moved by a uniform draw from `[-jitter, +jitter]`, so the mean
-/// stays `interval`. A jitter above the interval is capped at it, so the
-/// result is never negative.
-fn jittered(interval: Duration, jitter: Duration, rng: &mut fastrand::Rng) -> Duration {
-    let jitter = jitter.min(interval);
-    if jitter.is_zero() {
-        return interval;
-    }
-    let nanos = u64::try_from(jitter.as_nanos()).unwrap_or(u64::MAX);
-    interval + Duration::from_nanos(rng.u64(0..=nanos.saturating_mul(2))) - jitter
 }
 
 fn go_handler_failure(error: &dyn std::fmt::Display) -> JobVerdict {
@@ -1559,7 +1561,7 @@ mod tests {
             for (payload, text) in &refused {
                 match (
                     worker
-                        .process(&job(payload.clone()), admission, &JobNotes::default())
+                        .process(&job(payload.clone()), admission, &JobNotes::new())
                         .await,
                     admission,
                 ) {
@@ -1592,7 +1594,7 @@ mod tests {
             let control = format!(r#"{{{explicit},"InfoHashes":["{hash}"]}}"#);
             assert!(
                 matches!(
-                    worker.process(&job(control), admission, &JobNotes::default()).await,
+                    worker.process(&job(control), admission, &JobNotes::new()).await,
                     Ok(JobVerdict::Fail(ref error)) if error.starts_with(GO_HANDLER_ERROR_PREFIX)
                 ),
                 "{admission:?}"
@@ -1979,13 +1981,13 @@ mod tests {
             AbstainReason::Unsupported,
             AbstainReason::Conflict,
         ] {
-            let notes = JobNotes::default();
+            let notes = JobNotes::new();
             let _ = notes.refused.set(reason);
             let split = AdmittedConsumeOutcome::Split {
                 job: job.clone(),
                 children: 2,
             };
-            assert!(!worker.observe(&split, &notes));
+            worker.observe_job(&split, &notes);
         }
         assert_eq!(sole.split.with_label_values(&["conflict"]).get(), 2);
         assert_eq!(sole.split.with_label_values(&["unsupported"]).get(), 1);
@@ -2045,7 +2047,7 @@ mod tests {
             .without_time()
             .with_writer(move || Capture(Arc::clone(&sink)))
             .finish();
-        let notes = JobNotes::default();
+        let notes = JobNotes::new();
         let (locked, broken) = tracing::subscriber::with_default(subscriber, || {
             // A callsite's interest cached before this subscriber existed, on
             // another test's thread, would hide its lines.
@@ -2080,7 +2082,7 @@ mod tests {
             job: a_job("job-2"),
             error: failure,
         });
-        assert!(!worker.observe(&outcome, &notes));
+        worker.observe_job(&outcome, &notes);
         assert_eq!(jobs.with_label_values(&["failed", "deletion"]).get(), 1);
     }
 
@@ -2139,35 +2141,6 @@ mod tests {
             Materializer::from_core().expect("compile embedded classifier"),
             config,
         )
-    }
-
-    /// The idle sleep stays within `check_interval ± check_jitter`, reaches
-    /// both ends, and keeps its mean; zero jitter is the exact interval.
-    #[test]
-    fn the_jittered_idle_sleep_is_uniform_around_the_interval() {
-        let interval = Duration::from_secs(600);
-        let mut rng = fastrand::Rng::with_seed(7);
-        for _ in 0..100 {
-            assert_eq!(jittered(interval, Duration::ZERO, &mut rng), interval);
-        }
-
-        let jitter = Duration::from_secs(60);
-        let draws = (0..10_000)
-            .map(|_| jittered(interval, jitter, &mut rng))
-            .collect::<Vec<_>>();
-        let range = interval - jitter..=interval + jitter;
-        assert!(draws.iter().all(|draw| range.contains(draw)));
-        let (min, max) = (draws.iter().min().unwrap(), draws.iter().max().unwrap());
-        assert!(*min < interval - jitter + Duration::from_secs(1), "{min:?}");
-        assert!(*max > interval + jitter - Duration::from_secs(1), "{max:?}");
-        let mean = draws.iter().sum::<Duration>() / 10_000;
-        assert!(mean.abs_diff(interval) < Duration::from_secs(2), "{mean:?}");
-
-        // A jitter above the interval is capped, so the sleep is never negative.
-        let short = Duration::from_millis(10);
-        for _ in 0..1_000 {
-            assert!(jittered(short, Duration::from_secs(1), &mut rng) <= short * 2);
-        }
     }
 
     /// With jitter, some idle polls follow the last sooner than the check
