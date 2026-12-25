@@ -867,7 +867,7 @@ class PlantedBugs(unittest.TestCase):
     the only driver."""
 
     CARGO = r"""#!/bin/sh
-program="$CARGO_TARGET_DIR/program"
+program="$CARGO_TARGET_DIR/program" server="$CARGO_TARGET_DIR/server"
 case "$*" in
 *--no-run*)
   code="$(cat crates/one/src/lib.rs)"
@@ -882,9 +882,10 @@ case "$*" in
   case "$code" in
   *private*) echo 'error: could not compile `one` (lib test) due to 1 previous error' >&2; exit 101 ;;
   *unnoticed*) ;;
-  *) echo "$code" > "$program" ;;
+  *served*) echo "$code" > "$server"; echo fine > "$program" ;;
+  *) echo fine > "$server"; echo "$code" > "$program" ;;
   esac
-  echo '{"reason":"compiler-artifact","executable":"/a/server","profile":{"test":false}}'
+  echo '{"reason":"compiler-artifact","executable":"'"$server"'","profile":{"test":false}}'
   echo '{"reason":"compiler-artifact","executable":"'"$program"'","profile":{"test":true}}'
   echo '{"reason":"build-finished","success":true}'
   exit ;;
@@ -899,8 +900,7 @@ fails() {
   exit 101
 }
 elsewhere() { panicked worker "it is 2"; panicked a::b "it is 3"; }
-case "$(cat "$program")" in
-fine | well) printf 'test a::b ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored\n' ;;
+case "$(cat "$program" "$server")" in
 *two*) fails panicked a::b "it is 2, not 1" ;;
 *sides*) fails panicked a::b "the sides differ
   left: 2
@@ -911,6 +911,7 @@ fine | well) printf 'test a::b ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 
 *hangs*) sleep 60 ;;
 *aborts*) echo "it is 2" ;;
 *nameless*) printf 'test result: ok. 0 passed; 0 failed; 0 ignored\n' ;;
+*) printf 'test a::b ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored\n' ;;
 esac
 """
 
@@ -1091,9 +1092,10 @@ cat crates/one/src/lib.rs
             self.assertRegex(self.helped, r"\A(/.*/repository, no CI\n)\1\1\Z")
 
     def test_all_caught(self):
-        ended, printed, rows, *_ = self.plant("two", "sides")
-        self.assertEqual((ended, [row["caught"] for row in rows]), (0, [True, True]))
-        self.assertIn("Each of the 2 was refused, for the reason that was predicted.", printed)
+        # The last one is only in a server that the test starts.
+        ended, printed, rows, *_ = self.plant("two", "sides", "served two")
+        self.assertEqual((ended, [row["caught"] for row in rows]), (0, [True, True, True]))
+        self.assertIn("Each of the 3 was refused, for the reason that was predicted.", printed)
 
     def test_each_test_of_a_bug_has_to_fail(self):
         ended, _, rows, *_ = self.plant(also="""

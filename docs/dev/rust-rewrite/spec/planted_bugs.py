@@ -216,7 +216,7 @@ def built_by(program, catch):
 
 
 def build(cargo, workspace):
-    """Builds the test program, and says which one it is."""
+    """Builds the test program, and says which one it is. A server that it starts is a program of its own."""
     done = subprocess.run(["cargo", "test", "--no-run", "--color", "never",
                            "--message-format=json-render-diagnostics", *shlex.split(cargo)],
                           cwd=workspace, capture_output=True, text=True)
@@ -224,11 +224,11 @@ def build(cargo, workspace):
         print(done.stderr[-4000:], flush=True)
         # But not those that only count the others.
         raise DoesNotBuild(re.findall(r"^error(?!: could not compile |: aborting due to ).*", done.stderr, re.M))
-    binaries = [message["executable"] for message in map(json.loads, done.stdout.splitlines())
-                if message.get("executable") and message["profile"]["test"]]
-    if len(binaries) != 1:
-        sys.exit(f"`cargo test {cargo}` builds {len(binaries)} test programs instead of one")
-    return hashlib.sha256(Path(binaries[0]).read_bytes()).hexdigest()
+    made = {message["executable"]: message["profile"]["test"] for message in map(json.loads, done.stdout.splitlines())
+            if message.get("executable")}
+    if (tests := sum(made.values())) != 1:
+        sys.exit(f"`cargo test {cargo}` builds {tests} test programs instead of one")
+    return tuple(hashlib.sha256(Path(program).read_bytes()).hexdigest() for program in sorted(made))
 
 
 def helpers(name, folder=None):
