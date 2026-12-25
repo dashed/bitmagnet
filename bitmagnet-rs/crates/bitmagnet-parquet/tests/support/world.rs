@@ -83,7 +83,7 @@ impl World {
             .max_connections(1)
             .connect_with(database.clone())
             .await?;
-        sqlx::query("TRUNCATE torrents, deleted_torrents CASCADE")
+        sqlx::query("TRUNCATE torrents, deleted_torrents, deleted_torrents_pruned CASCADE")
             .execute(&pool)
             .await?;
         let dir = tempfile::tempdir()?;
