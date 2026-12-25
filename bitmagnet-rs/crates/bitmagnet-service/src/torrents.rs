@@ -65,6 +65,21 @@ impl Error {
     }
 }
 
+impl From<sqlx::Error> for Error {
+    fn from(error: sqlx::Error) -> Self {
+        use sqlx::Error::{ColumnDecode, ColumnNotFound, Decode, TypeNotFound};
+
+        match error {
+            // PostgreSQL did answer, and the next time it will say the same.
+            ColumnDecode { .. } | ColumnNotFound(_) | Decode(_) | TypeNotFound { .. } => {
+                tracing::error!(%error, "a row of the database can't be read");
+                Self::Damaged
+            }
+            error => Self::Unavailable(format!("PostgreSQL failed: {error}")),
+        }
+    }
+}
+
 /// The answer of a search, or why there is none.
 pub type Result<T> = std::result::Result<T, Error>;
 

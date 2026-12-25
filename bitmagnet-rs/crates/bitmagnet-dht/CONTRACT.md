@@ -327,8 +327,11 @@ primitive, but still does not connect it to a production loop or binary:
   of the portable contract. A short successful syscall is a distinct error;
 - stable real-socket parity rows use the actual Go AF_INET socket at zero,
   binary, and deterministic 8,192-byte payloads. Same-package boolean gates
-  prove Go's native and mapped IPv6 destinations are both rejected without
-  pinning platform error text. Rust gates additionally prove local preflight
+  prove that Go rejects a native IPv6 destination, without pinning platform
+  error text. Go's socket takes a mapped one as IPv4, because its bootstrap
+  addresses can arrive in that form. Rust turns those into IPv4 where it
+  resolves them, and its transport rejects both forms. Rust gates
+  additionally prove local preflight
   rejection leaves no peer datagram, maximum-size success or preserved
   platform failure, cancellation-safe reuse without duplicate delivery, and
   a real-loopback ping and find-node from the typed client to the supervisor,
@@ -445,10 +448,11 @@ adapter projections:
   Sampling sends raw method `sample_infohashes` with only local `id` and
   `target`. Zero info-hash and target values reach the codec and are omitted
   there exactly like Go rather than being rejected by the client;
-- peer lookup projects only responder ID, ordered peer values, and ordered
-  IPv4 `nodes`. Scrape projects those fields and maps `BFpe` to the peer filter
-  and `BFsd` to the seeder filter. Sampling projects responder ID, signed
-  64-bit `num` and `interval`, ordered samples, and ordered IPv4 `nodes`.
+- peer lookup projects only responder ID, at most 200 peer values in a random
+  order, and ordered IPv4 `nodes`. Scrape projects those fields and maps `BFpe`
+  to the peer filter and `BFsd` to the seeder filter. Sampling projects responder
+  ID, signed 64-bit `num` and `interval`, samples in a random order, and ordered
+  IPv4 `nodes`.
   Duplicates and port boundaries are retained. `nodes6`, token, and all valid
   unrelated extension fields are ignored after the complete return dictionary
   has passed the existing inbound validation boundary;
@@ -3323,8 +3327,8 @@ call placement; sequential triage; signed interval and option ordering;
 detached fanout; channel capacities and batching defaults; dequeue-before-
 semaphore retention; closed-input behavior; and start/cancellation lifecycle.
 It is source evidence rather than a whole-worker Rust runtime replay. Go takes
-the samples in a random order, and stops after 20 new hashes; this worker takes
-all of them, in the order of the reply. The recorder seeds the random order so
+the samples in a random order, and stops after 20 new hashes. This worker stops
+there too, and `DhtClient` puts the samples in a random order. The recorder seeds the random order so
 that it keeps the order of the reply. The
 consumer verifies these seventeen embedded repository sources:
 
