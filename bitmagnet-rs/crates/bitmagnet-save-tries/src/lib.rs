@@ -95,6 +95,16 @@ struct Part {
     maybe_saved: MaybeSaved,
 }
 
+impl Part {
+    /// No try has had these items.
+    const fn new(items: u64) -> Self {
+        Self {
+            items,
+            maybe_saved: MaybeSaved::no(),
+        }
+    }
+}
+
 /// The part that is tried now.
 #[derive(Debug)]
 struct Current {
@@ -155,13 +165,9 @@ impl Trying {
     /// A batch of so many items, before its first try, and whether it makes no difference if it is saved
     /// twice.
     pub fn new(items: u64, may_be_saved_twice: bool) -> Self {
-        let part = |items| Part {
-            items,
-            maybe_saved: MaybeSaved::no(),
-        };
         Self {
-            current: Current::new(part(items)),
-            open: [part(0); OPEN],
+            current: Current::new(Part::new(items)),
+            open: [Part::new(0); OPEN],
             are_open: 0,
             may_be_saved_twice,
         }
