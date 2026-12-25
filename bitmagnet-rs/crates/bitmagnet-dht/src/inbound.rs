@@ -775,6 +775,8 @@ fn valid_generic_integer(raw: &[u8]) -> bool {
 }
 
 #[cfg(kani)]
+mod answer_proofs;
+#[cfg(kani)]
 mod message_proofs;
 #[cfg(kani)]
 mod proofs;

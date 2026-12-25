@@ -1043,6 +1043,14 @@ harness bitmagnet_dht::inbound::proofs::a_string_with_a_long_length_is_an_error_
 harness bitmagnet_dht::inbound::proofs::only_numbers_as_bep_3_writes_them_are_numbers                   5 covers
 harness bitmagnet_dht::inbound::proofs::the_text_of_a_number_ends_at_the_first_e                        3 covers
 
+harness bitmagnet_dht::inbound::answer_proofs::an_answer_with_both_scrape_filters_comes_out  1 covers
+harness bitmagnet_dht::inbound::answer_proofs::an_answer_with_ipv6_nodes_comes_out           1 covers
+harness bitmagnet_dht::inbound::answer_proofs::an_answer_with_nodes_comes_out                2 covers
+harness bitmagnet_dht::inbound::answer_proofs::an_answer_with_only_an_id_comes_out           1 covers
+harness bitmagnet_dht::inbound::answer_proofs::an_answer_with_peers_comes_out                1 covers
+harness bitmagnet_dht::inbound::answer_proofs::an_answer_with_samples_comes_out              1 covers, ascii_is_text for from_utf8
+harness bitmagnet_dht::inbound::answer_proofs::an_error_comes_out                            1 covers, ascii_is_text for from_utf8
+
 harness bitmagnet_dht::inbound::message_proofs::a_find_node_comes_out                            1 covers
 harness bitmagnet_dht::inbound::message_proofs::a_get_peers_comes_out                            1 covers
 harness bitmagnet_dht::inbound::message_proofs::a_list_of_one_address_brings_it                  2 covers
