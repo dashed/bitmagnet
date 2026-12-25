@@ -34,13 +34,15 @@ fn flags(flags: Option<BTreeMap<String, Value>>) -> Value {
 fn job(job: &QueueJob) -> Value {
     let payload = match job.queue.as_str() {
         PROCESS_TORRENT => {
+            // Reading it as a job drops repeats, and Lean's job would show them.
+            let text: Value = serde_json::from_str(&job.payload).expect("JSON");
             let job: ProcessTorrentParams =
                 serde_json::from_str(&job.payload).expect("a process_torrent payload");
             json!({
                 "classifyMode": job.classify_mode,
                 "classifierWorkflow": job.classifier_workflow,
                 "classifierFlags": flags(job.classifier_flags),
-                "infoHashes": job.info_hashes,
+                "infoHashes": text["InfoHashes"],
             })
         }
         PROCESS_TORRENT_BATCH => {

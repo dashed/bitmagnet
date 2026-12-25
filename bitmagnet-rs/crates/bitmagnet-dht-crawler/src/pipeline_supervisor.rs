@@ -1847,6 +1847,30 @@ mod tests {
         assert!(matches!(&exit.maintenance, Err(error) if error.is_cancelled()));
     }
 
+    /// The stages work off what they have before the crawler ends. If they still asked nodes
+    /// and peers then, the stop would wait for those.
+    #[tokio::test]
+    async fn a_stop_ends_the_search_before_anything_else() {
+        let mut factories = normal_factories(
+            EventLog::default(),
+            Arc::new(StartGate::default()),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let (search, search_end) = Search::new();
+        let (answer, answered) = oneshot::channel();
+        factories.search_end = search_end;
+        factories.maintenance = Box::new(move |stop| {
+            scripted_maintenance_run(move |_started, _stopping| async move {
+                wait_for_stop(stop).await;
+                let _ = answer.send(search.ask(std::future::ready(())).await);
+                DhtCrawlerMaintenanceSupervisorExit::ShutdownBeforeStart
+            })
+        });
+
+        completed(run_bounded(PendingThenReady(false), factories).await);
+        assert_eq!(answered.await.unwrap(), None, "nobody is asked any more");
+    }
+
     fn runs_for(limit: Duration) -> StopClockFactory {
         Box::new(move || Box::pin(tokio::time::sleep(limit)))
     }

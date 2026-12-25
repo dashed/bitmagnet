@@ -11,6 +11,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::task::BoxFuture;
+use crate::StopLimit;
 
 /// Why a program stops. The first reason counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,20 +56,41 @@ pub(crate) struct Times {
 
 impl Times {
     /// Of a stop within 20 seconds the work has 15, and 2.5 more to count what is left.
-    pub(crate) fn new(start_within: Duration, stop_within: Duration) -> Self {
+    pub(crate) fn new(start_within: Duration, stop: StopLimit) -> Self {
         // An `Instant` can't be moved by any number of seconds. Nobody waits longer than this.
         const DAY: Duration = Duration::from_secs(24 * 60 * 60);
-        let stop = stop_within.min(DAY);
-        let reserve = (stop / 4).min(Duration::from_secs(5));
+        /// For what comes after the work, unless the whole stop is short.
+        const RESERVE: Duration = Duration::from_secs(5);
+        let (finish, reserve) = match stop {
+            StopLimit::Whole(stop) => {
+                let stop = stop.min(DAY);
+                let reserve = (stop / 4).min(RESERVE);
+                (stop - reserve, reserve)
+            }
+            StopLimit::OfTheWork(finish) => (finish.min(DAY), RESERVE),
+        };
         let count = reserve / 2;
         let last = reserve - count;
         Self {
             start: start_within.min(DAY),
-            finish: stop - reserve,
+            finish,
             count,
             last,
             http: last / 2,
         }
+    }
+
+    /// The longest that a stop takes.
+    pub(crate) fn stop(&self) -> Duration {
+        self.finish + self.count + self.last
+    }
+
+    /// The grace period in seconds that a pod needs, if the 30 that Kubernetes gives by default are
+    /// too short. It counts from before the signal arrives, which is what the two seconds are for.
+    pub(crate) fn grace_period(&self) -> Option<u64> {
+        let needed = self.stop() + Duration::from_secs(2);
+        let seconds = needed.as_secs() + u64::from(needed.subsec_nanos() > 0);
+        (seconds > 30).then_some(seconds)
     }
 
     /// How long after the reason to stop the time to finish is up. `hurried` is how long after it
