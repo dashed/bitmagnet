@@ -229,6 +229,27 @@ inductive stage_ledger::any_size~DropsUncounted                   refused State:
 inductive stage_ledger::any_size~IgnoresTheLimit                  refused State::start preserves State::the_limit_holds
 inductive stage_ledger::any_size~StartsWhenClosed                 refused State::start satisfies State::nothing_starts_once_closed
 
+model stage_gate::places                     ok
+model stage_gate::places_of_three_stages     ok
+model stage_gate::bug_gives_a_place_twice    invariant Places::no_place_is_promised_twice
+model stage_gate::bug_checks_then_starts     invariant Places::the_budget_holds
+model stage_gate::bug_cuts_work              step_property Places::no_work_is_cut
+model stage_gate::bug_raises_in_a_stop       step_property Places::a_stop_changes_nothing
+model stage_tuner::decision                  ok
+model stage_tuner::a_good_split_comes        ok
+model stage_tuner::bug_no_warm_up            invariant Decision::numbers_are_fresh
+model stage_tuner::bug_short_window          invariant Decision::numbers_are_enough
+model stage_tuner::bug_no_least_time         step_property Decision::a_change_waits_its_time
+model stage_tuner::bug_forgets_a_failure     step_property Decision::a_failure_is_not_tried_again_at_once
+model stage_tuner::bug_keeps_any_split       step_property Decision::only_a_better_split_is_kept
+model stage_tuner::bug_keeps_an_equal_split  step_property Decision::only_a_better_split_is_kept
+model stage_tuner::bug_changes_in_a_stop     step_property Decision::a_stop_changes_nothing
+model stage_tuner::bug_follows_full_places   step_property Decision::a_change_needs_work_that_waits
+model stage_tuner::bug_never_changes         property Decision::a_good_split_comes
+
+inductive stage_tuner::any_size           proved 212 obligations
+inductive stage_tuner::any_size~NoWarmUp  refused Decision::measure preserves Decision::what_it_knows_is_right#5
+
 model program_frame::program                                              ok
 model program_frame::cuts_a_client                                        ok in only 7 states
 model program_frame::stops_during_the_start                               ok in only 5 states
@@ -550,6 +571,33 @@ chart index_follow/bug_refuses_a_large_window                   liveness Drains
 chart index_follow/bug_saves_first                              invariant WatermarkIsTrue
 chart index_follow/bug_skips_a_spoiled_watermark                invariant WatermarkIsTrue
 chart index_follow/one_large_window                             ok
+
+chart stage_tuner/StageTuner                           ok
+chart stage_tuner/places                               ok
+chart stage_tuner/places_of_different_cost             ok
+chart stage_tuner/three_stages                         ok
+chart stage_tuner/gets_there                           ok
+chart stage_tuner/today                                ok
+chart stage_tuner/before_a_fixed_split                 liveness GetsThere
+chart stage_tuner/bug_checks_then_starts               invariant WithinTheBudget
+chart stage_tuner/bug_cuts_work                        action-property NoWorkIsCut
+chart stage_tuner/bug_raises_at_once                   action-property OnlyFreePlacesAreGiven
+chart stage_tuner/bug_no_warm_up                       invariant NumbersAreFresh
+chart stage_tuner/bug_forgets_old_work                 invariant NumbersAreFresh
+chart stage_tuner/bug_short_window                     invariant NumbersAreEnough
+chart stage_tuner/bug_no_least_time                    action-property TimeBetweenChanges
+chart stage_tuner/bug_keeps_any_split                  action-property SlowerIsTakenBack
+chart stage_tuner/bug_forgets_a_failure                action-property NotAgainAtOnce
+chart stage_tuner/bug_keeps_an_equal_split             action-property NoSwinging
+chart stage_tuner/bug_raises_in_a_stop                 action-property NothingChangesInAStop
+chart stage_tuner/bug_waits_for_the_window             invariant StopDoesNotWait
+chart stage_tuner/bug_follows_full_places              action-property OnlyForWantOfPlaces
+chart stage_tuner/bug_raises_only_when_idle            liveness GetsThere
+chart stage_tuner/bug_never_changes                    liveness GetsThere
+chart stage_tuner/reaches_a_change_that_stays          invariant NeverKeepsAChange
+chart stage_tuner/reaches_a_change_that_is_taken_back  invariant NeverTakesOneBack
+chart stage_tuner/reaches_a_wait_for_old_work          invariant NeverWaitsForOldWork
+chart stage_tuner/reaches_a_stop_in_a_change           invariant NeverStopsInAChange
 
 [drive-pg]
 

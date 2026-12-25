@@ -42,6 +42,8 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `maintenance_stop.spock` | Does the crawler's maintenance tell a stop from a child that ended by itself, whoever hears the stop first? | Yes. See [below](#the-end-of-the-crawlers-maintenance) |
 | `crawler_stages.spock` | Does each hash get through the stages of the crawler, or leave for a reason that is counted, also at a stop? | Yes, also if the stop takes too long. See [below](#the-stages-of-the-crawler) |
 | `stage_ledger.spock` | Do the numbers of one stage add up after every step, whatever its limit and however many hashes it takes? | Yes. Proven for every size, but for what is [below](#the-books-of-one-stage) |
+| `stage_gate.spock` | If one stage of the crawler gets places that another one gives up, does the budget hold meanwhile, and does each work keep its place? | Yes. A design, not built. See [below](#a-split-that-follows-the-measurements) |
+| `stage_tuner.spock` | If the split of the places follows what was measured, does it change only for a reason, keep only what is better, and never swing? | Yes, proven for every size. A design, not built. See [below](#a-split-that-follows-the-measurements) |
 | `program_frame.spock` | Does a program hear every signal, close things in order, and end within its limit whatever its work, a client or a closer does? | Yes, for the two DHT programs and the JSON API. See [below](#how-a-program-starts-runs-and-ends) |
 
 ## What is established, and what isn't
@@ -173,6 +175,7 @@ in `late_because`. For the broken models in `campaigns.txt`, CI only shows which
 | What a user changes, beside a worker | the changes in `bitmagnet-graphql`, `bitmagnet-processor`, `bitmagnet-queue`, `bitmagnet-blocking` | `user_changes.spock` | `drive-changes.sh`, `bitmagnet-graphql/tests/changes_drive/` | `campaigns.py drivers`, and a step that looks for the evidence |
 | What a torrent search finds, over JSON and in Go | `bitmagnet-api`, `bitmagnet-service`, `bitmagnet-search-query`, `internal/gql` | `bitmagnet-api/tests/go_parity/` | `go_parity/main.rs`, which starts both servers | `cargo test --test go_parity` |
 | The files of the Parquet store | `bitmagnet-parquet`, `bitmagnet-common/src/on_disk.rs` | `parquet_publish.spock`, `parquet_fold.spock`, histories in `publish_pg/` | `drive-parquet-publish.sh`, `publish_drive.rs`, `publish_pg/`, `merge_memory.rs` | `campaigns.py drivers`, `cargo test --test publish_pg`, and `--test merge_memory` in the job `docker-filesearch` |
+| A split of the places that follows the measurements | none: design only | `stage_tuner/`, `stage_gate.spock`, `stage_tuner.spock` | none | `campaigns.py models` and `charts` |
 | Who owns the queue | none: design only | `queue_ownership.spock` | none | `campaigns.py models` |
 
 A change to any of these files, or to a migration, starts the jobs whole. There is no selection
@@ -1533,6 +1536,120 @@ every size. It says nothing about the Rust code: that is what the `test` blocks 
 same steps with the real ledger and compare every number. `any_size~DropsUncounted` is the same proof of a
 model with that flaw. `campaigns.py` puts the flaw in, and the proof has to fail at the step that the line
 names.
+
+### A split that follows the measurements
+
+**This is a design, and no program does it.** Each stage has as many places as its settings say. Step 5 of
+[#235](https://github.com/dashed/bitmagnet/issues/235) asks whether the crawler should move places from one
+stage to another by what it measures. `stage_tuner/` is that as a statechart, and two smaller models have one
+part each:
+
+- `stage_gate.spock`: who may use how many places. The limit of a stage's ledger never changes, so what is
+  proven about the ledger stays true. Below it is a second number, `allowed`. Lowering it takes nothing from
+  a work that runs: the stage only starts no other one until enough have ended. What another stage gets is
+  only what has been given back.
+- `stage_tuner.spock`: the decision, a function of what it knows, what was measured and the time. Its answer
+  is a split of the budget and nothing else. The model `any_size` is proven by induction, for any number of
+  splits, any rates, any noise and any times.
+
+It goes: warming up, measuring, evaluating, and then either stable, or changing and all of that again. The
+change stays if the rate is higher than before by more than two measurements of one rate can differ.
+Otherwise it goes back. A stop leads from everywhere to draining and stopped.
+
+| Rule | Broken by | It ends in |
+| --- | --- | --- |
+| What works stays within the budget, also during a change | a stage that looks for a place first and books it later | `WithinTheBudget` |
+| A place with work goes when the work ends | a change that drops the works that are too many | `NoWorkIsCut` |
+| A stage gets only a place that nobody has | places that are given out before they are given back | `OnlyFreePlacesAreGiven` |
+| No decision on old numbers | no warm-up, or one that begins while old work still has places | `NumbersAreFresh` |
+| No decision on a short window | a window that ends one tick early | `NumbersAreEnough` |
+| A least time between two changes | a change as soon as the numbers are there | `TimeBetweenChanges` |
+| What made it slower is taken back | a change that always stays | `SlowerIsTakenBack` |
+| It isn't tried again at once | no longer pause after a failure | `NotAgainAtOnce` |
+| No swinging between two splits | a change that stays if it is better by _exactly_ the margin | `NoSwinging` |
+| A stop ends each change where it is | a change that goes on | `NothingChangesInAStop` |
+| A stop waits for nothing here | a stop that is seen when the window ends | `StopDoesNotWait` |
+| A change needs work that waits for a place | a change because all places are taken | `OnlyForWantOfPlaces` |
+| A split that is better by more than four times the noise is reached | today's fixed split, a tuner that refuses every change, one that waits until no stage works | `GetsThere` |
+
+The stage that books late also breaks `NumbersAreFresh`, since work turns up that the warm-up didn't wait for.
+Its configuration therefore asks only for the rules about places.
+
+Four configurations named `reaches_…` show that the model gets to a change that stays, one that is taken
+back, a wait for old work, and a stop in the middle of a change.
+
+**What the checker found in the design itself:** after a change was taken back, the first draft measured
+again without a warm-up, and so on numbers from before. Now it warms up after each change.
+
+**What it assumes.** A measured rate is off by no more than the noise. The network stays the same between the
+two measurements that are compared: if it doesn't, a slower split can stay until the next comparison. For
+the last rule also: time goes on, each work ends, and the allocator
+([#225](https://github.com/dashed/bitmagnet/issues/225)) is asked with the right numbers. All other rules hold
+for any answer of the allocator, as long as it is within the budget.
+
+**What it leaves out:** what the measured numbers are made of, a crash (the process starts again with the split
+of its settings), and splits of more than three stages or with other prices than 1 and 2.
+
+#### Does it pay?
+
+**Not now.** A fixed split that somebody measures, with a few places to spare, gains the same or more. These
+are numbers of the model, from `stage_tuner/gain.py` and `stage_tuner/brake.py`, and none was measured.
+
+**More places instead of better ones.** If what a torrent needs in each stage wanders by 20 % (one standard
+deviation, each stage by itself), a split that was measured once saves 86 % of what the best split would save
+at each moment. The rest is the most that following can gain. With 25 % more places the same fixed split
+saves 107 %. And where the places of one stage cost ten times as much as the others, it is enough to give
+the cheap stages twice what they need: 94 %, without measuring again.
+
+**Following gets only a part of it.** Over 90 days with that spread, in % of the best split at each moment:
+
+| Torrents saved an hour | What is needed wanders within | Measured once | By hand every week | Following |
+| --- | --- | --- | --- | --- |
+| 1,000 | a day | 86 | 84 | 88 |
+| 1,000 | 30 days | 88 | 91 | 92 |
+| 10,000 | a day | 86 | 84 | 90 |
+| 10,000 | 30 days | 88 | 91 | 96 |
+
+About half of its tries are taken back. To be sure of a gain of 10 %, a window has to have 14,400 saved
+torrents, and 57,600 for a gain of 5 %, even if only chance makes the numbers go up and down. The table assumes
+that, and so it is kind to following. If the numbers of ten minutes vary by 10 % (one standard deviation),
+a gain of 10 % needs a window of 24 hours before the change and one after it, and a gain of 5 % needs four days
+for each.
+
+**All places taken doesn't mean that places are missing.** `brake.py` has two stages, lookups and
+downloads. In the first case the lookups wait because each address may be asked only once a second, and nine
+of ten places for downloads are taken. In the second case places really are missing:
+
+| Torrents saved an hour | Own limit | Places are missing |
+| --- | --- | --- |
+| Fixed: 150 and 85 places | 10,175 | 11,514 |
+| Fixed: 150 and 127 places | 10,193 | 17,170 |
+| The best fixed split of 235 places | 10,175 | 24,209 |
+| More places wherever nearly all are taken | 10,658, with 706 places | 41,640, with 940 places |
+| Tries the best split, without looking who waits | 9,598, 4 changes | 22,599, 1 change |
+| The statechart | 10,175, no change | 22,599, 1 change |
+
+So whoever decides, a program or a person, has to see three things:
+
+1. **Who waits for whom,** and not how many places are taken. A stage is the brake if none of its places is
+   free, they work, and the stage before is handing on
+   ([#204](https://github.com/dashed/bitmagnet/pull/204)). If the stage before has places left or is held
+   back, more places for this one change nothing.
+2. **Whether the last change brought anything,** over a time in which the usual ups and downs even out.
+3. **Which limits are not its business.** Held back means that the crawler keeps to one of its own limits,
+   such as one question a second for each address. The answer to that is never a change of the limit. It can
+   be that a work that only waits for its turn needs no place (step 4 of #235).
+
+**When to look at it again.** If all of these hold:
+
+- one stage is the brake as in 1. most of the time, and not always the same one
+- there is no room for more places
+- on a network of our own ([#39](https://github.com/dashed/bitmagnet/issues/39)) the best split at each moment
+  saves over 10 % more than the one that was measured once
+
+**The last one needs no controller:** the same generated network runs with the fixed split, and again with the
+split changed by a schedule that knows what comes. No controller can gain more than that. If that is less than
+10 %, the question is answered.
 
 ## The loop that takes every datagram
 
