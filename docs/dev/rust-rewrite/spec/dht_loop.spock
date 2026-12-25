@@ -630,7 +630,7 @@ test dht_loop_replies_fail {
 
 // What the loop did until now, from the outside:
 test bug_dht_loop_stops_at_a_failed_reply {
-    ..dht_loop;
+    ..dht_loop_replies_fail;
     args = [
         "places=2",
         "refusals=2",
