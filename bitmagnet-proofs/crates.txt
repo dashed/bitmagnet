@@ -5,6 +5,7 @@ bitmagnet-import-lines      ImportLines
 bitmagnet-lock-order        LockOrder
 bitmagnet-routing-tree      RoutingTree
 bitmagnet-save-plan         SavePlan
+bitmagnet-save-tries        SaveTries
 bitmagnet-stage-ledger      StageLedger    Ledger::new=with_limit
 bitmagnet-stage-places      StagePlaces
 bitmagnet-metadata-exchange MetadataExchange

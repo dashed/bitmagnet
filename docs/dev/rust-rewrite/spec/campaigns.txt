@@ -1548,6 +1548,15 @@ proof bitmagnet_save_plan.it_follows_the_rule        Classical.choice, Quot.soun
 proof bitmagnet_save_plan.no_torrent_is_saved_twice  Classical.choice, Quot.sound, propext
 proof bitmagnet_save_plan.nothing_is_lost            Classical.choice, Quot.sound, propext
 proof bitmagnet_save_plan.what_is_saved_is_right     Classical.choice, Quot.sound, propext
+proof bitmagnet_save_tries.each_item_is_there_once               Classical.choice, Quot.sound, propext
+proof bitmagnet_save_tries.it_ends                               Classical.choice, Quot.sound, propext
+proof bitmagnet_save_tries.it_follows_the_rule                   Classical.choice, Quot.sound, propext
+proof bitmagnet_save_tries.nothing_panics                        Classical.choice, Quot.sound, propext
+proof bitmagnet_save_tries.one_refused_item_costs_no_other       Classical.choice, Quot.sound, propext
+proof bitmagnet_save_tries.the_log_has_every_try                 Classical.choice, Quot.sound, propext
+proof bitmagnet_save_tries.what_it_says_agrees_with_the_answers  Classical.choice, Quot.sound, propext
+proof bitmagnet_save_tries.what_it_says_is_true                  Classical.choice, Quot.sound, propext
+proof bitmagnet_save_tries.what_no_try_saves_is_given_up         Classical.choice, Quot.sound, propext
 
 proof bitmagnet_stage_ledger.each_place_does_one_thing    Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_ledger.every_history                 Classical.choice, Quot.sound, propext

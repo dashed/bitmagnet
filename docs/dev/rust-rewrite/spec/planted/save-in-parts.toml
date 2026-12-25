@@ -146,6 +146,7 @@ edits = [
 """ },
 ]
 caught_by = [
+  { proof = "asks_spec", loses = ["each_item_is_there_once", "it_ends", "it_follows_the_rule", "nothing_panics", "one_refused_item_costs_no_other", "what_it_says_agrees_with_the_answers", "what_it_says_is_true", "what_no_try_saves_is_given_up"] },
   { program = "tries", test = "tests::every_short_history_goes_by_the_rules", message = "end: Saved" },
 ]
 
@@ -160,6 +161,7 @@ edits = [
 """ },
 ]
 caught_by = [
+  { proof = "asks_spec", loses = ["each_item_is_there_once", "it_ends", "it_follows_the_rule", "nothing_panics", "one_refused_item_costs_no_other", "what_it_says_agrees_with_the_answers", "what_it_says_is_true", "what_no_try_saves_is_given_up"] },
   { program = "tries", test = "tests::every_short_history_goes_by_the_rules", message = "end: Rejected" },
 ]
 
@@ -170,6 +172,7 @@ edits = [
   { old = "if trying.maybe_saved() {", new = "if trying.maybe_saved() && trying.current.items <= 1 {" },
 ]
 caught_by = [
+  { proof = "asks_spec", loses = ["each_item_is_there_once", "it_ends", "it_follows_the_rule", "nothing_panics", "one_refused_item_costs_no_other", "what_it_says_agrees_with_the_answers", "what_it_says_is_true", "what_no_try_saves_is_given_up"] },
   { program = "tries", test = "tests::every_short_history_goes_by_the_rules", message = "Halves" },
 ]
 
@@ -184,6 +187,7 @@ edits = [
 """ },
 ]
 caught_by = [
+  { proof = "doubt_spec", loses = ["each_item_is_there_once", "it_ends", "it_follows_the_rule", "nothing_panics", "one_refused_item_costs_no_other", "what_it_says_agrees_with_the_answers", "what_it_says_is_true", "what_no_try_saves_is_given_up"] },
   { program = "tries", test = "tests::every_short_history_goes_by_the_rules", message = "[(Unknown, true), (Rejected, true), (Saved, true)" },
 ]
 
@@ -206,6 +210,7 @@ edits = [
 """ },
 ]
 caught_by = [
+  { proof = "noted_spec", loses = ["each_item_is_there_once", "it_ends", "it_follows_the_rule", "nothing_panics", "one_refused_item_costs_no_other", "what_it_says_agrees_with_the_answers", "what_it_says_is_true", "what_no_try_saves_is_given_up"] },
   { program = "tries", test = "tests::every_short_history_goes_by_the_rules", message = "Busy" },
 ]
 
@@ -216,6 +221,7 @@ edits = [
   { old = "Answer::Rejected => Step::Go(self.blamed()),", new = "Answer::Rejected => Step::Go(self.ended(End::Rejected))," },
 ]
 caught_by = [
+  { proof = "noted_spec", loses = ["each_item_is_there_once", "it_ends", "it_follows_the_rule", "nothing_panics", "one_refused_item_costs_no_other", "what_it_says_agrees_with_the_answers", "what_it_says_is_true", "what_no_try_saves_is_given_up"] },
   { program = "tries", test = "tests::every_short_history_goes_by_the_rules", message = "2 items" },
 ]
 
@@ -232,6 +238,7 @@ edits = [
 """ },
 ]
 caught_by = [
+  { proof = "noted_spec", loses = ["each_item_is_there_once", "it_ends", "it_follows_the_rule", "nothing_panics", "one_refused_item_costs_no_other", "what_it_says_agrees_with_the_answers", "what_it_says_is_true", "what_no_try_saves_is_given_up"] },
   { program = "tries", test = "tests::every_short_history_goes_by_the_rules", message = "2 items" },
 ]
 
@@ -242,6 +249,7 @@ edits = [
   { old = "const TRIES: u32 = 3;", new = "const TRIES: u32 = 1;" },
 ]
 caught_by = [
+  { proof = "asks_spec", loses = ["each_item_is_there_once", "it_ends", "it_follows_the_rule", "nothing_panics", "one_refused_item_costs_no_other", "what_it_says_agrees_with_the_answers", "what_it_says_is_true", "what_no_try_saves_is_given_up"] },
   { program = "tries", test = "tests::every_short_history_goes_by_the_rules", message = "Failed, true" },
 ]
 
@@ -252,6 +260,7 @@ edits = [
   { old = "const TRIES: u32 = 3;", new = "const TRIES: u32 = 4;" },
 ]
 caught_by = [
+  { proof = "asks_spec", loses = ["each_item_is_there_once", "it_ends", "it_follows_the_rule", "nothing_panics", "one_refused_item_costs_no_other", "what_it_says_agrees_with_the_answers", "what_it_says_is_true", "what_no_try_saves_is_given_up"] },
   { program = "tries", test = "tests::every_short_history_goes_by_the_rules", message = "[(Unknown, true), (Rejected, true), (Rejected, true)" },
 ]
 
@@ -266,6 +275,7 @@ edits = [
 """ },
 ]
 caught_by = [
+  { proof = "noted_spec", loses = ["each_item_is_there_once", "it_ends", "it_follows_the_rule", "nothing_panics", "one_refused_item_costs_no_other", "what_it_says_agrees_with_the_answers", "what_it_says_is_true", "what_no_try_saves_is_given_up"] },
   { program = "tries", test = "tests::every_short_history_goes_by_the_rules", message = "TooMuch, false" },
 ]
 
@@ -276,6 +286,7 @@ edits = [
   { old = "self.open[self.are_open] = items - first;", new = "self.open[self.are_open] = items - first - items % 2;" },
 ]
 caught_by = [
+  { proof = "blamed_spec", loses = ["each_item_is_there_once", "it_ends", "it_follows_the_rule", "nothing_panics", "one_refused_item_costs_no_other", "what_it_says_agrees_with_the_answers", "what_it_says_is_true", "what_no_try_saves_is_given_up"] },
   { program = "tries", test = "tests::every_short_history_goes_by_the_rules", message = "3 items" },
 ]
 
@@ -286,5 +297,6 @@ edits = [
   { old = "const OPEN: usize = 65;", new = "const OPEN: usize = 62;" },
 ]
 caught_by = [
+  { proof = "blamed_spec", loses = ["each_item_is_there_once", "it_ends", "it_follows_the_rule", "nothing_panics", "one_refused_item_costs_no_other", "what_it_says_agrees_with_the_answers", "what_it_says_is_true", "what_no_try_saves_is_given_up"] },
   { program = "tries", test = "tests::the_largest_batch_has_room", message = "index out of bounds" },
 ]

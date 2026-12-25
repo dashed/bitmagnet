@@ -383,6 +383,34 @@ written out in Rust. The last column has the first wrong answer.
 Two mistakes in `Spec.lean`, with the right code, stop `put_spec` too: a bucket that never has room, and one with
 room for one more than its capacity. CI doesn't run these two.
 
+## The tries of a batch
+
+`SavesInParts::save` in `bitmagnet-db` has the database save a batch, in parts if it must. `Trying` in
+`bitmagnet-save-tries` tells it after each try what follows: the same part again, half of it, or the end. `Spec.lean`
+has each item by itself and the history of each part. The code has only the number of items of each part, two counts and
+a flag. `it_follows_the_rule` ties them together, for a batch of any size below 2<sup>64</sup> and any tries.
+
+| Promise                                                                                             | Theorems                                                           |
+| --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
+| 1. Each item has ended once, or is in a part that will be tried.                                    | `each_item_is_there_once`                                          |
+| 2. An item that a try has saved ends as saved or as unknown, never as given up.                     | `what_it_says_is_true`, `what_it_says_agrees_with_the_answers`     |
+| 3. An item is given up only alone, and if it was refused or the database could save something else. | `what_it_says_agrees_with_the_answers`                             |
+| 4. After at most 3 × (2 _n_ − 1) tries that count, a batch of _n_ items has ended.                  | `it_ends`                                                          |
+| 5. An item that no try has saved, or may have, is given up in the end, and costs no other.          | `what_no_try_saves_is_given_up`, `one_refused_item_costs_no_other` |
+| 6. No call panics, and each try is made and answered once.                                          | `nothing_panics`, `the_log_has_every_try`                          |
+
+**Bounds and assumptions:**
+
+- **The database's answers are true.** `Honest` in `Promises.lean` says what that means, and promise 2 has it as a
+  condition: the answer is "saved" only if the try has saved its items, and if it has, the answer is "saved" or
+  "unknown". What an error means is decided in `save_error.rs`, which tests check, not Lean.
+- **The loop around it is written by hand**, in `Writing.lean`, whose head says what is assumed of the real one. The
+  tests of `save_in_parts.rs` run that one.
+- **A database that is busy, or can't save anything, for ever holds the batch for ever.** Such tries don't count in
+  promise 4. That is on purpose: giving up would lose every batch until somebody looks.
+- **No program uses the loop yet**, so the assurance matrix has no row about it. The crawler has a loop of its own, and
+  nothing here is about that one.
+
 ## Which finds of a batch are saved
 
 `Batch::find` in `bitmagnet-save-plan` gets one find after the other and says what becomes of it. It has the names so
