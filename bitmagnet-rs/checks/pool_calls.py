@@ -194,7 +194,8 @@ def main():
         sys.exit("This check no longer recognises the calls in its own example, so it says nothing about the code.\n"
                  f"  {EXAMPLE}.rs: {', '.join(wrong)}\n"
                  f"If the example is as it was, look for no mistake there: {rust.strip()} writes a call in another way "
-                 "than the one before. See the example's .mir file in the target folder, and change the patterns in pool_calls.py.")
+                 "than the one before. See the example's .mir file in the target folder, and change the patterns in "
+                 "pool_calls.py.")
     if command == "show":
         for crate, names in sorted(found.items()):
             for name, places in sorted(names.items()):
@@ -220,7 +221,9 @@ def compile_and_write(command):
     if code or "--out-dir" not in command:
         sys.exit(code)
     crate, folder = (command[command.index(option) + 1] for option in ("--crate-name", "--out-dir"))
-    suffix = next(word.partition("=")[2] for word in command if word.startswith("extra-filename="))
+    suffix = next((word.partition("=")[2] for word in command if word.startswith("extra-filename=")), None)
+    if suffix is None:
+        return  # A build script, which no program runs.
     # `--emit=mir` would generate code, and what `cargo check` keeps of other crates isn't enough for that. These two
     # options only print, but they are for nightly.
     again = [*(word for word in command if not word.startswith("--emit=")), "-Zunpretty=mir", "-Zmir-include-spans=on"]
