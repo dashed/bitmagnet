@@ -63,16 +63,23 @@ caught_by = [
 name = "a query ends while its caller still waits"
 file = "crates/bitmagnet-dht/src/transaction.rs"
 edits = [
-  { old = """
-        if let Some(sent) = &mut self.guard.sent {
-            sent.timeout = timeout;
-        }
-""", new = """
+  { old = "        match tokio::time::timeout(timeout, &mut self.receiver).await {\n", new = """
         drop(self.guard);
+        match tokio::time::timeout(timeout, &mut self.receiver).await {
 """ },
 ]
 caught_by = [
   { program = "dht", test = "transaction::tests::timeout_abort_and_close_cleanup", message = "left: RegistryClosed right: Timeout" },
+]
+
+[[bugs]]
+name = "the timeout of a caller who never looked is overlooked"
+file = "crates/bitmagnet-dht/src/transaction.rs"
+edits = [
+  { old = "sent.timeout = timeout;", new = "let _ = &mut sent.timeout;" },
+]
+caught_by = [
+  { program = "dht", test = "transaction::tests::an_id_rests_for_the_timeout_of_its_caller_even_if_that_never_looked", message = "it has rested" },
 ]
 
 [[bugs]]

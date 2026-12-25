@@ -1,4 +1,5 @@
 use std::fmt;
+use std::future::Future;
 use std::net::{SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -301,6 +302,7 @@ impl Sent {
 struct RegistrationGuard {
     inner: Arc<RegistryInner>,
     ticket: Option<Ticket>,
+    /// None until its datagram has left. A send that fails or is dropped has sent nothing.
     sent: Option<Sent>,
 }
 
@@ -386,10 +388,17 @@ impl PendingTransaction {
         self.guard.transaction_id()
     }
 
-    pub async fn wait(mut self, timeout: Duration) -> TransactionWaitOutcome {
+    /// The timeout is noted here, and not when somebody first polls the answer. That may never happen.
+    pub fn wait(mut self, timeout: Duration) -> impl Future<Output = TransactionWaitOutcome> {
         if let Some(sent) = &mut self.guard.sent {
             sent.timeout = timeout;
         }
+        self.answer(timeout)
+    }
+
+    /// An `async fn` holds all of `self` until its end. An `async` block would take the receiver only, and
+    /// the query would end before the wait.
+    async fn answer(mut self, timeout: Duration) -> TransactionWaitOutcome {
         match tokio::time::timeout(timeout, &mut self.receiver).await {
             Ok(Ok(accepted)) => classify_response(accepted),
             Ok(Err(_)) => TransactionWaitOutcome::RegistryClosed,
@@ -867,6 +876,21 @@ mod tests {
             DeliveryOutcome::Late
         );
         assert_eq!(waiter.await.unwrap(), TransactionWaitOutcome::Timeout);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_id_rests_for_the_timeout_of_its_caller_even_if_that_never_looked() {
+        let registry = TransactionRegistry::new(scripted([*b"A1"]));
+        let remote: SocketAddr = "1.2.3.4:6881".parse().unwrap();
+        let pending = registry
+            .register(remote, query_name(), query_args())
+            .unwrap()
+            .mark_sent();
+        drop(pending.wait(Duration::from_secs(1)));
+        tokio::time::advance(Duration::from_millis(1_999)).await;
+        assert!(registry.is_resting(tid(*b"A1")), "an answer can still come");
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(!registry.is_resting(tid(*b"A1")), "it has rested");
     }
 
     #[tokio::test(start_paused = true)]
