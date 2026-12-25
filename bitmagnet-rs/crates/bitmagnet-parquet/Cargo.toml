@@ -48,9 +48,13 @@ tempfile = "3"
 name = "bitmagnet-parquet"
 path = "src/bin/bitmagnet-parquet.rs"
 
-# Spock starts it, so it has a main of its own.
+# Spock starts them, so they have a main of their own.
 [[test]]
 name = "publish_drive"
+harness = false
+
+[[test]]
+name = "settings_drive"
 harness = false
 
 [lints]
