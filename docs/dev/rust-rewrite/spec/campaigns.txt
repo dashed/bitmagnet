@@ -1983,4 +1983,4 @@ driver webui_question::bug_falls_back_to_graphql_for_real           works  diver
 driver webui_question::bug_sends_a_lost_change_the_other_way_for_real  works  diverges
 driver webui_question::bug_has_no_time_limit                        works  refused_enabled
 driver webui_question::bug_the_last_answer_wins                     works  diverges
-driver webui_question::bug_refuses_everything                       works  refused_enabled at State::ask
+driver webui_question::bug_refuses_everything                       works  refused_enabled at State::load
