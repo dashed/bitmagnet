@@ -1,5 +1,6 @@
 //! What only a few requests may do at once, because it needs much of the server or of PostgreSQL.
 
+use std::future::Future;
 use std::sync::Arc;
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
