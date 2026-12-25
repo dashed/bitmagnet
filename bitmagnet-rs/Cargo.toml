@@ -39,6 +39,7 @@ members = [
     "crates/bitmagnet-bloom",
     "crates/bitmagnet-blocking",
     "crates/bitmagnet-metainfo",
+    "crates/bitmagnet-metadata-rules",
     "crates/bitmagnet-routing-tree",
     "crates/bitmagnet-dht",
     # In which order transactions take locks. Without I/O, so that it can be proven.
