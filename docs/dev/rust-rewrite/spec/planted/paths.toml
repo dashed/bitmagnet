@@ -58,6 +58,17 @@ caught_by = [
 ]
 
 [[bugs]]
+name = "a connection is closed as soon as its handler is done"
+file = "crates/bitmagnet-program/src/http.rs"
+edits = [
+  { old = "    let connection = Builder::new()\n", new = "    let handled = std::sync::Arc::new(tokio::sync::Notify::new());\n    let says = std::sync::Arc::clone(&handled);\n    let router = router.layer(axum::middleware::from_fn(\n        move |request: axum::extract::Request, next: axum::middleware::Next| {\n            let says = std::sync::Arc::clone(&says);\n            async move {\n                let answer = next.run(request).await;\n                says.notify_one();\n                answer\n            }\n        },\n    ));\n    let connection = Builder::new()\n" },
+  { old = "            connection.await\n", new = "            tokio::select! {\n                result = connection.as_mut() => result,\n                () = handled.notified() => Ok(()),\n            }\n" },
+]
+caught_by = [
+  { program = "frame", driver = "frame_waits_for_who_still_reads", ends = "diverges", at = "handler_answers" },
+]
+
+[[bugs]]
 name = "the frame does nothing when the work asks for a stop"
 file = "crates/bitmagnet-program/src/stop.rs"
 edits = [

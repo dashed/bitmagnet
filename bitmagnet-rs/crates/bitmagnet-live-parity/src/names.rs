@@ -8,8 +8,8 @@
 use std::ops::ControlFlow;
 use std::sync::LazyLock;
 
-use ephyra::prelude::*;
-use ephyra::{gens, BoxGen};
+use bitmagnet_campaign::prelude::*;
+use bitmagnet_campaign::prelude::{gens, BoxGen};
 
 /// The parts of one generated name, joined without a separator.
 pub type Pieces = Vec<String>;

@@ -73,7 +73,7 @@ caught_by = [
 name = "the API starts with any schema"
 file = "crates/bitmagnet-api/src/main.rs"
 edits = [
-  { old = "admit_pg(&pool, expected)", new = "admit_pg(&pool, bitmagnet_db::NEWEST_MIGRATION.max(expected))" },
+  { old = "let schema = admit_pg(&pool, expected)", new = "let schema = admit_pg(&pool, bitmagnet_db::NEWEST_MIGRATION.max(expected))" },
 ]
 caught_by = [
   { program = "api_pg", test = "a_server_for_another_schema_does_not_start", message = "it does not end" },

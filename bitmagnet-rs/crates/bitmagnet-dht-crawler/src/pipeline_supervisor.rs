@@ -50,7 +50,7 @@ use crate::course::{
 };
 use crate::search::{Search, SearchEnd};
 use crate::{
-    random_metainfo_peer_id, DhtCrawlerAppProjection, DhtCrawlerAppProjectionError,
+    random_metainfo_peer_id, DhtBudgetStats, DhtCrawlerAppProjection, DhtCrawlerAppProjectionError,
     DhtCrawlerDownstreamComposition, DhtCrawlerDownstreamStatsHandle, DhtCrawlerDownstreamWorkers,
     DhtCrawlerStagePlaces, DhtGetPeersWorkerExit, DhtGetPeersWorkerStats, DhtInfoHashTriageStats,
     DhtInfoHashTriageWorkerExit, DhtPersistSourceWorkerExit, DhtPersistSourceWorkerStats,
@@ -290,6 +290,8 @@ pub struct DhtCrawlerPipelineDownstreamObservabilitySnapshot {
     pub persist_torrent: DhtPersistTorrentWorkerStats,
     pub scrape: DhtScrapeWorkerStats,
     pub persist_source: DhtPersistSourceWorkerStats,
+    /// The memory for what peers have sent.
+    pub budget: DhtBudgetStats,
     pub places: DhtCrawlerPipelinePlaces,
 }
 
@@ -436,6 +438,7 @@ impl DhtCrawlerPipelineObservabilityHandle {
                 persist_torrent: self.downstream.persist_torrent.snapshot(),
                 scrape: self.downstream.scrape.snapshot(),
                 persist_source: self.downstream.persist_source.snapshot(),
+                budget: self.downstream.budget.stats(),
                 places: self.downstream.places(),
             },
         }
@@ -832,7 +835,9 @@ impl PipelineFactories {
         } = supervisor;
         let (search, search_end) = Search::new();
         let get_peers = get_peers.searching(search.clone());
-        let request_meta_info = request_meta_info.searching(search.clone());
+        let request_meta_info = request_meta_info
+            .searching(search.clone())
+            .giving_another_turn(maintenance.tried_info_hashes());
         let scrape = scrape.searching(search);
         (
             Self {
@@ -3004,6 +3009,7 @@ mod tests {
                     persist_torrent: DhtPersistTorrentWorkerStats::default(),
                     scrape: DhtScrapeWorkerStats::default(),
                     persist_source: DhtPersistSourceWorkerStats::default(),
+                    budget: DhtBudgetStats::default(),
                     places: initial.downstream.places,
                 }
             );

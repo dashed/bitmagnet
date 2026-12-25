@@ -406,7 +406,8 @@ test both_workers_on_one_torrent {
     seeds = 100;
     steps = 20;
     strategy = random;
-    // What a worker has read is its own, so the driver leaves out `read` and `saw`.
+    // What a worker has read is its own, so the driver leaves out `read` and `saw`. No driver takes
+    // `touch`, as TOUCHES is 0. stale_results has it, with two real Rust workers, but not beside Go.
     coverage = partial;
 }
 

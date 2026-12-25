@@ -29,6 +29,8 @@ mod message;
 mod pg;
 mod process_torrent_pg;
 mod producer_pg;
+mod purge;
+mod settlement;
 mod status_pg;
 pub mod worker;
 
@@ -53,7 +55,9 @@ pub use process_torrent_pg::{
     ORGANIC_PAYLOAD_PREDICATE, ORGANIC_PROCESS_TORRENT_CLAIM_SQL, SOLE_PROCESS_TORRENT_CLAIM_SQL,
 };
 pub use producer_pg::{
-    ensure_jobs_after_commit, ensure_jobs_due_now, insert_job_idempotent_with_executor,
-    insert_jobs_strict_with_executor, ActiveJobInsertReceipt, PreparedQueueJob,
+    ensure_jobs_after_commit, ensure_jobs_due_now, ensure_jobs_statement,
+    insert_job_idempotent_with_executor, insert_job_once, insert_jobs_strict_with_executor,
+    ActiveJobInsertReceipt, PreparedQueueJob,
 };
+pub use purge::JobScope;
 pub use status_pg::ProcessTorrentBatchStatusCount;

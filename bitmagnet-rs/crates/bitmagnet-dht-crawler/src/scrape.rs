@@ -68,7 +68,7 @@ pub struct DhtScrapeWorkerStatsHandle {
 /// One non-transactional snapshot of monotonic BEP-33 scrape counters.
 ///
 /// After normal EOF, `dequeued = queries_started = tasks_completed`,
-/// `queries_started = queries_succeeded + queries_failed`,
+/// `queries_started = queries_succeeded + queries_failed + queries_not_sent`,
 /// `put_node_commands = queries_succeeded`, and
 /// `drop_addr_commands = queries_failed`. Recursive classification satisfies
 /// `recursive_nodes = recursive_nodes_queued +
@@ -94,6 +94,9 @@ pub struct DhtScrapeWorkerStats {
     pub tasks_completed: u64,
     pub queries_succeeded: u64,
     pub queries_failed: u64,
+    /// Requests whose node was not asked, because too many waited already for their turn to
+    /// ask the same address. The table is not told.
+    pub queries_not_sent: u64,
     /// Requests that were given up because the crawler stopped: their node was not
     /// asked, or not heard out.
     pub queries_stopped: u64,
@@ -141,6 +144,7 @@ impl DhtScrapeWorkerStatsHandle {
             tasks_completed: items.worked,
             queries_succeeded: nodes.succeeded.get(),
             queries_failed: nodes.failed.get(),
+            queries_not_sent: nodes.not_sent.get(),
             queries_stopped: nodes.stopped.get(),
             peer_values_ignored: peer_values_ignored.get(),
             put_node_commands: nodes.put_node_commands.get(),
@@ -247,16 +251,13 @@ impl DhtScrapeWorker {
         F: Future<Output = ()>,
     {
         let client = self.client.clone();
-        #[expect(
-            clippy::async_yields_async,
-            reason = "the wait for the turn is not the question"
-        )]
         let question: Question<GetPeersScrapeResult> = Box::new(move |node, info_hash| {
             let client = client.clone();
             Box::pin(async move {
-                let may_ask = client.admit(node).await;
-                Box::pin(async move { may_ask.get_peers_scrape(info_hash).await.ok() })
-                    as BoxFuture<_>
+                let query = client.admit(node).await?;
+                let answer: BoxFuture<_> =
+                    Box::pin(async move { query.get_peers_scrape(info_hash).await.ok() });
+                Ok(answer)
             })
         });
         self.core
@@ -328,9 +329,8 @@ impl DhtScrapeWorkerCore {
     {
         let question: Question<GetPeersScrapeResult> = Box::new(move |node, info_hash| {
             let answer = query(node, info_hash);
-            Box::pin(ready(
-                Box::pin(async move { answer.await.ok() }) as BoxFuture<_>
-            ))
+            let answer: BoxFuture<_> = Box::pin(async move { answer.await.ok() });
+            Box::pin(ready(Ok(answer)))
         });
         let probes = Probes {
             way_back_deadline: Some(Box::new(fanout_deadline)),
@@ -401,7 +401,7 @@ impl Stage for ScrapeStage {
     async fn work(&self, request: Self::Input, held: &mut Held<Self::Found>) -> Option<()> {
         let answer = match self.node.ask(&request, held).await {
             Asked::Answer(answer) => answer,
-            Asked::NoAnswer => return Some(()),
+            Asked::NoAnswer | Asked::NotSent => return Some(()),
             Asked::Stopped => return None,
         };
         self.peer_values_ignored.add(answer.values.len());
@@ -439,8 +439,8 @@ mod tests {
     use std::sync::Mutex;
 
     use bitmagnet_dht::{
-        dht_discovery_channel, dht_scrape_channel, DhtDiscoveryReceiver, DhtScrapeInput,
-        KTableNodeOption, ScrapeBloomFilter,
+        dht_discovery_channel, dht_scrape_channel, DhtAddressBusy, DhtDiscoveryReceiver,
+        DhtScrapeInput, KTableNodeOption, ScrapeBloomFilter,
     };
     use tokio::sync::{oneshot, Semaphore};
 
@@ -677,6 +677,34 @@ mod tests {
         );
         assert!(persist_receiver.try_recv().is_err());
         assert!(discovery_receiver.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_node_that_was_not_asked_stays_in_the_table() {
+        let (input, mut core, stats, table, _, _persist_receiver, _discovery_receiver) = core(1, 1);
+        let _ = table.put_node(node(9));
+        let request = DhtInfoHashTriageRequest {
+            info_hash: id(7),
+            source_node_addr: node(9).addr,
+        };
+        input.send(request).await.unwrap();
+        drop(input);
+
+        let busy: Question<GetPeersScrapeResult> =
+            Box::new(|_, _| Box::pin(ready(Err(DhtAddressBusy))));
+        let exit = core.run(pending(), busy, Probes::default(), None).await;
+        assert_eq!(exit, DhtScrapeWorkerExit::InputClosed);
+        assert!(table.node_handle(id(9)).is_some());
+        assert_eq!(
+            stats.snapshot(),
+            DhtScrapeWorkerStats {
+                dequeued: 1,
+                queries_started: 1,
+                queries_not_sent: 1,
+                tasks_completed: 1,
+                ..Default::default()
+            }
+        );
     }
 
     #[tokio::test]
