@@ -93,6 +93,40 @@ func TestTorrentIsHeldUntilItLeavesTheBatch(t *testing.T) {
 	assert.Zero(t, budget.Held())
 }
 
+// A batch goes out early only when the budget is filling up.
+func TestTorrentsAreSavedEarlyIfTheBudgetFills(t *testing.T) {
+	t.Parallel()
+
+	budget := untrusted.NewBudget(10_000)
+	persistTorrents := newPersistTorrents(budget)
+	held := func() *untrusted.Share {
+		share := budget.Share()
+		require.NoError(t, share.Resize(context.Background(), 1_300))
+
+		return share
+	}
+
+	persistTorrents.In() <- infoHashWithMetaInfo{held: held()}
+
+	select {
+	case <-persistTorrents.Out():
+		t.Fatal("there was no hurry")
+	case <-time.After(2500 * time.Millisecond):
+	}
+
+	persistTorrents.In() <- infoHashWithMetaInfo{held: held()}
+
+	// The first one can go out alone, if that is before the second one is there.
+	for saved := 0; saved < 2; {
+		select {
+		case batch := <-persistTorrents.Out():
+			saved += len(batch)
+		case <-time.After(20 * time.Second):
+			t.Fatal("the batch still waits")
+		}
+	}
+}
+
 // If nobody takes the torrent any more, it holds nothing either.
 func TestTorrentIsReleasedAtTheEnd(t *testing.T) {
 	t.Parallel()

@@ -27,7 +27,10 @@ func TestBudget(t *testing.T) {
 	budget := NewBudget(6400)
 	other, first, second := budget.Share(), budget.Share(), budget.Share()
 
+	require.NoError(t, other.Resize(context.Background(), 1599))
+	assert.False(t, budget.IsFilling())
 	require.NoError(t, other.Resize(context.Background(), 1600))
+	assert.True(t, budget.IsFilling())
 	require.NoError(t, first.Resize(context.Background(), 1600))
 	require.ErrorIs(t, first.Resize(context.Background(), 1601), ErrNeverFits)
 	assert.Equal(t, 3200, budget.Held())

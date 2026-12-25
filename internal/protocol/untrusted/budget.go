@@ -61,6 +61,12 @@ func (b *Budget) Held() int {
 	return b.held
 }
 
+// IsFilling returns whether a quarter is taken. The large shares can have twice as much together, so there
+// is still time to give something back before anybody has to wait.
+func (b *Budget) IsFilling() bool {
+	return b.Held() >= b.limits.all/4
+}
+
 // Waits returns how often somebody found no room and had to wait for it.
 func (b *Budget) Waits() int {
 	b.mutex.Lock()
