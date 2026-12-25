@@ -16,6 +16,7 @@ mod settings;
 mod times;
 mod torrents;
 
+pub mod catalog;
 pub mod files;
 pub mod present;
 pub mod query;

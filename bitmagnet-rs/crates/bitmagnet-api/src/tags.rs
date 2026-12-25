@@ -1,10 +1,11 @@
 //! The tags that people have given to torrents.
 
+use bitmagnet_service::catalog::TagCount;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::endpoint::{Body, Endpoint};
-use crate::failure::{Code, Failure};
+use crate::failure::Failure;
 use crate::input::{List, Text};
 use crate::Server;
 
@@ -16,8 +17,22 @@ impl Endpoint for SuggestTags {
     type Request = Body<TagSuggestionsRequest>;
     type Answer = TagSuggestionsAnswer;
 
-    async fn call(_: &Server, _: Self::Request) -> Result<TagSuggestionsAnswer, Failure> {
-        Err(Failure::new(Code::Unavailable, "Not there yet."))
+    async fn call(
+        server: &Server,
+        Body(request): Self::Request,
+    ) -> Result<TagSuggestionsAnswer, Failure> {
+        let prefix = request
+            .prefix
+            .map_or_else(String::new, |Text(prefix)| prefix);
+        let List(exclude) = request.exclude.unwrap_or(List(Vec::new()));
+        let exclude: Vec<_> = exclude.into_iter().map(|Text(name)| name).collect();
+        let tags = server.catalog.suggest_tags(&prefix, &exclude).await?;
+        let suggestions = tags.into_iter();
+        Ok(TagSuggestionsAnswer {
+            suggestions: suggestions
+                .map(|TagCount { name, count }| TagSuggestion { name, count })
+                .collect(),
+        })
     }
 }
 

@@ -135,7 +135,9 @@ pub(crate) fn find(
         wrong(json!({ "no such name": 1 }));
         wrong(json!([schema.smallest()]));
         let objects = schema.objects();
-        let all = objects.iter().map(|(name, value)| ((*name).to_owned(), value.smallest()));
+        let all = objects
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), value.smallest()));
         let all = Map::from_iter(all);
         if all.len() > 1 {
             wrong(Value::Object(all));
@@ -148,7 +150,12 @@ pub(crate) fn find(
         for (name, value) in objects {
             let path = format!("{path}.{name}");
             found.push((around(json!(name)), path.clone()));
-            find(&value, &path, &|value| around(json!({ name: value })), found);
+            find(
+                &value,
+                &path,
+                &|value| around(json!({ name: value })),
+                found,
+            );
         }
         return;
     }

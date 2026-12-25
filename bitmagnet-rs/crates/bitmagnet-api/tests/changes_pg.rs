@@ -22,6 +22,7 @@ use async_trait::async_trait;
 use axum::http::{header, Request, StatusCode};
 use axum::Router;
 use bitmagnet_api::{Api, Server};
+use bitmagnet_service::catalog::Catalog;
 use bitmagnet_service::{Changes, TorrentAnswer, TorrentQuery, TorrentSearch};
 use drive::Database;
 use futures::FutureExt as _;
@@ -104,6 +105,7 @@ async fn with_a_database(name: &str, test: impl AsyncFnOnce(&World)) -> Result<(
     let world = World {
         api: Api::new().serve(Server {
             torrents: Arc::new(NoSearch),
+            catalog: Catalog::new(PgPool::connect_lazy(&role)?, TIME_LIMIT),
             changes: Some(Changes::new(PgPool::connect(&role).await?, TIME_LIMIT)),
             version: String::new(),
             time_limit: 2 * TIME_LIMIT,

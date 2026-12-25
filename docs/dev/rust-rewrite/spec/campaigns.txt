@@ -1085,8 +1085,10 @@ test changes_pg::a_change_that_has_to_wait_too_long_changes_nothing     ok
 test changes_pg::a_change_that_loses_a_deadlock_starts_again            ok
 
 # Ephyra, with the JSON API beside Go's GraphQL server.
-generated search_parity  passed 500 tests
+generated search_parity   passed 500 tests
+generated torrent_parity  passed 300 tests
 test go_parity::both_find_the_same_torrents  ok
+test go_parity::reads::both_know_the_same_about_a_torrent  ok
 test go_parity::what_was_found_before_is_equal  ok
 
 [live-go-parity]

@@ -349,6 +349,18 @@ impl<F: Fixed> ValueOf<F> {
     }
 }
 
+impl From<bitmagnet_model::ContentType> for ValueOf<ContentType> {
+    fn from(value: bitmagnet_model::ContentType) -> Self {
+        Self::new(value.as_str()).expect("the facet has every type")
+    }
+}
+
+impl From<bitmagnet_model::FileType> for ValueOf<FileType> {
+    fn from(value: bitmagnet_model::FileType) -> Self {
+        Self::new(value.as_str()).expect("the facet has every type")
+    }
+}
+
 impl<F> Serialize for ValueOf<F> {
     fn serialize<S: Serializer>(&self, json: S) -> Result<S::Ok, S::Error> {
         json.serialize_str(self.0)
@@ -400,5 +412,44 @@ impl JsonSchema for TimeFrame {
         let examples = ["7d", "last month", "2024-01-01 to 2024-01-31"];
         schema.insert("examples".to_owned(), examples.into_iter().collect());
         schema
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An answer takes any type that there is, so each needs a name in the description. The facet has
+    /// the names of all, and these are the types themselves.
+    #[test]
+    fn every_type_has_a_name() {
+        use bitmagnet_model as model;
+
+        let types = (1..).map_while(model::ContentType::from_proto_value);
+        let names: Vec<_> = types.map(|it| ValueOf::<ContentType>::from(it).0).collect();
+        assert_eq!(names.len(), ContentType::values().count(), "{names:?}");
+
+        let types = (1..).map_while(model::FileType::from_proto_value);
+        let names: Vec<_> = types.map(|it| ValueOf::<FileType>::from(it).0).collect();
+        assert_eq!(names.len(), FileType::values().count(), "{names:?}");
+    }
+
+    #[test]
+    fn an_info_hash_has_forty_digits_and_nothing_else() {
+        let read = |text: &str| serde_json::from_value::<Hash>(text.into());
+        let digits = "0123456789abcdefABCDEF0123456789abcdef01";
+        assert_eq!(read(digits).unwrap().0.to_string(), digits.to_lowercase());
+        for wrong in [
+            "",
+            &digits[1..],
+            &format!("{digits}0"),
+            &format!("0x{digits}"),
+            &format!("0x{}", &digits[2..]),
+            &format!("{} ", &digits[1..]),
+            &"g".repeat(40),
+            &"é".repeat(20),
+        ] {
+            assert!(read(wrong).is_err(), "{wrong:?}");
+        }
     }
 }

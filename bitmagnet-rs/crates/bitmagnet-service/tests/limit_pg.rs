@@ -71,7 +71,10 @@ async fn after_the_answer_no_search_still_runs() {
     let since = Instant::now();
     while waiting(&mut admin).await == 0 {
         assert!(since.elapsed() < SOON, "no search has reached PostgreSQL");
-        assert!(!search.is_finished(), "the search has ended without waiting");
+        assert!(
+            !search.is_finished(),
+            "the search has ended without waiting"
+        );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 

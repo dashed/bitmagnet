@@ -435,9 +435,7 @@ impl From<SearchResultItem> for TorrentItem {
     fn from(item: SearchResultItem) -> Self {
         Self {
             info_hash: item.info_hash.to_string(),
-            content_type: item
-                .content_type
-                .and_then(|kind| ValueOf::new(kind.as_str())),
+            content_type: item.content_type.map(ValueOf::from),
             seeders: item.torrent_content.seeders,
             leechers: item.torrent_content.leechers,
             dht_seen_count: item.dht_seen_count,

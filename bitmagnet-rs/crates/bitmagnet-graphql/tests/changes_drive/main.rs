@@ -53,6 +53,7 @@ use bitmagnet_queue::{
     process_torrent_job, AdmittedConsumeOutcome, ConsumeOutcome, ProcessTorrentParams, ProtocolId,
     QueueJob, QueueJobOptions, QueueStore,
 };
+use bitmagnet_service::catalog::Catalog;
 use bitmagnet_service::present::rfc3339;
 use bitmagnet_service::{TorrentAnswer, TorrentQuery, TorrentSearch};
 use chrono::{DateTime, Utc};
@@ -352,6 +353,7 @@ impl Changes {
             let changes = bitmagnet_service::Changes::new(pool.clone(), TIMEOUT / 2);
             Api::new().serve(Server {
                 torrents: Arc::new(NoSearch),
+                catalog: Catalog::new(pool.clone(), TIMEOUT),
                 changes: (ways == Ways::Endpoints).then_some(changes),
                 version: String::new(),
                 time_limit: TIMEOUT,
