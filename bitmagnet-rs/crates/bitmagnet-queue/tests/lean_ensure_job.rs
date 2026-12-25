@@ -724,9 +724,17 @@ fn a_call_alone_does_what_the_lean_definition_does() {
             kinds_of(&case, &expected, &left)
                 .into_iter()
                 .for_each(label);
+            let wrong: Vec<_> = [
+                (did.outcome != expected, "it adds or raises something else"),
+                (!did.uncovered.is_empty(), "no job is kept until the commit"),
+                (did.left != left, "it leaves another queue"),
+            ]
+            .into_iter()
+            .filter_map(|(is, what)| is.then_some(what))
+            .collect();
             TestResult::check(
-                did.outcome == expected && did.uncovered.is_empty() && did.left == left,
-                format!("{case:?}\n  lean: {expected}, and leaves {left:?}\n  real: {did:?}"),
+                wrong.is_empty(),
+                format!("{wrong:?}\n  {case:?}\n  lean: {expected}, and leaves {left:?}\n  real: {did:?}"),
             )
         },
     );

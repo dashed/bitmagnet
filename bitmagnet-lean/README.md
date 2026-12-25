@@ -173,13 +173,13 @@ The third one decides whether a look can hold a job that has ended. So it was tr
 43 on PostgreSQL 16.16, with a stop between the snapshot of the look and its locks. A worker runs the job when the
 look begins, and then:
 
-| The job meanwhile                    | The look       | The call     | With `due_now`                                    |
-| ------------------------------------ | -------------- | ------------ | ------------------------------------------------- |
-| ends as `processed`, committed       | passes it over | adds a job   | the same                                          |
+| The job meanwhile                    | The look       | The call     | With `due_now`                                   |
+| ------------------------------------ | -------------- | ------------ | ------------------------------------------------ |
+| ends as `processed`, committed       | passes it over | adds a job   | the same                                         |
 | goes to `retry`, committed           | locks it       | adds nothing | it is pending and due, as the worker has left it |
-| is given back by a rollback          | locks it       | adds nothing | it is pending and due                             |
-| is marked `processed`, not committed | passes it over | adds a copy  | the same                                          |
-| still runs                           | passes it over | adds a copy  | the same                                          |
+| is given back by a rollback          | locks it       | adds nothing | it is pending and due                            |
+| is marked `processed`, not committed | passes it over | adds a copy  | the same                                         |
+| still runs                           | passes it over | adds a copy  | the same                                         |
 
 "As the worker has left it" means that the update starts from the newest version of the row: a better priority that
 came with the `retry` stays. `a_job_that_fails_during_the_look_becomes_due` in `tests/ensure_job/due_now.rs` tests the
