@@ -733,7 +733,7 @@ mod tests {
     fn queue_job(value: usize) -> bitmagnet_queue::QueueJob {
         process_torrent_job(
             &ProcessTorrentParams {
-                info_hashes: vec![ProtocolId::from_bytes(*id(value).as_bytes())],
+                info_hashes: ProtocolId::from_bytes(*id(value).as_bytes()).into(),
                 ..ProcessTorrentParams::default()
             },
             QueueJobOptions::default()

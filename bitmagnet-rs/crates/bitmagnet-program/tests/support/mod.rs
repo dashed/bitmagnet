@@ -58,8 +58,9 @@ impl Running {
         assert!(kill.unwrap().success());
     }
 
-    /// Waits for its end. The comparison is in here, so that a wrong code shows what it said.
-    pub(crate) fn ends_with(mut self, code: i32) {
+    /// Waits for its end, and returns what it said. The comparison is in here, so that a wrong code
+    /// shows that.
+    pub(crate) fn ends_with(mut self, code: i32) -> String {
         let began = Instant::now();
         let status = loop {
             if let Some(status) = self.child.try_wait().unwrap() {
@@ -69,6 +70,13 @@ impl Running {
             std::thread::sleep(Duration::from_millis(50));
         };
         assert_eq!(status.code(), Some(code), "{status}");
+        self.said()
+    }
+
+    /// Only for a program that has ended.
+    fn said(&mut self) -> String {
+        let said = self.said.take().and_then(|said| said.join().ok());
+        String::from_utf8_lossy(said.as_deref().unwrap_or_default()).into_owned()
     }
 }
 
@@ -77,9 +85,7 @@ impl Drop for Running {
         let _ = self.child.kill();
         let _ = self.child.wait();
         if std::thread::panicking() {
-            let said = self.said.take().and_then(|said| said.join().ok());
-            let said = String::from_utf8_lossy(said.as_deref().unwrap_or_default()).into_owned();
-            eprintln!("The program said:\n{said}");
+            eprintln!("The program said:\n{}", self.said());
         }
     }
 }
@@ -91,13 +97,22 @@ pub(crate) fn a_free_address() -> SocketAddr {
 
 /// The status and the body, or nothing while nobody listens.
 pub(crate) fn get(address: SocketAddr, path: &str) -> Option<(u16, String)> {
+    ask(address, &format!("GET {path}"), "")
+}
+
+/// The same for any `method_and_path`. The body is JSON, if there is one.
+pub(crate) fn ask(address: SocketAddr, method_and_path: &str, body: &str) -> Option<(u16, String)> {
     let mut stream = match TcpStream::connect(address) {
         Ok(stream) => stream,
         Err(error) if error.kind() == ErrorKind::ConnectionRefused => return None,
         Err(error) => panic!("{error}"),
     };
     stream.set_read_timeout(Some(PATIENCE)).unwrap();
-    let request = format!("GET {path} HTTP/1.1\r\nhost: program\r\nconnection: close\r\n\r\n");
+    let request = format!(
+        "{method_and_path} HTTP/1.1\r\nhost: program\r\nconnection: close\r\n\
+         content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+        body.len()
+    );
     stream.write_all(request.as_bytes()).unwrap();
     let mut answer = String::new();
     stream.read_to_string(&mut answer).unwrap();
