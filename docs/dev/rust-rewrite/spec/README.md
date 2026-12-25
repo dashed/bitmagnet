@@ -175,7 +175,7 @@ in `late_because`. For the broken models in `campaigns.txt`, CI only shows which
 | A job that is due now | `bitmagnet-queue` and migration 43, beside the crawler's call in Rust or Go | `job_due_now.spock` | `drive-job-due-now.sh`, `bitmagnet-queue/tests/ensure_job/due_now.rs`, `ensure_jobs_integration_test.go` | `campaigns.py drivers`, `cargo test --test ensure_job` |
 | A job for each change, with any number of callers and workers | migration 38 | theorems in Lean, see [`bitmagnet-lean`](../../../../bitmagnet-lean/README.md) | `lean_ensure_job.rs`, for a call that nobody disturbs; for the steps in between, `drive-ensure-job.sh` | `campaigns.py theorems`, `cargo test --test lean_ensure_job`, in the job `lean` |
 | What the crawler saves | `bitmagnet-dht-crawler`, beside itself and beside the worker of `bitmagnet-queue` | `crawler_save.spock`, histories and rows in `save_pg/` | `drive-crawler-save.sh`, `save_pg/`, `persist_rows_integration_test.go` | `campaigns.py drivers`, `cargo test --test save_pg` |
-| Torrents with two info hashes | `internal/dhtcrawler`, `internal/blocking` | `torrent_two_names.spock` | `drive-two-names.sh`, `spock_two_names_drive_integration_test.go`, `other_hash_integration_test.go` | `campaigns.py drivers`, `go test` |
+| Torrents with two info hashes | `internal/dhtcrawler`, `internal/blocking`, `bitmagnet-dht-crawler`, `bitmagnet-blocking` | `torrent_two_names.spock` | `drive-two-names.sh`, `spock_two_names_drive_integration_test.go`, `other_hash_integration_test.go`, `drive-two-names-rust.sh`, `save_pg/two_names.rs` | `campaigns.py drivers`, `go test`, `cargo test --test save_pg` |
 | How a batch is planned, at any size | `bitmagnet-queue` | theorems in Lean, see [`bitmagnet-lean`](../../../../bitmagnet-lean/README.md); calls in `lean_batch_planner.rs` | `lean_batch_planner.rs`, beside the definition that the theorems are about | `campaigns.py theorems`, `cargo test --test lean_batch_planner`, in the job `lean` |
 | That a torrent is written only as it was read, with any number of writers | `bitmagnet-blocking` | theorems in Lean, see [`bitmagnet-lean`](../../../../bitmagnet-lean/README.md); histories in `versions/beside_lean.rs` | `versions/beside_lean.rs`: the definition that the theorems are about, and the code on PostgreSQL, step by step | `campaigns.py theorems`, `cargo test -p bitmagnet-blocking beside_lean`, in the job `lean` |
 | The routing tree of the DHT, for every history | `bitmagnet-routing-tree` | theorems in Lean about the translated code, see [`bitmagnet-proofs`](../../../../bitmagnet-proofs/README.md) | none: it is the code | `campaigns.py proofs`, in `proofs.yml` |
@@ -667,7 +667,8 @@ hashes of a torrent whether they are blocked. The rules of `torrent_two_names.sp
   about 1 of 1,000 for a blocked one that isn't. Such a torrent is left out if we don't have it.
 
 `drive-two-names.sh` has the real triage, the real save and the real list of blocked hashes in Go take
-each step on PostgreSQL. The driver plays the nodes, the peers and whoever deletes a torrent. Four `bug_`
+each step on PostgreSQL, and `drive-two-names-rust.sh` those of the Rust crawler. Each driver plays the
+nodes, the peers and whoever deletes a torrent. Four `bug_`
 tests must fail: the triage as it was, the save as it was, a save that blocks a torrent which we have,
 and a crawler that refuses everything.
 
@@ -676,7 +677,8 @@ Random steps rarely lead to a save of a torrent that we have already and that se
 runs do.
 
 ```sh
-POSTGRES_DSN=postgres://.. spock test docs/dev/rust-rewrite/spec/torrent_two_names.spock
+POSTGRES_DSN=postgres://.. BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL=postgres://.. \
+  spock test docs/dev/rust-rewrite/spec/torrent_two_names.spock
 ```
 
 ## One loop for the queue workers
@@ -2265,8 +2267,8 @@ time or memory.
   no model.
 - `torrent_two_names.spock` has two torrents, or one if the filter is wrong. All that waits is saved in
   one batch, and a torrent that is asked for always comes. It leaves out two crawlers at once: then both
-  can save the same torrent, each under another hash. The driver's list of blocked hashes is smaller than
-  the crawler's own, which takes 25 MB. The Rust crawler still looks for one hash only.
+  can save the same torrent, each under another hash. The Go driver's list of blocked hashes is
+  smaller than the crawler's own, which takes 25 MB.
 - `torznab_feed.spock` has one client, four torrents with two dates, pages of two and two changes, or
   five torrents and three changes without trouble. A client that begins again is not promised
   anything about its last time. Orders other than by date are left out.
