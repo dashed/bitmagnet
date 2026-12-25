@@ -127,6 +127,11 @@ impl Network {
         self.played.places.nodes.address(0)
     }
 
+    /// How long it has been there. The times in [`Seen`] count from the same moment.
+    pub(crate) fn age(&self) -> Duration {
+        self.played.began.elapsed()
+    }
+
     pub(crate) fn seen(&self) -> Seen {
         self.played.seen.lock().unwrap().clone()
     }
