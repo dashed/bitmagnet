@@ -288,18 +288,16 @@ divides the rest.
 - **That the network behaves so.** `held` is measured, and an average. Whoever asks more nodes finds more hashes that
   are known already, so one saved torrent may cost more at a higher rate. The theorems are about the averages of the
   same run. With numbers from an earlier one, the answer is an estimate.
-- **How to measure `held`.** Only time that would be the same with more places counts, such as a round trip. A piece of
-  work also keeps its place while it waits for room in the next stage (`stage.rs`), or for its turn at a busy address.
-  Such a wait grows with the places. If it counted, a stage would get about as many places as it had when somebody
-  measured.
-- **How many places are held back** by such a wait. They are taken all the same. Whoever calls `places` takes their cost
-  off the budget first and adds them to the answer, so the theorems are about the others. Their number depends on the
-  answer too, and no theorem says how.
+- **How to measure `held`.** Only time that would be the same with more places counts, such as a round trip. Time
+  that grows with the places, such as the wait for room in the next stage (`stage.rs`), doesn't. If it counted, a stage
+  would get about as many places as it had when somebody measured.
+- **How many places are taken although nothing is being done with them.** Whoever calls `places` takes their cost off the
+  budget first and adds them to the answer, so the theorems are about the others. Their number depends on the answer
+  too, and no theorem says how.
 - **That the budget is a limit**, unless `cost` is the most that a place can take, and not the average.
 - **Anything about other limits**, such as a rate of queries, bandwidth or the database. A stage that may start `L`
   pieces of work a second, and needs `r` of them for a saved torrent, saves at most `L / r` a second. If that is less
-  than its places let through, more places change nothing in any stage. No theorem here says so, and no stage has such
-  a limit today: the crawler's are for each address that it asks.
+  than its places let through, more places change nothing in any stage. No theorem here says so.
 - **That the crawler reaches it.** The run that does so has steady work of equal length, and nothing goes wrong.
 
 **In the crawler**, `stage_places.rs` divides `DHT_CRAWLER_PLACES`. Each place costs 1 there, and `held` is 1 : 2 : 4,

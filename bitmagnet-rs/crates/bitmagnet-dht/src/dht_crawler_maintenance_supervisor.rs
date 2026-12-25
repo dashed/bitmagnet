@@ -171,13 +171,13 @@ pub enum DhtCrawlerMaintenanceWithConfigError {
     /// Policy validation failed before any component was constructed.
     Config {
         discovery: DhtDiscoveryReceiver,
-        config: DhtCrawlerMaintenanceConfig,
+        config: Box<DhtCrawlerMaintenanceConfig>,
         source: DhtCrawlerMaintenanceConfigError,
     },
     /// Valid policy reached the legacy construction boundary and that existing
     /// typed start error was preserved.
     Start {
-        config: DhtCrawlerMaintenanceConfig,
+        config: Box<DhtCrawlerMaintenanceConfig>,
         source: DhtCrawlerMaintenanceStartError,
     },
 }
@@ -190,8 +190,8 @@ impl DhtCrawlerMaintenanceWithConfigError {
         match self {
             Self::Config {
                 discovery, config, ..
-            } => (discovery, config),
-            Self::Start { config, source } => (source.into_discovery(), config),
+            } => (discovery, *config),
+            Self::Start { config, source } => (source.into_discovery(), *config),
         }
     }
 
@@ -505,11 +505,11 @@ impl DhtCrawlerMaintenanceSupervisor {
         if let Err(source) = config.validate() {
             return Err(DhtCrawlerMaintenanceWithConfigError::Config {
                 discovery,
-                config,
+                config: Box::new(config),
                 source,
             });
         }
-        let recovery_config = config.clone();
+        let recovery_config = Box::new(config.clone());
         let lane_config = config.lane_config();
         let bootstrap_ping = config.bootstrap_ping;
         Self::new_with_factories(
