@@ -860,6 +860,7 @@ dependencies = [
  "clap",
  "ephyra",
  "futures",
+ "prometheus",
  "reqwest",
  "schemars",
  "serde",
@@ -1031,6 +1032,7 @@ dependencies = [
  "bitmagnet-metainfo",
  "bitmagnet-model",
  "bitmagnet-queue",
+ "bitmagnet-save-plan",
  "bitmagnet-stage-ledger",
  "bitmagnet-stage-places",
  "clap",
@@ -1360,6 +1362,10 @@ dependencies = [
 
 [[package]]
 name = "bitmagnet-routing-tree"
+version = "0.1.0"
+
+[[package]]
+name = "bitmagnet-save-plan"
 version = "0.1.0"
 
 [[package]]

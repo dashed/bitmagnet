@@ -114,17 +114,57 @@ jobs:
   # because bitmagnet-rs/rust-toolchain.toml names the moving "stable" channel
   # and would override the version the install step picks. A new stable can move
   # the Unicode tables that goclass_all_scalars measures. Bump both together.
-  fmt:
-    name: rustfmt
+  #
+  # This job takes a minute, and if the code does not compile, all others fail too. So in a pull request it
+  # stops them, and the proofs. They do not wait for it, because then every good run stands in the queue
+  # twice. GitHub starts the jobs of a run in no fixed order, so some may have run by then.
+  clippy:
+    name: clippy and rustfmt
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # To stop runs. Only the last step has the token.
+      actions: write
     env:
       RUSTUP_TOOLCHAIN: "1.99.1"
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Otherwise the token is in .git/config, for each build script to read.
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
-          components: rustfmt
-      - run: cargo fmt --all --check
+          components: clippy, rustfmt
+      - uses: ./.github/actions/protoc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bitmagnet-rs
+          save-if: ${{ github.event_name == 'push' }}
+      # `--locked` also says whether the lock file fits to all manifests.
+      - id: clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      # Libraries and programs say why they wait, see clippy.toml.
+      - id: waits
+        run: cargo clippy --locked --workspace --lib --bins -- -D warnings -D clippy::disallowed_methods
+      - id: rustfmt
+        if: ${{ !cancelled() && steps.clippy.outcome != 'skipped' }}
+        run: cargo fmt --all --check
+      # Only these three steps have an id. If one before them has failed, such as a download, that says
+      # nothing about the code.
+      - name: Stop the other jobs, and the proofs
+        if: >-
+          ${{ !cancelled() && github.event_name == 'pull_request' && contains(steps.*.outcome, 'failure') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          echo "::error::clippy or rustfmt is red, so this job has stopped all others of Rust and Proofs."
+          gh run list --workflow proofs.yml --event pull_request --commit "$HEAD" --json databaseId,status \
+            --jq '.[] | select(.status != "completed").databaseId' |
+            xargs --no-run-if-empty --max-args 1 gh run cancel || echo "::warning::The proofs go on."
+          # This job is in there as well, so it comes last.
+          gh run cancel "$GITHUB_RUN_ID"
 
   # Whether each guarantee has the evidence that docs/dev/rust-rewrite/assurance.md claims, and
   # whether there is a new way around the code that owns it.
@@ -135,26 +175,6 @@ jobs:
       - uses: actions/checkout@v4
       - run: ../docs/dev/rust-rewrite/spec/assurance.py check
       - run: ../docs/dev/rust-rewrite/spec/assurance.py controls
-
-  clippy:
-    name: clippy
-    runs-on: ubuntu-latest
-    env:
-      RUSTUP_TOOLCHAIN: "1.99.1"
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.99.1
-        with:
-          components: clippy
-      - uses: ./.github/actions/protoc
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: bitmagnet-rs
-          save-if: ${{ github.event_name == 'push' }}
-      # `--locked` also says whether the lock file fits to all manifests.
-      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      # Libraries and programs say why they wait, see clippy.toml.
-      - run: cargo clippy --locked --workspace --lib --bins -- -D warnings -D clippy::disallowed_methods
 
   test:
     name: test
@@ -367,7 +387,7 @@ jobs:
       - run: ../.github/changed.py controls
       - id: changed
         run: |
-          build="$(../.github/changed.py images search filesearch graphql \
+          build="$(../.github/changed.py images search filesearch api graphql \
             process-torrent-batch process-torrent-worker dht-observe)"
           echo "build=$build" | tee -a "$GITHUB_OUTPUT"
 
@@ -442,6 +462,53 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 1
+
+  docker-api:
+    name: docker build and smoke (JSON API)
+    needs: images
+    if: contains(fromJSON(needs.images.outputs.build), 'api')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Say what the image is built from
+        id: source
+        run: |
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "tree=$(git rev-parse HEAD:bitmagnet-rs)" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: bitmagnet-rs
+          file: bitmagnet-rs/docker/Dockerfile.api
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: bitmagnet-api:ci
+          build-args: |
+            REVISION=${{ steps.source.outputs.commit }}
+            SOURCE_TREE=${{ steps.source.outputs.tree }}
+      - name: Look at the image, and start its program without a network
+        env:
+          COMMIT: ${{ steps.source.outputs.commit }}
+          TREE: ${{ steps.source.outputs.tree }}
+        run: |
+          docker image inspect bitmagnet-api:ci | tee /dev/stderr | jq -e --arg commit "$COMMIT" --arg tree "$TREE" '
+            .[0].Config | .User == "65532:65532" and
+            .Entrypoint == ["/usr/local/bin/bitmagnet-api"] and
+            (.Cmd == null or .Cmd == []) and
+            (.ExposedPorts | keys) == ["3338/tcp", "9090/tcp"] and
+            .Labels["org.opencontainers.image.revision"] == $commit and
+            .Labels["io.bitmagnet.source-tree"] == $tree'
+          api() {
+            docker run --rm --network none --read-only --cap-drop ALL \
+              --security-opt no-new-privileges "$@"
+          }
+          api bitmagnet-api:ci describe | jq -S . | diff - <(jq -S . crates/bitmagnet-api/openapi.json)
+          # It doesn't start if nobody says which schema its database has.
+          if said="$(api --env BITMAGNET_POSTGRES_DSN=postgres://nobody@localhost/none bitmagnet-api:ci 2>&1)"; then
+            echo "$said"; exit 1
+          fi
+          grep -F BITMAGNET_API_EXPECTED_GOOSE_VERSION <<< "$said"
 
   docker-graphql:
     name: docker build and smoke (GraphQL API, read default)
@@ -564,7 +631,6 @@ jobs:
       github.ref == 'refs/heads/alberto/my-fork'
     needs:
       - docker-graphql
-      - fmt
       - clippy
       - test
       - live-go-parity
@@ -1244,7 +1310,7 @@ jobs:
           go build -o "$RUNNER_TEMP/bitmagnet" .
           BITMAGNET_GO_SERVER="$RUNNER_TEMP/bitmagnet" \
             cargo test --manifest-path bitmagnet-rs/Cargo.toml \
-              -p bitmagnet-api --test go_parity -- --ignored --nocapture
+              -p bitmagnet-api --test go_parity --test program_pg -- --ignored --nocapture
       - name: Keep the answers of both servers if they are not the recorded ones
         if: ${{ failure() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
