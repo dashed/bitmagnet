@@ -40,4 +40,4 @@ jobs:
           BITMAGNET_GO_PROGRAM: ${{ runner.temp }}/bitmagnet
         run: >-
           enclosed cargo test --locked --offline -p bitmagnet-dht-crawler-app --test whole_crawler
-          -- --ignored --nocapture --test-threads=1 generated:: restarts::
+          -- --ignored --nocapture generated:: restarts::

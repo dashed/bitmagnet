@@ -24,7 +24,7 @@ use super::door::Door;
 use super::enclosed::Enclosed;
 use super::network::{Event, Network};
 use super::run::{is_a_save, is_welcome, missing, name, names, story, SCALING_FACTOR};
-use super::{in_the_namespace, runtime, what_it_said};
+use super::{alone, in_the_namespace, runtime, what_it_said};
 
 const BETWEEN_LOOKS: Duration = Duration::from_millis(500);
 const A_SAVE_TAKES: Duration = Duration::from_secs(2);
@@ -297,6 +297,7 @@ fn live(
 #[test]
 #[ignore = "requires a network namespace, BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL and BITMAGNET_GO_PROGRAM"]
 fn what_a_crawler_says_it_saved_outlives_it() {
+    let _alone = alone();
     let config = Config::default()
         .name("crawler_lives")
         .seed(20_261_226)
