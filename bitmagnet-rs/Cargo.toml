@@ -41,6 +41,8 @@ members = [
     "crates/bitmagnet-metainfo",
     "crates/bitmagnet-routing-tree",
     "crates/bitmagnet-dht",
+    # Which finds of a batch the crawler saves. Without I/O, so that it can be proven.
+    "crates/bitmagnet-save-plan",
     # What a crawler stage holds, in numbers. Without I/O, so that it can be proven.
     "crates/bitmagnet-stage-ledger",
     "crates/bitmagnet-stage-places",
