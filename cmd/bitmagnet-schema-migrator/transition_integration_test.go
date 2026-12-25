@@ -264,7 +264,8 @@ func (m *transition) schema() []string {
 		FROM pg_index JOIN pg_class ON pg_class.oid = indrelid WHERE relnamespace = 'public'::regnamespace
 		UNION ALL
 		SELECT concat_ws(' ', relkind, relname, attnum, attname, format_type(atttypid, atttypmod), attnotnull,
-			pg_get_expr(adbin, adrelid), relacl, attacl)
+			pg_get_expr(adbin, adrelid), relacl, attacl,
+			CASE WHEN relkind IN ('v', 'm') THEN pg_get_viewdef(pg_class.oid) END)
 		FROM pg_class
 		JOIN pg_attribute ON attrelid = pg_class.oid AND attnum > 0 AND NOT attisdropped
 		LEFT JOIN pg_attrdef ON adrelid = attrelid AND adnum = attnum
