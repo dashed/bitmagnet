@@ -2031,8 +2031,12 @@ what it saw, and does what the plan says:
 | -------------------------------------------------------------------------- | ----------------------------------------------------- |
 | has committed what it wrote                                                | what became of each torrent (`Job::after_write`)      |
 | has written nothing, because something failed that a retry may get past    | `Stop::Transient`                                     |
+| has had an error for an answer to its commit, so it may be written or not  | `Stop::Unknown`                                       |
 | has written nothing, because something else has to end first               | `Stop::NotNow`                                        |
 | has written nothing, because it can't do the job, or not for some torrents | `Stop::Refused`, with those torrents if it knows them |
+
+`UnchangedTorrents::commit` names each torrent that it was given: saved, deleted, changed or gone. A torrent that it
+left out was gone before, and nothing said so. Now the worker tells the plan only what the transaction said.
 
 A job settles as `processed` only with a plan, and only the crate can make one. For jobs of any size it is proven
 that each torrent of the job is done or in exactly one job that follows, and that splitting ends
