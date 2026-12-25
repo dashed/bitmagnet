@@ -60,11 +60,14 @@ def folder_of(bug):
 
 @functools.cache
 def planted():
-    """{folder: the bugs that its proofs have to refuse}"""
+    """{folder: the bugs that its proofs have to refuse}
+
+    Only these have to fit the code. The others are for planted-bugs.yml, and no change waits for them."""
     found = {folder: [] for folder in crates()}
     for path in sorted(planted_bugs.LISTS.glob("*.toml")):
-        for bug in planted_bugs.that_fit(path.stem).bugs:
+        for bug in planted_bugs.read(path.stem).bugs:
             if bug.unproven:
+                planted_bugs.has_to_fit(bug)
                 found[folder_of(bug)].append(bug)
     return found
 

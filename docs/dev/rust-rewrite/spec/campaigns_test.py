@@ -1500,8 +1500,9 @@ for line in lines:
     }
     BREAKS = ("add_spec says unsolved goals", "it_adds says propext, sorryAx")
 
-    def plant(self, bugs, code="def add := 1", catch='proof = "add_spec", loses = ["it_adds"]', arguments=()):
-        """The exit code and what was printed. `bugs` are {name: what Lean says then}."""
+    def plant(self, bugs, code="def add := 1", catch='proof = "add_spec", loses = ["it_adds"]', arguments=(),
+              beside=None):
+        """The exit code and what was printed. `bugs` are {name: what Lean says then}. `beside` is another list."""
         with tempfile.TemporaryDirectory() as scratch:
             scratch = Path(scratch)
             source, proofs = scratch / "bitmagnet-rs/crates/one/src/lib.rs", scratch / "bitmagnet-proofs"
@@ -1511,6 +1512,8 @@ for line in lines:
                 listed += (f'[[bugs]]\nname = "{name}"\nfile = "crates/one/src/lib.rs"\nedits = [{{ old = "{code}", '
                            f'new = "{planted}" }}]\ncaught_by = [{{ {catch} }}, '
                            '{ program = "p", test = "a", message = "b" }]\n')
+            if beside:
+                (scratch / "other.toml").write_text(beside)
             for file, text in {source: code, scratch / "some.toml": listed, scratch / "lake": self.LAKE,
                                proofs / "translate.sh": self.TRANSLATE, proofs / "crates.txt": "# A\none  One\n",
                                proofs / "One/Translated.lean":
@@ -1593,6 +1596,17 @@ for line in lines:
             self.assertEqual(self.plant({"a bug": self.BREAKS}, catch=catch)[0], why)
         self.assertIn("crates.txt has no Two", self.plant({"a bug": self.BREAKS}, arguments=["Two"])[0])
         self.assertEqual(self.plant({"a bug": self.BREAKS}, arguments=["One"])[0], 0)
+
+    def test_only_the_bugs_for_the_proofs_have_to_fit(self):
+        test = '{ program = "p", test = "a", message = "b" }'
+        gone = ('[programs.p]\ncargo = "-p one"\n[[bugs]]\nname = "an old one"\nfile = "crates/one/src/lib.rs"\n'
+                'edits = [{ old = "is gone", new = "" }]\ncaught_by = [%s]\n')
+        ended, printed = self.plant({"a bug": self.BREAKS}, beside=gone % test)
+        self.assertEqual(ended, 0, printed)
+        self.assertNotIn("an old one", printed)
+        ended, _ = self.plant({"a bug": self.BREAKS},
+                              beside=gone % ('{ proof = "add_spec", loses = ["it_adds"] }, ' + test))
+        self.assertIn("is gone", ended)
 
     def test_what_depends_on_the_translation_is_in_one_file(self):
         text, where = proof_controls.joined("BatchPlan", "module\npublic import Aeneas\ndef it := 1\n\n@[simp]\ndef "

@@ -185,11 +185,16 @@ def read(name):
     return Listed(programs, bugs, bugs_on_a_machine)
 
 
+def has_to_fit(bug):
+    """It says so at once if the bug no longer fits the code."""
+    planted((campaigns.WORKSPACE / bug.file).read_text(), bug.edits)
+
+
 def that_fit(name):
-    """The same, if every bug still fits the code. A list that no longer does says so at once."""
+    """The same, if every bug still fits the code."""
     listed = read(name)
     for bug in listed.bugs:
-        planted((campaigns.WORKSPACE / bug.file).read_text(), bug.edits)
+        has_to_fit(bug)
     return listed
 
 

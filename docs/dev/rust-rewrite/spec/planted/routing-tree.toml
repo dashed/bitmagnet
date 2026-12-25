@@ -26,7 +26,7 @@ edits = [
 ]
 caught_by = [
   { proof = "remove_spec", loses = ["every_history", "drop_removes_exactly"] },
-  { program = "specification", test = "each_answer_is_that_of_the_specification", message = "not as admission_rule says" },
+  { program = "specification", test = "each_answer_is_that_of_the_specification", message = "not as contains_is_membership says" },
 ]
 
 [[bugs]]
@@ -57,15 +57,15 @@ edits = [
 ]
 caught_by = [
   { proof = "put_spec", loses = ["every_history", "put_adds_or_changes_nothing", "admission_rule", "origin_never_gets_in", "gets_in_while_there_is_room"] },
-  # The crate says it before the test does, by an assertion that a released program doesn't have.
-  { program = "specification", test = "each_answer_is_that_of_the_specification", message = "assertion `left != right` failed" },
+  # Two equal IDs differ in no bit, so the tree looks for one until the ID ends.
+  { program = "specification", test = "each_answer_is_that_of_the_specification", message = "index out of bounds: the len is 20 but the index is 20" },
 ]
 
 [[bugs]]
 name = "the second child is asked for the whole limit"
 file = "crates/bitmagnet-routing-tree/src/lib.rs"
 edits = [
-  { old = "children[1 - branch].closest_without_path(origin, limit, found);", new = "children[1 - branch].closest_without_path(origin, limit + found.len(), found);" },
+  { old = "children[1 - branch].closest_without_path(origin, limit, found);", new = "children[1 - branch].closest_without_path(origin, if limit < 1_000 { limit + found.len() } else { limit }, found);" },
 ]
 caught_by = [
   { proof = "closest_spec", loses = ["closest_is_distinct_members", "closest_is_the_first"] },
@@ -244,5 +244,5 @@ edits = [
 ]
 caught_by = [
   { proof = "closest_spec", loses = ["closest_is_distinct_members", "closest_is_the_first", "all_is_every_member"] },
-  { program = "specification", test = "each_answer_is_that_of_the_specification", message = "not as closest_is_distinct_members says" },
+  { program = "specification", test = "each_answer_is_that_of_the_specification", message = "not as all_is_every_member says" },
 ]
