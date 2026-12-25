@@ -387,7 +387,7 @@ jobs:
       - run: ../.github/changed.py controls
       - id: changed
         run: |
-          build="$(../.github/changed.py images search filesearch graphql \
+          build="$(../.github/changed.py images search filesearch api graphql \
             process-torrent-batch process-torrent-worker dht-observe)"
           echo "build=$build" | tee -a "$GITHUB_OUTPUT"
 
@@ -462,6 +462,53 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 1
+
+  docker-api:
+    name: docker build and smoke (JSON API)
+    needs: images
+    if: contains(fromJSON(needs.images.outputs.build), 'api')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Say what the image is built from
+        id: source
+        run: |
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "tree=$(git rev-parse HEAD:bitmagnet-rs)" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: bitmagnet-rs
+          file: bitmagnet-rs/docker/Dockerfile.api
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: bitmagnet-api:ci
+          build-args: |
+            REVISION=${{ steps.source.outputs.commit }}
+            SOURCE_TREE=${{ steps.source.outputs.tree }}
+      - name: Look at the image, and start its program without a network
+        env:
+          COMMIT: ${{ steps.source.outputs.commit }}
+          TREE: ${{ steps.source.outputs.tree }}
+        run: |
+          docker image inspect bitmagnet-api:ci | tee /dev/stderr | jq -e --arg commit "$COMMIT" --arg tree "$TREE" '
+            .[0].Config | .User == "65532:65532" and
+            .Entrypoint == ["/usr/local/bin/bitmagnet-api"] and
+            (.Cmd == null or .Cmd == []) and
+            (.ExposedPorts | keys) == ["3338/tcp", "9090/tcp"] and
+            .Labels["org.opencontainers.image.revision"] == $commit and
+            .Labels["io.bitmagnet.source-tree"] == $tree'
+          api() {
+            docker run --rm --network none --read-only --cap-drop ALL \
+              --security-opt no-new-privileges "$@"
+          }
+          api bitmagnet-api:ci describe | jq -S . | diff - <(jq -S . crates/bitmagnet-api/openapi.json)
+          # It doesn't start if nobody says which schema its database has.
+          if said="$(api --env BITMAGNET_POSTGRES_DSN=postgres://nobody@localhost/none bitmagnet-api:ci 2>&1)"; then
+            echo "$said"; exit 1
+          fi
+          grep -F BITMAGNET_API_EXPECTED_GOOSE_VERSION <<< "$said"
 
   docker-graphql:
     name: docker build and smoke (GraphQL API, read default)
@@ -866,6 +913,11 @@ jobs:
           docker run --rm --network none --read-only --cap-drop ALL \
             --security-opt no-new-privileges --user 65532:65532 "$image" --help \
             | grep -F 'Usage: bitmagnet-process-torrent-worker'
+      # The largest jobs that the worker takes have to fit into the memory that it gets.
+      - name: Measure the memory of the largest jobs
+        working-directory: ${{ github.workspace }}
+        timeout-minutes: 15
+        run: bitmagnet-rs/docker/process-torrent-worker-memory.py bitmagnet-process-torrent-worker:ci
 
   docker-dht-observe:
     name: docker build and smoke (DHT observer)
@@ -1263,7 +1315,7 @@ jobs:
           go build -o "$RUNNER_TEMP/bitmagnet" .
           BITMAGNET_GO_SERVER="$RUNNER_TEMP/bitmagnet" \
             cargo test --manifest-path bitmagnet-rs/Cargo.toml \
-              -p bitmagnet-api --test go_parity -- --ignored --nocapture
+              -p bitmagnet-api --test go_parity --test program_pg -- --ignored --nocapture
       - name: Keep the answers of both servers if they are not the recorded ones
         if: ${{ failure() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
