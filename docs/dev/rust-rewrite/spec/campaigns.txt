@@ -1523,17 +1523,19 @@ proof bitmagnet_routing_tree.gets_in_while_there_is_room  Classical.choice, Quot
 proof bitmagnet_routing_tree.origin_never_gets_in         Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.put_adds_or_changes_nothing  Classical.choice, Quot.sound, propext
 
-proof bitmagnet_stage_ledger.each_place_does_one_thing    Classical.choice, Quot.sound, propext
-proof bitmagnet_stage_ledger.every_history                 Classical.choice, Quot.sound, propext
-proof bitmagnet_stage_ledger.every_place_is_free           propext
-proof bitmagnet_stage_ledger.has_room_is_true              Classical.choice, Quot.sound, propext
-proof bitmagnet_stage_ledger.items_is_what_is_left         Classical.choice, Quot.sound, propext
-proof bitmagnet_stage_ledger.no_item_is_lost               Quot.sound, propext
-proof bitmagnet_stage_ledger.no_result_is_lost             Quot.sound, propext
-proof bitmagnet_stage_ledger.no_work_is_lost               Classical.choice, Quot.sound, propext
-proof bitmagnet_stage_ledger.nothing_is_left               Classical.choice, Quot.sound, propext
-proof bitmagnet_stage_ledger.nothing_starts_after_the_end  Classical.choice, Quot.sound, propext
-proof bitmagnet_stage_ledger.starts_while_there_is_room    Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_ledger.each_item_has_one_reason        Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_ledger.each_place_does_one_thing       Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_ledger.each_reason_is_true             Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_ledger.every_history                   Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_ledger.every_place_is_free             Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_ledger.items_is_what_is_left           Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_ledger.next_is_true                    Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_ledger.no_item_is_lost                 Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_ledger.no_result_is_lost               Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_ledger.no_work_is_lost                 Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_ledger.nothing_is_left                 Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_ledger.nothing_starts_after_the_end    Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_ledger.starts_while_there_is_room      Classical.choice, Quot.sound, propext
 
 proof StagePlaces.a_rate_limit_is_a_number_of_places                  Classical.choice, Quot.sound, propext
 proof StagePlaces.more_places_change_nothing_iff_another_is_as_tight  Classical.choice, Quot.sound, propext
