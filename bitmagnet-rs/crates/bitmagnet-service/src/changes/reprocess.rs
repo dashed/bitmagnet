@@ -87,7 +87,7 @@ impl Change for ReprocessTorrents {
                 let params = ProcessTorrentParams {
                     classify_mode: self.how.mode(),
                     classifier_flags: self.how.flags(),
-                    info_hashes: ProtocolId::from(*torrent.as_bytes()).into(),
+                    info_hashes: ProtocolId::from_bytes(*torrent.as_bytes()).into(),
                     ..ProcessTorrentParams::default()
                 };
                 // Whoever asks for a few torrents waits for them, so they come before the crawler's.

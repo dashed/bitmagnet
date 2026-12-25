@@ -196,6 +196,26 @@ impl<const MIN: usize, T: JsonSchema> JsonSchema for Distinct<MIN, T> {
     }
 }
 
+/// A value that can be `null`, and that a request has to have all the same.
+///
+/// An `Option` can be left out. That is no good where `null` asks for more than a value does.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct OrNull<T>(pub(crate) Option<T>);
+
+impl<T: JsonSchema> JsonSchema for OrNull<T> {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> Cow<'static, str> {
+        format!("OrNull_{}", T::schema_name()).into()
+    }
+
+    fn json_schema(schemas: &mut SchemaGenerator) -> Schema {
+        <Option<T>>::json_schema(schemas)
+    }
+}
+
 /// The name of a tag.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Tag(pub(crate) bitmagnet_service::Tag);

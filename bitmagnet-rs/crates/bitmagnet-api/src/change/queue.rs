@@ -3,7 +3,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::Makes;
-use crate::input::{Distinct, Text};
+use crate::input::{Distinct, OrNull, Text};
 use crate::queue::JobStatus;
 
 pub(crate) struct PurgeQueue;
@@ -18,9 +18,10 @@ impl Makes for PurgeQueue {
     fn change(request: PurgeQueueRequest) -> service::PurgeQueue {
         let queues = |Distinct(all): Distinct<1, Text<100>>| all.into_iter().map(|Text(name)| name);
         let statuses = |Distinct(all): Distinct<1, JobStatus>| all.into_iter().map(Into::into);
+        let (OrNull(some_queues), OrNull(some_statuses)) = (request.queues, request.statuses);
         service::PurgeQueue(service::JobScope {
-            queues: request.queues.map(|all| queues(all).collect()),
-            statuses: request.statuses.map(|all| statuses(all).collect()),
+            queues: some_queues.map(|all| queues(all).collect()),
+            statuses: some_statuses.map(|all| statuses(all).collect()),
         })
     }
 }
@@ -31,13 +32,9 @@ impl Makes for PurgeQueue {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct PurgeQueueRequest {
     /// `null` is all queues.
-    #[serde(deserialize_with = "Option::deserialize")]
-    #[schemars(required)]
-    queues: Option<Distinct<1, Text<100>>>,
+    queues: OrNull<Distinct<1, Text<100>>>,
     /// `null` is all of them.
-    #[serde(deserialize_with = "Option::deserialize")]
-    #[schemars(required)]
-    statuses: Option<Distinct<1, JobStatus>>,
+    statuses: OrNull<Distinct<1, JobStatus>>,
 }
 
 #[derive(Debug, PartialEq, Serialize, JsonSchema)]

@@ -173,7 +173,7 @@ impl<T> BoundedTransaction<T> {
     ///
     /// What `check` says. The transaction is rolled back.
     pub async fn check<U, E>(
-        mut self,
+        self,
         check: impl FnOnce(T) -> Result<U, E>,
     ) -> Result<BoundedTransaction<U>, E> {
         match check(self.returned) {
