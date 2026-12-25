@@ -672,6 +672,7 @@ impl DhtDiscoveredNodeScheduler {
     {
         tokio::pin!(shutdown);
         let mut pending = Vec::with_capacity(self.config.max_batch_size.get());
+        #[expect(clippy::disallowed_methods, reason = "a steady beat for the batches")]
         let mut interval = tokio::time::interval_at(self.first_tick_at, self.config.batch_interval);
         interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut open_routes = [true; 3];

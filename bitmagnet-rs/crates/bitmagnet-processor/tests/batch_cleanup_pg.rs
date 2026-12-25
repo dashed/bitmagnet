@@ -5,9 +5,13 @@
 //! `queue_jobs` in the disposable, migrated database that
 //! `BITMAGNET_PROCESSOR_TEST_DATABASE_URL` names.
 
+#[path = "../../bitmagnet-common/tests/support/address.rs"]
+mod address;
+
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
+use address::a_free_address;
 use sqlx::PgPool;
 
 const LAST_SUCCESS: &str = "bitmagnet_queue_cleanup_last_success_timestamp_seconds";
@@ -51,14 +55,11 @@ async fn the_batch_worker_cleans_up_if_it_is_told_to() {
         .execute(&pool)
         .await
         .expect("fill the queue");
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|listener| listener.local_addr())
-            .expect("a free port")
-            .port();
+        let address = a_free_address();
         let mut command = Command::new(env!("CARGO_BIN_EXE_bitmagnet-process-torrent-batch"));
         command
             .args(["--postgres-dsn", &url])
-            .env("BITMAGNET_METRICS_ADDR", format!("127.0.0.1:{port}"))
+            .env("BITMAGNET_METRICS_ADDR", address.to_string())
             .env_remove("BITMAGNET_QUEUE_CLEANUP")
             .stdin(Stdio::null());
         if let Some(setting) = setting {
@@ -79,7 +80,7 @@ async fn the_batch_worker_cleans_up_if_it_is_told_to() {
         let finished = "SELECT id FROM queue_jobs WHERE queue = 'process_torrent' ORDER BY id";
         assert_eq!(ids(&pool, finished).await, left, "{setting:?}");
 
-        let metrics = reqwest::get(format!("http://127.0.0.1:{port}/metrics"));
+        let metrics = reqwest::get(format!("http://{address}/metrics"));
         let metrics = metrics.await.expect("/metrics").text().await.expect("text");
         assert!(metrics.contains("bitmagnet_queue_worker_database_errors_total"));
         let success = metrics
