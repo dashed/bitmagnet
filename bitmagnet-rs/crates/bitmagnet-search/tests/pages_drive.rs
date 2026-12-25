@@ -239,7 +239,7 @@ impl Pages {
             }
             "begin_again" if self.is_at_the_end() => self.pages.clear(),
             "write_again" if self.changes < self.setup.changes => {
-                let number = args["t"].as_u64().context("which torrent?")?;
+                let number = args[0].as_u64().context("which torrent?")?;
                 self.changes += 1;
                 self.write(&[u8::try_from(number)?])?;
             }
