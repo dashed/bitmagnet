@@ -19,9 +19,9 @@ use super::crawlers::Program;
 use super::database::{Database, Saved};
 use super::door::Door;
 use super::enclosed::{connected_to, Enclosed};
-use super::network::Network;
-use super::run::{is_a_save, names, SCALING_FACTOR};
-use super::{in_the_namespace, runtime};
+use super::network::{Event, Network};
+use super::run::{complaints, is_a_save, names, SCALING_FACTOR};
+use super::{in_the_namespace, runtime, what_it_said};
 
 const BETWEEN_LOOKS: Duration = Duration::from_millis(500);
 /// Our crawler gives the statements of a batch 300 seconds, and the answer 30 more.
@@ -33,15 +33,25 @@ const IDLE: Duration = Duration::from_secs(43);
 /// A crawler asks each node again after a minute, and waits for three batches: 20, 60 and 60 seconds.
 const PATIENCE: Duration = Duration::from_secs(420);
 
-const TRIAGE: &str = "LEFT JOIN torrents_torrent_sources";
-const BATCH: &str = "INSERT INTO torrents (";
+/// The node that asks the crawler all the time whether it is there, and how often.
+const ASKER: usize = 1;
+const ASKS_EVERY: Duration = Duration::from_secs(5);
+
+const TRIAGE: &[&str] = &["LEFT JOIN torrents_torrent_sources"];
+const BATCH: &[&str] = &["INSERT INTO torrents ("];
+/// Both insert the torrents first. So by now PostgreSQL has some that nobody has committed.
+const AMID_THE_BATCH: &[&str] = &[
+    "INSERT INTO torrents (",
+    "INSERT INTO torrents_torrent_sources",
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Silence {
     /// Somebody between the two keeps the connections open and passes nothing on, as a proxy does that
     /// hangs. The old connections never answer again. While the triage asks:
     Triage,
-    /// While a batch is written.
+    /// While a batch is written. PostgreSQL hears nothing more of it, so it keeps the torrents that it has,
+    /// and their locks.
     Batch,
     /// Once the `COMMIT` has been sent. The database commits.
     Commit,
@@ -61,10 +71,11 @@ impl Silence {
     ];
 
     /// The question at which it begins.
-    const fn words(self) -> Option<&'static str> {
+    const fn words(self) -> Option<&'static [&'static str]> {
         match self {
             Self::Triage => Some(TRIAGE),
-            Self::Batch | Self::Commit | Self::CutInTheMiddle => Some(BATCH),
+            Self::Batch => Some(AMID_THE_BATCH),
+            Self::Commit | Self::CutInTheMiddle => Some(BATCH),
             Self::CutBefore => None,
         }
     }
@@ -79,12 +90,22 @@ struct Outcome {
     program: Program,
     silence: Silence,
     lasted: Duration,
+    /// How many connections it had when the silence began.
+    connections: usize,
+    /// The most bytes on the connection on which it waited that nobody has acknowledged. Only if there are
+    /// some does the kernel notice by itself that nobody is there.
+    unacknowledged: u64,
+    /// How often a node asked it during the silence whether it is there, and how often it answered.
+    pings: (usize, usize),
     /// How long after the beginning of the silence it closed the connection on which it waited.
     noticed: Option<Duration>,
     /// How long after the end of the silence the database had more torrents.
     saved_again: Option<Duration>,
-    /// How many batches it calls neither saved nor lost. Go doesn't say.
-    unknown: Option<u64>,
+    /// How many batches it calls neither saved nor lost, how many torrents it has saved by its own account,
+    /// and how many the database had just before. Go isn't asked.
+    counts: Option<(u64, u64, u64)>,
+    /// What it complained of, if packets got lost and it saves again.
+    complaints: String,
 }
 
 impl Display for Outcome {
@@ -95,13 +116,20 @@ impl Display for Outcome {
         write!(
             f,
             "{:?}, {:?}: silent for {} s. Closed the connection after: {}. Saved again after: {}. \
-             Batches with an unknown end: {:?}",
+             Batches with an unknown end, torrents saved by its own account, and torrents that were \
+             there: {:?}. It had {} connections, and at most {} bytes were not acknowledged. It answered \
+             {} of {} pings.{}",
             self.program,
             self.silence,
             self.lasted.as_secs(),
             after(self.noticed),
             after(self.saved_again),
-            self.unknown,
+            self.counts,
+            self.connections,
+            self.unacknowledged,
+            self.pings.1,
+            self.pings.0,
+            self.complaints,
         )
     }
 }
@@ -111,9 +139,15 @@ impl Outcome {
         if self.saved_again.is_none() {
             return Some("it saves nothing after the database is back");
         }
-        let is_unknown = self.unknown.is_none_or(|unknown| unknown > 0);
-        (self.silence == Silence::Commit && !is_unknown)
-            .then_some("a commit without a reply is not counted as unknown")
+        let (asked, answered) = self.pings;
+        if asked == 0 || answered * 10 < asked * 9 {
+            return Some("it doesn't answer other nodes while its database is silent");
+        }
+        // If it saves the batch again, and that works, it's saved. But what the database has must never
+        // count as lost.
+        let is_uncounted = |(unknown, says, had)| unknown == 0 && says < had;
+        (self.silence == Silence::Commit && self.counts.is_some_and(is_uncounted))
+            .then_some("a commit without a reply counts neither as saved nor as unknown")
     }
 }
 
@@ -163,12 +197,16 @@ fn outlast(
         3_334 + number,
         SCALING_FACTOR,
     );
+    let (start, mut asked, mut next_ping) = (Instant::now(), Vec::new(), Instant::now());
     let mut look = || {
         let next = Instant::now() + BETWEEN_LOOKS;
         (crawler.running).runs_until("it is time to look", || Instant::now() >= next);
+        if next_ping <= next && runtime.block_on(network.ping(ASKER)) {
+            asked.push(network.age());
+            next_ping = next + ASKS_EVERY;
+        }
     };
 
-    let start = Instant::now();
     let mut cut = None;
     // The connection on which it waits. If nobody knows which one that is, any of those that it has.
     let waits_on = loop {
@@ -176,24 +214,28 @@ fn outlast(
         match (silence, door.heard()) {
             (Silence::Triage | Silence::Batch, Some(port)) => {
                 door.fall_silent();
-                break [port].into();
+                break vec![port];
             }
             (Silence::Commit, Some(port)) => {
                 door.go_on();
                 if door.is_silent() {
-                    break [port].into();
+                    break vec![port];
                 }
             }
-            (Silence::CutInTheMiddle, Some(client)) => {
+            // Once its question has been acknowledged. Otherwise its kernel would send it again, and
+            // notice by itself that nobody is there.
+            (Silence::CutInTheMiddle, Some(client))
+                if connected_to(port).get(&client) == Some(&0) =>
+            {
                 cut = Some(enclosed.cut(port));
                 door.go_on();
-                break [client].into();
+                break vec![client];
             }
             (Silence::CutBefore, _) if start.elapsed() >= IDLE => {
                 let clients = connected_to(port);
                 assert!(!clients.is_empty(), "{program:?} has no connection");
                 cut = Some(enclosed.cut(port));
-                break clients;
+                break clients.into_keys().collect();
             }
             _ => {}
         }
@@ -203,16 +245,25 @@ fn outlast(
         );
     };
 
-    let began = Instant::now();
-    let mut noticed = None;
+    let (began, silent_from) = (Instant::now(), network.age());
+    let connections = connected_to(port).len();
+    let (mut noticed, mut unacknowledged) = (None, 0);
     while began.elapsed() < SILENCE
         || (silence.is_a_cut() && noticed.is_none() && began.elapsed() < GIVEN_UP)
     {
         look();
-        if noticed.is_none() && !waits_on.is_subset(&connected_to(port)) {
+        let connected = connected_to(port);
+        let waits: Vec<_> = (waits_on.iter())
+            .filter_map(|port| connected.get(port))
+            .collect();
+        unacknowledged = waits
+            .iter()
+            .fold(unacknowledged, |most, bytes| most.max(**bytes));
+        if noticed.is_none() && waits.len() < waits_on.len() {
             noticed = Some(began.elapsed());
         }
     }
+    let silent_to = network.age();
     let had = runtime.block_on(database.torrents());
     door.open();
     drop(cut);
@@ -225,15 +276,33 @@ fn outlast(
             saved_again = Some(back.elapsed());
         }
     }
+    let had = runtime.block_on(database.torrents()) as u64;
+    // A batch counts only after its commit.
+    look();
     // Go would ask the database for its metrics, and that may still wait for an answer.
-    let is_ours = program == Program::Rust;
-    let unknown = is_ours.then(|| crawler.says_it_does_not_know().expect("the metrics"));
-    if is_ours {
+    let counts = (program == Program::Rust).then(|| {
         let says = crawler.says_it_saved().expect("the metrics");
         let has = runtime.block_on(database.torrents()) as u64;
         assert!(has >= says, "it says that it saved {says}, and has {has}");
+        let unknown = crawler.says_it_does_not_know().expect("the metrics");
+        (unknown, says, had)
+    });
+    let during = |at: &Duration| (silent_from..silent_to).contains(at);
+    let is_answer = |(at, event): &&(Duration, Event)| {
+        during(at) && matches!(event, Event::Answers(node) if *node == ASKER)
+    };
+    let pings = (
+        asked.iter().filter(|at| during(at)).count(),
+        network.seen().events.iter().filter(is_answer).count(),
+    );
+    let mut said = String::new();
+    if silence.is_a_cut() && saved_again.is_some() {
+        crawler.running.terminate();
+        said = complaints(&crawler.running.ends_with(0));
+    } else {
+        // It may still wait for an answer that never comes.
+        drop(crawler);
     }
-    drop(crawler);
     let all = runtime.block_on(database.everything(&names(world)));
     for (name, saved) in &all {
         let is_right = Saved::is_there(saved) && saved.jobs.len() == 1;
@@ -245,9 +314,13 @@ fn outlast(
         program,
         silence,
         lasted,
+        connections,
+        unacknowledged,
+        pings,
         noticed,
         saved_again,
-        unknown,
+        counts,
+        complaints: said,
     };
     println!("{outcome}");
     outcome
@@ -272,6 +345,7 @@ fn both_crawlers_save_again_after_a_silence() {
     for torrent in world.torrents.iter_mut().step_by(6) {
         torrent.appears_at = Duration::ZERO;
     }
+    world.nodes[ASKER].asks_too = true;
     let all = Program::BOTH.map(|program| Silence::ALL.map(|silence| (program, silence)));
     let outcomes: Vec<_> = std::thread::scope(|scope| {
         let (enclosed, runtime, world) = (&enclosed, &runtime, &world);
@@ -282,12 +356,16 @@ fn both_crawlers_save_again_after_a_silence() {
             })
             .collect();
         // All of them come to their end, also if one fails.
-        lives.into_iter().map(|life| life.join()).collect()
+        (lives.into_iter())
+            .map(|life| life.join().map_err(what_it_said))
+            .collect()
     });
     enclosed.nobody_had_a_way_out();
     let wrong: Vec<_> = (outcomes.iter())
-        .map(|outcome| outcome.as_ref().expect("a life without a panic"))
-        .filter_map(|outcome| Some(format!("{outcome}\n    {}", outcome.complaint()?)))
+        .filter_map(|outcome| match outcome {
+            Ok(outcome) => Some(format!("{outcome}\n    {}", outcome.complaint()?)),
+            Err(said) => Some(said.clone()),
+        })
         .collect();
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }

@@ -1,4 +1,4 @@
-//! The way to a server, which can be shut or fall silent. To a crawler that is a database that has gone,
+//! The way to a server, which can be shut or fall silent. To a program that is a database that has gone,
 //! or one that no longer answers.
 
 use std::net::{Ipv4Addr, SocketAddr};
@@ -16,22 +16,39 @@ enum Way {
     Silent,
 }
 
-/// Waits for the first question with these words, without the quotes that Go puts around names.
+/// Waits for a question with the last of these words, on the first connection that has asked with all the
+/// others before, in this order. Without the quotes that Go puts around names.
 struct Ear {
-    words: &'static str,
+    words: &'static [&'static str],
     /// The client's port.
     heard: OnceLock<u16>,
     go_on: Notify,
 }
 
+/// What the ear knows of one connection.
+#[derive(Default)]
+struct Heard {
+    /// How many of the words.
+    words: usize,
+    /// The end of what the client said, in which no word was found.
+    last: Vec<u8>,
+}
+
 impl Ear {
-    /// `last` is the end of what the same client said before.
-    fn hears(&self, port: u16, last: &mut Vec<u8>, says: &[u8]) -> bool {
+    fn hears(&self, port: u16, heard: &mut Heard, says: &[u8]) -> bool {
+        let last = &mut heard.last;
         last.extend(says.iter().filter(|byte| **byte != b'"'));
-        let words = self.words.as_bytes();
-        let hears = last.windows(words.len()).any(|part| part == words);
-        last.drain(..last.len().saturating_sub(words.len() - 1));
-        hears && self.heard.set(port).is_ok()
+        while let Some(words) = self.words.get(heard.words) {
+            let words = words.as_bytes();
+            let Some(at) = last.windows(words.len()).position(|part| part == words) else {
+                last.drain(..last.len().saturating_sub(words.len() - 1));
+                return false;
+            };
+            last.drain(..at + words.len());
+            heard.words += 1;
+        }
+        // Only once, and only for one of them.
+        self.heard.set(port).is_ok()
     }
 }
 
@@ -46,8 +63,9 @@ impl Door {
         Self::start(server, None).await
     }
 
-    /// The first question with these words waits here, until somebody says how it goes on.
-    pub(crate) async fn listening(server: SocketAddr, words: &'static str) -> Self {
+    /// The first question with the last of these words waits here, until somebody says how it goes on. The
+    /// same client has said the others before, in this order.
+    pub(crate) async fn listening(server: SocketAddr, words: &'static [&'static str]) -> Self {
         let ear = Ear {
             words,
             heard: OnceLock::new(),
@@ -84,8 +102,9 @@ impl Door {
         self.way.send_replace(Way::Shut);
     }
 
-    /// Nothing comes through any more, and no connection ends. New ones are taken, and get no answer.
-    /// All of them stay like this after the door has opened again.
+    /// Nothing comes through any more, not even that somebody has closed a connection. So the server keeps
+    /// what a client had, such as a transaction and its locks, also if the client has given up. New
+    /// connections are taken, and get no answer. All of them stay like this after the door has opened again.
     pub(crate) fn fall_silent(&self) {
         self.way.send_replace(Way::Silent);
     }
@@ -95,7 +114,7 @@ impl Door {
     }
 }
 
-/// Lets everything through until the way falls silent. Then it only waits for the client to give up.
+/// Lets everything through until the way falls silent. Then the server hears nothing more, until this ends.
 async fn pass(
     mut client: TcpStream,
     server: SocketAddr,
@@ -110,11 +129,11 @@ async fn pass(
         let (mut asks, mut hears) = client.split();
         let (mut answers, mut gets) = server.split();
         let questions = async {
-            let (mut buffer, mut last) = (vec![0; 64 * 1024], Vec::new());
+            let (mut buffer, mut heard) = (vec![0; 64 * 1024], Heard::default());
             while let Ok(length @ 1..) = asks.read(&mut buffer).await {
                 let says = &buffer[..length];
                 if let Some(ear) = &ear {
-                    if ear.hears(port, &mut last, says) {
+                    if ear.hears(port, &mut heard, says) {
                         ear.go_on.notified().await;
                     }
                 }
@@ -130,7 +149,9 @@ async fn pass(
             _ = copy(&mut answers, &mut hears) => return,
         }
     }
+    // It reads on, so that the client can send as much as it likes.
     let _ = copy(&mut client, &mut sink()).await;
+    std::future::pending().await
 }
 
 async fn keep(
@@ -229,11 +250,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_question_waits_at_the_door() {
-        let door = Door::listening(echo().await, "the words").await;
+        let door = Door::listening(echo().await, &["first", "the words"]).await;
         let mut one = TcpStream::connect(door.address).await.unwrap();
-        // In two parts, and with quotes.
-        one.write_all(b"\"the\" wo").await.unwrap();
-        let mut answer = [0; 8];
+        // The last ones alone say nothing. The others come in two parts, and with quotes.
+        one.write_all(b"the words, first, \"the\" wo")
+            .await
+            .unwrap();
+        let mut answer = [0; 26];
         one.read_exact(&mut answer).await.unwrap();
         assert_eq!(door.heard(), None);
         one.write_all(b"rds").await.unwrap();
@@ -242,8 +265,8 @@ mod tests {
         assert_eq!(door.heard(), Some(one.local_addr().unwrap().port()));
         // Only the first question waits, and nobody else does.
         let mut other = TcpStream::connect(door.address).await.unwrap();
-        other.write_all(b"the words").await.unwrap();
-        assert_eq!(other.read_u8().await.unwrap(), b't');
+        other.write_all(b"first the words").await.unwrap();
+        assert_eq!(other.read_u8().await.unwrap(), b'f');
         door.go_on();
         assert_eq!(one.read_u8().await.unwrap(), b'r');
     }

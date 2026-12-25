@@ -4,7 +4,7 @@
 //! strangers. So none is started before it is clear that the test runs in a network namespace that
 //! has the loopback device and no other, and that has no route to anywhere else.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::fs::read_to_string;
 use std::io::ErrorKind;
 use std::net::{SocketAddr, TcpStream, UdpSocket};
@@ -120,8 +120,9 @@ impl Enclosed {
 }
 
 /// The ports from which somebody has a connection to this one, as the kernel of that side sees it. It
-/// has none any more once it has closed it, whether the other side knows or not.
-pub(crate) fn connected_to(port: u16) -> BTreeSet<u16> {
+/// has none any more once it has closed it, whether the other side knows or not. And how many bytes of
+/// it the other side has not acknowledged: only then does the kernel send again, and give up some day.
+pub(crate) fn connected_to(port: u16) -> BTreeMap<u16, u64> {
     let port_of = |address: &str| {
         let (_, port) = address.split_once(':').expect("an address and a port");
         u16::from_str_radix(port, 16).expect("a port")
@@ -129,12 +130,20 @@ pub(crate) fn connected_to(port: u16) -> BTreeSet<u16> {
     let table = read_to_string("/proc/self/net/tcp").unwrap();
     let lines = table.lines().skip(1).map(|line| {
         let mut fields = line.split_whitespace().skip(1);
-        let mut field = || fields.next().expect("an address, another, and the state");
-        (field(), field(), field())
+        let mut field = || {
+            fields
+                .next()
+                .expect("two addresses, the state, and the queues")
+        };
+        (field(), field(), field(), field())
     });
     lines
-        .filter(|(_, to, state)| port_of(to) == port && *state == "01")
-        .map(|(from, ..)| port_of(from))
+        .filter(|(_, to, state, _)| port_of(to) == port && *state == "01")
+        .map(|(from, _, _, queues)| {
+            let (sent, _) = queues.split_once(':').expect("what is sent, and what came");
+            let sent = u64::from_str_radix(sent, 16).expect("a number of bytes");
+            (port_of(from), sent)
+        })
         .collect()
 }
 

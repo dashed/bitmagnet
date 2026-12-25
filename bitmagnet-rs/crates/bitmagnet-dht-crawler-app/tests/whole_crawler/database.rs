@@ -155,10 +155,15 @@ impl Database {
         pool.close().await;
     }
 
+    /// How to get to it, as its owner.
+    pub(crate) fn options(&self) -> PgConnectOptions {
+        self.server.clone().database(&self.name)
+    }
+
     /// How many torrents there are.
     pub(crate) async fn torrents(&self) -> usize {
-        let options = self.server.clone().database(&self.name);
-        let mut session = (PgConnection::connect_with(&options).await).expect("a new session");
+        let mut session =
+            (PgConnection::connect_with(&self.options()).await).expect("a new session");
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM public.torrents")
             .fetch_one(&mut session)
             .await
