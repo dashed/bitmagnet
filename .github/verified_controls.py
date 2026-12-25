@@ -67,6 +67,25 @@ def failed(world):
     world.runs[1]["conclusion"] = world.check("clippy")["conclusion"] = "failure"
 
 
+def red_stops_others(world, first, others):
+    """The clippy job stops the others when it is red. GitHub may show the job itself as cancelled, too."""
+    world.runs[1]["conclusion"] = "failure" if others == "skipped" else "cancelled"
+    world.check("clippy")["conclusion"] = first
+    world.check("test", 2)["conclusion"] = others
+
+
+def red_and_others_skipped(world):
+    red_stops_others(world, "failure", "skipped")
+
+
+def red_and_others_cancelled(world):
+    red_stops_others(world, "failure", "cancelled")
+
+
+def red_stops_itself_too(world):
+    red_stops_others(world, "cancelled", "cancelled")
+
+
 def still_runs(world):
     world.runs[1].update(status="in_progress", conclusion=None)
     world.check("clippy").update(status="queued", conclusion=None)
@@ -244,6 +263,12 @@ FAULTS = [
     (cancelled_before_a_job, "push", ["missing: rust.yml has no jobs"]),
     (failed_before_a_job, "push", ["failed: rust.yml: startup_failure", "missing: rust.yml has no jobs"]),
     (failed, "pull_request", ["failed: rust.yml, clippy: failure"]),
+    (red_and_others_skipped, "pull_request", [
+        "failed: rust.yml, clippy: failure", "missing: rust.yml, test: skipped, and nobody says why"]),
+    (red_and_others_cancelled, "pull_request", [
+        "failed: rust.yml, clippy: failure", "missing: rust.yml, test: cancelled"]),
+    (red_stops_itself_too, "pull_request", [
+        "missing: rust.yml, clippy: cancelled", "missing: rust.yml, test: cancelled"]),
     (still_runs, "pull_request", ["waiting: rust.yml is in_progress, with 1 unfinished jobs"]),
     (no_reason, "pull_request", [NOBODY]),
     (another_reason, "pull_request", [NOBODY]),
