@@ -42,7 +42,7 @@ impl Default for DhtRuntimeConfig {
     fn default() -> Self {
         Self {
             bind_addr: SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 3334),
-            query_timeout: Duration::from_secs(4),
+            query_timeout: crate::transaction::USUAL_QUERY_TIMEOUT,
             sample_infohashes_interval: 10,
             discovery_capacity: NonZeroUsize::new(DHT_DISCOVERY_QUEUE_CAPACITY)
                 .expect("production discovery capacity is nonzero"),

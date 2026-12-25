@@ -21,15 +21,17 @@ use super::*;
 use crate::Id20;
 
 const TICK: Duration = Duration::from_secs(1);
-const IDS: [(&str, [u8; 2]); 2] = [("one", [0, 1]), ("two", [0, 2])];
+const IDS: [(&str, [u8; 2]); 2] = [("one", [0, 0]), ("two", [0, 1])];
 
 #[derive(Clone, Debug, Default)]
 struct Setup {
     queries: usize,
     messages: usize,
     timeout: u32,
-    /// So many other IDs are taken all the time.
-    others: usize,
+    /// In ticks. An answer takes less than that.
+    slowest: u32,
+    /// So many IDs are there. All but two are taken all the time.
+    ids: usize,
     bug: Option<String>,
 }
 
@@ -43,11 +45,13 @@ impl Setup {
                 "queries" => setup.queries = number(),
                 "messages" => setup.messages = number(),
                 "timeout" => setup.timeout = u32::try_from(number()).unwrap(),
-                "others" => setup.others = number(),
+                "slowest" => setup.slowest = u32::try_from(number()).unwrap(),
+                "ids" => setup.ids = number(),
                 "bug" => setup.bug = Some(value.to_owned()),
                 _ => panic!("{name} is no setting"),
             }
         }
+        setup.slowest = setup.slowest.max(2 * setup.timeout);
         setup
     }
 
@@ -168,14 +172,16 @@ struct Asked {
     id: TransactionId,
     /// Until it is sent, or given up.
     registered: Option<RegisteredQuery>,
+    sent: Option<Instant>,
     /// From then on, until it ends.
     wait: Option<Wait>,
-    sent: Option<Instant>,
     end: Option<Value>,
     holds: Option<usize>,
     /// By what arrived, and not by what the registry said.
     first: Option<usize>,
     ends: usize,
+    /// Its ID was still resting.
+    is_early: bool,
 }
 
 struct Arrived {
@@ -214,8 +220,14 @@ impl Dht {
                 })
                 .collect(),
         )));
-        let registry = TransactionRegistry::new(next_ids.clone());
-        let others = (0..setup.others)
+        let inside = runtime.enter();
+        let registry = if setup.ids == TRANSACTION_ID_SPACE {
+            TransactionRegistry::new(next_ids.clone())
+        } else {
+            TransactionRegistry::with_ids(next_ids.clone(), setup.ids)
+        };
+        drop(inside);
+        let others = (IDS.len()..setup.ids)
             .map(|_| {
                 registry
                     .register(address("ben"), ByteString::new(b"ping"), arguments())
@@ -241,10 +253,14 @@ impl Dht {
         Instant::now()
     }
 
-    /// In ticks.
+    /// Ticks since it was sent, for as long as that matters to anybody.
     fn age(&self, query: &Asked) -> Option<u64> {
-        let passed = |sent: Instant| (self.now() - sent).as_secs() / TICK.as_secs();
-        query.sent.map(passed)
+        let passed = (self.now() - query.sent?).as_secs() / TICK.as_secs();
+        Some(if query.end.is_some() {
+            passed.min(u64::from(self.setup.slowest))
+        } else {
+            passed
+        })
     }
 
     fn message(&self, number: usize) -> Value {
@@ -258,22 +274,36 @@ impl Dht {
         })
     }
 
-    /// The registry says only whether it has an ID. It is that of the last query that got it.
-    fn holder(&self, id: TransactionId) -> Option<usize> {
-        let last = self.queries.iter().rposition(|query| query.id == id);
-        self.registry
-            .is_pending(id)
-            .then(|| last.expect("nobody else gets these IDs"))
+    fn is_free(&self, id: TransactionId) -> bool {
+        !self.registry.is_pending(id) && !self.registry.is_resting(id)
+    }
+
+    /// The registry says only what an ID does. It does that for the last query that got it.
+    fn slot(&self, id: TransactionId) -> Value {
+        let query = self.queries.iter().rposition(|query| query.id == id);
+        match (
+            self.registry.is_pending(id),
+            self.registry.is_resting(id),
+            query,
+        ) {
+            (false, false, _) => json!("Free"),
+            (true, false, Some(query)) => json!({ "Open": { "query": query } }),
+            (false, true, Some(query)) => json!({ "Resting": { "query": query } }),
+            other => panic!("{id} can't be all of this: {other:?}"),
+        }
     }
 
     fn state(&self) -> Value {
-        let holders = IDS.map(|(name, bytes)| (name, self.holder(bytes.into())));
-        let taken = holders
-            .iter()
-            .filter(|(_, holder)| holder.is_some())
-            .count();
-        let others = if self.is_closed { 0 } else { self.setup.others };
-        assert_eq!(self.registry.pending_count(), taken + others);
+        let _inside = self.runtime.enter();
+        let table = IDS.map(|(name, bytes)| (name, self.slot(bytes.into())));
+        let open = IDS.map(|(_, bytes)| usize::from(self.registry.is_pending(bytes.into())));
+        let others = if self.is_closed {
+            0
+        } else {
+            self.setup.ids - IDS.len()
+        };
+        let all = others + open.iter().sum::<usize>();
+        assert_eq!(self.registry.pending_count(), all);
         let queries: Vec<_> = self
             .queries
             .iter()
@@ -286,12 +316,13 @@ impl Dht {
                     "end": query.end,
                     "first": query.first.map(|number| self.message(number)),
                     "ends": query.ends,
+                    "is_early": query.is_early,
                 })
             })
             .collect();
         json!({
             "queries": queries,
-            "table": holders,
+            "table": table,
             "arrived": self.messages.len(),
             "is_closed": self.is_closed,
             "said": self.said,
@@ -301,7 +332,6 @@ impl Dht {
     fn end(&mut self, query: usize, how: Value) {
         let query = &mut self.queries[query];
         query.wait = None;
-        query.sent = None;
         query.holds = None;
         query.end = Some(how);
         query.ends += 1;
@@ -335,15 +365,16 @@ impl Dht {
         true
     }
 
-    /// Offers the registry all IDs that somebody has, and then this one if there is one.
+    /// The source has all IDs that aren't free, and then this one if there is one.
     fn ask(&mut self, to: &str, id: Option<TransactionId>) {
         let ids = IDS.map(|(_, bytes)| TransactionId::from(bytes));
-        let taken = ids.into_iter().filter(|id| self.registry.is_pending(*id));
+        let taken = ids.into_iter().filter(|id| !self.is_free(*id));
         let mut in_turn: VecDeque<_> = taken.chain(id).collect();
         if in_turn.is_empty() {
             in_turn.extend(ids);
         }
         *self.next_ids.0.lock().unwrap() = in_turn;
+        let resting = ids.map(|id| self.registry.is_resting(id).then_some(id));
         let query = self
             .registry
             .register(address(to), ByteString::new(b"ping"), arguments());
@@ -352,6 +383,7 @@ impl Dht {
                 self.queries.push(Asked {
                     to: to.to_owned(),
                     id: query.transaction_id(),
+                    is_early: resting.contains(&Some(query.transaction_id())),
                     registered: Some(query),
                     wait: None,
                     sent: None,
@@ -363,8 +395,7 @@ impl Dht {
                 "Begun"
             }
             Err(RegisterError::RegistryClosed) => "IsClosed",
-            Err(RegisterError::TransactionIdSpaceFull) if self.setup.others > 0 => "NoIdIsFree",
-            Err(RegisterError::CollisionRetryExhausted) if self.setup.others == 0 => "NoIdIsFree",
+            Err(RegisterError::TransactionIdSpaceFull) => "NoIdIsFree",
             Err(error) => panic!("{error}"),
         };
     }
@@ -385,7 +416,7 @@ impl Dht {
                 query.first.get_or_insert(number);
             }
         }
-        let holder = self.holder(id);
+        let holder = self.queries.iter().rposition(|query| query.id == id);
         let mut source = address(from);
         if let Some(query) = holder {
             if self
@@ -401,6 +432,7 @@ impl Dht {
                 "Taken"
             }
             DeliveryOutcome::Duplicate => "Second",
+            DeliveryOutcome::Late => "Late",
             DeliveryOutcome::UnknownTransaction => "Unknown",
             DeliveryOutcome::InvalidMessageType => "NoAnswer",
             DeliveryOutcome::AddressMismatch { expected_source } => {
@@ -426,22 +458,27 @@ impl Dht {
         match action {
             "ask" => {
                 let id = id(word(1));
-                if self.queries.len() == self.setup.queries
-                    || self.is_closed
-                    || self.registry.is_pending(id)
-                {
+                if self.queries.len() == self.setup.queries || self.is_closed || !self.is_free(id) {
                     return false;
                 }
                 self.ask(word(0), Some(id));
                 true
             }
-            "asks_in_vain" => {
-                let is_free = |bytes: [u8; 2]| !self.registry.is_pending(bytes.into());
-                if !self.is_closed && IDS.into_iter().any(|(_, bytes)| is_free(bytes)) {
-                    return false;
+            "ask_while_none_is_free" | "asks_in_vain" => {
+                let ids = IDS.map(|(_, bytes)| TransactionId::from(bytes));
+                let is_in_vain =
+                    self.is_closed || ids.iter().all(|id| self.registry.is_pending(*id));
+                let is_possible = if action == "asks_in_vain" {
+                    is_in_vain
+                } else {
+                    self.queries.len() < self.setup.queries
+                        && !is_in_vain
+                        && !ids.iter().any(|id| self.is_free(*id))
+                };
+                if is_possible {
+                    self.ask(word(0), None);
                 }
-                self.ask(word(0), None);
-                true
+                is_possible
             }
             "is_sent" => {
                 let number = query();
@@ -463,7 +500,14 @@ impl Dht {
             }
             "answer_arrives" => {
                 let number = query();
-                if self.messages.len() == self.setup.messages || number >= self.queries.len() {
+                let Some(asked) = self.queries.get(number) else {
+                    return false;
+                };
+                let can_answer = match self.age(asked) {
+                    Some(age) => age < u64::from(self.setup.slowest),
+                    None => asked.end.is_none(),
+                };
+                if self.messages.len() == self.setup.messages || !can_answer {
                     return false;
                 }
                 let (to, id) = (self.queries[number].to.clone(), self.queries[number].id);
@@ -497,10 +541,17 @@ impl Dht {
                 true
             }
             "tick" => {
-                let waiting = self.queries.iter().filter(|query| query.wait.is_some());
-                let ages: Vec<_> = waiting.filter_map(|query| self.age(query)).collect();
-                let is_up = |age: &u64| *age >= u64::from(self.setup.timeout);
-                if ages.is_empty() || ages.iter().any(is_up) {
+                let timeout = u64::from(self.setup.timeout);
+                let slowest = u64::from(self.setup.slowest);
+                let sent = self.queries.iter().filter_map(|query| {
+                    let age = self.age(query)?;
+                    Some((query.end.is_none(), age))
+                });
+                let sent: Vec<_> = sent.collect();
+                let is_up = sent
+                    .iter()
+                    .any(|(is_open, age)| *is_open && *age >= timeout);
+                if is_up || !sent.iter().any(|(is_open, age)| *is_open || *age < slowest) {
                     return false;
                 }
                 if !self.setup.has_bug("the-clock-stands-still") {
