@@ -403,6 +403,10 @@ impl Observer {
             if tokio::time::Instant::now() >= deadline {
                 return Ok(true);
             }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "a test looks again, up to a time limit"
+            )]
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
