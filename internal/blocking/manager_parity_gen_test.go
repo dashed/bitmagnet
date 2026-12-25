@@ -29,7 +29,7 @@ var updateDHTInfoHashBlockFilterParity = flag.Bool(
 	"rewrite the Rust DHT persistent info-hash block-filter parity fixture",
 )
 
-const dhtInfoHashBlockFilterFixtureSHA256 = "9c9fe0ccae23fbfec3602d4701f7472fbf8383687d09b95140401a2a6024e3f2"
+const dhtInfoHashBlockFilterFixtureSHA256 = "4521cfa57b4c5492a872997fe4a522aa8741a2c0c6eccb50852e35e904865695"
 
 const (
 	dhtInfoHashBlockFilterModulePath     = "github.com/tylertreat/BoomFilters"

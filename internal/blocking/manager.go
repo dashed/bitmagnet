@@ -30,6 +30,7 @@ type manager struct {
 	maxBufferSize int
 	lastFlushedAt time.Time
 	maxFlushWait  time.Duration
+	maxFlushTime  time.Duration
 }
 
 func (m *manager) Filter(ctx context.Context, hashes []protocol.ID) ([]protocol.ID, error) {
@@ -110,7 +111,13 @@ const blockedTorrentsBloomFilterKey = "blocked_torrents"
 const blockedTorrentsBloomFilterLockSQL = "SELECT pg_catalog.pg_advisory_xact_lock(" +
 	"pg_catalog.hashtextextended('bloom_filters:blocked_torrents', 0))"
 
+// flush runs while the manager is locked, so everybody who filters waits for it. It ends at maxFlushTime, also if there
+// is no connection for it or the database doesn't answer. If the answer to the commit is missing, nobody knows whether
+// it was saved. The hashes that can wait stay in the buffer then, and to add one twice changes nothing.
 func (m *manager) flush(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, m.maxFlushTime)
+	defer cancel()
+
 	hashes := slices.Collect(maps.Keys(m.buffer))
 
 	tx, err := m.pool.BeginTx(ctx, pgx.TxOptions{

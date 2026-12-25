@@ -8,7 +8,7 @@ use super::{fnv1_64, hash_indices, DecrementStartSource, StableBloomFilter, Stab
 
 const FIXTURE: &str =
     include_str!("../../../../testdata/parity/dht/dht_info_hash_block_filter.jsonl");
-const FIXTURE_SHA256: &str = "9c9fe0ccae23fbfec3602d4701f7472fbf8383687d09b95140401a2a6024e3f2";
+const FIXTURE_SHA256: &str = "4521cfa57b4c5492a872997fe4a522aa8741a2c0c6eccb50852e35e904865695";
 const GO_MOD: &str = include_str!("../../../../go.mod");
 const GO_SUM: &str = include_str!("../../../../go.sum");
 const LOCAL_SOURCES: [(&str, &[u8]); 6] = [
@@ -557,11 +557,11 @@ fn expected_source_digests() -> BTreeMap<String, String> {
             ),
             (
                 "internal/blocking/factory.go",
-                "4761db2241277fdec317a15e53fb6f3d74ba79306fd9a1c04f3ef77d9fcbf8d9",
+                "e4dd11744482dd19c1255f53e638a57886afa9374882859bfba301a161ad5224",
             ),
             (
                 "internal/blocking/manager.go",
-                "5c703293f368e05578bf87e64fce151a487eab0734285fb7ee803c4fcd16088a",
+                "fa3ea4488dd53565fd654ea53ce32c9e55a24b2ca65831c2027b569e5c6f0c9d",
             ),
             (
                 "internal/bloom/stable.go",

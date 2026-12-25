@@ -39,7 +39,7 @@ var updateDHTCrawlerScrapeParity = flag.Bool(
 	"rewrite the Rust DHT crawler scrape parity fixture",
 )
 
-const crawlerScrapeFixtureSHA256 = "a17d135e6e32ba265fb075dabc1a5537c8b4b1cdf1e1a90834202ddb69179cdd"
+const crawlerScrapeFixtureSHA256 = "6bf245b3cd84f2a686f464c12ceaf95a96eb26ab6df87952989f324da681ef7c"
 
 var crawlerScrapeFixtureIDs = [...]string{
 	"production_source_factory_and_lifecycle_contract",
@@ -981,9 +981,9 @@ func crawlerScrapePrerequisiteDigests(t *testing.T) map[string]string {
 		"testdata/parity/dht/scrape_bloom.jsonl":                 "760f868a2cb53d8342e02c84b99ec0335fa20df52d5d2695b00d3f7e2d7ac287",
 		"testdata/parity/dht/ktable_core.jsonl":                  "b49854c20df24afec5f9bf76c22b2bdd12ca0a629cd3f199a742d44adf99844e",
 		"testdata/parity/dht/ktable_temporal.jsonl":              "03178e62efbc40519ccc0496204a081469ef49cf6b1a2336cff39b474a745444",
-		"testdata/parity/dht/dht_crawler_info_hash_triage.jsonl": "75cb4e88f58d26f44c58b5f8ce62fd52b10b3714d09616241663a8d686e418e6",
+		"testdata/parity/dht/dht_crawler_info_hash_triage.jsonl": "2013b41b7013cd4ed6327ed1a75f89b858eac81e1f3b6c5c32b2a46a83074950",
 		"testdata/parity/dht/dht_crawler_discovered_nodes.jsonl": "94902987c68877ce128c406c578816cd3ec61c25a99bc2be946d97e4b34c2cb3",
-		"testdata/parity/dht/dht_crawler_get_peers.jsonl":        "353266239805b932abb55dc5cd1c8e6a4abf0b750fe2c00c53862af5002f2d14",
+		"testdata/parity/dht/dht_crawler_get_peers.jsonl":        "ec1668f0d23d674b508f45ee387efbed59e32c0ae7e4e22ec98ef462f4751fde",
 	}
 	crawlerScrapeValidateDigests(t, want)
 	return want
