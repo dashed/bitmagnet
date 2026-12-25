@@ -221,7 +221,7 @@ func saveSmallFilter(ctx context.Context, pool *pgxpool.Pool) error {
 			return err
 		}
 
-		if _, err := boom.NewStableBloomFilter(1_000_000, 2, 0.001).WriteTo(object); err != nil {
+		if _, err := boom.NewStableBloomFilter(100_000, 2, 0.001).WriteTo(object); err != nil {
 			return err
 		}
 
