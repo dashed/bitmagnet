@@ -3,6 +3,7 @@
 # `bitmagnet_common::backoff`, so that no loop runs without a pause. Tests wait as they like, so only
 # this looks for it:
 #     cargo clippy --workspace --lib --bins -- -D clippy::disallowed_methods
+# A crate with a file like this of its own has these lines there too, and `assurance.py check` looks.
 disallowed-methods = [
     { path = "std::thread::park_timeout", reason = "say why this waits, see clippy.toml" },
     { path = "std::thread::sleep", reason = "say why this waits, see clippy.toml" },
