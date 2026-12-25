@@ -8,6 +8,7 @@ compare them with the code. `BatchPlan` uses one of those definitions as its spe
 | Crate                    | Promise                                                                                      | Folder                                                                     |
 | ------------------------ | -------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
 | `bitmagnet-batch-plan`   | Each torrent of a batch is planned once, a chunk is bounded, and a batch ends                | [`BatchPlan`](BatchPlan) ([below](#the-batch-planner))                     |
+| `bitmagnet-query-ids`    | An ID belongs to one open query at a time, and only the first answer to it counts            | [`QueryIds`](QueryIds) ([below](#the-ids-of-the-open-queries))             |
 | `bitmagnet-routing-tree` | The tree is the set of the IDs that were admitted and not dropped, and answers like that set | [`RoutingTree`](RoutingTree) ([below](#the-routing-tree))                  |
 | `bitmagnet-stage-ledger` | The books of a crawler stage show what became of each item and each result                   | [`StageLedger`](StageLedger) ([below](#the-books-of-a-crawler-stage))      |
 | `bitmagnet-stage-places` | The places of the crawler's stages stay within a budget, and no split of it is faster        | [`StagePlaces`](StagePlaces) ([below](#the-places-of-the-crawlers-stages)) |
@@ -232,6 +233,37 @@ room for one more than its capacity.
 
 CI doesn't run these again. For another crate do both, the proofs and the histories. If a planted bug makes a
 function disappear, Lean only complains about a missing name. Plant it in another way then.
+
+## The IDs of the open queries
+
+A query to another node of the DHT gets an ID of two bytes, and the answer brings it back. All that is known of an
+answer is that ID and where it comes from. `QueryIds` in the crate has a slot for each ID, and nothing else.
+
+`Spec.lean` has every query that ever got an ID by itself: its ID, the node that was asked, the way to whoever waits,
+whether its answer has come, and until when its ID rests after its end. It says which replies to a call are right.
+`every_history` ties the two together: new IDs from 0 to any `last`, and any calls after that. None panics or
+overflows, and each gets a right reply. From that follow the others:
+
+| Promise                                                                                      | Theorems                                                                          |
+| -------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| 1. Two open queries never have the same ID, and an ID that rests is not given out.           | `no_two_open_queries_share_an_id`, `an_id_is_given_out_again_only_after_its_rest` |
+| 2. The first answer of the node that was asked reaches its own query. No other answer does.  | `the_first_answer_reaches_its_own_query`, `no_query_is_answered_twice`            |
+| 3. A query is refused only if each ID is open or rests. So the search ends, and misses none. | `a_query_is_refused_only_if_each_id_is_taken`                                     |
+| 4. After a query has ended, its ID is taken for as long as it rests, and free after that.    | `an_id_is_free_after_its_rest`                                                    |
+| 5. What the crate says about its slots is true.                                              | `is_open_is_true`, `count_open_is_true`, `each_open_query_has_its_ticket`         |
+
+**Bounds and assumptions:**
+
+- `last` is any number of two bytes. The program has all 65,536 IDs.
+- Comparing two nodes says whether they are the same one (`Lawful`). In the program a node is a `SocketAddr`, after
+  `normalize_socket_addr`, and the comparison is that of the standard library.
+- For the second theorem of 1: `now` never goes back from one call to the next (`Clock`). The registry reads it from a
+  clock that doesn't, while it holds the lock around the call.
+- A ticket goes back to where it is from, and is not copied. Rust sees to the second: a `Ticket` can't be cloned or
+  made elsewhere, and `end` takes it.
+- How long an ID rests is up to the registry, and how long an answer takes is up to the network. An answer that comes
+  after the rest can still meet the next query with that ID, if that asks the same node.
+- The lock, the channels and the timeout around all this are not translated. `dht_transactions.spock` drives them.
 
 ## The books of a crawler stage
 

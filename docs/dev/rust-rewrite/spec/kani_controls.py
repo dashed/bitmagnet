@@ -28,7 +28,6 @@ MESSAGE = "bitmagnet-dht", "src/inbound.rs", "inbound::message_proofs"
 ANSWER = "bitmagnet-dht", "src/inbound.rs", "inbound::answer_proofs"
 SKIP = "bitmagnet-dht", "src/inbound.rs", "inbound::skip_proofs"
 RECEIVE = "bitmagnet-dht", "src/failed_receive.rs", "failed_receive::proofs"
-TABLE = "bitmagnet-dht", "src/transaction/table.rs", "transaction::table::proofs"
 ENDS = "bitmagnet-dht", "src/dht_crawler_maintenance_supervisor/ends.rs", "dht_crawler_maintenance_supervisor::ends::proofs"
 WAIT = "bitmagnet-common", "src/backoff.rs", "backoff::proofs"
 PARSER = "bitmagnet-metainfo", "src/lib.rs", "proofs"
@@ -372,38 +371,6 @@ CONTROLS = {
          "who was first", ("self.ended_early.first()", "self.ended_early.last()")),
         ("only one task is named", "an_end_names_who_ended_by_itself_and_who_was_first", "each is named once",
          ("if !self.is_told {", "if !self.is_told && self.ended_early.is_empty() {")),
-    ],
-    TABLE: [
-        ("an ID is free as soon as its query has ended", "the_id_rests_after_a_query_that_was_sent_and_is_free_after_another",
-         "only its own ID has changed", ("*slot = Slot::Resting { asked, until };", "*slot = Slot::Free;")),
-        ("so its late answer ends another query", "an_answer_ends_no_other_query_while_its_id_rests_and_another_is_free",
-         "table.answer(later, id, asked) == Answer::Late", ("*slot = Slot::Resting { asked, until };", "*slot = Slot::Free;")),
-        ("an open query loses its ID", "a_new_query_gets_an_id_that_is_free_or_else_the_one_whose_rest_ends_first",
-         "an open query keeps its ID", ("Self::Open { .. } => false,", "Self::Open { .. } => true,")),
-        ("an ID that rests is given out like a free one",
-         "a_new_query_gets_an_id_that_is_free_or_else_the_one_whose_rest_ends_first", "a free ID goes first",
-         ("Self::Resting { until, .. } => *until <= now,", "Self::Resting { .. } => true,")),
-        ("an ID is given out early although another is free",
-         "a_new_query_gets_an_id_that_is_free_or_else_the_one_whose_rest_ends_first", "a free ID goes first",
-         ("Ok(_) if self.slots.iter().any(|slot| slot.is_free(now)) => {", "Ok(_) if false => {")),
-        ("the ID whose rest ends last is given out early",
-         "a_new_query_gets_an_id_that_is_free_or_else_the_one_whose_rest_ends_first", "the others rest longer",
-         (".min_by_key(", ".max_by_key(")),
-        ("an ID rests a moment too long", "a_new_query_gets_no_id_only_if_all_are_open_or_the_source_fails",
-         "it was taken", ("*until <= now,", "*until < now,")),
-        ("nobody hears that all IDs are open", "a_new_query_gets_no_id_only_if_all_are_open_or_the_source_fails",
-         "one_is_free && times == IDS", (".ok_or(NotOpened::AllAreOpen)", ".ok_or(NotOpened::OnlyTakenIds)")),
-        ("all IDs are open, and only the source's error is heard",
-         "a_new_query_gets_no_id_only_if_all_are_open_or_the_source_fails", "!all_are_open &&",
-         ("Err(_) if self.slots.iter().all(Slot::is_open) =>", "Err(_) if false =>")),
-        ("the answer's address isn't compared",
-         "an_answer_ends_only_the_wait_of_the_query_that_has_its_id_and_asked_this_node", "the registry hears what it was",
-         ("Some(Slot::Open { asked, way }) if *asked == from => {", "Some(Slot::Open { way, .. }) => {")),
-        ("an answer is late however long its ID has rested",
-         "an_answer_ends_only_the_wait_of_the_query_that_has_its_id_and_asked_this_node", "the registry hears what it was",
-         ("if *asked == from && now < *until => Answer::Late,", "if *asked == from => Answer::Late,")),
-        ("an ID that rests counts as open", "the_count_is_that_of_the_open_queries",
-         "table.count_open() == expected", ("filter(|slot| slot.is_open())", "filter(|slot| !matches!(slot, Slot::Free))")),
     ],
     WAIT: [
         ("the first failure waits twice as long", "the_first_failure_waits_the_first_wait",

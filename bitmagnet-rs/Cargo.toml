@@ -40,6 +40,8 @@ members = [
     "crates/bitmagnet-blocking",
     "crates/bitmagnet-metainfo",
     "crates/bitmagnet-routing-tree",
+    # Which open query has which transaction ID. Arithmetic only, so that it can be proven.
+    "crates/bitmagnet-query-ids",
     "crates/bitmagnet-dht",
     # What a crawler stage holds, in numbers. Without I/O, so that it can be proven.
     "crates/bitmagnet-stage-ledger",

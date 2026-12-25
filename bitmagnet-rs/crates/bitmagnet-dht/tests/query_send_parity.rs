@@ -588,17 +588,6 @@ impl TransactionIdIssuer for ConstantIssuer {
     }
 }
 
-struct SequentialIssuer(u32);
-
-impl TransactionIdIssuer for SequentialIssuer {
-    fn issue(&mut self) -> Result<TransactionId, TransactionIdSourceError> {
-        let value = u16::try_from(self.0)
-            .map_err(|_| TransactionIdSourceError::new("sequential issuer exhausted"))?;
-        self.0 += 1;
-        Ok(TransactionId::from(value.to_be_bytes()))
-    }
-}
-
 async fn assert_register_error_sends_nothing<I>(
     registry: &TransactionRegistry<I>,
     expected: RegisterError,
@@ -622,7 +611,7 @@ async fn assert_register_error_sends_nothing<I>(
 }
 
 #[tokio::test]
-async fn closed_issuer_collision_and_full_registration_fail_before_send() {
+async fn closed_issuer_and_full_registration_fail_before_send() {
     let closed = one_id_registry(*b"A1");
     closed.close();
     assert_register_error_sends_nothing(&closed, RegisterError::RegistryClosed).await;
@@ -648,18 +637,7 @@ async fn closed_issuer_collision_and_full_registration_fail_before_send() {
     ));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 
-    let collision = TransactionRegistry::new(ConstantIssuer(TransactionId::from(*b"A1")));
-    let occupied = collision
-        .register(
-            "192.0.2.1:1".parse().unwrap(),
-            ByteString::new(b"occupied"),
-            query_args(Id20::ZERO, None),
-        )
-        .unwrap();
-    assert_register_error_sends_nothing(&collision, RegisterError::CollisionRetryExhausted).await;
-    drop(occupied);
-
-    let full = TransactionRegistry::new(SequentialIssuer(0));
+    let full = TransactionRegistry::new(ConstantIssuer(TransactionId::from(*b"A1")));
     let mut registrations = Vec::with_capacity(usize::from(u16::MAX) + 1);
     for _ in 0..=u16::MAX {
         registrations.push(

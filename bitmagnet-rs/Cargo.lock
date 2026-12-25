@@ -1001,6 +1001,7 @@ dependencies = [
  "bendy",
  "bitmagnet-bloom",
  "bitmagnet-common",
+ "bitmagnet-query-ids",
  "bitmagnet-routing-tree",
  "fastrand",
  "getrandom 0.3.4",
@@ -1305,6 +1306,10 @@ dependencies = [
  "tonic-prost",
  "tonic-prost-build",
 ]
+
+[[package]]
+name = "bitmagnet-query-ids"
+version = "0.1.0"
 
 [[package]]
 name = "bitmagnet-queue"
