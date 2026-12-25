@@ -762,7 +762,7 @@ driver queue_worker::batch_worker_with_stops                        waits  ok in
     never State::answer, State::commit_late, State::kill, State::lose_answer, State::lose_connection, State::polls_fail, State::roll_back_late, State::stall: only stops are planned here
 driver queue_worker::batch_worker_with_hanging_commits              waits  ok in 1 runs, 9 of 16 actions
     never State::answer, State::commit, State::kill, State::lose_answer, State::lose_connection, State::polls_fail, State::stall: only stops and commits that hang are planned here
-driver queue_worker::batch_worker_told_twice                        waits  ok in 1 runs
+driver queue_worker::batch_worker_told_twice                        waits  ok in 1 runs, 5 of 5 actions
 driver queue_worker::bug_batch_waits_for_its_job                    waits  refused_enabled
 driver queue_worker::bug_batch_is_restarted_at_once                 waits  diverges
 driver queue_worker::process_torrent_worker                         waits  ok in 4 runs, 14 of 16 actions
@@ -791,8 +791,8 @@ driver import_stream::bug_hands_over_with_the_lock                works  diverge
 driver import_stream::bug_refuses_everything                      works  refused_enabled at State::accept
 driver import_stream::bug_drops_the_last_group                    works  diverges
 
-driver delete_jobs::delete_worker                                 works  ok in 27 runs
-driver delete_jobs::a_change                                      works  ok in 27 runs
+driver delete_jobs::delete_worker                                 works  ok in 27 runs, 8 of 8 actions
+driver delete_jobs::a_change                                      works  ok in 27 runs, 8 of 8 actions
 driver delete_jobs::bug_deletes_nothing                           works  diverges
 driver delete_jobs::bug_needs_a_neighbour                         works  diverges
 driver delete_jobs::is_not_as_before                              works  diverges
@@ -802,15 +802,15 @@ driver delete_jobs::blocks_only_what_is_gone                      works  diverge
 driver delete_jobs::does_block                                    works  diverges
 driver delete_jobs::knows_what_it_deleted                         works  diverges
 
-driver shared_filter::ours_and_go                                 works  ok in 30 runs
-driver shared_filter::two_of_ours                                 works  ok in 30 runs
+driver shared_filter::ours_and_go                                 works  ok in 30 runs, 8 of 8 actions
+driver shared_filter::two_of_ours                                 works  ok in 30 runs, 8 of 8 actions
 driver shared_filter::bug_reads_before_the_wait                   works  diverges
 driver shared_filter::bug_takes_the_filter_first                  works  diverges
 driver shared_filter::bug_keeps_what_failed                       works  diverges
-driver shared_filter::bug_refuses_everything                      works  refused_enabled before its first step
+driver shared_filter::bug_refuses_everything                      works  refused_enabled at State::begin
 
-driver lost_replies::real_worker                                  works  ok in 54 runs
-driver lost_replies::real_worker_after_a_deletion                     works  ok in 54 runs
+driver lost_replies::real_worker                                  works  ok in 54 runs, 10 of 10 actions
+driver lost_replies::real_worker_after_a_deletion                     works  ok in 54 runs, 7 of 7 actions
 driver lost_replies::bug_real_worker_takes_silence_for_success    works  diverges
 driver lost_replies::bug_real_worker_takes_success_for_silence    works  diverges
 driver lost_replies::bug_a_failed_commit_is_there                 works  diverges
@@ -1508,9 +1508,9 @@ harness bitmagnet_queue::backoff::proofs::the_wait_is_the_formula_up_to_the_long
 
 tool spock  0.18.0
 
-driver webui_question::real_client                                  works  ok in 100 runs
+driver webui_question::real_client                                  works  ok in 100 runs, 9 of 9 actions
 driver webui_question::bug_never_cancels_a_request                  works  diverges
 driver webui_question::before_an_old_answer_counts_after_a_change   works  diverges
 driver webui_question::bug_has_no_time_limit                        works  refused_enabled
 driver webui_question::bug_the_last_answer_wins                     works  diverges
-driver webui_question::bug_refuses_everything                       works  refused_enabled before its first step
+driver webui_question::bug_refuses_everything                       works  refused_enabled at State::ask
