@@ -1,19 +1,16 @@
-import { useQuery } from "@tanstack/react-query";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 
+import { type Health, type HealthStatus, useQuestion } from "../api";
 import { ListSkeleton } from "../components/ListSkeleton";
-import { execute } from "../graphql/client";
-import { HealthCheckDocument } from "../graphql/generated/graphql";
-import type { HealthCheckQuery, HealthStatus } from "../graphql/generated/graphql";
 import { formatRelativeTime } from "../utils/relativeTime";
 
 import styles from "./HealthPage.module.css";
 
-const REFRESH_INTERVAL_MS = 30_000;
+const REFRESH_SECONDS = 30;
 
-type HealthCheckItem = HealthCheckQuery["health"]["checks"][number];
-type WorkerItem = HealthCheckQuery["workers"]["listAll"]["workers"][number];
+type HealthCheckItem = Health["checks"][number];
+type WorkerItem = Health["workers"][number];
 type OverallTone = "degraded" | "ok";
 type WorkerState = "started" | "stopped";
 
@@ -87,7 +84,8 @@ function ChecksTable({
         </thead>
         <tbody>
           {checks.map((check) => {
-            const timestamp = getFormattedTimestamp(check.timestamp, locale, now);
+            const { checkedAt } = check;
+            const timestamp = checkedAt ? getFormattedTimestamp(checkedAt, locale, now) : null;
 
             return (
               <tr key={check.key}>
@@ -100,9 +98,13 @@ function ChecksTable({
                   </StatusBadge>
                 </td>
                 <td data-label={checkedLabel}>
-                  <time dateTime={check.timestamp} title={timestamp.absolute}>
-                    {timestamp.relative}
-                  </time>
+                  {checkedAt && timestamp ? (
+                    <time dateTime={checkedAt} title={timestamp.absolute}>
+                      {timestamp.relative}
+                    </time>
+                  ) : (
+                    <span className={styles["mutedText"]}>{t("health.neverChecked")}</span>
+                  )}
                 </td>
                 <td data-label={errorLabel}>
                   {check.error ? (
@@ -145,18 +147,22 @@ export default function HealthPage() {
   const { i18n, t } = useTranslation();
   const locale = i18n.resolvedLanguage ?? i18n.language;
   const now = new Date();
-  const { data, dataUpdatedAt, error, isError, isFetching, isPending, refetch } = useQuery({
-    queryFn: ({ signal }) => execute(HealthCheckDocument, {}, signal),
-    queryKey: ["healthCheck"],
-    refetchInterval: REFRESH_INTERVAL_MS,
-  });
+  const {
+    answer: health,
+    answeredAt,
+    error,
+    isError,
+    isFetching,
+    isPending,
+    refetch,
+  } = useQuestion("health", null, { refreshSeconds: REFRESH_SECONDS });
 
   if (isPending) {
     return <ListSkeleton ariaLabel={t("health.loading")} rows={5} />;
   }
 
-  if (isError) {
-    const message = error instanceof Error ? error.message : t("health.errorFallback");
+  if (isError || !health) {
+    const message = error?.message ?? t("health.errorFallback");
 
     return (
       <section className={styles["root"]}>
@@ -175,11 +181,9 @@ export default function HealthPage() {
     );
   }
 
-  const health = data.health;
-  const workers = data.workers.listAll.workers;
   const overallTone = getOverallTone(health.status);
   const overallStatusLabel = getOverallStatusLabel(overallTone, t);
-  const updatedAt = dataUpdatedAt > 0 ? new Date(dataUpdatedAt).toISOString() : null;
+  const updatedAt = answeredAt > 0 ? new Date(answeredAt).toISOString() : null;
   const updatedTimestamp = updatedAt ? getFormattedTimestamp(updatedAt, locale, now) : null;
 
   return (
@@ -229,7 +233,7 @@ export default function HealthPage() {
         <div className={styles["sectionHeader"]}>
           <h2>{t("health.workers")}</h2>
         </div>
-        <WorkersList t={t} workers={workers} />
+        <WorkersList t={t} workers={health.workers} />
       </section>
     </section>
   );

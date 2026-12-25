@@ -1,14 +1,11 @@
 import type { ChangeEvent, FormEvent, KeyboardEvent } from "react";
-import { useEffect, useId, useMemo, useRef, useState } from "react";
-import { keepPreviousData, useQuery } from "@tanstack/react-query";
+import { useEffect, useId, useMemo, useState } from "react";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { useTranslation } from "react-i18next";
 
+import { type PathGroup, useQuestion } from "../../api";
 import { ListSkeleton } from "../../components/ListSkeleton";
 import { QueryError } from "../../components/QueryError";
-import { execute } from "../../graphql/client";
-import { CollapsePathsDocument, PathTypeaheadDocument } from "../../graphql/generated/graphql";
-import type { CollapsePathsQuery } from "../../graphql/generated/graphql";
 import { useDebouncedValue } from "../../utils/debounce";
 import { getNextSuggestionIndex } from "../../utils/torrentMutationActions";
 import {
@@ -22,7 +19,6 @@ import styles from "./SearchModeViews.module.css";
 
 export const PATH_TYPEAHEAD_DEBOUNCE_MS = 250;
 
-type PathGroup = CollapsePathsQuery["torrentContent"]["collapsePaths"]["groups"][number];
 type PathEntry =
   | {
       infoHashes: string[];
@@ -39,10 +35,6 @@ type PathEntry =
     };
 
 const EMPTY_PATH_GROUPS: PathGroup[] = [];
-
-function getOffset(page: number, limit: number) {
-  return Math.max(0, page - 1) * limit;
-}
 
 function normalizePrefix(value: string) {
   return value.trim().replace(/^\/+/, "");
@@ -169,7 +161,6 @@ export default function PathBrowseView() {
   const debouncedPrefix = useDebouncedValue(draftPrefix, PATH_TYPEAHEAD_DEBOUNCE_MS);
   const normalizedDebouncedPrefix = normalizePrefix(debouncedPrefix);
   const listboxId = useId();
-  const fetchMsRef = useRef<number | null>(null);
   const navigate = useNavigate({ from: "/" });
   const { i18n, t } = useTranslation();
   const locale = i18n.resolvedLanguage ?? i18n.language;
@@ -221,29 +212,16 @@ export default function PathBrowseView() {
   }
 
   const {
-    data: typeaheadData,
+    answer: suggested,
     isError: isTypeaheadError,
     isFetching: isTypeaheadFetching,
-  } = useQuery({
-    enabled: normalizedDebouncedPrefix.length >= 3,
-    queryFn: ({ signal }) =>
-      execute(
-        PathTypeaheadDocument,
-        {
-          input: {
-            limit: 8,
-            prefix: normalizedDebouncedPrefix,
-          },
-        },
-        signal,
-      ),
-    queryKey: ["pathTypeahead", normalizedDebouncedPrefix],
-  });
+  } = useQuestion(
+    "suggestPaths",
+    { limit: 8, prefix: normalizedDebouncedPrefix },
+    { enabled: normalizedDebouncedPrefix.length >= 3 },
+  );
 
-  const suggestions =
-    normalizedDebouncedPrefix.length >= 3
-      ? (typeaheadData?.torrentContent.pathTypeahead.suggestions ?? [])
-      : [];
+  const suggestions = normalizedDebouncedPrefix.length >= 3 ? (suggested ?? []) : [];
   const suggestionsOpen = suggestions.length > 0 && !suggestionsDismissed;
   const activeSuggestionId =
     activeSuggestionIndex >= 0 ? `${listboxId}-${activeSuggestionIndex}` : undefined;
@@ -300,37 +278,21 @@ export default function PathBrowseView() {
     }
   }
 
-  const collapseInput = useMemo(
-    () => ({
-      limit: search.limit,
-      offset: getOffset(search.page, search.limit),
-      queryString: currentPrefix,
-    }),
-    [currentPrefix, search.limit, search.page],
-  );
   const {
-    data: collapseData,
+    answer: groups = EMPTY_PATH_GROUPS,
     error: collapseError,
     isError: isCollapseError,
     isFetching: isCollapseFetching,
     isPending: isCollapsePending,
     isSuccess: isCollapseSuccess,
     refetch: refetchCollapse,
-  } = useQuery({
-    enabled: currentPrefix.length > 0,
-    placeholderData: keepPreviousData,
-    queryFn: async ({ signal }) => {
-      const startedAt = performance.now();
-      const response = await execute(CollapsePathsDocument, { input: collapseInput }, signal);
+    tookMs,
+  } = useQuestion(
+    "pathGroups",
+    { limit: search.limit, page: search.page, path: currentPrefix },
+    { enabled: currentPrefix.length > 0, keepPrevious: true },
+  );
 
-      fetchMsRef.current = Math.round(performance.now() - startedAt);
-
-      return response;
-    },
-    queryKey: ["collapsePaths", collapseInput],
-  });
-
-  const groups = collapseData?.torrentContent.collapsePaths.groups ?? EMPTY_PATH_GROUPS;
   const entries = useMemo(() => buildPathEntries(groups, currentPrefix), [currentPrefix, groups]);
   const isBusy = isCollapsePending || isCollapseFetching;
 
@@ -433,9 +395,9 @@ export default function PathBrowseView() {
               <h2 className={styles["title"]}>
                 {t("paths.groupCount", { count: entries.length })}
               </h2>
-              {fetchMsRef.current !== null ? (
+              {tookMs !== undefined ? (
                 <p className={styles["latency"]}>
-                  {t("search.fetchedIn", { ms: fetchMsRef.current.toLocaleString(locale) })}
+                  {t("search.fetchedIn", { ms: tookMs.toLocaleString(locale) })}
                 </p>
               ) : null}
             </div>

@@ -39,6 +39,7 @@ mod request_meta_info_route;
 mod scrape;
 mod search;
 mod stage;
+mod stage_places;
 
 #[cfg(test)]
 mod composition_parity;
