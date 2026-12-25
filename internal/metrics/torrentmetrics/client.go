@@ -2,7 +2,6 @@ package torrentmetrics
 
 import (
 	"context"
-	"strings"
 	"time"
 
 	"github.com/bitmagnet-io/bitmagnet/internal/metrics"
@@ -34,24 +33,17 @@ type client struct {
 }
 
 func (c client) Request(ctx context.Context, req Request) ([]Bucket, error) {
-	params := []any{
-		req.BucketDuration,
-	}
-
-	var conditions []string
+	var filter metrics.Filter
 	if !req.StartTime.IsZero() {
-		conditions = append(conditions, "updated_at >= ?")
-		params = append(params, req.StartTime)
+		filter.Require("updated_at >= ?", req.StartTime)
 	}
 
 	if !req.EndTime.IsZero() {
-		conditions = append(conditions, "updated_at <= ?")
-		params = append(params, req.EndTime)
+		filter.Require("updated_at <= ?", req.EndTime)
 	}
 
 	if req.Sources != nil {
-		conditions = append(conditions, "source IN ?")
-		params = append(params, req.Sources)
+		filter.Require("source IN ?", req.Sources)
 	}
 
 	if req.Updated.Valid {
@@ -60,13 +52,10 @@ func (c client) Request(ctx context.Context, req Request) ([]Bucket, error) {
 			sign = "<="
 		}
 
-		conditions = append(conditions, "updated_at "+sign+" (created_at + interval '1 hour')")
+		filter.Require("updated_at " + sign + " (created_at + interval '1 hour')")
 	}
 
-	conditionClause := ""
-	if len(conditions) > 0 {
-		conditionClause = "WHERE (" + strings.Join(conditions, " AND ") + ")"
-	}
+	params := append([]any{req.BucketDuration}, filter.Params()...)
 
 	var result []Bucket
 	if err := c.db.WithContext(ctx).Raw(`select
@@ -76,7 +65,7 @@ func (c client) Request(ctx context.Context, req Request) ([]Bucket, error) {
         count(*) as count
         from torrents_torrent_sources
        `+
-		conditionClause+
+		filter.SQL()+
 		`
     group by source, bucket, updated
     order by source, bucket, updated`,

@@ -88,9 +88,6 @@ func seedTorrentTagsAndVerifyGoOracle(t *testing.T, gormDB *gorm.DB, db *sql.DB)
 }
 
 func torrentTagsOracleExpectedFromGo(result dbsearch.TorrentSuggestTagsResult) torrentTagsOracleExpected {
-	// Go orders by SQL alias total_count, but SuggestedTag.Count has no matching
-	// scan tag and therefore remains zero. The corpus intentionally records the
-	// observable GraphQL contract instead of correcting Go in a Rust parity test.
 	suggestions := make([]torrentTagsOracleSuggested, 0, len(result.Suggestions))
 	for _, suggestion := range result.Suggestions {
 		suggestions = append(suggestions, torrentTagsOracleSuggested{

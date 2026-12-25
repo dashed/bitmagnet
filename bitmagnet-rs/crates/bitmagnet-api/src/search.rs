@@ -12,7 +12,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::endpoint::{Body, Endpoint};
 use crate::failure::Failure;
-use crate::input::{Fixed, List, Text, TimeFrame, ValueOf, Whole, LARGEST_NUMBER};
+use crate::input::{
+    ContentType, FileType, Language, List, Text, TimeFrame, ValueOf, VideoResolution, VideoSource,
+    Whole, LARGEST_NUMBER,
+};
 use crate::Server;
 
 pub(crate) struct SearchTorrents;
@@ -103,25 +106,6 @@ struct SizeRange {
     min: Option<Whole<0, LARGEST_NUMBER>>,
     max: Option<Whole<0, LARGEST_NUMBER>>,
 }
-
-macro_rules! fixed {
-    ($($name:ident),+) => {$(
-        #[derive(Debug, Clone, Copy)]
-        struct $name;
-
-        impl Fixed for $name {
-            const NAME: &'static str = stringify!($name);
-            const FACET: TorrentContentFacet = TorrentContentFacet::$name;
-        }
-    )+};
-}
-fixed!(
-    ContentType,
-    FileType,
-    Language,
-    VideoResolution,
-    VideoSource
-);
 
 /// By what the matching torrents can be counted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -326,7 +310,7 @@ struct TorrentItem {
     id: String,
     info_hash: String,
     title: String,
-    content_type: Option<String>,
+    content_type: Option<ValueOf<ContentType>>,
     seeders: Option<u32>,
     leechers: Option<u32>,
     dht_seen_count: i32,
@@ -343,6 +327,8 @@ struct Torrent {
     name: String,
     /// Bytes.
     size: u64,
+    /// When this database got the torrent, to the microsecond. `null` as for `publishedAt`.
+    created_at: Option<String>,
     single_file: bool,
     files_count: Option<u32>,
     file_extensions: Vec<String>,
@@ -449,7 +435,7 @@ impl From<SearchResultItem> for TorrentItem {
     fn from(item: SearchResultItem) -> Self {
         Self {
             info_hash: item.info_hash.to_string(),
-            content_type: item.content_type.map(|kind| kind.as_str().to_owned()),
+            content_type: item.content_type.map(ValueOf::from),
             seeders: item.torrent_content.seeders,
             leechers: item.torrent_content.leechers,
             dht_seen_count: item.dht_seen_count,
@@ -459,6 +445,7 @@ impl From<SearchResultItem> for TorrentItem {
             torrent: Torrent {
                 magnet_uri: magnet_uri(&item),
                 size: item.torrent.size,
+                created_at: rfc3339_micros(item.torrent_created_at),
                 single_file: item.torrent.files_status == FilesStatus::Single,
                 files_count: item.torrent.files_count,
                 file_extensions: file_extensions(&item.torrent),
