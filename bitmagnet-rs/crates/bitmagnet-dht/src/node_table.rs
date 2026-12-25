@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::net::{SocketAddr, SocketAddrV6};
 
 use crate::{Id20, RoutingPutResult, RoutingTree};
@@ -20,8 +19,8 @@ pub struct RoutingNode {
 #[derive(Debug)]
 pub struct NodeTable {
     origin: Id20,
-    routing: RoutingTree,
-    nodes: HashMap<Id20, RoutingNode>,
+    /// Each ID with its address.
+    nodes: RoutingTree<SocketAddr>,
 }
 
 impl NodeTable {
@@ -29,8 +28,7 @@ impl NodeTable {
     pub fn new(origin: Id20) -> Self {
         Self {
             origin,
-            routing: RoutingTree::new(origin, NODE_TABLE_CAPACITY, true),
-            nodes: HashMap::with_capacity(NODE_TABLE_CAPACITY),
+            nodes: RoutingTree::new(origin, NODE_TABLE_CAPACITY, true),
         }
     }
 
@@ -41,7 +39,7 @@ impl NodeTable {
 
     #[must_use]
     pub fn count(&self) -> usize {
-        self.nodes.len()
+        self.nodes.count()
     }
 
     /// Insert a new node or update the address of an existing ID.
@@ -49,62 +47,50 @@ impl NodeTable {
     /// Duplicate detection occurs inside the routing tree before capacity, so
     /// an existing node's address is updated even when its bucket is full.
     pub fn put(&mut self, node: RoutingNode) -> RoutingPutResult {
-        let result = self.routing.put(node.id);
-        match result {
-            RoutingPutResult::Accepted | RoutingPutResult::AlreadyExists => {
-                self.nodes.insert(
-                    node.id,
-                    RoutingNode {
-                        addr: normalize_addr(node.addr),
-                        ..node
-                    },
-                );
-            }
-            RoutingPutResult::Rejected => {}
+        let addr = normalize_addr(node.addr);
+        let result = self.nodes.put(node.id, addr);
+        if let Some(there) = self.nodes.get_mut(node.id) {
+            *there = addr;
         }
         result
     }
 
     pub fn drop(&mut self, id: Id20) -> bool {
-        if !self.routing.drop(id) {
-            return false;
-        }
-        let removed = self.nodes.remove(&id);
-        debug_assert!(removed.is_some(), "routing and payload state diverged");
-        true
+        self.nodes.drop(id).is_some()
+    }
+
+    #[must_use]
+    pub fn get(&self, id: Id20) -> Option<RoutingNode> {
+        self.nodes
+            .get(id)
+            .map(|addr| RoutingNode { id, addr: *addr })
     }
 
     /// Return the exact target as a singleton when present; otherwise return
     /// at most eight nodes using the production tree's exact traversal order.
     #[must_use]
     pub fn closest(&self, id: Id20) -> Vec<RoutingNode> {
-        if let Some(node) = self.nodes.get(&id) {
-            return vec![*node];
+        if let Some(node) = self.get(id) {
+            return vec![node];
         }
 
-        self.routing
+        self.nodes
             .closest(id, NODE_TABLE_CLOSEST_LIMIT)
             .into_iter()
-            .map(|node_id| {
-                *self
-                    .nodes
-                    .get(&node_id)
-                    .expect("routing and payload state must remain synchronized")
-            })
+            .map(|(id, addr)| RoutingNode { id, addr: *addr })
             .collect()
     }
 
     #[cfg(test)]
     fn assert_invariants(&self) {
-        assert_eq!(self.nodes.len(), self.routing.count());
-        assert!(!self.nodes.contains_key(&self.origin));
-        for (id, node) in &self.nodes {
-            assert_eq!(*id, node.id);
-            assert!(self.routing.contains(*id));
-            if let SocketAddr::V6(addr) = node.addr {
+        let nodes = self.nodes.all();
+        assert_eq!(nodes.len(), self.nodes.count());
+        assert!(!self.nodes.contains(self.origin));
+        for (id, addr) in nodes {
+            if let SocketAddr::V6(addr) = addr {
                 assert_eq!(addr.flowinfo(), 0);
             }
-            assert_eq!(self.closest(*id), vec![*node]);
+            assert_eq!(self.closest(id), vec![RoutingNode { id, addr: *addr }]);
         }
     }
 }
