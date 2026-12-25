@@ -27,7 +27,7 @@ var updateDHTCrawlerFindNodeProducerParity = flag.Bool(
 	"rewrite the Rust DHT crawler find-node-producer parity fixture",
 )
 
-const crawlerFindNodeProducerFixtureSHA256 = "af63326fdfa558d72403aa1219e13e85d5f5103e4e393e47e631cc554bafef8f"
+const crawlerFindNodeProducerFixtureSHA256 = "fe8a8e09a5a33200f2790d1245b74cd0cac1048c5e59718d74866f0934aa9db7"
 
 var crawlerFindNodeProducerFixtureIDs = [...]string{
 	"production_source_factory_and_lifecycle_contract",
