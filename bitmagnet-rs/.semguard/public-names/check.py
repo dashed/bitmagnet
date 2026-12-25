@@ -52,6 +52,11 @@ pub mod open {
     pub struct InABody;
     pub trait Bound { type Item; }
     pub fn bounded<T: Bound>(_: T) { let _ = InABody; }
+    pub trait BoundOfAnImpl {}
+    pub struct Holder<T>(T);
+    impl<T: BoundOfAnImpl> Holder<T> {
+        pub fn of(held: T) -> Self { Self(held) }
+    }
     pub enum Failure { Of(ShownByAVariant) }
     pub struct ShownByAVariant;
     pub struct Parsed;
@@ -80,7 +85,7 @@ mod closed {
 pub use closed::{Kind, NobodyNamesIt};
 """
 PROGRAM = """
-use bitmagnet_planted::open::{bounded, by_another_name as other, Parsed};
+use bitmagnet_planted::open::{bounded, by_another_name as other, Holder, Parsed};
 use bitmagnet_planted::Kind as Sort;
 macro_rules! calls { () => { bitmagnet_planted::open::in_a_macro_rules() }; }
 #[derive(clap::Parser)]
@@ -93,7 +98,7 @@ struct Args {
 fn main() {
     other();
     calls!();
-    let _ = (bitmagnet_planted::open::by_its_path(), "".parse::<Parsed>(), bounded(1));
+    let _ = (bitmagnet_planted::open::by_its_path(), "".parse::<Parsed>(), bounded(1), Holder::of(1));
     let _ = matches!(Some(Sort::new()), Some(kind) if kind.in_a_guard());
 }
 """
@@ -101,9 +106,9 @@ TEST = "#[test]\nfn uses() { bitmagnet_planted::Kind::new().by_a_test(); }\n"
 UNUSED = {"nobody", "only_inside", "in_a_comment", "NOBODY", "InABody", "Kind::nobody_calls_it",
           "Kind::in_a_macro_rules", "NobodyNamesIt"}
 ONLY_TESTS = {"Kind::by_a_test"}
-USED = {"by_another_name", "by_its_path", "Shown", "ShownByAField", "Bound", "bounded", "Failure", "ShownByAVariant",
-        "Parsed", "in_an_attribute", "in_a_macro_rules", "Kind", "Kind::IN_AN_ATTRIBUTE", "Kind::new",
-        "Kind::in_a_guard"}
+USED = {"by_another_name", "by_its_path", "Shown", "ShownByAField", "Bound", "bounded", "BoundOfAnImpl", "Holder",
+        "Holder::of", "Failure", "ShownByAVariant", "Parsed", "in_an_attribute", "in_a_macro_rules", "Kind",
+        "Kind::IN_AN_ATTRIBUTE", "Kind::new", "Kind::in_a_guard"}
 
 
 def copy_code(copy):

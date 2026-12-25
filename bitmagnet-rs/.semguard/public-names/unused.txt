@@ -28,7 +28,6 @@ bitmagnet-common Layered
 bitmagnet-common Layered::defaults
 bitmagnet-common Layered::merge_env
 bitmagnet-common Layered::merge_yaml_file
-bitmagnet-common Listener
 bitmagnet-common env_key
 bitmagnet-common register_gauge
 bitmagnet-common register_int_gauge

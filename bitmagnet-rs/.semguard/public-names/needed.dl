@@ -21,6 +21,7 @@ shows(N, T) :- writes(N, T), symbol(T, _, Name), written(N, Type), contains(Type
 shows(N, T) :- writes(N, T), symbol(T, trait, _).
 shows(N, T) :- writes(N, T), symbol(N, Kind, _), all_shown(Kind).
 shows(N, T) :- symbol(N, Kind, _), with_parts(Kind), parent(P, N), shows(P, T).
+shows(N, T) :- rust:inherent_impl(I, N), writes(I, T), symbol(T, trait, _).
 shows(N, T) :- rust:trait_impl(I, N, _), writes(I, T).
 shows(N, T) :- rust:trait_impl(I, N, _), parent(P, I), !symbol(P, function, _), writes(P, T).
 shows(N, T) :- rust:trait_impl(I, N, _), parent(P, I), shows(P, T).
