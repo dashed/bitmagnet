@@ -12,6 +12,7 @@ description = "The JSON API of the web app, and its OpenAPI description."
 bitmagnet-common = { path = "../bitmagnet-common" }
 bitmagnet-db = { path = "../bitmagnet-db" }
 bitmagnet-model = { path = "../bitmagnet-model" }
+bitmagnet-program = { path = "../bitmagnet-program" }
 bitmagnet-service = { path = "../bitmagnet-service" }
 anyhow = { workspace = true }
 axum = "0.8"

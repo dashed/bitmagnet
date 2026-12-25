@@ -308,7 +308,8 @@ async fn a_busy_torrent_is_left_alone_for_a_while() {
             }
             stop.send(()).expect("the worker still runs");
         };
-        tokio::join!(run, write);
+        let (stopped, ()) = tokio::join!(run, write);
+        stopped.unwrap();
         assert_eq!(left(HASH_FOUND).await.associations, 1);
         assert_eq!(queue_job_count(&pool).await, 1 + i64::from(is_busy));
         asked.push(tmdb.count("query="));

@@ -15,6 +15,7 @@ use sqlx::Row as _;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
+use super::consume::consume_process_torrent;
 use super::database::Database;
 
 /// The torrents that a job found, and their versions.
@@ -56,17 +57,17 @@ pub(super) async fn claim(database: &Database, id: &str) -> Option<Running> {
     let pool = database.pool.clone();
     let store = QueueStore::new(pool.clone());
     let mut claim = tokio::spawn(async move {
-        store
-            .consume_admitted_process_torrent_with(
-                ProcessTorrentAdmission::Sole,
-                &[],
-                |job| async move {
-                    let torrents = read_torrents(&pool, &job.payload).await;
-                    let _ = read.send((job.id, torrents));
-                    ended.await.expect("the test ends the job")
-                },
-            )
-            .await
+        consume_process_torrent(
+            &store,
+            ProcessTorrentAdmission::Sole,
+            &[],
+            |job| async move {
+                let torrents = read_torrents(&pool, &job.payload).await;
+                let _ = read.send((job.id, torrents));
+                ended.await.expect("the test ends the job")
+            },
+        )
+        .await
     });
     tokio::select! {
         biased;
