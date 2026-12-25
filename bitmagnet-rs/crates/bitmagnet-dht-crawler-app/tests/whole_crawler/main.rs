@@ -33,11 +33,11 @@ use std::net::Ipv4Addr;
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
+use bitmagnet_campaign::{Refusal, Seen};
 use bitmagnet_crawler_network::{
     Content, HashOf, Info, Node, PeerDoes, Range, Speaks, Value, Version, World,
 };
 use crawlers::Program;
-use ephyra::TestResult;
 use network::{Asks, Event, Network, Places};
 use run::{Case, Trouble, Wanted, SCALING_FACTOR};
 use tokio::runtime::Runtime;
@@ -68,22 +68,21 @@ fn alone() -> MutexGuard<'static, ()> {
     ALONE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// What a campaign finds wrong with its input. Ephyra runs an input that has failed again, to see whether
-/// it fails in the same way. With whole crawlers that takes minutes, and they never do the same twice. So
-/// it hears the first answer again.
+/// What a campaign says of its input. Ephyra runs an input that has failed again, to see whether it fails
+/// in the same way. With whole crawlers that takes minutes, and they never do the same twice. So it hears
+/// the first answer again.
 #[derive(Default)]
-struct Answer(OnceLock<String>);
+struct Answer(OnceLock<[String; 2]>);
 
 impl Answer {
-    fn of(&self, run: impl FnOnce() -> Vec<String>) -> TestResult {
-        if let Some(wrong) = self.0.get() {
-            return TestResult::fail(wrong.clone());
+    fn of(&self, judge: impl FnOnce() -> Result<Seen, Refusal>) -> Result<Seen, Refusal> {
+        if let Some([reason, shown]) = self.0.get() {
+            return Err(Refusal::new(reason, shown));
         }
-        let wrong = run();
-        if wrong.is_empty() {
-            return TestResult::Pass;
-        }
-        TestResult::fail(self.0.get_or_init(|| wrong.join("\n\n")).clone())
+        judge().inspect_err(|refusal| {
+            let first = [refusal.reason(), refusal.shown()].map(str::to_owned);
+            self.0.set(first).expect("the first answer");
+        })
     }
 }
 

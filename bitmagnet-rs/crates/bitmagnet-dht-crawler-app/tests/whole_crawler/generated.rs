@@ -7,11 +7,11 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
+use bitmagnet_campaign::prelude::*;
+use bitmagnet_campaign::{assert_seen, Refusal, Seen};
 use bitmagnet_crawler_network::{
     At, Content, HashOf, Info, PeerDoes, Shape, Speaks, Torrent, Version, World,
 };
-use ephyra::prelude::*;
-use ephyra::{gens, Source};
 
 use super::crawlers::Program;
 use super::network::{Asks, Event};
@@ -173,7 +173,7 @@ fn case(g: &mut Source) -> Case {
     }
 }
 
-/// Every kind of trouble. With [`SEED`] the campaign fails for each one that a program never met.
+/// Every kind of trouble. With [`SEED`] the campaign fails for each one that not both programs have met.
 const KINDS: [&str; 31] = [
     "a node that never answers",
     "a node that answers late",
@@ -329,21 +329,30 @@ fn met(case: &Case, outcome: &Outcome) -> BTreeSet<&'static str> {
     met
 }
 
-/// What is wrong with what both crawlers save.
-fn wrong_with(cases: &[Case]) -> Vec<String> {
+/// Which kinds of trouble both crawlers met, or what is wrong with what they save.
+fn judge(cases: &[Case]) -> Result<Seen, Refusal> {
     let outcomes = run::crawl(cases);
     let mut wrong = Vec::new();
+    let mut met_by = Program::BOTH.map(|program| (program, BTreeSet::new()));
     for (case, outcomes) in cases.iter().zip(&outcomes) {
-        for (program, outcome) in Program::BOTH.iter().zip(outcomes) {
-            for kind in met(case, outcome) {
-                classify(true, format!("{program:?}: {kind}"));
-            }
+        for ((_, kinds), outcome) in met_by.iter_mut().zip(outcomes) {
+            kinds.extend(met(case, outcome));
         }
         if let Err(why) = run::compare(case, outcomes) {
-            wrong.push(format!("{why}\nin {case:?}"));
+            wrong.push(Refusal::from_message(why).with(format!("in {case:?}")));
         }
     }
-    wrong
+    Refusal::of(wrong)?;
+    let mut seen = Seen::nothing();
+    for kind in KINDS {
+        let never = met_by.iter().filter(|(_, kinds)| !kinds.contains(kind));
+        let never: Vec<_> = never.map(|(program, _)| program).collect();
+        if !never.is_empty() {
+            println!("{never:?} never met this: {kind}");
+        }
+        seen.mark(never.is_empty(), kind);
+    }
+    Ok(seen)
 }
 
 /// It needs a namespace without a way out, with addresses in 45.0.0.0/8. `rust.yml` makes one.
@@ -361,18 +370,13 @@ fn both_crawlers_save_the_same_of_generated_worlds() {
         .no_regressions();
     let cases = |g: &mut Source| (0..WORLDS).map(|_| case(g)).collect::<Vec<Case>>();
     let answer = Answer::default();
-    let report = check(&config, cases, |cases: Vec<Case>| {
-        answer.of(|| wrong_with(&cases))
+    let report = bitmagnet_campaign::run(&config, cases, |cases: Vec<Case>| {
+        answer.of(|| judge(&cases))
     });
-    println!("{report}");
-    report.assert_passed();
-    if report.seed != SEED {
-        return;
-    }
-    for program in Program::BOTH {
-        for kind in KINDS {
-            let label = format!("{program:?}: {kind}");
-            assert!(report.labels.contains_key(&label), "never met by {label}");
-        }
+    if report.seed == SEED {
+        assert_seen(&report, KINDS.map(|kind| (kind, 1)));
+    } else {
+        println!("{report}");
+        report.assert_passed();
     }
 }
