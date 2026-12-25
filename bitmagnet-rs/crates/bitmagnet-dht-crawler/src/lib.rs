@@ -103,10 +103,11 @@ pub use pipeline_supervisor::{
     DhtCrawlerPipelineHandles, DhtCrawlerPipelineLifecycle,
     DhtCrawlerPipelineMaintenanceObservabilitySnapshot, DhtCrawlerPipelineObservabilityHandle,
     DhtCrawlerPipelineObservabilitySnapshot, DhtCrawlerPipelineObservedLifecycle,
-    DhtCrawlerPipelineRuntimeObservabilitySnapshot, DhtCrawlerPipelineStartError,
-    DhtCrawlerPipelineSupervisor,
+    DhtCrawlerPipelinePlaces, DhtCrawlerPipelineRuntimeObservabilitySnapshot,
+    DhtCrawlerPipelineStartError, DhtCrawlerPipelineSupervisor,
 };
 pub use save_filter::DhtSaveFilter;
+pub use stage::DhtCrawlerStagePlaces;
 
 pub(crate) use app_config::DhtCrawlerAppProjectionError;
 pub(crate) use downstream_composition::{

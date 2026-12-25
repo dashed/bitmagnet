@@ -1380,6 +1380,36 @@ no tasks and no clock. Only `stage/books.rs` talks to it. It says what happens, 
 can't write a number itself. A batch at work can't get into the books of another
 stage: the rest of `stage.rs` can reach neither its entry nor its books. Its model `stage_ledger.spock` is proven for every number of requests.
 
+A place of a stage does one of four things, and the books have the number of each:
+
+- **free**: it could take more work.
+- **working**: it asks a node, a peer or the database. That takes as long with more places as with
+  fewer. The one exception is a wait for a free connection to the database, which nobody can tell from
+  the query. Triage and the two stages that save have one place each.
+- **held back**: it waits for one of the crawler's own rate limits.
+- **handing on**: its work is done, and it waits for somebody else to have room. That is the next
+  stage, or the maintenance, which gets the nodes that a stage has heard of.
+
+So a stage that is held up doesn't look like one that has too few places. The books also add up how
+long the places have worked, were held back and have handed on. `work_time / works_ended` is the average
+time of the work alone, once the stage has run for long. A place that is dropped or panics ends its
+work at that moment. The metrics `bitmagnet_dht_crawler_free_places`, `…_working_places`,
+`…_held_back_places`, `…_handing_on_places`, `…_works_ended`, `…_work_seconds`, `…_held_back_seconds` and
+`…_hand_on_seconds` have all of it for each `stage`. The Go crawler has no such numbers.
+
+**How to read them.** If all places of a stage hand on, more places would not help it. There is a brake
+somewhere after it, and that is a stage whose places all work or are held back. So go on from stage to
+stage until you find it. If they work, it needs more places, or shorter work.
+
+A stage whose places are all taken is not yet the brake. It can be just large enough for what arrives, and
+then more places stay empty. It is the brake only if more and more waits in the queue in front of it. No
+metric shows the queues yet.
+
+This does not hold while a stage waits for the maintenance, since the brake can be there. That lasts a
+second at most, because the nodes are dropped then.
+
+If many places are held back, more places don't help much.
+
 - **The limit** covers a request until its result is in the next route. So the
   results that wait for room there are no more than `max_inflight`.
 - **The counts** are kept where a request or a result leaves the stage, whichever
@@ -1390,14 +1420,15 @@ stage: the rest of `stage.rs` can reach neither its entry nor its books. Its mod
   it and tells the other stages to end. Before, a panic counted nothing. Only the
   request that the task worked on is in no public counter: the exit has the panic.
 
-**Triage** has two routes behind it. It says for each hash which of four ways it goes:
+**Triage** has two routes behind it. It says for each hash which of five ways it goes:
 
-| Route     | What becomes of the hash                                   |
-| --------- | ---------------------------------------------------------- |
-| `new`     | It goes to get-peers, for its torrent.                     |
-| `scraped` | It goes to scrape, for new counts.                         |
-| `known`   | It ends here: the database has all of it.                  |
-| `blocked` | It ends here: nobody may save it, and nobody is asked.     |
+| Route | What becomes of the hash |
+| --- | --- |
+| `new` | It goes to get-peers, for its torrent. |
+| `scraped` | It goes to scrape, for new counts. |
+| `known` | It ends here: the database has all of it. |
+| `known_other_name` | It ends here: the database has the torrent under its other hash. |
+| `blocked` | It ends here: nobody may save it, and nobody is asked. |
 
 A batch is sent on in order. So a hash that waits for room in one route holds up those
 behind it, also the ones for the other route.

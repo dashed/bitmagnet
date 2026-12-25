@@ -178,6 +178,18 @@ impl DhtRuntimeClient {
         self.health.clone()
     }
 
+    /// Wait until one more query to `remote` may go out. This is for a caller that has to
+    /// tell this wait from the wait for the answer.
+    ///
+    /// Dropping the wait cancels its reservation.
+    pub async fn admit(&self, remote: SocketAddr) -> DhtAdmittedQuery {
+        self.outbound_rate_limiter.wait(remote).await;
+        DhtAdmittedQuery {
+            client: self.clone(),
+            remote,
+        }
+    }
+
     /// Admit, send, and await one typed `ping` query.
     pub async fn ping(
         &self,
@@ -241,8 +253,7 @@ impl DhtRuntimeClient {
         remote: SocketAddr,
         info_hash: Id20,
     ) -> Result<GetPeersResult, DhtRuntimeControlledQueryError> {
-        self.get_peers_with_admission(remote, info_hash, None, pending())
-            .await
+        self.admit(remote).await.get_peers(info_hash).await
     }
 
     /// Admit with caller controls, then immediately send and await `get_peers`.
@@ -271,8 +282,7 @@ impl DhtRuntimeClient {
         remote: SocketAddr,
         info_hash: Id20,
     ) -> Result<GetPeersScrapeResult, DhtRuntimeControlledQueryError> {
-        self.get_peers_scrape_with_admission(remote, info_hash, None, pending())
-            .await
+        self.admit(remote).await.get_peers_scrape(info_hash).await
     }
 
     /// Admit with caller controls, then immediately send and await BEP-33 scrape.
@@ -345,6 +355,51 @@ impl DhtRuntimeClient {
             .await
             .map_err(DhtRuntimeControlledQueryError::Admission)?;
         Ok(self.way_out.to(remote)?)
+    }
+}
+
+/// One query that may go out now. Whichever it is, it uses this up.
+#[must_use = "the rate limiter has counted this query"]
+pub struct DhtAdmittedQuery {
+    client: DhtRuntimeClient,
+    remote: SocketAddr,
+}
+
+impl DhtAdmittedQuery {
+    /// Send and await one typed `get_peers` query.
+    pub async fn get_peers(
+        self,
+        info_hash: Id20,
+    ) -> Result<GetPeersResult, DhtRuntimeControlledQueryError> {
+        let DhtRuntimeClient {
+            client,
+            way_out,
+            health,
+            ..
+        } = &self.client;
+        let (mut sender, remote) = way_out.to(self.remote)?;
+        let result = client.get_peers(&mut sender, remote, info_hash).await;
+        health.record_query_completion(go_server_query_was_successful(&result));
+        result.map_err(DhtRuntimeControlledQueryError::Query)
+    }
+
+    /// Send and await one typed BEP-33 scrape query.
+    pub async fn get_peers_scrape(
+        self,
+        info_hash: Id20,
+    ) -> Result<GetPeersScrapeResult, DhtRuntimeControlledQueryError> {
+        let DhtRuntimeClient {
+            client,
+            way_out,
+            health,
+            ..
+        } = &self.client;
+        let (mut sender, remote) = way_out.to(self.remote)?;
+        let result = client
+            .get_peers_scrape(&mut sender, remote, info_hash)
+            .await;
+        health.record_query_completion(go_server_query_was_successful(&result));
+        result.map_err(DhtRuntimeControlledQueryError::Query)
     }
 }
 

@@ -283,16 +283,23 @@ model stage_ledger::a_closed_stage_ends                           ok
 model stage_ledger::bug_drops_uncounted                           invariant State::no_hash_is_lost
 model stage_ledger::bug_forgets_results                           invariant State::no_result_is_lost
 model stage_ledger::bug_ends_twice                                invariant State::sums_are_right
-model stage_ledger::bug_ignores_the_limit                         invariant State::the_limit_holds
+model stage_ledger::bug_ignores_the_limit                         invariant State::each_place_does_one_thing
 model stage_ledger::bug_takes_when_closed                         step_property State::nothing_starts_once_closed
 model stage_ledger::bug_starts_when_closed                        step_property State::nothing_starts_once_closed
 model stage_ledger::bug_is_too_sure                               step_property State::is_not_too_sure
+model stage_ledger::bug_keeps_its_place                           invariant State::each_place_does_one_thing
+model stage_ledger::bug_forgets_its_work                          invariant State::no_work_is_lost
+model stage_ledger::bug_forgets_what_it_did                       invariant State::sums_are_right
+model stage_ledger::bug_waits_as_work                             invariant State::sums_are_right
+model stage_ledger::bug_hands_on_twice                            invariant State::sums_are_right
 model stage_ledger::driven                                        ok in only 1 states
 model stage_ledger::driven_one_at_a_time                          ok in only 1 states
 # spock prove, for every size. `~FLAW` puts that flaw into the model, and its proof has to fail.
-inductive stage_ledger::any_size                                  proved 144 obligations
+inductive stage_ledger::any_size                                  proved 253 obligations
 inductive stage_ledger::any_size~DropsUncounted                   refused State::end preserves State::no_hash_is_lost
-inductive stage_ledger::any_size~IgnoresTheLimit                  refused State::start preserves State::the_limit_holds
+inductive stage_ledger::any_size~IgnoresTheLimit                  refused State::start preserves State::each_place_does_one_thing#1
+inductive stage_ledger::any_size~KeepsItsPlace                    refused State::end preserves State::each_place_does_one_thing#2
+inductive stage_ledger::any_size~ForgetsItsWork                   refused State::end preserves State::no_work_is_lost
 inductive stage_ledger::any_size~StartsWhenClosed                 refused State::start satisfies State::nothing_starts_once_closed
 
 model program_frame::program                                              ok
@@ -829,8 +836,8 @@ driver stage_ledger::real_ledger                                  works  ok in 2
 driver stage_ledger::real_ledger_one_at_a_time                    works  ok in 200 runs
 driver stage_ledger::bug_refuses_everything                       works  refused_enabled before its first step
 driver stage_ledger::bug_forgets_a_batch                          works  diverges
-driver stage_ledger::bug_has_a_higher_limit                       works  diverges
-driver stage_ledger::bug_has_a_lower_limit                        works  refused_enabled
+driver stage_ledger::bug_has_a_higher_limit                       works  diverges before its first step
+driver stage_ledger::bug_has_a_lower_limit                        works  diverges before its first step
 
 driver program_frame::frame                                               works  ok in 150 runs
 driver program_frame::frame_cuts_a_client                                 works  ok in 1 runs
@@ -1391,15 +1398,17 @@ proof bitmagnet_routing_tree.gets_in_while_there_is_room  Classical.choice, Quot
 proof bitmagnet_routing_tree.origin_never_gets_in         Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.put_adds_or_changes_nothing  Classical.choice, Quot.sound, propext
 
+proof bitmagnet_stage_ledger.each_place_does_one_thing    Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_ledger.every_history                 Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_ledger.every_place_is_free           propext
 proof bitmagnet_stage_ledger.has_room_is_true              Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_ledger.items_is_what_is_left         Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_ledger.no_item_is_lost               Quot.sound, propext
 proof bitmagnet_stage_ledger.no_result_is_lost             Quot.sound, propext
+proof bitmagnet_stage_ledger.no_work_is_lost               Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_ledger.nothing_is_left               Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_ledger.nothing_starts_after_the_end  Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_ledger.starts_while_there_is_room    Classical.choice, Quot.sound, propext
-proof bitmagnet_stage_ledger.the_limit_holds               propext
 
 proof StagePlaces.a_rate_limit_is_a_number_of_places                  Classical.choice, Quot.sound, propext
 proof StagePlaces.more_places_change_nothing_iff_another_is_as_tight  Classical.choice, Quot.sound, propext

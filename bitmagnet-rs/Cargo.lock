@@ -1113,6 +1113,7 @@ dependencies = [
  "bitmagnet-common",
  "bitmagnet-model",
  "bitmagnet-parquet",
+ "bitmagnet-program",
  "bitmagnet-proto",
  "clap",
  "duckdb",
@@ -1126,6 +1127,7 @@ dependencies = [
  "tonic",
  "tonic-prost",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -1300,7 +1302,10 @@ dependencies = [
  "prometheus",
  "serde_json",
  "tokio",
+ "tonic",
+ "tonic-health",
  "tower",
+ "tower-service",
  "tracing",
 ]
 
@@ -1374,6 +1379,7 @@ dependencies = [
  "bitmagnet-db",
  "bitmagnet-fts",
  "bitmagnet-model",
+ "bitmagnet-program",
  "bitmagnet-proto",
  "clap",
  "ephyra",
