@@ -273,6 +273,10 @@ pub(crate) async fn execute_with_retry<T: Transport + ?Sized>(
             Ok(response) => return Ok(response),
             Err(err) if attempt >= policy.count => return Err(err),
             Err(_) => {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "the shared wait after a failure, with a random part"
+                )]
                 tokio::time::sleep(policy.after(attempt, next_random())).await;
                 attempt += 1;
             }
