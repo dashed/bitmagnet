@@ -18,8 +18,6 @@
 //! The golden (`testdata/parity/queue/backoff.jsonl`) pins only the
 //! deterministic base and the jitter bounds, never an exact value.
 
-use std::time::Duration;
-
 /// Number of distinct jitter values Go draws (`rand.Intn(30)` → `[0, 29]`).
 pub const JITTER_MODULUS: u32 = 30;
 
@@ -118,14 +116,26 @@ fn draw(seed: u64, max: u32) -> u32 {
     (z % u64::from(max)) as u32
 }
 
-/// The runtime backoff delay: deterministic base + a live nondeterministic
-/// jitter draw. Callers add this to `now().UTC()` to get `run_after`.
-#[must_use]
-pub(crate) fn calculate_backoff(retry_count: u32) -> Duration {
-    Duration::from_secs(backoff_seconds_with_jitter(
-        retry_count,
-        rand_int(JITTER_MODULUS),
-    ))
+/// What `RandInt(30)` gave. It is always one of the 30 values, so a wait can be
+/// computed from it without a check.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Jitter(u32);
+
+impl Jitter {
+    pub(crate) fn draw() -> Self {
+        Self(rand_int(JITTER_MODULUS))
+    }
+
+    /// The seconds until a job with this many retries runs again.
+    pub(crate) fn wait_seconds(self, retry_count: u32) -> u64 {
+        backoff_seconds_with_jitter(retry_count, self.0)
+    }
+
+    #[cfg(kani)]
+    pub(crate) const fn of(draw: u32) -> Self {
+        assert!(draw < JITTER_MODULUS);
+        Self(draw)
+    }
 }
 
 #[cfg(kani)]

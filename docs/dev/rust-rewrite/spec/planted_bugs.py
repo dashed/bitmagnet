@@ -56,6 +56,7 @@ HELPERS = {
     "go-server": 'CGO_ENABLED=0 go build -o "$OUT" .',
     "go-feed": 'CGO_ENABLED=0 go test -tags integration -c -o "$OUT" ./internal/torznab',
     "go-jobs": 'CGO_ENABLED=0 go test -tags integration -c -o "$OUT" ./internal/processor/processortest',
+    "go-importer": 'CGO_ENABLED=0 go test -c -o "$OUT" ./internal/importer',
     "lean-batch-planner": LAKE.format("batch-planner"),
     "lean-ensure-job": LAKE.format("ensure-job"),
     "lean-versions": LAKE.format("versions"),

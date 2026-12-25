@@ -51,7 +51,7 @@ pub struct Classification {
 impl Classification {
     /// Whether `AttachContent` ran — the corpus `contentAttached` field.
     #[must_use]
-    pub fn content_attached(&self) -> bool {
+    pub(crate) fn content_attached(&self) -> bool {
         self.content.is_some()
     }
 
@@ -133,7 +133,7 @@ impl Classification {
     /// B′ notes flagged it as needing a flags-ON oracle to confirm. The oracle
     /// confirmed it: it was the sole remaining drift in the write-set gate's
     /// enrichment-dependent bucket, 31 of 231 subjects.
-    pub fn attach_content(&mut self, content: Content) {
+    pub(crate) fn attach_content(&mut self, content: Content) {
         self.content_type = ContentType::parse(content.content_type.as_str());
 
         if let Some(language) = content.original_language.as_deref() {

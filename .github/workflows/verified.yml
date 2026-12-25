@@ -14,6 +14,7 @@ on:
       - Schema Migrator Image
       - Semguard
       - WebUI React
+      - WebUI React Client
     types: [completed]
 
 permissions:
@@ -29,7 +30,11 @@ concurrency:
 jobs:
   status:
     name: write down whether the commit is verified
-    if: contains(fromJSON('["push", "pull_request"]'), github.event.workflow_run.event)
+    # A run that somebody cancels can't be the last one that a commit waits for. If it was a second try, the commit
+    # may have a yes already, and loses it.
+    if: >-
+      contains(fromJSON('["push", "pull_request"]'), github.event.workflow_run.event) &&
+      (github.event.workflow_run.conclusion != 'cancelled' || github.event.workflow_run.run_attempt > 1)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

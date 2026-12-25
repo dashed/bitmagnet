@@ -36,7 +36,7 @@ var updateDHTCrawlerSampleInfoHashesWorkerParity = flag.Bool(
 	"rewrite the Rust DHT crawler sample-infohashes-worker parity fixture",
 )
 
-const crawlerSampleInfoHashesWorkerFixtureSHA256 = "9d7880a9c4a2e05a71d96d28f0c8ca4ffdd1833ccc8bba0cf3e67ef6cc7dcb1d"
+const crawlerSampleInfoHashesWorkerFixtureSHA256 = "2b4da79db2bfabeb88f02c5794548526a26f77cb2e4e214bff4a78d2300bfdfe"
 
 var crawlerSampleInfoHashesWorkerFixtureIDs = [...]string{
 	"production_source_callback_interval_put_and_fanout_contract",
@@ -1312,7 +1312,7 @@ func crawlerSampleInfoHashesWorkerPrerequisiteDigests(t *testing.T) map[string]s
 		"testdata/parity/dht/peer_sample_client.jsonl":                     "8c432a1555587a0c3dff51af3191c689adb3a2eda8b6515975ee1470b4bdfe51",
 		"testdata/parity/dht/dht_crawler_ignore_hashes.jsonl":              "04611d86655bc844bd41fb9fb9ff4e514008af06416a5cf0cb598b68a5ce7ed7",
 		"testdata/parity/dht/ktable_temporal.jsonl":                        "03178e62efbc40519ccc0496204a081469ef49cf6b1a2336cff39b474a745444",
-		"testdata/parity/dht/dht_crawler_sample_infohashes_producer.jsonl": "048ee6a2ed9ef6008b8867a6e1a4b5c51fc375cb640fe341701050c1fff8e76e",
+		"testdata/parity/dht/dht_crawler_sample_infohashes_producer.jsonl": "7e9c2f5512eec3a5ac7d88636d65c05091f132de38b682b8924e3a4714f8c89f",
 	}
 	for path, digest := range want {
 		contents, err := os.ReadFile(filepath.Join(root, path))

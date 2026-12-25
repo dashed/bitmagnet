@@ -7,8 +7,9 @@ use std::time::Duration;
 use anyhow::{ensure, Context as _, Result};
 use bitmagnet_api::{Api, Server};
 use bitmagnet_common::go::parse_go_duration;
-use bitmagnet_db::DbConfig;
+use bitmagnet_db::{admit_pg, DbConfig};
 use bitmagnet_program::{run, Ended, Program, Start, StopLimit, Work};
+use bitmagnet_service::catalog::Catalog;
 use bitmagnet_service::{PathsearchMetrics, Service, Settings};
 use clap::{Parser, Subcommand};
 
@@ -45,6 +46,11 @@ struct Serve {
     )]
     time_limit: Duration,
 
+    /// The version of the schema that the database must have, as the number of its newest migration.
+    /// A server needs it to start.
+    #[arg(long, env = "BITMAGNET_API_EXPECTED_GOOSE_VERSION")]
+    expected_goose_version: Option<i64>,
+
     #[command(flatten)]
     search: Settings,
 }
@@ -56,9 +62,7 @@ fn main() -> Result<Ended> {
     let Args { command, serve } = Args::parse();
     let api = Api::new();
     if let Some(Command::Describe) = command {
-        println!("{:#}", api.description());
-        // This is no run of the server, so there is no end that the frame could make.
-        std::process::exit(0);
+        return Ok(Ended::after_printing(&format!("{:#}", api.description())));
     }
 
     bitmagnet_common::init_tracing();
@@ -73,14 +77,22 @@ fn main() -> Result<Ended> {
 
 /// Connects to PostgreSQL, and answers the web app from it.
 async fn answer(api: Api, serve: Serve, start: &mut Start) -> Result<Work> {
+    let expected = serve.expected_goose_version.context(
+        "set BITMAGNET_API_EXPECTED_GOOSE_VERSION to the version of the schema that the database has",
+    )?;
     let database = DbConfig::from_compatible_env()?;
     let pool = bitmagnet_db::connect(&database)
         .await
         .context("could not connect to PostgreSQL")?;
     let closes = pool.clone();
     start.close_at_the_end("the PostgreSQL pool", async move { closes.close().await });
+    let schema = admit_pg(&pool, expected).await?;
+    tracing::info!(
+        version = schema.version,
+        "the database has the expected schema"
+    );
     let metrics = Arc::new(PathsearchMetrics::register());
-    let searches = Service::start(pool, &serve.search, metrics)?;
+    let searches = Service::start(pool.clone(), &serve.search, metrics)?;
     let search_limit = searches.time_limit();
     ensure!(
         serve.time_limit > search_limit,
@@ -91,6 +103,7 @@ async fn answer(api: Api, serve: Serve, start: &mut Start) -> Result<Work> {
         std::env::var("BITMAGNET_VERSION").unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_owned());
     let router = api.serve(Server {
         torrents: Arc::new(searches),
+        catalog: Catalog::new(pool, search_limit),
         version,
         time_limit: serve.time_limit,
     });
