@@ -27,6 +27,7 @@ type requester struct {
 	clientID protocol.ID
 	timeout  time.Duration
 	dialer   *net.Dialer
+	budget   *untrusted.Budget
 }
 
 type ExtensionBit uint
@@ -82,6 +83,9 @@ type HandshakeInfo struct {
 type Response struct {
 	HandshakeInfo
 	metainfo.ParsedInfo
+	// Held is the part of the memory for what peers send that this response has. Whoever is done with the
+	// response releases it.
+	Held *untrusted.Share
 }
 
 func (r requester) Request(
@@ -117,19 +121,35 @@ func (r requester) Request(
 		return Response{}, requestAllPiecesErr
 	}
 
-	pieces, readAllPiecesErr := readAllPieces(conn, metadataSize)
+	share := r.budget.Share()
+
+	// This is true once the response has the share. It isn't after a panic either.
+	handedOver := false
+
+	defer func() {
+		if !handedOver {
+			share.Release()
+		}
+	}()
+
+	pieces, readAllPiecesErr := readAllPieces(timeoutCtx, conn, metadataSize, share)
 	if readAllPiecesErr != nil {
 		return Response{}, readAllPiecesErr
 	}
 
-	parsed, parseErr := metainfo.ParseMetaInfoBytes(infoHash, pieces)
+	parsed, parseErr := metainfo.ParseMetaInfoWithin(infoHash, pieces, func(size int) error {
+		return share.Resize(timeoutCtx, size)
+	})
 	if parseErr != nil {
 		return Response{}, parseErr
 	}
 
+	handedOver = true
+
 	return Response{
 		HandshakeInfo: hsInfo,
 		ParsedInfo:    parsed,
+		Held:          share,
 	}, nil
 }
 
@@ -218,15 +238,6 @@ func btHandshake(rw io.ReadWriter, infoHash protocol.ID, clientID protocol.ID) (
 	}, nil
 }
 
-type rootDict struct {
-	M            mDict `bencode:"m"`
-	MetadataSize int   `bencode:"metadata_size"`
-}
-
-type mDict struct {
-	UTMetadata int `bencode:"ut_metadata"`
-}
-
 type extDict struct {
 	MsgType int `bencode:"msg_type"`
 	Piece   int `bencode:"piece"`
@@ -234,7 +245,9 @@ type extDict struct {
 
 const (
 	maxMetadataSize = 10 * 1024 * 1024
-	pieceSize       = 16 * 1024
+	// maxExMessageSize is how long an extension message may be. That of a piece has 16 KiB and a header.
+	maxExMessageSize = 64 * 1024
+	pieceSize        = 16 * 1024
 )
 
 func exHandshake(rw io.ReadWriter) (metadataSize uint, utMetadata uint8, err error) {
@@ -254,28 +267,45 @@ func exHandshake(rw io.ReadWriter) (metadataSize uint, utMetadata uint8, err err
 		return
 	}
 
-	if checkErr := untrusted.Check(rExMessage[2:]); checkErr != nil {
+	handshake, _, checkErr := untrusted.Check(rExMessage[2:])
+	if checkErr != nil {
 		err = checkErr
 		return
 	}
 
-	rRootDict := new(rootDict)
-	if unmarshalErr := bencode.Unmarshal(rExMessage[2:], rRootDict); unmarshalErr != nil {
-		err = unmarshalErr
+	size, id := 0, 0
+
+	if pairsErr := handshake.Pairs(func(key []byte, value untrusted.Value) error {
+		switch string(key) {
+		case "metadata_size":
+			return value.Unmarshal(&size)
+		case "m":
+			return value.Pairs(func(key []byte, value untrusted.Value) error {
+				if string(key) != "ut_metadata" {
+					return nil
+				}
+
+				return value.Unmarshal(&id)
+			})
+		default:
+			return nil
+		}
+	}); pairsErr != nil {
+		err = pairsErr
 		return
 	}
 
-	if 0 >= rRootDict.MetadataSize || rRootDict.MetadataSize >= maxMetadataSize {
+	if 0 >= size || size >= maxMetadataSize {
 		err = errors.New("metadata too big or its size is less than or equal zero")
 		return
 	}
 
-	if 0 >= rRootDict.M.UTMetadata || rRootDict.M.UTMetadata >= 255 {
+	if 0 >= id || id >= 255 {
 		err = errors.New("ut_metadata is not an uint8")
 		return
 	}
 
-	return uint(rRootDict.MetadataSize), uint8(rRootDict.M.UTMetadata), nil
+	return uint(size), uint8(id), nil
 }
 
 func requestAllPieces(w io.Writer, metadataSize uint, utMetadata uint8) error {
@@ -308,78 +338,144 @@ func uintToBigEndian4(i uint) []byte {
 	return b
 }
 
-func readAllPieces(r io.Reader, metadataSize uint) ([]byte, error) {
-	metadataBytes := make([]byte, metadataSize)
-	size, receivedSize := len(metadataBytes), 0
-	received := map[int]bool{}
+// readAllPieces returns the metadata. It takes room in the share for each piece before it reads the next
+// one, and none for the size that the peer claims.
+func readAllPieces(
+	ctx context.Context,
+	r io.Reader,
+	metadataSize uint,
+	share *untrusted.Share,
+) ([]byte, error) {
+	size, received := int(metadataSize), 0
+	pieces := map[int][]byte{}
 
-	for receivedSize < size {
-		rUmMessage, err := readUmMessage(r)
+	for received < size {
+		message, err := readUmMessage(r)
 		if err != nil {
 			return nil, err
 		}
 
-		if checkErr := untrusted.Check(rUmMessage[2:]); checkErr != nil {
-			return nil, checkErr
+		header, metadataPiece, err := splitUmMessage(message[2:])
+		if err != nil {
+			return nil, err
 		}
 
-		// run TestDecoder() function in leech_test.go in case you have any doubts.
-		rMessageBuf := bytes.NewBuffer(rUmMessage[2:])
-		rExtDict := new(extDict)
-
-		if decodeErr := bencode.NewDecoder(rMessageBuf).Decode(rExtDict); decodeErr != nil {
-			return nil, decodeErr
-		}
-
-		if rExtDict.MsgType == 2 { // reject
+		if header.MsgType == 2 { // reject
 			return nil, errors.New("remote peer rejected sending metadataBytes")
 		}
 
-		if rExtDict.MsgType == 1 { // data
-			// Get the unread bytes!
-			metadataPiece := rMessageBuf.Bytes()
-			piece := rExtDict.Piece
-
-			// The number is compared before it is multiplied: a large one would overflow.
-			if piece < 0 || piece > (size-1)/pieceSize {
-				return nil, errors.New("metadataPiece is outside of the metadata")
-			}
-
-			if received[piece] {
-				return nil, errors.New("metadataPiece has come before")
-			}
-
-			// BEP 9: each piece has 16 KiB, and only the last one has what is left. They may come in any order.
-			offset := piece * pieceSize
-			if len(metadataPiece) != min(pieceSize, size-offset) {
-				return nil, errors.New("metadataPiece has a wrong length")
-			}
-
-			copy(metadataBytes[offset:], metadataPiece)
-
-			received[piece] = true
-			receivedSize += len(metadataPiece)
-		}
-	}
-
-	return metadataBytes, nil
-}
-
-func readExMessage(r io.Reader) ([]byte, error) {
-	for {
-		rMessage, err := readMessage(r)
-		if err != nil {
-			return nil, err
-		}
-		// Every extension message has at least 2 bytes.
-		if len(rMessage) < 2 {
+		if header.MsgType != 1 { // data
 			continue
 		}
-		// We are interested only in extension messages, whose first byte is always 20
-		if rMessage[0] == byte(peer_protocol.Extended) {
-			return rMessage, nil
+
+		// The number is compared before it is multiplied: a large one would overflow.
+		if header.Piece < 0 || header.Piece > (size-1)/pieceSize {
+			return nil, errors.New("metadataPiece is outside of the metadata")
+		}
+
+		offset := header.Piece * pieceSize
+		if _, isThere := pieces[offset]; isThere {
+			return nil, errors.New("metadataPiece has come before")
+		}
+
+		// BEP 9: each piece has 16 KiB, and only the last one has what is left. They may come in any order.
+		if len(metadataPiece) != min(pieceSize, size-offset) {
+			return nil, errors.New("metadataPiece has a wrong length")
+		}
+
+		received += len(metadataPiece)
+
+		// Twice, because the pieces are put together in the end.
+		if err := share.Resize(ctx, 2*received); err != nil {
+			return nil, err
+		}
+
+		pieces[offset] = bytes.Clone(metadataPiece)
+	}
+
+	metadata := make([]byte, size)
+	for offset, piece := range pieces {
+		copy(metadata[offset:], piece)
+	}
+
+	return metadata, nil
+}
+
+// splitUmMessage returns the header of an ut_metadata message, and what follows it.
+func splitUmMessage(message []byte) (header extDict, payload []byte, err error) {
+	dict, payload, err := untrusted.Check(message)
+	if err != nil {
+		return extDict{}, nil, err
+	}
+
+	err = dict.Pairs(func(key []byte, value untrusted.Value) error {
+		switch string(key) {
+		case "msg_type":
+			return value.Unmarshal(&header.MsgType)
+		case "piece":
+			return value.Unmarshal(&header.Piece)
+		default:
+			return nil
+		}
+	})
+	if err != nil {
+		return extDict{}, nil, err
+	}
+
+	return header, payload, nil
+}
+
+// readExMessage returns the next extension message, sans the first 4 bytes indicating its length. All
+// other messages are passed over, and none of them is kept.
+func readExMessage(r io.Reader) ([]byte, error) {
+	for {
+		var lengthBytes [4]byte
+		if _, err := io.ReadFull(r, lengthBytes[:]); err != nil {
+			return nil, err
+		}
+
+		length := int64(binary.BigEndian.Uint32(lengthBytes[:]))
+		if length > maxMetadataSize {
+			return nil, errors.New("message is longer than max allowed metadata size")
+		}
+
+		var message bytes.Buffer
+
+		// Every extension message has at least 2 bytes, and the first is always 20.
+		if length >= 2 {
+			if err := copyAll(&message, r, 2); err != nil {
+				return nil, err
+			}
+
+			length -= 2
+
+			if message.Bytes()[0] == byte(peer_protocol.Extended) {
+				if length > maxExMessageSize {
+					return nil, errors.New("extension message is too long")
+				}
+
+				// The buffer grows with what arrives, and not to the length that the peer claims.
+				if err := copyAll(&message, r, length); err != nil {
+					return nil, err
+				}
+
+				return message.Bytes(), nil
+			}
+		}
+
+		if err := copyAll(io.Discard, r, length); err != nil {
+			return nil, err
 		}
 	}
+}
+
+func copyAll(w io.Writer, r io.Reader, length int64) error {
+	_, err := io.CopyN(w, r, length)
+	if errors.Is(err, io.EOF) {
+		return io.ErrUnexpectedEOF
+	}
+
+	return err
 }
 
 // readUmMessage returns an ut_metadata extension message, sans the first 4 bytes indicating its
@@ -397,29 +493,4 @@ func readUmMessage(r io.Reader) ([]byte, error) {
 			return rExMessage, nil
 		}
 	}
-}
-
-// readMessage returns a BitTorrent message, sans the first 4 bytes indicating its length.
-func readMessage(r io.Reader) ([]byte, error) {
-	lengthBytes := make([]byte, 4)
-	if _, err := io.ReadFull(r, lengthBytes); err != nil {
-		return nil, err
-	}
-
-	length := uint(binary.BigEndian.Uint32(lengthBytes))
-
-	// Some malicious/faulty peers say that they are sending a very long
-	// message, and hence causing us to run out of memory.
-	// This is a crude check that does not let it happen (i.e. boundary can probably be
-	// tightened a lot more.)
-	if length > maxMetadataSize {
-		return nil, errors.New("message is longer than max allowed metadata size")
-	}
-
-	messageBytes := make([]byte, length)
-	if _, err := io.ReadFull(r, messageBytes); err != nil {
-		return nil, err
-	}
-
-	return messageBytes, nil
 }

@@ -46,6 +46,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `parquet_fold.spock` | Does a backlog of sealed segments shrink, although a fold that needs too much memory is killed? | Yes, since a fold takes only what fits. See [below](#the-files-of-the-parquet-store) |
 | `torznab_feed.spock` | Is each page of the Torznab feed right or an error, and does a client that reads page by page see each torrent once? | Yes, as far as an offset can promise it. See [below](#the-torznab-feed) |
 | `dht_loop.spock` | Does the loop that takes every datagram of the DHT go on whatever a peer does, and end if its socket is gone? | Yes. See [below](#the-loop-that-takes-every-datagram) |
+| `dht_memory_budget.spock` | Do the infos that all peers together have sent stay within one limit until they are saved, also if peers are slow or the database is? | Yes, and the requests never all wait for each other. See [below](#the-memory-for-what-peers-send) |
 | `dht_transactions.spock` | Does each query to another node end once, with that node's answer or error or because its time is up? | Yes, with two known limits. See [below](#the-open-queries-of-the-dht) |
 | `dht_table.spock` | Is every node and hash that the map by address names there, after every change, and does a hash keep the last 50 peers? | Yes. See [below](#the-table-of-the-dht) |
 | `maintenance_stop.spock` | Does the crawler's maintenance tell a stop from a child that ended by itself, whoever hears the stop first? | Yes. See [below](#the-end-of-the-crawlers-maintenance) |
@@ -188,6 +189,7 @@ in `late_because`. For the broken models in `campaigns.txt`, CI only shows which
 | The followers of the search indexes | `bitmagnet-search`, `bitmagnet-db` | `index_follow.spock`, `index_follow/`, histories and schedules in `follow_pg/` | `drive-index-follower.sh`, `follow_drive.rs`, `follow_pg/` | `campaigns.py drivers` and `charts`, `cargo test --test follow_pg` |
 | The order of the path index | `bitmagnet-search` | `path_pages.spock` | `drive-path-pages.sh`, `pages_drive.rs`, `pathsearch_order.rs` | `campaigns.py drivers`, `cargo test --test pathsearch_order` |
 | The open queries of the DHT | `bitmagnet-dht` | `dht_transactions.spock` | `drive-dht-transactions.sh`, `bitmagnet-dht/src/transaction/drive.rs` | `campaigns.py drivers` |
+| The memory for what peers send | `internal/protocol/untrusted`, `bitmagnet-dht-crawler` | `dht_memory_budget.spock` | `drive-memory-budget.sh`, `spock_budget_drive_integration_test.go`; `drive-memory-budget-rust.sh`, `bitmagnet-dht-crawler/src/budget/drive.rs` | `campaigns.py drivers` |
 | The table of the DHT | `bitmagnet-dht` | `dht_table.spock` | `drive-dht-table.sh`, `bitmagnet-dht/src/ktable_core_drive.rs` | `campaigns.py drivers` |
 | The stages of the crawler | `bitmagnet-dht-crawler` | `crawler_stages.spock`, histories in `crawler_stages_histories.rs` | `drive-crawler-stages.sh`, `crawler_stages_drive.rs`, `crawler_stages_histories.rs` | `campaigns.py drivers`, `cargo test -p bitmagnet-dht-crawler --lib histories` |
 | Metadata from one peer | `bitmagnet-metadata-exchange`, `bitmagnet-dht-crawler` | `metadata_exchange.spock`, histories in `peer_wire_meta_info_requester/histories.rs` | `drive-metadata-exchange.sh`, `peer_wire_meta_info_requester/drive.rs` | `campaigns.py drivers`, `cargo test -p bitmagnet-dht-crawler --lib histories` |
@@ -1875,6 +1877,33 @@ That is why it says that the server may still do it.
 spock test docs/dev/rust-rewrite/spec/webui_question.spock     # needs no database and no Rust
 ```
 
+## The memory for what peers send
+
+The crawler asks many peers at once for the info of a torrent. It holds what they send until the torrent is
+saved. All of it comes out of one budget (`untrusted.Budget` in Go, `budget.rs` in Rust):
+
+- 1 GiB for all requests together, and 256 MiB for one.
+- A request over 8 MiB only gets more while no more than half of the budget is taken.
+- A request takes its part before it reads on, and before it decodes the info. What the decoded info needs is worked
+  out from its bytes. The part goes back when the torrent is saved, or when the request fails.
+- If there is no room, a request that has nothing yet waits, at most until its own time is up. Of those that have
+  something already, one small and one large one can wait. The others fail at once and give back what they have. The
+  hash of such a torrent is looked up again when it comes with another sample.
+- When a quarter of the budget is taken, torrents are saved within a second, and don't wait for a full batch.
+
+`dht_memory_budget.spock` is the model of the first four. A unit is a piece there, and saving can take any time. In
+all states of `budget`, with 4 requests, no more is held than the limit, and nothing is taken for what has not come.
+Whoever waits can go on, or somebody else has room who isn't waiting: so they never all wait for each other. No
+request ends for the sake of another one, and none takes longer than its time. The `bug_` models break one of these
+rules each.
+
+The `test` blocks run both budgets. The peers and the time are in the drivers. In Rust, a request that waits only
+looks for room again if it was woken up, so a lost wake-up would show.
+
+```sh
+spock test docs/dev/rust-rewrite/spec/dht_memory_budget.spock     # needs no database
+```
+
 ## The open queries of the DHT
 
 A query to another node gets an ID of two bytes, and the answer brings it back. `TransactionRegistry` has the
@@ -2327,12 +2356,14 @@ tokio. That it passes on a panic, and that it looks who has ended before it tell
 ### The hash of a torrent's metadata
 
 `verified.rs` in `bitmagnet-metainfo`, for metadata of any length and any hash: it is taken if and only if its SHA-1 is
-the hash that was asked for, or the first 20 bytes of its SHA-256 are. The digests are about all of it, and the parser
-gets the same bytes with their own digests. The parser takes nothing else, because only this comparison makes a
-`VerifiedInfo`, and nothing but the parser makes a `ParsedInfo`.
+the hash that was asked for, or the first 20 bytes of its SHA-256 are. The digests are about all of it, and what
+comes out are the same bytes with their own digests. Only this comparison makes a `VerifiedInfo`, a `CheckedInfo` needs
+one, and nothing else makes a `ParsedInfo`.
 
-`parse_info_bytes` in `lib.rs` is the only door to both. It compares with the hash that its caller asks for, and says
-what the parser says, or that the hash is wrong. In this proof a stand-in takes the place of the parser.
+`CheckedInfo` in `lib.rs` is the only door to both. It compares with the hash that its caller asks for, and says that
+the hash is wrong before anybody reads the rest. Then it says how much memory the info takes, and decodes it when it is
+told to. A second proof is about that: what is decoded is all that was compared. In both, a stand-in takes the place of
+what reads the bytes.
 
 In place of the two digests stand any 20 and any 32 bytes. That `sha1` and `sha2` compute what they say is for the
 recorded cases, and that nobody finds other metadata with the same digest is an assumption.

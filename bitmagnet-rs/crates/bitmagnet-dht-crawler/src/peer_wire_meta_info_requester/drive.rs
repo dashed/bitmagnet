@@ -26,6 +26,7 @@ use super::{
     DhtPeerWireMetaInfoRequesterError as Error, DhtPeerWireMetaInfoRequesterStage as Stage,
     EXTENSION_HANDSHAKE_REQUEST, HANDSHAKE_SIZE,
 };
+use crate::budget::{Budget, HELD_LIMIT};
 use crate::DhtMetaInfoRequester as _;
 
 const US: [u8; 20] = *b"-XX0001-us0123456789";
@@ -145,6 +146,7 @@ pub(super) async fn request(
 ) -> &'static str {
     let requester = DhtPeerWireMetaInfoRequester::with_config(
         Id20::from_slice(&US).unwrap(),
+        Budget::new(HELD_LIMIT),
         DhtPeerWireMetaInfoRequesterConfig {
             connect_timeout: Duration::from_secs(60),
             request_timeout,

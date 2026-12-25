@@ -7,6 +7,7 @@ bitmagnet_dht_server_query_duration_seconds{query}
 bitmagnet_dht_server_query_error_total{query}
 bitmagnet_dht_server_query_success_total{query}
 bitmagnet_dht_server_response_dropped_total{reason}
+bitmagnet_dht_server_unreadable_total{}
 bitmagnet_graphql_shadow_admitted_total{}
 bitmagnet_graphql_shadow_all_facets_match_total{matched}
 bitmagnet_graphql_shadow_comparisons_total{}
@@ -28,7 +29,10 @@ bitmagnet_graphql_shadow_total_count_match_total{estimate,matched}
 bitmagnet_meta_info_requester_concurrency{}
 bitmagnet_meta_info_requester_duration_seconds{}
 bitmagnet_meta_info_requester_error_total{}
+bitmagnet_meta_info_requester_held_bytes{}
+bitmagnet_meta_info_requester_no_room_total{reason}
 bitmagnet_meta_info_requester_success_total{}
+bitmagnet_meta_info_requester_waits_total{}
 bitmagnet_queue_cleanup_last_success_timestamp_seconds{}
 bitmagnet_queue_jobs_claimed_total{mode,queue}
 bitmagnet_search_pathsearch_doc_count{}

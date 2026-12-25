@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol/dht"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -48,7 +49,7 @@ func (emptyResponder) Respond(context.Context, dht.RecvMsg) (dht.Return, error) 
 }
 
 // readPackets has a server read the packets and then a ping, waits for the answer to the ping, and
-// returns the errors that it logged.
+// returns the errors that it logged. Each packet that it can't read has to be counted.
 func readPackets(t *testing.T, packets ...string) []error {
 	t.Helper()
 
@@ -60,6 +61,7 @@ func readPackets(t *testing.T, packets ...string) []error {
 		queries:          map[string]pendingQuery{},
 		responder:        emptyResponder{},
 		responderTimeout: time.Second,
+		unreadable:       newPrometheusCollector().unreadableTotal,
 		logger:           zap.New(core).Sugar(),
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -93,6 +95,8 @@ func readPackets(t *testing.T, packets ...string) []error {
 			}
 		}
 	}
+
+	assert.InDelta(t, len(errs), testutil.ToFloat64(s.unreadable), 0)
 
 	return errs
 }
