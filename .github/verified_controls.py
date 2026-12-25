@@ -26,7 +26,8 @@ class World:
 
     def run(self, number, path, jobs, **more):
         self.runs.append({"id": number, "check_suite_id": number, "path": path, "event": self.event,
-                          "head_sha": COMMIT, "status": "completed", "conclusion": "success", **more})
+                          "head_sha": COMMIT, "status": "completed", "conclusion": "success",
+                          "created_at": "2027-01-01T00:00:00Z", **more})
         for name, conclusion in jobs.items():
             self.checks.append({"id": 100 * number + len(self.checks), "name": name, "status": "completed",
                                 "conclusion": conclusion, "check_suite": {"id": number}})
@@ -70,7 +71,28 @@ def still_runs(world):
 
 
 def no_reason(world):
+    world.records[world.check("which checks have to run")["id"]][0]["jobs"] = []
+
+
+def no_notice(world):
     world.records.clear()
+
+
+def no_notice_yet(world):
+    no_notice(world)
+    world.runs[0]["created_at"] = "2026-12-25T12:00:00Z"
+
+
+def nothing_left_out(world):
+    base_not_verified(world)
+    world.check("test")["conclusion"] = "success"
+    world.records[world.check("which checks have to run")["id"]] = [{"jobs": [], "since": None}]
+
+
+def one_run_left_out(world):
+    """No job of its own shows that."""
+    nothing_left_out(world)
+    world.records[world.check("which checks have to run")["id"]] = [{"jobs": [], "without": ["a"], "since": OTHER}]
 
 
 def another_reason(world):
@@ -137,11 +159,13 @@ def base_not_verified(world):
 
 
 NOBODY = "missing: checks.yml, test: skipped, and nobody says why"
+SILENT = "missing: checks.yml, which checks have to run: does not say what it leaves out"
+NOT_SINCE = "missing: checks.yml leaves out what has not changed since bbbbbbbbb, and that is not verified"
 # What is changed, for a pull request or a push, and all that has to be said about it.
 FAULTS = [
     (None, "pull_request", []),
     (None, "push", []),
-    (no_workflow, "pull_request", ["missing: rust.yml has not run"]),
+    (no_workflow, "pull_request", ["absent: rust.yml has not run"]),
     (cancelled, "pull_request", ["missing: rust.yml, clippy: cancelled"]),
     (cancelled_before_a_job, "push", ["missing: rust.yml has no jobs"]),
     (failed_before_a_job, "push", ["failed: rust.yml: startup_failure", "missing: rust.yml has no jobs"]),
@@ -150,21 +174,26 @@ FAULTS = [
     (no_reason, "pull_request", [NOBODY]),
     (another_reason, "pull_request", [NOBODY]),
     (reason_of_a_failure, "pull_request", ["failed: checks.yml, which checks have to run: failure", NOBODY]),
-    (reason_of_another_job, "pull_request", [NOBODY]),
+    (reason_of_another_job, "pull_request", [SILENT, NOBODY]),
+    (no_notice, "pull_request", [SILENT, NOBODY]),
+    (no_notice_yet, "pull_request", []),
+    (no_notice_yet, "push", [SILENT, NOBODY]),
+    (nothing_left_out, "push", []),
+    (one_run_left_out, "pull_request", []),
+    (one_run_left_out, "push", [NOT_SINCE]),
     (reason_of_another_workflow, "pull_request", ["missing: rust.yml, test: skipped, and nobody says why"]),
-    (another_commit, "pull_request", ["missing: checks.yml has not run", "missing: rust.yml has not run"]),
+    (another_commit, "pull_request", ["absent: checks.yml has not run", "absent: rust.yml has not run"]),
     (cancelled_later, "pull_request", ["missing: rust.yml, clippy: cancelled"]),
     (green_later, "pull_request", []),
     (by_hand, "push", []),
-    (by_hand_only, "push", ["missing: rust.yml has not run"]),
+    (by_hand_only, "push", ["absent: rust.yml has not run"]),
     (findings, "pull_request", ["failed: CodeQL: failure"]),
     (nothing_to_find, "pull_request", []),
     (still_looks, "pull_request", ["waiting: CodeQL is in_progress"]),
     (publish_skipped, "push", [f"missing: rust.yml, {PUBLISH}: skipped, and nobody says why"]),
     # A pull request is compared with the main line as it is, and the complete run after the merge judges that.
     (base_not_verified, "pull_request", []),
-    (base_not_verified, "push", ["missing: checks.yml leaves out what has not changed since bbbbbbbbb, and that is "
-                                 "not verified"]),
+    (base_not_verified, "push", [NOT_SINCE]),
 ]
 
 
@@ -237,6 +266,10 @@ def control_merges(folder):
             yield f"{what}: expected {expected}, found {found}"
     if judged(clean, kind="failed") != (clean, 0, False):
         yield "a clean merge on which something failed counts as good"
+    if judge_head(clean, lambda at: [("missing" if at == clean else "absent", "x")])[0] != clean:
+        yield "what is missing is not said about the newest commit on which something ran"
+    if judge_head(clean, lambda at: [("absent", "x")])[0] != green:
+        yield "without any run, the commit before the clean merges is not named"
     if judged(clean, kind="waiting") != (green, 1, True):
         yield "a clean merge that still runs hides the green one"
 

@@ -46,6 +46,9 @@ ELSEWHERE = {
     "Publish Docker multi-arch manifest": {"pull_request"},
     "Build distribution binaries": {"pull_request", "push"},  # only for a tag
 }
+# Older runs of pull requests have no such notices. There it is enough that the deciding job has passed. This can go
+# as soon as no pull request with a run from before this time is open.
+NOTICES_SINCE = "2026-12-26T12:00:00Z"
 # How far back to look for the last run of a workflow with `paths`.
 FAR = 1000
 
@@ -153,7 +156,7 @@ def judge(commit, event, expected, runs, checks, record, verified=lambda commit:
             newest[key] = max(run, newest.get(key, run), key=lambda run: run["id"])
     for path in sorted(expected):
         if (path, event) not in newest:
-            yield "missing", f"{path.removeprefix(WORKFLOWS)} has not run"
+            yield "absent", f"{path.removeprefix(WORKFLOWS)} has not run"
     for (path, its_event), run in sorted(newest.items()):
         inside = [check for check in checks if check["check_suite"]["id"] == run["check_suite_id"]]
         yield from judge_run(path.removeprefix(WORKFLOWS), its_event, run, inside, record, verified)
@@ -186,12 +189,16 @@ def judge_run(name, event, run, checks, record, verified):
     left_out = set()
     for check in checks:
         if check["name"] in DECIDERS and check["conclusion"] == "success":
-            for said in record(check["id"]):
-                since = said.get("since")
-                if event == "push" and not (since and verified(since)):
-                    wrong.append(("missing", f"{name} leaves out what has not changed since {str(since)[:9]}, "
+            if said := record(check["id"]):
+                left_out |= set(said[0]["jobs"])
+                since = said[0]["since"]
+                if event == "push" and (said[0]["jobs"] or said[0].get("without")) and not verified(since):
+                    wrong.append(("missing", f"{name} leaves out what has not changed since {since[:9]}, "
                                              "and that is not verified"))
-                left_out |= set(said["jobs"])
+            elif event == "pull_request" and run["created_at"] < NOTICES_SINCE:
+                left_out |= {check["name"] for check in checks}
+            else:
+                wrong.append(("missing", f"{name}, {check['name']}: does not say what it leaves out"))
     for check in checks:
         if check["conclusion"] == "skipped":
             if check["name"] not in left_out and event not in ELSEWHERE.get(check["name"], ()):
@@ -289,13 +296,18 @@ def before_clean_merge(commit):
 
 
 def judge_head(commit, judgement):
-    """The commit that counts, how many clean merges came after it, and what is missing for a yes."""
-    merges = 0
+    """The commit that counts, how many clean merges came after it, and what is missing for a yes.
+
+    Without a yes this is the newest one on which anything has run."""
+    merges, tried = 0, []
     while True:
         wrong = judgement(commit)
-        before = before_clean_merge(commit) if wrong else None
-        if not before or any(kind == "failed" for kind, _ in wrong):
-            return commit, merges, wrong
+        tried.append((commit, merges, wrong))
+        kinds = {kind for kind, _ in wrong}
+        if not wrong or "failed" in kinds:
+            return tried[-1]
+        if not (before := before_clean_merge(commit)):
+            return next((it for it in tried if any(kind != "absent" for kind, _ in it[2])), tried[-1])
         commit, merges = before, merges + 1
 
 
@@ -382,7 +394,7 @@ def write_status(commit):
     else:
         wrong = said.judge(commit, "pull_request", expected_of(commit))
     # A workflow can be missing only because its turn hasn't come.
-    order = [text for wanted in ("failed", "waiting", "missing") for kind, text in wrong if kind == wanted]
+    order = [text for wanted in ("failed", "waiting", "missing", "absent") for kind, text in wrong if kind == wanted]
     kinds = {kind for kind, _ in wrong}
     state = "success" if not wrong else "pending" if "waiting" in kinds and "failed" not in kinds else "failure"
     more = f" (and {len(order) - 1} more)" if len(order) > 1 else ""

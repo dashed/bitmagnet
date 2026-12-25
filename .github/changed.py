@@ -20,7 +20,7 @@ What an image is made of stands in its Dockerfile: the packages behind `cargo bu
 counts that this one uses: of `Cargo.toml` and `Cargo.lock` its dependencies, and of the workflow
 the job that builds it. That the lock file fits to all manifests is checked by the clippy job.
 
-Whatever is left out also goes into a notice, and verified.py takes no other reason for a skipped job.
+Each answer also goes into a notice, and verified.py takes no other reason for a skipped job.
 """
 
 import json
@@ -149,10 +149,12 @@ def to_build(images, files, before, after):
     return build
 
 
-def record(workflow, jobs, **more):
-    """Says on GitHub which jobs are left out, by the names that they have there."""
+def record(workflow, jobs=(), without=(), since=None):
+    """Says on GitHub which jobs are left out, by the names that they have there, and which parts of a job. And the
+    commit that this is compared with. It also has to say that it leaves out nothing."""
     called = names((ROOT / workflow).read_text())
-    said = json.dumps({"jobs": [called[job] for job in jobs], **more}).replace("%", "%25")
+    said = json.dumps({"jobs": [called[job] for job in jobs], "without": list(without), "since": since})
+    said = said.replace("%", "%25")
     print(f"::notice title={RECORD}::{said}", file=sys.stderr)
 
 
@@ -172,13 +174,14 @@ def changes():
 
 def images_to_build(images):
     if not (changed := changes()):
+        record(WORKFLOW)
         return images
     base, files = changed
     build = to_build(images, files, lambda file: git("show", f"{base}:{file}"),
                      lambda file: (ROOT / file).read_text())
-    if left := [image for image in images if image not in build]:
-        text = (ROOT / WORKFLOW).read_text()
-        record(WORKFLOW, [Image(image, crates()).job(text).partition(":")[0] for image in left], since=base)
+    workspace, text = crates(), (ROOT / WORKFLOW).read_text()
+    record(WORKFLOW, [Image(image, workspace).job(text).partition(":")[0] for image in images if image not in build],
+           since=base)
     return build
 
 
@@ -230,14 +233,18 @@ def to_run(workflow, files):
 
 
 def jobs_to_run(workflow):
+    path = f".github/workflows/{workflow}"
     if not (changed := changes()):
+        record(path)
         return list(JOBS[workflow])
     base, files = changed
     run = to_run(workflow, files)
-    if left := [job for job in JOBS[workflow] if job not in run]:
-        # The languages of CodeQL share one job.
-        jobs = left if workflow != "codeql.yml" else [] if run else ["analyze"]
-        record(f".github/workflows/{workflow}", jobs, since=base, without=left)
+    left = [job for job in JOBS[workflow] if job not in run]
+    if workflow == "codeql.yml":
+        # The languages share one job.
+        record(path, [] if run else ["analyze"], left, base)
+    else:
+        record(path, left, since=base)
     return run
 
 
@@ -326,6 +333,7 @@ def proofs_to_run():
     """What proofs.yml asks for. A line that is missing there means that it all runs."""
     if not (base := before_this()):
         print("nothing to compare with, so all of it runs", file=sys.stderr)
+        record(PROOFS)
         return
     files = git("diff", "--name-only", "--no-renames", "-z", base, "HEAD").split("\0")[:-1]
     campaigns = [git("show", f"{commit}:{SPEC}/campaigns.txt") for commit in (base, "HEAD")]
@@ -343,8 +351,7 @@ def proofs_to_run():
     if runs and without == runs:
         left.append("kani")
         yield "kani=unchanged"
-    if left or without:
-        record(PROOFS, left, since=base, without=without)
+    record(PROOFS, left, without, base)
     yield "without=" + json.dumps([{"run": run} for run in without])
 
 
