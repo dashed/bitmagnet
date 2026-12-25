@@ -58,12 +58,19 @@ caught_by = [
 ]
 
 # The crowded world has 60 torrents with silent peers for 40 places. Torrent 60 is the first of those that appear
-# after them, and nobody is left to ask for it.
+# after them, and nobody is left to ask for it. Without the limit for a peer, the one for a hash still gives the
+# place back after five minutes, so that is no bug that this test can see.
 [[bugs]]
-name = "a silent peer keeps its place"
-file = "crates/bitmagnet-dht-crawler/src/peer_wire_meta_info_requester.rs"
+name = "a place is not given back after a timeout"
+file = "crates/bitmagnet-dht-crawler/src/request_meta_info.rs"
 edits = [
-  { old = "let until = Instant::now() + self.config.request_timeout;", new = "let until = Instant::now() + Duration::from_secs(86_400);" },
+  { old = "Ok(Err(error)) => observer.request_failed(error),", new = """Ok(Err(error)) => {
+                let is_late = error.to_string().contains("timed out after");
+                observer.request_failed(error);
+                if is_late {
+                    std::future::pending::<()>().await;
+                }
+            }""" },
 ]
 caught_by = [
   { program = "whole_crawler", test = "both_crawlers_save_the_same_torrents", message = "Rust has not saved torrent 60" },
