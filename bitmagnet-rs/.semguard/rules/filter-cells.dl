@@ -1,7 +1,10 @@
 % Only two owners have a filter: the store of blocked hashes, and the crawler's own of seen ones.
 %
 % The filter in the database is changed under a lock. A copy that is written back would lose what others added.
-door("bitmagnet_bloom::StableBloomFilter", "crates/bitmagnet-blocking/src/lib.rs").
-door("bitmagnet_bloom::StableBloomFilter", "crates/bitmagnet-blocking/src/pg.rs").
+% The store reads and writes only the pages that a hash touches. They are a type of their own in the filter's crate.
+% partial.rs, where they are, is on the list because it writes the header with a function of StableBloomFilter.
+door("bitmagnet_bloom::StableBloomFilter", "crates/bitmagnet-blocking/src/filter.rs").
+door("bitmagnet_bloom::StableBloomFilter", "crates/bitmagnet-bloom/src/partial.rs").
 door("bitmagnet_bloom::StableBloomFilter", "crates/bitmagnet-dht/src/dht_info_hash_deduper.rs").
+door("bitmagnet_bloom::partial::PartialStableBloomFilter", "crates/bitmagnet-blocking/src/filter.rs").
 names(From, To, File, Line), door(To, _), !door(To, File), !at_home(To, File)

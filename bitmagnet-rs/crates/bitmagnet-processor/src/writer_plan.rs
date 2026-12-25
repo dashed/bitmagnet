@@ -27,10 +27,9 @@ use crate::supported_subset::{
 };
 use crate::writer_projection::project_torrent_persistence;
 use crate::{
-    load_writer_torrents, resolved_workflow, BlockingManager, ContentPersistence,
-    ContentPersistenceKey, InputVersion, MaterializeError, Materializer, PersistError,
-    TorrentContentPersistence, WriteSet, WriterLoadError, WriterLoadedTorrent,
-    WriterProjectionError,
+    load_writer_torrents, resolved_workflow, ContentPersistence, ContentPersistenceKey,
+    InputVersion, MaterializeError, Materializer, PersistError, TorrentContentPersistence,
+    WriteSet, WriterLoadError, WriterLoadedTorrent, WriterProjectionError,
 };
 
 /// One structured member of Go's ordered processor `errors.Join` ledger.
@@ -126,6 +125,8 @@ pub struct WriterPlan {
     failures: WriterFailures,
     /// Info hashes whose empty episodes Go stores as `{}` rather than `NULL`.
     empty_episode_objects: BTreeSet<String>,
+    /// Some of the job was done before it began.
+    some_are_done: bool,
 }
 
 impl WriterPlan {
@@ -156,6 +157,39 @@ impl WriterPlan {
     #[must_use]
     pub fn retry_info_hashes(&self) -> &[ProtocolId] {
         &self.retry_info_hashes
+    }
+
+    /// The requested torrents that were not there.
+    pub(crate) fn missing(&self) -> Vec<InfoHash> {
+        (self.failures.causes.iter())
+            .filter_map(|cause| match cause {
+                WriterFailureCause::MissingHashes { info_hashes } => Some(info_hashes),
+                WriterFailureCause::Classifier { .. } => None,
+            })
+            .flatten()
+            .map(|info_hash| info_hash.parse().expect("the hex of a requested hash"))
+            .collect()
+    }
+
+    /// Takes these of the [missing](Self::missing) torrents for done. The others stay
+    /// failures.
+    ///
+    /// This run then leaves what the run that did them would have left: if others
+    /// fail, a job for those alone.
+    pub(crate) fn are_done(&mut self, info_hashes: &BTreeSet<InfoHash>) {
+        self.some_are_done |= !info_hashes.is_empty();
+        let done: BTreeSet<String> = info_hashes.iter().map(ToString::to_string).collect();
+        for cause in &mut self.failures.causes {
+            if let WriterFailureCause::MissingHashes { info_hashes } = cause {
+                info_hashes.retain(|info_hash| !done.contains(info_hash));
+            }
+        }
+        (self.failures.causes).retain(|cause| match cause {
+            WriterFailureCause::MissingHashes { info_hashes } => !info_hashes.is_empty(),
+            WriterFailureCause::Classifier { .. } => true,
+        });
+        (self.retry_info_hashes).retain(|info_hash| !done.contains(&info_hash.to_hex()));
+        (self.write_set.failed_info_hashes).retain(|info_hash| !done.contains(info_hash));
     }
 
     /// Borrow Go's ordered missing/classifier failure ledger.
@@ -193,20 +227,16 @@ pub struct PersistWriterPlanReceipt {
 ///
 /// This is for a caller that is not a job itself. The worker queues the new jobs in
 /// the transaction that settles the old one.
-pub async fn persist_writer_plan<B>(
+pub async fn persist_writer_plan(
     pool: &PgPool,
     request: &ProcessTorrentParams,
     plan: &WriterPlan,
-    blocking_manager: &B,
-) -> Result<PersistWriterPlanReceipt, PersistWriterPlanError>
-where
-    B: BlockingManager + ?Sized,
-{
+) -> Result<PersistWriterPlanReceipt, PersistWriterPlanError> {
     let Persisted {
         receipt,
         put_back,
         jobs,
-    } = persist_for_job(pool, request, 0, plan, blocking_manager).await?;
+    } = persist_for_job(pool, request, 0, plan).await?;
     if put_back > 0 {
         tracing::info!(
             torrents = put_back,
@@ -233,17 +263,13 @@ pub(crate) struct Persisted {
 /// [`persist_writer_plan`] for a job of this `priority`, which has to queue the
 /// returned jobs when it settles. If the settle fails, the job runs again as a
 /// whole.
-pub(crate) async fn persist_for_job<B>(
+pub(crate) async fn persist_for_job(
     pool: &PgPool,
     request: &ProcessTorrentParams,
     priority: i32,
     plan: &WriterPlan,
-    blocking_manager: &B,
-) -> Result<Persisted, PersistWriterPlanError>
-where
-    B: BlockingManager + ?Sized,
-{
-    if !plan.write_set.has_work() {
+) -> Result<Persisted, PersistWriterPlanError> {
+    if !plan.write_set.has_work() && !plan.some_are_done {
         return if plan.failures.is_empty() {
             Ok(Persisted::default())
         } else {
@@ -260,13 +286,12 @@ where
         &plan.content_persistence,
         &plan.versions,
         &plan.empty_episode_objects,
-        blocking_manager,
     )
     .await?;
     Ok(Persisted {
         receipt: PersistWriterPlanReceipt {
             retry: retry.is_some(),
-            persisted: true,
+            persisted: plan.write_set.has_work(),
         },
         put_back: changed.len(),
         jobs: (retry.into_iter())
@@ -484,6 +509,7 @@ fn compose_writer_plan_in(
         retry_info_hashes,
         failures,
         empty_episode_objects,
+        some_are_done: false,
     })
 }
 
@@ -916,11 +942,12 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use bitmagnet_blocking::BlockError;
     use bitmagnet_classifier::ClassifierInput;
+    use bitmagnet_model::InfoHash;
     use bitmagnet_queue::{
         ProcessTorrentAdmission, ProcessTorrentParams, ProtocolId, QueueJobStatus,
     };
-    use futures::future::BoxFuture;
     use serde_json::Value;
     use sqlx::postgres::PgPoolOptions;
 
@@ -932,9 +959,8 @@ mod tests {
     };
     use crate::load::{ContentAmbiguity, HintAdmission};
     use crate::{
-        BlockingManager, BoxError, ClassifierFailure, DeleteTarget, InputVersion, LoadedTorrent,
-        PersistError, TorrentContentPersistence, TorrentContentWrite, TorrentSnapshot, WriteSet,
-        WriterLoadedTorrent, WriterProjectionError,
+        ClassifierFailure, InputVersion, LoadedTorrent, PersistError, TorrentContentPersistence,
+        TorrentContentWrite, TorrentSnapshot, WriteSet, WriterLoadedTorrent, WriterProjectionError,
     };
 
     const HASH_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -1042,6 +1068,7 @@ mod tests {
             retry_info_hashes: ids(&retry_info_hashes),
             failures,
             empty_episode_objects: BTreeSet::new(),
+            some_are_done: false,
         }
     }
 
@@ -1049,17 +1076,6 @@ mod tests {
         (info_hashes.iter())
             .map(|hash| ProtocolId::from_hex(hash.as_ref()).expect("fixture hash"))
             .collect()
-    }
-
-    struct PanicBlocker;
-
-    impl BlockingManager for PanicBlocker {
-        fn block<'a>(
-            &'a self,
-            _targets: &'a [DeleteTarget],
-        ) -> BoxFuture<'a, Result<(), BoxError>> {
-            panic!("empty public coordinator fixture must not call the blocker")
-        }
     }
 
     #[test]
@@ -1133,6 +1149,46 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_torrent_that_is_blocked_is_done_and_the_others_still_fail() {
+        let failure = |info_hash: &str| ClassifierFailure {
+            info_hash: info_hash.to_owned(),
+            rendered_error: "classifier failed".to_owned(),
+        };
+        let params = ProcessTorrentParams {
+            info_hashes: ids(&[HASH_A, HASH_B, HASH_A, HASH_C]).into(),
+            ..supported_params()
+        };
+        let present = loaded(HASH_C);
+        let failures = compose_writer_failures(
+            &params,
+            &BTreeMap::from([(HASH_C, &present)]),
+            vec![failure(HASH_C)],
+        );
+        let mut plan = plan(WriteSet {
+            failed_info_hashes: vec![HASH_A.to_owned(), HASH_B.to_owned(), HASH_C.to_owned()],
+            ..WriteSet::default()
+        });
+        plan.retry_info_hashes = ids(&failures.retry_info_hashes());
+        plan.failures = failures;
+        let hash = |hash: &str| hash.parse::<InfoHash>().expect("fixture hash");
+        assert_eq!(plan.missing(), [hash(HASH_A), hash(HASH_B)]);
+
+        plan.are_done(&BTreeSet::from([hash(HASH_A)]));
+        assert_eq!(plan.missing(), [hash(HASH_B)]);
+        assert_eq!(plan.retry_info_hashes(), ids(&[HASH_B, HASH_C]));
+        assert_eq!(plan.write_set().failed_info_hashes, [HASH_B, HASH_C]);
+        assert_eq!(
+            plan.failures().to_string(),
+            "missing 1 info hashes\nclassifier failed"
+        );
+
+        // It is about missing ones only: this one was there, and failed.
+        plan.are_done(&BTreeSet::from([hash(HASH_B)]));
+        assert_eq!(plan.failures().to_string(), "classifier failed");
+        assert_eq!(plan.missing(), []);
+    }
+
+    #[test]
     fn missing_torrents_come_before_failed_ones_in_the_retry_job() {
         let loaded = [loaded(HASH_A), loaded(HASH_B)];
         let indexed = index_loaded_torrents(&loaded, false).expect("index loaded retry fixtures");
@@ -1193,7 +1249,7 @@ mod tests {
                 failed_info_hashes: owned(failed),
                 ..WriteSet::default()
             });
-            persist_for_job(&pool, &supported_params(), 0, &plan, &PanicBlocker).await
+            persist_for_job(&pool, &supported_params(), 0, &plan).await
         };
         for (deleted, failed) in [
             (&[HASH_A, HASH_B][..], &[][..]),
@@ -1203,9 +1259,9 @@ mod tests {
             assert!(
                 matches!(
                     error,
-                    PersistWriterPlanError::Persist(PersistError::Database(
+                    PersistWriterPlanError::Persist(PersistError::Blocking(BlockError::Begin(
                         sqlx::Error::PoolClosed
-                    ))
+                    )))
                 ),
                 "{error:?}"
             );

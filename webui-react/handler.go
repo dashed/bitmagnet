@@ -43,6 +43,12 @@ func Handler(fsys fs.FS) http.Handler {
 
 		r2.URL = &u
 
+		// The page names the files of its build and the API of this server, so a browser has to ask for
+		// it each time. The files under assets have a hash in their names.
+		if path.Ext(u.Path) == "" {
+			w.Header().Set("Cache-Control", "no-cache")
+		}
+
 		fileServer.ServeHTTP(w, r2)
 	})
 }

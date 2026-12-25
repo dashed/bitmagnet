@@ -346,13 +346,22 @@ def controls(file, lines, sources):
         "receive.rs has no": lambda at: at["sources"].update({"bitmagnet-dht/src/receive.rs":
             sources["bitmagnet-dht/src/receive.rs"].replace("decode_inbound", "decode")}),
     }
-    for reason, plant in faults.items():
+    # Each way to write that a transaction begins. The search once saw only the first.
+    begins = {f"bitmagnet-queue/src/begins{number}.rs": f"    let tx = {code}?;"
+              for number, code in enumerate((
+                  "pool.begin().await", "self.pool().begin().await", "connection.begin().await",
+                  "pool\n        .begin_with(BEGIN_SQL)\n        .await",
+                  "self.pool()\n        .begin()\n        .await"))}
+    faults[tuple(f"commit-outcome: {path} goes around the owner" for path in begins)] = \
+        lambda at: at["sources"].update(begins)
+    for reasons, plant in faults.items():
         planted = {**deepcopy(file), "sources": dict(sources)}
         plant(planted)
         found = list(problems(planted["guarantee"], planted["abstraction"], lines, planted["sources"],
                               planted["unused"]))
-        if not any(reason in one for one in found):
-            yield f"PLANTED AND NOT FOUND: {reason}. It said {found or 'nothing'}"
+        for reason in [reasons] if isinstance(reasons, str) else reasons:
+            if not any(reason in one for one in found):
+                yield f"PLANTED AND NOT FOUND: {reason}. It said {found or 'nothing'}"
 
 
 def main():

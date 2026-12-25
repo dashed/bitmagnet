@@ -14,6 +14,8 @@
 //! `reads` does the same for what is known about one torrent, its files and the tags, `jobs` for the
 //! jobs of the queues, and `metrics` for how many jobs and torrents there were.
 //!
+//! The web app's tests get their answers from here as well, see [`recorded`].
+//!
 //! Needs Go's server and a migrated database, which is only copied:
 //!
 //! ```sh
@@ -28,6 +30,7 @@ mod jobs;
 mod library;
 mod metrics;
 mod reads;
+mod recorded;
 mod request;
 mod servers;
 
@@ -582,6 +585,17 @@ fn what_was_found_before_is_equal() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+#[test]
+#[ignore = "needs BITMAGNET_GO_SERVER and BITMAGNET_SEARCH_TEST_DATABASE_URL"]
+fn the_web_app_has_recorded_answers_of_today() {
+    let sides = Sides::start("recorded").expect("start both servers");
+    let check = recorded::check(sides.servers(), &sides.pool);
+    sides
+        .runtime
+        .block_on(check)
+        .expect("both answer as recorded");
 }
 
 #[test]
