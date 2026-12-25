@@ -17,6 +17,7 @@
 //! * [`read_changed_torrent_keys`] — which torrents changed in a window of time,
 //!   for the followers of the search indexes. [`stream_torrents_for_index_info_hashes`]
 //!   and [`read_torrents_with_files`] then read what they are now.
+//! * [`check_rights`] — whether the program's role may do what the program needs.
 //! * [`Reader`] and [`BoundedTransaction`] — reads and writes with a time limit that
 //!   PostgreSQL keeps too.
 //!
@@ -35,6 +36,7 @@ mod error;
 mod goose;
 mod pool;
 mod reader;
+mod rights;
 mod stream;
 
 pub use agg::{batch_torrent_files_ext_agg, FileExtAgg};
@@ -49,6 +51,7 @@ pub use goose::{
 };
 pub use pool::{connect, ping};
 pub use reader::{Reader, Snapshot};
+pub use rights::{check_rights, RightsError};
 pub use stream::{
     read_torrents_with_files, stream_changed_torrents, stream_torrents_for_index,
     stream_torrents_for_index_info_hashes, stream_torrents_with_files, TorrentForIndex,

@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bitmagnet_blocking::delete_and_block;
+use bitmagnet_db::{check_rights, RightsError};
 use bitmagnet_dht::{dht_scrape_channel, ScrapeBloomFilter};
 use bitmagnet_dht_crawler::{
     dht_persist_source_channel, dht_persist_torrent_channel, DhtInfoHashBlockFilter as _,
@@ -90,6 +91,22 @@ async fn save_source(
     .await
 }
 
+const ROLE: &str = include_str!("../../../../../testdata/roles/dht_crawler.sql");
+
+/// What the crawler says is missing when it starts.
+async fn missing(database: &Database) -> Vec<String> {
+    match check_rights(&database.crawler_pool, ROLE).await {
+        Ok(()) => Vec::new(),
+        Err(RightsError::Missing { role, missing }) => {
+            assert_eq!(role, database.crawler_options.get_username());
+            (missing.iter())
+                .map(|right| right.replace("public.", ""))
+                .collect()
+        }
+        Err(error) => panic!("no answer: {error}"),
+    }
+}
+
 /// All that the crawler asks of the database, about a torrent that nobody knows yet.
 async fn everything(
     database: &Database,
@@ -118,15 +135,16 @@ async fn everything(
     Ok(())
 }
 
-/// The rights without which the crawler can do everything all the same.
-async fn needless(database: &Database) -> Vec<String> {
+/// The rights without which the crawler can do everything all the same. When it starts, it misses each of
+/// `listed`, and nothing else.
+async fn needless(database: &Database, listed: usize) -> Vec<String> {
     let rights: Vec<(String, String)> =
         sqlx::query_as(include_str!("../../../../../testdata/roles/rights.sql"))
             .bind(database.crawler_options.get_username())
             .fetch_all(&database.pool)
             .await
             .expect("read the rights");
-    assert!(rights.len() > 30, "{rights:?}");
+    let mut missed = 0;
     let mut needless = Vec::new();
     for (number, (right, role)) in rights.into_iter().enumerate() {
         let change = async |change: String| {
@@ -136,6 +154,14 @@ async fn needless(database: &Database) -> Vec<String> {
                 .expect("change a right");
         };
         change(format!("REVOKE {right} FROM {role}")).await;
+        // Without a filter. Once there is one, it needs fewer.
+        database.forget_the_filter(false).await;
+        let misses = missing(database).await;
+        assert!(
+            misses.is_empty() || misses == [right.clone()],
+            "without {right}: {misses:?}"
+        );
+        missed += misses.len();
         let done = everything(database, 1 + number).await;
         change(format!("GRANT {right} TO {role}")).await;
         match done {
@@ -143,8 +169,12 @@ async fn needless(database: &Database) -> Vec<String> {
             Err(error) => println!("without {right}: {error}"),
         }
     }
+    assert_eq!(missed, listed, "it doesn't miss all of its rights");
     needless
 }
+
+/// How many rights the file lists, without USAGE on the schema, which everybody has.
+const RIGHTS: usize = 38;
 
 /// The rights in `testdata/roles/dht_crawler.sql` are enough for all that the crawler asks, and each of
 /// them is needed.
@@ -155,7 +185,8 @@ async fn the_crawler_needs_all_its_rights_and_no_more() {
     everything(&database, 0)
         .await
         .expect("the rights are enough");
-    assert_eq!(needless(&database).await, Vec::<String>::new());
+    assert_eq!(missing(&database).await, Vec::<String>::new());
+    assert_eq!(needless(&database, RIGHTS).await, Vec::<String>::new());
 
     // One that is too much would be noticed.
     let role = database.crawler_options.get_username();
@@ -165,7 +196,65 @@ async fn the_crawler_needs_all_its_rights_and_no_more() {
     .execute(&database.pool)
     .await
     .expect("grant one more");
-    assert_eq!(needless(&database).await, ["DELETE ON torrent_files"]);
+    assert_eq!(
+        needless(&database, RIGHTS).await,
+        ["DELETE ON torrent_files"]
+    );
     everything(&database, 0).await.expect("all rights are back");
+    database.drop().await;
+}
+
+/// The filter of blocked torrents is a large object, and belongs to the role that made it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
+async fn a_filter_that_another_role_made_needs_a_grant() {
+    let database = Database::copy("other_filter").await;
+    let role = database.crawler_options.get_username();
+    let change = async |change: String| {
+        sqlx::raw_sql(AssertSqlSafe(change))
+            .execute(&database.pool)
+            .await
+            .expect("change a right");
+    };
+    let (blocked, other) = (torrent("blocked").info_hash, torrent("other").info_hash);
+    delete_and_block(&database.pool, &[InfoHash::new(*blocked.as_bytes())])
+        .await
+        .expect("another role makes the filter");
+    let object: i64 = sqlx::query_scalar("SELECT oid::bigint FROM bloom_filters")
+        .fetch_one(&database.pool)
+        .await
+        .expect("the filter");
+    let lacks = [format!("SELECT, UPDATE ON LARGE OBJECT {object}")];
+    let filter = PgBlockedTorrents::new(database.crawler_pool.clone());
+
+    for too_little in [None, Some("SELECT"), Some("UPDATE")] {
+        if let Some(right) = too_little {
+            change(format!(
+                r#"GRANT {right} ON LARGE OBJECT {object} TO "{role}""#
+            ))
+            .await;
+        }
+        assert_eq!(missing(&database).await, lacks, "{too_little:?}");
+        // To ask it takes less than to write it. The crawler does both.
+        let asked = filter.filter(&[blocked, other]).await;
+        assert_eq!(asked.is_ok(), too_little == Some("SELECT"), "{asked:?}");
+        change(format!(
+            r#"REVOKE ALL ON LARGE OBJECT {object} FROM "{role}""#
+        ))
+        .await;
+    }
+
+    // Whoever finds a filter never makes one, so it writes no row either.
+    change(format!(
+        r#"GRANT SELECT, UPDATE ON LARGE OBJECT {object} TO "{role}";
+           REVOKE ALL ON bloom_filters FROM "{role}"; GRANT SELECT (key, oid) ON bloom_filters TO "{role}""#
+    ))
+    .await;
+    assert_eq!(missing(&database).await, Vec::<String>::new());
+    assert_eq!(filter.filter(&[blocked, other]).await.unwrap(), [other]);
+    delete_and_block(&database.crawler_pool, &[InfoHash::new(*other.as_bytes())])
+        .await
+        .expect("block one more");
+    assert_eq!(filter.filter(&[blocked, other]).await.unwrap(), []);
     database.drop().await;
 }

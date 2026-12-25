@@ -177,7 +177,29 @@ memory.
   in memory until the next flush. So a stop has nothing to save, and a kill loses
   nothing.
 
-An error of either goes to the worker as the collaborator's error.
+An error of either goes to the worker as the collaborator's error. The triage then drops the batch, with a
+warning. So a crawler that may not read the filter would run, say that it is ready, and save nothing. It
+does not start instead, see the next section.
+
+### Rights in the database
+
+The crawler needs the rights in `testdata/roles/dht_crawler.sql` and no others. The program contains that
+file. When it starts, after the check of the migration and before it binds a socket, it asks PostgreSQL for
+each of them (`bitmagnet_db::check_rights`), and ends with a list of all that are missing. Its role may have
+more.
+
+The filter of blocked torrents is a large object, and those have no rights by name:
+
+- It belongs to the role that made it. Each other role needs `SELECT` and `UPDATE` on it, and the check
+  covers that too.
+- Whoever blocks a torrent first makes it: Go, the `process_torrent` worker or the crawler. If there is
+  none when the crawler starts, it says so in its log and starts. The filter that it makes then belongs
+  to its role, and the others need the grant.
+- Once there is a filter, nobody writes a row of `bloom_filters` any more. A role that lacks `INSERT` and
+  `UPDATE` there is then no reason to refuse.
+
+The check is only made at the start. A right that somebody takes away later shows as before: a save waits
+for it, and a triage drops its batch.
 
 ### Offline concrete composition proof
 

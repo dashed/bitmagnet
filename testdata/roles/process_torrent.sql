@@ -1,5 +1,6 @@
 -- The role of the process_torrent worker, with the rights that its statements need and no others.
--- No migration says what they are. The drivers run the worker with this file, so a statement that
+-- No migration says what they are. The program contains this file, and does not start if its role has
+-- less. The drivers run the worker with this file, so a statement that
 -- needs one more right fails there. CONTRACT.md of bitmagnet-processor lists them for whoever
 -- deploys the worker.
 --

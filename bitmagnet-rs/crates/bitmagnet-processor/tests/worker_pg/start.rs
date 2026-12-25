@@ -74,7 +74,7 @@ async fn the_program_takes_no_job_without_its_rights_on_the_filter() {
             .expect("wait for the worker");
         let said = String::from_utf8_lossy(&ended.stderr);
         assert_eq!(ended.status.code(), Some(1), "{too_little:?}: {said}");
-        let why = format!("permission denied for large object {object}");
+        let why = format!("lacks: SELECT, UPDATE ON LARGE OBJECT {object}");
         assert!(said.contains(&why), "{too_little:?}: {said}");
         assert_eq!(job_status(&pool, &deletes).await, "pending");
         run(format!("REVOKE ALL ON LARGE OBJECT {object} FROM {role}")).await;

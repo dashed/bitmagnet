@@ -1,5 +1,6 @@
 -- The role of the DHT crawler in Rust, with the rights that its statements need and no others.
--- `rights_pg` of bitmagnet-dht-crawler takes each of them away once, and then something fails.
+-- The program contains this file, and does not start if its role has less. `save_pg/rights.rs` of
+-- bitmagnet-dht-crawler takes each right away once: then something fails, and the check notices it.
 --
 -- See process_torrent_batch.sql for how to use a file like this one.
 
