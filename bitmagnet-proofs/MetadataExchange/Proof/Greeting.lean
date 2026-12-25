@@ -27,7 +27,7 @@ theorem protocol_eq : numbers PROTOCOL.val = protocol := by
 theorem splice {α : Type} {l id : List α} {a i : Nat} (hl : a + i < l.length) (hi : i < id.length) :
     (l.take a ++ id.take i ++ l.drop (a + i)).set (a + i) id[i] =
       l.take a ++ id.take (i + 1) ++ l.drop (a + (i + 1)) := by
-  have len : (l.take a ++ id.take i).length = a + i := by simp <;> omega
+  have len : (l.take a ++ id.take i).length = a + i := by simp; omega
   rw [List.set_append_right _ _ (Nat.le_of_eq len), len, Nat.sub_self, List.drop_eq_getElem_cons hl,
     List.set_cons_zero, List.take_succ_eq_append_getElem hi, Nat.add_assoc]
   simp only [List.append_assoc, List.cons_append, List.nil_append]
