@@ -78,7 +78,7 @@ const WRITER_COLUMN_GRANTS: [(&str, &str, &str); 5] = [
 /// Normalized request for `torrent.reprocess`.
 ///
 /// `params` is exactly the `processor.MessageParams` value Go's resolver
-/// builds: hashes in caller order with duplicates, the unresolved workflow
+/// builds: hashes in caller order, each once, the unresolved workflow
 /// name, and only the flags the caller set.
 #[derive(Debug, Clone)]
 pub struct TorrentReprocessRequest {
@@ -672,7 +672,8 @@ mod tests {
             serde_json::json!({
                 "ClassifyMode": 1,
                 "ClassifierFlags": { "apis_enabled": false, "local_search_enabled": true },
-                "InfoHashes": [HASH_A, HASH_B, HASH_A],
+                // Go would name the first one twice. A job here names each torrent once.
+                "InfoHashes": [HASH_A, HASH_B],
             })
         );
     }

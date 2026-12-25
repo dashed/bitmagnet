@@ -4,9 +4,9 @@
 //! gqlgen schema and the real Go processor and commits the response plus a
 //! normalized database image as `expected.jsonl`. This test replays the same
 //! seed and requests through the Rust schema with a distinct least-privilege
-//! writer and must reproduce that oracle column for column. Cases marked
-//! `rustRefuses` need content search, TMDB, or Go's attach-by-ID hint path;
-//! Rust must refuse them before any write.
+//! writer and must reproduce that oracle column for column, except for what
+//! `each_torrent_once` names. Cases marked `rustRefuses` need content search,
+//! TMDB, or Go's attach-by-ID hint path; Rust must refuse them before any write.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -152,9 +152,10 @@ async fn real_pg_torrent_reprocess_matches_go_with_isolated_writer() {
             continue;
         }
 
-        let go = expected
+        let mut go = expected
             .remove(&oracle.id)
             .unwrap_or_else(|| panic!("{}: no Go oracle outcome", oracle.id));
+        each_torrent_once(&mut go);
         assert_eq!(go.responses.len(), responses.len(), "{}", oracle.id);
         for (index, (go_response, rust_response)) in go.responses.iter().zip(&responses).enumerate()
         {
@@ -410,6 +411,42 @@ fn project_response(response: Value) -> Value {
         "data": response["data"],
         "errors": response.get("errors").cloned().unwrap_or_else(|| json!([])),
     })
+}
+
+/// Where Rust differs from Go on purpose. A request and a job here name each torrent once.
+/// Go keeps a hash that the caller repeats: it counts it again, and names it again in the
+/// job for what is missing.
+fn each_torrent_once(go: &mut ReprocessOutcome) {
+    const FIRST: &str = "e000000000000000000000000000000000000001";
+    const SECOND: &str = "e000000000000000000000000000000000000002";
+    match go.id.as_str() {
+        "duplicate-missing" => replace(
+            &mut go.responses[0]["errors"][0]["message"],
+            json!("missing 2 info hashes"),
+            json!("missing 1 info hashes"),
+        ),
+        "found-and-missing-retry" | "found-and-missing-retry-conflict" => {
+            let job = &mut go.state["queue_jobs"][0];
+            replace(
+                &mut job["payload"]["InfoHashes"],
+                json!([FIRST, SECOND, FIRST]),
+                json!([FIRST, SECOND]),
+            );
+            // SHA-256 of the queue's name and the payload as Go writes it.
+            replace(
+                &mut job["fingerprint"],
+                json!("63db73b73885486ac3608487b85189539114a93539e52867142b9571079bb437"),
+                json!("e3cf9421e37577bf53b582323698f92fc021dbfbdc58afe95414d7de6c616f8f"),
+            );
+        }
+        _ => {}
+    }
+}
+
+/// `go` is checked, so that a new recording can't change unnoticed.
+fn replace(value: &mut Value, go: Value, rust: Value) {
+    assert_eq!(*value, go, "Go's recorded answer has changed");
+    *value = rust;
 }
 
 /// Record every leaf difference, keyed by table row and column.
