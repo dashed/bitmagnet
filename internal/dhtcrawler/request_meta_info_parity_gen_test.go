@@ -36,7 +36,7 @@ var updateDHTCrawlerRequestMetaInfoParity = flag.Bool(
 	"rewrite the DHT crawler request-metainfo parity fixture",
 )
 
-const crawlerRequestMetaInfoFixtureSHA256 = "1f076ab16fc1f01e2846e1f390bf406eaf176644a30f01001b1f51ade725e0aa"
+const crawlerRequestMetaInfoFixtureSHA256 = "59c7fabccae9b38571de878304f4e2a22281bde42a43d5b3223850d55f30764a"
 
 var crawlerRequestMetaInfoFixtureIDs = [...]string{
 	"production_source_factory_and_lifecycle_contract",
@@ -68,7 +68,7 @@ var crawlerRequestMetaInfoExpectedNormalizedASTSHA256 = map[string]string{
 	"metainfo.ParsedInfo":                   "51664f615ffbaff8382bef86eadfc7d0b1c722acfd76b2ca86705a921d3065d0",
 	"requester.Requester":                   "f57bed7d9fea486c6fa441a1576432f9ec03a0914e79784b2b6092e810dd76dd",
 	"requester.Response":                    "4b09076bf112c4fc5f81987da2fc81450f18cd6c5aed01ea5daf4e29b8e4cab1",
-	"requestmeta.doRequestMetaInfo":         "0248bfcc9e0bf4837f4ccd2655453931eaed7110968b5cd98a550d15fd619d58",
+	"requestmeta.doRequestMetaInfo":         "478397eaaf9b4e0e9f064096f0f49ccf78042077ea7e47757e2e2816ceeade12",
 	"requestmeta.runRequestMetaInfo":        "97bde956993ae99f1b52b5eac40e95da84b53a3ee10e1f7f16d6f0c0c8b54b91",
 }
 
