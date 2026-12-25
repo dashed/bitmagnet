@@ -1,0 +1,15 @@
+[package]
+name = "bitmagnet-stage-places"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+description = "How many places each stage of the crawler gets, small enough to be proven."
+
+# No dependency, ever: Aeneas translates this crate into Lean, and the proofs are about all of it.
+[dependencies]
+
+[lints]
+workspace = true
