@@ -3,9 +3,9 @@
 # PostgreSQL. BITMAGNET_PROCESSOR_TEST_DATABASE_URL names a migrated database that nothing uses at
 # the moment. The driver works in a copy of it, and drops the copy.
 #
-#   drive-delete-worker.sh flush | buffer              # when the worker writes the blocking filter
-#   drive-delete-worker.sh buffer deletes-nothing      # break the deletion on purpose
-#   drive-delete-worker.sh buffer needs-a-neighbour
+#   drive-delete-worker.sh
+#   drive-delete-worker.sh deletes-nothing      # break the deletion on purpose
+#   drive-delete-worker.sh needs-a-neighbour
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../../../../bitmagnet-rs"

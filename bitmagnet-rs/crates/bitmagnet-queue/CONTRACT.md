@@ -260,10 +260,10 @@ require concurrency greater than one, and deployment metrics plumbing. Go still
 
 ## The worker loop
 
-`worker::work` decides when a worker claims, waits, flushes, cleans up and stops. A queue
-supplies what differs, as a `QueueWork`: which job to claim, what the handler does
-with it, whether a refused job is remembered, and what there is to flush. The batch
-worker and the `process_torrent` worker run on it.
+`worker::work` decides when a worker claims, waits, cleans up and stops. A queue supplies
+what differs, as a `QueueWork`: which job to claim, what the handler does with it, and
+whether a refused job is remembered. The batch worker and the `process_torrent` worker
+run on it.
 
 - There is one claim, and it asks for the stop first. A stop drops a claim that is
   on its way, so no job starts after it.
@@ -278,10 +278,6 @@ worker and the `process_torrent` worker run on it.
   `bitmagnet_queue_worker_dropped_jobs_total{queue}`, and exits with 0. The process
   ends soon after, so a scrape can miss that count. If the job's `COMMIT` was on its
   way, it may still get through, and the job is settled.
-- A flush never runs beside a job. One that falls due during a job waits for its end,
-  and then runs before the next claim. After a stop only the last flush starts. A
-  stop takes at most the longer of the grace and the flush timeout, and then the
-  flush timeout once more.
 
 A claim that the database never answers still hangs until a stop. The batch worker
 has no health check that would show it.

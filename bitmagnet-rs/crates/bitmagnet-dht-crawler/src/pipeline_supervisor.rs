@@ -4,8 +4,9 @@
 //! the original info-hash-triage producer and lets the six downstream workers
 //! drain through natural route EOF. The DHT runtime remains live during that
 //! drain so already-admitted get-peers and scrape work can still issue queries.
-//! Once every downstream worker has terminated, runtime shutdown and one
-//! blocking-finalization attempt are driven concurrently.
+//! Once every downstream worker has terminated, the runtime is shut down.
+//! Nothing else has to be written then: a blocked torrent is in the database when
+//! its stage has ended.
 //!
 //! This is a Rust lifecycle hardening, not a whole-crawler lossless guarantee.
 //! Maintenance shutdown may report discarded work, and a downstream
@@ -16,18 +17,14 @@
 //! implementations, but does not asynchronously join them; arbitrary task code
 //! may continue until its next yield, and there is no terminal accounting or
 //! quiescence proof. A blocking DNS lookup already dispatched by maintenance
-//! may still finish internally after its owning child is aborted. The retained
-//! finalizer must not be used after cancellation unless the caller independently
-//! proves every blocking producer has quiesced.
+//! may still finish internally after its owning child is aborted.
 
 use std::collections::HashMap;
 use std::future::{poll_fn, Future};
 use std::net::SocketAddrV4;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::task::Poll;
 
-use bitmagnet_blocking::{BlockingError, BlockingFinalizeOutcome, BlockingFinalizer};
 use bitmagnet_db::{
     assert_goose_applied_head, read_goose_applied_head, DbError, GooseHeadMismatch, PgPool,
 };
@@ -98,13 +95,6 @@ pub struct DhtCrawlerPipelineDownstreamExits {
     pub persist_source: Result<DhtPersistSourceWorkerExit, JoinError>,
 }
 
-/// Exact result of the one blocking-finalization task.
-///
-/// The outer result is task panic/cancellation. The inner result is the exact
-/// blocking-manager transaction outcome.
-pub(crate) type DhtCrawlerPipelineBlockingResult =
-    Result<Result<BlockingFinalizeOutcome, BlockingError>, JoinError>;
-
 #[derive(Debug, thiserror::Error)]
 enum DhtCrawlerGooseAdmissionError {
     #[error("could not read the applied Goose migration head: {0}")]
@@ -152,8 +142,6 @@ pub struct DhtCrawlerPipelineCompletedExit {
     pub downstream: DhtCrawlerPipelineDownstreamExits,
     /// Exact owned DHT runtime result after the drain and shutdown request.
     pub runtime: Result<DhtRuntimeExit, JoinError>,
-    /// Exact inner finalization result or outer finalizer-task failure.
-    pub blocking: DhtCrawlerPipelineBlockingResult,
 }
 
 /// Terminal result of the staged pipeline supervisor.
@@ -162,12 +150,10 @@ pub enum DhtCrawlerPipelineExit {
     /// External shutdown was ready at the preflight boundary. Maintenance and
     /// downstream tasks were never spawned or polled, so no child exits are
     /// fabricated. Their owned values and the root triage input were dropped;
-    /// runtime shutdown and one finalization attempt were still completed.
+    /// runtime shutdown was still completed.
     ShutdownBeforeStart {
         /// Exact owned DHT runtime result after the shutdown request.
         runtime: Result<DhtRuntimeExit, JoinError>,
-        /// Exact inner finalization result or outer finalizer-task failure.
-        blocking: DhtCrawlerPipelineBlockingResult,
     },
     /// The pipeline started and retained every task's exact terminal result.
     Completed(Box<DhtCrawlerPipelineCompletedExit>),
@@ -177,15 +163,14 @@ impl DhtCrawlerPipelineExit {
     /// Whether an external request produced a complete canonical drain.
     ///
     /// A successful outer shutdown classification is not sufficient: every
-    /// nested maintenance and downstream child, the UDP runtime, and blocking
-    /// finalization must also retain the expected terminal evidence. A shutdown
-    /// observed before task start is clean only when runtime shutdown and the
-    /// one finalization attempt both completed successfully.
+    /// nested maintenance and downstream child and the UDP runtime must also
+    /// retain the expected terminal evidence. A shutdown observed before task
+    /// start is clean only when the runtime shutdown completed successfully.
     #[must_use]
     pub fn is_clean_external_shutdown(&self) -> bool {
         match self {
-            Self::ShutdownBeforeStart { runtime, blocking } => {
-                matches!(runtime, Ok(DhtRuntimeExit::Shutdown)) && matches!(blocking, Ok(Ok(_)))
+            Self::ShutdownBeforeStart { runtime } => {
+                matches!(runtime, Ok(DhtRuntimeExit::Shutdown))
             }
             Self::Completed(exit) => {
                 exit.first_trigger == DhtCrawlerPipelineTrigger::ExternalShutdown
@@ -215,7 +200,6 @@ impl DhtCrawlerPipelineExit {
                         Ok(DhtPersistSourceWorkerExit::InputClosed)
                     )
                     && matches!(&exit.runtime, Ok(DhtRuntimeExit::Shutdown))
-                    && matches!(&exit.blocking, Ok(Ok(_)))
             }
         }
     }
@@ -237,7 +221,7 @@ pub enum DhtCrawlerPipelineLifecycle {
     /// A terminal trigger began staged cleanup, or cancellation invalidated a
     /// previously ready run.
     Stopping,
-    /// Staged cleanup, runtime shutdown, and blocking finalization completed.
+    /// Staged cleanup and runtime shutdown completed.
     Stopped,
 }
 
@@ -444,8 +428,8 @@ impl DhtCrawlerPipelineObservabilitySnapshot {
 
 /// Cloneable sender-free lifecycle and counter observations for one pipeline.
 ///
-/// This handle retains no runtime client, route, worker, task, table, pool, or
-/// blocking-finalization capability. It aggregates existing Rust observation
+/// This handle retains no runtime client, route, worker, task, table, or pool.
+/// It aggregates existing Rust observation
 /// seams; it is not a claim of Go Prometheus parity and does not fabricate
 /// absent KTable, query-duration, concurrency, or response-drop metrics.
 #[derive(Clone)]
@@ -500,22 +484,10 @@ impl DhtCrawlerPipelineObservabilityHandle {
 }
 
 /// Cloneable sender-free capabilities returned at supervisor construction.
-///
-/// The external finalizer clone is a retry/recovery capability after a completed
-/// run reports a finalization failure. It must not be called concurrently with
-/// [`DhtCrawlerPipelineSupervisor::run`]. After cancellation, abort is not an
-/// asynchronous join, so the clone must not be called unless the caller has
-/// independently proved every blocking producer has quiesced; without that
-/// proof it must be abandoned or handled by a higher-level recovery policy. The
-/// application-owned PostgreSQL pool must remain open until that retry or
-/// abandon decision is complete.
 #[derive(Clone)]
 pub struct DhtCrawlerPipelineHandles {
     /// Sender-free counters for all six downstream workers.
     pub downstream_stats: DhtCrawlerDownstreamStatsHandle,
-    /// Recovery capability retained independently of the consuming run future;
-    /// cancellation alone does not establish that it is safe to call.
-    pub blocking_finalizer: Arc<dyn BlockingFinalizer>,
     /// Sender-free lifecycle used by health and readiness surfaces.
     pub lifecycle: DhtCrawlerPipelineLifecycleHandle,
 }
@@ -594,7 +566,7 @@ impl DhtCrawlerPipelineStartError {
 }
 
 /// Concrete owner of the runtime, maintenance composition, root triage input,
-/// six downstream workers, and blocking-finalization capability.
+/// and six downstream workers.
 ///
 /// This supervisor owns no restart policy, timeout, metric exporter,
 /// deployment integration, or production-readiness claim.
@@ -604,7 +576,6 @@ pub struct DhtCrawlerPipelineSupervisor {
     maintenance: DhtCrawlerMaintenanceSupervisor,
     root_triage_input: DhtInfoHashTriageInput,
     downstream: DhtCrawlerDownstreamWorkers,
-    finalizer: Arc<dyn BlockingFinalizer>,
     lifecycle: watch::Sender<DhtCrawlerPipelineLifecycle>,
     observability: DhtCrawlerPipelineObservabilityHandle,
 }
@@ -753,12 +724,7 @@ impl DhtCrawlerPipelineSupervisor {
         root_triage_input: DhtInfoHashTriageInput,
         downstream: DhtCrawlerDownstreamComposition,
     ) -> (Self, DhtCrawlerPipelineHandles) {
-        let DhtCrawlerDownstreamComposition {
-            workers,
-            stats,
-            blocking_manager,
-        } = downstream;
-        let finalizer: Arc<dyn BlockingFinalizer> = blocking_manager;
+        let DhtCrawlerDownstreamComposition { workers, stats } = downstream;
         let (lifecycle, lifecycle_handle) = DhtCrawlerPipelineLifecycleHandle::channel();
         let observability = DhtCrawlerPipelineObservabilityHandle {
             lifecycle: lifecycle_handle.clone(),
@@ -770,7 +736,6 @@ impl DhtCrawlerPipelineSupervisor {
         };
         let handles = DhtCrawlerPipelineHandles {
             downstream_stats: stats,
-            blocking_finalizer: finalizer.clone(),
             lifecycle: lifecycle_handle,
         };
         (
@@ -779,7 +744,6 @@ impl DhtCrawlerPipelineSupervisor {
                 maintenance,
                 root_triage_input,
                 downstream: workers,
-                finalizer,
                 lifecycle,
                 observability,
             },
@@ -805,7 +769,7 @@ impl DhtCrawlerPipelineSupervisor {
     ///
     /// `stop_clock` is called once, when the cleanup starts, whatever that comes from.
     /// Its future says when the time for it is up. Then each stage drops what it still
-    /// has and counts it, and the maintenance and the finalizer are dropped. The runtime is
+    /// has and counts it, and the maintenance is dropped. The runtime is
     /// told to stop last, and then ends without waiting for the network. So the caller
     /// gets an exit that says what was lost, which it does not if it drops this future
     /// instead.
@@ -821,10 +785,7 @@ impl DhtCrawlerPipelineSupervisor {
     /// future. Abort is not an asynchronous join: arbitrary task code may
     /// continue until its next yield, and maintenance blocking DNS has the
     /// additional qualification documented at module level. Cancellation
-    /// returns no terminal accounting or quiescence proof. The caller-owned
-    /// finalizer handle remains retained, but must not be called without an
-    /// independent proof that every blocking producer has quiesced; otherwise
-    /// the caller must abandon it or apply a higher-level recovery policy.
+    /// returns no terminal accounting or quiescence proof.
     pub async fn run<F, C>(
         self,
         shutdown: F,
@@ -863,8 +824,6 @@ type ScrapeFactory =
 type PersistSourceFactory =
     Box<dyn FnOnce(watch::Receiver<bool>) -> BoxFuture<DhtPersistSourceWorkerExit> + Send>;
 type StopClockFactory = Box<dyn FnOnce() -> BoxFuture<()> + Send>;
-type FinalizerFactory =
-    Box<dyn FnOnce() -> BoxFuture<Result<BlockingFinalizeOutcome, BlockingError>> + Send>;
 
 struct PipelineFactories {
     runtime: RuntimeFactory,
@@ -881,7 +840,6 @@ struct PipelineFactories {
     persist_torrent: PersistTorrentFactory,
     scrape: ScrapeFactory,
     persist_source: PersistSourceFactory,
-    finalizer: FinalizerFactory,
 }
 
 impl PipelineFactories {
@@ -902,7 +860,6 @@ impl PipelineFactories {
                     persist_torrent,
                     persist_source,
                 },
-            finalizer,
             lifecycle,
             observability: _,
         } = supervisor;
@@ -940,7 +897,6 @@ impl PipelineFactories {
                 persist_source: Box::new(move |stop| {
                     Box::pin(persist_source.run(wait_for_stop(stop)))
                 }),
-                finalizer: Box::new(move || Box::pin(async move { finalizer.finalize().await })),
             },
             lifecycle,
         )
@@ -1264,40 +1220,14 @@ async fn join_next_task(
 /// tests of `DhtConcurrentSupervisor` hold a reply back for ever and stop it then:
 /// `shutdown_aborts_and_fully_drains_blocked_handler` and
 /// `blocked_rejection_keeps_response_delivery_and_allowed_query_live`.
-async fn finish_runtime_and_finalizer(
-    mut runtime: BoxFuture<Result<DhtRuntimeExit, JoinError>>,
-    runtime_result: Option<Result<DhtRuntimeExit, JoinError>>,
-    finalizer: FinalizerFactory,
-    time_is_up: &mut TimeIsUp,
-) -> (
-    Result<DhtRuntimeExit, JoinError>,
-    DhtCrawlerPipelineBlockingResult,
-) {
-    let mut runtime_result = runtime_result;
-    let mut finalizer_tasks = JoinSet::new();
-    finalizer_tasks.spawn(finalizer());
-    let mut blocking = None;
-    if time_is_up.is_here() {
-        finalizer_tasks.abort_all();
+async fn finish_runtime(
+    runtime: BoxFuture<Result<DhtRuntimeExit, JoinError>>,
+    ended: Option<Result<DhtRuntimeExit, JoinError>>,
+) -> Result<DhtRuntimeExit, JoinError> {
+    match ended {
+        Some(result) => result,
+        None => runtime.await,
     }
-
-    while runtime_result.is_none() || blocking.is_none() {
-        tokio::select! {
-            biased;
-            result = runtime.as_mut(), if runtime_result.is_none() => {
-                runtime_result = Some(result);
-            }
-            () = time_is_up.comes(), if !time_is_up.is_here() => finalizer_tasks.abort_all(),
-            result = finalizer_tasks.join_next(), if blocking.is_none() => {
-                blocking = Some(result.expect("one finalizer task remains"));
-            }
-        }
-    }
-
-    (
-        runtime_result.expect("runtime result is complete"),
-        blocking.expect("blocking result is complete"),
-    )
 }
 
 #[cfg(test)]
@@ -1335,12 +1265,10 @@ where
         persist_torrent,
         scrape,
         persist_source,
-        finalizer,
     } = factories;
 
     if pre_ready {
         lifecycle.publish(DhtCrawlerPipelineLifecycle::Stopping);
-        let mut time_is_up = TimeIsUp::after(stop_clock);
         drop((
             maintenance,
             triage,
@@ -1352,10 +1280,8 @@ where
         ));
         root_drop();
         let (_runtime_stop, runtime_stop) = watch::channel(true);
-        let runtime = runtime(runtime_stop);
-        let (runtime, blocking) =
-            finish_runtime_and_finalizer(runtime, None, finalizer, &mut time_is_up).await;
-        let exit = DhtCrawlerPipelineExit::ShutdownBeforeStart { runtime, blocking };
+        let runtime = finish_runtime(runtime(runtime_stop), None).await;
+        let exit = DhtCrawlerPipelineExit::ShutdownBeforeStart { runtime };
         lifecycle.finish();
         return exit;
     }
@@ -1567,15 +1493,13 @@ where
     let (maintenance, downstream) = collector.finish();
 
     let _ = runtime_stop.send(true);
-    let (runtime, blocking) =
-        finish_runtime_and_finalizer(runtime, runtime_result, finalizer, &mut time_is_up).await;
+    let runtime = finish_runtime(runtime, runtime_result).await;
 
     let exit = DhtCrawlerPipelineExit::Completed(Box::new(DhtCrawlerPipelineCompletedExit {
         first_trigger,
         maintenance,
         downstream,
         runtime,
-        blocking,
     }));
     lifecycle.finish();
     exit
@@ -1587,12 +1511,10 @@ mod crawler_stages_drive;
 
 #[cfg(test)]
 mod tests {
-    use std::error::Error;
-    use std::fmt;
     use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
     use std::num::NonZeroUsize;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Mutex, MutexGuard};
+    use std::sync::{Arc, Mutex, MutexGuard};
     use std::task::{Context, Poll};
     use std::time::Duration;
 
@@ -1701,23 +1623,6 @@ mod tests {
         Panic,
     }
 
-    enum FinalizerMode {
-        Ok,
-        Error,
-        Panic,
-    }
-
-    #[derive(Debug)]
-    struct FinalizerError;
-
-    impl fmt::Display for FinalizerError {
-        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.write_str("sentinel finalizer error")
-        }
-    }
-
-    impl Error for FinalizerError {}
-
     fn position(events: &[&str], event: &str) -> usize {
         events
             .iter()
@@ -1732,36 +1637,6 @@ mod tests {
             }
             receiver.changed().await.unwrap();
         }
-    }
-
-    #[tokio::test]
-    async fn a_finalizer_that_never_ends_is_dropped_when_the_time_is_up() {
-        let log = EventLog::default();
-        let gate = Arc::new(StartGate::default());
-        let mut factories = normal_factories(log, gate, Arc::new(AtomicUsize::new(0)));
-        let (finalizing, is_finalizing) = tokio::sync::oneshot::channel();
-        factories.finalizer = Box::new(|| {
-            Box::pin(async {
-                let _ = finalizing.send(());
-                std::future::pending().await
-            })
-        });
-        factories.stop_clock = Box::new(|| {
-            Box::pin(async {
-                is_finalizing.await.unwrap();
-            })
-        });
-        let exit = tokio::time::timeout(
-            Duration::from_secs(5),
-            run_with_factories(std::future::ready(()), factories),
-        )
-        .await
-        .expect("the stop ends");
-        let DhtCrawlerPipelineExit::ShutdownBeforeStart { blocking, .. } = &exit else {
-            panic!("{exit:?}");
-        };
-        assert!(matches!(blocking, Err(error) if error.is_cancelled()));
-        assert!(!exit.is_clean_external_shutdown());
     }
 
     /// The network can end, the maintenance can end, and a stage can fail. Nobody
@@ -1786,8 +1661,6 @@ mod tests {
                     TriageMode::Natural
                 },
                 PersistSourceMode::Natural,
-                FinalizerMode::Ok,
-                Arc::new(AtomicUsize::new(0)),
             );
             if trigger == DhtCrawlerPipelineTrigger::Runtime {
                 factories.runtime =
@@ -1799,6 +1672,13 @@ mod tests {
                         let _ = stopping.send(());
                         DhtCrawlerMaintenanceSupervisorExit::ShutdownBeforeStart
                     })
+                });
+            }
+            if trigger == triage {
+                // The other stages are told to stop at once then, so only the
+                // maintenance can still take its time.
+                factories.maintenance = Box::new(|_stop| {
+                    scripted_maintenance_run(|_started, _stopping| std::future::pending())
                 });
             }
             // The database never says a word.
@@ -1813,7 +1693,6 @@ mod tests {
                     }
                 })
             });
-            factories.finalizer = Box::new(|| Box::pin(std::future::pending()));
             factories.stop_clock = runs_for(Duration::from_secs(15));
 
             let (elapsed, exit) = run_for_a_day(std::future::pending(), factories).await;
@@ -1826,17 +1705,12 @@ mod tests {
                     ..
                 })
             ));
-            assert!(matches!(&exit.blocking, Err(error) if error.is_cancelled()));
         }
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_maintenance_that_never_ends_is_dropped_when_the_time_is_up() {
-        let mut factories = normal_factories(
-            EventLog::default(),
-            Arc::new(StartGate::default()),
-            Arc::new(AtomicUsize::new(0)),
-        );
+        let mut factories = normal_factories(EventLog::default(), Arc::new(StartGate::default()));
         factories.maintenance = Box::new(|_stop| {
             scripted_maintenance_run(|_started, _stopping| std::future::pending())
         });
@@ -1851,11 +1725,7 @@ mod tests {
     /// and peers then, the stop would wait for those.
     #[tokio::test]
     async fn a_stop_ends_the_search_before_anything_else() {
-        let mut factories = normal_factories(
-            EventLog::default(),
-            Arc::new(StartGate::default()),
-            Arc::new(AtomicUsize::new(0)),
-        );
+        let mut factories = normal_factories(EventLog::default(), Arc::new(StartGate::default()));
         let (search, search_end) = Search::new();
         let (answer, answered) = oneshot::channel();
         factories.search_end = search_end;
@@ -1893,19 +1763,13 @@ mod tests {
         (started.elapsed(), completed(exit))
     }
 
-    fn normal_factories(
-        log: EventLog,
-        gate: Arc<StartGate>,
-        finalizer_calls: Arc<AtomicUsize>,
-    ) -> PipelineFactories {
+    fn normal_factories(log: EventLog, gate: Arc<StartGate>) -> PipelineFactories {
         scripted_factories(
             log,
             gate,
             MaintenanceMode::Stop,
             TriageMode::Natural,
             PersistSourceMode::Natural,
-            FinalizerMode::Ok,
-            finalizer_calls,
         )
     }
 
@@ -2020,8 +1884,6 @@ mod tests {
         maintenance_mode: MaintenanceMode,
         triage_mode: TriageMode,
         persist_source_mode: PersistSourceMode,
-        finalizer_mode: FinalizerMode,
-        finalizer_calls: Arc<AtomicUsize>,
     ) -> PipelineFactories {
         let (root_closed, root_closed_rx) = watch::channel(false);
 
@@ -2041,7 +1903,6 @@ mod tests {
         let scrape_gate = gate.clone();
         let source_log = log.clone();
         let source_gate = gate;
-        let finalizer_log = log.clone();
         let triage_root = root_closed_rx.clone();
         let get_peers_root = root_closed_rx.clone();
         let request_root = root_closed_rx.clone();
@@ -2223,17 +2084,6 @@ mod tests {
                     }
                 })
             }),
-            finalizer: Box::new(move || {
-                Box::pin(async move {
-                    finalizer_calls.fetch_add(1, Ordering::SeqCst);
-                    finalizer_log.push("finalizer");
-                    match finalizer_mode {
-                        FinalizerMode::Ok => Ok(BlockingFinalizeOutcome::NothingPending),
-                        FinalizerMode::Error => Err(BlockingError::Store(Box::new(FinalizerError))),
-                        FinalizerMode::Panic => panic!("sentinel finalizer panic"),
-                    }
-                })
-            }),
         }
     }
 
@@ -2241,8 +2091,7 @@ mod tests {
     async fn concurrent_start_and_external_staged_drain_are_exact() {
         let log = EventLog::default();
         let gate = Arc::new(StartGate::default());
-        let finalizer_calls = Arc::new(AtomicUsize::new(0));
-        let factories = normal_factories(log.clone(), gate.clone(), finalizer_calls.clone());
+        let factories = normal_factories(log.clone(), gate.clone());
 
         let exit = run_bounded(gate.wait_for(8), factories).await;
         assert!(exit.is_clean_external_shutdown());
@@ -2258,11 +2107,6 @@ mod tests {
         ));
         assert_natural_downstream(&exit.downstream);
         assert!(matches!(exit.runtime, Ok(DhtRuntimeExit::Shutdown)));
-        assert!(matches!(
-            exit.blocking,
-            Ok(Ok(BlockingFinalizeOutcome::NothingPending))
-        ));
-        assert_eq!(finalizer_calls.load(Ordering::SeqCst), 1);
 
         let events = log.snapshot();
         let maintenance_stopped = position(&events, "maintenance_stopped");
@@ -2279,7 +2123,6 @@ mod tests {
             let eof = position(&events, eof);
             assert!(root_dropped < eof, "{events:?}");
             assert!(eof < position(&events, "runtime_stopped"), "{events:?}");
-            assert!(eof < position(&events, "finalizer"), "{events:?}");
         }
     }
 
@@ -2287,8 +2130,7 @@ mod tests {
     async fn lifecycle_requires_every_start_then_tracks_stopping_and_stopped() {
         let log = EventLog::default();
         let gate = Arc::new(StartGate::default());
-        let finalizer_calls = Arc::new(AtomicUsize::new(0));
-        let mut factories = normal_factories(log.clone(), gate.clone(), finalizer_calls.clone());
+        let mut factories = normal_factories(log.clone(), gate.clone());
         let maintenance_gate = gate.clone();
         let maintenance_log = log.clone();
         let (maintenance_stopping_tx, maintenance_stopping_rx) = oneshot::channel();
@@ -2346,14 +2188,12 @@ mod tests {
             lifecycle.observed(),
             DhtCrawlerPipelineObservedLifecycle::Stopped
         );
-        assert_eq!(finalizer_calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
     async fn nested_stopping_beats_a_queued_stale_start_during_hung_cleanup() {
         let gate = Arc::new(StartGate::default());
-        let mut factories =
-            normal_factories(EventLog::default(), gate, Arc::new(AtomicUsize::new(0)));
+        let mut factories = normal_factories(EventLog::default(), gate);
         let (nested_stopping_tx, nested_stopping_rx) = oneshot::channel();
         let cleanup_release = Arc::new(Notify::new());
         let cleanup_release_task = cleanup_release.clone();
@@ -2396,11 +2236,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancellation_after_ready_closes_at_stopping_without_stopped() {
-        let factories = normal_factories(
-            EventLog::default(),
-            Arc::new(StartGate::default()),
-            Arc::new(AtomicUsize::new(0)),
-        );
+        let factories = normal_factories(EventLog::default(), Arc::new(StartGate::default()));
         let (lifecycle_tx, mut lifecycle) = lifecycle_channel();
         let run = tokio::spawn(run_with_factories_and_lifecycle(
             std::future::pending(),
@@ -2447,13 +2283,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pre_ready_shutdown_withholds_stopped_until_runtime_and_finalizer_finish() {
+    async fn pre_ready_shutdown_withholds_stopped_until_the_runtime_ends() {
         let log = EventLog::default();
-        let mut factories = normal_factories(
-            log.clone(),
-            Arc::new(StartGate::default()),
-            Arc::new(AtomicUsize::new(0)),
-        );
+        let mut factories = normal_factories(log.clone(), Arc::new(StartGate::default()));
         let (runtime_started_tx, runtime_started_rx) = oneshot::channel();
         let runtime_release = Arc::new(Notify::new());
         let runtime_release_task = runtime_release.clone();
@@ -2464,16 +2296,6 @@ mod tests {
                 Ok(DhtRuntimeExit::Shutdown)
             })
         });
-        let (finalizer_started_tx, finalizer_started_rx) = oneshot::channel();
-        let finalizer_release = Arc::new(Notify::new());
-        let finalizer_release_task = finalizer_release.clone();
-        factories.finalizer = Box::new(move || {
-            Box::pin(async move {
-                let _ = finalizer_started_tx.send(());
-                finalizer_release_task.notified().await;
-                Ok(BlockingFinalizeOutcome::NothingPending)
-            })
-        });
         let (lifecycle_tx, lifecycle) = lifecycle_channel();
         let run = tokio::spawn(run_with_factories_and_lifecycle(
             std::future::ready(()),
@@ -2481,12 +2303,10 @@ mod tests {
             lifecycle_tx,
         ));
 
-        timeout(Duration::from_secs(5), async {
-            runtime_started_rx.await.unwrap();
-            finalizer_started_rx.await.unwrap();
-        })
-        .await
-        .expect("pre-ready cleanup must poll runtime and finalizer");
+        timeout(Duration::from_secs(5), runtime_started_rx)
+            .await
+            .expect("pre-ready cleanup must poll the runtime")
+            .unwrap();
         assert_eq!(lifecycle.snapshot(), DhtCrawlerPipelineLifecycle::Stopping);
         assert!(!lifecycle.is_ready());
         assert!(!log
@@ -2495,12 +2315,9 @@ mod tests {
             .any(|event| event.ends_with("_started") && *event != "runtime_started"));
 
         runtime_release.notify_one();
-        tokio::task::yield_now().await;
-        assert_eq!(lifecycle.snapshot(), DhtCrawlerPipelineLifecycle::Stopping);
-        finalizer_release.notify_one();
         let exit = timeout(Duration::from_secs(5), run)
             .await
-            .expect("both cleanup releases must finish pre-ready shutdown")
+            .expect("the end of the runtime must finish the pre-ready shutdown")
             .unwrap();
         assert!(matches!(
             exit,
@@ -2513,8 +2330,7 @@ mod tests {
     async fn withheld_nested_maintenance_start_keeps_lifecycle_starting() {
         let log = EventLog::default();
         let gate = Arc::new(StartGate::default());
-        let mut factories =
-            normal_factories(log.clone(), gate.clone(), Arc::new(AtomicUsize::new(0)));
+        let mut factories = normal_factories(log.clone(), gate.clone());
         let maintenance_gate = gate.clone();
         factories.maintenance = Box::new(move |stop| {
             scripted_maintenance_run(move |_started, stopping| async move {
@@ -2570,11 +2386,7 @@ mod tests {
 
     #[tokio::test]
     async fn external_equal_ready_is_biased() {
-        let mut factories = normal_factories(
-            EventLog::default(),
-            Arc::new(StartGate::default()),
-            Arc::new(AtomicUsize::new(0)),
-        );
+        let mut factories = normal_factories(EventLog::default(), Arc::new(StartGate::default()));
         factories.runtime = Box::new(|_stop| Box::pin(async { Ok(DhtRuntimeExit::Shutdown) }));
 
         let exit = completed(run_bounded(PendingThenReady(false), factories).await);
@@ -2588,11 +2400,7 @@ mod tests {
 
     #[tokio::test]
     async fn ready_runtime_is_preserved_as_first_trigger() {
-        let mut factories = normal_factories(
-            EventLog::default(),
-            Arc::new(StartGate::default()),
-            Arc::new(AtomicUsize::new(0)),
-        );
+        let mut factories = normal_factories(EventLog::default(), Arc::new(StartGate::default()));
         factories.runtime = Box::new(|_stop| Box::pin(async { Ok(DhtRuntimeExit::Shutdown) }));
 
         let exit = completed(run_bounded(std::future::pending(), factories).await);
@@ -2604,11 +2412,7 @@ mod tests {
 
     #[tokio::test]
     async fn ready_maintenance_is_preserved_as_first_trigger() {
-        let mut factories = normal_factories(
-            EventLog::default(),
-            Arc::new(StartGate::default()),
-            Arc::new(AtomicUsize::new(0)),
-        );
+        let mut factories = normal_factories(EventLog::default(), Arc::new(StartGate::default()));
         factories.maintenance = Box::new(|_stop| {
             scripted_maintenance_run(|_started, stopping| async move {
                 let _ = stopping.send(());
@@ -2636,8 +2440,6 @@ mod tests {
             MaintenanceMode::Stop,
             TriageMode::Trigger,
             PersistSourceMode::Natural,
-            FinalizerMode::Ok,
-            Arc::new(AtomicUsize::new(0)),
         );
 
         let exit = completed(run_bounded(std::future::pending(), factories).await);
@@ -2693,8 +2495,6 @@ mod tests {
             MaintenanceMode::Panic,
             TriageMode::Natural,
             PersistSourceMode::Panic,
-            FinalizerMode::Ok,
-            Arc::new(AtomicUsize::new(0)),
         );
 
         let exit = run_bounded(gate.wait_for(8), factories).await;
@@ -2711,73 +2511,14 @@ mod tests {
             .persist_source
             .is_err_and(|error| error.is_panic()));
         assert!(matches!(exit.runtime, Ok(DhtRuntimeExit::Shutdown)));
-        assert!(matches!(
-            exit.blocking,
-            Ok(Ok(BlockingFinalizeOutcome::NothingPending))
-        ));
-    }
-
-    #[tokio::test]
-    async fn finalizer_runs_once_and_preserves_inner_error_and_outer_panic() {
-        let error_calls = Arc::new(AtomicUsize::new(0));
-        let error_exit = run_bounded(
-            std::future::ready(()),
-            scripted_factories(
-                EventLog::default(),
-                Arc::new(StartGate::default()),
-                MaintenanceMode::Stop,
-                TriageMode::Natural,
-                PersistSourceMode::Natural,
-                FinalizerMode::Error,
-                error_calls.clone(),
-            ),
-        )
-        .await;
-        let DhtCrawlerPipelineExit::ShutdownBeforeStart { runtime, blocking } = error_exit else {
-            panic!("pre-ready shutdown must not fabricate child exits")
-        };
-        assert!(matches!(runtime, Ok(DhtRuntimeExit::Shutdown)));
-        let inner = blocking.expect("finalizer task did not panic");
-        let error = inner.expect_err("sentinel store error is preserved");
-        assert!(matches!(
-            error,
-            BlockingError::Store(ref source) if source.downcast_ref::<FinalizerError>().is_some()
-        ));
-        assert_eq!(error_calls.load(Ordering::SeqCst), 1);
-
-        let panic_calls = Arc::new(AtomicUsize::new(0));
-        let panic_exit = run_bounded(
-            std::future::ready(()),
-            scripted_factories(
-                EventLog::default(),
-                Arc::new(StartGate::default()),
-                MaintenanceMode::Stop,
-                TriageMode::Natural,
-                PersistSourceMode::Natural,
-                FinalizerMode::Panic,
-                panic_calls.clone(),
-            ),
-        )
-        .await;
-        let DhtCrawlerPipelineExit::ShutdownBeforeStart { runtime, blocking } = panic_exit else {
-            panic!("pre-ready shutdown must not fabricate child exits")
-        };
-        assert!(matches!(runtime, Ok(DhtRuntimeExit::Shutdown)));
-        assert!(blocking.is_err_and(|error| error.is_panic()));
-        assert_eq!(panic_calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
     async fn pre_ready_shutdown_starts_no_maintenance_or_downstream_child() {
         let log = EventLog::default();
-        let finalizer_calls = Arc::new(AtomicUsize::new(0));
         let exit = run_bounded(
             std::future::ready(()),
-            normal_factories(
-                log.clone(),
-                Arc::new(StartGate::default()),
-                finalizer_calls.clone(),
-            ),
+            normal_factories(log.clone(), Arc::new(StartGate::default())),
         )
         .await;
 
@@ -2786,15 +2527,12 @@ mod tests {
             exit,
             DhtCrawlerPipelineExit::ShutdownBeforeStart {
                 runtime: Ok(DhtRuntimeExit::Shutdown),
-                blocking: Ok(Ok(BlockingFinalizeOutcome::NothingPending)),
             }
         ));
-        assert_eq!(finalizer_calls.load(Ordering::SeqCst), 1);
         let events = log.snapshot();
         assert!(events.contains(&"root_dropped"), "{events:?}");
         assert!(events.contains(&"runtime_started"), "{events:?}");
         assert!(events.contains(&"runtime_stopped"), "{events:?}");
-        assert!(events.contains(&"finalizer"), "{events:?}");
         assert!(!events
             .iter()
             .any(|event| event.ends_with("_started") && *event != "runtime_started"));
@@ -2836,7 +2574,6 @@ mod tests {
         let drops = Arc::new(StartGate::default());
         let log = EventLog::default();
         let root_drops = Arc::new(AtomicUsize::new(0));
-        let finalizer_calls = Arc::new(AtomicUsize::new(0));
 
         macro_rules! pending_factory {
             ($output:ty, $started:literal, $dropped:literal) => {{
@@ -2858,7 +2595,6 @@ mod tests {
         }
 
         let root_guard = DropCount(root_drops.clone());
-        let finalizer_call_count = finalizer_calls.clone();
         let factories = PipelineFactories {
             runtime: pending_factory!(Result<DhtRuntimeExit, JoinError>, "runtime_started", "runtime_dropped"),
             maintenance: {
@@ -2907,10 +2643,6 @@ mod tests {
                 "source_started",
                 "source_dropped"
             ),
-            finalizer: Box::new(move || {
-                finalizer_call_count.fetch_add(1, Ordering::SeqCst);
-                Box::pin(std::future::pending())
-            }),
         };
 
         let starts_for_shutdown = starts.clone();
@@ -2927,23 +2659,19 @@ mod tests {
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         // These guards prove destruction of the eight scripted outer futures.
-        // They do not claim nested production tasks are asynchronously joined
-        // or that an immediate finalizer retry is safe.
+        // They do not claim nested production tasks are asynchronously joined.
         timeout(Duration::from_secs(5), drops.wait_for(8))
             .await
             .expect("dropping run must destroy every scripted outer future");
         assert_eq!(root_drops.load(Ordering::SeqCst), 1);
-        assert_eq!(finalizer_calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
-    async fn cancelling_run_drops_pending_outer_runtime_and_finalizer_futures() {
+    async fn cancelling_run_drops_the_pending_runtime() {
         let child_calls = Arc::new(AtomicUsize::new(0));
         let root_drops = Arc::new(AtomicUsize::new(0));
         let (runtime_started, runtime_started_rx) = oneshot::channel();
         let (runtime_dropped, runtime_dropped_rx) = oneshot::channel();
-        let (finalizer_started, finalizer_started_rx) = oneshot::channel();
-        let (finalizer_dropped, finalizer_dropped_rx) = oneshot::channel();
 
         macro_rules! unused_factory {
             ($exit:ty) => {{
@@ -2982,23 +2710,12 @@ mod tests {
             persist_torrent: unused_factory!(DhtPersistTorrentWorkerExit),
             scrape: unused_factory!(DhtScrapeWorkerExit),
             persist_source: unused_factory!(DhtPersistSourceWorkerExit),
-            finalizer: Box::new(move || {
-                Box::pin(async move {
-                    let _guard = DropSignal(Some(finalizer_dropped));
-                    finalizer_started.send(()).unwrap();
-                    std::future::pending().await
-                })
-            }),
         };
 
         let task = tokio::spawn(run_with_factories(std::future::ready(()), factories));
         timeout(Duration::from_secs(5), runtime_started_rx)
             .await
             .expect("runtime factory must be polled")
-            .unwrap();
-        timeout(Duration::from_secs(5), finalizer_started_rx)
-            .await
-            .expect("finalizer task must be polled")
             .unwrap();
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
@@ -3007,10 +2724,6 @@ mod tests {
         timeout(Duration::from_secs(5), runtime_dropped_rx)
             .await
             .expect("runtime future must be dropped")
-            .unwrap();
-        timeout(Duration::from_secs(5), finalizer_dropped_rx)
-            .await
-            .expect("finalizer future must be dropped")
             .unwrap();
         assert_eq!(root_drops.load(Ordering::SeqCst), 1);
         assert_eq!(child_calls.load(Ordering::SeqCst), 0);
@@ -3264,7 +2977,6 @@ mod tests {
             exit,
             DhtCrawlerPipelineExit::ShutdownBeforeStart {
                 runtime: Ok(DhtRuntimeExit::Shutdown),
-                blocking: Ok(Ok(BlockingFinalizeOutcome::NothingPending)),
             }
         ));
         assert_eq!(pool.size(), 0);
@@ -3471,7 +3183,6 @@ mod tests {
                 exit,
                 DhtCrawlerPipelineExit::ShutdownBeforeStart {
                     runtime: Ok(DhtRuntimeExit::Shutdown),
-                    blocking: Ok(Ok(BlockingFinalizeOutcome::NothingPending)),
                 }
             ));
             let stopped = observability.snapshot();
@@ -3514,11 +3225,7 @@ mod tests {
                 maintenance_stats.discovery.snapshot(),
                 expected_discovery_stats
             );
-            assert_eq!(
-                handles.blocking_finalizer.finalize().await.unwrap(),
-                BlockingFinalizeOutcome::NothingPending
-            );
-            assert_eq!(pool.size(), 0, "empty finalization must remain offline");
+            assert_eq!(pool.size(), 0, "a stop writes nothing");
             assert!(!pool.is_closed(), "the caller retains pool ownership");
 
             let rebound = UdpSocket::bind(runtime_addr)

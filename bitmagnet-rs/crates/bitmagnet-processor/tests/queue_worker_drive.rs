@@ -53,6 +53,8 @@ const PROMPT: Duration = Duration::from_secs(3);
 const TIMEOUT: Duration = Duration::from_secs(60);
 /// How a worker says on `/metrics` that it had a database error.
 const ERRORS: &str = "bitmagnet_queue_worker_database_errors_total";
+/// The start of a series that the `process_torrent` worker shows from the beginning.
+const DELETIONS_THAT_FAILED: &str = "\nbitmagnet_process_torrent_worker_blocking_failures_total{";
 
 fn main() -> Result<()> {
     // `cargo test` runs this too. Only spock talks to it.
@@ -347,6 +349,13 @@ impl Workers {
         stream.read_to_string(&mut page).await?;
         let counter = format!("{ERRORS}{{queue=\"{}\"}} ", self.queue());
         let count = page.lines().find_map(|line| line.strip_prefix(&counter));
+        // An alert on a counter that the program does not show would never fire.
+        if self.settings.program == Program::ProcessTorrent {
+            ensure!(
+                page.contains(DELETIONS_THAT_FAILED),
+                "/metrics has no count of failed deletions"
+            );
+        }
         Ok(count.context("/metrics has no count of errors")?.parse()?)
     }
 

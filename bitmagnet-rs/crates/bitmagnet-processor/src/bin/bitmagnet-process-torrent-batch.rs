@@ -1,11 +1,10 @@
 //! Standalone, non-deployed Rust `process_torrent_batch` queue worker.
 
-use std::convert::Infallible;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use bitmagnet_program::{run, Ended, Program, Start, StopLimit, Work};
-use bitmagnet_queue::worker::{work_until, Pace, QueueWork, Stopped, WorkerCounts};
+use bitmagnet_queue::worker::{work_until, Pace, QueueWork, WorkerCounts};
 use bitmagnet_queue::{Claim, Cleanup, DequeuedJob, JobVerdict, QueueStore, PROCESS_TORRENT_BATCH};
 use clap::Parser;
 use futures::FutureExt as _;
@@ -46,8 +45,6 @@ struct Batch {
 }
 
 impl QueueWork for Batch {
-    type FlushError = Infallible;
-
     fn claim(&self) -> Claim<'_> {
         Claim::Next(PROCESS_TORRENT_BATCH)
     }
@@ -127,9 +124,6 @@ async fn start_worker(args: &Args, start: &mut Start) -> Result<Work<()>> {
         check_jitter: Duration::ZERO,
         job_timeout: Duration::from_secs(args.job_timeout_seconds),
         stop_grace: Duration::from_secs(args.shutdown_grace_seconds),
-        // The batch queue has nothing to flush.
-        flush_every: None,
-        flush_timeout: Duration::ZERO,
     };
 
     tracing::info!(
@@ -154,11 +148,8 @@ async fn start_worker(args: &Args, start: &mut Start) -> Result<Work<()>> {
 }
 
 /// A job that was dropped is still in the queue, so that is no failure.
-fn ended_well(stopped: Option<&Stopped<Infallible>>) -> Result<()> {
-    let stopped = stopped.context("the loop did not end")?;
-    if let Err(error) = &stopped.flushed {
-        anyhow::bail!("the last flush failed: {error}");
-    }
+fn ended_well(dropped: Option<&Option<String>>) -> Result<()> {
+    dropped.context("the loop did not end")?;
     Ok(())
 }
 
