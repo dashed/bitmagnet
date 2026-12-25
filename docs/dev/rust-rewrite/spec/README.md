@@ -167,7 +167,7 @@ in `late_because`. For the broken models in `campaigns.txt`, CI only shows which
 | The routing tree of the DHT, for every history | `bitmagnet-routing-tree` | theorems in Lean about the translated code, see [`bitmagnet-proofs`](../../../../bitmagnet-proofs/README.md) | none: it is the code | `campaigns.py proofs`, in `proofs.yml` |
 | The books of a crawler stage, for every history | `bitmagnet-stage-ledger` | theorems in Lean about the translated code, see [`bitmagnet-proofs`](../../../../bitmagnet-proofs/README.md) | none: it is the code | `campaigns.py proofs`, in `proofs.yml` |
 | The places of the crawler's stages, for every budget | `bitmagnet-stage-places` | theorems in Lean about the translated code, see [`bitmagnet-proofs`](../../../../bitmagnet-proofs/README.md) | none: it is the code | `campaigns.py proofs`, in `proofs.yml` |
-| The cells of the Bloom filter and of the scrape filter, compact addresses, nodes and IDs, and both waits after a failure, for every value | `bitmagnet-bloom`, `bitmagnet-common`, `bitmagnet-dht`, `bitmagnet-metainfo`, `bitmagnet-queue` | none: the harnesses in `proofs.rs` are about [the code itself](#proofs-about-the-rust-code-itself) | none: it is the code | `campaigns.py harnesses`, in `proofs.yml` |
+| The cells of the Bloom filter and of the scrape filter, compact addresses, nodes and IDs, both waits after a failure, the time of a stop, and the hash of metadata, for every value | `bitmagnet-bloom`, `bitmagnet-common`, `bitmagnet-dht`, `bitmagnet-metainfo`, `bitmagnet-program`, `bitmagnet-queue` | none: the harnesses in `proofs.rs` are about [the code itself](#proofs-about-the-rust-code-itself) | none: it is the code | `campaigns.py harnesses`, in `proofs.yml` |
 | An import stream | `internal/importer` | `import_stream.spock`, `import_close/`, streams in `importer_integration_test.go` | `drive-go-importer.sh`, `spock_drive_integration_test.go`, `importer_integration_test.go` | `campaigns.py drivers` and `charts`, `go test ./internal/importer/...` |
 | The followers of the search indexes | `bitmagnet-search`, `bitmagnet-db` | `index_follow.spock`, `index_follow/`, histories and schedules in `follow_pg/` | `drive-index-follower.sh`, `follow_drive.rs`, `follow_pg/` | `campaigns.py drivers` and `charts`, `cargo test --test follow_pg` |
 | The open queries of the DHT | `bitmagnet-dht` | `dht_transactions.spock` | `drive-dht-transactions.sh`, `bitmagnet-dht/src/transaction/drive.rs` | `campaigns.py drivers` |
@@ -696,6 +696,7 @@ each database error the worker's `/metrics` must have counted it.
 | --- | --- |
 | `batch_worker` | It does what one loop has to |
 | `batch_worker_with_hanging_commits` | The same for a job that it drops during its `COMMIT`, which then gets through or does not |
+| `batch_worker_told_twice` | It has a job at two stops, and an hour for it each time. A second signal ends that at once |
 | `process_torrent_worker` | The same |
 | `process_torrent_worker_with_a_stalled_claim` | The same for a stop while the claim has no answer. Until [#53](https://github.com/dashed/bitmagnet/issues/53) it waited for the claim, and ran its job |
 | `bug_process_torrent_waits_for_its_claim` | If it hears of the stop only when the claim has an answer: refused at the stop, as it still runs |
@@ -1207,7 +1208,11 @@ spock test docs/dev/rust-rewrite/spec/search_route.spock
 - **A commit later than the lag** (30 seconds) is missed until the torrent changes again. A row has
   the time at which its transaction began, so this includes a deletion that takes longer than that.
 - **A deletion that is pruned before a follower reads it** leaves its documents in that index.
-  `bitmagnet-parquet merge-base` prunes, and does not look at the followers' watermarks.
+  `bitmagnet-parquet merge-base --dsn` prunes, and does not look at the followers' watermarks. It
+  keeps the deletions of the last day before the cut of its new base, or of `--prune-margin-secs`.
+  An index whose watermark is later than that loses nothing. For one that is further behind, no
+  error says so: its watermark moves on, and only a new index helps. The drivers and the generated
+  histories above don't prune.
 - **A change to `content` alone,** such as a new title, is not followed.
 - **An index whose rollback fails too** takes no more changes until its server is restarted. Searches
   go on, so the main server still reports that it serves. Its gauge `search_writable` is 0, its
@@ -1727,6 +1732,9 @@ does not say that all went well. A handler that panics costs only its own connec
 
 Such a program says how long a request may take, and the frame doesn't start it if a stop leaves less.
 The model leaves that out. The crate's tests have it.
+
+A program without an HTTP server of its own, such as the batch worker, has `()` for its address, and can't
+bring a router. For the model that is a server which nobody asks.
 
 Chance finds some ends seldom or never. So the driver has a path of its own to each of these five:
 

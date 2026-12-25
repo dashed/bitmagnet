@@ -286,6 +286,7 @@ model queue_worker::one_loop_gets_everything_done                         ok
 model queue_worker::one_loop_with_errors                                  ok
 model queue_worker::one_loop_with_stops                                   ok
 model queue_worker::one_loop_with_a_stalled_claim                         ok in only 74 states
+model queue_worker::keeps_its_job                                         ok in only 11 states
 model queue_worker::one_loop_with_hanging_commits                         ok
 model queue_worker::bug_ends_on_an_error                                  invariant State::no_error_ends_it
 model queue_worker::bug_waits_for_its_job                                 property State::a_stop_ends
@@ -726,6 +727,7 @@ driver queue_worker::batch_worker                                   waits  ok in
 driver queue_worker::batch_worker_with_errors                       waits  ok in 2 runs
 driver queue_worker::batch_worker_with_stops                        waits  ok in 4 runs
 driver queue_worker::batch_worker_with_hanging_commits              waits  ok in 1 runs
+driver queue_worker::batch_worker_told_twice                        waits  ok in 1 runs
 driver queue_worker::bug_batch_waits_for_its_job                    waits  refused_enabled
 driver queue_worker::bug_batch_is_restarted_at_once                 waits  diverges
 driver queue_worker::process_torrent_worker                         waits  ok in 4 runs
