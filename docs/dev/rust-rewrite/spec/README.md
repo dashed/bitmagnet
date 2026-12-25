@@ -1106,7 +1106,8 @@ gate, which holds a request before its first statement, and the worker after it 
 before it ends its job. A request that fails does so in a trigger, or loses its connection. A job fails
 because the search for films does, or because the connection breaks that the worker reads with. If all
 of them break, the worker can't say so, and the job is there for the next one. The search for films is a
-stand-in, and so is the importer. The crawler isn't there.
+stand-in, and so is the importer. The crawler isn't there, and a rematch is not driven: without one, a
+film that was found before stays.
 
 | Test | The model | Must |
 | --- | --- | --- |

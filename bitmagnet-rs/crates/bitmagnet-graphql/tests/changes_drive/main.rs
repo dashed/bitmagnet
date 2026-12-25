@@ -112,6 +112,9 @@ async fn serve() -> Result<()> {
 }
 
 /// What a test has to come across, or it has shown little.
+///
+/// That a purge has to wait is not in this list, and can't be. The model of `as_before` does not allow
+/// that step, so it comes up only if spock tries it anyway. The test `a_purge_waits` shows it each time.
 #[derive(Debug, Default)]
 struct Happened {
     /// These were committed between the worker's read and its write.
@@ -135,7 +138,7 @@ struct Happened {
 impl Happened {
     fn each(&self) -> Result<()> {
         eprintln!("{self:?}");
-        // Today's purge can't be committed while a job runs: that is the test `a_purge_waits`.
+        // Today's purge can't be committed while a job runs.
         let between = Change::ALL
             .into_iter()
             .filter(|change| *change != Change::Purge);

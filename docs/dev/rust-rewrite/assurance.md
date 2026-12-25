@@ -562,7 +562,7 @@ What a user is told of a deletion, a tag, a reprocess or a purge is true, a refu
 - **Specification:** `docs/dev/rust-rewrite/spec/user_changes.spock`
 - **Evidence:** `model user_changes::*`, `driver user_changes::*`
 - **Controls:** in the same campaigns
-- **Bounds:** One torrent, two requests, one worker, and up to one import and one failure of the worker. 30 histories on PostgreSQL. The crawler is only in the model.
+- **Bounds:** One torrent, two requests, one worker, and up to one import and one failure of the worker. 30 histories on PostgreSQL. The crawler is only in the model, and a rematch is not driven.
 - **Missing:** One path for all changes. Today a purge waits for the worker, and a deletion that is sent again hits a torrent that was imported since.
 - **Architecture:** Each change is one type with an answer, and one function opens the transaction, makes the change, commits and answers.
 - **Way to L4:** The same driver, with the new functions and without the exceptions of today's.
