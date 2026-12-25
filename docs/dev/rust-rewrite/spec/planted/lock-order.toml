@@ -1,0 +1,92 @@
+# `bitmagnet_lock_order` and `bitmagnet_db::Write`: one order for all locks, a transaction that keeps to it, and a
+# commit with three answers. What goes wrong without each rule is in lock_order.spock.
+
+[programs.order]
+cargo = "-p bitmagnet-lock-order --lib"
+
+[programs.write]
+cargo = "-p bitmagnet-db --test bounded_pg"
+databases = { BITMAGNET_POSTGRES_DSN = "bitmagnet_bounded_test" }
+
+[[bugs]]
+name = "the sources come before their torrents"
+file = "crates/bitmagnet-lock-order/src/lib.rs"
+edits = [
+  { old = "Self::Torrents => 3,", new = "Self::Torrents => 5," },
+  { old = "Self::Sources => 5,", new = "Self::Sources => 3," },
+]
+caught_by = [
+  { program = "order", test = "tests::the_list_is_the_order", message = "Torrents, Hints" },
+  { program = "write", refused = "evaluation panicked: assertion failed: " },
+]
+
+[[bugs]]
+name = "the order lets a transaction wait for one kind twice"
+file = "crates/bitmagnet-lock-order/src/lib.rs"
+edits = [
+  { old = "self.rank() < next.rank()", new = "self.rank() <= next.rank()" },
+]
+caught_by = [
+  { program = "order", test = "tests::the_list_is_the_order", message = "Claim, Claim" },
+  { program = "write", refused = "evaluation panicked: assertion failed: " },
+]
+
+[[bugs]]
+name = "the types let a transaction wait for one kind twice"
+file = "crates/bitmagnet-db/src/write.rs"
+edits = [
+  { old = "impl Place for $place {}\n", new = "impl Place for $place {}\n                impl After<$place> for $place {}\n" },
+]
+caught_by = [
+  { program = "write", refused = "type annotations needed" },
+]
+
+[[bugs]]
+name = "the types let a transaction go back"
+file = "crates/bitmagnet-db/src/write.rs"
+edits = [
+  { old = "impl After<$first> for $later {}", new = "impl After<$first> for $later {}\n                impl After<$later> for $first {}" },
+]
+caught_by = [
+  { program = "write", refused = "type annotations needed" },
+]
+
+[[bugs]]
+name = "a write whose commit has no answer is taken for rolled back"
+file = "crates/bitmagnet-db/src/write.rs"
+edits = [
+  { old = "=> Commit::Unknown(error)", new = "=> Commit::RolledBack(error)" },
+]
+caught_by = [
+  { program = "write", test = "a_write_says_what_became_of_it", message = "RolledBack(TimedOut)" },
+]
+
+[[bugs]]
+name = "a write that is refused at its commit is taken for unknown"
+file = "crates/bitmagnet-db/src/write.rs"
+edits = [
+  { old = "=> Commit::RolledBack(error)", new = "=> Commit::Unknown(error)" },
+]
+caught_by = [
+  { program = "write", test = "a_write_says_what_became_of_it", message = "Unknown(Database(" },
+]
+
+[[bugs]]
+name = "taking back a part ends the whole transaction"
+file = "crates/bitmagnet-db/src/bounded.rs"
+edits = [
+  { old = "ROLLBACK TO SAVEPOINT part; RELEASE SAVEPOINT part", new = "ROLLBACK; BEGIN" },
+]
+caught_by = [
+  { program = "write", test = "a_part_of_a_step_can_be_taken_back", message = "left: [3] right: [1, 3]" },
+]
+
+[[bugs]]
+name = "a part that is taken back stays"
+file = "crates/bitmagnet-db/src/bounded.rs"
+edits = [
+  { old = "ROLLBACK TO SAVEPOINT part; RELEASE SAVEPOINT part", new = "RELEASE SAVEPOINT part" },
+]
+caught_by = [
+  { program = "write", test = "a_part_of_a_step_can_be_taken_back", message = "left: [1, 2, 3] right: [1, 3]" },
+]

@@ -976,9 +976,12 @@ dependencies = [
 name = "bitmagnet-db"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "bitmagnet-common",
  "bitmagnet-lock-order",
  "bitmagnet-model",
+ "reqwest",
+ "serde_json",
  "sqlx",
  "thiserror 2.0.18",
  "tokio",

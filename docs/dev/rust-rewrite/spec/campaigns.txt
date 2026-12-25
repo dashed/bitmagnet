@@ -457,6 +457,8 @@ model lock_order::bug_one_kind_in_two_goes            invariant State::nobody_wa
 model lock_order::bug_the_keys_are_not_sorted         invariant State::nobody_waits_in_a_circle
 model lock_order::bug_what_did_not_wait_is_forgotten  invariant State::nobody_waits_in_a_circle
 model lock_order::bug_the_claim_is_forgotten          invariant State::nobody_waits_in_a_circle
+model lock_order::driven                              ok
+model lock_order::driven_by_three                     ok
 
 model stable_filter::stable_filter                                        ok
 model stable_filter::known_limit_a_hash_that_was_added_is_forgotten       invariant State::a_hash_that_was_added_is_found
@@ -810,6 +812,11 @@ driver shared_filter::bug_takes_the_filter_first                  works  diverge
 driver shared_filter::bug_keeps_what_failed                       works  diverges
 driver shared_filter::bug_refuses_everything                      works  refused_enabled before its first step
 
+driver lock_order::transactions_in_order                   works  ok in 40 runs
+driver lock_order::three_transactions_in_order             works  ok in 40 runs
+driver lock_order::bug_real_statement_sorts_the_other_way  works  diverges
+driver lock_order::bug_real_claim_is_forgotten             works  diverges
+
 driver lost_replies::real_worker                                  works  ok in 54 runs
 driver lost_replies::real_worker_after_a_deletion                     works  ok in 54 runs
 driver lost_replies::bug_real_worker_takes_silence_for_success    works  diverges
@@ -980,6 +987,9 @@ test bounded_pg::a_commit_gives_out_what_it_has_written                         
 test bounded_pg::a_commit_that_fails_gives_out_the_error                              ok
 test bounded_pg::without_a_commit_nothing_is_written                                  ok
 test bounded_pg::a_commit_without_an_answer_is_unknown                                ok
+test bounded_pg::work_is_there_as_a_whole_or_not_at_all                               ok
+test bounded_pg::a_write_says_what_became_of_it                                       ok
+test bounded_pg::a_part_of_a_step_can_be_taken_back                                   ok
 
 # reader_pg is bitmagnet-db's, and has nothing to do with the module `reader` above.
 test reader_pg::after_the_limit_the_query_is_gone                                     ok

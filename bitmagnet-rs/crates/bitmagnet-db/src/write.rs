@@ -34,9 +34,34 @@ pub mod place {
     impl sealed::Place for Nothing {}
     impl Place for Nothing {}
 
-    /// Each place comes after those before it in the list, and after no others. The list is checked
-    /// against the order that is proven.
+    /// Each place comes after those before it in the list, and after no others. For every pair, the
+    /// compiler compares that with the order that is proven.
     macro_rules! places {
+        (in order $first:ident $($later:ident)*) => {
+            places!($first is not after $first);
+            $(
+                impl After<$first> for $later {}
+                const _: () = assert!(Lock::$first.may_wait_for(Lock::$later));
+                places!($first is not after $later);
+            )*
+            places!(in order $($later)*);
+        };
+        (in order) => {};
+        ($place:ident is not after $at:ident) => {
+            const _: () = {
+                assert!(!Lock::$at.may_wait_for(Lock::$place));
+                // If it were, there would be two answers, and `_` could be either.
+                trait Answer<Which> {
+                    fn one() {}
+                }
+                impl<T> Answer<()> for T {}
+                #[allow(dead_code)]
+                struct ItIs;
+                impl<T: After<$at>> Answer<ItIs> for T {}
+                let _ = <$place as Answer<_>>::one;
+            };
+        };
+        // The last rule, because `in` would do for a place too.
         ($($place:ident)*) => {
             $(
                 #[doc = concat!("As [`Lock::", stringify!($place), "`].")]
@@ -49,14 +74,6 @@ pub mod place {
             const _: () = assert!([$(Lock::$place),*].len() == Lock::ALL.len());
             places!(in order $($place)*);
         };
-        (in order $first:ident $($later:ident)*) => {
-            $(
-                impl After<$first> for $later {}
-                const _: () = assert!(Lock::$first.may_wait_for(Lock::$later));
-            )*
-            places!(in order $($later)*);
-        };
-        (in order) => {};
     }
 
     places!(Claim SourceNames Torrents Hints Sources Films Deletions Filter Jobs Settled);

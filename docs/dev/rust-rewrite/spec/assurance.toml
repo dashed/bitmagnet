@@ -706,6 +706,26 @@ needs = ["[#52](https://github.com/dashed/bitmagnet/issues/52)"]
 ]
 
 [[guarantee]]
+id = "lock-order"
+part = "Classification and deletion"
+promise = "Transactions that are written with `Write` never wait for each other in a circle"
+owner = ["bitmagnet-rs/crates/bitmagnet-db/src/write.rs", "bitmagnet-rs/crates/bitmagnet-lock-order/src/lib.rs"]
+spec = ["docs/dev/rust-rewrite/spec/lock_order.spock", "bitmagnet-proofs/LockOrder/Spec.lean"]
+programs = ["bitmagnet-processor"]
+levels = [1, 2]
+evidence = ["model lock_order::*", "test bounded_pg::a_write_*"]
+by_construction = "Each step names the kind of lock that it may wait for, and the types have no step to an earlier kind or to the same one again. The compiler compares them with the order of `bitmagnet-lock-order`, for every pair of kinds. What a job writes begins after its claim."
+bypasses = "Everybody who begins a transaction in another way: the files under `only_in` of `commit-outcome`. Go's transactions have orders of their own."
+bounds = "Up to three programs with one lock of each of four kinds, and two with two locks of each, in the model."
+missing = "The other writers: only the worker's save and deletion of versions use it so far. That a statement locks no more than its step says is not checked: foreign keys, triggers and unique indexes lock rows that it doesn't name."
+change = "The list of files that begin a transaction in another way gets shorter with each writer that moves."
+technique = "Types for the order, Spock for what goes wrong without each rule, and Lean for any number of transactions."
+accept = "Only `bitmagnet-db` begins a transaction that writes, and official Lean accepts the theorem about the translated crate in CI."
+priority = "P1"
+target = 5
+needs = ["[#239](https://github.com/dashed/bitmagnet/issues/239)", "[#52](https://github.com/dashed/bitmagnet/issues/52)"]
+
+[[guarantee]]
 id = "deletions"
 part = "Classification and deletion"
 promise = "A torrent that the classifier deletes goes away, and no other, nor one that changed since it was read"

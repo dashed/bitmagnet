@@ -37,6 +37,8 @@ const TWICE: Bool;
 const SORTED: Bool;
 // What was taken without waiting counts as held.
 const COUNTS: Bool;
+// A step asks for all its locks at once, until it has to wait. Otherwise others can come in between.
+const AT_ONCE: Bool;
 // The claim of a job is held on another connection than what the job writes, and counts there.
 const CLAIM_COUNTS: Bool;
 
@@ -68,6 +70,11 @@ fn rank(kind: Kind) -> Nat {
         Jobs => 9,
         Settled => 10,
     }
+}
+
+// All of these are of one kind.
+fn one_with(locks: Set<Lock>, key: Key) -> Lock {
+    ([Claim, Torrents, Sources, Films].filter(fn(kind) { (kind, key) in locks }).head(), key)
 }
 
 impl State {
@@ -134,29 +141,23 @@ impl State {
     // A step begins, which will wait for these locks if it has to.
     action step(self, p: Program, kind: Kind, keys: Set<Key>) -> State {
         require kind in KINDS && keys != {} && self.is_between_steps(p) && self.may_go_to(p, kind);
-        Self {
+        let begun = Self {
             ..self,
             place: self.place.update(p, Some(kind)),
             todo: self.todo.update(p, {(kind, key) for key in keys}),
-        }
+        };
+        begun.goes_on(p)
     }
 
     // The next lock of the step. It gets it, or waits.
     action ask(self, p: Program, key: Key) -> State {
         require let Some(kind) = self.place[p];
-        require (kind, key) in self.todo[p] && !self.waits(p);
+        require !AT_ONCE && (kind, key) in self.todo[p] && !self.waits(p);
         require !SORTED
         || all other: Key {
             (kind, other) in self.todo[p] ==> key <= other
         };
-        if self.is_free(p, (kind, key)) {
-            self.gets(p, (kind, key))
-        } else {
-            Self {
-                ..self,
-                line: self.line.push((p, (kind, key))),
-            }
-        }
+        self.asks_for(p, (kind, key))
     }
 
     // A whole step that takes what is free of these locks, and leaves out the others.
@@ -183,11 +184,28 @@ impl State {
         ended.lets_in(self.line)
     }
 
-    fn gets(self, p: Program, lock: Lock) -> State {
-        Self {
-            ..self,
-            todo: self.todo.update(p, self.todo[p] - {lock}),
-            has: self.has.update(p, self.has[p] | {lock}),
+    fn asks_for(self, p: Program, lock: Lock) -> State {
+        if self.is_free(p, lock) {
+            let got = Self {
+                ..self,
+                todo: self.todo.update(p, self.todo[p] - {lock}),
+                has: self.has.update(p, self.has[p] | {lock}),
+            };
+            got.goes_on(p)
+        } else {
+            Self {
+                ..self,
+                line: self.line.push((p, lock)),
+            }
+        }
+    }
+
+    fn goes_on(self, p: Program) -> State {
+        if AT_ONCE && self.todo[p] != {} {
+            let key = {lock.1 for lock in self.todo[p]}.min();
+            self.asks_for(p, one_with(self.todo[p], key))
+        } else {
+            self
         }
     }
 
@@ -196,15 +214,7 @@ impl State {
             self
         } else {
             let (p, lock) = line.head();
-            let after = if self.is_free(p, lock) {
-                self.gets(p, lock)
-            } else {
-                Self {
-                    ..self,
-                    line: self.line.push((p, lock)),
-                }
-            };
-            after.lets_in(line.tail())
+            self.asks_for(p, lock).lets_in(line.tail())
         }
     }
 
@@ -284,6 +294,7 @@ model ordered {
     const TWICE = false;
     const SORTED = true;
     const COUNTS = true;
+    const AT_ONCE = false;
     const CLAIM_COUNTS = true;
     init = State::init;
     next = State::next;
@@ -350,4 +361,55 @@ model bug_the_claim_is_forgotten {
     const KEYS = 1;
     const CLAIM_COUNTS = false;
     expect = invariant(State::nobody_waits_in_a_circle);
+}
+
+// ---- The real transactions
+
+// What the driver takes `Write` through, on PostgreSQL.
+model driven {
+    ..ordered;
+    type Program = {p, q};
+    const KINDS = {Claim, Torrents, Sources, Films};
+    const AT_ONCE = true;
+}
+
+// If two wait for one lock, the first gets it.
+model driven_by_three {
+    ..driven;
+    type Program = {p, q, r};
+    const KEYS = 1;
+}
+
+test transactions_in_order {
+    model = driven;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-lock-order.sh";
+    args = ["p,q"];
+    seeds = 40;
+    steps = 40;
+    strategy = random;
+    disabled_every = 4;
+    // `ask` is for the models in which others come in between.
+    coverage = partial;
+}
+
+test three_transactions_in_order {
+    ..transactions_in_order;
+    model = driven_by_three;
+    args = ["p,q,r"];
+}
+
+// A statement that locks its rows in the other direction.
+test bug_real_statement_sorts_the_other_way {
+    ..transactions_in_order;
+    args = ["p,q", "sorts-the-other-way"];
+    expect = diverges;
+}
+
+// The writes of a job begin as if there were no claim.
+test bug_real_claim_is_forgotten {
+    ..transactions_in_order;
+    args = ["p,q", "forgets-the-claim"];
+    expect = diverges;
 }

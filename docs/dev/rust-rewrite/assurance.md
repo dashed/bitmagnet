@@ -46,6 +46,7 @@ Go's behaviour is no specification of a guarantee. Only the parsers and the clas
 | Queue | [A finished job is deleted once its time is up, no other job ever is, and somebody does it in every step of the switch from Go to Rust and back](#queue-cleanup) | L1, L2, L3 | L3 | P1 |
 | Queue | [The wait before a retry stays within its limits for every number of retries](#backoff) | L5 | L5 | P2 |
 | Classification and deletion | [A commit whose reply is lost counts as unknown, never as done or as rolled back](#commit-outcome) | L1, L2, L3 | L4 | P0 |
+| Classification and deletion | [Transactions that are written with `Write` never wait for each other in a circle](#lock-order) | L1, L2 | L5 | P1 |
 | Classification and deletion | [A torrent that the classifier deletes goes away, and no other, nor one that changed since it was read](#deletions) | L1, L2, L3 | L4 | P1 |
 | Classification and deletion | [A result is saved only for the version of the torrent that it was made from, and one row is left](#fresh-classification) | L1, L2, L3 | L3 | P1 |
 | Classification and deletion | [What a user is told of a deletion, a tag, a reprocess or a purge is true, a refused request changed nothing, and only an import brings a deleted torrent back](#user-changes) | L1, L2, L3 | L4 | P1 |
@@ -554,6 +555,24 @@ A commit whose reply is lost counts as unknown, never as done or as rolled back.
 - **Way to L4:** The list of files that begin a transaction gets shorter with each change, and CI keeps it from growing.
 - **Done when:** Only `bitmagnet-db` begins a transaction that writes.
 - **Depends on:** [#52](https://github.com/dashed/bitmagnet/issues/52)
+
+### lock-order
+
+Transactions that are written with `Write` never wait for each other in a circle.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-db/src/write.rs`, `bitmagnet-rs/crates/bitmagnet-lock-order/src/lib.rs`
+- **Programs:** `bitmagnet-processor`
+- **Ways around it:** Everybody who begins a transaction in another way: the files under `only_in` of `commit-outcome`. Go's transactions have orders of their own.
+- **Now:** L1, L2.
+- **Specification:** `docs/dev/rust-rewrite/spec/lock_order.spock`, `bitmagnet-proofs/LockOrder/Spec.lean`
+- **Evidence:** `model lock_order::*`, `test bounded_pg::a_write_*`
+- **Controls:** in the same campaigns
+- **Bounds:** Up to three programs with one lock of each of four kinds, and two with two locks of each, in the model.
+- **Missing:** The other writers: only the worker's save and deletion of versions use it so far. That a statement locks no more than its step says is not checked: foreign keys, triggers and unique indexes lock rows that it doesn't name.
+- **Architecture:** The list of files that begin a transaction in another way gets shorter with each writer that moves.
+- **Way to L5:** Types for the order, Spock for what goes wrong without each rule, and Lean for any number of transactions.
+- **Done when:** Only `bitmagnet-db` begins a transaction that writes, and official Lean accepts the theorem about the translated crate in CI.
+- **Depends on:** [#239](https://github.com/dashed/bitmagnet/issues/239), [#52](https://github.com/dashed/bitmagnet/issues/52)
 
 ### deletions
 

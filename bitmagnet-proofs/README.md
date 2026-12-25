@@ -8,6 +8,7 @@ compare them with the code. `BatchPlan` uses one of those definitions as its spe
 | Crate                    | Promise                                                                                      | Folder                                                                     |
 | ------------------------ | -------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
 | `bitmagnet-batch-plan`   | Each torrent of a batch is planned once, a chunk is bounded, and a batch ends                | [`BatchPlan`](BatchPlan) ([below](#the-batch-planner))                     |
+| `bitmagnet-lock-order`   | Transactions that take their locks in this order never wait for each other in a circle       | [`LockOrder`](LockOrder) ([below](#the-order-of-the-locks))                |
 | `bitmagnet-routing-tree` | The tree is the set of the IDs that were admitted and not dropped, and answers like that set | [`RoutingTree`](RoutingTree) ([below](#the-routing-tree))                  |
 | `bitmagnet-stage-ledger` | The books of a crawler stage show what became of each item and each result                   | [`StageLedger`](StageLedger) ([below](#the-books-of-a-crawler-stage))      |
 | `bitmagnet-stage-places` | The places of the crawler's stages stay within a budget, and no split of it is faster        | [`StagePlaces`](StagePlaces) ([below](#the-places-of-the-crawlers-stages)) |
@@ -161,6 +162,38 @@ Three mistakes in the definition, with the right code, stop a proof too: it take
 one (`ascend_spec`), it ends a chunk at a full page (`page_spec`), it wants a page too many (`wants_a_page_spec`).
 
 CI doesn't run any of this again.
+
+## The order of the locks
+
+`bitmagnet_db::Write` takes its locks in steps, each of one kind, and a step for a kind that comes too early doesn't
+compile. The crate has the order of the kinds and one question, `may_wait_for`. `Spec.lean` has any number of
+programs that keep to such an order, and says what each may do:
+
+- **Ask:** a statement asks for locks of one kind, sorted by their keys. The kind comes after all that the program has
+  got to.
+- **Get** what it asks for, **or leave it out.** Nothing is assumed about who gets a lock, or when.
+- **Take** something without waiting. That may be of any kind, and counts as held from then on.
+- **Give up** some of its locks, or all. Its place may go back as far as what it still holds.
+
+A program is all connections of one process that wait for each other. So a claim that is held on one of them counts
+for the others.
+
+| Promise                                                           | Theorems                                  |
+| ----------------------------------------------------------------- | ----------------------------------------- |
+| 1. No program waits for itself, not through any number of others. | `no_circle`                               |
+| 2. Of finitely many programs, one waits for nobody.               | `somebody_waits_for_nobody`               |
+| 3. The code always answers, and its answers are one strict order. | `may_wait_for_answers`, `one_comes_first` |
+| 4. `Lock::ALL` has every kind, in that order.                     | `all_is_the_order`                        |
+
+`somebody_can_wait` is there so that 1 and 2 are not about programs that never wait.
+
+**Bounds and assumptions:**
+
+- **That a program does nothing else is not proven.** The compiler keeps the kinds in order, by the types of `Write`.
+  That a statement locks only what its step says, and sorted, is up to whoever writes it.
+- **All of them have to keep to it.** Go's transactions don't, nor does a statement that somebody types in.
+- **It is about locks of the database.** A program that waits for a free connection, or for a queue in its memory,
+  waits outside of this.
 
 ## The routing tree
 
