@@ -86,7 +86,7 @@ async fn real_pg_torrent_delete_round_trip_matches_go_with_rollback() {
     );
     assert_eq!(go_seed.bloom_oid, admission.blocked_torrents_oid);
     assert_eq!(go_seed.bloom_encoded.len(), FILTER_BYTES);
-    bitmagnet_blocking::validate_go_blocked_torrents_filter(&go_seed.bloom_encoded)
+    bitmagnet_blocking::check_filter(&go_seed.bloom_encoded)
         .expect("Go seed strictly decodes with the Rust production geometry");
 
     let delete_c = execute_delete(&schema, vec![HASH_C.to_owned(), HASH_C.to_owned()]).await;
@@ -104,7 +104,7 @@ async fn real_pg_torrent_delete_round_trip_matches_go_with_rollback() {
     assert_eq!(after_c.bloom_updated_at, go_seed.bloom_updated_at);
     assert_eq!(after_c.bloom_encoded.len(), FILTER_BYTES);
     assert_ne!(after_c.bloom_encoded, go_seed.bloom_encoded);
-    bitmagnet_blocking::validate_go_blocked_torrents_filter(&after_c.bloom_encoded)
+    bitmagnet_blocking::check_filter(&after_c.bloom_encoded)
         .expect("Rust C checkpoint strictly decodes with the production geometry");
 
     set_large_object_update(&admin_pool, after_c.bloom_oid, false).await;
@@ -121,7 +121,14 @@ async fn real_pg_torrent_delete_round_trip_matches_go_with_rollback() {
         .await
         .expect("restored exact large-object ACL is admitted");
     assert_eq!(readmitted, admission);
-    let retry_d = execute_delete(&schema, Vec::new()).await;
+    let nothing = execute_delete(&schema, Vec::new()).await;
+    assert_delete_success(nothing);
+    assert_eq!(
+        read_torrent_delete_snapshot(&admin_pool).await,
+        after_c,
+        "a deletion that failed is forgotten, whatever is deleted next"
+    );
+    let retry_d = execute_delete(&schema, vec![HASH_D.to_owned()]).await;
     assert_delete_success(retry_d);
     let after_d = read_torrent_delete_snapshot(&admin_pool).await;
     assert_rows(
@@ -136,8 +143,8 @@ async fn real_pg_torrent_delete_round_trip_matches_go_with_rollback() {
     assert_eq!(after_d.bloom_updated_at, go_seed.bloom_updated_at);
     assert_eq!(after_d.bloom_encoded.len(), FILTER_BYTES);
     assert_ne!(after_d.bloom_encoded, after_c.bloom_encoded);
-    bitmagnet_blocking::validate_go_blocked_torrents_filter(&after_d.bloom_encoded)
-        .expect("Rust retained-buffer retry strictly decodes with the production geometry");
+    bitmagnet_blocking::check_filter(&after_d.bloom_encoded)
+        .expect("Rust D checkpoint strictly decodes with the production geometry");
 
     let invalid = execute_delete(&schema, vec!["not-a-hash".to_owned()]).await;
     assert!(

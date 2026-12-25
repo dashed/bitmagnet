@@ -1,5 +1,32 @@
 package bloom
 
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	boom "github.com/tylertreat/BoomFilters"
+)
+
+// A filter with a fixed size has to forget. Three later additions are enough, if each lowers the same
+// one of the cells of a hash. This filter has so few cells that every addition lowers all of them,
+// wherever it starts. The real one lowers 49 of 100 million.
+func TestStableBloomFilterForgets(t *testing.T) {
+	t.Parallel()
+
+	filter := boom.NewStableBloomFilter(54, defaultD, defaultFpRate)
+	require.Equal(t, filter.Cells(), filter.P())
+
+	hash, other := []byte("a hash"), []byte("another one")
+	filter.Add(hash)
+	filter.Add(other)
+	filter.Add(other)
+	assert.True(t, filter.Test(hash))
+
+	filter.Add(other)
+	assert.False(t, filter.Test(hash))
+}
+
 //
 // This is a very basic benchmark for false positive/negative rates of the stable bloom filter;
 // leaving it in placs as it's handy to have.

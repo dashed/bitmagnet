@@ -20,7 +20,9 @@ on:
       - .github/workflows/ghcr.yml
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # Each commit of the main line keeps its own run. In one group, GitHub cancels a run that waits as soon as
+  # the next one does.
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -188,12 +190,25 @@ jobs:
           flavor: |
             latest=auto
 
+      # Runs of several commits can overlap, and an older one must not take the tag of the branch back.
+      - name: See whether this is still the newest commit of its branch
+        id: tip
+        run: |
+          tip="$GITHUB_SHA"
+          if [ "$GITHUB_REF_TYPE" = branch ]; then
+            tip="$(git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_REF" | cut -f1)"
+            test -n "$tip"
+          fi
+          echo "commit=$tip" | tee -a "$GITHUB_OUTPUT"
+
       - name: Create manifest list and push
+        if: steps.tip.outputs.commit == github.sha
         working-directory: /tmp/digests
         run: |
           docker buildx imagetools create $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
             $(printf '${{ env.REGISTRY_IMAGE }}@sha256:%s ' *)
 
       - name: Inspect image
+        if: steps.tip.outputs.commit == github.sha
         run: |
           docker buildx imagetools inspect ${{ env.REGISTRY_IMAGE }}:${{ steps.meta.outputs.version }}

@@ -1,6 +1,5 @@
-import type { QueueJobStatus, QueueJobsOrderByField } from "../../graphql/generated/graphql";
+import type { JobOrderField, JobStatus, Order } from "../../api";
 import { queueMetricStatuses } from "../../metrics/normalize";
-import type { QueueOrderSelection } from "./variables";
 
 export const QUEUE_NAMES = ["process_torrent", "process_torrent_batch"] as const;
 
@@ -23,13 +22,13 @@ export const QUEUE_ORDER_OPTIONS = [
   },
 ] as const satisfies ReadonlyArray<{
   defaultDescending: boolean;
-  field: QueueJobsOrderByField;
+  field: JobOrderField;
 }>;
 
 export const DEFAULT_QUEUE_ORDER = {
   descending: true,
   field: "ran_at",
-} as const satisfies QueueOrderSelection;
+} as const satisfies Order<JobOrderField>;
 
 export const DEFAULT_QUEUE_PAGE_SIZE = 20;
 
@@ -44,7 +43,7 @@ export function sortQueues(values: readonly string[]) {
   });
 }
 
-export function sortStatuses(values: readonly QueueJobStatus[]) {
+export function sortStatuses(values: readonly JobStatus[]) {
   const statusOrder = new Map(QUEUE_STATUSES.map((status, index) => [status, index]));
 
   return [...values].sort((left, right) => statusOrder.get(left)! - statusOrder.get(right)!);
