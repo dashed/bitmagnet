@@ -261,8 +261,8 @@ fn register_writer_metrics_from_source(source: WriterSnapshotSource) {
 /// For each stage. Its four numbers of places are always as many as it has.
 ///
 /// If all places of a stage hand on, the brake is a stage somewhere after it, and all places of
-/// that one work or are held back. If many are held back, the limit for single addresses is the brake
-/// ([`DhtCrawlerStagePlaces`]).
+/// that one work or are held back. If many are held back, the limit for single addresses is
+/// the brake ([`DhtCrawlerStagePlaces`]).
 fn register_places_metrics(source: &WriterSnapshotSource) {
     type Value = fn(DhtCrawlerStagePlaces) -> f64;
     let metrics: [(&str, &str, Value); 8] = [
