@@ -35,10 +35,14 @@ fn a_description_that_nobody_gets_is_a_failure() {
 fn the_file_is_up_to_date() {
     let file: Value = serde_json::from_str(include_str!("../openapi.json")).expect("JSON");
     let api = Api::new();
-    assert!(
-        &file == api.description(),
-        "write it again: cargo run -p bitmagnet-api -- describe > crates/bitmagnet-api/openapi.json"
-    );
+    if &file != api.description() {
+        // Whoever can't build it here takes it from the log of CI.
+        println!("{:#}", api.description());
+        panic!(
+            "write it again: \
+             cargo run -p bitmagnet-api -- describe > crates/bitmagnet-api/openapi.json"
+        );
+    }
 }
 
 /// Whoever adds an endpoint gets this for nothing: each list, text and number that a request can

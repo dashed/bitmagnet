@@ -9,17 +9,25 @@ import (
 	"time"
 
 	"github.com/bitmagnet-io/bitmagnet/internal/blobmigration"
+	"github.com/bitmagnet-io/bitmagnet/internal/concurrency"
 	"github.com/bitmagnet-io/bitmagnet/internal/database/dao"
 	"github.com/bitmagnet-io/bitmagnet/internal/database/persist"
 	"github.com/bitmagnet-io/bitmagnet/internal/model"
 	"github.com/bitmagnet-io/bitmagnet/internal/processor"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol/metainfo"
+	"github.com/bitmagnet-io/bitmagnet/internal/protocol/untrusted"
 	"github.com/bitmagnet-io/bitmagnet/internal/queue"
 	"github.com/prometheus/client_golang/prometheus"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
+
+// newPersistTorrents returns the channel for torrents that wait to be saved, up to a minute. They hold
+// memory of the budget meanwhile, so they don't wait that long when it is filling up.
+func newPersistTorrents(budget *untrusted.Budget) concurrency.BatchingChannel[infoHashWithMetaInfo] {
+	return concurrency.NewHurryingBatchingChannel[infoHashWithMetaInfo](1000, 1000, time.Minute, budget.IsFilling)
+}
 
 // runPersistTorrents waits on the persistTorrents channel, and persists torrents to the database in batches.
 // After persisting each batch it will publish a message to the classifier,
@@ -31,6 +39,10 @@ func (c *crawler) runPersistTorrents(ctx context.Context) {
 			return
 		case is := <-c.persistTorrents.Out():
 			c.persistTorrentsInParts(ctx, c.withoutBlocked(ctx, is))
+
+			for _, i := range is {
+				i.held.Release()
+			}
 		}
 	}
 }

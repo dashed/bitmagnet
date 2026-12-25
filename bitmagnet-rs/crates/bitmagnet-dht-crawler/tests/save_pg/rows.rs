@@ -21,7 +21,7 @@ use sqlx::{AssertSqlSafe, ConnectOptions as _, Row as _};
 use tokio::sync::Mutex;
 
 use super::commit_proxy::Fate;
-use super::crawler::{hashes, request_as, Answer, Crawler, Stop, FILES};
+use super::crawler::{hashes, request_as, Crawler, Stop, FILES};
 use super::database::{Database, STAGES};
 
 const GO: &str = "BITMAGNET_CRAWLER_ROWS_GO";
@@ -371,9 +371,10 @@ async fn compare(rust: &Database, go: &mut (Go, Database), batch: &[Info]) -> Re
     if stop == Stop::Commits {
         stop = crawler.end(rust, Fate::Acknowledged).await;
     }
+    let counted = crawler.counted();
     crawler.kill(rust).await;
-    if stop != Stop::Ended(Answer::Saved) {
-        return Err(format!("the save ends with {stop:?}"));
+    if stop != Stop::Ended || counted.ended() != counted.saved {
+        return Err(format!("the save ends with {stop:?} and {counted:?}"));
     }
     let infos: Vec<_> = (hashes.into_iter())
         .zip(torrents.into_iter().map(|(raw, _)| raw))
