@@ -41,6 +41,7 @@ struct Setup {
     closers: usize,
     signals: u64,
     asks: u64,
+    clients_are_the_work: bool,
     bug: Option<String>,
 }
 
@@ -58,6 +59,7 @@ impl Setup {
             closers: 0,
             signals: 0,
             asks: 0,
+            clients_are_the_work: false,
             bug: None,
         };
         for word in words.split_whitespace() {
@@ -73,6 +75,7 @@ impl Setup {
                 "closers" => setup.closers = number() as usize,
                 "signals" => setup.signals = number().into(),
                 "asks" => setup.asks = number().into(),
+                "clients-are-the-work" => setup.clients_are_the_work = number() == 1,
                 "bug" => setup.bug = Some(value.to_owned()),
                 _ => panic!("{name} is no setting"),
             }
@@ -290,6 +293,7 @@ impl Frame {
             closer_ends,
             work_steps,
             Arc::clone(&work_goes),
+            setup.clients_are_the_work,
         );
         let task = tasks.spawn_local(frame::run(stop.clone(), outside, start_of_the_program));
 
@@ -511,7 +515,10 @@ impl Frame {
                 true
             }
             "work_asks_for_a_stop" => {
-                if work != WorkSeen::Runs || self.asks == self.setup.asks {
+                if work != WorkSeen::Runs
+                    || self.asks == self.setup.asks
+                    || self.setup.clients_are_the_work
+                {
                     return false;
                 }
                 self.asks += 1;
@@ -519,7 +526,7 @@ impl Frame {
                 self.work.send(WorkStep::Asks).is_ok()
             }
             "work_ends" => {
-                if work != WorkSeen::Runs {
+                if work != WorkSeen::Runs || self.setup.clients_are_the_work {
                     return false;
                 }
                 let ok = args[0].as_bool().unwrap();
@@ -553,14 +560,20 @@ impl Frame {
                 assert!(answer.starts_with("HTTP/1.1 200"), "{answer:?}");
                 true
             }
-            "http_breaks" => {
+            "a_handler_panics" => {
                 if self.http() != json!("Open") {
                     return false;
                 }
-                self.http_broke = true;
-                self.since.get_or_insert(now);
-                self.panics = self.request("/panic");
-                self.panics.is_some()
+                let mut panics = self.request("/panic").expect("it is open");
+                if self.setup.clients_are_the_work {
+                    let answer = self.answer(&mut panics);
+                    assert_eq!(answer.as_deref(), Some(""), "its connection is closed");
+                } else {
+                    self.http_broke = true;
+                    self.since.get_or_insert(now);
+                    self.panics = Some(panics);
+                }
+                true
             }
             "closer_ends" => {
                 let running = self
@@ -594,6 +607,7 @@ fn the_start(
     closer_ends: Vec<oneshot::Receiver<()>>,
     work_steps: mpsc::UnboundedReceiver<WorkStep>,
     work_goes: Arc<Notify>,
+    clients_are_the_work: bool,
 ) -> impl AsyncFnOnce(&mut Start) -> anyhow::Result<Work> {
     async move |start: &mut Start| {
         let given_up = shared.clone();
@@ -616,10 +630,28 @@ fn the_start(
                 StartStep::Fails => anyhow::bail!("on purpose"),
                 StartStep::Works => {
                     shared.see().has_work = true;
+                    if clients_are_the_work {
+                        return Ok(the_clients(shared));
+                    }
                     return Ok(the_work(shared, work_steps, work_goes));
                 }
             }
         }
+    }
+}
+
+/// The work of `Work::http_only`, and what this sees of its beginning and its end.
+fn the_clients(shared: Shared) -> Work {
+    let work = Work::http_only(router(shared.clone()));
+    let begin = work.begin;
+    Work {
+        begin: Box::new(|stop| {
+            shared.see().work = WorkSeen::Runs;
+            begin(stop).that_lingers(async move {
+                shared.see().work = WorkSeen::Ended { ok: true };
+            })
+        }),
+        ..work
     }
 }
 
@@ -643,7 +675,9 @@ fn the_work(
             }));
             loop {
                 match steps.recv().await.expect("the driver is there") {
-                    WorkStep::Asks => stop.begin("a part of the work has ended"),
+                    WorkStep::Asks => {
+                        stop.begin("a part of the work has ended");
+                    }
                     WorkStep::Ends { ok } => {
                         in_work.see().work = WorkSeen::Ended { ok };
                         return ok;

@@ -117,6 +117,8 @@ model dht_loop::bug_drops_the_siblings               invariant State::every_quer
 model dht_loop::bug_leaves_a_send_behind             invariant State::no_send_outlives_it
 model dht_loop::real_limit                           ok
 model dht_loop::driven                               ok in only 1 states
+model dht_loop::driven_one_failure_less              ok in only 1 states
+model dht_loop::driven_exactly_the_limit             ok in only 1 states
 
 model maintenance_stop::maintenance                              ok
 model maintenance_stop::bug_takes_a_closed_queue_for_an_own_end  invariant State::a_stop_from_outside_is_a_good_end
@@ -173,6 +175,7 @@ inductive stage_ledger::any_size~IgnoresTheLimit                  refused State:
 inductive stage_ledger::any_size~StartsWhenClosed                 refused State::start satisfies State::nothing_starts_once_closed
 
 model program_frame::program                                              ok
+model program_frame::clients_are_the_work                                 ok
 model program_frame::bug_never_runs_the_work                              invariant State::it_runs_the_work
 model program_frame::bug_misses_a_signal_during_the_start                 invariant State::hears_every_reason_to_stop
 model program_frame::bug_misses_the_second_signal                         invariant State::time_is_up_at_a_second_signal
@@ -193,6 +196,10 @@ model program_frame::bug_waits_for_metrics                                invari
 model program_frame::bug_says_clean_whatever_was_dropped                  invariant State::a_clean_report_is_true
 model program_frame::bug_fails_for_a_client                               invariant State::a_good_end_is_reported_as_clean
 model program_frame::bug_closes_nothing_after_http_broke                  invariant State::nothing_is_left_while_there_is_time
+model program_frame::bug_hurries_clients_that_are_the_work                step_property State::a_client_has_time
+model program_frame::bug_waits_for_clients_that_are_the_work              invariant State::a_client_holds_nothing_up_for_long
+model program_frame::bug_says_clean_for_work_that_it_cut                  invariant State::a_clean_report_is_true
+model program_frame::bug_one_request_ends_all                             invariant State::one_request_ends_no_other
 
 model queue_ownership::guarded_rollout                                    ok
 model queue_ownership::bug_wrong_order                                    invariant State::queue_is_served
@@ -218,7 +225,7 @@ model queue_worker::one_loop_stops                                        ok
 model queue_worker::one_loop_gets_everything_done                         ok
 model queue_worker::one_loop_with_errors                                  ok
 model queue_worker::one_loop_with_stops                                   ok
-model queue_worker::one_loop_with_a_stalled_claim                         ok
+model queue_worker::one_loop_with_a_stalled_claim                         ok in only 74 states
 model queue_worker::one_loop_with_hanging_commits                         ok
 model queue_worker::bug_ends_on_an_error                                  invariant State::no_error_ends_it
 model queue_worker::bug_waits_for_its_job                                 property State::a_stop_ends
@@ -485,11 +492,13 @@ driver stale_results::is_not_refused_in_silence                   diverges
 driver stale_results::puts_back_only_what_changed                 diverges
 driver stale_results::bug_saves_nothing                           diverges
 
-driver dht_loop::dht_loop                              ok in 150 runs
-driver dht_loop::dht_loop_to_every_corner              ok in 50 runs
-driver dht_loop::bug_dht_loop_stops_at_a_failed_reply  diverges
-driver dht_loop::bug_dht_loop_never_tries_again        diverges
-driver dht_loop::bug_dht_loop_refuses_everything       refused_enabled before its first step
+driver dht_loop::dht_loop                                  ok in 150 runs
+driver dht_loop::dht_loop_to_every_corner                  ok in 50 runs
+driver dht_loop::dht_loop_one_failure_less_than_the_limit  ok in 5 runs
+driver dht_loop::dht_loop_exactly_the_limit                ok in 2 runs
+driver dht_loop::bug_dht_loop_stops_at_a_failed_reply      diverges
+driver dht_loop::bug_dht_loop_never_tries_again            diverges
+driver dht_loop::bug_dht_loop_refuses_everything           refused_enabled before its first step
 
 driver maintenance_stop::maintenance_stop                                          ok in 300 runs
 driver maintenance_stop::maintenance_stop_to_every_corner                          ok in 50 runs
@@ -534,6 +543,7 @@ driver stage_ledger::bug_has_a_lower_limit                        refused_enable
 
 driver program_frame::frame                                               ok in 150 runs
 driver program_frame::frame_to_every_corner                               ok in 50 runs
+driver program_frame::clients_are_the_work_of_the_frame                   ok in 100 runs
 driver program_frame::bug_frame_misses_the_second_signal                  diverges
 driver program_frame::bug_frame_misses_a_signal_during_the_start          diverges
 driver program_frame::bug_frame_refuses_everything                        refused_enabled before its first step
@@ -1018,6 +1028,9 @@ harness bitmagnet_dht::compact::proofs::up_to_8_ipv4_nodes_are_written_as_specif
 harness bitmagnet_dht::compact::proofs::up_to_8_ipv6_nodes_are_read_as_specified                2 covers
 harness bitmagnet_dht::compact::proofs::up_to_8_ipv6_nodes_are_written_as_specified             2 covers
 
+harness bitmagnet_dht::failed_receive::proofs::each_failure_in_a_row_waits_twice_as_long_and_the_fifth_is_the_last  3 covers
+harness bitmagnet_dht::failed_receive::proofs::the_socket_is_gone_one_and_a_half_seconds_after_the_first_failure    1 covers
+
 harness bitmagnet_dht::inbound::proofs::a_container_ends_at_its_e_and_nowhere_else                      3 covers
 harness bitmagnet_dht::inbound::proofs::a_container_starts_with_its_letter_down_to_the_deepest_level    3 covers
 harness bitmagnet_dht::inbound::proofs::a_key_needs_a_value_before_the_dictionary_ends                  3 covers
@@ -1032,6 +1045,34 @@ harness bitmagnet_dht::inbound::proofs::a_string_of_20_bytes_is_read_as_an_id   
 harness bitmagnet_dht::inbound::proofs::a_string_with_a_long_length_is_an_error_unless_it_is_there      3 covers
 harness bitmagnet_dht::inbound::proofs::only_numbers_as_bep_3_writes_them_are_numbers                   5 covers
 harness bitmagnet_dht::inbound::proofs::the_text_of_a_number_ends_at_the_first_e                        3 covers
+
+harness bitmagnet_dht::inbound::answer_proofs::an_answer_with_both_scrape_filters_comes_out  1 covers
+harness bitmagnet_dht::inbound::answer_proofs::an_answer_with_ipv6_nodes_comes_out           1 covers
+harness bitmagnet_dht::inbound::answer_proofs::an_answer_with_nodes_comes_out                2 covers
+harness bitmagnet_dht::inbound::answer_proofs::an_answer_with_only_an_id_comes_out           1 covers
+harness bitmagnet_dht::inbound::answer_proofs::an_answer_with_peers_comes_out                1 covers
+harness bitmagnet_dht::inbound::answer_proofs::an_answer_with_samples_comes_out              1 covers, ascii_is_text for from_utf8
+harness bitmagnet_dht::inbound::answer_proofs::an_error_comes_out                            1 covers, ascii_is_text for from_utf8
+
+harness bitmagnet_dht::inbound::message_proofs::a_find_node_comes_out                            1 covers
+harness bitmagnet_dht::inbound::message_proofs::a_get_peers_comes_out                            1 covers
+harness bitmagnet_dht::inbound::message_proofs::a_list_of_one_address_brings_it                  2 covers
+harness bitmagnet_dht::inbound::message_proofs::a_ping_comes_out                                 1 covers
+harness bitmagnet_dht::inbound::message_proofs::a_sample_infohashes_comes_out                    1 covers
+harness bitmagnet_dht::inbound::message_proofs::an_announce_peer_comes_out                       1 covers, ascii_is_text for from_utf8
+harness bitmagnet_dht::inbound::message_proofs::an_announce_peer_with_an_implied_port_comes_out  1 covers, ascii_is_text for from_utf8
+harness bitmagnet_dht::inbound::message_proofs::an_ip_without_a_port_costs_nothing               2 covers
+harness bitmagnet_dht::inbound::message_proofs::an_odd_entry_costs_no_other_address              1 covers
+harness bitmagnet_dht::inbound::message_proofs::three_addresses_of_a_list_come_out_in_order      1 covers
+
+harness bitmagnet_dht::inbound::skip_proofs::a_number_is_a_part_of_the_input                2 covers
+harness bitmagnet_dht::inbound::skip_proofs::a_raw_string_is_a_part_of_the_input            2 covers
+harness bitmagnet_dht::inbound::skip_proofs::a_skipped_dictionary_ends_inside_the_input     2 covers, begin_uncounted for begin_value, any_string for parse_bytes, any_value for skip_generic
+harness bitmagnet_dht::inbound::skip_proofs::a_skipped_list_ends_inside_the_input           2 covers, begin_uncounted for begin_value, any_value for skip_generic
+harness bitmagnet_dht::inbound::skip_proofs::a_skipped_raw_container_ends_inside_the_input  2 covers, begin_uncounted for begin_value, any_value for skip_raw
+harness bitmagnet_dht::inbound::skip_proofs::a_skipped_raw_value_ends_inside_the_input      3 covers, begin_uncounted for begin_value, any_raw_string for parse_raw_bytes, any_raw_container for skip_raw_container
+harness bitmagnet_dht::inbound::skip_proofs::a_skipped_value_ends_inside_the_input          3 covers, any_string for parse_bytes, any_number for parse_integer_raw, any_value for skip_generic_dictionary, any_value for skip_generic_list
+harness bitmagnet_dht::inbound::skip_proofs::a_string_is_a_part_of_the_input                2 covers
 
 harness bitmagnet_dht::scrape::proofs::an_index_sets_its_own_bit_and_no_other        4 covers
 harness bitmagnet_dht::scrape::proofs::only_strings_of_256_bytes_are_scrape_filters  3 covers

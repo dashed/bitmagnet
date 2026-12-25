@@ -1,6 +1,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use bitmagnet_common::metrics::register_computed_counters;
+
 /// Cloneable monotonic counters for inbound DHT admission and rejection work.
 ///
 /// Clones share the same atomic counters. Each field is individually monotonic,
@@ -44,6 +46,60 @@ pub struct DhtInboundStatsSnapshot {
     /// Replies to admitted queries that could not be sent.
     pub reply_transport_failed: u64,
     pub receive_failed: u64,
+}
+
+impl DhtInboundStatsSnapshot {
+    /// Each count with its name, for the metrics. This takes the snapshot apart, so a new count that
+    /// is not in here does not compile.
+    #[must_use]
+    pub fn by_outcome(self) -> [(&'static str, u64); 12] {
+        let Self {
+            admitted,
+            denied_per_ip,
+            denied_global,
+            denied_handler_capacity,
+            rejection_queued,
+            rejection_queue_full_dropped,
+            rejection_sent,
+            rejection_encode_failed,
+            rejection_transport_failed,
+            reply_encode_failed,
+            reply_transport_failed,
+            receive_failed,
+        } = self;
+        [
+            ("admitted", admitted),
+            ("denied_per_ip", denied_per_ip),
+            ("denied_global", denied_global),
+            ("denied_handler_capacity", denied_handler_capacity),
+            ("rejection_queued", rejection_queued),
+            ("rejection_queue_full_dropped", rejection_queue_full_dropped),
+            ("rejection_sent", rejection_sent),
+            ("rejection_encode_failed", rejection_encode_failed),
+            ("rejection_transport_failed", rejection_transport_failed),
+            ("reply_encode_failed", reply_encode_failed),
+            ("reply_transport_failed", reply_transport_failed),
+            ("receive_failed", receive_failed),
+        ]
+    }
+}
+
+/// Registers `bitmagnet_dht_inbound_total`, with all of `snapshot`'s counts. Both DHT programs have
+/// the same one.
+///
+/// # Panics
+///
+/// Panics if called more than once in a process.
+pub fn register_inbound_metrics(
+    snapshot: impl Fn() -> DhtInboundStatsSnapshot + Send + Sync + 'static,
+) {
+    register_computed_counters(
+        "bitmagnet_dht_inbound_total",
+        "What became of the datagrams of the DHT: queries by whether they were admitted, refusals and \
+         replies by how sending them ended, and receives that failed.",
+        "outcome",
+        move || snapshot().by_outcome(),
+    );
 }
 
 impl DhtInboundStats {
@@ -187,5 +243,46 @@ mod tests {
         clone.record_admitted();
         stats.record_admitted();
         assert_eq!(stats.snapshot().admitted, u64::MAX);
+    }
+
+    #[test]
+    fn each_count_has_a_metric_of_its_own_name() {
+        register_inbound_metrics(|| DhtInboundStatsSnapshot {
+            admitted: 1,
+            denied_per_ip: 2,
+            denied_global: 3,
+            denied_handler_capacity: 4,
+            rejection_queued: 5,
+            rejection_queue_full_dropped: 6,
+            rejection_sent: 7,
+            rejection_encode_failed: 8,
+            rejection_transport_failed: 9,
+            reply_encode_failed: 10,
+            reply_transport_failed: 11,
+            receive_failed: 12,
+        });
+        let text = bitmagnet_common::metrics::gather_text();
+        let mut found = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("bitmagnet_dht_inbound_total{outcome=\""))
+            .collect::<Vec<_>>();
+        found.sort_unstable();
+        assert_eq!(
+            found,
+            [
+                "admitted\"} 1",
+                "denied_global\"} 3",
+                "denied_handler_capacity\"} 4",
+                "denied_per_ip\"} 2",
+                "receive_failed\"} 12",
+                "rejection_encode_failed\"} 8",
+                "rejection_queue_full_dropped\"} 6",
+                "rejection_queued\"} 5",
+                "rejection_sent\"} 7",
+                "rejection_transport_failed\"} 9",
+                "reply_encode_failed\"} 10",
+                "reply_transport_failed\"} 11",
+            ]
+        );
     }
 }

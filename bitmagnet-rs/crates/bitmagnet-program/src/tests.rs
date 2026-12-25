@@ -55,6 +55,19 @@ fn a_second_signal_can_only_shorten_the_time_to_finish() {
     assert_eq!(after(Some(16)), 15);
 }
 
+#[tokio::test(start_paused = true)]
+async fn whoever_begins_a_stop_gets_its_one_clock() {
+    let stop = Stop::new(Times::new(LONG, Duration::from_secs(20)));
+    let began = tokio::time::Instant::now();
+    let first = stop.begin("a part has ended");
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    stop.begin("another part has ended").await;
+    assert_eq!(began.elapsed(), Duration::from_secs(15));
+    first.await;
+    assert_eq!(began.elapsed(), Duration::from_secs(15));
+    assert_eq!(stop.reason(), Some(Reason::Asked("a part has ended")));
+}
+
 /// Hears one signal once `at` is over, and then nothing.
 struct Once(Option<Duration>);
 
@@ -268,6 +281,54 @@ fn a_handler_that_blocks_its_thread_does_not_keep_the_program() {
     assert_eq!(report.not_closed, ["the rest"]);
     assert_eq!(report.http, HttpEnd::StillThere);
     assert!(!report.is_clean());
+}
+
+/// A frame that gets this wrong begins the closer and drops it at once. Whether it has done anything
+/// by then is chance, so this tries often.
+#[test]
+fn nothing_closes_beside_what_is_still_there() {
+    for is_handler in [false, true] {
+        for _ in 0..300 {
+            let listener = an_address();
+            let address = listener.local_addr().unwrap();
+            let begun = Arc::new(AtomicBool::new(false));
+            let begins = Arc::clone(&begun);
+            let (release, released) = mpsc::channel::<()>();
+            let released = Arc::new(Mutex::new(released));
+            let (blocks, blocked) = mpsc::channel();
+            let stop_within = Duration::from_millis(8);
+            let report = run_on(listener, LONG, stop_within, async move |start| {
+                start.close_at_the_end("the rest", async move {
+                    begins.store(true, Ordering::Relaxed);
+                });
+                let block = move || {
+                    blocks.send(()).unwrap();
+                    let _ = released.lock().unwrap().recv();
+                };
+                let blocks_too = block.clone();
+                let router =
+                    Router::new().route("/blocks", get(move || async move { blocks_too() }));
+                Ok(Work::new(
+                    router,
+                    move |stop| async move {
+                        let _client = is_handler.then(|| asks_for(address, "/blocks"));
+                        if is_handler {
+                            blocked.recv().unwrap();
+                        }
+                        stop.begin("on purpose");
+                        if !is_handler {
+                            block();
+                        }
+                    },
+                    |_| Ok(()),
+                ))
+            });
+            let begun = begun.load(Ordering::Relaxed);
+            drop(release);
+            assert!(!begun, "a handler: {is_handler}, {report:?}");
+            assert_eq!(report.not_closed, ["the rest"]);
+        }
+    }
 }
 
 #[test]

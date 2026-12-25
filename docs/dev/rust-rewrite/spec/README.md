@@ -38,7 +38,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `maintenance_stop.spock` | Does the crawler's maintenance tell a stop from a child that ended by itself, whoever hears the stop first? | Yes. See [below](#the-end-of-the-crawlers-maintenance) |
 | `crawler_stages.spock` | Does each hash get through the stages of the crawler, or leave for a reason that is counted, also at a stop? | Yes, also if the stop takes too long. See [below](#the-stages-of-the-crawler) |
 | `stage_ledger.spock` | Do the numbers of one stage add up after every step, whatever its limit and however many hashes it takes? | Yes. Proven for every size, but for what is [below](#the-books-of-one-stage) |
-| `program_frame.spock` | Does a program hear every signal, close things in order, and end within its limit whatever its work, a client or a closer does? | Yes, for the observer. The crawler still has a copy of its own. See [below](#how-a-program-starts-runs-and-ends) |
+| `program_frame.spock` | Does a program hear every signal, close things in order, and end within its limit whatever its work, a client or a closer does? | Yes, for the two DHT programs and the JSON API. See [below](#how-a-program-starts-runs-and-ends) |
 
 ## What is established, and what isn't
 
@@ -102,6 +102,12 @@ guess, the output shows the real one. A test needs a line if its module or Go pa
 list, and an Ephyra property always does. When a branch changes a number, its line changes too.
 
 In these jobs, Cargo and Go start each test binary through `ran.sh`, which fails if no test ran.
+
+**To see whether the tests notice a bug,** write a list like `planted/worker-loop.toml`: for each bug the
+edit, the test that has to fail and a part of its message, all of it before the first run. Push it, start
+`gh workflow run planted-bugs.yml --ref BRANCH -f list=NAME`, and paste the table from the summary of that
+run into the pull request. Everybody can read both, so a list says nothing about a weakness that is still
+open, and it is only for Rust tests that need no more than PostgreSQL and everystate.
 
 | Contract | Code it is about | Model or generator | Driver or reader | What runs it |
 | --- | --- | --- | --- | --- |
@@ -1305,10 +1311,10 @@ until the crawler ends. At a second for each that is 4 s, of the 15 that the pro
 
 The crawler also stops by itself, if its network, its maintenance or a stage ends. If a stage does, all
 others are told to end at once: they drop their queues and what they work on, and count it. The same
-happens if a stop is not over after 15 of the 20 seconds that the process has. The crawler starts that
-clock itself, whoever has stopped it. A batch that the database is writing then is counted apart, as
-nobody knows whether it was saved. A torrent that is saved and still waits for room at scrape counts as
-saved, and only its scrape as dropped.
+happens if a stop is not over after 15 of the 20 seconds that the process has, or at a second signal. The
+crawler starts that clock itself, whoever has stopped it. A batch that the database is writing then is
+counted apart, as nobody knows whether it was saved. A torrent that is saved and still waits for room at
+scrape counts as saved, and only its scrape as dropped.
 
 The way back makes the pipeline a loop: the maintenance gives the stages hashes, and they give it nodes.
 A stop opens the loop there, as the maintenance does not wait for the stages. All that comes after the
@@ -1413,6 +1419,9 @@ clock that only a step moves. The driver reads the state from what the loop asks
 counters and from its free places. The real socket is not in here; the tests in
 `bitmagnet-dht/tests/no_peer_ends_the_loop.rs` have that.
 
+Five failed receives in a row hardly ever come up by chance. So two of the blocks have a history of their
+own: four failures in a row, then a query, and all of it once more; and exactly five.
+
 ```sh
 spock test docs/dev/rust-rewrite/spec/dht_loop.spock     # needs no database
 ```
@@ -1452,8 +1461,7 @@ spock test docs/dev/rust-rewrite/spec/maintenance_stop.spock     # needs no data
 
 The two DHT programs had a copy each of the same 680 lines: signals, an HTTP server, a metrics server and
 the order in which all of that ends. The copies had drifted apart. Now `bitmagnet-program` has it once,
-and a program brings only its start, its work and what has to be closed. The observer uses it. The crawler
-follows.
+and a program brings only its start, its work and what has to be closed.
 
 `program_frame.spock` is the model of that crate. A step is something that happens to the program: time
 passes, a signal comes, the start or the work ends, a client begins a request. After each step the frame
@@ -1470,6 +1478,11 @@ does all it can. These hold in all of the 227,952 states of `program`, with 3 si
 - What is left open is left because the time was over. Nothing else is an excuse, also not a handler that
   has panicked.
 - The program ends within its limit. It says that all went well if that is true, and only then.
+
+A program such as the JSON API has no other work than its clients. After a stop it takes no new request, and
+those that are under way get the time to finish that other work has. If one of them is cut then, the program
+does not say that all went well. A handler that panics costs only its own connection. The model
+`clients_are_the_work` has these rules, and a part of the driver's runs takes it.
 
 Each `bug_` model breaks one of these in one way, and is refused by the rule that it names. For example, in
 `bug_only_a_signal_starts_the_clock` a program whose work asks for a stop itself never ends.
@@ -1592,10 +1605,12 @@ The line of a harness in `campaigns.txt` ends with the number of its covers and 
 reach. Without one, an assumption that nothing satisfies would make every assertion hold. So these fail the job,
 whatever the list says: a harness without a cover, a cover that is not reached, an assertion of a harness that is not
 reached, and a run without one of Kani's checks. The list has names and not statements, so a proof can get weaker under
-its old name. For that there are the planted bugs: `kani_controls.py` changes the code in 73 places, one at a time, and
+its old name. For that there are the planted bugs: `kani_controls.py` changes the code in 104 places, one at a time, and
 names for each the proof and the check in it that has to fail. A proof that runs out of time or memory has not refused
-anything. CI runs them again if a proof or the code that it is about changes. It gives the crates to two machines, and
-a crate with a harness that is in none of the jobs fails them.
+anything. CI runs them again if a proof or the code that it is about changes. It divides the modules with harnesses among
+several jobs, and a module that none of them names fails them. The planted bugs are divided too, and
+`campaigns_test.py` checks that the jobs plant each one once. Each bug gets a copy of the workspace for itself, so a
+machine can try four at a time.
 
 ### The filter of the blocked torrents
 
@@ -1659,8 +1674,23 @@ other. Which indexes an address has comes from SHA-1, and is compared with Go fo
   the standard library reads between the `i` and the `e`. That library is taken on trust for this, both for its parser
   and for ASCII being UTF-8. With its real parser, numbers of up to 5 digits come out as they are written.
 - An ID is a string of 20 bytes.
+- A value that nobody asked for is skipped without leaving the input: that ends inside it and behind the place where it
+  began, or is an error. This holds for up to 12 bytes, at every place in them and at every depth. Each function has a
+  proof of its own, with stand-ins for those that it calls. A stand-in may do anything that the proof of the real one
+  allows. How many values there are is not part of this.
 
-Whole messages are not proven yet.
+Of the messages themselves, this much is proven, with any content in strings of fixed lengths:
+
+- From a list of up to three `values`, each address comes out, in order. An entry that is no address costs no other one.
+- An `ip` without a port costs nothing: the message comes out as if it had none.
+- `ping`, `find_node`, `get_peers`, `sample_infohashes` and `announce_peer` bring exactly what was in them: `t`, who asks,
+  the target or the hash, and the token. An announcement is proven only for the port 6881. With any digits in the port,
+  Kani doesn't know where the number ends, nor where anything behind it is, and needs more than 4 GB.
+- Answers bring exactly what was in them: only the ID, one or two nodes, two nodes with IPv6, a token and an address of
+  either family, two samples with the interval 300 and the number 1234, both scrape filters, or the error 203 with its
+  text.
+
+Messages with other keys or in another order are not proven yet.
 
 ### The wait before a job runs again
 
@@ -1673,6 +1703,10 @@ today, because every producer allows two retries.
 failure waits the first wait, each further one twice as long, and none more than the longest. Nothing overflows. A loop
 never runs without a pause, and after a failure it waits for at most five minutes. That a loop counts its failures and
 sleeps that long is not part of this.
+
+`failed_receive.rs` in `bitmagnet-dht`, for every number of failures in a row: the loop that takes every datagram waits
+100 milliseconds after the first, then twice as long each time, and ends after the fifth. That is one and a half seconds
+after the first, if a receive itself takes no time.
 
 ### What is trusted
 
