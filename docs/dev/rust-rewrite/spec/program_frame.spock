@@ -571,7 +571,26 @@ impl State {
         }
     }
 
-    // Each of the next four has only the steps to one end, which chance finds seldom or never.
+    // Each of the next five has only the steps to one end, which chance finds seldom or never.
+
+    // A signal comes before the work begins, and after something was opened. All ends well.
+    action next_stops_during_the_start(self) -> State {
+        any {
+            {
+                require self.waiting_closers() == {};
+                self.open()
+            },
+            {
+                require self.waiting_closers() != {} && self.stop == None;
+                self.signal()
+            },
+            self.closer_ends(),
+            {
+                require self.metrics == Told;
+                self.metrics_end()
+            },
+        }
+    }
 
     // The work does not go when it is dropped. What it uses is closed after it has gone.
     action next_drops_the_work(self) -> State {
@@ -987,6 +1006,11 @@ model cuts_a_client {
     next = State::next_cuts_a_client;
 }
 
+model stops_during_the_start {
+    ..program;
+    next = State::next_stops_during_the_start;
+}
+
 model drops_the_work {
     ..program;
     next = State::next_drops_the_work;
@@ -1024,13 +1048,18 @@ test frame {
     disabled_every = 8;
 }
 
-// These four refuse other steps only to keep to their path, and the real frame is right to take them.
+// These five refuse other steps only to keep to their path, and the real frame is right to take them.
 test frame_cuts_a_client {
     ..frame;
     model = cuts_a_client;
     seeds = 1;
     steps = 10;
     disabled_every = 0;
+}
+
+test frame_stops_during_the_start {
+    ..frame_cuts_a_client;
+    model = stops_during_the_start;
 }
 
 test frame_drops_the_work {
@@ -1099,7 +1128,7 @@ test bug_frame_misses_the_second_signal {
 
 // It misses one only after something was opened, so that at least one step is the same before:
 test bug_frame_misses_a_signal_during_the_start {
-    ..frame;
+    ..frame_stops_during_the_start;
     args = [
         "start=2",
         "finish=2",

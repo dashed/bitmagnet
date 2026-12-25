@@ -1528,11 +1528,12 @@ does not say that all went well. A handler that panics costs only its own connec
 Such a program says how long a request may take, and the frame doesn't start it if a stop leaves less.
 The model leaves that out. The crate's tests have it.
 
-Chance finds some ends seldom or never. So the driver has a path of its own to each of these four:
+Chance finds some ends seldom or never. So the driver has a path of its own to each of these five:
 
 | Test | The end |
 | --- | --- |
 | `frame_cuts_a_client` | A client that only asks how the work is gets cut, and all else is good. That is a good end |
+| `frame_stops_during_the_start` | A signal comes before the work begins, and what was opened is closed. That is a good end |
 | `frame_drops_the_work` | The time is up, and the work is dropped. Two closers wait until it has gone |
 | `frame_loses_its_http_server` | A handler panics. What was opened is closed all the same |
 | `frame_leaves_the_metrics` | The work asks for a stop, and the metrics server never ends |

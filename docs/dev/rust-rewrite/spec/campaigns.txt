@@ -193,6 +193,7 @@ inductive stage_ledger::any_size~StartsWhenClosed                 refused State:
 
 model program_frame::program                                              ok
 model program_frame::cuts_a_client                                        ok in only 7 states
+model program_frame::stops_during_the_start                               ok in only 5 states
 model program_frame::drops_the_work                                       ok in only 12 states
 model program_frame::loses_its_http_server                                ok in only 7 states
 model program_frame::leaves_the_metrics                                   ok in only 9 states
@@ -573,6 +574,7 @@ driver stage_ledger::bug_has_a_lower_limit                        refused_enable
 
 driver program_frame::frame                                               ok in 150 runs
 driver program_frame::frame_cuts_a_client                                 ok in 1 runs
+driver program_frame::frame_stops_during_the_start                        ok in 1 runs
 driver program_frame::frame_drops_the_work                                ok in 1 runs
 driver program_frame::frame_loses_its_http_server                         ok in 1 runs
 driver program_frame::frame_leaves_the_metrics                            ok in 1 runs
