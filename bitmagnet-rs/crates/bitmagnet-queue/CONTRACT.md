@@ -205,6 +205,21 @@ is a database error and rolls the claim back. Go has neither verdict, and no oth
 admission's worker returns them. The processor's Milestone 14 says when the
 worker uses them.
 
+## What an error of a job shows
+
+`queue_jobs.error` is written together with the job's new status. If PostgreSQL refused the text, the
+job would stay as it was and come first again at the next claim, in front of all others. So a claim
+can only write an `ErrorText`, and there is one way to make one, whatever the handler said and also for
+a panic:
+
+- An error of a job shows a URL without its query: `https://h/3/x?a=1` becomes `https://h/3/x?…`.
+- A zero byte, which PostgreSQL's `text` can't hold, becomes `U+FFFD`.
+- A text of more than 8 KiB is cut between two characters and ends in `…`.
+
+`ConsumeOutcome::Failed` and `AdmittedConsumeOutcome::Abstained` have the same text, so a log line
+shows what the row does. `without_url_queries` is the first of these rules alone, for whoever reads a
+row that is older than this.
+
 ## Making sure that a job runs
 
 The queue takes no second active job with the same fingerprint. An insert that skips the
