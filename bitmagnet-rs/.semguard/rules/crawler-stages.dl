@@ -1,0 +1,13 @@
+% Only the loops that wait for their tasks have a set of tasks.
+%
+% A stage gives its work to stage.rs, which counts the places, hands the results on and waits at the end.
+door("tokio::task::JoinSet", "crates/bitmagnet-dht-crawler/src/stage.rs").
+door("tokio::task::JoinSet", "crates/bitmagnet-dht-crawler/src/pipeline_supervisor.rs").
+door("tokio::task::JoinSet", "crates/bitmagnet-dht-crawler/src/observe_only_supervisor.rs").
+door("tokio::task::JoinSet", "crates/bitmagnet-program/src/http.rs").
+door("tokio::task::JoinSet", "crates/bitmagnet-dht/src/dht_concurrent_supervisor.rs").
+door("tokio::task::JoinSet", "crates/bitmagnet-dht/src/dht_crawler_maintenance_supervisor.rs").
+door("tokio::task::JoinSet", "crates/bitmagnet-dht/src/dht_discovered_node_find_worker.rs").
+door("tokio::task::JoinSet", "crates/bitmagnet-dht/src/dht_discovered_node_ping_worker.rs").
+door("tokio::task::JoinSet", "crates/bitmagnet-dht/src/dht_sample_infohashes_worker.rs").
+names(From, To, File, Line), door(To, _), !door(To, File), !at_home(To, File)

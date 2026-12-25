@@ -718,10 +718,7 @@ async fn a_deletion_is_part_of_a_run_and_a_skipped_one_is_refused() {
             torrent(HASH_LOCAL, "Good", Some("movie/tmdb/42")),
         ]
     };
-    for (alone, reason) in [
-        (true, Reason::NotEnabled),
-        (false, Reason::fields(["deleted"])),
-    ] {
+    for alone in [true, false] {
         let job: &[&str] = if alone {
             &[HASH_A]
         } else {
@@ -751,9 +748,13 @@ async fn a_deletion_is_part_of_a_run_and_a_skipped_one_is_refused() {
             let run = stage.end().await;
             match (deletes, COMMITS.read(&run.recording)) {
                 (true, Verdict::Conforms(_)) => {}
-                (false, Verdict::Refused(refusal)) => {
-                    assert_eq!(refusal.reason, reason, "{job:?}: {}", refusal.report);
-                }
+                // The transaction that should have deleted it is there, and it is still there after.
+                (false, Verdict::Refused(refusal)) => assert_eq!(
+                    (refusal.line, &refusal.reason),
+                    (3, &Reason::fields(["deleted"])),
+                    "{job:?}: {}",
+                    refusal.report
+                ),
                 (_, verdict) => panic!("{job:?}, deletes: {deletes}: {verdict}"),
             }
         }

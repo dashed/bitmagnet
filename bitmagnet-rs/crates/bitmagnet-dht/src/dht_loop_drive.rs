@@ -20,7 +20,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use tokio::runtime::Runtime;
 use tokio::sync::{oneshot, Semaphore};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinError, JoinHandle};
 use tokio::time::Instant;
 
 use crate::failed_receive::GONE_AFTER;
@@ -309,7 +309,7 @@ struct Dht {
     places: Arc<Semaphore>,
     stop: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<Exit>>,
-    exit: Option<Exit>,
+    exit: Option<Result<Exit, JoinError>>,
 
     // What the steps did.
     asked: usize,
@@ -376,8 +376,7 @@ impl Dht {
         }
         if self.task.as_ref().is_some_and(JoinHandle::is_finished) {
             let task = self.task.take().unwrap();
-            let exit = self.runtime.block_on(task);
-            self.exit = Some(exit.expect("the loop does not panic"));
+            self.exit = Some(self.runtime.block_on(task));
         }
     }
 
@@ -448,14 +447,16 @@ impl Dht {
             "refusals_failed": counted.rejection_transport_failed,
             "dropped": counted.rejection_queue_full_dropped,
             "told": self.was_told,
-            "over": self.exit.as_ref().map(|exit| match exit {
-                DhtConcurrentSupervisorExit::Shutdown => "Stopped",
-                DhtConcurrentSupervisorExit::Failed(_) => "SocketGone",
-            }),
+            "over": match &self.exit {
+                Some(Ok(DhtConcurrentSupervisorExit::Shutdown)) => Some("Stopped"),
+                Some(Ok(DhtConcurrentSupervisorExit::Failed(_))) => Some("SocketGone"),
+                Some(Err(_)) | None => None,
+            },
         })
     }
 
-    /// Does what the step says, or refuses it if there is nobody to do it.
+    /// Does what the step says, or refuses it if there is nobody to do it. The model has no panic, so a
+    /// step that ends in one is refused too.
     fn step(&mut self, action: &str, args: &[Value]) -> bool {
         if self.exit.is_some() || self.setup.has_bug("refuses-everything") {
             return false;
@@ -524,7 +525,7 @@ impl Dht {
             _ => panic!("{action} is no step"),
         };
         self.settle();
-        took
+        took && !matches!(self.exit, Some(Err(_)))
     }
 
     fn end_send(&self, which: impl Fn(&Sending) -> bool) -> bool {
