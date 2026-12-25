@@ -97,8 +97,9 @@ legacy bare-string error. It also records Go's unusual boolean compatibility:
 integers, byte strings, and recursively singleton lists canonicalize to an
 integer flag. Like Go, Rust accepts unsorted and duplicate keys and rejects
 noncanonical integers. Both codecs reject non-20-byte IDs. The
-oracle also records one intentional shape hardening: Rust rejects non-6/18-byte
-compact peer addresses that Go's generic IP decoding accepts. It likewise
+oracle also records one intentional difference in shape: Go's generic IP decoding
+takes compact addresses of any length, and Rust leaves out those that do not have
+6 or 18 bytes and reads the rest of the message. It likewise
 records that Go's generic fixed-array decoder pads/truncates non-256-byte
 BEP-33 filters while Rust requires the exact protocol width. The bounded
 inbound parser deliberately retains these protocol-width checks and rejects
@@ -107,13 +108,11 @@ oracle records each intentional hardening difference.
 Unknown keys remain forward-compatible and are ignored like Go; accepted
 noncanonical projections re-encode canonically.
 
-BEP-44 values are not admitted in this slice. The oracle distinguishes the Go
+BEP-44 values are checked and left out. The oracle distinguishes the Go
 argument `v` interface decoder (canonical generic dictionaries) from the Go
 return `v` raw-byte decoder, which accepts unsorted/duplicate dictionaries,
 noncanonical integers, and even a structurally terminated dictionary with an
-unpaired key. Rust validates each form with the corresponding bounded scanner
-and returns a typed `Unsupported` error instead of accepting and then losing
-signature-sensitive raw bytes.
+unpaired key. Rust checks each form with the corresponding bounded scanner.
 The excluded BEP-44 `seq`/`cas` integer fields are nevertheless shape-validated
 with Go's singleton coercion before being discarded. Their fixtures mark the
 intentional projection loss and compare acceptance plus the projected message,
@@ -491,10 +490,9 @@ pre-cancelled context proves that the adapter invokes `Server.Query`; it does
 not claim that production's outer IP-keyed limiter sends a datagram. Rust uses
 future drop or task abort for caller cancellation and exposes registry closure
 as a typed result. The existing inbound hardenings also remain in force:
-non-6/18-byte peer addresses, non-256-byte blooms, over-limit structures, and
-unsupported BEP-44 `v` can make a response time out even when the selected
-adapter method would not project that field. None of these deliberate deltas
-is relaxed by the typed client.
+non-256-byte blooms and over-limit structures can make a response time out even
+when the selected adapter method would not project that field. The typed client
+relaxes neither of them.
 
 The nineteenth bounded source-only slice extends only the pure responder over
 the shared KTable with `get_peers`, `announce_peer`, and
@@ -577,8 +575,7 @@ responder server/runtime wrappers, a BEP-33 scrape scheduler,
 BEP-44 value interpretation/storage/signing,
 BEP-9/10 metadata transfer, crawler orchestration,
 PostgreSQL, queues, images, and deployment. Unknown and excluded extension
-values other than the explicitly unsupported BEP-44 `v` are syntax-validated
-and discarded. Neither the pure registry nor the new parser is connected to
+values are syntax-validated and discarded. Neither the pure registry nor the new parser is connected to
 production, so no live DHT behavior changes.
 
 The twentieth bounded source-only slice composes the full pure responder with

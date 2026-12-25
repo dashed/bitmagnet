@@ -38,18 +38,14 @@ only the bounded migration-backed admission and transaction evidence described
 below: the gate does not poll the full worker graph or establish production
 readiness.
 
-The application process installs and polls one signal owner before its first
-listener bind, carries that same owner through database and graph startup, and
-then biased-polls it at an activation gate before steady-state supervision can
-first-poll the worker graph. Startup cleanup is bounded. Steady-state graph and
-HTTP drain receive the main graceful budget, forced joins and caller-owned pool
-closure share the reserved tail, and no join is awaited past the hard process
-deadline. A forced owner that does not join in time has explicitly absent
-terminal evidence and makes the process abnormal; finalizer recovery is
-abandoned as unproven when supervisor evidence is absent. The executable owns
-its Tokio runtime behind an unwind-safe guard whose zero-wait shutdown prevents
-a blocking OS DNS resolver from extending process exit beyond the coordinator's
-evidence boundary. The compatible DSN boundary rejects unknown query keys
+How the executable starts, hears signals and ends in time is the frame of every
+program, `bitmagnet-program`, which has a model and a driver of its own. The
+executable brings its start and its work to it. A signal during the start ends the
+program, and a crawler that gets one before its first poll starts no worker. The
+pool is closed after the work and the HTTP server are over. If the crawler had to be
+dropped, or did not end in order, the program fails. Nobody finalizes the list of
+blocked torrents a second time: after an error the first try may have been committed
+all the same. The compatible DSN boundary rejects unknown query keys
 before SQLx parsing can log their values and redacts all remaining parse
 failures.
 
@@ -1297,7 +1293,7 @@ So after a stop the pipeline waits only for the database. This is not what Go
 does: it cancels everything at once. `crawler_stages.spock` has the rules, and
 drives the real stages.
 
-**A stop has a limit**, an argument of `run`. The supervisor starts the clock itself
+**A stop has a limit.** `run` gets the clock as an argument, and starts it itself
 when the stop begins, whether it was told to stop, or the network, the maintenance
 or a stage has ended. So a crawler without a network does not stay there for good
 if the database is silent too.
@@ -1306,10 +1302,11 @@ if the database is silent too.
 to count it. A batch that the database is writing counts as abandoned: it may be
 saved or not. The maintenance and the blocking finalizer are dropped, if they are
 still there. The runtime is told to stop after the stages, and has no limit of its
-own: it aborts its tasks then, and does not wait for the network. The writer
-process gives a stop 15 of its 20 seconds, and logs how many torrents and scrapes
-were not saved (`unsaved`). It drops the whole supervisor only if that has not
-ended 17.5 seconds after the process told it to stop.
+own: it aborts its tasks then, and does not wait for the network. The clock is
+that of the program. Of 20 seconds for its stop the crawler has 15, or less if a
+second signal comes. The program logs how many torrents and scrapes were not saved
+(`unsaved`). It drops the whole supervisor only if that has not ended 2.5 seconds
+after its time was up.
 
 **How long a stop takes** is how long the database takes for the answers that it
 gives one after the other. With every queue full that is 4 batches, and at most 7
@@ -1324,14 +1321,15 @@ about. The supervisor also uses it when another stage has failed.
 
 ### The loop of a stage
 
-Get-peers, scrape, request-metainfo and source persistence do not receive, collect
-batches, limit, stop or count by themselves. That is `stage.rs`, whose
+Get-peers, scrape, request-metainfo and both persistence stages do not receive,
+collect batches, limit, stop or count by themselves. That is `stage.rs`, whose
 documentation has the rules. A stage says what to do with a request or a batch and
 where the results go.
 
 The numbers are in a crate of their own, `bitmagnet-stage-ledger`, which has no I/O,
-no tasks and no clock. `stage.rs` tells it what happens and can't write a number
-itself. Its model `stage_ledger.spock` is proven for every number of requests.
+no tasks and no clock. Only `stage/books.rs` talks to it. It says what happens, and
+can't write a number itself. A batch at work can't get into the books of another
+stage: the rest of `stage.rs` can reach neither its entry nor its books. Its model `stage_ledger.spock` is proven for every number of requests.
 
 - **The limit** covers a request until its result is in the next route. So the
   results that wait for room there are no more than `max_inflight`.

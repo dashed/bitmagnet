@@ -23,6 +23,7 @@ use ephyra::{gens, TestResult};
 
 use super::cases::PARTS;
 use super::commit_proxy::Fate;
+use super::consume::consume_process_torrent;
 use super::crawler::{hashes, torrent, Answer, Crawler, Stop};
 use super::database::{Database, STAGES};
 use super::worker::{self, Read};
@@ -281,10 +282,8 @@ impl Stage {
             worker::make_all_due(&self.database).await;
             let (pause, run) = runs.next().unwrap_or((0, Run::Ends));
             let found = Mutex::new(Read::new());
-            let consumed = store.consume_admitted_process_torrent_with(
-                ProcessTorrentAdmission::Sole,
-                &[],
-                |job| {
+            let consumed =
+                consume_process_torrent(&store, ProcessTorrentAdmission::Sole, &[], |job| {
                     let found = &found;
                     async move {
                         let torrents =
@@ -297,8 +296,7 @@ impl Stage {
                             Run::Ends | Run::Fails => JobVerdict::Complete,
                         }
                     }
-                },
-            );
+                });
             // One that is killed leaves its transaction open, and goes.
             let outcome = if run == Run::Killed {
                 let pause = Duration::from_millis(pause + 10);

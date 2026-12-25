@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -734,31 +735,51 @@ class Harnesses(unittest.TestCase):
             "unreachable"].append("proofs::any_cell_of.panic.6"))
         self.assertEqual(code, 0, printed)
 
-    def test_each_crate_is_in_a_job_and_a_job_misses_only_its_own(self):
-        def run(workflow, *crates):
+    def test_each_module_is_in_a_job_and_a_job_misses_only_its_own(self):
+        def run(workflow, *parts):
             with tempfile.TemporaryDirectory() as scratch:
                 (Path(scratch) / "proofs.yml").write_text(workflow)
                 (Path(scratch) / "list").write_text(
-                    "[kani]\nharness one_a::p::x  1 covers\nharness two::p::y  1 covers\n")
+                    "[kani]\nharness one_a::p::x  1 covers\nharness two::p::y  1 covers\n"
+                    "harness two::q::z  1 covers\n")
+                # This proof is not on the list.
+                file = Path(scratch) / "crates/two/src/new/proofs.rs"
+                file.parent.mkdir(parents=True)
+                file.write_text("#[kani::proof]")
                 results = [("harness one_a::p::x", "1 covers", "")]
                 with (mock.patch.multiple(campaigns, LIST=Path(scratch) / "list", WORKFLOWS=Path(scratch),
                                           WORKSPACE=Path(scratch), kani=mock.DEFAULT,
-                                          from_kani=lambda _: iter(results)) as patched,
-                      mock.patch.object(sys, "argv", ["campaigns.py", "harnesses", *crates]),
+                                          from_kani=lambda *_: iter(results)) as patched,
+                      mock.patch.object(sys, "argv", ["campaigns.py", "harnesses", *parts]),
                       mock.patch.dict(os.environ), contextlib.redirect_stdout(io.StringIO()) as printed):
                     os.environ.pop("CAMPAIGNS", None)
                     code = campaigns.main()
-            return code, printed.getvalue(), [call.args[0] for call in patched["kani"].call_args_list]
+            return code, printed.getvalue(), [[*call.args[0], *call.args[1:]] for call in patched["kani"].call_args_list]
 
         split = "- campaigns.py harnesses one-a\n- campaigns.py harnesses two\n"
         self.assertEqual(run(split, "one-a")[::2], (0, [["one-a"]]))
-        for workflow, crates in ((split, ()), ("- campaigns.py harnesses\n", ()), (split, ("one-a", "two"))):
-            code, printed, ran = run(workflow, *crates)
+        for workflow, parts in ((split, ()), ("- campaigns.py harnesses\n", ()), (split, ("one-a", "two"))):
+            code, printed, ran = run(workflow, *parts)
             self.assertEqual((code, ran), (2, [["one-a", "two"]]))
             self.assertIn("DID NOT RUN harness two::p::y", printed)
-        code, printed, ran = run("- campaigns.py harnesses one-a\n", "one-a")
-        self.assertEqual((code, ran), (2, []))
-        self.assertIn("NO VERDICT  no job runs the harnesses of two\n", printed)
+        for workflow, left in (
+            ("- campaigns.py harnesses one-a\n", "two::new::proofs, two::p, two::q"),
+            ("- campaigns.py harnesses one-a\n- campaigns.py harnesses two::p two::q\n", "two::new::proofs"),
+            ("- campaigns.py harnesses one-a\n- campaigns.py harnesses two::ne two::p two::q\n",
+             "two::new::proofs"),
+        ):
+            code, printed, ran = run(workflow, "one-a")
+            self.assertEqual((code, ran), (2, []))
+            self.assertIn(f"NO VERDICT  no job runs the harnesses of {left}\n", printed)
+        modules = "- campaigns.py harnesses one-a\n- campaigns.py harnesses two::new two::p\n- campaigns.py harnesses two::q\n"
+        code, printed, ran = run(modules, "two::new", "two::p")
+        self.assertEqual((code, ran), (2, [["two", "--harness", "new::", "--harness", "p::"]]))
+        self.assertIn("DID NOT RUN harness two::p::y", printed)
+        self.assertNotIn("two::q::z", printed)
+        for parts in (("one-a", "two::q"), ("one-a::p", "two::q"), ("two", "two::q")):
+            code, printed, ran = run(modules, *parts)
+            self.assertEqual((code, ran), (2, []))
+            self.assertIn("NO VERDICT  modules can be named only of one crate", printed)
 
     def test_the_list_cannot_allow_a_proof_without_a_cover(self):
         def no_cover(_, cells):
@@ -778,6 +799,65 @@ class KaniControls(unittest.TestCase):
                 with self.subTest(bug):
                     self.assertNotEqual(kani_controls.planted(code, edits), code)
                     self.assertIn(f"harness {crate.replace('-', '_')}::{module}::{harness}", lines)
+
+    def test_the_jobs_plant_each_once(self):
+        planted = []
+
+        def refused(place, control, _):
+            planted.append((place, control[0]))
+            return True
+
+        def run(*arguments):
+            made = contextlib.nullcontext([Path("one"), Path("two")])
+            with (mock.patch.multiple(kani_controls, refused=refused, copies=lambda _: made),
+                  mock.patch.object(sys, "argv", ["kani_controls.py", *arguments]),
+                  contextlib.redirect_stdout(io.StringIO())):
+                return kani_controls.main()
+
+        jobs = [job for file in campaigns.WORKFLOWS.glob("*.yml")
+                for job in re.findall(r"- kani_controls\.py(( [a-z0-9/-]+)*)$", file.read_text(), re.M)]
+        for job, _ in jobs:
+            self.assertEqual(run(*job.split()), 0)
+        self.assertCountEqual(planted, [(place, bug) for place, controls in kani_controls.CONTROLS.items()
+                                        for bug, *_ in controls])
+        self.assertRaises(SystemExit, run, "bitmagnet-queue", "99/99")
+
+    def test_each_is_planted_in_a_copy_and_nothing_else_is_there(self):
+        """With a stand-in for Kani: it looks at the code, and finds the second bug and no other."""
+        place = ("one", "src/lib.rs", "proofs")
+        report = json.dumps({"harnesses": [{"name": "proofs::x", "outcome": {"kind": "COMPLETED", "verdict": "FAILURE"},
+                                            "failed_properties": [{"description": "it is 2", "id": "f.1"}]}]})
+        proven = json.dumps({"harnesses": [{"name": "proofs::x",
+                                            "outcome": {"kind": "COMPLETED", "verdict": "SUCCESS"}}]})
+        seen = []
+
+        def kani(crates, *_, workspace):
+            code = (workspace / "crates/one/src/lib.rs").read_text()
+            seen.append(code)
+            self.assertNotEqual(workspace, campaigns.WORKSPACE)
+            self.assertEqual((workspace.parent / "beside").read_text(), "beside")
+            self.assertEqual([entry.name for entry in (workspace / "target").iterdir()], ["kani"])
+            if "3" in code:
+                raise campaigns.NoVerdict
+            return report if "2" in code else proven
+
+        with tempfile.TemporaryDirectory() as scratch:
+            workspace = Path(scratch) / "bitmagnet-rs"
+            for folder in ("crates/one/src", "target/kani", "target/debug"):
+                (workspace / folder).mkdir(parents=True)
+            (workspace / "crates/one/src/lib.rs").write_text("0 1")
+            (Path(scratch) / "beside").write_text("beside")
+            controls = {place: [("two", "x", "it is 2", ("1", "2")), ("none", "x", "it is 2", ("1", "4")),
+                                ("another", "x", "it is 5", ("0", "2")), ("broken", "x", "it is 2", ("1", "3"))]}
+            with (mock.patch.multiple(campaigns, WORKSPACE=workspace, kani=kani),
+                  mock.patch.object(kani_controls, "CONTROLS", controls),
+                  mock.patch.object(sys, "argv", ["kani_controls.py", "one"]),
+                  contextlib.redirect_stdout(io.StringIO()) as printed):
+                self.assertEqual(kani_controls.main(), 1)
+            self.assertEqual((workspace / "crates/one/src/lib.rs").read_text(), "0 1")
+        # One that runs out of time is not refused, and neither is one that another check refuses.
+        self.assertCountEqual(seen, ["0 2", "0 4", "2 1", "0 3"])
+        self.assertEqual(printed.getvalue().split("\nNot as predicted:\n")[1], "none\nanother\nbroken\n")
 
 
 class TestBinaries(unittest.TestCase):

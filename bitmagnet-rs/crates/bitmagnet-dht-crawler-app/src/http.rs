@@ -10,7 +10,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use bitmagnet_common::metrics::register_computed_gauge;
-use bitmagnet_dht::{DhtRuntimeHealthFailure, DhtRuntimeHealthStatus};
+use bitmagnet_dht::{register_inbound_metrics, DhtRuntimeHealthFailure, DhtRuntimeHealthStatus};
 use bitmagnet_dht_crawler::{
     DhtCrawlerPipelineObservabilityHandle, DhtCrawlerPipelineObservabilitySnapshot,
     DhtCrawlerPipelineObservedLifecycle,
@@ -254,6 +254,7 @@ fn register_writer_metrics_from_source(source: WriterSnapshotSource) {
         "Source writer calls with an unknown database outcome.",
         |snapshot| snapshot.downstream.persist_source.writer_outcomes_unknown as f64,
     );
+    register_inbound_metrics(move || source.snapshot().runtime.inbound);
 }
 
 fn register_snapshot_gauge<F>(source: &WriterSnapshotSource, name: &str, help: &str, value: F)
@@ -341,7 +342,7 @@ mod tests {
     use axum::body::{to_bytes, Body};
     use axum::http::Request;
     use bitmagnet_common::metrics::gather_text;
-    use bitmagnet_dht::DhtRuntimeHealthSnapshot;
+    use bitmagnet_dht::{DhtInboundStatsSnapshot, DhtRuntimeHealthSnapshot};
     use bitmagnet_dht_crawler::{
         DhtCrawlerPipelineDownstreamObservabilitySnapshot,
         DhtCrawlerPipelineMaintenanceObservabilitySnapshot,
@@ -361,6 +362,10 @@ mod tests {
             lifecycle,
             runtime: DhtCrawlerPipelineRuntimeObservabilitySnapshot {
                 health,
+                inbound: DhtInboundStatsSnapshot {
+                    reply_transport_failed: 19,
+                    ..DhtInboundStatsSnapshot::default()
+                },
                 ..DhtCrawlerPipelineRuntimeObservabilitySnapshot::default()
             },
             maintenance: DhtCrawlerPipelineMaintenanceObservabilitySnapshot::default(),
@@ -511,6 +516,7 @@ mod tests {
             "bitmagnet_dht_crawler_torrent_writer_outcomes_unknown 3",
             "bitmagnet_dht_crawler_sources_persisted 13",
             "bitmagnet_dht_crawler_source_writer_outcomes_unknown 7",
+            "bitmagnet_dht_inbound_total{outcome=\"reply_transport_failed\"} 19",
         ] {
             assert!(metrics.lines().any(|line| line == expected), "{expected}");
         }

@@ -95,17 +95,19 @@ jobs:
       fail-fast: false
       matrix:
         run:
-          # Each crate with a proof has to be in one of these.
-          - campaigns.py harnesses bitmagnet-bloom bitmagnet-queue
-          - campaigns.py harnesses bitmagnet-common bitmagnet-dht
-          # Bugs planted in the code, a part of them on each machine.
-          - kani_controls.py bitmagnet-bloom 1/3
-          - kani_controls.py bitmagnet-bloom 2/3
-          - kani_controls.py bitmagnet-bloom 3/3
-          - kani_controls.py bitmagnet-dht 1/2
-          - kani_controls.py bitmagnet-dht 2/2
-          - kani_controls.py bitmagnet-common 1/1
-          - kani_controls.py bitmagnet-queue 1/1
+          # Each module with a proof has to be in one of these.
+          - campaigns.py harnesses bitmagnet-bloom bitmagnet-common bitmagnet-queue
+          - campaigns.py harnesses bitmagnet-dht::compact bitmagnet-dht::scrape
+          - campaigns.py harnesses bitmagnet-dht::inbound::answer_proofs
+          - campaigns.py harnesses bitmagnet-dht::inbound::message_proofs
+          - campaigns.py harnesses bitmagnet-dht::inbound::proofs
+          # Bugs planted in the code, a part of them on each machine, and there four at a time. GitHub
+          # gives us about 20 machines for everything, so rather fill these than add one.
+          - kani_controls.py bitmagnet-bloom bitmagnet-common bitmagnet-queue
+          - kani_controls.py bitmagnet-dht 1/4
+          - kani_controls.py bitmagnet-dht 2/4
+          - kani_controls.py bitmagnet-dht 3/4
+          - kani_controls.py bitmagnet-dht 4/4
     env:
       RUSTUP_TOOLCHAIN: "1.99.1"
       KANI_VERSION: "0.69.0"
@@ -155,7 +157,7 @@ jobs:
           workspaces: bitmagnet-rs
           # All caches share 10 GB, so a pull request only reads. All parts have the same key, so one
           # of them saves: the one that builds the most.
-          save-if: ${{ github.event_name == 'push' && matrix.run == 'campaigns.py harnesses bitmagnet-common bitmagnet-dht' }}
+          save-if: ${{ github.event_name == 'push' && matrix.run == 'campaigns.py harnesses bitmagnet-dht::inbound::proofs' }}
       - name: Keep the download of Kani
         if: steps.changed.outputs.kani
         uses: actions/cache@v4

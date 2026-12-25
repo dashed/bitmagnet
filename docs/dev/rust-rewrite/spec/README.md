@@ -25,7 +25,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `crawler_save.spock` | Are the torrents that the crawler takes saved with a job that reads them, or counted as lost, whatever happens to the save? | Yes, with 2 crawlers and 2 torrents. See [below](#what-the-crawler-saves) |
 | `lost_replies.spock` | If a commit of a job fails, or its reply is lost, does each torrent end up written, deleted or named by a job? | Yes, with 3 torrents and up to 3 faults. See [below](#a-commit-whose-reply-is-lost) |
 | `delete_jobs.spock` | Does each torrent that the classifier deletes go away, and no other? | Yes in Rust. **No in Go.** See [below](#driving-the-real-worker-through-deletions) |
-| `queue_worker.spock` | Does a queue worker outlive a database error, wait before it polls again, take nothing after a stop, and stop in time? | **Not every one today.** See [below](#one-loop-for-the-queue-workers) |
+| `queue_worker.spock` | Does a queue worker outlive a database error, wait before it polls again, take nothing after a stop, and stop in time? | Yes, both programs do. See [below](#one-loop-for-the-queue-workers) |
 | `queue_cleanup.spock` | Do exactly the finished jobs go whose time is up, whoever cleans up, and is there always somebody who does? | Yes. **Before #33 not in every part.** See [below](#cleaning-up-finished-jobs) |
 | `cleanup_owner.spock` | Does the worker that cleans up get to it, with jobs all the time and with none, and do its jobs get their turn? | Yes, if every job ends. See [below](#cleaning-up-finished-jobs) |
 | `import_stream.spock` | Is every item that `POST /import` takes saved or reported, and does a group fail only for a reason of its own? | Yes, since each group creates its own sources. See [below](#an-import-stream) |
@@ -39,7 +39,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `maintenance_stop.spock` | Does the crawler's maintenance tell a stop from a child that ended by itself, whoever hears the stop first? | Yes. See [below](#the-end-of-the-crawlers-maintenance) |
 | `crawler_stages.spock` | Does each hash get through the stages of the crawler, or leave for a reason that is counted, also at a stop? | Yes, also if the stop takes too long. See [below](#the-stages-of-the-crawler) |
 | `stage_ledger.spock` | Do the numbers of one stage add up after every step, whatever its limit and however many hashes it takes? | Yes. Proven for every size, but for what is [below](#the-books-of-one-stage) |
-| `program_frame.spock` | Does a program hear every signal, close things in order, and end within its limit whatever its work, a client or a closer does? | Yes, for the observer. The crawler still has a copy of its own. See [below](#how-a-program-starts-runs-and-ends) |
+| `program_frame.spock` | Does a program hear every signal, close things in order, and end within its limit whatever its work, a client or a closer does? | Yes, for the two DHT programs and the JSON API. See [below](#how-a-program-starts-runs-and-ends) |
 
 ## What is established, and what isn't
 
@@ -128,6 +128,8 @@ In these jobs, Cargo and Go start each test binary through `ran.sh`, which fails
 | The cells of the Bloom filter and of the scrape filter, compact addresses, nodes and IDs, and both waits after a failure, for every value | `bitmagnet-bloom`, `bitmagnet-common`, `bitmagnet-dht`, `bitmagnet-queue` | none: the harnesses in `proofs.rs` are about [the code itself](#proofs-about-the-rust-code-itself) | none: it is the code | `campaigns.py harnesses`, in `proofs.yml` |
 | An import stream | `internal/importer` | `import_stream.spock`, `import_close/`, streams in `importer_integration_test.go` | `drive-go-importer.sh`, `spock_drive_integration_test.go`, `importer_integration_test.go` | `campaigns.py drivers` and `charts`, `go test ./internal/importer/...` |
 | The followers of the search indexes | `bitmagnet-search`, `bitmagnet-db` | `index_follow.spock`, `index_follow/`, histories and schedules in `follow_pg/` | `drive-index-follower.sh`, `follow_drive.rs`, `follow_pg/` | `campaigns.py drivers` and `charts`, `cargo test --test follow_pg` |
+| The stages of the crawler | `bitmagnet-dht-crawler` | `crawler_stages.spock`, histories in `crawler_stages_histories.rs` | `drive-crawler-stages.sh`, `crawler_stages_drive.rs`, `crawler_stages_histories.rs` | `campaigns.py drivers`, `cargo test -p bitmagnet-dht-crawler --lib histories` |
+| The books of one stage | `bitmagnet-stage-ledger` | `stage_ledger.spock` | `drive-stage-ledger.sh`, `bitmagnet-stage-ledger/src/drive.rs` | `campaigns.py models` and `drivers` |
 | How a torrent search picks its backend | `bitmagnet-service`, `bitmagnet-search-serve`, `bitmagnet-search-query` | `search_route.spock` | `drive-search.sh`, `bitmagnet-service/src/search_drive` | `campaigns.py drivers` |
 | What a user changes, beside a worker | the changes in `bitmagnet-graphql`, `bitmagnet-processor`, `bitmagnet-queue`, `bitmagnet-blocking` | `user_changes.spock` | `drive-changes.sh`, `bitmagnet-graphql/tests/changes_drive/` | `campaigns.py drivers`, and a step that looks for the evidence |
 | What a torrent search finds, over JSON and in Go | `bitmagnet-api`, `bitmagnet-service`, `bitmagnet-search-query`, `internal/gql` | `bitmagnet-api/tests/go_parity/` | `go_parity/main.rs`, which starts both servers | `cargo test --test go_parity` |
@@ -533,10 +535,9 @@ BITMAGNET_CRAWLER_ROWS_GO=/tmp/crawlerrows cargo test -p bitmagnet-dht-crawler -
 
 ## One loop for the queue workers
 
-Two Rust programs take jobs from `queue_jobs`. `queue_worker.spock` says what their loop has to do, in
-`one_loop`. The batch worker runs on the shared loop (`worker::work` in `bitmagnet-queue`). The
-`process_torrent` worker still has an older one ([#53](https://github.com/dashed/bitmagnet/issues/53)).
-This is what the programs do:
+Two Rust programs take jobs from `queue_jobs`, and both run on the same loop (`worker::work` in
+`bitmagnet-queue`). `queue_worker.spock` says what it has to do, in `one_loop`. This is what the
+programs do:
 
 | | Batch worker | `process_torrent` worker |
 | --- | --- | --- |
@@ -547,14 +548,13 @@ This is what the programs do:
 | The handler fails or takes too long | the job is tried again later | the same |
 | It cannot take a job | takes every job of its queue | leaves it, and skips it for a while |
 | `SIGTERM` while it waits | exits with 0 | the same |
-| `SIGTERM` during a claim | drops the claim, and exits with 0 | **waits for the claim, and runs a job that it finds** |
+| `SIGTERM` during a claim | drops the claim, and exits with 0 | the same |
 | `SIGTERM` during a job | waits for up to 20 seconds, and exits with 0 | the same |
 | `SIGTERM` during a `COMMIT` | waits for up to 20 seconds, and exits with 0 | the same |
 | Flush of the blocking filter | has none | on a timer between jobs, and before it exits. If the last one fails, it exits with 1 |
 | Health check | none | `/livez` |
 
-Bold is what `one_loop` does not allow. The rest of the differences belong to the queues. A model
-that ends in `_today` is a program as it is.
+What differs belongs to the queues.
 
 ### Driving the real queue workers
 
@@ -569,15 +569,16 @@ stops them only from outside:
   caught.
 
 The rows, who has them locked, and the exit status are read from PostgreSQL and the process. After
-each database error the batch worker's `/metrics` must have counted it.
+each database error the worker's `/metrics` must have counted it.
 
 | Test | Result |
 | --- | --- |
 | `batch_worker` | It does what one loop has to |
 | `batch_worker_with_hanging_commits` | The same for a job that it drops during its `COMMIT`, which then gets through or does not |
-| `process_torrent_worker` | The same, as long as no stop meets a claim. The driver stops it between two claims |
+| `process_torrent_worker` | The same |
+| `process_torrent_worker_with_a_stalled_claim` | The same for a stop while the claim has no answer. Until [#53](https://github.com/dashed/bitmagnet/issues/53) it waited for the claim, and ran its job |
+| `bug_process_torrent_waits_for_its_claim` | If it hears of the stop only when the claim has an answer: refused at the stop, as it still runs |
 | `bug_batch_waits_for_its_job` | With a grace of an hour: refused when the time that a stop gives is over, as the worker still runs |
-| `known_bug_process_torrent_claims_after_a_stop` | With a claim that is on its way at the stop: breaks the rule `takes_nothing_after_a_stop` |
 | `bug_batch_is_restarted_at_once` | With a supervisor that ends it at an error and starts it again: refused at the error, as it polls without a pause |
 | `bug_process_torrent_refuses_everything` | Refused at the first job that it does not take |
 
@@ -702,8 +703,8 @@ docs/dev/rust-rewrite/spec/campaigns.py charts
 | A job that deletes a torrent is processed only once the torrent is gone | Holds |
 | An exit that reports success leaves no hash in memory | Holds |
 | The loop sleeps before it takes a job that it has just refused | Holds |
-| No poll, job or timed flush starts after a stop | Holds in the model. The real worker may still take a job with a claim that is on its way ([#53](https://github.com/dashed/bitmagnet/issues/53)) |
-| A stop always ends the loop, also if the database never answers again | Holds. The batch worker has another loop, and waits for its job (`bug_waits_for_its_job`) |
+| No poll, job or timed flush starts after a stop | Holds |
+| A stop always ends the loop, also if the database never answers again | Holds |
 | The loop sleeps before it claims a job again that it lost with its connection | Holds |
 | A blocked hash reaches the filter while the worker runs | Holds |
 | A good job is settled | Holds until refused jobs fill the exclusion list (1,024) |
@@ -1355,10 +1356,10 @@ until the crawler ends. At a second for each that is 4 s, of the 15 that the pro
 
 The crawler also stops by itself, if its network, its maintenance or a stage ends. If a stage does, all
 others are told to end at once: they drop their queues and what they work on, and count it. The same
-happens if a stop is not over after 15 of the 20 seconds that the process has. The crawler starts that
-clock itself, whoever has stopped it. A batch that the database is writing then is counted apart, as
-nobody knows whether it was saved. A torrent that is saved and still waits for room at scrape counts as
-saved, and only its scrape as dropped.
+happens if a stop is not over after 15 of the 20 seconds that the process has, or at a second signal. The
+crawler starts that clock itself, whoever has stopped it. A batch that the database is writing then is
+counted apart, as nobody knows whether it was saved. A torrent that is saved and still waits for room at
+scrape counts as saved, and only its scrape as dropped.
 
 The way back makes the pipeline a loop: the maintenance gives the stages hashes, and they give it nodes.
 A stop opens the loop there, as the maintenance does not wait for the stages. All that comes after the
@@ -1396,8 +1397,16 @@ tests of their own beside the driver, step by step and without the model: the se
 limits, a maintenance that waits for the way back, and a stop with every queue full, at the sizes of the
 real crawler.
 
+Ephyra comes at the same crawler from the other side (`crawler_stages_histories.rs`). It picks a whole
+history first: who gives, lies, vanishes or never says a word, which batches the database saves, refuses,
+or saves without being heard, and when the stop comes. The model then judges what the crawler did. Two
+things are checked without the model: every hash gets through if nobody stops the crawler, and after a
+stop the crawler waits only for the database and counts every hash. A history that fails is shrunk to a
+short one. `histories_find_each_broken_crawler` breaks the crawler in each way that the driver knows.
+
 ```sh
 spock test docs/dev/rust-rewrite/spec/crawler_stages.spock     # needs no database
+cd bitmagnet-rs && cargo test -p bitmagnet-dht-crawler --lib histories -- --nocapture
 ```
 
 ### The books of one stage
@@ -1455,6 +1464,9 @@ clock that only a step moves. The driver reads the state from what the loop asks
 counters and from its free places. The real socket is not in here; the tests in
 `bitmagnet-dht/tests/no_peer_ends_the_loop.rs` have that.
 
+Five failed receives in a row hardly ever come up by chance. So two of the blocks have a history of their
+own: four failures in a row, then a query, and all of it once more; and exactly five.
+
 ```sh
 spock test docs/dev/rust-rewrite/spec/dht_loop.spock     # needs no database
 ```
@@ -1494,8 +1506,7 @@ spock test docs/dev/rust-rewrite/spec/maintenance_stop.spock     # needs no data
 
 The two DHT programs had a copy each of the same 680 lines: signals, an HTTP server, a metrics server and
 the order in which all of that ends. The copies had drifted apart. Now `bitmagnet-program` has it once,
-and a program brings only its start, its work and what has to be closed. The observer uses it. The crawler
-follows.
+and a program brings only its start, its work and what has to be closed.
 
 `program_frame.spock` is the model of that crate. A step is something that happens to the program: time
 passes, a signal comes, the start or the work ends, a client begins a request. After each step the frame
@@ -1512,6 +1523,11 @@ does all it can. These hold in all of the 227,952 states of `program`, with 3 si
 - What is left open is left because the time was over. Nothing else is an excuse, also not a handler that
   has panicked.
 - The program ends within its limit. It says that all went well if that is true, and only then.
+
+A program such as the JSON API has no other work than its clients. After a stop it takes no new request, and
+those that are under way get the time to finish that other work has. If one of them is cut then, the program
+does not say that all went well. A handler that panics costs only its own connection. The model
+`clients_are_the_work` has these rules, and a part of the driver's runs takes it.
 
 Each `bug_` model breaks one of these in one way, and is refused by the rule that it names. For example, in
 `bug_only_a_signal_starts_the_clock` a program whose work asks for a stop itself never ends.
@@ -1634,10 +1650,12 @@ The line of a harness in `campaigns.txt` ends with the number of its covers and 
 reach. Without one, an assumption that nothing satisfies would make every assertion hold. So these fail the job,
 whatever the list says: a harness without a cover, a cover that is not reached, an assertion of a harness that is not
 reached, and a run without one of Kani's checks. The list has names and not statements, so a proof can get weaker under
-its old name. For that there are the planted bugs: `kani_controls.py` changes the code in 52 places, one at a time, and
+its old name. For that there are the planted bugs: `kani_controls.py` changes the code in 93 places, one at a time, and
 names for each the proof and the check in it that has to fail. A proof that runs out of time or memory has not refused
-anything. CI runs them again if a proof or the code that it is about changes. It gives the crates to two machines, and
-a crate with a harness that is in none of the jobs fails them.
+anything. CI runs them again if a proof or the code that it is about changes. It divides the modules with harnesses among
+several jobs, and a module that none of them names fails them. The planted bugs are divided too, and
+`campaigns_test.py` checks that the jobs plant each one once. Each bug gets a copy of the workspace for itself, so a
+machine can try four at a time.
 
 ### The filter of the blocked torrents
 
@@ -1690,7 +1708,30 @@ What this rests on:
 `scrape.rs`, for every content: only 256 bytes are a scrape filter, and an index sets the bit that BEP 33 names and no
 other. Which indexes an address has comes from SHA-1, and is compared with Go for recorded cases.
 
-The messages around them are not proven yet.
+`inbound.rs`, the decoder of the messages from strangers, in its smallest parts:
+
+- A container starts with its letter, down to the eighth level and not deeper. It ends at its `e` and nowhere else. This
+  holds at every place of every datagram that is let in, so for up to 65,507 bytes.
+- A string is exactly what follows its length, or an error if less than that is left. For lengths of up to 5 digits this
+  holds at every place of every datagram. Longer ones, of up to 21 digits, are proven at the start of 26 bytes. A leading
+  zero is an error, except in the raw values of BEP 44, where Go's library allows it as well.
+- A number is read if BEP 3 writes it that way (`0`, `-1`, but not `01` or `-0`). For texts of up to 21 bytes it is what
+  the standard library reads between the `i` and the `e`. That library is taken on trust for this, both for its parser
+  and for ASCII being UTF-8. With its real parser, numbers of up to 5 digits come out as they are written.
+- An ID is a string of 20 bytes.
+
+Of the messages themselves, this much is proven, with any content in strings of fixed lengths:
+
+- From a list of up to three `values`, each address comes out, in order. An entry that is no address costs no other one.
+- An `ip` without a port costs nothing: the message comes out as if it had none.
+- `ping`, `find_node`, `get_peers`, `sample_infohashes` and `announce_peer` bring exactly what was in them: `t`, who asks,
+  the target or the hash, and the token. An announcement is proven only for the port 6881. With any digits in the port,
+  Kani doesn't know where the number ends, nor where anything behind it is, and needs more than 4 GB.
+- Answers bring exactly what was in them: only the ID, one or two nodes, two nodes with IPv6, a token and an address of
+  either family, two samples with the interval 300 and the number 1234, both scrape filters, or the error 203 with its
+  text.
+
+Messages with other keys or in another order are not proven yet.
 
 ### The wait before a job runs again
 
@@ -1778,9 +1819,9 @@ time or memory.
   five torrents and three changes without trouble. A client that begins again is not promised
   anything about its last time. Orders other than by date are left out.
 - `crawler_stages.spock` has three hashes and room for one or two of everything, or up to 24 hashes in
-  the driven runs. A hash comes only once, a batch fails or succeeds as a whole, and no stage panics. The
-  nine tasks of the maintenance are one object there, and so are the routing table and the blocking
-  filter, which never fail.
+  the driven runs, or seven in the generated histories. A hash comes only once, a batch fails or
+  succeeds as a whole, and no stage panics. The nine tasks of the maintenance are one object there, and
+  so are the routing table and the blocking filter, which never fail.
 - `stage_ledger.spock` has integers without a largest value, and the code has 64 bits. It assumes fewer
   than 2^64 hashes and results, and that a batch goes back to the ledger that it came from. The driven
   runs have two batches and 60 steps.

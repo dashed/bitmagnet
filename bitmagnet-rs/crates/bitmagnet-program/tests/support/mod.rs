@@ -1,0 +1,107 @@
+//! A program as a service manager and a monitor see it. The tests of the programs include this file.
+
+use std::io::{ErrorKind, Read as _, Write as _};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::process::{Child, Command};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// It never outlives its test, also if that fails.
+///
+/// What it says is shown only if the test fails. The test harness writes the name of a test before it
+/// and its result after it, on the same line, and CI looks for both. A log in between hides them.
+pub(crate) struct Running {
+    child: Child,
+    said: Option<JoinHandle<Vec<u8>>>,
+}
+
+impl Running {
+    pub(crate) fn start(program: &str, set_up: impl FnOnce(&mut Command)) -> Self {
+        let mut command = Command::new(program);
+        command.env_clear();
+        set_up(&mut command);
+        let (mut reads, writes) = std::io::pipe().unwrap();
+        command.stdout(writes.try_clone().unwrap()).stderr(writes);
+        let child = command.spawn().unwrap();
+        // Somebody has to read all the time, or a program that says much would wait.
+        let said = std::thread::spawn(move || {
+            let mut said = Vec::new();
+            let _ = reads.read_to_end(&mut said);
+            said
+        });
+        Self {
+            child,
+            said: Some(said),
+        }
+    }
+
+    /// Asks again and again until the answer is yes. The program must not end in the meantime.
+    pub(crate) fn runs_until(&mut self, what: &str, mut is_so: impl FnMut() -> bool) {
+        let began = Instant::now();
+        while !is_so() {
+            assert!(began.elapsed() < PATIENCE, "never happened: {what}");
+            assert_eq!(
+                self.child.try_wait().unwrap(),
+                None,
+                "it ended before: {what}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    pub(crate) fn terminate(&self) {
+        let kill = Command::new("kill")
+            .args(["-TERM", &self.child.id().to_string()])
+            .status();
+        assert!(kill.unwrap().success());
+    }
+
+    /// Waits for its end. The comparison is in here, so that a wrong code shows what it said.
+    pub(crate) fn ends_with(mut self, code: i32) {
+        let began = Instant::now();
+        let status = loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(began.elapsed() < PATIENCE, "it does not end");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert_eq!(status.code(), Some(code), "{status}");
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if std::thread::panicking() {
+            let said = self.said.take().and_then(|said| said.join().ok());
+            let said = String::from_utf8_lossy(said.as_deref().unwrap_or_default()).into_owned();
+            eprintln!("The program said:\n{said}");
+        }
+    }
+}
+
+pub(crate) fn a_free_address() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap()
+}
+
+/// The status and the body, or nothing while nobody listens.
+pub(crate) fn get(address: SocketAddr, path: &str) -> Option<(u16, String)> {
+    let mut stream = match TcpStream::connect(address) {
+        Ok(stream) => stream,
+        Err(error) if error.kind() == ErrorKind::ConnectionRefused => return None,
+        Err(error) => panic!("{error}"),
+    };
+    stream.set_read_timeout(Some(PATIENCE)).unwrap();
+    let request = format!("GET {path} HTTP/1.1\r\nhost: program\r\nconnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    let (head, body) = answer.split_once("\r\n\r\n").expect("a head and a body");
+    let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+    Some((status, body.to_owned()))
+}

@@ -7,7 +7,7 @@ name: Rust
 # Future work: the Go pipeline (.github/workflows/checks.yml) runs inside
 # `nix develop` + `task`. Once the Rust toolchain is added to the repo's Nix
 # flake and Taskfile, these jobs should converge on the same `nix develop`
-# invocation instead of dtolnay/rust-toolchain + arduino/setup-protoc.
+# invocation instead of dtolnay/rust-toolchain + .github/actions/protoc.
 
 on:
   push:
@@ -139,9 +139,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           components: clippy
-      - uses: arduino/setup-protoc@v3
-        with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/protoc
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: bitmagnet-rs
@@ -157,9 +155,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.99.1
-      - uses: arduino/setup-protoc@v3
-        with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/protoc
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: bitmagnet-rs
@@ -191,9 +187,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.99.1
-      - uses: arduino/setup-protoc@v3
-        with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/protoc
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: bitmagnet-rs
@@ -251,9 +245,7 @@ jobs:
           go install github.com/pressly/goose/v3/cmd/goose@v3.24.1
           "$(go env GOPATH)/bin/goose" -dir migrations postgres "$POSTGRES_DSN" up
       - uses: dtolnay/rust-toolchain@1.99.1
-      - uses: arduino/setup-protoc@v3
-        with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/protoc
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: bitmagnet-rs
@@ -316,9 +308,7 @@ jobs:
         with:
           go-version: "1.23.6"
       - uses: dtolnay/rust-toolchain@1.99.1
-      - uses: arduino/setup-protoc@v3
-        with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/protoc
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: bitmagnet-rs
@@ -414,9 +404,7 @@ jobs:
           done
       # Only this image has a bitmagnet-parquet that merges with DuckDB.
       - uses: dtolnay/rust-toolchain@1.99.1
-      - uses: arduino/setup-protoc@v3
-        with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/protoc
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: bitmagnet-rs
@@ -1027,9 +1015,8 @@ jobs:
             "$(go env GOPATH)/bin/goose" -dir migrations postgres "$database" up
           done
       - uses: dtolnay/rust-toolchain@1.99.1
-      - uses: arduino/setup-protoc@v3
-        with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/protoc
+      - uses: ./.github/actions/optimised-dependencies
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: bitmagnet-rs
@@ -1056,6 +1043,20 @@ jobs:
           go test -tags integration -count=1 ./internal/queue ./internal/queue/server \
             ./internal/processor/batch/queue ./internal/dhtcrawler
           docs/dev/rust-rewrite/spec/campaigns.py drivers
+      # Needs no database, and the drivers have built its binary already.
+      - name: Run generated histories of the crawler, and check each against its Spock model
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        run: |
+          cargo test -p bitmagnet-dht-crawler --lib -- --nocapture \
+            --exact pipeline_supervisor::crawler_stages_drive::histories::every_history_of_the_crawler_is_one_of_the_model
+      # The job `test` runs this too, but shows nothing of a test that passes. Not recorded, as
+      # each broken crawler would be a campaign of its own.
+      - name: Show the shortest history that finds each broken crawler
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        run: |
+          env -u CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER \
+            cargo test -p bitmagnet-dht-crawler --lib -- --nocapture \
+            --exact pipeline_supervisor::crawler_stages_drive::histories::histories_find_each_broken_crawler
       - name: Compare what ran with campaigns.txt
         if: ${{ !cancelled() }}
         working-directory: ${{ github.workspace }}
@@ -1114,9 +1115,8 @@ jobs:
             "$(go env GOPATH)/bin/goose" -dir migrations postgres "$database" up
           done
       - uses: dtolnay/rust-toolchain@1.99.1
-      - uses: arduino/setup-protoc@v3
-        with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/protoc
+      - uses: ./.github/actions/optimised-dependencies
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: bitmagnet-rs
@@ -1147,7 +1147,9 @@ jobs:
           git worktree add "$RUNNER_TEMP/before" FETCH_HEAD
           # In a folder of its own. In a shared one, both versions of bitmagnet-fts have one file name, and
           # Cargo takes the one built last for the other.
-          cargo build --manifest-path "$RUNNER_TEMP/before/bitmagnet-rs/Cargo.toml" -p bitmagnet-parquet
+          # From there Cargo also does not see that this job optimises its dependencies: there is no cache
+          # for these.
+          (cd "$RUNNER_TEMP/before/bitmagnet-rs" && cargo build -p bitmagnet-parquet)
           echo "BITMAGNET_PARQUET_BEFORE=$RUNNER_TEMP/before/bitmagnet-rs/target/debug/bitmagnet-parquet" \
             >> "$GITHUB_ENV"
       # The real program, on a disk that loses what was not synced.
@@ -1209,9 +1211,7 @@ jobs:
           go install github.com/pressly/goose/v3/cmd/goose@v3.24.1
           "$(go env GOPATH)/bin/goose" -dir migrations postgres "$BITMAGNET_SEARCH_TEST_DATABASE_URL" up
       - uses: dtolnay/rust-toolchain@1.99.1
-      - uses: arduino/setup-protoc@v3
-        with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/protoc
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: bitmagnet-rs
@@ -1330,9 +1330,8 @@ jobs:
           "$(go env GOPATH)/bin/goose" -dir migrations postgres \
             "$BITMAGNET_GRAPHQL_TORRENT_DELETE_TEST_ADMIN_DATABASE_URL" up
       - uses: dtolnay/rust-toolchain@1.99.1
-      - uses: arduino/setup-protoc@v3
-        with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/protoc
+      - uses: ./.github/actions/optimised-dependencies
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: bitmagnet-rs
@@ -1421,6 +1420,7 @@ jobs:
           set +e; trap 'failed=1' ERR
           cargo test -p bitmagnet-db -- --ignored
           cargo test -p bitmagnet-dht-crawler --test pipeline_pg -- --ignored --test-threads=1
+          cargo test -p bitmagnet-dht-crawler-app --test process -- --ignored --test-threads=1
           cargo test -p bitmagnet-queue --test queue_pg -- --ignored --test-threads=1
           cargo test -p bitmagnet-queue --test ensure_job -- --ignored --test-threads=1
           cargo test --no-fail-fast -p bitmagnet-commit-trace --test reader -- --include-ignored --test-threads=1

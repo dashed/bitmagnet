@@ -9,6 +9,8 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
+mod consume;
+
 use bitmagnet_queue::worker::{work, Event, Flush, Pace, QueueWork, Stopped, WorkerCounts};
 use bitmagnet_queue::{
     fingerprint, new_queue_job, ActiveJobInsertReceipt, AdmittedConsumeOutcome, Claim, Cleanup,
@@ -17,9 +19,12 @@ use bitmagnet_queue::{
     PROCESS_TORRENT_BATCH, PROCESS_TORRENT_SHADOW,
 };
 use chrono::Utc;
+use consume::{consume_one, consume_process_torrent};
 use prometheus::Encoder as _;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{PgPool, Row};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, Mutex};
 
 #[path = "queue_pg/rights.rs"]
@@ -150,19 +155,14 @@ async fn every_kind_of_claim_gives_up_on_a_held_lock() {
         async move {
             if queue == PROCESS_TORRENT {
                 let admission = ProcessTorrentAdmission::Sole;
-                store
-                    .consume_admitted_process_torrent_with(admission, &[], |_| async {
-                        JobVerdict::Complete
-                    })
+                consume_process_torrent(&store, admission, &[], |_| async { JobVerdict::Complete })
                     .await
                     .map(|outcome| match outcome {
                         AdmittedConsumeOutcome::Settled(outcome) => outcome,
                         other => panic!("not settled: {other:?}"),
                     })
             } else {
-                store
-                    .consume_one(queue, |_| async { Ok::<(), String>(()) })
-                    .await
+                consume_one(&store, queue, |_| async { Ok::<(), String>(()) }).await
             }
         }
     };
@@ -238,7 +238,7 @@ async fn a_leftover_job_does_not_stop_the_rest_of_a_batch() {
         .await;
     }
     let run_batch = || {
-        store.consume_one(PROCESS_TORRENT_BATCH, |job| {
+        consume_one(&store, PROCESS_TORRENT_BATCH, |job| {
             let store = store.clone();
             async move {
                 store
@@ -1575,31 +1575,31 @@ async fn queue_runtime_matches_go_contract() {
     let batch_claimed_tx = Arc::new(Mutex::new(Some(batch_claimed_tx)));
     let first_batch_store = batch_store.clone();
     let first_batch = tokio::spawn(async move {
-        first_batch_store
-            .consume_one(PROCESS_TORRENT_BATCH, move |job| {
-                let batch_claimed_tx = Arc::clone(&batch_claimed_tx);
-                async move {
-                    batch_claimed_tx
-                        .lock()
-                        .await
-                        .take()
-                        .expect("batch claim notifier")
-                        .send(job.id)
-                        .expect("send claimed batch id");
-                    batch_release_rx.await.expect("release first batch handler");
-                    Ok::<(), String>(())
-                }
-            })
-            .await
+        consume_one(&first_batch_store, PROCESS_TORRENT_BATCH, move |job| {
+            let batch_claimed_tx = Arc::clone(&batch_claimed_tx);
+            async move {
+                batch_claimed_tx
+                    .lock()
+                    .await
+                    .take()
+                    .expect("batch claim notifier")
+                    .send(job.id)
+                    .expect("send claimed batch id");
+                batch_release_rx.await.expect("release first batch handler");
+                Ok::<(), String>(())
+            }
+        })
+        .await
     });
     assert_eq!(
         batch_claimed_rx.await.expect("first batch claim"),
         "batch-boundary-a"
     );
-    let second_batch = batch_store
-        .consume_one(PROCESS_TORRENT_BATCH, |_| async { Ok::<(), String>(()) })
-        .await
-        .expect("second capability-mediated batch consume");
+    let second_batch = consume_one(&batch_store, PROCESS_TORRENT_BATCH, |_| async {
+        Ok::<(), String>(())
+    })
+    .await
+    .expect("second capability-mediated batch consume");
     assert!(matches!(
         second_batch,
         ConsumeOutcome::Processed { ref job } if job.id == "batch-boundary-b"
@@ -1649,8 +1649,7 @@ async fn queue_runtime_matches_go_contract() {
     )
     .await;
     assert!(matches!(
-        batch_store
-            .consume_one(PROCESS_TORRENT_BATCH, |_| async {
+        consume_one(&batch_store, PROCESS_TORRENT_BATCH, |_| async {
                 Err::<(), _>("capability retry")
             })
             .await
@@ -1672,8 +1671,7 @@ async fn queue_runtime_matches_go_contract() {
     )
     .await;
     assert!(matches!(
-        batch_store
-            .consume_one(PROCESS_TORRENT_BATCH, |_| async {
+        consume_one(&batch_store, PROCESS_TORRENT_BATCH, |_| async {
                 Err::<(), _>("capability failed")
             })
             .await
@@ -1710,8 +1708,7 @@ async fn queue_runtime_matches_go_contract() {
     }
     let mut order = Vec::new();
     loop {
-        match store
-            .consume_one(PROCESS_TORRENT, |_| async { Ok::<(), String>(()) })
+        match consume_one(&store, PROCESS_TORRENT, |_| async { Ok::<(), String>(()) })
             .await
             .expect("consume ordered job")
         {
@@ -1754,26 +1751,24 @@ async fn queue_runtime_matches_go_contract() {
     let claimed_tx = Arc::new(Mutex::new(Some(claimed_tx)));
     let first_store = store.clone();
     let first = tokio::spawn(async move {
-        first_store
-            .consume_one(PROCESS_TORRENT, move |job| {
-                let claimed_tx = Arc::clone(&claimed_tx);
-                async move {
-                    claimed_tx
-                        .lock()
-                        .await
-                        .take()
-                        .expect("claim notifier")
-                        .send(job.id)
-                        .expect("send claimed id");
-                    release_rx.await.expect("release first handler");
-                    Ok::<(), String>(())
-                }
-            })
-            .await
+        consume_one(&first_store, PROCESS_TORRENT, move |job| {
+            let claimed_tx = Arc::clone(&claimed_tx);
+            async move {
+                claimed_tx
+                    .lock()
+                    .await
+                    .take()
+                    .expect("claim notifier")
+                    .send(job.id)
+                    .expect("send claimed id");
+                release_rx.await.expect("release first handler");
+                Ok::<(), String>(())
+            }
+        })
+        .await
     });
     assert_eq!(claimed_rx.await.expect("first claim"), "lock-a");
-    let second = store
-        .consume_one(PROCESS_TORRENT, |_| async { Ok::<(), String>(()) })
+    let second = consume_one(&store, PROCESS_TORRENT, |_| async { Ok::<(), String>(()) })
         .await
         .expect("second concurrent consume");
     assert!(matches!(
@@ -1801,8 +1796,7 @@ async fn queue_runtime_matches_go_contract() {
         "{}",
     )
     .await;
-    let first_failure = store
-        .consume_one(PROCESS_TORRENT, |_| async { Err::<(), _>("first") })
+    let first_failure = consume_one(&store, PROCESS_TORRENT, |_| async { Err::<(), _>("first") })
         .await
         .expect("settle first failure");
     assert!(matches!(
@@ -1811,10 +1805,11 @@ async fn queue_runtime_matches_go_contract() {
             if job.retries == 0 && delay == Duration::from_secs(16)
     ));
     make_ready(&pool, "retry").await;
-    let second_failure = store
-        .consume_one(PROCESS_TORRENT, |_| async { Err::<(), _>("second") })
-        .await
-        .expect("settle second failure");
+    let second_failure = consume_one(&store, PROCESS_TORRENT, |_| async {
+        Err::<(), _>("second")
+    })
+    .await
+    .expect("settle second failure");
     assert!(matches!(
         second_failure,
         ConsumeOutcome::RetryScheduled { ref job, delay }
@@ -1823,8 +1818,7 @@ async fn queue_runtime_matches_go_contract() {
     ));
     make_ready(&pool, "retry").await;
     assert!(matches!(
-        store
-            .consume_one(PROCESS_TORRENT, |_| async { Err::<(), _>("third") })
+        consume_one(&store, PROCESS_TORRENT, |_| async { Err::<(), _>("third") })
             .await
             .expect("settle terminal failure"),
         ConsumeOutcome::Failed { ref job, ref error }
@@ -1858,8 +1852,7 @@ async fn queue_runtime_matches_go_contract() {
         .await
         .expect("expire deadline");
     assert!(matches!(
-        store
-            .consume_one(PROCESS_TORRENT, |_| async {
+        consume_one(&store, PROCESS_TORRENT, |_| async {
                 panic!("expired handler must not run");
                 #[allow(unreachable_code)]
                 Ok::<(), String>(())
@@ -1884,8 +1877,7 @@ async fn queue_runtime_matches_go_contract() {
     )
     .await;
     assert!(matches!(
-        store
-            .consume_one(PROCESS_TORRENT, |_| async {
+        consume_one(&store, PROCESS_TORRENT, |_| async {
                 panic!("poison payload");
                 #[allow(unreachable_code)]
                 Ok::<(), String>(())
@@ -2071,12 +2063,10 @@ async fn a_sole_worker_takes_a_job_at_every_priority() {
             }
         }
         loop {
-            let outcome = store
-                .consume_admitted_process_torrent_with(admission, &[], |_| async {
-                    JobVerdict::Complete
-                })
-                .await
-                .expect("claim");
+            let outcome =
+                consume_process_torrent(&store, admission, &[], |_| async { JobVerdict::Complete })
+                    .await
+                    .expect("claim");
             match outcome {
                 AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { .. }) => {}
                 AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty) => break,
@@ -2107,6 +2097,7 @@ enum Did {
 
 /// A queue whose handler is `handle`, and which writes down what the loop does.
 struct Recorded<H> {
+    queue: &'static str,
     handle: H,
     did: std::sync::Mutex<Vec<Did>>,
 }
@@ -2114,6 +2105,7 @@ struct Recorded<H> {
 impl<H> Recorded<H> {
     fn new(handle: H) -> Self {
         Self {
+            queue: LOOP_QUEUE,
             handle,
             did: std::sync::Mutex::default(),
         }
@@ -2136,7 +2128,7 @@ where
     type FlushError = std::convert::Infallible;
 
     fn claim(&self) -> Claim<'_> {
-        Claim::Next(LOOP_QUEUE)
+        Claim::Next(self.queue)
     }
 
     fn handle(&self, job: DequeuedJob) -> impl std::future::Future<Output = JobVerdict> + Send {
@@ -2157,7 +2149,8 @@ where
                     | ConsumeOutcome::RetryScheduled { job, .. }
                     | ConsumeOutcome::Failed { job, .. },
                 )
-                | AdmittedConsumeOutcome::Abstained { job, .. },
+                | AdmittedConsumeOutcome::Abstained { job, .. }
+                | AdmittedConsumeOutcome::Split { job, .. },
             )) => self.note(Did::Ended(job.id.clone())),
             Event::CleansUp => self.note(Did::CleansUp),
             _ => {}
@@ -2282,6 +2275,64 @@ async fn a_worker_that_is_told_to_stop_before_it_polls_takes_no_job() {
     );
 }
 
+/// A job can leave others for what it did not do. Only the next claim finds them,
+/// so the loop does not pause first.
+#[tokio::test]
+#[ignore = "requires the disposable migrated PostgreSQL database"]
+async fn a_job_that_another_leaves_is_taken_without_a_pause() {
+    let pool = connect().await;
+    reset(&pool).await;
+    // Only jobs of this queue can be left.
+    seed(
+        &pool,
+        "first",
+        PROCESS_TORRENT,
+        "pending",
+        0,
+        -1,
+        0,
+        2,
+        "{}",
+    )
+    .await;
+    let takes_the_other = tokio::sync::Notify::new();
+    let handle = |job: DequeuedJob| {
+        let verdict = if job.id == "first" {
+            let left = serde_json::json!({"left": "over"});
+            let left = new_queue_job(PROCESS_TORRENT, &left, QueueJobOptions::default());
+            JobVerdict::Split(vec![left.unwrap()])
+        } else {
+            takes_the_other.notify_one();
+            JobVerdict::Complete
+        };
+        std::future::ready(verdict)
+    };
+    let queue = Recorded {
+        queue: PROCESS_TORRENT,
+        ..Recorded::new(handle)
+    };
+    let pace = Pace {
+        check_interval: Duration::from_secs(3_600),
+        ..LOOP_PACE
+    };
+    let run = run_loop(&pool, &queue, &pace, takes_the_other.notified());
+    if tokio::time::timeout(Duration::from_secs(30), run)
+        .await
+        .is_err()
+    {
+        panic!("the loop pauses first, after {:?}", queue.did());
+    }
+    let did = queue.did();
+    assert_eq!(did[..2], [claimed("first"), ended("first")]);
+    assert!(
+        matches!(
+            &did[2..],
+            [Did::Claimed(other), Did::Ended(done), Did::Flushed(Flush::Last)] if other == done
+        ),
+        "{did:?}"
+    );
+}
+
 /// The job that runs at a stop ends, and the next one is left alone.
 #[tokio::test]
 #[ignore = "requires the disposable migrated PostgreSQL database"]
@@ -2334,16 +2385,108 @@ async fn a_job_that_outlives_the_grace_of_a_stop_is_dropped() {
     assert!(
         metrics.contains("bitmagnet_queue_worker_dropped_jobs_total{queue=\"worker_loop_test\"} 1")
     );
-    // The rollback is on its way when the loop returns.
+    is_given_back(&pool, "first").await;
+}
+
+/// A stop does not wait for a claim. PostgreSQL may have locked a job for it by
+/// then, and the worker not know yet. The job is free again, as it was, once the
+/// rollback gets through, or once the connection ends if nothing does.
+#[tokio::test]
+#[ignore = "requires the disposable migrated PostgreSQL database"]
+async fn a_stop_during_a_claim_gives_the_job_back() {
+    const JOB: &str = "claimed-unheard";
+    let pool = connect().await;
+    for rollback_gets_through in [true, false] {
+        seed_loop_jobs(&pool, &[JOB]).await;
+        let claim = UnheardClaim::of(JOB, rollback_gets_through).await;
+        let queue = Recorded::new(|_| std::future::ready(JobVerdict::Complete));
+        let stop = async {
+            claim.answered.notified().await;
+            assert!(!job_row(&pool, JOB).await.2, "the claim has the job");
+        };
+        let run = run_loop(&claim.pool, &queue, &LOOP_PACE, stop);
+        let (stopped, _) = tokio::time::timeout(Duration::from_secs(10), run)
+            .await
+            .expect("the stop does not wait for the claim");
+        assert_eq!(stopped.dropped, None);
+        assert_eq!(queue.did(), [Did::Flushed(Flush::Last)]);
+        if !rollback_gets_through {
+            assert!(!job_row(&pool, JOB).await.2, "PostgreSQL knows of no stop");
+            // As when the process ends.
+            claim.link.abort();
+        }
+        is_given_back(&pool, JOB).await;
+    }
+}
+
+/// A connection on which the worker never hears that it has claimed `job`, nor
+/// anything after that.
+struct UnheardClaim {
+    pool: PgPool,
+    /// PostgreSQL has locked the job, and said so.
+    answered: Arc<tokio::sync::Notify>,
+    link: tokio::task::JoinHandle<()>,
+}
+
+impl UnheardClaim {
+    /// `still_heard` is whether PostgreSQL gets what the worker says after that.
+    async fn of(job: &'static str, still_heard: bool) -> Self {
+        let options = PgConnectOptions::from_str(&database_url()).unwrap();
+        let server = (options.get_host().to_owned(), options.get_port());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let answered = Arc::new(tokio::sync::Notify::new());
+        let says = Arc::clone(&answered);
+        let link = tokio::spawn(async move {
+            let (mut worker, _) = listener.accept().await.unwrap();
+            let mut server = TcpStream::connect(server).await.unwrap();
+            let (mut answer, mut request) = (vec![0; 1 << 16], vec![0; 1 << 16]);
+            let mut claimed = false;
+            loop {
+                tokio::select! {
+                    size = server.read(&mut answer) => {
+                        let answer = &answer[..size.unwrap_or(0)];
+                        if answer.is_empty() {
+                            return;
+                        }
+                        if answer.windows(job.len()).any(|part| part == job.as_bytes()) {
+                            claimed = true;
+                            says.notify_one();
+                        }
+                        if !claimed && worker.write_all(answer).await.is_err() {
+                            return;
+                        }
+                    }
+                    size = worker.read(&mut request), if !claimed || still_heard => {
+                        let request = &request[..size.unwrap_or(0)];
+                        if request.is_empty() || server.write_all(request).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(options.host("127.0.0.1").port(port))
+            .await
+            .unwrap();
+        Self {
+            pool,
+            answered,
+            link,
+        }
+    }
+}
+
+/// The rollback may still be on its way when the loop returns.
+async fn is_given_back(pool: &PgPool, job: &str) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while !job_row(&pool, "first").await.2 {
+    while !job_row(pool, job).await.2 {
         assert!(tokio::time::Instant::now() < deadline, "the row is locked");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(
-        job_row(&pool, "first").await,
-        ("pending".to_owned(), 0, true)
-    );
+    assert_eq!(job_row(pool, job).await, ("pending".to_owned(), 0, true));
 }
 
 /// What a job committed before its timeout stays, and the job is tried again.
