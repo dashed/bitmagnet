@@ -7,6 +7,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -29,6 +30,13 @@ import (
 // test ends, and returns its URL. It never touches the database that POSTGRES_DSN names, and
 // skips the test without one.
 func New(t *testing.T, prefix string) string {
+	t.Helper()
+
+	return NewAt(t, prefix, math.MaxInt64)
+}
+
+// NewAt is New with the migrations up to and including version.
+func NewAt(t *testing.T, prefix string, version int64) string {
 	t.Helper()
 
 	server := os.Getenv("POSTGRES_DSN")
@@ -62,7 +70,7 @@ func New(t *testing.T, prefix string) string {
 	goose.SetBaseFS(migrationssql.FS)
 	goose.SetLogger(goose.NopLogger())
 	require.NoError(t, goose.SetDialect("postgres"))
-	require.NoError(t, goose.UpContext(context.Background(), db, "."))
+	require.NoError(t, goose.UpToContext(context.Background(), db, ".", version))
 
 	return dsn.String()
 }

@@ -1,0 +1,529 @@
+// A torrent of versions 1 and 2 at once (a hybrid) has two info hashes, and the DHT knows it under both. We save it
+// once, under the hash that comes first.
+//
+// Code: runInfoHashTriage (internal/dhtcrawler/infohash_triage.go) and runPersistTorrents
+// (internal/dhtcrawler/persist.go).
+//
+// What a node names is one hash. That it belongs to a torrent that we have is known from the row of that torrent, which
+// has both hashes. That somebody has deleted the torrent under its other hash is only known once the metadata is here.
+// So the first question is what we ask peers for in vain, and the second whether a deleted torrent can come back.
+
+type Torrent;
+
+// What the code did before.
+const TRIAGE_KNOWS_ONE_NAME: Bool;
+const SAVES_WHAT_IS_BLOCKED_UNDER_ANOTHER_NAME: Bool;
+// Each of these is wrong as well.
+const SAVES_IT_UNDER_BOTH: Bool;
+const BLOCKS_ONLY_IN_MEMORY: Bool;
+const BLOCKS_ALTHOUGH_THERE_IS_A_ROW: Bool;
+const BLOCKS_WHATEVER_IS_DELETED: Bool;
+const REMEMBERS_BEFORE_IT_IS_SAVED: Bool;
+const NEVER_ASKS_FOR_MORE_FILES: Bool;
+const SKIPS_EVERYTHING: Bool;
+
+type Name =
+    | One
+    | Other
+
+fn other(name: Name) -> Name {
+    if name == One { Other } else { One }
+}
+
+struct Hash {
+    torrent: Torrent,
+    name: Name,
+}
+
+struct State {
+    // The torrents that we have, and under which of their hashes. There should be one.
+    rows: Set<Hash>,
+    // Those of them whose files we don't have, or not all that we want by now.
+    incomplete: Set<Hash>,
+    // Their metadata is here, and they are saved with the next batch.
+    waiting: Set<Hash>,
+    // Nobody is asked for these any more.
+    blocked: Set<Hash>,
+    // The same, but only in memory until the blocked ones are written the next time.
+    blocked_in_memory: Set<Hash>,
+    // Only for a wrong answer.
+    remembered: Set<Hash>,
+    // Somebody has deleted them, and doesn't want them back.
+    #unwanted: Set<Torrent>,
+    // What was downloaded although we had it, or nobody wanted it, since the last start or deletion.
+    #in_vain: Set<Hash>,
+    #twice_in_vain: Bool,
+    // A row has gone, and nobody has deleted it.
+    #lost_a_row: Bool,
+    // A hash that we have just heard of, and whether we have asked for the metadata.
+    #last: Option<(Hash, Bool)>,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            rows: {},
+            incomplete: {},
+            waiting: {},
+            blocked: {},
+            blocked_in_memory: {},
+            remembered: {},
+            #unwanted: {},
+            #in_vain: {},
+            #twice_in_vain: false,
+            #lost_a_row: false,
+            #last: None,
+        }
+    }
+
+    fn has(self, torrent: Torrent) -> Bool {
+        exists row in self.rows {
+            row.torrent == torrent
+        }
+    }
+
+    fn is_blocked(self, hash: Hash) -> Bool {
+        hash in self.blocked || hash in self.blocked_in_memory
+    }
+
+    fn is_blocked_under_any_name(self, torrent: Torrent) -> Bool {
+        exists name: Name {
+            self.is_blocked(Hash { torrent, name })
+        }
+    }
+
+    // Under its other hash we know a torrent even if its files are missing: what we would get for that hash is not
+    // saved, so it can't fill them in.
+    fn knows(self, hash: Hash) -> Bool {
+        if hash in self.incomplete && !NEVER_ASKS_FOR_MORE_FILES {
+            false
+        } else if TRIAGE_KNOWS_ONE_NAME {
+            hash in self.rows
+        } else {
+            self.has(hash.torrent)
+        }
+    }
+
+    fn asks_for(self, hash: Hash) -> Bool {
+        !self.is_blocked(hash)
+        && !self.knows(hash)
+        && !(hash in self.remembered)
+        && !SKIPS_EVERYTHING
+    }
+
+    // ---- What happens
+
+    // A node names a hash. If we ask for the metadata, some peer has it.
+    action hears_of(self, torrent: Torrent, name: Name) -> State {
+        let hash = Hash { torrent, name };
+        // That is what the memory for the hashes of the last minutes is there for.
+        require !(hash in self.waiting);
+        let asks = self.asks_for(hash);
+        let in_vain = asks
+        && !(hash in self.incomplete)
+        && (
+            self.has(torrent) || torrent in self.#unwanted
+            || Hash { torrent, name: other(name) } in self.waiting
+        );
+        Self {
+            ..self,
+            waiting: if asks { self.waiting | {hash} } else { self.waiting },
+            remembered:
+                if asks && REMEMBERS_BEFORE_IT_IS_SAVED {
+                    self.remembered | {hash}
+                } else {
+                    self.remembered
+                },
+            #in_vain: if in_vain { self.#in_vain | {hash} } else { self.#in_vain },
+            #twice_in_vain: self.#twice_in_vain || in_vain && hash in self.#in_vain,
+            #last: Some((hash, asks)),
+        }
+    }
+
+    // All that waits is saved in one batch. If a torrent is there under both names, this one comes first.
+    action saves(self, first: Name) -> State {
+        require self.waiting != {};
+        let refused = {
+            hash for hash in self.waiting if self.is_blocked(hash)
+            || !SAVES_WHAT_IS_BLOCKED_UNDER_ANOTHER_NAME
+            && self.is_blocked_under_any_name(hash.torrent)
+        };
+        let saved = {
+            hash for hash in self.waiting - refused if SAVES_IT_UNDER_BOTH
+            || !(Hash {
+                ..hash,
+                name: other(hash.name),
+            } in self.rows)
+            && (
+                hash.name == first
+                || !(Hash {
+                    ..hash,
+                    name: first,
+                } in self.waiting)
+            )
+        };
+        // Blocking a hash deletes its row.
+        let now_blocked = {
+            hash for hash in refused if BLOCKS_ALTHOUGH_THERE_IS_A_ROW || !self.has(hash.torrent)
+        };
+        Self {
+            ..self,
+            rows: (self.rows | saved) - now_blocked,
+            incomplete: self.incomplete - saved - now_blocked,
+            waiting: {},
+            blocked_in_memory: self.blocked_in_memory | (now_blocked - self.blocked),
+            #lost_a_row: self.#lost_a_row || self.rows & now_blocked != {},
+            #last: None,
+        }
+    }
+
+    // The batch is lost, or the database refuses it. Then we have none of it, so asking again is not in vain.
+    action fails_to_save(self) -> State {
+        require self.waiting != {};
+        Self {
+            ..self,
+            waiting: {},
+            #in_vain: self.#in_vain - self.waiting,
+            #last: None,
+        }
+    }
+
+    // We have fewer of its files than we would save now.
+    action misses_files(self, hash: Hash) -> State {
+        require hash in self.rows && !(hash in self.incomplete);
+        Self {
+            ..self,
+            incomplete: self.incomplete | {hash},
+            #last: None,
+        }
+    }
+
+    // Somebody deletes a torrent, and maybe blocks it, under the hash that it has here. If not, it may come back.
+    action is_deleted(self, torrent: Torrent, blocks: Bool) -> State {
+        require self.has(torrent);
+        let rows = {row for row in self.rows if row.torrent == torrent};
+        let gone = Self {
+            ..self,
+            rows: self.rows - rows,
+            incomplete: self.incomplete - rows,
+            #unwanted: if blocks { self.#unwanted | {torrent} } else { self.#unwanted },
+            // From here on it counts anew.
+            #in_vain: {hash for hash in self.#in_vain if hash.torrent != torrent},
+            #last: None,
+        };
+        if !blocks && !BLOCKS_WHATEVER_IS_DELETED {
+            gone
+        } else if BLOCKS_ONLY_IN_MEMORY {
+            Self {
+                ..gone,
+                blocked_in_memory: self.blocked_in_memory | rows,
+            }
+        } else {
+            // Then those in memory are written too.
+            Self {
+                ..gone,
+                blocked: self.blocked | rows | self.blocked_in_memory,
+                blocked_in_memory: {},
+            }
+        }
+    }
+
+    // The filter of the blocked hashes takes one of about 1,000 for a blocked one that isn't.
+    action filter_is_wrong_about(self, hash: Hash) -> State {
+        require !self.is_blocked(hash);
+        Self {
+            ..self,
+            blocked: self.blocked | {hash},
+            #last: None,
+        }
+    }
+
+    // The process ends without a farewell.
+    action starts_again(self) -> State {
+        Self {
+            ..self,
+            waiting: {},
+            blocked_in_memory: {},
+            remembered: {},
+            #in_vain: {},
+            #last: None,
+        }
+    }
+
+    action any_step(self) -> State {
+        any {
+            any torrent: Torrent,
+            name: Name {
+                self.hears_of(torrent, name)
+            },
+            any first: Name {
+                self.saves(first)
+            },
+            self.fails_to_save(),
+            any hash in self.rows {
+                self.misses_files(hash)
+            },
+            any torrent: Torrent,
+            blocks: Bool {
+                self.is_deleted(torrent, blocks)
+            },
+            self.starts_again(),
+        }
+    }
+
+    action step_with_a_wrong_filter(self) -> State {
+        any {
+            self.any_step(),
+            any hash: Hash {
+                self.filter_is_wrong_about(hash)
+            },
+        }
+    }
+
+    // What it takes until the crawler has to save a torrent again although it seems to be blocked. All the other steps
+    // lead away from that, so a run of any_step rarely gets there.
+    action step_with_a_wrong_answer_about_a_row(self) -> State {
+        any {
+            any torrent: Torrent,
+            name: Name {
+                self.hears_of(torrent, name)
+            },
+            any first: Name {
+                self.saves(first)
+            },
+            any hash in self.rows {
+                self.misses_files(hash)
+            },
+            any row in if self.blocked == {} { self.rows } else { {} },
+            name: Name {
+                self.filter_is_wrong_about(Hash { torrent: row.torrent, name })
+            },
+        }
+    }
+
+    // ---- Rules
+
+    fn a_torrent_is_here_once(self) -> Bool {
+        all a in self.rows,
+        b in self.rows {
+            a.torrent == b.torrent ==> a == b
+        }
+    }
+
+    // Once it is saved, nobody is asked for it again, whatever it is called. Only for its files we ask again, under the
+    // hash that it has here.
+    fn what_we_have_is_not_asked_for(self) -> Bool {
+        match self.#last {
+            Some((hash, asks)) => asks ==> !self.has(hash.torrent) || hash in self.incomplete,
+            None => true,
+        }
+    }
+
+    // It can happen while the first one waits to be saved, and once more after somebody has deleted it.
+    fn each_name_is_asked_for_in_vain_once_at_most(self) -> Bool {
+        !self.#twice_in_vain
+    }
+
+    // Also if somebody has deleted it without blocking it.
+    fn what_we_do_not_have_is_asked_for(self) -> Bool {
+        match self.#last {
+            Some((hash, asks)) => {
+                asks || self.has(hash.torrent) || hash.torrent in self.#unwanted
+            }
+            None => true,
+        }
+    }
+
+    fn missing_files_are_asked_for(self) -> Bool {
+        match self.#last {
+            Some((hash, asks)) => hash in self.incomplete ==> asks || self.is_blocked(hash),
+            None => true,
+        }
+    }
+
+    fn what_is_not_wanted_stays_away(self) -> Bool {
+        all row in self.rows {
+            !(row.torrent in self.#unwanted)
+        }
+    }
+
+    fn a_row_only_goes_if_somebody_deletes_it(self) -> Bool {
+        !self.#lost_a_row
+    }
+
+    fn nothing_is_ever_saved(self) -> Bool {
+        self.rows == {}
+    }
+}
+
+model two_names {
+    type Torrent = {a, b};
+    const TRIAGE_KNOWS_ONE_NAME = false;
+    const SAVES_WHAT_IS_BLOCKED_UNDER_ANOTHER_NAME = false;
+    const SAVES_IT_UNDER_BOTH = false;
+    const BLOCKS_ONLY_IN_MEMORY = false;
+    const BLOCKS_ALTHOUGH_THERE_IS_A_ROW = false;
+    const BLOCKS_WHATEVER_IS_DELETED = false;
+    const REMEMBERS_BEFORE_IT_IS_SAVED = false;
+    const NEVER_ASKS_FOR_MORE_FILES = false;
+    const SKIPS_EVERYTHING = false;
+    init = State::init;
+    next = State::any_step;
+    invariants = [
+        State::a_torrent_is_here_once,
+        State::what_we_have_is_not_asked_for,
+        State::each_name_is_asked_for_in_vain_once_at_most,
+        State::what_we_do_not_have_is_asked_for,
+        State::missing_files_are_asked_for,
+        State::what_is_not_wanted_stays_away,
+        State::a_row_only_goes_if_somebody_deletes_it,
+    ];
+    symmetry = [Torrent];
+    deadlock = false;
+}
+
+// A torrent that the filter is wrong about may be left out, and nothing else changes.
+model wrong_filter {
+    ..two_names;
+    type Torrent = {a};
+    next = State::step_with_a_wrong_filter;
+    invariants = [
+        State::a_torrent_is_here_once,
+        State::what_we_have_is_not_asked_for,
+        State::missing_files_are_asked_for,
+        State::what_is_not_wanted_stays_away,
+        State::a_row_only_goes_if_somebody_deletes_it,
+    ];
+}
+
+model wrong_about_a_row {
+    ..wrong_filter;
+    next = State::step_with_a_wrong_answer_about_a_row;
+}
+
+// So that the rules are about something.
+model torrents_are_saved {
+    ..two_names;
+    invariants = [State::nothing_is_ever_saved];
+    expect = invariant(State::nothing_is_ever_saved);
+}
+
+model bug_triage_knows_one_name {
+    ..two_names;
+    const TRIAGE_KNOWS_ONE_NAME = true;
+    expect = invariant(State::what_we_have_is_not_asked_for);
+}
+
+model bug_an_unwanted_one_comes_back {
+    ..two_names;
+    const SAVES_WHAT_IS_BLOCKED_UNDER_ANOTHER_NAME = true;
+    expect = invariant(State::what_is_not_wanted_stays_away);
+}
+
+model bug_saves_it_under_both {
+    ..two_names;
+    const SAVES_IT_UNDER_BOTH = true;
+    expect = invariant(State::a_torrent_is_here_once);
+}
+
+model bug_blocks_only_in_memory {
+    ..two_names;
+    const BLOCKS_ONLY_IN_MEMORY = true;
+    expect = invariant(State::what_is_not_wanted_stays_away);
+}
+
+model bug_blocks_although_there_is_a_row {
+    ..wrong_filter;
+    const BLOCKS_ALTHOUGH_THERE_IS_A_ROW = true;
+    expect = invariant(State::a_row_only_goes_if_somebody_deletes_it);
+}
+
+model bug_blocks_the_row_that_the_answer_is_about {
+    ..wrong_about_a_row;
+    const BLOCKS_ALTHOUGH_THERE_IS_A_ROW = true;
+    expect = invariant(State::a_row_only_goes_if_somebody_deletes_it);
+}
+
+model bug_blocks_whatever_is_deleted {
+    ..two_names;
+    const BLOCKS_WHATEVER_IS_DELETED = true;
+    expect = invariant(State::what_we_do_not_have_is_asked_for);
+}
+
+// A batch that is lost was remembered already.
+model bug_remembers_before_it_is_saved {
+    ..two_names;
+    const REMEMBERS_BEFORE_IT_IS_SAVED = true;
+    expect = invariant(State::what_we_do_not_have_is_asked_for);
+}
+
+model bug_never_asks_for_more_files {
+    ..two_names;
+    const NEVER_ASKS_FOR_MORE_FILES = true;
+    expect = invariant(State::missing_files_are_asked_for);
+}
+
+model bug_skips_everything {
+    ..two_names;
+    const SKIPS_EVERYTHING = true;
+    expect = invariant(State::what_we_do_not_have_is_asked_for);
+}
+
+// ---- The real triage, the real save and the real list of blocked hashes, on PostgreSQL
+
+test real_crawler {
+    model = two_names;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-two-names.sh";
+    args = ["right"];
+    seeds = 60;
+    steps = 40;
+    strategy = random;
+    disabled_every = 8;
+}
+
+// Short runs, because it soon is wrong about both hashes, and then nothing is saved any more.
+test real_crawler_with_a_wrong_filter {
+    ..real_crawler;
+    model = wrong_filter;
+    seeds = 200;
+    steps = 15;
+}
+
+test real_crawler_with_a_wrong_answer_about_a_row {
+    ..real_crawler;
+    model = wrong_about_a_row;
+    seeds = 60;
+    steps = 15;
+    // Nothing is blocked in memory then.
+    coverage = partial;
+    // The driver can be wrong about more hashes than this model.
+    disabled_every = 0;
+}
+
+// The triage as it was before:
+test bug_real_crawler_knows_one_name {
+    ..real_crawler;
+    args = ["the-triage-knows-one-name"];
+    expect = diverges;
+}
+
+// The save as it was before:
+test bug_real_crawler_asks_about_one_name {
+    ..real_crawler;
+    args = ["the-save-asks-about-one-name"];
+    expect = diverges;
+}
+
+test bug_real_crawler_blocks_although_there_is_a_row {
+    ..real_crawler_with_a_wrong_answer_about_a_row;
+    args = ["blocks-although-there-is-a-row"];
+    expect = diverges;
+}
+
+test bug_real_crawler_refuses_everything {
+    ..real_crawler;
+    args = ["refuses-everything"];
+    expect = refused_enabled;
+}

@@ -104,6 +104,21 @@ model crawler_save::driven                                               ok in o
 model crawler_save::driven_as_before                                     ok in only 1 states
 model crawler_save::driven_with_several_jobs                             ok in only 1 states
 
+model torrent_two_names::two_names                                     ok
+model torrent_two_names::wrong_filter                                  ok
+model torrent_two_names::wrong_about_a_row                             ok in only 51 states
+model torrent_two_names::torrents_are_saved                            invariant State::nothing_is_ever_saved
+model torrent_two_names::bug_triage_knows_one_name                     invariant State::what_we_have_is_not_asked_for
+model torrent_two_names::bug_an_unwanted_one_comes_back                invariant State::what_is_not_wanted_stays_away
+model torrent_two_names::bug_saves_it_under_both                       invariant State::a_torrent_is_here_once
+model torrent_two_names::bug_blocks_only_in_memory                     invariant State::what_is_not_wanted_stays_away
+model torrent_two_names::bug_blocks_although_there_is_a_row            invariant State::a_row_only_goes_if_somebody_deletes_it
+model torrent_two_names::bug_blocks_the_row_that_the_answer_is_about    invariant State::a_row_only_goes_if_somebody_deletes_it
+model torrent_two_names::bug_blocks_whatever_is_deleted                invariant State::what_we_do_not_have_is_asked_for
+model torrent_two_names::bug_remembers_before_it_is_saved              invariant State::what_we_do_not_have_is_asked_for
+model torrent_two_names::bug_never_asks_for_more_files                 invariant State::missing_files_are_asked_for
+model torrent_two_names::bug_skips_everything                          invariant State::what_we_do_not_have_is_asked_for
+
 model dht_loop::dht                                  ok
 model dht_loop::bug_ends_at_a_failed_reply           invariant State::only_a_socket_that_is_gone_ends_it
 model dht_loop::bug_ends_at_a_failed_refusal         invariant State::only_a_socket_that_is_gone_ends_it
@@ -122,22 +137,30 @@ model dht_loop::real_limit                           ok
 model dht_loop::driven                               ok in only 1 states
 model dht_loop::driven_one_failure_less              ok in only 1 states
 model dht_loop::driven_exactly_the_limit             ok in only 1 states
+model dht_loop::driven_replies_fail                  ok in only 1 states
 
-model dht_transactions::transactions                                   ok
-model dht_transactions::known_limit_a_late_answer_ends_the_next_query  invariant State::an_answer_ends_only_its_own_query
-model dht_transactions::bug_takes_answers_of_other_nodes               invariant State::only_the_node_that_was_asked_answers
-model dht_transactions::bug_takes_the_second_answer                    invariant State::the_first_answer_counts
-model dht_transactions::bug_takes_a_late_answer                        invariant State::the_first_answer_counts
-model dht_transactions::bug_takes_a_question                           invariant State::a_question_is_no_answer
-model dht_transactions::bug_overlooks_errors                           invariant State::no_answer_in_time_is_overlooked
-model dht_transactions::bug_overlooks_every_answer                     invariant State::no_answer_in_time_is_overlooked
-model dht_transactions::bug_waits_for_ever                             invariant State::nobody_waits_longer
-model dht_transactions::bug_keeps_the_id                               invariant State::the_table_has_the_open_queries
-model dht_transactions::bug_keeps_the_id_of_who_gave_up                invariant State::the_table_has_the_open_queries
-model dht_transactions::bug_takes_an_id_that_is_in_use                 invariant State::the_table_has_the_open_queries
-model dht_transactions::bug_throws_another_out                         invariant State::the_table_has_the_open_queries
-model dht_transactions::driven                                         ok in only 1 states
-model dht_transactions::known_limit_the_same_node_is_asked_again       invariant State::an_answer_ends_only_its_own_query
+model dht_transactions::transactions                                     ok
+model dht_transactions::none_is_free                                     ok
+model dht_transactions::every_id_rests                                   ok
+model dht_transactions::known_limit_a_slower_answer_ends_the_next_query  invariant State::an_answer_ends_only_its_own_query
+model dht_transactions::known_limit_no_id_is_free                        invariant State::every_answer_ends_its_own_query
+model dht_transactions::bug_takes_answers_of_other_nodes                 invariant State::only_the_node_that_was_asked_answers
+model dht_transactions::bug_takes_the_second_answer                      invariant State::the_first_answer_counts
+model dht_transactions::bug_takes_a_late_answer                          invariant State::the_first_answer_counts
+model dht_transactions::bug_takes_a_question                             invariant State::a_question_is_no_answer
+model dht_transactions::bug_overlooks_errors                             invariant State::no_answer_in_time_is_overlooked
+model dht_transactions::bug_overlooks_every_answer                       invariant State::no_answer_in_time_is_overlooked
+model dht_transactions::bug_waits_for_ever                               invariant State::nobody_waits_longer
+model dht_transactions::bug_frees_the_id_at_once                         invariant State::an_answer_ends_only_its_own_query
+model dht_transactions::bug_frees_the_id_of_who_gave_up                  invariant State::an_answer_ends_only_its_own_query
+model dht_transactions::bug_keeps_the_id                                 invariant State::the_table_is_true
+model dht_transactions::bug_takes_an_id_that_is_in_use                   invariant State::the_table_is_true
+model dht_transactions::bug_throws_another_out                           invariant State::the_table_is_true
+model dht_transactions::bug_takes_an_id_that_rests                       step_property State::an_id_rests
+model dht_transactions::bug_refuses_while_every_id_rests                 property one_is_given_out_while_every_id_rests
+model dht_transactions::bug_takes_the_one_that_rests_longest             step_property State::an_id_rests
+model dht_transactions::driven                                           ok in only 1 states
+model dht_transactions::known_limit_the_same_node_is_asked_again         invariant State::an_answer_ends_only_its_own_query
 
 model maintenance_stop::maintenance                              ok
 model maintenance_stop::bug_takes_a_closed_queue_for_an_own_end  invariant State::a_stop_from_outside_is_a_good_end
@@ -201,6 +224,10 @@ inductive stage_ledger::any_size~StartsWhenClosed                 refused State:
 
 model program_frame::program                                              ok
 model program_frame::cuts_a_client                                        ok in only 7 states
+model program_frame::stops_during_the_start                               ok in only 5 states
+model program_frame::drops_the_work                                       ok in only 12 states
+model program_frame::loses_its_http_server                                ok in only 7 states
+model program_frame::leaves_the_metrics                                   ok in only 9 states
 model program_frame::clients_are_the_work                                 ok
 model program_frame::bug_never_runs_the_work                              invariant State::it_runs_the_work
 model program_frame::bug_misses_a_signal_during_the_start                 invariant State::hears_every_reason_to_stop
@@ -598,6 +625,7 @@ driver dht_loop::dht_loop                                  works  ok in 150 runs
 driver dht_loop::dht_loop_to_every_corner                  works  ok in 50 runs
 driver dht_loop::dht_loop_one_failure_less_than_the_limit  works  ok in 5 runs
 driver dht_loop::dht_loop_exactly_the_limit                works  ok in 2 runs
+driver dht_loop::dht_loop_replies_fail                     works  ok in 1 runs
 driver dht_loop::bug_dht_loop_stops_at_a_failed_reply      works  diverges
 driver dht_loop::bug_dht_loop_never_tries_again            works  diverges
 driver dht_loop::bug_dht_loop_refuses_everything           works  refused_enabled before its first step
@@ -605,7 +633,7 @@ driver dht_loop::bug_dht_loop_refuses_everything           works  refused_enable
 driver dht_transactions::dht_transactions                                   works  ok in 150 runs
 driver dht_transactions::dht_transactions_to_every_corner                   works  ok in 50 runs
 driver dht_transactions::dht_transactions_in_a_full_table                   works  ok in 10 runs
-driver dht_transactions::known_limit_a_late_answer_on_the_real_registry     works  invariant(State::an_answer_ends_only_its_own_query)
+driver dht_transactions::known_limit_a_slower_answer_on_the_real_registry   works  invariant(State::an_answer_ends_only_its_own_query)
 driver dht_transactions::bug_dht_transactions_takes_answers_of_other_nodes  works  diverges
 driver dht_transactions::bug_dht_transactions_never_times_out               works  diverges
 driver dht_transactions::bug_dht_transactions_refuses_everything            works  refused_enabled before its first step
@@ -632,6 +660,14 @@ driver crawler_save::bug_real_crawler_saves_nothing            works  diverges
 driver crawler_save::bug_real_crawler_takes_silence_for_success  works  diverges
 driver crawler_save::bug_real_crawler_takes_success_for_silence  works  diverges
 
+driver torrent_two_names::real_crawler                                     works  ok in 60 runs
+driver torrent_two_names::real_crawler_with_a_wrong_filter                 works  ok in 200 runs
+driver torrent_two_names::real_crawler_with_a_wrong_answer_about_a_row     works  ok in 60 runs
+driver torrent_two_names::bug_real_crawler_knows_one_name                  works  diverges
+driver torrent_two_names::bug_real_crawler_asks_about_one_name             works  diverges
+driver torrent_two_names::bug_real_crawler_blocks_although_there_is_a_row  works  diverges
+driver torrent_two_names::bug_real_crawler_refuses_everything              works  refused_enabled before its first step
+
 driver crawler_stages::real_crawler                                     works  ok in 60 runs
 driver crawler_stages::real_crawler_with_room_for_two                   works  ok in 60 runs
 driver crawler_stages::busy_crawler                                     works  ok in 60 runs
@@ -653,6 +689,10 @@ driver stage_ledger::bug_has_a_lower_limit                        works  refused
 
 driver program_frame::frame                                               works  ok in 150 runs
 driver program_frame::frame_cuts_a_client                                 works  ok in 1 runs
+driver program_frame::frame_stops_during_the_start                        works  ok in 1 runs
+driver program_frame::frame_drops_the_work                                works  ok in 1 runs
+driver program_frame::frame_loses_its_http_server                         works  ok in 1 runs
+driver program_frame::frame_leaves_the_metrics                            works  ok in 1 runs
 driver program_frame::frame_to_every_corner                               works  ok in 50 runs
 driver program_frame::clients_are_the_work_of_the_frame                   works  ok in 100 runs
 driver program_frame::bug_frame_misses_the_second_signal                  works  diverges
@@ -1250,6 +1290,13 @@ harness bitmagnet_dht::inbound::skip_proofs::a_string_is_a_part_of_the_input    
 
 harness bitmagnet_dht::scrape::proofs::an_index_sets_its_own_bit_and_no_other        4 covers
 harness bitmagnet_dht::scrape::proofs::only_strings_of_256_bytes_are_scrape_filters  3 covers
+
+harness bitmagnet_dht::transaction::table::proofs::a_new_query_gets_an_id_that_is_free_or_else_the_one_whose_rest_ends_first      4 covers
+harness bitmagnet_dht::transaction::table::proofs::a_new_query_gets_no_id_only_if_all_are_open_or_the_source_fails                4 covers
+harness bitmagnet_dht::transaction::table::proofs::an_answer_ends_no_other_query_while_its_id_rests_and_another_is_free           2 covers
+harness bitmagnet_dht::transaction::table::proofs::an_answer_ends_only_the_wait_of_the_query_that_has_its_id_and_asked_this_node  5 covers
+harness bitmagnet_dht::transaction::table::proofs::the_count_is_that_of_the_open_queries                                          2 covers
+harness bitmagnet_dht::transaction::table::proofs::the_id_rests_after_a_query_that_was_sent_and_is_free_after_another             2 covers
 
 harness bitmagnet_queue::backoff::proofs::every_draw_is_below_its_limit                   2 covers
 harness bitmagnet_queue::backoff::proofs::every_wait_lies_within_its_envelope             2 covers

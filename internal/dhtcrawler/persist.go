@@ -28,7 +28,7 @@ func (c *crawler) runPersistTorrents(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case is := <-c.persistTorrents.Out():
-			c.persistTorrentsInParts(ctx, is)
+			c.persistTorrentsInParts(ctx, c.withoutBlocked(ctx, is))
 		}
 	}
 }
