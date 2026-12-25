@@ -27,6 +27,13 @@ use crate::{
     DhtRequestMetaInfoReceiver,
 };
 
+#[cfg(test)]
+mod drive;
+#[cfg(test)]
+mod histories;
+#[cfg(test)]
+mod torrents;
+
 const DEFAULT_MAX_INFLIGHT: NonZeroUsize = NonZeroUsize::new(400).unwrap();
 
 /// How long we ask peers for one torrent, with all the waits for our turn. A request takes a few

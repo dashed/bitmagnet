@@ -35,7 +35,7 @@ pub(crate) const DHT_PEER_WIRE_MAX_METADATA_SIZE: usize = TOO_LARGE;
 pub(crate) const DHT_PEER_WIRE_LOCAL_UT_METADATA_ID: u8 = 1;
 
 #[cfg(test)]
-mod drive;
+pub(crate) mod drive;
 #[cfg(test)]
 mod histories;
 #[cfg(test)]
@@ -1054,7 +1054,8 @@ mod tests {
 
     #[tokio::test]
     async fn integrated_stream_uses_peer_id_for_requests_and_local_id_for_responses() {
-        let mut raw_info = b"d6:lengthi1e4:name1:x12:piece lengthi16384e6:pieces20:".to_vec();
+        let mut raw_info =
+            b"d6:lengthi1024e4:name8:a series12:piece lengthi16384e6:pieces20:".to_vec();
         raw_info.extend_from_slice(&[0x70; 20]);
         raw_info.push(b'e');
         let requested = Id20::from_slice(&Sha1::digest(&raw_info)).expect("SHA-1 width");
@@ -1128,7 +1129,7 @@ mod tests {
         // An info of one file takes no more than its bytes while they are put together.
         assert_eq!(budget.stats().held, 2 * raw_size, "{budget:?}");
         assert_eq!(parsed.info_hash_v1(), Some(*requested.as_bytes()));
-        assert_eq!(parsed.info().name(), b"x");
+        assert_eq!(parsed.info().name(), b"a series");
         server_task.await.expect("server task");
     }
 
@@ -1322,7 +1323,7 @@ mod tests {
     #[tokio::test]
     async fn an_info_has_its_part_of_the_memory_until_it_is_dropped() {
         let files = "d6:lengthi9e4:pathl5:a.txtee".repeat(400);
-        let raw = format!("d5:filesl{files}e4:name1:x12:piece lengthi16384e6:pieces0:e");
+        let raw = format!("d5:filesl{files}e4:name8:a series12:piece lengthi16384e6:pieces0:e");
         let raw = raw.as_bytes();
         let hash = Id20::from_slice(&Sha1::digest(raw)).expect("SHA-1 width");
         let cost = CheckedInfo::new(*hash.as_bytes(), raw).unwrap().cost();

@@ -121,6 +121,7 @@ model ensure_job::bug_no_fixed_order                                      invari
 
 model metadata_admission::metadata_admission                              ok
 model metadata_admission::metadata_admission_and_its_end                  ok
+model metadata_admission::driven                                          ok in only 1 states
 model metadata_admission::bug_refuses_everything                          invariant State::what_comes_gets_what_it_deserves
 model metadata_admission::bug_overlooks_a_short_name                      invariant State::only_what_keeps_all_rules_is_saved
 model metadata_admission::bug_overlooks_a_wrong_text                      invariant State::only_what_keeps_all_rules_is_saved
@@ -974,6 +975,12 @@ driver metadata_exchange::bug_metadata_exchange_gives_each_piece_the_next_number
 driver metadata_exchange::bug_metadata_exchange_overlooks_a_rejection             works  diverges
 driver metadata_exchange::bug_metadata_exchange_refuses_everything                works  refused_enabled before its first step
 
+driver metadata_admission::real_lookups                              works  ok in 150 runs
+driver metadata_admission::real_lookups_to_every_corner              works  ok in 60 runs
+driver metadata_admission::bug_real_lookups_ask_on_after_a_refusal   works  diverges
+driver metadata_admission::bug_real_lookups_block_what_cant_be_saved works  diverges
+driver metadata_admission::bug_real_lookups_refuse_everything        works  refused_enabled before its first step
+
 driver stage_ledger::real_ledger                                  works  ok in 200 runs
 driver stage_ledger::real_ledger_one_at_a_time                    works  ok in 200 runs
 driver stage_ledger::bug_refuses_everything                       works  refused_enabled before its first step
@@ -1322,6 +1329,7 @@ generated crawler_histories::asks-on                         failed 0 tests
 generated crawler_histories::maintenance-waits               failed 1 tests
 generated crawler_histories::drops-the-crawler               failed 0 tests
 generated crawler_histories::only-a-signal-starts-the-clock  failed 2 tests
+generated metadata_admission                                 passed 1000 tests
 generated metadata_exchange                                  passed 1000 tests
 
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::every_history_of_the_crawler_is_one_of_the_model  ok

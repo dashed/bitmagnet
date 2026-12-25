@@ -3,5 +3,6 @@
 % The requester has the limits for foreign metadata, and takes the memory for it from the budget of all
 % requests. The proof is about the comparison.
 door("bitmagnet_metainfo::CheckedInfo", "crates/bitmagnet-dht-crawler/src/peer_wire_meta_info_requester.rs").
+door("bitmagnet_metainfo::CheckedInfo", "crates/bitmagnet-metainfo/src/admission.rs").
 door("bitmagnet_metainfo::verified::VerifiedInfo", "crates/bitmagnet-metainfo/src/lib.rs").
 names(From, To, File, Line), door(To, _), !door(To, File), !at_home(To, File)

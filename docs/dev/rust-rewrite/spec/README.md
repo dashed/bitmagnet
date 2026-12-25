@@ -210,6 +210,7 @@ in `late_because`. For the broken models in `campaigns.txt`, CI only shows which
 | The table of the DHT | `bitmagnet-dht` | `dht_table.spock` | `drive-dht-table.sh`, `bitmagnet-dht/src/ktable_core_drive.rs` | `campaigns.py drivers` |
 | The stages of the crawler | `bitmagnet-dht-crawler` | `crawler_stages.spock`, histories in `crawler_stages_histories.rs` | `drive-crawler-stages.sh`, `crawler_stages_drive.rs`, `crawler_stages_histories.rs` | `campaigns.py drivers`, `cargo test -p bitmagnet-dht-crawler --lib histories` |
 | Metadata from one peer | `bitmagnet-metadata-exchange`, `bitmagnet-dht-crawler` | `metadata_exchange.spock`, histories in `peer_wire_meta_info_requester/histories.rs` | `drive-metadata-exchange.sh`, `peer_wire_meta_info_requester/drive.rs` | `campaigns.py drivers`, `cargo test -p bitmagnet-dht-crawler --lib histories` |
+| Which metadata is saved | `bitmagnet-metadata-rules`, `bitmagnet-metainfo`, `bitmagnet-dht-crawler` | `metadata_admission.spock`, histories in `request_meta_info/histories.rs` | `drive-metadata-admission.sh`, `request_meta_info/drive.rs` | `campaigns.py drivers`, `cargo test -p bitmagnet-dht-crawler --lib histories` |
 | What whole crawlers find and save | `internal/dhtcrawler`, `bitmagnet-dht-crawler-app` and all that they are made of | worlds of `bitmagnet-crawler-network` | `bitmagnet-dht-crawler-app/tests/whole_crawler/`, which starts both programs | `cargo test --test whole_crawler`, in the job `crawler-network` |
 | The books of one stage | `bitmagnet-stage-ledger` | `stage_ledger.spock` | `drive-stage-ledger.sh`, `bitmagnet-stage-ledger/src/drive.rs` | `campaigns.py models` and `drivers` |
 | How a torrent search picks its backend | `bitmagnet-service`, `bitmagnet-search-serve`, `bitmagnet-search-query` | `search_route.spock` | `drive-search.sh`, `bitmagnet-service/src/search_drive` | `campaigns.py drivers` |
@@ -1841,8 +1842,24 @@ it is too late.
 
 The decision is in a crate of its own, `bitmagnet-metadata-rules`, and
 [proven](../../../../bitmagnet-proofs/README.md#which-metadata-is-saved) for all facts. So is the order in which the
-peers are asked, and when that ends, for any number of peers. **The crawler doesn't use it
-yet,** so this says nothing about the crawler that runs. No driver takes these steps in the real code yet either.
+peers are asked, and when that ends, for any number of peers.
+
+The proof takes the facts as they are. Whether the parser reads them out of the metadata as they are, and whether the
+crawler does what the decision says, is for the driver and the histories. `CheckedInfo::admit` is the only way from the
+bytes of a peer to an `Admitted`, and only an `Admitted` can be handed to the save.
+
+`drive-metadata-admission.sh` takes the model's steps with the real stage, requester, parser, rules and memory budget.
+The peers, the database and the clock are the driver's. `drive.rs` makes real metadata for each defect, in both
+versions. Two defects stay in the model alone: a mistake of our parser, since we know of none, and files that are too
+large together. The parser refuses those itself, before the rules see them.
+
+`request_meta_info/histories.rs` has 1,000 lookups of Ephyra, with up to five hashes at once and peers on 127.0.0.1. The
+names, sizes and texts are at the limits, one step to either side. What each hash deserves is worked out from its
+torrent, in other words than those of the rules. The test fails if one of the nine ends never came up.
+
+```sh
+spock test docs/dev/rust-rewrite/spec/metadata_admission.spock     # needs no database
+```
 
 ### A split that follows the measurements
 
