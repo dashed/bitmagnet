@@ -678,13 +678,34 @@ programs = ["bitmagnet-processor"]
 levels = [1, 2, 3]
 evidence = ["model sole_settlement::*", "model lost_replies::*", "driver lost_replies::*", "trace sole_settlement/*", "test worker_pg::committed_effects::*"]
 bounds = "Three torrents, two crashes or three faults."
-missing = "The worker doesn't use the crate `bitmagnet-job-plan` yet, which decides what becomes of each torrent. The rule for any number of torrents is proven for that crate alone, see `bitmagnet-proofs/JobPlan`. Nothing is proven about any number of faults."
-change = "The worker asks that crate, and has no other way to call a job done."
-technique = "`spock prove` for every size, then Aeneas or Kani on that function."
-accept = "The decision is a pure function with a proof that its parts are exactly the job's torrents."
+missing = "A rule for any number of faults. What becomes of each torrent is decided and proven apart, see `job-plan`. That the worker tells the plan what the database has done is only tried."
+change = "Done: the worker asks `bitmagnet-job-plan`, and has no other way to call a job done."
+technique = "`spock prove` for every size."
+accept = "The model keeps its rules at every size, and the drivers and recorded runs keep to the model."
 priority = "P1"
 target = 5
 needs = ["[#34](https://github.com/dashed/bitmagnet/issues/34)", "[#52](https://github.com/dashed/bitmagnet/issues/52)"]
+
+[[guarantee]]
+id = "job-plan"
+part = "Queue"
+promise = "Each torrent of a job is saved, deleted, gone or in exactly one job that follows, or the job itself stays in the queue or has failed. Splitting a job ends"
+owner = ["bitmagnet-rs/crates/bitmagnet-job-plan/src/lib.rs"]
+programs = ["bitmagnet-processor"]
+levels = [4]
+state = "Proven for every list of torrents, everything that the worker can have seen of them, and every reason to write nothing."
+by_construction = "Only this crate makes a `Plan` or a job that follows from one. Its options are of a type that it can't look into, so they are always those of the job. In the programs, only `verdict_of` calls a job of single torrents done, and it needs a `Plan`."
+bounds = "None for the number of torrents. It is about the Rust code as Charon and Aeneas translate it, and both are trusted."
+missing = "For level 5, only that Lean refuses the planted bugs of `job-plan`: so far the tests notice them. Assumed: the worker says what it saw, which `worker-keeps-torrents` and `delete-jobs` try. A job for torrents that had changed can be as large as the one before it, so that these end is not proven."
+change = "Done: five functions in the worker decided this, each for one case. Now one crate without I/O does, and the queue takes its answer."
+technique = "Aeneas and Lean, for every size."
+accept = "The theorems are proven in CI, and each planted bug is refused."
+priority = "P0"
+target = 5
+needs = ["[#247](https://github.com/dashed/bitmagnet/issues/247)", "[#248](https://github.com/dashed/bitmagnet/issues/248)"]
+
+[guarantee.only_in]
+'JobVerdict::(Complete|Split)\b' = ["bitmagnet-processor/src/bin/bitmagnet-process-torrent-batch.rs", "bitmagnet-queue/src/claim.rs", "bitmagnet-queue/src/plan_verdict.rs"]
 
 [[guarantee]]
 id = "worker-loop"

@@ -46,6 +46,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Queue | [After a change of a torrent whose transaction calls `ensure_process_torrent_jobs`, a job reads it](#queue-covers-change) | L1, L2, L3 | L3 | P0 |
 | Queue | [Every program that changes a torrent calls `ensure_process_torrent_jobs` in the same transaction](#every-change-asks) | none | L4 | P0 |
 | Queue | [Splitting, a retry, a crash or a lost reply never loses a torrent of a job](#worker-keeps-torrents) | L1, L2, L3 | L5 | P1 |
+| Queue | [Each torrent of a job is saved, deleted, gone or in exactly one job that follows, or the job itself stays in the queue or has failed. Splitting a job ends](#job-plan) | L4 | L5 | P0 |
 | Queue | [A worker outlives errors of the database, waits before it polls again, takes nothing after a stop, and stops in time](#worker-loop) | L1, L2, L3, L4 | L4 | P1 |
 | Queue | [A batch plans each torrent that it selects exactly once, and ends](#batch-plan) | L1, L3 | L5 | P1 |
 | Queue | [After a batch is requested, a job reads every torrent that it selects, also if equal jobs wait or run](#batch-jobs) | L1, L2, L3 | L3 | P1 |
@@ -509,11 +510,29 @@ Splitting, a retry, a crash or a lost reply never loses a torrent of a job.
 - **Runs too, and counts for no level:** `test worker_pg::committed_effects::*`
 - **Refused:** L2: 15 in the same campaigns; L3: 22 in the same campaigns
 - **Bounds:** Three torrents, two crashes or three faults.
-- **Missing:** The worker doesn't use the crate `bitmagnet-job-plan` yet, which decides what becomes of each torrent. The rule for any number of torrents is proven for that crate alone, see `bitmagnet-proofs/JobPlan`. Nothing is proven about any number of faults.
-- **Architecture:** The worker asks that crate, and has no other way to call a job done.
-- **Way to L5:** `spock prove` for every size, then Aeneas or Kani on that function.
-- **Done when:** The decision is a pure function with a proof that its parts are exactly the job's torrents.
+- **Missing:** A rule for any number of faults. What becomes of each torrent is decided and proven apart, see `job-plan`. That the worker tells the plan what the database has done is only tried.
+- **Architecture:** Done: the worker asks `bitmagnet-job-plan`, and has no other way to call a job done.
+- **Way to L5:** `spock prove` for every size.
+- **Done when:** The model keeps its rules at every size, and the drivers and recorded runs keep to the model.
 - **Depends on:** [#34](https://github.com/dashed/bitmagnet/issues/34), [#52](https://github.com/dashed/bitmagnet/issues/52)
+
+### job-plan
+
+Each torrent of a job is saved, deleted, gone or in exactly one job that follows, or the job itself stays in the queue or has failed. Splitting a job ends.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-job-plan/src/lib.rs`
+- **Programs:** `bitmagnet-processor`
+- **Choke points:** `JobVerdict::(Complete|Split)\b` only in `bitmagnet-processor/src/bin/bitmagnet-process-torrent-batch.rs`, `bitmagnet-queue/src/claim.rs`, `bitmagnet-queue/src/plan_verdict.rs`
+- **Ways around it:** none known
+- **Now:** L4. Proven for every list of torrents, everything that the worker can have seen of them, and every reason to write nothing.
+- **Evidence:** none that gives a level
+- **Refused:** nothing yet
+- **Bounds:** None for the number of torrents. It is about the Rust code as Charon and Aeneas translate it, and both are trusted.
+- **Missing:** For level 5, only that Lean refuses the planted bugs of `job-plan`: so far the tests notice them. Assumed: the worker says what it saw, which `worker-keeps-torrents` and `delete-jobs` try. A job for torrents that had changed can be as large as the one before it, so that these end is not proven.
+- **Architecture:** Done: five functions in the worker decided this, each for one case. Now one crate without I/O does, and the queue takes its answer.
+- **Way to L5:** Aeneas and Lean, for every size.
+- **Done when:** The theorems are proven in CI, and each planted bug is refused.
+- **Depends on:** [#247](https://github.com/dashed/bitmagnet/issues/247), [#248](https://github.com/dashed/bitmagnet/issues/248)
 
 ### worker-loop
 
