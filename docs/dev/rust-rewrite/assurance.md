@@ -251,15 +251,15 @@ A program hears every signal, closes what it opened in order, ends within its li
 - **Programs:** `bitmagnet-api`, `bitmagnet-dht-crawler-app`, `bitmagnet-dht-observe`, `bitmagnet-torznab`
 - **Choke points:** `SignalKind::terminate|signal::ctrl_c\(` only in `bitmagnet-common/src/signals.rs`; `hyper(_util)?::server|serve_connection\(` only in `bitmagnet-program/src/http.rs`; `\.accept\(\)|TcpListenerStream|UnixListenerStream|TcpIncoming|\.serve_with_shutdown\(` only in `bitmagnet-common/src/accept.rs`
 - **Ways around it:** All other programs. Work that blocks every thread of tokio, and a start that blocks its own thread, stop the clock.
-- **Now:** L1, L2, L3. Work can't be made without the stop, and `main` can only return an end that the frame has made.
+- **Now:** L1, L2, L3. Work can't be made without the stop, and `main` can only return an end that the frame has made. How a stop's time is shared out is proven for every limit: the parts add up to it, and nothing overflows.
 - **Specification:** `docs/dev/rust-rewrite/spec/program_frame.spock`
-- **Evidence:** `model program_frame::*`, `driver program_frame::*`
+- **Evidence:** `model program_frame::*`, `driver program_frame::*`, `harness bitmagnet_program::stop::proofs::*`
 - **Controls:** in the same campaigns
 - **Bounds:** 3 signals, 2 closers and 2 stops that the work asks for, with a paused clock and real sockets for HTTP. The metrics server and the signals are played by the driver. Real signals have a few fixed cases, and so has the comparison of a request's limit with the stop.
-- **Missing:** A proof of the arithmetic of the limit for every limit.
-- **Architecture:** None is needed for the proof. The other programs move in one after the other.
-- **Way to L4:** Types for the ways around it. Kani for the arithmetic, which has no I/O.
-- **Done when:** A proof covers every limit.
+- **Missing:** For level 4: the programs that are not in the frame yet, and that work which blocks every thread stops the clock.
+- **Architecture:** The other programs move in one after the other.
+- **Way to L4:** Types for the ways around it. Kani for the arithmetic, which has no I/O, is done.
+- **Done when:** A proof covers every limit, and a wrong share, a wrong rounding and a day without end are each refused.
 
 ### crawler-save
 
