@@ -895,6 +895,24 @@ impl State {
         }
     }
 
+    // For the driven runs about the five minutes of a hash: only what leads there, and no stop.
+    action is_slow_to_find_peers(self) -> State {
+        any {
+            any i: Item {
+                self.offer(i)
+            },
+            self.time_passes(),
+            self.looked_up(true),
+            any i: Item {
+                self.answered(GetPeers, i, true, false)
+            },
+            any i: Item {
+                self.peer_failed(i)
+            },
+            self.five_minutes_pass(),
+        }
+    }
+
     action the_database_answers(self) -> State {
         any {
             any well in {true, false} {
@@ -1336,6 +1354,11 @@ model driven_with_room_for_two {
     const PEERS = 2;
 }
 
+model driven_out_of_time {
+    ..driven_with_room_for_two;
+    next = State::is_slow_to_find_peers;
+}
+
 model busy {
     ..driven;
     const ITEMS = 24;
@@ -1392,6 +1415,13 @@ test real_crawler_with_room_for_two {
         "batch=2",
         "peers=2"
     ];
+}
+
+// The time of a hash ends here while it is with its first or its second peer.
+test real_crawler_out_of_time {
+    ..real_crawler_with_room_for_two;
+    model = driven_out_of_time;
+    disabled_every = 0;
 }
 
 // In these the queues fill. The model has a step that the crawler takes too, an early stop, so none is
