@@ -142,7 +142,15 @@ an answer and no error. `total` is `null` if nobody knows the number.
 
 Files are read from the list that is stored with a torrent (`files_data`), and from the rows of
 `torrent_files` if there is no list, as long as that table exists. A list that can't be read is an
-error, not an empty list.
+error, not an empty list. One with more than 300,000 files or 64 MiB is refused before it is read.
+
+Each page needs the whole list. So only two lists are in memory at once, in all requests together. That
+is what one needs to know for the memory limit of the server, whatever its processors and the size of
+its pool are. A request waits for its turn for a quarter of its time limit, which is 5 seconds, and then
+gets the error `busy`, with `temporary` and a `Retry-After`. Lists are unpacked beside the threads that
+answer requests. That goes on when the client leaves, and nobody else gets its place until it is done.
+`go_parity/lists.rs` asks the real server twenty times at once for the largest list, and prints how much
+memory that takes and how long somebody else has to wait meanwhile.
 
 `rights.sql` in the crate `bitmagnet-api` has the rights that the API's role needs in PostgreSQL. The
 comparison with Go runs the server with exactly these, so one that is missing there is an error. A role
