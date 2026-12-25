@@ -1278,6 +1278,9 @@ harness bitmagnet_dht::compact::proofs::up_to_8_ipv4_nodes_are_written_as_specif
 harness bitmagnet_dht::compact::proofs::up_to_8_ipv6_nodes_are_read_as_specified                2 covers
 harness bitmagnet_dht::compact::proofs::up_to_8_ipv6_nodes_are_written_as_specified             2 covers
 
+harness bitmagnet_dht::dht_crawler_maintenance_supervisor::ends::proofs::an_end_is_good_exactly_if_a_stop_from_outside_ended_every_task  4 covers
+harness bitmagnet_dht::dht_crawler_maintenance_supervisor::ends::proofs::an_end_names_who_ended_by_itself_and_who_was_first              2 covers
+
 harness bitmagnet_dht::failed_receive::proofs::each_failure_in_a_row_waits_twice_as_long_and_the_fifth_is_the_last  3 covers
 harness bitmagnet_dht::failed_receive::proofs::the_socket_is_gone_one_and_a_half_seconds_after_the_first_failure    1 covers
 
