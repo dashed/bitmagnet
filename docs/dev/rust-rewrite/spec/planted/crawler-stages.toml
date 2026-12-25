@@ -51,7 +51,7 @@ caught_by = [
 name = "the loop takes items although no place is free"
 file = "crates/bitmagnet-dht-crawler/src/stage.rs"
 edits = [
-  { old = "if intake.is_open() && intake.has_room() => {", new = "if intake.is_open() => {" },
+  { old = "item = intake.queue.recv(), if wait.is_for_an_item() => match item {", new = "item = intake.queue.recv() => match item {" },
 ]
 caught_by = [
   { program = "crawler", test = "stage::tests::an_item_has_its_place_until_its_last_result_is_handed_on", message = "left: [3, 0, 0, 0, 0, 0] right: [1, 0, 0, 0, 0, 0]" },
@@ -184,7 +184,7 @@ caught_by = [
 name = "a stage ends as soon as its queue is empty"
 file = "crates/bitmagnet-dht-crawler/src/stage.rs"
 edits = [
-  { old = "            item = self.queue.recv() => match item {", new = "            item = async { self.queue.try_recv().ok() } => match item {" },
+  { old = "item = intake.queue.recv(), if wait", new = "item = async { intake.queue.try_recv().ok() }, if wait" },
 ]
 caught_by = [
   { program = "crawler", test = "stage::tests::it_takes_items_until_the_last_sender_is_gone", message = "called `Result::unwrap()` on an `Err` value: SendError" },
@@ -195,14 +195,16 @@ name = "a stage looks at its stop once a batch"
 file = "crates/bitmagnet-dht-crawler/src/stage.rs"
 edits = [
   { old = """
-                    self.take(item);
-                    if self.batch""", new = """
-                    self.take(item);
-                    while self.batch.len() < self.takes.size.get() {
-                        let Ok(item) = self.queue.try_recv() else { break };
-                        self.take(item);
+                    Some(item) => intake.take(item),
+""", new = """
+                    Some(item) => {
+                        intake.take(item);
+                        while matches!(books.next(), Next::Wait(wait) if wait.is_for_an_item()) {
+                            let Ok(item) = intake.queue.try_recv() else { break };
+                            intake.take(item);
+                        }
                     }
-                    if self.batch""" },
+""" },
 ]
 caught_by = [
   { program = "crawler", test = "stage::tests::it_looks_at_its_stop_before_each_item", message = "left: 3 right: 1" },
@@ -241,11 +243,12 @@ name = "what was still in the queue at the end is not counted"
 file = "crates/bitmagnet-dht-crawler/src/stage.rs"
 edits = [
   { old = """
-        while let Some(item) = self.queue.recv().await {
-            self.take(item);
-        }
+        self.queue.close();
+        self.books.close();
 """, new = """
-        while self.queue.recv().await.is_some() {}
+        self.queue.close();
+        while self.queue.try_recv().is_ok() {}
+        self.books.close();
 """ },
 ]
 caught_by = [

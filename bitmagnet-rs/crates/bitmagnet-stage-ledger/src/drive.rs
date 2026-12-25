@@ -12,9 +12,15 @@ use super::*;
 const REPLIES: &str = "SPOCK_DRIVE_REPLIES";
 const SETUP: &str = "SPOCK_DRIVE_STAGE_LEDGER";
 
+/// The first and the last reason. The others have to stay at 0.
+const FIRST: usize = 0;
+const LAST: usize = REASONS - 1;
+
 struct Stage {
     ledger: Ledger,
     batches: BTreeMap<String, Entry>,
+    /// Refuses the steps that end a stage, as the model does then.
+    is_calm: bool,
     /// Breaks it on purpose.
     bug: Option<String>,
 }
@@ -23,10 +29,15 @@ impl Stage {
     fn new(setup: &str) -> Self {
         let words = setup.split_whitespace();
         let mut words: BTreeMap<_, _> = words.filter_map(|word| word.split_once('=')).collect();
-        let limit = words.remove("limit").expect("limit=N");
+        let mut number = |name: &str| {
+            let word = words.remove(name).expect("a number");
+            word.parse().expect("a number above 0")
+        };
+        let (limit, size) = (number("limit"), number("size"));
         Self {
-            ledger: Ledger::new(limit.parse().expect("a limit")),
+            ledger: Ledger::new(limit, size),
             batches: BTreeMap::new(),
+            is_calm: words.remove("is") == Some("calm"),
             bug: words.remove("bug").map(str::to_owned),
         }
     }
@@ -47,9 +58,23 @@ impl Stage {
                 let _ = self.ledger.take();
                 return true;
             }
-            "close" => {
-                self.ledger.close();
+            "has_waited" => {
+                self.ledger.is_due();
                 return true;
+            }
+            "task_ended" => {
+                let has_panicked = args[0].as_bool().expect("whether it panicked");
+                return !(self.is_calm && has_panicked) && self.ledger.task_ended(has_panicked);
+            }
+            "close" | "time_is_up" | "nobody_sends_any_more" => {
+                if !self.is_calm {
+                    match action {
+                        "close" => self.ledger.close(),
+                        "time_is_up" => self.ledger.time_is_up(),
+                        _ => self.ledger.nobody_sends(),
+                    }
+                }
+                return !self.is_calm;
             }
             _ => {}
         }
@@ -80,10 +105,17 @@ impl Stage {
                 };
                 return self.ledger.hand_on(entry, how);
             }
-            "done" => {
+            "leave" => {
                 let items = args[1].as_u64().expect("a number of hashes");
-                return self.ledger.done(entry, items);
+                let reason = match args[2].as_str().expect("a reason") {
+                    "First" => FIRST,
+                    "Last" => LAST,
+                    "NoSuchReason" => REASONS,
+                    other => panic!("{other} is no reason"),
+                };
+                return self.ledger.leave(entry, items, reason);
             }
+            "pass" => return self.ledger.pass(entry),
             "act" => entry.act(),
             "has_acted" => entry.has_acted(),
             "end" => {
@@ -92,7 +124,10 @@ impl Stage {
                     return true;
                 }
                 let how = match args[1].as_str().expect("how it ended") {
-                    "Worked" => Ending::Worked,
+                    "LeftForFirst" => Ending::Left(FIRST),
+                    "LeftForLast" => Ending::Left(LAST),
+                    "LeftForNoSuchReason" => Ending::Left(REASONS),
+                    "WentOn" => Ending::WentOn,
                     "GaveUp" => Ending::GaveUp,
                     "Dropped" => Ending::Dropped,
                     "Panicked" => Ending::Panicked,
@@ -123,6 +158,9 @@ impl Stage {
             filling,
             at_work,
             worked,
+            went_on,
+            left,
+            unexplained,
             gave_up,
             dropped,
             unsure,
@@ -135,6 +173,13 @@ impl Stage {
             results_dropped,
             acts_dropped,
         } = self.ledger.counts();
+        assert!(left[FIRST + 1..LAST].iter().all(|&items| items == 0));
+        let says = match self.ledger.next() {
+            Next::Start => "Start".to_owned(),
+            Next::Close => "Close".to_owned(),
+            Next::Wait(wait) => format!("{wait:?}"),
+            Next::End(ended) => format!("End{ended:?}"),
+        };
         json!({
             "batches": self.batches.keys().collect::<Vec<_>>(),
             "items": each(json!(0), |entry| json!(entry.items)),
@@ -142,6 +187,12 @@ impl Stage {
             "acts": each(json!(false), |entry| json!(entry.acts)),
             "place": each(json!("Works"), |entry| json!(format!("{:?}", entry.place))),
             "is_closed": self.ledger.is_closed,
+            "tasks": self.ledger.tasks,
+            "nobody_sends": self.ledger.nobody_sends,
+            "is_due": self.ledger.is_due,
+            "is_time_up": self.ledger.is_time_up,
+            "has_panicked": self.ledger.has_panicked,
+            "says": says,
             "free": free,
             "working": working,
             "held_back": held_back,
@@ -151,6 +202,10 @@ impl Stage {
             "filling": filling,
             "at_work": at_work,
             "worked": worked,
+            "went_on": went_on,
+            "left_for_first": left[FIRST],
+            "left_for_last": left[LAST],
+            "unexplained": unexplained,
             "gave_up": gave_up,
             "dropped": dropped,
             "unsure": unsure,

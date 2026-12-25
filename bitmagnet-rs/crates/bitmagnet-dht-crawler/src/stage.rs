@@ -776,6 +776,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn it_waits_for_all_tasks_after_the_time_is_up() {
+        let mut stage = Running::start(2, &[FindsAndNeverEnds(1), FindsAndNeverEnds(0)]).await;
+        assert_eq!(stage.items(), [2, 0, 0, 0, 0, 0]);
+        stage.time_is_up.take().unwrap().send(()).unwrap();
+        assert_eq!((&mut stage.run).await.unwrap(), Ended::TimeIsUp);
+        assert_eq!(stage.items(), [2, 0, 0, 2, 0, 0]);
+        assert_eq!(stage.places(), [2, 0, 0, 0]);
+    }
+
+    #[tokio::test]
     async fn a_panic_goes_on_and_the_rest_is_counted() {
         let items = [FindsAndNeverEnds(1), Panics, Finds(0)];
         let mut stage = Running::start(2, &items).await;
@@ -873,11 +883,11 @@ mod tests {
             input.try_send(Finds(0)).unwrap();
         }
         let batches = Batches {
-            size: NonZeroUsize::new(3).unwrap(),
             within: Duration::from_secs(1),
         };
         let stage = InBatches(Scripted(mpsc::channel(1).0));
         let books = Books::default();
+        books.begin(NonZeroUsize::MIN, NonZeroUsize::new(3).unwrap());
         let mut polls = 0;
         let after_one_item = poll_fn(|_| {
             polls += 1;
