@@ -521,7 +521,7 @@ impl Drive {
         DhtPersistTorrentRequest {
             info_hash,
             source_node_addr: SocketAddr::from(SOURCE),
-            meta_info: Arc::new(info.expect("a hybrid")),
+            meta_info: Arc::new(info.expect("a hybrid").into()),
         }
     }
 
