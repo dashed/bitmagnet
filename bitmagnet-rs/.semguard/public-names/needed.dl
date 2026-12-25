@@ -1,0 +1,62 @@
+% Which public names of a library somebody outside of it needs. check.py puts this and the facts from the text into a
+% copy of the code. It is no rule by itself, because Semguard's own facts leave out some uses.
+%
+% Two kinds of users, "program" and "test". A crate's own tests/, benchmarks and examples are outside of it, too.
+
+in_crate(S, C) :- rust:crate(C, _, _), within(S, C).
+library_file(File, C) :- rust:crate(C, _, lib), in_crate(S, C), defined_at(S, File, _).
+test_file(File) :- rust:crate(C, _, Target), test_target(Target), in_crate(S, C), defined_at(S, File, _).
+test_target(test). test_target(bench). test_target(example).
+
+% What a name shows besides itself: the types in its signature, in its public fields, and in what it implements. Whoever
+% uses the name gets to those, so they have to be as public as it is.
+writes(N, T) :- ref(N, T, Kind, _, _), Kind != method, defined_at(T, _, _).
+written(F, Type) :- rust:param(F, _, _, Type).
+written(F, Type) :- rust:returns(F, Type).
+written(S, Type) :- rust:field(S, I, _, Type), rust:field_visibility(S, I, "pub").
+written(V, Type) :- rust:field(V, _, _, Type), symbol(V, variant, _).
+all_shown(type). all_shown(const). all_shown(static).
+with_parts(enum). with_parts(trait).
+shows(N, T) :- writes(N, T), symbol(T, _, Name), written(N, Type), contains(Type, Name).
+shows(N, T) :- writes(N, T), symbol(T, trait, _).
+shows(N, T) :- writes(N, T), symbol(N, Kind, _), all_shown(Kind).
+shows(N, T) :- symbol(N, Kind, _), with_parts(Kind), parent(P, N), shows(P, T).
+shows(N, T) :- rust:inherent_impl(I, N), writes(I, T), symbol(T, trait, _).
+shows(N, T) :- rust:trait_impl(I, N, _), writes(I, T).
+shows(N, T) :- rust:trait_impl(I, N, _), parent(P, I), !symbol(P, function, _), writes(P, T).
+shows(N, T) :- rust:trait_impl(I, N, _), parent(P, I), shows(P, T).
+
+% Modules don't count, and neither do the parts of a trait or an enum: those are as public as it is.
+no_name_of_its_own(S) :- symbol(S, module, _).
+no_name_of_its_own(S) :- symbol(S, variant, _).
+no_name_of_its_own(S) :- parent(S, T), symbol(T, trait, _).
+open_module(C) :- rust:crate(C, _, lib).
+open_module(M) :- open_module(P), parent(M, P), symbol(M, module, _), rust:visibility(M, "pub").
+open_module(M) :- open_module(P), rust:reexport(P, M, _), symbol(M, module, _).
+could_be_public(S) :- rust:visibility(S, "pub"), !no_name_of_its_own(S), !only_for_tests(S).
+method(F, T) :- rust:inherent_impl(I, T), parent(F, I).
+public(S) :- could_be_public(S), open_module(M), parent(S, M).
+public(S) :- could_be_public(S), open_module(M), rust:reexport(M, S, "named").
+public(S) :- could_be_public(S), public(N), shows(N, S).
+public(S) :- could_be_public(S), public(T), method(S, T).
+
+% By its resolved name, also under another one.
+needed(N, Who) :- public(N), in_crate(N, C), ref(From, T, Kind, _, _), Kind != method, within(T, N),
+                  in_crate(From, User), User != C, who(From, Who).
+who(From, "test") :- ref(From, _, _, _, _), only_for_tests(From).
+who(From, "program") :- ref(From, _, _, _, _), !only_for_tests(From).
+% By the text: called(File, Method) is any `.method(`, since nobody knows on what, and said(File, Before, Name) is any
+% `Before::Name`. Semguard doesn't see some calls in macros, nor paths in attributes and in a `macro_rules!`.
+needed(N, Who) :- public(N), in_crate(N, C), method(N, _), symbol(N, _, Name), called(File, Name),
+                  !library_file(File, C), whose(File, Who).
+needed(N, Who) :- public(N), in_crate(N, C), method(N, T), symbol(N, _, Name), symbol(T, _, Type),
+                  said(File, Type, Name), !library_file(File, C), whose(File, Who).
+needed(N, Who) :- public(N), in_crate(N, C), !method(N, _), symbol(N, _, Name), said(File, C, Name),
+                  !library_file(File, C), whose(File, Who).
+whose(File, "test") :- test_file(File).
+whose(File, "program") :- defined_at(_, File, _), !test_file(File).
+needed(T, Who) :- needed(N, Who), shows(N, T), public(T).
+% The versions of a name for different platforms or features: a use is resolved to only one of them.
+needed(N, Who) :- needed(M, Who), public(N), parent(M, P), parent(N, P), symbol(M, Kind, Name), symbol(N, Kind, Name).
+
+public_in(Name, Crate, File, Line) :- public(Name), in_crate(Name, Crate), defined_at(Name, File, Line).

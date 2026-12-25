@@ -20,12 +20,6 @@ use reqwest::Version;
 
 use crate::status_text::go_status_text;
 
-/// Go's recorded error kinds (`internal/tmdb/requester_recorder.go`).
-pub const ERROR_KIND_UNAUTHORIZED: &str = "unauthorized";
-pub const ERROR_KIND_NOT_FOUND: &str = "not_found";
-pub const ERROR_KIND_HTTP: &str = "http";
-pub const ERROR_KIND_TRANSPORT: &str = "transport";
-
 /// A TMDB call that did not return a decoded response.
 ///
 /// # Display
@@ -77,41 +71,14 @@ pub enum TmdbError {
 
     /// The response body was not the JSON the DTO expects.
     ///
-    /// Go decodes inside resty, so a decode failure surfaces as a non-nil error
-    /// with a *successful* response attached, which `requestErrorKind`
-    /// classifies as `transport` — hence [`Self::error_kind`] reports the same,
-    /// even though this crate decodes one layer higher. Nothing between the two
-    /// layers inspects the decoded value, so the placement is not observable.
+    /// Go decodes inside resty, and this crate one layer higher. Nothing between
+    /// the two layers inspects the decoded value, so the placement is not
+    /// observable.
     #[error("{0}")]
     Decode(String),
 }
 
 impl TmdbError {
-    /// The kind Go would have recorded for this failure
-    /// (`requester_recorder.go`'s `requestErrorKind`).
-    ///
-    /// Exposed so a recording built on this client, or a test comparing against
-    /// a tape, classifies failures the same way Go's recorder does.
-    #[must_use]
-    pub fn error_kind(&self) -> &'static str {
-        match self {
-            Self::Unauthorized => ERROR_KIND_UNAUTHORIZED,
-            Self::NotFound => ERROR_KIND_NOT_FOUND,
-            Self::Http { .. } | Self::UnrenderableStatus { .. } => ERROR_KIND_HTTP,
-            // Go reaches `transport` for a nil/successful response with an
-            // error, which is what a disabled client and a decode failure both
-            // look like from the recorder's seat.
-            Self::Transport(_) | Self::Decode(_) | Self::Disabled => ERROR_KIND_TRANSPORT,
-        }
-    }
-
-    /// [`Self::from_status_line`] for an HTTP/1.1 status line with its
-    /// canonical reason phrase.
-    #[must_use]
-    pub fn from_status(status: u16) -> Option<Self> {
-        Self::from_status_line(status, Version::HTTP_11, None)
-    }
-
     /// Maps an HTTP status onto Go's `requester.Request` switch
     /// (`internal/tmdb/requester.go:29-38`), or `None` for a success.
     ///
@@ -124,7 +91,7 @@ impl TmdbError {
     /// [`crate::HttpResponse::reason_phrase`]: the server's phrase when it is
     /// not the canonical one, which only HTTP/1.x has.
     #[must_use]
-    pub fn from_status_line(
+    pub(crate) fn from_status_line(
         status: u16,
         version: Version,
         reason_phrase: Option<&[u8]>,
@@ -211,15 +178,20 @@ impl From<TmdbError> for ResolveError {
 mod tests {
     use super::*;
 
+    /// For an HTTP/1.1 status line with its canonical reason phrase.
+    fn from_status(status: u16) -> Option<TmdbError> {
+        TmdbError::from_status_line(status, Version::HTTP_11, None)
+    }
+
     /// The three status classes the classifier branches on must not collapse.
     #[test]
     fn status_mapping_keeps_the_classes_apart() {
-        assert_eq!(TmdbError::from_status(200), None);
-        assert_eq!(TmdbError::from_status(204), None);
-        assert_eq!(TmdbError::from_status(401), Some(TmdbError::Unauthorized));
-        assert_eq!(TmdbError::from_status(404), Some(TmdbError::NotFound));
+        assert_eq!(from_status(200), None);
+        assert_eq!(from_status(204), None);
+        assert_eq!(from_status(401), Some(TmdbError::Unauthorized));
+        assert_eq!(from_status(404), Some(TmdbError::NotFound));
         assert_eq!(
-            TmdbError::from_status(500),
+            from_status(500),
             Some(TmdbError::Http {
                 status: 500,
                 status_line: "500 Internal Server Error".to_owned(),
@@ -227,12 +199,12 @@ mod tests {
         );
         // Go's IsSuccess() is 2xx only; a surfaced 3xx is an error.
         assert!(matches!(
-            TmdbError::from_status(304),
+            from_status(304),
             Some(TmdbError::Http { status: 304, .. })
         ));
         // TMDB's own rate-limit response must stay distinguishable from a miss.
         assert!(matches!(
-            TmdbError::from_status(429),
+            from_status(429),
             Some(TmdbError::Http { status: 429, .. })
         ));
     }
@@ -281,7 +253,7 @@ mod tests {
             Some(TmdbError::UnrenderableStatus { status: 500 })
         );
         assert_eq!(
-            TmdbError::from_status(599),
+            from_status(599),
             Some(TmdbError::UnrenderableStatus { status: 599 })
         );
     }
@@ -343,7 +315,7 @@ mod tests {
         // The same statuses over HTTP/1.x: hyper's canonical phrase for 413,
         // and no rendering at all for a 599 without one.
         assert_eq!(
-            TmdbError::from_status(413),
+            from_status(413),
             Some(TmdbError::Http {
                 status: 413,
                 status_line: "413 Payload Too Large".to_owned(),
@@ -396,30 +368,6 @@ mod tests {
             let resolved = ResolveError::from(err);
             assert!(matches!(resolved, ResolveError::Tmdb(_)), "{resolved:?}");
         }
-    }
-
-    /// The recorder's kinds are what a tape keys failures on; a wrong kind
-    /// silently changes replay control flow.
-    #[test]
-    fn error_kinds_match_gos_recorder() {
-        assert_eq!(TmdbError::Unauthorized.error_kind(), "unauthorized");
-        assert_eq!(TmdbError::NotFound.error_kind(), "not_found");
-        assert_eq!(
-            TmdbError::Http {
-                status: 500,
-                status_line: "500 Internal Server Error".to_owned()
-            }
-            .error_kind(),
-            "http"
-        );
-        assert_eq!(
-            TmdbError::Transport("connection refused".to_owned()).error_kind(),
-            "transport"
-        );
-        assert_eq!(
-            TmdbError::Decode("expected value".to_owned()).error_kind(),
-            "transport"
-        );
     }
 
     /// Through the seam the message must read exactly as Go's does — and

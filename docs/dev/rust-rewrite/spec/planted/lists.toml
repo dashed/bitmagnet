@@ -1,0 +1,65 @@
+# How many whole lists of files are in memory at once, and who has to wait for them.
+
+[programs.service]
+cargo = "-p bitmagnet-service --lib"
+
+[programs.go_parity]
+cargo = "-p bitmagnet-api --test go_parity"
+databases = { BITMAGNET_SEARCH_TEST_DATABASE_URL = "bitmagnet_reads_test" }
+helpers = { BITMAGNET_GO_SERVER = "go-server" }
+
+[[bugs]]
+name = "the room is given back when the client leaves, and the work goes on"
+file = "crates/bitmagnet-service/src/catalog/room.rs"
+edits = [
+  { old = "let done = tokio::task::spawn_blocking(move || work(&self));", new = """
+let other = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+        let other = Self { _permit: other };
+        let _kept = &self;
+        let done = tokio::task::spawn_blocking(move || work(&other));""" },
+]
+caught_by = [
+  { program = "service", test = "catalog::room::tests::work_keeps_its_room_when_its_request_has_ended", message = "the work still needs its room" },
+]
+
+[[bugs]]
+name = "a list is unpacked on a thread that answers requests"
+file = "crates/bitmagnet-service/src/catalog/room.rs"
+edits = [
+  { old = "let done = tokio::task::spawn_blocking(move || work(&self));", new = "let done = std::future::ready(Ok::<_, tokio::task::JoinError>(work(&self)));" },
+]
+caught_by = [
+  { program = "service", test = "catalog::room::tests::others_are_answered_during_the_work", message = "the other one had to wait for the work" },
+  { program = "go_parity", test = "lists::many_large_lists_at_once_do_not_fill_the_memory", message = "a small question waited for the lists" },
+]
+
+[[bugs]]
+name = "there is room for eight lists"
+file = "crates/bitmagnet-service/src/catalog/room.rs"
+edits = [
+  { old = "const LISTS_AT_ONCE: usize = 2;", new = "const LISTS_AT_ONCE: usize = 8;" },
+]
+caught_by = [
+  { program = "go_parity", test = "lists::many_large_lists_at_once_do_not_fill_the_memory", message = "too much memory" },
+]
+
+[[bugs]]
+name = "who gets no room is told that its time is over"
+file = "crates/bitmagnet-service/src/catalog/room.rs"
+edits = [
+  { old = "permit.map_err(|_| Error::Busy)?", new = "permit.map_err(|_| Error::TimedOut)?" },
+]
+caught_by = [
+  { program = "service", test = "catalog::room::tests::who_gets_no_room_in_time_is_told_that_others_have_it", message = "Err(Error::Busy)" },
+  { program = "go_parity", test = "lists::many_large_lists_at_once_do_not_fill_the_memory", message = "timed_out" },
+]
+
+[[bugs]]
+name = "rows have no limit in bytes"
+file = "crates/bitmagnet-service/src/catalog/stored_files.rs"
+edits = [
+  { old = "CASE WHEN bytes <= $3 THEN path END AS path", new = "CASE WHEN bytes <= $3 OR true THEN path END AS path" },
+]
+caught_by = [
+  { program = "go_parity", test = "lists::rows_have_the_limit_in_bytes_as_well", message = "400 rows" },
+]
