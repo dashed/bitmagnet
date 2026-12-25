@@ -14,6 +14,7 @@ use bitmagnet_search_query::{
     TorznabSearchParams,
 };
 use sqlx::PgPool;
+use tokio::time::{Duration, Instant};
 
 /// `\u{fffd}` is what a server makes of bytes that are no text, such as `%ff` in a URL.
 const WITHOUT_WORDS: [&str; 13] = [
@@ -22,6 +23,11 @@ const WITHOUT_WORDS: [&str; 13] = [
 
 /// Newest first.
 const NAMES: [&str; 3] = ["nebula one", "nebula two", "galaxy"];
+
+/// One of these tests takes seconds.
+fn reader(pool: &PgPool) -> Reader<'_> {
+    Reader::until(pool, Instant::now() + Duration::from_secs(60))
+}
 
 fn info_hash(torrent: usize) -> InfoHash {
     let mut bytes = [0xf6; 20];
@@ -96,8 +102,7 @@ async fn page(
         .with_has_next_page(true);
     options.query = text.map(str::to_owned);
     let config = SearchBuildConfig::default();
-    let reader = Reader::without_limit(pool);
-    let found = search(reader, &options, &config, HydrateOptions::default())
+    let found = search(reader(pool), &options, &config, HydrateOptions::default())
         .await
         .expect("search");
     let films = &found.aggregations[TorrentContentFacet::ContentType.key()].items;
@@ -116,7 +121,7 @@ async fn torznab(pool: &PgPool, text: &str, order: TorrentContentOrder) -> Vec<u
         .with_filter(ours())
         .with_order(order);
     let query = build_query(&params).expect("build the query");
-    let snapshot = Reader::without_limit(pool).snapshot().await;
+    let snapshot = reader(pool).snapshot().await;
     let items = query.fetch(snapshot.expect("a snapshot")).await;
     torrents(&items.expect("search"))
 }

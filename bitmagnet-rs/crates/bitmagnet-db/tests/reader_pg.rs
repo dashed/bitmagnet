@@ -234,6 +234,72 @@ async fn a_snapshot_sees_one_moment() {
         .expect("drop the table");
 }
 
+/// Neither with a statement that writes, nor in a function that a query calls.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]
+async fn a_read_cannot_write() {
+    let mut server = Server::start().await;
+    let before = server.connection().await;
+    sqlx::raw_sql(
+        "DROP TABLE IF EXISTS reader_writes;
+         CREATE TABLE reader_writes AS SELECT 1 AS number;
+         CREATE OR REPLACE FUNCTION pg_temp.reader_adds() RETURNS integer LANGUAGE sql
+         AS 'INSERT INTO reader_writes VALUES (2) RETURNING number'",
+    )
+    .execute(&server.pool)
+    .await
+    .expect("a table and a function");
+
+    for write in [
+        "INSERT INTO reader_writes VALUES (2) RETURNING number",
+        "DELETE FROM reader_writes RETURNING number",
+        "SELECT pg_temp.reader_adds()",
+        "SELECT number FROM reader_writes FOR UPDATE",
+    ] {
+        let written = read(server.pool.clone(), SOON, write.to_owned()).await;
+        let Err(BoundedError::Database(error)) = &written else {
+            panic!("{write}: {written:?}")
+        };
+        let code = error.as_database_error().and_then(|error| error.code());
+        assert_eq!(code.as_deref(), Some("25006"), "{write}: {error}");
+        // From another connection.
+        let numbers: Vec<i32> = sqlx::query_scalar("SELECT number FROM reader_writes")
+            .fetch_all(&mut server.admin)
+            .await
+            .expect("the table");
+        assert_eq!(numbers, [1], "{write}");
+    }
+
+    assert_eq!(server.connection().await, before, "it can write again");
+    sqlx::raw_sql("DROP TABLE reader_writes")
+        .execute(&server.pool)
+        .await
+        .expect("drop the table");
+}
+
+/// PostgreSQL ends the session between the query and the `COMMIT`.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]
+async fn a_commit_that_fails_is_an_error() {
+    let server = Server::start().await;
+    let snapshot = Reader::until(&server.pool, Instant::now() + SOON)
+        .snapshot()
+        .await
+        .expect("a snapshot");
+    let end_soon = "SELECT set_config('idle_in_transaction_session_timeout', '1', true)";
+    let (rows, snapshot) = snapshot
+        .fetch_all(sqlx::query(end_soon))
+        .await
+        .expect("the query itself works");
+    assert_eq!(rows.len(), 1);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let ended = snapshot.end().await;
+    assert!(matches!(ended, Err(BoundedError::Database(_))), "{ended:?}");
+    let next = read(server.pool.clone(), SOON, "SELECT 1".to_owned()).await;
+    assert_eq!(next.unwrap(), 1, "the pool has another connection");
+}
+
 /// Each query ends in time, but not both, and neither does the wait for the only connection.
 #[tokio::test]
 #[ignore = "requires a live PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]
