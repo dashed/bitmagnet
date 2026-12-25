@@ -695,6 +695,30 @@ needs = ["queue-covers-change", "[#48](https://github.com/dashed/bitmagnet/issue
 '(INSERT INTO|UPDATE|DELETE FROM) (public\.)?torrent_contents\b' = ["bitmagnet-processor/src/persist.rs"]
 
 [[guarantee]]
+id = "user-changes"
+part = "Classification and deletion"
+promise = "What a user is told of a deletion, a tag, a reprocess or a purge is true, a refused request changed nothing, and only an import brings a deleted torrent back"
+owner = [
+  "bitmagnet-rs/crates/bitmagnet-graphql/src/schema/queue_mutations.rs",
+  "bitmagnet-rs/crates/bitmagnet-graphql/src/schema/torrent_delete_mutations.rs",
+  "bitmagnet-rs/crates/bitmagnet-graphql/src/schema/torrent_reprocess_mutations.rs",
+  "bitmagnet-rs/crates/bitmagnet-graphql/src/schema/torrent_tag_mutations.rs",
+]
+spec = ["docs/dev/rust-rewrite/spec/user_changes.spock"]
+programs = ["bitmagnet-graphql"]
+levels = [1, 2, 3]
+evidence = ["model user_changes::*", "driver user_changes::*"]
+bounds = "One torrent, two requests, one worker, and up to one import and one failure of the worker. 30 histories on PostgreSQL. The crawler is only in the model, and a rematch is not driven."
+bypasses = "Go's server, for as long as it runs: nothing drives its changes beside a worker."
+missing = "One path for all changes. Today a purge waits for the worker, and a deletion that is sent again hits a torrent that was imported since."
+change = "Each change is one type with an answer, and one function opens the transaction, makes the change, commits and answers."
+technique = "The same driver, with the new functions and without the exceptions of today's."
+accept = "`driven` replaces `driven_as_before` in the tests, and a change that answers before its commit does not compile."
+priority = "P1"
+target = 4
+needs = ["blocked-stays-blocked", "[#36](https://github.com/dashed/bitmagnet/issues/36)"]
+
+[[guarantee]]
 id = "blocked-stays-blocked"
 part = "Classification and deletion"
 promise = "The hash of a deleted torrent is in the filter once the deletion is reported, whoever else writes it and whatever is killed"

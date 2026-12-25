@@ -31,6 +31,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `import_stream.spock` | Is every item that `POST /import` takes saved or reported, and does a group fail only for a reason of its own? | Yes, since each group creates its own sources. See [below](#an-import-stream) |
 | `index_follow.spock` | Does a search index have every change up to its follower's watermark, and catch up with a backlog of any size? | Yes, if no commit is later than the lag. See [below](#the-followers-of-the-search-indexes) |
 | `search_route.spock` | With an index that is behind, stalls or breaks, does each torrent search get one answer in time, and is an error never shown as "no results"? | Yes in Rust. An index that falls behind can still hide a new torrent until the next health check. See [below](#driving-the-real-torrent-search) |
+| `user_changes.spock` | A user deletes a torrent, tags it, has it classified again or purges the queue, while a worker is in the middle of its job. Is each answer true, and does a deleted torrent stay away? | Yes for the changes to come (#36). Today a purge waits for the worker. See [below](#what-a-user-changes) |
 | `parquet_publish.spock` | Is every Parquet file on disk before a name leads to it, and does the watermark only cover what is on disk? | Yes, since only one module names files. See [below](#the-files-of-the-parquet-store) |
 | `parquet_fold.spock` | Does a backlog of sealed segments shrink, although a fold that needs too much memory is killed? | Yes, since a fold takes only what fits. See [below](#the-files-of-the-parquet-store) |
 | `torznab_feed.spock` | Is each page of the Torznab feed right or an error, and does a client that reads page by page see each torrent once? | Yes, as far as an offset can promise it. See [below](#the-torznab-feed) |
@@ -142,6 +143,7 @@ open. If a test starts a program that is not Rust, such as Go's server, the list
 | The stages of the crawler | `bitmagnet-dht-crawler` | `crawler_stages.spock`, histories in `crawler_stages_histories.rs` | `drive-crawler-stages.sh`, `crawler_stages_drive.rs`, `crawler_stages_histories.rs` | `campaigns.py drivers`, `cargo test -p bitmagnet-dht-crawler --lib histories` |
 | The books of one stage | `bitmagnet-stage-ledger` | `stage_ledger.spock` | `drive-stage-ledger.sh`, `bitmagnet-stage-ledger/src/drive.rs` | `campaigns.py models` and `drivers` |
 | How a torrent search picks its backend | `bitmagnet-service`, `bitmagnet-search-serve`, `bitmagnet-search-query` | `search_route.spock` | `drive-search.sh`, `bitmagnet-service/src/search_drive` | `campaigns.py drivers` |
+| What a user changes, beside a worker | the changes in `bitmagnet-graphql`, `bitmagnet-processor`, `bitmagnet-queue`, `bitmagnet-blocking` | `user_changes.spock` | `drive-changes.sh`, `bitmagnet-graphql/tests/changes_drive/` | `campaigns.py drivers`, and a step that looks for the evidence |
 | What a torrent search finds, over JSON and in Go | `bitmagnet-api`, `bitmagnet-service`, `bitmagnet-search-query`, `internal/gql` | `bitmagnet-api/tests/go_parity/` | `go_parity/main.rs`, which starts both servers | `cargo test --test go_parity` |
 | The files of the Parquet store | `bitmagnet-parquet`, `bitmagnet-common/src/on_disk.rs` | `parquet_publish.spock`, `parquet_fold.spock`, histories in `publish_pg/` | `drive-parquet-publish.sh`, `publish_drive.rs`, `publish_pg/`, `merge_memory.rs` | `campaigns.py drivers`, `cargo test --test publish_pg`, and `--test merge_memory` in the job `docker-filesearch` |
 | Who owns the queue | none: design only | `queue_ownership.spock` | none | `campaigns.py models` |
@@ -153,8 +155,10 @@ What this does not show:
 
 - A test that no step runs. A new Ephyra test needs its step in the workflow before it can be missed.
 - A single test that is gone from a module or a Go package of which `campaigns.txt` lists none.
-- Where a driver that must diverge does so. `spock test` 0.18 reports only that it did, and after how
-  many steps, which the job prints. It must have taken at least one step first.
+- Where a driver that must diverge does so, unless its line says it, such as
+  `diverges at State::commit in contents`. `spock test` 0.18 reports the place only of a test that was
+  not to diverge. So `campaigns.py` runs a test with such a line without its `expect`. Any other must
+  have taken at least one step first, and the job prints how many.
 - That a recorded run is complete, beyond its number of lines.
 
 ## The rights of each program
@@ -166,7 +170,7 @@ others, from a file in `testdata/roles`:
 | Program | Role | Drivers |
 | --- | --- | --- |
 | The batch worker | `process_torrent_batch.sql`: calls functions, and reaches no table | `drive-batch-worker.sh`, `drive-queue-worker.sh`, `drive-queue-cleanup.sh` |
-| The `process_torrent` worker | `process_torrent.sql`: tables, by column | `drive-queue-worker.sh`, `drive-both-workers.sh`, `drive-lost-replies.sh`, `drive-two-rust-workers.sh`, and `each_commit_can_fail_or_go_unheard` in `worker_pg/lost_replies.rs` |
+| The `process_torrent` worker | `process_torrent.sql`: tables, by column | `drive-queue-worker.sh`, `drive-both-workers.sh`, `drive-lost-replies.sh`, `drive-two-rust-workers.sh`, `drive-changes.sh`, and `each_commit_can_fail_or_go_unheard` in `worker_pg/lost_replies.rs` |
 
 The last one is the test that needs all rights of its role: it finds content, deletes, and splits a
 job. No driver needs all rights of the batch worker: none of its jobs fails for good, and none asks for
@@ -1083,6 +1087,56 @@ watermark. A backlog drains by itself. To apply changes again, stop the server a
 time into the watermark file: that costs a read and a commit per page. If deletions since then have
 been pruned, or the watermark is lost, run the backfill into an empty directory. It also writes the
 watermark from which the server goes on.
+
+## What a user changes
+
+`user_changes.spock` has one torrent, two requests of users, and a worker. A user can delete the
+torrent, tag it, take the tag away, have it classified again, or purge the queue. A client can lose the
+answer and send its request again. Meanwhile the worker reads the torrent, writes what it found and
+ends its job, fails or is killed; the crawler finds the torrent; and someone imports it on purpose.
+
+| Rule | What breaks it |
+| --- | --- |
+| Only an import brings a deleted torrent back | `bug_a_worker_writes_blindly`, `bug_a_crawler_asked_too_early`, `bug_a_deletion_does_not_block` |
+| A deletion that is sent again leaves alone what was imported since | `before_a_repeated_deletion_undoes_an_import` |
+| An answer is true: what it says is committed, a refused request changed nothing, and a purge says what is left | `bug_answers_before_the_commit`, `bug_a_refused_request_leaves_something`, `bug_a_purge_hides_the_rest`, `bug_a_deletion_does_nothing` |
+| No purge takes the job of a worker, and none waits for it | `bug_a_purge_takes_a_running_job`, `before_a_purge_waits_for_the_worker` |
+| A torrent has one row of content | `before_the_server_classifies_itself`, with the worker as it was before [#85](https://github.com/dashed/bitmagnet/pull/85) |
+| After a reprocess, a job reads the torrent, and soon | `bug_a_running_job_is_enough`, `bug_a_failed_job_is_soon_enough` |
+| Requests that are sent again don't fill the queue | `bug_each_reprocess_adds_a_job` |
+| Every request gets done or hears why not, unless the database fails | `bug_refuses_everything` |
+
+`changes` is what [#36](https://github.com/dashed/bitmagnet/issues/36) is to build. The filter of
+deleted torrents is exact there. The real one forgets with age, and says "blocked" of a few hashes that
+nobody deleted.
+
+### Driving today's changes
+
+`drive-changes.sh` has the changes of `bitmagnet-graphql`, as they are, take the steps that `spock test`
+picks, beside the real sole worker on PostgreSQL. Each request and the worker reach PostgreSQL through a
+gate, which holds a request before its first statement, and the worker after it has read the torrent and
+before it ends its job. A request that fails does so in a trigger, or loses its connection. A job fails
+because the search for films does, or because the connection breaks that the worker reads with. If all
+of them break, the worker can't say so, and the job is there for the next one. The search for films is a
+stand-in, and so is the importer. The crawler isn't there, and a rematch is not driven: without one, a
+film that was found before stays.
+
+| Test | The model | Must |
+| --- | --- | --- |
+| `as_before` | The changes as they are: a purge waits for the worker, and the server classifies a torrent itself | Agree at every step |
+| `a_purge_waits` | A purge skips the job that a worker has | Refuse a step that the model allows, the commit of a purge. If any other request has to wait, the test ends with an error |
+| `a_server_classifies` | A reprocess only queues a job | Be left at the commit of a reprocess, in `contents` |
+
+`spock test` doesn't mind if a driver ends with an error. So `as_before` writes a file, only if each of
+these came up: every change but the purge between the worker's read and its write, every change a
+second time, a torrent that is gone, a database that fails, a deletion that hits an import, a reprocess
+with a job that waits for its next try, a torrent that the worker puts back, and a job that fails for
+each of the two reasons. CI looks for that file. That a purge has to wait is what `a_purge_waits` shows.
+
+```sh
+export BITMAGNET_PROCESSOR_TEST_DATABASE_URL='postgres://postgres:postgres@localhost:5432/bitmagnet_processor_writer_load_test?sslmode=disable'
+SPOCK_DRIVE_HAPPENED=/tmp/happened spock test docs/dev/rust-rewrite/spec/user_changes.spock
+```
 
 ## The files of the Parquet store
 
