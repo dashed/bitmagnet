@@ -1,19 +1,10 @@
-import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { type JobFilters, type JobStatus, useChange } from "../../api";
 import { useToast } from "../../components/toast";
-import { execute } from "../../graphql/client";
-import {
-  QueueEnqueueReprocessTorrentsBatchDocument,
-  QueuePurgeJobsDocument,
-  type QueueEnqueueReprocessTorrentsBatchInput,
-  type QueueJobStatus,
-  type QueuePurgeJobsInput,
-} from "../../graphql/generated/graphql";
 import { getErrorMessage } from "./format";
 import { QUEUE_NAMES, QUEUE_STATUSES, sortQueues, sortStatuses } from "./constants";
-import { createQueuePurgeInput, type QueueFilterSelection } from "./variables";
 import { QueuePurgeDialog } from "./QueuePurgeDialog";
 import { QueueReprocessBatchDialog } from "./QueueReprocessBatchDialog";
 import styles from "../QueuePage.module.css";
@@ -69,7 +60,7 @@ function toggleQueueScope(current: readonly string[], value: string) {
     : sortQueues([...current, value]);
 }
 
-function toggleStatusScope(current: readonly QueueJobStatus[], value: QueueJobStatus) {
+function toggleStatusScope(current: readonly JobStatus[], value: JobStatus) {
   return current.includes(value)
     ? current.filter((item) => item !== value)
     : sortStatuses([...current, value]);
@@ -78,19 +69,17 @@ function toggleStatusScope(current: readonly QueueJobStatus[], value: QueueJobSt
 export function QueueAdminSection() {
   const { t } = useTranslation();
   const notify = useToast();
-  const queryClient = useQueryClient();
   const [selectedQueues, setSelectedQueues] = useState<string[]>([]);
-  const [selectedStatuses, setSelectedStatuses] = useState<QueueJobStatus[]>([]);
+  const [selectedStatuses, setSelectedStatuses] = useState<JobStatus[]>([]);
   const [purgeDialogOpen, setPurgeDialogOpen] = useState(false);
   const [reprocessDialogOpen, setReprocessDialogOpen] = useState(false);
-  const filters = useMemo<QueueFilterSelection>(
+  const filters = useMemo<JobFilters>(
     () => ({
       queues: selectedQueues,
       statuses: selectedStatuses,
     }),
     [selectedQueues, selectedStatuses],
   );
-  const purgeInput = useMemo(() => createQueuePurgeInput(filters), [filters]);
   const queueOptions = useMemo(
     () =>
       QUEUE_NAMES.map((queue) => ({
@@ -107,11 +96,7 @@ export function QueueAdminSection() {
       })),
     [t],
   );
-  const purgeMutation = useMutation({
-    mutationFn: (input: QueuePurgeJobsInput) =>
-      execute(QueuePurgeJobsDocument, {
-        input,
-      }),
+  const purge = useChange("purgeJobs", {
     onError: (error) => {
       notify({
         message: t("queue.admin.purgeError", {
@@ -121,19 +106,13 @@ export function QueueAdminSection() {
       });
     },
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["queueJobs"] });
-      void queryClient.invalidateQueries({ queryKey: ["queueMetrics"] });
       setPurgeDialogOpen(false);
       notify({
         message: t("queue.admin.purgeSuccess"),
       });
     },
   });
-  const reprocessMutation = useMutation({
-    mutationFn: (input: QueueEnqueueReprocessTorrentsBatchInput) =>
-      execute(QueueEnqueueReprocessTorrentsBatchDocument, {
-        input,
-      }),
+  const reprocess = useChange("reprocessMany", {
     onError: (error) => {
       notify({
         message: t("queue.admin.reprocessError", {
@@ -143,8 +122,6 @@ export function QueueAdminSection() {
       });
     },
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["queueJobs"] });
-      void queryClient.invalidateQueries({ queryKey: ["queueMetrics"] });
       setReprocessDialogOpen(false);
       notify({
         message: t("queue.admin.reprocessSuccess"),
@@ -153,30 +130,30 @@ export function QueueAdminSection() {
   });
 
   function openPurgeDialog() {
-    purgeMutation.reset();
+    purge.reset();
     setPurgeDialogOpen(true);
   }
 
   function closePurgeDialog() {
-    if (purgeMutation.isPending) {
+    if (purge.isPending) {
       return;
     }
 
-    purgeMutation.reset();
+    purge.reset();
     setPurgeDialogOpen(false);
   }
 
   function openReprocessDialog() {
-    reprocessMutation.reset();
+    reprocess.reset();
     setReprocessDialogOpen(true);
   }
 
   function closeReprocessDialog() {
-    if (reprocessMutation.isPending) {
+    if (reprocess.isPending) {
       return;
     }
 
-    reprocessMutation.reset();
+    reprocess.reset();
     setReprocessDialogOpen(false);
   }
 
@@ -212,7 +189,7 @@ export function QueueAdminSection() {
           <p className={styles["warningText"]}>{t("queue.admin.warning")}</p>
           <button
             className={styles["secondaryButton"]}
-            disabled={reprocessMutation.isPending}
+            disabled={reprocess.isPending}
             onClick={openReprocessDialog}
             type="button"
           >
@@ -220,7 +197,7 @@ export function QueueAdminSection() {
           </button>
           <button
             className={styles["dangerButton"]}
-            disabled={purgeMutation.isPending}
+            disabled={purge.isPending}
             onClick={openPurgeDialog}
             type="button"
           >
@@ -230,18 +207,18 @@ export function QueueAdminSection() {
       </div>
 
       <QueuePurgeDialog
-        error={purgeMutation.error}
+        error={purge.error}
         filters={filters}
-        isPending={purgeMutation.isPending}
+        isPending={purge.isPending}
         onClose={closePurgeDialog}
-        onConfirm={() => purgeMutation.mutate(purgeInput)}
+        onConfirm={() => purge.send(filters)}
         open={purgeDialogOpen}
       />
       <QueueReprocessBatchDialog
-        error={reprocessMutation.error}
-        isPending={reprocessMutation.isPending}
+        error={reprocess.error}
+        isPending={reprocess.isPending}
         onClose={closeReprocessDialog}
-        onConfirm={(input) => reprocessMutation.mutate(input)}
+        onConfirm={reprocess.send}
         open={reprocessDialogOpen}
       />
     </section>

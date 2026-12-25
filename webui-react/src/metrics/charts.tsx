@@ -19,7 +19,7 @@ import {
   type ChartSeries,
   type QueueTotalsPoint,
 } from "./normalize";
-import type { QueueJobStatus } from "../graphql/generated/graphql";
+import type { JobStatus } from "../api";
 
 import styles from "./charts.module.css";
 
@@ -34,7 +34,7 @@ const seriesColors = [
   "var(--mantine-color-lime-7)",
 ];
 
-const statusColors: Record<QueueJobStatus, string> = {
+const statusColors: Record<JobStatus, string> = {
   failed: "var(--mantine-color-red-6)",
   pending: "var(--mantine-color-blue-6)",
   processed: "var(--mantine-color-green-6)",
@@ -51,7 +51,7 @@ export type TimelineChartProps = {
 
 export type TotalsChartProps = {
   height?: number;
-  statuses?: readonly QueueJobStatus[];
+  statuses?: readonly JobStatus[];
   totals: readonly QueueTotalsPoint[];
 };
 
