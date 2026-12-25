@@ -97,8 +97,8 @@ const ON_TIME: Duration = Duration::from_millis(50);
 
 impl Questions {
     fn within(seen: &Seen, from: Duration, to: Duration) -> Self {
-        let (mut named, mut last) = (HashMap::new(), HashMap::new());
-        let (mut waits, mut held_back) = (Vec::new(), 0);
+        let mut last = HashMap::new();
+        let (mut waits, mut held_back) = (Vec::<f64>::new(), 0);
         let mut counts = [
             Asks::Ping,
             Asks::FindNode,
@@ -108,32 +108,27 @@ impl Questions {
         ]
         .map(|asks| (asks, 0));
         for (at, event) in &seen.events {
-            match event {
-                Event::Named(hash) => {
-                    named.entry(*hash).or_insert(*at);
-                }
-                Event::Asked(asks, node, about) => {
-                    let before = last.insert(*node, *at);
-                    if !(from..to).contains(at) {
-                        continue;
-                    }
-                    for (kind, count) in &mut counts {
-                        *count += usize::from(kind == asks);
-                    }
-                    let Some(hash) = about.filter(|_| *asks == Asks::GetPeers) else {
-                        continue;
-                    };
-                    waits.push(at.saturating_sub(named[&hash]).as_secs_f64());
-                    let since = before.map(|before| at.saturating_sub(before));
-                    let second = Duration::from_secs(1);
-                    let turn = second.saturating_sub(ON_TIME)..second + ON_TIME;
-                    held_back += usize::from(since.is_some_and(|since| turn.contains(&since)));
-                }
-                _ => {}
+            let Event::Asked(asks, node, about) = event else {
+                continue;
+            };
+            let before = last.insert(*node, *at);
+            if !(from..to).contains(at) {
+                continue;
             }
+            for (kind, count) in &mut counts {
+                *count += usize::from(kind == asks);
+            }
+            let Some(hash) = about.filter(|_| *asks == Asks::GetPeers) else {
+                continue;
+            };
+            waits.push(at.saturating_sub(seen.named[&hash]).as_secs_f64());
+            let since = before.map(|before| at.saturating_sub(before));
+            let second = Duration::from_secs(1);
+            let turn = second.saturating_sub(ON_TIME)..second + ON_TIME;
+            held_back += usize::from(since.is_some_and(|since| turn.contains(&since)));
         }
         waits.sort_by(f64::total_cmp);
-        assert_ne!(waits, [], "nobody was asked for peers");
+        assert!(!waits.is_empty(), "nobody was asked for peers");
         let seconds = (to - from).as_secs_f64();
         Self {
             rates: counts

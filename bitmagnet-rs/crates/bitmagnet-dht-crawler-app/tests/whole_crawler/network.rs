@@ -4,7 +4,7 @@
 //! address. No socket is bound to all addresses, and nothing is sent to somebody who has not asked
 //! first.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::net::{SocketAddr, SocketAddrV4};
 use std::num::NonZeroUsize;
@@ -57,8 +57,6 @@ pub(crate) enum Asks {
 pub(crate) enum Event {
     /// The crawler has asked this node, about this hash if it named one.
     Asked(Asks, usize, Option<HashOf>),
-    /// A node has named this hash.
-    Named(HashOf),
     /// It has answered the question of this node.
     Answers(usize),
     /// It has connected to this peer of this torrent.
@@ -70,6 +68,8 @@ pub(crate) enum Event {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Seen {
     pub(crate) events: Vec<(Duration, Event)>,
+    /// When a node has named a hash for the first time.
+    pub(crate) named: HashMap<HashOf, Duration>,
     /// What no crawler may send. A run in which something is here has failed.
     pub(crate) strange: Vec<String>,
     /// Who has asked the nodes.
@@ -433,7 +433,7 @@ impl Played {
             } = self.world;
             let names = (0..names_at_once.min(there.len())).flat_map(|n| {
                 let name = *there[(nth * new_at_once + n) % there.len()];
-                self.note(Event::Named(name));
+                (self.seen.lock().unwrap().named.entry(name)).or_insert(now);
                 self.directory.hash(name)
             });
             let rumour = (there.len() < names_at_once).then(|| a_rumour(node, nth));
