@@ -140,6 +140,10 @@ run into the pull request. Everybody can read both, so a list says nothing about
 open. If a test starts a program that is not Rust, such as Go's server, the list asks for it by its name in
 `HELPERS` in `planted_bugs.py`.
 
+In a crate that Aeneas translates, a bug can also name the proof that has to stop. `proof_controls.py` plants those
+in the job for the Lean proofs, see [`bitmagnet-proofs`](../../../../bitmagnet-proofs/README.md#planted-bugs). The
+same bug still needs a test that notices it: a proof also stops at right code that is written in another way.
+
 A driver has to notice the bug within the first tenth of its runs, or in the first one if there are few, and
 the table says in which run it did. Later is luck: the seeds are always the same, but with any change of the
 model they pick other steps. Then give the bug a path of its own, a `test` in the spec whose model takes only
