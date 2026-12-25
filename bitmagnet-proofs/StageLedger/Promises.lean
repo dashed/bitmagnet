@@ -1,5 +1,5 @@
 module
-public import StageLedger.Proof.Office
+public import StageLedger.Proof.Way
 /-!
 # The books of a crawler stage show what became of each item
 
@@ -32,6 +32,8 @@ theorem every_history (limit size : U64) (cs : List Call) (h : cs.length ≤ U64
   exact ⟨h1, h2.shows.counts, h2⟩
 
 /-! ## What that means for books that are those of a stage -/
+
+section Books
 
 variable {limit full : Nat} {t : Ledger} {s : Stage}
 
@@ -127,5 +129,196 @@ theorem nothing_is_left (h : Shows limit full t s) (hc : s.isClosed = true) (hb 
   have : s.numbers.waiting = 0 := i2
   have : s.numbers.filling = 0 := i3
   omega
+
+end Books
+
+/-! ## The loop of a stage ends, and nobody waits for ever
+
+Each theorem is about every history `calls` of new books in which the loop does what `next` says. `Office.Goes` in
+`Loop.lean` has these histories, and says what that assumes of the loop. The limit and the size of a batch are
+anything but 0, which `Ledger::new` refuses, and there are fewer than 2^64 calls. -/
+
+section Loop
+
+variable {limit size : U64} {t : Ledger} {o o' : Office} {calls : List Call}
+
+private theorem known (hl : 0 < limit.val) (hz : 0 < size.val) (new : Ledger.with_limit limit size = ok t)
+    (h : Goes { ledger := t } calls o) (room : calls.length < U64.max) :
+    ∃ s, Same limit.val size.val o s ∧ Kept limit.val size.val calls s ∧ s.size ≤ calls.length := by
+  obtain ⟨s, h1, h2, h3⟩ := goes_path hl hz (same_new new) h (by simp [Stage.size]; omega)
+  exact ⟨s, h1, kept h2, by simpa [Stage.size] using h3⟩
+
+/-- **Nothing panics.** `next` always has an answer. Every call that the loop may make then, and every call of a
+task, comes back. The books agree that a batch starts when `next` has said so, and that a task has ended. The code
+that calls them panics if they don't. -/
+theorem nothing_panics (hl : 0 < limit.val) (hz : 0 < size.val) (new : Ledger.with_limit limit size = ok t)
+    (h : Goes { ledger := t } calls o) (room : calls.length < U64.max) :
+    ∃ n, o.ledger.next = ok n ∧ ∀ c, c.batch.isSome = true ∨ o.Allows n c →
+      ∃ answer o', o.call c = ok (answer, o') ∧ (c.isStart = true ∨ c.isJoin = true → answer = true) := by
+  obtain ⟨s, h1, _, h3⟩ := known hl hz new h room
+  refine ⟨_, next_eq h1.stands.shows, fun c hc => ?_⟩
+  obtain ⟨o', e, _⟩ := call_same h1 c (by omega)
+  refine ⟨_, o', e, fun hs => ?_⟩
+  have m : c.isStart = true ∨ c.isJoin = true → May limit.val size.val s c := fun hs => by
+    refine may h1 hl hz (next_eq h1.stands.shows) (hc.resolve_left ?_)
+    cases c <;> simp_all [Call.isStart, Call.isJoin, Call.batch]
+  have m := m hs
+  cases c <;> simp [Call.isStart, Call.isJoin] at hs
+  · simp [Call.step, step, show s.Starts limit.val size.val from m]
+  · have m : s.batches.length < s.tasks := m
+    have : ¬ s.tasks ≤ s.batches.length := by omega
+    simp [Call.step, step, this]
+
+/-- **It is never stuck.** Until the stage ends, the loop can go on at once, or it waits for something that is still
+to come: an item or the end of the queue, a task that has ended, or a batch that is still at work. So a stage only
+stands still if a batch never ends, or if somebody who can send neither sends nor goes. -/
+theorem it_is_never_stuck (hl : 0 < limit.val) (hz : 0 < size.val) (new : Ledger.with_limit limit size = ok t)
+    (h : Goes { ledger := t } calls o) (room : calls.length < U64.max) {n : Next} (e : o.ledger.next = ok n) :
+    (∃ how, n = .End how) ∨ n = .Start ∨ n = .Close ∨ ∃ w, n = .Wait w ∧
+      ((w.is_for_an_item = ok true ∧ Call.nobodySends ∉ calls) ∨
+       (w.is_for_a_task = ok true ∧ (o.entries.length < o.ledger.tasks.val ∨ o.entries ≠ []))) := by
+  obtain ⟨s, h1, h2, _⟩ := known hl hz new h room
+  rw [next_eq h1.stands.shows] at e
+  have e : nextOf limit.val size.val s = n := by simpa using e
+  cases n with
+  | End how => exact .inl ⟨how, rfl⟩
+  | Start => exact .inr (.inl rfl)
+  | Close => exact .inr (.inr (.inl rfl))
+  | Wait w =>
+    have f := at_wait h1.stands.shows.sound hl e
+    refine .inr (.inr (.inr ⟨w, rfl, ?_⟩))
+    rcases f.something with ht | hi
+    · refine .inr ⟨by rw [f.task]; simp [ht], ?_⟩
+      by_cases hb : o.entries.length < o.ledger.tasks.val
+      · exact .inl hb
+      · refine .inr fun he => hb ?_
+        rw [he, h1.stands.shows.told.tasks]; exact ht
+    · refine .inl ⟨by rw [f.item]; simpa using hi, fun hm => ?_⟩
+      have := h2.nobody.2 hm; simp [hi.1] at this
+
+/-- **It waits for all that can happen**, so it hears of it. It takes items from the queue whenever a place is free,
+and never while all are taken. After `close` it takes them too, to count them. -/
+theorem it_waits_for_all_that_can_happen (hl : 0 < limit.val) (hz : 0 < size.val)
+    (new : Ledger.with_limit limit size = ok t) (h : Goes { ledger := t } calls o)
+    (room : calls.length < U64.max) {w : Wait} (e : o.ledger.next = ok (.Wait w)) :
+    (w.is_for_a_task = ok true ↔ joins calls < starts calls) ∧
+    (w.is_for_an_item = ok true ↔
+      Call.nobodySends ∉ calls ∧ (Call.close ∈ calls ∨ 0 < o.ledger.counts.free.val)) ∧
+    (w.is_until_due = ok true ↔
+      Call.nobodySends ∉ calls ∧ 0 < o.ledger.counts.filling.val ∧ 0 < o.ledger.counts.free.val) := by
+  obtain ⟨s, h1, h2, _⟩ := known hl hz new h room
+  rw [next_eq h1.stands.shows] at e
+  have f := at_wait h1.stands.shows.sound hl (by simpa using e)
+  have hp := h1.stands.shows.places
+  have hf : o.ledger.counts.filling.val = s.items.count .filling := h1.stands.shows.each.2.2.2.2.2.1
+  have free : s.batches.length < limit.val ↔ 0 < o.ledger.counts.free.val := by omega
+  have nobody : s.nobodySends = false ↔ Call.nobodySends ∉ calls := by
+    rw [← h2.nobody]; simp
+  have := h2.tasks
+  refine ⟨?_, ?_, ?_⟩
+  · rw [f.task]; simp; omega
+  · rw [f.item, ← nobody, ← h2.closed, ← free]; simp
+  · rw [f.due, ← nobody, hf, ← free]; simp
+
+/-- **There is always a way to the end**, in which nothing new comes: each batch ends, its task is joined, and
+nobody sends any more. So the other theorems speak of histories that there are, and no history leads to a state
+that a stage can't leave. -/
+theorem there_is_a_way_to_the_end (hl : 0 < limit.val) (hz : 0 < size.val)
+    (new : Ledger.with_limit limit size = ok t) (h : Goes { ledger := t } calls o)
+    (room : 6 * calls.length + 2 ≤ U64.max) :
+    ∃ later o' how, Goes o later o' ∧ o'.ledger.next = ok (.End how) ∧ items later = 0 := by
+  obtain ⟨s, h1, _, h3⟩ := known hl hz new h (by omega)
+  have := distance_le h1.stands.shows.sound
+  exact way hl (5 * s.size + 2) h1 this (by omega)
+
+/-- **It ends.** For the items that came out of its queue, the loop never needs more turns than this, whatever the
+tasks do meanwhile. -/
+theorem it_ends (hl : 0 < limit.val) (hz : 0 < size.val) (new : Ledger.with_limit limit size = ok t)
+    (h : Goes { ledger := t } calls o) (room : calls.length < U64.max) :
+    turns calls ≤ 4 * items calls + 3 := by
+  obtain ⟨s, h1, h2, _⟩ := known hl hz new h room
+  have := h2.few
+  have hd : s.isDue.toNat ≤ s.items.count .filling := by
+    cases hd : s.isDue with
+    | false => exact Nat.zero_le _
+    | true => exact h1.stands.shows.sound.due hd
+  have := Bool.toNat_le s.isDue
+  omega
+
+/-- **It stops soon.** Once the loop has heard that its time is up or that a task has panicked, no batch goes to work
+any more. It has one turn for each task and for each item that is still in the queue, and at most three others. -/
+theorem it_stops_soon (hl : 0 < limit.val) (hz : 0 < size.val) (new : Ledger.with_limit limit size = ok t)
+    (h : Goes { ledger := t } calls o) (told : Call.timeIsUp ∈ calls ∨ Call.taskEnded true ∈ calls)
+    {later : List Call} (h' : Goes o later o') (room : calls.length + later.length < U64.max) :
+    starts later = 0 ∧ turns later ≤ items later + o.ledger.tasks.val + 3 := by
+  obtain ⟨s, h1, h2, h3⟩ := known hl hz new h (by omega)
+  obtain ⟨s', _, h4, _⟩ := goes_path hl hz h1 h' (by omega)
+  have := few_more h1.stands.shows.sound (told.imp h2.time.2 h2.panicked.2) h4
+  rw [h1.stands.shows.told.tasks]
+  exact ⟨this.2.2.1, by omega⟩
+
+/-- **At the end nothing is left.** Every batch has ended and every task was joined, so all places are free. Each item
+that came out of the queue is in exactly one counter, and so is each result. -/
+theorem nothing_is_left_at_the_end (hl : 0 < limit.val) (hz : 0 < size.val)
+    (new : Ledger.with_limit limit size = ok t) (h : Goes { ledger := t } calls o)
+    (room : calls.length < U64.max) {how : Ended} (e : o.ledger.next = ok (.End how)) :
+    let c := o.ledger.counts
+    o.entries = [] ∧ joins calls = starts calls ∧ Call.nobodySends ∈ calls ∧
+    c.free = limit ∧ c.filling.val = 0 ∧ c.at_work.val = 0 ∧ c.waiting.val = 0 ∧
+    items calls = c.worked.val + c.gave_up.val + c.dropped.val + c.unsure.val + c.failed.val + c.queue_dropped.val ∧
+    c.found.val = c.handed_on.val + c.refused.val + c.results_dropped.val := by
+  obtain ⟨s, h1, h2, _⟩ := known hl hz new h room
+  rw [next_eq h1.stands.shows] at e
+  have ⟨⟨e1, e2, e3⟩, _⟩ := at_end (by simpa using e : nextOf limit.val size.val s = .End how)
+  have hs := h1.stands.shows.sound
+  have hb : s.batches = [] := List.length_eq_zero_iff.1 (by have := hs.tasks; omega)
+  have he : o.entries = [] := List.length_eq_zero_iff.1 (by rw [h1.length, hb]; rfl)
+  have hp := h1.stands.shows.places
+  have each := h1.stands.shows.each
+  have ⟨i1, i2⟩ := Stage.idle hs hb
+  have ⟨n1, n2, _⟩ := numbers_sum s
+  have i1 : s.numbers.atWork = 0 := i1
+  have i2 : s.numbers.waiting = 0 := i2
+  have i3 : s.numbers.filling = 0 := e2
+  have i4 : s.numbers.taken + s.numbers.queueDropped = items calls := h2.all
+  have := h2.tasks
+  refine ⟨he, by omega, h2.nobody.1 e1, ?_, by omega, by omega, by omega, by omega, by omega⟩
+  rw [hb] at hp
+  exact UScalar.eq_of_val_eq (by simpa using hp)
+
+/-- **It says truly how it ended.** `Panicked` exactly if a task has panicked, `TimeIsUp` exactly if none has and the
+time was up before the end, and `Done` exactly if neither has happened. Then the queue was never closed by the loop,
+and no item was dropped from it. -/
+theorem it_says_how_it_ended (hl : 0 < limit.val) (hz : 0 < size.val)
+    (new : Ledger.with_limit limit size = ok t) (h : Goes { ledger := t } calls o)
+    (room : calls.length < U64.max) {how : Ended} (e : o.ledger.next = ok (.End how)) :
+    (how = .Panicked ↔ Call.taskEnded true ∈ calls) ∧
+    (how = .TimeIsUp ↔ Call.taskEnded true ∉ calls ∧ Call.timeIsUp ∈ calls) ∧
+    (how = .Done ↔ Call.taskEnded true ∉ calls ∧ Call.timeIsUp ∉ calls) ∧
+    (how = .Done → Call.close ∉ calls ∧ o.ledger.counts.queue_dropped.val = 0) := by
+  obtain ⟨s, h1, h2, _⟩ := known hl hz new h room
+  rw [next_eq h1.stands.shows] at e
+  have ⟨_, e1⟩ := at_end (by simpa using e : nextOf limit.val size.val s = .End how)
+  have hq : o.ledger.counts.queue_dropped.val = s.queueDropped := h1.stands.shows.each.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+  have why := h2.why; have dropped := h2.dropped
+  rw [← h2.panicked, ← h2.time, ← h2.closed, hq, e1]
+  unfold howEnded
+  cases h3 : s.hasPanicked <;> cases h4 : s.isTimeUp <;> cases h5 : s.isClosed <;> simp_all
+
+/-- **No batch is larger than it may be.** With the limit on batches, that bounds what a stage holds, however full its
+queue is. -/
+theorem no_batch_is_too_large (hl : 0 < limit.val) (hz : 0 < size.val) (new : Ledger.with_limit limit size = ok t)
+    (h : Goes { ledger := t } calls o) (room : calls.length < U64.max) :
+    o.entries.length ≤ limit.val ∧ o.ledger.counts.filling.val ≤ size.val ∧
+      ∀ b e, o.entries.lookup b = some e → e.items.val ≤ size.val := by
+  obtain ⟨s, h1, h2, _⟩ := known hl hz new h room
+  refine ⟨by rw [h1.length]; exact h1.stands.shows.sound.room, ?_, fun b e he => ?_⟩
+  · have hf : o.ledger.counts.filling.val = s.items.count .filling := h1.stands.shows.each.2.2.2.2.2.1
+    rw [hf]; exact h2.filling
+  · rcases h1.stands.at b with ⟨e1, _⟩ | ⟨e', a, e1, _, this⟩
+    · rw [e1] at he; cases he
+    · rw [e1] at he; cases he; rw [this.items]; exact h2.batch b
+
+end Loop
 
 end bitmagnet_stage_ledger
