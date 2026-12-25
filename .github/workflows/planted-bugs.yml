@@ -31,6 +31,7 @@ jobs:
     outputs:
       parts: ${{ steps.divide.outputs.parts }}
       helpers: ${{ steps.divide.outputs.helpers }}
+      enclosed: ${{ steps.divide.outputs.enclosed }}
     steps:
       - uses: actions/checkout@v4
       # Also fails if a bug no longer fits the code.
@@ -38,7 +39,8 @@ jobs:
         run: |
           parts="$(docs/dev/rust-rewrite/spec/planted_bugs.py parts "$LIST")"
           helpers="$(docs/dev/rust-rewrite/spec/planted_bugs.py helpers "$LIST")"
-          printf '%s\n' "parts=$parts" "helpers=$helpers" >> "$GITHUB_OUTPUT"
+          enclosed="$(docs/dev/rust-rewrite/spec/planted_bugs.py enclosed "$LIST")"
+          printf '%s\n' "parts=$parts" "helpers=$helpers" "enclosed=$enclosed" >> "$GITHUB_OUTPUT"
       # What the tests of this list start, once for all machines. HELPERS in planted_bugs.py has the names.
       - if: ${{ contains(steps.divide.outputs.helpers, '"go-') }}
         uses: actions/setup-go@v5
@@ -97,6 +99,14 @@ jobs:
         run: |
           go install github.com/pressly/goose/v3/cmd/goose@v3.24.1
           "$(go env GOPATH)/bin/goose" -dir migrations postgres "$POSTGRES_DSN" up
+      # Whole crawlers run in a network without a way out, with a PostgreSQL of its own.
+      - if: ${{ needs.divide.outputs.enclosed == 'true' }}
+        uses: ./.github/actions/enclosed-network
+      - if: ${{ needs.divide.outputs.enclosed == 'true' }}
+        run: |
+          template=postgres://postgres:postgres@127.0.0.1:5432/bitmagnet
+          enclosed "$(go env GOPATH)/bin/goose" -dir migrations postgres "$template?sslmode=disable" up
+          echo "BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL=$template" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@1.99.1
       - uses: ./.github/actions/protoc
       - uses: ./.github/actions/optimised-dependencies
