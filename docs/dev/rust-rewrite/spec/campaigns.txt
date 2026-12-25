@@ -1218,6 +1218,16 @@ proof bitmagnet_batch_plan.page_becomes_one_plan                     Classical.c
 proof bitmagnet_batch_plan.page_is_taken_iff                         Classical.choice, Quot.sound, propext
 proof bitmagnet_batch_plan.the_first_different_byte_decides          Classical.choice, Quot.sound, propext
 
+proof bitmagnet_metadata_exchange.a_peer_that_has_the_metadata_is_heard        Classical.choice, Quot.sound, propext
+proof bitmagnet_metadata_exchange.an_offer_begins_with_nothing                 Classical.choice, Quot.sound, propext
+proof bitmagnet_metadata_exchange.every_exchange                               Classical.choice, Quot.sound, propext
+proof bitmagnet_metadata_exchange.every_message                                Classical.choice, Quot.sound, propext
+proof bitmagnet_metadata_exchange.it_waits_only_while_a_piece_is_missing       Classical.choice, Quot.sound, propext
+proof bitmagnet_metadata_exchange.metadata_is_for_the_hash_that_was_asked_for  Classical.choice, Quot.sound, propext
+proof bitmagnet_metadata_exchange.metadata_is_the_pieces_in_order              Classical.choice, Quot.sound, propext
+proof bitmagnet_metadata_exchange.never_more_than_the_metadata                 Classical.choice, Quot.sound, propext
+proof bitmagnet_metadata_exchange.we_greet_as_the_protocol_says                Classical.choice, Quot.sound, propext
+
 proof bitmagnet_routing_tree.admission_rule               Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.at_most_160_levels           Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.branch_counts_are_true       Classical.choice, Quot.sound, propext

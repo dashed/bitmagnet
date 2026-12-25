@@ -33,7 +33,7 @@ Go's behaviour is no specification of a guarantee. Only the parsers and the clas
 | DHT crawler | [A program hears every signal, closes what it opened in order, ends within its limit whatever its work or a client does, and says that all went well only if that is true. A stop leaves each request the time that it may take](#program-end) | L1, L2, L3 | L5 | P1 |
 | DHT crawler | [A stop takes no longer than its limit, the work has its share of it, and a pod is asked for a grace period that is enough](#stop-times) | L5 | L5 | P1 |
 | DHT crawler | [A batch of torrents is saved together with jobs that will read it, or not at all](#crawler-save) | L1, L2, L3 | L3 | P0 |
-| DHT crawler | [Metadata from a peer is put together completely and in order, or not at all, and it is compared with the hash that this peer was asked for](#metadata-exchange) | L4 | L5 | P1 |
+| DHT crawler | [Metadata from a peer is put together completely and in order, or not at all, and it is compared with the hash that this peer was asked for](#metadata-exchange) | L2, L3, L4 | L5 | P1 |
 | DHT crawler | [Metadata is taken only if it has the hash that was asked for](#crawler-metadata) | none | L5 | P1 |
 | DHT crawler | [The ID of a node is never taken for the hash of a torrent, nor the other way round](#identities) | none | L4 | P2 |
 | Queue | [Each job settles once, whoever fails, disconnects or dies, with Go beside it, through the handoff and back](#queue-one-owner) | L1, L2, L3 | L4 | P1 |
@@ -327,14 +327,15 @@ Metadata from a peer is put together completely and in order, or not at all, and
 - **Programs:** `bitmagnet-dht-crawler-app`
 - **Choke points:** `\bAsked::new\(` only in `bitmagnet-dht-crawler/src/peer_wire_meta_info_requester.rs`; `\bAssembly \{` only in `bitmagnet-metadata-exchange/src/lib.rs`
 - **Ways around it:** none known
-- **Now:** L4. All decisions between the first bytes to a peer and the comparison are in one crate without I/O. Before that they were in the code that reads the socket. Recorded answers of Go run through it.
-- **Evidence:** none that gives a level
-- **Controls:** none yet
-- **Bounds:** Sockets, time limits, bencode and the length of a message are outside of the crate.
-- **Missing:** The theorems about the translated code, and a model that drives the requester with a peer that lies. How many peers are asked for one hash is still decided in `request_meta_info.rs`.
+- **Now:** L2, L3, L4. All decisions between the first bytes to a peer and the comparison are in one crate without I/O. There are theorems about its translated code, for every size, every message and every order: no panic, no more bytes than the metadata has, each piece in its place, and a peer that sends each piece once is heard. They rest on Charon and Aeneas for the translation, which nothing proves. Recorded answers of Go run through the crate too.
+- **Specification:** `docs/dev/rust-rewrite/spec/metadata_exchange.spock`, `bitmagnet-proofs/MetadataExchange/Spec.lean`
+- **Evidence:** `model metadata_exchange::*`, `driver metadata_exchange::*`, `generated metadata_exchange`, `proof bitmagnet_metadata_exchange.*`
+- **Controls:** in the same campaigns
+- **Bounds:** The theorems have none for the crate. Sockets, time limits, bencode and the length of a message are outside of it, and only driven: metadata with one to three pieces and up to six messages in the model, up to four pieces in the histories.
+- **Missing:** Level 5 is not claimed yet, because the bugs planted in the crate have not been given to Lean. How many peers are asked for one hash is still decided in `request_meta_info.rs`.
 - **Architecture:** The crate is new.
-- **Way to L5:** Aeneas translates the real code into Lean.
-- **Done when:** Every size, every message and every order: no panic, no byte outside of its piece, never more bytes than the metadata has, the right pieces in any order give exactly the metadata, and each planted bug breaks a proof.
+- **Way to L5:** Aeneas translates the real code into Lean. Spock drives the real requester with a peer that lies, and Ephyra cuts what the peer sends anywhere.
+- **Done when:** Official Lean accepts the proofs in CI, the translation is made again and compared there, and each planted bug in the Rust code breaks a proof.
 - **Depends on:** [#228](https://github.com/dashed/bitmagnet/issues/228)
 
 ### crawler-metadata
