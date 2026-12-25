@@ -312,12 +312,16 @@ def control_faults():
 def control_answers():
     """Whether GitHub's own words are read as the runs, checks and notices that `judge` knows."""
     def suite(number, path, conclusion, *jobs, event="push", more=0):
-        return {"databaseId": number, "status": "COMPLETED" if conclusion else "QUEUED", "conclusion": conclusion,
+        return {"id": f"suite {number}", "databaseId": number,
+                "status": "COMPLETED" if conclusion else "QUEUED", "conclusion": conclusion,
                 "workflowRun": path and {"databaseId": number + 100, "event": event, "workflow": {"name": "x"},
                                          "createdAt": "2027-01-01T00:00:00Z", "file": {"path": path}},
                 "checkRuns": {"totalCount": len(jobs) + more, "nodes": [
                     {"id": f"{number}/{name}", "name": name, "status": "COMPLETED" if ended else "IN_PROGRESS",
-                     "conclusion": ended} for name, ended in jobs]}}
+                     "conclusion": ended, **times(ended)} for name, ended in jobs]}}
+
+    def times(ended, hour=10):
+        return {"startedAt": f"2027-01-01T{hour}:00:00Z", "completedAt": ended and f"2027-01-01T{hour}:01:00Z"}
 
     decides, asked = "which checks have to run", []
     said = json.dumps({"jobs": ["test"], "since": OTHER})
@@ -327,14 +331,36 @@ def control_answers():
     def answers(*words):
         asked.append(words)
         if f"query={verified.NOTICES}" in words:
-            return [{"data": {"nodes": [{"id": word.removeprefix("checks[]="), "annotations": {"nodes": [
-                {"title": "", "message": "a warning"}, {"title": verified.RECORD, "message": said}]}}
-                for word in words if word.startswith("checks[]=")]}}]
+            # Each check on a page of its own. Without `ALL` there are only those of the last attempt.
+            pages = [{"data": {"node": {"checkRuns": {"nodes": [
+                {"name": name, **when, "annotations": {"nodes": notes}}]}}}} for name, when, notes in notices
+                if notes != [warning, left_out] or notices is says or "checkType: ALL" in verified.NOTICES]
+            return pages if "--paginate" in words else pages[:1]
         # Each workflow on a page of its own.
         return [{"data": {"repository": {"object": {"checkSuites": {"nodes": [each]}}}}} for each in suites] or [
             {"data": {"repository": {"object": None}}}]
 
+    left_out = {"title": verified.RECORD, "message": said}
+    warning = {"title": "something else", "message": json.dumps({"jobs": [], "since": OTHER})}
+    says = [(decides, times(True), [warning, left_out])]
+    # GitHub has kept the job in the second attempt. Its new check says nothing.
+    kept = [("lint", times(True), [warning]), (decides, times(True), []), *says]
+    silent = [("missing", f"checks.yml, {decides}: does not say what it leaves out"),
+              ("missing", "checks.yml, test: skipped, and nobody says why")]
     real, verified.answers = verified.answers, answers
+    for what, notices in (("a decider has been kept", kept), ("its old check comes first", kept[::-1])):
+        suites, github = good, verified.GitHub()
+        github.with_status = lambda commits: commits
+        if found := github.judge(COMMIT, "push", {CHECKS, RUST}):
+            yield f"in GitHub's words, {what}: found {found}"
+    for what, notices in (("nobody has said anything", kept[:2]),
+                          ("only an earlier run of it has", [*kept[:2], (decides, times(True, 9), [left_out])]),
+                          ("only another job has", [*kept[:2], ("lint", times(True), [left_out])])):
+        github = verified.GitHub()
+        github.with_status = lambda commits: commits
+        if (found := github.judge(COMMIT, "push", {CHECKS, RUST})) != silent:
+            yield f"in GitHub's words, {what}: found {found}"
+    asked, notices = [], says
     for what, suites, expected in (
             ("all is well", good, []),
             ("nothing is known", [], [("absent", "checks.yml has not run"), ("absent", "rust.yml has not run")]),

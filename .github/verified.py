@@ -291,16 +291,30 @@ ABOUT = """query($owner: String!, $name: String!, $commit: GitObjectID!, $endCur
     checkSuites(first: 50, after: $endCursor) {
       pageInfo { hasNextPage endCursor }
       nodes {
-        databaseId status conclusion
+        id databaseId status conclusion
         workflowRun { databaseId event createdAt workflow { name } file { path } }
-        checkRuns(first: 100, filterBy: {checkType: LATEST}) { totalCount nodes { id name status conclusion } }
+        checkRuns(first: 100, filterBy: {checkType: LATEST}) {
+          totalCount nodes { id name status conclusion startedAt completedAt }
+        }
       }
     }
   } } }
 }"""
-NOTICES = """query($checks: [ID!]!) {
-  nodes(ids: $checks) { ... on CheckRun { id annotations(first: 100) { nodes { title message } } } }
+# Of all attempts. If somebody runs only the failed jobs again, GitHub makes new checks for the others, too: with the
+# times of the old ones, but without their notices.
+NOTICES = """query($suite: ID!, $endCursor: String) {
+  node(id: $suite) { ... on CheckSuite {
+    checkRuns(first: 100, after: $endCursor, filterBy: {checkType: ALL}) {
+      pageInfo { hasNextPage endCursor }
+      nodes { name startedAt completedAt annotations(first: 100) { nodes { title message } } }
+    }
+  } }
 }"""
+
+
+def execution(check):
+    """What the checks have in common that GitHub makes when a job has run once."""
+    return check["name"], check["startedAt"], check["completedAt"]
 
 
 def read_suite(suite, commit):
@@ -308,8 +322,8 @@ def read_suite(suite, commit):
     def ended(it):
         return {"status": it["status"].lower(), "conclusion": it["conclusion"] and it["conclusion"].lower()}
 
-    checks = [{"id": check["id"], "name": check["name"], "check_suite": {"id": suite["databaseId"]}, **ended(check)}
-              for check in suite["checkRuns"]["nodes"]]
+    checks = [{"id": check["id"], "name": check["name"], "execution": execution(check),
+               "check_suite": {"id": suite["databaseId"]}, **ended(check)} for check in suite["checkRuns"]["nodes"]]
     if len(checks) != suite["checkRuns"]["totalCount"]:
         raise SystemExit(f"a workflow has {suite['checkRuns']['totalCount']} jobs, and I only see {len(checks)}")
     if not (run := suite["workflowRun"]):
@@ -336,18 +350,22 @@ class GitHub:
                     its_run, its_checks = read_suite(suite, commit)
                     runs += its_run
                     checks += its_checks
+                    self.read_notices(suite["id"], [check for check in its_checks if check["name"] in DECIDERS
+                                                    and check["conclusion"] == "success"])
             self.known[commit] = runs, checks
-            self.read_notices([check["id"] for check in checks
-                               if check["name"] in DECIDERS and check["conclusion"] == "success"])
         return self.known[commit]
 
-    def read_notices(self, checks):
-        """What these jobs have left out. They have ended, so that can't change any more."""
-        asked = [word for check in checks for word in ("-f", f"checks[]={check}")]
-        for page in answers("graphql", *asked, "-f", f"query={NOTICES}") if checks else ():
-            for check in page["data"]["nodes"]:
-                self.records[check["id"]] = [json.loads(note["message"]) for note in check["annotations"]["nodes"]
-                                             if note["title"] == RECORD]
+    def read_notices(self, suite, checks):
+        """What these jobs of one workflow have left out. They have ended, so that can't change any more."""
+        if not checks:
+            return
+        said = {}
+        for page in answers("graphql", "--paginate", "-f", f"suite={suite}", "-f", f"query={NOTICES}"):
+            for check in page["data"]["node"]["checkRuns"]["nodes"]:
+                said.setdefault(execution(check), []).extend(check["annotations"]["nodes"])
+        for check in checks:
+            self.records[check["id"]] = [json.loads(note["message"]) for note in said.get(check["execution"], ())
+                                         if note["title"] == RECORD]
 
     def record(self, check):
         return self.records[check]
