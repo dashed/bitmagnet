@@ -316,6 +316,29 @@ impl State {
         }
     }
 
+    // It begins well and then sends anything, but each kind of mistake in one way only. So a rejection and the
+    // messages that bring nothing aren't lost among a hundred wrong pieces.
+    action next_who_lies(self) -> State {
+        any {
+            self.greets(AsAsked),
+            any number in {First, Last} {
+                self.offers(TheSize, number)
+            },
+            any at in -1..=PIECES {
+                self.sends_a_piece(at, Whole, NothingMore, true),
+                self.sends_a_piece(at, Whole, TheSame, false),
+                self.sends_a_piece(at, Whole, Another, true),
+                any length in {Short, Long} {
+                    self.sends_a_piece(at, length, NothingMore, false)
+                },
+            },
+            self.rejects(),
+            any what: Other {
+                self.sends_something_else(what)
+            },
+        }
+    }
+
     fn is_only_for_tests(self) -> Bool {
         true
     }
@@ -534,6 +557,14 @@ model driven_by_one_who_has_it {
     next = State::next_who_has_it;
 }
 
+// A peer that lies about the pieces.
+model driven_by_a_liar {
+    ..driven;
+    next = State::next_who_lies;
+}
+
+// Any greeting and any offer. Most of them are wrong, so few of the runs get to the pieces: the tests after this one
+// are about those, and each of them needs every action.
 test metadata_exchange {
     model = driven;
     mode = drive;
@@ -544,6 +575,7 @@ test metadata_exchange {
     steps = 8;
     strategy = random;
     disabled_every = 8;
+    coverage = partial;
 }
 
 // No step that the model refuses is tried: it refuses them only to keep to such a peer.
@@ -552,10 +584,17 @@ test metadata_exchange_with_who_has_it {
     model = driven_by_one_who_has_it;
     seeds = 60;
     disabled_every = 0;
+    coverage = strict;
+}
+
+test metadata_exchange_with_a_liar {
+    ..metadata_exchange_with_who_has_it;
+    model = driven_by_a_liar;
+    seeds = 150;
 }
 
 test metadata_exchange_to_every_corner {
-    ..metadata_exchange;
+    ..metadata_exchange_with_a_liar;
     strategy = coverage;
     seeds = 60;
 }

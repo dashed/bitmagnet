@@ -230,6 +230,7 @@ model metadata_exchange::bug_compares_nothing                  invariant State::
 model metadata_exchange::bug_goes_on_after_its_end             step_property State::an_end_is_an_end
 model metadata_exchange::bug_refuses_everything                invariant State::who_sends_all_pieces_once_is_heard
 model metadata_exchange::driven                                ok in only 1 states
+model metadata_exchange::driven_by_a_liar                      ok in only 1 states
 model metadata_exchange::driven_by_one_who_has_it              ok in only 1 states
 model metadata_exchange::driven_with_one_piece                 ok in only 1 states
 model metadata_exchange::driven_with_three_pieces              ok in only 1 states
@@ -750,6 +751,7 @@ driver crawler_stages::before_the_real_crawler_waited_for_a_signal      works  d
 
 driver metadata_exchange::metadata_exchange                                       works  ok in 150 runs
 driver metadata_exchange::metadata_exchange_with_who_has_it                       works  ok in 60 runs
+driver metadata_exchange::metadata_exchange_with_a_liar                           works  ok in 150 runs
 driver metadata_exchange::metadata_exchange_to_every_corner                       works  ok in 60 runs
 driver metadata_exchange::metadata_exchange_of_one_full_piece                     works  ok in 20 runs
 driver metadata_exchange::metadata_exchange_of_three_full_pieces                  works  ok in 60 runs

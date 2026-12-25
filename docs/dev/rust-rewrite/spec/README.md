@@ -1675,6 +1675,8 @@ that refuses everything.
 The `test` blocks play the steps to the real requester (`peer_wire_meta_info_requester/drive.rs`), over TCP on
 127.0.0.1. Each step plays the whole conversation again with one message more, and then the peer closes its side.
 A requester that wants to hear more finds the end of the stream. So no step has to guess how long to wait for it.
+Three kinds of peers play: one that greets and offers anything, one that begins well and then lies about the pieces,
+and one that has the metadata. With the last two every kind of message has to come up, or the test fails.
 
 The model knows no bytes. `peer_wire_meta_info_requester/histories.rs` has 1,000 conversations of Ephyra with torrents
 of other sizes, messages that are cut anywhere, numbers out of range, a peer that falls silent, and a request that
