@@ -172,7 +172,7 @@ where
             });
         let blocked = deleted.await?.step(Filter, async |mut transaction, held| {
             if !held.deleted.is_empty() {
-                sqlx::raw_sql(NO_STATEMENT_LIMIT_SQL)
+                sqlx::raw_sql(NO_LIMITS_SQL)
                     .execute(&mut *transaction)
                     .await
                     .map_err(BlockError::delete)?;
@@ -258,8 +258,10 @@ const OTHER_SOURCES_SQL: &str = "SELECT DISTINCT info_hash FROM public.torrents_
      WHERE info_hash = ANY($1::bytea[]) \
      AND (info_hash, source) NOT IN (SELECT * FROM unnest($2::bytea[], $3::text[]))";
 /// [`Write`] gives a statement all the time that is left. That is too long for one that has the
-/// filter's lock. Without a limit, [`block`] sets its own.
-const NO_STATEMENT_LIMIT_SQL: &str = "SET LOCAL statement_timeout = 0";
+/// filter's lock, and for a program that is stuck while it has it. Without limits, [`block`] sets its
+/// own.
+const NO_LIMITS_SQL: &str = "SET LOCAL statement_timeout = 0; \
+     SET LOCAL idle_in_transaction_session_timeout = 0";
 
 /// The current version of each of these torrents that exists.
 pub async fn input_versions(
