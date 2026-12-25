@@ -38,7 +38,7 @@ var updateMetaInfoRequesterParity = flag.Bool(
 const (
 	metaInfoRequesterSubsystem     = "metainfo_requester"
 	metaInfoRequesterPieceSize     = 16 * 1024
-	metaInfoRequesterFixtureSHA256 = "6c517c2d64b4b91849a94b68f4643df458865179312d57bf1b82fd7492f54bd2"
+	metaInfoRequesterFixtureSHA256 = "78efc87f8d4ada4bfe392af61eab7544b96f7d48473764c779c2ad60c2fde851"
 )
 
 var metaInfoRequesterFixtureIDs = [...]string{
