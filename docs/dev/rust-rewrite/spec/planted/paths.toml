@@ -1,0 +1,114 @@
+# What the frame of a program and the loop of the DHT do at ends that chance seldom finds. Each driver here
+# has one path, which leads to the step that the bug breaks.
+
+[programs.frame]
+spec = "program_frame"
+
+[programs.dht_loop]
+spec = "dht_loop"
+
+[[bugs]]
+name = "a program whose work was dropped says that it ended well"
+file = "crates/bitmagnet-program/src/frame.rs"
+edits = [
+  { old = "WorkEnd::NeverBegan | WorkEnd::Ended(Ok(()))", new = "WorkEnd::NeverBegan | WorkEnd::Dropped | WorkEnd::Ended(Ok(()))" },
+]
+caught_by = [
+  { program = "frame", driver = "frame_drops_the_work", ends = "diverges", at = "metrics_end" },
+]
+
+[[bugs]]
+name = "the frame closes what dropped work still uses"
+file = "crates/bitmagnet-program/src/frame.rs"
+edits = [
+  { old = "None => match work.ends_before(stop.end()).await {", new = "None => match Some(()) {" },
+]
+caught_by = [
+  { program = "frame", driver = "frame_drops_the_work", ends = "diverges", at = "tick" },
+]
+
+[[bugs]]
+name = "what was opened first is closed first"
+file = "crates/bitmagnet-program/src/frame.rs"
+edits = [
+  { old = ".into_iter().rev()", new = ".into_iter()" },
+]
+caught_by = [
+  { program = "frame", driver = "frame_drops_the_work", ends = "diverges", at = "dropped_work_goes" },
+]
+
+[[bugs]]
+name = "nobody hears that a handler panicked"
+file = "crates/bitmagnet-program/src/http.rs"
+edits = [
+  { old = "drop(says);", new = "std::mem::forget(says);" },
+]
+caught_by = [
+  { program = "frame", driver = "frame_loses_its_http_server", ends = "diverges", at = "a_handler_panics" },
+]
+
+[[bugs]]
+name = "nothing is closed after a handler panicked"
+file = "crates/bitmagnet-program/src/http.rs"
+edits = [
+  { old = """
+            Self::StillThere => true,
+            Self::Closed | Self::Cut | Self::Broken => false,
+""", new = """
+            Self::StillThere | Self::Broken => true,
+            Self::Closed | Self::Cut => false,
+""" },
+]
+caught_by = [
+  { program = "frame", driver = "frame_loses_its_http_server", ends = "diverges", at = "work_ends" },
+]
+
+[[bugs]]
+name = "the frame does nothing when the work asks for a stop"
+file = "crates/bitmagnet-program/src/stop.rs"
+edits = [
+  { old = "self.begin_for(Reason::Asked(why));", new = "let _ = why;" },
+]
+caught_by = [
+  { program = "frame", driver = "frame_leaves_the_metrics", ends = "diverges", at = "work_asks_for_a_stop" },
+]
+
+[[bugs]]
+name = "the server of the metrics keeps the program alive"
+file = "crates/bitmagnet-program/src/frame.rs"
+edits = [
+  { old = "server.ends_before(stop.end()).await.is_some()", new = "server.ends_before(std::future::pending()).await.is_some()" },
+]
+caught_by = [
+  { program = "frame", driver = "frame_leaves_the_metrics", ends = "diverges", at = "tick" },
+]
+
+[[bugs]]
+name = "a refusal that cannot be sent ends all refusals"
+file = "crates/bitmagnet-dht/src/dht_concurrent_supervisor.rs"
+edits = [
+  { old = "        replies.refuse(&mut sender, &work.refusal).await;\n    }", new = "        replies.refuse(&mut sender, &work.refusal).await;\n        if replies.stats.snapshot().rejection_transport_failed > 0 {\n            return;\n        }\n    }" },
+]
+caught_by = [
+  { program = "dht_loop", driver = "dht_loop_replies_fail", ends = "refused_enabled", at = "refusal_ends" },
+]
+
+[[bugs]]
+name = "a reply that cannot be sent is not counted"
+file = "crates/bitmagnet-dht/src/dht_concurrent_supervisor.rs"
+edits = [
+  { old = "DhtSendError::Transport(_) => self.stats.record_reply_transport_failed(),", new = "DhtSendError::Transport(_) => {}" },
+]
+caught_by = [
+  { program = "dht_loop", driver = "dht_loop_replies_fail", ends = "diverges", at = "reply_ends" },
+]
+
+[[bugs]]
+name = "a reply keeps its place after its end"
+file = "crates/bitmagnet-dht/src/dht_concurrent_supervisor.rs"
+edits = [
+  { old = "let _permit = permit;", new = "std::mem::forget(permit);" },
+]
+caught_by = [
+  { program = "dht_loop", driver = "dht_loop_replies_fail", ends = "diverges", at = "reply_ends" },
+]

@@ -859,6 +859,7 @@ dependencies = [
  "bitmagnet-service",
  "clap",
  "ephyra",
+ "futures",
  "reqwest",
  "schemars",
  "serde",
@@ -878,10 +879,13 @@ version = "0.1.0"
 name = "bitmagnet-blocking"
 version = "0.1.0"
 dependencies = [
- "async-trait",
+ "anyhow",
  "bitmagnet-bloom",
  "bitmagnet-model",
- "chrono",
+ "ephyra",
+ "futures",
+ "reqwest",
+ "serde_json",
  "sqlx",
  "thiserror 2.0.18",
  "tokio",
@@ -891,6 +895,7 @@ dependencies = [
 name = "bitmagnet-bloom"
 version = "0.1.0"
 dependencies = [
+ "ephyra",
  "fastrand",
  "serde",
  "serde_json",
@@ -943,12 +948,12 @@ name = "bitmagnet-common"
 version = "0.1.0"
 dependencies = [
  "figment",
+ "futures",
  "prometheus",
  "serde",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
- "tokio-stream",
  "tonic",
  "tonic-health",
  "tracing",
@@ -1016,6 +1021,7 @@ dependencies = [
  "bitmagnet-model",
  "bitmagnet-queue",
  "bitmagnet-stage-ledger",
+ "bitmagnet-stage-places",
  "clap",
  "ephyra",
  "futures",
@@ -1229,7 +1235,6 @@ dependencies = [
  "anyhow",
  "async-trait",
  "bitmagnet-blocking",
- "bitmagnet-bloom",
  "bitmagnet-classifier",
  "bitmagnet-commit-trace",
  "bitmagnet-common",
@@ -1237,6 +1242,7 @@ dependencies = [
  "bitmagnet-db",
  "bitmagnet-fts",
  "bitmagnet-model",
+ "bitmagnet-program",
  "bitmagnet-queue",
  "bitmagnet-release",
  "bitmagnet-resolver",
@@ -1270,6 +1276,7 @@ dependencies = [
  "bitmagnet-common",
  "hyper",
  "hyper-util",
+ "prometheus",
  "serde_json",
  "tokio",
  "tower",
@@ -1453,6 +1460,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "bitmagnet-stage-places"
+version = "0.1.0"
+
+[[package]]
 name = "bitmagnet-tape"
 version = "0.1.0"
 dependencies = [
@@ -1502,6 +1513,7 @@ dependencies = [
  "axum",
  "bitmagnet-common",
  "bitmagnet-db",
+ "bitmagnet-program",
  "bitmagnet-search-query",
  "chrono",
  "clap",

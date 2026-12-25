@@ -12,7 +12,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use bitmagnet_blocking::BlockingFinalizeOutcome;
 use bitmagnet_db::{GooseHeadMismatch, PgPool, NEWEST_MIGRATION};
 use bitmagnet_dht::{DhtRuntimeExit, Id20};
 use bitmagnet_dht_crawler::{
@@ -128,7 +127,7 @@ fn unique_fixture_id() -> Id20 {
 fn classifier_job(info_hash: Id20) -> QueueJob {
     process_torrent_job(
         &ProcessTorrentParams {
-            info_hashes: vec![ProtocolId::from_bytes(*info_hash.as_bytes())],
+            info_hashes: ProtocolId::from_bytes(*info_hash.as_bytes()).into(),
             ..ProcessTorrentParams::default()
         },
         QueueJobOptions::default().with_delay(Duration::from_secs(60)),
@@ -229,14 +228,10 @@ async fn writer_graph_admits_the_newest_schema_and_drains_without_writes() {
 
     let time_is_up = || tokio::time::sleep(Duration::from_secs(10));
     let exit = supervisor.run(ready(()), time_is_up).await;
-    let DhtCrawlerPipelineExit::ShutdownBeforeStart { runtime, blocking } = exit else {
+    let DhtCrawlerPipelineExit::ShutdownBeforeStart { runtime } = exit else {
         panic!("ready shutdown must win before any writer worker starts: {exit:?}");
     };
     assert!(matches!(runtime, Ok(DhtRuntimeExit::Shutdown)));
-    assert!(matches!(
-        blocking,
-        Ok(Ok(BlockingFinalizeOutcome::NothingPending))
-    ));
 
     let rebound = tokio::net::UdpSocket::bind(SocketAddr::V4(local_addr))
         .await

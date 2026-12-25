@@ -7,13 +7,15 @@ name: Rust
 # Future work: the Go pipeline (.github/workflows/checks.yml) runs inside
 # `nix develop` + `task`. Once the Rust toolchain is added to the repo's Nix
 # flake and Taskfile, these jobs should converge on the same `nix develop`
-# invocation instead of dtolnay/rust-toolchain + arduino/setup-protoc.
+# invocation instead of dtolnay/rust-toolchain + .github/actions/protoc.
 
 on:
   push:
     branches: [main, develop, alberto/my-fork]
     paths:
       - "bitmagnet-rs/**"
+      - "!bitmagnet-rs/.semguard/**"
+      - "!bitmagnet-rs/semguard.toml"
       - "bitmagnet-lean/**"
       - "docs/dev/rust-rewrite/spec/**"
       - "go.mod"
@@ -41,6 +43,8 @@ on:
       - "testdata/parity/torznab/**"
       - "testdata/parity/migrations.golden"
       - "testdata/roles/**"
+      # What the web app asks, for go_parity.
+      - "webui-react/src/test/recorded/**"
       - "Makefile"
       - ".github/actions/**"
       - ".github/changed.py"
@@ -48,6 +52,8 @@ on:
   pull_request:
     paths:
       - "bitmagnet-rs/**"
+      - "!bitmagnet-rs/.semguard/**"
+      - "!bitmagnet-rs/semguard.toml"
       - "bitmagnet-lean/**"
       - "docs/dev/rust-rewrite/spec/**"
       - "go.mod"
@@ -75,6 +81,8 @@ on:
       - "testdata/parity/torznab/**"
       - "testdata/parity/migrations.golden"
       - "testdata/roles/**"
+      # What the web app asks, for go_parity.
+      - "webui-react/src/test/recorded/**"
       - "Makefile"
       - ".github/actions/**"
       - ".github/changed.py"
@@ -84,11 +92,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: rust-${{ github.ref }}
-  # A push run can mutate GHCR after all gates complete. Never automatically
-  # cancel that branch's active run between the registry push and its durable
-  # publication receipt; later pushes serialize behind it. PR checks remain
-  # replaceable so review feedback stays fast.
+  # Each commit of the main line keeps its own run. In one group, GitHub cancels a run that waits as soon as
+  # the next one does. They can publish side by side, because each image has the commit in its tag.
+  group: rust-${{ github.event_name == 'push' && github.sha || github.ref }}
+  # Never cancel a run between the push to the registry and its receipt. The run of a pull request can go.
   cancel-in-progress: >-
     ${{ github.event_name != 'push' || github.ref != 'refs/heads/alberto/my-fork' }}
 
@@ -139,9 +146,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           components: clippy
-      - uses: arduino/setup-protoc@v3
-        with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/protoc
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: bitmagnet-rs
@@ -159,9 +164,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.99.1
-      - uses: arduino/setup-protoc@v3
-        with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/protoc
+      - uses: ./.github/actions/optimised-dependencies
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: bitmagnet-rs
@@ -193,9 +197,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.99.1
-      - uses: arduino/setup-protoc@v3
-        with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/protoc
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: bitmagnet-rs
@@ -204,11 +206,18 @@ jobs:
         run: ../docs/dev/rust-rewrite/spec/campaigns.py start "$RUNNER_TEMP/campaigns" >> "$GITHUB_ENV"
       - name: Compare long random inputs with the slow way to the same result
         run: |
+          cargo test --release -p bitmagnet-bloom --lib -- --ignored
           cargo test --release -p bitmagnet-fts --lib -- --ignored
           cargo test --release -p bitmagnet-processor --lib -- --ignored
           cargo test --release -p bitmagnet-classifier --lib -- --ignored
       - name: Classify 119,991 real names as Go did
         run: cargo test --release -p bitmagnet-diff --test classifier_replay -- --ignored --nocapture
+      - name: Run generated histories of the crawler, and check each against its Spock model
+        run: cargo test --release -p bitmagnet-dht-crawler --lib histories -- --include-ignored --nocapture
+      - name: Compare what ran with campaigns.txt
+        if: ${{ !cancelled() }}
+        working-directory: ${{ github.workspace }}
+        run: docs/dev/rust-rewrite/spec/campaigns.py verdict
       - name: Keep the record for every-test-ran
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -253,9 +262,7 @@ jobs:
           go install github.com/pressly/goose/v3/cmd/goose@v3.24.1
           "$(go env GOPATH)/bin/goose" -dir migrations postgres "$POSTGRES_DSN" up
       - uses: dtolnay/rust-toolchain@1.99.1
-      - uses: arduino/setup-protoc@v3
-        with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/protoc
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: bitmagnet-rs
@@ -318,9 +325,7 @@ jobs:
         with:
           go-version: "1.23.6"
       - uses: dtolnay/rust-toolchain@1.99.1
-      - uses: arduino/setup-protoc@v3
-        with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/protoc
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: bitmagnet-rs
@@ -416,9 +421,7 @@ jobs:
           done
       # Only this image has a bitmagnet-parquet that merges with DuckDB.
       - uses: dtolnay/rust-toolchain@1.99.1
-      - uses: arduino/setup-protoc@v3
-        with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/protoc
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: bitmagnet-rs
@@ -1029,9 +1032,7 @@ jobs:
             "$(go env GOPATH)/bin/goose" -dir migrations postgres "$database" up
           done
       - uses: dtolnay/rust-toolchain@1.99.1
-      - uses: arduino/setup-protoc@v3
-        with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/protoc
       - uses: ./.github/actions/optimised-dependencies
       - uses: Swatinem/rust-cache@v2
         with:
@@ -1059,20 +1060,6 @@ jobs:
           go test -tags integration -count=1 ./internal/queue ./internal/queue/server \
             ./internal/processor/batch/queue ./internal/dhtcrawler
           docs/dev/rust-rewrite/spec/campaigns.py drivers
-      # Needs no database, and the drivers have built its binary already.
-      - name: Run generated histories of the crawler, and check each against its Spock model
-        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
-        run: |
-          cargo test -p bitmagnet-dht-crawler --lib -- --nocapture \
-            --exact pipeline_supervisor::crawler_stages_drive::histories::every_history_of_the_crawler_is_one_of_the_model
-      # The job `test` runs this too, but shows nothing of a test that passes. Not recorded, as
-      # each broken crawler would be a campaign of its own.
-      - name: Show the shortest history that finds each broken crawler
-        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
-        run: |
-          env -u CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER \
-            cargo test -p bitmagnet-dht-crawler --lib -- --nocapture \
-            --exact pipeline_supervisor::crawler_stages_drive::histories::histories_find_each_broken_crawler
       - name: Compare what ran with campaigns.txt
         if: ${{ !cancelled() }}
         working-directory: ${{ github.workspace }}
@@ -1131,9 +1118,7 @@ jobs:
             "$(go env GOPATH)/bin/goose" -dir migrations postgres "$database" up
           done
       - uses: dtolnay/rust-toolchain@1.99.1
-      - uses: arduino/setup-protoc@v3
-        with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/protoc
       - uses: ./.github/actions/optimised-dependencies
       - uses: Swatinem/rust-cache@v2
         with:
@@ -1211,8 +1196,9 @@ jobs:
           - 5432:5432
     env:
       RUSTUP_TOOLCHAIN: "1.99.1"
-      # Both tests copy it.
+      # Every test copies it.
       BITMAGNET_SEARCH_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet?sslmode=disable
+      BITMAGNET_PROCESSOR_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet?sslmode=disable
     steps:
       - uses: actions/checkout@v4
         with:
@@ -1228,9 +1214,8 @@ jobs:
           go install github.com/pressly/goose/v3/cmd/goose@v3.24.1
           "$(go env GOPATH)/bin/goose" -dir migrations postgres "$BITMAGNET_SEARCH_TEST_DATABASE_URL" up
       - uses: dtolnay/rust-toolchain@1.99.1
-      - uses: arduino/setup-protoc@v3
-        with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/protoc
+      - uses: ./.github/actions/optimised-dependencies
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: bitmagnet-rs
@@ -1241,9 +1226,16 @@ jobs:
         run: |
           npm install --global spock-cli@0.18.0
           docs/dev/rust-rewrite/spec/campaigns.py start "$RUNNER_TEMP/campaigns" >> "$GITHUB_ENV"
-      - name: Drive the real search through its Spock model
+      # A driver's own failure at its end does not count for spock. So user_changes leaves a file if
+      # everything came up that it is about.
+      - name: Drive the real search and the web app's changes through their Spock models
         working-directory: ${{ github.workspace }}
-        run: docs/dev/rust-rewrite/spec/campaigns.py drivers
+        env:
+          SPOCK_DRIVE_HAPPENED: ${{ runner.temp }}/changes-happened
+        run: |
+          rm -f "$SPOCK_DRIVE_HAPPENED"
+          docs/dev/rust-rewrite/spec/campaigns.py drivers
+          cat "$SPOCK_DRIVE_HAPPENED"
       - name: Send generated searches to the JSON API and to Go's server
         working-directory: ${{ github.workspace }}
         env:
@@ -1253,6 +1245,15 @@ jobs:
           BITMAGNET_GO_SERVER="$RUNNER_TEMP/bitmagnet" \
             cargo test --manifest-path bitmagnet-rs/Cargo.toml \
               -p bitmagnet-api --test go_parity -- --ignored --nocapture
+      - name: Keep the answers of both servers if they are not the recorded ones
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: answers-of-today
+          path: bitmagnet-rs/target/tmp/answers-of-today.json
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 7
       - name: Compare what ran with campaigns.txt
         if: ${{ !cancelled() }}
         working-directory: ${{ github.workspace }}
@@ -1342,9 +1343,7 @@ jobs:
           "$(go env GOPATH)/bin/goose" -dir migrations postgres \
             "$BITMAGNET_GRAPHQL_TORRENT_DELETE_TEST_ADMIN_DATABASE_URL" up
       - uses: dtolnay/rust-toolchain@1.99.1
-      - uses: arduino/setup-protoc@v3
-        with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: ./.github/actions/protoc
       - uses: ./.github/actions/optimised-dependencies
       - uses: Swatinem/rust-cache@v2
         with:
@@ -1380,10 +1379,11 @@ jobs:
           cargo test --no-run -p bitmagnet-queue --test batch_selection_pg --test queue_pg --test ensure_job
           cargo test --no-run -p bitmagnet-db
           cargo test --no-run -p bitmagnet-dht-crawler --test pipeline_pg --test save_pg
+          cargo test --no-run -p bitmagnet-blocking --test filter_pg
           cargo test --no-run -p bitmagnet-processor --test persist_pg --test writer_load_pg --test worker_pg --test batch_cleanup_pg
           cargo test --no-run -p bitmagnet-commit-trace --test reader --test observer_pg --test recorded
           cargo test --no-run -p bitmagnet-live-parity --test job_parity --test cleanup_parity --test feed_parity
-          cargo test --no-run -p bitmagnet-torznab --lib --test parity_pg
+          cargo test --no-run -p bitmagnet-torznab --lib --test parity_pg --test stop_pg
           cargo test --no-run -p bitmagnet-graphql --test torrent_files_pg --test queue_jobs_pg --test torrent_tag_mutations_pg --test queue_mutations_pg --test torrent_delete_mutations_pg --test torrent_reprocess_mutations_pg --test metrics_pg --test full_reader_pg
           cd ..
           CGO_ENABLED=0 go test -tags integration -c -o "$RUNNER_TEMP/joboracle" ./internal/processor/processortest
@@ -1399,6 +1399,7 @@ jobs:
         background: true
         run: |
           set +e; trap 'failed=1' ERR
+          cargo test -p bitmagnet-blocking --test filter_pg -- --ignored --test-threads=1
           cargo test -p bitmagnet-processor --test persist_pg -- --ignored --test-threads=1
           cargo test -p bitmagnet-processor --test writer_load_pg -- --ignored --test-threads=1
           cargo test -p bitmagnet-processor --test worker_pg -- --ignored --test-threads=1
@@ -1735,9 +1736,10 @@ jobs:
           GRANT SELECT ON ALL TABLES IN SCHEMA public TO bitmagnet_torznab_reader_ci;
           SQL
           cargo test --manifest-path bitmagnet-rs/Cargo.toml \
-            -p bitmagnet-torznab --test parity_pg -- \
+            -p bitmagnet-torznab --test parity_pg --test stop_pg -- \
             --ignored --exact real_pg_router_matches_go_goldens_without_mutation \
             a_torrent_is_in_one_of_the_categories_that_are_asked_for \
+            a_stop_waits_for_a_feed_that_is_under_way \
             --test-threads=1
       # It fails if one of them did, and runs even if a step before it failed.
       - name: Wait for the steps in the background
@@ -1783,8 +1785,7 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: "1.99.1"
       BITMAGNET_QUEUE_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet?sslmode=disable
-      LEAN_ARCHIVE: lean-4.36.0-linux.tar.zst
-      LEAN_SHA256: 2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb
+      BITMAGNET_BLOCKING_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet?sslmode=disable
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -1801,21 +1802,7 @@ jobs:
         with:
           workspaces: bitmagnet-rs
           save-if: ${{ github.event_name == 'push' }}
-      - name: Keep the download of Lean
-        uses: actions/cache@v4
-        with:
-          path: ~/lean-download
-          key: lean-${{ env.LEAN_SHA256 }}
-      - name: Install Lean
-        run: |
-          mkdir -p ~/lean-download "$RUNNER_TEMP/lean"
-          cd ~/lean-download
-          [ -f "$LEAN_ARCHIVE" ] || curl --fail --silent --show-error --location --retry 3 \
-            --output "$LEAN_ARCHIVE" \
-            "https://github.com/leanprover/lean4/releases/download/v4.36.0/$LEAN_ARCHIVE"
-          echo "$LEAN_SHA256  $LEAN_ARCHIVE" | sha256sum --check
-          tar --zstd --extract --file "$LEAN_ARCHIVE" --directory "$RUNNER_TEMP/lean" --strip-components 1
-          echo "$RUNNER_TEMP/lean/bin" >> "$GITHUB_PATH"
+      - uses: ./.github/actions/lean
       - name: Start the record of what runs
         run: ../docs/dev/rust-rewrite/spec/campaigns.py start "$RUNNER_TEMP/campaigns" >> "$GITHUB_ENV"
       - name: Build the proofs, and check which theorems there are and what they rest on
@@ -1824,9 +1811,11 @@ jobs:
         env:
           BITMAGNET_LEAN_BATCH_PLANNER: ${{ github.workspace }}/bitmagnet-lean/.lake/build/bin/batch-planner
           BITMAGNET_LEAN_ENSURE_JOB: ${{ github.workspace }}/bitmagnet-lean/.lake/build/bin/ensure-job
+          BITMAGNET_LEAN_VERSIONS: ${{ github.workspace }}/bitmagnet-lean/.lake/build/bin/versions
         run: |
           cargo test -p bitmagnet-queue --test lean_batch_planner --test lean_ensure_job -- \
             --ignored --nocapture
+          cargo test -p bitmagnet-blocking --lib beside_lean -- --ignored --nocapture
       - name: Compare what ran with campaigns.txt
         if: ${{ !cancelled() }}
         run: ../docs/dev/rust-rewrite/spec/campaigns.py verdict

@@ -11,7 +11,7 @@ import {
   type MetricBucketMultiplier,
   type MetricTimeframe,
 } from "./normalize";
-import type { MetricsBucketDuration } from "../graphql/generated/graphql";
+import type { MetricsBucketDuration } from "../api";
 
 import styles from "./MetricsControls.module.css";
 

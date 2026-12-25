@@ -283,9 +283,7 @@ async fn see_through<S: Stage>(stage: Arc<S>, input: S::Input, mut held: Held<S:
 
 /// The receiving end: the queue, and the batch that fills up. When it is dropped,
 /// nobody can send any more, and what is left is counted.
-///
-/// For [`run`], and for a stage that has reasons for a loop of its own.
-pub(crate) struct Intake<'a, Q: Queue> {
+struct Intake<'a, Q: Queue> {
     queue: &'a mut Q,
     takes: Batches,
     books: &'a Books,
@@ -296,7 +294,7 @@ pub(crate) struct Intake<'a, Q: Queue> {
 }
 
 impl<'a, Q: Queue> Intake<'a, Q> {
-    pub(crate) fn new(queue: &'a mut Q, takes: Batches, books: &'a Books) -> Self {
+    fn new(queue: &'a mut Q, takes: Batches, books: &'a Books) -> Self {
         Self {
             queue,
             takes,
@@ -308,7 +306,7 @@ impl<'a, Q: Queue> Intake<'a, Q> {
     }
 
     /// Whether anybody can still send, as far as one can tell.
-    pub(crate) const fn is_open(&self) -> bool {
+    const fn is_open(&self) -> bool {
         self.is_open
     }
 
@@ -322,7 +320,7 @@ impl<'a, Q: Queue> Intake<'a, Q> {
     /// loses nothing if it is dropped before it ends.
     ///
     /// The caller first makes sure that there is room for one more batch.
-    pub(crate) async fn fill<F>(&mut self) -> Option<(Batch<Q::Item>, Held<F>)> {
+    async fn fill<F>(&mut self) -> Option<(Batch<Q::Item>, Held<F>)> {
         if !self.is_open {
             return None;
         }

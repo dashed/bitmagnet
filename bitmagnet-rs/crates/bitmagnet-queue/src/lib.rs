@@ -43,7 +43,7 @@ pub use job::{
 };
 pub use message::{
     blob_migration_job, process_torrent_batch_job, process_torrent_job, BlobMigrationParams,
-    GoTime, ProcessTorrentBatchParams, ProcessTorrentParams, CLASSIFY_MODE_DEFAULT,
+    GoTime, JobTorrents, ProcessTorrentBatchParams, ProcessTorrentParams, CLASSIFY_MODE_DEFAULT,
     CLASSIFY_MODE_REMATCH, PROCESS_TORRENT, PROCESS_TORRENT_BATCH,
 };
 pub use pg::{ConsumeOutcome, DequeuedJob, QueuePgError, QueueStore, PROCESS_TORRENT_SHADOW};
@@ -53,7 +53,7 @@ pub use process_torrent_pg::{
     ORGANIC_PAYLOAD_PREDICATE, ORGANIC_PROCESS_TORRENT_CLAIM_SQL, SOLE_PROCESS_TORRENT_CLAIM_SQL,
 };
 pub use producer_pg::{
-    ensure_jobs_after_commit, insert_job_idempotent_with_executor,
+    ensure_jobs_after_commit, ensure_jobs_due_now, insert_job_idempotent_with_executor,
     insert_jobs_strict_with_executor, ActiveJobInsertReceipt, PreparedQueueJob,
 };
 pub use status_pg::ProcessTorrentBatchStatusCount;

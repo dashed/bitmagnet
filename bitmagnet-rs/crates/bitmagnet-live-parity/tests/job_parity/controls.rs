@@ -7,13 +7,13 @@ use std::cell::Cell;
 use std::collections::BTreeSet;
 
 use bitmagnet_commit_trace::process_torrent::UNOBSERVED;
-use bitmagnet_commit_trace::reader::{Campaign, Expected as Covers, Reason};
+use bitmagnet_commit_trace::reader::{Campaign, Expected as Covers, Reason, Verdict};
 use bitmagnet_queue::{
     insert_job_idempotent_with_executor, process_torrent_job, ProcessTorrentParams, QueueJobOptions,
 };
 
 use crate::scenario::{Details, Hint, Job, Kind, Scenario, Title, Torrent};
-use crate::settlement::{Around, Fate, Objection, Polled, Settled, DELETES};
+use crate::settlement::{Around, Fate, Objection, Polled, Settled};
 use crate::{has_torrent, judge, store, unlisted, Sides};
 
 fn torrent(name: &str) -> Torrent {
@@ -103,6 +103,10 @@ fn each_outcome_is_a_run_of_the_model() {
         scenario
     };
     let one = || torrent("It.2021.mkv");
+    let mut named_twice = scenario(vec![refused("Matrix.mkv"), one()], true);
+    named_twice.job.repeats = true;
+    let mut refused_beside_a_clash = clashing(true);
+    refused_beside_a_clash.torrents[2] = refused("Matrix.mkv");
     let cases = [
         (
             "processed",
@@ -150,8 +154,25 @@ fn each_outcome_is_a_run_of_the_model() {
         ),
         // The refused one fails for good too, in a job of its own.
         (
-            "carved out",
+            "split in two",
             scenario(vec![one(), refused("Matrix.mkv")], true),
+            calm,
+            Fate::Split,
+        ),
+        // The new job names it once, so it is the one that waits (EPHYRA_REPLAY 20261223:352).
+        (
+            "split in two with a torrent named twice",
+            named_twice,
+            Around {
+                child_waits: true,
+                ..calm
+            },
+            Fate::Split,
+        ),
+        ("split twice", refused_beside_a_clash, calm, Fate::Split),
+        (
+            "failed in part",
+            with_missing(scenario(vec![one()], true)),
             calm,
             Fate::Processed,
         ),
@@ -183,32 +204,39 @@ fn each_outcome_is_a_run_of_the_model() {
         let (expected, settled, wrong) =
             judge(&sides, &run, &scenario, around, &|| sides.poll(&scenario));
         assert_eq!(expected.fate, fate, "{name}");
-        assert_eq!(expected.excluded, None, "{name}");
+        assert!(!expected.excluded, "{name}");
         assert!(wrong.is_empty(), "{name}: {}", wrong.join("\n"));
         campaign.add(name, &settled.verdict.expect("not excluded"));
     }
     campaign.finish(&Covers {
         seen: &[
+            "carve",
             "crash",
             "enqueue",
             "leave",
             "persist",
             "polled",
-            "publish",
             "settle",
             "split_or_fail",
         ],
         // A commit that fails a job, or puts it off, is a line without a name.
-        inferred: &["classify", "publish_nothing", "reject"],
-        // Only a broken worker owes an insert, and nothing changes meanwhile.
-        not_taken: &["change", "insert_owed"],
+        inferred: &["classify", "reject"],
+        // Only a broken worker owes an insert or publishes one early. Nothing changes
+        // meanwhile, and PostgreSQL takes every write.
+        not_taken: &[
+            "change",
+            "fail_to_persist",
+            "insert_owed",
+            "publish",
+            "publish_nothing",
+            "refused_write",
+        ],
         unobserved: UNOBSERVED,
     });
 }
 
 /// The worker deletes a torrent whatever else its job names, unless the whole job
-/// is Go's. Where it does, Spock has no words for the run. Everything else about
-/// the job is checked, and a worker that skips the deletion is not left out.
+/// is Go's.
 #[test]
 #[ignore = "needs BITMAGNET_JOB_ORACLE and POSTGRES_DSN"]
 fn a_deletion_does_not_depend_on_its_neighbours() {
@@ -245,7 +273,7 @@ fn a_deletion_does_not_depend_on_its_neighbours() {
             beside_missing(false),
             Fate::Processed,
         ),
-        ("beside a refused one", beside(odd(), true), Fate::Processed),
+        ("beside a refused one", beside(odd(), true), Fate::Split),
         ("in a split", beside_two_that_clash(true), Fate::Split),
         ("beside one for Go", beside(odd(), false), Fate::LeftToGo),
         (
@@ -255,7 +283,7 @@ fn a_deletion_does_not_depend_on_its_neighbours() {
         ),
     ];
     let own_hashes = |salt: i64, mut scenario: Scenario| {
-        // The workers remember what they blocked, and may delete it once more.
+        // What one case blocks must not be known to the next.
         scenario.salt += salt + 1;
         scenario
     };
@@ -271,8 +299,10 @@ fn a_deletion_does_not_depend_on_its_neighbours() {
         assert_eq!(expected.fate, fate, "{name}");
         assert!(wrong.is_empty(), "{name}: {}", wrong.join("\n"));
         let deletes = fate != Fate::LeftToGo;
-        assert_eq!(settled.left_out, deletes.then_some(DELETES), "{name}");
-        assert_eq!(settled.verdict.is_none(), deletes, "{name}");
+        assert!(
+            matches!(settled.verdict, Some(Verdict::Conforms(_))),
+            "{name}"
+        );
         let left = sides.runtime.block_on(store::read(&sides.rust_db, ""));
         let at = scenario.torrents.iter().position(|t| t.banned);
         let doomed = scenario.info_hash(at.expect("one to delete"));
@@ -289,7 +319,6 @@ fn a_deletion_does_not_depend_on_its_neighbours() {
         Around::default(),
         &poll,
     );
-    assert_eq!(settled.left_out, None);
     assert_eq!(
         refusal(&settled.objections),
         Some((POLL, &Reason::NotEnabled)),
@@ -364,7 +393,8 @@ fn by_hand(sides: &Sides, scenario: &Scenario, how: ByHand) -> Polled {
         for hash in hashes {
             let params: ProcessTorrentParams =
                 serde_json::from_str(&request.republished(&[hash])).expect("a payload");
-            let child = process_torrent_job(&params, QueueJobOptions::default()).expect("a job");
+            let options = QueueJobOptions::default().with_priority(scenario.job.priority);
+            let child = process_torrent_job(&params, options).expect("a job");
             insert_job_idempotent_with_executor(&mut *tx, &child)
                 .await
                 .expect("queue a child");

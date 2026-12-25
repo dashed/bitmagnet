@@ -8,7 +8,7 @@ get-peers, scrape, request-metainfo, and scraped-source-persistence workers;
 strict differential consumers for all five stages; concrete PostgreSQL triage
 and torrent full-v2 lookup adapters; one concrete PostgreSQL scraped-source
 writer; one concrete atomic six-collection PostgreSQL torrent writer; and a
-thin adapter for the persistent blocking manager, plus one offline concrete
+thin adapter for the filter of blocked torrents, plus one offline concrete
 triage composition test and taskless typed metainfo-request, scraped-source,
 and torrent-persistence handoffs, a pure torrent-persistence planner, and an
 owned torrent-persistence worker behind injected lookup and atomic-writer
@@ -22,7 +22,7 @@ projection, reads and asserts its exact already-applied Goose head, generates
 one process-stable peer-wire identity, binds the DHT runtime, and constructs the
 maintenance supervisor plus all six downstream workers around a caller-owned
 PostgreSQL pool. That graph includes the bounded peer-wire requester, one shared
-`BlockingManager`, and the concrete lookup and writer adapters. Construction
+`PgBlockedTorrents`, and the concrete lookup and writer adapters. Construction
 starts only the already-owned DHT runtime task; downstream workers remain
 taskless until `run` owns them.
 
@@ -43,9 +43,8 @@ program, `bitmagnet-program`, which has a model and a driver of its own. The
 executable brings its start and its work to it. A signal during the start ends the
 program, and a crawler that gets one before its first poll starts no worker. The
 pool is closed after the work and the HTTP server are over. If the crawler had to be
-dropped, or did not end in order, the program fails. Nobody finalizes the list of
-blocked torrents a second time: after an error the first try may have been committed
-all the same. The compatible DSN boundary rejects unknown query keys
+dropped, or did not end in order, the program fails. The compatible DSN boundary
+rejects unknown query keys
 before SQLx parsing can log their values and redacts all remaining parse
 failures.
 
@@ -58,16 +57,15 @@ side-effect-free banning policy. This crate owns the higher-level batching and
 routing decision, the owned get-peers, scrape, request-metainfo, and
 scraped-source-persistence stages, their taskless downstream handoffs, the
 blocking-policy and database-projection seams, and the concrete SQLx lookup,
-scraped-source writer, atomic torrent writer, and triage blocking-manager
+scraped-source writer, atomic torrent writer, and blocked-torrents
 adapters. It does not make the protocol or metainfo crate depend on PostgreSQL,
-the persistent blocking manager, crawler application state, or deployment
+the filter of blocked torrents, crawler application state, or deployment
 configuration.
 
 The implementation checkpoint is
 `102f290e9d50d779c4b5ad05adf0f02f7d825d45`. The strict-consumer checkpoint is
 `3099790291597d4aed4888601d5b184f173f9bdf`. The PostgreSQL lookup checkpoint is
-`18cc4ac47cb4b6186494dde2c244884d105ab749`. The blocking-manager adapter
-checkpoint is `c8e22493e03850d5a61712476dc000459b414438`. The offline concrete
+`18cc4ac47cb4b6186494dde2c244884d105ab749`. The offline concrete
 composition checkpoint is `846c4c0f813da949db02a34ce20a78d73eb72a3b`.
 The Go get-peers oracle checkpoint is
 `19f568e01c637a8ae1b94f38e3db2c9f95734d8c`, and the request-metainfo route
@@ -154,41 +152,32 @@ that reaches the timestamp-staleness predicate. The system implementation
 projects wall time into a signed Unix-microsecond value; deterministic callers
 can inject an alternate clock.
 
-### Persistent blocking-manager adapter
+### Blocked torrents
 
-`BlockingManager` directly implements both `DhtInfoHashBlockFilter` and
-`DhtInfoHashBlocker`. A public wrapper would add no ownership or lifecycle
-semantics because this crate owns both collaborator traits, so the direct
-implementations are the smallest public surface. An application can share one
-manager through both trait objects while retaining a typed clone for final
-flush operations.
+`PgBlockedTorrents` implements `DhtInfoHashBlockFilter` and `DhtInfoHashBlocker`
+on the filter that Go and the `process_torrent` worker write
+([#34](https://github.com/dashed/bitmagnet/issues/34)). It keeps nothing in
+memory.
 
-The adapter converts `Id20` to `InfoHash` byte-for-byte, delegates exactly once
-to `BlockingManager::filter`, boxes `BlockingError` behind
-`TriageCollaboratorError`, and converts the result byte-for-byte back to
-`Id20`. The blocker projection converts the ordered hash slice byte-for-byte,
-forwards the exact `flush` flag once to `BlockingManager::block`, and boxes its
-error behind `RequestMetaInfoCollaboratorError`. Neither projection retries or
-adds a flush. The filter does not sort, deduplicate, or validate against the
-input; returned order and duplicates are preserved for the worker's existing
-contract validation. Deterministic tests use private single-use delegate seams
-and a lazy pool solely for construction, without polling a manager operation or
-acquiring a PostgreSQL connection.
+- To filter a batch it asks PostgreSQL each time (`bitmagnet_blocking::blocked`),
+  and returns the hashes that are not blocked, in their order. So it knows a hash
+  as soon as the transaction that blocked it is committed. Go's crawler reads the
+  whole filter every five minutes and learns of it then.
+- To block a torrent whose metadata is banned, it calls `delete_and_block`, which
+  has committed when it returns. Go hands the hash to its manager, which keeps it
+  in memory until the next flush. So a stop has nothing to save, and a kill loses
+  nothing.
 
-The current adapter module has six focused tests covering both trait surfaces.
-At its initial filter checkpoint, all four focused adapter tests and all 34 crawler
-release tests passed. Release all-target checking, Clippy with warnings denied,
-rustdoc with warnings denied, formatting, and diff checks also passed. These
-are offline source and compile gates, not live PostgreSQL evidence.
+An error of either goes to the worker as the collaborator's error.
 
 ### Offline concrete composition proof
 
 The integration test at the concrete-composition checkpoint uses only public
 APIs to construct a lazy caller-owned `PgPool`, one
-`Arc<BlockingManager>` shared through `Arc<dyn DhtInfoHashBlockFilter>`, one
+`Arc<PgBlockedTorrents>` shared through `Arc<dyn DhtInfoHashBlockFilter>`, one
 `Arc<PgDhtTorrentTriageLookup>` shared through
 `Arc<dyn DhtTorrentTriageLookup>`, the concrete triage/get-peers/scrape routes,
-and one real `DhtInfoHashTriageWorker`. The route, manager, lookup, and worker
+and one real `DhtInfoHashTriageWorker`. The route, filter, lookup, and worker
 constructors start no application worker, and the lazy pool opens no
 connection. SQLx may own an internal pool-maintenance task.
 
@@ -201,10 +190,8 @@ the worker drops its sole output capabilities, closes and drains the unique
 triage receiver, and releases its collaborator clones. A subsequent input send
 recovers its exact rejected request.
 
-The retained typed manager then performs an empty `flush` while the lazy pool
-is still open and has size zero. The test drops the remaining collaborators,
-closes the pool last, and observes the closed state. This is a bounded ownership
-and shutdown-order proof only: the empty flush is a no-op, and the test does not
+The test drops the remaining collaborators, closes the pool last, and observes
+the closed state. This is a bounded ownership and shutdown-order proof only: it does not
 exercise PostgreSQL, a nonempty persistent Bloom write, UDP, an application
 pipeline task, downstream processing, a supervisor, or a production
 application.
@@ -881,17 +868,12 @@ or any live service.
 `Arc<dyn DhtInfoHashBlocker>`. It returns the unstarted worker and a cloneable,
 sender-free `DhtRequestMetaInfoWorkerStatsHandle`. The requester returns one
 already verified `ParsedInfo`; the checker is synchronous and side-effect-free;
-the blocker receives an ordered hash slice and explicit flush flag.
+the blocker receives one hash.
 `DefaultDhtMetaInfoBanningChecker` adapts the default policy from
 `bitmagnet-metainfo` without blocking as a side effect. The separate
 `DhtPeerWireMetaInfoRequester` now concretely implements the requester seam;
-tests may continue to inject other implementations. Separately, the existing
-direct `BlockingManager` implementation supplies `DhtInfoHashBlocker`;
-the library start seam constructs and shares it, and the pipeline run owns its
-finalization. The source writer executable invokes the graph and retains the
-external finalizer only long enough to classify the run result; it never retries
-an ambiguous or unproven finalization. Nonempty live finalization evidence and
-deployed operator failure policy remain deferred.
+tests may continue to inject other implementations. `PgBlockedTorrents` supplies
+`DhtInfoHashBlocker`.
 
 `with_config` accepts a `DhtRequestMetaInfoWorkerConfig`; its nonzero
 `max_inflight` defaults to 400, matching Go's configured callback concurrency
@@ -913,7 +895,7 @@ ordered failure display and cause identity within the worker's private parity
 seam. Neither condition emits a zero-valued `ParsedInfo`.
 
 Successful metainfo is checked once. A rejection invokes one block call on the
-exact original requested hash with `flush = false`, ignores and counts that
+exact original requested hash, ignores and counts that
 call's error, emits no persistence request, and never tries the suffix. An
 allowed result emits one `DhtPersistTorrentRequest` with the original hash,
 source address, and `Arc<ParsedInfo>`. Normal torrent-route closure is local to
@@ -1104,15 +1086,11 @@ application pool configuration.
 
 - `InputClosed` means every input clone is gone and all queued input, including
   the final partial batch, was processed;
-- `Shutdown { queued_dropped, batch_dropped }` means caller shutdown won;
-- `GetPeersClosed { request, queued_dropped, batch_dropped }` returns the exact
-  get-peers request that could not commit; and
-- `ScrapeClosed { request, queued_dropped, batch_dropped }` returns the exact
-  scrape request that could not commit.
+- `Shutdown { queued_dropped, batch_dropped }` means that the time was up.
 
-Construction starts no task. `run` is the single owned worker future and does
-not detach a batcher or child. Dropping that future drops its owned receiver
-and capabilities, but produces no typed exit or terminal-accounting guarantee.
+A route that has closed is no reason to end: see
+[the loop of a stage](#the-loop-of-a-stage). Construction starts no task. If the
+future of `run` is dropped, there is no exit, but the counters are right.
 
 ## Bounded Go behavior
 
@@ -1273,6 +1251,25 @@ these limits is reached.
 
 ## Lifecycle, cancellation, and accounting
 
+### How many places the stages have
+
+Three stages do most of the waiting: asking nodes for hashes, looking up peers, and
+fetching metadata. They get their places out of one budget, `DHT_CRAWLER_PLACES`.
+`src/stage_places.rs` divides it with `bitmagnet-stage-places`, in the proportions
+1 : 2 : 4. Those are the proportions of Go's numbers, not measured ones.
+
+Without a budget each stage gets what Go gives it, which is 10, 20 and 40 places for
+each unit of `DHT_CRAWLER_SCALING_FACTOR`. The queues and all other stages follow the
+scaling factor in any case.
+
+A number for one stage replaces Go's, and the other stages keep theirs:
+`DHT_CRAWLER_SAMPLE_INFOHASHES_PLACES`, `DHT_CRAWLER_GET_PEERS_PLACES` and
+`DHT_CRAWLER_REQUEST_META_INFO_PLACES`.
+
+The program refuses to start with a budget and one of these numbers, so the three never
+take more than a budget that is set. It also refuses a budget of fewer than three. The
+budget counts places, not sockets or memory.
+
 ### How the pipeline stops
 
 A stop of the supervisor means that no node and no peer is asked any more
@@ -1300,7 +1297,7 @@ if the database is silent too.
 
 **When the time is up**, the supervisor tells every stage to drop what it has, and
 to count it. A batch that the database is writing counts as abandoned: it may be
-saved or not. The maintenance and the blocking finalizer are dropped, if they are
+saved or not. The maintenance is dropped, if it is
 still there. The runtime is told to stop after the stages, and has no limit of its
 own: it aborts its tasks then, and does not wait for the network. The clock is
 that of the program. Of 20 seconds for its stop the crawler has 15, or less if a
@@ -1309,9 +1306,9 @@ second signal comes. The program logs how many torrents and scrapes were not sav
 after its time was up.
 
 **How long a stop takes** is how long the database takes for the answers that it
-gives one after the other. With every queue full that is 4 batches, and at most 7
-answers if it is as slow with the v2 lookups before the batches and the last flush
-of the blocking manager (4 is measured, 7 is counted). So with a database that
+gives one after the other. With every queue full that is 4 batches, and at most 6
+answers if it is as slow with the v2 lookups before the batches (4 is measured, 6
+is counted). So with a database that
 takes longer than about 2 seconds for an answer the time can be up first. Then the
 torrents and scrapes that were still queued are lost. The crawler asks for them
 again when it comes across their hashes again.
@@ -1321,8 +1318,7 @@ about. The supervisor also uses it when another stage has failed.
 
 ### The loop of a stage
 
-Get-peers, scrape, request-metainfo and both persistence stages do not receive,
-collect batches, limit, stop or count by themselves. That is `stage.rs`, whose
+No stage receives, collects batches, limits, stops or counts by itself. That is `stage.rs`, whose
 documentation has the rules. A stage says what to do with a request or a batch and
 where the results go.
 
@@ -1341,64 +1337,51 @@ stage: the rest of `stage.rs` can reach neither its entry nor its books. Its mod
   it and tells the other stages to end. Before, a panic counted nothing. Only the
   request that the task worked on is in no public counter: the exit has the panic.
 
-**Triage** takes its batches from the module too (`Intake`), so it shares when a
-batch goes to work, that the queue is taken until all senders are gone, and what
-happens to the queue and to a batch that fills up when the stage ends. It has a
-loop of its own, because it ends when a next route is closed, and gives back the
-request that it could not hand on. So it still has to see to these by itself:
+**Triage** has two routes behind it. It says for each hash which of four ways it goes:
 
-- It works on one batch at a time, and takes nothing meanwhile.
-- When it ends within a batch, it counts what is left of it, each request once.
-- It hands requests on one after the other and in order, and waits for room.
+| Route     | What becomes of the hash                                   |
+| --------- | ---------------------------------------------------------- |
+| `new`     | It goes to get-peers, for its torrent.                     |
+| `scraped` | It goes to scrape, for new counts.                         |
+| `known`   | It ends here: the database has all of it.                  |
+| `blocked` | It ends here: nobody may save it, and nobody is asked.     |
+
+A batch is sent on in order. So a hash that waits for room in one route holds up those
+behind it, also the ones for the other route.
 
 ### How a stage ends early
 
-For `DhtInfoHashTriageWorker`, shutdown is biased before first input,
-batch-delay completion, input receive,
-filter completion, lookup completion, and output-send commitment. During a
-final EOF-flushed batch, an already-ready shutdown is polled once more before
-returning `InputClosed`. A shutdown while collecting classifies the dequeued
-local batch separately from the still-queued suffix.
+When the time is up, `DhtInfoHashTriageWorker` drops the batch at work wherever it
+waits: for the filter, the lookup, or room in a route. `queued_dropped` counts what
+was in its queue. `batch_dropped` counts the hashes of the batch without a double, and
+without those that are blocked or have taken their route already.
 
-On shutdown, the worker closes its unique input receiver, drains already
-queued requests, and returns their count as `queued_dropped`. If cancellation
-occurs before deduplication, `batch_dropped` counts the raw dequeued local
-batch. After deduplication it counts only unique requests not already
-classified as duplicate, suppressed, failed, routed, or discarded. During
-routing it counts the current uncommitted request and untouched routing suffix,
-never an already committed prefix.
+If a route has closed, each hash for it is counted as `route_closed_dropped`, and
+triage goes on. A route closes early only if its stage has ended by itself. Then the
+supervisor ends all stages at once.
 
-On downstream closure, the worker similarly closes and drains the input,
-returns the exact current unsent request, and classifies that request plus the
-untouched routing suffix as `batch_dropped`. A get-peers closure never becomes
-a scrape result, and a scrape closure never becomes a get-peers result.
-
-`DhtInfoHashTriageStatsHandle::snapshot` independently reads saturating atomic
-counters. At a terminal snapshot, every dequeued input occurrence has exactly
-one terminal classification:
+`DhtInfoHashTriageStatsHandle::snapshot` reads the books of the stage in one moment, and
+triage's own counters one by one. Once the worker has ended, every hash that it took is
+in exactly one of these:
 
 ```text
 dequeued
   = input_duplicates_dropped
-  + filter_suppressed
+  + blocked
   + filter_failure_dropped
   + filter_contract_dropped
   + lookup_failure_dropped
-  + get_peers_queued
-  + scrape_queued
-  + discarded
+  + new
+  + scraped
+  + known
   + shutdown_batch_dropped
-  + route_closed_batch_dropped
+  + route_closed_dropped
 ```
 
-`shutdown_queued_dropped` and `route_closed_queued_dropped` are excluded from
-that identity because those requests were drained before dequeue. The
-diagnostic counters `batches`, `filter_calls`, `filter_failures`,
-`filter_hashes_returned`, `lookup_calls`, `lookup_failures`,
-`unknown_filtered_hashes_dropped`, and `route_closures` also do not add new
-terminal outcomes. Because a snapshot is not an atomic multi-counter
-transaction, the conservation identity is a terminal-state contract rather
-than a guarantee for every concurrently observed intermediate snapshot.
+`shutdown_queued_dropped` is not among them, because triage never took those. The others
+(`batches`, `filter_calls`, `filter_failures`, `filter_hashes_returned`, `lookup_calls`,
+`lookup_failures` and `unknown_filtered_hashes_dropped`) count something else than
+hashes that it took.
 
 ## Differential oracle and strict consumer
 
@@ -1810,9 +1793,8 @@ The banned row's scripted parsed v1 hash
 requested hash ending in `00cc`. It proves worker routing and blocking identity,
 not end-to-end requester hash verification. Go's `U+FFFD` is only the lossy
 JSON display projection; Rust retains the original raw `0xff` name byte.
-Passing `flush = false` proves the worker argument and the existing direct
-blocking-manager adapter's exact forwarding, not a production final-flush or
-failure policy.
+Go passes `flush = false` there. Rust has no such argument: a block is committed
+when it returns.
 
 The nine focused strict-consumer tests passed in 100 consecutive runs. The
 current Go generator freshness test regenerated the same fixture SHA, and the
@@ -1835,14 +1817,14 @@ external-service behavior; upstream proof that the responding node has peers
 for a sampled hash; ignore-hash provenance; or any Rust API, stats,
 supervision, application, deployment, or production-readiness fact.
 
-The Rust consumers, workers, PostgreSQL adapters, blocking-manager adapter, and
+The Rust consumers, workers, PostgreSQL adapters, blocked-torrents adapter, and
 offline composition test do not claim exact Go map, SQL-result, or delivery
 order; exact Go SQL text or bind cardinality where a documented Rust adapter
 delta applies; exact Go wall-clock values or per-item `time.Now()` schedule;
 live PostgreSQL array encoding, schema compatibility, indexes, query plans,
 server-side cancellation, transaction or rollback execution, retries,
 statement timeouts, or pool configuration; a live persistent production
-blocking Bloom state or nonempty flush durability; Go's detached batcher
+blocking Bloom state; Go's detached batcher
 timing, output boundary, or close behavior; production scraped-source
 persistence or metainfo processing; Go select ties, eager lane operands, or
 fairness; Go logging; cross-route retention or waiter fairness; closed Go
@@ -1991,11 +1973,7 @@ The following remain deliberately outside this checkpoint:
 - live process validation for the source executable's environment-only database
   loading, eager pool creation, signal and bounded-timeout policy, HTTP
   liveness/readiness/diagnostics, metrics, pool-close ownership, and abnormal
-  worker, runtime, finalizer, or cancelled-start outcomes;
-- nonempty blocking-manager finalization evidence after the graph has run. The
-  source process records completed, ambiguous, or unproven-quiescence
-  dispositions and performs zero automatic retries because an acknowledged
-  commit can be ambiguous and stable Bloom replay is not idempotent;
+  worker, runtime, or cancelled-start outcomes;
 - live peer-wire, DNS, UDP, throughput, backpressure, and shutdown-soak
   validation of the complete constructed graph;
 - a producer-side `closed()` waiter on the typed triage input route;
@@ -2006,7 +1984,7 @@ The following remain deliberately outside this checkpoint:
 The library start seam now transfers the runtime's unique discovery receiver,
 one recovered discovery sender, the original root-triage input, its unique
 receiver, every internal route capability, all six workers, and one shared
-blocking manager into the existing staged supervisor. On success no route
+`PgBlockedTorrents` into the existing staged supervisor. On success no route
 producer clone escapes through its sender-free stats and lifecycle handles.
 The supervisor still does no worker work until `run` is polled. The separate
 application crate now provides one source-level writer executable, but there is

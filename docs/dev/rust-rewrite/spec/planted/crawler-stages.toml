@@ -1,0 +1,358 @@
+# The loop that the crawler's stages share, the books behind it, the order of a stop, and triage with its
+# four routes. No test here needs a database or `spock`.
+
+[programs.crawler]
+cargo = "-p bitmagnet-dht-crawler --lib"
+
+# The places.
+
+[[bugs]]
+name = "a batch gives its place back when it goes to work"
+file = "crates/bitmagnet-stage-ledger/src/lib.rs"
+edits = [
+  { old = "        self.batches += 1;\n", new = "" },
+  { old = "        self.batches -= 1;\n", new = "" },
+]
+caught_by = [
+  { program = "crawler", test = "stage::tests::an_item_has_its_place_until_its_last_result_is_handed_on", message = "left: [3, 2, 0, 0, 0, 0] right: [1, 0, 0, 0, 0, 0]" },
+]
+
+[[bugs]]
+name = "the results are handed on after the task has ended"
+file = "crates/bitmagnet-dht-crawler/src/stage.rs"
+edits = [
+  { old = """
+    let worked = stage.work(input, &mut held).await;
+""", new = """
+    let worked = stage.work(input, &mut held).await;
+    tokio::spawn(async move {
+""" },
+  { old = """
+        None => Ending::GaveUp,
+    });
+}
+""", new = """
+        None => Ending::GaveUp,
+    });
+    });
+}
+""" },
+]
+caught_by = [
+  { program = "crawler", test = "stage::tests::an_item_has_its_place_until_its_last_result_is_handed_on", message = "left: [1, 1, 0, 0, 0, 0] right: [3, 3, 0, 0, 0, 0]" },
+]
+
+[[bugs]]
+name = "the loop takes items although no place is free"
+file = "crates/bitmagnet-dht-crawler/src/stage.rs"
+edits = [
+  { old = "if intake.is_open() && intake.has_room() => {", new = "if intake.is_open() => {" },
+]
+caught_by = [
+  { program = "crawler", test = "stage::tests::an_item_has_its_place_until_its_last_result_is_handed_on", message = "left: [3, 0, 0, 0, 0, 0] right: [1, 0, 0, 0, 0, 0]" },
+  { program = "crawler", test = "stage::tests::while_it_works_on_a_batch_the_rest_stays_in_the_queue", message = "left: [5, 0, 0, 0, 0, 0] right: [3, 0, 0, 0, 0, 0]" },
+]
+
+# The queue, and the end.
+
+[[bugs]]
+name = "a stage ends as soon as its queue is empty"
+file = "crates/bitmagnet-dht-crawler/src/stage.rs"
+edits = [
+  { old = "            item = self.queue.recv() => match item {", new = "            item = async { self.queue.try_recv().ok() } => match item {" },
+]
+caught_by = [
+  { program = "crawler", test = "stage::tests::it_takes_items_until_the_last_sender_is_gone", message = "called `Result::unwrap()` on an `Err` value: SendError" },
+]
+
+[[bugs]]
+name = "a stage looks at its stop once a batch"
+file = "crates/bitmagnet-dht-crawler/src/stage.rs"
+edits = [
+  { old = """
+                    self.take(item);
+                    if self.batch""", new = """
+                    self.take(item);
+                    while self.batch.len() < self.takes.size.get() {
+                        let Ok(item) = self.queue.try_recv() else { break };
+                        self.take(item);
+                    }
+                    if self.batch""" },
+]
+caught_by = [
+  { program = "crawler", test = "stage::tests::it_looks_at_its_stop_before_each_item", message = "left: 3 right: 1" },
+]
+
+[[bugs]]
+name = "a stage takes items after its end"
+file = "crates/bitmagnet-stage-ledger/src/lib.rs"
+edits = [
+  { old = """
+        if self.is_closed {
+            self.counts.queue_dropped += 1;
+            return false;
+        }
+""", new = "" },
+]
+caught_by = [
+  { program = "crawler", test = "stage::tests::when_the_time_is_up_everything_is_counted", message = "left: [5, 0, 1, 4, 0, 0] right: [3, 0, 1, 2, 0, 2]" },
+]
+
+[[bugs]]
+name = "a stage that ends does not close its books"
+file = "crates/bitmagnet-dht-crawler/src/stage.rs"
+edits = [
+  { old = "        self.books.close();\n", new = "" },
+]
+caught_by = [
+  { program = "crawler", test = "stage::tests::when_the_time_is_up_everything_is_counted", message = "left: [5, 0, 1, 2, 0, 0] right: [3, 0, 1, 2, 0, 2]" },
+  { program = "crawler", test = "stage::tests::when_the_time_is_up_a_batch_that_fills_up_is_counted", message = "left: [2, 0, 0, 0, 0, 0] right: [2, 0, 0, 2, 0, 0]" },
+]
+
+# What is counted, and as what.
+
+[[bugs]]
+name = "what was still in the queue at the end is not counted"
+file = "crates/bitmagnet-dht-crawler/src/stage.rs"
+edits = [
+  { old = """
+        while let Some(item) = self.queue.recv().await {
+            self.take(item);
+        }
+""", new = """
+        while self.queue.recv().await.is_some() {}
+""" },
+]
+caught_by = [
+  { program = "crawler", test = "stage::tests::when_the_time_is_up_everything_is_counted", message = "left: [3, 0, 1, 2, 0, 0] right: [3, 0, 1, 2, 0, 2]" },
+]
+
+[[bugs]]
+name = "a batch that is dropped at work is not counted"
+file = "crates/bitmagnet-stage-ledger/src/lib.rs"
+edits = [
+  { old = "            Ending::Dropped => self.counts.dropped += entry.items,\n", new = "            Ending::Dropped => {}\n" },
+]
+caught_by = [
+  { program = "crawler", test = "stage::tests::when_the_time_is_up_everything_is_counted", message = "left: [3, 0, 1, 0, 0, 2] right: [3, 0, 1, 2, 0, 2]" },
+]
+
+[[bugs]]
+name = "a batch that is dropped at work counts as done"
+file = "crates/bitmagnet-stage-ledger/src/lib.rs"
+edits = [
+  { old = "            Ending::Dropped => self.counts.dropped += entry.items,\n", new = "            Ending::Dropped => self.counts.worked += entry.items,\n" },
+]
+caught_by = [
+  { program = "crawler", test = "stage::tests::when_the_time_is_up_everything_is_counted", message = "left: [3, 2, 1, 0, 0, 2] right: [3, 0, 1, 2, 0, 2]" },
+]
+
+[[bugs]]
+name = "a dropped side effect counts as given up"
+file = "crates/bitmagnet-stage-ledger/src/lib.rs"
+edits = [
+  { old = "                self.counts.unsure += entry.items;\n", new = "                self.counts.gave_up += entry.items;\n" },
+]
+caught_by = [
+  { program = "crawler", test = "stage::tests::a_dropped_side_effect_may_have_taken_place", message = "left: [3, 2, 1, 0, 0, 0] right: [3, 2, 0, 0, 0, 0]" },
+]
+
+[[bugs]]
+name = "the books do not learn of a side effect"
+file = "crates/bitmagnet-dht-crawler/src/stage/books.rs"
+edits = [
+  { old = "        self.step(|_, entry| entry.act());\n", new = "" },
+]
+caught_by = [
+  { program = "crawler", test = "stage::tests::a_dropped_side_effect_may_have_taken_place", message = "left: [3, 2, 0, 1, 0, 0] right: [3, 2, 0, 0, 0, 0]" },
+]
+
+[[bugs]]
+name = "a result counts twice"
+file = "crates/bitmagnet-stage-ledger/src/lib.rs"
+edits = [
+  { old = "self.counts.handed_on += 1", new = "self.counts.handed_on += 2" },
+]
+caught_by = [
+  { program = "crawler", test = "stage::tests::an_item_has_its_place_until_its_last_result_is_handed_on", message = "the second waits for room left: [2, 2, 0, 0] right: [2, 1, 0, 0]" },
+]
+
+# In one stage, and in the order of a stop.
+
+[[bugs]]
+name = "get-peers sends a result twice"
+file = "crates/bitmagnet-dht-crawler/src/get_peers.rs"
+edits = [
+  { old = "        handed_on(self.meta_info.send(request).await)\n", new = """
+        let _ = self.meta_info.send(request.clone()).await;
+        handed_on(self.meta_info.send(request).await)
+""" },
+]
+caught_by = [
+  { program = "crawler", test = "get_peers_parity::success_preserves_recursive_and_peer_vectors_then_hash_before_metadata", message = "left: [Metadata {" },
+]
+
+[[bugs]]
+name = "a question that the stop has ended counts as answered"
+file = "crates/bitmagnet-dht-crawler/src/request_meta_info.rs"
+edits = [
+  { old = """
+            attempts.stopped();
+            return None;
+""", new = """
+            attempts.stopped();
+            return Some(());
+""" },
+]
+caught_by = [
+  { program = "crawler", test = "request_meta_info::tests::a_request_whose_question_the_stop_ends_is_given_up_and_not_done", message = "the request is given up left: (1, 0, 1) right: (1, 1, 0)" },
+]
+
+[[bugs]]
+name = "the crawler goes on asking nodes and peers after its stop"
+file = "crates/bitmagnet-dht-crawler/src/pipeline_supervisor.rs"
+edits = [
+  { old = "    search_end.end();\n", new = "" },
+]
+caught_by = [
+  { program = "crawler", test = "pipeline_supervisor::tests::a_stop_ends_the_search_before_anything_else", message = "nobody is asked any more left: Some(()) right: None" },
+]
+
+[[bugs]]
+name = "a stop ends all stages at once"
+file = "crates/bitmagnet-dht-crawler/src/pipeline_supervisor.rs"
+edits = [
+  { old = "    search_end.end();\n", new = """
+    search_end.end();
+    let _ = downstream_stop.send(true);
+""" },
+]
+caught_by = [
+  { program = "crawler", test = "pipeline_supervisor::tests::concurrent_start_and_external_staged_drain_are_exact", message = "assertion failed: exit.is_clean_external_shutdown()" },
+]
+
+# Triage.
+
+[[bugs]]
+name = "triage takes a new hash for one that only lacks its counts"
+file = "crates/bitmagnet-dht-crawler/src/info_hash_triage.rs"
+edits = [
+  { old = """
+            return Route::New;
+        };
+""", new = """
+            return Route::Scraped;
+        };
+""" },
+]
+caught_by = [
+  { program = "crawler", test = "info_hash_triage::tests::a_route_that_has_closed_refuses_each_hash_and_triage_goes_on", message = "left: 0 right: 3" },
+]
+
+[[bugs]]
+name = "triage sends a hash into the other route"
+file = "crates/bitmagnet-dht-crawler/src/info_hash_triage.rs"
+edits = [
+  { old = "            Route::Scraped => handed_on(self.scrape.send(request).await),\n", new = "            Route::Scraped => handed_on(self.get_peers.send(request).await),\n" },
+]
+caught_by = [
+  { program = "crawler", test = "info_hash_triage::tests::first_duplicate_filter_lookup_and_lazy_decision_matrix_are_exact", message = 'source_node_addr: 192.0.2.2:7002 }, DhtInfoHashTriageRequest { info_hash: Id20("0000000000000000000000000000000000000003")' },
+]
+
+[[bugs]]
+name = "triage sends a new hash into both routes"
+file = "crates/bitmagnet-dht-crawler/src/info_hash_triage.rs"
+edits = [
+  { old = "            Route::New => handed_on(self.get_peers.send(request).await),\n", new = """
+            Route::New => {
+                let _ = self.scrape.send(request).await;
+                handed_on(self.get_peers.send(request).await)
+            }
+""" },
+]
+caught_by = [
+  { program = "crawler", test = "info_hash_triage::tests::first_duplicate_filter_lookup_and_lazy_decision_matrix_are_exact", message = 'right: [DhtInfoHashTriageRequest { info_hash: Id20("0000000000000000000000000000000000000003")' },
+]
+
+[[bugs]]
+name = "a hash that is known takes no route"
+file = "crates/bitmagnet-dht-crawler/src/info_hash_triage.rs"
+edits = [
+  { old = """
+            held.done(1);
+            held.found((route, requests[&info_hash]));
+""", new = """
+            held.done(1);
+            if route != Route::Known {
+                held.found((route, requests[&info_hash]));
+            }
+""" },
+]
+caught_by = [
+  { program = "crawler", test = "info_hash_triage::tests::first_duplicate_filter_lookup_and_lazy_decision_matrix_are_exact", message = "scraped: 2, known: 0, blocked: 0" },
+]
+
+[[bugs]]
+name = "a blocked hash is not counted"
+file = "crates/bitmagnet-dht-crawler/src/info_hash_triage.rs"
+edits = [
+  { old = "        counts.of(Route::Blocked).add(blocked);\n", new = "" },
+]
+caught_by = [
+  { program = "crawler", test = "info_hash_triage::tests::shutdown_cancels_a_blocked_lookup_dependency_and_accounts_batch", message = "left: 0 right: 1" },
+]
+
+[[bugs]]
+name = "a hash that get-peers refuses counts as sent"
+file = "crates/bitmagnet-dht-crawler/src/info_hash_triage.rs"
+edits = [
+  { old = "            Route::New => handed_on(self.get_peers.send(request).await),\n", new = """
+            Route::New => {
+                let _ = self.get_peers.send(request).await;
+                HandedOn::Taken
+            }
+""" },
+]
+caught_by = [
+  { program = "crawler", test = "info_hash_triage::tests::a_route_that_has_closed_refuses_each_hash_and_triage_goes_on", message = "left: 0 right: 3" },
+]
+
+[[bugs]]
+name = "a hash is refused because the one before it had to wait in another route"
+file = "crates/bitmagnet-dht-crawler/src/info_hash_triage.rs"
+edits = [
+  { old = """
+    blocked: Counter,
+}
+
+impl TriageCounts""", new = """
+    blocked: Counter,
+    was_full: std::sync::atomic::AtomicBool,
+}
+
+impl TriageCounts""" },
+  { old = """
+            Route::New => handed_on(self.get_peers.send(request).await),
+            Route::Scraped => handed_on(self.scrape.send(request).await),
+""", new = """
+            Route::New => {
+                let mut send = std::pin::pin!(self.get_peers.send(request));
+                let sent = tokio::select! {
+                    biased;
+                    sent = &mut send => sent,
+                    () = std::future::ready(()) => {
+                        (self.counts.was_full).store(true, std::sync::atomic::Ordering::Relaxed);
+                        send.await
+                    }
+                };
+                handed_on(sent)
+            }
+            Route::Scraped if (self.counts.was_full).swap(false, std::sync::atomic::Ordering::Relaxed) => {
+                HandedOn::Refused
+            }
+            Route::Scraped => handed_on(self.scrape.send(request).await),
+""" },
+]
+caught_by = [
+  { program = "crawler", test = "info_hash_triage::tests::a_hash_behind_a_full_route_waits_and_then_takes_its_own", message = "there was always room for the second left: [] right: [DhtInfoHashTriageRequest {" },
+]

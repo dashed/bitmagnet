@@ -3,9 +3,8 @@
 //! The loader, classifier materializer, volatile-field projection, and
 //! transaction kernel deliberately landed as separate parity gates. This
 //! module joins the first three into the exact input image expected by
-//! [`crate::persist_write_set`]. [`persist_writer_plan`] is the deliberately
-//! dormant mutation seam: it publishes partial-failure retry intent before
-//! delegating to that transaction kernel.
+//! [`crate::persist_write_set`]. [`persist_writer_plan`] writes it with that
+//! transaction kernel, and makes the jobs for the torrents that it leaves.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -15,9 +14,8 @@ use std::time::Duration;
 use bitmagnet_model::InfoHash;
 use bitmagnet_queue::{
     process_torrent_job, JobError, ProcessTorrentAdmission, ProcessTorrentParams, ProtocolId,
-    QueueJob, QueueJobOptions, QueueStore,
+    QueueJob, QueueJobOptions, QueuePgError, QueueStore,
 };
-use futures::future::BoxFuture;
 use sqlx::PgPool;
 
 use crate::live::ResolveScope;
@@ -29,52 +27,21 @@ use crate::supported_subset::{
 };
 use crate::writer_projection::project_torrent_persistence;
 use crate::{
-    load_writer_torrents, resolved_workflow, BlockingManager, BoxError, ContentPersistence,
-    ContentPersistenceKey, InputVersion, MaterializeError, Materializer, PersistError,
-    TorrentContentPersistence, WriteSet, WriterLoadError, WriterLoadedTorrent,
-    WriterProjectionError,
+    load_writer_torrents, resolved_workflow, ContentPersistence, ContentPersistenceKey,
+    InputVersion, MaterializeError, Materializer, PersistError, TorrentContentPersistence,
+    WriteSet, WriterLoadError, WriterLoadedTorrent, WriterProjectionError,
 };
-
-/// Why the queue's only consumer carved a loaded torrent out of its job.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CarveReason {
-    /// An explicit hint the writer cannot reproduce.
-    Hint,
-    /// Associations Go picks among by row order.
-    Ambiguous,
-}
-
-impl CarveReason {
-    /// The reason's name, in a stored error and as a metric label.
-    #[must_use]
-    pub(crate) const fn label(self) -> &'static str {
-        match self {
-            Self::Hint => "hint",
-            Self::Ambiguous => "ambiguous",
-        }
-    }
-}
 
 /// One structured member of Go's ordered processor `errors.Join` ledger.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum WriterFailureCause {
     /// One aggregate error for every requested torrent absent from the load,
-    /// preserving request order and duplicate missing hashes for inspection.
+    /// in request order.
     MissingHashes { info_hashes: Vec<String> },
     /// One raw classifier error for a loaded torrent.
     Classifier {
         info_hash: String,
         rendered_error: String,
-    },
-    /// A loaded torrent the queue's only consumer carved out of the job
-    /// before classification ([`ProcessTorrentAdmission::Sole`]), for a
-    /// refusal a retry would meet again. Go has no such failure: it
-    /// processes these torrents. `error` is the refusal in the writer's own
-    /// words and names the hash; it holds no upstream text.
-    Carved {
-        info_hash: String,
-        reason: CarveReason,
-        error: String,
     },
 }
 
@@ -85,7 +52,6 @@ impl fmt::Display for WriterFailureCause {
                 write!(formatter, "missing {} info hashes", info_hashes.len())
             }
             Self::Classifier { rendered_error, .. } => formatter.write_str(rendered_error),
-            Self::Carved { reason, error, .. } => write!(formatter, "{}: {error}", reason.label()),
         }
     }
 }
@@ -107,35 +73,6 @@ impl WriterFailures {
         self.causes.is_empty()
     }
 
-    /// The ledger of `causes`, in order.
-    #[cfg(test)]
-    pub(crate) fn from_causes(causes: Vec<WriterFailureCause>) -> Self {
-        Self { causes }
-    }
-
-    /// The reason of each torrent carved out of the job, in order.
-    #[must_use]
-    pub(crate) fn carved_reasons(&self) -> Vec<CarveReason> {
-        self.causes
-            .iter()
-            .filter_map(|cause| match cause {
-                WriterFailureCause::Carved { reason, .. } => Some(*reason),
-                _ => None,
-            })
-            .collect()
-    }
-
-    /// Whether there are failures and every one is a carved torrent, so a
-    /// retry would meet each of them again.
-    #[must_use]
-    pub(crate) fn all_carved(&self) -> bool {
-        !self.causes.is_empty()
-            && self
-                .causes
-                .iter()
-                .all(|cause| matches!(cause, WriterFailureCause::Carved { .. }))
-    }
-
     fn retry_info_hashes(&self) -> Vec<&str> {
         let mut info_hashes = Vec::new();
         for cause in &self.causes {
@@ -143,8 +80,7 @@ impl WriterFailures {
                 WriterFailureCause::MissingHashes {
                     info_hashes: missing,
                 } => info_hashes.extend(missing.iter().map(String::as_str)),
-                WriterFailureCause::Classifier { info_hash, .. }
-                | WriterFailureCause::Carved { info_hash, .. } => {
+                WriterFailureCause::Classifier { info_hash, .. } => {
                     info_hashes.push(info_hash.as_str());
                 }
             }
@@ -178,20 +114,19 @@ impl std::error::Error for WriterFailures {}
 ///
 /// Failed hashes remain canonical in the write-set for comparison. The plan also
 /// carries separate ordered retry intent, because queue payload order and missing-
-/// hash multiplicity are fingerprint-significant. Matching Go's mutation boundary
-/// requires any persisting runtime to enqueue that retry successfully before
-/// persisting the successful portion of the same plan.
+/// hash multiplicity are fingerprint-significant.
 #[derive(Debug, PartialEq)]
 pub struct WriterPlan {
     write_set: WriteSet,
     persistence: BTreeMap<String, TorrentContentPersistence>,
     content_persistence: BTreeMap<ContentPersistenceKey, ContentPersistence>,
     versions: BTreeMap<String, InputVersion>,
-    retry_info_hashes: Vec<String>,
-    retry_job: Option<QueueJob>,
+    retry_info_hashes: Vec<ProtocolId>,
     failures: WriterFailures,
     /// Info hashes whose empty episodes Go stores as `{}` rather than `NULL`.
     empty_episode_objects: BTreeSet<String>,
+    /// Some of the job was done before it began.
+    some_are_done: bool,
 }
 
 impl WriterPlan {
@@ -214,24 +149,47 @@ impl WriterPlan {
         &self.content_persistence
     }
 
-    /// Hashes that a persisting writer must republish before persisting successes.
+    /// The torrents that failed, for which a new job is needed if others succeeded.
     ///
-    /// Missing requested hashes form an order- and duplicate-preserving prefix;
+    /// Missing requested hashes come first, in the request's order;
     /// loaded classifier failures follow in Rust's first-request processing order.
     /// The canonical comparison set remains available through [`Self::write_set`].
     #[must_use]
-    pub fn retry_info_hashes(&self) -> &[String] {
+    pub fn retry_info_hashes(&self) -> &[ProtocolId] {
         &self.retry_info_hashes
     }
 
-    /// Borrow the canonical partial-failure retry job, when this plan has both
-    /// work (torrents to classify or to delete) and failed hashes.
+    /// The requested torrents that were not there.
+    pub(crate) fn missing(&self) -> Vec<InfoHash> {
+        (self.failures.causes.iter())
+            .filter_map(|cause| match cause {
+                WriterFailureCause::MissingHashes { info_hashes } => Some(info_hashes),
+                WriterFailureCause::Classifier { .. } => None,
+            })
+            .flatten()
+            .map(|info_hash| info_hash.parse().expect("the hex of a requested hash"))
+            .collect()
+    }
+
+    /// Takes these of the [missing](Self::missing) torrents for done. The others stay
+    /// failures.
     ///
-    /// An all-failed plan deliberately has no retry job: Go returns the source
-    /// job's error instead of publishing a replacement in that case.
-    #[must_use]
-    pub fn retry_job(&self) -> Option<&QueueJob> {
-        self.retry_job.as_ref()
+    /// This run then leaves what the run that did them would have left: if others
+    /// fail, a job for those alone.
+    pub(crate) fn are_done(&mut self, info_hashes: &BTreeSet<InfoHash>) {
+        self.some_are_done |= !info_hashes.is_empty();
+        let done: BTreeSet<String> = info_hashes.iter().map(ToString::to_string).collect();
+        for cause in &mut self.failures.causes {
+            if let WriterFailureCause::MissingHashes { info_hashes } = cause {
+                info_hashes.retain(|info_hash| !done.contains(info_hash));
+            }
+        }
+        (self.failures.causes).retain(|cause| match cause {
+            WriterFailureCause::MissingHashes { info_hashes } => !info_hashes.is_empty(),
+            WriterFailureCause::Classifier { .. } => true,
+        });
+        (self.retry_info_hashes).retain(|info_hash| !done.contains(&info_hash.to_hex()));
+        (self.write_set.failed_info_hashes).retain(|info_hash| !done.contains(info_hash));
     }
 
     /// Borrow Go's ordered missing/classifier failure ledger.
@@ -241,286 +199,150 @@ impl WriterPlan {
     }
 }
 
-/// Durable publication boundary for a partial-failure `process_torrent` retry.
-///
-/// The coordinator supplies a Go-compatible [`QueueJob`]: its missing-hash prefix
-/// is exact, while its loaded-failure suffix is one valid Go completion order.
-/// Its fingerprint and max-retry value are derived by the shared queue contract.
-/// An implementation must return only once it is certain that a job will read the
-/// torrents again: this one, or an identical one that waits already
-/// ([`QueueStore::ensure_jobs`]).
-pub trait RetryPublisher: Send + Sync {
-    fn publish_retry<'a>(&'a self, job: &'a QueueJob) -> BoxFuture<'a, Result<(), BoxError>>;
-}
-
-impl RetryPublisher for QueueStore {
-    fn publish_retry<'a>(&'a self, job: &'a QueueJob) -> BoxFuture<'a, Result<(), BoxError>> {
-        Box::pin(async move {
-            self.ensure_jobs(std::slice::from_ref(job))
-                .await
-                .map_err(|error| Box::new(error) as BoxError)
-        })
-    }
-}
-
 /// Durable side-effect receipt from successful writer-plan coordination.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PersistWriterPlanReceipt {
-    /// Whether a job for the torrents that failed was published.
+    /// Whether there is a job for the torrents that failed.
     pub retry: bool,
     /// False only for a plan with nothing to classify, delete or retry.
     pub persisted: bool,
 }
 
-/// Persist one validated writer plan with Go's retry-before-persist ordering.
+/// Persist one validated writer plan, and queue jobs for the torrents that it leaves.
 ///
-/// Partial failures publish their canonical replacement job before the blocking
-/// manager or PostgreSQL writer is invoked. Publication failure therefore leaves
-/// the live write-set untouched. Publication is intentionally outside the writer
-/// transaction, so a later persistence failure leaves the retry durable, exactly
-/// as Go does. An all-failed plan returns [`PersistWriterPlanError::AllFailed`]
-/// without publishing or persisting; the source queue job remains responsible for
-/// its ordinary retry lifecycle.
+/// If every torrent failed, this returns [`PersistWriterPlanError::AllFailed`] and
+/// writes nothing: what becomes of the request is up to its caller, as in Go. If only
+/// some did, they go into a job of their own, as `request` asks. Go queues that job
+/// before it writes the others. If the write fails there, both are run again, and a
+/// torrent can fail in two jobs.
 ///
 /// A deletion is work like a classification: it does not wait for another torrent
 /// of the job to succeed. Go differs. It ignores the deletions of a job in which
 /// no torrent is classified, and acknowledges or fails that job without them.
 ///
 /// A torrent is written only if it is still what was classified. If it is not, or
-/// if someone is writing it, a new job classifies it again, as `request` asks. It
-/// is queued before this returns. Go differs in that too: it writes what it
-/// worked out, whatever has happened to the torrent meanwhile.
+/// if someone is writing it, a new job classifies it again, as `request` asks. Go
+/// differs in that too: it writes what it worked out, whatever has happened to the
+/// torrent meanwhile.
 ///
-/// This is for a caller that is not a job itself. The worker queues the new job in
+/// This is for a caller that is not a job itself. The worker queues the new jobs in
 /// the transaction that settles the old one.
-pub async fn persist_writer_plan<B, R>(
+pub async fn persist_writer_plan(
     pool: &PgPool,
     request: &ProcessTorrentParams,
     plan: &WriterPlan,
-    retry_publisher: &R,
-    blocking_manager: &B,
-) -> Result<PersistWriterPlanReceipt, PersistWriterPlanError>
-where
-    B: BlockingManager + ?Sized,
-    R: RetryPublisher + ?Sized,
-{
-    let (receipt, put_back) =
-        persist_for_job(pool, request, 0, plan, retry_publisher, blocking_manager).await?;
-    if let Some(PutBack { torrents, job }) = put_back {
+) -> Result<PersistWriterPlanReceipt, PersistWriterPlanError> {
+    let Persisted {
+        receipt,
+        put_back,
+        jobs,
+    } = persist_for_job(pool, request, 0, plan).await?;
+    if put_back > 0 {
         tracing::info!(
-            torrents,
+            torrents = put_back,
             "torrents changed while they were being classified; queueing a job for them"
         );
-        QueueStore::new(pool.clone())
-            .ensure_jobs(&[job])
-            .await
-            .map_err(|source| PersistWriterPlanError::PutBack {
-                torrents,
-                source: source.into(),
-            })?;
+    }
+    if !jobs.is_empty() {
+        QueueStore::new(pool.clone()).ensure_jobs(&jobs).await?;
     }
     Ok(receipt)
 }
 
+/// What a job has written, and the jobs that do the rest.
+#[derive(Debug, Default)]
+#[must_use = "the jobs have to be queued"]
+pub(crate) struct Persisted {
+    pub(crate) receipt: PersistWriterPlanReceipt,
+    /// How many torrents had changed since they were read, and so are put back.
+    pub(crate) put_back: usize,
+    /// One for the torrents that failed, and one for those that had changed.
+    pub(crate) jobs: Vec<QueueJob>,
+}
+
 /// [`persist_writer_plan`] for a job of this `priority`, which has to queue the
-/// returned job when it settles. If the settle fails, the job runs again as a
+/// returned jobs when it settles. If the settle fails, the job runs again as a
 /// whole.
-pub(crate) async fn persist_for_job<B, R>(
+pub(crate) async fn persist_for_job(
     pool: &PgPool,
     request: &ProcessTorrentParams,
     priority: i32,
     plan: &WriterPlan,
-    retry_publisher: &R,
-    blocking_manager: &B,
-) -> Result<(PersistWriterPlanReceipt, Option<PutBack>), PersistWriterPlanError>
-where
-    B: BlockingManager + ?Sized,
-    R: RetryPublisher + ?Sized,
-{
-    let persister = PgWriterPlanPersister {
-        pool,
-        blocking_manager,
-    };
-    let (receipt, changed) = persist_writer_plan_with(plan, retry_publisher, &persister).await?;
-    let put_back = PutBack::new(request, priority, &changed).map_err(|source| {
-        PersistWriterPlanError::PutBack {
-            torrents: changed.len(),
-            source: source.into(),
-        }
-    })?;
-    Ok((receipt, put_back))
-}
-
-/// How long a torrent that was put back is left alone. Whoever is writing it is
-/// done by then, so it is not put back time and again meanwhile.
-const PUT_BACK_PAUSE: Duration = Duration::from_secs(5);
-
-/// The torrents of a job that had changed, and the job that classifies them again.
-///
-/// That is no failure: it uses up no retry, and the other torrents of the job are
-/// not run again. It ends once the torrents are left alone, because only a write
-/// puts one back.
-#[derive(Debug, PartialEq)]
-#[must_use = "the job has to be queued"]
-pub(crate) struct PutBack {
-    pub(crate) torrents: usize,
-    pub(crate) job: QueueJob,
-}
-
-impl PutBack {
-    /// `None` if nothing has `changed`. The new job is `request` with only these
-    /// torrents, in the same order.
-    fn new(
-        request: &ProcessTorrentParams,
-        priority: i32,
-        changed: &BTreeSet<InfoHash>,
-    ) -> Result<Option<Self>, JobError> {
-        if changed.is_empty() {
-            return Ok(None);
-        }
-        let params = ProcessTorrentParams {
-            info_hashes: (request.info_hashes.iter().copied())
-                .filter(|id| changed.contains(&InfoHash::new(*id.as_bytes())))
-                .collect(),
-            ..request.clone()
-        };
-        let options = QueueJobOptions::default()
-            .with_priority(priority)
-            .with_delay(PUT_BACK_PAUSE);
-        Ok(Some(Self {
-            torrents: changed.len(),
-            job: process_torrent_job(&params, options)?,
-        }))
-    }
-}
-
-trait WriterPlanPersister: Send + Sync {
-    fn persist<'a>(
-        &'a self,
-        write_set: &'a WriteSet,
-        persistence: &'a BTreeMap<String, TorrentContentPersistence>,
-        content_persistence: &'a BTreeMap<ContentPersistenceKey, ContentPersistence>,
-        versions: &'a BTreeMap<String, InputVersion>,
-        empty_episode_objects: &'a BTreeSet<String>,
-    ) -> BoxFuture<'a, Result<BTreeSet<InfoHash>, PersistError>>;
-}
-
-struct PgWriterPlanPersister<'a, B: ?Sized> {
-    pool: &'a PgPool,
-    blocking_manager: &'a B,
-}
-
-impl<B> WriterPlanPersister for PgWriterPlanPersister<'_, B>
-where
-    B: BlockingManager + ?Sized,
-{
-    fn persist<'a>(
-        &'a self,
-        write_set: &'a WriteSet,
-        persistence: &'a BTreeMap<String, TorrentContentPersistence>,
-        content_persistence: &'a BTreeMap<ContentPersistenceKey, ContentPersistence>,
-        versions: &'a BTreeMap<String, InputVersion>,
-        empty_episode_objects: &'a BTreeSet<String>,
-    ) -> BoxFuture<'a, Result<BTreeSet<InfoHash>, PersistError>> {
-        Box::pin(persist_write_set_with_episode_objects(
-            self.pool,
-            write_set,
-            persistence,
-            content_persistence,
-            versions,
-            empty_episode_objects,
-            self.blocking_manager,
-        ))
-    }
-}
-
-async fn persist_writer_plan_with<R, P>(
-    plan: &WriterPlan,
-    retry_publisher: &R,
-    persister: &P,
-) -> Result<(PersistWriterPlanReceipt, BTreeSet<InfoHash>), PersistWriterPlanError>
-where
-    R: RetryPublisher + ?Sized,
-    P: WriterPlanPersister + ?Sized,
-{
-    if !plan.write_set.has_work() {
-        return if plan.retry_info_hashes().is_empty() {
-            let receipt = PersistWriterPlanReceipt {
-                retry: false,
-                persisted: false,
-            };
-            Ok((receipt, BTreeSet::new()))
+) -> Result<Persisted, PersistWriterPlanError> {
+    if !plan.write_set.has_work() && !plan.some_are_done {
+        return if plan.failures.is_empty() {
+            Ok(Persisted::default())
         } else {
             Err(PersistWriterPlanError::AllFailed {
                 failures: plan.failures.clone(),
             })
         };
     }
-
-    let retry = !plan.retry_info_hashes().is_empty();
-    if retry {
-        let retry_job =
-            plan.retry_job()
-                .ok_or_else(|| PersistWriterPlanError::RetryJobMissing {
-                    failures: plan.failures.clone(),
-                })?;
-        retry_publisher
-            .publish_retry(retry_job)
-            .await
-            .map_err(|source| PersistWriterPlanError::RetryPublish {
-                failures: plan.failures.clone(),
-                source,
-            })?;
-    }
-
-    let changed = persister
-        .persist(
-            &plan.write_set,
-            &plan.persistence,
-            &plan.content_persistence,
-            &plan.versions,
-            &plan.empty_episode_objects,
-        )
-        .await;
-    match changed {
-        Ok(changed) => {
-            let receipt = PersistWriterPlanReceipt {
-                retry,
-                persisted: true,
-            };
-            Ok((receipt, changed))
-        }
-        Err(source) => Err(PersistWriterPlanError::Persist { retry, source }),
-    }
+    let retry = retry_job(request, plan)?;
+    let changed = persist_write_set_with_episode_objects(
+        pool,
+        &plan.write_set,
+        &plan.persistence,
+        &plan.content_persistence,
+        &plan.versions,
+        &plan.empty_episode_objects,
+    )
+    .await?;
+    Ok(Persisted {
+        receipt: PersistWriterPlanReceipt {
+            retry: retry.is_some(),
+            persisted: plan.write_set.has_work(),
+        },
+        put_back: changed.len(),
+        jobs: (retry.into_iter())
+            .chain(put_back_job(request, priority, &changed)?)
+            .collect(),
+    })
 }
 
-/// Fail-closed errors from retry-before-persist coordination.
+/// How long a torrent that was put back is left alone. Whoever is writing it is
+/// done by then, so it is not put back time and again meanwhile.
+const PUT_BACK_PAUSE: Duration = Duration::from_secs(5);
+
+/// The job that classifies the torrents that had `changed` again, if there are any. It
+/// is `request` with only these torrents, in the same order.
+///
+/// That is no failure: it uses up no retry, and the other torrents of the job are
+/// not run again. It ends once the torrents are left alone, because only a write
+/// puts one back.
+fn put_back_job(
+    request: &ProcessTorrentParams,
+    priority: i32,
+    changed: &BTreeSet<InfoHash>,
+) -> Result<Option<QueueJob>, JobError> {
+    if changed.is_empty() {
+        return Ok(None);
+    }
+    let params = ProcessTorrentParams {
+        info_hashes: (request.info_hashes.iter().copied())
+            .filter(|id| changed.contains(&InfoHash::new(*id.as_bytes())))
+            .collect(),
+        ..request.clone()
+    };
+    let options = QueueJobOptions::default()
+        .with_priority(priority)
+        .with_delay(PUT_BACK_PAUSE);
+    process_torrent_job(&params, options).map(Some)
+}
+
+/// Why a writer plan was not persisted, or not all of it.
 #[derive(Debug, thiserror::Error)]
 pub enum PersistWriterPlanError {
     #[error("{failures}")]
     AllFailed { failures: WriterFailures },
-    #[error("{failures}\npartial-failure writer plan is missing its canonical retry job")]
-    RetryJobMissing { failures: WriterFailures },
-    #[error("{failures}\n{source}")]
-    RetryPublish {
-        failures: WriterFailures,
-        #[source]
-        source: BoxError,
-    },
-    #[error("{source}")]
-    Persist {
-        /// Whether a job for the torrents that failed was published before that.
-        retry: bool,
-        #[source]
-        source: PersistError,
-    },
-    /// The other torrents are written.
-    #[error("no job could be queued for {torrents} torrents that changed meanwhile: {source}")]
-    PutBack {
-        torrents: usize,
-        #[source]
-        source: BoxError,
-    },
+    #[error(transparent)]
+    Persist(#[from] PersistError),
+    /// A job for the rest could not be put together.
+    #[error(transparent)]
+    Job(#[from] JobError),
+    /// What the plan had is written.
+    #[error("no job could be queued for the other torrents: {0}")]
+    Queue(#[from] QueuePgError),
 }
 
 /// Read one stable source image and compose its non-persisting writer intent.
@@ -626,35 +448,22 @@ fn compose_writer_plan_in(
 ) -> Result<WriterPlan, WriterPlanError> {
     let admission = served_admission(materializer, admission);
     validate_supported_params(params, admission)?;
-    // The queue's only consumer carves a torrent it cannot reproduce out of
-    // the job, as Go fails a single torrent, rather than refuse the job.
-    let carve = matches!(admission, ProcessTorrentAdmission::Sole);
-    let (indexed, carved) = index_or_carve_loaded_torrents(loaded, materializer.is_live(), carve)?;
-    reject_unrequested_loaded_torrents(params, indexed.keys().chain(carved.keys()))?;
-    let uncarved;
-    let classified_params = if carved.is_empty() {
-        params
-    } else {
-        uncarved = ProcessTorrentParams {
-            info_hashes: params
-                .info_hashes
-                .iter()
-                .filter(|info_hash| !carved.contains_key(info_hash.to_hex().as_str()))
-                .copied()
-                .collect(),
-            ..params.clone()
-        };
-        &uncarved
-    };
+    // The queue's only consumer names every torrent that it can't take, so that it
+    // can go on with the others. Any other worker leaves the whole job to Go.
+    if matches!(admission, ProcessTorrentAdmission::Sole) {
+        let refused = refused_torrents(params, loaded, materializer.is_live());
+        if !refused.is_empty() {
+            return Err(WriterPlanError::TorrentsRefused(refused));
+        }
+    }
+    let indexed = index_loaded_torrents(loaded, materializer.is_live())?;
+    reject_unrequested_loaded_torrents(params, indexed.keys())?;
     let materialized = materializer.materialize_scoped(
-        classified_params,
-        loaded
-            .iter()
-            .filter(|torrent| !carved.contains_key(torrent.loaded.info_hash.as_str()))
-            .map(|torrent| &torrent.loaded),
+        params,
+        loaded.iter().map(|torrent| &torrent.loaded),
         scope,
     )?;
-    let mut write_set = materialized.write_set;
+    let write_set = materialized.write_set;
     let content_persistence = materialized.content_persistence;
     let empty_episode_objects = materialized.empty_episode_objects;
     let persistence = project_persistence(&write_set, &indexed, &content_persistence)?;
@@ -668,26 +477,11 @@ fn compose_writer_plan_in(
         })
         .collect();
     validate_persistence_input(&write_set, &persistence, &content_persistence, &versions)?;
-    let carved = carved_causes(params, carved);
-    if !carved.is_empty() {
-        write_set
-            .failed_info_hashes
-            .extend(carved.iter().filter_map(|cause| match cause {
-                WriterFailureCause::Carved { info_hash, .. } => Some(info_hash.clone()),
-                _ => None,
-            }));
-        write_set.canonicalize();
-    }
-    let failures =
-        compose_writer_failures(params, &indexed, carved, materialized.classifier_failures);
-    let retry_info_hashes = failures
-        .retry_info_hashes()
-        .into_iter()
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
+    let failures = compose_writer_failures(params, &indexed, materialized.classifier_failures);
+    let retry_info_hashes = failures.retry_info_hashes();
     let retry_set = retry_info_hashes
         .iter()
-        .map(String::as_str)
+        .copied()
         .collect::<std::collections::BTreeSet<_>>();
     let canonical_failed_set = write_set
         .failed_info_hashes
@@ -697,52 +491,47 @@ fn compose_writer_plan_in(
     if retry_set != canonical_failed_set {
         return Err(WriterPlanError::FailureLedgerMismatch);
     }
-    let retry_job = compose_retry_job(params, &retry_info_hashes, write_set.has_work())?;
+    let retry_info_hashes = (retry_info_hashes.into_iter())
+        .map(|info_hash| {
+            ProtocolId::from_hex(info_hash).map_err(|source| {
+                WriterPlanError::InvalidRetryInfoHash {
+                    info_hash: info_hash.to_owned(),
+                    source,
+                }
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(WriterPlan {
         write_set,
         persistence,
         content_persistence,
         versions,
         retry_info_hashes,
-        retry_job,
         failures,
         empty_episode_objects,
+        some_are_done: false,
     })
 }
 
-/// Go's failure ledger: the missing hashes, then the `carved` torrents (in
-/// request order; see [`carved_causes`]), then the classifier failures.
+/// Go's failure ledger: the missing hashes, then the classifier failures.
 fn compose_writer_failures(
     params: &ProcessTorrentParams,
     indexed: &BTreeMap<&str, &WriterLoadedTorrent>,
-    carved: Vec<WriterFailureCause>,
     classifier_failures: Vec<crate::ClassifierFailure>,
 ) -> WriterFailures {
-    let carved_info_hashes = carved
-        .iter()
-        .filter_map(|cause| match cause {
-            WriterFailureCause::Carved { info_hash, .. } => Some(info_hash.as_str()),
-            _ => None,
-        })
-        .collect::<BTreeSet<_>>();
     let missing = params
         .info_hashes
         .iter()
         .map(|info_hash| (*info_hash).to_hex())
-        .filter(|info_hash| {
-            !indexed.contains_key(info_hash.as_str())
-                && !carved_info_hashes.contains(info_hash.as_str())
-        })
+        .filter(|info_hash| !indexed.contains_key(info_hash.as_str()))
         .collect::<Vec<_>>();
-    let mut causes = Vec::with_capacity(
-        carved.len() + classifier_failures.len() + usize::from(!missing.is_empty()),
-    );
+    let mut causes =
+        Vec::with_capacity(classifier_failures.len() + usize::from(!missing.is_empty()));
     if !missing.is_empty() {
         causes.push(WriterFailureCause::MissingHashes {
             info_hashes: missing,
         });
     }
-    causes.extend(carved);
     causes.extend(
         classifier_failures
             .into_iter()
@@ -754,85 +543,47 @@ fn compose_writer_failures(
     WriterFailures { causes }
 }
 
-/// The carved torrents' failures, in request order. Each refusal is
-/// rendered in full: a hint's also names its column.
-fn carved_causes(
-    params: &ProcessTorrentParams,
-    mut carved: BTreeMap<&str, (CarveReason, WriterPlanError)>,
-) -> Vec<WriterFailureCause> {
-    params
-        .info_hashes
-        .iter()
-        .filter_map(|info_hash| {
-            let info_hash = info_hash.to_hex();
-            let (reason, error) = carved.remove(info_hash.as_str())?;
-            let error = match &error {
-                WriterPlanError::AttachHintUnsupported { detail, .. } => {
-                    format!("{error} ({detail})")
-                }
-                _ => error.to_string(),
-            };
-            Some(WriterFailureCause::Carved {
-                info_hash,
-                reason,
-                error,
-            })
-        })
-        .collect()
-}
-
-fn compose_retry_job(
-    params: &ProcessTorrentParams,
-    retry_info_hashes: &[String],
-    has_work: bool,
-) -> Result<Option<QueueJob>, WriterPlanError> {
-    if retry_info_hashes.is_empty() || !has_work {
+/// Go's job for the torrents of a plan that failed, if there are any.
+fn retry_job(
+    request: &ProcessTorrentParams,
+    plan: &WriterPlan,
+) -> Result<Option<QueueJob>, JobError> {
+    if plan.retry_info_hashes.is_empty() {
         return Ok(None);
     }
-
-    let info_hashes = retry_info_hashes
-        .iter()
-        .map(|info_hash| {
-            ProtocolId::from_hex(info_hash).map_err(|source| {
-                WriterPlanError::InvalidRetryInfoHash {
-                    info_hash: info_hash.clone(),
-                    source,
-                }
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(Some(republish_job(params, info_hashes)?))
+    republish_job(request, plan.retry_info_hashes.clone(), 0).map(Some)
 }
 
-/// Go's republished `process_torrent` job for `info_hashes`. Go rebuilds
-/// the message from these four fields, with the workflow it resolved rather
-/// than the one the job named (`processor.go`'s
-/// `NewQueueJob(MessageParams{...})`): `max_retries` 2, priority 0, due now.
+/// A `process_torrent` job for some torrents of another one, as Go makes it for those
+/// that failed: with the workflow that the job resolved to rather than the one it
+/// named (`processor.go`'s `NewQueueJob(MessageParams{...})`), `max_retries` 2, due now.
 fn republish_job(
     params: &ProcessTorrentParams,
     info_hashes: Vec<ProtocolId>,
-) -> Result<QueueJob, bitmagnet_queue::JobError> {
+    priority: i32,
+) -> Result<QueueJob, JobError> {
     let republished = ProcessTorrentParams {
         classify_mode: params.classify_mode,
         classifier_workflow: resolved_workflow(params).to_owned(),
         classifier_flags: params.classifier_flags.clone(),
-        info_hashes,
+        info_hashes: info_hashes.into(),
     };
-    process_torrent_job(&republished, QueueJobOptions::default())
+    process_torrent_job(
+        &republished,
+        QueueJobOptions::default().with_priority(priority),
+    )
 }
 
-/// One job per distinct requested torrent, in request order, each Go's
-/// republished job ([`republish_job`]): how the queue's only consumer splits
-/// a job it cannot process whole.
+/// The jobs that replace one with these `params` and this `priority`, one for each
+/// group of its torrents that has any.
 pub(crate) fn split_jobs(
     params: &ProcessTorrentParams,
-) -> Result<Vec<QueueJob>, bitmagnet_queue::JobError> {
-    let mut seen = BTreeSet::new();
-    params
-        .info_hashes
-        .iter()
-        .filter(|info_hash| seen.insert(**info_hash))
-        .map(|info_hash| republish_job(params, vec![*info_hash]))
+    priority: i32,
+    groups: impl IntoIterator<Item = Vec<ProtocolId>>,
+) -> Result<Vec<QueueJob>, JobError> {
+    (groups.into_iter())
+        .filter(|group| !group.is_empty())
+        .map(|group| republish_job(params, group, priority))
         .collect()
 }
 
@@ -920,41 +671,15 @@ pub fn validate_supported_params(
 /// Index the loaded torrents, refusing any the plan cannot reproduce: an
 /// explicit hint the loader refused, a sourced one without a `live` resolver,
 /// or associations Go picks among by row order.
-#[cfg(test)]
 fn index_loaded_torrents(
     loaded: &[WriterLoadedTorrent],
     live: bool,
 ) -> Result<BTreeMap<&str, &WriterLoadedTorrent>, WriterPlanError> {
-    let (indexed, _) = index_or_carve_loaded_torrents(loaded, live, false)?;
-    Ok(indexed)
-}
-
-/// The torrents carved out of a job, each with its reason and refusal.
-type Carved<'a> = BTreeMap<&'a str, (CarveReason, WriterPlanError)>;
-
-/// [`index_loaded_torrents`], or with `carve`, the torrents it admits and
-/// the ones it would refuse for their hint or associations, carved out
-/// rather than refusing the job. Every other refusal still refuses it.
-fn index_or_carve_loaded_torrents(
-    loaded: &[WriterLoadedTorrent],
-    live: bool,
-    carve: bool,
-) -> Result<(BTreeMap<&str, &WriterLoadedTorrent>, Carved<'_>), WriterPlanError> {
     let mut indexed = BTreeMap::new();
-    let mut carved = BTreeMap::new();
     for torrent in loaded {
         let info_hash = torrent.loaded.info_hash.as_str();
-        let duplicate = || WriterPlanError::DuplicateLoadedTorrent {
-            info_hash: info_hash.to_owned(),
-        };
         if let Some(refusal) = torrent_refusal(torrent, live) {
-            if !carve {
-                return Err(refusal.1);
-            }
-            if indexed.contains_key(info_hash) || carved.insert(info_hash, refusal).is_some() {
-                return Err(duplicate());
-            }
-            continue;
+            return Err(refusal);
         }
         validate_reusable_content_hydration(torrent)?;
         if torrent.loaded.info_hash != torrent.loaded.classifier_input.id {
@@ -963,20 +688,37 @@ fn index_or_carve_loaded_torrents(
                 classifier_info_hash: torrent.loaded.classifier_input.id.clone(),
             });
         }
-        if carved.contains_key(info_hash) || indexed.insert(info_hash, torrent).is_some() {
-            return Err(duplicate());
+        if indexed.insert(info_hash, torrent).is_some() {
+            return Err(WriterPlanError::DuplicateLoadedTorrent {
+                info_hash: info_hash.to_owned(),
+            });
         }
     }
-    Ok((indexed, carved))
+    Ok(indexed)
+}
+
+/// Each requested torrent that the plan cannot reproduce Go for, and why, in the order of
+/// the request.
+fn refused_torrents(
+    params: &ProcessTorrentParams,
+    loaded: &[WriterLoadedTorrent],
+    live: bool,
+) -> Vec<(ProtocolId, WriterPlanError)> {
+    let mut refused = (loaded.iter())
+        .filter_map(|torrent| {
+            let refusal = torrent_refusal(torrent, live)?;
+            Some((torrent.loaded.info_hash.as_str(), refusal))
+        })
+        .collect::<BTreeMap<_, _>>();
+    (params.info_hashes.iter())
+        .filter_map(|id| Some((*id, refused.remove(id.to_hex().as_str())?)))
+        .collect()
 }
 
 /// Why the plan cannot reproduce Go for `torrent`, judged on its hint first:
 /// an explicit hint the loader refused, a sourced one without a `live`
 /// resolver, or associations Go picks among by row order.
-fn torrent_refusal(
-    torrent: &WriterLoadedTorrent,
-    live: bool,
-) -> Option<(CarveReason, WriterPlanError)> {
+fn torrent_refusal(torrent: &WriterLoadedTorrent, live: bool) -> Option<WriterPlanError> {
     let info_hash = || torrent.loaded.info_hash.clone();
     let hint_detail = match torrent.loaded.hint_admission {
         HintAdmission::Supported => None,
@@ -985,23 +727,19 @@ fn torrent_refusal(
         HintAdmission::Unsupported { detail } => Some(detail),
     };
     if let Some(detail) = hint_detail {
-        return Some((
-            CarveReason::Hint,
-            WriterPlanError::AttachHintUnsupported {
-                info_hash: info_hash(),
-                detail,
-            },
-        ));
+        return Some(WriterPlanError::AttachHintUnsupported {
+            info_hash: info_hash(),
+            detail,
+        });
     }
-    let ambiguity = match torrent.loaded.content_ambiguity? {
+    Some(match torrent.loaded.content_ambiguity? {
         ContentAmbiguity::Reuse => WriterPlanError::AmbiguousContentReuse {
             info_hash: info_hash(),
         },
         ContentAmbiguity::PreservedType => WriterPlanError::AmbiguousPreservedContentType {
             info_hash: info_hash(),
         },
-    };
-    Some((CarveReason::Ambiguous, ambiguity))
+    })
 }
 
 fn validate_reusable_content_hydration(
@@ -1118,8 +856,6 @@ pub enum WriterPlanError {
         #[source]
         source: hex::FromHexError,
     },
-    #[error(transparent)]
-    RetryJob(#[from] bitmagnet_queue::JobError),
     #[error("writer plan requires ClassifierWorkflow to be explicitly 'default'")]
     ClassifierWorkflowUnsupported,
     #[error(
@@ -1180,6 +916,10 @@ pub enum WriterPlanError {
     },
     #[error("writer plan produced duplicate persistence metadata ID {id}")]
     DuplicatePersistenceId { id: String },
+    /// Only as the queue's only consumer. Every torrent of the job that has such a
+    /// refusal of its own, in the order of the request.
+    #[error("writer plan cannot reproduce Go for {} torrents", .0.len())]
+    TorrentsRefused(Vec<(ProtocolId, WriterPlanError)>),
     #[error("writer plan failure ledger does not match its ordered retry hashes")]
     FailureLedgerMismatch,
 }
@@ -1199,29 +939,27 @@ impl WriterPlanError {
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
-    use std::fmt;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
+    use std::time::Duration;
 
+    use bitmagnet_blocking::BlockError;
     use bitmagnet_classifier::ClassifierInput;
     use bitmagnet_model::InfoHash;
     use bitmagnet_queue::{
-        ProcessTorrentAdmission, ProcessTorrentParams, ProtocolId, QueueJob, QueueJobStatus,
+        ProcessTorrentAdmission, ProcessTorrentParams, ProtocolId, QueueJobStatus,
     };
-    use futures::future::BoxFuture;
     use serde_json::Value;
     use sqlx::postgres::PgPoolOptions;
 
     use super::{
-        compose_retry_job, compose_writer_failures, compose_writer_plan, compose_writer_plan_in,
-        index_loaded_torrents, index_or_carve_loaded_torrents, persist_writer_plan,
-        persist_writer_plan_with, project_persistence, split_jobs, validate_supported_params,
-        CarveReason, PersistWriterPlanError, RetryPublisher, WriterFailureCause, WriterFailures,
-        WriterPlan, WriterPlanError, WriterPlanPersister,
+        compose_writer_failures, compose_writer_plan, compose_writer_plan_in,
+        index_loaded_torrents, persist_for_job, project_persistence, republish_job, retry_job,
+        split_jobs, validate_supported_params, PersistWriterPlanError, WriterFailureCause,
+        WriterFailures, WriterPlan, WriterPlanError,
     };
     use crate::load::{ContentAmbiguity, HintAdmission};
     use crate::{
-        BlockingManager, BoxError, ClassifierFailure, ContentPersistence, ContentPersistenceKey,
-        DeleteTarget, InputVersion, LoadedTorrent, PersistError, TorrentContentPersistence,
+        ClassifierFailure, InputVersion, LoadedTorrent, PersistError, TorrentContentPersistence,
         TorrentContentWrite, TorrentSnapshot, WriteSet, WriterLoadedTorrent, WriterProjectionError,
     };
 
@@ -1291,7 +1029,7 @@ mod tests {
         }
     }
 
-    fn plan(params: &ProcessTorrentParams, write_set: WriteSet) -> WriterPlan {
+    fn plan(write_set: WriteSet) -> WriterPlan {
         let persistence = write_set
             .torrent_contents
             .iter()
@@ -1308,8 +1046,6 @@ mod tests {
             })
             .collect();
         let retry_info_hashes = write_set.failed_info_hashes.clone();
-        let retry_job = compose_retry_job(params, &retry_info_hashes, write_set.has_work())
-            .expect("compose retry fixture");
         let versions = (write_set.torrent_contents.iter())
             .map(|row| &row.info_hash)
             .chain(&write_set.delete_info_hashes)
@@ -1329,150 +1065,21 @@ mod tests {
             persistence,
             content_persistence: BTreeMap::new(),
             versions,
-            retry_info_hashes,
-            retry_job,
+            retry_info_hashes: ids(&retry_info_hashes),
             failures,
             empty_episode_objects: BTreeSet::new(),
+            some_are_done: false,
         }
     }
 
-    fn partial_failure_plan() -> WriterPlan {
-        let mut params = supported_params();
-        params.classify_mode = 1;
-        params.info_hashes = [HASH_A, HASH_B, HASH_C]
-            .into_iter()
-            .map(|hash| ProtocolId::from_hex(hash).expect("fixture hash"))
-            .collect();
-        plan(
-            &params,
-            WriteSet {
-                torrent_contents: vec![row(HASH_A)],
-                failed_info_hashes: vec![HASH_B.to_owned(), HASH_C.to_owned()],
-                ..WriteSet::default()
-            },
-        )
-    }
-
-    #[derive(Debug)]
-    struct RetryFixtureError;
-
-    impl fmt::Display for RetryFixtureError {
-        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.write_str("retry fixture failure")
-        }
-    }
-
-    impl std::error::Error for RetryFixtureError {}
-
-    struct FakeRetryPublisher {
-        events: Arc<Mutex<Vec<&'static str>>>,
-        jobs: Mutex<Vec<QueueJob>>,
-        fail: bool,
-    }
-
-    impl FakeRetryPublisher {
-        fn new(events: Arc<Mutex<Vec<&'static str>>>, fail: bool) -> Self {
-            Self {
-                events,
-                jobs: Mutex::new(Vec::new()),
-                fail,
-            }
-        }
-    }
-
-    impl RetryPublisher for FakeRetryPublisher {
-        fn publish_retry<'a>(&'a self, job: &'a QueueJob) -> BoxFuture<'a, Result<(), BoxError>> {
-            Box::pin(async move {
-                self.events.lock().expect("events mutex").push("publish");
-                self.jobs.lock().expect("jobs mutex").push(job.clone());
-                if self.fail {
-                    Err(Box::new(RetryFixtureError) as BoxError)
-                } else {
-                    Ok(())
-                }
-            })
-        }
-    }
-
-    struct FakePersister {
-        events: Arc<Mutex<Vec<&'static str>>>,
-        fail: bool,
-    }
-
-    impl WriterPlanPersister for FakePersister {
-        fn persist<'a>(
-            &'a self,
-            _write_set: &'a WriteSet,
-            _persistence: &'a BTreeMap<String, TorrentContentPersistence>,
-            _content_persistence: &'a BTreeMap<ContentPersistenceKey, ContentPersistence>,
-            _versions: &'a BTreeMap<String, InputVersion>,
-            _empty_episode_objects: &'a BTreeSet<String>,
-        ) -> BoxFuture<'a, Result<BTreeSet<InfoHash>, PersistError>> {
-            Box::pin(async move {
-                self.events.lock().expect("events mutex").push("persist");
-                if self.fail {
-                    Err(PersistError::Database(sqlx::Error::PoolClosed))
-                } else {
-                    Ok(BTreeSet::new())
-                }
-            })
-        }
-    }
-
-    struct PanicBlocker;
-
-    impl BlockingManager for PanicBlocker {
-        fn block<'a>(
-            &'a self,
-            _targets: &'a [DeleteTarget],
-        ) -> BoxFuture<'a, Result<(), BoxError>> {
-            panic!("empty public coordinator fixture must not call the blocker")
-        }
-    }
-
-    #[tokio::test]
-    async fn partial_failure_publishes_canonical_retry_before_persistence() {
-        let plan = partial_failure_plan();
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let publisher = FakeRetryPublisher::new(Arc::clone(&events), false);
-        let persister = FakePersister {
-            events: Arc::clone(&events),
-            fail: false,
-        };
-
-        let (receipt, _) = persist_writer_plan_with(&plan, &publisher, &persister)
-            .await
-            .expect("partial failure publishes then persists");
-
-        assert_eq!(
-            events.lock().expect("events mutex").as_slice(),
-            ["publish", "persist"]
-        );
-        assert!(receipt.retry && receipt.persisted);
-        let jobs = publisher.jobs.lock().expect("jobs mutex");
-        assert_eq!(jobs.len(), 1);
-        let job = &jobs[0];
-        assert_eq!(job.queue, bitmagnet_queue::PROCESS_TORRENT);
-        assert_eq!(job.status, QueueJobStatus::Pending);
-        assert_eq!(job.max_retries, 2);
-        assert_eq!(job.priority, 0);
-        let retry: ProcessTorrentParams =
-            serde_json::from_str(&job.payload).expect("decode retry payload");
-        assert_eq!(retry.classify_mode, 1);
-        assert_eq!(retry.classifier_workflow, "default");
-        assert_eq!(retry.classifier_flags, supported_params().classifier_flags);
-        assert_eq!(
-            retry
-                .info_hashes
-                .iter()
-                .map(|info_hash| info_hash.to_hex())
-                .collect::<Vec<_>>(),
-            [HASH_B, HASH_C]
-        );
+    fn ids<S: AsRef<str>>(info_hashes: &[S]) -> Vec<ProtocolId> {
+        (info_hashes.iter())
+            .map(|hash| ProtocolId::from_hex(hash.as_ref()).expect("fixture hash"))
+            .collect()
     }
 
     #[test]
-    fn retry_job_preserves_distinct_missing_order_duplicates_and_exact_fingerprint() {
+    fn the_retry_job_has_the_missing_torrents_in_order_and_once() {
         let materializer = crate::Materializer::from_core().expect("compile core classifier");
         let mut params = supported_params();
         params.info_hashes = [HASH_C, HASH_B, HASH_A, HASH_C]
@@ -1481,19 +1088,21 @@ mod tests {
             .collect();
 
         let plan = compose_writer_plan(&materializer, &params, &[loaded(HASH_A)])
-            .expect("one classified row plus ordered distinct and duplicate missing hashes");
+            .expect("one classified row and two missing hashes");
 
         assert_eq!(plan.write_set.failed_info_hashes, [HASH_B, HASH_C]);
-        assert_eq!(plan.retry_info_hashes(), [HASH_C, HASH_B, HASH_C]);
+        assert_eq!(plan.retry_info_hashes(), ids(&[HASH_C, HASH_B]));
         assert_eq!(
             plan.failures().causes(),
             [WriterFailureCause::MissingHashes {
-                info_hashes: vec![HASH_C.to_owned(), HASH_B.to_owned(), HASH_C.to_owned()]
+                info_hashes: vec![HASH_C.to_owned(), HASH_B.to_owned()]
             }]
         );
-        assert_eq!(plan.failures().to_string(), "missing 3 info hashes");
+        assert_eq!(plan.failures().to_string(), "missing 2 info hashes");
         assert_eq!(plan.write_set.torrent_contents.len(), 1);
-        let retry_job = plan.retry_job().expect("partial failure retry job");
+        let retry_job = retry_job(&params, &plan)
+            .expect("compose")
+            .expect("a job for the missing torrents");
         assert_eq!(
             retry_job.payload,
             concat!(
@@ -1501,13 +1110,12 @@ mod tests {
                 "\"apis_enabled\":false,\"local_search_enabled\":false,",
                 "\"tmdb_enabled\":false},\"InfoHashes\":[",
                 "\"cccccccccccccccccccccccccccccccccccccccc\",",
-                "\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",",
-                "\"cccccccccccccccccccccccccccccccccccccccc\"]}"
+                "\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"]}"
             )
         );
         assert_eq!(
             retry_job.fingerprint,
-            "b9d935513d1349daf6bcddff79e3c79184ff818e2a564cdb1fb4956aca28dd31"
+            "7a2217530245c5019f69d7189df486e1824315354918a7be1ca0bf166d8708d5"
         );
     }
 
@@ -1518,9 +1126,7 @@ mod tests {
         let mut params = supported_params();
         params.classifier_workflow = String::new();
         params.classify_mode = 1;
-        let retry_job = compose_retry_job(&params, &[HASH_B.to_owned()], true)
-            .expect("compose")
-            .expect("a partial failure has a retry job");
+        let retry_job = republish_job(&params, ids(&[HASH_B]), 0).expect("compose");
         assert_eq!(
             retry_job.payload,
             concat!(
@@ -1532,9 +1138,7 @@ mod tests {
         );
 
         params.classifier_workflow = "custom".to_owned();
-        let retry_job = compose_retry_job(&params, &[HASH_B.to_owned()], true)
-            .expect("compose")
-            .expect("a partial failure has a retry job");
+        let retry_job = republish_job(&params, ids(&[HASH_B]), 0).expect("compose");
         assert!(
             retry_job
                 .payload
@@ -1545,7 +1149,47 @@ mod tests {
     }
 
     #[test]
-    fn retry_order_prefixes_duplicate_missing_then_loaded_failures_in_processing_order() {
+    fn a_missing_torrent_that_is_blocked_is_done_and_the_others_still_fail() {
+        let failure = |info_hash: &str| ClassifierFailure {
+            info_hash: info_hash.to_owned(),
+            rendered_error: "classifier failed".to_owned(),
+        };
+        let params = ProcessTorrentParams {
+            info_hashes: ids(&[HASH_A, HASH_B, HASH_A, HASH_C]).into(),
+            ..supported_params()
+        };
+        let present = loaded(HASH_C);
+        let failures = compose_writer_failures(
+            &params,
+            &BTreeMap::from([(HASH_C, &present)]),
+            vec![failure(HASH_C)],
+        );
+        let mut plan = plan(WriteSet {
+            failed_info_hashes: vec![HASH_A.to_owned(), HASH_B.to_owned(), HASH_C.to_owned()],
+            ..WriteSet::default()
+        });
+        plan.retry_info_hashes = ids(&failures.retry_info_hashes());
+        plan.failures = failures;
+        let hash = |hash: &str| hash.parse::<InfoHash>().expect("fixture hash");
+        assert_eq!(plan.missing(), [hash(HASH_A), hash(HASH_B)]);
+
+        plan.are_done(&BTreeSet::from([hash(HASH_A)]));
+        assert_eq!(plan.missing(), [hash(HASH_B)]);
+        assert_eq!(plan.retry_info_hashes(), ids(&[HASH_B, HASH_C]));
+        assert_eq!(plan.write_set().failed_info_hashes, [HASH_B, HASH_C]);
+        assert_eq!(
+            plan.failures().to_string(),
+            "missing 1 info hashes\nclassifier failed"
+        );
+
+        // It is about missing ones only: this one was there, and failed.
+        plan.are_done(&BTreeSet::from([hash(HASH_B)]));
+        assert_eq!(plan.failures().to_string(), "classifier failed");
+        assert_eq!(plan.missing(), []);
+    }
+
+    #[test]
+    fn missing_torrents_come_before_failed_ones_in_the_retry_job() {
         let loaded = [loaded(HASH_A), loaded(HASH_B)];
         let indexed = index_loaded_torrents(&loaded, false).expect("index loaded retry fixtures");
         let mut params = supported_params();
@@ -1556,7 +1200,6 @@ mod tests {
         let failures = compose_writer_failures(
             &params,
             &indexed,
-            Vec::new(),
             vec![
                 ClassifierFailure {
                     info_hash: HASH_B.to_owned(),
@@ -1572,7 +1215,7 @@ mod tests {
             failures.causes(),
             [
                 WriterFailureCause::MissingHashes {
-                    info_hashes: vec![HASH_C.to_owned(), HASH_C.to_owned()]
+                    info_hashes: vec![HASH_C.to_owned()]
                 },
                 WriterFailureCause::Classifier {
                     info_hash: HASH_B.to_owned(),
@@ -1586,236 +1229,51 @@ mod tests {
         );
         assert_eq!(
             failures.to_string(),
-            "missing 2 info hashes\nclassifier B failed\nclassifier A failed"
+            "missing 1 info hashes\nclassifier B failed\nclassifier A failed"
         );
-        assert_eq!(
-            failures.retry_info_hashes(),
-            [HASH_C, HASH_C, HASH_B, HASH_A]
-        );
+        assert_eq!(failures.retry_info_hashes(), [HASH_C, HASH_B, HASH_A]);
     }
 
-    #[tokio::test]
-    async fn retry_publish_failure_prevents_persistence() {
-        let plan = partial_failure_plan();
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let publisher = FakeRetryPublisher::new(Arc::clone(&events), true);
-        let persister = FakePersister {
-            events: Arc::clone(&events),
-            fail: false,
-        };
-
-        let error = persist_writer_plan_with(&plan, &publisher, &persister)
-            .await
-            .expect_err("retry publication failure aborts before persistence");
-
-        assert!(matches!(
-            &error,
-            PersistWriterPlanError::RetryPublish { .. }
-        ));
-        assert_eq!(
-            error.to_string(),
-            "missing 2 info hashes\nretry fixture failure"
-        );
-        assert_eq!(events.lock().expect("events mutex").as_slice(), ["publish"]);
-    }
-
-    #[tokio::test]
-    async fn persistence_failure_does_not_retract_published_retry() {
-        let plan = partial_failure_plan();
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let publisher = FakeRetryPublisher::new(Arc::clone(&events), false);
-        let persister = FakePersister {
-            events: Arc::clone(&events),
-            fail: true,
-        };
-
-        let error = persist_writer_plan_with(&plan, &publisher, &persister)
-            .await
-            .expect_err("late persistence failure is returned");
-
-        assert_eq!(error.to_string(), sqlx::Error::PoolClosed.to_string());
-        assert!(matches!(
-            error,
-            PersistWriterPlanError::Persist {
-                retry: true,
-                source: PersistError::Database(sqlx::Error::PoolClosed),
-            }
-        ));
-        assert_eq!(
-            events.lock().expect("events mutex").as_slice(),
-            ["publish", "persist"]
-        );
-        assert_eq!(publisher.jobs.lock().expect("jobs mutex").len(), 1);
-    }
-
-    #[tokio::test]
-    async fn all_success_persists_without_publishing_retry() {
-        let params = supported_params();
-        let plan = plan(
-            &params,
-            WriteSet {
-                torrent_contents: vec![row(HASH_A)],
-                ..WriteSet::default()
-            },
-        );
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let publisher = FakeRetryPublisher::new(Arc::clone(&events), false);
-        let persister = FakePersister {
-            events: Arc::clone(&events),
-            fail: false,
-        };
-
-        let (receipt, _) = persist_writer_plan_with(&plan, &publisher, &persister)
-            .await
-            .expect("all-success plan persists without retry");
-
-        assert!(!receipt.retry && receipt.persisted);
-        assert_eq!(events.lock().expect("events mutex").as_slice(), ["persist"]);
-        assert!(publisher.jobs.lock().expect("jobs mutex").is_empty());
-    }
-
-    #[tokio::test]
-    async fn all_failed_returns_source_job_error_without_publish_or_persist() {
-        let params = supported_params();
-        let plan = plan(
-            &params,
-            WriteSet {
-                failed_info_hashes: vec![HASH_A.to_owned(), HASH_B.to_owned()],
-                ..WriteSet::default()
-            },
-        );
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let publisher = FakeRetryPublisher::new(Arc::clone(&events), false);
-        let persister = FakePersister {
-            events: Arc::clone(&events),
-            fail: false,
-        };
-
-        let error = persist_writer_plan_with(&plan, &publisher, &persister)
-            .await
-            .expect_err("all-failed source job must own retry handling");
-
-        assert_eq!(error.to_string(), "missing 2 info hashes");
-        let PersistWriterPlanError::AllFailed { failures } = error else {
-            panic!("expected structured all-failed error")
-        };
-        assert_eq!(
-            failures.causes(),
-            [WriterFailureCause::MissingHashes {
-                info_hashes: vec![HASH_A.to_owned(), HASH_B.to_owned()]
-            }]
-        );
-        assert!(events.lock().expect("events mutex").is_empty());
-        assert!(publisher.jobs.lock().expect("jobs mutex").is_empty());
-    }
-
+    /// The database can't be reached here, so a plan with work fails, and one without
+    /// must not try.
     #[tokio::test]
     async fn a_deletion_is_work_and_neither_a_failure_nor_an_empty_job_is() {
-        struct Case {
-            name: &'static str,
-            deleted: &'static [&'static str],
-            failed: &'static [&'static str],
-            /// What happens, in order, and whether the job reports success.
-            events: &'static [&'static str],
-            ok: bool,
-        }
-        let cases = [
-            Case {
-                name: "only deletions",
-                deleted: &[HASH_A, HASH_B],
-                failed: &[],
-                events: &["persist"],
-                ok: true,
-            },
-            Case {
-                name: "a deletion beside a failure",
-                deleted: &[HASH_A],
-                failed: &[HASH_B],
-                events: &["publish", "persist"],
-                ok: true,
-            },
-            Case {
-                name: "only failures",
-                deleted: &[],
-                failed: &[HASH_B],
-                events: &[],
-                ok: false,
-            },
-            Case {
-                name: "nothing",
-                deleted: &[],
-                failed: &[],
-                events: &[],
-                ok: true,
-            },
-        ];
-        let owned = |hashes: &[&str]| hashes.iter().map(|&hash| hash.to_owned()).collect();
-        for case in cases {
-            let plan = plan(
-                &supported_params(),
-                WriteSet {
-                    delete_info_hashes: owned(case.deleted),
-                    failed_info_hashes: owned(case.failed),
-                    ..WriteSet::default()
-                },
-            );
-            let events = Arc::new(Mutex::new(Vec::new()));
-            let publisher = FakeRetryPublisher::new(Arc::clone(&events), false);
-            let persister = FakePersister {
-                events: Arc::clone(&events),
-                fail: false,
-            };
-
-            let outcome = persist_writer_plan_with(&plan, &publisher, &persister).await;
-
-            let name = case.name;
-            assert_eq!(outcome.is_ok(), case.ok, "{name}");
-            assert_eq!(
-                outcome.is_ok_and(|(receipt, _)| receipt.persisted),
-                case.events.contains(&"persist"),
-                "{name}"
-            );
-            assert_eq!(
-                events.lock().expect("events mutex").as_slice(),
-                case.events,
-                "{name}"
-            );
-            let retried: Vec<Value> = (publisher.jobs.lock().expect("jobs mutex").iter())
-                .map(|job| serde_json::from_str(&job.payload).expect("payload"))
-                .map(|payload: Value| payload["InfoHashes"].clone())
-                .collect();
-            let publishes = case.events.contains(&"publish");
-            let expected: Vec<Value> =
-                (publishes.then(|| case.failed.into()).into_iter()).collect();
-            assert_eq!(retried, expected, "{name}");
-        }
-    }
-
-    #[tokio::test]
-    async fn public_publish_failure_does_not_touch_blocker_or_database() {
-        let params = supported_params();
-        let plan = plan(
-            &params,
-            WriteSet {
-                torrent_contents: vec![row(HASH_A)],
-                failed_info_hashes: vec![HASH_B.to_owned()],
-                delete_info_hashes: vec![HASH_C.to_owned()],
-                ..WriteSet::default()
-            },
-        );
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let publisher = FakeRetryPublisher::new(Arc::clone(&events), true);
         let pool = PgPoolOptions::new()
             .connect_lazy("postgresql://localhost/bitmagnet_writer_plan_closed")
             .expect("parse lazy test pool URL");
         pool.close().await;
-
-        let error = persist_writer_plan(&pool, &params, &plan, &publisher, &PanicBlocker)
+        let owned = |hashes: &[&str]| hashes.iter().map(|&hash| hash.to_owned()).collect();
+        let persist = async |deleted: &[&str], failed: &[&str]| {
+            let plan = plan(WriteSet {
+                delete_info_hashes: owned(deleted),
+                failed_info_hashes: owned(failed),
+                ..WriteSet::default()
+            });
+            persist_for_job(&pool, &supported_params(), 0, &plan).await
+        };
+        for (deleted, failed) in [
+            (&[HASH_A, HASH_B][..], &[][..]),
+            (&[HASH_A][..], &[HASH_B][..]),
+        ] {
+            let error = persist(deleted, failed).await.expect_err("no database");
+            assert!(
+                matches!(
+                    error,
+                    PersistWriterPlanError::Persist(PersistError::Blocking(BlockError::Begin(
+                        sqlx::Error::PoolClosed
+                    )))
+                ),
+                "{error:?}"
+            );
+        }
+        let error = persist(&[], &[HASH_B])
             .await
-            .expect_err("publish failure must precede blocker and closed pool access");
+            .expect_err("nothing succeeded");
+        assert_eq!(error.to_string(), "missing 1 info hashes");
+        assert!(matches!(error, PersistWriterPlanError::AllFailed { .. }));
 
-        assert!(matches!(error, PersistWriterPlanError::RetryPublish { .. }));
-        assert_eq!(events.lock().expect("events mutex").as_slice(), ["publish"]);
+        let nothing = persist(&[], &[]).await.expect("nothing to do");
+        assert!(!nothing.receipt.persisted && nothing.jobs.is_empty());
     }
 
     #[test]
@@ -2070,72 +1528,11 @@ mod tests {
         torrent
     }
 
-    /// With `carve`, a torrent refused for its hint or associations is set
-    /// aside with its reason and refusal rather than refusing the job. Every
-    /// other refusal still refuses it, and a hash loaded twice is a
-    /// duplicate whichever way each copy went.
+    /// The queue's only consumer learns of every torrent that has a refusal of its own,
+    /// in the order of the request. Any other admission stops at the first, and what
+    /// refuses the whole job still does.
     #[test]
-    fn carving_sets_aside_only_hint_and_association_refusals() {
-        let mut preserved = loaded(HASH_B);
-        preserved.loaded.content_ambiguity = Some(ContentAmbiguity::PreservedType);
-        let all = [hinted(HASH_A), preserved, loaded(HASH_C)];
-        let (indexed, carved) = index_or_carve_loaded_torrents(&all, true, true).expect("carve");
-        assert_eq!(indexed.keys().copied().collect::<Vec<_>>(), [HASH_C]);
-        assert_eq!(
-            carved
-                .iter()
-                .map(|(info_hash, (reason, error))| (*info_hash, *reason, error.to_string()))
-                .collect::<Vec<_>>(),
-            [
-                (
-                    HASH_A,
-                    CarveReason::Hint,
-                    WriterPlanError::AttachHintUnsupported {
-                        info_hash: HASH_A.to_owned(),
-                        detail: "episodes",
-                    }
-                    .to_string()
-                ),
-                (
-                    HASH_B,
-                    CarveReason::Ambiguous,
-                    WriterPlanError::AmbiguousPreservedContentType {
-                        info_hash: HASH_B.to_owned(),
-                    }
-                    .to_string()
-                ),
-            ]
-        );
-        // Without carving the first refusal refuses the job, as before.
-        assert!(matches!(
-            index_or_carve_loaded_torrents(&all, true, false),
-            Err(WriterPlanError::AttachHintUnsupported { info_hash, .. }) if info_hash == HASH_A
-        ));
-        for pair in [
-            [hinted(HASH_A), loaded(HASH_A)],
-            [loaded(HASH_A), ambiguous(HASH_A)],
-            [hinted(HASH_A), ambiguous(HASH_A)],
-        ] {
-            assert!(matches!(
-                index_or_carve_loaded_torrents(&pair, true, true),
-                Err(WriterPlanError::DuplicateLoadedTorrent { info_hash }) if info_hash == HASH_A
-            ));
-        }
-        let mut incomplete_reuse = loaded(HASH_A);
-        incomplete_reuse.loaded.source_backed_content_present = true;
-        assert!(matches!(
-            index_or_carve_loaded_torrents(&[incomplete_reuse, hinted(HASH_B)], true, true),
-            Err(WriterPlanError::ReusableContentNotFullyHydrated { .. })
-        ));
-    }
-
-    /// The queue's only consumer composes the rest of a job around the
-    /// torrents it carves out. They join Go's ledger after the missing hashes
-    /// and before any classifier failure, in request order, and so its retry
-    /// job; each names its reason and its refusal. Any other admission
-    /// refuses the job at its first such torrent.
-    #[test]
-    fn a_sole_composition_persists_the_rest_and_retries_the_carved_torrents() {
+    fn a_sole_composition_names_every_torrent_it_refuses() {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -2148,91 +1545,39 @@ mod tests {
         .expect("compile core classifier");
         let sole = ProcessTorrentAdmission::Sole;
         let compose = |hashes: &[&str], loaded: &[WriterLoadedTorrent], admission| {
-            let mut params = supported_params();
-            params.info_hashes = hashes
-                .iter()
-                .map(|hash| ProtocolId::from_hex(hash).expect("fixture hash"))
-                .collect();
+            let params = ProcessTorrentParams {
+                info_hashes: ids(hashes).into(),
+                ..supported_params()
+            };
             compose_writer_plan_in(&materializer, &params, loaded, &Arc::default(), admission)
         };
-        let torrents = [hinted(HASH_A), ambiguous(HASH_B), loaded(HASH_C)];
+        let mut preserved = loaded(HASH_D);
+        preserved.loaded.content_ambiguity = Some(ContentAmbiguity::PreservedType);
+        let torrents = [hinted(HASH_A), ambiguous(HASH_B), loaded(HASH_C), preserved];
         let hashes = [HASH_B, HASH_D, HASH_C, HASH_A, HASH_B];
 
-        let plan = compose(&hashes, &torrents, sole).expect("a partial plan");
+        let Err(WriterPlanError::TorrentsRefused(refused)) = compose(&hashes, &torrents, sole)
+        else {
+            panic!("the torrents are refused");
+        };
         assert_eq!(
-            plan.write_set
-                .torrent_contents
-                .iter()
-                .map(|row| row.info_hash.as_str())
-                .collect::<Vec<_>>(),
-            [HASH_C]
+            refused.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            ids(&[HASH_B, HASH_D, HASH_A])
         );
-        assert_eq!(plan.write_set.failed_info_hashes, [HASH_A, HASH_B, HASH_D]);
-        let hint = format!(
-            "{} (episodes)",
-            WriterPlanError::AttachHintUnsupported {
-                info_hash: HASH_A.to_owned(),
-                detail: "episodes",
-            }
-        );
-        let reuse = WriterPlanError::AmbiguousContentReuse {
-            info_hash: HASH_B.to_owned(),
-        }
-        .to_string();
-        assert_eq!(
-            plan.failures().causes(),
-            [
-                WriterFailureCause::MissingHashes {
-                    info_hashes: vec![HASH_D.to_owned()]
-                },
-                WriterFailureCause::Carved {
-                    info_hash: HASH_B.to_owned(),
-                    reason: CarveReason::Ambiguous,
-                    error: reuse.clone(),
-                },
-                WriterFailureCause::Carved {
-                    info_hash: HASH_A.to_owned(),
-                    reason: CarveReason::Hint,
-                    error: hint.clone(),
-                },
-            ]
-        );
-        assert_eq!(
-            plan.failures().to_string(),
-            format!("missing 1 info hashes\nambiguous: {reuse}\nhint: {hint}")
-        );
-        assert_eq!(
-            plan.failures().carved_reasons(),
-            [CarveReason::Ambiguous, CarveReason::Hint]
-        );
-        assert!(!plan.failures().all_carved());
-        assert_eq!(plan.retry_info_hashes(), [HASH_D, HASH_B, HASH_A]);
-        assert_eq!(
-            plan.retry_job().expect("a retry job").payload,
-            format!(
-                concat!(
-                    "{{\"ClassifierWorkflow\":\"default\",\"ClassifierFlags\":{{",
-                    "\"apis_enabled\":false,\"local_search_enabled\":false,",
-                    "\"tmdb_enabled\":false}},\"InfoHashes\":[\"{}\",\"{}\",\"{}\"]}}"
-                ),
-                HASH_D, HASH_B, HASH_A
-            )
-        );
-
-        // Every failure carved: nothing to persist, no retry job.
-        let plan = compose(&[HASH_A, HASH_B], &torrents[..2], sole).expect("an all-carved plan");
-        assert!(plan.write_set.torrent_contents.is_empty());
-        assert!(plan.failures().all_carved());
-        assert_eq!(plan.retry_info_hashes(), [HASH_A, HASH_B]);
-        assert!(plan.retry_job().is_none());
-        // A missing hash is not carved.
-        let plan = compose(&[HASH_A, HASH_D], &torrents[..1], sole).expect("a failed plan");
-        assert!(!plan.failures().all_carved());
-        // A carved torrent must have been requested, as any other.
         assert!(matches!(
-            compose(&[HASH_C], &torrents, sole),
-            Err(WriterPlanError::UnrequestedLoadedTorrent { info_hash }) if info_hash == HASH_A
+            &refused[..],
+            [
+                (_, WriterPlanError::AmbiguousContentReuse { info_hash: b }),
+                (_, WriterPlanError::AmbiguousPreservedContentType { info_hash: d }),
+                (_, WriterPlanError::AttachHintUnsupported { info_hash: a, detail: "episodes" }),
+            ] if (b.as_str(), d.as_str(), a.as_str()) == (HASH_B, HASH_D, HASH_A)
         ));
+
+        // The others alone are classified, and a missing one is a failure like any other.
+        let missing = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        let plan = compose(&[missing, HASH_C], &torrents[2..3], sole).expect("a plan");
+        assert_eq!(plan.write_set.torrent_contents.len(), 1);
+        assert_eq!(plan.retry_info_hashes(), ids(&[missing]));
 
         for admission in [
             ProcessTorrentAdmission::Organic { max_priority: 0 },
@@ -2243,55 +1588,46 @@ mod tests {
                 Err(WriterPlanError::AttachHintUnsupported { info_hash, .. }) if info_hash == HASH_A
             ));
         }
-        // A materializer that cannot serve the sole admission does not carve.
+        // A materializer that cannot serve the sole admission stops at the first too.
         let flags_off = crate::Materializer::from_core().expect("compile core classifier");
-        let mut params = supported_params();
-        params.info_hashes = vec![ProtocolId::from_hex(HASH_A).expect("fixture hash")];
+        let params = ProcessTorrentParams {
+            info_hashes: ids(&[HASH_A]).into(),
+            ..supported_params()
+        };
         assert!(matches!(
             compose_writer_plan_in(&flags_off, &params, &torrents[..1], &Arc::default(), sole),
             Err(WriterPlanError::AttachHintUnsupported { .. })
         ));
     }
 
-    /// A split replaces a job with Go's retry job for each distinct torrent,
-    /// in request order.
+    /// The jobs of a split ask for the same as the old one, have its priority, and are
+    /// otherwise Go's retry jobs.
     #[test]
-    fn a_split_is_one_retry_job_per_distinct_torrent() {
-        let mut params = supported_params();
-        params.classifier_workflow = String::new();
-        params.classify_mode = 1;
-        params.info_hashes = [HASH_B, HASH_A, HASH_B]
-            .into_iter()
-            .map(|hash| ProtocolId::from_hex(hash).expect("fixture hash"))
-            .collect();
-        let jobs = split_jobs(&params).expect("split");
-        let retry_jobs = [HASH_B, HASH_A]
-            .into_iter()
-            .map(|hash| {
-                compose_retry_job(&params, &[hash.to_owned()], true)
-                    .expect("compose")
-                    .expect("a retry job")
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(jobs, retry_jobs);
-        for job in &jobs {
+    fn the_jobs_of_a_split_ask_for_the_same() {
+        let params = ProcessTorrentParams {
+            classifier_workflow: String::new(),
+            classify_mode: 1,
+            ..supported_params()
+        };
+        let groups = [ids(&[HASH_B, HASH_A]), Vec::new(), ids(&[HASH_C])];
+        let jobs = split_jobs(&params, 7, groups).expect("split");
+        let hashes = [&[HASH_B, HASH_A][..], &[HASH_C][..]];
+        assert_eq!(jobs.len(), hashes.len());
+        for (job, hashes) in jobs.iter().zip(hashes) {
+            let asked = ProcessTorrentParams {
+                classifier_workflow: "default".to_owned(),
+                info_hashes: ids(hashes).into(),
+                ..params.clone()
+            };
             assert_eq!(
-                (
-                    job.queue.as_str(),
-                    job.max_retries,
-                    job.priority,
-                    job.delay,
-                    job.status
-                ),
-                (
-                    bitmagnet_queue::PROCESS_TORRENT,
-                    2,
-                    0,
-                    std::time::Duration::ZERO,
-                    QueueJobStatus::Pending
-                )
+                job.payload,
+                serde_json::to_string(&asked).expect("encode the request")
             );
-            assert!(job.payload.contains("\"ClassifierWorkflow\":\"default\""));
+            assert_eq!(
+                (job.queue.as_str(), job.max_retries, job.priority, job.delay),
+                (bitmagnet_queue::PROCESS_TORRENT, 2, 7, Duration::ZERO)
+            );
+            assert_eq!(job.status, QueueJobStatus::Pending);
         }
     }
 
@@ -2299,8 +1635,7 @@ mod tests {
     fn composition_rejects_loaded_torrents_outside_the_request() {
         let materializer = crate::Materializer::from_core().expect("compile core classifier");
         let mut params = supported_params();
-        params.info_hashes =
-            vec![bitmagnet_queue::ProtocolId::from_hex(HASH_A).expect("fixture hash A")];
+        params.info_hashes = ids(&[HASH_A]).into();
         let error = compose_writer_plan(&materializer, &params, &[loaded(HASH_A), loaded(HASH_B)])
             .expect_err("unrequested loaded torrent fails closed");
         assert!(matches!(
@@ -2314,11 +1649,7 @@ mod tests {
     fn composition_is_independent_of_loaded_torrent_order() {
         let materializer = crate::Materializer::from_core().expect("compile core classifier");
         let mut params = supported_params();
-        params.info_hashes = vec![
-            bitmagnet_queue::ProtocolId::from_hex(HASH_B).expect("fixture hash B"),
-            bitmagnet_queue::ProtocolId::from_hex(HASH_A).expect("fixture hash A"),
-            bitmagnet_queue::ProtocolId::from_hex(HASH_B).expect("duplicate fixture hash B"),
-        ];
+        params.info_hashes = ids(&[HASH_B, HASH_A]).into();
 
         let forward =
             compose_writer_plan(&materializer, &params, &[loaded(HASH_A), loaded(HASH_B)])

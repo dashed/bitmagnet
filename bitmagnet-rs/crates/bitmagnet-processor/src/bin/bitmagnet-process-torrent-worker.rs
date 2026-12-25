@@ -14,8 +14,8 @@
 //!
 //! With `--sole` as well it is the queue's only consumer: it claims every
 //! payload up to that priority. What it cannot process it no longer leaves to
-//! Go: it carves the torrent out of its job, splits the job into one job per
-//! torrent, or settles the job failed. Only a TMDB 401 still abstains. A
+//! Go: it splits the job into one for the torrents that it refuses and one for
+//! the others, or into one job per torrent, or settles the job failed. Only a TMDB 401 still abstains. A
 //! failed TMDB key check is retried after a backoff of 15 seconds, doubling
 //! to 5 minutes, instead of failing every later call.
 //!
@@ -32,14 +32,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use bitmagnet_blocking::BlockingManager as PersistentBlockingManager;
 use bitmagnet_classifier::core_config_digest;
 use bitmagnet_content_search::PgContentSearch;
 use bitmagnet_processor::{
-    install_redacting_panic_hook, register_blocking_failure_metrics, register_progress_metrics,
-    register_put_back_metric, register_sole_metrics, register_tmdb_request_metrics,
-    register_worker_metrics, CountingTransport, Materializer, ProcessTorrentWorker,
-    ProcessTorrentWorkerConfig, SoleMetrics,
+    install_redacting_panic_hook, register_already_blocked_metric,
+    register_blocking_failure_metrics, register_progress_metrics, register_put_back_metric,
+    register_sole_metrics, register_tmdb_request_metrics, register_worker_metrics,
+    CountingTransport, Materializer, ProcessTorrentWorker, ProcessTorrentWorkerConfig, SoleMetrics,
 };
 use bitmagnet_queue::{worker::WorkerCounts, QueueStore, PROCESS_TORRENT};
 use bitmagnet_resolver::LiveContentResolver;
@@ -119,14 +118,14 @@ struct Args {
     #[arg(long, default_value_t = 600)]
     abstain_cooloff_seconds: u64,
     /// How long an in-flight job may run after SIGTERM before it is abandoned
-    /// (0 abandons it at once). Keep it, plus the blocking-manager flush,
-    /// under the pod's `terminationGracePeriodSeconds`.
+    /// (0 abandons it at once). Keep it under the pod's
+    /// `terminationGracePeriodSeconds`.
     #[arg(long, default_value_t = 20)]
     shutdown_grace_seconds: u64,
     /// What `/livez` allows beyond each wait's own bound (the claim's pool
-    /// acquire timeout, the job timeout, the idle sleep, the flush timeout)
-    /// for the claim and settle statements, which have no client-side bound.
-    /// It then answers 503 until the loop moves on.
+    /// acquire timeout, the job timeout, the idle sleep) for the claim and
+    /// settle statements, which have no client-side bound. It then answers 503
+    /// until the loop moves on.
     #[arg(long, default_value_t = 60)]
     liveness_slack_seconds: u64,
     /// Threads that classify one job's torrents. Jobs stay serial; only the
@@ -167,8 +166,8 @@ struct Args {
     )]
     organic_max_priority: Option<i32>,
     /// Be the queue's only consumer: claim every payload at every priority,
-    /// and carve out, split or fail what the worker cannot process instead of
-    /// leaving it to Go. Requires `--admit-organic`. `--organic-max-priority`
+    /// and split or fail what the worker cannot process instead of leaving it
+    /// to Go. Requires `--admit-organic`. `--organic-max-priority`
     /// has no effect beside it.
     #[arg(long, env = "BITMAGNET_PROCESS_TORRENT_WORKER_SOLE")]
     sole: bool,
@@ -217,12 +216,18 @@ async fn run() -> Result<()> {
         "Goose migration head is {}; the process_torrent worker requires at least {MIN_GOOSE_VERSION}",
         head.version
     );
+    // Without them, each job would fail that deletes a torrent, or whose torrent is gone.
+    bitmagnet_blocking::check_rights(&pool)
+        .await
+        .context("checking the rights on the filter of deleted torrents")?;
 
     let metrics = register_worker_metrics(bitmagnet_common::metrics::registry())
         .context("registering worker metrics")?;
+    let already_blocked = register_already_blocked_metric(bitmagnet_common::metrics::registry())
+        .context("registering the metric of blocked torrents")?;
     let blocking_failures =
         register_blocking_failure_metrics(bitmagnet_common::metrics::registry())
-            .context("registering blocking-failure metrics")?;
+            .context("registering the blocking-failure metric")?;
     let put_back = register_put_back_metric(bitmagnet_common::metrics::registry())
         .context("registering the put-back metric")?;
     let progress = register_progress_metrics(bitmagnet_common::metrics::registry())
@@ -230,26 +235,19 @@ async fn run() -> Result<()> {
     let counts = WorkerCounts::register(bitmagnet_common::metrics::registry(), PROCESS_TORRENT)
         .context("registering queue worker metrics")?;
 
-    let blocking_manager = PersistentBlockingManager::new(pool.clone());
-    let config = worker_config(&args);
-    let flush_timeout = config.flush_timeout;
     let mut worker = ProcessTorrentWorker::new(
         QueueStore::new(pool.clone()),
         materializer(&args, &pool)?
             .with_classify_parallelism(classify_parallelism(&args)?)
             .context("starting the classify thread pool")?,
-        Arc::new(blocking_manager.clone()),
-        config,
+        worker_config(&args),
     )
     .with_metrics(metrics)
+    .with_already_blocked_metric(already_blocked)
     .with_blocking_failure_metrics(blocking_failures)
     .with_put_back_metric(put_back)
     .with_progress_metrics(progress)
-    .with_queue_counts(counts)
-    .with_blocking_flush(
-        Arc::new(blocking_manager.clone()),
-        blocking_manager.max_flush_wait(),
-    );
+    .with_queue_counts(counts);
     if let Some(sole) = sole_metrics(&args, bitmagnet_common::metrics::registry())? {
         worker = worker.with_sole_metrics(sole);
     }
@@ -276,8 +274,6 @@ async fn run() -> Result<()> {
         job_timeout_seconds = args.job_timeout_seconds,
         shutdown_grace_seconds = args.shutdown_grace_seconds,
         liveness_slack_seconds = args.liveness_slack_seconds,
-        blocking_flush_interval_seconds = blocking_manager.max_flush_wait().as_secs(),
-        blocking_flush_timeout_seconds = flush_timeout.as_secs(),
         "starting persisting Rust process_torrent worker"
     );
     if let (true, Some(max_priority)) = (args.sole, args.organic_max_priority) {
@@ -286,11 +282,11 @@ async fn run() -> Result<()> {
             "--organic-max-priority has no effect with --sole: the queue's only consumer claims every priority"
         );
     }
-    // The flush runs before the pool closes. Its error reads `flushing blocked
-    // info hashes on shutdown`, which the rollback runbook searches for.
     worker
         .run_until(bitmagnet_common::serve::shutdown_signal())
-        .await?;
+        .await;
+    // A worker that was killed leaves no such line.
+    tracing::info!("process_torrent worker stopped");
     Ok(())
 }
 
@@ -966,7 +962,6 @@ mod tests {
         assert_eq!(
             names(&registry),
             [
-                "bitmagnet_process_torrent_worker_sole_carved_torrents_total",
                 "bitmagnet_process_torrent_worker_sole_failed_jobs_total",
                 "bitmagnet_process_torrent_worker_sole_split_jobs_total",
             ]

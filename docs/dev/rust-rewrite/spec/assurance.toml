@@ -82,7 +82,7 @@ guarantees = ["backoff", "follower-wait", "dht-loop"]
 name = "The frame of a program"
 owner = "bitmagnet-rs/crates/bitmagnet-program/src/frame.rs"
 rules_out = "A signal that is missed, a metrics server that keeps a program from ending, a stop without a limit"
-state = "The DHT crawler, the DHT observer and the JSON API run in it. All others wait for a signal by themselves, without a limit for their stop."
+state = "The DHT crawler, the DHT observer, the JSON API, Torznab and the batch worker run in it. All others wait for a signal by themselves, without a limit for their stop."
 next = "The programs of the queue. Then one program out of all, see [#41](https://github.com/dashed/bitmagnet/issues/41), whose parts are the work of one frame."
 instead_of = 'shutdown_signal\('
 left = [
@@ -90,11 +90,9 @@ left = [
   "bitmagnet-filesearch/src/main.rs",
   "bitmagnet-graphql/src/main.rs",
   "bitmagnet-parquet/src/bin/bitmagnet-parquet.rs",
-  "bitmagnet-processor/src/bin/bitmagnet-process-torrent-batch.rs",
   "bitmagnet-processor/src/bin/bitmagnet-process-torrent-worker.rs",
   "bitmagnet-search/src/bin/bitmagnet-pathsearch.rs",
   "bitmagnet-search/src/main.rs",
-  "bitmagnet-torznab/src/main.rs",
 ]
 guarantees = ["program-end", "crawler-stop", "worker-loop"]
 
@@ -102,10 +100,10 @@ guarantees = ["program-end", "crawler-stop", "worker-loop"]
 name = "The HTTP server of a program"
 owner = "bitmagnet-rs/crates/bitmagnet-program/src/http.rs"
 rules_out = "A client that keeps a connection by sending nothing, or keeps a program from ending. A server that spins if the process has no file descriptor left"
-state = "The frame makes it, so its three programs have it. The others call `axum::serve`, which sets no limit for a request's head."
-next = "Torznab. GraphQL keeps its gap, because it goes away with [#44](https://github.com/dashed/bitmagnet/issues/44)."
+state = "The frame makes it, so its four programs have it. GraphQL calls `axum::serve`, which sets no limit for a request's head."
+next = "None. GraphQL keeps its gap, because it goes away with [#44](https://github.com/dashed/bitmagnet/issues/44)."
 instead_of = 'axum::serve\('
-left = ["bitmagnet-graphql/src/main.rs", "bitmagnet-torznab/src/main.rs"]
+left = ["bitmagnet-graphql/src/main.rs"]
 guarantees = ["program-end"]
 
 [[abstraction]]
@@ -124,9 +122,9 @@ part = "DHT messages"
 promise = "Every packet from the network becomes a message that keeps the rules, or an error"
 owner = ["bitmagnet-rs/crates/bitmagnet-dht/src/inbound.rs"]
 programs = ["bitmagnet-dht-crawler-app"]
-state = "Whole messages: fixed cases, and recorded answers of Go. The smallest parts are proven for every input: what a string, a number and an ID are, and where a container starts and ends. For fixed keys and lengths, and any content in the strings, it is proven that an odd entry in `values` costs no other one, that an `ip` without a port costs nothing, and that each of the five kinds of queries and seven kinds of answers brings what was in it. Numbers are fixed there, such as the port 6881."
-evidence = ["harness bitmagnet_dht::inbound::proofs::*", "harness bitmagnet_dht::inbound::message_proofs::*", "harness bitmagnet_dht::inbound::answer_proofs::*"]
-controls = "41 bugs planted in the Rust code, one at a time, in CI: `kani_controls.py bitmagnet-dht`"
+state = "Whole messages: fixed cases, and recorded answers of Go. The smallest parts are proven for every input: what a string, a number and an ID are, and where a container starts and ends. Skipping a value that nobody asked for never leaves the input, which is proven for up to 12 bytes. For fixed keys and lengths, and any content in the strings, it is proven that an odd entry in `values` costs no other one, that an `ip` without a port costs nothing, and that each of the five kinds of queries and seven kinds of answers brings what was in it. Numbers are fixed there, such as the port 6881."
+evidence = ["harness bitmagnet_dht::inbound::proofs::*", "harness bitmagnet_dht::inbound::message_proofs::*", "harness bitmagnet_dht::inbound::answer_proofs::*", "harness bitmagnet_dht::inbound::skip_proofs::*"]
+controls = "49 bugs planted in the Rust code, one at a time, in CI: `kani_controls.py bitmagnet-dht`"
 missing = "Proofs about messages with any number in them (with any four digits in a port Kani needs more than 4 GB), and about messages of any form, so this has no level 5 yet."
 change = "None before the proof: `decode_inbound` is the only way in."
 technique = "Kani on the real decoder: for every packet up to a stated length it ends, stays inside its input and accepts only what keeps the rules. Contracts on the small functions for every length."
@@ -164,13 +162,13 @@ owner = ["bitmagnet-rs/crates/bitmagnet-dht/src/dht_concurrent_supervisor.rs"]
 spec = ["docs/dev/rust-rewrite/spec/dht_loop.spock"]
 programs = ["bitmagnet-dht-crawler-app", "bitmagnet-dht-observe"]
 levels = [1, 2, 3]
-evidence = ["model dht_loop::*", "driver dht_loop::*"]
+evidence = ["model dht_loop::*", "driver dht_loop::*", "harness bitmagnet_dht::failed_receive::proofs::*"]
 bounds = "12 queries, 12 failed receives, 2 replies and 2 refusals at a time, with a scripted socket and a paused clock. Real sockets have a few fixed cases."
 bypasses = "A panic in the loop or in the responder ends it, on purpose."
-state = "A failed reply has no way to the end of the loop: the one function that sends replies returns nothing."
-missing = "A proof of the waits, and one that the responder and the decoder never panic."
+state = "A failed reply has no way to the end of the loop: the one function that sends replies returns nothing. How long the loop waits after a failed receive, and that it ends after the fifth in a row, is proven for every number of failures."
+missing = "A proof that the responder and the decoder never panic."
 change = "None for the waits: `failed_receive.rs` has no clock and no error in it."
-technique = "Kani on `wait_after` for every number of failures. The panics belong to `dht-decoder` and to the responder."
+technique = "Kani. The waits are done. The panics belong to `dht-decoder` and to the responder."
 accept = "The harness runs in CI, and a wait of nothing and a loop that never gives up are refused."
 priority = "P1"
 target = 5
@@ -222,11 +220,17 @@ needs = ["dht-routing-tree"]
 id = "dht-transactions"
 part = "DHT messages"
 promise = "Each query ends exactly once: with the answer of the node that was asked, with its error, or with the timeout"
-owner = ["bitmagnet-rs/crates/bitmagnet-dht/src/transaction.rs"]
+owner = ["bitmagnet-rs/crates/bitmagnet-dht/src/transaction.rs", "bitmagnet-rs/crates/bitmagnet-dht/src/transaction/table.rs"]
+spec = ["docs/dev/rust-rewrite/spec/dht_transactions.spock"]
 programs = ["bitmagnet-dht-crawler-app"]
-state = "Fixed cases."
-missing = "A model with late, repeated and forged answers, and a driver of the real registry."
-change = "Take the table of open queries out of the lock and the channels, so that it can be proven by itself."
+levels = [1, 2, 3]
+evidence = ["model dht_transactions::*", "driver dht_transactions::*", "harness bitmagnet_dht::transaction::table::proofs::*"]
+controls = "12 bugs planted in the table, one at a time, in CI: `kani_controls.py bitmagnet-dht`. More in the registry: `planted/dht-transactions.toml`."
+bounds = "2 queries and 2 messages, or 3 queries and 1 message, with 2 nodes and 2 IDs in the model. 12 queries and 16 messages with the real registry, on a paused clock and in one thread. The proofs are about any table of 3 IDs. An ID rests for up to 8 seconds, so 1,000 to 2,000 queries a second keep 8,000 to 16,000 of the 65,536 IDs at rest. If only a few were free, a new query would draw up to 65,535 times while it holds the lock. So a much higher rate needs another way to find a free ID."
+bypasses = "An answer that takes twice the timeout or longer, or one whose ID was given out early since none was free, ends the next query to the same node, if that has the same ID by chance."
+state = "The table has one slot for each ID: free, open or resting. Each of its steps is proven for every table of 3 IDs. The ID of a query that was sent rests until twice the timeout after that, so a late answer ends no other query."
+missing = "The step from the table to the registry is only driven: the lock, the channels and the clock around it. An answer in the moment between the end of a wait and the end of its query in the table is in no test."
+change = "Done: the table has no lock, no channel and no clock in it."
 technique = "Spock for the protocol, driven on the real registry. Kani for the table."
 accept = "An answer from another address, a second answer and an answer after the timeout are each shown to be ignored, and planted bugs for all three are refused."
 priority = "P1"
@@ -245,12 +249,12 @@ owner = ["bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs", "bitmagnet-rs
 spec = ["docs/dev/rust-rewrite/spec/crawler_stages.spock", "docs/dev/rust-rewrite/spec/stage_ledger.spock"]
 programs = ["bitmagnet-dht-crawler-app"]
 levels = [1, 2, 3]
-state = "For one stage, the model is proven for every number of hashes, results and batches and every limit. In the code, what a stage works on is a value that counts itself when it is dropped, and a batch that ends twice does not compile."
-evidence = ["model crawler_stages::*", "driver crawler_stages::*", "generated crawler_histories", "model stage_ledger::*", "inductive stage_ledger::*", "driver stage_ledger::*"]
-bypasses = "Triage has a loop of its own: when it ends within a batch, it says itself what is left of it, and it hands each hash on itself."
-bounds = "The six stages together: a few hashes and small queues in the model, 60 histories for each setup of the driver, and 1,000 generated ones with seven hashes. One stage alone: its books at every size, see `stage-books`, and its loop only in these histories."
-missing = "For level 4, triage's two exceptions. For level 5, anything about the code of the loop: only that of the books is proven."
-change = "Triage's loop moves to the module, if that can end a stage because a next queue has closed."
+state = "For one stage, the model is proven for every number of hashes, results and batches and every limit. In the code, what a stage works on is a value that counts itself when it is dropped, and a batch that ends twice does not compile. All six stages use the module, and triage gives each hash one of four routes."
+evidence = ["model crawler_stages::*", "driver crawler_stages::*", "generated crawler_histories", "generated crawler_histories::*", "model stage_ledger::*", "inductive stage_ledger::*", "driver stage_ledger::*"]
+bypasses = "A stage whose work on a hash ends without a result counts the reason itself, such as a node that named no peer. If it forgets that, the books only say that the hash was worked on."
+bounds = "The six stages together: a few hashes and small queues in the model, 60 histories for each setup of the driver, and 1,000 generated ones with eight hashes. One stage alone: its books at every size, see `stage-books`, and its loop only in these histories."
+missing = "For level 4, a type for the reason, which a stage has to give back with each hash. For level 5, anything about the code of the loop: only that of the books is proven."
+change = "The work of a stage ends with a result or a reason, and the module counts both."
 technique = "The books are proven, see `stage-books`. For the loop, a kernel that decides what comes next, without tokio."
 accept = "Each stage uses the module, no stage has a queue or a set of tasks of its own, and a hash that is dropped without a reason does not compile or is counted."
 priority = "P0"
@@ -260,6 +264,29 @@ needs = ["stage-books", "[#38](https://github.com/dashed/bitmagnet/issues/38)"]
 '\bOption<Entry>' = ["bitmagnet-dht-crawler/src/stage/books.rs", "bitmagnet-stage-ledger/src/lib.rs"]
 # No stage has tasks of its own. These are the module, what runs whole programs, and the DHT's own workers.
 'JoinSet::new\(' = ["bitmagnet-dht-crawler/src/stage.rs", "bitmagnet-dht-crawler/src/pipeline_supervisor.rs", "bitmagnet-dht-crawler/src/observe_only_supervisor.rs", "bitmagnet-program/src/http.rs", "bitmagnet-dht/src/dht_concurrent_supervisor.rs", "bitmagnet-dht/src/dht_crawler_maintenance_supervisor.rs", "bitmagnet-dht/src/dht_discovered_node_find_worker.rs", "bitmagnet-dht/src/dht_discovered_node_ping_worker.rs", "bitmagnet-dht/src/dht_sample_infohashes_worker.rs"]
+
+[[guarantee]]
+id = "stage-places"
+part = "DHT crawler"
+promise = "If a budget is set, the places of three stages stay within it, and each stage has at least one"
+owner = ["bitmagnet-rs/crates/bitmagnet-stage-places/src/lib.rs", "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage_places.rs"]
+spec = ["bitmagnet-proofs/StagePlaces/Spec.lean"]
+programs = ["bitmagnet-dht-crawler-app"]
+levels = [1, 5]
+evidence = ["proof bitmagnet_stage_places.*", "proof StagePlaces.*"]
+controls = "Bugs planted in the crate, each translated and refused by a proof, see [#192](https://github.com/dashed/bitmagnet/pull/192). For the code around it: the list `stage-places` of `planted_bugs.py`."
+state = "Level 5 is for the crate `bitmagnet-stage-places`, which divides the budget: theorems about the translated code, for every budget and any number of stages. They rest on Charon and Aeneas for the translation, which nothing proves. What the crawler calls it with, and that the three stages get the answer, is at level 1: the tests in `stage_places.rs` and `app_config.rs`. Without a budget, each stage has as many places as in Go, or the number that somebody sets for it. With a budget and such a number, the program does not start."
+bounds = "The theorems have none. The tests compare with Go's numbers for 20,000 scaling factors."
+missing = "Nothing for level 5. Whether the split is a good one is not known: how long a torrent holds places in each stage has not been measured."
+change = "Done: the split is a crate of its own without dependencies."
+technique = "Aeneas on that crate."
+accept = "Official Lean accepts the proofs in CI, the translation is made again and compared there, and planted bugs in the crate each break a proof."
+priority = "P2"
+target = 5
+needs = []
+[guarantee.only_in]
+'\bplaces\([a-z]+, &STAGES\)' = ["bitmagnet-dht-crawler/src/stage_places.rs"]
+'\bStagePlaces \{' = ["bitmagnet-dht-crawler/src/stage_places.rs"]
 
 [[guarantee]]
 id = "stage-books"
@@ -294,11 +321,11 @@ spec = ["docs/dev/rust-rewrite/spec/crawler_stages.spock", "docs/dev/rust-rewrit
 programs = ["bitmagnet-dht-crawler-app"]
 levels = [1, 2, 3]
 state = "The clock starts in one place for all three triggers. It is the clock of the program, which also hears the second signal. A stage on the module ends in one place, and the books refuse a hash or a batch after that, whatever its loop does."
-evidence = ["model crawler_stages::*", "driver crawler_stages::*", "generated crawler_histories", "inductive stage_ledger::*", "driver stage_ledger::*"]
-bypasses = "Triage looks at the stop in a loop of its own."
+evidence = ["model crawler_stages::*", "driver crawler_stages::*", "generated crawler_histories", "generated crawler_histories::*", "inductive stage_ledger::*", "driver stage_ledger::*"]
+bypasses = "A stage takes any future for its stop, also one that never ends."
 bounds = "One stop for each run, with a paused clock. That nothing starts once a stage is closed holds for every size. That a closed stage ends is checked for two batches."
-missing = "For level 4, that loop. And a stage takes any future for its stop, also one that never ends. It should want a value that only the supervisor's clock makes."
-change = "With the module for all stages, each stage gets the stop from it and can't miss it."
+missing = "For level 4, a value for the stop that only the supervisor's clock makes."
+change = "All stages use the module, so none can miss the stop. What is left is that value."
 technique = "Types, as in crawler-stages."
 accept = "A stage can't be started without the stop and its clock."
 priority = "P1"
@@ -331,24 +358,45 @@ target = 3
 [[guarantee]]
 id = "program-end"
 part = "DHT crawler"
-promise = "A program hears every signal, closes what it opened in order, ends within its limit whatever its work or a client does, and says that all went well only if that is true"
+promise = "A program hears every signal, closes what it opened in order, ends within its limit whatever its work or a client does, and says that all went well only if that is true. A stop leaves each request the time that it may take"
 owner = ["bitmagnet-rs/crates/bitmagnet-program/src/frame.rs"]
 spec = ["docs/dev/rust-rewrite/spec/program_frame.spock"]
-programs = ["bitmagnet-api", "bitmagnet-dht-crawler-app", "bitmagnet-dht-observe"]
+programs = ["bitmagnet-api", "bitmagnet-dht-crawler-app", "bitmagnet-dht-observe", "bitmagnet-processor", "bitmagnet-torznab"]
 levels = [1, 2, 3]
 evidence = ["model program_frame::*", "driver program_frame::*"]
-bounds = "3 signals, 2 closers and 2 stops that the work asks for, with a paused clock and real sockets for HTTP. The metrics server and the signals are played by the driver. Real signals have a few fixed cases."
-bypasses = "All other programs. Work that blocks every thread of tokio, and a start that blocks its own thread, stop the clock."
+bounds = "3 signals, 2 closers and 2 stops that the work asks for, with a paused clock and real sockets for HTTP. The metrics server and the signals are played by the driver. Real signals have a few fixed cases, and so has the comparison of a request's limit with the stop."
+bypasses = "All other programs, also the `process_torrent` worker of `bitmagnet-processor`. Work that blocks every thread of tokio, and a start that blocks its own thread, stop the clock."
 state = "Work can't be made without the stop, and `main` can only return an end that the frame has made."
-missing = "A proof of the arithmetic of the limit for every limit."
-change = "None is needed for the proof. The other programs move in one after the other."
-technique = "Types for the ways around it. Kani for the arithmetic, which has no I/O."
-accept = "A proof covers every limit."
+missing = "For level 5, a proof about the code that decides what the frame does next. How it shares out the time is proven, see `stop-times`."
+change = "What comes next is decided by a function without tokio, as with the stages. The other programs move in one after the other."
+technique = "Types for the ways around it, and Kani for that function."
+accept = "The function is proven for every order of what can happen, and a frame that hides a loss is refused."
 priority = "P1"
-target = 4
+target = 5
+needs = ["stop-times"]
 [guarantee.only_in]
 'SignalKind::terminate|signal::ctrl_c\(' = ["bitmagnet-common/src/signals.rs"]
 'hyper(_util)?::server|serve_connection\(' = ["bitmagnet-program/src/http.rs"]
+# Whoever accepts by itself can forget to pause after a failure. `axum::serve` pauses for a second too.
+'\.accept\(\)|TcpListenerStream|UnixListenerStream|TcpIncoming|\.serve_with_shutdown\(' = ["bitmagnet-common/src/accept.rs"]
+
+[[guarantee]]
+id = "stop-times"
+part = "DHT crawler"
+promise = "A stop takes no longer than its limit, the work has its share of it, and a pod is asked for a grace period that is enough"
+owner = ["bitmagnet-rs/crates/bitmagnet-program/src/stop.rs"]
+programs = ["bitmagnet-api", "bitmagnet-dht-crawler-app", "bitmagnet-dht-observe", "bitmagnet-torznab"]
+levels = [5]
+state = "Proven for every limit, to the nanosecond. The parts of a stop add up to exactly the limit, or to a day if that is less."
+evidence = ["harness bitmagnet_program::stop::proofs::*"]
+controls = "15 bugs planted in the Rust code, one at a time, in CI: `kani_controls.py bitmagnet-program`"
+bounds = "This is about how the time is shared out, and not about how long a stop really takes. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself)."
+missing = "Nothing for level 5. Outside of the proof: tokio's clock, and that the frame keeps to these times, which is for `program-end`."
+change = "None was needed: `Times` has no clock."
+technique = "Kani, for every limit."
+accept = "The harnesses run in CI, and a wrong share, a wrong rounding and a stop without an end are each refused."
+priority = "P1"
+target = 5
 
 [[guarantee]]
 id = "crawler-save"
@@ -432,13 +480,13 @@ needs = ["[#53](https://github.com/dashed/bitmagnet/issues/53)"]
 id = "queue-covers-change"
 part = "Queue"
 promise = "After a change of a torrent whose transaction calls `ensure_process_torrent_jobs`, a job reads it"
-owner = ["migrations/00038_ensure_process_torrent_jobs.sql", "bitmagnet-rs/crates/bitmagnet-queue/src/producer_pg.rs"]
-spec = ["docs/dev/rust-rewrite/spec/ensure_job.spock", "bitmagnet-lean/Bitmagnet/Queue/EnsureJob.lean"]
+owner = ["migrations/00043_ensure_process_torrent_jobs_due_now.sql", "bitmagnet-rs/crates/bitmagnet-queue/src/producer_pg.rs"]
+spec = ["docs/dev/rust-rewrite/spec/ensure_job.spock", "docs/dev/rust-rewrite/spec/job_due_now.spock", "bitmagnet-lean/Bitmagnet/Queue/EnsureJob.lean"]
 programs = ["bitmagnet-processor", "bitmagnet-dht-crawler-app"]
 levels = [1, 2, 3]
-evidence = ["model ensure_job::*", "driver ensure_job::*", "theorem Bitmagnet.Queue.EnsureJob.*", "generated ensure_job"]
-bounds = "None for the theorems. Two torrents and three transactions in the model, 60 runs of the driver in each of three setups, and 3,000 generated calls that nobody disturbs."
-state = "The `process_torrent` worker calls it when it splits a job, and so do the batch job, Go's importer, and the crawlers of Go and Rust when they save torrents. That every program does is `every-change-asks`."
+evidence = ["model ensure_job::*", "driver ensure_job::*", "model job_due_now::*", "driver job_due_now::*", "theorem Bitmagnet.Queue.EnsureJob.*", "generated ensure_job"]
+bounds = "None for the theorems. Two torrents and three transactions in the model, 60 runs of the driver in each of three setups, and 3,000 generated calls that nobody disturbs. For a job that is due now, one torrent, two users and the crawler."
+state = "The `process_torrent` worker calls it when it splits a job, and so do the batch job, Go's importer, and the crawlers of Go and Rust when they save torrents. That every program does is `every-change-asks`. With `due_now`, the job is due at the commit too. No program asks for that yet. The JSON API's reprocess is to be the first ([#36](https://github.com/dashed/bitmagnet/issues/36))."
 missing = "A proof about the function itself. It is written in PL/pgSQL, and the theorems are about a definition in Lean."
 change = "None. One function in the database adds a job, or holds one that waits."
 technique = "Spock drives the real function. Lean proves the rule for any number of jobs, workers and changes, about a definition that is compared with the function."
@@ -447,12 +495,14 @@ priority = "P0"
 target = 3
 [guarantee.only_in]
 'ensure_process_torrent_jobs\(' = ["bitmagnet-queue/src/producer_pg.rs"]
+# It gives a job new tries, which is right only if a person has asked. So no crawler and no worker may be here.
+'ensure_jobs_due_now\(' = ["bitmagnet-queue/src/producer_pg.rs"]
 
 [[guarantee]]
 id = "every-change-asks"
 part = "Queue"
 promise = "Every program that changes a torrent calls `ensure_process_torrent_jobs` in the same transaction"
-owner = ["migrations/00038_ensure_process_torrent_jobs.sql"]
+owner = ["migrations/00043_ensure_process_torrent_jobs_due_now.sql"]
 programs = ["bitmagnet-dht-crawler-app"]
 state = "Go's crawler and importer do ([#117](https://github.com/dashed/bitmagnet/pull/117)), and so does Rust's crawler ([#89](https://github.com/dashed/bitmagnet/pull/89)). Only the Rust programs are searched for new writers. New counts of seeders and leechers ask for no job on purpose: the built-in workflow doesn't look at them, and each scrape would add a job. So a content row shows the counts of its last processing, as with Go. A workflow of one's own could look at them."
 bypasses = "Go's blob migration and its `extfix` write `files_data` without a job, and both can change what the classifier sees: the one gives a torrent the list of files that stood only in `torrent_files`, the other fills in missing extensions. The switch to Rust ends both. A reprocess, from the command line or the web UI, changes no torrent, but inserts its batch job itself."
@@ -519,7 +569,7 @@ spec = ["bitmagnet-lean/Bitmagnet/Queue/BatchPlan.lean", "bitmagnet-lean/Bitmagn
 programs = ["bitmagnet-processor"]
 levels = [1, 2, 3, 5]
 evidence = ["proof bitmagnet_batch_plan.*", "theorem Bitmagnet.Queue.batch_*", "theorem Bitmagnet.Queue.chunk_*", "generated batch_planner", "generated batch_runs"]
-controls = "22 bugs planted in the crate, one at a time, see [`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md#planted-bugs-in-the-batch-planner). Each stops a proof, 16 of them only because the proof no longer fits the changed code; for 20 of the 22 programs find a wrong answer, and for the 2 near 2^64 Lean proves that the lemma is false. Those in the planner around it are listed in [#102](https://github.com/dashed/bitmagnet/pull/102)."
+controls = "22 bugs planted in the crate, one at a time, see [`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md#planted-bugs-in-the-batch-planner). Each stops a proof, 16 of them only because the proof no longer fits the changed code; for 20 of the 22 programs find a wrong answer, and for the 2 near 2^64 Lean proves that the lemma is false. 18 more are planted in the planner around it, see [`batch-planner`](spec/planted/batch-planner.toml). Each fails the comparison with the definition in Lean, with the message that was written down before."
 state = "Level 5 is for the crate `bitmagnet-batch-plan`, which decides everything about a page: theorems about the translated code, see [`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md#the-batch-planner). They rest on Charon and Aeneas for the translation, which nothing proves. The planner around it, which turns the decisions into jobs, is at level 3."
 bounds = "The theorems have none, but some of them need a page size and a chunk size above 0. The comparison runs 20,000 generated cases."
 missing = "Nothing for level 5. Outside of the proof: the JSON of a job, the job for the next chunk, and the loop of the handler with the database in it. The comparison and the driver of the real worker cover them."
@@ -558,7 +608,7 @@ promise = "Each queue worker does its work with the rights that are listed for i
 owner = ["testdata/roles/process_torrent_batch.sql", "testdata/roles/process_torrent.sql"]
 programs = ["bitmagnet-processor"]
 levels = [3]
-evidence = ["driver batch_queue::batch_worker*", "driver queue_worker::*_worker*", "driver both_workers::*", "driver same_torrent::both_workers_on_one_torrent", "driver stale_results::two_rust_workers*", "driver lost_replies::real_worker*", "test worker_pg::lost_replies::each_commit_can_fail_or_go_unheard", "test queue_pg::rights::*"]
+evidence = ["driver batch_queue::batch_worker*", "driver queue_worker::*_worker*", "driver both_workers::*", "driver same_torrent::both_workers_on_one_torrent", "driver stale_results::two_rust_workers*", "driver lost_replies::real_worker*", "test worker_pg::lost_replies::each_commit_can_fail_or_go_unheard", "test worker_pg::start::*", "test queue_pg::rights::*"]
 controls = "Each right taken from its role, one at a time. `queue_pg::rights` fails without any one of the batch worker's. The drivers and `worker_pg` fail without any one of the `process_torrent` worker's, but for the two under Missing."
 bounds = "What the runs of these drivers execute."
 missing = "Two rights of the `process_torrent` worker that no test has been seen to miss: `DELETE` on `torrent_contents`, with which it replaces a classification, and `UPDATE` on `bloom_filters`, with which it blocks the hash of a deleted torrent. The driver of the deletions, `delete_drive`, still connects as a superuser. Nothing compares the files with the roles of a deployment."
@@ -620,7 +670,7 @@ spec = ["docs/dev/rust-rewrite/spec/lost_replies.spock"]
 programs = ["bitmagnet-processor"]
 levels = [1, 2, 3]
 evidence = ["model lost_replies::*", "driver lost_replies::*", "test worker_pg::lost_replies::*", "driver crawler_save::*"]
-bypasses = "Everybody who begins a transaction with sqlx: the files under `only_in`."
+bypasses = "Everybody who begins a transaction with sqlx: the files under `only_in`. One of them is no program's: `observer.rs` is a tool for tests, and writes only to a test database that is thrown away."
 bounds = "Up to three faults in a history of the worker, and in one of the crawler. The crawler's writer for sources is not driven."
 missing = "The other writers."
 change = "Each write goes through `BoundedTransaction`, whose commit has three answers and a time limit."
@@ -630,8 +680,10 @@ priority = "P0"
 target = 4
 needs = ["[#52](https://github.com/dashed/bitmagnet/issues/52)"]
 [guarantee.only_in]
-'\bpool\.begin(_with)?\(|transaction = self\.pool\.begin\(' = [
+'\b(pool(\(\))?|connection)\s*\.begin(_with)?\(' = [
+  "bitmagnet-blocking/src/filter.rs",
   "bitmagnet-blocking/src/versions.rs",
+  "bitmagnet-commit-trace/src/observer.rs",
   "bitmagnet-content-search/src/pg.rs",
   "bitmagnet-dht-crawler/src/pg_save.rs",
   "bitmagnet-graphql/src/schema/metrics.rs",
@@ -642,43 +694,46 @@ needs = ["[#52](https://github.com/dashed/bitmagnet/issues/52)"]
   "bitmagnet-processor/src/shadow.rs",
   "bitmagnet-processor/src/writer_load.rs",
   "bitmagnet-queue/src/claim.rs",
+  "bitmagnet-queue/src/producer_pg.rs",
 ]
 
 [[guarantee]]
 id = "deletions"
 part = "Classification and deletion"
 promise = "A torrent that the classifier deletes goes away, and no other, nor one that changed since it was read"
-owner = ["bitmagnet-rs/crates/bitmagnet-blocking/src/versions.rs", "bitmagnet-rs/crates/bitmagnet-blocking/src/pg.rs"]
-spec = ["docs/dev/rust-rewrite/spec/delete_jobs.spock"]
+owner = ["bitmagnet-rs/crates/bitmagnet-blocking/src/versions.rs", "bitmagnet-rs/crates/bitmagnet-blocking/src/filter.rs"]
+spec = ["docs/dev/rust-rewrite/spec/delete_jobs.spock", "bitmagnet-lean/Bitmagnet/Blocking/Versions.lean"]
 programs = ["bitmagnet-processor"]
 levels = [1, 2, 3]
-evidence = ["model delete_jobs::*", "driver delete_jobs::*", "generated deletes", "test worker_pg::deletes::*"]
-bounds = "Three torrents and one job at a time in the model, 27 histories for each setup, 80 generated ones."
-missing = "Types that keep a deletion apart that a user asked for (no version) from one that the classifier decided (with a version)."
+evidence = ["model delete_jobs::*", "driver delete_jobs::*", "generated deletes", "test worker_pg::deletes::*", "theorem Bitmagnet.Blocking.Versions.*", "generated versions", "test bitmagnet_blocking::versions::beside_lean::*"]
+controls = "In the same campaigns, and bugs planted in the Rust code, one at a time and started by hand: 11 of [`delete-jobs`](spec/planted/delete-jobs.toml), those of `stale-results` that delete, and 21 of [`versioned-mutation`](spec/planted/versioned-mutation.toml), in `hold_unchanged` and in the loader that reads the versions"
+bounds = "None for the theorems, but they take it that the versions come from the same snapshot as the rows that are classified, and that no transaction number comes back between a read and its comparison, for which 2^32 transactions would have to begin. Three torrents and one job at a time in the model, 27 histories for each setup, 80 generated ones, and 1,500 generated histories of other transactions beside `hold_unchanged`. A deletion waits for whoever is updating a source of the torrent. The two could deadlock, and then PostgreSQL ends one of them: read, not reproduced."
+missing = "A proof about the SQL itself: the theorems are about a definition in Lean that says what the statements do, and a comparison tries some orders of steps. Types that keep a deletion apart that a user asked for (no version) from one that the classifier decided (with a version)."
 change = "One statement, whose parameter says who decided."
-technique = "Lean for the rule of versions, for any number of writers. Types for the parameter."
+technique = "Lean proves the rule of versions for any number of writers, about a definition that is compared with the code. Types for the parameter."
 accept = "`DELETE FROM torrents` is left in one file, and a classifier's deletion without a version does not compile."
 priority = "P1"
 target = 4
 needs = ["[#47](https://github.com/dashed/bitmagnet/issues/47)", "[#101](https://github.com/dashed/bitmagnet/issues/101)"]
 [guarantee.only_in]
-'DELETE FROM (public\.)?torrents\b' = ["bitmagnet-blocking/src/pg.rs", "bitmagnet-blocking/src/versions.rs"]
+'DELETE FROM (public\.)?torrents\b' = ["bitmagnet-blocking/src/filter.rs", "bitmagnet-blocking/src/versions.rs"]
 
 [[guarantee]]
 id = "fresh-classification"
 part = "Classification and deletion"
 promise = "A result is saved only for the version of the torrent that it was made from, and one row is left"
 owner = ["bitmagnet-rs/crates/bitmagnet-blocking/src/versions.rs", "bitmagnet-rs/crates/bitmagnet-processor/src/persist.rs"]
-spec = ["docs/dev/rust-rewrite/spec/stale_results.spock", "docs/dev/rust-rewrite/spec/same_torrent.spock"]
+spec = ["docs/dev/rust-rewrite/spec/stale_results.spock", "docs/dev/rust-rewrite/spec/same_torrent.spock", "bitmagnet-lean/Bitmagnet/Blocking/Versions.lean"]
 programs = ["bitmagnet-processor"]
 levels = [1, 2, 3]
-evidence = ["model stale_results::*", "driver stale_results::*", "test worker_pg::stale::*", "model same_torrent::*", "driver same_torrent::*"]
-bounds = "Two workers, two torrents and up to three requests in the model. 30 histories for each setup on PostgreSQL."
-bypasses = "Go's worker, for as long as it runs: `known_limit_go_leaves_two_rows`. Two Rust workers leave one row."
-missing = "Anything that holds for more writers, and a save without a comparison that does not compile."
+evidence = ["model stale_results::*", "driver stale_results::*", "test worker_pg::stale::*", "model same_torrent::*", "driver same_torrent::*", "theorem Bitmagnet.Blocking.Versions.*", "generated versions", "test bitmagnet_blocking::versions::beside_lean::*", "test writer_load_pg::the_version_is_that_of_the_rows_that_were_loaded"]
+controls = "In the same campaigns, and bugs planted in the Rust code, one at a time and started by hand: 25 of [`stale-results`](spec/planted/stale-results.toml), and 21 of [`versioned-mutation`](spec/planted/versioned-mutation.toml), in `hold_unchanged` and in the loader that reads the versions"
+bounds = "None for the theorems, but they take it that whoever adds a row to `torrent_contents` has locked the torrent, that the versions come from the same snapshot as the rows that are classified, and that no transaction number comes back between a read and its comparison, for which 2^32 transactions would have to begin. Two workers, two torrents and up to three requests in the model. 30 histories for each setup on PostgreSQL, and 1,500 generated ones of other transactions beside `hold_unchanged`."
+bypasses = "Go's worker, for as long as it runs. It adds a row to `torrent_contents` without a lock on the torrent, so if both workers classify a torrent at the same time, both rows can stay: `known_limit_go_leaves_two_rows` shows it with the real workers, and `known_limit_go_adds_an_association` in Lean. Two Rust workers leave one row."
+missing = "A proof about the SQL itself, and a save without a comparison that does not compile."
 change = "None for this level. The save and the deletion share one comparison, `UnchangedTorrents`."
-technique = "Lean for the rule of versions, for any number of writers."
-accept = "`known_limit_go_leaves_two_rows` is gone from campaigns.txt, together with Go's worker."
+technique = "Lean proves the rule of versions for any number of writers, about a definition that is compared with the code."
+accept = "`known_limit_go_leaves_two_rows` is gone from campaigns.txt, together with Go's worker. Then the theorems' assumption about writers of `torrent_contents` is true: only `persist.rs` is left, and CI looks for others."
 priority = "P1"
 target = 3
 needs = ["queue-covers-change", "[#48](https://github.com/dashed/bitmagnet/issues/48)", "[#85](https://github.com/dashed/bitmagnet/pull/85)"]
@@ -686,25 +741,50 @@ needs = ["queue-covers-change", "[#48](https://github.com/dashed/bitmagnet/issue
 '(INSERT INTO|UPDATE|DELETE FROM) (public\.)?torrent_contents\b' = ["bitmagnet-processor/src/persist.rs"]
 
 [[guarantee]]
+id = "user-changes"
+part = "Classification and deletion"
+promise = "What a user is told of a deletion, a tag, a reprocess or a purge is true, a refused request changed nothing, and only an import brings a deleted torrent back"
+owner = [
+  "bitmagnet-rs/crates/bitmagnet-graphql/src/schema/queue_mutations.rs",
+  "bitmagnet-rs/crates/bitmagnet-graphql/src/schema/torrent_delete_mutations.rs",
+  "bitmagnet-rs/crates/bitmagnet-graphql/src/schema/torrent_reprocess_mutations.rs",
+  "bitmagnet-rs/crates/bitmagnet-graphql/src/schema/torrent_tag_mutations.rs",
+]
+spec = ["docs/dev/rust-rewrite/spec/user_changes.spock"]
+programs = ["bitmagnet-graphql"]
+levels = [1, 2, 3]
+evidence = ["model user_changes::*", "driver user_changes::*"]
+bounds = "One torrent, two requests, one worker, and up to one import and one failure of the worker. 30 histories on PostgreSQL. The crawler is only in the model, and a rematch is not driven."
+bypasses = "Go's server, for as long as it runs: nothing drives its changes beside a worker."
+missing = "One path for all changes. Today a purge waits for the worker, and a deletion that is sent again hits a torrent that was imported since."
+change = "Each change is one type with an answer, and one function opens the transaction, makes the change, commits and answers."
+technique = "The same driver, with the new functions and without the exceptions of today's."
+accept = "`driven` replaces `driven_as_before` in the tests, and a change that answers before its commit does not compile."
+priority = "P1"
+target = 4
+needs = ["blocked-stays-blocked", "[#36](https://github.com/dashed/bitmagnet/issues/36)"]
+
+[[guarantee]]
 id = "blocked-stays-blocked"
 part = "Classification and deletion"
 promise = "The hash of a deleted torrent is in the filter once the deletion is reported, whoever else writes it and whatever is killed"
-owner = ["bitmagnet-rs/crates/bitmagnet-blocking/src/pg.rs"]
-spec = ["docs/dev/rust-rewrite/spec/worker_loop/WorkerLoop.tla"]
-programs = ["bitmagnet-processor"]
-levels = [1]
-bypasses = "Go rewrites the whole filter."
-state = "The model shows that it does **not** hold today: a kill loses what is in memory (`known_limit_kill_loses_a_hash`)."
-bounds = "The filter forgets on purpose, so a hash can leave it again after some thousand others."
-missing = "The deletion and its entry in the filter in one transaction."
-change = "One function that deletes and blocks, and the lock on the filter in one place."
-technique = "Spock drives real workers that are killed, beside Go."
-accept = "`known_limit_kill_loses_a_hash` is gone from campaigns.txt."
-priority = "P0"
-target = 3
-needs = ["[#34](https://github.com/dashed/bitmagnet/issues/34)", "[#94](https://github.com/dashed/bitmagnet/pull/94)"]
+owner = ["bitmagnet-rs/crates/bitmagnet-blocking/src/filter.rs", "bitmagnet-rs/crates/bitmagnet-bloom/src/partial.rs"]
+spec = ["docs/dev/rust-rewrite/spec/blocked_hashes.spock", "docs/dev/rust-rewrite/spec/deletion_locks.spock", "docs/dev/rust-rewrite/spec/shared_filter.spock", "docs/dev/rust-rewrite/spec/stable_filter.spock"]
+programs = ["bitmagnet-processor", "bitmagnet-dht-crawler-app", "bitmagnet-graphql"]
+levels = [1, 2, 3]
+state = "The transaction that deletes a torrent writes its hash to the filter as its last act. Nothing waits in memory."
+evidence = ["model blocked_hashes::*", "model deletion_locks::*", "model shared_filter::*", "driver shared_filter::*", "generated blocked_histories"]
+bypasses = "Go has a buffer of its own, and loses what is in it when it is killed."
+bounds = "The filter forgets on purpose, so a hash can leave it again after some thousand others. One or two of our processes beside one of Go, and a few hashes."
+missing = "For level 4, a deletion that a user asked for and one of the classifier are two statements. Whoever has the filter's lock can only write the filter and commit already."
+change = "One statement, whose parameter says who decided, see `deletions`."
+technique = "Types for the parameter."
+accept = "`DELETE FROM torrents` is left in one file."
+priority = "P1"
+target = 4
+needs = ["[#34](https://github.com/dashed/bitmagnet/issues/34)", "[#101](https://github.com/dashed/bitmagnet/issues/101)"]
 [guarantee.only_in]
-'lo_put\(\$1|UPDATE (public\.)?bloom_filters|INSERT INTO (public\.)?bloom_filters' = ["bitmagnet-blocking/src/pg.rs"]
+'lo_put\(\$1|UPDATE (public\.)?bloom_filters|INSERT INTO (public\.)?bloom_filters' = ["bitmagnet-blocking/src/filter.rs"]
 
 [[guarantee]]
 id = "filter-cells"
@@ -716,7 +796,7 @@ levels = [5]
 state = "Proven for every content and every size that the constructor accepts, so also for both filters of production. What was just added is found directly afterwards. **It is not found forever**: the filter forgets on purpose, and an entry can be gone after three more. Recorded filters of Go are compared as well."
 evidence = ["harness bitmagnet_bloom::proofs::*"]
 controls = "21 bugs planted in the Rust code, one at a time, in CI: `kani_controls.py bitmagnet-bloom`"
-bounds = "Whole entries and the bytes of a stream are for five hash functions, as in production. That the hash is the one of Go is for recorded cases only. Proofs about entries replace the functions about cells by what is proven about them, and that step is by hand. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself)."
+bounds = "The proofs are about a filter in one piece. The worker touches only some pages of the shared one, with the same functions, and that it takes the right page is compared in generated cases. Whole entries and the bytes of a stream are for five hash functions, as in production. That the hash is the one of Go is for recorded cases only. Proofs about entries replace the functions about cells by what is proven about them, and that step is by hand. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself)."
 missing = "Nothing for level 5."
 change = "Done: the loop of a decrement has no division."
 technique = "Kani, for every value of a byte, an index and a start."
@@ -724,7 +804,7 @@ accept = "The harnesses run in CI, and a wrong mask, a wrong shift and a decreme
 priority = "P0"
 target = 5
 [guarantee.only_in]
-'StableBloomFilter::(new|from_bytes|read_from)\(' = ["bitmagnet-blocking/src/pg.rs", "bitmagnet-dht/src/dht_info_hash_deduper.rs"]
+'StableBloomFilter::(new|from_bytes|read_from)\(' = ["bitmagnet-blocking/src/filter.rs", "bitmagnet-dht/src/dht_info_hash_deduper.rs"]
 
 [[guarantee]]
 id = "parsers"
@@ -749,20 +829,21 @@ needs = ["[#57](https://github.com/dashed/bitmagnet/issues/57)"]
 [[guarantee]]
 id = "index-follows"
 part = "Search and storage"
-promise = "A search index has every change up to its watermark, also after a power cut, and catches up with a backlog of any size"
+promise = "A search index has every change up to its watermark, also after a power cut or once old deletions are pruned, and catches up with a backlog of any size"
 owner = ["bitmagnet-rs/crates/bitmagnet-search/src/writer.rs"]
 spec = ["docs/dev/rust-rewrite/spec/index_follow.spock", "docs/dev/rust-rewrite/spec/index_follow/IndexFollow.tla"]
 programs = ["bitmagnet-search"]
-levels = [1, 2, 3]
+levels = [1]
+state = "It does **not** hold today. `merge-base` prunes old deletions and does not look at how far an index is, so one that has not read them keeps those torrents and moves its watermark on (`known_limit_pruned_before_it_is_read`). As long as nothing is pruned too early, the evidence below establishes levels 2 and 3. No other model prunes, and no driver or generated history does."
 evidence = ["model index_follow::*", "chart index_follow/*", "driver index_follow::*", "generated index_follow_*", "test follow_pg::*"]
-bounds = "No commit is later than the lag of 30 seconds (`known_limit_a_late_commit`)."
-missing = "A design without that assumption, and a proof of the windows for every page size."
+bounds = "`merge-base` keeps the deletions of the last day before the cut of its base, unless `--prune-margin-secs` says otherwise. So only an index that is further behind loses any, such as one that was stopped for long or comes from an old copy. No commit is later than the lag of 30 seconds (`known_limit_a_commit_later_than_the_lag`)."
+missing = "A follower that notices that such deletions are gone, and refuses to go on. A design without the assumption about late commits, and a proof of the windows for every page size."
 change = "The next window and page are chosen by a function without a database."
 technique = "Aeneas on that function: windows leave no gap, and pages with equal times skip nothing."
-accept = "Theorems about the real function, and the known limit gone or decided."
+accept = "`known_limit_pruned_before_it_is_read` is gone from campaigns.txt, theorems about the real function, and the limit of late commits gone or decided."
 priority = "P2"
 target = 5
-needs = ["[#56](https://github.com/dashed/bitmagnet/issues/56)", "[#101](https://github.com/dashed/bitmagnet/issues/101)"]
+needs = ["[#213](https://github.com/dashed/bitmagnet/issues/213)", "[#56](https://github.com/dashed/bitmagnet/issues/56)", "[#101](https://github.com/dashed/bitmagnet/issues/101)"]
 
 [[guarantee]]
 id = "follower-wait"
@@ -869,3 +950,25 @@ accept = "A server that always sends an empty feed is refused, and so is the old
 priority = "P1"
 target = 3
 needs = ["[#37](https://github.com/dashed/bitmagnet/issues/37)", "[#90](https://github.com/dashed/bitmagnet/pull/90)"]
+
+# ---- Web app ----
+
+[[guarantee]]
+id = "webui-answers"
+part = "Web app"
+promise = "A page never shows an old answer as if it were the one to its question, and never waits forever"
+owner = ["webui-react/src/api/client.ts", "webui-react/src/api/questions.ts", "webui-react/src/api/hooks.ts"]
+spec = ["docs/dev/rust-rewrite/spec/webui_question.spock"]
+programs = ["webui-react"]
+levels = [1, 2, 3]
+state = "One client asks for all pages, over GraphQL or JSON. It gives up what nobody waits for, has the time limit, and asks again after a change."
+evidence = ["model webui_question::*", "driver webui_question::*"]
+bypasses = "A page that asks by itself. ESLint refuses `fetch`, React Query and the generated types outside `src/api`, and `src/api/bypass.test.ts` tries each of these. Someone could still switch the rule off for a line."
+bounds = "One page, 3 questions and 5 requests in the model. 100 histories of 40 steps for the real client, with its GraphQL side. What an answer says is not in here."
+missing = "Two pages with the same question at once. A change that ends in an error, although the server has made it."
+change = "None."
+technique = "None beyond this."
+accept = "It holds now, for one page."
+priority = "P2"
+target = 3
+needs = ["[#41](https://github.com/dashed/bitmagnet/issues/41)"]

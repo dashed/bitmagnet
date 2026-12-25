@@ -7,7 +7,7 @@
 //! what each side asked TMDB must be the same.
 //!
 //! Go cannot say what the worker must do with a job that it leaves alone,
-//! splits or carves up. [`settlement`] works that out from the request and the
+//! or splits. [`settlement`] works that out from the request and the
 //! worker's contract. It also records what the worker commits, and has Spock
 //! check that very run against `docs/dev/rust-rewrite/spec/sole_settlement.spock`.
 //! [`staging`] adds what chance rarely makes, and [`controls`] has one job for
@@ -38,15 +38,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use bitmagnet_blocking::BlockingManager;
+use bitmagnet_blocking::blocked;
 use bitmagnet_commit_trace::observer::Observer;
 use bitmagnet_commit_trace::process_torrent::{PRODUCER, WORKER};
 use bitmagnet_commit_trace::reader::Checker;
 use bitmagnet_content_search::PgContentSearch;
 use bitmagnet_live_parity::oracle::GoProcess;
+use bitmagnet_model::InfoHash;
 use bitmagnet_processor::{Materializer, ProcessTorrentWorker, ProcessTorrentWorkerConfig};
 use bitmagnet_queue::{
-    process_torrent_job, ActiveJobInsertReceipt, ProcessTorrentParams, QueueJobOptions, QueueStore,
+    fingerprint, process_torrent_job, ActiveJobInsertReceipt, ProcessTorrentParams, QueueJob,
+    QueueJobOptions, QueueStore, PROCESS_TORRENT,
 };
 use bitmagnet_resolver::LiveContentResolver;
 use bitmagnet_tmdb::{TmdbClient, TmdbConfig};
@@ -69,8 +71,6 @@ struct Sides {
     go_db: PgPool,
     /// The worker beside Go, and the one that is alone.
     rust: [ProcessTorrentWorker; 2],
-    /// Each worker's blocking manager.
-    blocking: [BlockingManager; 2],
     rust_db: PgPool,
     /// What queues the jobs there. The observer tells it from the worker.
     producer: PgPool,
@@ -139,7 +139,6 @@ impl Sides {
             Arc::new(PgContentSearch::with_associations(rust_db.clone())),
             Arc::new(TmdbClient::new(config).expect("a TMDB client")),
         ));
-        let blocking = [(); 2].map(|()| BlockingManager::new(rust_db.clone()));
         let rust = [false, true].map(|sole| {
             ProcessTorrentWorker::new(
                 QueueStore::new(rust_db.clone()),
@@ -148,7 +147,6 @@ impl Sides {
                     runtime.handle().clone(),
                 )
                 .expect("compile the classifier"),
-                Arc::new(blocking[usize::from(sole)].clone()),
                 ProcessTorrentWorkerConfig {
                     organic_max_priority: Some(20),
                     max_excluded: 1_000_000,
@@ -163,7 +161,6 @@ impl Sides {
             go: Mutex::new(go),
             go_db,
             rust,
-            blocking,
             rust_db,
             producer,
             rust_url,
@@ -173,15 +170,20 @@ impl Sides {
         }
     }
 
-    /// Queues a job. Returns its id.
+    /// Queues a job with exactly this payload, as Go would. Returns its id.
     fn enqueue(&self, pool: &PgPool, payload: &str, priority: i32) -> String {
         self.runtime.block_on(async {
-            let params: ProcessTorrentParams = serde_json::from_str(payload).expect("a payload");
             let options = QueueJobOptions {
                 priority,
                 ..QueueJobOptions::default()
             };
-            let job = process_torrent_job(&params, options).expect("a job");
+            let any = process_torrent_job(&ProcessTorrentParams::default(), options);
+            // `ProcessTorrentParams` would drop repeats before the worker sees them.
+            let job = QueueJob {
+                fingerprint: fingerprint(PROCESS_TORRENT, payload),
+                payload: payload.to_owned(),
+                ..any.expect("a job")
+            };
             match QueueStore::new(pool.clone())
                 .insert_job_idempotent(&job)
                 .await
@@ -270,16 +272,21 @@ impl Sides {
     /// The torrents that the worker deleted and did not block. What Go has
     /// blocked is out of reach here.
     fn unblocked(&self, scenario: &Scenario) -> Vec<String> {
-        let blocking = &self.blocking[usize::from(scenario.job.sole)];
-        let committed = self.runtime.block_on(store::read(&self.rust_db, ""));
-        (scenario.info_hashes())
-            .filter(|hash| !has_torrent(&committed, hash))
-            .filter(|hash| {
-                let hash = [hash.parse().expect("an info hash")];
-                let passes = self.runtime.block_on(blocking.filter(&hash));
-                !passes.expect("read the blocked hashes").is_empty()
-            })
-            .collect()
+        self.runtime.block_on(async {
+            let committed = store::read(&self.rust_db, "").await;
+            let gone: Vec<InfoHash> = (scenario.info_hashes())
+                .filter(|hash| !has_torrent(&committed, hash))
+                .map(|hash| hash.parse().expect("an info hash"))
+                .collect();
+            let mut connection = self.rust_db.acquire().await.expect("a connection");
+            let blocked = blocked(&mut connection, &gone)
+                .await
+                .expect("ask the filter");
+            (gone.iter())
+                .filter(|hash| !blocked.contains(hash))
+                .map(ToString::to_string)
+                .collect()
+        })
     }
 }
 
@@ -383,11 +390,6 @@ const REACHED: &[&str] = &[
     "replayed by Spock",
 ];
 
-/// Whether a line of a job's error is about a torrent that the worker refuses.
-fn is_refusal(line: &str) -> bool {
-    line.starts_with("hint: ") || line.starts_with("ambiguous: ")
-}
-
 /// `run` without the queue, which [`settlement`] checks by the contract.
 fn without_jobs(run: &Run) -> Run {
     let mut run = run.clone();
@@ -431,18 +433,8 @@ fn judge(
     let rust = sides.settle(name, scenario, around, &expected, poll);
     describe(scenario, &go);
     let mut wrong: Vec<String> = rust.objections.iter().map(ToString::to_string).collect();
-    match (rust.fate, &expected.others) {
-        (Fate::Processed | Fate::PutOff, None) => wrong.push(differences(&go, &rust.run)),
-        // The rest of the job is as Go leaves it without the refused torrents. If
-        // it fails, its error has a line more for each of these.
-        (Fate::Processed | Fate::PutOff, Some(others)) => {
-            let mut rust = rust.run.clone();
-            if let Some(error) = &mut rust.error {
-                error.retain(|line| !is_refusal(line));
-            }
-            wrong.push(differences(&without_jobs(others), &without_jobs(&rust)));
-        }
-        _ => {}
+    if [Fate::Processed, Fate::PutOff].contains(&rust.fate) && expected.others.is_none() {
+        wrong.push(differences(&go, &rust.run));
     }
     wrong.retain(|wrong| !wrong.is_empty());
     let unblocked = sides.unblocked(scenario);
@@ -472,11 +464,8 @@ fn go_and_the_worker_commit_the_same() {
                 });
             classify(true, rust.fate.label());
             classify(rust.verdict.is_some(), "replayed by Spock");
-            if let Some(reason) = rust.left_out {
-                classify(true, reason);
-            }
-            let in_part = rust.fate == Fate::Processed && expected.others.is_some();
-            classify(in_part, "refused in part");
+            classify(rust.verdict.is_none(), settlement::FARES_OTHERWISE);
+            classify(expected.refuses_a_part(), "refused in part");
             let report = format!("{}\n{}", scenario.payload(), wrong.join("\n"));
             TestResult::check(wrong.is_empty(), report)
         },
@@ -490,13 +479,8 @@ fn go_and_the_worker_commit_the_same() {
     assert!(seen * 100 >= report.tests, "{label}: {seen} jobs");
     let replayed = count("replayed by Spock");
     println!("{} jobs: {replayed} replayed by Spock", report.tests);
-    for reason in settlement::EXCLUSIONS {
-        println!("  {} not: {reason}", count(reason));
-    }
-    let excluded: u64 = settlement::EXCLUSIONS
-        .iter()
-        .map(|reason| count(reason))
-        .sum();
+    let excluded = count(settlement::FARES_OTHERWISE);
+    println!("  {excluded} not: {}", settlement::FARES_OTHERWISE);
     assert_eq!(
         replayed + excluded,
         report.tests,

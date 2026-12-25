@@ -42,7 +42,7 @@ fn go_write_set_oracle_matches_all_classifier_corpus_torrents() {
         let info_hash = ProtocolId::from_hex(&fixture.input.info_hash)
             .unwrap_or_else(|err| panic!("{}: parse info hash: {err}", fixture.id));
         let params = ProcessTorrentParams {
-            info_hashes: vec![info_hash],
+            info_hashes: info_hash.into(),
             ..ProcessTorrentParams::default()
         };
         let actual = materializer

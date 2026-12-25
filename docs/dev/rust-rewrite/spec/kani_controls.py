@@ -15,15 +15,10 @@ It works on copies of the workspace, as many at a time as KANI_JOBS says.
 
 import json
 import os
-import shutil
 import sys
-import tempfile
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
-from pathlib import Path
-from queue import SimpleQueue
 
 import campaigns
+from controls import copies, each, part_of, planted, verdict, with_bug
 
 BLOOM = "bitmagnet-bloom", "src/lib.rs", "proofs"
 ADDRESS = "bitmagnet-dht", "src/compact.rs", "compact::proofs"
@@ -31,21 +26,27 @@ SCRAPE = "bitmagnet-dht", "src/scrape.rs", "scrape::proofs"
 INBOUND = "bitmagnet-dht", "src/inbound.rs", "inbound::proofs"
 MESSAGE = "bitmagnet-dht", "src/inbound.rs", "inbound::message_proofs"
 ANSWER = "bitmagnet-dht", "src/inbound.rs", "inbound::answer_proofs"
+SKIP = "bitmagnet-dht", "src/inbound.rs", "inbound::skip_proofs"
+RECEIVE = "bitmagnet-dht", "src/failed_receive.rs", "failed_receive::proofs"
+TABLE = "bitmagnet-dht", "src/transaction/table.rs", "transaction::table::proofs"
 WAIT = "bitmagnet-common", "src/backoff.rs", "backoff::proofs"
 BACKOFF = "bitmagnet-queue", "src/backoff.rs", "backoff::proofs"
+TIMES = "bitmagnet-program", "src/stop.rs", "stop::proofs"
+REQUESTS = "bitmagnet-program", "src/lib.rs", "stop::proofs"
 
 # The bug, the harness that refuses it, what the failed check says, and the edits that plant it.
 CONTROLS = {
     BLOOM: [
         ("a read takes a bit of the next cell", "reading_a_cell_of_2_bits_gives_them",
          "value >> place & 1 == 1",
-         ("data[byte_index] >> byte_offset) & mask)", "data[byte_index] >> byte_offset) & (mask << 1 | 1))")),
+         ("data.byte(byte_index) >> byte_offset) & mask)",
+          "data.byte(byte_index) >> byte_offset) & (mask << 1 | 1))")),
         ("a read puts the bits of the second byte over those of the first",
          "reading_a_cell_of_3_bits_gives_them", "value >> place & 1 == 1",
          ("        output_shift += take;\n", "")),
         ("a write clears a bit of the next cell", "writing_a_cell_changes_its_bits_and_no_others",
          "bit(cells, position) == expected",
-         ("(data[byte_index] & !mask)", "(data[byte_index] & !(mask << 1 | mask))")),
+         ("(data.byte(byte_index) & !mask)", "(data.byte(byte_index) & !(mask << 1 | mask))")),
         ("a write puts the same bits into both bytes", "writing_a_cell_changes_its_bits_and_no_others",
          "bit(cells, position) == expected",
          ("value = if take == 8 { 0 } else { value >> take };", "value = if take == 8 { 0 } else { value };")),
@@ -73,29 +74,27 @@ CONTROLS = {
          ("for offset in 0..count {", "for offset in 0..count + 1 {")),
         ("a decrement stops at the last cell of the filter",
          "a_decrement_takes_one_from_each_cell_of_its_run_down_to_zero", "invariant",
-         ("            ahead - cell_count\n", "            cell_count - 1\n")),
+         ("        ahead - cell_count\n", "        cell_count - 1\n")),
         ("`add` leaves out a cell of the entry", "right_after_add_an_entry_is_found", "filter.test(&[0])",
-         ("for ordinal in 0..self.geometry.hash_functions() {\n            let index = bloom_index(low, high, ordinal, self.geometry.cell_count());\n            set_cell(",
-          "for ordinal in 1..self.geometry.hash_functions() {\n            let index = bloom_index(low, high, ordinal, self.geometry.cell_count());\n            set_cell(")),
+         ("for &index in &addition.set {", "for &index in &addition.set[1..] {")),
         ("`add` decrements after it has filled the cells",
          "add_fills_the_cells_of_the_entry_and_decrements_one_run",
          "after == after_an_add(&filter, &entry, start, index, before)",
-         ("        self.decrement(source);\n        let (low, high) = hash_kernel(data);\n        for ordinal",
-          "        let (low, high) = hash_kernel(data);\n        for ordinal"),
-         ("                self.geometry.max_cell_value(),\n            );\n        }\n        self\n",
-          "                self.geometry.max_cell_value(),\n            );\n        }\n        self.decrement(source);\n        self\n")),
+         ("    decrement_adjacent(\n        cells,\n        bits_per_cell,\n        addition.decrement_start,\n        geometry.decrement_cells(),\n        geometry.cell_count(),\n    );\n",
+          ""),
+         ("        set_cell(cells, bits_per_cell, index, geometry.max_cell_value());\n    }\n",
+          "        set_cell(cells, bits_per_cell, index, geometry.max_cell_value());\n    }\n    decrement_adjacent(\n        cells,\n        bits_per_cell,\n        addition.decrement_start,\n        geometry.decrement_cells(),\n        geometry.cell_count(),\n    );\n")),
         ("`add` fills a cell with one less", "an_entry_outlives_two_more_but_not_always_three", "filter.test(&[0])",
-         ("                index,\n                self.geometry.max_cell_value(),\n            );",
-          "                index,\n                self.geometry.max_cell_value() - 1,\n            );")),
+         ("index, geometry.max_cell_value());", "index, geometry.max_cell_value() - 1);")),
         ("`test` is content with one cell", "test_finds_an_entry_if_and_only_if_none_of_its_cells_is_zero",
          "found == zeros == 0",
-         ("(0..self.geometry.hash_functions()).all(", "(0..self.geometry.hash_functions()).any(")),
+         ("indices(data, geometry).all(", "indices(data, geometry).any(")),
         ("`test` finds everything", "a_new_filter_finds_nothing", "new(geometry).test(&[0])",
-         ("self.geometry.bits_per_cell(), index) != 0\n", "self.geometry.bits_per_cell(), index) < 255\n")),
+         ("geometry.bits_per_cell(), index) != 0)\n", "geometry.bits_per_cell(), index) < 255)\n")),
         ("`test_and_add` looks after the decrement", "test_and_add_answers_like_test_and_leaves_what_add_leaves",
          "answer == found",
-         ("        let mut member = true;\n", "        let mut member = true;\n        self.decrement(source);\n"),
-         ("        self.decrement(source);\n        let max =", "        let max =")),
+         ("        let member = self.test(data);\n        apply(&mut *self.cells, self.geometry, &addition);\n",
+          "        apply(&mut *self.cells, self.geometry, &addition);\n        let member = self.test(data);\n")),
         ("the numbers have their lowest byte first",
          "a_filter_is_written_as_go_writes_it", "is_header(&written.header, geometry, &indexes)",
          ("writer.write_all(&value.to_be_bytes())", "writer.write_all(&value.to_le_bytes())"),
@@ -279,6 +278,69 @@ CONTROLS = {
          ("b\"BFpe\" => {\n                    let (offset, value) = self.parse_bytes(\"r.BFpe\")?;\n                    response.peers_bloom",
           "b\"BFpe\" => {\n                    let (offset, value) = self.parse_bytes(\"r.BFpe\")?;\n                    response.seeders_bloom")),
     ],
+    SKIP: [
+        ("a string takes the byte behind it", "a_string_is_a_part_of_the_input", "end <= cursor.input.len()",
+         ("self.offset = end;\n        Ok((offset, value))", "self.offset = end + 1;\n        Ok((offset, value))")),
+        ("a raw string takes the byte behind it", "a_raw_string_is_a_part_of_the_input", "end <= cursor.input.len()",
+         ("self.offset = end;\n        Ok(value)", "self.offset = end + 1;\n        Ok(value)")),
+        ("a number needs no end", "a_number_is_a_part_of_the_input", "end <= cursor.input.len()",
+         ("\n        if self.input.get(self.offset) != Some(&b'e') {", "\n        if false {")),
+        ("an x is taken for a value", "a_skipped_value_ends_inside_the_input", "start < end",
+         ("b'd' => self.skip_generic_dictionary(depth)?,", "b'd' => self.skip_generic_dictionary(depth)?,\n            b'x' => {}")),
+        ("a skipped list takes the byte behind it", "a_skipped_list_ends_inside_the_input", "end <= cursor.input.len()",
+         ("self.skip_generic(depth + 1)?;\n        }\n        Ok(())\n    }\n\n    fn skip_generic_dictionary",
+          "self.skip_generic(depth + 1)?;\n        }\n        self.offset += 1;\n        Ok(())\n    }\n\n"
+          "    fn skip_generic_dictionary")),
+        ("a skipped dictionary takes the byte behind it", "a_skipped_dictionary_ends_inside_the_input",
+         "end <= cursor.input.len()",
+         ("self.require_dictionary_value()?;\n            self.skip_generic(depth + 1)?;\n        }\n",
+          "self.require_dictionary_value()?;\n            self.skip_generic(depth + 1)?;\n        }\n        self.offset += 1;\n")),
+        ("a raw number needs no end", "a_skipped_raw_value_ends_inside_the_input", "end <= cursor.input.len()",
+         ("\n                if self.input.get(self.offset) != Some(&b'e') {", "\n                if false {")),
+        ("a raw container takes the byte behind it", "a_skipped_raw_container_ends_inside_the_input",
+         "end <= cursor.input.len()",
+         ("self.skip_raw(depth + 1)?;\n        }\n", "self.skip_raw(depth + 1)?;\n        }\n        self.offset += 1;\n")),
+    ],
+    RECEIVE: [
+        ("after a failed receive there is no wait", "each_failure_in_a_row_waits_twice_as_long_and_the_fifth_is_the_last",
+         "wait == expected", ("FIRST_WAIT_MS: u64 = 100;", "FIRST_WAIT_MS: u64 = 0;")),
+        ("a socket that is gone is tried for ever", "each_failure_in_a_row_waits_twice_as_long_and_the_fifth_is_the_last",
+         "wait == expected", ("if in_a_row >= GONE_AFTER {", "if in_a_row == GONE_AFTER {")),
+        ("the socket gets one more try", "the_socket_is_gone_one_and_a_half_seconds_after_the_first_failure",
+         "waited == ", ("GONE_AFTER: u32 = 5;", "GONE_AFTER: u32 = 6;")),
+    ],
+    TABLE: [
+        ("an ID is free as soon as its query has ended", "the_id_rests_after_a_query_that_was_sent_and_is_free_after_another",
+         "only its own ID has changed", ("*slot = Slot::Resting { asked, until };", "*slot = Slot::Free;")),
+        ("so its late answer ends another query", "an_answer_ends_no_other_query_while_its_id_rests_and_another_is_free",
+         "table.answer(later, id, asked) == Answer::Late", ("*slot = Slot::Resting { asked, until };", "*slot = Slot::Free;")),
+        ("an open query loses its ID", "a_new_query_gets_an_id_that_is_free_or_else_the_one_whose_rest_ends_first",
+         "an open query keeps its ID", ("Self::Open { .. } => false,", "Self::Open { .. } => true,")),
+        ("an ID that rests is given out like a free one",
+         "a_new_query_gets_an_id_that_is_free_or_else_the_one_whose_rest_ends_first", "a free ID goes first",
+         ("Self::Resting { until, .. } => *until <= now,", "Self::Resting { .. } => true,")),
+        ("an ID is given out early although another is free",
+         "a_new_query_gets_an_id_that_is_free_or_else_the_one_whose_rest_ends_first", "a free ID goes first",
+         ("Ok(_) if self.slots.iter().any(|slot| slot.is_free(now)) => {", "Ok(_) if false => {")),
+        ("the ID whose rest ends last is given out early",
+         "a_new_query_gets_an_id_that_is_free_or_else_the_one_whose_rest_ends_first", "the others rest longer",
+         (".min_by_key(", ".max_by_key(")),
+        ("an ID rests a moment too long", "a_new_query_gets_no_id_only_if_all_are_open_or_the_source_fails",
+         "it was taken", ("*until <= now,", "*until < now,")),
+        ("nobody hears that all IDs are open", "a_new_query_gets_no_id_only_if_all_are_open_or_the_source_fails",
+         "one_is_free && times == IDS", (".ok_or(NotOpened::AllAreOpen)", ".ok_or(NotOpened::OnlyTakenIds)")),
+        ("all IDs are open, and only the source's error is heard",
+         "a_new_query_gets_no_id_only_if_all_are_open_or_the_source_fails", "!all_are_open &&",
+         ("Err(_) if self.slots.iter().all(Slot::is_open) =>", "Err(_) if false =>")),
+        ("the answer's address isn't compared",
+         "an_answer_ends_only_the_wait_of_the_query_that_has_its_id_and_asked_this_node", "the registry hears what it was",
+         ("Some(Slot::Open { asked, way }) if *asked == from => {", "Some(Slot::Open { way, .. }) => {")),
+        ("an answer is late however long its ID has rested",
+         "an_answer_ends_only_the_wait_of_the_query_that_has_its_id_and_asked_this_node", "the registry hears what it was",
+         ("if *asked == from && now < *until => Answer::Late,", "if *asked == from => Answer::Late,")),
+        ("an ID that rests counts as open", "the_count_is_that_of_the_open_queries",
+         "table.count_open() == expected", ("filter(|slot| slot.is_open())", "filter(|slot| !matches!(slot, Slot::Free))")),
+    ],
     WAIT: [
         ("the first failure waits twice as long", "the_first_failure_waits_the_first_wait",
          "wait == ", ("failures.saturating_sub(1)", "failures")),
@@ -295,6 +357,44 @@ CONTROLS = {
         ("the first failure keeps a long interval",
          "a_loop_always_pauses_and_after_a_failure_at_most_five_minutes", "wait <= 300",
          ("if failures == 0 {", "if failures <= 1 {")),
+    ],
+    TIMES: [
+        ("a short stop has no time for the work", "a_stop_takes_its_whole_limit_and_the_work_has_the_greater_part",
+         "the work has three quarters", ("(stop / 4).min(RESERVE)", "(stop / 4).max(RESERVE)")),
+        ("a short stop leaves too little for its end",
+         "a_stop_takes_its_whole_limit_and_the_work_has_the_greater_part", "and no more",
+         ("(stop / 4).min(RESERVE)", "(stop / 5).min(RESERVE)")),
+        ("a stop can take longer than a day", "a_stop_takes_its_whole_limit_and_the_work_has_the_greater_part",
+         "the parts add up to the limit", ("let stop = stop.min(DAY);", "")),
+        ("a nanosecond is lost", "a_stop_takes_its_whole_limit_and_the_work_has_the_greater_part",
+         "the parts add up to the limit", ("let last = reserve - count;", "let last = count;")),
+        ("the work's own time has no limit", "the_work_can_have_a_time_of_its_own", "the work has its time",
+         ("(finish.min(DAY), RESERVE)", "(finish, RESERVE)")),
+        ("the end is taken from the work's own time", "the_work_can_have_a_time_of_its_own", "the work has its time",
+         ("(finish.min(DAY), RESERVE)", "(finish.min(DAY).saturating_sub(RESERVE), RESERVE)")),
+        ("the start has no limit", "each_part_of_the_end_has_its_share", "the start has its limit",
+         ("start: start_within.min(DAY)", "start: start_within")),
+        ("a client can take the whole last share", "each_part_of_the_end_has_its_share",
+         "a client has half of the last share", ("http: last / 2", "http: last")),
+        ("the grace period is rounded down", "the_grace_period_is_the_shortest_that_is_enough", "it is enough",
+         ("needed.as_secs() + u64::from(needed.subsec_nanos() > 0)", "needed.as_secs()")),
+        ("the grace period is rounded up when it is whole", "the_grace_period_is_the_shortest_that_is_enough",
+         "and no longer than it has to be", ("u64::from(needed.subsec_nanos() > 0)", "1")),
+        ("a pod is told what it has anyway", "the_grace_period_is_the_shortest_that_is_enough",
+         "30 seconds are there anyway", ("(seconds > 30)", "(seconds >= 30)")),
+        ("the second signal is not heard", "a_second_signal_can_only_shorten_the_time_to_finish", "at the signal",
+         ("|hurried| hurried.min(self.finish)", "|_| self.finish")),
+        ("a late second signal makes the stop longer", "a_second_signal_can_only_shorten_the_time_to_finish",
+         "when its limit is over", ("|hurried| hurried.min(self.finish)", "|hurried| hurried")),
+    ],
+    REQUESTS: [
+        ("no time is left to send the answer", "a_stop_leaves_a_request_its_time_if_that_is_less_than_a_day",
+         "with a second for the answer",
+         ("Self::OfTheWork(limit.saturating_add(TO_SEND_AN_ANSWER))", "Self::OfTheWork(limit)")),
+        ("the end is taken from the requests", "a_stop_leaves_a_request_its_time_if_that_is_less_than_a_day",
+         "with a second for the answer",
+         ("Self::OfTheWork(limit.saturating_add(TO_SEND_AN_ANSWER))",
+          "Self::Whole(limit.saturating_add(TO_SEND_AN_ANSWER))")),
     ],
     BACKOFF: [
         ("the wait has no limit, as it was", "the_wait_is_the_formula_up_to_the_longest_wait",
@@ -332,47 +432,15 @@ def kani(crate, harness, workspace):
     return ["no verdict"]
 
 
-def planted(text, edits):
-    for old, new in edits:
-        if text.count(old) != 1:
-            raise SystemExit(f"`{old}` is {text.count(old)} times in the code, so this control needs a change")
-        text = text.replace(old, new)
-    return text
-
-
-def refused(place, control, workspace):
+def refused(planting, workspace):
     """Whether this bug is refused as predicted, in this copy of the workspace."""
-    (crate, file, module), (bug, harness, check, *edits) = place, control
-    path = workspace / "crates" / crate / file
-    original = path.read_text()
-    try:
-        path.write_text(planted(original, edits))
+    (crate, file, module), (bug, harness, check, *edits) = planting
+    with with_bug(workspace / "crates" / crate / file, edits):
         failed = kani(crate, f"{module}::{harness}", workspace)
-    finally:
-        path.write_text(original)
     caught = failed is not None and any(check in one for one in failed)
     print(f"{'refused' if caught else 'NOT AS PREDICTED'}: {bug}\n  {harness}: "
           + ("proven" if failed is None else "; ".join(failed)), flush=True)
     return caught
-
-
-@contextmanager
-def copies(count):
-    """Copies of the workspace, with what Kani has built there, beside all else that the repository has."""
-    def other_builds(folder, names):
-        return set(names) - {"kani"} if Path(folder) == campaigns.WORKSPACE / "target" else ()
-
-    with tempfile.TemporaryDirectory() as scratch:
-        made = []
-        for number in range(count):
-            here = Path(scratch) / str(number)
-            here.mkdir()
-            for entry in campaigns.WORKSPACE.parent.iterdir():
-                if entry != campaigns.WORKSPACE:
-                    (here / entry.name).symlink_to(entry)
-            made.append(shutil.copytree(campaigns.WORKSPACE, here / campaigns.WORKSPACE.name,
-                                        symlinks=True, ignore=other_builds))
-        yield made
 
 
 def main():
@@ -384,29 +452,10 @@ def main():
         return 0
     crates = sys.argv[1:]
     part = crates.pop() if crates and "/" in crates[-1] else "1/1"
-    first, step = map(int, part.split("/"))
-    # Each job gets as many as the others, from all files together.
-    mine = [(place, control) for place, controls in CONTROLS.items() if not crates or place[0] in crates
-            for control in controls][first - 1::step]
-    if not mine:
-        sys.exit("no bug is planted in this part")
-    at_once = min(int(os.environ.get("KANI_JOBS", "2")), len(mine))
-    free = SimpleQueue()
-
-    def one(planting):
-        workspace = free.get()
-        try:
-            return refused(*planting, workspace)
-        finally:
-            free.put(workspace)
-
-    with copies(at_once) as made, ThreadPoolExecutor(at_once) as pool:
-        for workspace in made:
-            free.put(workspace)
-        wrong = [control[0] for (_, control), caught in zip(mine, pool.map(one, mine)) if not caught]
-    print(*(["", "Not as predicted:", *wrong] if wrong else
-            [f"Each of the {len(mine)} was refused, for the reason that was predicted."]), sep="\n")
-    return 1 if wrong else 0
+    mine = part_of([(place, control) for place, controls in CONTROLS.items()
+                    if not crates or place[0] in crates for control in controls], part)
+    with copies(min(int(os.environ.get("KANI_JOBS", "2")), len(mine)), "kani") as made:
+        return verdict([control[0] for _, control in mine], each(mine, refused, made))
 
 
 if __name__ == "__main__":

@@ -22,12 +22,8 @@ use tokio::task::JoinHandle;
 /// What a commit makes durable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Commit {
-    /// The retry job for the torrents that failed.
-    Publish,
-    /// The filter of blocked torrents, and the deletion of those torrents.
-    Flush,
-    /// What the job writes about its torrents. That can be nothing, if a flush
-    /// has already deleted those that it is to delete.
+    /// What the job writes about its torrents: it saves some, and deletes and
+    /// blocks others.
     Persist,
     /// The job's own row.
     Settle,
@@ -44,17 +40,13 @@ impl Commit {
                 .iter()
                 .any(|verb| sql.trim_start().starts_with(verb))
         };
-        // A split inserts jobs in the transaction that settles, and a flush deletes torrents.
+        // New jobs are inserted in the transaction that settles.
         if any("UPDATE queue_jobs") {
             Some(Self::Settle)
-        } else if any("lo_put") {
-            Some(Self::Flush)
         } else if (statements.iter())
             .any(|sql| sql.contains("FROM public.torrents") && sql.contains("SKIP LOCKED"))
         {
             Some(Self::Persist)
-        } else if any("ensure_process_torrent_jobs") {
-            Some(Self::Publish)
         } else {
             statements.iter().any(writes).then_some(Self::Other)
         }

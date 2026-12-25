@@ -1,0 +1,912 @@
+// What is left after a user deletes a torrent, tags it, has it classified again, or purges the queue,
+// while a worker is in the middle of its job, the crawler finds the torrent again, and someone
+// imports it on purpose.
+//
+// One torrent. A request is one transaction. Its client may lose the answer and send it again.
+//
+// Code: the seven changes in bitmagnet-graphql (torrent_delete_mutations.rs, torrent_tag_mutations.rs,
+// torrent_reprocess_mutations.rs, queue_mutations.rs), and the worker in bitmagnet-processor.
+
+type Request;
+
+type Change =
+    | Delete
+    // Gives it the user's tag, or takes it away.
+    | Tag
+    | Untag
+    // Asks for a new classification.
+    | Reprocess
+    // Empties the queue, a part with each request.
+    | Purge
+
+// How often a client sends a request again after it lost the answer.
+const REPEATS: Nat;
+// How often the crawler finds the torrent, how often someone imports it after it was deleted, and
+// how often a worker fails or is killed.
+const FINDS: Nat;
+const IMPORTS: Nat;
+const KILLS: Nat;
+
+// ---- What each part does
+
+type ToARunningJob =
+// Leaves it alone, and says so.
+    | Skips
+    // Waits until the job is over. Nobody else gets at the queue meanwhile, if it is a TRUNCATE.
+    | Waits
+    // Takes it away under the worker.
+    | Takes
+
+const PURGE: ToARunningJob;
+// How many jobs a purge deletes at most, unless it is a TRUNCATE. Many ended jobs take long, and a
+// request has little time.
+const PART: Nat;
+// Whether its answer says that there are more.
+const SAYS_WHAT_IS_LEFT: Bool;
+
+type OnActive =
+// A job that waits is enough. If it runs, there is one more after it.
+    | IsHeldOrFollowed
+    // Any active job is enough, also one that has read the torrent before.
+    | IsEnough
+    // There is always one more.
+    | IsIgnored
+    // The server classifies the torrent itself, beside the worker.
+    | ClassifiesItself
+
+const REPROCESS: OnActive;
+// Whether it makes a job due that waits for its next try.
+const PULLS_FORWARD: Bool;
+
+type AtTheWrite =
+// The worker writes what it found, whatever has become of the torrent.
+    | WritesBlindly
+    // It needs the torrent to be there, as before #85.
+    | NeedsTheTorrent
+    // It needs what it has read: nobody has written the torrent or its content since. Otherwise it
+    // writes nothing, and a new job reads the torrent as it is now.
+    | NeedsTheSame
+
+// There is one worker here. If it is the only one that writes content, the last two are both enough
+// for it. Two can have jobs for the same torrent at once. Then only the last is: stale_results.spock.
+const WORKER: AtTheWrite;
+// Whether the crawler asks the filter of deleted torrents once more in the transaction that saves.
+const CRAWLER_LOOKS_AGAIN: Bool;
+// Whether a deletion adds the hash to that filter in its own transaction.
+const DELETES_AND_BLOCKS: Bool;
+// Whether a worker that finds no torrent asks that filter, and takes a deleted one for done.
+const KNOWS_THE_DELETED: Bool;
+// Whether it leaves a torrent alone that came after the one that the user saw.
+const DELETES_WHAT_WAS_SEEN: Bool;
+// Each of these is wrong.
+const ANSWERS_BEFORE_THE_COMMIT: Bool;
+const WRITES_BEFORE_IT_REFUSES: Bool;
+const REFUSES_EVERYTHING: Bool;
+const DELETE_DOES_NOTHING: Bool;
+
+type Answer =
+    | Done
+    // Some jobs are gone, and more are left. The app asks again.
+    | Partly
+    // There is no such torrent.
+    | NotFound
+    // There is a newer one than the user saw.
+    | Changed
+    // The database failed.
+    | Failed
+
+type Phase =
+    | New
+    // Its transaction is open, and nobody sees what it does yet. `saw`: which torrent the user saw.
+    // `told`: the client has an answer.
+    | Open { change: Change, saw: Nat, told: Bool }
+    // It is over, and the answer is not out yet.
+    | Over { change: Change, saw: Nat, answer: Answer }
+    // The client has it.
+    | Answered { change: Change, answer: Answer }
+
+// What a torrent was found to be.
+type Content =
+// By the worker, which asks for films.
+    | Film
+    // By a server that classifies without asking anybody, if nothing was found before.
+    | Unknown
+
+type Worker =
+    | Idle
+    // It has claimed a job, and has read whether the torrent is there, and its content. `changed`:
+    // someone has written what it read since.
+    | Working { found: Bool, read: Set<Content>, changed: Bool }
+    // It has committed what it had to write, and ends the job in a second transaction. If the
+    // torrent had changed, that one also puts it back: it adds a job that reads the torrent again.
+    | Settling { puts_back: Bool }
+
+struct State {
+    torrent: Bool,
+    // How often it was imported again. Each time it is another torrent, with its own creation time.
+    imports: 0..=IMPORTS,
+    // The filter has its hash. Here it is exact, and has it for good. The real one forgets with age,
+    // and says "blocked" of a few hashes that nobody deleted.
+    blocked: Bool,
+    tagged: Bool,
+    // Its rows in torrent_contents.
+    contents: Set<Content>,
+    // The jobs that wait, for this torrent. Number 1 is the job itself, the others are its copies.
+    waiting: Set<Nat>,
+    // Those of them that failed, and wait for their next try. It can be hours away.
+    delayed: Set<Nat>,
+    // The row of the job that a worker has. A purge can take it.
+    running: Set<Nat>,
+    worker: Worker,
+    // The crawler has asked the filter, and is about to save.
+    found: Bool,
+    requests: Map<Request, Phase>,
+    repeats: 0..=REPEATS,
+    finds: 0..=FINDS,
+    kills: 0..=KILLS,
+    // Only rules read these. A deletion was committed, and no import since.
+    deleted: Bool,
+    // A request deleted an import that its user has not seen.
+    undone: Bool,
+    // Somebody asked for a classification, and no worker has read the torrent since.
+    wanted: Bool,
+    // A worker wrote what it found, and its job was gone before it could say so.
+    half: Bool,
+    // A client was told of a change that never came, or only in part, or a refused request changed
+    // something.
+    lied: Bool,
+    // Someone waited for a worker's job to end.
+    waited: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            torrent: true,
+            imports: 0,
+            blocked: false,
+            tagged: false,
+            contents: {},
+            waiting: {1},
+            delayed: {},
+            running: {},
+            worker: Idle,
+            found: false,
+            requests: {r -> New for r: Request},
+            repeats: 0,
+            finds: 0,
+            kills: 0,
+            deleted: false,
+            undone: false,
+            wanted: false,
+            half: false,
+            lied: false,
+            waited: false,
+        }
+    }
+
+    fn put(self, r: Request, phase: Phase) -> State {
+        Self {
+            ..self,
+            requests: self.requests.update(r, phase),
+        }
+    }
+
+    // ---- The requests
+
+    action send(self, r: Request, change: Change) -> State {
+        require self.requests[r] == New;
+        self.put(r, Open { change, saw: self.imports, told: ANSWERS_BEFORE_THE_COMMIT })
+    }
+
+    // The change is there all at once, or not at all.
+    action commit(self, r: Request) -> State {
+        require let Open { change, saw, told } = self.requests[r];
+        require !(change == Purge && PURGE == Waits && self.running != {});
+        if REFUSES_EVERYTHING {
+            self.put(r, Over { change, saw, answer: Failed })
+        } else if (change == Tag || change == Reprocess) && !self.torrent {
+            let refused = self.put(r, Over { change, saw, answer: NotFound });
+            Self {
+                ..refused,
+                tagged: refused.tagged || (WRITES_BEFORE_IT_REFUSES && change == Tag),
+                lied: refused.lied || WRITES_BEFORE_IT_REFUSES,
+            }
+        } else if change == Delete && DELETES_WHAT_WAS_SEEN && self.torrent && saw < self.imports {
+            self.put(r, Over { change, saw, answer: Changed })
+        } else {
+            let changed = self.changed(change, saw);
+            let rest = change == Purge && SAYS_WHAT_IS_LEFT && changed.waiting != {};
+            let answer = if rest { Partly } else { Done };
+            let over = changed.put(r, Over { change, saw, answer });
+            Self {
+                ..over,
+                lied: over.lied || (answer == Done && !over.is_done(change)),
+            }
+        }
+    }
+
+    // Whether the change is there that a client is told of.
+    fn is_done(self, change: Change) -> Bool {
+        match change {
+            Delete => !self.torrent,
+            Tag => self.tagged,
+            Untag => !self.tagged,
+            // This has its own rules.
+            Reprocess => true,
+            Purge => self.waiting == {},
+        }
+    }
+
+    // The database fails, and rolls back.
+    action roll_back(self, r: Request) -> State {
+        require let Open { change, saw, told } = self.requests[r];
+        let over = self.put(r, Over { change, saw, answer: Failed });
+        Self {
+            ..over,
+            lied: over.lied || told,
+        }
+    }
+
+    action answer(self, r: Request) -> State {
+        require let Over { change, saw, answer } = self.requests[r];
+        require answer != Partly;
+        self.put(r, Answered { change, answer })
+    }
+
+    // The app purges until nothing is left.
+    action ask_again(self, r: Request) -> State {
+        require let Over { change, saw, answer } = self.requests[r];
+        require answer == Partly;
+        self.put(r, Open { change, saw, told: ANSWERS_BEFORE_THE_COMMIT })
+    }
+
+    // The client lost the answer, or gave up before. A user, a browser or a proxy sends it again,
+    // as it was.
+    action repeat(self, r: Request) -> State {
+        require let Over { change, saw, answer } = self.requests[r];
+        require self.repeats < REPEATS;
+        let again = self.put(r, Open { change, saw, told: ANSWERS_BEFORE_THE_COMMIT });
+        Self {
+            ..again,
+            repeats: self.repeats + 1,
+        }
+    }
+
+    fn changed(self, change: Change, saw: Nat) -> State {
+        match change {
+            Delete => if DELETE_DOES_NOTHING { self } else { self.without_the_torrent(saw) },
+            Tag => Self {
+                ..self,
+                tagged: true,
+            },
+            Untag => Self {
+                ..self,
+                tagged: false,
+            },
+            Reprocess => self.reprocessed(),
+            Purge => self.purged(),
+        }
+    }
+
+    fn without_the_torrent(self, saw: Nat) -> State {
+        Self {
+            ..self,
+            torrent: false,
+            blocked: self.blocked || DELETES_AND_BLOCKS,
+            tagged: false,
+            contents: {},
+            worker: if self.torrent { self.after_a_change() } else { self.worker },
+            deleted: true,
+            undone: self.undone || (self.torrent && saw < self.imports),
+            wanted: false,
+        }
+    }
+
+    fn purged(self) -> State {
+        let part = if PURGE == Skips {
+            {n for n in self.waiting if {m for m in self.waiting if m < n}.len() < PART}
+        } else {
+            self.waiting
+        };
+        Self {
+            ..self,
+            waiting: self.waiting - part,
+            delayed: self.delayed - part,
+            running: if PURGE == Takes { {} } else { self.running },
+            // The user wants the jobs gone, those too that they asked for.
+            wanted: false,
+            waited: self.waited || PURGE == Waits,
+        }
+    }
+
+    // The first number that no active job has.
+    fn next_job(self) -> Set<Nat> {
+        let free = {1, 2, 3} - self.waiting - self.running;
+        {
+            n for n in free if all m in free {
+                n <= m
+            }
+        }
+    }
+
+    // As ensure_job.spock has it: the job itself, unless it is active. Then one that waits is
+    // enough, and otherwise there is a copy.
+    fn with_a_job(self) -> Set<Nat> {
+        if 1 in (self.waiting | self.running) && self.waiting != {} {
+            self.waiting
+        } else {
+            self.waiting | self.next_job()
+        }
+    }
+
+    fn reprocessed(self) -> State {
+        let asked = Self {
+            ..self,
+            wanted: true,
+        };
+        match REPROCESS {
+            IsHeldOrFollowed => Self {
+                ..asked,
+                waiting: self.with_a_job(),
+                delayed: if PULLS_FORWARD { {} } else { self.delayed },
+            },
+            IsEnough => Self {
+                ..asked,
+                waiting: self.waiting | ({1} - self.running),
+            },
+            IsIgnored => Self {
+                ..asked,
+                waiting: self.waiting | self.next_job(),
+            },
+            // It takes the place of the rows that it has read, as a worker does. It keeps a film that
+            // was found before: that is a hint for it, unless the user asks for a rematch, which is not
+            // here.
+            ClassifiesItself => Self {
+                ..asked,
+                contents: if Film in self.contents { {Film} } else { {Unknown} },
+                worker: self.after_a_change(),
+                wanted: false,
+            },
+        }
+    }
+
+    // ---- The worker
+
+    // What it is at after somebody else has written the torrent or its content.
+    fn after_a_change(self) -> Worker {
+        match self.worker {
+            Working { found, read, changed } => Working { found, read, changed: found },
+            _ => self.worker,
+        }
+    }
+
+    // The next try of a job that failed has come.
+    action wait_for_a_try(self, job: Nat) -> State {
+        require job in self.delayed;
+        Self {
+            ..self,
+            delayed: self.delayed - {job},
+        }
+    }
+
+    action claim(self, job: Nat) -> State {
+        require self.worker == Idle && job in self.waiting - self.delayed;
+        Self {
+            ..self,
+            waiting: self.waiting - {job},
+            running: {job},
+            worker: Working { found: self.torrent, read: self.contents, changed: false },
+            wanted: false,
+        }
+    }
+
+    // It writes the content. If it had found no torrent, there is nothing to do for one that was
+    // deleted. Otherwise the job fails, and runs again later.
+    action write(self) -> State {
+        require let Working { found, read, changed } = self.worker;
+        let writes = match WORKER {
+            WritesBlindly => found,
+            NeedsTheTorrent => found && self.torrent,
+            NeedsTheSame => found && !changed,
+        };
+        if writes {
+            Self {
+                ..self,
+                torrent: true,
+                contents: (self.contents - read) | {Film},
+                worker: Settling { puts_back: false },
+            }
+        } else if found && WORKER == NeedsTheSame {
+            // One that is gone needs nothing.
+            Self {
+                ..self,
+                worker: Settling { puts_back: self.torrent },
+            }
+        } else if !found && self.blocked && KNOWS_THE_DELETED {
+            Self {
+                ..self,
+                worker: Settling { puts_back: false },
+            }
+        } else {
+            self.fail_the_job()
+        }
+    }
+
+    // Something else goes wrong: the search for films, or the one connection that it reads with. It
+    // still has the one with its claim, and says there that the job failed.
+    action fail(self) -> State {
+        require let Working { found, read, changed } = self.worker;
+        require found && self.kills < KILLS;
+        Self {
+            ..self.fail_the_job(),
+            kills: self.kills + 1,
+        }
+    }
+
+    fn fail_the_job(self) -> State {
+        Self {
+            ..self.give_the_job_back(),
+            delayed: self.delayed | self.running,
+        }
+    }
+
+    action settle(self) -> State {
+        require let Settling { puts_back } = self.worker;
+        let ended = Self {
+            ..self,
+            running: {},
+            worker: Idle,
+            half: self.half || self.running == {},
+        };
+        Self {
+            ..ended,
+            waiting: if puts_back { ended.with_a_job() } else { ended.waiting },
+        }
+    }
+
+    // It is killed, or loses all its connections.
+    action lose_the_worker(self) -> State {
+        require self.worker != Idle && self.kills < KILLS;
+        Self {
+            ..self.give_the_job_back(),
+            kills: self.kills + 1,
+        }
+    }
+
+    // The job is there again, unless someone took it away.
+    fn give_the_job_back(self) -> State {
+        Self {
+            ..self,
+            waiting: self.waiting | self.running,
+            running: {},
+            worker: Idle,
+        }
+    }
+
+    // ---- The crawler
+
+    action find(self) -> State {
+        require !self.found && !self.blocked && self.finds < FINDS;
+        Self {
+            ..self,
+            found: true,
+            finds: self.finds + 1,
+        }
+    }
+
+    // It saves the torrent with a job, as crawler_save.spock has it.
+    action save(self) -> State {
+        require self.found;
+        if self.blocked && CRAWLER_LOOKS_AGAIN {
+            Self {
+                ..self,
+                found: false,
+            }
+        } else {
+            Self {
+                ..self,
+                found: false,
+                torrent: true,
+                waiting: self.with_a_job(),
+                worker: self.after_a_change(),
+            }
+        }
+    }
+
+    // ---- The importer. It asks no filter: whoever imports a torrent wants it.
+
+    action import(self) -> State {
+        require !self.torrent && self.imports < IMPORTS;
+        Self {
+            ..self,
+            torrent: true,
+            imports: self.imports + 1,
+            deleted: false,
+            waiting: self.with_a_job(),
+        }
+    }
+
+    // ---- What happens next
+
+    action goes_on(self, r: Request) -> State {
+        any { self.commit(r), self.answer(r), self.ask_again(r), }
+    }
+
+    // What goes on by itself.
+    action work(self) -> State {
+        any {
+            any r: Request {
+                self.goes_on(r)
+            },
+            any job in {1, 2, 3} {
+                self.claim(job)
+            },
+            self.write(),
+            self.settle(),
+            self.save(),
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.work(),
+            any r: Request {
+                any change in {c for c: Change} {
+                    self.send(r, change)
+                },
+                self.roll_back(r),
+                self.repeat(r),
+            },
+            any job in {1, 2, 3} {
+                self.wait_for_a_try(job)
+            },
+            self.fail(),
+            self.lose_the_worker(),
+            self.find(),
+            self.import(),
+        }
+    }
+
+    // ---- Rules
+
+    // Only an import brings it back.
+    fn a_deleted_torrent_stays_away(self) -> Bool {
+        self.deleted ==> !self.torrent && !self.tagged && self.contents == {}
+    }
+
+    fn an_import_stays(self) -> Bool {
+        !self.undone
+    }
+
+    fn a_job_is_recorded_whole(self) -> Bool {
+        !self.half
+    }
+
+    fn answers_are_true(self) -> Bool {
+        !self.lied
+    }
+
+    fn one_content(self) -> Bool {
+        self.contents.len() <= 1
+    }
+
+    // Requests that come twice, and users who click twice, do not fill the queue: there is one job
+    // and one copy of it, however often they ask.
+    fn few_jobs_wait(self) -> Bool {
+        (self.waiting | self.running).len() <= 2
+    }
+
+    // A classification that somebody asked for reads the torrent as it is after that.
+    fn a_reprocess_has_its_job(self) -> Bool {
+        self.wanted ==> self.waiting != {}
+    }
+
+    // That job does not wait for a next try that is hours away.
+    fn a_reprocess_runs_soon(self) -> Bool {
+        self.wanted && self.waiting != {} ==> self.waiting - self.delayed != {}
+    }
+
+    fn nobody_waits_for_a_worker(self) -> Bool {
+        !self.waited
+    }
+
+    // A request fails only if the database does, which `next` lets happen and `work` does not.
+    fn a_refusal_has_a_reason(self, next: State) -> Bool {
+        all r: Request {
+            match next.requests[r] {
+                Over { change, saw, answer } => {
+                    self.requests[r] == next.requests[r]
+                    || (answer == NotFound ==> !self.torrent)
+                    && (answer == Changed ==> self.torrent && saw < self.imports)
+                },
+                _ => true,
+            }
+        }
+    }
+
+    // A deletion makes no job fail: only what `fail` stands for does.
+    fn a_job_fails_for_a_reason(self, next: State) -> Bool {
+        next.delayed - self.delayed != {} ==> next.kills > self.kills
+    }
+
+    // Nothing but its commit shows a request to others, and only the user's requests touch the tag.
+    fn only_a_commit_changes_the_tag(self, next: State) -> Bool {
+        self.tagged != next.tagged
+        ==> exists r: Request {
+            match next.requests[r] {
+                Over { change, saw, answer } => answer == Done
+                && self.requests[r] != next.requests[r],
+                _ => false,
+            }
+        }
+    }
+
+    // If the database does not fail, every request gets done, or hears that there is no torrent.
+    fn every_request_is_answered() -> Temporal {
+        all r: Request {
+            leads_to(
+                fn(s: State) {
+                    s.requests[r] != New
+                },
+                fn(s: State) {
+                    match s.requests[r] {
+                        Answered { change, answer } => answer != Failed,
+                        _ => false,
+                    }
+                }
+            )
+        }
+    }
+
+    // The database does not fail here.
+    action next_without_failures(self) -> State {
+        any {
+            self.work(),
+            any r: Request {
+                any change in {c for c: Change} {
+                    self.send(r, change)
+                },
+                self.repeat(r),
+            },
+            any job in {1, 2, 3} {
+                self.wait_for_a_try(job)
+            },
+            self.fail(),
+            self.lose_the_worker(),
+            self.find(),
+            self.import(),
+        }
+    }
+}
+
+model changes {
+    type Request = {a, b};
+    symmetry = [Request];
+    const REPEATS = 1;
+    const FINDS = 1;
+    const IMPORTS = 1;
+    const KILLS = 1;
+    const PURGE = Skips;
+    const PART = 1;
+    const SAYS_WHAT_IS_LEFT = true;
+    const REPROCESS = IsHeldOrFollowed;
+    const PULLS_FORWARD = true;
+    const WORKER = NeedsTheSame;
+    const CRAWLER_LOOKS_AGAIN = true;
+    const DELETES_AND_BLOCKS = true;
+    const KNOWS_THE_DELETED = true;
+    const DELETES_WHAT_WAS_SEEN = true;
+    const ANSWERS_BEFORE_THE_COMMIT = false;
+    const WRITES_BEFORE_IT_REFUSES = false;
+    const REFUSES_EVERYTHING = false;
+    const DELETE_DOES_NOTHING = false;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::a_deleted_torrent_stays_away,
+        State::an_import_stays,
+        State::a_job_is_recorded_whole,
+        State::answers_are_true,
+        State::one_content,
+        State::few_jobs_wait,
+        State::a_reprocess_has_its_job,
+        State::a_reprocess_runs_soon,
+        State::nobody_waits_for_a_worker,
+    ];
+    step_properties = [
+        State::a_refusal_has_a_reason,
+        State::a_job_fails_for_a_reason,
+        State::only_a_commit_changes_the_tag,
+    ];
+    deadlock = false;
+}
+
+model every_change_gets_done {
+    ..changes;
+    symmetry = [];
+    invariants = [];
+    step_properties = [];
+    next = State::next_without_failures;
+    properties = [State::every_request_is_answered];
+    // Nothing is said about the worker: it may stop for good. That must not keep a request.
+    fairness = [
+        all r: Request {
+            weakly_fair(fn(s: State) { s.goes_on(r) })
+        },
+    ];
+}
+
+// The real functions, one worker and no crawler: drive-changes.sh.
+model driven {
+    ..changes;
+    symmetry = [];
+    const REPEATS = 2;
+    const FINDS = 0;
+}
+
+// The seven changes as they were written after Go. The invariants that are left hold for them.
+model driven_as_before {
+    ..driven;
+    const PURGE = Waits;
+    const REPROCESS = ClassifiesItself;
+    const DELETES_WHAT_WAS_SEEN = false;
+    invariants = [
+        State::a_deleted_torrent_stays_away,
+        State::a_job_is_recorded_whole,
+        State::answers_are_true,
+        State::one_content,
+    ];
+}
+
+// The wait is its only difference: a part is all jobs that there can be.
+model purge_skips {
+    ..driven_as_before;
+    const PURGE = Skips;
+    const PART = 3;
+}
+
+model reprocess_queues {
+    ..driven_as_before;
+    const REPROCESS = IsHeldOrFollowed;
+}
+
+model bug_a_worker_writes_blindly {
+    ..changes;
+    const WORKER = WritesBlindly;
+    expect = invariant(State::a_deleted_torrent_stays_away);
+}
+
+model bug_a_crawler_asked_too_early {
+    ..changes;
+    const CRAWLER_LOOKS_AGAIN = false;
+    expect = invariant(State::a_deleted_torrent_stays_away);
+}
+
+model bug_a_deletion_does_not_block {
+    ..changes;
+    const DELETES_AND_BLOCKS = false;
+    step_properties = [];
+    expect = invariant(State::a_deleted_torrent_stays_away);
+}
+
+// The torrent was deleted before the worker read it. The job failed, and ran again until it had no
+// try left.
+model before_a_deletion_fails_a_job {
+    ..changes;
+    const KNOWS_THE_DELETED = false;
+    expect = step_property(State::a_job_fails_for_a_reason);
+}
+
+// The answer was lost, someone imported the torrent, and the browser sends the request again.
+model before_a_repeated_deletion_undoes_an_import {
+    ..changes;
+    const DELETES_WHAT_WAS_SEEN = false;
+    expect = invariant(State::an_import_stays);
+}
+
+model bug_a_deletion_does_nothing {
+    ..changes;
+    const DELETE_DOES_NOTHING = true;
+    expect = invariant(State::answers_are_true);
+}
+
+model bug_a_purge_hides_the_rest {
+    ..changes;
+    const SAYS_WHAT_IS_LEFT = false;
+    expect = invariant(State::answers_are_true);
+}
+
+model bug_a_failed_job_is_soon_enough {
+    ..changes;
+    const PULLS_FORWARD = false;
+    expect = invariant(State::a_reprocess_runs_soon);
+}
+
+model bug_a_purge_takes_a_running_job {
+    ..changes;
+    const PURGE = Takes;
+    expect = invariant(State::a_job_is_recorded_whole);
+}
+
+model before_a_purge_waits_for_the_worker {
+    ..changes;
+    const PURGE = Waits;
+    expect = invariant(State::nobody_waits_for_a_worker);
+}
+
+// Two that write content leave two rows. Since #85 the worker sees the other one's, and puts the
+// torrent back.
+model before_the_server_classifies_itself {
+    ..changes;
+    const REPROCESS = ClassifiesItself;
+    const WORKER = NeedsTheTorrent;
+    step_properties = [];
+    expect = invariant(State::one_content);
+}
+
+model bug_a_running_job_is_enough {
+    ..changes;
+    const REPROCESS = IsEnough;
+    expect = invariant(State::a_reprocess_has_its_job);
+}
+
+model bug_each_reprocess_adds_a_job {
+    ..changes;
+    const REPROCESS = IsIgnored;
+    expect = invariant(State::few_jobs_wait);
+}
+
+model bug_answers_before_the_commit {
+    ..changes;
+    const ANSWERS_BEFORE_THE_COMMIT = true;
+    expect = invariant(State::answers_are_true);
+}
+
+model bug_a_refused_request_leaves_something {
+    ..changes;
+    const WRITES_BEFORE_IT_REFUSES = true;
+    invariants = [State::answers_are_true];
+    expect = invariant(State::answers_are_true);
+}
+
+model bug_refuses_everything {
+    ..every_change_gets_done;
+    const REFUSES_EVERYTHING = true;
+    expect = property(State::every_request_is_answered);
+}
+
+test as_before {
+    model = driven_as_before;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-changes.sh";
+    // It leaves a file as evidence that each situation came up which this is about.
+    args = ["--each-happens"];
+    // The driver can't see what only the rules read.
+    coverage = partial;
+    seeds = 30;
+    steps = 40;
+    strategy = random;
+    disabled_every = 10;
+}
+
+// The real functions must not fit the other models, or the steps above would not tell them apart.
+//
+// This one has to leave its model at the commit of a purge while the worker has a job. The model lets
+// the purge go on, and the real one waits, which the driver reports as a refused step.
+test a_purge_waits {
+    ..as_before;
+    args = [];
+    model = purge_skips;
+    expect = refused_enabled;
+}
+
+// This one has to leave its model at the commit of a reprocess, in `contents`: the real one leaves the
+// server's own row, and the model none.
+test a_server_classifies {
+    ..as_before;
+    args = [];
+    model = reprocess_queues;
+    expect = diverges;
+}

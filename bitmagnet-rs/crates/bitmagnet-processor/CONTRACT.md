@@ -28,10 +28,11 @@ file.
 | `torrent_contents` | `SELECT`, `INSERT`, `DELETE`, and `UPDATE` of all but `id`, `info_hash`, `created_at` and `published_at` | the result |
 | `content` | `SELECT`, `INSERT`, and `UPDATE` of all but `type`, `source`, `id` and `created_at` | the content that it found |
 | `content_attributes`, `content_collections`, `content_collections_content` | `SELECT`, `INSERT` | what belongs to it |
-| `bloom_filters` | `SELECT`, `INSERT`, `UPDATE (oid, updated_at)` | the filter of deleted torrents |
+| `bloom_filters` | `SELECT (key, oid)`; and `INSERT`, `UPDATE (oid, updated_at)` if there is no filter yet | the filter of deleted torrents |
 
 It also needs `USAGE` on the schema `public`. The filter is a large object and belongs to the role
-that made it. If that was another role, the worker needs `SELECT` and `UPDATE` on that object too.
+that made it. If that was another role, the worker needs `SELECT` and `UPDATE` on that object too. It
+asks for them when it starts, and ends with the reason if one is missing.
 The built-in classifier adds no tags. One that does would need `INSERT` on `torrent_tags`.
 
 ## Milestone 1: write-set materialization
@@ -61,37 +62,25 @@ complete.
 ## Milestone 2: supported-path PostgreSQL transaction kernel
 
 `persist_write_set` now reproduces the Go transaction order for the currently
-supported unattached-content path: blocker call before the transaction, stale
+supported unattached-content path: stale
 `torrent_contents` deletes, 100-row classified-content upserts, 100-row
-`torrent_tags` inserts with `ON CONFLICT DO NOTHING`, and whole-torrent deletes.
+`torrent_tags` inserts with `ON CONFLICT DO NOTHING`, and whole-torrent deletes, which also block
+the hashes ([Milestone 18](#milestone-18-a-hash-is-blocked-with-the-deletion)).
 It requires the source-derived `seeders`/`leechers`/`published_at`/`tsv` image
 explicitly because those fields are intentionally excluded from the stable M1
 comparison projection. It also converts the normalized episode string back to
 Go's JSONB map shape and validates Go's tag-name hook.
 
 The milestone-2 live-PostgreSQL gate ran against goose 26 and proved upsert/delete/tag
-semantics, blocker-before-delete ordering, exact microsecond timestamps, and
+semantics, exact microsecond timestamps, and
 full rollback when a late tag write fails.
-
-The concrete persistent-manager adapter checkpoint is
-`5f4f1d92c85222ab92476dcee977ce27f7addacc`. It parses the complete deletion
-batch before mutation, delegates exactly once to the shared blocking manager
-with `flush = false`, and preserves input order and duplicates until the
-manager-owned set buffer. Parse or manager failure aborts before the processor
-transaction and retains the original error in the existing boxed source chain.
-At that checkpoint, all 52 processor release tests passed, with the one
-explicitly opt-in PostgreSQL test ignored; release all-target checking, Clippy
-with warnings denied, rustdoc with warnings denied, formatting, and diff checks
-also passed. These are offline source and compile gates for the adapter, not a
-new live-PostgreSQL or large-object validation.
 
 Rust deliberately handles a deletion-only write set even though Go currently
 returns early when a batch produces no `torrent_contents`, dropping deletion
 hashes collected from that batch before `persist` can block or delete them.
 `PreparedWriteSet::is_empty` includes whole-info-hash deletes, and an offline
 regression test freezes that correctness improvement. Exact parity is claimed
-for the pre-transaction blocking boundary once Go reaches `persist`, not for
-that Go orchestration bug. Until Milestone 15 the writer plan returned early as
+once Go reaches `persist`, not for that Go orchestration bug. Until Milestone 15 the writer plan returned early as
 Go does, so the worker never reached this.
 
 The writer-plan checkpoint composes the bounded writer loader,
@@ -112,7 +101,7 @@ without taking queue ownership. A partial-success plan carries a Go-compatible
 classifier flags, exact missing-hash prefix, and max-retries value). The stable
 `WriteSet.failed_info_hashes` remains sorted and deduplicated for comparison, but
 the plan now carries separate fingerprint-significant retry order: every missing
-requested hash first, in original request order and including duplicates, followed
+requested hash first, in original request order, followed
 by loaded classifier failures in Rust's first-request processing order. Go appends
 that classifier-failure suffix from concurrent goroutines, so its concrete order
 is nondeterministic. Rust's suffix is the same logical retry set and a valid Go
@@ -120,26 +109,23 @@ completion order. Its fingerprint follows the shared queue contract for that
 concrete order, but production mixed-owner dedup must not rely on Rust and Go
 constructing the same fingerprint for a batch with loaded classifier failures.
 
-The coordinator requires a `RetryPublisher` to make sure that a job reads these torrents
-again, before it invokes the existing blocker/transaction kernel. `QueueStore` implements
-that with `ensure_jobs`, in a transaction of its own: if an identical job waits, that one
-does it, and if one is running, a copy is queued. Go's `ON CONFLICT DO NOTHING` skips the
-insert in both cases. The receipt, and any later persistence error, say whether a job was
-published. Publish failure prevents any blocker or
-live-table mutation; a later persistence failure deliberately does not retract the
-already-durable retry. When every classification failed it returns an error without
-publishing or persisting so the source queue job owns ordinary retry handling. A
-plan with nothing to classify, delete or retry is acknowledged without invoking the
-kernel. Go does that even if the plan contains delete signals, and Rust did until
-Milestone 15.
+The coordinator makes sure that a job reads these torrents again: `ensure_jobs` queues it
+after the live tables are written, and if that fails, the caller gets an error. The worker
+does it in the transaction that settles the job ([Milestone 17](#milestone-17-new-jobs-come-with-the-settle)).
+If an identical job waits, that one does it, and if one is running, a copy is queued. Go
+inserts its job first, and its `ON CONFLICT DO NOTHING` skips the insert in both cases. When
+every classification failed, the coordinator returns an error and writes nothing, so the
+source job owns ordinary retry handling. A plan with nothing to classify, delete or retry is
+acknowledged without invoking the kernel. Go does that even if the plan contains delete
+signals, and Rust did until Milestone 15.
 
 The plan also retains a structured ordered failure ledger separate from its
 canonical comparison set. One aggregate missing-hash cause preserves the original
-request order and duplicates and renders exactly `missing N info hashes`; loaded
+request order and renders `missing N info hashes`, where Go counts a hash that the job
+names twice as two; loaded
 classifier errors follow in Rust's first-request processing order with their raw
 messages. `AllFailed` renders those causes newline-separated like Go's
-`errors.Join`. Retry-publication failure appends the publisher error to the same
-image, while a persistence failure after successful publication carries only the
+`errors.Join`. A persistence failure carries only the
 persistence error plus the durable retry receipt. The classifier suffix remains
 one valid Go goroutine-completion order, not a claim that mixed owners choose the
 same concrete order.
@@ -154,7 +140,7 @@ order and multiplicity independent of the canonical comparison set, publish-
 before-persist ordering, exact joined failure rendering, publish-failure
 short-circuiting, retry survival and receipt retention after a late persistence
 error, all-failed handling, deletions as work of their own, and
-the public seam's publish-failure short circuit before both the blocker and a
+the public seam's publish-failure short circuit before a
 closed database pool. No consumer, application wiring, migration, Tantivy
 dual-write, or live PostgreSQL mutation was added by this checkpoint. Direct
 `QueueStore` publication still requires table `INSERT` and therefore remains a
@@ -167,9 +153,7 @@ This is not yet the complete runtime persistence milestone:
   owns their additive attribute, collection, and link rows; the disconnected
   writer admits reused rows only after bounded full hydration;
 - the plan still needs a persisting writer runtime and live-queue lifecycle after
-  the remaining safety gates pass;
-- application composition still needs to share the manager across callers and
-  flush it after all producers stop but before the PostgreSQL pool closes; and
+  the remaining safety gates pass; and
 - at milestone 2, queue retry wiring, post-commit Tantivy dual-write, the
   poll-mirror, and the full write-set comparator remained outstanding.
   Milestone 4 covers the comparator. The poll-mirror has come and gone
@@ -303,9 +287,9 @@ the cross-language parity corpus before its digest can be accepted in a soak.
 `ProcessTorrentWorker` and the non-deployed `bitmagnet-process-torrent-worker`
 binary are the first runtime that calls `persist_writer_plan`. The worker runs on
 the loop of all queue workers (`bitmagnet_queue::worker::work`), which decides when
-to claim, wait, flush and stop. Each poll claims one job, composes
-the plan with `load_writer_plan`, persists it (retry publication, blocker,
-transaction kernel), and settles the row while still holding the claim lock.
+to claim, wait and stop. Each poll claims one job, composes
+the plan with `load_writer_plan`, persists it with the transaction kernel, and
+settles the row while still holding the claim lock.
 Go's handler defaults are kept: concurrency one, a ten-minute job timeout, a
 30-second idle poll, and self-chaining after any claim. Stored errors use Go's
 text: `job failed to process: <error>` for handler failures, `job exceeded its
@@ -320,7 +304,7 @@ write-set in requested order, so the plan, including which error wins and the
 classifier-failure (retry fingerprint) order, is identical for any
 parallelism. The default is explicit because `available_parallelism` sees the
 node's cores, not the pod's CPU request; size the pod's request to match it,
-since the worker shares HEL1 with PostgreSQL.
+since the worker can share its node with PostgreSQL.
 
 Only explicitly supported payloads are ever locked: `ClassifierWorkflow` must
 be `default`, the three attach flags must be JSON `false`, and the payload may
@@ -352,8 +336,7 @@ rows. Without it the claim steps over every organic row ahead of the first
 admitted one in Go's order, and reads the whole organic backlog on every poll
 when none is admitted. It needs no `SECURITY DEFINER` capability from
 migrations 29–34: the claim and settlement are the generic `queue_jobs`
-statements, and the writer needs the same table rights as the Go processor. It flushes the shared blocking manager
-on shutdown, as Go does when the application stops.
+statements, and the writer needs the same table rights as the Go processor.
 
 A database error while claiming or settling (an unreachable server, an
 exhausted pool) never stops the worker. As in Go's `serverHandler`, it is
@@ -391,118 +374,11 @@ status, retries, and error and is claimed again later. Go behaves the same way:
 stopping the queue server cancels the handler's context, the settle update
 fails, and the claim rolls back. Side effects the writer already committed stay
 in place, and the next run of the job redoes them. The deployment's 60-second
-`terminationGracePeriodSeconds` covers the 20-second default plus the final
-blocking-manager flush, which the worker bounds (below). Without the bound, a
-job could run for up to its ten-minute timeout and be `SIGKILL`ed mid-write,
-without the flush.
-
-The worker also flushes the blocking manager on a timer. A job deletes the
-torrents it blocks in its own transaction, as Go's `persist` does, right after
-`block` buffers their hashes. The hashes reach the persisted
-`blocked_torrents` filter only when the manager flushes. The manager flushes
-only when an operation finds `max_flush_wait` (Go's five minutes) elapsed since
-the last flush, or the buffer full. Go's manager has no timer either. But in
-Go's application the DHT crawler calls `Filter` on the same manager
-continually, so a buffered hash is filtered at once and flushed within about
-five minutes. This worker's only operation is a job's `block`. Without a timer,
-a hash blocked within five minutes of a flush would stay out of the persisted
-filter until the next blocking job (hours at canary volume) or shutdown. During
-that time Go's crawler, which reloads the filter only on its own flushes, could
-re-admit the deleted torrent from the DHT and make it searchable again until
-another job deletes it. So `run_until` finalizes the manager every
-`max_flush_wait`, timed from the loop's start and from the end of each timed
-flush. That bounds the lag to the period, plus up to the crawler's own five
-minutes to reload. The flush uses the same one-transaction commit as `block`,
-under the same `bloom_filters:blocked_torrents` advisory lock; its `DELETE` of
-the already-deleted torrents is a no-op. Deliberate differences from Go:
-
-- An empty buffer is not flushed. Go's time-due `Filter` rewrites the filter's
-  large object every five minutes even with nothing new, to refresh its
-  in-memory copy. The worker never filters, so a timed flush with nothing
-  buffered neither touches the database nor rewrites the large object.
-- The timer runs between jobs and while idle, never beside a job, so it cannot
-  wait on a `block` that a job holds. A running job delays it until the job
-  settles (at most the job timeout). Its period is measured from the timer's
-  own last run, not from the last flush, so a timed flush can follow a
-  block-driven one by less than `max_flush_wait`. That costs at most one extra
-  commit per period, and only when hashes are buffered.
-- A failed timed flush keeps the buffer, as a failed `block` does, for the next
-  flush. It is logged at error as `blocking whole-torrent deletes failed on the
-  flush interval`, with the step, SQLSTATE and cause chain but no job ID, and
-  counted in `bitmagnet_process_torrent_worker_blocking_failures_total`.
-- Shutdown never cuts a timed flush short. One in flight when `SIGTERM`
-  arrives completes (or times out, below), and nothing more is claimed. The last
-  flush then finds only what is still buffered; the loop never runs the two at
-  once.
-- Every blocking-store transaction (a job's `block` flush, a timed flush, or
-  the shutdown flush) bounds its statements with `lock_timeout` 5 s and
-  `statement_timeout` 10 s, set for that transaction only; the role's settings
-  are untouched. Go sets neither and waits as long as the server does.
-  Rewriting the 25 MB filter takes about 0.15 s on HEL1's NVMe (`lo_get`
-  11-15 ms, `lo_put` 106-112 ms, commit 2-30 ms), so the bounds cut only a
-  flush stuck behind another process's advisory lock or a stalled server. Such
-  a flush fails like any other and keeps its buffer: a lock timeout (`55P03`)
-  is counted under `sqlstate_class="other"`, a statement timeout (`57014`)
-  under `"57"`, and a job whose `block` flush fails this way is retried with
-  Go's text.
-- The server bounds are per statement, not per flush: `statement_timeout`
-  restarts with every statement, and PostgreSQL 16 has no
-  `transaction_timeout`. A flush runs about eight statements (`BEGIN`, the
-  bounds, the `DELETE`, the lock, the `oid` lookup, `lo_get`, `lo_put`,
-  `COMMIT`), so after the pool's 5 s acquire timeout a pathological server
-  could hold one for over a minute. The worker therefore abandons a timed or
-  shutdown flush after `flush_timeout`, 15 s: one full acquire wait plus one
-  statement stalled to its bound. An abandoned flush keeps its buffer, as a
-  failed one does. Timed, it is logged as `blocking whole-torrent deletes
-  failed on the flush interval` with `error=blocking flush timed out after
-  15s` and counted under `op="other",sqlstate_class="none"` (no step and no
-  SQLSTATE: the label set is unchanged). Abandoning is safe: the manager
-  changes its buffer and filter only after `COMMIT` returns. SQLx queues a
-  `ROLLBACK` for the dropped transaction, and its connection rejoins the pool
-  only after the server has ended the abandoned statement (within the server
-  bounds) and rolled back, which also releases the filter's advisory lock; a
-  later flush waits on that lock meanwhile. If the timeout lands after a
-  `COMMIT` the server completes, the next flush adds the same hashes again,
-  which the filter absorbs. A job's own `block` flush has no client timeout:
-  the job timeout and the shutdown grace bound it.
-- A failed or abandoned flush leaves the manager's last-flush time where the
-  last successful flush set it, as Go's does (`lastFlushedAt` is set only
-  after `COMMIT`). Once `max_flush_wait` has passed since that success, every
-  `block` is due, so during a stall every job that blocks something (a mixed
-  batch with deletions) flushes in its own attempt. Each such attempt fails
-  with `blocking whole-torrent deletes failed`, is counted per attempt, and
-  is retried with Go's backoff. Its torrents stay, because its `DELETE`
-  rolls back with the flush, and its hashes stay buffered. The timed flush
-  fails each period alongside. Such a job attempt is not under `flush_timeout`:
-  it waits for the server bounds on the statement that is stuck, typically
-  5 s for a held lock or 10 s for a stalled statement after an acquire of up
-  to 5 s, and on a pathological server up to about 10 s per statement. Only
-  the 600 s job timeout caps the attempt as a whole, and at shutdown the 20 s
-  grace. Go's attempts fail the same way, but without server bounds. The
-  first flush that succeeds, timed or a job's, resets the last-flush time,
-  and later blocks buffer again.
-- Shutdown takes at most the 20 s job grace or one timed flush in flight
-  (15 s), then the final flush (15 s): 35 s of the deployment's 60 s
-  `terminationGracePeriodSeconds`.
-- Every graceful shutdown leaves exactly one sign of how its final flush
-  ended: `flushed buffered whole-torrent blocks on shutdown` with
-  `unique_hash_count` (info) when it commits, `no buffered whole-torrent
-  blocks to flush on shutdown` (info) when nothing is buffered, or, when it
-  fails or times out, the binary's exit error `flushing blocked info hashes on
-  shutdown` with its cause chain. A worker that leaves none of the three was
-  killed before its flush ended, and whatever it had buffered is not in the
-  filter.
-
-With a healthy store the timer changes no job outcome, row text, or label: it
-only moves earlier a filter update that a later `block` or the shutdown flush
-would otherwise make. When flushes fail it can. A timed flush that succeeds
-resets the manager's last-flush time, so a job's `block` inside the following
-`max_flush_wait` only buffers, and does not flush, where it would have flushed
-without the timer. If the store then fails, the failure lands on the next timed
-flush, logged and counted without a job, instead of failing that job with
-`blocking whole-torrent deletes failed` and scheduling its retry. Failures can
-therefore move from job outcomes (`jobs_total{outcome="retry"}` and `"failed"`)
-to job-less timed-flush counts.
+`terminationGracePeriodSeconds` covers the 20-second default. Without the bound, a
+job could run for up to its ten-minute timeout and be `SIGKILL`ed mid-write.
+Nothing else happens at a stop: the worker keeps no hashes in memory
+([Milestone 18](#milestone-18-a-hash-is-blocked-with-the-deletion)). A worker that
+stopped as it was told logs `process_torrent worker stopped` as its last line.
 
 Migration-backed gates (`tests/worker_pg.rs`) prove: a processed job leaves
 exactly the live image the direct `load_writer_plan` + `persist_writer_plan`
@@ -511,7 +387,7 @@ takes them in its order; admitted claim order is Go's; the claim's custom
 and generic plans scan the admitted-only partial index behind a 20,000-row
 organic backlog; Go's retry count,
 `calculate_backoff` envelope, terminal `failed` status, and error text; a
-partial failure publishes Go's replacement job before persisting; abstention
+partial failure queues Go's replacement job; abstention
 leaves the row byte-identical and unlocked; an abstaining job at the head of
 the queue neither blocks the admitted job behind it nor causes a re-claim
 loop, and its exclusion expires and is capped; and two Rust workers plus Go's
@@ -910,14 +786,16 @@ resolved workflow `default`, the job's `ClassifyMode`, and its flags as given
 organic job within any bound.
 
 **Abstention reasons.** `bitmagnet_process_torrent_worker_jobs_total` has a
-`reason` label. It is empty except on `outcome="abstained"`, where it is one
-of:
+`reason` label. On `outcome="retry"` and `"failed"` it is `deletion` if the
+deletion or the filter of blocked torrents failed, and empty otherwise
+(Milestone 18). On `outcome="abstained"` it is one of:
 - `payload`: a key outside Go's key set (Milestone 11), undecodable, or a workflow or flags outside the admission;
 - `hint`: an explicit hint the writer refuses to decode, or a sourced hint without a live resolver (Milestone 10);
 - `ambiguous`: Go's pick among the torrent's associations depends on row order (Milestone 10);
 - `resolver`: an abstaining resolver failure;
 - `conflict`: `WriterLoadError::ConflictingReusableContent`, which no single snapshot produces since Milestone 14's NaN fix;
-- `unsupported`: any other loader or composer limit.
+- `unsupported`: any other loader or composer limit;
+- `filter`: the deletion waited too long for a lock (Milestone 18).
 
 Under organic admission `payload` should stay at 0, because SQL rejects those
 shapes before any claim. A non-zero count there means the SQL predicate and
@@ -1274,15 +1152,13 @@ on the server (below), within the default slack.
 | `claiming` | before each poll | poll start + the pool's acquire timeout + slack |
 | `job` | when the poll claims a job, naming it | claim + job timeout + slack |
 | `idle` | after an empty or failed poll | the next poll + slack |
-| `idle` again | after each flush while idle | the later of the next poll and now, + slack |
-| `flushing` | before each timed or shutdown flush | flush start + flush timeout + slack |
 
 While a job runs the loop is only awaiting it, so the claim is the progress.
 The job timeout ends the job, and the slack covers its settle. Under flags-on
 and organic admission the composition runs on `spawn_blocking`, so the timeout
 ends the job on time. Shutdown needs no phase of its own: the grace never
-extends a job past its timeout, and the final flush arms `flushing`. So the
-check goes stale only when a wait outlives its own bound by the slack:
+extends a job past its timeout. So the check goes stale only when a wait
+outlives its own bound by the slack:
 - a claim or settle statement that never returns;
 - a job past its timeout that never yields;
 - a timer that never fires;
@@ -1306,23 +1182,19 @@ connect and the Goose check, as before, and now also after the classifier
 compiles. Its first poll follows at once.
 
 **Production numbers**: an acquire timeout of 5 s, a 127 s interval ± 30 s,
-a 600 s job timeout, a 20 s shutdown grace, the 15 s flush timeout
-(`DEFAULT_FLUSH_TIMEOUT`), a timed flush every 300 s (the blocking manager's
-`max_flush_wait`), and the default slack of 60 s:
+a 600 s job timeout, a 20 s shutdown grace, and the default slack of 60 s:
 
 | phase | stale after |
 |---|---|
 | `claiming` | 65 s from the poll's start |
 | `job` | 660 s from the claim |
 | `idle` | at most 217 s after the poll ended (157 + 60) |
-| `flushing` | 75 s from the flush's start |
 
 A kubelet `httpGet` probe every 30 s with `failureThreshold: 3` restarts the
 container at most 90 s after the check goes stale. The worst cases are:
 - a job wedge: 750 s after its claim;
 - an idle-loop wedge: 307 s after the last poll;
-- a claim wedge: 155 s after the poll started;
-- a flush wedge: 165 s after the flush started.
+- a claim wedge: 155 s after the poll started.
 
 The old TCP probe caught none of these. A database that stalls one statement
 for longer than the acquire timeout plus the slack also restarts the worker,
@@ -1344,12 +1216,9 @@ Gates:
 - **Unit** (`src/worker.rs`):
   - the metrics start at 0 with all four outcomes and the 17 buckets, and each consume outcome maps to its label, with an empty poll unlabelled;
   - an idle loop over an unreachable pool stamps every failed poll and times no job;
-  - with a 150 ms slack, the loop stays live through three waits that each outlast the slack:
+  - with a 150 ms slack, the loop stays live through waits that each outlast the slack:
     - claims that wait out a 600 ms acquire timeout;
     - a 1 s idle sleep;
-    - timed flushes every 300 ms during that sleep;
-  - a timed flush held for 600 ms, past the idle poll plus the slack but within its 5 s flush timeout, is `ok: flushing` throughout;
-  - a flush that blocks its thread for 600 ms against a 50 ms timeout and a 100 ms slack goes stale once, as `stale: flushing, progress overdue by …`, then is `ok: idle`. Live, stale, live: exactly two flips.
 - **Unit** (the binary): the slack defaults to 60 s, reaches the config, and 0 is refused.
 - **Migration-backed** (`tests/worker_pg.rs`):
   - One test drives the jobs one at a time: an empty poll, a processed job, an abstained job (a sourced hint), a retry, a failure at max retries, and an expired deadline.
@@ -1368,8 +1237,7 @@ Gates:
   - `worker_pg` 57, `persist_pg` 2 and `writer_load_pg` 1 pass.
 - **Mutations:** 21, all killed:
   - the claim is not armed, or is armed without the acquire timeout;
-  - the idle sleep is not armed, or not re-armed after a flush;
-  - the flush is not armed;
+  - the idle sleep is not armed;
   - the job is not armed;
   - there is no slack;
   - the check is never stale;
@@ -1497,7 +1365,7 @@ retry path, so no row stays pending for ever.
 
 How it applies to jobs of several torrents was settled the same day (the
 lead's reading of the owner's decision; the owner can override it):
-- a torrent the worker cannot reproduce is carved out and the rest are
+- a torrent the worker cannot reproduce fails alone and the rest are
   persisted, as Go fails a single torrent (Q1);
 - a job refused whole is split into one job per torrent, and a payload of
   more than 100 hashes stays an unsupported payload (Q2);
@@ -1553,8 +1421,8 @@ for example `... payload: InfoHashes has 101 hashes, not 1 to 100`.
 | beside Go | class | under sole | stored error |
 |---|---|---|---|
 | `payload`: the composition's workflow or flag backstops (`OrganicWorkflowUnsupported`, `OrganicFlagsUnsupported`, `UnsupportedFlag`, the explicit-admission checks) | unsupported | failed now, however many torrents | `job failed to process: unsupported process_torrent payload: <error>` |
-| `hint`: `AttachHintUnsupported` | deterministic, per torrent | carved out (below) | in a job with nothing else failed: `job failed to process: unsupported process_torrent job: hint: <error> (<column>)` |
-| `ambiguous`: `AmbiguousContentReuse`, `AmbiguousPreservedContentType` | deterministic, per torrent | carved out | as above, `ambiguous: <error>` |
+| `hint`: `AttachHintUnsupported` | deterministic, per torrent | split off (below); a job with no other torrents fails now | `job failed to process: unsupported process_torrent job: hint: <error> (<column>)` |
+| `ambiguous`: `AmbiguousContentReuse`, `AmbiguousPreservedContentType` | deterministic, per torrent | split off | as above, `ambiguous: <error>` |
 | `conflict`: `ConflictingReusableContent`, which no single snapshot produces since the NaN fix (below) | deterministic, whole job | split (below); a single-torrent job fails now | `job failed to process: unsupported process_torrent job: <error>` |
 | `unsupported`: the loader bounds (sources per torrent and per job, content associations, the compressed blob, the job's file and byte budgets), blob and negative-value errors, an unknown content type, conflicting attached content, the classifier's own errors, every composer invariant, and a live composition on a runtime thread | deterministic, whole job | split; a single-torrent job fails now | as above |
 | a cancelled composition, a classify pool that cannot start | transient | Go's retry | `job failed to process: <error>` |
@@ -1570,35 +1438,27 @@ Deterministic means a retry meets the same refusal on the same rows: the
 loader reads one repeatable-read snapshot, so an invariant failure is a Rust
 bug, not a race.
 
-**Carving out** (Q1). Go classifies each torrent on its own: one it cannot
-classify goes into its retry job, and the rest are persisted. Under sole the
-composer does the same with a torrent whose hint or associations it cannot
-reproduce. These are judged per torrent before classification
-(`index_or_carve_loaded_torrents`), so a carved torrent costs no TMDB call,
-writes nothing and deletes nothing. The others are classified and persisted
-as usual. Each carved torrent is a `WriterFailureCause::Carved` with its
-reason (`CarveReason`, `hint` or `ambiguous`) and the refusal in the
-writer's own words, which names the hash (and a hint's column) and holds no
-upstream text. Go's ledger order holds: the missing hashes, then the carved
-torrents in request order, then the classifier failures. So Go's retry job,
-`max_retries` 2, priority 0, due now, `ON CONFLICT DO NOTHING`, carries
-them, published before the persist as Milestone 8's is. When every failure
-in a job is a carved torrent (the retry job's second run, or a job of one
-such torrent), there is nothing to persist and no retry would change it: the
-job fails now with `unsupported process_torrent job:` and one
-`<reason>: <refusal>` line per torrent. When the failures mix carved
-torrents with missing hashes or transient failures, the job takes Go's
-retry path as any all-failed job does, and its error lists every failure.
-Beside Go nothing is carved: the first such torrent still abstains the
-whole job.
+**Splitting off** (Q1). Go classifies each torrent on its own: one it cannot
+classify goes into its retry job, and the rest are persisted. Under sole,
+torrents whose hint or associations the worker cannot reproduce are found
+before anything is classified (`refused_torrents`). The job is then replaced by
+two, one for these torrents and one for the others, as in a split (below). So
+nothing is asked or written twice, whatever fails. In the first job no torrent
+is left to classify and no retry would change that: it fails now with
+`unsupported process_torrent job:` and one `<reason>: <refusal>` line per
+torrent, in request order. The refusal is in the writer's own words, names the
+hash (and a hint's column) and holds no upstream text. The second job runs as
+any other. Missing torrents are in that one.
+
+Beside Go nothing is split: one such torrent abstains the whole job.
 
 **Splitting** (Q2). A refusal the loader or composer makes for the whole
 job cannot be pinned on one torrent: two torrents' content conflicts, or a
 job budget. A loader bound that one torrent trips (its sources, its blob,
 its file count) also refuses the whole load. Under sole a job of more than
 one distinct torrent is then replaced by one job per distinct torrent, in
-request order, each Go's retry-job shape for its hash (`split_jobs`), and
-settles `processed`. Each then runs alone: the torrents the job could not
+request order (`split_jobs`), and settles `processed`. A new job has the shape of
+Go's retry job for its hash, and the priority of the job that it replaces. Each then runs alone: the torrents the job could not
 hold together are persisted, and one that still trips a limit fails now
 with its own error. The jobs are inserted on the claim transaction
 (`JobVerdict::Split`), except for one that waits already, and commit with
@@ -1607,7 +1467,7 @@ claimed again and no job behind, so no torrent is processed twice. A job
 of one torrent (duplicates included) fails now instead. More than 100
 hashes is an unsupported payload, failed before the loader (above).
 
-A per-torrent loader bound is split rather than carved: carving it would
+A torrent beyond a loader bound is not split off alone: that would
 change the shared loader, which aborts on the first such torrent for every
 admission. The outcome is the same, every other torrent persisted and the
 offending one failed with its error, one job later.
@@ -1665,24 +1525,25 @@ every admission: the binary's first act is to install a panic hook
 each `api_key` value redacted, since its stderr goes to the log store.
 
 **Metrics.** `bitmagnet_process_torrent_worker_jobs_total` is unchanged: a
-job failed at once is `outcome="failed"`, and a split job, a job with
-carved torrents, and each job split out are `outcome="processed"` when they
-settle so. Under sole the binary also registers three counters
+job failed at once is `outcome="failed"`, and a split job and each job split
+out are `outcome="processed"` when they
+settle so. Under sole the binary also registers two counters
 (`register_sole_metrics`), every label set at zero:
-- `bitmagnet_process_torrent_worker_sole_carved_torrents_total{reason}`,
-  `hint` or `ambiguous`: torrents carved out of a job that was then
-  persisted, so they went into its retry job;
-- `bitmagnet_process_torrent_worker_sole_split_jobs_total{reason}`,
-  `conflict` or `unsupported`: jobs split into one job per torrent;
+- `bitmagnet_process_torrent_worker_sole_split_jobs_total{reason}`: jobs
+  replaced by others. `hint` or `ambiguous` (the first refused torrent's
+  reason) for one job with the refused torrents and one with the rest,
+  `conflict` or `unsupported` for one job per torrent;
 - `bitmagnet_process_torrent_worker_sole_failed_jobs_total{class,reason}`:
   jobs failed now. `unsupported`/`payload` for a payload; `deterministic`/
-  `hint` or `ambiguous` for a job whose every failure was carved (the first
+  `hint` or `ambiguous` for a job of refused torrents (the first
   torrent's reason), and `conflict` or `unsupported` for a single-torrent
   job refused whole.
 
-One torrent that cannot be reproduced, among others, so counts once as
-carved and then once as a failed job, its retry job's. A transient failure
-is not counted in any of them.
+A torrent that cannot be reproduced, among others, so counts as one split and
+then as one failed job. A transient failure is not counted in either of them.
+
+Milestone 17 replaced what is listed below about carving. Until then the refused
+torrents went into Go's retry job, and the others were persisted at once.
 
 Gates:
 - **Unit** (`bitmagnet-queue`): the sole claim is the organic one with the predicate and the bound removed, and only the organic admission binds `priority <= $2`.
@@ -1746,13 +1607,10 @@ Gates:
   after a 401. Only the warning log differs.
 
 Known differences from Go:
-- **Granularity.** Go processes the torrents sole carves out, and the jobs it splits, whole. Sole fails a carved torrent through one more job, its retry job, and runs a split job as one job per torrent. Every other torrent is processed as Go would; a split one's is one job later.
+- **Granularity.** Go processes the torrents that sole refuses, and the jobs that it splits, whole. Sole fails a refused torrent through one more job, and runs a job that it refuses whole as one job per torrent. Every other torrent is processed as Go would; a split one's is one job later.
 - **Failing now.** Go has no "fail now": every handler error takes its retries. Sole fails at once what no retry would change.
 - **Unsupported payloads.** Go may process a payload outside the organic admission (an upper-case hash, more than 100 hashes, a custom workflow or flags). Sole fails it. Go settles an empty `InfoHashes` as processed; sole fails it. The 7-day production census found no such payload.
 - **Error texts.** The texts of the resolver failures that abstain beside Go are Rust's own, not Go's.
-
-Known limits:
-- **A redo after a failed settle can carve twice.** Go's retry job for carved torrents is published before the persist, on its own statement. If the job's settle then fails, the job is claimed again and its torrents carved again. While the first retry job is still pending, `ON CONFLICT DO NOTHING` keeps it. Once it has already failed, a second one is inserted and fails in turn: one extra failed row, and the carved and failed counters count those torrents twice. No torrent is lost. Go publishes its classifier failures' retry job the same way.
 
 **Review round (2026-11-05).** The sole review found one medium and three
 low issues, and three surviving mutants that were not equivalent. As the
@@ -1760,7 +1618,7 @@ lead decided:
 - **A 401 backlog could spin the loop (medium).** With Go off, an abstention chained straight to the next claim, and past `max_excluded` the list evicted rows the next claim took again, so the claims cycled without end and never reached the rows behind. Under sole an exclusion now lasts for the process and a full list idles instead (see "A 401" above).
 - **`--sole` took the organic default bound, 0 (low).** It then refused to start without an explicit `--organic-max-priority`. Since #50 it has no bound (see "The switch").
 - **A panic's text was stored unredacted (low).** The queue built `job handler panicked: <message>` after the worker's redaction. The worker now catches the panic itself (see "Redaction").
-- **A redo after a failed settle can carve twice (low).** As in Go; no change, recorded as a known limit above.
+- **A redo after a failed settle can carve twice (low).** As in Go. Fixed in Milestone 17.
 - **Surviving mutants.** The TMDB configuration and the sole counters were wired inside `main()`: they are now `tmdb_config` and `sole_metrics`, and tested. The split counter's `reason` had no test with `conflict`: first a NaN split did it, end to end, and since the NaN fix (below) a unit test does. The fourth survivor, a disabled client that does not latch, is equivalent.
 
 Gates:
@@ -1851,7 +1709,7 @@ torrents of its job:
 | the job's torrents | worker | Go |
 |---|---|---|
 | only deletions | blocks and deletes them, `processed` | `processed`, nothing done |
-| deletions and failures | publishes the retry job for the failures, blocks and deletes, `processed` | the job fails, nothing done |
+| deletions and failures | blocks and deletes, queues a job for the failures, `processed` | the job fails, nothing done |
 | deletions and classified torrents, with or without failures | as Go | blocks, writes and deletes |
 | only failures | as Go: the job fails, nothing is written | |
 | none | nothing is written; sole mode refuses the payload | `processed` |
@@ -1871,35 +1729,17 @@ exactly the torrents that it writes or deletes, or the kernel refuses it
 - **Another version** (renamed, deleted and back, a new hint, another worker's
   classification): the torrent is neither blocked nor deleted. A new job classifies
   what is there by then (Milestone 16). The job's other torrents are not affected.
-- **No torrent:** it is gone as wanted. The hash is blocked, and the job settles.
+- **No torrent:** it is gone as wanted, and the job settles. Its hash is not blocked by this
+  job, since something else has removed the torrent. Go blocks it.
 - **New seeders or sources** do not count. The classifier does not read them.
 
 A version does not repeat. `xmin` is the id of the transaction that wrote the row, so a
 torrent that was deleted and imported again has another version, even if every column and
 timestamp is as it was. Vacuuming keeps it. It could only repeat after 2^32 transactions,
-or if the server lost commits, as after a failover or a restore, while a hash waits.
+or if the server lost commits, as after a failover or a restore, while a job runs.
 
-The check stands before the block, so that the manager gets no hash of a torrent
-that has changed by then.
-
-**A hash that waits** (#34). The blocking manager holds hashes until its next flush,
-for up to `max_flush_wait`. It holds them longer if a flush fails, or if a flush is
-committed and its reply is lost. Two rules hold for what a job hands over:
-
-1. A flush never deletes a torrent that was written after it was classified.
-2. A flush never blocks a torrent that is there. The crawler would pass it over from
-   then on.
-
-So the kernel hands over a `DeleteTarget`: the hash and the `InputVersion` that was
-classified. The manager has no way to delete a classified torrent without one.
-`bitmagnet-blocking`'s `hold_unchanged` compares the version, for the flush and for the
-job's own transaction:
-
-- **The same version:** deleted, and its hash is blocked.
-- **No torrent:** its hash is blocked.
-- **Another version:** a flush leaves the torrent alone, does not block it and forgets
-  the hash. Its next job decides. A job's own transaction leaves it alone too, and puts
-  it back into the queue (Milestone 16).
+`bitmagnet-blocking`'s `hold_unchanged` compares the versions. Nothing has a way to delete a
+classified torrent without one.
 
 It first locks the torrent's associations, its hint and the torrent itself, each in a
 statement of its own. A `DELETE` sees nothing that was committed after it started, and a
@@ -1914,7 +1754,7 @@ Without it on `torrents`, every job does (Milestone 16). All its rights are list
 [Rights in the database](#rights-in-the-database).
 
 Go's manager, and the worker before this, deleted and blocked whatever had the hash by
-then. `BlockingManager::block`, which takes a bare hash, still does. `torrent.delete`
+then. `delete_and_block`, which takes a bare hash, still does. `torrent.delete`
 and the crawler's ban of a torrent's metadata use it, and mean the hash itself.
 
 **A failed deletion** fails the attempt, whatever step fails. The job is retried,
@@ -1925,14 +1765,9 @@ and after its last retry it is `failed` with the error.
 - Whoever writes a torrent after it is locked comes too late. Its transaction fails on the
   foreign key.
 - Two transactions that write several of the same torrents in different orders can still
-  deadlock, as before. PostgreSQL ends one of them, and that job or flush is tried again.
-- If the deletion commits and the settle does not, the next run misses the torrent
-  and fails with `missing 1 info hashes`, though the deletion is done. A torrent
-  deleted beside a classified one always had this.
-- As in Go, a blocked hash can stay in memory until the next flush (Milestone 6),
-  after its torrent is gone and its job has settled. A worker that is killed forgets it.
+  deadlock, as before. PostgreSQL ends one of them, and that job is tried again.
 - As in Go, a torrent that comes back once its hash is in the filter stays blocked. The
-  filter can't forget a hash.
+  filter can't be told to forget a hash.
 - The GraphQL mutation `torrent.reprocess` has no authority to block. It still
   ignores deletions when it classifies nothing, as Go does, and refuses them
   otherwise.
@@ -2024,3 +1859,156 @@ steady rise means that something writes the same torrents all the time.
   that came with the change.
 - If the worker is stopped between the write and the settle, the whole job runs again. It
   writes the same, or puts back what has changed since.
+
+## Milestone 17: new jobs come with the settle
+
+A job can leave new jobs behind: one for the torrents that failed or are missing, one for
+those that changed (Milestone 16), and in sole mode those of a split. All of them are now
+inserted in the transaction that settles the old job. If that fails, there is no new job, and
+the old one runs again as a whole.
+
+Before, and in Go, the job for the failed torrents was there before anything was saved. If the
+write or the settle then failed, the old job ran again beside it. A torrent could so end in two
+failed jobs. In sole mode the torrents that the worker refuses were in that job too. Now they are
+split off before anything else happens, so the others don't wait for them and nobody asks TMDB
+about them.
+
+What differs from Go:
+
+- If a write fails every time, the job fails with all its torrents, and there is no
+  other job for the ones that TMDB had failed. Go has one more job for those.
+- New jobs of a split have the priority of the old one. The job for failed torrents
+  still has priority 0, as in Go.
+- In sole mode, a torrent with a value that PostgreSQL refuses fails alone (see below). In Go, its
+  whole job is tried again and then fails.
+- A new job names each torrent once (`JobTorrents` in `bitmagnet-queue`). Go's job for the torrents
+  that it did not find repeats those that the old one did. The queue would take that for another job
+  than the same one without repeats, and run both.
+
+**A value that PostgreSQL refuses.** All torrents of a job are written in one transaction, so one
+bad value undoes the others too, and PostgreSQL doesn't say whose it was. A retry meets it again.
+So a sole worker then does what it does with a job that the loader refuses: it splits
+it into one job for each torrent. The others are saved, and the one to blame fails at once with
+PostgreSQL's reason. This is for errors that are about the data:
+
+- SQLSTATE class 22 (a value that the type can't hold) and 54 (one that an index can't hold)
+- 23502 (a missing value) and 23514 (a failed check)
+- what the worker itself refuses before it writes
+
+Everything else is tried again as a whole, such as a lost connection or a full disk. So are
+23503 and 23505, a missing reference and a duplicate key, because someone who writes at the same time
+can cause them.
+
+A job has at most 100 torrents (`check_organic_payload`), so a split makes at most 100 jobs. They ask
+TMDB again for torrents that it had answered.
+
+`ConsumeOutcome::Processed` now means that no torrent is left. A job that leaves others behind is
+`AdmittedConsumeOutcome::Split` with their number. In the metrics both are `processed`.
+
+`sole_split_jobs_total` has the reasons `hint`, `ambiguous`, `conflict` and `unsupported`.
+`sole_carved_torrents_total` is gone.
+
+**How it is checked.**
+
+- `sole_settlement.spock` has the rule that no torrent is in two failed jobs, also after a
+  failed settle (`fails_once`). The old worker breaks it (`bug_carves_into_the_retry_job`).
+- `torrents_that_a_sole_worker_cannot_reproduce_fail_once_and_alone` in `worker_pg.rs` runs such a
+  job with and without a settle that fails first. Its recorded runs fit the model, and not the old
+  worker's.
+- In `delete_jobs.spock` the real worker has torrents that fail beside torrents to delete, while
+  commits and settles fail. It must not fit a model in which the new job comes first.
+- In `stale_results.spock` a worker is stopped after it has saved one torrent, while the other has
+  failed. The old job still names both. The real workers take these steps
+  (`a_worker_that_is_stopped_beside_a_failure`), and must not fit a model that forgets what failed.
+- `job_parity` runs both new jobs to their end and compares the rows with Go's. One job in ten names a
+  torrent twice.
+
+- `a_sole_worker_splits_a_job_that_postgresql_refuses_to_save` has an index without room for one
+  torrent's value. In `sole_settlement.spock` no good torrent may fail for such a neighbour, and the
+  worker without the split breaks that (`bug_a_refused_write_fails_the_job`).
+
+**Known limit.** If the database fails every write of a job, at its last run too, the job fails
+with all its torrents (`known_limit_a_failing_database_fails_the_job`). That is about no torrent, and a
+job for each would fail as well.
+
+## Milestone 18: a hash is blocked with the deletion
+
+**The defects** ([#34](https://github.com/dashed/bitmagnet/issues/34)). The worker deleted a
+torrent at once, but its hash waited in memory for a flush, for up to five minutes. So does Go's.
+
+- If the worker was killed in between, the hash was lost. The crawler could save the torrent again.
+- The crawler, a process of its own, heard of the hash only after the flush.
+- If the settle failed after the deletion, the job ran again, missed the torrent, and failed.
+
+**The rule.** The transaction that deletes a torrent also writes its hash into the filter. Both
+happen or neither. `block_and_commit` in `bitmagnet-blocking` is the only code that writes the filter.
+It takes the transaction, and commits it as its last act:
+
+1. It takes the advisory lock that Go's manager takes. The lock is the last one of the transaction,
+   because Go deletes its torrents first too. The other way round, the two could wait for each other.
+2. In a later statement it reads the parts of the large object that the hashes touch. A statement that
+   waits for the lock and reads as well would read the filter as it was before the wait.
+3. It writes them, and commits.
+
+A filter is 25 MB, and a hash touches about six of its pages of 2 kB. The result is byte for byte what
+Go's `Add` makes of the whole filter, for the same random numbers. A first filter is created whole.
+
+**What went away:** the buffer, its limits, the timed flush and the one at the end, `flush_timeout`,
+the liveness phase `flushing`, and the exit code for a failed last flush.
+
+**A torrent that is gone.** A job that does not find a torrent asks the filter about it. If the hash is
+blocked, an earlier run or another job has deleted the torrent, and there is nothing left to do. The
+others are missing, and fail as before. `bitmagnet_process_torrent_worker_already_blocked_torrents_total`
+counts the first kind, and each such job logs one line. A filter can say yes for a hash that nobody has
+blocked, though rarely. Such a torrent was not there either, so nothing is lost. It can also have
+forgotten a hash. Then the job fails, as it did before.
+
+**Limits on waiting.** These hold for this transaction only, and a limit of the session's goes first:
+
+| Setting | Limit |
+| --- | --- |
+| `lock_timeout` | 5 s, from the deletion on. Until then nothing waits for a lock |
+| `statement_timeout` | 10 s, once the filter is due |
+| `idle_in_transaction_session_timeout` | 10 s, once the filter is due. It frees the filter if the worker hangs |
+
+**A lock that was not free in time** is nobody's failure. The job is left as it was, and uses up no run:
+the abstention `filter`. Unlike a rejected TMDB key, it passes. The worker tries the job again after the
+cool-off, also as the sole worker, as often as it takes. Each time it asks TMDB again.
+
+**Any other error** of the deletion or the filter fails the attempt, with all of its torrents, and is
+retried like any other. The job's error and one log line name the cause, and `jobs_total` counts it with
+the reason `deletion`. A filter that is damaged, has no object or has the wrong length is such an error.
+Nothing is deleted then, and the worker never replaces a filter that it can't read.
+
+**Which step failed** is in `bitmagnet_process_torrent_worker_blocking_failures_total{op,sqlstate_class}`,
+once for each attempt. All its series are there from the start.
+
+| `op` | What failed |
+| --- | --- |
+| `transaction` | To begin or commit it. After a commit that failed without an answer the torrents may be gone all the same. The next attempt then finds them blocked |
+| `delete_torrents` | To lock the torrents or to delete them, with the audit trigger. For the locks a role needs `UPDATE` on a column of `torrents`, `torrent_hints` and `torrent_contents` |
+| `bloom_filter` | To lock, read or write the filter, also when a job only asks about a missing torrent |
+
+`sqlstate_class` is `42501` for a missing right, `42` for the rest of that class, `08`, `40`, `53` or `57`,
+`none` without an answer from PostgreSQL, and `other`. **A lock that was not free in time is counted too, as
+`55P03`:** nothing was deleted, but the job is put back and has not failed. So an alert can leave it out, or
+wait longer for it. The `op` of a flush that ran out of time, which was `other`, is gone with the flush.
+
+**Limits.**
+
+- The filter forgets. It has a fixed size, and each new hash lowers a few cells of others. Go's has the
+  same parameters, and both have to agree on them.
+- A torrent that is saved in the moment in which its hash is blocked stays, though it is blocked.
+- Go still keeps hashes in memory. What Go deletes can still be lost.
+
+**How it is checked.**
+
+- `blocked_hashes.spock` compares this with other places for the hash, and `deletion_locks.spock` has the
+  order of the locks. `shared_filter.spock` drives real processes of ours beside Go's manager, with kills.
+- `delete_jobs.spock`, `lost_replies.spock` and `stale_results.spock` drive the real worker. In each it
+  must not fit a model that misses what it has deleted.
+- `WorkerLoop.tla` has a filter that someone else has locked. The real loop is compared with it.
+- `a_failed_deletion_names_its_cause` in `worker_pg.rs` takes away each right that only a deletion needs,
+  one at a time, and `queue_worker_drive.rs` looks for the counter in the program's `/metrics`.
+- `filter_pg.rs` has the first filter, a damaged one, many writers at once and a lock that stays taken.
+  `partial.rs` in `bitmagnet-bloom` compares the parts with the whole filter.

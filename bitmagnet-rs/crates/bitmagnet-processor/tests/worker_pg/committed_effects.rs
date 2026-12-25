@@ -8,7 +8,7 @@
 
 use bitmagnet_commit_trace::observer::{Commit, HistoryError, Look, Write};
 use bitmagnet_commit_trace::process_torrent::{
-    Poll, RecordError, Recorder, Reply, Run, Torrent, COMMITS, PRODUCER, UNOBSERVED, WORKER,
+    Poll, Recorder, Reply, Run, Torrent, COMMITS, PRODUCER, UNOBSERVED, WORKER,
 };
 use bitmagnet_commit_trace::reader::{Campaign, Expected, Reason, Recording, Verdict};
 use serde_json::json;
@@ -233,7 +233,7 @@ fn added_jobs(commit: &Commit) -> Vec<Value> {
         .collect()
 }
 
-/// The row of Go's retry job for `info_hash`, as [`added_jobs`] gives it.
+/// The row of a split's job for `info_hash`, as [`added_jobs`] gives it.
 fn child_row(info_hash: &str) -> Value {
     let job = &split_children(&[info_hash])[info_hash];
     json!({
@@ -391,24 +391,12 @@ async fn a_split_that_is_rolled_back() -> Run {
     };
     stage.recorder.committed().await.expect("record the child");
     let run = stage.play_out().await;
-    assert_eq!(
-        steps(&run.recording),
-        [
-            "enqueue",
-            "crash",
-            "polled", // the split that did not commit
-            "enqueue",
-            "split_or_fail",
-            "polled", // the one that did
-            "persist",
-            "settle",
-            "polled",
-            "persist",
-            "settle",
-            "polled",
-            "polled",
-        ]
-    );
+    // The split that did not commit, and the one that did. One child waits already then, so it
+    // adds a single job, as a settle can too, and has no name.
+    let parent_twice = ["enqueue", "crash", "polled", "enqueue", "?", "polled"];
+    let children = ["persist", "settle", "polled"].repeat(2);
+    let expected = [&parent_twice[..], &children, &["polled"]].concat();
+    assert_eq!(steps(&run.recording), expected);
     let split = &run.history.commits[2];
     assert_eq!(added_jobs(split), [child_row(HASH_LOCAL)]);
     assert_eq!(
@@ -453,10 +441,20 @@ async fn every_commit_of_a_split_is_a_step_of_the_model() {
             "settle",
             "split_or_fail",
         ],
-        inferred: &["classify", "publish_nothing"],
-        // No torrent is carved out of a job or changes here, and only broken workers owe an
+        inferred: &["classify"],
+        // No torrent is refused or changes here, and only broken workers owe an
         // insert. Nor is there a reason to give a job back.
-        not_taken: &["change", "insert_owed", "leave", "publish", "reject"],
+        not_taken: &[
+            "carve",
+            "change",
+            "fail_to_persist",
+            "insert_owed",
+            "leave",
+            "publish",
+            "publish_nothing",
+            "refused_write",
+            "reject",
+        ],
         unobserved: UNOBSERVED,
     });
 }
@@ -518,14 +516,13 @@ async fn a_stop_during_a_split_leaves_all_of_it_or_nothing() {
         };
         let (capture, logs) = capture_logs();
         if gives_up {
-            stopped.run_until(stop).await.unwrap();
+            stopped.run_until(stop).await;
             release.await;
         } else {
-            let (ended, ()) = tokio::join!(stopped.run_until(stop), async {
+            tokio::join!(stopped.run_until(stop), async {
                 was_told.await.expect("the stop");
                 release.await;
             });
-            ended.unwrap();
         }
         drop(logs);
         let gave_up = capture.text().contains("abandoning the in-flight");
@@ -710,21 +707,18 @@ async fn a_worker_that_loses_or_misplaces_something_is_refused() {
     }
 }
 
-/// The model has no words for a deletion commit by commit, so the recorder must stop there and
-/// not let it pass. A worker that skips the deletion is refused, also where it does the rest.
+/// A deletion is part of the commit that saves the rest of the job. A worker that skips it
+/// is refused, also where it does the rest.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
-async fn a_deletion_is_not_covered_and_a_skipped_one_is_refused() {
+async fn a_deletion_is_part_of_a_run_and_a_skipped_one_is_refused() {
     let torrents = || {
         vec![
             torrent(HASH_A, "Doomed", None),
             torrent(HASH_LOCAL, "Good", Some("movie/tmdb/42")),
         ]
     };
-    for (alone, reason) in [
-        (true, Reason::NotEnabled),
-        (false, Reason::fields(["deleted"])),
-    ] {
+    for alone in [true, false] {
         let job: &[&str] = if alone {
             &[HASH_A]
         } else {
@@ -748,41 +742,21 @@ async fn a_deletion_is_not_covered_and_a_skipped_one_is_refused() {
                             created_at, updated_at) VALUES (OLD.info_hash, OLD.name, OLD.size, \
                             OLD.private, OLD.files_status, OLD.created_at, OLD.updated_at);";
                 stage.fault("AFTER DELETE", "torrents", "true", back).await;
-                stage.worker = tmdb_worker_blocking_with(
-                    &stage.worker_pool,
-                    &FakeTmdb::new(vec![]),
-                    1,
-                    sole_config(),
-                    None,
-                    Arc::new(deletes::Blocked::default()),
-                );
-                stage.poll().await.0.expect("the worker sees no error");
-                stage.repair().await;
-                let run = stage.end().await;
-                let Verdict::Refused(refusal) = COMMITS.read(&run.recording) else {
-                    panic!("{job:?}: {}", COMMITS.read(&run.recording));
-                };
-                assert_eq!(refusal.reason, reason, "{job:?}: {}", refusal.report);
-                continue;
             }
-            stage.worker.run_once().await.expect("run the job");
-            let recorded = stage.recorder.polled(Reply::Settled).await;
-            assert!(
-                matches!(&recorded, Err(RecordError::DeletionNotCovered { label }) if label == "a"),
-                "{job:?}: {recorded:?}"
-            );
-            // Nor is there a run to read if somebody goes on, even if the torrent comes back.
-            if alone {
-                seed_torrent(&stage.producer, HASH_A, BANNED_NAME, 1_000).await;
+            stage.poll().await.0.expect("the worker sees no error");
+            stage.repair().await;
+            let run = stage.end().await;
+            match (deletes, COMMITS.read(&run.recording)) {
+                (true, Verdict::Conforms(_)) => {}
+                // The transaction that should have deleted it is there, and it is still there after.
+                (false, Verdict::Refused(refusal)) => assert_eq!(
+                    (refusal.line, &refusal.reason),
+                    (3, &Reason::fields(["deleted"])),
+                    "{job:?}: {}",
+                    refusal.report
+                ),
+                (_, verdict) => panic!("{job:?}, deletes: {deletes}: {verdict}"),
             }
-            drop(stage.worker);
-            stage.worker_pool.close().await;
-            stage.producer.close().await;
-            let run = stage.recorder.finish().await;
-            assert!(
-                matches!(run, Err(RecordError::NotWhole)),
-                "{job:?}: {run:?}"
-            );
         }
     }
 }

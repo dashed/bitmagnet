@@ -20,6 +20,7 @@
 
 mod frame;
 mod http;
+mod measures;
 mod stop;
 mod task;
 
@@ -32,31 +33,102 @@ use std::time::Duration;
 use anyhow::Context as _;
 use axum::Router;
 use bitmagnet_common::accept::Connections;
-use bitmagnet_common::metrics::maybe_spawn_metrics_server;
+use bitmagnet_common::metrics::maybe_spawn_metrics_server_with_async_gatherer;
 use bitmagnet_common::signals::Signals;
+use prometheus::proto::MetricFamily;
 use tokio::net::TcpListener;
 use tokio::runtime::Runtime;
 
 pub use stop::{Stop, TimeIsUp};
 
 use frame::{MetricsServer, Outside, Report};
+use measures::Measures;
 use stop::Times;
 use task::{BoxFuture, Task};
 
+/// Where a program answers HTTP requests: an address, or `()` if it has no HTTP server. The metrics
+/// server doesn't count, as every program has one.
+pub trait Http: sealed::Http {
+    /// What the program's work brings for it.
+    type Routes: sealed::Routes;
+}
+
+impl Http for SocketAddr {
+    type Routes = Router;
+}
+
+impl Http for () {
+    type Routes = ();
+}
+
+mod sealed {
+    use super::{Router, SocketAddr};
+
+    pub trait Http {
+        fn address(self) -> Option<SocketAddr>;
+    }
+
+    impl Http for SocketAddr {
+        fn address(self) -> Option<SocketAddr> {
+            Some(self)
+        }
+    }
+
+    impl Http for () {
+        fn address(self) -> Option<SocketAddr> {
+            None
+        }
+    }
+
+    pub trait Routes {
+        fn router(self) -> Option<Router>;
+    }
+
+    impl Routes for Router {
+        fn router(self) -> Option<Router> {
+            Some(self)
+        }
+    }
+
+    impl Routes for () {
+        fn router(self) -> Option<Router> {
+            None
+        }
+    }
+}
+
 /// What differs from program to program before its start.
 #[derive(Clone, Copy, Debug)]
-pub struct Program {
+pub struct Program<H = SocketAddr> {
     /// For the log. It says "`name` started" when the work begins, and "`name` stopped cleanly" at a
     /// good end.
     pub name: &'static str,
-    /// Where the work's HTTP router answers.
-    pub http: SocketAddr,
+    /// Where the work's HTTP router answers, or `()` for a program without one.
+    pub http: H,
     /// The start is given up after this time.
     pub start_within: Duration,
-    /// From the first reason to stop to the end of the process. The work has three quarters of it,
-    /// or all but five seconds if that is more.
-    pub stop_within: Duration,
+    pub stop: StopLimit,
 }
+
+/// How long a stop may take, from its first reason to the end of the process.
+#[derive(Clone, Copy, Debug)]
+pub enum StopLimit {
+    /// This long at most. The work has three quarters of it, or all but five seconds if that is more.
+    Whole(Duration),
+    /// The work has this long, and what comes after it another five seconds at most.
+    OfTheWork(Duration),
+}
+
+impl StopLimit {
+    /// For [`Work::http_only`], if a request has its answer within `limit`, which is less than a day.
+    #[must_use]
+    pub fn for_requests_within(limit: Duration) -> Self {
+        Self::OfTheWork(limit.saturating_add(TO_SEND_AN_ANSWER))
+    }
+}
+
+/// The client gets its answer after the router has made it.
+const TO_SEND_AN_ANSWER: Duration = Duration::from_secs(1);
 
 /// What a program does between its start and its end.
 ///
@@ -71,9 +143,35 @@ pub struct Program {
 /// use bitmagnet_program::Work;
 /// Work::new(axum::Router::new(), |stop| async move { stop.asked().await }, |_| Ok(()));
 /// ```
+///
+/// A program with an address needs a router, and one without an address can't have any:
+///
+/// ```compile_fail
+/// use bitmagnet_program::{run, Program, StopLimit, Work};
+/// # use std::time::Duration;
+/// let program = Program {
+///     name: "example",
+///     http: (),
+///     start_within: Duration::ZERO,
+///     stop: StopLimit::Whole(Duration::ZERO),
+/// };
+/// run(program, async |_| Ok(Work::new(axum::Router::new(), |_| async {}, |_| Ok(()))));
+/// ```
+///
+/// ```no_run
+/// use bitmagnet_program::{run, Program, StopLimit, Work};
+/// # use std::time::Duration;
+/// let program = Program {
+///     name: "example",
+///     http: (),
+///     start_within: Duration::ZERO,
+///     stop: StopLimit::Whole(Duration::ZERO),
+/// };
+/// run(program, async |_| Ok(Work::new((), |_| async {}, |_| Ok(()))));
+/// ```
 #[must_use]
-pub struct Work {
-    http: Router,
+pub struct Work<R = Router> {
+    http: R,
     clients: Clients,
     begin: Box<dyn FnOnce(Stop) -> Task<()> + Send>,
     judge: Box<dyn FnOnce() -> anyhow::Result<()> + Send>,
@@ -85,20 +183,44 @@ enum Clients {
     /// They ask how the work is. They have a small part of the limit once that is over, and it is no
     /// loss to cut them.
     AfterTheWork,
-    /// There is no other work, so they have its time to finish, and to cut them is a loss.
-    AreTheWork,
+    /// There is no other work, so they have its time to finish, and to cut them is a loss. Each of
+    /// them has its answer within `limit`.
+    AreTheWork { limit: Duration },
 }
 
 impl Work {
     /// For a program that does nothing but answer its clients. After a stop it takes no new request,
     /// and those that are under way have the time to finish that other work has. A handler that
     /// panics costs only its own connection.
-    pub fn http_only(router: Router) -> Self {
+    ///
+    /// `limit` is the longest time that the router takes for any request. If a stop leaves less, the
+    /// program doesn't start. [`StopLimit::for_requests_within`] gives one that fits, for a limit of
+    /// less than a day.
+    pub fn http_only(router: Router, limit: Duration) -> Self {
         let waits = |stop: Stop| async move { stop.asked().await };
         Self {
-            clients: Clients::AreTheWork,
+            clients: Clients::AreTheWork { limit },
             ..Self::new(router, waits, |_| Ok(()))
         }
+    }
+}
+
+impl<R: sealed::Routes> Work<R> {
+    /// Requests that are allowed to run must not be cut by a stop.
+    fn that_fits(self, times: &Times) -> anyhow::Result<Work<Option<Router>>> {
+        if let Clients::AreTheWork { limit } = self.clients {
+            anyhow::ensure!(
+                limit.saturating_add(TO_SEND_AN_ANSWER) <= times.finish,
+                "a request may take {limit:?}, but a stop leaves only {:?} to requests",
+                times.finish
+            );
+        }
+        Ok(Work {
+            http: self.http.router(),
+            clients: self.clients,
+            begin: self.begin,
+            judge: self.judge,
+        })
     }
 
     /// `http` answers while the work runs, also during its stop.
@@ -110,7 +232,7 @@ impl Work {
     /// the work ended as it should after a signal, and may log what was lost. The program's exit
     /// code depends on it.
     pub fn new<E, W>(
-        http: Router,
+        http: R,
         run: impl FnOnce(Stop) -> W + Send + 'static,
         judge: impl FnOnce(Option<&E>) -> anyhow::Result<()> + Send + 'static,
     ) -> Self
@@ -141,6 +263,7 @@ impl Work {
 #[derive(Default)]
 pub struct Start {
     closers: Vec<(&'static str, BoxFuture<()>)>,
+    measures: Measures,
 }
 
 impl Start {
@@ -155,6 +278,15 @@ impl Start {
         close: impl Future<Output = ()> + Send + 'static,
     ) {
         self.closers.push((what, Box::pin(close)));
+    }
+
+    /// Shows what `gather` returns on the page of the metrics, beside the metrics of the process.
+    /// It runs for each request, and not any more when the closers run.
+    pub fn measure<F>(&mut self, gather: impl Fn() -> F + Send + Sync + 'static)
+    where
+        F: Future<Output = anyhow::Result<Vec<MetricFamily>>> + Send + 'static,
+    {
+        self.measures.begin(Arc::new(move || Box::pin(gather())));
     }
 }
 
@@ -188,14 +320,14 @@ impl Termination for Ended {
 /// `start` connects to what the work needs, and returns the work.
 ///
 /// ```no_run
-/// use bitmagnet_program::{run, Ended, Program, Work};
+/// use bitmagnet_program::{run, Ended, Program, StopLimit, Work};
 ///
 /// fn main() -> anyhow::Result<Ended> {
 ///     let program = Program {
 ///         name: "example",
-///         http: "127.0.0.1:3333".parse()?,
+///         http: std::net::SocketAddr::from(([127, 0, 0, 1], 3333)),
 ///         start_within: std::time::Duration::from_secs(20),
-///         stop_within: std::time::Duration::from_secs(20),
+///         stop: StopLimit::Whole(std::time::Duration::from_secs(20)),
 ///     };
 ///     Ok(run(program, async |start| {
 ///         let (sender, mut receiver) = tokio::sync::mpsc::channel::<u32>(1);
@@ -213,9 +345,10 @@ impl Termination for Ended {
 ///     }))
 /// }
 /// ```
-pub fn run<F>(program: Program, start: F) -> Ended
+pub fn run<H, F>(program: Program<H>, start: F) -> Ended
 where
-    F: AsyncFnOnce(&mut Start) -> anyhow::Result<Work>,
+    H: Http,
+    F: AsyncFnOnce(&mut Start) -> anyhow::Result<Work<H::Routes>>,
 {
     let name = program.name;
     let is_clean = match try_run(program, start) {
@@ -239,29 +372,44 @@ where
     Ended { is_clean }
 }
 
-fn try_run<F>(program: Program, start: F) -> anyhow::Result<(Report, usize)>
+fn try_run<H, F>(program: Program<H>, start: F) -> anyhow::Result<(Report, usize)>
 where
-    F: AsyncFnOnce(&mut Start) -> anyhow::Result<Work>,
+    H: Http,
+    F: AsyncFnOnce(&mut Start) -> anyhow::Result<Work<H::Routes>>,
 {
     let runtime = ImpatientRuntime::new()?;
     let report = runtime.get().block_on(async {
         let signals = Signals::install().context("could not install the signal handlers")?;
-        let listener = TcpListener::bind(program.http)
-            .await
-            .with_context(|| format!("could not listen on {} for HTTP", program.http))?;
-        let http = listener.local_addr()?;
-        let metrics = maybe_spawn_metrics_server()
+        let listener = match program.http.address() {
+            Some(address) => Some(
+                TcpListener::bind(address)
+                    .await
+                    .with_context(|| format!("could not listen on {address} for HTTP"))?,
+            ),
+            None => None,
+        };
+        let http = listener.as_ref().map(TcpListener::local_addr).transpose()?;
+        let measures = Measures::default();
+        let gathers = measures.clone();
+        let metrics = maybe_spawn_metrics_server_with_async_gatherer(move || gathers.gather())
             .await
             .context("could not start the metrics server")?;
         let metrics_address = metrics.as_ref().map(|(_, address)| *address);
-        tracing::info!(%http, metrics = ?metrics_address, "{} is starting", program.name);
+        tracing::info!(?http, metrics = ?metrics_address, "{} is starting", program.name);
+        let times = Times::new(program.start_within, program.stop);
+        if let Some(seconds) = times.grace_period() {
+            tracing::warn!(
+                "a stop may take {:?}, so a pod needs a terminationGracePeriodSeconds of {seconds}",
+                times.stop()
+            );
+        }
         let outside = Outside {
             name: program.name,
             signals,
-            http: Connections::new("http", listener),
+            http: listener.map(|listener| Connections::new("http", listener)),
             metrics: metrics.map(|(server, _)| until_told(Task::of(server))),
+            measures,
         };
-        let times = Times::new(program.start_within, program.stop_within);
         anyhow::Ok(frame::run(Stop::new(times), outside, start).await)
     })?;
     // What the work has spawned and left behind. Nobody waits for it.

@@ -29,6 +29,9 @@ pub(crate) const fn wait_after(in_a_row: u32) -> Option<Duration> {
     }
 }
 
+#[cfg(kani)]
+mod proofs;
+
 #[cfg(test)]
 mod tests {
     use super::*;
