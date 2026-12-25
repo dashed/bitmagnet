@@ -4,413 +4,826 @@
  */
 
 export interface paths {
-  "/api/torrents/search": {
-    parameters: {
-      query?: never;
-      header?: never;
-      path?: never;
-      cookie?: never;
+    "/api/health": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** What works, and which workers run. */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The answer. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Health"];
+                    };
+                };
+                /** @description Why there is none. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorAnswer"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
     };
-    get?: never;
-    put?: never;
-    /** One page of the torrents that match, with their number. */
-    post: {
-      parameters: {
-        query?: never;
-        header?: never;
-        path?: never;
-        cookie?: never;
-      };
-      requestBody: {
-        content: {
-          "application/json": components["schemas"]["TorrentSearchRequest"];
+    "/api/queue/jobs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
         };
-      };
-      responses: {
-        /** @description The answer. */
-        200: {
-          headers: {
-            [name: string]: unknown;
-          };
-          content: {
-            "application/json": components["schemas"]["TorrentSearchAnswer"];
-          };
+        get?: never;
+        put?: never;
+        /** One page of the jobs that match, with their number. */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["QueueJobsRequest"];
+                };
+            };
+            responses: {
+                /** @description The answer. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["QueueJobsAnswer"];
+                    };
+                };
+                /** @description Why there is none. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorAnswer"];
+                    };
+                };
+            };
         };
-        /** @description Why there is none. */
-        default: {
-          headers: {
-            [name: string]: unknown;
-          };
-          content: {
-            "application/json": components["schemas"]["ErrorAnswer"];
-          };
-        };
-      };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
     };
-    delete?: never;
-    options?: never;
-    head?: never;
-    patch?: never;
-    trace?: never;
-  };
-  "/api/version": {
-    parameters: {
-      query?: never;
-      header?: never;
-      path?: never;
-      cookie?: never;
-    };
-    /** The version of this server. */
-    get: {
-      parameters: {
-        query?: never;
-        header?: never;
-        path?: never;
-        cookie?: never;
-      };
-      requestBody?: never;
-      responses: {
-        /** @description The answer. */
-        200: {
-          headers: {
-            [name: string]: unknown;
-          };
-          content: {
-            "application/json": components["schemas"]["Version"];
-          };
+    "/api/torrents/detail": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
         };
-        /** @description Why there is none. */
-        default: {
-          headers: {
-            [name: string]: unknown;
-          };
-          content: {
-            "application/json": components["schemas"]["ErrorAnswer"];
-          };
+        get?: never;
+        put?: never;
+        /** All that is known about one torrent, but for its files. */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["TorrentDetailRequest"];
+                };
+            };
+            responses: {
+                /** @description The answer. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["TorrentDetailAnswer"];
+                    };
+                };
+                /** @description Why there is none. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorAnswer"];
+                    };
+                };
+            };
         };
-      };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
     };
-    put?: never;
-    post?: never;
-    delete?: never;
-    options?: never;
-    head?: never;
-    patch?: never;
-    trace?: never;
-  };
+    "/api/torrents/files": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** One page of the files of a torrent. */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["TorrentFilesRequest"];
+                };
+            };
+            responses: {
+                /** @description The answer. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["TorrentFilesAnswer"];
+                    };
+                };
+                /** @description Why there is none. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorAnswer"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/torrents/search": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** One page of the torrents that match, with their number. */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["TorrentSearchRequest"];
+                };
+            };
+            responses: {
+                /** @description The answer. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["TorrentSearchAnswer"];
+                    };
+                };
+                /** @description Why there is none. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorAnswer"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/torrents/tags/suggest": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** The most used tags that begin like this, ten at most. */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["TagSuggestionsRequest"];
+                };
+            };
+            responses: {
+                /** @description The answer. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["TagSuggestionsAnswer"];
+                    };
+                };
+                /** @description Why there is none. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorAnswer"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/version": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The version of this server. */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The answer. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Version"];
+                    };
+                };
+                /** @description Why there is none. */
+                default: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorAnswer"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
-  schemas: {
-    Backend: "postgresql" | "path_index";
-    /** @enum {string} */
-    ContentType:
-      | "movie"
-      | "tv_show"
-      | "music"
-      | "ebook"
-      | "comic"
-      | "audiobook"
-      | "game"
-      | "software"
-      | "xxx";
-    /** @description What went wrong. */
-    Error: {
-      /** @description For programs. */
-      code: components["schemas"]["ErrorCode"];
-      /** @description The part of the request that is wrong, for example `filters.size.min`. */
-      field?: string | null;
-      /** @description For people, in English. */
-      message: string;
-      /** @description The same request can work later. If this is false, it takes another request. */
-      temporary: boolean;
+    schemas: {
+        Backend: "postgresql" | "path_index";
+        /**
+         * @description What the classifier took the torrent for. It can have taken it for two things, one after the
+         *     other, and then this is the one that was saved last. A search finds both.
+         */
+        Classified: {
+            /** @description The film, the series or the like, if the classifier found one. */
+            content?: components["schemas"]["Content"] | null;
+            /** @description `null` is "unknown". */
+            contentType?: components["schemas"]["ContentType"] | null;
+            /** @description For example `S01-03, S05E01-02`. */
+            episodes?: string | null;
+            languages: components["schemas"]["LanguageName"][];
+            title: string;
+        };
+        /** @description What a source such as TMDB says about a film or a series. */
+        Content: {
+            /** @description By source and key. */
+            attributes: components["schemas"]["ContentAttribute"][];
+            /** @description By type and name. */
+            collections: components["schemas"]["ContentCollection"][];
+            /** @description The page of the content at its own source first, then those at others. */
+            externalLinks: components["schemas"]["ExternalLink"][];
+            originalLanguage?: components["schemas"]["LanguageName"] | null;
+            originalTitle?: string | null;
+            overview?: string | null;
+            /** @description For example `1999-03-31`. */
+            releaseDate?: string | null;
+            /**
+             * Format: uint32
+             * @description It can be known without the date.
+             */
+            releaseYear?: number | null;
+            title: string;
+            /**
+             * Format: float
+             * @description From 0 to 10.
+             */
+            voteAverage?: number | null;
+            /** Format: uint32 */
+            voteCount?: number | null;
+        };
+        /** @description For example the `poster_path` that `tmdb` has. */
+        ContentAttribute: {
+            key: string;
+            source: string;
+            value: string;
+        };
+        /** @description What the content belongs to, for example the `genre` with the name `Comedy`. */
+        ContentCollection: {
+            name: string;
+            type: string;
+        };
+        /** @enum {string} */
+        ContentType: "movie" | "tv_show" | "music" | "ebook" | "comic" | "audiobook" | "game" | "software" | "xxx";
+        /** @description What went wrong. */
+        Error: {
+            /** @description For programs. */
+            code: components["schemas"]["ErrorCode"];
+            /** @description The part of the request that is wrong, for example `filters.size.min`. */
+            field?: string | null;
+            /** @description For people, in English. */
+            message: string;
+            /** @description The same request can work later. If this is false, it takes another request. */
+            temporary: boolean;
+        };
+        /** @description The body of every answer with a status of 400 or more. */
+        ErrorAnswer: {
+            error: components["schemas"]["Error"];
+        };
+        /** @description The kinds of failure. */
+        ErrorCode: "invalid_request" | "not_found" | "method_not_allowed" | "too_large" | "not_json" | "busy" | "unavailable" | "timed_out" | "internal";
+        ExternalLink: {
+            /** @description The source, for example `imdb`. */
+            key: string;
+            /** @description Its name, for example `IMDb`. */
+            name: string;
+            url: string;
+        };
+        /** @description How many of the matching torrents have one value. */
+        FacetCount: {
+            /** Format: uint64 */
+            count: number;
+            isEstimate: boolean;
+            /** @description What to show. */
+            label: string;
+            /** @description What to put into the filter. `null` is "unknown". */
+            value?: string | null;
+        };
+        /**
+         * @description The facets that the request asked for. One that is missing could not be counted, and then
+         *     `incomplete` has `facets`.
+         */
+        FacetCounts: {
+            contentType?: components["schemas"]["FacetCount"][] | null;
+            genre?: components["schemas"]["FacetCount"][] | null;
+            language?: components["schemas"]["FacetCount"][] | null;
+            torrentFileType?: components["schemas"]["FacetCount"][] | null;
+            torrentSource?: components["schemas"]["FacetCount"][] | null;
+            torrentTag?: components["schemas"]["FacetCount"][] | null;
+            videoResolution?: components["schemas"]["FacetCount"][] | null;
+            videoSource?: components["schemas"]["FacetCount"][] | null;
+        };
+        /** @description Why the path index did not answer. */
+        Fallback: "index_unavailable" | "index_behind" | "index_failed" | "index_timed_out" | "candidates_unreadable";
+        /** @description What comes first. Files that are level are in the order of the torrent. */
+        FileOrder: {
+            by: components["schemas"]["FileOrderBy"];
+            /** @description The largest or the last in the alphabet first. */
+            descending?: boolean | null;
+        };
+        FileOrderBy: ("path" | "size") | "index" | "extension";
+        /** @enum {string} */
+        FileType: "archive" | "audio" | "data" | "document" | "image" | "software" | "subtitles" | "video";
+        /** @description What is known about the files of a torrent. */
+        FilesStatus: "no_info" | "single" | "multi" | "over_threshold";
+        /** @description This server and those that it asks about themselves. */
+        Health: {
+            /** @description By key. `status_peer` is there if another server did not say how it is. */
+            checks: components["schemas"]["HealthCheck"][];
+            /** @description Whether this server refuses every change, with the error `read_only`. */
+            readOnly: boolean;
+            /** @description `down` if one check is, otherwise `unknown` if one is, otherwise `up`. */
+            status: components["schemas"]["HealthStatus"];
+            /** @description By key. */
+            workers: components["schemas"]["Worker"][];
+        };
+        HealthCheck: {
+            /** @description `null` if it was never checked. */
+            checkedAt?: string | null;
+            error?: string | null;
+            /** @description For example `postgres`. */
+            key: string;
+            status: components["schemas"]["HealthStatus"];
+        };
+        HealthStatus: ("up" | "down") | "unknown" | "inactive";
+        /** @example 0123456789abcdef0123456789abcdef01234567 */
+        InfoHash: string;
+        /**
+         * @description How many jobs there are of each kind. Each list leaves its own filter out, so it says what one
+         *     would get with another value. A value of the filter is there even if it has no job.
+         */
+        JobCounts: {
+            /** @description By name. */
+            queue: components["schemas"]["QueueCount"][];
+            /** @description In the order `pending`, `retry`, `failed`, `processed`. */
+            status: components["schemas"]["StatusCount"][];
+        };
+        /** @description Several values of one filter mean "one of them". */
+        JobFilters: {
+            queue?: string[] | null;
+            status?: components["schemas"]["JobStatus"][] | null;
+        };
+        /**
+         * @description What comes first. Jobs that are level are in the order in which they were made, turned round as
+         *     well if this is.
+         */
+        JobOrder: {
+            by: components["schemas"]["JobOrderBy"];
+            /** @description The latest or the largest number first. */
+            descending?: boolean | null;
+        };
+        JobOrderBy: "createdAt" | "ranAt" | "priority";
+        JobStatus: "pending" | "retry" | "failed" | "processed";
+        /** @enum {string} */
+        Language: "af" | "ar" | "az" | "be" | "bg" | "bs" | "ca" | "ce" | "co" | "cs" | "cy" | "da" | "de" | "el" | "en" | "es" | "et" | "eu" | "fa" | "fi" | "fr" | "he" | "hi" | "hr" | "hu" | "hy" | "id" | "is" | "it" | "ja" | "ka" | "ko" | "ku" | "lt" | "lv" | "mi" | "mk" | "ml" | "mn" | "ms" | "mt" | "nl" | "no" | "pl" | "pt" | "ro" | "ru" | "sa" | "sk" | "sl" | "sm" | "so" | "sr" | "sv" | "ta" | "th" | "tr" | "uk" | "vi" | "yi" | "zh" | "zu";
+        LanguageName: {
+            /** @description For example `en`. */
+            id: string;
+            /** @description In English. */
+            name: string;
+        };
+        /** @description A part of the answer that something is missing from. */
+        MissingPart: "time" | "memory" | "large_torrents" | "facets";
+        /** @description What comes first. */
+        Order: {
+            by: components["schemas"]["OrderBy"];
+            /**
+             * @description The largest, the newest or the last in the alphabet first, and not the other way round, as it
+             *     is without this. For `relevance` the best match is always first, and `false` is refused.
+             */
+            descending?: boolean | null;
+        };
+        OrderBy: ("publishedAt" | "updatedAt" | "size" | "filesCount" | "seeders" | "leechers" | "name") | "relevance";
+        QueueCount: {
+            /** Format: uint64 */
+            count: number;
+            value: string;
+        };
+        QueueJob: {
+            createdAt: string;
+            /** @description Why it failed the last time. */
+            error?: string | null;
+            id: string;
+            /** Format: uint32 */
+            maxRetries: number;
+            /** @description What the job is about, as JSON in a text. */
+            payload: string;
+            /**
+             * Format: int32
+             * @description A small number is more urgent.
+             */
+            priority: number;
+            queue: string;
+            /** @description `null` if it has not run yet. */
+            ranAt?: string | null;
+            /** Format: uint32 */
+            retries: number;
+            /** @description Not before this time. */
+            runAfter: string;
+            status: components["schemas"]["JobStatus"];
+        };
+        /** @description One page, and what is known about the others. */
+        QueueJobsAnswer: {
+            counts: components["schemas"]["JobCounts"];
+            hasNextPage: boolean;
+            items: components["schemas"]["QueueJob"][];
+            /**
+             * Format: uint64
+             * @description How many jobs match on all pages together.
+             */
+            total: number;
+        };
+        /** @description Which jobs to list. Without anything it is the newest. */
+        QueueJobsRequest: {
+            /** @description A job has to match both. */
+            filters?: components["schemas"]["JobFilters"];
+            /** @description How many jobs a page has: 20 if this is left out. */
+            limit?: number | null;
+            /** @description The newest first if this is left out. */
+            order?: components["schemas"]["JobOrder"] | null;
+            /** @description The first page is 1. */
+            page?: number | null;
+        };
+        /** @description Bytes. At least one end is needed, and both belong to the range. */
+        SizeRange: {
+            max?: number | null;
+            min?: number | null;
+        };
+        StatusCount: {
+            /** Format: uint64 */
+            count: number;
+            value: components["schemas"]["JobStatus"];
+        };
+        TagSuggestion: {
+            /**
+             * Format: uint64
+             * @description How many torrents have it.
+             */
+            count: number;
+            name: string;
+        };
+        TagSuggestionsAnswer: {
+            /** @description The most used first, and by name where two are used as often. */
+            suggestions: components["schemas"]["TagSuggestion"][];
+        };
+        TagSuggestionsRequest: {
+            /** @description Tags that are not wanted, for example because the torrent has them already. */
+            exclude?: string[] | null;
+            /** @description The first letters of the tag. Without them it is the most used tags of all. */
+            prefix?: string | null;
+        };
+        /**
+         * @description A number and one of `s`, `m`, `h`, `d`, `w`, `M` and `y`; `today`, `yesterday`, or `this` and `last` with `week`, `month` and `year`; a date; or two dates with ` to ` between them.
+         * @example 7d
+         * @example last month
+         * @example 2024-01-01 to 2024-01-31
+         */
+        TimeFrame: string;
+        Torrent: {
+            /** @description When this database got the torrent, to the microsecond. `null` as for `publishedAt`. */
+            createdAt?: string | null;
+            fileExtensions: string[];
+            /** Format: uint32 */
+            filesCount?: number | null;
+            magnetUri: string;
+            name: string;
+            singleFile: boolean;
+            /**
+             * Format: uint64
+             * @description Bytes.
+             */
+            size: number;
+        };
+        TorrentDetail: {
+            /** @description `null` if the classifier has not looked at the torrent yet. */
+            classified?: components["schemas"]["Classified"] | null;
+            /** @description When this database got the torrent, to the microsecond. `null` as for `publishedAt`. */
+            createdAt?: string | null;
+            dhtFirstSeenAt?: string | null;
+            dhtLastSeenAt?: string | null;
+            /** Format: uint32 */
+            dhtSeenCount: number;
+            /** @description Only for a torrent that is a file. */
+            fileType?: components["schemas"]["FileType"] | null;
+            /** Format: uint32 */
+            filesCount?: number | null;
+            filesStatus: components["schemas"]["FilesStatus"];
+            infoHash: string;
+            /** Format: uint32 */
+            leechers?: number | null;
+            magnetUri: string;
+            name: string;
+            /** @description `null` for a time that has no year of four digits. */
+            publishedAt?: string | null;
+            /** Format: uint32 */
+            seeders?: number | null;
+            /**
+             * Format: uint64
+             * @description Bytes.
+             */
+            size: number;
+            sources: components["schemas"]["TorrentSource"][];
+        };
+        TorrentDetailAnswer: {
+            /** @description `null` if there is no such torrent. */
+            torrent?: components["schemas"]["TorrentDetail"] | null;
+        };
+        TorrentDetailRequest: {
+            infoHash: components["schemas"]["InfoHash"];
+        };
+        /**
+         * @description By what the matching torrents can be counted.
+         * @enum {string}
+         */
+        TorrentFacet: "contentType" | "torrentSource" | "torrentTag" | "torrentFileType" | "language" | "genre" | "videoResolution" | "videoSource";
+        TorrentFile: {
+            fileType?: components["schemas"]["FileType"] | null;
+            /**
+             * Format: uint32
+             * @description The place in the torrent, from 0 on.
+             */
+            index: number;
+            path: string;
+            /**
+             * Format: uint64
+             * @description Bytes.
+             */
+            size: number;
+        };
+        /** @description One page, and what is known about the others. */
+        TorrentFiles: {
+            hasNextPage: boolean;
+            /** @description A torrent that is a file has itself here. */
+            items: components["schemas"]["TorrentFile"][];
+            /**
+             * Format: uint32
+             * @description How many of them are in the list, on all pages together. If it is less than `total`, no page
+             *     has the others.
+             */
+            listed: number;
+            status: components["schemas"]["FilesStatus"];
+            /**
+             * Format: uint32
+             * @description How many files the torrent has. `null` if nobody knows.
+             */
+            total?: number | null;
+        };
+        TorrentFilesAnswer: {
+            /** @description `null` if there is no such torrent. */
+            files?: components["schemas"]["TorrentFiles"] | null;
+        };
+        TorrentFilesRequest: {
+            infoHash: components["schemas"]["InfoHash"];
+            /** @description How many files a page has: 100 if this is left out. */
+            limit?: number | null;
+            /** @description As in the torrent if this is left out. */
+            order?: components["schemas"]["FileOrder"] | null;
+            /** @description The first page is 1. */
+            page?: number | null;
+        };
+        /**
+         * @description Several values of one filter mean "one of them", but a torrent has to have each tag and each
+         *     genre. `null` is "unknown".
+         */
+        TorrentFilters: {
+            contentType?: (components["schemas"]["ContentType"] | null)[] | null;
+            /** @description Each with its source in front, for example `tmdb:28`. */
+            genre?: string[] | null;
+            language?: components["schemas"]["Language"][] | null;
+            publishedAt?: components["schemas"]["TimeFrame"] | null;
+            size?: components["schemas"]["SizeRange"] | null;
+            torrentFileType?: components["schemas"]["FileType"][] | null;
+            torrentSource?: string[] | null;
+            torrentTag?: string[] | null;
+            videoResolution?: (components["schemas"]["VideoResolution"] | null)[] | null;
+            videoSource?: (components["schemas"]["VideoSource"] | null)[] | null;
+        };
+        /** @description A torrent, and what the classifier took it for. */
+        TorrentItem: {
+            contentType?: components["schemas"]["ContentType"] | null;
+            dhtFirstSeenAt?: string | null;
+            dhtLastSeenAt?: string | null;
+            /** Format: int32 */
+            dhtSeenCount: number;
+            /** @description A torrent can be there several times, with another `id` for each content. */
+            id: string;
+            infoHash: string;
+            /** Format: uint32 */
+            leechers?: number | null;
+            /** @description `null` for a time that has no year of four digits. */
+            publishedAt?: string | null;
+            /** Format: uint32 */
+            seeders?: number | null;
+            title: string;
+            torrent: components["schemas"]["Torrent"];
+        };
+        /** @description One page, and what is known about the others. */
+        TorrentSearchAnswer: {
+            /**
+             * @description Who found the torrents. The two find other torrents, and in another order. If this changes from
+             *     one page to the next, start again from the first page: a torrent can be on both, or on neither.
+             */
+            backend: components["schemas"]["Backend"];
+            facets: components["schemas"]["FacetCounts"];
+            /**
+             * @description Why PostgreSQL found them, although this search could have used the path index. It knows
+             *     the names of a torrent's files only up to a size limit, and matches whole words. So an
+             *     empty page here does not mean that there is nothing.
+             */
+            fallback?: components["schemas"]["Fallback"] | null;
+            /** @description If `incomplete` has `time`, `false` does not mean that this is the end. */
+            hasNextPage: boolean;
+            /** @description What there was no time or no memory for. The rest of the answer is right. */
+            incomplete: components["schemas"]["MissingPart"][];
+            items: components["schemas"]["TorrentItem"][];
+            total: components["schemas"]["Total"];
+        };
+        /** @description What to look for. Without anything it is the newest torrents. */
+        TorrentSearchRequest: {
+            /** @description By what to count the torrents that match, on all pages together. */
+            facets?: components["schemas"]["TorrentFacet"][];
+            /** @description A torrent has to match all of them. */
+            filters?: components["schemas"]["TorrentFilters"];
+            /** @description How many torrents a page has: 20 if this is left out. */
+            limit?: number | null;
+            /** @description If this is left out, the best match comes first for a `query`, and otherwise the newest. */
+            order?: components["schemas"]["Order"] | null;
+            /** @description The first page is 1. */
+            page?: number | null;
+            /**
+             * @description Words of the name or of a file in the torrent. `"` keeps words together, `|` means "or" and
+             *     `!` means "not". Without a word, for example `*`, it is as if there were no `query`.
+             */
+            query?: string | null;
+        };
+        /** @description Where the torrent was found. */
+        TorrentSource: {
+            firstSeenAt?: string | null;
+            key: string;
+            lastSeenAt?: string | null;
+            name: string;
+            /** Format: uint32 */
+            seenCount: number;
+        };
+        /** @description How many torrents match on all pages together. */
+        Total: {
+            /** Format: uint64 */
+            count: number;
+            /** @description Counting them all would have taken too long. */
+            isEstimate: boolean;
+        };
+        /** @description The version of this server. */
+        Version: {
+            version: string;
+        };
+        /** @enum {string} */
+        VideoResolution: "V360p" | "V480p" | "V540p" | "V576p" | "V720p" | "V1080p" | "V1440p" | "V2160p" | "V4320p";
+        /** @enum {string} */
+        VideoSource: "CAM" | "TELESYNC" | "TELECINE" | "WORKPRINT" | "DVD" | "TV" | "WEBDL" | "WEBRip" | "BluRay";
+        Worker: {
+            /** @description For example `dht_crawler`. */
+            key: string;
+            started: boolean;
+        };
     };
-    /** @description The body of every answer with a status of 400 or more. */
-    ErrorAnswer: {
-      error: components["schemas"]["Error"];
-    };
-    /** @description The kinds of failure. */
-    ErrorCode:
-      | "invalid_request"
-      | "not_found"
-      | "method_not_allowed"
-      | "too_large"
-      | "not_json"
-      | "busy"
-      | "unavailable"
-      | "timed_out"
-      | "internal";
-    /** @description How many of the matching torrents have one value. */
-    FacetCount: {
-      /** Format: uint64 */
-      count: number;
-      isEstimate: boolean;
-      /** @description What to show. */
-      label: string;
-      /** @description What to put into the filter. `null` is "unknown". */
-      value?: string | null;
-    };
-    /**
-     * @description The facets that the request asked for. One that is missing could not be counted, and then
-     *     `incomplete` has `facets`.
-     */
-    FacetCounts: {
-      contentType?: components["schemas"]["FacetCount"][] | null;
-      genre?: components["schemas"]["FacetCount"][] | null;
-      language?: components["schemas"]["FacetCount"][] | null;
-      torrentFileType?: components["schemas"]["FacetCount"][] | null;
-      torrentSource?: components["schemas"]["FacetCount"][] | null;
-      torrentTag?: components["schemas"]["FacetCount"][] | null;
-      videoResolution?: components["schemas"]["FacetCount"][] | null;
-      videoSource?: components["schemas"]["FacetCount"][] | null;
-    };
-    /** @description Why the path index did not answer. */
-    Fallback:
-      | "index_unavailable"
-      | "index_behind"
-      | "index_failed"
-      | "index_timed_out"
-      | "candidates_unreadable";
-    /** @enum {string} */
-    FileType:
-      | "archive"
-      | "audio"
-      | "data"
-      | "document"
-      | "image"
-      | "software"
-      | "subtitles"
-      | "video";
-    /** @enum {string} */
-    Language:
-      | "af"
-      | "ar"
-      | "az"
-      | "be"
-      | "bg"
-      | "bs"
-      | "ca"
-      | "ce"
-      | "co"
-      | "cs"
-      | "cy"
-      | "da"
-      | "de"
-      | "el"
-      | "en"
-      | "es"
-      | "et"
-      | "eu"
-      | "fa"
-      | "fi"
-      | "fr"
-      | "he"
-      | "hi"
-      | "hr"
-      | "hu"
-      | "hy"
-      | "id"
-      | "is"
-      | "it"
-      | "ja"
-      | "ka"
-      | "ko"
-      | "ku"
-      | "lt"
-      | "lv"
-      | "mi"
-      | "mk"
-      | "ml"
-      | "mn"
-      | "ms"
-      | "mt"
-      | "nl"
-      | "no"
-      | "pl"
-      | "pt"
-      | "ro"
-      | "ru"
-      | "sa"
-      | "sk"
-      | "sl"
-      | "sm"
-      | "so"
-      | "sr"
-      | "sv"
-      | "ta"
-      | "th"
-      | "tr"
-      | "uk"
-      | "vi"
-      | "yi"
-      | "zh"
-      | "zu";
-    /** @description A part of the answer that something is missing from. */
-    MissingPart: "time" | "memory" | "large_torrents" | "facets";
-    /** @description What comes first. */
-    Order: {
-      by: components["schemas"]["OrderBy"];
-      /**
-       * @description The largest, the newest or the last in the alphabet first, and not the other way round, as it
-       *     is without this. For `relevance` the best match is always first, and `false` is refused.
-       */
-      descending?: boolean | null;
-    };
-    OrderBy:
-      | ("publishedAt" | "updatedAt" | "size" | "filesCount" | "seeders" | "leechers" | "name")
-      | "relevance";
-    /** @description Bytes. At least one end is needed, and both belong to the range. */
-    SizeRange: {
-      max?: number | null;
-      min?: number | null;
-    };
-    /**
-     * @description A number and one of `s`, `m`, `h`, `d`, `w`, `M` and `y`; `today`, `yesterday`, or `this` and `last` with `week`, `month` and `year`; a date; or two dates with ` to ` between them.
-     * @example 7d
-     * @example last month
-     * @example 2024-01-01 to 2024-01-31
-     */
-    TimeFrame: string;
-    Torrent: {
-      fileExtensions: string[];
-      /** Format: uint32 */
-      filesCount?: number | null;
-      magnetUri: string;
-      name: string;
-      singleFile: boolean;
-      /**
-       * Format: uint64
-       * @description Bytes.
-       */
-      size: number;
-    };
-    /**
-     * @description By what the matching torrents can be counted.
-     * @enum {string}
-     */
-    TorrentFacet:
-      | "contentType"
-      | "torrentSource"
-      | "torrentTag"
-      | "torrentFileType"
-      | "language"
-      | "genre"
-      | "videoResolution"
-      | "videoSource";
-    /**
-     * @description Several values of one filter mean "one of them", but a torrent has to have each tag and each
-     *     genre. `null` is "unknown".
-     */
-    TorrentFilters: {
-      contentType?: (components["schemas"]["ContentType"] | null)[] | null;
-      /** @description Each with its source in front, for example `tmdb:28`. */
-      genre?: string[] | null;
-      language?: components["schemas"]["Language"][] | null;
-      publishedAt?: components["schemas"]["TimeFrame"] | null;
-      size?: components["schemas"]["SizeRange"] | null;
-      torrentFileType?: components["schemas"]["FileType"][] | null;
-      torrentSource?: string[] | null;
-      torrentTag?: string[] | null;
-      videoResolution?: (components["schemas"]["VideoResolution"] | null)[] | null;
-      videoSource?: (components["schemas"]["VideoSource"] | null)[] | null;
-    };
-    /** @description A torrent, and what the classifier took it for. */
-    TorrentItem: {
-      contentType?: string | null;
-      dhtFirstSeenAt?: string | null;
-      dhtLastSeenAt?: string | null;
-      /** Format: int32 */
-      dhtSeenCount: number;
-      /** @description A torrent can be there several times, with another `id` for each content. */
-      id: string;
-      infoHash: string;
-      /** Format: uint32 */
-      leechers?: number | null;
-      /** @description `null` for a time that has no year of four digits. */
-      publishedAt?: string | null;
-      /** Format: uint32 */
-      seeders?: number | null;
-      title: string;
-      torrent: components["schemas"]["Torrent"];
-    };
-    /** @description One page, and what is known about the others. */
-    TorrentSearchAnswer: {
-      /**
-       * @description Who found the torrents. The two find other torrents, and in another order. If this changes from
-       *     one page to the next, start again from the first page: a torrent can be on both, or on neither.
-       */
-      backend: components["schemas"]["Backend"];
-      facets: components["schemas"]["FacetCounts"];
-      /**
-       * @description Why PostgreSQL found them, although this search could have used the path index. It knows
-       *     the names of a torrent's files only up to a size limit, and matches whole words. So an
-       *     empty page here does not mean that there is nothing.
-       */
-      fallback?: components["schemas"]["Fallback"] | null;
-      /** @description If `incomplete` has `time`, `false` does not mean that this is the end. */
-      hasNextPage: boolean;
-      /** @description What there was no time or no memory for. The rest of the answer is right. */
-      incomplete: components["schemas"]["MissingPart"][];
-      items: components["schemas"]["TorrentItem"][];
-      total: components["schemas"]["Total"];
-    };
-    /** @description What to look for. Without anything it is the newest torrents. */
-    TorrentSearchRequest: {
-      /** @description By what to count the torrents that match, on all pages together. */
-      facets?: components["schemas"]["TorrentFacet"][];
-      /** @description A torrent has to match all of them. */
-      filters?: components["schemas"]["TorrentFilters"];
-      /** @description How many torrents a page has: 20 if this is left out. */
-      limit?: number | null;
-      /** @description If this is left out, the best match comes first for a `query`, and otherwise the newest. */
-      order?: components["schemas"]["Order"] | null;
-      /** @description The first page is 1. */
-      page?: number | null;
-      /**
-       * @description Words of the name or of a file in the torrent. `"` keeps words together, `|` means "or" and
-       *     `!` means "not". Without a word, for example `*`, it is as if there were no `query`.
-       */
-      query?: string | null;
-    };
-    /** @description How many torrents match on all pages together. */
-    Total: {
-      /** Format: uint64 */
-      count: number;
-      /** @description Counting them all would have taken too long. */
-      isEstimate: boolean;
-    };
-    /** @description The version of this server. */
-    Version: {
-      version: string;
-    };
-    /** @enum {string} */
-    VideoResolution:
-      | "V360p"
-      | "V480p"
-      | "V540p"
-      | "V576p"
-      | "V720p"
-      | "V1080p"
-      | "V1440p"
-      | "V2160p"
-      | "V4320p";
-    /** @enum {string} */
-    VideoSource:
-      | "CAM"
-      | "TELESYNC"
-      | "TELECINE"
-      | "WORKPRINT"
-      | "DVD"
-      | "TV"
-      | "WEBDL"
-      | "WEBRip"
-      | "BluRay";
-  };
-  responses: never;
-  parameters: never;
-  requestBodies: never;
-  headers: never;
-  pathItems: never;
+    responses: never;
+    parameters: never;
+    requestBodies: never;
+    headers: never;
+    pathItems: never;
 }
 export type $defs = Record<string, never>;
 export type operations = Record<string, never>;
