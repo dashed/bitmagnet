@@ -147,6 +147,15 @@ timestamp in Unix microseconds. Duplicate rows are accepted and the final row
 for a hash wins. Both async collaborators return
 `TriageCollaboratorError = Box<dyn Error + Send + Sync + 'static>`.
 
+A torrent of versions 1 and 2 at once has two info hashes, and the DHT knows it
+under both. `DhtTorrentTriageLookup::saved_under_other_hash` is asked once for each
+batch, about the hashes that `lookup` has found no row for. The torrents that it
+names are neither asked for nor scraped, also if their files are missing: what
+comes for the other hash would not be saved. They count as `known_other_name`.
+After an error nothing is left out, and `other_hash_lookup_failures` counts it. The
+rules are in `docs/dev/rust-rewrite/spec/torrent_two_names.spock`, and
+`drive-two-names-rust.sh` holds the triage and the save against them.
+
 `DhtInfoHashTriageClock::now_unix_micros` is read lazily only for a candidate
 that reaches the timestamp-staleness predicate. The system implementation
 projects wall time into a signed Unix-microsecond value; deterministic callers
@@ -323,17 +332,23 @@ batch goes to work at 1,000 requests, 60 seconds after its first one, or when
 nobody can send any more. One batch is at work at a time. Unlike Go's generic
 batcher, there is no separate output buffer.
 
-The stage itself has three steps:
+The stage itself has four steps:
 
-1. **Lookup.** It asks which v2 hashes of the batch the database has, in calls
+1. **Blocked torrents.** Somebody may have deleted and blocked a torrent under its
+   other hash, which the triage couldn't know. `DhtSaveFilter` asks the filter
+   for all hashes of each torrent and leaves out those of which one is blocked. The
+   hash that was asked for is blocked too, unless the database has the torrent: then
+   the filter is wrong, and blocking would delete it. If the filter can't be read,
+   nothing is left out.
+2. **Lookup.** It asks which v2 hashes of the batch the database has, in calls
    of up to 1,000 sorted hashes without repeats. The v2 index of the database is
    not unique, so one hash can have several rows. The smallest info hash counts
    then, while Go takes the row that happens to come last. After an error, or an
    answer with a hash that nobody asked for, that answer is thrown away and the
    remaining calls are left out. What is not known counts as new.
-2. **Write.** The writer tries to save the batch, also when no torrent of it can
+3. **Write.** The writer tries to save the batch, also when no torrent of it can
    be saved. If that fails, the batch is tried again or halved, as below.
-3. **Scrape.** Once the writer has said that a part is saved, its torrents go
+4. **Scrape.** Once the writer has said that a part is saved, its torrents go
    on to the next stage, in the order in which they came. After any other answer
    none does. Torrents that could not be planned go with the first part that is
    saved. If the next stage has ended, that is counted, and the batches after it
@@ -371,7 +386,7 @@ known by then:
 
 | Where the batch was                                                 | Its torrents count as                                                                      |
 | ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
-| filling up, or being looked up                                      | `shutdown_preplan_dropped`                                                                 |
+| filling up, or being looked up                                      | `shutdown_preplan_dropped`, without the blocked ones if they are known                     |
 | being written, or waiting for the next try after an unknown outcome | `shutdown_write_abandoned`: they may be saved or not                                       |
 | waiting for the next try                                            | `shutdown_preplan_dropped`                                                                 |
 | saved, waiting for room at the scrapes                              | `projected_persisted`. Only the scrapes that are left count as `shutdown_scrape_abandoned` |
@@ -380,7 +395,8 @@ Every request that was dequeued ends in one of these counters:
 
 ```text
 dequeued
-  = planner_v2_dropped
+  = blocked_dropped
+  + planner_v2_dropped
   + planner_primary_dropped
   + planner_projection_failed
   + projected_persisted
@@ -1126,6 +1142,12 @@ and tests membership with `info_hash = ANY($2::bytea[])`. The input bind keeps
 every occurrence in order; query result order remains unspecified. The array
 bind deliberately differs from Go's dynamic `IN` SQL text and bind
 cardinality, without changing membership semantics.
+
+A second static query answers `saved_under_other_hash`. A row has the hash of
+version 1 and the whole one of version 2, of which the DHT uses the first 20 bytes.
+For each hash it reads one entry of the index on `info_hash_v1`, and if that is
+another hash, one of the index on `info_hash_v2`: the first that is not smaller. A
+test on PostgreSQL counts these reads.
 
 SQLx rows are converted into `DhtTorrentTriageRow` with checked domain
 boundaries. File status text must name a current `FilesStatus`, hashes must be

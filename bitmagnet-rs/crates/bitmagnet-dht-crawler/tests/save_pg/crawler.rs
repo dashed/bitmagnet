@@ -135,6 +135,7 @@ impl Crawler {
         let (worker, stats) = DhtPersistTorrentWorker::with_config(
             requests,
             scrape,
+            database.save_filter.clone(),
             Arc::new(PgDhtTorrentV2Lookup::new(pool)),
             Arc::new(set(writer)),
             DhtPersistTorrentWorkerConfig {
