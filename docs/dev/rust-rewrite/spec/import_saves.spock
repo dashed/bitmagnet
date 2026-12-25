@@ -116,6 +116,54 @@ fn halves(part: Seq<Nat>) -> Seq<Seq<Nat>> {
     [part.slice(0, middle), part.slice(middle, part.len())]
 }
 
+fn torrents_of(file: Seq<Line>, part: Seq<Nat>) -> Set<Torrent> {
+    {
+        t for t: Torrent if part.any(
+            fn(n) {
+                match file[n - 1] {
+                    Good { torrent,.. } | Bad { torrent } => torrent == t,
+                    Empty | Unreadable => false,
+                }
+            }
+        )
+    }
+}
+
+fn has_bad(file: Seq<Line>, part: Seq<Nat>) -> Bool {
+    part.any(
+        fn(n) {
+            match file[n - 1] {
+                Bad { .. } => true,
+                _ => REFUSES_ALL,
+            }
+        }
+    )
+}
+
+// The parts that are left, and the refused lines, once the database has refused what it refuses, up to the
+// first part that it takes or that has to wait for `held`.
+fn without_refused(
+    file: Seq<Line>,
+    held: Set<Torrent>,
+    parts: Seq<Seq<Nat>>,
+    refused: Set<Nat>
+) -> (Seq<Seq<Nat>>, Set<Nat>) {
+    if parts.len() == 0 {
+        (parts, refused)
+    } else {
+        let part = parts.head();
+        let rest = parts.tail();
+        if torrents_of(file, part) & held != {} || !has_bad(file, part) {
+            (parts, refused)
+        } else if part.len() == 1 || !HALVES {
+            let lines = {n for n in 1..=file.len() if part.any(fn(m) { m == n })};
+            without_refused(file, held, rest, refused | lines)
+        } else {
+            without_refused(file, held, halves(part) ++ rest, refused)
+        }
+    }
+}
+
 impl State {
     action init() -> State {
         State {
@@ -140,23 +188,7 @@ impl State {
     }
 
     fn torrents(self, i: Importer, part: Seq<Nat>) -> Set<Torrent> {
-        {
-            t for t: Torrent if part.any(
-                fn(n) {
-                    match self.line(i, n) {
-                        Good { torrent,.. } | Bad { torrent } => torrent == t,
-                        Empty | Unreadable => false,
-                    }
-                }
-            )
-        }
-    }
-
-    fn is_bad(self, i: Importer, number: Nat) -> Bool {
-        match self.line(i, number) {
-            Bad { .. } => true,
-            _ => REFUSES_ALL,
-        }
+        torrents_of(self.file[i], part)
     }
 
     // What somebody who hears the importer has to think of a line.
@@ -233,27 +265,26 @@ impl State {
 
     // It saves the first of its parts, up to the COMMIT. What the database refuses is over before that.
     fn saves(self, i: Importer) -> State {
-        if self.parts[i].len() == 0 {
-            if self.stream[i] == Goes {
-                self.becomes(i, Reads)
+        let held = {
+            t for t: Torrent if exists other: Importer {
+                other != i && t in self.holds(other)
+            }
+        };
+        let left = without_refused(self.file[i], held, self.parts[i], self.refused[i]);
+        let s = Self {
+            ..self,
+            parts: self.parts.update(i, left.0),
+            refused: self.refused.update(i, left.1),
+        };
+        if s.parts[i].len() == 0 {
+            if s.stream[i] == Goes {
+                s.becomes(i, Reads)
             } else {
-                self.becomes(i, Ended { verdict: self.verdict(i) })
+                s.becomes(i, Ended { verdict: s.verdict(i) })
             }
         } else {
-            let part = self.parts[i].head();
-            let rest = self.parts[i].tail();
-            let torrents = self.torrents(i, part);
-            if exists other: Importer {
-                other != i && self.holds(other) & torrents != {}
-            } {
-                self.becomes(i, Waits)
-            } else if !part.any(fn(n) { self.is_bad(i, n) }) {
-                self.becomes(i, Commits { torrents })
-            } else if part.len() == 1 || !HALVES {
-                self.refuses(i, part).with_parts(i, rest).saves(i)
-            } else {
-                self.with_parts(i, halves(part) ++ rest).saves(i)
-            }
+            let torrents = s.torrents(i, s.parts[i].head());
+            s.becomes(i, if torrents & held != {} { Waits } else { Commits { torrents } })
         }
     }
 
@@ -349,22 +380,34 @@ impl State {
         )
     }
 
+    // The hints after the first part is saved.
+    fn hints_after(self, i: Importer) -> Map<Torrent, Option<Hint>> {
+        {t -> self.hint_after(i, self.parts[i].head(), t) for t: Torrent}
+    }
+
+    // The torrents that the first part changes.
+    fn changes(self, i: Importer) -> Set<Torrent> {
+        let hint = self.hints_after(i);
+        {
+            t for t in self.torrents(i, self.parts[i].head()) if !((i, t) in self.links)
+            || hint[t] != self.hint[t]
+        }
+    }
+
     // The database has the first part now. Nobody has heard of it yet.
     fn committed(self, i: Importer) -> State {
-        let part = self.parts[i].head();
-        let torrents = self.torrents(i, part);
-        let hint = {t -> self.hint_after(i, part, t) for t: Torrent};
-        let changed = {t for t in torrents if !((i, t) in self.links) || hint[t] != self.hint[t]};
-        let lines = {(i, n) for n in self.numbers(i) if part.any(fn(m) { m == n })};
+        let torrents = self.torrents(i, self.parts[i].head());
         Self {
             ..self,
             links: self.links | {(i, t) for t in torrents},
-            hint,
-            asked: self.asked | (if LOOKS_WHAT_CHANGED { changed } else { torrents }),
-            #saved: self.#saved | lines,
-            #unread: self.#unread | changed,
-            #has_undone: self.#has_undone || (lines & self.#saved != {} && hint != self.hint),
+            hint: self.hints_after(i),
+            asked: self.asked | (if LOOKS_WHAT_CHANGED { self.changes(i) } else { torrents }),
         }
+    }
+
+    // The lines of the first part, for the rules.
+    fn first_lines(self, i: Importer) -> Set<(Importer, Nat)> {
+        {(i, n) for n in self.numbers(i) if self.parts[i].head().any(fn(m) { m == n })}
     }
 
     // It has the first part behind it.
@@ -395,7 +438,14 @@ impl State {
 
     action commit(self, i: Importer) -> State {
         require self.may_commit(i);
-        self.committed(i).goes_on(i)
+        let lines = self.first_lines(i);
+        let has_new_hint = self.hints_after(i) != self.hint;
+        Self {
+            ..self.committed(i).goes_on(i),
+            #saved: self.#saved | lines,
+            #unread: self.#unread | self.changes(i),
+            #has_undone: self.#has_undone || (lines & self.#saved != {} && has_new_hint),
+        }
     }
 
     // The connection breaks before the server gets the COMMIT.
@@ -407,7 +457,14 @@ impl State {
     // The server commits, and the connection breaks before the reply arrives.
     action commit_goes_unheard(self, i: Importer) -> State {
         require self.may_commit(i) && self.faults < FAULTS;
-        self.committed(i).silence(i, true)
+        let lines = self.first_lines(i);
+        let has_new_hint = self.hints_after(i) != self.hint;
+        Self {
+            ..self.committed(i).silence(i, true),
+            #saved: self.#saved | lines,
+            #unread: self.#unread | self.changes(i),
+            #has_undone: self.#has_undone || (lines & self.#saved != {} && has_new_hint),
+        }
     }
 
     // A worker does all jobs, and reads the torrents as they are now.
@@ -603,9 +660,9 @@ model bug_refuses_everything {
     expect = invariant(State::only_bad_lines_are_refused);
 }
 
-// As before: a line that changes nothing asks for a job too.
+// As before: a line that changes nothing asks for a job too. It takes a second group to have such a line.
 model bug_asks_for_what_has_not_changed {
-    ..import_saves;
+    ..one_importer_with_several_groups;
     const LOOKS_WHAT_CHANGED = false;
     expect = step_property(State::only_a_change_asks);
 }
