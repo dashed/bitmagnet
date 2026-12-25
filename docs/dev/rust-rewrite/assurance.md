@@ -515,7 +515,7 @@ Each queue worker does its work with the rights that are listed for it, and no o
 - **Controls:** Each right taken from its role, one at a time: `queue_pg::rights` does that for the batch worker's functions, and `worker_pg::rights` for the statements that the real `process_torrent` worker sends. Both also fail for a right too many. The planted list `worker-rights` has one of each for both roles. 31 calls that are not theirs are refused.
 - **Bounds:** The statements of one job that saves, deletes, fails and is split, and those at the start of the program.
 - **Missing:** The `process_torrent` worker writes `queue_jobs` itself, and a right on a table or a column does not tell queues apart. So a bug in this worker could settle a job of another queue, queue one there, or give a job its tries back, and nothing in the database would stop it. The batch worker can do none of that: its functions check the queue. Therefore this has no level 4. Nothing compares the files with the roles of a deployment.
-- **Architecture:** None.
+- **Architecture:** [#295](https://github.com/dashed/bitmagnet/issues/295): the worker claims and settles through functions that check the queue.
 - **Way to L3:** The drivers of the real workers connect with a role made from the file.
 - **Done when:** Every driver of a Rust program that writes connects with that program's role.
 

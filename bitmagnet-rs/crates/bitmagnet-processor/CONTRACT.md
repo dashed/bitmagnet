@@ -35,6 +35,28 @@ that made it. If that was another role, the worker needs `SELECT` and `UPDATE` o
 asks for them when it starts, and ends with the reason if one is missing.
 The built-in classifier adds no tags. One that does would need `INSERT` on `torrent_tags`.
 
+Two tests hold this list: `worker_pg/rights.rs` fails if the real worker lacks a right of the file, or
+does not need one, and `queue_pg/rights.rs` has calls that the worker must be refused.
+
+To see whether a deployment still has these rights, and no others, compare what this query says there
+with what it says of a new database with all migrations and the role from the file. It only reads.
+
+```sql
+SELECT coalesce(c.relname, p.oid::regprocedure::text) AS on_what, a.attname AS "column",
+       acl.privilege_type
+FROM (SELECT 'pg_class'::regclass AS class, oid, 0 AS attnum, relacl AS acl FROM pg_class
+      UNION ALL SELECT 'pg_class'::regclass, attrelid, attnum, attacl FROM pg_attribute
+      UNION ALL SELECT 'pg_proc'::regclass, oid, 0, proacl FROM pg_proc) AS o
+CROSS JOIN LATERAL aclexplode(o.acl) AS acl
+LEFT JOIN pg_class AS c ON o.class = 'pg_class'::regclass AND c.oid = o.oid
+LEFT JOIN pg_attribute AS a ON o.attnum > 0 AND a.attrelid = o.oid AND a.attnum = o.attnum
+LEFT JOIN pg_proc AS p ON o.class = 'pg_proc'::regclass AND p.oid = o.oid
+WHERE acl.grantee = 'WORKER'::regrole
+ORDER BY 1, 2 NULLS FIRST, 3;
+```
+
+It leaves out what the role may do as a member of another role, and what everybody may do.
+
 ## Milestone 1: write-set materialization
 
 The crate now implements the pure classifier-to-write-set boundary and gates it
