@@ -544,7 +544,7 @@ After a batch is requested, a job reads every torrent that it selects, also if e
 - **Now:** L1, L2, L3.
 - **Specification:** `docs/dev/rust-rewrite/spec/batch_queue.spock`
 - **Evidence:** `model batch_queue::*`, `driver batch_queue::*`
-- **Refused:** L2: 5 in the same campaigns; L3: 4 in the same campaigns
+- **Refused:** L2: 6 in the same campaigns; L3: 4 in the same campaigns
 - **Bounds:** Two batches of a few pages. 12 histories for each setup. No check would notice if a next chunk that already runs got a second job: one batch worker can't get there, and with two it would cost extra work, at worst the rest of the batch once more, and lose nothing.
 - **Missing:** A batch job that fails on each of its tries drops its chunk and the later ones. It ends as failed, where the metrics show it.
 - **Architecture:** None. The batch uses the queue's shared function, in Go too.
