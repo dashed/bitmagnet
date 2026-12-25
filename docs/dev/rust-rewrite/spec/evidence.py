@@ -13,8 +13,7 @@ from pathlib import Path
 
 import campaigns
 
-SPEC = campaigns.SPEC
-ROOT = SPEC.parents[3]
+ROOT, SPEC = campaigns.ROOT, campaigns.SPEC
 CRATES = campaigns.WORKSPACE / "crates"
 # The web app counts like a crate that needs no other.
 WEB = "webui-react"

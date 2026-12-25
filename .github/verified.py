@@ -9,14 +9,18 @@
                                     its runs, and so do these commits
   verified.py controls              whether this script itself gives the right answers
 
-Exit 0 is yes, 1 is no, and 3 is a commit that isn't on the main line, for `line`.
+Exit 0 is yes, 1 is no, 2 is "can't tell", for example because GitHub doesn't answer, and 3 is a commit
+that isn't on the main line, for `line`.
 
 A workflow that should have started and didn't is a no, and so is a check that is cancelled or still
 runs. A skipped one needs a reason: changed.py has left it out and says so in a notice, or it stands in
 ELSEWHERE.
 
 A head that only takes in the main line needs no run of its own if git makes the same merge without
-help. Then the commit before it counts, unless something has failed on the merge itself.
+help. Then the commit before it counts, unless something has failed on the merge itself. One file may
+differ, the page that assurance.py makes: it changes with nearly every pull request, and no other check
+reads it. This script makes it again to compare, with the main line's scripts and never with those of
+the commit.
 
 On the main line a workflow with `paths` doesn't start for each commit. What counts is its run on the
 last commit that it starts for. That needs git with the history, and GitHub through `gh`.
@@ -31,6 +35,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(os.environ.get("REPOSITORY") or Path(__file__).resolve().parents[1])
@@ -53,6 +58,9 @@ ELSEWHERE = {
 # Older runs of pull requests have no such notices. There it is enough that the deciding job has passed. This can go
 # as soon as no pull request with a run from before this time is open.
 NOTICES_SINCE = "2026-12-26T12:00:00Z"
+# The page that assurance.py makes of the whole repository, and where that and all that it loads is.
+PAGE = "docs/dev/rust-rewrite/assurance.md"
+SCRIPTS = "docs/dev/rust-rewrite/spec"
 # How far back to look for the last run of a workflow with `paths`.
 FAR = 1000
 
@@ -290,14 +298,42 @@ def expected_of(commit):
 
 
 def before_clean_merge(commit):
-    """The branch before this commit, if this only takes in the main line, and git does the same alone."""
+    """The branch before this commit, if this only takes in the main line, and git does the same alone, but for PAGE."""
     parents = git("rev-list", "--parents", "-n1", commit).split()[1:]
     if len(parents) != 2 or parents[1] not in line():
         return None
-    merged = subprocess.run(["git", "-C", str(ROOT), "merge-tree", "--write-tree", *parents],
-                            capture_output=True, text=True, check=False)
-    same = merged.returncode == 0 and merged.stdout.split()[0] == git("rev-parse", f"{commit}^{{tree}}")
-    return parents[0] if same else None
+    merged = subprocess.run(["git", "-C", str(ROOT), "merge-tree", "--write-tree", "--name-only", "--no-messages", "-z",
+                             *parents], capture_output=True, text=True, check=False)
+    # 1 says that there are conflicts, and more that it could not merge at all.
+    if merged.returncode > 1:
+        return None
+    tree, *conflicts = merged.stdout.split("\0")
+    by_hand = {*conflicts, *different(tree, commit)} - {""}
+    return parents[0] if not by_hand or by_hand == {PAGE} and page_is_made(commit, parents[1]) else None
+
+
+def different(before, after):
+    return git("diff-tree", "-r", "--name-only", "-z", before, after).split("\0")
+
+
+def page_is_made(commit, main):
+    """Whether PAGE is, byte for byte, what assurance.py makes of the files of this commit.
+
+    What runs is the script of `main`, a commit of the main line. Nobody may have read the one of this commit, and
+    whoever starts this has more rights than its author. So if the commit has other scripts, the answer is no."""
+    if any(name.startswith(f"{SCRIPTS}/") and name.endswith(".py") for name in different(main, commit)):
+        return False
+    # A link could lead out of the folder.
+    if any(not entry.startswith("100") for entry in git("ls-tree", "-r", "-z", commit).split("\0") if entry):
+        return False
+    with tempfile.TemporaryDirectory() as folder:
+        for name, tree in (("scripts", f"{main}:{SCRIPTS}"), ("files", commit)):
+            index = {**os.environ, "GIT_INDEX_FILE": f"{folder}/{name}.index"}
+            git("read-tree", tree, env=index)
+            git("checkout-index", "--all", f"--prefix={folder}/{name}/", env=index)
+        return subprocess.run([sys.executable, "-B", f"{folder}/scripts/assurance.py", "check"], cwd=folder,
+                              env={"PATH": os.environ["PATH"], "REPOSITORY": f"{folder}/files"}, capture_output=True,
+                              check=False).returncode == 0
 
 
 def judge_head(commit, judgement):
@@ -440,17 +476,25 @@ def print_replaced(keep):
     return 0
 
 
-if __name__ == "__main__":
-    match sys.argv[1:]:
+def main(words):
+    match words:
         case ["controls"]:
             sys.dont_write_bytecode = True
             from verified_controls import controls
-            sys.exit(controls())
+            return controls()
         case [("head" | "line" | "status" | "since" | "replaced") as command, *named] if named or command == "replaced":
             commits = [git("rev-parse", "--verify", f"{name}^{{commit}}") for name in named]
             if command == "replaced":
-                sys.exit(print_replaced(commits))
+                return print_replaced(commits)
             does = {"head": head, "line": on_the_line, "status": write_status, "since": since}[command]
-            sys.exit(max(does(commit) for commit in commits))
+            return max(does(commit) for commit in commits)
         case _:
-            sys.exit(__doc__)
+            raise SystemExit(__doc__)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except subprocess.CalledProcessError as error:
+        print(f"can't tell, this has failed: {' '.join(error.cmd)}\n{error.stderr.strip()}")
+        sys.exit(2)

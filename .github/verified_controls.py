@@ -1,5 +1,6 @@
 """Does verified.py say no where it has to, and for the right reason? `verified.py controls` runs this."""
 
+import py_compile
 import re
 import tempfile
 from pathlib import Path
@@ -298,6 +299,100 @@ def control_merges(folder):
         yield "a merged branch starts somewhere else than before it was merged"
 
 
+# What stands for assurance.py and a script that it loads. The page has one line for each row. Python brings json, but
+# looks for it beside the script first.
+MAKES = """import json, os, sys
+from pathlib import Path
+import evidence
+here = Path(os.environ["REPOSITORY"], "docs/dev/rust-rewrite")
+sys.exit((here / "assurance.md").read_bytes() != evidence.page((here / "spec/assurance.toml").read_text()).encode())
+"""
+EVIDENCE = "def page(rows):\n    return f'{len(rows.split())} rows\\n' + rows\n"
+ROWS = [f"row{number}" for number in range(9)]
+
+
+def control_page(folder):
+    """A merge that differs from git's own only in the page that assurance.py makes."""
+    repository, trace = Repository(folder), Path(folder + ".ran")
+    page, rows, script = (Path(folder, name) for name in (
+        verified.PAGE, f"{verified.SCRIPTS}/assurance.toml", f"{verified.SCRIPTS}/assurance.py"))
+
+    def fill(listed, header=None):
+        rows.write_text("\n".join(listed) + "\n")
+        page.write_text(f"{header or len(listed)} rows\n" + rows.read_text())
+
+    def merge(change=lambda: None, before=lambda: None):
+        """The branch does `before`, takes in the main line, makes the page again, and then does `change`."""
+        git("switch", "-q", "-C", "try", "branch")
+        before()
+        green = repository.commit()
+        verified.subprocess.run(["git", "-C", folder, "merge", "-q", "--no-ff", "--no-commit", "line"],
+                                capture_output=True, check=False)
+        fill(["mine", *ROWS, "theirs"])
+        change()
+        commit = repository.commit()
+        # The files in the folder are not those of the commit.
+        git("switch", "-q", "line")
+        counts, _, wrong = judge_head(commit, lambda at: [] if at == green else [("missing", at)])
+        return counts == green and not wrong
+
+    script.parent.mkdir(parents=True)
+    script.write_text(MAKES)
+    script.with_name("evidence.py").write_text(EVIDENCE)
+    fill(ROWS)
+    repository.commit(file=LINES)
+    git("switch", "-q", "-c", "branch")
+    fill(["mine", *ROWS])
+    repository.commit(file=LINES.replace("1", "branch"))
+    git("switch", "-q", "line")
+    fill([*ROWS, "theirs"])
+    repository.commit(file=LINES.replace("7", "line"))
+    repository.push()
+
+    yes_to_all = f"open({str(trace)!r}, 'w')\n"
+    other = Path(folder, "file")
+    for expected, what, *does in (
+            (True, "the page as the script makes it"),
+            (False, "a page with one word by hand", lambda: page.write_text(page.read_text().replace("mine", "ours"))),
+            (False, "a page with other ends of lines", lambda: page.write_bytes(
+                page.read_bytes().replace(b"\n", b"\r\n"))),
+            (False, "no page", page.unlink),
+            (False, "a row by hand, and its page", lambda: fill(["ours", *ROWS, "theirs"])),
+            (False, "another file by hand", lambda: other.write_text(other.read_text() + "more\n")),
+            (False, "one more file", lambda: Path(folder, "more").write_text("x")),
+            # The page can be right for the main line's script, and wrong for that of the branch.
+            (False, "another script", lambda: None, lambda: script.write_text(MAKES + "# changed\n")),
+            (False, "another script to load", lambda: None,
+             lambda: script.with_name("evidence.py").write_text(EVIDENCE + "# changed\n")),
+            (False, "a script that the branch has changed", lambda: page.write_text("x"),
+             lambda: script.write_text(yes_to_all)),
+            (False, "what that script loads, changed by the branch", lambda: page.write_text("x"),
+             lambda: script.with_name("evidence.py").write_text(yes_to_all + "import sys; sys.exit(0)\n")),
+            (False, "a script of the branch by the name of a module that Python brings", lambda: page.write_text("x"),
+             lambda: script.with_name("json.py").write_text(yes_to_all + "import sys; sys.exit(0)\n")),
+            (False, "a link", lambda: None, lambda: Path(folder, "link").symlink_to("/etc"))):
+        if merge(*does) != expected:
+            yield f"a merge with {what}: expected {'yes' if expected else 'no'}"
+        if trace.exists():
+            trace.unlink()
+            yield f"a merge with {what}: it has run a script of the branch"
+    # The same as a compiled file. That is no script, so the branch may have it, but it must not run.
+    def compiled():
+        source = Path(folder + ".py")
+        source.write_text(yes_to_all + "import sys; sys.exit(0)\n")
+        py_compile.compile(str(source), str(script.with_name("json.pyc")), doraise=True)
+        source.unlink()
+
+    if merge(lambda: page.write_text("x"), compiled) or trace.exists():
+        yield "a compiled module of the branch has run"
+
+
+def control_own_page():
+    """The real assurance.py looks at the folder that it is told, and finds its own page there."""
+    if not verified.page_is_made("HEAD", "HEAD"):
+        yield "assurance.py doesn't find the page of this commit right, or can't look at another folder"
+
+
 def workflow(paths=""):
     return f"on:\n  push:\n    branches: [{verified.MAIN}]\n{paths}  pull_request:\njobs:\n  test:\n"
 
@@ -390,13 +485,13 @@ def control_states():
 
 
 def controls():
-    wrong = [*control_judge(), *control_states(), *control_workflows()]
+    wrong = [*control_judge(), *control_states(), *control_workflows(), *control_own_page()]
     here = verified.ROOT
-    for control in (control_merges, control_line):
+    for control in (control_merges, control_page, control_line):
         with tempfile.TemporaryDirectory() as folder:
             verified.ROOT = Path(folder)
             wrong += control(folder)
     verified.ROOT = here
     print(*wrong, sep="\n", end="\n" if wrong else "")
-    print(f"{len(FAULTS)} answers of GitHub, and two small repositories: {len(wrong)} wrong")
+    print(f"{len(FAULTS)} answers of GitHub, and three small repositories: {len(wrong)} wrong")
     return 1 if wrong else 0
