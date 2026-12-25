@@ -275,7 +275,9 @@ impl Writes {
             let longest = first.saturating_mul(LONGEST_PAUSE);
             let pause = Duration::from_millis(doubled(first, tries, longest));
             if !pause.is_zero() {
-                Self::wait(held, maybe_saved, tokio::time::sleep(pause)).await;
+                #[expect(clippy::disallowed_methods, reason = "the shared wait after a failure")]
+                let pause = tokio::time::sleep(pause);
+                Self::wait(held, maybe_saved, pause).await;
             }
         }
     }

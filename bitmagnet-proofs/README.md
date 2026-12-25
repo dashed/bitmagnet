@@ -164,20 +164,21 @@ CI doesn't run any of this again.
 
 ## The routing tree
 
-`Spec.lean` has a finite set of IDs, the rule that says which ID may join it, and the order of `closest`. It
-knows of no tree. `every_history` ties the crate to it: after `RoutingTree::new` with any origin and capacity,
-with or without splitting, and any calls of `put` and `drop`, no call has panicked or overflowed, each has
-answered like the set, and the tree stands for that set (`Stands`). The code has 20 bytes for an ID and
-the specification a number of 160 bits: `each_id_has_its_bytes` says that these are the same. The other theorems
-are about each tree that stands for a set:
+`Spec.lean` has a finite set of IDs with a value for each, the rule that says which ID may join it, and the order
+of `closest`. It knows of no tree. `every_history` ties the crate to it: after `RoutingTree::new` with any origin
+and capacity, with or without splitting, and any calls of `put`, `get_mut` and `drop`, no call has panicked or
+overflowed, each has answered like the set, and the tree stands for that set (`Stands`). The code has 20 bytes for
+an ID and the specification a number of 160 bits: `each_id_has_its_bytes` says that these are the same. The other
+theorems are about each tree that stands for a set:
 
-| Promise                                            | Theorems                                                                        |
-| -------------------------------------------------- | ------------------------------------------------------------------------------- |
-| 1. It is a set.                                    | `contains_is_membership`, `put_adds_or_changes_nothing`, `drop_removes_exactly` |
-| 2. The cached counts are true.                     | `count_is_true`, `branch_counts_are_true`, `bucket_counts_are_true`             |
-| 3. Nothing panics, and a leaf is at most 160 deep. | `every_history`, `at_most_160_levels`, and `⦃ ⦄` in each of the others          |
-| 4. `closest` is right.                             | `closest_is_distinct_members`, `closest_is_the_first`                           |
-| 5. The rule of admission is the written one.       | `admission_rule`, `origin_never_gets_in`, `gets_in_while_there_is_room`         |
+| Promise                                             | Theorems                                                                        |
+| --------------------------------------------------- | ------------------------------------------------------------------------------- |
+| 1. It is a set.                                     | `contains_is_membership`, `put_adds_or_changes_nothing`, `drop_removes_exactly` |
+| 2. Each member has its own value.                   | `get_is_the_value`, `get_mut_changes_one_value`, and those of 1                 |
+| 3. The cached counts are true.                      | `count_is_true`, `branch_counts_are_true`, `bucket_counts_are_true`             |
+| 4. Nothing panics, and a leaf is at most 160 deep.  | `every_history`, `at_most_160_levels`, and `⦃ ⦄` in each of the others          |
+| 5. `closest` is right, and `all` leaves nobody out. | `closest_is_distinct_members`, `closest_is_the_first`, `all_is_every_member`    |
+| 6. The rule of admission is the written one.        | `admission_rule`, `origin_never_gets_in`, `gets_in_while_there_is_room`         |
 
 **Left out of the translation:** the derived `Debug` of the crate's types. The one of a type that contains itself
 does not compile in Lean. No function that is translated calls it: Aeneas refuses to translate a call of
@@ -193,7 +194,8 @@ something that is missing.
 
 Proofs that accept any code would be worth nothing. So each of these bugs was put into `src/lib.rs`, one at a
 time. The crate was translated again, and Lean checked all proofs against that translation. An unmodified copy
-went the same way, and all of it passes.
+went the same way, and all of it passes. **That was before the tree kept a value for each ID.** None of it has run
+again since.
 
 A proof that breaks says where, and not which promise is false: another way to write the same function can
 break a proof too. So each crate also ran 20,000 random histories against `Spec.lean` written out in Rust. The
@@ -236,15 +238,16 @@ function disappear, Lean only complains about a missing name. Plant it in anothe
 `Spec.lean` has each item that a stage took and each result that it found there by itself, with one fate at a
 time: in the batch that fills up, at work in a certain batch, worked, given up, dropped, and so on. The code has
 only numbers. `every_history` ties them together: after `Ledger::with_limit` with any limit and any calls, no
-call has panicked or overflowed, each has answered like the specification, and each of the 15 numbers is how many
-items or results have that fate. The other theorems are about books that are those of such a stage (`Shows`):
+call has panicked or overflowed, each has answered like the specification, and each of the 20 numbers is how many
+items, results or places have that fate. The other theorems are about books that are those of such a stage (`Shows`):
 
-| Promise                                                                  | Theorems                                                            |
-| ------------------------------------------------------------------------ | ------------------------------------------------------------------- |
-| 1. No item and no result is lost or counted twice.                       | `no_item_is_lost`, `no_result_is_lost`                              |
-| 2. No more batches work than the limit, and one starts if there is room. | `the_limit_holds`, `starts_while_there_is_room`, `has_room_is_true` |
-| 2. A batch can say how many of its items are not done yet.               | `items_is_what_is_left`                                             |
-| 3. After the end nothing starts, and in the end nothing is left.         | `nothing_starts_after_the_end`, `nothing_is_left`                   |
+| Promise                                                          | Theorems                                                                 |
+| ---------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| 1. No item and no result is lost or counted twice.               | `no_item_is_lost`, `no_result_is_lost`                                   |
+| 2. Each place does one thing at a time, so the limit holds.      | `each_place_does_one_thing`, `no_work_is_lost`                           |
+| 2. A batch starts if there is room.                              | `starts_while_there_is_room`, `has_room_is_true`                         |
+| 2. A batch can say how many of its items are not done yet.       | `items_is_what_is_left`                                                  |
+| 3. After the end nothing starts, and in the end nothing is left. | `nothing_starts_after_the_end`, `nothing_is_left`, `every_place_is_free` |
 
 **Left out of the translation:** the derived `Debug`, and `Ledger::new`. It is one line, which gives the number in
 its `NonZeroU64` to `with_limit`: the translator does not know that type. Nothing is proven about that line. The

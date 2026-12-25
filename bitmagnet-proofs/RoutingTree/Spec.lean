@@ -3,8 +3,9 @@ public import Mathlib.Data.Finset.Card
 /-!
 # What the routing table of the DHT promises
 
-Written without the code: a finite set of IDs, and the rule that says which ID may join it. Nothing here
-mentions a tree, and nothing here is executed. `Promises.lean` proves that the Rust code does this.
+Written without the code: a finite set of IDs, the rule that says which ID may join it, and a value for each
+member. Nothing here mentions a tree, and nothing here is executed. `Promises.lean` proves that the Rust code
+does this.
 -/
 
 @[expose] public section
@@ -30,8 +31,29 @@ inductive Answer where
   | rejected | accepted | alreadyExists
 deriving DecidableEq, Repr
 
-/-- To drop needs no rule. -/
-def drop (S : Finset Id) (a : Id) : Bool × Finset Id := (decide (a ∈ S), S.erase a)
+/-- A finite set of IDs, and something that belongs to each of them. -/
+structure Members (V : Type) where
+  ids : Finset Id
+  value : Id → Option V
+  each_has_one : ∀ a, a ∈ ids ↔ (value a).isSome = true
+
+namespace Members
+
+variable {V : Type}
+
+def empty : Members V := ⟨∅, fun _ => none, by simp⟩
+
+/-- `a` with the value `v`, whether `a` was there or not, and all others as they were. -/
+def put (M : Members V) (a : Id) (v : V) : Members V :=
+  ⟨insert a M.ids, fun x => if x = a then some v else M.value x, fun x => by
+    by_cases h : x = a <;> simp [h, M.each_has_one]⟩
+
+/-- All but `a`. -/
+def drop (M : Members V) (a : Id) : Members V :=
+  ⟨M.ids.erase a, fun x => if x = a then none else M.value x, fun x => by
+    by_cases h : x = a <;> simp [h, M.each_has_one]⟩
+
+end Members
 
 namespace Rules
 
@@ -65,11 +87,12 @@ def HasRoom (S : Finset Id) (a : Id) : Prop :=
 
 instance (S : Finset Id) (a : Id) : Decidable (r.HasRoom S a) := by unfold HasRoom; infer_instance
 
-def put (S : Finset Id) (a : Id) : Answer × Finset Id :=
-  if a = r.origin then (.rejected, S)
-  else if a ∈ S then (.alreadyExists, S)
-  else if r.HasRoom S a then (.accepted, insert a S)
-  else (.rejected, S)
+/-- A member keeps the value that it has. -/
+def put {V : Type} (M : Members V) (a : Id) (v : V) : Answer × Members V :=
+  if a = r.origin then (.rejected, M)
+  else if a ∈ M.ids then (.alreadyExists, M)
+  else if r.HasRoom M.ids a then (.accepted, M.put a v)
+  else (.rejected, M)
 
 /-- The order of `closest`, which is Go's. First comes what shares more first bits with the target.
 Among those that share equally many, it is what is closer to the origin, not to the target. -/
@@ -88,32 +111,41 @@ structure IsClosest (S : Finset Id) (target : Id) (limit : Nat) (l : List Id) : 
 end Rules
 
 /-- What may be asked of a table that changes it. -/
-inductive Step where
-  | put (a : Id)
+inductive Step (V : Type) where
+  | put (a : Id) (v : V)
+  /-- Another value for a member. Nothing happens if it is none. -/
+  | change (a : Id) (v : V)
   | drop (a : Id)
 
-inductive Reply where
+/-- `was` is the value that the ID had, or `none` if it was no member. -/
+inductive Reply (V : Type) where
   | put (answer : Answer)
-  | drop (wasThere : Bool)
-deriving DecidableEq, Repr
+  | change (was : Option V)
+  | drop (was : Option V)
 
 namespace Rules
 
-variable (r : Rules)
+variable (r : Rules) {V : Type}
 
-def step (S : Finset Id) : Step → Reply × Finset Id
-  | .put a => (.put (r.put S a).1, (r.put S a).2)
-  | .drop a => (.drop (Dht.drop S a).1, (Dht.drop S a).2)
+def step (M : Members V) : Step V → Reply V × Members V
+  | .put a v => (.put (r.put M a v).1, (r.put M a v).2)
+  | .change a v => (.change (M.value a), if a ∈ M.ids then M.put a v else M)
+  | .drop a => (.drop (M.value a), M.drop a)
 
 /-- One step after the other, with what each is answered. -/
-def run (S : Finset Id) : List Step → List Reply × Finset Id
-  | [] => ([], S)
-  | s :: rest => ((r.step S s).1 :: (run (r.step S s).2 rest).1, (run (r.step S s).2 rest).2)
+def run (M : Members V) : List (Step V) → List (Reply V) × Members V
+  | [] => ([], M)
+  | s :: rest => ((r.step M s).1 :: (run (r.step M s).2 rest).1, (run (r.step M s).2 rest).2)
 
-theorem card_step (S : Finset Id) (s : Step) : (r.step S s).2.card ≤ S.card + 1 := by
+theorem card_step (M : Members V) (s : Step V) : (r.step M s).2.ids.card ≤ M.ids.card + 1 := by
   cases s with
   | drop a => exact (Finset.card_erase_le).trans (Nat.le_succ _)
-  | put a =>
+  | change a v =>
+    simp only [step]
+    split
+    · exact Finset.card_insert_le _ _
+    · exact Nat.le_succ _
+  | put a v =>
     simp only [step, put]
     split
     · exact Nat.le_succ _

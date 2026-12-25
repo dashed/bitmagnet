@@ -1,0 +1,436 @@
+# What `bitmagnet-parquet` names is on disk, `prune` deletes nothing that is needed, and commands that run at the
+# same time lose nothing of each other. ../parquet_publish.spock and ../parquet_fold.spock model that.
+
+[programs.parquet]
+cargo = "-p bitmagnet-parquet --lib"
+
+[programs.filesearch]
+cargo = "-p bitmagnet-filesearch --lib"
+
+# The real command, on a disk that loses what was not synced.
+[programs.publish_pg]
+cargo = "-p bitmagnet-parquet --test publish_pg"
+databases = { BITMAGNET_PARQUET_TEST_DATABASE_URL = "bitmagnet_parquet_test" }
+limit = 600
+
+# What a power cut takes back.
+
+[[bugs]]
+name = "a file is synced after its rename"
+file = "crates/bitmagnet-common/src/on_disk.rs"
+edits = [
+  { old = "    file.sync_all()?;\n    fs::rename(&new, path)?;\n    sync_name(path)\n", new = "    fs::rename(&new, path)?;\n    file.sync_all()?;\n    sync_name(path)\n" },
+]
+caught_by = [
+  { program = "publish_pg", test = "cases::a_rename_that_the_disk_kept_leads_to_whole_files", message = "the manifest begins with something else: \"\"" },
+]
+
+[[bugs]]
+name = "files get their name without a sync"
+file = "crates/bitmagnet-common/src/on_disk.rs"
+edits = [
+  { old = "        sync_all(&path)?;\n        Ok(Self { path })", new = "        let _: fn(&Path) -> io::Result<()> = sync_all;\n        Ok(Self { path })" },
+]
+caught_by = [
+  { program = "publish_pg", test = "cases::what_a_command_named_survives_a_power_cut", message = "after a power cut that kept the renames of {} 1: reading" },
+]
+
+[[bugs]]
+name = "the directory of a new generation is not synced"
+file = "crates/bitmagnet-common/src/on_disk.rs"
+edits = [
+  { old = "    File::open(path)?.sync_all()\n}\n", new = "    if kind.is_dir() {\n        return Ok(());\n    }\n    File::open(path)?.sync_all()\n}\n" },
+]
+caught_by = [
+  { program = "publish_pg", test = "cases::what_a_command_named_survives_a_power_cut", message = "after a power cut that kept the renames of {} 1: reading" },
+]
+
+[[bugs]]
+name = "the directory is not synced after a rename"
+file = "crates/bitmagnet-common/src/on_disk.rs"
+edits = [
+  { old = "    if cfg!(not(unix)) {\n        // There,", new = "    if cfg!(unix) {\n        // There," },
+]
+caught_by = [
+  { program = "publish_pg", test = "cases::what_a_command_named_survives_a_power_cut", message = "after a power cut that kept the renames of {\"base/current\"}" },
+]
+
+[[bugs]]
+name = "the watermark is written before the manifest"
+file = "crates/bitmagnet-parquet/src/publish.rs"
+edits = [
+  { old = "        write(&self.manifest_path(), &next.serialize())\n", new = "        write(&self.watermark_path(), &next.cut().to_string())?;\n        write(&self.manifest_path(), &next.serialize())\n" },
+]
+caught_by = [
+  { program = "publish_pg", test = "cases::a_seal_goes_on_from_a_manifest_that_is_on_disk", message = "and the watermark is 2. The files have None" },
+]
+
+[[bugs]]
+name = "the manifest names the new base before the link leads to it"
+file = "crates/bitmagnet-parquet/src/publish.rs"
+edits = [
+  { old = "        on_disk::replace_link(&self.current_link(Kind::Base), &base)\n            .context(\"naming the new base\")?;\n        self.write_manifest(found, BaseEntry { version, cut }, later)\n", new = "        self.write_manifest(found, BaseEntry { version, cut }, later)?;\n        on_disk::replace_link(&self.current_link(Kind::Base), &base).context(\"naming the new base\")\n" },
+]
+caught_by = [
+  { program = "publish_pg", test = "cases::a_prune_deletes_nothing_that_a_power_cut_can_name_again", message = "and the watermark is 4. The files have Some([(\"change1.mkv\", 1)])" },
+]
+
+[[bugs]]
+name = "a failed sync of a directory is ignored"
+file = "crates/bitmagnet-common/src/on_disk.rs"
+edits = [
+  { old = "    File::open(dir)?.sync_all()\n}\n", new = "    let _ = File::open(dir)?.sync_all();\n    Ok(())\n}\n" },
+]
+caught_by = [
+  { program = "publish_pg", test = "cases::a_command_fails_if_a_sync_or_a_rename_fails", message = "it went on" },
+]
+
+[[bugs]]
+name = "a failed sync of a file is ignored"
+file = "crates/bitmagnet-common/src/on_disk.rs"
+edits = [
+  { old = "    File::open(path)?.sync_all()\n}\n", new = "    let _ = File::open(path)?.sync_all();\n    Ok(())\n}\n" },
+]
+caught_by = [
+  { program = "publish_pg", test = "cases::a_command_fails_if_a_sync_or_a_rename_fails", message = "it went on" },
+]
+
+[[bugs]]
+name = "prune deletes before it has synced the names"
+file = "crates/bitmagnet-parquet/src/publish.rs"
+edits = [
+  { old = "        let names = self.settle()?;\n        let kinds", new = "        let names = self.names()?;\n        let kinds" },
+]
+caught_by = [
+  { program = "publish_pg", test = "cases::a_prune_deletes_nothing_that_a_power_cut_can_name_again", message = "after a power cut that kept the renames of {} 1: reading" },
+]
+
+[[bugs]]
+name = "a command syncs what others have named only when it begins"
+file = "crates/bitmagnet-parquet/src/publish.rs"
+edits = [
+  { old = "        // Another command can have been killed since this one began.\n        self.settle()\n", new = "        self.follow_the_manifest()\n" },
+]
+caught_by = [
+  { program = "publish_pg", test = "cases::a_late_delta_goes_on_from_a_seal_that_was_killed", message = "and the watermark is 2. The files have None" },
+]
+
+# What prune must not delete.
+
+[[bugs]]
+name = "prune deletes the current base"
+file = "crates/bitmagnet-parquet/src/publish.rs"
+edits = [
+  { old = "        named.extend(names.base.clone());\n", new = "" },
+]
+caught_by = [
+  { program = "parquet", test = "publish::tests::prune_leaves_the_current_one_however_old_it_is", message = "left: [(Base, 2, 2), (Delta, 2, 2)]" },
+]
+
+[[bugs]]
+name = "prune deletes the current delta"
+file = "crates/bitmagnet-parquet/src/publish.rs"
+edits = [
+  { old = "        named.extend(names.delta.clone());\n", new = "" },
+]
+caught_by = [
+  { program = "parquet", test = "publish::tests::prune_leaves_the_current_one_however_old_it_is", message = "left: [(Base, 3, 1), (Delta, 1, 3)]" },
+]
+
+[[bugs]]
+name = "prune deletes segments of the manifest"
+file = "crates/bitmagnet-parquet/src/publish.rs"
+edits = [
+  { old = "        let segments = names.segments().iter();\n        let mut named", new = "        let segments = names.segments().iter().take(0);\n        let mut named" },
+]
+caught_by = [
+  { program = "parquet", test = "publish::tests::prune_leaves_what_has_a_name_or_a_reader_or_a_writer", message = "left: [(Base, 3, 2), (Delta, 1, 5), (Segment, 1, 4)]" },
+]
+
+[[bugs]]
+name = "prune deletes a directory without a number"
+file = "crates/bitmagnet-parquet/src/publish.rs"
+edits = [
+  { old = "                    || number_of(&dir).is_none()\n", new = "" },
+]
+caught_by = [
+  { program = "parquet", test = "publish::tests::prune_leaves_what_has_a_name_or_a_reader_or_a_writer", message = "left: [(Base, 2, 3), (Delta, 1, 5), (Segment, 4, 1)]" },
+]
+
+[[bugs]]
+name = "prune deletes in a dry run"
+file = "crates/bitmagnet-parquet/src/publish.rs"
+edits = [
+  { old = "            if !dry_run {", new = "            if !dry_run || true {" },
+]
+caught_by = [
+  { program = "parquet", test = "publish::tests::prune_leaves_what_has_a_name_or_a_reader_or_a_writer", message = "left: [(Base, 3, 0), (Delta, 1, 0), (Segment, 4, 0)]" },
+]
+
+[[bugs]]
+name = "prune deletes a segment that a reader may still have open"
+file = "crates/bitmagnet-parquet/src/publish.rs"
+edits = [
+  { old = "Kind::Segment => age(&dir)? < keep.segments_for,", new = "Kind::Segment => age(&dir)? < keep.segments_for && false," },
+]
+caught_by = [
+  { program = "parquet", test = "publish::tests::prune_leaves_what_has_a_name_or_a_reader_or_a_writer", message = "left: (Segment, 3, 2)" },
+]
+
+[[bugs]]
+name = "the time for readers counts from when a segment was written"
+file = "crates/bitmagnet-parquet/src/publish.rs"
+edits = [
+  { old = "                    dir.set_modified(SystemTime::now())?;\n", new = "                    drop(dir);\n" },
+]
+caught_by = [
+  { program = "parquet", test = "publish::tests::prune_leaves_what_has_a_name_or_a_reader_or_a_writer", message = "left: (Segment, 3, 2)" },
+]
+
+[[bugs]]
+name = "prune deletes a draft that another command is writing"
+file = "crates/bitmagnet-parquet/src/publish.rs"
+edits = [
+  { old = "                _lock.is_none()\n", new = "                false\n" },
+]
+caught_by = [
+  { program = "parquet", test = "publish::tests::prune_leaves_what_has_a_name_or_a_reader_or_a_writer", message = "left: [(Base, 3, 2), (Delta, 1, 5), (Segment, 3, 2)]" },
+]
+
+# Two commands at the same time.
+
+[[bugs]]
+name = "nobody takes turns"
+file = "crates/bitmagnet-parquet/src/publish.rs"
+edits = [
+  { old = "                Ok(()) => return Ok(lock),\n", new = "                Ok(()) => {\n                    lock.unlock()?;\n                    return Ok(lock);\n                }\n" },
+]
+caught_by = [
+  { program = "parquet", test = "publish::tests::a_command_does_not_wait_for_ever", message = "called `Result::unwrap_err()` on an `Ok` value" },
+]
+
+[[bugs]]
+name = "a number that is taken is taken again"
+file = "crates/bitmagnet-parquet/src/publish.rs"
+edits = [
+  { old = "Ok(false));\n", new = "Ok(false | true));\n" },
+]
+caught_by = [
+  { program = "parquet", test = "publish::tests::a_number_that_is_taken_is_skipped", message = "moving the new files to" },
+]
+
+[[bugs]]
+name = "a merge drops the segments that were sealed meanwhile"
+file = "crates/bitmagnet-parquet/src/publish.rs"
+edits = [
+  { old = "found.as_ref(), later.to_vec())", new = "found.as_ref(), later[..0].to_vec())" },
+]
+caught_by = [
+  { program = "parquet", test = "publish::tests::a_seal_during_a_fold_a_merge_or_a_compaction_stays", message = "left: (150, [])" },
+]
+
+[[bugs]]
+name = "a compaction drops the segments that were sealed meanwhile"
+file = "crates/bitmagnet-parquet/src/publish.rs"
+edits = [
+  { old = "later.retain(|segment| segment.to > until);", new = "later.retain(|segment| segment.to > until && false);" },
+]
+caught_by = [
+  { program = "parquet", test = "publish::tests::a_seal_during_a_fold_a_merge_or_a_compaction_stays", message = "left: (165, [])" },
+]
+
+[[bugs]]
+name = "a compaction leaves the old segments on top of the new base"
+file = "crates/bitmagnet-parquet/src/publish.rs"
+edits = [
+  { old = "        later.retain(|segment| segment.to > until);\n        self.replace_base(base, until, found.as_ref(), later)\n", new = "        later.retain(|segment| segment.to > until || until > 0);\n        self.replace_base(base, until, found.as_ref(), later)\n" },
+]
+caught_by = [
+  { program = "parquet", test = "publish::tests::a_seal_during_a_fold_a_merge_or_a_compaction_stays", message = "left: (170, [(150, 160, 0), (160, 170, 0)])" },
+]
+
+[[bugs]]
+name = "an older compaction replaces a newer one"
+file = "crates/bitmagnet-parquet/src/publish.rs"
+edits = [
+  { old = "            cut <= until,\n", new = "            cut <= until || cut > 0,\n" },
+]
+caught_by = [
+  { program = "parquet", test = "publish::tests::what_is_out_of_date_is_refused", message = "called `Result::unwrap_err()` on an `Ok` value" },
+]
+
+[[bugs]]
+name = "a seal does not look whether another one came first"
+file = "crates/bitmagnet-parquet/src/publish.rs"
+edits = [
+  { old = "            cut == from,\n", new = "            cut == from || from > 0,\n" },
+]
+caught_by = [
+  { program = "parquet", test = "publish::tests::what_is_out_of_date_is_refused", message = "assertion failed: message(seal(&layout, 100, 210))" },
+]
+
+[[bugs]]
+name = "a merge does not look whether its base is still the current one"
+file = "crates/bitmagnet-parquet/src/publish.rs"
+edits = [
+  { old = "Some(inputs.base.clone()));", new = "Some(inputs.base.clone()) || true);" },
+]
+caught_by = [
+  { program = "parquet", test = "publish::tests::what_is_out_of_date_is_refused", message = "called `Result::unwrap_err()` on an `Ok` value" },
+]
+
+[[bugs]]
+name = "a merge does not look whether its segments are still there"
+file = "crates/bitmagnet-parquet/src/publish.rs"
+edits = [
+  { old = "numbers(same) == numbers(merged));", new = "numbers(same) == numbers(merged) || true);" },
+]
+caught_by = [
+  { program = "parquet", test = "publish::tests::a_merge_does_not_drop_what_was_sealed_during_a_fold", message = "called `Result::unwrap_err()` on an `Ok` value" },
+]
+
+[[bugs]]
+name = "a fold does not look whether its segments are still there"
+file = "crates/bitmagnet-parquet/src/publish.rs"
+edits = [
+  { old = ".position(|run| run == inputs);", new = ".position(|run| run == inputs || true);" },
+]
+caught_by = [
+  { program = "parquet", test = "publish::tests::a_seal_during_a_fold_a_merge_or_a_compaction_stays", message = "called `Result::unwrap()` on an `Err` value" },
+]
+
+# The watermark and the delta.
+
+[[bugs]]
+name = "the watermark is not written"
+file = "crates/bitmagnet-parquet/src/publish.rs"
+edits = [
+  { old = "        if watermark != Some(cut) {", new = "        if watermark != Some(cut) && watermark.is_some() && cut < 0 {" },
+]
+caught_by = [
+  { program = "parquet", test = "publish::tests::a_seal_moves_the_watermark_and_empties_an_older_delta", message = "left: None right: Some(200)" },
+]
+
+[[bugs]]
+name = "an older watermark stays"
+file = "crates/bitmagnet-parquet/src/publish.rs"
+edits = [
+  { old = "        if watermark != Some(cut) {", new = "        if watermark.is_none() {" },
+]
+caught_by = [
+  { program = "parquet", test = "publish::tests::a_seal_moves_the_watermark_and_empties_an_older_delta", message = "left: Some(100) right: Some(200)" },
+]
+
+[[bugs]]
+name = "an older delta stays on top of a new segment"
+file = "crates/bitmagnet-parquet/src/publish.rs"
+edits = [
+  { old = "        if until < Some(cut) {", new = "        if until.is_none() {" },
+]
+caught_by = [
+  { program = "parquet", test = "publish::tests::a_seal_moves_the_watermark_and_empties_an_older_delta", message = "left: (200, 150)" },
+]
+
+[[bugs]]
+name = "a delta is as new as its number, whatever its mark says"
+file = "crates/bitmagnet-parquet/src/publish.rs"
+edits = [
+  { old = "        Ok(number.min(self.delta_mark()?))", new = "        self.delta_mark()?;\n        Ok(number)" },
+]
+caught_by = [
+  { program = "parquet", test = "publish::tests::a_seal_replaces_an_older_delta_with_a_later_number", message = "left: (180, 160)" },
+]
+
+[[bugs]]
+name = "a delta is as new as its mark, whatever its number says"
+file = "crates/bitmagnet-parquet/src/publish.rs"
+edits = [
+  { old = "        Ok(number.min(self.delta_mark()?))", new = "        let _ = number;\n        self.delta_mark()" },
+]
+caught_by = [
+  { program = "parquet", test = "publish::tests::a_seal_replaces_an_older_delta_with_a_later_mark", message = "left: (150, 160)" },
+]
+
+[[bugs]]
+name = "a damaged mark of a delta is not noticed"
+file = "crates/bitmagnet-parquet/src/publish.rs"
+edits = [
+  { old = "        Ok(number.min(self.delta_mark()?))", new = "        Ok(number)" },
+]
+caught_by = [
+  { program = "parquet", test = "publish::tests::a_damaged_delta_or_watermark_is_made_again", message = "called `Result::unwrap()` on an `Err` value" },
+]
+
+[[bugs]]
+name = "a delta without a mark counts as 0"
+file = "crates/bitmagnet-parquet/src/generation.rs"
+edits = [
+  { old = "shown: self.delta_mark()?.unwrap_or(cut)", new = "shown: self.delta_mark()?.unwrap_or(0)" },
+]
+caught_by = [
+  { program = "parquet", test = "publish::tests::a_seal_replaces_an_older_delta_with_a_later_number", message = "left: 0 right: 100" },
+]
+
+# What a fold takes.
+
+[[bugs]]
+name = "a fold passes over a segment that is too large"
+file = "crates/bitmagnet-parquet/src/seal.rs"
+edits = [
+  { old = "    let first = (0..segments.len()).find(|at| is_ours(*at) && is_ours(at + 1))?;", new = "    let first = (0..segments.len()).find(|at| {\n        is_ours(*at) && is_ours(at + 1) && sizes[*at] + sizes[at + 1] <= most\n    })?;" },
+]
+caught_by = [
+  { program = "parquet", test = "seal::tests::a_fold_takes_the_oldest_that_fit_together", message = "left: Some(1..3)" },
+]
+
+[[bugs]]
+name = "a fold takes segments of higher tiers too"
+file = "crates/bitmagnet-parquet/src/seal.rs"
+edits = [
+  { old = "    let is_ours = |at: usize| segments.get(at).is_some_and(|entry| entry.tier == tier);", new = "    let is_ours = |at: usize| segments.get(at).is_some_and(|entry| entry.tier >= tier && entry.tier < 9);" },
+]
+caught_by = [
+  { program = "parquet", test = "seal::tests::a_fold_takes_the_oldest_that_fit_together", message = "left: Some(0..1) right: Some(2..4)" },
+]
+
+# Those that read the names.
+
+[[bugs]]
+name = "the names are read once, though a command may be changing them"
+file = "crates/bitmagnet-parquet/src/generation.rs"
+edits = [
+  { old = "            if again == found {", new = "            if again == found || true {" },
+]
+caught_by = [
+  { program = "parquet", test = "publish::tests::names_that_were_not_there_together_are_read_again", message = "assertion `left == right` failed" },
+]
+
+[[bugs]]
+name = "a missing file counts as damage, though others may have replaced it"
+file = "crates/bitmagnet-parquet/src/generation.rs"
+edits = [
+  { old = "            let again = read()?;\n", new = "            if checked.is_err() {\n                return checked.map(|()| found);\n            }\n            let again = read()?;\n" },
+]
+caught_by = [
+  { program = "parquet", test = "publish::tests::names_that_were_not_there_together_are_read_again", message = "called `Result::unwrap()` on an `Err` value" },
+]
+
+[[bugs]]
+name = "nobody looks at the files"
+file = "crates/bitmagnet-parquet/src/generation.rs"
+edits = [
+  { old = "self.layers(&found).iter().try_for_each(Layer::check);", new = "self.layers(&found).iter().take(0).try_for_each(Layer::check);" },
+]
+caught_by = [
+  { program = "parquet", test = "publish::tests::a_damaged_file_has_a_name_and_a_compaction_replaces_it", message = "called `Result::unwrap_err()` on an `Ok` value" },
+]
+
+[[bugs]]
+name = "the file search forgets what it had if a reload fails"
+file = "crates/bitmagnet-filesearch/src/generation.rs"
+edits = [
+  { old = "        let next = Arc::new(resolve(&self.layout)?);\n        let current", new = "        let mut empty = (*self.current()).clone();\n        empty.segment_count = 99;\n        *self.current.write().expect(\"lock\") = Arc::new(empty);\n        let next = Arc::new(resolve(&self.layout)?);\n        let current" },
+]
+caught_by = [
+  { program = "filesearch", test = "generation::tests::a_missing_or_damaged_segment_is_not_loaded", message = "left: 99 right: 0" },
+]

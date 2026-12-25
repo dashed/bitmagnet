@@ -19,15 +19,17 @@ use bitmagnet_dht::{
 use tokio::time::{sleep_until, Instant};
 
 use crate::search::Search;
-use crate::stage::Counter;
+use crate::stage::{Counter, Held};
 
 /// How long the nodes of one answer wait for room.
 pub(crate) const WAY_BACK_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub(crate) type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
-/// Sends a question about a hash to a node.
-pub(crate) type Question<A> = Box<dyn Fn(SocketAddr, Id20) -> BoxFuture<Option<A>> + Send + Sync>;
+/// Asks a node about a hash. The first future waits until the crawler may ask this address
+/// again. It gives the one that asks.
+pub(crate) type Question<A> =
+    Box<dyn Fn(SocketAddr, Id20) -> BoxFuture<BoxFuture<Option<A>>> + Send + Sync>;
 
 /// What became of the questions, and of the nodes that the answers named.
 ///
@@ -84,11 +86,16 @@ pub(crate) enum Asked<A> {
 }
 
 impl<A: NodeAnswer> NodeQuery<A> {
-    pub(crate) async fn ask(&self, request: &DhtInfoHashTriageRequest) -> Asked<A> {
+    pub(crate) async fn ask<F>(
+        &self,
+        request: &DhtInfoHashTriageRequest,
+        held: &mut Held<F>,
+    ) -> Asked<A> {
         self.counts.started.one();
         let addr = request.source_node_addr;
-        let question = (self.question)(addr, request.info_hash);
-        match self.search.ask(question).await {
+        let its_turn = (self.question)(addr, request.info_hash);
+        let answer = async { held.wait_its_turn(its_turn).await.await };
+        match self.search.ask(answer).await {
             Some(Some(answer)) => {
                 self.counts.succeeded.one();
                 self.tell_table(KTableCommand::PutNode {
@@ -121,12 +128,14 @@ impl<A: NodeAnswer> NodeQuery<A> {
         }
     }
 
-    /// Sends the nodes of an answer back to the maintenance.
-    pub(crate) async fn send_back(&self, nodes: Vec<RoutingNode>) {
+    /// Sends the nodes of an answer back to the maintenance. That is the last thing that a
+    /// request waits for, before its result goes to the next stage. Its work is through.
+    pub(crate) async fn send_back<F>(&self, nodes: Vec<RoutingNode>, held: &mut Held<F>) {
         self.counts.nodes.add(nodes.len());
         if nodes.is_empty() {
             return;
         }
+        held.only_hands_on();
         let mut left = NodesLeft {
             count: nodes.len(),
             counts: &self.counts,
@@ -142,9 +151,11 @@ impl<A: NodeAnswer> NodeQuery<A> {
                 }
                 self.way_back.reserve().await
             };
+            #[expect(clippy::disallowed_methods, reason = "a time limit")]
+            let time_is_up = sleep_until(deadline);
             let room = tokio::select! {
                 biased;
-                () = sleep_until(deadline) => return left.are(&self.counts.nodes_timed_out),
+                () = time_is_up => return left.are(&self.counts.nodes_timed_out),
                 room = room => room,
             };
             match room.map(|room| room.deliver(node)) {
