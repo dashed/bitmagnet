@@ -854,11 +854,18 @@ async fn no_film_comes_after_the_first_collection() {
     .execute(&mut *other)
     .await
     .expect("write the last film");
+    let its_session: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *other)
+        .await
+        .expect("read its session");
     let writes_the_collection = async {
+        // Asked outside of its transaction. In there, PostgreSQL keeps the list of sessions as it was
+        // the first time, and the job's can be a new one.
         let is_waited_for = "SELECT EXISTS (SELECT FROM pg_stat_activity \
-             WHERE pg_backend_pid() = ANY (pg_blocking_pids(pid)))";
+             WHERE $1 = ANY (pg_blocking_pids(pid)))";
         while !sqlx::query_scalar::<_, bool>(is_waited_for)
-            .fetch_one(&mut *other)
+            .bind(its_session)
+            .fetch_one(&pool)
             .await
             .expect("who waits")
         {
