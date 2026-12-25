@@ -1088,8 +1088,8 @@ test follow_pg::cases::a_torrent_that_is_written_again_keeps_its_place_in_the_pa
 test follow_pg::cases::a_commit_later_than_the_lag_is_missed_until_a_rewind           ok
 test follow_pg::cases::a_deletion_pruned_before_it_is_read_needs_a_new_index          ok
 test follow_pg::cases::a_prune_of_what_was_read_stops_nobody                          ok
-test follow_pg::cases::a_look_that_fails_is_a_tick_that_fails                         ok
-test follow_pg::cases::without_the_function_the_follower_goes_on_and_cannot_tell      ok
+test follow_pg::cases::without_the_right_to_look_the_follower_stays_where_it_is       ok
+test follow_pg::cases::without_the_table_the_follower_goes_on_and_cannot_tell         ok
 test follow_pg::cases::every_prune_that_is_committed_leaves_its_time                  ok
 test follow_pg::cases::a_failed_sync_is_a_failed_commit                               ok
 test follow_pg::cases::a_power_cut_takes_back_nothing_that_the_watermark_covers       ok
