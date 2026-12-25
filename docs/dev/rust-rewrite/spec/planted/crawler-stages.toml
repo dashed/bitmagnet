@@ -400,6 +400,16 @@ caught_by = [
 ]
 
 [[bugs]]
+name = "a hash that is known leaves only after those that wait for room"
+file = "crates/bitmagnet-dht-crawler/src/info_hash_triage.rs"
+edits = [
+  { old = "held.all_leave(Why::Known)", new = "Rest::Leave(Why::Known)" },
+]
+caught_by = [
+  { program = "crawler", test = "info_hash_triage::tests::a_known_hash_leaves_at_once_and_the_others_keep_their_order", message = "nobody has to make room for these left: 0 right: 3" },
+]
+
+[[bugs]]
 name = "a hash that is known counts as blocked"
 file = "crates/bitmagnet-dht-crawler/src/info_hash_triage.rs"
 edits = [

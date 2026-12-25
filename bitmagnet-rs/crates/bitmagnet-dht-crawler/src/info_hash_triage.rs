@@ -510,6 +510,7 @@ mod tests {
         DHT_GET_PEERS_ROUTE_CAPACITY, DHT_SCRAPE_ROUTE_CAPACITY,
     };
     use tokio::sync::Notify;
+    use tokio::task::JoinHandle;
 
     use super::*;
 
@@ -1325,6 +1326,88 @@ mod tests {
             [request(202, 202)],
             "there was always room for the second"
         );
+        assert_dequeued_is_conserved(stats.snapshot());
+    }
+
+    /// Six hashes in one batch: 201, 203 and 206 are known, 202 and 205 are new, and 204 only lacks
+    /// its seeders. There is no room for new ones, but for the other one.
+    async fn known_hashes_among_waiting_ones() -> (
+        JoinHandle<DhtInfoHashTriageWorkerExit>,
+        tokio::sync::oneshot::Sender<()>,
+        DhtInfoHashTriageStatsHandle,
+        bitmagnet_dht::DhtGetPeersReceiver,
+        bitmagnet_dht::DhtScrapeReceiver,
+    ) {
+        let (get_peers, get_peers_receiver) = dht_get_peers_channel();
+        for value in 0..DHT_GET_PEERS_ROUTE_CAPACITY {
+            get_peers.send(request(value as u8, 1)).await.unwrap();
+        }
+        let known = |hash| row(hash, FilesStatus::Single, None, Some(1), Some(2), 1_000);
+        let has_no_counts = row(204, FilesStatus::Single, None, None, None, 1_000);
+        let (input, receiver) = dht_info_hash_triage_channel(NonZeroUsize::new(6).unwrap());
+        let (scrape, scrape_receiver) = dht_scrape_channel();
+        let (worker, stats) = DhtInfoHashTriageWorker::with_config(
+            receiver,
+            get_peers,
+            scrape,
+            ScriptFilter::new([Step::Ok((201..=206).map(id).collect())]),
+            ScriptLookup::new([Step::Ok(vec![
+                known(201),
+                known(203),
+                has_no_counts,
+                known(206),
+            ])]),
+            FixedClock::new(1_000),
+            config(6),
+        );
+        for hash in 201..=206 {
+            input.send(request(hash, hash)).await.unwrap();
+        }
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let run = tokio::spawn(worker.run(async move {
+            let _ = stopped.await;
+        }));
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        (run, stop, stats, get_peers_receiver, scrape_receiver)
+    }
+
+    #[tokio::test]
+    async fn a_known_hash_leaves_at_once_and_the_others_keep_their_order() {
+        let (run, _stop, stats, mut get_peers, mut scrape) =
+            known_hashes_among_waiting_ones().await;
+        let counts = stats.snapshot();
+        assert_eq!(counts.known, 3, "nobody has to make room for these");
+        assert_eq!((counts.new, counts.scraped), (0, 0), "202 is the first");
+        assert!(drain_scrape(&mut scrape).is_empty(), "204 waits behind 202");
+
+        assert!(get_peers.recv().await.is_some());
+        yield_until(|| stats.snapshot().scraped == 1).await;
+        assert_eq!(stats.snapshot().new, 1, "205 waits for room of its own");
+        assert_eq!(drain_scrape(&mut scrape), [request(204, 204)]);
+
+        let new = drain_get_peers(&mut get_peers);
+        assert_eq!(new.last(), Some(&request(202, 202)));
+        yield_until(|| stats.snapshot().new == 2).await;
+        assert_eq!(drain_get_peers(&mut get_peers), [request(205, 205)]);
+        assert_eq!(run.await.unwrap(), DhtInfoHashTriageWorkerExit::InputClosed);
+        assert_eq!(stats.snapshot().known, 3);
+        assert_dequeued_is_conserved(stats.snapshot());
+    }
+
+    #[tokio::test]
+    async fn a_stop_drops_the_waiting_hashes_and_no_known_one() {
+        let (run, stop, stats, _get_peers, _scrape) = known_hashes_among_waiting_ones().await;
+        stop.send(()).unwrap();
+        assert_eq!(
+            run.await.unwrap(),
+            DhtInfoHashTriageWorkerExit::Shutdown {
+                queued_dropped: 0,
+                batch_dropped: 3,
+            }
+        );
+        assert_eq!(stats.snapshot().known, 3);
         assert_dequeued_is_conserved(stats.snapshot());
     }
 
