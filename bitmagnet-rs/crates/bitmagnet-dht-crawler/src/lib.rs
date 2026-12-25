@@ -14,6 +14,7 @@
 mod app_config;
 mod batch_write;
 mod blocked_torrents;
+mod chunks;
 mod course;
 mod downstream_composition;
 mod get_peers;
@@ -103,10 +104,12 @@ pub use pipeline_supervisor::{
     DhtCrawlerPipelineDownstreamObservabilitySnapshot, DhtCrawlerPipelineExit,
     DhtCrawlerPipelineHandles, DhtCrawlerPipelineMaintenanceObservabilitySnapshot,
     DhtCrawlerPipelineObservabilityHandle, DhtCrawlerPipelineObservabilitySnapshot,
-    DhtCrawlerPipelineObservedLifecycle, DhtCrawlerPipelineRuntimeObservabilitySnapshot,
-    DhtCrawlerPipelineStartError, DhtCrawlerPipelineSupervisor,
+    DhtCrawlerPipelineObservedLifecycle, DhtCrawlerPipelinePlaces,
+    DhtCrawlerPipelineRuntimeObservabilitySnapshot, DhtCrawlerPipelineStartError,
+    DhtCrawlerPipelineSupervisor,
 };
 pub use save_filter::DhtSaveFilter;
+pub use stage::DhtCrawlerStagePlaces;
 
 pub(crate) use app_config::DhtCrawlerAppProjectionError;
 pub(crate) use downstream_composition::{

@@ -39,7 +39,7 @@ pub(crate) async fn empty_database() -> PgPool {
         .await
         .expect("read the database name");
     assert_eq!(name, DATABASE_NAME, "refusing to empty any other database");
-    sqlx::query("TRUNCATE torrents, torrent_contents, deleted_torrents, content CASCADE")
+    sqlx::query("TRUNCATE torrents, torrent_contents, deleted_torrents, deleted_torrents_pruned, content CASCADE")
         .execute(&pool)
         .await
         .expect("empty the tables");
