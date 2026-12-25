@@ -1,35 +1,26 @@
 import type { ReactNode } from "react";
 import { lazy, Suspense, useMemo, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useTranslation } from "react-i18next";
 
-import { execute } from "../graphql/client";
 import {
-  HealthCheckDocument,
-  QueueJobsDocument,
-  QueueMetricsDocument,
-  TorrentContentSearchDocument,
-} from "../graphql/generated/graphql";
-import type {
-  HealthStatus,
-  MetricsBucketDuration,
-  QueueJobsQuery,
-  QueueJobsQueryVariables,
-  QueueJobStatus,
-  TorrentContentSearchQueryVariables,
-} from "../graphql/generated/graphql";
+  type HealthStatus,
+  type JobCounts,
+  type JobStatus,
+  type MetricsBucketDuration,
+  type QueueMetricsBucket,
+  useQuestion,
+} from "../api";
 import { MetricsControls } from "../metrics/MetricsControls";
 import {
+  getTimeframeSeconds,
   metricAutoRefreshSeconds,
-  metricTimeframeSeconds,
   normalizeQueueMetrics,
   queueMetricStatuses,
   type MetricAutoRefreshInterval,
   type MetricBucketMultiplier,
   type MetricTimeframe,
   type QueueMetricEvent,
-  type RawQueueMetricsBucket,
 } from "../metrics/normalize";
 import { formatIntEstimate } from "../utils/intEstimate";
 import { TorrentMetricsSection } from "./dashboard/TorrentMetricsSection";
@@ -37,36 +28,7 @@ import { QUEUE_NAMES } from "./queue/constants";
 
 import styles from "./DashboardPage.module.css";
 
-const EMPTY_METRIC_BUCKETS: RawQueueMetricsBucket[] = [];
-
-const TORRENT_TOTAL_VARIABLES: TorrentContentSearchQueryVariables = {
-  cached: true,
-  hasNextPage: false,
-  limit: 1,
-  page: 1,
-  totalCount: true,
-};
-
-const QUEUE_JOB_SUMMARY_INPUT: QueueJobsQueryVariables["input"] = {
-  facets: {
-    queue: {
-      aggregate: true,
-    },
-    status: {
-      aggregate: true,
-    },
-  },
-  hasNextPage: false,
-  limit: 1,
-  orderBy: [
-    {
-      descending: true,
-      field: "created_at",
-    },
-  ],
-  page: 1,
-  totalCount: true,
-};
+const EMPTY_METRIC_BUCKETS: QueueMetricsBucket[] = [];
 
 const TimelineChart = lazy(async () => {
   const module = await import("../metrics/charts");
@@ -89,7 +51,7 @@ type SummaryCardProps = {
 
 type StatusCount = {
   count: number;
-  status: QueueJobStatus;
+  status: JobStatus;
 };
 
 function formatCount(value: number, locale: string) {
@@ -108,12 +70,8 @@ function getErrorMessage(error: unknown) {
   return null;
 }
 
-function getQueueStatusCounts(
-  aggregations: QueueJobsQuery["queue"]["jobs"]["aggregations"] | undefined,
-): StatusCount[] {
-  const counts = new Map(
-    (aggregations?.status ?? []).map((aggregation) => [aggregation.value, aggregation.count]),
-  );
+function getQueueStatusCounts(from: JobCounts["status"]): StatusCount[] {
+  const counts = new Map(from.map(({ count, value }) => [value, count]));
 
   return queueMetricStatuses.map((status) => ({
     count: counts.get(status) ?? 0,
@@ -135,7 +93,7 @@ function getHealthTone(status: HealthStatus | undefined): CardTone {
   }
 }
 
-function getStatusTone(status: QueueJobStatus): CardTone {
+function getStatusTone(status: JobStatus): CardTone {
   switch (status) {
     case "processed":
       return "success";
@@ -146,24 +104,6 @@ function getStatusTone(status: QueueJobStatus): CardTone {
     case "pending":
       return "neutral";
   }
-}
-
-function createMetricsVariables(
-  timeframe: MetricTimeframe,
-  bucketDuration: MetricsBucketDuration,
-  queue: string | null,
-) {
-  const timeframeSeconds = metricTimeframeSeconds[timeframe];
-
-  return {
-    input: {
-      bucketDuration,
-      queues: queue ? [queue] : undefined,
-      startTime: Number.isFinite(timeframeSeconds)
-        ? new Date(Date.now() - timeframeSeconds * 1000).toISOString()
-        : undefined,
-    },
-  };
 }
 
 function SummaryCard({
@@ -200,53 +140,38 @@ export default function DashboardPage() {
   const unavailableLabel = t("dash.unavailable");
 
   const {
-    data: torrentTotalData,
+    answer: torrentTotal,
     isError: isTorrentTotalError,
     isFetching: isTorrentTotalFetching,
     isPending: isTorrentTotalPending,
-  } = useQuery({
-    queryFn: ({ signal }) => execute(TorrentContentSearchDocument, TORRENT_TOTAL_VARIABLES, signal),
-    queryKey: ["dashboard", "torrentTotal"],
-  });
+  } = useQuestion("countTorrents", null);
   const {
-    data: queueJobsData,
+    answer: queueJobs,
     isError: isQueueJobsError,
     isFetching: isQueueJobsFetching,
     isPending: isQueueJobsPending,
-  } = useQuery({
-    queryFn: ({ signal }) => execute(QueueJobsDocument, { input: QUEUE_JOB_SUMMARY_INPUT }, signal),
-    queryKey: ["dashboard", "queueJobsSummary"],
-  });
+  } = useQuestion("countJobs", null);
   const {
-    data: healthData,
+    answer: health,
     isError: isHealthError,
     isFetching: isHealthFetching,
     isPending: isHealthPending,
-  } = useQuery({
-    queryFn: ({ signal }) => execute(HealthCheckDocument, {}, signal),
-    queryKey: ["dashboard", "health"],
-  });
-  const metricsRefreshSeconds = metricAutoRefreshSeconds[autoRefresh];
+  } = useQuestion("health", null);
   const {
-    data: queueMetricsData,
-    dataUpdatedAt: queueMetricsDataUpdatedAt,
+    answer: queueMetricsBuckets,
+    answeredAt: queueMetricsAnsweredAt,
     error: queueMetricsError,
     isError: isQueueMetricsError,
     isFetching: isQueueMetricsFetching,
     isPending: isQueueMetricsPending,
     refetch: refetchQueueMetrics,
-  } = useQuery({
-    queryFn: ({ signal }) =>
-      execute(
-        QueueMetricsDocument,
-        createMetricsVariables(timeframe, bucketDuration, selectedQueue),
-        signal,
-      ),
-    queryKey: ["dashboard", "queueMetrics", timeframe, bucketDuration, selectedQueue],
-    refetchInterval: metricsRefreshSeconds ? metricsRefreshSeconds * 1000 : false,
-  });
+  } = useQuestion(
+    "queueMetrics",
+    { bucketDuration, lastSeconds: getTimeframeSeconds(timeframe), queue: selectedQueue },
+    { refreshSeconds: metricAutoRefreshSeconds[autoRefresh] },
+  );
 
-  const metricsUpdatedAt = queueMetricsDataUpdatedAt > 0 ? queueMetricsDataUpdatedAt : undefined;
+  const metricsUpdatedAt = queueMetricsAnsweredAt > 0 ? queueMetricsAnsweredAt : undefined;
   const lastUpdatedAt = metricsUpdatedAt ? new Date(metricsUpdatedAt) : undefined;
   const queueOptions = useMemo(
     () =>
@@ -279,7 +204,7 @@ export default function DashboardPage() {
   );
   const normalizedMetrics = useMemo(
     () =>
-      normalizeQueueMetrics(queueMetricsData?.queue.metrics.buckets ?? EMPTY_METRIC_BUCKETS, {
+      normalizeQueueMetrics(queueMetricsBuckets ?? EMPTY_METRIC_BUCKETS, {
         duration: bucketDuration,
         event: selectedEvent,
         multiplier: bucketMultiplier,
@@ -291,27 +216,24 @@ export default function DashboardPage() {
       bucketDuration,
       bucketMultiplier,
       metricsUpdatedAt,
-      queueMetricsData,
+      queueMetricsBuckets,
       selectedEvent,
       selectedQueue,
       timeframe,
     ],
   );
-  const searchResult = torrentTotalData?.torrentContent.search;
   const torrentTotalValue = isTorrentTotalPending
     ? loadingLabel
-    : isTorrentTotalError || !searchResult
+    : isTorrentTotalError || !torrentTotal
       ? unavailableLabel
-      : formatIntEstimate(searchResult.totalCount, searchResult.totalCountIsEstimate, 2, locale);
-  const queueJobs = queueJobsData?.queue.jobs;
-  const queueStatusCounts = getQueueStatusCounts(queueJobs?.aggregations);
+      : formatIntEstimate(torrentTotal.count, torrentTotal.isEstimate, 2, locale);
+  const queueStatusCounts = getQueueStatusCounts(queueJobs?.status ?? []);
   const queueJobsValue = isQueueJobsPending
     ? loadingLabel
     : isQueueJobsError || !queueJobs
       ? unavailableLabel
-      : formatCount(queueJobs.totalCount, locale);
-  const health = healthData?.health;
-  const workers = healthData?.workers.listAll.workers ?? [];
+      : formatCount(queueJobs.total, locale);
+  const workers = health?.workers ?? [];
   const startedWorkers = workers.filter((worker) => worker.started).length;
   const healthValue = isHealthPending
     ? loadingLabel
@@ -332,9 +254,7 @@ export default function DashboardPage() {
         <SummaryCard
           busy={isTorrentTotalFetching}
           meta={
-            searchResult?.totalCountIsEstimate
-              ? t("dash.torrents.estimateMeta")
-              : t("dash.torrents.meta")
+            torrentTotal?.isEstimate ? t("dash.torrents.estimateMeta") : t("dash.torrents.meta")
           }
           title={t("dash.torrents.title")}
           value={torrentTotalValue}
@@ -388,7 +308,7 @@ export default function DashboardPage() {
           bucketDuration={bucketDuration}
           bucketMultiplier={bucketMultiplier}
           bucketMultiplierPlaceholder={normalizedMetrics.bucketParams.multiplier}
-          disabled={isQueueMetricsPending && !queueMetricsData}
+          disabled={isQueueMetricsPending && !queueMetricsBuckets}
           eventFilter={{
             allLabel: t("metrics.controls.allEvents"),
             label: t("metrics.controls.event"),
