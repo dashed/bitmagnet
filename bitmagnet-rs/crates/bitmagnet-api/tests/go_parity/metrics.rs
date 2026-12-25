@@ -89,15 +89,17 @@ fn scenario(g: &mut Source) -> Scenario {
             jobs.push(timed);
         }
     }
-    let seen = (0..*g.pick(&[0, 1, 4, 12])).map(|_| Seen {
+    let how_many = *g.pick(&[0, 1, 4, 12]);
+    let seen = (0..how_many).map(|_| Seen {
         source: g.pick(SOURCES).0,
         first: moment(g),
         last: moment(g),
     });
+    let seen = seen.collect();
     Scenario {
         recent: g.bool(),
         jobs,
-        seen: seen.collect(),
+        seen,
         asked: (0..4).map(|_| asked(g)).collect(),
     }
 }
