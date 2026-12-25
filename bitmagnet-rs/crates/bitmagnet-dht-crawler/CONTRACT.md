@@ -1044,9 +1044,8 @@ strictly below ten MiB. Requests use 16-KiB piece boundaries. Responses may
 arrive out of order, but each index must be in range, unique, and exactly
 16 KiB except for the exact final remainder. Reject messages fail the request;
 irrelevant frames and message types are ignored. A supplied `total_size` must
-equal the negotiated size. Completion is based on unique piece coverage, so
-Go's controlled duplicate-byte aggregate and zero-filled-hole behavior is
-rejected.
+equal the negotiated size. A piece that comes twice fails the request, and the
+last piece, which is shorter, may come before the others. Go does the same.
 
 Extension and metadata headers use Bendy with a nesting limit of 64. Canonical
 dictionary ordering, duplicate keys, integer syntax and type, missing fields,
@@ -1066,8 +1065,9 @@ nonclaims. Runtime replay covers exact handshakes and validation precedence,
 metadata-size and extension-ID bounds, peer-ID-254 outbound requests versus
 local-ID-1 inbound responses, one/16,384/16,385-byte request grouping, the
 inclusive framed maximum, irrelevant and out-of-order piece traffic, malformed
-piece classifications, final requested-hash parsing, a refused piece index, and
-the two controlled Go hazards. The source row is inspection-only; it is not
+piece classifications, a short last piece that comes first, a piece that comes
+twice, final requested-hash parsing, a refused piece index, and the controlled
+Go panic. The source row is inspection-only; it is not
 upgraded to Rust runtime execution.
 
 The standalone peer-wire fixture makes no claim of retry, logging, metrics,
@@ -1077,8 +1077,7 @@ worker-shutdown cancellation, while the taskless composition test proves the
 decorator is installed around the concrete requester. No test uses an external
 peer or proves live traffic. The fixture does not prove integrated Go
 forwarding from extension negotiation into piece requests, v2/hybrid parse
-identity, transport fragmentation scheduling, or acceptance of Go's
-duplicate-piece hole by the full request path.
+identity, or transport fragmentation scheduling.
 
 ### PostgreSQL lookup adapter
 

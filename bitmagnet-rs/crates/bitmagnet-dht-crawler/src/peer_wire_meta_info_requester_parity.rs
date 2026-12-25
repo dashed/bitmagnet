@@ -56,7 +56,7 @@ const EXECUTIONS: [&str; 7] = [
     "ACTUAL_REQUEST_ALL_PIECES_AND_READ_MESSAGE_HELPERS",
     "ACTUAL_READ_ALL_PIECES_MESSAGE_FILTER_AND_ERROR_HELPERS",
     "ACTUAL_PARSE_META_INFO_BYTES_REQUESTED_HASH_VERIFICATION",
-    "CONTROLLED_RECOVERY_AROUND_ACTUAL_GO_PANIC_AND_HOLE_BEHAVIORS",
+    "CONTROLLED_RECOVERY_AROUND_AN_ACTUAL_GO_PANIC",
 ];
 const RUST_EXECUTION_PARTITION: [(&str, &str); 7] = [
     (IDS[0], "SOURCE_AND_FRESHNESS_ASSERTIONS_ONLY"),
@@ -70,7 +70,7 @@ const RUST_EXECUTION_PARTITION: [(&str, &str); 7] = [
     (IDS[5], "RUST_PARSE_INFO_BYTES_REQUESTED_IDENTITY_REPLAY"),
     (IDS[6], "GO_HAZARDS_ASSERTED_AND_RUST_HARDENING_REPLAYED"),
 ];
-const RUST_NONCLAIMS: [&str; 8] = [
+const RUST_NONCLAIMS: [&str; 7] = [
     "no_live_peer_or_external_network_execution",
     "no_DNS_resolution_or_hostname_support",
     "no_retry_factory_limiter_logging_or_metrics",
@@ -78,9 +78,8 @@ const RUST_NONCLAIMS: [&str; 8] = [
     "no_Go_transport_fragmentation_backpressure_or_concurrency_replay",
     "no_integrated_Go_forwarding_proof_from_extension_handshake_to_piece_requests",
     "no_v2_or_hybrid_parse_identity_runtime_replay",
-    "no_acceptance_of_Go_duplicate_piece_hole_output_after_final_hash_validation",
 ];
-const GO_NONCLAIMS: [&str; 15] = [
+const GO_NONCLAIMS: [&str; 14] = [
     "no_TCP_connect_or_socket_IO",
     "no_DNS_resolution",
     "no_context_or_socket_deadlines",
@@ -89,7 +88,6 @@ const GO_NONCLAIMS: [&str; 15] = [
     "no_live_network_or_remote_peer",
     "no_Request_or_connect_end_to_end_execution",
     "no_transport_fragmentation_backpressure_or_concurrency_claim",
-    "out_of_order_success_is_proven_only_for_full_sized_pieces_not_an_early_short_final_piece",
     "direct_requestAllPieces_helper_boundary_proves_outbound_ut_metadata_ID_1_and_254_only",
     "no_integrated_runtime_proof_that_exHandshake_peer_advertised_ut_metadata_ID_is_forwarded_to_requestAllPieces",
     "incoming_response_filtering_is_runtime_proven_only_for_locally_advertised_ut_metadata_ID_1",
@@ -366,14 +364,6 @@ struct Hazard {
     input_byte_length: u64,
     input_sha256: String,
     metadata_size: u64,
-    returned: bool,
-    returned_length: u64,
-    returned_sha256: String,
-    duplicate_aggregate_count: u64,
-    distinct_piece_indexes: u64,
-    hole_offset: u64,
-    hole_length: u64,
-    hole_all_zero: bool,
     rust_may_reject: bool,
 }
 
@@ -812,7 +802,6 @@ fn fixture_envelope_source_and_execution_partition_are_exact() {
         [
             "extension_handshake_write_error_is_ignored_due_to_named_error_check",
             "short_bt_handshake_write_panics",
-            "duplicate_piece_bytes_can_complete_aggregate_with_a_hole",
         ]
     );
     assert_eq!(
@@ -820,8 +809,6 @@ fn fixture_envelope_source_and_execution_partition_are_exact() {
         [
             "propagate_extension_handshake_write_error",
             "complete_partial_writes_without_panicking_and_type_actual_write_failures",
-            "validate_piece_index_and_piece_coverage",
-            "track_unique_piece_completion_instead_of_aggregate_bytes",
         ]
     );
     let ast_keys = [
@@ -1405,7 +1392,7 @@ async fn piece_request_message_and_piece_reader_rows_replay() {
     }
 
     let piece_row = &rows[4];
-    assert_eq!(piece_row.expected.piece_reads.len(), 6);
+    assert_eq!(piece_row.expected.piece_reads.len(), 8);
     for row in &piece_row.expected.piece_reads {
         assert_eq!(row.replay_disposition, "MUST_MATCH");
         let wire = piece_read_wire(row);
@@ -1439,7 +1426,7 @@ async fn piece_request_message_and_piece_reader_rows_replay() {
                             expected: 16_384,
                         }
                     ));
-                    assert_eq!(row.error, "metadataPiece > 16kiB");
+                    assert_eq!(row.error, "metadataPiece has a wrong length");
                 }
                 "short_incomplete_piece" => {
                     assert!(matches!(
@@ -1450,7 +1437,7 @@ async fn piece_request_message_and_piece_reader_rows_replay() {
                             expected: 16_384,
                         }
                     ));
-                    assert_eq!(row.error, "metadataPiece < 16 kiB but incomplete");
+                    assert_eq!(row.error, "metadataPiece has a wrong length");
                 }
                 "aggregate_size_overflow" => {
                     assert!(matches!(
@@ -1461,7 +1448,14 @@ async fn piece_request_message_and_piece_reader_rows_replay() {
                             expected: 1,
                         }
                     ));
-                    assert_eq!(row.error, "receivedSize > metadataSize");
+                    assert_eq!(row.error, "metadataPiece has a wrong length");
+                }
+                "piece_twice" => {
+                    assert!(matches!(
+                        error,
+                        DhtPeerWireMetaInfoRequesterError::DuplicatePiece { piece: 0 }
+                    ));
+                    assert_eq!(row.error, "metadataPiece has come before");
                 }
                 other => panic!("unexpected rejecting case {other}"),
             }
@@ -1504,7 +1498,7 @@ fn parser_row_replays_requested_hash_and_exact_identity() {
 async fn controlled_go_hazards_are_pinned_and_rust_hardenings_reject_corruption() {
     let rows = fixtures();
     let row = &rows[6];
-    assert_eq!(row.expected.hazards.len(), 3);
+    assert_eq!(row.expected.hazards.len(), 2);
     for hazard in &row.expected.hazards {
         let refused_by_both = hazard.label == "piece_index_after_the_end_is_refused";
         assert_eq!(
@@ -1573,34 +1567,6 @@ async fn controlled_go_hazards_are_pinned_and_rust_hardenings_reject_corruption(
                         piece: 1,
                         piece_count: 1,
                     })
-                ));
-            }
-            "duplicate_piece_aggregate_completion_leaves_hole" => {
-                assert!(!hazard.panic_observed);
-                assert!(hazard.returned && hazard.hole_all_zero);
-                assert_eq!(
-                    (
-                        hazard.duplicate_aggregate_count,
-                        hazard.distinct_piece_indexes
-                    ),
-                    (2, 1)
-                );
-                assert_eq!((hazard.hole_offset, hazard.hole_length), (16_384, 16_384));
-                let wire = hazard
-                    .input_patterns
-                    .iter()
-                    .map(frame_pattern)
-                    .collect::<Vec<_>>()
-                    .concat();
-                assert_eq!(wire.len() as u64, hazard.input_byte_length);
-                assert_eq!(sha256(&wire), hazard.input_sha256);
-                assert_eq!(hazard.returned_length, hazard.metadata_size);
-                assert!(!hazard.returned_sha256.is_empty());
-                let (mut reader, mut writer) = tokio::io::duplex(wire.len());
-                writer.write_all(&wire).await.expect("hazard wire");
-                assert!(matches!(
-                    read_all_pieces(&mut reader, test_peer(), hazard.metadata_size as usize).await,
-                    Err(DhtPeerWireMetaInfoRequesterError::DuplicatePiece { piece: 0 })
                 ));
             }
             other => panic!("unknown hazard {other}"),
