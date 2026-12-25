@@ -232,6 +232,10 @@ ones of those that wait.
   crate, with the read of the next piece in it. A test starts the real command for that.
 - The `Vec` may take more memory than it holds bytes: up to twice as much, as it grows.
 
+**Planted bugs:** three in how lines are cut, in [`import-check.toml`](../docs/dev/rust-rewrite/spec/planted/import-check.toml),
+and two in the books, in [`import-saves.toml`](../docs/dev/rust-rewrite/spec/planted/import-saves.toml). Promise 4 is about
+the loop in Lean, and holds for any code that takes one byte at a time. So no bug in the crate breaks it.
+
 ## The order of the locks
 
 `bitmagnet_db::Write` takes its locks in steps, each of one kind, and a step for a kind that comes too early doesn't

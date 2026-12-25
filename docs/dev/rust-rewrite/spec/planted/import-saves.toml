@@ -16,6 +16,7 @@ edits = [
   { old = "self.first_unknown = Some(self.goes_on_from());", new = "self.first_unknown = Some(self.next);" },
 ]
 caught_by = [
+  { proof = "end_spec", loses = ["the_counts_are_those_of_the_lines", "going_on_leaves_no_line_out", "going_on_begins_as_late_as_it_can"] },
   { program = "lines", test = "books::tests::every_short_history_is_in_the_books", message = "left: 5 right: 4" },
 ]
 
@@ -27,6 +28,7 @@ edits = [
   { old = "            Some(line) => line,\n            None => {", new = "            Some(line) if self.ended == self.waiting.len() => line,\n            _ => {" },
 ]
 caught_by = [
+  { proof = "goes_on_from_spec", loses = ["the_counts_are_those_of_the_lines", "going_on_leaves_no_line_out", "going_on_begins_as_late_as_it_can"] },
   { program = "lines", test = "books::tests::every_short_history_is_in_the_books", message = "left: 4 right: 3" },
 ]
 

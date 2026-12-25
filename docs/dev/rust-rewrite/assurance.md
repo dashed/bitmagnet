@@ -71,7 +71,8 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Search and storage | [The pages of a torrent search neither skip nor repeat a torrent while nothing changes](#search-pages) | none | L3 | P2 |
 | Search and storage | [Equal candidates of the path index keep their order when it writes a torrent again or merges its files](#path-index-order) | L1, L3 | L5 | P2 |
 | Search and storage | [Each page of the Torznab feed is right or an error, and pages neither skip nor repeat a torrent while none is added or deleted](#torznab-pages) | none | L3 | P1 |
-| Importer | [The bytes of an import become the same lines wherever a piece of them ends, and no more than one line is held](#import-lines) | L1 | L5 | P1 |
+| Importer | [The bytes of an import become the same lines wherever a piece of them ends, and no more than one line is held](#import-lines) | L1, L5 | L5 | P1 |
+| Importer | [The books of an import count each line as what has become of it, and whoever goes on from the line that they name leaves out none that waits or is unknown](#import-books) | L1, L5 | L5 | P1 |
 | Importer | [A line of an import becomes the torrent that Go makes of it, or is refused with a reason that names the field](#import-record) | none | L3 | P1 |
 | Importer | [Each line of an import ends as saved, as refused with its reason, or as unknown because no reply came to the commit, and whoever goes on from the line that the importer names loses none](#import-saves) | none | L3 | P1 |
 | Web app | [A page never shows an old answer as if it were the one to its question, and never waits forever](#webui-answers) | L1, L2, L3 | L3 | P2 |
@@ -1000,13 +1001,35 @@ The bytes of an import become the same lines wherever a piece of them ends, and 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-import-lines/src/lib.rs`
 - **Programs:** `bitmagnet-importer`
 - **Ways around it:** none known
-- **Now:** L1. Taking one byte at a time makes the pieces irrelevant. CI checks theorems about the crate's translation, for texts and lines of any length: each line comes out once, in order and with its newline, no more is held than the limit, and where a piece ends makes no difference. They rest on Charon and Aeneas, which nothing proves. **They give no level 5 yet**, because nothing in CI shows that they refuse a bug. A test compares the lines of every text of up to seven bytes with the standard library's, and notices the three bugs of `planted/import-check.toml` in this crate.
+- **Now:** L1, L5. Taking one byte at a time makes the pieces irrelevant. CI checks theorems about the crate's translation, for texts and lines of any length: each line comes out once, in order and with its newline, no more is held than the limit, and where a piece ends makes no difference. They rest on Charon and Aeneas, which nothing proves. A test compares the lines of every text of up to seven bytes with the standard library's.
 - **Specification:** `bitmagnet-proofs/ImportLines/Spec.lean`
 - **Evidence:** `proof bitmagnet_import_lines.a_line_comes_out_with_its_newline`, `proof bitmagnet_import_lines.no_more_is_held_than_the_limit`, `proof bitmagnet_import_lines.the_lines_are_those_of_the_text`, `proof bitmagnet_import_lines.where_a_piece_ends_does_not_matter`
-- **Refused:** nothing yet
-- **Bounds:** The theorems have none. The loop that reads the pieces is around the crate, and only tested.
-- **Missing:** For level 5, that CI has the proofs refuse planted bugs, and which theorem states which part of the promise.
+- **Proven:** Each line of a text comes out once and in order, as it is or as one that is too long, and so does what comes after the last newline (`proof bitmagnet_import_lines.the_lines_are_those_of_the_text`); A line comes out as soon as its newline is there, and nothing comes out before (`proof bitmagnet_import_lines.a_line_comes_out_with_its_newline`); No more bytes are held than the limit of a line, whatever has come so far (`proof bitmagnet_import_lines.no_more_is_held_than_the_limit`); Two pieces of a text give the lines that they give together (`proof bitmagnet_import_lines.where_a_piece_ends_does_not_matter`)
+- **Refused:** 3 bugs planted in the code by [`planted/import-check.toml`](spec/planted/import-check.toml), when somebody starts them
+- **About the controls:** CI plants three bugs in the crate and translates it again, and Lean refuses the proofs. A test has to notice each of them too.
+- **Bounds:** The theorems have none.
+- **Missing:** Outside of the proof: the loop that reads the pieces and hands over their bytes. A test starts the real command for that.
 - **Architecture:** None: it is a crate of its own without dependencies.
+- **Way to L5:** Aeneas on that crate.
+- **Done when:** Official Lean accepts the proofs in CI, and planted bugs in the crate each break one.
+- **Depends on:** [#40](https://github.com/dashed/bitmagnet/issues/40)
+
+### import-books
+
+The books of an import count each line as what has become of it, and whoever goes on from the line that they name leaves out none that waits or is unknown.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-import-lines/src/books.rs`
+- **Programs:** `bitmagnet-importer`
+- **Ways around it:** none known
+- **Now:** L1, L5. The books keep only counts, the numbers of the lines that wait, and the first unknown one. CI checks theorems about their translation, for every history of an import: the counts are those of the lines, and the line to go on from is the first one that waits or is unknown. They rest on Charon and Aeneas, which nothing proves. A test goes through every history of up to five steps.
+- **Specification:** `bitmagnet-proofs/ImportLines/Spec/Fates.lean`
+- **Evidence:** `proof bitmagnet_import_lines.books.*`
+- **Proven:** The counts of saved, refused and unknown lines are those of the lines, and so is the number of the next one (`proof bitmagnet_import_lines.books.the_counts_are_those_of_the_lines`); Each line before the one to go on from had nothing to save, or was saved or refused (`proof bitmagnet_import_lines.books.going_on_leaves_no_line_out`); The line to go on from waits, is unknown, or has not been read (`proof bitmagnet_import_lines.books.going_on_begins_as_late_as_it_can`)
+- **Refused:** 2 bugs planted in the code by [`planted/import-saves.toml`](spec/planted/import-saves.toml), when somebody starts them
+- **About the controls:** CI plants two bugs in the books and translates them again, and Lean refuses the proofs. A test has to notice each of them too.
+- **Bounds:** A history has at most `usize::MAX - 2` steps, and no more lines end than wait.
+- **Missing:** Outside of the proof: that the importer tells the books what is so. The model `import_saves` and its driver are about that.
+- **Architecture:** None: the books are a crate without dependencies, with the lines.
 - **Way to L5:** Aeneas on that crate.
 - **Done when:** Official Lean accepts the proofs in CI, and planted bugs in the crate each break one.
 - **Depends on:** [#40](https://github.com/dashed/bitmagnet/issues/40)
@@ -1033,7 +1056,7 @@ A line of an import becomes the torrent that Go makes of it, or is refused with 
 
 Each line of an import ends as saved, as refused with its reason, or as unknown because no reply came to the commit, and whoever goes on from the line that the importer names loses none.
 
-- **Owner:** `bitmagnet-rs/crates/bitmagnet-importer/src/import.rs`, `bitmagnet-rs/crates/bitmagnet-importer/src/save.rs`, `bitmagnet-rs/crates/bitmagnet-importer/src/rows.rs`, `bitmagnet-rs/crates/bitmagnet-import-lines/src/books.rs`
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-importer/src/import.rs`, `bitmagnet-rs/crates/bitmagnet-importer/src/save.rs`, `bitmagnet-rs/crates/bitmagnet-importer/src/rows.rs`
 - **Programs:** `bitmagnet-importer`
 - **Ways around it:** none known
 - **Now:** none. Spock has the model and the driver for two importers at once. What is unknown is not saved again, because somebody else may have changed the torrent since.
@@ -1041,11 +1064,11 @@ Each line of an import ends as saved, as refused with its reason, or as unknown 
 - **Evidence:** none that gives a level
 - **Refused:** nothing yet
 - **Bounds:** Two importers, two torrents and groups of two lines in the model. A file of 1,250 lines is a test.
-- **Missing:** A run in CI, also of the proof about the books. An answer of the database to what became of a commit, so that fewer lines stay unknown.
+- **Missing:** A run in CI. An answer of the database to what became of a commit, so that fewer lines stay unknown.
 - **Architecture:** None: `import` is the only way to save an item.
-- **Way to L3:** Spock drives the real importer on PostgreSQL. Aeneas on the books.
+- **Way to L3:** Spock drives the real importer on PostgreSQL.
 - **Done when:** An importer that refuses everything is refused, and so is one that takes a missing reply for success.
-- **Depends on:** [#40](https://github.com/dashed/bitmagnet/issues/40), every-change-asks
+- **Depends on:** import-books, every-change-asks
 
 ## Web app
 
