@@ -8,6 +8,7 @@ compare them with the code. `BatchPlan` uses one of those definitions as its spe
 | Crate                         | Promise                                                                                                    | Folder                                                                     |
 | ----------------------------- | ---------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
 | `bitmagnet-batch-plan`        | Each torrent of a batch is planned once, a chunk is bounded, and a batch ends                              | [`BatchPlan`](BatchPlan) ([below](#the-batch-planner))                     |
+| `bitmagnet-hash-rest`         | A hash that wasn't found rests, for a reason and for six hours at most, and no other hash does             | [`HashRest`](HashRest) ([below](#hashes-that-rest))                        |
 | `bitmagnet-import-lines`      | The bytes of an import become its lines, however they arrive, and no more is held than the limit of a line | [`ImportLines`](ImportLines) ([below](#the-lines-of-an-import))            |
 | `bitmagnet-lock-order`        | Transactions that take their locks in this order never wait for each other in a circle                     | [`LockOrder`](LockOrder) ([below](#the-order-of-the-locks))                |
 | `bitmagnet-metadata-exchange` | Metadata from a peer is the pieces that it sent, in order, for the torrent that it was asked for           | [`MetadataExchange`](MetadataExchange) ([below](#metadata-from-a-peer))    |
@@ -198,6 +199,38 @@ Three mistakes in the definition, with the right code, stop a proof too: it take
 one (`ascend_spec`), it ends a chunk at a full page (`page_spec`), it wants a page too many (`wants_a_page_spec`).
 
 CI doesn't run these three.
+
+## Hashes that rest
+
+Nodes name the same hashes again and again. If the crawler is set so, a hash that wasn't found rests before its next
+lookup. `known` in the crate says whether it does, and `ended` is told how each lookup ends. What they remember is in
+buckets of a fixed size, eight bytes for each hash. If a bucket is full, one hash has to go.
+
+`Spec.lean` says what a memory without any limit would know of a hash, which is `remembered`. The theorems are about
+`afterCalls`, which is any number of lookups of any hashes, one after the other, in a bucket that was free at first.
+
+| Promise                                                                                                                                                                        | Theorem                                           |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------- |
+| 1. A hash rests only for a reason: less than six hours ago a lookup of it failed, or its metadata couldn't be read, or its peers were too busy, and no later one has found it. | `a_rest_has_a_reason`                             |
+| 2. If there is a place for each hash, the code knows exactly what the specification does.                                                                                      | `with_a_place_for_each_hash_nothing_is_forgotten` |
+| 3. No rest is longer than six hours, whatever minutes the code was told.                                                                                                       | `no_rest_is_longer_than_six_hours`                |
+| 4. The end of a lookup changes nothing for any other hash. Or no place was free, and it takes the place of one whose rest is over first.                                       | `whose_rest_is_over_first_makes_room`             |
+| 5. How a hash rests is up to the setting and its last two bits.                                                                                                                | `the_last_two_bits_decide`                        |
+
+That each call ends, without a panic and without an overflow, is part of the first four.
+
+**Bounds.** Promises 1, 2 and 4 are about the first two years of a process, less a few hours, because the minutes begin
+again after 2<sup>20</sup> of them. A hash could then rest once more, for six hours at most, which is promise 3. A
+bucket has any number of places but none at all.
+
+**What this doesn't say:**
+
+- **That two hashes are never taken for one.** The code sees a mark of each hash, and compares its first 41 bits. That
+  the mark comes from the hash, and that the bucket belongs to it, is up to `DhtTriedInfoHashes`, which calls the crate.
+- **That the clock is right**, and that the calls come in the order of the lookups. A lock and a clock that never goes
+  back see to that.
+- **That these times are good ones**, or how many lookups they save.
+- **How a lookup really ended.** The stages of the crawler say that, and tests cover it.
 
 ## The lines of an import
 
