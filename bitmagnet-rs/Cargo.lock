@@ -1219,6 +1219,7 @@ dependencies = [
  "bitmagnet-classifier",
  "bitmagnet-commit-trace",
  "bitmagnet-content-search",
+ "bitmagnet-db",
  "bitmagnet-dht",
  "bitmagnet-fts",
  "bitmagnet-import-lines",

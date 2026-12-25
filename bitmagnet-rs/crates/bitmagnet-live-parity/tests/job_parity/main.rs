@@ -43,6 +43,7 @@ use bitmagnet_commit_trace::observer::Observer;
 use bitmagnet_commit_trace::process_torrent::{PRODUCER, WORKER};
 use bitmagnet_commit_trace::reader::Checker;
 use bitmagnet_content_search::PgContentSearch;
+use bitmagnet_db::Reader;
 use bitmagnet_live_parity::oracle::GoProcess;
 use bitmagnet_model::InfoHash;
 use bitmagnet_processor::{Materializer, ProcessTorrentWorker, ProcessTorrentWorkerConfig};
@@ -278,8 +279,8 @@ impl Sides {
                 .filter(|hash| !has_torrent(&committed, hash))
                 .map(|hash| hash.parse().expect("an info hash"))
                 .collect();
-            let mut connection = self.rust_db.acquire().await.expect("a connection");
-            let blocked = blocked(&mut connection, &gone)
+            let soon = tokio::time::Instant::now() + Duration::from_secs(60);
+            let blocked = blocked(Reader::until(&self.rust_db, soon), &gone)
                 .await
                 .expect("ask the filter");
             (gone.iter())
