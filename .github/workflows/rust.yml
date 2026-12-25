@@ -115,8 +115,9 @@ jobs:
   # and would override the version the install step picks. A new stable can move
   # the Unicode tables that goclass_all_scalars measures. Bump both together.
   #
-  # The first job in this file, so that it gets a machine first. It takes a minute. If the code does not
-  # compile, all others fail too, so in a pull request this one stops them, and the proofs.
+  # This job takes a minute, and if the code does not compile, all others fail too. So in a pull request it
+  # stops them, and the proofs. They do not wait for it, because then every good run stands in the queue
+  # twice. GitHub starts the jobs of a run in no fixed order, so some may have run by then.
   clippy:
     name: clippy and rustfmt
     runs-on: ubuntu-latest
@@ -142,14 +143,17 @@ jobs:
       # `--locked` also says whether the lock file fits to all manifests.
       - id: clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      # Libraries and programs say why they wait, see clippy.toml.
+      - id: waits
+        run: cargo clippy --locked --workspace --lib --bins -- -D warnings -D clippy::disallowed_methods
       - id: rustfmt
         if: ${{ !cancelled() && steps.clippy.outcome != 'skipped' }}
         run: cargo fmt --all --check
-      # Not if something before them has failed, such as a download. That says nothing about the code.
+      # Only these three steps have an id. If one before them has failed, such as a download, that says
+      # nothing about the code.
       - name: Stop the other jobs, and the proofs
         if: >-
-          ${{ !cancelled() && github.event_name == 'pull_request' &&
-          (steps.clippy.outcome == 'failure' || steps.rustfmt.outcome == 'failure') }}
+          ${{ !cancelled() && github.event_name == 'pull_request' && contains(steps.*.outcome, 'failure') }}
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
