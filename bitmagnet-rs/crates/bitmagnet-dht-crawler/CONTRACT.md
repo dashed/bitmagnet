@@ -171,7 +171,7 @@ answer is.
 
 Triage answers for each hash that it has taken from its queue: it goes on, or leaves
 for a counted reason. Two filters decide before that, and both are stable Bloom
-filters. So they can be wrong, and nothing here says how often.
+filters. So they can be wrong.
 
 | | `DhtInfoHashDeduper`, in front of triage | The blocked torrents, which triage asks |
 | --- | --- | --- |
@@ -184,6 +184,16 @@ filters. So they can be wrong, and nothing here says how often.
 A hash that the first filter suppresses wrongly is not looked for until the filter has
 forgotten it or the process starts anew. So "no hash is lost" is only said of
 those that triage has taken.
+
+How often the first filter is wrong follows from its size, by the usual formula for such
+filters. Nobody has measured it here:
+
+- Once it is full, it takes about 1 of 1,000 new hashes for one that it knows.
+- It forgets a hash after about 250,000 others, if nobody names it in the meantime. For 1 hash
+  in 100 it is less than 50,000, for another one more than 600,000.
+- Each time that a hash is named, it is remembered from the start again. So one that is
+  named all the time does not come to triage before the next restart, and its counts get
+  older than the rescrape threshold. Go does the same.
 
 ### Blocked torrents
 
