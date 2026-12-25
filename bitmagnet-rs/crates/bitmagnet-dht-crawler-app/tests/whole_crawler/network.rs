@@ -7,6 +7,8 @@
 use std::collections::BTreeSet;
 use std::io;
 use std::net::{SocketAddr, SocketAddrV4};
+use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -83,6 +85,8 @@ pub(crate) struct Played {
     places: Places,
     began: Instant,
     seen: Mutex<Seen>,
+    /// How often each node was asked for its hashes.
+    samples: Vec<AtomicUsize>,
 }
 
 pub(crate) struct Network {
@@ -96,6 +100,7 @@ impl Network {
     pub(crate) async fn start(world: World, places: Places) -> io::Result<Self> {
         let played = Arc::new(Played {
             directory: Directory::of(&world),
+            samples: world.nodes.iter().map(|_| AtomicUsize::new(0)).collect(),
             world,
             places,
             began: Instant::now(),
@@ -106,7 +111,17 @@ impl Network {
             let socket = UdpSocket::bind(places.nodes.address(number)).await?;
             tasks.spawn(node(played.clone(), number, Arc::new(socket)));
         }
-        for (torrent, is) in played.world.torrents.iter().enumerate() {
+        let hosts = played.world.hosts.map_or(0, NonZeroUsize::get);
+        for host in 0..hosts {
+            let listener = TcpListener::bind(places.peers.address(host)).await?;
+            tasks.spawn(host_of_many(played.clone(), listener));
+        }
+        let have_their_own = if hosts == 0 {
+            &played.world.torrents[..]
+        } else {
+            &[]
+        };
+        for (torrent, is) in have_their_own.iter().enumerate() {
             for (number, does) in is.peers.iter().enumerate() {
                 if matches!(does, PeerDoes::Refuses | PeerDoes::Nothing) {
                     continue;
@@ -159,6 +174,44 @@ async fn listen(played: Arc<Played>, torrent: usize, number: usize, listener: Tc
     }
 }
 
+/// The first peer of each torrent that somebody asks for here.
+async fn host_of_many(played: Arc<Played>, listener: TcpListener) {
+    let mut open = JoinSet::new();
+    loop {
+        let Ok((stream, _)) = listener.accept().await else {
+            played.strange("a peer hears no more".to_owned());
+            return;
+        };
+        while open.try_join_next().is_some() {}
+        let played = played.clone();
+        open.spawn(async move {
+            let mut hello = [0; 48];
+            // This only looks, so the peer reads it once more.
+            loop {
+                match stream.peek(&mut hello).await? {
+                    0 => return Ok(()),
+                    48 => break,
+                    _ => sleep(Duration::from_millis(1)).await,
+                }
+            }
+            let hash = hello[28..].try_into().expect("20 bytes");
+            let Some(about) = played.directory.find(&hash) else {
+                played.strange("to a peer: a hash of nobody".to_owned());
+                return Ok(());
+            };
+            played.note(Event::Connects(about.torrent, 0));
+            sleep(played.world.peer_takes).await;
+            let torrent = &played.world.torrents[about.torrent];
+            match peer::serve(torrent, 0, stream).await? {
+                peer::Served::All => played.note(Event::Gave(about.torrent, 0)),
+                peer::Served::Strange(what) => played.strange(format!("to a peer: {what}")),
+                peer::Served::Less => {}
+            }
+            io::Result::Ok(())
+        });
+    }
+}
+
 async fn node(played: Arc<Played>, number: usize, socket: Arc<UdpSocket>) {
     let mut datagram = vec![0; 65_536];
     let mut questions = 0;
@@ -168,7 +221,7 @@ async fn node(played: Arc<Played>, number: usize, socket: Arc<UdpSocket>) {
             continue;
         };
         let datagram = &datagram[..length];
-        let Some(reply) = played.hear(number, questions, datagram, from) else {
+        let Some(reply) = played.hear(number, datagram, from) else {
             continue;
         };
         questions += 1;
@@ -191,7 +244,12 @@ async fn node(played: Arc<Played>, number: usize, socket: Arc<UdpSocket>) {
             }
             Speaks::Garbles => b"d1:t2:".to_vec(),
         };
-        let (socket, is_late) = (socket.clone(), is.speaks == Speaks::Late);
+        let socket = socket.clone();
+        let takes = if is.speaks == Speaks::Late {
+            LATE
+        } else {
+            played.world.node_takes
+        };
         let question = (is.asks_too && questions == 1).then(|| {
             let id = Value::dictionary([("id", Value::bytes(is.id))]);
             Value::dictionary([
@@ -203,9 +261,7 @@ async fn node(played: Arc<Played>, number: usize, socket: Arc<UdpSocket>) {
             .encode()
         });
         tokio::spawn(async move {
-            if is_late {
-                sleep(LATE).await;
-            }
+            sleep(takes).await;
             for text in [Some(reply), question].into_iter().flatten() {
                 // If the crawler has ended, nobody misses it.
                 let _ = socket.send_to(&text, from).await;
@@ -233,7 +289,7 @@ impl Played {
     }
 
     /// The question in a datagram, and what a good node says to it.
-    fn hear(&self, node: usize, nth: usize, datagram: &[u8], from: SocketAddr) -> Option<Value> {
+    fn hear(&self, node: usize, datagram: &[u8], from: SocketAddr) -> Option<Value> {
         self.seen.lock().unwrap().askers.insert(from);
         match self.read(node, datagram) {
             Ok(None) => {
@@ -248,7 +304,7 @@ impl Played {
                     transaction,
                 } = question;
                 self.note(Event::Asked(asks, node, about));
-                let reply = self.answer(node, nth, asks, about, &target);
+                let reply = self.answer(node, asks, about, &target);
                 let y = Value::bytes("r");
                 Some(Value::dictionary([
                     ("r", reply),
@@ -306,17 +362,12 @@ impl Played {
         }))
     }
 
-    fn answer(
-        &self,
-        node: usize,
-        nth: usize,
-        asks: Asks,
-        about: Option<HashOf>,
-        target: &Hash,
-    ) -> Value {
+    fn answer(&self, node: usize, asks: Asks, about: Option<HashOf>, target: &Hash) -> Value {
         let is = &self.world.nodes[node];
         let mut answer = vec![("id", Value::bytes(is.id))];
         let all = self.world.nodes.len();
+        let is_sample = usize::from(asks == Asks::Sample);
+        let nth = self.samples[node].fetch_add(is_sample, Ordering::Relaxed);
         let nodes = match asks {
             Asks::Ping => Vec::new(),
             // Each time others, so that a crawler hears of everybody.

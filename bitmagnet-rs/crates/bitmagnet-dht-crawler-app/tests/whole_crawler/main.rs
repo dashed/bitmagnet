@@ -21,6 +21,7 @@ mod peer;
 mod restarts;
 mod run;
 mod small;
+mod speed;
 #[allow(dead_code)] // Other programs' tests ask over HTTP.
 #[path = "../../../bitmagnet-program/tests/support/mod.rs"]
 mod support;

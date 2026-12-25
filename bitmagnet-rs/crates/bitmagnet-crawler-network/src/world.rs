@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddrV4};
+use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use crate::{Content, Hash, Info, Version};
@@ -129,6 +130,12 @@ pub struct World {
     pub torrents: Vec<Torrent>,
     /// How long each node wants to be left alone after it has named its hashes, in whole seconds.
     pub interval: Duration,
+    /// How long a node takes for an answer, and a peer until it says anything.
+    pub node_takes: Duration,
+    pub peer_takes: Duration,
+    /// The peers share so many addresses, and give what they are asked for. `None`: each has one of its
+    /// own.
+    pub hosts: Option<NonZeroUsize>,
 }
 
 impl Default for World {
@@ -138,6 +145,9 @@ impl Default for World {
             nodes: Vec::new(),
             torrents: Vec::new(),
             interval: Duration::from_secs(10),
+            node_takes: Duration::ZERO,
+            peer_takes: Duration::ZERO,
+            hosts: None,
         }
     }
 }
@@ -221,6 +231,7 @@ pub struct Directory {
     nodes: Vec<(Hash, usize)>,
     /// For each torrent, the number of its first peer among all peers.
     first_peers: Vec<usize>,
+    hosts: Option<NonZeroUsize>,
 }
 
 impl Directory {
@@ -233,6 +244,7 @@ impl Directory {
                 .map(|(number, node)| (node.id, number))
                 .collect(),
             first_peers: Vec::with_capacity(world.torrents.len()),
+            hosts: world.hosts,
         };
         directory.nodes.sort_unstable();
         let mut peers = 0;
@@ -261,10 +273,12 @@ impl Directory {
         self.names[&name]
     }
 
-    /// All peers of all torrents have numbers, one after the other.
+    /// The number of a peer's address. They are given one after the other, and again from the first one
+    /// if the peers share them.
     #[must_use]
     pub fn peer(&self, torrent: usize, peer: usize) -> usize {
-        self.first_peers[torrent] + peer
+        let number = self.first_peers[torrent] + peer;
+        self.hosts.map_or(number, |hosts| number % hosts)
     }
 
     /// The nodes that are closest to an ID, or nearly so: of a few around it in the order of the IDs.
@@ -391,6 +405,7 @@ impl Shape {
             nodes: (0..self.nodes).map(|number| self.node(number)).collect(),
             torrents: (0..self.torrents).map(|n| self.torrent(n)).collect(),
             interval: self.interval,
+            ..World::default()
         };
         world.spread(self.copies);
         world
