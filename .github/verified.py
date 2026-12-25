@@ -23,10 +23,12 @@ help. Then the commit before it counts, unless something has failed on the merge
 things that the jobs of rust.yml have uploaded: which tests there are, and which of them have run. Lists of an
 older attempt don't count, and a missing one is a no.
 
-Two files may differ from git's merge, because nearly every pull request changes them. The page that
+Three files may differ from git's merge, because nearly every pull request changes them. The page that
 assurance.py makes has to be the one that it makes of this merge. This script makes it again to compare,
 with the main line's scripts and never with those of the commit. In the README of the models, where both
-sides have changed something, each line has to come from one of them, and none may be lost.
+sides have changed something, each line has to come from one of them, and none may be lost. In
+assurance.toml each row has to be as the only side has it that has changed it. If both have changed one,
+somebody has to look at it, so that is a no.
 
 On the main line a workflow with `paths` doesn't start for each commit. What counts is its run on the
 last commit that it starts for. That needs git with the history, and GitHub through `gh`.
@@ -42,6 +44,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import tomllib
 from collections import Counter
 from fnmatch import fnmatchcase
 from io import BytesIO
@@ -116,11 +119,12 @@ LEFT_OUT = {"docker-filesearch": "merge_memory"}
 # Older runs of pull requests have no such notices. There it is enough that the deciding job has passed. This can go
 # as soon as no pull request with a run from before this time is open.
 NOTICES_SINCE = "2026-12-26T12:00:00Z"
-# Where assurance.py is and all that it loads, the page that it makes of the whole repository, and the README of the
-# models, which has a row for each of them.
+# Where assurance.py is and all that it loads, the page that it makes of the whole repository, the README of the models,
+# which has a row for each of them, and the guarantees that the page is made of.
 SCRIPTS = "docs/dev/rust-rewrite/spec"
 PAGE = "docs/dev/rust-rewrite/assurance.md"
 README = f"{SCRIPTS}/README.md"
+ROWS = f"{SCRIPTS}/assurance.toml"
 # How far back to look for the last run of a workflow with `paths`.
 FAR = 1000
 
@@ -519,8 +523,8 @@ def expected_of(commit):
 
 
 def before_clean_merge(commit):
-    """The branch before this commit, if this only takes in the main line, and git does the same alone. PAGE and README
-    may differ."""
+    """The branch before this commit, if this only takes in the main line, and git does the same alone. PAGE, README and
+    ROWS may differ."""
     parents = git("rev-list", "--parents", "-n1", commit).split()[1:]
     if len(parents) != 2 or parents[1] not in line():
         return None
@@ -534,7 +538,9 @@ def before_clean_merge(commit):
     by_hand = {*conflicts, *different(tree, commit)} - {""}
     if not by_hand:
         return parents[0]
-    if not by_hand <= {PAGE, README} or not page_is_made(commit, parents[1]):
+    if not by_hand <= {PAGE, README, ROWS} or not page_is_made(commit, parents[1]):
+        return None
+    if ROWS in by_hand and not rows_are_merged(commit, *parents):
         return None
     if README in by_hand:
         before, after = (git("show", f"{at}:{README}") for at in (tree, commit))
@@ -627,6 +633,38 @@ def nothing_is_lost(merged, text):
                 return False
             left.subtract(there)
     return not +left
+
+
+def rows(text):
+    """All that ROWS says, by kind and name, and how often it has each comment."""
+    found = dict(Counter(("#", line) for line in text.splitlines() if line.startswith("#")))
+    for kind, listed in tomllib.loads(text).items():
+        if isinstance(listed, list):
+            listed = [(row["id"] if "id" in row else row["name"], row) for row in listed]
+        else:
+            listed = listed.items()
+        for name, row in listed:
+            if (kind, name) in found:
+                raise ValueError(f"{kind} {name} is there twice")
+            # Python calls 1, 1.0 and True equal.
+            found[kind, name] = repr(row)
+    return found
+
+
+def rows_are_merged(commit, ours, theirs):
+    """Whether each row is as the only side has it that has changed it, or both have it, and none is lost or new."""
+    # With two of them, nobody knows what was there before.
+    if len(bases := git("merge-base", "--all", ours, theirs).split()) != 1:
+        return False
+    try:
+        base, ours, theirs, now = (rows(git("show", f"{at}:{ROWS}")) for at in (*bases, ours, theirs, commit))
+    except (subprocess.CalledProcessError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+    for name in {*base, *ours, *theirs, *now}:
+        old, our, their = (side.get(name) for side in (base, ours, theirs))
+        if our != old != their and our != their or now.get(name) != (their if our == old else our):
+            return False
+    return True
 
 
 def judge_head(commit, judgement):

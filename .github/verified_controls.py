@@ -845,6 +845,93 @@ def control_readme(folder):
             yield f"{what}: expected {expected}, found {found}"
 
 
+def matrix(*names, comment="# One row for each promise.", **changed):
+    """An assurance.toml. A row has level 1, if `changed` says nothing else."""
+    lines = [comment, "[unused]", *(f'"{name}.rs" = "{why}"' for name, why in changed.get("unused", {}).items())]
+    for name in names:
+        kind, called = ("abstraction", "name") if name[0] == "_" else ("guarantee", "id")
+        lines += ["", f"[[{kind}]]", f'{called} = "{name}"', f"levels = {changed.get(name, '[1]')}"]
+    return "\n".join([*lines, ""])
+
+
+def control_rows(folder):
+    """A merge in which somebody has solved conflicts in assurance.toml."""
+    repository, file = Repository(folder), Path(folder, verified.ROWS)
+    file.parent.mkdir(parents=True)
+    file.with_name("assurance.py").write_text("")
+
+    def commit(text):
+        if text is None:
+            file.unlink()
+        else:
+            file.write_text(text)
+        return repository.commit()
+
+    def merge(text):
+        git("switch", "-q", "-C", "try", "branch")
+        verified.subprocess.run(["git", "-C", folder, "merge", "-q", "--no-ff", "--no-commit", "line"],
+                                capture_output=True, check=False)
+        at = commit(file.read_text() if text == "as git leaves it" else text)
+        return judge_head(at, lambda it: [] if it == green else [("missing", it)])[0] == green
+
+    commit(matrix("a", "b", "c", "gone", "_x", unused={"old": "why"}))
+    git("switch", "-q", "-c", "branch")
+    green = commit(matrix("a", "b", "c", "mine", "_x", b="[1, 2]", unused={"old": "why", "my": "x"}))
+    git("switch", "-q", "line")
+    commit(matrix("a", "b", "c", "gone", "theirs", "_x", "_y", c="[1, 3]", unused={"old": "other", "their": "x"}))
+    repository.push()
+
+    names, unused = ("a", "b", "c", "mine", "theirs", "_x", "_y"), {"old": "other", "my": "x", "their": "x"}
+    said = {"b": "[1, 2]", "c": "[1, 3]", "unused": unused}
+    good = matrix(*names, **said)
+    for expected, what, text in (
+            (True, "the rows of both", good),
+            (True, "the rows in another order", matrix(*names[::-1], **said)),
+            (False, "our change lost", matrix(*names, **{**said, "b": "[1]"})),
+            (False, "their change lost", matrix(*names, **{**said, "c": "[1]"})),
+            (False, "a change that nobody made", matrix(*names, **said, a="[1, 2]")),
+            (False, "more than they have changed", matrix(*names, **{**said, "c": "[1, 3, 4]"})),
+            (False, "a level that only looks the same", matrix(*names, **{**said, "c": "[1, 3.0]"})),
+            (False, "our row lost", matrix(*(name for name in names if name != "mine"), **said)),
+            (False, "their row lost", matrix(*(name for name in names if name != "theirs"), **said)),
+            (False, "their abstraction lost", matrix(*names[:-1], **said)),
+            (False, "an abstraction changed", matrix(*names, **said, _x="[5]")),
+            (False, "a row that we have removed", matrix(*names, "gone", **said)),
+            (False, "a row that nobody wrote", matrix(*names, "new", **said)),
+            (False, "a row twice", matrix(*names, "mine", **said)),
+            (False, "an unused file lost", matrix(*names, **{**said, "unused": {"old": "other", "my": "x"}})),
+            (False, "an unused file as it was before", matrix(*names, **{**said, "unused": {**unused, "old": "why"}})),
+            (False, "one more part", good + "\n[more]\nx = 1\n"),
+            (False, "one more word", "x = 1\n" + good),
+            (False, "a comment lost", matrix(*names, **said, comment="")),
+            (False, "one more comment", good + "# This is true.\n"),
+            (False, "a comment twice", good + good.splitlines()[0] + "\n"),
+            (False, "a row without a name", good + "\n[[guarantee]]\nlevels = [1]\n"),
+            (False, "text that is no TOML", good + "x\n"),
+            (False, "the marks of the conflict", "as git leaves it"),
+            (False, "no such file", None)):
+        if merge(text) != expected:
+            yield f"an assurance.toml with {what}: expected {'yes' if expected else 'no'}"
+
+    git("switch", "-q", "line")
+    commit(matrix("a", "b", "c", "gone", "theirs", "_x", "_y", b="[1, 5]", c="[1, 3]",
+                  unused={"old": "other", "their": "x"}))
+    repository.push()
+    for whose, levels in (("ours", "[1, 2]"), ("theirs", "[1, 5]"), ("of both", "[1, 2, 5]")):
+        if merge(matrix(*names, **{**said, "b": levels})):
+            yield f"a row that both have changed, and {whose} is there: expected no"
+    if not verified.rows_are_merged(green, green, green):
+        yield "without any change: expected yes"
+    # Each side has taken in the other one, so two commits are what was before.
+    crossed = []
+    for one, other in (("branch", "line"), ("line", "branch")):
+        git("switch", "-q", "--detach", one)
+        git("merge", "-q", "--no-ff", "-s", "ours", "-m", "x", other)
+        crossed.append(git("rev-parse", "HEAD"))
+    if any(verified.rows_are_merged(commit, *crossed) for commit in crossed):
+        yield "two commits that both sides come from: expected no"
+
+
 def control_own_page():
     """The real assurance.py looks at the folder that it is told, and finds its own page there."""
     if not verified.page_is_made("HEAD", "HEAD"):
@@ -971,11 +1058,11 @@ def controls():
     wrong = [wrong for control in (control_judge, control_lists, control_compare, control_answers, control_states,
                                    control_workflows, control_own_page) for wrong in control()]
     here = verified.ROOT
-    for control in (control_merges, control_page, control_readme, control_line):
+    for control in (control_merges, control_page, control_readme, control_rows, control_line):
         with tempfile.TemporaryDirectory() as folder:
             verified.ROOT = Path(folder)
             wrong += control(folder)
     verified.ROOT = here
     print(*wrong, sep="\n", end="\n" if wrong else "")
-    print(f"{len(FAULTS)} answers of GitHub, and four small repositories: {len(wrong)} wrong")
+    print(f"{len(FAULTS)} answers of GitHub, and five small repositories: {len(wrong)} wrong")
     return 1 if wrong else 0
