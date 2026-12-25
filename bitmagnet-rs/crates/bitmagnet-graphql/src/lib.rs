@@ -4,10 +4,9 @@
 //! (0-diff gate via [`normalize`]) plus the read resolvers.
 
 pub mod normalize;
-mod pg;
 pub mod schema;
 
-pub use pg::{admit_pg, PgAdmissionError};
+pub use bitmagnet_db::{admit_pg, PgAdmissionError};
 pub use schema::SearchRuntimeData;
 pub use schema::{
     admit_torrent_delete_writer_authority, PgTorrentDeleteMutationsRuntime,

@@ -61,7 +61,7 @@ fn typed_krpc_messages_match_go_bytes_exactly() {
         .iter()
         .filter(|fixture| !fixture.id.starts_with("compat_"))
         .collect::<Vec<_>>();
-    assert_eq!(typed.len(), 13, "expected thirteen typed wire cases");
+    assert_eq!(typed.len(), 16, "expected sixteen typed wire cases");
 
     for fixture in typed {
         assert_eq!(fixture.subsystem, "dht_krpc_wire");

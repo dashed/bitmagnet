@@ -366,6 +366,8 @@ impl Driven for Driver {
             check: Some(0),
             question: Question::Nobody,
         });
+        // The task counts its time from its first moment, which must come before the clock moves.
+        tokio::task::yield_now().await;
         // Tokio rounds a due time up to a whole millisecond. So the first check, which is due at
         // once, only begins now, and all that is due at a full unit is over at its end.
         tokio::time::advance(Duration::from_millis(2)).await;

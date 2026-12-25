@@ -101,6 +101,14 @@ it is not up to date, or if a list, text or number of a request has no bound:
 cargo run -p bitmagnet-api -- describe > crates/bitmagnet-api/openapi.json
 ```
 
+The server starts only if its database has the schema that `BITMAGNET_API_EXPECTED_GOOSE_VERSION`
+names, as the number of the newest migration, and it answers nothing before that. So `/api/version`
+says that a server is ready, and it asks no database for that. It never migrates one.
+
+With `BITMAGNET_METRICS_ADDR`, `/metrics` there has `bitmagnet_api_request_duration_seconds`: how many
+requests each path had, how long they took, and the status of their answers. `gone` stands for a
+client that did not wait for its answer.
+
 A request to change something can only be JSON with its content type. A browser does not send that to
 another site without asking it first, and the API never agrees.
 
