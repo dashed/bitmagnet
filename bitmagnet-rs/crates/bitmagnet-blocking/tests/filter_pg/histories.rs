@@ -15,10 +15,10 @@ use bitmagnet_blocking::{
     delete_and_block, input_versions, BlockError, InputVersion, UnchangedTorrents,
 };
 use bitmagnet_bloom::{PartLayout, StableBloomGeometry};
+use bitmagnet_campaign::prelude::gens;
+use bitmagnet_campaign::prelude::*;
 use bitmagnet_campaign::{assert_seen, Refusal, Seen};
 use bitmagnet_model::InfoHash;
-use ephyra::gens;
-use ephyra::prelude::*;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 use tokio::task::JoinHandle;

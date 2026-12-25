@@ -11,10 +11,10 @@ use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::Duration;
 
+use bitmagnet_campaign::prelude::gens;
+use bitmagnet_campaign::prelude::*;
 use bitmagnet_campaign::{assert_seen, Refusal, Seen};
 use bitmagnet_model::{deserialize_files, serialize_files, BlobFile};
-use ephyra::gens;
-use ephyra::prelude::*;
 use serde_json::{json, Value};
 use sha1::Sha1;
 use sha2::{Digest as _, Sha256};

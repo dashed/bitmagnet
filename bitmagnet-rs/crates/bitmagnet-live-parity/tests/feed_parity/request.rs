@@ -2,9 +2,9 @@
 
 use std::ops::ControlFlow;
 
+use bitmagnet_campaign::prelude::*;
+use bitmagnet_campaign::prelude::{gens, BoxGen};
 use bitmagnet_live_parity::names::{free_text, search_query, Pieces};
-use ephyra::prelude::*;
-use ephyra::{gens, BoxGen};
 
 use crate::store::{TITLES, WORDS};
 

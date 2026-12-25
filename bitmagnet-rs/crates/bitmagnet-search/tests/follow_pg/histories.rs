@@ -10,13 +10,13 @@ use std::ops::ControlFlow;
 use std::process::Command;
 use std::time::Duration;
 
+use bitmagnet_campaign::prelude::gens;
+use bitmagnet_campaign::prelude::*;
 use bitmagnet_campaign::{assert_seen, Refusal, Seen};
 use bitmagnet_model::InfoHash;
 use bitmagnet_search::follow::FollowConfig;
 use bitmagnet_search::pathsearch::PathSearchServer;
 use bitmagnet_search::SearchServer;
-use ephyra::gens;
-use ephyra::prelude::*;
 use sqlx::PgPool;
 
 use super::disk::{self, Disk};

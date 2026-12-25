@@ -2,8 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use bitmagnet_campaign::prelude::*;
 use bitmagnet_model::{serialize_files, BlobFile};
-use ephyra::prelude::*;
 use serde_json::{json, Value};
 use sqlx::{PgPool, PgTransaction};
 

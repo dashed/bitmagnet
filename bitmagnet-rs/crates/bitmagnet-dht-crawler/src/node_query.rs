@@ -151,9 +151,11 @@ impl<A: NodeAnswer> NodeQuery<A> {
                 }
                 self.way_back.reserve().await
             };
+            #[expect(clippy::disallowed_methods, reason = "a time limit")]
+            let time_is_up = sleep_until(deadline);
             let room = tokio::select! {
                 biased;
-                () = sleep_until(deadline) => return left.are(&self.counts.nodes_timed_out),
+                () = time_is_up => return left.are(&self.counts.nodes_timed_out),
                 room = room => room,
             };
             match room.map(|room| room.deliver(node)) {

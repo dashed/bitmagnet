@@ -39,6 +39,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bitmagnet_blocking::blocked;
+use bitmagnet_campaign::prelude::*;
 use bitmagnet_campaign::{assert_seen, run, Refusal, Seen};
 use bitmagnet_commit_trace::observer::Observer;
 use bitmagnet_commit_trace::process_torrent::{PRODUCER, WORKER};
@@ -53,7 +54,6 @@ use bitmagnet_queue::{
 };
 use bitmagnet_resolver::LiveContentResolver;
 use bitmagnet_tmdb::{TmdbClient, TmdbConfig};
-use ephyra::prelude::*;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::PgPool;
 use tokio::runtime::Runtime;

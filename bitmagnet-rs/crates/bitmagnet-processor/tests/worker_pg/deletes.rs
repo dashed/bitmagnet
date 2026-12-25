@@ -5,9 +5,9 @@
 //! What a job did is read back over a connection of the test's own.
 
 use bitmagnet_blocking::{input_versions, BlockError, BlockStep, InputVersion, UnchangedTorrents};
+use bitmagnet_campaign::prelude::gens;
+use bitmagnet_campaign::prelude::*;
 use bitmagnet_campaign::{assert_seen, Refusal, Seen};
-use ephyra::gens;
-use ephyra::prelude::*;
 use sqlx::PgConnection;
 
 use super::stale::{queued_besides, run_and_change};

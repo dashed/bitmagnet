@@ -11,12 +11,12 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use bitmagnet_campaign::everystate::{module, Model};
+use bitmagnet_campaign::prelude::gens;
+use bitmagnet_campaign::prelude::*;
 use bitmagnet_campaign::{assert_seen, run, Refusal};
 use bitmagnet_model::InfoHash;
 use bitmagnet_search::follow::FollowConfig;
 use bitmagnet_search::pathsearch::PathSearchServer;
-use ephyra::gens;
-use ephyra::prelude::*;
 use serde_json::{json, Value};
 
 use super::fixture::*;

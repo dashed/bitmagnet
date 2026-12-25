@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -245,6 +246,21 @@ CASES = [
     ("a test beside a listed one is new", "worker_pg", "test a_sole_worker_splits",
      "test worker_loop::splits", 2, "test worker_pg::worker_loop::splits_a_job"),
 ]
+
+
+def crates_with(package, lock):
+    """The crates that Cargo gives a package to, under whatever name, and also if only their tests need it."""
+    return {crate["name"] for crate in tomllib.loads(lock)["package"]
+            if package in {needed.split()[0] for needed in crate.get("dependencies", [])}}
+
+
+class GeneratedCampaigns(unittest.TestCase):
+    def test_only_one_crate_can_run_them(self):
+        """So each takes its labels from what the code did, and is made smaller for one reason."""
+        lock = (campaigns.WORKSPACE / "Cargo.lock").read_text()
+        self.assertEqual(crates_with("ephyra", lock), {"bitmagnet-campaign"}, "use bitmagnet_campaign::run")
+        other = '[[package]]\nname = "other"\nversion = "0.1.0"\ndependencies = ["anyhow", "ephyra 0.0.1"]\n'
+        self.assertEqual(crates_with("ephyra", lock + other), {"bitmagnet-campaign", "other"})
 
 
 class Verdict(unittest.TestCase):

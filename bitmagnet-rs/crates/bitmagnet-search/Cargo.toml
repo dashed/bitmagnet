@@ -52,7 +52,6 @@ bitmagnet-campaign = { path = "../bitmagnet-campaign" }
 serde_json = { workspace = true }
 tempfile = "3"
 # tests/follow_pg: the follow loop on a real PostgreSQL.
-ephyra = "=0.0.1"
 sqlx.workspace = true
 tracing-subscriber.workspace = true
 

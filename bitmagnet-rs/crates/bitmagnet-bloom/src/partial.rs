@@ -197,8 +197,8 @@ mod tests {
     use crate::{DecrementStartSource, RandomDecrementStartSource};
     use std::num::NonZeroUsize;
 
+    use bitmagnet_campaign::prelude::*;
     use bitmagnet_campaign::{assert_seen, Refusal, Seen};
-    use ephyra::prelude::*;
 
     /// What PostgreSQL keeps of a large object in one row.
     const PAGE_BYTES: usize = 2_048;

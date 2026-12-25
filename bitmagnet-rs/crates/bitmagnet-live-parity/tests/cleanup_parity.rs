@@ -21,11 +21,11 @@ use std::ops::ControlFlow;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use bitmagnet_campaign::prelude::*;
 use bitmagnet_campaign::{assert_seen, run, Refusal, Seen};
 use bitmagnet_live_parity::oracle::GoProcess;
 use bitmagnet_queue::worker::{work, Pace, QueueWork, WorkerCounts};
 use bitmagnet_queue::{Claim, Cleanup, DequeuedJob, JobVerdict, PROCESS_TORRENT_BATCH};
-use ephyra::prelude::*;
 use prometheus::Registry;
 use sqlx::postgres::types::PgInterval;
 use sqlx::postgres::PgPoolOptions;

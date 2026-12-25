@@ -8,9 +8,9 @@
 //! - **a smaller case fails for the same reason.** Ephyra shrinks through any failure of the same kind,
 //!   so a rare bug can turn into a common one that is known already, and is then never seen. So a
 //!   refusal has a reason, and only cases with the reason of the first one are taken.
-
-// Here is the one place that calls Ephyra, see `clippy.toml`.
-#![allow(clippy::disallowed_methods)]
+//!
+//! Both need that nobody runs a campaign past [`run`]. So no other crate has Ephyra: [`prelude`] has what
+//! a generator is made of, and not how to run one.
 
 pub mod everystate;
 
@@ -18,6 +18,11 @@ use std::collections::BTreeMap;
 use std::fmt::{self, Debug, Display};
 
 use ephyra::{check, label, Config, Gen, Report, TestResult};
+
+/// What a campaign needs of Ephyra: generators, and how often to run them with which seed.
+pub mod prelude {
+    pub use ephyra::{gens, BoxGen, Config, Gen, GenExt, Report, Source};
+}
 
 /// What the code was seen to do in one run: the labels that the run gets, and how often.
 #[derive(Debug, Default)]

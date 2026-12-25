@@ -25,13 +25,13 @@ use std::ops::ControlFlow;
 use std::str::FromStr as _;
 use std::sync::{LazyLock, Mutex, PoisonError};
 
+use bitmagnet_campaign::prelude::Source;
+use bitmagnet_campaign::prelude::*;
 use bitmagnet_campaign::{run, Refusal, Seen};
 use bitmagnet_queue::{
     ensure_jobs_after_commit, fingerprint, process_torrent_job, ProcessTorrentParams, ProtocolId,
     QueueJob, QueueJobOptions, QueuePgError,
 };
-use ephyra::prelude::*;
-use ephyra::Source;
 use lean_program::{assert_agreed, config, Definition};
 use serde_json::{json, Value};
 use sqlx::postgres::PgConnectOptions;

@@ -28,8 +28,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
 use std::sync::{Mutex, PoisonError};
 
+use bitmagnet_campaign::prelude::*;
 use bitmagnet_campaign::{Refusal, Seen};
-use ephyra::prelude::*;
 use histories::{case, shrink, step_of, Case, Key, Part, Step, Verb, RUNS, TORRENT, UNTOUCHED};
 use lean_program::{assert_agreed, config, Definition};
 use serde_json::{json, Value};

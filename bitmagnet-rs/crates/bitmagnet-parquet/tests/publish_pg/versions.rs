@@ -9,9 +9,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{bail, ensure, Context as _, Result};
+use bitmagnet_campaign::prelude::gens;
+use bitmagnet_campaign::prelude::*;
 use bitmagnet_campaign::{assert_seen, Seen};
-use ephyra::gens;
-use ephyra::prelude::*;
 use sqlx::postgres::PgConnectOptions;
 
 use super::cases::{COMPACT, DELTA, FOLD, MERGE_BASE, PRUNE, SEAL};

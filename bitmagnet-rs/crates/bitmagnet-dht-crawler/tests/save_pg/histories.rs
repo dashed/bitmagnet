@@ -14,13 +14,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use bitmagnet_campaign::prelude::gens;
+use bitmagnet_campaign::prelude::*;
 use bitmagnet_campaign::{assert_seen, Refusal};
 use bitmagnet_dht_crawler::DhtPersistTorrentRequest;
 use bitmagnet_queue::{
     AdmittedConsumeOutcome, ConsumeOutcome, JobVerdict, ProcessTorrentAdmission, QueueStore,
 };
-use ephyra::gens;
-use ephyra::prelude::*;
 
 use super::cases::PARTS;
 use super::commit_proxy::Fate;

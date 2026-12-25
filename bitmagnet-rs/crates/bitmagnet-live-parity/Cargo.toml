@@ -10,18 +10,17 @@ description = "Property tests that compare the Rust port with the running Go cod
 
 [dependencies]
 anyhow = { workspace = true }
+bitmagnet-campaign = { path = "../bitmagnet-campaign" }
 bitmagnet-classifier = { path = "../bitmagnet-classifier" }
 bitmagnet-fts = { path = "../bitmagnet-fts" }
 bitmagnet-model = { path = "../bitmagnet-model" }
 bitmagnet-release = { path = "../bitmagnet-release" }
 bitmagnet-textmatch = { path = "../bitmagnet-textmatch" }
-ephyra = "=0.0.1"
 futures = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
-bitmagnet-campaign = { path = "../bitmagnet-campaign" }
 # tests/job_parity runs whole jobs: the real worker, over the scenario's TMDB.
 axum = "0.8"
 bitmagnet-blocking = { path = "../bitmagnet-blocking" }

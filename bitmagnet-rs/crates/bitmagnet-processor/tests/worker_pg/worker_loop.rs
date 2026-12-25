@@ -14,10 +14,10 @@ use std::time::Instant;
 
 use bitmagnet_blocking::blocked;
 use bitmagnet_campaign::everystate::Model;
+use bitmagnet_campaign::prelude::gens;
+use bitmagnet_campaign::prelude::*;
 use bitmagnet_campaign::{assert_seen, Refusal, Seen as Labels};
 use bitmagnet_processor::WorkerLiveness;
-use ephyra::gens;
-use ephyra::prelude::*;
 use serde_json::json;
 use tokio::sync::Notify;
 use tracing_subscriber::layer::{Context, Layer, SubscriberExt};

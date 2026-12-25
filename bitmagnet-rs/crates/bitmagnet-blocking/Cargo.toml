@@ -18,7 +18,6 @@ anyhow.workspace = true
 bitmagnet-campaign = { path = "../bitmagnet-campaign" }
 # Generates the histories of filter_pg, and those of src/versions/beside_lean.rs, for the code and its
 # Lean definition.
-ephyra = "=0.0.1"
 futures.workspace = true
 # Only for its URLs.
 reqwest.workspace = true

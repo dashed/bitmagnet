@@ -29,7 +29,6 @@ tracing.workspace = true
 bitmagnet-campaign = { path = "../bitmagnet-campaign" }
 anyhow.workspace = true
 bitmagnet-commit-trace = { path = "../bitmagnet-commit-trace" }
-ephyra = "=0.0.1"
 futures.workspace = true
 serde.workspace = true
 serde_json.workspace = true

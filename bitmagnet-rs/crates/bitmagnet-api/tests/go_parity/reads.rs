@@ -11,8 +11,8 @@
 use std::ops::ControlFlow;
 
 use anyhow::{ensure, Context as _, Result};
+use bitmagnet_campaign::prelude::*;
 use bitmagnet_campaign::{assert_seen, run, Refusal, Seen};
-use ephyra::prelude::*;
 use serde_json::{json, Map, Value};
 
 use crate::library::{hash, library, page, suggest, Library, Page, Suggest};

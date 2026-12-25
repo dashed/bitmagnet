@@ -39,7 +39,11 @@ bitmagnet-campaign = { path = "../bitmagnet-campaign" }
 quick-xml = "0.39"
 # Unlike quick-xml, it refuses a character that XML 1.0 can't hold.
 roxmltree = "0.21"
-ephyra = "=0.0.1"
 serde = { workspace = true }
 serde_json = { workspace = true }
 tower = { version = "0.5", features = ["util"] }
+
+# This crate doesn't take the lints of the workspace. So it says here too that its tests wait as they
+# like, see ../../clippy.toml.
+[lints.clippy]
+disallowed_methods = "allow"

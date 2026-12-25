@@ -9,10 +9,10 @@
 
 use std::ops::ControlFlow;
 
+use bitmagnet_campaign::prelude::gens;
+use bitmagnet_campaign::prelude::*;
 use bitmagnet_campaign::{assert_seen, reason_of, Refusal, Seen};
 use bitmagnet_commit_trace::reader::{Checker, Reader, Recording};
-use ephyra::gens;
-use ephyra::prelude::*;
 
 use super::*;
 

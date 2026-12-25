@@ -37,9 +37,9 @@ use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{ensure, Context as _, Result};
+use bitmagnet_campaign::prelude::Report;
+use bitmagnet_campaign::prelude::*;
 use bitmagnet_campaign::{assert_seen, reason_of, run, Refusal, Seen};
-use ephyra::prelude::*;
-use ephyra::Report;
 use serde_json::{json, Value};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{ConnectOptions as _, PgPool, Row as _};
