@@ -106,7 +106,7 @@ impl Clients {
     /// where the requests are the work, one of them must not end the others.
     fn take(self, ended: Result<(), JoinError>) -> Result<(), JoinError> {
         match (self, ended) {
-            (Self::AreTheWork, Err(panic)) => {
+            (Self::AreTheWork { .. }, Err(panic)) => {
                 tracing::error!(%panic, "a request got no answer, because its handler panicked");
                 Ok(())
             }
@@ -299,7 +299,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (_tell, told) = oneshot::channel();
-        let stop = Stop::new(Times::new(SECOND, SECOND));
+        let stop = Stop::new(Times::new(SECOND, crate::StopLimit::Whole(SECOND)));
         let says = SaysThatItEnded::new(&stop, Reason::HttpEnded);
         let connections = Connections::new("http", listener);
         let clients = Clients::AfterTheWork;
