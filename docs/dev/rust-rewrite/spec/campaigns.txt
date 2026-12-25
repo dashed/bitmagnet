@@ -1033,6 +1033,8 @@ test importer.test::TestARolledBackSourceIsCreatedAgain                         
 test importer.test::TestADeadlockIsNoLostGroup                                        ok
 test importer.test::TestAGroupThatMeetsAnActiveJob                                    ok
 test importer.test::TestGeneratedImports                                              ok
+test importer.test::TestLiveImportAnswers                                             ok
+test importer.test::TestLiveImport                                                    skipped
 test importer.test::TestSpockDrive                                                    skipped
 
 test httpserver.test::TestImport                                                      ok
