@@ -217,30 +217,32 @@ theorem end_spec (h : Keeps b lines) (few : lines.length + 2 ≤ Usize.max) {n :
   cases e with
   | Saved =>
     simp only [End.means] at *
-    refine spec_bind (Pₘ := fun b' => ∃ sum : U64, b' = { b with saved := sum } ∧ sum.val = b.saved.val + m.val) ?_ ?_
+    refine spec_bind (Pₘ := fun out => ∃ sum : U64, out = (b.next, b.waiting, b.ended, b.first_unknown, sum, b.refused, b.unknown) ∧
+      sum.val = b.saved.val + m.val) ?_ ?_
     · refine spec_bind ((spec_ok m).2 rfl) ?_
       rintro _ rfl
       refine spec_bind (U64.add_spec (by omega)) ?_
       intro sum eq
       exact (spec_ok _).2 ⟨sum, rfl, eq⟩
     rintro _ ⟨sum, rfl, eq⟩
-    exact ended_spec h ends enough rfl rfl rfl (as_before (by simp)) (by simp only [eq]; omega)
+    exact ended_spec (b' := { b with saved := sum }) h ends enough rfl rfl rfl (as_before (by simp)) (by simp only [eq]; omega)
       (by rw [others _ (by simp) (by simp)]; exact refused) (by rw [others _ (by simp) (by simp)]; exact unknown)
   | Refused =>
     simp only [End.means] at *
-    refine spec_bind (Pₘ := fun b' => ∃ sum : U64, b' = { b with refused := sum } ∧ sum.val = b.refused.val + m.val) ?_ ?_
+    refine spec_bind (Pₘ := fun out => ∃ sum : U64, out = (b.next, b.waiting, b.ended, b.first_unknown, b.saved, sum, b.unknown) ∧
+      sum.val = b.refused.val + m.val) ?_ ?_
     · refine spec_bind ((spec_ok m).2 rfl) ?_
       rintro _ rfl
       refine spec_bind (U64.add_spec (by omega)) ?_
       intro sum eq
       exact (spec_ok _).2 ⟨sum, rfl, eq⟩
     rintro _ ⟨sum, rfl, eq⟩
-    exact ended_spec h ends enough rfl rfl rfl (as_before (by simp)) (by rw [others _ (by simp) (by simp)]; exact saved)
+    exact ended_spec (b' := { b with refused := sum }) h ends enough rfl rfl rfl (as_before (by simp)) (by rw [others _ (by simp) (by simp)]; exact saved)
       (by simp only [eq]; omega) (by rw [others _ (by simp) (by simp)]; exact unknown)
   | Unknown =>
     simp only [End.means] at *
-    refine spec_bind (Pₘ := fun b' => ∃ (first : Option U64) (sum : U64),
-      b' = { b with first_unknown := first, unknown := sum } ∧ sum.val = b.unknown.val + m.val ∧
+    refine spec_bind (Pₘ := fun out => ∃ (first : Option U64) (sum : U64),
+      out = (b.next, b.waiting, b.ended, first, b.saved, b.refused, sum) ∧ sum.val = b.unknown.val + m.val ∧
       first.map (·.val) = if Fate.unknown ∈ settle .unknown n.val lines
         then some (goesOnFrom (settle .unknown n.val lines)) else none) ?_ ?_
     · refine spec_bind (Pₘ := fun b' => ∃ first : Option U64, b' = { b with first_unknown := first } ∧
@@ -264,7 +266,8 @@ theorem end_spec (h : Keeps b lines) (few : lines.length + 2 ≤ Usize.max) {n :
       intro sum eq
       exact (spec_ok _).2 ⟨first, sum, rfl, eq, first_unknown⟩
     rintro _ ⟨first, sum, rfl, eq, first_unknown⟩
-    exact ended_spec h ends enough rfl rfl rfl first_unknown (by rw [others _ (by simp) (by simp)]; exact saved)
+    exact ended_spec (b' := { b with first_unknown := first, unknown := sum }) h ends enough rfl rfl rfl first_unknown
+      (by rw [others _ (by simp) (by simp)]; exact saved)
       (by rw [others _ (by simp) (by simp)]; exact refused) (by simp only [eq]; omega)
 
 end Books
