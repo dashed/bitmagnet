@@ -167,6 +167,24 @@ which has no queue, no database and no clock. The worker asks the questions, and
 sends the hashes on in the order of the batch, whatever the order of the filter's
 answer is.
 
+### Which hashes triage answers for
+
+Triage answers for each hash that it has taken from its queue: it goes on, or leaves
+for a counted reason. Two filters decide before that, and both are stable Bloom
+filters. So they can be wrong, and nothing here says how often.
+
+| | `DhtInfoHashDeduper`, in front of triage | The blocked torrents, which triage asks |
+| --- | --- | --- |
+| Where it is | in this process, for the hashes of samples | in PostgreSQL, shared with Go and the workers |
+| It takes a new hash for one that it knows | The hash does not reach triage this time. It counts as suppressed in the sample worker. | The hash counts as `blocked`. |
+| It forgets a hash, since each new one clears some cells | The hash comes to triage again. That costs a lookup, and the database decides. | A blocked torrent can come back. |
+| After a restart | It is empty. Every hash goes to triage again. | It is as before. |
+| The same hash comes again | It is suppressed as long as the filter knows it. Then the rescrape threshold decides. | It is asked about each time. |
+
+A hash that the first filter suppresses wrongly is not looked for until the filter has
+forgotten it or the process starts anew. So "no hash is lost" is only said of
+those that triage has taken.
+
 ### Blocked torrents
 
 `PgBlockedTorrents` implements `DhtInfoHashBlockFilter` and `DhtInfoHashBlocker`
