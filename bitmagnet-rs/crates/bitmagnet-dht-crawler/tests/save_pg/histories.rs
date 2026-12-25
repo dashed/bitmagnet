@@ -41,7 +41,7 @@ const TRIES: usize = 3;
 enum Says {
     Busy,
     TooMuch,
-    /// A deadlock.
+    /// The disk fails.
     Little,
     /// The same, and it can save nothing else either.
     LittleAndStuck,
@@ -314,7 +314,7 @@ impl Stage {
                 let code = match says {
                     Says::Busy => "55P03",
                     Says::TooMuch => "57014",
-                    Says::Little | Says::LittleAndStuck => "40P01",
+                    Says::Little | Says::LittleAndStuck => "58030",
                 };
                 database.set_fault(&crawler.name, STAGES[stage], code).await;
                 let is_stuck = says == Says::LittleAndStuck;

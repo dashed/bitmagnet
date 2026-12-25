@@ -307,6 +307,7 @@ pub(super) async fn save_directly(
     let (worker, stats) = DhtPersistTorrentWorker::new(
         requests,
         scrape,
+        database.save_filter.clone(),
         Arc::new(PgDhtTorrentV2Lookup::new(database.pool.clone())),
         Arc::new(PgDhtTorrentBatchWriter::new(database.pool.clone())),
     );

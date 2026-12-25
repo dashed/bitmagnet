@@ -75,20 +75,20 @@ Rust-consumer checkpoint is `7c49c4be0a5d8465d234b4c63d2ac5bf190572ca`.
 The scraped-source route checkpoint is
 `a76591e92430ceb65fc7eb62af4ffbbaa791dad7`. The frozen Go scrape-oracle
 checkpoint is `c6b365ab0a62000351baf76ec78cfca38506b5ee`, and its fixture SHA-256
-is `9d73e2963a33aaa66e5f31d0695e27b04f0d5938e5298e244cefc1e6bbb5224f`.
+is `a17d135e6e32ba265fb075dabc1a5537c8b4b1cdf1e1a90834202ddb69179cdd`.
 The owned scrape-worker checkpoint is
 `c9921be38a9d68a9812d4647bf1c33b74812ad5f`, and its strict Rust-consumer
 checkpoint is `6f45f7b6eeb29b0c3d41c327246d9a27df0f5ac5`.
 The frozen Go request-metainfo oracle checkpoint is
 `2f1f7c7292b749b8ef8af3aae6bf1214d2d26651`, and its fixture SHA-256 is
-`c67e0b551db381b8506df8747a5d15348f0ba693cd4a6f3224245f26e5f3f2cf`.
+`1f076ab16fc1f01e2846e1f390bf406eaf176644a30f01001b1f51ade725e0aa`.
 The executable Go peer-wire requester oracle checkpoint is
 `7fa9c4ad6da0aa2188b185a0f02c2501b73facee`, and
 `testdata/parity/dht/metainfo_requester.jsonl` has SHA-256
 `6c517c2d64b4b91849a94b68f4643df458865179312d57bf1b82fd7492f54bd2`.
 The frozen Go source-persistence oracle checkpoint is
 `445385c62be25e221dfb8b8f3efe9a25abd0b364`, and its fixture SHA-256 is
-`a55760226f9e9998040e8d5be42cf3ab9bf37a428ceb3ba8709f98f6fe9cbb14`.
+`456d51e46e46be84619503544d918425134ef50b69fc3f99fbf9dc36e9370cf0`.
 Its recorded contract checkpoint is
 `ad4b62c4d699fb6cd601f69fe289d00c2574f2da`. The owned source-persistence
 worker checkpoint is `600e8e7e4eeff4c8427130c8bd1f1566834ad883`, and its strict
@@ -471,16 +471,17 @@ until the commit, and one that runs gets a copy.
 - `lock`, for each lock that somebody else has. The answer is `Busy`.
 - `answer`, for how much later than it should an answer may come. Then the
   connection is closed, not used again. After a statement that is `Failed`, and
-  after the `COMMIT` it is `OutcomeUnknown`.
+  after the `COMMIT` it is `OutcomeUnknown`. So is an answer of `40003` to the
+  `COMMIT`, "statement completion unknown".
 
 **What PostgreSQL's code says about the batch:**
 
-| Code                                                                                                        | Answer     |
-| ----------------------------------------------------------------------------------------------------------- | ---------- |
-| `22`, `23`, `54`: a value, a constraint, a row or an index entry that is too large                          | `Rejected` |
-| `53200`, `53400`, `57014`: memory, temporary files, time                                                    | `TooMuch`  |
-| `55P03`: a lock. `25`, `28`, `3D`, `42`, `53`, `57`: read-only, no right, no table, a full disk, a shutdown | `Busy`     |
-| anything else, such as `40P01`, a deadlock                                                                  | `Failed`   |
+| Code                                                                                                                                        | Answer     |
+| ------------------------------------------------------------------------------------------------------------------------------------------- | ---------- |
+| `22`, `23`, `40002`, `54`: a value, a constraint, a row or an index entry that is too large                                                 | `Rejected` |
+| `53200`, `53400`, `57014`: memory, temporary files, time                                                                                    | `TooMuch`  |
+| `55P03`: a lock. `40`: a deadlock or a conflict. `25`, `28`, `3D`, `42`, `53`, `57`: read-only, no right, no table, a full disk, a shutdown | `Busy`     |
+| anything else, such as `58030`, a disk that fails                                                                                           | `Failed`   |
 
 No connection is `Busy`, and one that breaks is `Failed`.
 
@@ -490,9 +491,13 @@ is how one sees it.
 
 **`can_save` saves nothing.** It has PostgreSQL write a message to its log that
 nobody reads, `pg_logical_emit_message(true, 'bitmagnet', '')`. That needs no right
-and no table, and its commit waits for the disk like any other. On PostgreSQL 16
-with a slow WAL writer it was on the disk each time, where `pg_current_xact_id()`
-never was.
+and no table. Its commit waits for the disk, also where `synchronous_commit` is off
+for all others. On PostgreSQL 16 with a slow WAL writer it was on the disk each time,
+where `pg_current_xact_id()` never was.
+
+**`Saved` says that PostgreSQL has answered the `COMMIT`.** Whether that is on the
+disk by then is for `synchronous_commit` to say. The crawler leaves that as it is, and
+so does Go's.
 
 **Saving again changes nothing if the plan was saved:** the inserts meet their own
 rows. Go's crawler does the same.
@@ -685,7 +690,7 @@ state.
 
 The strict consumer pins
 `testdata/parity/dht/dht_crawler_persist_sources.jsonl` at SHA-256
-`a55760226f9e9998040e8d5be42cf3ab9bf37a428ceb3ba8709f98f6fe9cbb14`,
+`456d51e46e46be84619503544d918425134ef50b69fc3f99fbf9dc36e9370cf0`,
 requires exactly four LF-terminated rows in order, and recursively denies
 unknown fields across all twenty fixture schema shapes. Its execution
 partition is one `SOURCE_ONLY` row, two `RUNTIME_EXACT` rows, and one
@@ -1274,7 +1279,7 @@ retains the whole vector.
 
 The eight-line fixture is
 `testdata/parity/dht/dht_crawler_get_peers.jsonl`, with SHA-256
-`90e786046c6b0d62a2d03e9c8c6d54cf7b12eb5869b2feb6f3a4e8f112c1f99e`.
+`353266239805b932abb55dc5cd1c8e6a4abf0b750fe2c00c53862af5002f2d14`.
 It fixes one source-only row, three exact runtime rows, three deliberate
 Rust-owned-shutdown-delta rows, and one Go-only lane-error row. Runtime rows
 execute the actual `runGetPeers` and `requestPeersForHash` through a manual
@@ -1631,7 +1636,7 @@ whitespace checks. Those gates use no live PostgreSQL instance.
 
 Go oracle checkpoint `c6b365ab0a62000351baf76ec78cfca38506b5ee`
 generated `testdata/parity/dht/dht_crawler_scrape.jsonl` with SHA-256
-`9d73e2963a33aaa66e5f31d0695e27b04f0d5938e5298e244cefc1e6bbb5224f`.
+`a17d135e6e32ba265fb075dabc1a5537c8b4b1cdf1e1a90834202ddb69179cdd`.
 It contains exactly eight ordered rows:
 
 1. `production_source_factory_and_lifecycle_contract` (`SOURCE_ONLY`) pins the
@@ -1710,7 +1715,7 @@ the oracle checkpoint.
 Go oracle checkpoint `445385c62be25e221dfb8b8f3efe9a25abd0b364`
 generated `testdata/parity/dht/dht_crawler_persist_sources.jsonl` with
 SHA-256
-`a55760226f9e9998040e8d5be42cf3ab9bf37a428ceb3ba8709f98f6fe9cbb14`.
+`456d51e46e46be84619503544d918425134ef50b69fc3f99fbf9dc36e9370cf0`.
 It contains exactly four ordered, recursively strict-ready rows:
 
 1. `production_source_factory_batcher_lifecycle_model_sql_and_schema_contract`
@@ -1809,7 +1814,7 @@ documented above. They do not retroactively execute Go `runPersistSources`.
 Go oracle checkpoint `2f1f7c7292b749b8ef8af3aae6bf1214d2d26651`
 generated `testdata/parity/dht/dht_crawler_request_meta_info.jsonl` with
 SHA-256
-`c67e0b551db381b8506df8747a5d15348f0ba693cd4a6f3224245f26e5f3f2cf`.
+`1f076ab16fc1f01e2846e1f390bf406eaf176644a30f01001b1f51ade725e0aa`.
 It contains exactly eight ordered rows:
 
 1. `production_source_factory_and_lifecycle_contract` (`SOURCE_ONLY`) pins the

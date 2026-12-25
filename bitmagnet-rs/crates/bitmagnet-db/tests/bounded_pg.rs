@@ -33,7 +33,9 @@ impl Table {
     async fn new(name: &'static str) -> Self {
         let dsn = std::env::var("BITMAGNET_POSTGRES_DSN").expect("set BITMAGNET_POSTGRES_DSN");
         let options: PgConnectOptions = dsn.parse().expect("a DSN");
-        let (proxy, proxied) = Proxy::start(options.clone().application_name(name)).await;
+        // Whoever needs the disk has to ask for it, whatever the server of the tests is told.
+        let without_disk = options.clone().options([("synchronous_commit", "off")]);
+        let (proxy, proxied) = Proxy::start(without_disk.application_name(name)).await;
         let connect = |options| {
             PgPoolOptions::new()
                 .max_connections(1)
@@ -134,6 +136,43 @@ async fn a_commit_that_fails_gives_out_the_error() {
 
     // The pool has room for the next one.
     table.begin(SOON).await.commit().await.expect("commit");
+    table.drop().await;
+}
+
+/// `statement_completion_unknown`. PostgreSQL itself never says so, but something between us and it can.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]
+async fn a_commit_that_is_answered_with_unknown_is_unknown() {
+    let table = Table::new("bounded_unknown_commit").await;
+    sqlx::raw_sql(table.sql(
+        "CREATE OR REPLACE FUNCTION NAME_says() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN RAISE EXCEPTION 'who knows' USING ERRCODE = '40003'; END $$; \
+         CREATE CONSTRAINT TRIGGER says AFTER INSERT ON NAME DEFERRABLE INITIALLY DEFERRED \
+           FOR EACH ROW EXECUTE FUNCTION NAME_says()",
+    ))
+    .execute(&table.pool)
+    .await
+    .expect("answer a commit");
+
+    let committed = table
+        .begin(SOON)
+        .await
+        .execute(sqlx::query(table.sql("INSERT INTO NAME VALUES (1)")))
+        .await
+        .expect("the insert itself works")
+        .commit()
+        .await;
+    assert!(
+        matches!(
+            committed,
+            Err(CommitError::Unknown(BoundedError::Database(_)))
+        ),
+        "{committed:?}"
+    );
+    sqlx::raw_sql(table.sql("DROP FUNCTION NAME_says() CASCADE"))
+        .execute(&table.admin)
+        .await
+        .expect("drop the function");
     table.drop().await;
 }
 
@@ -289,7 +328,11 @@ async fn nothing_is_saved_only_if_something_could_be() {
             .await
             .expect("PostgreSQL works");
         let on_disk = lsn("SELECT (pg_current_wal_flush_lsn() - '0/0'::pg_lsn)::bigint").await;
-        assert!(on_disk.expect("a position") >= written.expect("a position"));
+        let (on_disk, written) = (on_disk.expect("a position"), written.expect("a position"));
+        assert!(
+            on_disk >= written,
+            "{number}: {on_disk} is on the disk, and {written} was written"
+        );
     }
 
     // PostgreSQL doesn't answer, and later it does.

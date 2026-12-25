@@ -1,12 +1,12 @@
 //! Owned batching and persistence policy for BEP-33 scrape source observations.
 
-use std::collections::HashSet;
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bitmagnet_dht::Id20;
+use bitmagnet_save_plan::Names;
 use bitmagnet_stage_ledger::HandedOn;
 
 use crate::batch_write::{self, DhtBatchWriter, SavedTogether, Writes};
@@ -284,10 +284,10 @@ impl Stage for SaveSourceStage {
     type Found = std::convert::Infallible;
 
     async fn work(&self, batch: Self::Input, held: &mut Held<Self::Found>) -> Option<()> {
-        let mut seen = HashSet::with_capacity(batch.len());
+        let mut names = Names::none();
         let mut sources = Vec::with_capacity(batch.len());
         for request in batch {
-            if !seen.insert(request.info_hash) {
+            if !names.is_new(request.info_hash.as_bytes()) {
                 self.duplicates.one();
                 held.done(1);
                 continue;

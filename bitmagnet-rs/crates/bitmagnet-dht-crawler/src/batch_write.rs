@@ -3,9 +3,9 @@
 //! The two stages that save share this. A writer tries once and says why that has failed
 //! ([`DhtBatchWriteError`]). [`Writes::run`] decides what follows from it:
 //!
-//! - **It says nothing about the batch**, such as a lock that somebody keeps. The same batch again, for
-//!   as long as it takes. Meanwhile the stage's queue fills up, and [`WriteCounts::not_saving_since`]
-//!   says why.
+//! - **It says nothing about the batch**, such as a lock that somebody keeps, or a deadlock. The same
+//!   batch again, for as long as it takes. Meanwhile the stage's queue fills up, and
+//!   [`WriteCounts::not_saving_since`] says why.
 //! - **The batch is to blame**, and maybe only one item in it. It is halved, down to one item, so no item
 //!   is lost because of another one.
 //! - **It doesn't say**, such as a broken connection. The same batch again. After three times the batch is
@@ -13,7 +13,7 @@
 //!
 //! Before an item is given up that the database has not refused, the database has to save something else.
 //! If it can't, that was the reason, and the item stays. A batch that may be saved already is not halved,
-//! and what becomes of it is unknown from then on, whatever a later try says.
+//! and if no later try succeeds, what became of it stays unknown.
 //!
 //! A stage can't say how many items it has saved: they are taken from the stage's books, and sorted by
 //! the writer's answer. What may only follow a save that is confirmed takes a [`Saved`], and there is no

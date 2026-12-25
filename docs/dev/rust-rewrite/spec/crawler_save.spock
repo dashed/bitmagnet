@@ -71,12 +71,12 @@ const ASKS: Asks;
 
 // Why a try fails.
 type Cause =
-// Somebody keeps a lock, or there is no connection.
+// Somebody keeps a lock, there is a deadlock, or no connection.
     | IsBusy
     // PostgreSQL refuses a value.
     | IsRefused
     | TakesTooLong
-    // The connection breaks, or a deadlock.
+    // The connection breaks, or the disk fails.
     | Breaks
 
 const CAUSES: Set<Cause>;
@@ -919,7 +919,7 @@ model bug_asks_before_the_try {
     expect = invariant(State::no_torrent_is_lost_while_nothing_can_be_saved);
 }
 
-// A deadlock costs it the batch. Go did this, and Rust.
+// Whatever fails costs it the batch, such as a deadlock. Go did this, and Rust.
 model bug_gives_up_at_once {
     ..crawler_save;
     const ATTEMPTS = 1;

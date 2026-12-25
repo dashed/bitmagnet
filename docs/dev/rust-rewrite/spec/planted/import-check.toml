@@ -1,0 +1,125 @@
+# What a line of an import becomes. The bugs in how lines are cut are here too, for the test of the crate. The
+# proofs about it have their own, in bitmagnet-proofs/README.md.
+
+[programs.lines]
+cargo = "-p bitmagnet-import-lines --lib"
+
+[programs.record]
+cargo = "-p bitmagnet-importer --test record"
+
+[programs.check]
+cargo = "-p bitmagnet-importer --test check"
+
+[programs.go]
+cargo = "-p bitmagnet-live-parity --test import_parity"
+helpers = { BITMAGNET_LIVE_IMPORT = "go-importer" }
+
+[[bugs]]
+name = "the last line is lost if it has no newline"
+file = "crates/bitmagnet-import-lines/src/lib.rs"
+edits = [
+  { old = "if self.is_too_long || !self.held.is_empty() {", new = "if self.is_too_long {" },
+]
+caught_by = [
+  { program = "lines", test = "tests::every_short_text_is_cut_by_the_rules", message = "[97] with 1 left: [] right: [Whole([97])]" },
+]
+
+[[bugs]]
+name = "after a line that is too long, the next one is too"
+file = "crates/bitmagnet-import-lines/src/lib.rs"
+edits = [
+  { old = "let next = Self::new(self.longest);", new = "let next = Self { is_too_long: self.is_too_long, ..Self::new(self.longest) };" },
+]
+caught_by = [
+  { program = "lines", test = "tests::every_short_text_is_cut_by_the_rules", message = "[97, 10] with 0 left: [TooLong, TooLong] right: [TooLong]" },
+]
+
+[[bugs]]
+name = "one byte more than the limit is held"
+file = "crates/bitmagnet-import-lines/src/lib.rs"
+edits = [
+  { old = "if self.held.len() < self.longest {", new = "if self.held.len() <= self.longest {" },
+]
+caught_by = [
+  { program = "lines", test = "tests::every_short_text_is_cut_by_the_rules", message = "[97] with 0" },
+]
+
+[[bugs]]
+name = "each byte of half a surrogate pair gets a mark"
+file = "crates/bitmagnet-importer/src/json.rs"
+edits = [
+  { old = "with_replacements(bytes, |byte| byte == 0xED)", new = "with_replacements(bytes, |_| true)" },
+]
+caught_by = [
+  { program = "record", test = "text_that_is_not_quite_text", message = "z���-" },
+]
+
+[[bugs]]
+name = "names count only as they are written"
+file = "crates/bitmagnet-importer/src/record.rs"
+edits = [
+  { old = "name.eq_ignore_ascii_case(field)", new = "name == field" },
+]
+caught_by = [
+  { program = "record", test = "names_count_in_any_case_and_the_last_value_counts", message = 'left: ("", 2) right: ("b", 2)' },
+]
+
+[[bugs]]
+name = "a hint that the worker can't read is taken"
+file = "crates/bitmagnet-importer/src/record.rs"
+edits = [
+  { old = "hint.check()?;", new = "let _ = hint.check();" },
+]
+caught_by = [
+  { program = "record", test = "what_is_refused_and_why", message = '"episodes":{"70000":{}}}' },
+]
+
+[[bugs]]
+name = "Go's zero time counts as a time"
+file = "crates/bitmagnet-importer/src/record.rs"
+edits = [
+  { old = "(time != no_time()).then_some(time)", new = "Some(time)" },
+]
+caught_by = [
+  { program = "go", test = "a_line_becomes_the_same_torrent", message = "published_at: Some(0001-01-01T00:00:00Z)" },
+]
+
+[[bugs]]
+name = "every torrent is refused"
+file = "crates/bitmagnet-importer/src/record.rs"
+edits = [
+  { old = "draft.finish().map(Some)", new = "draft.finish().and(Err(Refusal::NoInfoHash))" },
+]
+caught_by = [
+  { program = "go", test = "a_line_becomes_the_same_torrent", message = "rust: Err(NoInfoHash)" },
+]
+
+[[bugs]]
+name = "nobody hears that hints are lost"
+file = "crates/bitmagnet-importer/src/record.rs"
+edits = [
+  { old = "lost_hints: has_hints && hint.is_none(),", new = "lost_hints: has_hints && hint.is_none() && false," },
+]
+caught_by = [
+  { program = "record", test = "hints_without_a_content_type_are_lost_and_that_is_said", message = "left: (None, false) right: (None, true)" },
+]
+
+[[bugs]]
+name = "an empty line has no number"
+file = "crates/bitmagnet-importer/src/main.rs"
+edits = [
+  { old = "Ok(None) => {}", new = "Ok(None) => number -= 1," },
+]
+caught_by = [
+  { program = "check", test = "every_bad_line_is_named_and_costs_no_other", message = "line 3 refused: it has more than 65536 bytes" },
+]
+
+[[bugs]]
+name = "a file with refused lines ends like a good one"
+file = "crates/bitmagnet-importer/src/main.rs"
+edits = [
+  { old = "Ok(if checked.refused == 0 {", new = "Ok(if checked.refused < u64::MAX {" },
+]
+caught_by = [
+  { program = "check", test = "every_bad_line_is_named_and_costs_no_other", message = "left: Some(0) right: Some(3)" },
+]

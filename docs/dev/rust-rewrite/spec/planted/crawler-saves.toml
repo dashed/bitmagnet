@@ -422,7 +422,7 @@ caught_by = [
 name = "each table gets only the first rows of a large batch"
 file = "crates/bitmagnet-dht-crawler/src/pg_save.rs"
 edits = [
-  { old = "rows.chunks(at_most).enumerate().map(", new = "rows.chunks(at_most).take(1).enumerate().map(" },
+  { old = "chunks(rows, at_most).map(", new = "chunks(rows, at_most).take(1).map(" },
 ]
 caught_by = [
   { program = "save_pg", test = "cases::a_job_that_waits_is_enough", message = "assertion failed: worker::claim(&database, &job).await.is_none()" },
@@ -446,6 +446,27 @@ edits = [
 ]
 caught_by = [
   { program = "crate", test = "pg_save::tests::a_code_says_whether_the_batch_is_to_blame", message = "failed: 55P03 left: TooMuch right: Busy" },
+]
+
+[[bugs]]
+name = "deadlocks are the fault of the batch"
+file = "crates/bitmagnet-dht-crawler/src/pg_save.rs"
+edits = [
+  { old = 'Some("25" | "28" | "3D" | "40" | "42" | "53" | "57") => Says::Busy,', new = 'Some("25" | "28" | "3D" | "42" | "53" | "57") => Says::Busy,' },
+]
+caught_by = [
+  { program = "crate", test = "pg_save::tests::a_code_says_whether_the_batch_is_to_blame", message = "failed: 40P01 left: Little right: Busy" },
+  { program = "save_pg", test = "cases::deadlocks_cost_no_torrent", message = "left: Ended right: Rests" },
+]
+
+[[bugs]]
+name = "a COMMIT that nobody knows about has changed nothing"
+file = "crates/bitmagnet-db/src/bounded.rs"
+edits = [
+  { old = ' && error.code() != "40003"', new = "" },
+]
+caught_by = [
+  { program = "bounded_pg", test = "a_commit_that_is_answered_with_unknown_is_unknown", message = "Err(RolledBack(Database(" },
 ]
 
 [[bugs]]
@@ -507,7 +528,17 @@ edits = [
   { old = "SELECT pg_logical_emit_message(true, 'bitmagnet', '')", new = "SELECT pg_current_xact_id()" },
 ]
 caught_by = [
-  { program = "bounded_pg", test = "nothing_is_saved_only_if_something_could_be", message = 'assertion failed: on_disk.expect("a position") >= written.expect("a position")' },
+  { program = "bounded_pg", test = "nothing_is_saved_only_if_something_could_be", message = "is on the disk, and" },
+]
+
+[[bugs]]
+name = "the question waits for the disk only if the server is told to"
+file = "crates/bitmagnet-db/src/bounded.rs"
+edits = [
+  { old = "SET LOCAL synchronous_commit = on; ", new = "" },
+]
+caught_by = [
+  { program = "bounded_pg", test = "nothing_is_saved_only_if_something_could_be", message = "is on the disk, and" },
 ]
 
 # The jobs that read the torrents of a batch.
