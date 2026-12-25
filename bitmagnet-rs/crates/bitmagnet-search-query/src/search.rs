@@ -150,8 +150,11 @@ fn validate_candidate_options(options: &SearchOptions) -> Result<()> {
 struct Page {
     /// All of them, in no order, with what the page sorts by as `_order_0` and so on.
     hits: SearchQuery,
-    /// The order, and which rows of it.
-    part: String,
+    order: String,
+    /// Which rows of that order.
+    window: String,
+    /// Whether PostgreSQL can follow an index to the page. Otherwise it has only the other way.
+    can_follow: bool,
 }
 
 impl Page {
@@ -195,24 +198,30 @@ impl Page {
             .iter()
             .enumerate()
             .map(|(index, column)| format!("_order_{index} {}", column.direction_sql()));
-        let mut part = format!("\nORDER BY {}", directions.collect::<Vec<_>>().join(", "));
+        let order = format!("\nORDER BY {}", directions.collect::<Vec<_>>().join(", "));
+        let mut window = String::new();
         if let Some(limit) = options.limit {
             let over_fetch = u64::from(options.has_next_page);
-            part.push_str(&format!("\nLIMIT {}", u64::from(limit) + over_fetch));
+            window.push_str(&format!("\nLIMIT {}", u64::from(limit) + over_fetch));
         }
         if options.offset > 0 {
-            part.push_str(&format!("\nOFFSET {}", options.offset));
+            window.push_str(&format!("\nOFFSET {}", options.offset));
         }
 
         Ok(Self {
             hits: SearchQuery::new(hits, state.binds().to_vec()),
-            part,
+            order,
+            window,
+            // There is one for each order but this. Without an order, the newest come first.
+            can_follow: orders
+                .first()
+                .is_none_or(|order| order.field != TorrentContentOrderField::Relevance),
         })
     }
 
     /// The page, which PostgreSQL finds as it likes.
     fn query(&self) -> SearchQuery {
-        let sql = format!("{}{}", self.hits.sql(), self.part);
+        let sql = format!("{}{}{}", self.hits.sql(), self.order, self.window);
         SearchQuery::new(sql, self.hits.binds().to_vec())
     }
 
@@ -232,25 +241,40 @@ impl Page {
         query::hydrate(&rows, self.hits.words().is_some(), snapshot, hydrate).await
     }
 
-    /// One statement that PostgreSQL runs as it likes, and one that collects all hits first.
+    /// One statement that PostgreSQL runs as it likes, and one that collects all hits first, if that
+    /// can be another way.
     fn statements(&self) -> Result<(Statement<'_>, Option<Statement<'_>>)> {
-        let words = self.hits.words();
-        let hits = self
-            .hits
-            .rows_sql(words.as_deref().map(rank_column).as_deref())?;
-        let part = &self.part;
+        let Self {
+            hits,
+            order,
+            window,
+            can_follow,
+        } = self;
+        let words = hits.words();
+        let rank = words.as_deref().map(rank_column);
+        let rows = hits.rows_sql(rank.as_deref())?;
         let any_way = Statement {
-            query: self.hits.bound(format!("{hits}{part}")),
+            query: hits.bound(format!("{rows}{order}{window}")),
             without: &[],
         };
-        if !self.has_conditions() {
+        // All reads share one place for a second statement. So a read has none if it can't help.
+        if !(can_follow && self.has_conditions()) {
             return Ok((any_way, None));
         }
         // PostgreSQL plans a query with an `OFFSET` by itself. It knows nothing there of the order
-        // and the limit outside, so it looks for the fastest way to all hits.
-        let all_hits = format!("SELECT * FROM ({hits}\nOFFSET 0) AS hits{part}");
+        // and the window outside, so it looks for the fastest way to all hits. Of each it takes only
+        // the id and what it sorts by: to rank them all as well would take most of the time.
+        let ids = hits
+            .sql()
+            .replacen("torrent_contents.info_hash", "torrent_contents.id", 1);
+        let every_row = SearchQuery::new(BASE_SELECT, Vec::new());
+        let rows = every_row.rows_sql(rank.as_deref())?;
+        let all_hits = format!(
+            "WITH page AS (\nSELECT * FROM (\n{ids}\nOFFSET 0) AS hits{order}{window}\n)\n\
+             {rows}\nINNER JOIN page USING (id){order}"
+        );
         let all_hits = Statement {
-            query: self.hits.bound(all_hits),
+            query: hits.bound(all_hits),
             without: match words {
                 // There is always an index for them, and the whole table takes longer.
                 Some(_) => &["enable_seqscan"],

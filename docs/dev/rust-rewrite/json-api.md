@@ -324,6 +324,37 @@ The Rust GraphQL server uses the same code. It differs from Go in this:
 - Go checks how far the index is behind only if `SEARCH_PATHSEARCH_MAX_WATERMARK_LAG` is set. Rust
   checks by default, and an index that does not say how far it is counts as too far behind.
 
+### PostgreSQL has two ways to a page
+
+PostgreSQL can follow an index that has the order, and stop when the page is full. That is fast for a
+word in many torrents. Or it can collect all hits and sort them, which is fast for a word in few. It
+guesses which is better, and where the guess is wrong, a search can take minutes.
+
+So a page that is not found after a quarter of a second gets a second statement, which collects all hits
+first. The first answer counts, and the other statement is ended in PostgreSQL. Both are made of the
+same conditions, the same order and the same window, so they find the same page.
+
+- **It only starts if it can help:** the search has words, a filter or a facet that leaves something
+  out, and the first thing it sorts by is not relevance. For relevance, the first statement has to look
+  at all hits too. Without any condition, all torrents are hits.
+- **Why a quarter of a second** (`SEARCH_SECOND_AFTER`): Go gives its statement as long before it
+  starts another one for a search with words. Most pages are found much sooner, and need no second
+  statement. The others lose no more than that.
+- **Pages have connections of their own** (`SEARCH_PAGE_CONNECTIONS`, 6), so no page waits for
+  another search that counts. One of the six is for second statements, so five pages are looked for at
+  once. More searches wait for their turn, which counts for their time limit. If several pages take
+  long, their second statements run one after the other.
+- `bitmagnet_search_slow_pages_total` counts the pages that took longer, by what became of the second
+  statement: `won`, `lost`, `not_started` or `no_answer`.
+
+A server of the JSON API has up to 16 connections for reading: these, and the 10 of
+`BITMAGNET_POSTGRES_MAX_CONNECTIONS` for everything else. If it can change something, it has 4 more with
+the other role.
+
+Go starts up to three statements for a page: the plain one, after a quarter of a second the same
+without sequential scans, and for some searches at once one that collects up to 50,000 hits. It has no
+bound for all searches together.
+
 ## Torrents with an equal value are in the order of their `id`
 
 Many torrents share a value: no seeders, the same date, the same name. PostgreSQL may give equal rows

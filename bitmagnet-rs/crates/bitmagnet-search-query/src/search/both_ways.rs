@@ -325,7 +325,8 @@ struct Racers {
 const LONG: Duration = Duration::from_secs(60);
 
 impl Racers {
-    async fn page(&self, by: By, options: &SearchOptions) -> (Vec<SearchResultItem>, bool) {
+    /// The page, and whether there is another one. Nothing if there is no such way to it.
+    async fn page(&self, by: By, options: &SearchOptions) -> Option<(Vec<SearchResultItem>, bool)> {
         let config = SearchBuildConfig::default();
         let until = Instant::now() + LONG;
         if let By::Search = by {
@@ -333,21 +334,19 @@ impl Racers {
             let hydrate = HydrateOptions::default();
             let found = search(&self.at_once, numbers, options, &config, hydrate);
             let found = found.await.expect("search");
-            return (found.items, found.has_next_page);
+            return Some((found.items, found.has_next_page));
         }
         let page = Page::new(options, &config, Utc::now()).expect("a page");
         let (any_way, all_hits) = page.statements().expect("statements");
-        let (_, never) = page.statements().expect("statements");
-        let all_hits = all_hits.expect("there are conditions");
+        let (never, _) = page.statements().expect("statements");
         let only = match by {
-            By::AllHits => all_hits,
+            By::AllHits => all_hits?,
             By::Order => Statement {
                 without: &["enable_sort", "enable_seqscan", "enable_bitmapscan"],
                 ..any_way
             },
             By::AnyWay | By::Search => any_way,
         };
-        let never = never.expect("there are conditions");
         let found = self.never.fetch_all(until, only, never).await;
         let (rows, snapshot) = found.expect("search");
         let has_words = page.hits.words().is_some();
@@ -356,7 +355,7 @@ impl Racers {
         let limit = options.limit.expect("a limit") as usize;
         let has_next_page = items.len() > limit;
         items.truncate(limit);
-        (items, has_next_page)
+        Some((items, has_next_page))
     }
 }
 
@@ -370,7 +369,10 @@ async fn check(pool: &PgPool, racers: &Racers, case: &Case) -> Result<Seen, Refu
     for offset in (0..=hits.len() + 1).step_by(limit) {
         for by in [By::AnyWay, By::Order, By::AllHits, By::Search] {
             let options = case.options(offset as u32);
-            let (items, has_next_page) = racers.page(by, &options).await;
+            let Some((items, has_next_page)) = racers.page(by, &options).await else {
+                continue;
+            };
+            seen.mark(matches!(by, By::AllHits), "a second way");
             let place = format!("{by:?}: {limit} from {offset}");
             let items: Vec<String> = (items.iter())
                 .map(|item| name_of(&item.info_hash, item.content_type))
@@ -451,6 +453,7 @@ const REACHED: &[(&str, u64)] = &[
     ("two words", 30),
     ("no words", 50),
     ("several ranks", 10),
+    ("a second way", 150),
     ("a facet that leaves some out", 50),
 ];
 
@@ -503,9 +506,10 @@ async fn plan(pool: &PgPool, statement: &str, page: &Page) -> String {
 }
 
 /// Or the second statement would be as slow as the first one, and nothing but a clock would show it.
+/// And where no index has the order, both would be the same.
 #[test]
 #[ignore = "requires disposable PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]
-fn the_second_way_does_not_follow_the_order() {
+fn only_the_first_way_follows_the_order() {
     use sqlx::Execute as _;
     let runtime = Runtime::new().expect("a runtime");
     let pool = connect(&runtime);
@@ -516,25 +520,32 @@ fn the_second_way_does_not_follow_the_order() {
         (FilesCount, "torrent_contents_coalesce_idx"),
         (Seeders, "torrent_contents_seeders_coalesce_idx"),
         (Leechers, "torrent_contents_leechers_coalesce_idx"),
+        (InfoHash, "torrent_contents_info_hash_content_type"),
+        (Name, "torrents_name_idx"),
+        (Relevance, ""),
     ] {
+        let direction = OrderDirection::Ascending;
         let options = SearchOptions::new()
             .with_query(WORDS[0])
-            .with_order([TorrentContentOrder {
-                field,
-                direction: OrderDirection::Ascending,
-            }]);
+            .with_order([TorrentContentOrder { field, direction }]);
         let page = Page::new(&options, &SearchBuildConfig::default(), Utc::now()).expect("a page");
         let (any_way, all_hits) = page.statements().expect("statements");
-        let all_hits = all_hits.expect("words are a condition");
         let any_way = runtime.block_on(plan(&pool, any_way.query.sql().as_str(), &page));
+        let Some(all_hits) = all_hits else {
+            // It sorts by all of the order, and not by the rest of it.
+            let sorts = any_way.contains(" Sort") && !any_way.contains("Incremental Sort");
+            assert!(index.is_empty() && sorts, "{field:?}:\n{any_way}");
+            continue;
+        };
         assert!(any_way.contains(index), "{field:?}:\n{any_way}");
         let all_hits = runtime.block_on(plan(&pool, all_hits.query.sql().as_str(), &page));
+        assert!(!index.is_empty(), "{field:?} has a second way:\n{all_hits}");
         assert!(!all_hits.contains(index), "{field:?}:\n{all_hits}");
     }
 }
 
 #[test]
-fn a_page_has_a_second_way_if_its_search_has_a_condition() {
+fn a_page_has_a_second_way_if_that_can_help() {
     let sharp = |filter: &[&str]| FacetRequest {
         facet: TorrentContentFacet::VideoResolution,
         aggregate: true,
@@ -542,15 +553,23 @@ fn a_page_has_a_second_way_if_its_search_has_a_condition() {
         filter: filter.iter().map(|value| (*value).to_owned()).collect(),
     };
     let films = Criteria::ContentTypeIn(vec![ContentType::Movie]);
+    let by = |field| TorrentContentOrder {
+        field,
+        direction: OrderDirection::Descending,
+    };
+    let nebula = || SearchOptions::new().with_query("nebula");
     for (options, without) in [
         (SearchOptions::new(), None),
         // An asterisk is no word, and a facet that only counts leaves nothing out.
         (SearchOptions::new().with_query("*"), None),
         (SearchOptions::new().with_facets([sharp(&[])]), None),
+        (nebula(), Some(&["enable_seqscan"][..])),
         (
-            SearchOptions::new().with_query("nebula"),
+            nebula().with_order([by(Size), by(Relevance)]),
             Some(&["enable_seqscan"][..]),
         ),
+        // Whoever wants the best ones has to look at all hits.
+        (nebula().with_order([by(Relevance), by(Size)]), None),
         (SearchOptions::new().with_filter(films), Some(&[][..])),
         (
             SearchOptions::new().with_facets([sharp(&[SHARP])]),

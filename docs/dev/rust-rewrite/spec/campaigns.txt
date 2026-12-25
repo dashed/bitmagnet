@@ -1529,6 +1529,15 @@ driver user_changes::bug_real_endpoints_only_read  works  diverges at State::sen
 
 # What a search that is over leaves behind in PostgreSQL.
 test limit_pg::after_the_answer_no_search_still_runs  ok
+test limit_pg::a_page_is_found_while_all_other_connections_are_busy  ok
+
+# A page of a search has two statements, and both have to find the same.
+generated both_ways_pg  passed 300 tests, seed 20261225
+    reached a facet that leaves some out; a page that ends between equal rows
+    reached a page that ends between two rows of one torrent; more than one page; no hit
+    reached a second way; no words; one word; several ranks; two words
+test bitmagnet_search_query::search::both_ways::both_ways_have_the_same_page  ok
+test bitmagnet_search_query::search::both_ways::only_the_first_way_follows_the_order  ok
 
 # What one change of the web app does alone.
 test changes_pg::a_deletion_takes_the_torrents_that_were_seen_and_blocks_them  ok

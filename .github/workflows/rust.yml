@@ -1470,6 +1470,13 @@ jobs:
         run: |
           cargo test --manifest-path bitmagnet-rs/Cargo.toml \
             -p bitmagnet-service --test limit_pg -- --ignored
+      - name: Find each page of a search on both ways
+        if: ${{ !cancelled() && steps.record.outcome == 'success' }}
+        working-directory: ${{ github.workspace }}
+        run: |
+          BITMAGNET_POSTGRES_DSN="$BITMAGNET_SEARCH_TEST_DATABASE_URL" \
+            cargo test --manifest-path bitmagnet-rs/Cargo.toml \
+              -p bitmagnet-search-query --lib both_ways -- --ignored --nocapture
       - name: Send generated searches to the JSON API and to Go's server
         if: ${{ !cancelled() && steps.record.outcome == 'success' }}
         working-directory: ${{ github.workspace }}

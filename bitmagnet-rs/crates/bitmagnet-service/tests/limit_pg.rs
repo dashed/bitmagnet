@@ -29,7 +29,7 @@ const WAITING: &str = "SELECT count(*) FROM pg_stat_activity \
 const ANY: &str = "";
 /// The two for the page of a search.
 const FIRST: &str = "SELECT torrent_contents.id AS id,";
-const SECOND: &str = "SELECT * FROM (SELECT torrent_contents.id AS id,";
+const SECOND: &str = "WITH page AS (";
 
 #[derive(clap::Parser)]
 struct Flags {

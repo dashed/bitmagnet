@@ -71,7 +71,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Search and storage | [What the manifest names is complete and on disk, whenever the power fails](#parquet-publish) | L1, L2, L3, L4 | L4 | P1 |
 | Search and storage | [Folding layers of the file search never changes an answer, and a deleted torrent never comes back](#parquet-layers) | none | L3 | P1 |
 | Search and storage | [Each torrent search gets one answer in time, an error is never an empty page, and a path index that recovered is asked again](#search-answers) | L1, L2, L3 | L5 | P2 |
-| Search and storage | [The pages of a torrent search neither skip nor repeat a torrent while nothing changes](#search-pages) | none | L3 | P2 |
+| Search and storage | [The pages of a torrent search neither skip nor repeat a torrent while nothing changes, and they are the same on both ways to them](#search-pages) | L3 | L3 | P2 |
 | Search and storage | [A read with two statements gets the first answer that comes and leaves neither running, and slow reads don't take the connections from each other](#second-statement) | L1, L2, L3 | L5 | P2 |
 | Search and storage | [Equal candidates of the path index keep their order when it writes a torrent again or merges its files](#path-index-order) | L1, L3 | L5 | P2 |
 | Search and storage | [Each page of the Torznab feed is right or an error, and pages neither skip nor repeat a torrent while none is added or deleted](#torznab-pages) | none | L3 | P1 |
@@ -1003,15 +1003,16 @@ Each torrent search gets one answer in time, an error is never an empty page, an
 
 ### search-pages
 
-The pages of a torrent search neither skip nor repeat a torrent while nothing changes.
+The pages of a torrent search neither skip nor repeat a torrent while nothing changes, and they are the same on both ways to them.
 
-- **Owner:** `bitmagnet-rs/crates/bitmagnet-search-query/src/order.rs`
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-search-query/src/search.rs`, `bitmagnet-rs/crates/bitmagnet-search-query/src/order.rs`
 - **Programs:** `bitmagnet-api`, `bitmagnet-graphql`
 - **Choke points:** Semguard's rule [`search-pages`](../../../bitmagnet-rs/.semguard/rules/search-pages.dl)
 - **Ways around it:** none known
-- **Now:** none.
-- **Evidence:** none that gives a level
-- **Refused:** nothing yet
+- **Now:** L3.
+- **Evidence:** `test bitmagnet_search_query::search::both_ways::*`, `generated both_ways_pg`
+- **Refused:** 3 bugs planted in the code by [`planted/search-pages.toml`](spec/planted/search-pages.toml), when somebody starts them
+- **Bounds:** PostgreSQL's own search for up to 14 torrents, whose values are few, so that many are equal. Torznab's query has the same order, and is not a part of it.
 - **Missing:** A client that reads the real server page by page, while the database and the index change. For the index alone there is one, see [path-index-order](#path-index-order).
 - **Architecture:** None.
 - **Way to L3:** Spock updates the database while a client reads the real server page by page.
@@ -1023,8 +1024,8 @@ A read with two statements gets the first answer that comes and leaves neither r
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-db/src/racer.rs`
 - **Programs:** `bitmagnet-api`, `bitmagnet-graphql`
-- **Ways around it:** Whoever takes a connection of the same pool by other means. Then the kept one can be missing.
-- **Now:** L1, L2, L3. No program uses it yet. The search of `bitmagnet-service` is to be the first.
+- **Ways around it:** Whoever takes a connection of the same pool by other means. Then the kept one can be missing. `Racer::beside` makes a pool that nobody else has.
+- **Now:** L1, L2, L3. The JSON API and the GraphQL server find each page of PostgreSQL's own search with it. That both statements have the same page is a part of [search-pages](#search-pages).
 - **Specification:** `docs/dev/rust-rewrite/spec/two_statements.spock`
 - **Evidence:** `model two_statements::*`, `driver two_statements::*`
 - **Runs too, and counts for no level:** `test racer_pg::*`
