@@ -1032,6 +1032,7 @@ dependencies = [
  "bitmagnet-queue",
  "bitmagnet-stage-ledger",
  "bitmagnet-stage-places",
+ "bitmagnet-triage",
  "clap",
  "ephyra",
  "futures",
@@ -1547,6 +1548,10 @@ dependencies = [
  "tower",
  "tracing",
 ]
+
+[[package]]
+name = "bitmagnet-triage"
+version = "0.1.0"
 
 [[package]]
 name = "bitpacking"

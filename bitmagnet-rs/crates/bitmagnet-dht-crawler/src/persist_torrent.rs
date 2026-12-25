@@ -19,6 +19,7 @@ use bitmagnet_model::{
 use bitmagnet_queue::{
     process_torrent_job, ProcessTorrentParams, ProtocolId, QueueJob, QueueJobOptions,
 };
+use bitmagnet_triage::keeps_file_list;
 
 use crate::batch_write::Saved;
 use crate::DhtPersistTorrentRequest;
@@ -35,13 +36,6 @@ pub(crate) const DHT_TORRENT_SOURCE: &str = "dht";
 /// An already-resolved full-v2-to-primary snapshot supplied by a later lookup
 /// adapter. The planner neither queries nor resolves conflicting database rows.
 pub(crate) type DhtResolvedExistingV2 = BTreeMap<[u8; 32], Id20>;
-
-/// Whether a torrent with so many files is saved with its list of files. The list is saved whole or not at
-/// all, because whoever reads a torrent over the limit takes it to have none. The triage asks for such a
-/// torrent again once this says yes.
-pub(crate) const fn keeps_file_list(files: u64, limit: u64) -> bool {
-    files <= limit
-}
 
 /// Pure torrent-projection policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

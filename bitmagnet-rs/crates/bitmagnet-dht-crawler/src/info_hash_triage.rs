@@ -1,5 +1,4 @@
-use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::error::Error;
 use std::future::Future;
 use std::num::NonZeroUsize;
@@ -12,8 +11,8 @@ use bitmagnet_dht::{
 };
 use bitmagnet_model::FilesStatus;
 use bitmagnet_stage_ledger::HandedOn;
+use bitmagnet_triage::{Becomes, Files, Hash, Lacks, Row, Rules};
 
-use crate::persist_torrent::keeps_file_list;
 use crate::stage::{
     self, as_usize, handed_on, reasons, Batch, Batches, Books, Counter, DhtCrawlerStagePlaces,
     Ended, Held, Rest, Stage,
@@ -117,26 +116,12 @@ enum Route {
     Scraped,
 }
 
-/// What the database is missing of a hash, and so why the hash goes on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Lacks {
-    Torrent,
-    /// It has the torrent, but nothing about its files.
-    Files,
-    NumberOfFiles,
-    /// It has only their number, as there were too many to save. Now more may be saved.
-    SavedFiles,
-    /// It has no number of seeders or of leechers.
-    Counts,
-    /// It has old ones.
-    NewCounts,
-}
-
-impl Lacks {
-    const fn route(self) -> Route {
-        match self {
-            Self::Torrent | Self::Files | Self::NumberOfFiles | Self::SavedFiles => Route::New,
-            Self::Counts | Self::NewCounts => Route::Scraped,
+impl Route {
+    const fn of(lacks: Lacks) -> Self {
+        if lacks.needs_a_peer() {
+            Self::New
+        } else {
+            Self::Scraped
         }
     }
 }
@@ -419,18 +404,15 @@ impl Stage for Triage {
     async fn work(&self, batch: Self::Input, held: &mut Held<Self>) -> Rest<Why> {
         let counts = &*self.counts;
         counts.batches.one();
-        let mut requests = HashMap::with_capacity(batch.len());
-        let mut hashes = Vec::with_capacity(batch.len());
-        for request in batch.iter() {
-            if let Entry::Vacant(entry) = requests.entry(request.info_hash) {
-                entry.insert(*request);
-                hashes.push(request.info_hash);
-            }
-        }
-        held.leave(batch.len() - hashes.len(), Why::Double);
+        let hashes: Vec<_> = batch
+            .iter()
+            .map(|request| bytes(&request.info_hash))
+            .collect();
+        let asked = bitmagnet_triage::Batch::of(&hashes);
+        held.leave(batch.len() - asked.count(), Why::Double);
 
         counts.filter_calls.one();
-        let filtered = match self.filter.filter(&hashes).await {
+        let filtered = match self.filter.filter(&ids(&asked.hashes())).await {
             Ok(filtered) => filtered,
             Err(error) => {
                 counts.filter_failures.one();
@@ -439,23 +421,21 @@ impl Stage for Triage {
             }
         };
         counts.filter_hashes_returned.add(filtered.len());
-        let foreign_hashes = (filtered.iter())
-            .filter(|info_hash| !requests.contains_key(info_hash))
-            .count();
-        if foreign_hashes > 0 {
-            counts.unknown_filtered_hashes_dropped.add(foreign_hashes);
-            tracing::warn!(
-                foreign_hashes,
-                "DHT info-hash filter returned hashes outside the input batch; dropping batch"
-            );
-            return Rest::Leave(Why::FilterLied);
-        }
-        let mut seen = HashSet::with_capacity(filtered.len());
-        let mut allowed = filtered.clone();
-        allowed.retain(|info_hash| seen.insert(*info_hash));
+        let answer: Vec<_> = filtered.iter().map(bytes).collect();
+        let allowed = match asked.allow(&answer) {
+            Ok(allowed) => allowed,
+            Err(foreign_hashes) => {
+                counts.unknown_filtered_hashes_dropped.add(foreign_hashes);
+                tracing::warn!(
+                    foreign_hashes,
+                    "DHT info-hash filter returned hashes outside the input batch; dropping batch"
+                );
+                return Rest::Leave(Why::FilterLied);
+            }
+        };
         // A stop during the lookup does not change what these are.
-        held.leave(hashes.len() - allowed.len(), Why::Blocked);
-        if allowed.is_empty() {
+        held.leave(asked.count() - allowed.count(), Why::Blocked);
+        if allowed.count() == 0 {
             return Rest::Leave(Why::Blocked);
         }
 
@@ -468,14 +448,15 @@ impl Stage for Triage {
                 return Rest::Leave(Why::LookupFailed);
             }
         };
-        // Of several rows for one hash, the last one counts.
-        let rows: HashMap<_, _> = rows.into_iter().map(|row| (row.info_hash, row)).collect();
-        let under_other_hash = self.saved_under_other_hash(&allowed, &rows).await;
-        for info_hash in allowed {
-            if under_other_hash.contains(&info_hash) {
-                held.leave(1, Why::KnownOtherName);
-            } else if let Some(lacks) = self.lacks(rows.get(&info_hash)) {
-                held.goes_on((lacks.route(), requests[&info_hash]));
+        let rows: Vec<_> = rows.iter().map(what_it_has).collect();
+        let under_other_hash = self
+            .saved_under_other_hash(&allowed.without_row(&rows))
+            .await;
+        for (place, becomes) in allowed.sort_out(&rows, &under_other_hash, self.rules()) {
+            match becomes {
+                Becomes::GoesOn(lacks) => held.goes_on((Route::of(lacks), batch[place])),
+                Becomes::KnownOtherName => held.leave(1, Why::KnownOtherName),
+                Becomes::Known => {}
             }
         }
         // The others wait for nobody. So a stop while these are handed on does not drop them.
@@ -500,53 +481,52 @@ impl Stage for Triage {
 
 impl Triage {
     /// Which of the hashes without a row are the other one of a torrent that the database has.
-    async fn saved_under_other_hash(
-        &self,
-        info_hashes: &[Id20],
-        rows: &HashMap<Id20, DhtTorrentTriageRow>,
-    ) -> HashSet<Id20> {
-        let without_row = info_hashes
-            .iter()
-            .filter(|info_hash| !rows.contains_key(info_hash));
-        let unknown: Vec<_> = without_row.copied().collect();
-        if unknown.is_empty() {
-            return HashSet::new();
+    async fn saved_under_other_hash(&self, without_row: &[Hash]) -> Vec<Hash> {
+        if without_row.is_empty() {
+            return Vec::new();
         }
-        match self.lookup.saved_under_other_hash(&unknown).await {
-            Ok(saved) => saved,
+        match self.lookup.saved_under_other_hash(&ids(without_row)).await {
+            Ok(saved) => saved.iter().map(bytes).collect(),
             Err(error) => {
                 self.counts.other_hash_lookup_failures.one();
                 tracing::warn!(%error, "the lookup of torrents under their other hash failed");
-                HashSet::new()
+                Vec::new()
             }
         }
     }
 
-    /// What the database is missing of a hash that nobody has blocked. `None`: nothing.
-    fn lacks(&self, row: Option<&DhtTorrentTriageRow>) -> Option<Lacks> {
-        let Some(row) = row else {
-            return Some(Lacks::Torrent);
-        };
-        match (row.files_status, row.files_count) {
-            (FilesStatus::NoInfo, _) => return Some(Lacks::Files),
-            (FilesStatus::Multi | FilesStatus::OverThreshold, None) => {
-                return Some(Lacks::NumberOfFiles)
-            }
-            (FilesStatus::OverThreshold, Some(count))
-                if keeps_file_list(count, self.config.save_files_threshold) =>
-            {
-                return Some(Lacks::SavedFiles)
-            }
-            (FilesStatus::Single | FilesStatus::Multi | FilesStatus::OverThreshold, _) => {}
-        }
-        if row.dht_seeders.is_none() || row.dht_leechers.is_none() {
-            return Some(Lacks::Counts);
-        }
-        let oldest = i128::from(self.clock.now_unix_micros())
+    /// What holds for a batch. Its hashes are all judged at one moment.
+    fn rules(&self) -> Rules {
+        let old_before = i128::from(self.clock.now_unix_micros())
             - duration_micros_i128(self.config.rescrape_threshold);
-        let is_old = (row.dht_updated_at_unix_micros)
-            .is_none_or(|updated_at| i128::from(updated_at) < oldest);
-        is_old.then_some(Lacks::NewCounts)
+        Rules {
+            files_saved: self.config.save_files_threshold,
+            // Nothing is from before the first moment that there is.
+            old_before: i64::try_from(old_before).unwrap_or(i64::MIN),
+        }
+    }
+}
+
+fn bytes(info_hash: &Id20) -> Hash {
+    *info_hash.as_bytes()
+}
+
+fn ids(hashes: &[Hash]) -> Vec<Id20> {
+    hashes.iter().copied().map(Id20::from).collect()
+}
+
+fn what_it_has(row: &DhtTorrentTriageRow) -> Row {
+    Row {
+        hash: bytes(&row.info_hash),
+        files: match row.files_status {
+            FilesStatus::NoInfo => Files::Nothing,
+            FilesStatus::Single => Files::Single,
+            FilesStatus::Multi => Files::Several,
+            FilesStatus::OverThreshold => Files::TooMany,
+        },
+        number_of_files: row.files_count,
+        has_counts: row.dht_seeders.is_some() && row.dht_leechers.is_some(),
+        counted_at: row.dht_updated_at_unix_micros,
     }
 }
 
@@ -883,7 +863,17 @@ mod tests {
             FixedClock::new(1_000),
             config(1),
         );
-        let lacks = |row: DhtTorrentTriageRow| worker.triage.lacks(Some(&row));
+        let of = |rows: &[DhtTorrentTriageRow]| {
+            let hash = [bytes(&id(1))];
+            let allowed = bitmagnet_triage::Batch::of(&hash).allow(&hash).unwrap();
+            let rows: Vec<_> = rows.iter().map(what_it_has).collect();
+            match allowed.sort_out(&rows, &[], worker.triage.rules())[..] {
+                [(0, Becomes::GoesOn(lacks))] => Some(lacks),
+                [(0, Becomes::Known)] => None,
+                ref other => panic!("{other:?}"),
+            }
+        };
+        let lacks = |row| of(&[row]);
         let with_files = |status, count| row(1, status, count, Some(4), Some(5), 1_000);
         let with_counts = |seeders, leechers, updated_at| {
             row(
@@ -896,7 +886,7 @@ mod tests {
             )
         };
 
-        assert_eq!(worker.triage.lacks(None), Some(Lacks::Torrent));
+        assert_eq!(of(&[]), Some(Lacks::Torrent));
         assert_eq!(
             lacks(with_files(FilesStatus::NoInfo, Some(3))),
             Some(Lacks::Files)
@@ -1168,7 +1158,7 @@ mod tests {
             drain_scrape(&mut scrape_receiver),
             vec![request(3, 3), request(4, 4)]
         );
-        assert_eq!(clock.calls.load(Ordering::Relaxed), 2);
+        assert_eq!(clock.calls.load(Ordering::Relaxed), 1);
         let snapshot = stats.snapshot();
         assert_eq!(
             snapshot,
@@ -1327,7 +1317,7 @@ mod tests {
         assert_eq!(lookup.calls(), vec![vec![id(30), id(30), id(31)]]);
         assert!(drain_get_peers(&mut get_peers_receiver).is_empty());
         assert_eq!(drain_scrape(&mut scrape_receiver), vec![request(31, 31)]);
-        assert_eq!(clock.calls.load(Ordering::Relaxed), 2);
+        assert_eq!(clock.calls.load(Ordering::Relaxed), 1);
         assert_eq!(stats.snapshot().known, 1);
         assert_eq!(stats.snapshot().filter_hashes_returned, 3);
         assert_dequeued_is_conserved(stats.snapshot());
