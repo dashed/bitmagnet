@@ -1803,6 +1803,7 @@ it, no other peer has anything else to send, since the same bytes have the same 
 | Why                                                                                                                             | What becomes of the hash               |
 | ------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------- |
 | The peer or the connection failed                                                                                               | The next peer is asked                 |
+| There was no room for what it sent                                                                                              | The same. It is counted apart          |
 | Our parser can't read the metadata, or it is of a version that we don't know                                                    | The lookup ends. It may be found again |
 | We can read it, and it can't be saved: it has the hash of its other version, or more bytes or files than fit into their columns | The same. It is counted apart          |
 | We don't want it: the name has fewer than 8 bytes, the files have fewer than 1,024, or a text is no UTF-8 or has a zero byte    | It is blocked for good                 |
@@ -1811,16 +1812,18 @@ So metadata that our parser can't read is asked for once, since every other peer
 the parser loses no torrent for good. Only what Go blocks is blocked, and only if nothing else is wrong with it.
 
 `metadata_admission.spock` has one hash, metadata with any of these defects, and lookups with up to three peers that
-have the metadata or fail. The rules are that only what keeps all rules is saved, that nothing else is blocked than
-what we don't want, that nobody is asked for the same bytes again, that a failed peer isn't the end while others are
-left, and that each lookup is counted under what became of it. As long as the hash is found again and somebody has the
+have the metadata, fail, or send more than there is room for. The rules are that only what keeps all rules is saved,
+that nothing else is blocked than what we don't want, that nobody is asked for the same bytes again, that no peer is
+asked twice, that a failed peer isn't the end while others are left, and that each lookup is counted under what became
+of it. As long as the hash is found again and somebody has the
 metadata, a good torrent is saved at last, also if a later version of the parser has to mend a mistake first.
 
 Each `bug_` model breaks one of them, among them one that refuses everything, one that overlooks a name that is one
-byte too short, and one where one reason more blocks a hash.
+byte too short, one where one reason more blocks a hash, and one that makes one attempt too many.
 
 The decision is in a crate of its own, `bitmagnet-metadata-rules`, and
-[proven](../../../../bitmagnet-proofs/README.md#which-metadata-is-saved) for all facts. **The crawler doesn't use it
+[proven](../../../../bitmagnet-proofs/README.md#which-metadata-is-saved) for all facts. So is the order in which the
+peers are asked, and when that ends, for any number of peers. **The crawler doesn't use it
 yet,** so this says nothing about the crawler that runs. No driver takes these steps in the real code yet either.
 
 ### A split that follows the measurements
