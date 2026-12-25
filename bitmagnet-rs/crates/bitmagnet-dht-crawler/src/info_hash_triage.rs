@@ -1289,6 +1289,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_hash_behind_a_full_route_waits_and_then_takes_its_own() {
+        let (get_peers, mut get_peers_receiver) = dht_get_peers_channel();
+        for value in 0..DHT_GET_PEERS_ROUTE_CAPACITY {
+            get_peers.send(request(value as u8, 1)).await.unwrap();
+        }
+        let filter = ScriptFilter::new([Step::Ok(vec![id(201), id(202)])]);
+        let has_no_counts = row(202, FilesStatus::Single, None, None, None, 1_000);
+        let lookup = ScriptLookup::new([Step::Ok(vec![has_no_counts])]);
+        let (input, receiver) = dht_info_hash_triage_channel(NonZeroUsize::new(2).unwrap());
+        let (scrape, mut scrape_receiver) = dht_scrape_channel();
+        let (worker, stats) = DhtInfoHashTriageWorker::with_config(
+            receiver,
+            get_peers,
+            scrape,
+            filter,
+            lookup,
+            FixedClock::new(1_000),
+            config(2),
+        );
+        input.send(request(201, 201)).await.unwrap();
+        input.send(request(202, 202)).await.unwrap();
+        drop(input);
+        let run = tokio::spawn(worker.run(pending()));
+        yield_until(|| stats.snapshot().lookup_calls == 1).await;
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!run.is_finished(), "the first hash waits for room");
+        assert_eq!(stats.snapshot().scraped, 0, "the second waits behind it");
+
+        assert!(get_peers_receiver.recv().await.is_some());
+        assert_eq!(run.await.unwrap(), DhtInfoHashTriageWorkerExit::InputClosed);
+        assert_eq!(
+            drain_get_peers(&mut get_peers_receiver).last(),
+            Some(&request(201, 201))
+        );
+        assert_eq!(
+            drain_scrape(&mut scrape_receiver),
+            [request(202, 202)],
+            "there was always room for the second"
+        );
+        assert_dequeued_is_conserved(stats.snapshot());
+    }
+
+    #[tokio::test]
     async fn shutdown_at_observed_blocked_get_peers_send_commits_nothing() {
         let (get_peers, mut get_peers_receiver) = dht_get_peers_channel();
         for value in 0..DHT_GET_PEERS_ROUTE_CAPACITY {
