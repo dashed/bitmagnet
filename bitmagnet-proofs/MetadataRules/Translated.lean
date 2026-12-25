@@ -489,9 +489,8 @@ def lookup.ask
   := do
   if peer < peers
   then ok (lookup.Next.Ask { peer, peers, lacked_room })
-  else do
-    let r ← lookup.without_metadata lacked_room
-    ok (lookup.Next.Over r)
+  else let r ← lookup.without_metadata lacked_room
+       ok (lookup.Next.Over r)
 
 /-- [bitmagnet_metadata_rules::lookup::begin]:
     Source: 'crates/bitmagnet-metadata-rules/src/lookup.rs', lines 40:0-42:1
