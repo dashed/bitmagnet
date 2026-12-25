@@ -1,0 +1,15 @@
+[package]
+name = "bitmagnet-node-answers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+description = "What the crawler does after a node was asked about a hash, small enough to be proven."
+
+# No dependency, ever: Aeneas translates this crate into Lean, and the proofs are about all of it.
+[dependencies]
+
+[lints]
+workspace = true
