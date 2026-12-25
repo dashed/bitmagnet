@@ -97,6 +97,12 @@ model cleanup_owner::bug_sweeps_only_in_a_pause                           proper
 model cleanup_owner::bug_deletes_everything_first                         property Owner::every_job_is_taken
 model cleanup_owner::bug_tries_again_at_once                              invariant Owner::waits_after_an_error
 
+model test_lists::lists                                                   ok
+model test_lists::a_yes_is_possible                                       invariant Run::nobody_says_yes_to_a_second_attempt
+model test_lists::bug_nobody_compares                                     invariant Run::a_yes_means_that_every_test_ran
+model test_lists::bug_a_list_of_an_older_attempt                          invariant Run::a_yes_means_that_every_test_ran
+model test_lists::bug_a_list_that_is_not_there                            invariant Run::a_yes_means_that_every_test_ran
+
 model job_due_now::due_now                                                ok
 model job_due_now::every_user_gets_a_worker                               ok
 model job_due_now::bug_a_pull_before_the_look                             invariant State::an_answer_means_now
