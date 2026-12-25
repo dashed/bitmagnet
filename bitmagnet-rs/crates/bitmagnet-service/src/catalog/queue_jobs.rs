@@ -247,3 +247,83 @@ fn job(row: JobRow) -> Result<QueueJob> {
         created_at: row.created_at,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn counts() -> Counts {
+        let rows = [
+            ("a", "pending", 1),
+            ("a", "processed", 10),
+            ("b", "failed", 100),
+            ("b", "processed", 1000),
+        ];
+        let rows = rows.map(|(queue, status, count)| CountRow {
+            queue: queue.to_owned(),
+            status: status.to_owned(),
+            count,
+        });
+        counted(rows.into()).expect("known statuses")
+    }
+
+    fn page(queues: Option<&[&str]>, statuses: Option<&[QueueJobStatus]>) -> JobPage {
+        let named = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+        let query = JobsQuery {
+            queues: queues.map(named),
+            statuses: statuses.map(<[_]>::to_vec),
+            ..JobsQuery::default()
+        };
+        page_of(&query, &counts(), Vec::new(), false)
+    }
+
+    fn by_queue(page: &JobPage) -> Vec<(&str, u64)> {
+        let counts = page.by_queue.iter();
+        counts
+            .map(|(name, count)| (name.as_str(), *count))
+            .collect()
+    }
+
+    #[test]
+    fn a_filter_does_not_narrow_its_own_counts() {
+        use QueueJobStatus::{Failed, Pending, Processed};
+
+        let all = page(None, None);
+        assert_eq!(all.total, 1111);
+        assert_eq!(by_queue(&all), [("a", 11), ("b", 1100)]);
+        assert_eq!(
+            all.by_status,
+            [(Pending, 1), (Failed, 100), (Processed, 1010)]
+        );
+
+        let some = page(Some(&["a"]), Some(&[Processed]));
+        assert_eq!(some.total, 10);
+        assert_eq!(by_queue(&some), [("a", 10), ("b", 1000)]);
+        assert_eq!(some.by_status, [(Pending, 1), (Processed, 10)]);
+    }
+
+    #[test]
+    fn what_was_asked_for_is_there_without_a_job() {
+        use QueueJobStatus::{Failed, Pending, Processed, Retry};
+
+        let none = page(Some(&["c"]), Some(&[Retry]));
+        assert_eq!(none.total, 0);
+        assert_eq!(by_queue(&none), [("c", 0)]);
+        assert_eq!(none.by_status, [(Retry, 0)]);
+
+        // An empty filter lets nothing through, and still says what there is.
+        let nothing = page(Some(&[]), None);
+        assert_eq!(nothing.total, 0);
+        assert_eq!(by_queue(&nothing), [("a", 11), ("b", 1100)]);
+        assert_eq!(page(None, Some(&[])).total, 0);
+        assert_eq!(
+            page(None, Some(&[])).by_status,
+            [(Pending, 1), (Failed, 100), (Processed, 1010)]
+        );
+    }
+
+    #[test]
+    fn a_job_in_an_unknown_state_is_no_pending_one() {
+        assert!(matches!(status("paused"), Err(Error::Damaged)));
+    }
+}
