@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use bitmagnet_commit_trace::reader::Verdict;
 use bitmagnet_crawler_network::{Shape, World};
 use ephyra::prelude::*;
-use ephyra::{gens, Source, TestResult};
+use ephyra::{gens, Source};
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
 
@@ -24,7 +24,7 @@ use super::door::Door;
 use super::enclosed::Enclosed;
 use super::network::{Event, Network};
 use super::run::{is_a_save, is_welcome, missing, name, names, story, SCALING_FACTOR};
-use super::{alone, in_the_namespace, runtime, what_it_said};
+use super::{alone, in_the_namespace, runtime, what_it_said, Answer};
 
 const BETWEEN_LOOKS: Duration = Duration::from_millis(500);
 const A_SAVE_TAKES: Duration = Duration::from_secs(2);
@@ -293,6 +293,32 @@ fn live(
     runtime.block_on(books.database.drop());
 }
 
+/// What is wrong with what is left of all these lives.
+fn wrong_with(shape: &Shape, lives: &[Vec<End>]) -> Vec<String> {
+    println!("{lives:?} in {shape:?}");
+    let (enclosed, runtime, mut world) = (Enclosed::check(), runtime(), shape.world());
+    // The first life has to find some before it ends.
+    for torrent in world.torrents.iter_mut().step_by(3) {
+        torrent.appears_at = Duration::ZERO;
+    }
+    let wrong = std::thread::scope(|scope| {
+        let (enclosed, runtime, world) = (&enclosed, &runtime, &world);
+        let all = (lives.iter()).flat_map(|ends| Program::BOTH.map(|program| (program, ends)));
+        let lives: Vec<_> = (0..)
+            .zip(all)
+            .map(|(number, (program, ends))| {
+                scope.spawn(move || live(enclosed, runtime, number, program, world, ends))
+            })
+            .collect();
+        // All of them come to their end, also if one fails.
+        (lives.into_iter())
+            .filter_map(|life| life.join().err().map(what_it_said))
+            .collect()
+    });
+    enclosed.nobody_had_a_way_out();
+    wrong
+}
+
 /// It needs a namespace without a way out, with addresses in 45.0.0.0/8. `rust.yml` makes one.
 #[test]
 #[ignore = "requires a network namespace, BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL and BITMAGNET_GO_PROGRAM"]
@@ -334,33 +360,9 @@ fn what_a_crawler_says_it_saved_outlives_it() {
         let outages = [SHORT, LONG].map(|overdue| vec![End::LosesDatabase { after, overdue }]);
         (shape, [vec![ends], outages.to_vec()].concat())
     };
+    let answer = Answer::default();
     let report = check(&config, lives, |(shape, lives): (Shape, Vec<Vec<End>>)| {
-        println!("{lives:?} in {shape:?}");
-        let (enclosed, runtime, mut world) = (Enclosed::check(), runtime(), shape.world());
-        // The first life has to find some before it ends.
-        for torrent in world.torrents.iter_mut().step_by(3) {
-            torrent.appears_at = Duration::ZERO;
-        }
-        let wrong: Vec<String> = std::thread::scope(|scope| {
-            let (enclosed, runtime, world) = (&enclosed, &runtime, &world);
-            let all = (lives.iter()).flat_map(|ends| Program::BOTH.map(|program| (program, ends)));
-            let lives: Vec<_> = (0..)
-                .zip(all)
-                .map(|(number, (program, ends))| {
-                    scope.spawn(move || live(enclosed, runtime, number, program, world, ends))
-                })
-                .collect();
-            // All of them come to their end, also if one fails.
-            (lives.into_iter())
-                .filter_map(|life| life.join().err().map(what_it_said))
-                .collect()
-        });
-        enclosed.nobody_had_a_way_out();
-        if wrong.is_empty() {
-            TestResult::Pass
-        } else {
-            TestResult::fail(wrong.join("\n\n"))
-        }
+        answer.of(|| wrong_with(&shape, &lives))
     });
     println!("{report}");
     report.assert_passed();
