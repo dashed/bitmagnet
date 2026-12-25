@@ -59,6 +59,7 @@
 mod aggregations;
 mod criteria;
 mod facets;
+mod natural;
 mod options;
 mod order;
 mod params;
@@ -72,6 +73,7 @@ pub use criteria::{
     VideoCodec, VideoModifier, VideoResolution, VideoSource,
 };
 pub use facets::{fetch_aggregations, fetch_aggregations_grouped_for_candidates};
+pub use natural::natural_cmp;
 pub use options::{FacetRequest, SearchBuildConfig, SearchOptions, TorrentContentFacet};
 pub use order::{OrderDirection, TorrentContentOrder, TorrentContentOrderField};
 pub use params::TorznabSearchParams;
