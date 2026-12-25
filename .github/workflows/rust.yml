@@ -1361,7 +1361,7 @@ jobs:
           cargo test --no-run -p bitmagnet-processor --test persist_pg --test writer_load_pg --test worker_pg --test batch_cleanup_pg
           cargo test --no-run -p bitmagnet-commit-trace --test reader --test observer_pg --test recorded
           cargo test --no-run -p bitmagnet-live-parity --test job_parity --test cleanup_parity --test feed_parity
-          cargo test --no-run -p bitmagnet-torznab --lib --test parity_pg
+          cargo test --no-run -p bitmagnet-torznab --lib --test parity_pg --test stop_pg
           cargo test --no-run -p bitmagnet-graphql --test torrent_files_pg --test queue_jobs_pg --test torrent_tag_mutations_pg --test queue_mutations_pg --test torrent_delete_mutations_pg --test torrent_reprocess_mutations_pg --test metrics_pg --test full_reader_pg
           cd ..
           CGO_ENABLED=0 go test -tags integration -c -o "$RUNNER_TEMP/joboracle" ./internal/processor/processortest
@@ -1713,9 +1713,10 @@ jobs:
           GRANT SELECT ON ALL TABLES IN SCHEMA public TO bitmagnet_torznab_reader_ci;
           SQL
           cargo test --manifest-path bitmagnet-rs/Cargo.toml \
-            -p bitmagnet-torznab --test parity_pg -- \
+            -p bitmagnet-torznab --test parity_pg --test stop_pg -- \
             --ignored --exact real_pg_router_matches_go_goldens_without_mutation \
             a_torrent_is_in_one_of_the_categories_that_are_asked_for \
+            a_stop_waits_for_a_feed_that_is_under_way \
             --test-threads=1
       # It fails if one of them did, and runs even if a step before it failed.
       - name: Wait for the steps in the background
