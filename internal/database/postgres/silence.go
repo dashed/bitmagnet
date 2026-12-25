@@ -21,8 +21,9 @@ type patience struct {
 	// atRest is for a connection that nobody has taken. The pool asks on it whether the server is still there before
 	// it gives it away.
 	atRest time.Duration
-	// inTransaction is for how long we may be silent while a transaction is open. PostgreSQL keeps it. A job of the
-	// queue has a transaction open while it works, for up to ten minutes.
+	// inTransaction is for how long we may be silent while a transaction is open. PostgreSQL keeps it. It must be longer
+	// than the longest job of the queue, which may take ten minutes. Its server has a transaction open while the job
+	// runs, and nobody else does anything between two statements that takes long.
 	inTransaction time.Duration
 }
 
