@@ -80,7 +80,7 @@ where
 
 /// What `any_part` may do is all that `read` does.
 fn reads_a_part(read: fn(&mut Cursor<'static>) -> Option<&'static [u8]>) {
-    let bytes = Box::leak(Box::new(kani::any()));
+    let bytes: &'static [u8; LONGEST] = Box::leak(Box::new(kani::any()));
     let mut cursor = any_short_cursor(bytes);
     let start = cursor.offset;
 
@@ -123,7 +123,7 @@ fn a_number_is_a_part_of_the_input() {
 #[kani::stub(Cursor::parse_bytes, any_string)]
 #[kani::stub(Cursor::parse_integer_raw, any_number)]
 fn a_skipped_value_ends_inside_the_input() {
-    let bytes = kani::any();
+    let bytes: [u8; LONGEST] = kani::any();
     let mut cursor = any_short_cursor(&bytes);
     let start = cursor.offset;
     let skipped = cursor.skip_generic(kani::any()).is_ok();
@@ -138,7 +138,7 @@ fn a_skipped_value_ends_inside_the_input() {
 #[kani::stub(Cursor::begin_value, begin_uncounted)]
 #[kani::stub(Cursor::parse_raw_bytes, any_raw_string)]
 fn a_skipped_raw_value_ends_inside_the_input() {
-    let bytes = kani::any();
+    let bytes: [u8; LONGEST] = kani::any();
     let mut cursor = any_short_cursor(&bytes);
     let start = cursor.offset;
     let skipped = cursor.skip_raw(kani::any()).is_ok();
