@@ -75,6 +75,16 @@ struct Seen {
     locks: Vec<(String, bool)>,
 }
 
+/// The same as PostgreSQL has it. Each of the holders has the mode at its place.
+#[derive(sqlx::FromRow)]
+struct ActiveJob {
+    id: String,
+    fingerprint: String,
+    is_due: bool,
+    holders: Vec<String>,
+    modes: Vec<String>,
+}
+
 impl Seen {
     fn runs(&self) -> bool {
         self.locks.iter().any(|(who, _)| !is_caller(who))
@@ -262,12 +272,13 @@ impl Drive {
 
     /// The jobs that wait or run, by their numbers.
     async fn jobs(&self) -> Result<BTreeMap<usize, Seen>> {
-        let rows: Vec<(String, String, bool, Vec<String>, Vec<String>)> = sqlx::query_as(
-            "SELECT id, fingerprint, status = 'pending' AND run_after <= clock_timestamp(), \
+        let rows: Vec<ActiveJob> = sqlx::query_as(
+            "SELECT id, fingerprint, \
+               status = 'pending' AND run_after <= clock_timestamp() AS is_due, \
                ARRAY(SELECT split_part(application_name, ' #', 1) \
                      FROM unnest(pids) WITH ORDINALITY AS holder(pid, place) \
-                     LEFT JOIN pg_stat_activity USING (pid) ORDER BY place), \
-               coalesce(modes, '{}') \
+                     LEFT JOIN pg_stat_activity USING (pid) ORDER BY place) AS holders, \
+               coalesce(modes, '{}') AS modes \
              FROM queue_jobs \
              LEFT JOIN pgrowlocks('public.queue_jobs') ON locked_row = queue_jobs.ctid \
              WHERE status IN ('pending', 'retry')",
@@ -275,13 +286,14 @@ impl Drive {
         .fetch_all(&self.database.pool)
         .await?;
         let mut jobs = BTreeMap::new();
-        for (id, fingerprint, is_due, holders, modes) in rows {
+        for row in rows {
             let number = (1..=MOST_COPIES)
-                .find(|number| numbered(&self.job, *number) == fingerprint)
-                .with_context(|| format!("an unusual job {fingerprint}"))?;
-            let locks = (holders.into_iter().zip(modes))
+                .find(|number| numbered(&self.job, *number) == row.fingerprint)
+                .with_context(|| format!("an unusual job {}", row.fingerprint))?;
+            let locks = (row.holders.into_iter().zip(row.modes))
                 .map(|(who, mode)| (who, mode.contains("Share")))
                 .collect();
+            let (id, is_due) = (row.id, row.is_due);
             jobs.insert(number, Seen { id, is_due, locks });
         }
         Ok(jobs)
