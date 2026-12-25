@@ -1,4 +1,4 @@
-name: Go with limits, silent database (trial)
+name: What becomes of an interrupted save of Go (trial)
 
 # Only for the branch on which the whole crawlers are tried out. It is never merged.
 on:
@@ -14,7 +14,11 @@ concurrency:
 
 jobs:
   network:
-    name: whole crawlers in a namespace without a way out
+    name: silent transactions end after ${{ matrix.minutes }} minutes (0 is never)
+    strategy:
+      fail-fast: false
+      matrix:
+        minutes: [15, 0]
     runs-on: ubuntu-latest
     timeout-minutes: 75
     env:
@@ -34,6 +38,10 @@ jobs:
         with:
           workspaces: bitmagnet-rs
           cache-on-failure: true
+      - name: Only the lives that are interrupted in a save
+        run: |
+          sed -i 's/Silence::ALL.map(/[Silence::Batch].map(/' bitmagnet-rs/crates/bitmagnet-dht-crawler-app/tests/whole_crawler/silence.rs
+          git diff --exit-code && exit 1 || true
       - name: The network alone
         if: ${{ !cancelled() }}
         working-directory: bitmagnet-rs
@@ -50,7 +58,9 @@ jobs:
             || git worktree add --quiet --detach "$RUNNER_TEMP/go" "$(git ls-remote origin refs/heads/feat/go-answer-limit | cut -f1)"
           flush="$(git ls-remote origin refs/heads/fix/go-flush-time | cut -f1)"
           (cd "$RUNNER_TEMP/go" && git checkout --quiet "$flush" -- internal/blocking && grep -c maxFlushTime internal/blocking/manager.go \
-            && grep -n 'limitSilence(config' internal/database/postgres/postgres.go && go build -o "$RUNNER_TEMP/bitmagnet" .)
+            && grep -n 'limitSilence(config' internal/database/postgres/postgres.go \
+            && sed -i 's/inTransaction: 15 \* time.Minute}/inTransaction: ${{ matrix.minutes }} * time.Minute}/' internal/database/postgres/silence.go \
+            && grep 'inTransaction: ${{ matrix.minutes }} \*' internal/database/postgres/silence.go && go build -o "$RUNNER_TEMP/bitmagnet" .)
           go install github.com/pressly/goose/v3/cmd/goose@v3.24.1
           enclosed "$(go env GOPATH)/bin/goose" -dir migrations postgres \
             "$BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL?sslmode=disable" up
@@ -60,9 +70,3 @@ jobs:
         run: |
           BITMAGNET_GO_PROGRAM="$RUNNER_TEMP/bitmagnet" enclosed \
             cargo test --offline --locked -p bitmagnet-dht-crawler-app --test whole_crawler -- --ignored --nocapture --test-threads=1 go_with_limits_saves
-      - name: Lints
-        if: ${{ !cancelled() }}
-        working-directory: bitmagnet-rs
-        run: |
-          cargo fmt --all --check
-          cargo clippy --locked -p bitmagnet-crawler-network -p bitmagnet-dht-crawler-app --all-targets --keep-going -- -D warnings
