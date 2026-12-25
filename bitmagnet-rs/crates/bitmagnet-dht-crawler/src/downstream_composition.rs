@@ -780,6 +780,7 @@ mod tests {
             .unwrap();
         let mut runtime = DhtRuntime::start(DhtRuntimeConfig {
             bind_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            reach: bitmagnet_dht::Reach::Anybody,
             ..DhtRuntimeConfig::default()
         })
         .await
@@ -888,6 +889,7 @@ mod tests {
             .unwrap();
         let runtime = DhtRuntime::start(DhtRuntimeConfig {
             bind_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            reach: bitmagnet_dht::Reach::Anybody,
             ..DhtRuntimeConfig::default()
         })
         .await
@@ -984,6 +986,7 @@ mod tests {
 
         let mut runtime = DhtRuntime::start(DhtRuntimeConfig {
             bind_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            reach: bitmagnet_dht::Reach::Anybody,
             ..DhtRuntimeConfig::default()
         })
         .await

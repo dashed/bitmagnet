@@ -15,7 +15,7 @@ const FIXTURE_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../testdata/parity/dht/dht_crawler_composition.jsonl"
 ));
-const FIXTURE_SHA256: &str = "d13e8bb763c4987a5a65a5254110cf272840ada7aeb4438f207d1999e196e415";
+const FIXTURE_SHA256: &str = "b80fab604941922429bc86197968c71a15b3f3a818873406bc7232e122b0d011";
 const FIXTURE_BYTE_LENGTH: usize = 14_725;
 const FIXTURE_ID: &str = "production_construction_and_lifecycle_source_contract";
 
@@ -246,7 +246,7 @@ const NORMALIZED_AST_SHA256: [(&str, &str); 16] = [
     ),
     (
         "metainforequester.New",
-        "4ef3e1d45eadf204d63dd85f83e06f7a7bd869a68ba6b5f0d451352f5f9c17f5",
+        "ac49e4e03670aee2fa395b09f1b40c87bca6f32449bf6175132543d83fd97cee",
     ),
     (
         "persist.persistScrapedTorrentSources",
@@ -323,7 +323,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 17] = [
     (
         "internal/dhtcrawler/request_meta_info.go",
         include_bytes!("../../../../internal/dhtcrawler/request_meta_info.go"),
-        "2bff25d795f7716e3c10e96c22dffe69266607ab0ce4b677f6e9872e3b5d8d62",
+        "4da51f4ed632a7d77a37640987194b4a5a9b7d07bfbae11c478ee747153c4692",
     ),
     (
         "internal/protocol/dht/dhtfx/module.go",
@@ -343,7 +343,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 17] = [
     (
         "internal/protocol/metainfo/metainforequester/factory.go",
         include_bytes!("../../../../internal/protocol/metainfo/metainforequester/factory.go"),
-        "c16eac60c6c84b21b70602613641d0a6b08354a1a6412c1e3409831db613571a",
+        "723c4366c60f6581c581c9ca693b264bd637efdfde7993caa7b7f2e6ebc84a21",
     ),
     (
         "internal/protocol/metainfo/metainforequester/limiter.go",
@@ -383,12 +383,12 @@ const PREREQUISITES: [(&str, &[u8], &str); 9] = [
     (
         "testdata/parity/dht/dht_crawler_persist_torrents.jsonl",
         include_bytes!("../../../../testdata/parity/dht/dht_crawler_persist_torrents.jsonl"),
-        "f2fa948ef593ba4c5c58f9abccbfb61ea58e1252a417b8f07a061ebee23cf324",
+        "1024eed885ec04f6eb033fb2197a782d0e66a587ea429258fa7d224934f6aaef",
     ),
     (
         "testdata/parity/dht/dht_crawler_request_meta_info.jsonl",
         include_bytes!("../../../../testdata/parity/dht/dht_crawler_request_meta_info.jsonl"),
-        "1f076ab16fc1f01e2846e1f390bf406eaf176644a30f01001b1f51ade725e0aa",
+        "0377a69abe575d7bd10d95940003e2bc90825d09b01334eeb2d1067184014f75",
     ),
     (
         "testdata/parity/dht/dht_crawler_scrape.jsonl",
@@ -408,7 +408,7 @@ const PREREQUISITES: [(&str, &[u8], &str); 9] = [
     (
         "testdata/parity/dht/metainfo_requester.jsonl",
         include_bytes!("../../../../testdata/parity/dht/metainfo_requester.jsonl"),
-        "6c517c2d64b4b91849a94b68f4643df458865179312d57bf1b82fd7492f54bd2",
+        "7e90724fae4c01b89ca70cd6f0be8f995cef6215cdff5ffb77785862e1c703a7",
     ),
 ];
 

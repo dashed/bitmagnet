@@ -1,4 +1,4 @@
-use std::future::Future;
+use std::future::{pending, Future};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::num::NonZeroUsize;
 use std::time::Duration;
@@ -6,13 +6,14 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::{JoinError, JoinHandle};
 
+use crate::outbound::QueryWayOut;
 use crate::{
     assert_dht_channel_capacity, dht_discovery_channel, CryptoTransactionIdIssuer, DhtClient,
     DhtClientError, DhtConcurrentSupervisor, DhtConcurrentSupervisorExit, DhtDiscoveryReceiver,
     DhtDiscoveryStatsHandle, DhtDispatcher, DhtInboundRateLimiter, DhtInboundStats,
     DhtOutboundRateLimiter, DhtRateLimitWaitError, DhtResponder, DhtRuntimeHealthHandle,
-    FindNodeResult, GetPeersResult, GetPeersScrapeResult, Id20, KTable, PingResult,
-    ReceiveDispatchError, SampleInfoHashesResult, TokioIpv4UdpError, TokioIpv4UdpTransport,
+    FindNodeResult, GetPeersResult, GetPeersScrapeResult, Id20, KTable, NotPublic, PingResult,
+    Reach, ReceiveDispatchError, SampleInfoHashesResult, TokioIpv4UdpError, TokioIpv4UdpTransport,
     TokioIpv4UdpWeakSendError, TokioIpv4UdpWeakSender, TransactionRegistry,
 };
 
@@ -36,6 +37,8 @@ pub struct DhtRuntimeConfig {
     /// crawler producers. The production default is exactly 1,000; configured
     /// values must not exceed [`crate::DHT_CHANNEL_MAX_CAPACITY`].
     pub discovery_capacity: NonZeroUsize,
+    /// Whom queries are sent to. Replies go to wherever a query came from.
+    pub reach: Reach,
 }
 
 impl Default for DhtRuntimeConfig {
@@ -46,6 +49,7 @@ impl Default for DhtRuntimeConfig {
             sample_infohashes_interval: 10,
             discovery_capacity: NonZeroUsize::new(DHT_DISCOVERY_QUEUE_CAPACITY)
                 .expect("production discovery capacity is nonzero"),
+            reach: Reach::default(),
         }
     }
 }
@@ -111,6 +115,13 @@ pub enum DhtRuntimeControlledQueryError {
         #[source]
         DhtRateLimitWaitError,
     ),
+    /// The node has an address that nothing is sent to.
+    #[error("DHT query was not sent: {0}")]
+    Refused(
+        #[from]
+        #[source]
+        NotPublic,
+    ),
     /// Admission succeeded and the existing typed query path failed.
     #[error("DHT runtime query failed after admission: {0}")]
     Query(
@@ -125,7 +136,7 @@ pub enum DhtRuntimeControlledQueryError {
 /// Clones share the production transaction registry and outbound rate limiter.
 /// The weak sender upgrades the socket only for the duration of an admitted
 /// send, so retained client handles cannot keep the runtime's bound port open.
-/// Each convenience method uses the limiter's unbounded `wait` admission. The
+/// Each convenience method waits for the limiter without a deadline. The
 /// corresponding `*_with_admission` method exposes only the admission wait's
 /// deadline and cancellation: once admission succeeds, that cancellation
 /// future is dropped and the configured response timeout starts only after the
@@ -134,7 +145,7 @@ pub enum DhtRuntimeControlledQueryError {
 #[derive(Clone)]
 pub struct DhtRuntimeClient {
     client: DhtClient<CryptoTransactionIdIssuer>,
-    sender: TokioIpv4UdpWeakSender,
+    way_out: QueryWayOut,
     outbound_rate_limiter: DhtOutboundRateLimiter,
     health: DhtRuntimeHealthHandle,
 }
@@ -144,11 +155,11 @@ impl DhtRuntimeClient {
         local_id: Id20,
         registry: &TransactionRegistry<CryptoTransactionIdIssuer>,
         query_timeout: Duration,
-        sender: TokioIpv4UdpWeakSender,
+        way_out: QueryWayOut,
     ) -> Self {
         Self {
             client: DhtClient::new(local_id, registry, query_timeout),
-            sender,
+            way_out,
             outbound_rate_limiter: DhtOutboundRateLimiter::new(),
             health: DhtRuntimeHealthHandle::new(),
         }
@@ -158,7 +169,7 @@ impl DhtRuntimeClient {
     /// remains live. The value itself is not a liveness check.
     #[must_use]
     pub const fn local_addr(&self) -> SocketAddrV4 {
-        self.sender.local_addr()
+        self.way_out.local_addr()
     }
 
     /// Clone sender-free outbound query health observations.
@@ -168,12 +179,11 @@ impl DhtRuntimeClient {
     }
 
     /// Admit, send, and await one typed `ping` query.
-    pub async fn ping(&self, remote: SocketAddr) -> Result<PingResult, DhtRuntimeClientError> {
-        self.outbound_rate_limiter.wait(remote).await;
-        let result = self.client.ping(&mut self.sender.clone(), remote).await;
-        self.health
-            .record_query_completion(go_server_query_was_successful(&result));
-        result
+    pub async fn ping(
+        &self,
+        remote: SocketAddr,
+    ) -> Result<PingResult, DhtRuntimeControlledQueryError> {
+        self.ping_with_admission(remote, None, pending()).await
     }
 
     /// Admit with caller controls, then immediately send and await `ping`.
@@ -186,7 +196,7 @@ impl DhtRuntimeClient {
     where
         F: Future<Output = ()>,
     {
-        let mut sender = self
+        let (mut sender, remote) = self
             .admitted_sender(remote, admission_deadline, admission_cancellation)
             .await?;
         let result = self.client.ping(&mut sender, remote).await;
@@ -200,15 +210,9 @@ impl DhtRuntimeClient {
         &self,
         remote: SocketAddr,
         target: Id20,
-    ) -> Result<FindNodeResult, DhtRuntimeClientError> {
-        self.outbound_rate_limiter.wait(remote).await;
-        let result = self
-            .client
-            .find_node(&mut self.sender.clone(), remote, target)
-            .await;
-        self.health
-            .record_query_completion(go_server_query_was_successful(&result));
-        result
+    ) -> Result<FindNodeResult, DhtRuntimeControlledQueryError> {
+        self.find_node_with_admission(remote, target, None, pending())
+            .await
     }
 
     /// Admit with caller controls, then immediately send and await `find_node`.
@@ -222,7 +226,7 @@ impl DhtRuntimeClient {
     where
         F: Future<Output = ()>,
     {
-        let mut sender = self
+        let (mut sender, remote) = self
             .admitted_sender(remote, admission_deadline, admission_cancellation)
             .await?;
         let result = self.client.find_node(&mut sender, remote, target).await;
@@ -236,15 +240,9 @@ impl DhtRuntimeClient {
         &self,
         remote: SocketAddr,
         info_hash: Id20,
-    ) -> Result<GetPeersResult, DhtRuntimeClientError> {
-        self.outbound_rate_limiter.wait(remote).await;
-        let result = self
-            .client
-            .get_peers(&mut self.sender.clone(), remote, info_hash)
-            .await;
-        self.health
-            .record_query_completion(go_server_query_was_successful(&result));
-        result
+    ) -> Result<GetPeersResult, DhtRuntimeControlledQueryError> {
+        self.get_peers_with_admission(remote, info_hash, None, pending())
+            .await
     }
 
     /// Admit with caller controls, then immediately send and await `get_peers`.
@@ -258,7 +256,7 @@ impl DhtRuntimeClient {
     where
         F: Future<Output = ()>,
     {
-        let mut sender = self
+        let (mut sender, remote) = self
             .admitted_sender(remote, admission_deadline, admission_cancellation)
             .await?;
         let result = self.client.get_peers(&mut sender, remote, info_hash).await;
@@ -272,15 +270,9 @@ impl DhtRuntimeClient {
         &self,
         remote: SocketAddr,
         info_hash: Id20,
-    ) -> Result<GetPeersScrapeResult, DhtRuntimeClientError> {
-        self.outbound_rate_limiter.wait(remote).await;
-        let result = self
-            .client
-            .get_peers_scrape(&mut self.sender.clone(), remote, info_hash)
-            .await;
-        self.health
-            .record_query_completion(go_server_query_was_successful(&result));
-        result
+    ) -> Result<GetPeersScrapeResult, DhtRuntimeControlledQueryError> {
+        self.get_peers_scrape_with_admission(remote, info_hash, None, pending())
+            .await
     }
 
     /// Admit with caller controls, then immediately send and await BEP-33 scrape.
@@ -294,7 +286,7 @@ impl DhtRuntimeClient {
     where
         F: Future<Output = ()>,
     {
-        let mut sender = self
+        let (mut sender, remote) = self
             .admitted_sender(remote, admission_deadline, admission_cancellation)
             .await?;
         let result = self
@@ -311,15 +303,9 @@ impl DhtRuntimeClient {
         &self,
         remote: SocketAddr,
         target: Id20,
-    ) -> Result<SampleInfoHashesResult, DhtRuntimeClientError> {
-        self.outbound_rate_limiter.wait(remote).await;
-        let result = self
-            .client
-            .sample_infohashes(&mut self.sender.clone(), remote, target)
-            .await;
-        self.health
-            .record_query_completion(go_server_query_was_successful(&result));
-        result
+    ) -> Result<SampleInfoHashesResult, DhtRuntimeControlledQueryError> {
+        self.sample_infohashes_with_admission(remote, target, None, pending())
+            .await
     }
 
     /// Admit with caller controls, then immediately send and await BEP-51.
@@ -333,7 +319,7 @@ impl DhtRuntimeClient {
     where
         F: Future<Output = ()>,
     {
-        let mut sender = self
+        let (mut sender, remote) = self
             .admitted_sender(remote, admission_deadline, admission_cancellation)
             .await?;
         let result = self
@@ -350,7 +336,7 @@ impl DhtRuntimeClient {
         remote: SocketAddr,
         admission_deadline: Option<tokio::time::Instant>,
         admission_cancellation: F,
-    ) -> Result<TokioIpv4UdpWeakSender, DhtRuntimeControlledQueryError>
+    ) -> Result<(TokioIpv4UdpWeakSender, SocketAddr), DhtRuntimeControlledQueryError>
     where
         F: Future<Output = ()>,
     {
@@ -358,7 +344,7 @@ impl DhtRuntimeClient {
             .wait_with(remote, admission_deadline, admission_cancellation)
             .await
             .map_err(DhtRuntimeControlledQueryError::Admission)?;
-        Ok(self.sender.clone())
+        Ok(self.way_out.to(remote)?)
     }
 }
 
@@ -431,8 +417,12 @@ impl DhtRuntime {
             .map_err(DhtRuntimeStartError::Transport)?;
         let local_addr = transport.local_addr();
         let (receiver, sender) = transport.into_parts();
-        let weak_sender = sender.downgrade();
-        let client = DhtRuntimeClient::new(local_id, &registry, config.query_timeout, weak_sender);
+        let client = DhtRuntimeClient::new(
+            local_id,
+            &registry,
+            config.query_timeout,
+            QueryWayOut::new(sender.downgrade(), config.reach),
+        );
         let health = client.health();
 
         let mut supervisor = DhtConcurrentSupervisor::new(
@@ -702,6 +692,7 @@ mod tests {
         );
         let _ = DhtRuntime::start(DhtRuntimeConfig {
             bind_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            reach: Reach::Anybody,
             discovery_capacity: over_max,
             ..DhtRuntimeConfig::default()
         })
@@ -712,6 +703,7 @@ mod tests {
     async fn configured_discovery_capacity_is_used_by_the_live_runtime() {
         let mut runtime = DhtRuntime::start(DhtRuntimeConfig {
             bind_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            reach: Reach::Anybody,
             discovery_capacity: NonZeroUsize::new(2).unwrap(),
             ..DhtRuntimeConfig::default()
         })
@@ -864,7 +856,7 @@ mod tests {
             id(1),
             &registry,
             Duration::from_secs(60),
-            sender.downgrade(),
+            QueryWayOut::new(sender.downgrade(), Reach::Anybody),
         );
         client.health.mark_started();
         let health = client.health();
@@ -899,6 +891,7 @@ mod tests {
     async fn controlled_methods_forward_all_five_typed_queries() {
         let runtime = DhtRuntime::start(DhtRuntimeConfig {
             bind_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            reach: Reach::Anybody,
             query_timeout: Duration::from_secs(1),
             ..DhtRuntimeConfig::default()
         })
@@ -911,7 +904,7 @@ mod tests {
             local_id,
             &runtime.registry,
             Duration::from_secs(1),
-            client.sender.clone(),
+            client.way_out.clone(),
         );
         second_client.health.mark_started();
         let second_health = second_client.health();
@@ -980,6 +973,44 @@ mod tests {
         ));
     }
 
+    /// This machine stands for all addresses that nobody on the public network has.
+    #[tokio::test]
+    async fn no_query_goes_to_an_address_that_is_not_public() {
+        let runtime = DhtRuntime::start(DhtRuntimeConfig {
+            bind_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            ..DhtRuntimeConfig::default()
+        })
+        .await
+        .unwrap();
+        let here = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let remote = here.local_addr().unwrap();
+        let client = runtime.client();
+
+        for error in [
+            client.ping(remote).await.unwrap_err(),
+            client.find_node(remote, id(1)).await.unwrap_err(),
+            client.get_peers(remote, id(1)).await.unwrap_err(),
+            client.get_peers_scrape(remote, id(1)).await.unwrap_err(),
+            client.sample_infohashes(remote, id(1)).await.unwrap_err(),
+        ] {
+            assert!(
+                matches!(error, DhtRuntimeControlledQueryError::Refused(NotPublic(addr)) if addr == remote),
+                "{error}"
+            );
+        }
+        assert_eq!(runtime.registry.pending_count(), 0);
+
+        // The first that comes is a reply: those still go to where the query came from.
+        here.send_to(&fixed_ping_query(b"aa"), runtime.local_addr())
+            .await
+            .unwrap();
+        let mut bytes = [0; 1_024];
+        let (length, _) = here.recv_from(&mut bytes).await.unwrap();
+        let reply = KrpcMessage::decode_inbound(&bytes[..length]).unwrap();
+        assert_eq!(reply.transaction_id.as_bytes(), b"aa");
+        assert!(reply.response.is_some());
+    }
+
     #[tokio::test]
     async fn raw_loopback_burst_allows_ten_then_sends_exact_go_201_and_releases_port() {
         const ALLOWED_TIDS: [[u8; 2]; 10] = [
@@ -989,6 +1020,7 @@ mod tests {
 
         let mut runtime = DhtRuntime::start(DhtRuntimeConfig {
             bind_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            reach: Reach::Anybody,
             query_timeout: Duration::from_secs(1),
             ..DhtRuntimeConfig::default()
         })
@@ -1105,6 +1137,7 @@ mod tests {
     async fn shared_socket_self_query_shutdown_and_weak_client_lifecycle() {
         let runtime = DhtRuntime::start(DhtRuntimeConfig {
             bind_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            reach: Reach::Anybody,
             query_timeout: Duration::from_secs(1),
             ..DhtRuntimeConfig::default()
         })
@@ -1136,9 +1169,9 @@ mod tests {
         let stopped = client.ping(SocketAddr::V4(local_addr)).await;
         assert!(matches!(
             stopped,
-            Err(DhtClientError::QuerySend(QuerySendError::Register(
-                RegisterError::RegistryClosed
-            )))
+            Err(DhtRuntimeControlledQueryError::Query(
+                DhtClientError::QuerySend(QuerySendError::Register(RegisterError::RegistryClosed))
+            ))
         ));
         assert_eq!(health.snapshot(), DhtRuntimeHealthSnapshot::default());
 
@@ -1150,6 +1183,7 @@ mod tests {
     async fn dropping_discovery_receiver_never_terminates_or_changes_runtime_replies() {
         let mut runtime = DhtRuntime::start(DhtRuntimeConfig {
             bind_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            reach: Reach::Anybody,
             query_timeout: Duration::from_secs(1),
             ..DhtRuntimeConfig::default()
         })
@@ -1191,6 +1225,7 @@ mod tests {
     async fn runtime_drop_closes_taken_discovery_receiver_while_stats_remain_readable() {
         let mut runtime = DhtRuntime::start(DhtRuntimeConfig {
             bind_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            reach: Reach::Anybody,
             query_timeout: Duration::from_secs(1),
             ..DhtRuntimeConfig::default()
         })
@@ -1218,6 +1253,7 @@ mod tests {
     async fn drop_closes_registry_for_retained_weak_client() {
         let runtime = DhtRuntime::start(DhtRuntimeConfig {
             bind_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            reach: Reach::Anybody,
             query_timeout: Duration::from_secs(1),
             ..DhtRuntimeConfig::default()
         })
@@ -1241,9 +1277,9 @@ mod tests {
 
         assert!(matches!(
             client.ping(remote).await,
-            Err(DhtClientError::QuerySend(QuerySendError::Register(
-                RegisterError::RegistryClosed
-            )))
+            Err(DhtRuntimeControlledQueryError::Query(
+                DhtClientError::QuerySend(QuerySendError::Register(RegisterError::RegistryClosed))
+            ))
         ));
     }
 
@@ -1251,6 +1287,7 @@ mod tests {
     async fn run_until_shutdown_ready_signal_joins_and_releases_owned_resources() {
         let mut runtime = DhtRuntime::start(DhtRuntimeConfig {
             bind_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            reach: Reach::Anybody,
             query_timeout: Duration::from_secs(1),
             ..DhtRuntimeConfig::default()
         })
@@ -1438,9 +1475,11 @@ mod tests {
 
             assert!(matches!(
                 client.ping(remote).await,
-                Err(DhtClientError::QuerySend(QuerySendError::Register(
-                    RegisterError::RegistryClosed
-                )))
+                Err(DhtRuntimeControlledQueryError::Query(
+                    DhtClientError::QuerySend(QuerySendError::Register(
+                        RegisterError::RegistryClosed
+                    ))
+                ))
             ));
         }
     }
@@ -1470,7 +1509,9 @@ mod tests {
 
             assert!(matches!(
                 query.await.unwrap(),
-                Err(DhtClientError::RegistryClosed)
+                Err(DhtRuntimeControlledQueryError::Query(
+                    DhtClientError::RegistryClosed
+                ))
             ));
             assert_eq!(registry.pending_count(), 0);
             assert_registry_closed(&retained_client, remote).await;
@@ -1492,7 +1533,7 @@ mod tests {
             local_id,
             &registry,
             Duration::from_secs(1),
-            sender.downgrade(),
+            QueryWayOut::new(sender.downgrade(), Reach::Anybody),
         );
         let (shutdown_tx, _shutdown_rx) = watch::channel(false);
         let (panic_tx, panic_rx) = oneshot::channel();
@@ -1530,7 +1571,9 @@ mod tests {
         assert_eq!(classify_join_error(&join_error), "panic");
         assert!(matches!(
             query.await.unwrap(),
-            Err(DhtClientError::RegistryClosed)
+            Err(DhtRuntimeControlledQueryError::Query(
+                DhtClientError::RegistryClosed
+            ))
         ));
         assert_eq!(registry.pending_count(), 0);
         assert_registry_closed(&client, remote).await;
@@ -1590,6 +1633,7 @@ mod tests {
                 DhtRateLimitWaitError::Cancelled => "admission_cancelled",
                 DhtRateLimitWaitError::WouldExceedDeadline => "admission_deadline",
             },
+            DhtRuntimeControlledQueryError::Refused(_) => "refused",
             DhtRuntimeControlledQueryError::Query(error) => classify_client_error(error),
         }
     }
@@ -1608,7 +1652,7 @@ mod tests {
         runtime: DhtRuntime,
         registry: TransactionRegistry<CryptoTransactionIdIssuer>,
         retained_client: DhtRuntimeClient,
-        query: JoinHandle<Result<PingResult, DhtRuntimeClientError>>,
+        query: JoinHandle<Result<PingResult, DhtRuntimeControlledQueryError>>,
         local_addr: SocketAddrV4,
         remote: SocketAddr,
         _blackhole: UdpSocket,
@@ -1617,6 +1661,7 @@ mod tests {
     async fn pending_blackhole_query() -> PendingBlackhole {
         let runtime = DhtRuntime::start(DhtRuntimeConfig {
             bind_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            reach: Reach::Anybody,
             query_timeout: Duration::from_secs(60),
             ..DhtRuntimeConfig::default()
         })
@@ -1733,9 +1778,9 @@ mod tests {
     async fn assert_registry_closed(client: &DhtRuntimeClient, remote: SocketAddr) {
         assert!(matches!(
             client.ping(remote).await,
-            Err(DhtClientError::QuerySend(QuerySendError::Register(
-                RegisterError::RegistryClosed
-            )))
+            Err(DhtRuntimeControlledQueryError::Query(
+                DhtClientError::QuerySend(QuerySendError::Register(RegisterError::RegistryClosed))
+            ))
         ));
     }
 
@@ -1807,7 +1852,7 @@ mod tests {
             local_id,
             &registry,
             Duration::from_secs(1),
-            sender.downgrade(),
+            QueryWayOut::new(sender.downgrade(), Reach::Anybody),
         );
         let (shutdown_tx, _shutdown_rx) = watch::channel(false);
         let task_registry = registry.clone();
@@ -1850,7 +1895,7 @@ mod tests {
             local_id,
             &registry,
             Duration::from_secs(1),
-            sender.downgrade(),
+            QueryWayOut::new(sender.downgrade(), Reach::Anybody),
         );
         let (shutdown_tx, _shutdown_rx) = watch::channel(false);
         let task = tokio::spawn(async move {
@@ -1888,8 +1933,12 @@ mod tests {
         let transport = TokioIpv4UdpTransport::bind_loopback().await.unwrap();
         let remote = SocketAddr::V4(transport.local_addr());
         let (receiver, sender) = transport.into_parts();
-        let client =
-            DhtRuntimeClient::new(id(9), &registry, Duration::from_secs(4), sender.downgrade());
+        let client = DhtRuntimeClient::new(
+            id(9),
+            &registry,
+            Duration::from_secs(4),
+            QueryWayOut::new(sender.downgrade(), Reach::Anybody),
+        );
         drop(receiver);
         drop(sender);
         (client, registry, remote)

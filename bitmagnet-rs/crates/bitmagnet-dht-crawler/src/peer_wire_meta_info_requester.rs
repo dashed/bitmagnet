@@ -8,10 +8,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bendy::decoding::{Decoder, Object};
-use bitmagnet_dht::Id20;
+use bitmagnet_dht::{ConnectError, Id20, Reach};
 use bitmagnet_metainfo::{parse_info_bytes, ParseInfoError, ParsedInfo};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpSocket, TcpStream};
 use tokio::time::timeout;
 
 use crate::{DhtMetaInfoRequester, RequestMetaInfoCollaboratorError};
@@ -122,19 +121,7 @@ pub(crate) enum DhtPeerWireMetaInfoRequesterError {
     Connect {
         peer: SocketAddrV4,
         #[source]
-        source: io::Error,
-    },
-    #[error("setting TCP_NODELAY for {peer} failed: {source}")]
-    SetNoDelay {
-        peer: SocketAddrV4,
-        #[source]
-        source: io::Error,
-    },
-    #[error("setting zero TCP linger for {peer} failed: {source}")]
-    SetLinger {
-        peer: SocketAddrV4,
-        #[source]
-        source: io::Error,
+        source: ConnectError,
     },
     #[error("{stage} for {peer} failed: {source}")]
     Io {
@@ -255,21 +242,6 @@ impl DhtPeerWireMetaInfoRequester {
     }
 }
 
-async fn connect_ipv4(peer: SocketAddrV4) -> Result<TcpStream, DhtPeerWireMetaInfoRequesterError> {
-    let socket = TcpSocket::new_v4()
-        .map_err(|source| DhtPeerWireMetaInfoRequesterError::Connect { peer, source })?;
-    socket
-        .set_nodelay(true)
-        .map_err(|source| DhtPeerWireMetaInfoRequesterError::SetNoDelay { peer, source })?;
-    socket
-        .set_zero_linger()
-        .map_err(|source| DhtPeerWireMetaInfoRequesterError::SetLinger { peer, source })?;
-    socket
-        .connect(peer.into())
-        .await
-        .map_err(|source| DhtPeerWireMetaInfoRequesterError::Connect { peer, source })
-}
-
 #[async_trait]
 impl DhtMetaInfoRequester for DhtPeerWireMetaInfoRequester {
     #[cfg(test)]
@@ -287,7 +259,11 @@ impl DhtMetaInfoRequester for DhtPeerWireMetaInfoRequester {
                 DhtPeerWireMetaInfoRequesterError::UnsupportedAddressFamily(peer),
             ));
         };
-        self.request_ipv4_with_connector(info_hash, peer, connect_ipv4(peer))
+        let connection = async {
+            let opened = Reach::Public.connect(peer.into()).await;
+            opened.map_err(|source| DhtPeerWireMetaInfoRequesterError::Connect { peer, source })
+        };
+        self.request_ipv4_with_connector(info_hash, peer, connection)
             .await
             .map_err(|error| Box::new(error) as RequestMetaInfoCollaboratorError)
     }
@@ -772,6 +748,29 @@ mod tests {
                 error,
                 DhtPeerWireMetaInfoRequesterError::UnsupportedAddressFamily(_)
             )));
+    }
+
+    /// This machine stands for all addresses that nobody on the public network has.
+    #[tokio::test]
+    async fn no_connection_goes_to_an_address_that_is_not_public() {
+        let here = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        here.set_nonblocking(true).unwrap();
+        let requester = DhtPeerWireMetaInfoRequester::new(peer_id(0x20));
+
+        let error = requester
+            .request(id(0), here.local_addr().unwrap())
+            .await
+            .expect_err("this machine must be refused");
+        assert!(error
+            .downcast_ref::<DhtPeerWireMetaInfoRequesterError>()
+            .is_some_and(|error| matches!(
+                error,
+                DhtPeerWireMetaInfoRequesterError::Connect {
+                    source: ConnectError::Refused(_),
+                    ..
+                }
+            )));
+        assert_eq!(here.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
     }
 
     #[tokio::test]
