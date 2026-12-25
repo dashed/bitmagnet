@@ -86,7 +86,6 @@ fn error_class(error: &InboundError) -> &'static str {
         InboundError::Shape { .. } => "shape",
         InboundError::Compact { .. } => "compact",
         InboundError::ScrapeBloom { .. } => "scrape_bloom",
-        InboundError::Unsupported { .. } => "unsupported",
     }
 }
 
@@ -95,8 +94,8 @@ fn permissive_bounded_inbound_matches_real_go_decoder() {
     let fixtures = fixtures();
     assert_eq!(
         fixtures.len(),
-        105,
-        "expected one hundred five inbound cases"
+        106,
+        "expected one hundred six inbound cases"
     );
     for fixture in fixtures {
         assert_eq!(fixture.subsystem, "dht_krpc_inbound");

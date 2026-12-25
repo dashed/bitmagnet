@@ -37,7 +37,7 @@ use bitmagnet_common::signals::Signals;
 use tokio::net::TcpListener;
 use tokio::runtime::Runtime;
 
-pub use stop::Stop;
+pub use stop::{Stop, TimeIsUp};
 
 use frame::{MetricsServer, Outside, Report};
 use stop::Times;
@@ -82,7 +82,7 @@ impl Work {
     /// `http` answers while the work runs, also during its stop.
     ///
     /// `run` has to end soon after [`Stop::asked`]. If it doesn't, it is dropped a little after
-    /// [`Stop::time_is_up`].
+    /// [`TimeIsUp`].
     ///
     /// `judge` gets what `run` returned, or nothing if it was dropped or panicked. It says whether
     /// the work ended as it should after a signal, and may log what was lost. The program's exit

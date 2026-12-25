@@ -38,7 +38,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `maintenance_stop.spock` | Does the crawler's maintenance tell a stop from a child that ended by itself, whoever hears the stop first? | Yes. See [below](#the-end-of-the-crawlers-maintenance) |
 | `crawler_stages.spock` | Does each hash get through the stages of the crawler, or leave for a reason that is counted, also at a stop? | Yes, also if the stop takes too long. See [below](#the-stages-of-the-crawler) |
 | `stage_ledger.spock` | Do the numbers of one stage add up after every step, whatever its limit and however many hashes it takes? | Yes. Proven for every size, but for what is [below](#the-books-of-one-stage) |
-| `program_frame.spock` | Does a program hear every signal, close things in order, and end within its limit whatever its work, a client or a closer does? | Yes, for the observer. The crawler still has a copy of its own. See [below](#how-a-program-starts-runs-and-ends) |
+| `program_frame.spock` | Does a program hear every signal, close things in order, and end within its limit whatever its work, a client or a closer does? | Yes, for the two DHT programs. See [below](#how-a-program-starts-runs-and-ends) |
 
 ## What is established, and what isn't
 
@@ -127,6 +127,8 @@ In these jobs, Cargo and Go start each test binary through `ran.sh`, which fails
 | The cells of the Bloom filter and of the scrape filter, compact addresses, nodes and IDs, and both waits after a failure, for every value | `bitmagnet-bloom`, `bitmagnet-common`, `bitmagnet-dht`, `bitmagnet-queue` | none: the harnesses in `proofs.rs` are about [the code itself](#proofs-about-the-rust-code-itself) | none: it is the code | `campaigns.py harnesses`, in `proofs.yml` |
 | An import stream | `internal/importer` | `import_stream.spock`, `import_close/`, streams in `importer_integration_test.go` | `drive-go-importer.sh`, `spock_drive_integration_test.go`, `importer_integration_test.go` | `campaigns.py drivers` and `charts`, `go test ./internal/importer/...` |
 | The followers of the search indexes | `bitmagnet-search`, `bitmagnet-db` | `index_follow.spock`, `index_follow/`, histories and schedules in `follow_pg/` | `drive-index-follower.sh`, `follow_drive.rs`, `follow_pg/` | `campaigns.py drivers` and `charts`, `cargo test --test follow_pg` |
+| The stages of the crawler | `bitmagnet-dht-crawler` | `crawler_stages.spock`, histories in `crawler_stages_histories.rs` | `drive-crawler-stages.sh`, `crawler_stages_drive.rs`, `crawler_stages_histories.rs` | `campaigns.py drivers`, `cargo test -p bitmagnet-dht-crawler --lib histories` |
+| The books of one stage | `bitmagnet-stage-ledger` | `stage_ledger.spock` | `drive-stage-ledger.sh`, `bitmagnet-stage-ledger/src/drive.rs` | `campaigns.py models` and `drivers` |
 | How a torrent search picks its backend | `bitmagnet-service`, `bitmagnet-search-serve`, `bitmagnet-search-query` | `search_route.spock` | `drive-search.sh`, `bitmagnet-service/src/search_drive` | `campaigns.py drivers` |
 | What a torrent search finds, over JSON and in Go | `bitmagnet-api`, `bitmagnet-service`, `bitmagnet-search-query`, `internal/gql` | `bitmagnet-api/tests/go_parity/` | `go_parity/main.rs`, which starts both servers | `cargo test --test go_parity` |
 | The files of the Parquet store | `bitmagnet-parquet`, `bitmagnet-common/src/on_disk.rs` | `parquet_publish.spock`, `parquet_fold.spock`, histories in `publish_pg/` | `drive-parquet-publish.sh`, `publish_drive.rs`, `publish_pg/`, `merge_memory.rs` | `campaigns.py drivers`, `cargo test --test publish_pg`, and `--test merge_memory` in the job `docker-filesearch` |
@@ -1304,10 +1306,10 @@ until the crawler ends. At a second for each that is 4 s, of the 15 that the pro
 
 The crawler also stops by itself, if its network, its maintenance or a stage ends. If a stage does, all
 others are told to end at once: they drop their queues and what they work on, and count it. The same
-happens if a stop is not over after 15 of the 20 seconds that the process has. The crawler starts that
-clock itself, whoever has stopped it. A batch that the database is writing then is counted apart, as
-nobody knows whether it was saved. A torrent that is saved and still waits for room at scrape counts as
-saved, and only its scrape as dropped.
+happens if a stop is not over after 15 of the 20 seconds that the process has, or at a second signal. The
+crawler starts that clock itself, whoever has stopped it. A batch that the database is writing then is
+counted apart, as nobody knows whether it was saved. A torrent that is saved and still waits for room at
+scrape counts as saved, and only its scrape as dropped.
 
 The way back makes the pipeline a loop: the maintenance gives the stages hashes, and they give it nodes.
 A stop opens the loop there, as the maintenance does not wait for the stages. All that comes after the
@@ -1345,8 +1347,16 @@ tests of their own beside the driver, step by step and without the model: the se
 limits, a maintenance that waits for the way back, and a stop with every queue full, at the sizes of the
 real crawler.
 
+Ephyra comes at the same crawler from the other side (`crawler_stages_histories.rs`). It picks a whole
+history first: who gives, lies, vanishes or never says a word, which batches the database saves, refuses,
+or saves without being heard, and when the stop comes. The model then judges what the crawler did. Two
+things are checked without the model: every hash gets through if nobody stops the crawler, and after a
+stop the crawler waits only for the database and counts every hash. A history that fails is shrunk to a
+short one. `histories_find_each_broken_crawler` breaks the crawler in each way that the driver knows.
+
 ```sh
 spock test docs/dev/rust-rewrite/spec/crawler_stages.spock     # needs no database
+cd bitmagnet-rs && cargo test -p bitmagnet-dht-crawler --lib histories -- --nocapture
 ```
 
 ### The books of one stage
@@ -1404,6 +1414,9 @@ clock that only a step moves. The driver reads the state from what the loop asks
 counters and from its free places. The real socket is not in here; the tests in
 `bitmagnet-dht/tests/no_peer_ends_the_loop.rs` have that.
 
+Five failed receives in a row hardly ever come up by chance. So two of the blocks have a history of their
+own: four failures in a row, then a query, and all of it once more; and exactly five.
+
 ```sh
 spock test docs/dev/rust-rewrite/spec/dht_loop.spock     # needs no database
 ```
@@ -1443,8 +1456,7 @@ spock test docs/dev/rust-rewrite/spec/maintenance_stop.spock     # needs no data
 
 The two DHT programs had a copy each of the same 680 lines: signals, an HTTP server, a metrics server and
 the order in which all of that ends. The copies had drifted apart. Now `bitmagnet-program` has it once,
-and a program brings only its start, its work and what has to be closed. The observer uses it. The crawler
-follows.
+and a program brings only its start, its work and what has to be closed.
 
 `program_frame.spock` is the model of that crate. A step is something that happens to the program: time
 passes, a signal comes, the start or the work ends, a client begins a request. After each step the frame
@@ -1583,7 +1595,7 @@ The line of a harness in `campaigns.txt` ends with the number of its covers and 
 reach. Without one, an assumption that nothing satisfies would make every assertion hold. So these fail the job,
 whatever the list says: a harness without a cover, a cover that is not reached, an assertion of a harness that is not
 reached, and a run without one of Kani's checks. The list has names and not statements, so a proof can get weaker under
-its old name. For that there are the planted bugs: `kani_controls.py` changes the code in 52 places, one at a time, and
+its old name. For that there are the planted bugs: `kani_controls.py` changes the code in 78 places, one at a time, and
 names for each the proof and the check in it that has to fail. A proof that runs out of time or memory has not refused
 anything. CI runs them again if a proof or the code that it is about changes. It gives the crates to two machines, and
 a crate with a harness that is in none of the jobs fails them.
@@ -1639,7 +1651,24 @@ What this rests on:
 `scrape.rs`, for every content: only 256 bytes are a scrape filter, and an index sets the bit that BEP 33 names and no
 other. Which indexes an address has comes from SHA-1, and is compared with Go for recorded cases.
 
-The messages around them are not proven yet.
+`inbound.rs`, the decoder of the messages from strangers, in its smallest parts:
+
+- A container starts with its letter, down to the eighth level and not deeper. It ends at its `e` and nowhere else. This
+  holds at every place of every datagram that is let in, so for up to 65,507 bytes.
+- A string is exactly what follows its length, or an error if less than that is left. For lengths of up to 5 digits this
+  holds at every place of every datagram. Longer ones, of up to 21 digits, are proven at the start of 26 bytes. A leading
+  zero is an error, except in the raw values of BEP 44, where Go's library allows it as well.
+- A number is read if BEP 3 writes it that way (`0`, `-1`, but not `01` or `-0`). For texts of up to 21 bytes it is what
+  the standard library reads between the `i` and the `e`. That library is taken on trust for this, both for its parser
+  and for ASCII being UTF-8. With its real parser, numbers of up to 5 digits come out as they are written.
+- An ID is a string of 20 bytes.
+
+Of the messages themselves, this much is proven, with any content in strings of fixed lengths:
+
+- From a list of up to three `values`, each address comes out, in order. An entry that is no address costs no other one.
+- An `ip` without a port costs nothing: the message comes out as if it had none.
+
+Other messages are not proven yet.
 
 ### The wait before a job runs again
 
@@ -1727,9 +1756,9 @@ time or memory.
   five torrents and three changes without trouble. A client that begins again is not promised
   anything about its last time. Orders other than by date are left out.
 - `crawler_stages.spock` has three hashes and room for one or two of everything, or up to 24 hashes in
-  the driven runs. A hash comes only once, a batch fails or succeeds as a whole, and no stage panics. The
-  nine tasks of the maintenance are one object there, and so are the routing table and the blocking
-  filter, which never fail.
+  the driven runs, or seven in the generated histories. A hash comes only once, a batch fails or
+  succeeds as a whole, and no stage panics. The nine tasks of the maintenance are one object there, and
+  so are the routing table and the blocking filter, which never fail.
 - `stage_ledger.spock` has integers without a largest value, and the code has 64 bits. It assumes fewer
   than 2^64 hashes and results, and that a batch goes back to the ledger that it came from. The driven
   runs have two batches and 60 steps.

@@ -2,11 +2,15 @@
 
 use std::fmt;
 use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bitmagnet_common::signals::Signal;
 use tokio::sync::watch;
 use tokio::time::Instant;
+
+use crate::task::BoxFuture;
 
 /// Why a program stops. The first reason counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,6 +100,20 @@ pub struct Stop {
     times: Times,
 }
 
+/// Resolves when the time to finish is up: at the end of its limit, or at the second signal.
+///
+/// The work then drops what it still has, counts that, and ends. It has a little time for that, and
+/// is then dropped itself. [`Stop::begin`] is the only way to one.
+pub struct TimeIsUp(BoxFuture<()>);
+
+impl Future for TimeIsUp {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
+        self.0.as_mut().poll(context)
+    }
+}
+
 impl Stop {
     pub(crate) fn new(times: Times) -> Self {
         let (asked, _) = watch::channel(Asked::default());
@@ -113,19 +131,20 @@ impl Stop {
         }
     }
 
-    /// Resolves when the time to finish is up: at the end of its limit, or at the second signal.
-    /// The work then drops what it still has, counts that, and ends. It has a little time for that,
-    /// and is then dropped itself.
+    /// Asks the whole program to stop, if nothing has yet. Its time begins now, and `why` is in the
+    /// log. If the program is stopping already, this changes nothing.
     ///
-    /// This never resolves before [`Self::asked`].
-    pub fn time_is_up(&self) -> impl Future<Output = ()> + Send + 'static {
-        self.clone().after_the_time_to_finish(Duration::ZERO)
+    /// There is no other way to the clock of the stop. So no work can wait for one that nobody has
+    /// started.
+    pub fn begin(&self, why: &'static str) -> TimeIsUp {
+        self.begin_for(Reason::Asked(why));
+        self.time_is_up()
     }
 
-    /// Asks the whole program to stop, if nothing has yet. Its time begins now, and `why` is in the
-    /// log. A second call changes nothing.
-    pub fn begin(&self, why: &'static str) {
-        self.begin_for(Reason::Asked(why));
+    /// This never resolves before [`Self::asked`].
+    pub(crate) fn time_is_up(&self) -> TimeIsUp {
+        let stop = self.clone();
+        TimeIsUp(Box::pin(stop.after_the_time_to_finish(Duration::ZERO)))
     }
 
     pub(crate) fn begin_for(&self, reason: Reason) {

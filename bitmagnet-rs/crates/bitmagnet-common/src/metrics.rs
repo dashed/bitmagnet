@@ -54,6 +54,36 @@ where
     }
 }
 
+/// Counts that somebody else keeps, as one metric.
+struct ComputedCounters<F> {
+    /// For its description only.
+    empty: prometheus::IntCounterVec,
+    opts: prometheus::Opts,
+    label: &'static str,
+    counts: F,
+}
+
+impl<F, C> prometheus::core::Collector for ComputedCounters<F>
+where
+    F: Fn() -> C + Send + Sync,
+    C: IntoIterator<Item = (&'static str, u64)>,
+{
+    fn desc(&self) -> Vec<&prometheus::core::Desc> {
+        prometheus::core::Collector::desc(&self.empty)
+    }
+
+    fn collect(&self) -> Vec<prometheus::proto::MetricFamily> {
+        // New ones for each scrape, so that two scrapes at a time don't add up.
+        let Ok(counters) = prometheus::IntCounterVec::new(self.opts.clone(), &[self.label]) else {
+            unreachable!("`empty` was made in the same way");
+        };
+        for (value, count) in (self.counts)() {
+            counters.with_label_values(&[value]).inc_by(count);
+        }
+        prometheus::core::Collector::collect(&counters)
+    }
+}
+
 /// Return the process-wide Prometheus registry.
 ///
 /// On Linux, the registry includes the current process collector.
@@ -131,6 +161,33 @@ where
         .register(Box::new(ComputedGauge { gauge, value }))
         .unwrap_or_else(|error| {
             panic!("failed to register Prometheus computed gauge {name}: {error}")
+        });
+}
+
+/// Create and register one counter for each count that `counts` returns, with its name as the value
+/// of `label`. `counts` is called for each scrape, and no count may ever fall.
+///
+/// # Panics
+///
+/// Panics when the metric is invalid or conflicts with a registered collector.
+pub fn register_computed_counters<F, C>(name: &str, help: &str, label: &'static str, counts: F)
+where
+    F: Fn() -> C + Send + Sync + 'static,
+    C: IntoIterator<Item = (&'static str, u64)>,
+{
+    let opts = prometheus::Opts::new(name, help);
+    let empty = prometheus::IntCounterVec::new(opts.clone(), &[label]).unwrap_or_else(|error| {
+        panic!("failed to construct Prometheus computed counters {name}: {error}")
+    });
+    registry()
+        .register(Box::new(ComputedCounters {
+            empty,
+            opts,
+            label,
+            counts,
+        }))
+        .unwrap_or_else(|error| {
+            panic!("failed to register Prometheus computed counters {name}: {error}")
         });
 }
 
@@ -755,6 +812,36 @@ mod tests {
             handle.abort();
             assert!(handle.await.unwrap_err().is_cancelled());
         });
+    }
+
+    #[test]
+    fn computed_counters_are_fresh_for_each_scrape_and_never_add_up() {
+        let scrapes = std::sync::atomic::AtomicU64::new(0);
+        super::register_computed_counters(
+            "bitmagnet_common_computed_counters_test_total",
+            "Computed counters test.",
+            "outcome",
+            move || {
+                let scrape = scrapes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                [("good", 10 + scrape), ("bad", 0)]
+            },
+        );
+        for good in [10, 11, 12] {
+            let text = gather_text();
+            let found = text
+                .lines()
+                .filter(|line| line.starts_with("bitmagnet_common_computed_counters_test_total"))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                found,
+                [
+                    "bitmagnet_common_computed_counters_test_total{outcome=\"bad\"} 0".to_owned(),
+                    format!(
+                        "bitmagnet_common_computed_counters_test_total{{outcome=\"good\"}} {good}"
+                    ),
+                ]
+            );
+        }
     }
 
     /// A connection that sends nothing within the read timeout is closed
