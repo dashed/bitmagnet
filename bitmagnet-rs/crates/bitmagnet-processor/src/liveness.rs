@@ -13,16 +13,15 @@
 //! | `starting` | when the worker is built | none |
 //! | `claiming` | before each poll | the pool's acquire timeout |
 //! | `job` | when the poll claims a job, naming it | the job timeout |
-//! | `idle` | after an empty or failed poll, and again after each flush while idle | until the next poll: at most `check_interval + check_jitter` |
-//! | `flushing` | before each timed or shutdown flush | the flush timeout |
+//! | `idle` | after an empty or failed poll | until the next poll: at most `check_interval + check_jitter` |
 //!
 //! While a job runs the loop is only awaiting it, so the claim itself is the
 //! progress: the job timeout ends the job, and the slack covers the settle.
 //! Shutdown needs no phase of its own: it never extends a job past its
-//! timeout, and the final flush arms `flushing`. So the check goes stale only
-//! when a wait outlives its own bound by the slack: a claim or settle
-//! statement that never returns, a job past its timeout that never yields, a
-//! timer that never fires, or a loop stuck between waits.
+//! timeout. So the check goes stale only when a wait outlives its own bound by
+//! the slack: a claim or settle statement that never returns, a job past its
+//! timeout that never yields, a timer that never fires, or a loop stuck between
+//! waits.
 
 use std::sync::Mutex;
 use std::time::Duration;
@@ -40,8 +39,6 @@ pub enum WorkerPhase {
     Job,
     /// Sleeping until the next poll.
     Idle,
-    /// Flushing the blocking manager, on its timer or at shutdown.
-    Flushing,
 }
 
 impl WorkerPhase {
@@ -53,7 +50,6 @@ impl WorkerPhase {
             Self::Claiming => "claiming",
             Self::Job => "job",
             Self::Idle => "idle",
-            Self::Flushing => "flushing",
         }
     }
 }
@@ -236,14 +232,14 @@ mod tests {
             Err("stale: starting, progress overdue by 2s\n".to_owned())
         );
 
-        let flush_timeout = Duration::from_secs(15);
+        let acquire_timeout = Duration::from_secs(15);
         let before = Instant::now();
-        liveness.arm(WorkerPhase::Flushing, flush_timeout);
+        liveness.arm(WorkerPhase::Claiming, acquire_timeout);
         let after = Instant::now();
-        assert_eq!(liveness.phase(), WorkerPhase::Flushing);
-        assert!(liveness.status_at(before + flush_timeout + SLACK).is_ok());
+        assert_eq!(liveness.phase(), WorkerPhase::Claiming);
+        assert!(liveness.status_at(before + acquire_timeout + SLACK).is_ok());
         assert!(liveness
-            .status_at(after + flush_timeout + SLACK + Duration::from_millis(1))
+            .status_at(after + acquire_timeout + SLACK + Duration::from_millis(1))
             .is_err());
     }
 
@@ -338,10 +334,9 @@ mod tests {
                 WorkerPhase::Claiming,
                 WorkerPhase::Job,
                 WorkerPhase::Idle,
-                WorkerPhase::Flushing,
             ]
             .map(WorkerPhase::label),
-            ["starting", "claiming", "job", "idle", "flushing"]
+            ["starting", "claiming", "job", "idle"]
         );
     }
 }

@@ -289,6 +289,7 @@ model queue_worker::one_loop_gets_everything_done                         ok
 model queue_worker::one_loop_with_errors                                  ok
 model queue_worker::one_loop_with_stops                                   ok
 model queue_worker::one_loop_with_a_stalled_claim                         ok in only 74 states
+model queue_worker::keeps_its_job                                         ok in only 11 states
 model queue_worker::one_loop_with_hanging_commits                         ok
 model queue_worker::bug_ends_on_an_error                                  invariant State::no_error_ends_it
 model queue_worker::bug_waits_for_its_job                                 property State::a_stop_ends
@@ -361,10 +362,10 @@ model sole_settlement::commits                                            ok in 
 model sole_settlement::bug_delete_needs_a_neighbour                       invariant State::no_torrent_lost
 model sole_settlement::bug_delete_fails_with_its_neighbour                invariant State::good_torrents_never_fail
 model sole_settlement::bug_deletes_a_changed_torrent                      invariant State::deletes_what_it_read
-model sole_settlement::known_limit_deleted_then_missing                   invariant State::deleted_never_fail
-model sole_settlement::no_redo_misses_nothing                             ok
+model sole_settlement::bug_misses_what_it_deleted                         invariant State::deleted_never_fail
 model sole_settlement::traces_delete_needs_a_neighbour                    ok in only 0 states
 model sole_settlement::traces_deletes_a_changed_torrent                   ok in only 0 states
+model sole_settlement::traces_misses_what_it_deleted                      ok in only 0 states
 model sole_settlement::beside_go                                          ok
 model sole_settlement::bug_delete_fails_beside_go                         invariant State::only_flaky_ones_fail
 model sole_settlement::bug_sole_beside_go                                 invariant State::only_flaky_ones_fail
@@ -380,27 +381,72 @@ model import_stream::open_stream                                          ok
 
 model delete_jobs::delete_jobs                                            ok
 model delete_jobs::driven                                                 ok
-model delete_jobs::driven_without_a_flush                                 ok
-model delete_jobs::late_flush                                             ok
-model delete_jobs::late_flush_after_a_failure                             ok
+model delete_jobs::a_change                                               ok
 model delete_jobs::bug_delete_needs_a_neighbour                           invariant State::nothing_is_skipped
 model delete_jobs::bug_failures_first                                     step_property State::no_job_beside_its_own
 model delete_jobs::bug_no_second_look                                     invariant State::deletes_what_it_read
-model delete_jobs::bug_a_flush_deletes_what_is_there                      invariant State::deletes_what_it_read
-model delete_jobs::bug_a_flush_deletes_what_came_back                     invariant State::deletes_what_it_read
-model delete_jobs::bug_a_flush_blocks_what_it_keeps                       invariant State::blocks_what_is_gone
-model delete_jobs::bug_a_flush_forgets                                    invariant State::deletions_are_blocked
+model delete_jobs::bug_blocks_what_it_keeps                               invariant State::blocks_what_is_gone
+model delete_jobs::bug_blocks_nothing                                     invariant State::deletions_are_blocked
+model delete_jobs::bug_misses_what_it_deleted                             invariant State::only_failures_fail
+model delete_jobs::misses_what_it_deleted                                 ok
 
 model lost_replies::lost_replies                                          ok
 model lost_replies::jobs_end_once_faults_stop                             ok
 model lost_replies::bug_takes_silence_for_success                         invariant State::nothing_is_lost
 model lost_replies::bug_takes_success_for_silence                         invariant State::no_run_fails_for_nothing
-model lost_replies::known_limit_a_deleted_torrent_fails                   invariant State::no_deleted_torrent_fails
-model lost_replies::without_a_fault_no_deleted_torrent_fails              ok
-model lost_replies::after_a_lost_flush                                    ok
-model lost_replies::bug_a_lost_flush_deletes_again                        invariant State::only_banned_torrents_are_deleted
+model lost_replies::bug_misses_what_it_deleted                            invariant State::no_deleted_torrent_fails
+model lost_replies::after_a_deletion                                      ok
+model lost_replies::misses_what_it_deleted                                ok
 model lost_replies::takes_silence_for_success                             ok
 model lost_replies::takes_success_for_silence                             ok
+
+model blocked_hashes::writes_the_filter                                   ok
+model blocked_hashes::writes_the_filter_and_ends                          ok
+model blocked_hashes::a_wrong_no_only_costs_work                          ok
+model blocked_hashes::a_wrong_no_ends                                     ok
+model blocked_hashes::known_limit_a_forgotten_hash_fails_its_job          invariant State::no_deleted_torrent_fails
+model blocked_hashes::keeps_rows                                          ok
+model blocked_hashes::keeps_rows_and_ends                                 ok
+model blocked_hashes::writes_the_filter_beside_go                         ok
+model blocked_hashes::keeps_rows_beside_go                                ok
+model blocked_hashes::known_limit_a_deleted_torrent_fails_in_go           invariant State::no_deleted_torrent_fails
+model blocked_hashes::known_limit_a_kill_forgets_a_hash                   invariant State::no_hash_is_forgotten
+model blocked_hashes::known_limit_a_deleted_torrent_fails                 invariant State::no_deleted_torrent_fails
+model blocked_hashes::known_limit_the_crawler_hears_of_it_late            invariant State::the_crawler_brings_nothing_back
+model blocked_hashes::known_limit_go_reads_the_filter_late                invariant State::the_crawler_brings_nothing_back
+model blocked_hashes::bug_blocks_before_it_deletes                        invariant State::blocks_only_what_is_gone
+model blocked_hashes::bug_blocks_after_it_has_deleted                     invariant State::no_hash_is_forgotten
+model blocked_hashes::bug_writes_the_filter_without_the_lock              invariant State::no_hash_is_forgotten
+model blocked_hashes::bug_writes_the_filter_without_the_lock_beside_go    invariant State::no_hash_is_forgotten
+model blocked_hashes::bug_reads_the_filter_as_it_waits                    invariant State::no_hash_is_forgotten
+model blocked_hashes::bug_reads_the_filter_as_it_waits_for_go             step_property State::no_write_undoes_another
+model blocked_hashes::bug_takes_the_filter_before_the_torrent             invariant State::no_deadlock
+model blocked_hashes::bug_a_job_does_not_ask                              invariant State::no_deleted_torrent_fails
+model blocked_hashes::bug_deletes_nothing                                 invariant State::processed_means_deleted
+model blocked_hashes::bug_a_row_before_the_deletion                       invariant State::no_hash_is_forgotten
+model blocked_hashes::bug_a_row_after_the_deletion                        invariant State::no_hash_is_forgotten
+model blocked_hashes::bug_a_flush_clears_before_it_writes                 invariant State::no_hash_is_forgotten
+model blocked_hashes::bug_a_flush_clears_what_came_meanwhile              invariant State::no_hash_is_forgotten
+model blocked_hashes::bug_a_flush_blocks_what_came_back                   invariant State::blocks_only_what_is_gone
+model blocked_hashes::bug_two_flushes_without_the_lock                    invariant State::no_hash_is_forgotten
+model blocked_hashes::bug_nothing_flushes                                 property State::every_hash_reaches_the_filter
+model blocked_hashes::bug_a_job_is_left_alone_for_good                    property State::jobs_end
+
+model deletion_locks::ours                                                ok
+model deletion_locks::one_torrent_beside_go                               ok
+model deletion_locks::known_limit_go_has_an_order_of_its_own              deadlock
+model deletion_locks::bug_rows_in_any_order                               deadlock
+model deletion_locks::bug_the_filter_before_a_torrent                     deadlock
+model deletion_locks::bug_the_filter_before_a_torrent_beside_go           deadlock
+
+model stable_filter::stable_filter                                        ok
+model stable_filter::known_limit_a_hash_that_was_added_is_forgotten       invariant State::a_hash_that_was_added_is_found
+model stable_filter::bug_a_writer_undoes_another                          invariant State::everyones_additions_are_there
+
+model shared_filter::shared_filter                                        ok
+model shared_filter::shared_by_two_of_ours                                ok
+model shared_filter::bug_go_deletes_later_what_failed                     invariant State::what_failed_is_left_alone
+model shared_filter::known_limit_a_torrent_is_saved_while_it_is_blocked   step_property State::what_was_blocked_is_gone
 
 model index_follow::pages                                                 ok
 model index_follow::one_torrent                                           ok
@@ -432,6 +478,7 @@ model user_changes::reprocess_queues                             ok
 model user_changes::bug_a_worker_writes_blindly                  invariant State::a_deleted_torrent_stays_away
 model user_changes::bug_a_crawler_asked_too_early                invariant State::a_deleted_torrent_stays_away
 model user_changes::bug_a_deletion_does_not_block                invariant State::a_deleted_torrent_stays_away
+model user_changes::before_a_deletion_fails_a_job                step_property State::a_job_fails_for_a_reason
 model user_changes::before_a_repeated_deletion_undoes_an_import  invariant State::an_import_stays
 model user_changes::bug_a_deletion_does_nothing                  invariant State::answers_are_true
 model user_changes::bug_a_purge_hides_the_rest                   invariant State::answers_are_true
@@ -517,16 +564,11 @@ model torznab_feed::driven_with_failures                             ok
 
 # everystate, for each configuration of a chart
 chart worker_loop/WorkerLoop                              ok
-chart worker_loop/blocked_then_full_list                  ok
-chart worker_loop/bug_drops_failed_flush                  invariant DeletedIsRemembered
-chart worker_loop/bug_forgets_oldest                      invariant NoSpin
-chart worker_loop/bug_no_final_flush                      invariant CleanExitFlushesAll
-chart worker_loop/bug_no_timed_flush                      liveness FilterCatchesUp
-chart worker_loop/bug_polls_after_stop                    action-property NoPollAfterStop
 chart worker_loop/full_list                               ok
 chart worker_loop/known_limit_full_list_blocks_the_queue  liveness GoodJobsSettle
-chart worker_loop/known_limit_kill_loses_a_hash           invariant NeverLosesAHash
-chart worker_loop/two_blocking_jobs                       ok
+chart worker_loop/filter_locked                           ok
+chart worker_loop/bug_filter_lasts                        liveness GoodJobsSettle
+chart worker_loop/bug_forgets_oldest                      invariant NoSpin
 chart worker_loop/bug_skips_a_delete                      invariant ProcessedMeansDeleted
 chart worker_loop/outage                                  ok
 chart worker_loop/outage_for_good                         ok
@@ -688,6 +730,7 @@ driver queue_worker::batch_worker                                   waits  ok in
 driver queue_worker::batch_worker_with_errors                       waits  ok in 2 runs
 driver queue_worker::batch_worker_with_stops                        waits  ok in 4 runs
 driver queue_worker::batch_worker_with_hanging_commits              waits  ok in 1 runs
+driver queue_worker::batch_worker_told_twice                        waits  ok in 1 runs
 driver queue_worker::bug_batch_waits_for_its_job                    waits  refused_enabled
 driver queue_worker::bug_batch_is_restarted_at_once                 waits  diverges
 driver queue_worker::process_torrent_worker                         waits  ok in 4 runs
@@ -713,24 +756,29 @@ driver import_stream::bug_refuses_everything                      works  refused
 driver import_stream::bug_drops_the_last_group                    works  diverges
 
 driver delete_jobs::delete_worker                                 works  ok in 27 runs
-driver delete_jobs::delete_worker_without_a_flush                 works  ok in 27 runs
-driver delete_jobs::late_flush                                    works  ok in 27 runs
-driver delete_jobs::late_flush_after_a_failure                    works  ok in 27 runs
+driver delete_jobs::a_change                                      works  ok in 27 runs
 driver delete_jobs::bug_deletes_nothing                           works  diverges
 driver delete_jobs::bug_needs_a_neighbour                         works  diverges
 driver delete_jobs::is_not_as_before                              works  diverges
 driver delete_jobs::replaces_only_what_is_done                    works  diverges
 driver delete_jobs::looks_twice                                   works  diverges
-driver delete_jobs::spares_what_came_back                         works  diverges
 driver delete_jobs::blocks_only_what_is_gone                      works  diverges
-driver delete_jobs::does_flush                                    works  diverges
+driver delete_jobs::does_block                                    works  diverges
+driver delete_jobs::knows_what_it_deleted                         works  diverges
+
+driver shared_filter::ours_and_go                                 works  ok in 30 runs
+driver shared_filter::two_of_ours                                 works  ok in 30 runs
+driver shared_filter::bug_reads_before_the_wait                   works  diverges
+driver shared_filter::bug_takes_the_filter_first                  works  diverges
+driver shared_filter::bug_keeps_what_failed                       works  diverges
+driver shared_filter::bug_refuses_everything                      works  refused_enabled before its first step
 
 driver lost_replies::real_worker                                  works  ok in 54 runs
-driver lost_replies::real_worker_after_a_lost_flush               works  ok in 54 runs
+driver lost_replies::real_worker_after_a_deletion                     works  ok in 54 runs
 driver lost_replies::bug_real_worker_takes_silence_for_success    works  diverges
 driver lost_replies::bug_real_worker_takes_success_for_silence    works  diverges
 driver lost_replies::bug_a_failed_commit_is_there                 works  diverges
-driver lost_replies::spares_what_came_back                        works  diverges
+driver lost_replies::knows_what_it_deleted                        works  diverges
 driver lost_replies::forgets_no_retry                             works  diverges
 driver lost_replies::believes_a_reply                             works  diverges
 
@@ -773,7 +821,7 @@ trace sole_settlement/delete-alone::traces                                   mat
 trace sole_settlement/delete-beside-failed::traces                           matches all 3 lines
 trace sole_settlement/delete-beside-good::traces                             matches all 3 lines
 trace sole_settlement/delete-changed::traces                                 matches all 5 lines
-trace sole_settlement/delete-redo::traces                                    matches all 6 lines
+trace sole_settlement/delete-redo::traces                                    matches all 4 lines
 trace sole_settlement/redo::traces                                           matches all 6 lines
 trace sole_settlement/refused-write::traces                                  matches all 6 lines
 trace sole_settlement/retry-key-check-500::traces                            matches all 5 lines
@@ -790,6 +838,7 @@ trace sole_settlement/delete-beside-failed::traces_delete_needs_a_neighbour  div
 trace sole_settlement/delete-beside-good::traces_delete_needs_a_neighbour    matches all 3 lines
 trace sole_settlement/delete-changed::traces_deletes_a_changed_torrent       diverges at line 4
 trace sole_settlement/delete-alone::traces_deletes_a_changed_torrent         matches all 3 lines
+trace sole_settlement/delete-redo::traces_misses_what_it_deleted             diverges at line 4
 
 trace sole_settlement/split~persisted::traces                                diverges at line 6
 trace sole_settlement/transport-error~persisted::traces                      diverges at line 3
@@ -803,15 +852,13 @@ trace sole_settlement/commits-lost-reply::commits                            mat
 trace sole_settlement/commits-stop-at-commit::commits                        matches all 13 lines
 trace sole_settlement/commits-stop-at-insert::commits                        matches all 15 lines
 trace sole_settlement/commits-stop-in-time::commits                          matches all 13 lines
+trace sole_settlement/commits-deletes-alone::commits                         matches all 5 lines
+trace sole_settlement/commits-deletes-beside-good::commits                   matches all 5 lines
 trace sole_settlement/commits-missing-parent::commits                        diverges at line 3
 trace sole_settlement/commits-missing-child::commits                         diverges at line 3
 trace sole_settlement/commits-wrong-association::commits                     diverges at line 10
-trace sole_settlement/commits-skips-a-delete-alone::commits                  diverges at line 4
+trace sole_settlement/commits-skips-a-delete-alone::commits                  diverges at line 3
 trace sole_settlement/commits-skips-a-delete-beside-good::commits            diverges at line 3
-
-# Here the recorder must stop at the deletion: the model has no words for one commit by commit.
-trace sole_settlement/commits-deletes-alone::commits                         matches all 2 lines
-trace sole_settlement/commits-deletes-beside-good::commits                   matches all 2 lines
 
 # The fixed jobs of job_parity, commit by commit. The models of the last two are of the other mode.
 trace sole_settlement/generated-failed-in-part::generated                    matches all 5 lines
@@ -834,6 +881,7 @@ trace sole_settlement/generated_beside_go-left-to-go::generated              div
 # Ephyra, against the real code
 generated worker_loop             passed 60 tests
 generated deletes                 passed 80 tests
+generated blocked_histories       passed 80 tests
 generated crawler_saves           passed 60 tests
 generated crawler_rows            passed 200 tests
 generated job_parity              passed 1500 tests
@@ -854,18 +902,14 @@ test worker_pg::committed_effects::a_job_that_is_given_back_leaves_no_commit  ok
 test worker_pg::committed_effects::an_error_is_no_evidence_of_a_rollback  ok
 test worker_pg::committed_effects::a_worker_that_loses_or_misplaces_something_is_refused  ok
 test worker_pg::committed_effects::a_cut_or_malformed_run_is_told_from_a_refused_one  ok
-test worker_pg::committed_effects::a_deletion_is_not_covered_and_a_skipped_one_is_refused  ok
+test worker_pg::committed_effects::a_deletion_is_part_of_a_run_and_a_skipped_one_is_refused  ok
 test worker_pg::committed_effects::a_stop_during_a_split_leaves_all_of_it_or_nothing  ok
 test worker_pg::deletes::a_deletion_does_not_depend_on_the_other_torrents_of_its_job  ok
 test worker_pg::deletes::a_failed_deletion_is_tried_again_and_then_reported  ok
 test worker_pg::deletes::a_torrent_that_changed_since_it_was_read_is_not_deleted  ok
 test worker_pg::deletes::a_torrent_that_comes_back_never_has_a_version_from_before  ok
-test worker_pg::deletes::a_waiting_deletion_spares_a_torrent_that_was_written_since  ok
-test worker_pg::deletes::a_flush_looks_at_what_was_committed_while_it_ran  ok
-test worker_pg::deletes::a_flush_does_not_deadlock_with_another_writer_of_the_torrent  ok
-test worker_pg::deletes::a_flush_needs_update_on_one_column_of_torrents_and_of_their_hints  ok
-test worker_pg::deletes::a_hash_that_was_blocked_for_itself_goes_whatever_it_is  ok
-test worker_pg::deletes::a_torrent_that_changed_after_the_last_look_is_not_deleted  ok
+test worker_pg::deletes::a_torrent_that_someone_is_writing_is_not_deleted  ok
+test worker_pg::deletes::a_deletion_needs_update_on_one_column_of_torrents_and_of_their_hints  ok
 test worker_pg::deletes::deletions_follow_the_model_of_sole_mode  ok
 test worker_pg::deletes::a_torrent_ends_the_same_in_any_grouping_of_jobs  ok
 test worker_pg::stale::a_torrent_that_changed_since_it_was_read_is_classified_again  ok
@@ -874,6 +918,7 @@ test worker_pg::stale::the_new_job_keeps_the_request  ok
 test worker_pg::stale::a_busy_torrent_is_left_alone_for_a_while  ok
 test worker_pg::stale::only_what_is_written_is_locked_and_no_more_than_it_takes  ok
 test worker_pg::lost_replies::each_commit_can_fail_or_go_unheard  ok
+test worker_pg::start::the_program_takes_no_job_without_its_rights_on_the_filter  ok
 # This one does nothing here. The `driver lost_replies::` lines above are for what it does with spock.
 test worker_pg::lost_replies::drive  ok
 
@@ -894,6 +939,15 @@ test reader_pg::a_snapshot_sees_one_moment                                      
 test reader_pg::the_limit_is_for_the_whole_snapshot                                   ok
 
 test recorded::the_reader_agrees_with_the_binary_on_the_recorded_runs                 ok
+
+test filter_pg::deletes_and_blocks_at_once                                            ok
+test filter_pg::makes_the_first_filter                                                ok
+test filter_pg::many_at_once_make_one_filter_and_lose_nothing                         ok
+test filter_pg::a_failed_deletion_is_forgotten                                        ok
+test filter_pg::a_damaged_filter_stops_everything                                     ok
+test filter_pg::a_lock_that_stays_taken_ends_the_wait                                 ok
+test filter_pg::keeps_what_was_written_during_the_wait                                ok
+test filter_pg::histories::every_deletion_is_whole_or_has_not_happened                ok
 
 test observer_pg::overlapping_transactions_are_in_commit_order                        ok
 test observer_pg::what_was_rolled_back_is_counted_and_not_committed                   ok
@@ -934,6 +988,8 @@ test httpserver.test::TestNoLineOfALongImportIsLost                             
 test httpserver.test::TestAnImportThatIsCutOffIsNotComplete                           ok
 
 [test-long]
+
+generated shared_bloom_pages  passed 100 tests
 
 # The broken crawlers have to be found: the number of histories before that is always the same.
 generated crawler_histories                                  passed 1000 tests
@@ -1271,6 +1327,13 @@ harness bitmagnet_dht::transaction::table::proofs::an_answer_ends_no_other_query
 harness bitmagnet_dht::transaction::table::proofs::an_answer_ends_only_the_wait_of_the_query_that_has_its_id_and_asked_this_node  5 covers
 harness bitmagnet_dht::transaction::table::proofs::the_count_is_that_of_the_open_queries                                          2 covers
 harness bitmagnet_dht::transaction::table::proofs::the_id_rests_after_a_query_that_was_sent_and_is_free_after_another             2 covers
+
+harness bitmagnet_program::stop::proofs::a_second_signal_can_only_shorten_the_time_to_finish             2 covers
+harness bitmagnet_program::stop::proofs::a_stop_leaves_a_request_its_time_if_that_is_less_than_a_day     2 covers
+harness bitmagnet_program::stop::proofs::a_stop_takes_its_whole_limit_and_the_work_has_the_greater_part  3 covers
+harness bitmagnet_program::stop::proofs::each_part_of_the_end_has_its_share                              1 covers
+harness bitmagnet_program::stop::proofs::the_grace_period_is_the_shortest_that_is_enough                 2 covers
+harness bitmagnet_program::stop::proofs::the_work_can_have_a_time_of_its_own                             1 covers
 
 harness bitmagnet_queue::backoff::proofs::every_draw_is_below_its_limit                   2 covers
 harness bitmagnet_queue::backoff::proofs::every_wait_lies_within_its_envelope             2 covers

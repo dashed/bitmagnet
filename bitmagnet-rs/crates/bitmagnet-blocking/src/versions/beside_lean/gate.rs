@@ -28,7 +28,7 @@ fn name_of(sql: &str) -> Option<&'static str> {
     if sql == INPUT_VERSIONS_SQL {
         return Some("read");
     }
-    [Hold::Save, Hold::Delete, Hold::DeleteOnceFree]
+    [Hold::Save, Hold::Delete]
         .into_iter()
         .map(Hold::lock_sql)
         .find_map(|locks| {
