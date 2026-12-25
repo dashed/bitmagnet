@@ -158,6 +158,11 @@ run into the pull request. Everybody can read both, so a list says nothing about
 open. If a test starts a program that is not Rust, such as Go's server, the list asks for it by its name in
 `HELPERS` in `planted_bugs.py`.
 
+`planted_bugs.py fit` compares all lists with the code and builds nothing. It runs in each pull request that changes
+Rust code or a list, so whoever changes the line of a planted bug changes its list too. A bug that fits may still be
+one that nothing catches any more: only a run of its list says that. So after you have given a bug its new line, start
+one.
+
 In a crate that Aeneas translates, a bug can also name the proof that has to stop. `proof_controls.py` plants those
 in the job for the Lean proofs, see [`bitmagnet-proofs`](../../../../bitmagnet-proofs/README.md#planted-bugs). The
 same bug still needs a test that notices it: a proof also stops at right code that is written in another way.
