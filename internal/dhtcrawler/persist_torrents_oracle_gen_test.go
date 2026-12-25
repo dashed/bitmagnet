@@ -700,6 +700,7 @@ func crawlerPersistTorrentsClassifierFixture(t *testing.T) crawlerPersistTorrent
 		ID: crawlerPersistTorrentsFixtureIDs[5], Subsystem: "dht_crawler_persist_torrents",
 		Classification: "RUNTIME_EXACT_TEST_HARNESS", Execution: "SOURCE_PINNED_PRIMARY_DEDUP_AND_CLASSIFIER_GROUPING_HARNESS_ONLY",
 		Oracle: crawlerPersistTorrentsOracle{
+			// The groups are made by classifyJobs now. The recorded name is older.
 			Composition: "source_pinned_exact_primary_hashMap_first_wins_and_flushHashesToClassify_grouping_harness",
 			Determinism: "fixed_ordered_101_unique_hashes_one_exact_primary_duplicate_and_constant_batch_size",
 			Harness:     "source_pinned_loop_harness_not_runPersistTorrents", Database: "not_executed", Clock: "read_but_absolute_run_after_excluded",
