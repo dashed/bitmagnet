@@ -74,8 +74,43 @@ const search = (name: string) => {
   });
 };
 
+/** Those of `Database::fixed` have the same byte 20 times. */
+const infoHash = (byte: string) => byte.repeat(20);
+
+const TORRENTS: Record<string, string> = {
+  "a file": "01",
+  "a film with several files": "0c",
+  "too many files": "05",
+  "unknown files": "02",
+};
+
+const TAGS: Record<string, [exclude: string[], prefix: string]> = {
+  "some letters": [[], "a"],
+  "some letters, but for one tag": [["a9"], "a"],
+  "letters that no tag has": [[], "zzz"],
+};
+
 const ASKED: Record<string, (client: Client) => Promise<unknown>> = {
   "all torrents, counted": (client) => client.ask("countTorrents", null),
+  "files: a film with several": (client) =>
+    client.ask("torrentFiles", { infoHash: infoHash("0c"), limit: 1000 }),
+  "files: one of several": (client) =>
+    client.ask("torrentFiles", { infoHash: infoHash("0c"), limit: 1 }),
+  "files: too many": (client) =>
+    client.ask("torrentFiles", { infoHash: infoHash("05"), limit: 1000 }),
+  "torrent: nobody has it": (client) => client.ask("torrent", { infoHash: infoHash("ff") }),
+  ...Object.fromEntries(
+    Object.entries(TORRENTS).map(([name, byte]) => [
+      `torrent: ${name}`,
+      (client: Client) => client.ask("torrent", { infoHash: infoHash(byte) }),
+    ]),
+  ),
+  ...Object.fromEntries(
+    Object.entries(TAGS).map(([name, [exclude, prefix]]) => [
+      `tags: ${name}`,
+      (client: Client) => client.ask("suggestTags", { exclude, prefix }),
+    ]),
+  ),
   version: (client) => client.ask("version", null),
   ...Object.fromEntries(
     Object.keys(ADDRESSES).map((name) => [

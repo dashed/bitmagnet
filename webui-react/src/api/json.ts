@@ -4,8 +4,10 @@ import type { Backend, HttpRequest, Operation } from "./backend";
 import { type Failure, OTHER_SERVER } from "./failure";
 import type { components, paths } from "./generated/openapi";
 import type {
+  Content,
   FacetCount,
   Order,
+  TorrentDetail,
   TorrentFacet,
   TorrentItem,
   TorrentOrderField,
@@ -192,8 +194,65 @@ const torrentPage = (answer: Schemas["TorrentSearchAnswer"]): TorrentPage => ({
   total: { count: answer.total.count, isEstimate: answer.total.isEstimate },
 });
 
+// One torrent
+
+const content = (from: Schemas["Content"]): Content => ({
+  attributes: from.attributes.map(({ key, source, value }) => ({ key, source, value })),
+  collections: from.collections.map(({ name, type }) => ({ name, type })),
+  externalLinks: from.externalLinks.map(({ key, name, url }) => ({ key, name, url })),
+  originalLanguage: from.originalLanguage ?? null,
+  originalTitle: from.originalTitle ?? null,
+  overview: from.overview ?? null,
+  releaseDate: from.releaseDate ?? null,
+  releaseYear: from.releaseYear ?? null,
+  title: from.title,
+  voteAverage: from.voteAverage ?? null,
+  voteCount: from.voteCount ?? null,
+});
+
+const torrentDetail = (torrent: Schemas["TorrentDetail"]): TorrentDetail => ({
+  classified: torrent.classified
+    ? {
+        content: torrent.classified.content ? content(torrent.classified.content) : null,
+        contentType: torrent.classified.contentType ?? null,
+        episodes: torrent.classified.episodes ?? null,
+        languages: torrent.classified.languages.map(({ id, name }) => ({ id, name })),
+        title: torrent.classified.title,
+      }
+    : null,
+  dhtFirstSeenAt: torrent.dhtFirstSeenAt ?? null,
+  dhtLastSeenAt: torrent.dhtLastSeenAt ?? null,
+  dhtSeenCount: torrent.dhtSeenCount,
+  filesCount: torrent.filesCount ?? null,
+  filesStatus: torrent.filesStatus,
+  fileType: torrent.fileType ?? null,
+  infoHash: torrent.infoHash,
+  leechers: torrent.leechers ?? null,
+  magnetUri: torrent.magnetUri,
+  name: torrent.name,
+  publishedAt: torrent.publishedAt ?? null,
+  seeders: torrent.seeders ?? null,
+  size: torrent.size,
+  sources: torrent.sources.map(({ firstSeenAt, key, lastSeenAt, name, seenCount }) => ({
+    firstSeenAt: firstSeenAt ?? null,
+    key,
+    lastSeenAt: lastSeenAt ?? null,
+    name,
+    seenCount,
+  })),
+});
+
+/** The server takes no longer list. The page itself leaves out the tags that the torrent has. */
+const MOST_EXCLUDED_TAGS = 100;
+
 /** What the server has so far. */
-type Ready = "countTorrents" | "searchTorrents" | "version";
+type Ready =
+  | "countTorrents"
+  | "searchTorrents"
+  | "suggestTags"
+  | "torrent"
+  | "torrentFiles"
+  | "version";
 
 export const json: Backend<Ready> = {
   failure,
@@ -204,6 +263,33 @@ export const json: Backend<Ready> = {
       ({ total }) => ({ count: total.count, isEstimate: total.isEstimate }),
     ),
     searchTorrents: post("/api/torrents/search", searchBody, torrentPage),
+    suggestTags: post(
+      "/api/torrents/tags/suggest",
+      ({ exclude, prefix }) => ({
+        exclude: exclude.length > 0 ? exclude.slice(0, MOST_EXCLUDED_TAGS) : undefined,
+        prefix,
+      }),
+      ({ suggestions }) => suggestions.map(({ count, name }) => ({ count, name })),
+    ),
+    torrent: post(
+      "/api/torrents/detail",
+      ({ infoHash }) => ({ infoHash }),
+      ({ torrent }) => (torrent ? torrentDetail(torrent) : null),
+    ),
+    torrentFiles: post(
+      "/api/torrents/files",
+      ({ infoHash, limit }) => ({ infoHash, limit, order: { by: "index" } }),
+      ({ files }) => ({
+        items:
+          files?.items.map(({ fileType, index, path, size }) => ({
+            fileType: fileType ?? null,
+            index,
+            path,
+            size,
+          })) ?? [],
+        listed: files?.listed ?? 0,
+      }),
+    ),
     version: get("/api/version", ({ version }) => version),
   },
   timeLimitMs: TIME_LIMIT_MS,

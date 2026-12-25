@@ -202,13 +202,16 @@ function torrentDetail(item: DetailItem): TorrentDetail {
     publishedAt: item.publishedAt,
     seeders: item.seeders ?? null,
     size: torrent.size,
-    sources: torrent.sources.map(({ firstSeenAt, key, lastSeenAt, name, seenCount }) => ({
-      firstSeenAt,
-      key,
-      lastSeenAt,
-      name,
-      seenCount,
-    })),
+    // Go has them in any order.
+    sources: torrent.sources
+      .map(({ firstSeenAt, key, lastSeenAt, name, seenCount }) => ({
+        firstSeenAt,
+        key,
+        lastSeenAt,
+        name,
+        seenCount,
+      }))
+      .sort((one, other) => (one.key < other.key ? -1 : 1)),
   };
 }
 
@@ -455,14 +458,13 @@ export const graphql: Backend = {
         totalCount: true,
       }),
       ({ torrent: { files } }) => ({
-        hasNextPage: files.hasNextPage ?? false,
         items: files.items.map(({ fileType, index, path, size }) => ({
           fileType: fileType ?? null,
           index,
           path,
           size,
         })),
-        total: files.totalCount,
+        listed: files.totalCount,
       }),
     ),
     torrentMetrics: operation(

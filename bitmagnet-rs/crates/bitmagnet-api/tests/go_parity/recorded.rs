@@ -88,13 +88,24 @@ async fn ask(servers: &Servers) -> Result<Recording> {
     })
 }
 
+/// No time in it depends on now, and one film has everything that the page of a torrent can show.
+const MORE: &str = "
+    UPDATE torrents SET created_at = '2024-03-01 00:00:00.123456+00';
+    UPDATE content SET original_title = 'Le film', original_language = 'fr', overview = 'About it.',
+        release_date = '1999-03-31', release_year = 1999, vote_average = 7.5, vote_count = 12
+        WHERE id = '1';
+    INSERT INTO metadata_sources (key, name, created_at, updated_at)
+        VALUES ('imdb', 'IMDb', now(), now());
+    INSERT INTO content_attributes (content_type, content_source, content_id, source, key, value,
+        created_at, updated_at)
+        VALUES ('movie', 'tmdb', '1', 'imdb', 'id', 'tt0133093', now(), now()),
+            ('movie', 'tmdb', '1', 'tmdb', 'poster_path', '/film.jpg', now(), now());
+";
+
 /// Asks both servers, and compares the answers with the recorded ones, or records them.
 pub(crate) async fn check(servers: &Servers, pool: &PgPool) -> Result<()> {
-    // It has no time that depends on now.
     Database::fixed().write(pool, "NULL::timestamptz").await?;
-    sqlx::raw_sql("UPDATE torrents SET created_at = '2024-03-01 00:00:00.123456+00'")
-        .execute(pool)
-        .await?;
+    sqlx::raw_sql(MORE).execute(pool).await?;
     let now = serde_json::to_string_pretty(&ask(servers).await?)? + "\n";
     let path = file("answers.json");
     if std::env::var_os(RECORD).is_some() {

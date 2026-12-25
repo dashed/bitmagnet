@@ -168,7 +168,8 @@ export type TorrentFile = {
   size: number;
 };
 
-export type TorrentFiles = { hasNextPage: boolean; items: TorrentFile[]; total: number };
+/** `listed`: how many are kept. The torrent can have many more, and then `filesCount` says how many. */
+export type TorrentFiles = { items: TorrentFile[]; listed: number };
 
 export type TagSuggestion = { count: number; name: string };
 
