@@ -14,8 +14,8 @@ use bitmagnet_model::FilesStatus;
 use bitmagnet_stage_ledger::HandedOn;
 
 use crate::stage::{
-    self, as_usize, handed_on, Batch, Batches, Books, Counter, DhtCrawlerStagePlaces, Ended, Held,
-    Stage,
+    self, as_usize, handed_on, reasons, Batch, Batches, Books, Counter, DhtCrawlerStagePlaces,
+    Ended, Held, Rest, Stage,
 };
 
 /// Go production's maximum number of requests in one triage batch.
@@ -99,41 +99,44 @@ impl Default for DhtInfoHashTriageConfig {
     }
 }
 
-/// Where triage's work on a hash ends. The Go crawler counts its hashes under the same
-/// four names.
-///
-/// Some hashes leave without a route: a double in the batch, those of a batch whose
-/// filter or lookup fails, and what is left at a stop.
+/// Where a hash goes on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Route {
     /// To get-peers, for its torrent.
     New,
     /// To scrape, for new counts.
     Scraped,
-    /// The database has all of it.
-    Known,
-    /// Nobody may save it. The database is not asked about it.
-    Blocked,
+}
+
+reasons! {
+    /// Why a hash does not go on. The Go crawler has the same names for `Known` and `Blocked`,
+    /// and for the two routes.
+    enum Why {
+        /// The batch had it already.
+        Double,
+        FilterFailed,
+        /// The filter gave a hash that was not in the batch.
+        FilterLied,
+        LookupFailed,
+        /// Nobody may save it. The database is not asked about it.
+        Blocked,
+        /// The database has all of it.
+        Known,
+    }
 }
 
 /// What the books of the stage do not have.
 #[derive(Default)]
 struct TriageCounts {
     batches: Counter,
-    input_duplicates_dropped: Counter,
     filter_calls: Counter,
     filter_failures: Counter,
     filter_hashes_returned: Counter,
-    filter_failure_dropped: Counter,
-    filter_contract_dropped: Counter,
     lookup_calls: Counter,
     lookup_failures: Counter,
-    lookup_failure_dropped: Counter,
     unknown_filtered_hashes_dropped: Counter,
     new: Counter,
     scraped: Counter,
-    known: Counter,
-    blocked: Counter,
 }
 
 impl TriageCounts {
@@ -141,8 +144,6 @@ impl TriageCounts {
         match route {
             Route::New => &self.new,
             Route::Scraped => &self.scraped,
-            Route::Known => &self.known,
-            Route::Blocked => &self.blocked,
         }
     }
 }
@@ -150,7 +151,7 @@ impl TriageCounts {
 /// Cloneable sender-free counter view.
 #[derive(Clone, Default)]
 pub struct DhtInfoHashTriageStatsHandle {
-    items: Books,
+    items: Books<Why>,
     counts: Arc<TriageCounts>,
 }
 
@@ -199,20 +200,20 @@ impl DhtInfoHashTriageStatsHandle {
         DhtInfoHashTriageStats {
             dequeued: items.taken,
             batches: counts.batches.get(),
-            input_duplicates_dropped: counts.input_duplicates_dropped.get(),
+            input_duplicates_dropped: items.left(Why::Double),
             filter_calls: counts.filter_calls.get(),
             filter_failures: counts.filter_failures.get(),
             filter_hashes_returned: counts.filter_hashes_returned.get(),
-            filter_failure_dropped: counts.filter_failure_dropped.get(),
-            filter_contract_dropped: counts.filter_contract_dropped.get(),
+            filter_failure_dropped: items.left(Why::FilterFailed),
+            filter_contract_dropped: items.left(Why::FilterLied),
             lookup_calls: counts.lookup_calls.get(),
             lookup_failures: counts.lookup_failures.get(),
-            lookup_failure_dropped: counts.lookup_failure_dropped.get(),
+            lookup_failure_dropped: items.left(Why::LookupFailed),
             unknown_filtered_hashes_dropped: counts.unknown_filtered_hashes_dropped.get(),
             new: counts.new.get(),
             scraped: counts.scraped.get(),
-            known: counts.known.get(),
-            blocked: counts.blocked.get(),
+            known: items.left(Why::Known),
+            blocked: items.left(Why::Blocked),
             route_closed_dropped: items.refused,
             shutdown_queued_dropped: items.queue_dropped,
             // A hash is either not decided yet, or on its way.
@@ -251,7 +252,7 @@ pub enum DhtInfoHashTriageWorkerExit {
 pub struct DhtInfoHashTriageWorker {
     input: DhtInfoHashTriageReceiver,
     triage: Triage,
-    items: Books,
+    items: Books<Why>,
 }
 
 /// What it does with a batch.
@@ -371,8 +372,9 @@ impl DhtInfoHashTriageWorker {
 impl Stage for Triage {
     type Input = Batch<DhtInfoHashTriageRequest>;
     type Found = (Route, DhtInfoHashTriageRequest);
+    type Reason = Why;
 
-    async fn work(&self, batch: Self::Input, held: &mut Held<Self::Found>) -> Option<()> {
+    async fn work(&self, batch: Self::Input, held: &mut Held<Self>) -> Rest<Why> {
         let counts = &*self.counts;
         counts.batches.one();
         let mut requests = HashMap::with_capacity(batch.len());
@@ -383,18 +385,15 @@ impl Stage for Triage {
                 hashes.push(request.info_hash);
             }
         }
-        let doubles = batch.len() - hashes.len();
-        counts.input_duplicates_dropped.add(doubles);
-        held.done(doubles);
+        held.leave(batch.len() - hashes.len(), Why::Double);
 
         counts.filter_calls.one();
         let filtered = match self.filter.filter(&hashes).await {
             Ok(filtered) => filtered,
             Err(error) => {
                 counts.filter_failures.one();
-                counts.filter_failure_dropped.add(hashes.len());
                 tracing::warn!(%error, "DHT info-hash blocking filter failed; dropping batch");
-                return Some(());
+                return Rest::Leave(Why::FilterFailed);
             }
         };
         counts.filter_hashes_returned.add(filtered.len());
@@ -403,23 +402,19 @@ impl Stage for Triage {
             .count();
         if foreign_hashes > 0 {
             counts.unknown_filtered_hashes_dropped.add(foreign_hashes);
-            counts.filter_contract_dropped.add(hashes.len());
             tracing::warn!(
                 foreign_hashes,
                 "DHT info-hash filter returned hashes outside the input batch; dropping batch"
             );
-            return Some(());
+            return Rest::Leave(Why::FilterLied);
         }
         let mut seen = HashSet::with_capacity(filtered.len());
         let mut allowed = filtered.clone();
         allowed.retain(|info_hash| seen.insert(*info_hash));
-        // The others get their route once those before them have left. These have nothing to
-        // wait for, and a stop during the lookup does not change what they are.
-        let blocked = hashes.len() - allowed.len();
-        counts.of(Route::Blocked).add(blocked);
-        held.done(blocked);
+        // A stop during the lookup does not change what these are.
+        held.leave(hashes.len() - allowed.len(), Why::Blocked);
         if allowed.is_empty() {
-            return Some(());
+            return Rest::Leave(Why::Blocked);
         }
 
         counts.lookup_calls.one();
@@ -427,23 +422,22 @@ impl Stage for Triage {
             Ok(rows) => rows,
             Err(error) => {
                 counts.lookup_failures.one();
-                counts.lookup_failure_dropped.add(allowed.len());
                 tracing::warn!(%error, "DHT torrent triage lookup failed; dropping batch");
-                return Some(());
+                return Rest::Leave(Why::LookupFailed);
             }
         };
         // Of several rows for one hash, the last one counts.
         let rows: HashMap<_, _> = rows.into_iter().map(|row| (row.info_hash, row)).collect();
         for info_hash in allowed {
-            let route = self.route(rows.get(&info_hash));
-            held.done(1);
-            held.found((route, requests[&info_hash]));
+            if let Some(route) = self.route(rows.get(&info_hash)) {
+                held.goes_on((route, requests[&info_hash]));
+            }
         }
-        Some(())
+        // The others wait for nobody. So a stop while these are handed on does not drop them.
+        held.all_leave(Why::Known)
     }
 
-    /// The one place where a hash that the database was asked about takes its route, and is
-    /// counted.
+    /// The one place where a hash takes its route, and is counted.
     async fn hand_on(&self, (route, request): Self::Found) -> HandedOn {
         if let Some(before) = &self.before_hand_on {
             before(route, &request);
@@ -451,8 +445,6 @@ impl Stage for Triage {
         let how = match route {
             Route::New => handed_on(self.get_peers.send(request).await),
             Route::Scraped => handed_on(self.scrape.send(request).await),
-            // It ends here.
-            Route::Known | Route::Blocked => HandedOn::Taken,
         };
         if how == HandedOn::Taken {
             self.counts.of(route).one();
@@ -462,10 +454,10 @@ impl Stage for Triage {
 }
 
 impl Triage {
-    /// What the database is missing of a hash that nobody has blocked.
-    fn route(&self, row: Option<&DhtTorrentTriageRow>) -> Route {
+    /// What the database is missing of a hash that nobody has blocked. `None`: nothing.
+    fn route(&self, row: Option<&DhtTorrentTriageRow>) -> Option<Route> {
         let Some(row) = row else {
-            return Route::New;
+            return Some(Route::New);
         };
         let is_small_now =
             (row.files_count).is_some_and(|count| count <= self.config.save_files_threshold);
@@ -473,20 +465,16 @@ impl Triage {
             || (row.files_status != FilesStatus::Single && row.files_count.is_none())
             || (row.files_status == FilesStatus::OverThreshold && is_small_now);
         if lacks_files {
-            return Route::New;
+            return Some(Route::New);
         }
         if row.dht_seeders.is_none() || row.dht_leechers.is_none() {
-            return Route::Scraped;
+            return Some(Route::Scraped);
         }
         let oldest = i128::from(self.clock.now_unix_micros())
             - duration_micros_i128(self.config.rescrape_threshold);
         let is_old = (row.dht_updated_at_unix_micros)
             .is_none_or(|updated_at| i128::from(updated_at) < oldest);
-        if is_old {
-            Route::Scraped
-        } else {
-            Route::Known
-        }
+        is_old.then_some(Route::Scraped)
     }
 }
 

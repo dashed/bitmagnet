@@ -19,7 +19,8 @@ use crate::node_query::{
 };
 use crate::search::Search;
 use crate::stage::{
-    self, as_usize, handed_on, Books, Counter, DhtCrawlerStagePlaces, Ended, Held, Singles, Stage,
+    self, as_usize, handed_on, reasons, Books, Counter, DhtCrawlerStagePlaces, Ended, Held, Rest,
+    Singles, Stage,
 };
 use crate::{DhtPersistSourceInput, DhtPersistSourceRequest};
 
@@ -57,10 +58,19 @@ pub enum DhtScrapeWorkerExit {
     },
 }
 
+reasons! {
+    /// Why a hash leaves the crawler without its counts.
+    enum Why {
+        NoAnswer,
+        /// Too many waited already for their turn to ask the same address.
+        NotSent,
+    }
+}
+
 /// Cloneable, sender-free view of BEP-33 scrape worker counters.
 #[derive(Clone, Default)]
 pub struct DhtScrapeWorkerStatsHandle {
-    items: Books,
+    items: Books<Why>,
     nodes: Arc<NodeQueryCounts>,
     peer_values_ignored: Arc<Counter>,
 }
@@ -397,22 +407,24 @@ struct ScrapeStage {
 impl Stage for ScrapeStage {
     type Input = DhtInfoHashTriageRequest;
     type Found = DhtPersistSourceRequest;
+    type Reason = Why;
 
-    async fn work(&self, request: Self::Input, held: &mut Held<Self::Found>) -> Option<()> {
+    async fn work(&self, request: Self::Input, held: &mut Held<Self>) -> Rest<Why> {
         let answer = match self.node.ask(&request, held).await {
             Asked::Answer(answer) => answer,
-            Asked::NoAnswer | Asked::NotSent => return Some(()),
-            Asked::Stopped => return None,
+            Asked::NoAnswer => return Rest::Leave(Why::NoAnswer),
+            Asked::NotSent => return Rest::Leave(Why::NotSent),
+            Asked::Stopped => return Rest::GivenUp,
         };
         self.peer_values_ignored.add(answer.values.len());
-        held.found(DhtPersistSourceRequest {
+        let found = held.found(DhtPersistSourceRequest {
             info_hash: request.info_hash,
             source_node_addr: request.source_node_addr,
             seeders_bloom: answer.seeders_bloom,
             peers_bloom: answer.peers_bloom,
         });
         self.node.send_back(answer.nodes, held).await;
-        Some(())
+        Rest::GoOn(found)
     }
 
     async fn hand_on(&self, request: Self::Found) -> HandedOn {

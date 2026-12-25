@@ -17,7 +17,8 @@ use tokio::time::{timeout_at, Instant};
 
 use crate::search::Search;
 use crate::stage::{
-    self, as_usize, handed_on, Books, Counter, DhtCrawlerStagePlaces, Ended, Held, Singles, Stage,
+    self, as_usize, handed_on, reasons, Books, Counter, DhtCrawlerStagePlaces, Ended, Held, Rest,
+    Singles, Stage,
 };
 use crate::{
     DhtMetaInfoRequest, DhtPersistTorrentInput, DhtPersistTorrentRequest,
@@ -162,6 +163,17 @@ pub enum DhtRequestMetaInfoWorkerExit {
     },
 }
 
+reasons! {
+    /// Why a hash leaves the crawler without its torrent.
+    enum Why {
+        /// The request named none.
+        NoPeers,
+        AllFailed,
+        OutOfTime,
+        Banned,
+    }
+}
+
 /// What became of the peers, and of the torrents that they gave.
 #[derive(Default)]
 struct PeerCounts {
@@ -178,11 +190,6 @@ struct PeerCounts {
     stopped_attempts: Counter,
     dropped: Counter,
     dropped_attempts: Counter,
-    /// Requests without a peer.
-    empty: Counter,
-    all_failed: Counter,
-    out_of_time: Counter,
-    banned: Counter,
     blocks: Counter,
     blocked: Counter,
     not_blocked: Counter,
@@ -191,7 +198,7 @@ struct PeerCounts {
 /// Cloneable, sender-free view of metainfo-request worker counters.
 #[derive(Clone, Default)]
 pub struct DhtRequestMetaInfoWorkerStatsHandle {
-    items: Books,
+    items: Books<Why>,
     peers: Arc<PeerCounts>,
 }
 
@@ -286,14 +293,14 @@ impl DhtRequestMetaInfoWorkerStatsHandle {
             request_attempts_succeeded: peers.succeeded.get(),
             peer_occurrences_skipped: peers.skipped.get(),
             peer_occurrences_too_late: peers.too_late.get(),
-            empty_peers_dropped: peers.empty.get(),
-            all_peers_failed: peers.all_failed.get(),
-            out_of_time: peers.out_of_time.get(),
+            empty_peers_dropped: items.left(Why::NoPeers),
+            all_peers_failed: items.left(Why::AllFailed),
+            out_of_time: items.left(Why::OutOfTime),
             stopped: items.gave_up,
             stopped_peer_occurrences: peers.stopped.get(),
             stopped_request_attempts: peers.stopped_attempts.get(),
             allowed: items.handed_on + items.refused,
-            banned: peers.banned.get(),
+            banned: items.left(Why::Banned),
             block_calls_started: peers.blocks.get(),
             block_succeeded: peers.blocked.get(),
             block_failed_ignored: peers.not_blocked.get(),
@@ -441,12 +448,12 @@ struct MetaInfoStage {
 impl Stage for MetaInfoStage {
     type Input = DhtMetaInfoRequest;
     type Found = DhtPersistTorrentRequest;
+    type Reason = Why;
 
-    async fn work(&self, request: Self::Input, held: &mut Held<Self::Found>) -> Option<()> {
+    async fn work(&self, request: Self::Input, held: &mut Held<Self>) -> Rest<Why> {
         self.peers.peers.add(request.peers.len());
         if request.peers.is_empty() {
-            self.peers.empty.one();
-            return Some(());
+            return Rest::Leave(Why::NoPeers);
         }
         let (answer, out_of_time) = {
             let mut attempts = Attempts {
@@ -464,18 +471,16 @@ impl Stage for MetaInfoStage {
             );
             let Some(answer) = self.search.ask(question).await else {
                 attempts.stopped();
-                return None;
+                return Rest::GivenUp;
             };
             (answer, attempts.out_of_time)
         };
         let Ok(meta_info) = answer else {
-            let end = if out_of_time {
-                &self.peers.out_of_time
+            return Rest::Leave(if out_of_time {
+                Why::OutOfTime
             } else {
-                &self.peers.all_failed
-            };
-            end.one();
-            return Some(());
+                Why::AllFailed
+            });
         };
         if self.checker.check(meta_info.info()).is_err() {
             self.peers.blocks.one();
@@ -485,15 +490,13 @@ impl Stage for MetaInfoStage {
                 Ok(()) => self.peers.blocked.one(),
                 Err(_) => self.peers.not_blocked.one(),
             }
-            self.peers.banned.one();
-            return Some(());
+            return Rest::Leave(Why::Banned);
         }
-        held.found(DhtPersistTorrentRequest {
+        Rest::GoOn(held.found(DhtPersistTorrentRequest {
             info_hash: request.info_hash,
             source_node_addr: request.source_node_addr,
             meta_info: Arc::new(meta_info),
-        });
-        Some(())
+        }))
     }
 
     async fn hand_on(&self, torrent: Self::Found) -> HandedOn {
@@ -526,7 +529,7 @@ struct Attempts<'a> {
     is_running: bool,
     out_of_time: bool,
     counts: &'a PeerCounts,
-    held: &'a mut Held<DhtPersistTorrentRequest>,
+    held: &'a mut Held<MetaInfoStage>,
 }
 
 impl RequestMetaInfoAttemptObserver for Attempts<'_> {

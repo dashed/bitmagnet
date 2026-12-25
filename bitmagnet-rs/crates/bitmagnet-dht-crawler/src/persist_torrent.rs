@@ -271,11 +271,6 @@ pub(crate) struct DhtTorrentPlanCounts {
 }
 
 impl DhtTorrentPlanCounts {
-    /// Those that the transaction does not have.
-    pub(crate) const fn left_out(self) -> u64 {
-        self.input - self.projected
-    }
-
     /// Every input has exactly one terminal planner disposition.
     #[must_use]
     pub(crate) const fn conserves(self) -> bool {

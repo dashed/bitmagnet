@@ -19,7 +19,8 @@ use crate::node_query::{
 };
 use crate::search::Search;
 use crate::stage::{
-    self, as_usize, handed_on, Books, Counter, DhtCrawlerStagePlaces, Ended, Held, Singles, Stage,
+    self, as_usize, handed_on, reasons, Books, Counter, DhtCrawlerStagePlaces, Ended, Held, Rest,
+    Singles, Stage,
 };
 use crate::{DhtMetaInfoRequest, DhtRequestMetaInfoInput};
 
@@ -57,6 +58,16 @@ pub enum DhtGetPeersWorkerExit {
     },
 }
 
+reasons! {
+    /// Why a hash leaves the crawler without a peer.
+    enum Why {
+        NoAnswer,
+        /// Too many waited already for their turn to ask the same address.
+        NotSent,
+        NoPeers,
+    }
+}
+
 #[derive(Default)]
 struct AnswerCounts {
     without_peers: Counter,
@@ -68,7 +79,7 @@ struct AnswerCounts {
 /// Cloneable, sender-free view of `get_peers` worker counters.
 #[derive(Clone, Default)]
 pub struct DhtGetPeersWorkerStatsHandle {
-    items: Books,
+    items: Books<Why>,
     nodes: Arc<NodeQueryCounts>,
     answers: Arc<AnswerCounts>,
 }
@@ -413,22 +424,24 @@ struct GetPeersStage {
 impl Stage for GetPeersStage {
     type Input = DhtInfoHashTriageRequest;
     type Found = DhtMetaInfoRequest;
+    type Reason = Why;
 
-    async fn work(&self, request: Self::Input, held: &mut Held<Self::Found>) -> Option<()> {
+    async fn work(&self, request: Self::Input, held: &mut Held<Self>) -> Rest<Why> {
         let GetPeersResult { nodes, values, .. } = match self.node.ask(&request, held).await {
             Asked::Answer(answer) => answer,
-            Asked::NoAnswer | Asked::NotSent => return Some(()),
-            Asked::Stopped => return None,
+            Asked::NoAnswer => return Rest::Leave(Why::NoAnswer),
+            Asked::NotSent => return Rest::Leave(Why::NotSent),
+            Asked::Stopped => return Rest::GivenUp,
         };
         if values.is_empty() {
             self.answers.without_peers.one();
             self.node.send_back(nodes, held).await;
-            return Some(());
+            return Rest::Leave(Why::NoPeers);
         }
         self.answers.with_peers.one();
         self.answers.peer_values.add(values.len());
         let peers = values.iter().map(|&addr| KTableHashPeer { addr }).collect();
-        held.found(DhtMetaInfoRequest {
+        let found = held.found(DhtMetaInfoRequest {
             info_hash: request.info_hash,
             source_node_addr: request.source_node_addr,
             peers: values,
@@ -439,7 +452,7 @@ impl Stage for GetPeersStage {
             peers,
         });
         self.answers.put_hash_commands.one();
-        Some(())
+        Rest::GoOn(found)
     }
 
     async fn hand_on(&self, request: Self::Found) -> HandedOn {

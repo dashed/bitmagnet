@@ -15,15 +15,15 @@ use async_trait::async_trait;
 use bitmagnet_dht::{DhtInfoHashTriageRequest, DhtScrapeInput, Id20};
 use bitmagnet_stage_ledger::HandedOn;
 
-use crate::batch_write::{DhtBatchWriteError, Writes};
+use crate::batch_write::{Answer, DhtBatchWriteError, Writes};
 use crate::persist_torrent::{
     DhtResolvedExistingV2, DhtTorrentPersistPlan, DhtTorrentPlanConfig, DhtTorrentPlanDiagnostic,
     DhtTorrentPlanner, DhtTorrentTransactionPlan,
 };
 use crate::persist_torrent_route::{DhtPersistTorrentReceiver, DhtPersistTorrentRequest};
 use crate::stage::{
-    self, as_usize, handed_on, Batch, Batches, Books, Counter, DhtCrawlerStagePlaces, Ended, Held,
-    Stage,
+    self, as_usize, handed_on, reasons, Batch, Batches, Books, Counter, DhtCrawlerStagePlaces,
+    Ended, Held, Rest, Stage,
 };
 
 /// Maximum raw requests in one production torrent-persistence batch.
@@ -98,12 +98,34 @@ impl Default for DhtPersistTorrentWorkerConfig {
     }
 }
 
+reasons! {
+    /// Why a torrent leaves this stage. Its scrape is a request of its own.
+    enum Why {
+        /// The database or the batch has it already, under its other hash.
+        V2Double,
+        /// The batch had it already.
+        Double,
+        CantBeSaved,
+        Saved,
+        Rejected,
+        /// Saved or not.
+        Unknown,
+    }
+}
+
+impl From<Answer> for Why {
+    fn from(answer: Answer) -> Self {
+        match answer {
+            Answer::Saved => Self::Saved,
+            Answer::Rejected => Self::Rejected,
+            Answer::Unknown => Self::Unknown,
+        }
+    }
+}
+
 /// What neither the books of the stage nor its writes have.
 #[derive(Default)]
 struct PlanCounts {
-    v2_dropped: Counter,
-    primary_dropped: Counter,
-    projection_failed: Counter,
     blob_diagnostics: Counter,
     queue_diagnostics: Counter,
     lookup_failures: Counter,
@@ -112,7 +134,7 @@ struct PlanCounts {
 /// The stage's counters, to read them while it runs.
 #[derive(Clone, Default)]
 pub struct DhtPersistTorrentWorkerStatsHandle {
-    items: Books,
+    items: Books<Why>,
     writes: Arc<Writes>,
     plans: Arc<PlanCounts>,
 }
@@ -178,20 +200,20 @@ impl DhtPersistTorrentWorkerStatsHandle {
         let items = self.items.counts();
         DhtPersistTorrentWorkerStats {
             dequeued: items.taken,
-            planner_v2_dropped: plans.v2_dropped.get(),
-            planner_primary_dropped: plans.primary_dropped.get(),
-            planner_projection_failed: plans.projection_failed.get(),
+            planner_v2_dropped: items.left(Why::V2Double),
+            planner_primary_dropped: items.left(Why::Double),
+            planner_projection_failed: items.left(Why::CantBeSaved),
             planner_blob_diagnostics: plans.blob_diagnostics.get(),
             planner_queue_diagnostics: plans.queue_diagnostics.get(),
             lookup_failures: plans.lookup_failures.get(),
-            writer_calls: writes.sent.batches,
-            writer_successes: writes.saved.batches,
-            writer_rejections: writes.rejected.batches,
-            writer_outcomes_unknown: writes.unknown.batches,
+            writer_calls: writes.sent,
+            writer_successes: writes.saved,
+            writer_rejections: writes.rejected,
+            writer_outcomes_unknown: writes.unknown,
             shutdown_writer_calls_abandoned: items.acts_dropped,
-            projected_persisted: writes.saved.items,
-            writer_rejected_projected: writes.rejected.items,
-            writer_outcome_unknown_projected: writes.unknown.items,
+            projected_persisted: items.left(Why::Saved),
+            writer_rejected_projected: items.left(Why::Rejected),
+            writer_outcome_unknown_projected: items.left(Why::Unknown),
             shutdown_write_abandoned: items.unsure,
             scrape_sent: items.handed_on,
             scrape_send_failures: items.refused,
@@ -317,19 +339,23 @@ struct SaveTorrentStage {
 impl Stage for SaveTorrentStage {
     type Input = Batch<DhtPersistTorrentRequest>;
     type Found = DhtInfoHashTriageRequest;
+    type Reason = Why;
 
-    async fn work(&self, batch: Self::Input, held: &mut Held<Self::Found>) -> Option<()> {
+    async fn work(&self, batch: Self::Input, held: &mut Held<Self>) -> Rest<Why> {
         let existing = self.existing_v2(&batch).await;
         let plan = self.planner.plan(&batch, &existing);
         self.note(&plan);
-        held.done(as_usize(plan.counts.left_out()));
+        held.leave(as_usize(plan.counts.v2_dropped), Why::V2Double);
+        held.leave(as_usize(plan.counts.primary_dropped), Why::Double);
+        held.leave(as_usize(plan.counts.projection_failed), Why::CantBeSaved);
         let write = self.writer.write_batch(&plan.transaction);
-        if let Some(saved) = self.writes.run(held, write).await {
+        let (saved, rest) = self.writes.run(held, write).await;
+        if let Some(saved) = saved {
             for scrape in plan.into_scrapes(saved) {
                 held.found(scrape);
             }
         }
-        Some(())
+        rest
     }
 
     async fn hand_on(&self, found: Self::Found) -> HandedOn {
@@ -370,14 +396,6 @@ impl SaveTorrentStage {
     }
 
     fn note(&self, plan: &DhtTorrentPersistPlan) {
-        let counts = &plan.counts;
-        self.plans.v2_dropped.add(as_usize(counts.v2_dropped));
-        self.plans
-            .primary_dropped
-            .add(as_usize(counts.primary_dropped));
-        self.plans
-            .projection_failed
-            .add(as_usize(counts.projection_failed));
         for failure in &plan.projection_failures {
             tracing::warn!(
                 input_index = failure.input_index,
