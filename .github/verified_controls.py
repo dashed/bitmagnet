@@ -1,5 +1,6 @@
 """Does verified.py say no where it has to, and for the right reason? `verified.py controls` runs this."""
 
+import py_compile
 import re
 import tempfile
 from pathlib import Path
@@ -63,6 +64,25 @@ def failed_before_a_job(world):
 
 def failed(world):
     world.runs[1]["conclusion"] = world.check("clippy")["conclusion"] = "failure"
+
+
+def red_stops_others(world, first, others):
+    """The clippy job stops the others when it is red. GitHub may show the job itself as cancelled, too."""
+    world.runs[1]["conclusion"] = "failure" if others == "skipped" else "cancelled"
+    world.check("clippy")["conclusion"] = first
+    world.check("test", 2)["conclusion"] = others
+
+
+def red_and_others_skipped(world):
+    red_stops_others(world, "failure", "skipped")
+
+
+def red_and_others_cancelled(world):
+    red_stops_others(world, "failure", "cancelled")
+
+
+def red_stops_itself_too(world):
+    red_stops_others(world, "cancelled", "cancelled")
 
 
 def still_runs(world):
@@ -170,6 +190,12 @@ FAULTS = [
     (cancelled_before_a_job, "push", ["missing: rust.yml has no jobs"]),
     (failed_before_a_job, "push", ["failed: rust.yml: startup_failure", "missing: rust.yml has no jobs"]),
     (failed, "pull_request", ["failed: rust.yml, clippy: failure"]),
+    (red_and_others_skipped, "pull_request", [
+        "failed: rust.yml, clippy: failure", "missing: rust.yml, test: skipped, and nobody says why"]),
+    (red_and_others_cancelled, "pull_request", [
+        "failed: rust.yml, clippy: failure", "missing: rust.yml, test: cancelled"]),
+    (red_stops_itself_too, "pull_request", [
+        "missing: rust.yml, clippy: cancelled", "missing: rust.yml, test: cancelled"]),
     (still_runs, "pull_request", ["waiting: rust.yml is in_progress, with 1 unfinished jobs"]),
     (no_reason, "pull_request", [NOBODY]),
     (another_reason, "pull_request", [NOBODY]),
@@ -298,6 +324,182 @@ def control_merges(folder):
         yield "a merged branch starts somewhere else than before it was merged"
 
 
+# What stands for assurance.py and a script that it loads. The page has one line for each row. Python brings json, but
+# looks for it beside the script first.
+MAKES = """import json, os, sys
+from pathlib import Path
+import evidence
+here = Path(os.environ["REPOSITORY"], "docs/dev/rust-rewrite")
+sys.exit((here / "assurance.md").read_bytes() != evidence.page((here / "spec/assurance.toml").read_text()).encode())
+"""
+EVIDENCE = "def page(rows):\n    return f'{len(rows.split())} rows\\n' + rows\n"
+ROWS = [f"row{number}" for number in range(9)]
+
+
+def control_page(folder):
+    """A merge that differs from git's own only in the page that assurance.py makes."""
+    repository, trace = Repository(folder), Path(folder + ".ran")
+    page, rows, script = (Path(folder, name) for name in (
+        verified.PAGE, f"{verified.SCRIPTS}/assurance.toml", f"{verified.SCRIPTS}/assurance.py"))
+
+    def fill(listed, header=None):
+        rows.write_text("\n".join(listed) + "\n")
+        page.write_text(f"{header or len(listed)} rows\n" + rows.read_text())
+
+    def merge(change=lambda: None, before=lambda: None):
+        """The branch does `before`, takes in the main line, makes the page again, and then does `change`."""
+        git("switch", "-q", "-C", "try", "branch")
+        before()
+        green = repository.commit()
+        verified.subprocess.run(["git", "-C", folder, "merge", "-q", "--no-ff", "--no-commit", "line"],
+                                capture_output=True, check=False)
+        fill(["mine", *ROWS, "theirs"])
+        change()
+        commit = repository.commit()
+        # The files in the folder are not those of the commit.
+        git("switch", "-q", "line")
+        counts, _, wrong = judge_head(commit, lambda at: [] if at == green else [("missing", at)])
+        return counts == green and not wrong
+
+    script.parent.mkdir(parents=True)
+    script.write_text(MAKES)
+    script.with_name("evidence.py").write_text(EVIDENCE)
+    fill(ROWS)
+    repository.commit(file=LINES)
+    git("switch", "-q", "-c", "branch")
+    fill(["mine", *ROWS])
+    repository.commit(file=LINES.replace("1", "branch"))
+    git("switch", "-q", "line")
+    fill([*ROWS, "theirs"])
+    repository.commit(file=LINES.replace("7", "line"))
+    repository.push()
+
+    yes_to_all = f"open({str(trace)!r}, 'w')\n"
+    other = Path(folder, "file")
+    for expected, what, *does in (
+            (True, "the page as the script makes it"),
+            (False, "a page with one word by hand", lambda: page.write_text(page.read_text().replace("mine", "ours"))),
+            (False, "a page with other ends of lines", lambda: page.write_bytes(
+                page.read_bytes().replace(b"\n", b"\r\n"))),
+            (False, "no page", page.unlink),
+            (False, "a row by hand, and its page", lambda: fill(["ours", *ROWS, "theirs"])),
+            (False, "another file by hand", lambda: other.write_text(other.read_text() + "more\n")),
+            (False, "one more file", lambda: Path(folder, "more").write_text("x")),
+            # The page can be right for the main line's script, and wrong for that of the branch.
+            (False, "another script", lambda: None, lambda: script.write_text(MAKES + "# changed\n")),
+            (False, "another script to load", lambda: None,
+             lambda: script.with_name("evidence.py").write_text(EVIDENCE + "# changed\n")),
+            (False, "a script that the branch has changed", lambda: page.write_text("x"),
+             lambda: script.write_text(yes_to_all)),
+            (False, "what that script loads, changed by the branch", lambda: page.write_text("x"),
+             lambda: script.with_name("evidence.py").write_text(yes_to_all + "import sys; sys.exit(0)\n")),
+            (False, "a script of the branch by the name of a module that Python brings", lambda: page.write_text("x"),
+             lambda: script.with_name("json.py").write_text(yes_to_all + "import sys; sys.exit(0)\n")),
+            (False, "a link", lambda: None, lambda: Path(folder, "link").symlink_to("/etc"))):
+        if merge(*does) != expected:
+            yield f"a merge with {what}: expected {'yes' if expected else 'no'}"
+        if trace.exists():
+            trace.unlink()
+            yield f"a merge with {what}: it has run a script of the branch"
+    # The same as a compiled file. That is no script, so the branch may have it, but it must not run.
+    def compiled():
+        source = Path(folder + ".py")
+        source.write_text(yes_to_all + "import sys; sys.exit(0)\n")
+        py_compile.compile(str(source), str(script.with_name("json.pyc")), doraise=True)
+        source.unlink()
+
+    if merge(lambda: page.write_text("x"), compiled) or trace.exists():
+        yield "a compiled module of the branch has run"
+
+
+TABLE = ["| Model | Where |", "| --- | --- |"]
+# An assurance.py that refuses one order of the rows.
+PICKY = """import os, sys
+from pathlib import Path
+sys.exit("| --- |\\n| mine" in Path(os.environ["REPOSITORY"], "docs/dev/rust-rewrite/spec/README.md").read_text())
+"""
+
+
+def readme(rows, places):
+    return "\n".join(["# Models", "", *TABLE, *(f"| {row} |" for row in rows), "| last | here |", "",
+                      f"There are {places} places.", "", "The end.", ""])
+
+
+def control_readme(folder):
+    """A merge in which somebody has solved conflicts in the README of the models."""
+    repository, file = Repository(folder), Path(folder, verified.README)
+    script = file.with_name("assurance.py")
+    file.parent.mkdir(parents=True)
+    script.write_text(PICKY)
+    Path(folder, verified.PAGE).write_text("")
+
+    def commit(text):
+        file.write_text(text)
+        return repository.commit()
+
+    commit(readme(["old | here", "gone | here"], 3))
+    git("switch", "-q", "-c", "branch")
+    green = commit(readme(["old | here", "mine | here"], 4))
+    git("switch", "-q", "line")
+    commit(readme(["old | there", "gone | here", "theirs | here"], 5))
+    repository.push()
+
+    def merge(text):
+        git("switch", "-q", "-C", "try", "branch")
+        verified.subprocess.run(["git", "-C", folder, "merge", "-q", "--no-ff", "--no-commit", "line"],
+                                capture_output=True, check=False)
+        at = commit(file.read_text() if text is None else text)
+        return judge_head(at, lambda it: [] if it == green else [("missing", it)])[0] == green
+
+    both = ["old | there", "mine | here", "theirs | here"]
+    good = readme(both, 4)
+    for expected, what, text in (
+            (True, "the rows of both, and our sentence", good),
+            (True, "the rows of both, and their sentence", readme(both, 5)),
+            (True, "the rows in another order", readme(both[::-1], 4)),
+            (True, "wider cells", good.replace("| mine |", "| mine     |").replace("| --- |", "| -------- |", 1)),
+            (False, "rows that assurance.py refuses", readme([both[1], both[0], both[2]], 4)),
+            (False, "a row that nobody wrote", readme([*both, "new | here"], 4)),
+            (False, "their row lost", readme(both[:2], 4)),
+            (False, "our row lost", readme([both[0], both[2]], 4)),
+            (False, "a row twice", readme([*both, both[1]], 4)),
+            (False, "a row as it was before they changed it", readme(["old | here", *both[1:]], 4)),
+            (False, "a row that we have removed", readme([*both, "gone | here"], 4)),
+            (False, "a number that nobody wrote", readme(both, 9)),
+            (False, "both sentences", good.replace("The end.", "There are 5 places.\n\nThe end.")),
+            (False, "no sentence", good.replace("There are 4 places.", "")),
+            (False, "a change where there was no conflict", good.replace("The end.", "The End.")),
+            (False, "a line less where there was no conflict", good.replace("| last | here |\n", "")),
+            (False, "the marks of the conflict", None)):
+        if merge(text) != expected:
+            yield f"a README with {what}: expected {'yes' if expected else 'no'}"
+
+    # The main line removes the file, and the merge keeps the branch's. Git leaves no marks for that.
+    git("switch", "-q", "line")
+    file.unlink()
+    repository.commit()
+    repository.push()
+    if merge(readme(["old | here", "mine | here"], 4)):
+        yield "a README that only one side has removed: expected no"
+
+    for what, sides, expected in (
+            ("two new rows of one name", ("| a | 1 |", "", "| a | 2 |"), [{"|a|1|"}, {"|a|2|"}]),
+            ("the same new row", ("| a | 1 |", "", "| a | 1 |"), [{"|a|1|"}]),
+            ("a row that one side removes and the other changes", ("", "| a | 1 |", "| a | 2 |"), None),
+            ("two rows of one name on one side", ("| a | 1 |\n| a | 2 |", "", "| b | 1 |"), None),
+            ("new text on both sides", ("x", "", "y\nz"), [{"x"}, {"y"}, {"z"}]),
+            ("more lines than before", ("x\ny", "a", "b"), None),
+            ("lines that have moved", ("b\nc", "a\nb", "a\nx"), None)):
+        if (found := verified.versions(*sides)) != expected:
+            yield f"{what}: expected {expected}, found {found}"
+
+
+def control_own_page():
+    """The real assurance.py looks at the folder that it is told, and finds its own page there."""
+    if not verified.page_is_made("HEAD", "HEAD"):
+        yield "assurance.py doesn't find the page of this commit right, or can't look at another folder"
+
+
 def workflow(paths=""):
     return f"on:\n  push:\n    branches: [{verified.MAIN}]\n{paths}  pull_request:\njobs:\n  test:\n"
 
@@ -390,13 +592,13 @@ def control_states():
 
 
 def controls():
-    wrong = [*control_judge(), *control_states(), *control_workflows()]
+    wrong = [*control_judge(), *control_states(), *control_workflows(), *control_own_page()]
     here = verified.ROOT
-    for control in (control_merges, control_line):
+    for control in (control_merges, control_page, control_readme, control_line):
         with tempfile.TemporaryDirectory() as folder:
             verified.ROOT = Path(folder)
             wrong += control(folder)
     verified.ROOT = here
     print(*wrong, sep="\n", end="\n" if wrong else "")
-    print(f"{len(FAULTS)} answers of GitHub, and two small repositories: {len(wrong)} wrong")
+    print(f"{len(FAULTS)} answers of GitHub, and four small repositories: {len(wrong)} wrong")
     return 1 if wrong else 0
