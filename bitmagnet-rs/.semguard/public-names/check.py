@@ -66,6 +66,14 @@ pub mod open {
     }
     pub fn in_an_attribute() -> u32 { 1 }
     pub fn in_a_macro_rules() {}
+    #[cfg(unix)]
+    pub fn in_two_versions() {}
+    #[cfg(not(unix))]
+    pub fn in_two_versions() {}
+    #[cfg(unix)]
+    pub fn nobody_in_two_versions() {}
+    #[cfg(not(unix))]
+    pub fn nobody_in_two_versions() {}
     #[cfg(test)]
     pub fn for_our_tests() {}
 }
@@ -85,7 +93,7 @@ mod closed {
 pub use closed::{Kind, NobodyNamesIt};
 """
 PROGRAM = """
-use bitmagnet_planted::open::{bounded, by_another_name as other, Holder, Parsed};
+use bitmagnet_planted::open::{bounded, by_another_name as other, in_two_versions, Holder, Parsed};
 use bitmagnet_planted::Kind as Sort;
 macro_rules! calls { () => { bitmagnet_planted::open::in_a_macro_rules() }; }
 #[derive(clap::Parser)]
@@ -97,6 +105,7 @@ struct Args {
 }
 fn main() {
     other();
+    in_two_versions();
     calls!();
     let _ = (bitmagnet_planted::open::by_its_path(), "".parse::<Parsed>(), bounded(1), Holder::of(1));
     let _ = matches!(Some(Sort::new()), Some(kind) if kind.in_a_guard());
@@ -104,10 +113,11 @@ fn main() {
 """
 TEST = "#[test]\nfn uses() { bitmagnet_planted::Kind::new().by_a_test(); }\n"
 UNUSED = {"nobody", "only_inside", "in_a_comment", "NOBODY", "InABody", "Kind::nobody_calls_it",
-          "Kind::in_a_macro_rules", "NobodyNamesIt"}
+          "Kind::in_a_macro_rules", "NobodyNamesIt", "nobody_in_two_versions"}
 ONLY_TESTS = {"Kind::by_a_test"}
 USED = {"by_another_name", "by_its_path", "Shown", "ShownByAField", "Bound", "bounded", "BoundOfAnImpl", "Holder",
-        "Holder::of", "Failure", "ShownByAVariant", "Parsed", "in_an_attribute", "in_a_macro_rules", "Kind",
+        "Holder::of", "Failure", "ShownByAVariant", "Parsed", "in_an_attribute", "in_a_macro_rules",
+        "in_two_versions", "Kind",
         "Kind::IN_AN_ATTRIBUTE", "Kind::new", "Kind::in_a_guard"}
 
 
@@ -174,7 +184,8 @@ def ask(semguard):
         sys.exit(f"semguard has read {report['files']['total']} files, and there are {written}")
     found = {rule: defaultdict(lambda: defaultdict(list)) for rule in RULES}
     for violation in report["violations"]:
-        *_, before, name = ("", *violation["bindings"]["Name"].split("::"))
+        # The second item of a name, for example for another platform, is called `name #2`.
+        *_, before, name = ("", *re.sub(r" #\d+", "", violation["bindings"]["Name"]).split("::"))
         name = f"{before}::{name}" if before[:1].isupper() else name
         crate = violation["bindings"]["Crate"].replace("_", "-")
         found[violation["rule"]][crate][name].append(f"{violation['file']}:{violation['line']}")
