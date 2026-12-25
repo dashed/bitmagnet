@@ -1365,6 +1365,7 @@ dependencies = [
  "anyhow",
  "bitmagnet-batch-plan",
  "bitmagnet-db",
+ "bitmagnet-job-plan",
  "chrono",
  "ephyra",
  "fastrand",
