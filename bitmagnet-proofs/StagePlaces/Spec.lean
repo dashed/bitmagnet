@@ -16,14 +16,25 @@ namespace StagePlaces
 
 variable {n : Nat}
 
-/-- `n` stages: what one place costs, and for how many ticks one saved torrent holds places there, with all its
-pieces of work together. -/
+/-- `n` stages: what one place costs, for how many ticks one saved torrent holds places there, with all its pieces of
+work together, and the most places that the stage can use, if there is such a number. -/
 structure Stages (n : Nat) where
   cost : Fin n → Nat
   held : Fin n → Nat
+  most : Fin n → Option Nat
 
 /-- What a split costs. -/
 def Stages.price (c : Stages n) (places : Fin n → Nat) : Nat := ∑ i, c.cost i * places i
+
+/-- The splits to choose from: each stage has a place and no more than it can use, and together they cost no more than
+the budget. -/
+structure Stages.Allows (c : Stages n) (budget : Nat) (places : Fin n → Nat) : Prop where
+  one : ∀ i, 1 ≤ places i
+  usable : ∀ i, ∀ most ∈ c.most i, places i ≤ most
+  within : c.price places ≤ budget
+
+/-- The same stages, if each could use any number of places. -/
+def Stages.withoutLimits (c : Stages n) : Stages n := { c with most := fun _ => none }
 
 /-- What one place in each stage costs. -/
 def Stages.oneEach (c : Stages n) : Nat := ∑ i, c.cost i
@@ -52,6 +63,10 @@ structure IsRun (held places : Fin n → Nat) (saved ticks : Nat) (pieces : Fin 
   /-- `held` is the average of this run, or less. -/
   needs : ∀ i, saved * held i ≤ placeTime (pieces i)
 
+/-- A rate limit: in any `period` ticks that follow each other, at most so many pieces of work start. -/
+def StartsAtMost (starts period : Nat) (pieces : List Piece) : Prop :=
+  ∀ first, pieces.countP (fun p => first ≤ p.start && p.start < first + period) ≤ starts
+
 /-- Each stage begins with a torrent when the stages before it are done with it. -/
 def InOrder (pieces : Fin n → List Piece) : Prop :=
   ∀ i j, i < j → ∀ p ∈ pieces i, ∀ q ∈ pieces j, p.torrent = q.torrent → p.start + p.held ≤ q.start
@@ -63,8 +78,8 @@ def Carries (held places : Fin n → Nat) (saved ticks : Nat) : Prop := ∀ i, s
 /-- `places i / held i ≤ places j / held j`: stage `i` holds up the others at least as much as stage `j`. -/
 def IsAsTight (held places : Fin n → Nat) (i j : Fin n) : Prop := places i * held j ≤ places j * held i
 
-/-- One place for each stage, and what is left of the budget in proportion to `held`, rounded down. -/
-def Stages.split (c : Stages n) (budget : Nat) (i : Fin n) : Nat :=
-  1 + (budget - c.oneEach) * c.held i / c.perTorrent
+/-- As few places as the rate `saved / ticks` needs: `saved * held i / ticks`, rounded up, and at least one. -/
+def Stages.needs (c : Stages n) (saved ticks : Nat) (i : Fin n) : Nat :=
+  max 1 ((saved * c.held i + (ticks - 1)) / ticks)
 
 end StagePlaces
