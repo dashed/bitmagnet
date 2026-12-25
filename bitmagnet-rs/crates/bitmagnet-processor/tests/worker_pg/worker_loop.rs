@@ -10,14 +10,14 @@
 //! run stays in the directory that the failure names.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::OnceLock;
 use std::time::Instant;
 
 use bitmagnet_blocking::blocked;
+use bitmagnet_campaign::everystate::Model;
+use bitmagnet_campaign::prelude::gens;
+use bitmagnet_campaign::prelude::*;
+use bitmagnet_campaign::{assert_seen, Refusal, Seen as Labels};
 use bitmagnet_processor::WorkerLiveness;
-use ephyra::prelude::*;
-use ephyra::{gens, TestResult};
 use serde_json::json;
 use tokio::sync::Notify;
 use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
@@ -448,15 +448,8 @@ fn spec_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../docs/dev/rust-rewrite/spec/worker_loop")
 }
 
-/// Whether the model allows the run, or why not and where the run was kept.
-fn conforms(schedule: &Schedule, run: &[Value]) -> Result<(), String> {
-    static RUNS: OnceLock<PathBuf> = OnceLock::new();
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let runs = RUNS.get_or_init(|| {
-        std::env::temp_dir().join(format!("bitmagnet-worker-loop-{}", std::process::id()))
-    });
-    let dir = runs.join(NEXT.fetch_add(1, Ordering::Relaxed).to_string());
-    std::fs::create_dir_all(&dir).expect("create the run's directory");
+/// Whether the model allows the run.
+fn conforms(schedule: &Schedule, run: &[Value]) -> Result<(), Refusal> {
     let numbers = |kind: fn(Job) -> bool| {
         let jobs = schedule.jobs.iter().enumerate();
         let of_kind: Vec<String> = jobs
@@ -476,37 +469,14 @@ fn conforms(schedule: &Schedule, run: &[Value]) -> Result<(), String> {
         numbers(|job| job == Job::Plain),
         schedule.max_excluded,
     );
-    let lines: String = run.iter().map(|line| format!("{line}\n")).collect();
-    std::fs::write(dir.join("run.cfg"), config).expect("write the run's constants");
-    std::fs::write(dir.join("run.jsonl"), lines).expect("write the run");
-    let binary = std::env::var_os("EVERYSTATE").unwrap_or_else(|| "everystate".into());
-    let output = Command::new(&binary)
-        .args(["conform", "-hidden", "5", "-config"])
-        .arg(dir.join("run.cfg"))
-        .arg("-trace")
-        .arg(dir.join("run.jsonl"))
-        .arg(spec_dir().join("WorkerLoopTrace.tla"))
-        .output()
-        .unwrap_or_else(|error| {
-            panic!("run {binary:?}: {error}. Install it with `npm install -g everystate@0.4.6`.")
-        });
-    match output.status.code() {
-        Some(0) => {
-            std::fs::remove_dir_all(&dir).expect("remove the run");
-            Ok(())
-        }
-        // Refused by the model, or a rule broken on the way.
-        Some(12 | 13 | 20) => Err(format!(
-            "{}\nthe run: {}",
-            String::from_utf8_lossy(&output.stdout),
-            dir.display()
-        )),
-        code => panic!(
-            "everystate gave no verdict ({code:?}): {}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        ),
-    }
+    let model = Model {
+        name: "worker-loop",
+        module: spec_dir().join("WorkerLoopTrace.tla"),
+        config,
+        files: Vec::new(),
+        hidden: 5,
+    };
+    model.allows(run)
 }
 
 fn run(schedule: &Schedule) -> Vec<Value> {
@@ -624,8 +594,8 @@ fn the_hard_cases_follow_the_model() {
             reached(&run, &actions(&run)),
             "not reached: {name}: {run:#?}"
         );
-        if let Err(why) = conforms(&schedule, &run) {
-            panic!("{name}: {why}");
+        if let Err(refusal) = conforms(&schedule, &run) {
+            panic!("{name}: {}", refusal.shown());
         }
     }
 }
@@ -638,53 +608,67 @@ fn the_workers_loop_follows_its_model() {
         .seed(20_261_223)
         .tests(60)
         .timeout(Duration::from_secs(300))
-        // A refusal is one kind of failure, at whatever step: shrink through them.
-        .signature(|_| "refused by the model".to_owned())
         .no_regressions();
-    let report = check(
+    let report = bitmagnet_campaign::run(
         &config,
         schedule.with_shrink(shrink),
         |schedule: Schedule| {
             let run = run(&schedule);
-            let actions = actions(&run);
-            let refused = schedule.jobs.iter().filter(|job| **job == Job::Refused);
-            classify(refused.count() > schedule.max_excluded, "list overflows");
-            for (action, name) in [
-                ("SawFailure", "a deletion fails"),
-                ("SawSettle", "a job settles"),
-            ] {
-                classify(actions.contains(&action), name);
-            }
-            classify(
-                schedule.filter_locked && schedule.jobs.iter().any(|job| job.deletes()),
-                "a deletion waits for the filter",
-            );
-            classify(schedule.jobs.contains(&Job::Deletes), "a job only deletes");
-            classify(
-                in_order(&actions, "SawStop", "SawExit") && !schedule.grace,
-                "stopped without grace",
-            );
-            match conforms(&schedule, &run) {
-                Ok(()) => TestResult::Pass,
-                Err(why) => TestResult::fail(why),
-            }
+            conforms(&schedule, &run)?;
+            Ok(what_happened(&schedule, &run))
         },
     );
-    println!("{report}");
-    report.assert_passed();
-    for common in [
-        "list overflows",
-        "a job settles",
-        "a job only deletes",
+    let wanted = [
+        CLAIMS_AGAIN,
+        WAITS_TOO_LONG,
         "a deletion fails",
-        "a deletion waits for the filter",
-        "stopped without grace",
-    ] {
-        assert!(
-            report.labels.contains_key(common),
-            "no run covered: {common}"
+        "a job settles",
+        "a job that only deletes has deleted",
+        ABANDONS,
+    ];
+    assert_seen(&report, wanted.map(|label| (label, 1)));
+}
+
+const CLAIMS_AGAIN: &str = "a refused job is claimed again, as the list is full";
+const WAITS_TOO_LONG: &str = "a deletion waits too long for the filter";
+const ABANDONS: &str = "a stop abandons a job";
+
+/// What the worker did in a run, which is two processes.
+fn what_happened(schedule: &Schedule, run: &[Value]) -> Labels {
+    let actions = actions(run);
+    let job = |number: &Value| schedule.jobs[number.as_u64().expect("a number") as usize - 1];
+    let of = |kind: &'static str| run.iter().filter(move |line| line["action"] == kind);
+    let mut seen = Labels::nothing();
+    for number in 1..=schedule.jobs.len() {
+        let is_it = |line: &&Value| line["params"][0] == json!(number);
+        // Each process claims it once if it can keep it on its list.
+        seen.mark(
+            schedule.jobs[number - 1] == Job::Refused && of("SawClaim").filter(is_it).count() > 2,
+            CLAIMS_AGAIN,
         );
     }
+    seen.mark(
+        of("SawRefusal").any(|line| job(&line["params"][0]).deletes()),
+        WAITS_TOO_LONG,
+    );
+    seen.mark(actions.contains(&"SawFailure"), "a deletion fails");
+    seen.mark(actions.contains(&"SawSettle"), "a job settles");
+    let deleted = |exit: &Value| exit["state"]["deleted"].as_array().expect("jobs").clone();
+    seen.mark(
+        (of("SawExit").flat_map(deleted)).any(|number| job(&number) == Job::Deletes),
+        "a job that only deletes has deleted",
+    );
+    let first = actions.iter().position(|action| *action == "SawExit");
+    let first = &actions[..first.expect("an exit")];
+    let count = |wanted: &[&str]| {
+        first
+            .iter()
+            .filter(|action| wanted.contains(action))
+            .count()
+    };
+    let ended = count(&["SawSettle", "SawFailure", "SawRefusal"]);
+    seen.mark(count(&["SawClaim"]) > ended, ABANDONS);
+    seen
 }
 
 /// The check can say no: a run with one step missing, or one fact changed, is
@@ -725,7 +709,7 @@ fn an_altered_run_is_refused() {
         ("a processed job has deleted nothing", not_deleted, exit),
         ("a settled job is still pending", unsettled, exit),
     ] {
-        let why = conforms(&schedule, &run).expect_err(name);
+        let why = conforms(&schedule, &run).expect_err(name).to_string();
         let line = format!("line {} (observation", step + 1);
         assert!(why.contains(&line), "{name}: not at {line}: {why}");
     }
