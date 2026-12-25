@@ -10,8 +10,14 @@ import (
 
 const mountPath = "/app"
 
-func Handler(fsys fs.FS) http.Handler {
-	fileServer := http.FileServer(fallbackFileSystem{FileSystem: http.FS(fsys)})
+// Handler serves the React app. Its page says which operations go over the JSON API.
+func Handler(fsys fs.FS, operations Operations) (http.Handler, error) {
+	files, err := withOperations(fsys, operations)
+	if err != nil {
+		return nil, err
+	}
+
+	fileServer := http.FileServer(fallbackFileSystem{FileSystem: http.FS(files)})
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == mountPath {
@@ -50,7 +56,7 @@ func Handler(fsys fs.FS) http.Handler {
 		}
 
 		fileServer.ServeHTTP(w, r2)
-	})
+	}), nil
 }
 
 type fallbackFileSystem struct {

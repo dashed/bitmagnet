@@ -27,6 +27,8 @@ type requester struct {
 	clientID protocol.ID
 	timeout  time.Duration
 	dialer   *net.Dialer
+	// pass is asked about each address before a connection is opened. Only a test has another than outbound.Door.
+	pass func(netip.AddrPort) (netip.AddrPort, error)
 }
 
 type ExtensionBit uint
@@ -134,6 +136,11 @@ func (r requester) Request(
 }
 
 func (r requester) connect(ctx context.Context, addr netip.AddrPort) (conn *net.TCPConn, err error) {
+	addr, err = r.pass(addr)
+	if err != nil {
+		return
+	}
+
 	c, dialErr := r.dialer.DialContext(ctx, "tcp4", addr.String())
 	if dialErr != nil {
 		err = dialErr

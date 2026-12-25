@@ -5,9 +5,9 @@ HTTP, with one endpoint for each thing the app does. Go keeps `/graphql` until G
 stays the reference for what an answer contains.
 
 The API is `bitmagnet-rs/crates/bitmagnet-api`. It answers `Version`, `TorrentContentSearch`,
-`TorrentDetail`, `TorrentFiles` and `TorrentSuggestTags` so far. It has no image, and no user: the
-React app still sends GraphQL. The tables below
-were read from the code at `62570c98`.
+`TorrentDetail`, `TorrentFiles`, `TorrentSuggestTags`, `QueueJobs` and `HealthCheck` so far. It has no
+image, and no user: the React app still sends GraphQL. The tables below were read from the code at
+`62570c98`.
 
 ## What the React app reads
 
@@ -22,11 +22,11 @@ The 12 queries are in `webui-react/src/graphql/operations/`. The Rust files are 
 | `TorrentSuggestTags`   | tag editor                                       | `catalog.rs` in `bitmagnet-service`, for both APIs, at most 10                                                                           | `POST /api/torrents/tags/suggest`                            |
 | `TorrentMetrics`       | dashboard                                        | `schema/metrics.rs` and `schema/torrent_sources.rs`, PostgreSQL                                                                          | `GET /api/torrents/metrics`                                  |
 | `QueueMetrics`         | dashboard, queue page                            | `schema/metrics.rs`, PostgreSQL                                                                                                          | `GET /api/queue/metrics`                                     |
-| `QueueJobs`            | dashboard, queue page                            | `schema/queue_jobs.rs`, PostgreSQL                                                                                                       | `POST /api/queue/jobs/search`                                |
+| `QueueJobs` | dashboard, queue page | `catalog/queue_jobs.rs` in `bitmagnet-service`, for both APIs | `POST /api/queue/jobs` |
 | `FileSearch`           | search page, "files" mode                        | `schema/search_resolvers.rs`: the path index, or the `filesearch` service                                                                | `POST /api/files/search`                                     |
 | `PathTypeahead`        | search page, "paths" mode                        | `schema/search_resolvers.rs`: suggest, the path index, or the `filesearch` service, in this order                                        | `GET /api/paths`                                             |
 | `CollapsePaths`        | search page, "paths" mode                        | `schema/search_resolvers.rs`: the path index only                                                                                        | `POST /api/paths/collapse`                                   |
-| `HealthCheck`          | dashboard, health page                           | `health.rs`: PostgreSQL, this process, and other servers that it asks over GraphQL                                                       | `GET /api/health`                                            |
+| `HealthCheck` | dashboard, health page | `health.rs` in `bitmagnet-service`, for both APIs: PostgreSQL, this process, and other servers that it asks over GraphQL | `GET /api/health` |
 | `Version`              | every page                                       | `schema/roots.rs`                                                                                                                        | `GET /api/version`                                           |
 
 Not in the answer of the Rust GraphQL server to `TorrentDetail`, but in that of the JSON API: `releaseDate`, `attributes`, `collections` and
@@ -56,7 +56,7 @@ A request names from 1 to 100 torrents, as many as a page of the app can have. O
 | ------------------------------------------------------------------------------ | ----------------------------------------------------------------------------- | --------------------------------------------------------------------- |
 | the Angular app (`webui/src/environments`)                                     | the 8 queries of `graphql/queries` and the 7 mutations of `graphql/mutations` | it stays on Go, and goes with it                                      |
 | Go's health check (`internal/gql/resolvers/health_peer.go`)                    | health and workers, to the addresses in `peer_graphql_urls`                   | a Rust process in that list needs `/graphql`, or Go needs another way |
-| Rust's health check (`bitmagnet-graphql/src/health.rs`)                        | the same                                                                      | the same, while it asks a Go process                                  |
+| Rust's health check (`bitmagnet-service/src/health.rs`)                        | the same                                                                      | the same, while it asks a Go process                                  |
 | Go's shadow gate (`internal/search/graphqlshadow`), off by default             | a copy of the torrent searches that it answered, to a Rust server             | goes with the Rust GraphQL server, with its alert rules               |
 | the memory benchmark (`bench/graphql-rss`)                                     | searches, to the Rust GraphQL image                                           | goes with the image, or moves to the JSON API                         |
 | Go tests (`internal/gql`)                                                      | requests to the handler                                                       | stay with Go                                                          |
@@ -149,6 +149,43 @@ comparison with Go runs the server with exactly these, so one that is missing th
 that runs the Rust GraphQL server needs `SELECT` on `torrent_files` too.
 
 None of these reads changes anything or depends on an earlier one, so there is no Spock model of them.
+
+## The jobs of the queues
+
+`Catalog::jobs` reads one page of jobs, and how many there are of each queue and each status. All of it
+is from one moment, and has a time limit. PostgreSQL counts the table once for all numbers.
+
+`go_parity/jobs.rs` compares the answers with Go's, for generated tables and requests. They are equal
+but for this, which is meant:
+
+- **Every queue is counted.** Go counts `process_torrent` and `process_torrent_batch`, and does not
+  say that there are others.
+- **Jobs that are level are in the order in which they were made,** and then in that of their `id`. Go
+  leaves it to PostgreSQL, so there a job can be on two pages or on none.
+- **An error shows a URL without its query,** with `?…` in its place. Go shows the text as it is.
+- **A job that is kept for days hides no other.** `archival_duration` says how long. Go can't read an
+  interval with days or months, and then answers with an error instead of the list. All writers use
+  hours, as Go's worker can't claim such a job either.
+
+A job that has not run counts as the latest if the list is ordered by `ranAt`, in Go too. This read
+changes nothing, so there is no Spock model of it.
+
+## What a server says about its health
+
+`Health` in `bitmagnet-service` asks PostgreSQL every 30 seconds, and gives it 5 seconds for an answer.
+A request for the health does not wait for PostgreSQL. It gets what the last check said, and the time of
+that check. Other servers (`HEALTH_PEER_GRAPHQL_URLS`) are asked for each request, all at once, and each
+has 1.5 seconds.
+
+- What PostgreSQL said more than 40 seconds ago is not known any more, and the status is `unknown`. So
+  a check that hangs, or a task that has ended, can't look like a database that is up.
+- A server that does not answer is named in the check `status_peer`, which is `down`. So is the whole.
+- If two servers have the same check, the worse one counts.
+- `checkedAt` is `null` if nobody has looked yet. Go says the year 1.
+
+`spec/health.spock` has this as a model, and its [driver](spec/README.md#driving-the-real-health-check)
+compares the code with it. The Rust GraphQL server uses the same code. Before, it asked one server after
+the other, and an `up` that was heard once counted for ever.
 
 ## How a torrent search picks its backend
 
