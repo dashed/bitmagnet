@@ -21,24 +21,20 @@ set_option maxRecDepth 2048
 namespace bitmagnet_metadata_rules
 
 /-- [bitmagnet_metadata_rules::SHORTEST_NAME]
-    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 19:0-19:35
-    Visibility: public -/
+    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 19:0-19:31 -/
 @[global_simps, irreducible] def SHORTEST_NAME : Std.Usize := 8#usize
 
 /-- [bitmagnet_metadata_rules::SMALLEST_TORRENT]
-    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 22:0-22:39
-    Visibility: public -/
+    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 22:0-22:35 -/
 @[global_simps, irreducible] def SMALLEST_TORRENT : Std.U64 := 1024#u64
 
 /-- [bitmagnet_metadata_rules::LARGEST_TORRENT]
-    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 25:0-25:55
-    Visibility: public -/
+    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 25:0-25:51 -/
 @[global_simps, irreducible]
 def LARGEST_TORRENT : Std.U64 := 9223372036854775807#u64
 
 /-- [bitmagnet_metadata_rules::MOST_FILES]
-    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 28:0-28:42
-    Visibility: public -/
+    Source: 'crates/bitmagnet-metadata-rules/src/lib.rs', lines 28:0-28:38 -/
 @[global_simps, irreducible] def MOST_FILES : Std.Usize := 2147483647#usize
 
 /-- [bitmagnet_metadata_rules::Facts]

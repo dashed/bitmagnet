@@ -57,7 +57,7 @@ impl DhtMetaInfoFailure {
     }
 
     /// It was about this peer or the way to it. Another one may have the torrent.
-    pub fn of_peer(error: impl Into<RequestMetaInfoCollaboratorError>) -> Self {
+    pub(crate) fn of_peer(error: impl Into<RequestMetaInfoCollaboratorError>) -> Self {
         Self::new(Reason::Peer, error)
     }
 

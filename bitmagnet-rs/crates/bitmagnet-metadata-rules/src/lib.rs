@@ -16,16 +16,16 @@ mod lookup;
 pub use lookup::{begin, Asked, Next};
 
 /// A name with fewer bytes is too short.
-pub const SHORTEST_NAME: usize = 8;
+const SHORTEST_NAME: usize = 8;
 
 /// A torrent with fewer bytes is too small.
-pub const SMALLEST_TORRENT: u64 = 1024;
+const SMALLEST_TORRENT: u64 = 1024;
 
 /// The size of all files has to fit into its column.
-pub const LARGEST_TORRENT: u64 = 0x7fff_ffff_ffff_ffff;
+const LARGEST_TORRENT: u64 = 0x7fff_ffff_ffff_ffff;
 
 /// The number of files too.
-pub const MOST_FILES: usize = 0x7fff_ffff;
+const MOST_FILES: usize = 0x7fff_ffff;
 
 /// What the rules ask about metadata.
 #[derive(Clone, Copy)]
