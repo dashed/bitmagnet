@@ -7008,6 +7008,9 @@ fn sole_401_worker(
 async fn run_until_it_pauses(worker: &ProcessTorrentWorker) {
     let liveness = worker.liveness();
     let pauses = async {
+        // The loop asks for the stop before its first poll. After an earlier run the
+        // check still says then that it waits.
+        tokio::task::yield_now().await;
         while !idles(&liveness) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

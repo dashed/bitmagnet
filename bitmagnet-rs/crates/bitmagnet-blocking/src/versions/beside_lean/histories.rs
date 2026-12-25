@@ -280,7 +280,7 @@ pub(super) fn shrink(
 /// the last of it can be done, and what becomes of the torrent. The others are
 /// transaction 2, unless a step says 3. After them come more runs, for what the code
 /// must not do and no theorem says. `both` is with a torrent that nobody touches.
-pub(super) const RUNS: [(&str, &str, &str); 18] = [
+pub(super) const RUNS: [(&str, &str, &str); 19] = [
     // Without a second read, or with one before the locks, this would be missed.
     (
         "reads, save, next, locks torrent, adds second, commits, next, next",
@@ -331,6 +331,13 @@ pub(super) const RUNS: [(&str, &str, &str); 18] = [
     // Whoever holds the torrent `FOR SHARE` is in the way as well.
     (
         "reads, shares torrent, save, next, next, next",
+        "yes",
+        "changed",
+    ),
+    // So is whoever writes an association twice: the second time PostgreSQL locks the
+    // torrent for the foreign key.
+    (
+        "reads, writes first, writes first, delete, next, next, next, commits",
         "yes",
         "changed",
     ),

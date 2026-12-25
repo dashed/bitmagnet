@@ -172,7 +172,7 @@ enum StartStep {
 }
 
 enum WorkStep {
-    Asks,
+    Asks { by_its_part: bool },
     Ends { ok: bool },
 }
 
@@ -525,7 +525,9 @@ impl Frame {
                 }
                 self.asks += 1;
                 self.since.get_or_insert(now);
-                self.work.send(WorkStep::Asks).is_ok()
+                // For the model both are the same.
+                let by_its_part = self.now % 2 == 1;
+                self.work.send(WorkStep::Asks { by_its_part }).is_ok()
             }
             "work_ends" => {
                 if work != WorkSeen::Runs || self.setup.clients_are_the_work {
@@ -679,8 +681,8 @@ fn the_work(
             }));
             loop {
                 match steps.recv().await.expect("the driver is there") {
-                    // The first time a part beside the work ends, and then the work itself asks.
-                    WorkStep::Asks => match end_part.take() {
+                    // The end of a part beside the work asks for a stop, too. It can end only once.
+                    WorkStep::Asks { by_its_part } => match end_part.take_if(|_| by_its_part) {
                         // After a stop nobody has the other half any more.
                         Some(end_part) => drop(end_part.send(())),
                         None => drop(stop.begin("the work asks")),

@@ -437,6 +437,35 @@ fn a_part_that_blocks_its_thread_is_not_gone() {
 }
 
 #[test]
+fn a_client_that_is_cut_does_not_hide_a_part_that_is_still_there() {
+    let listener = an_address();
+    let _client = asks_for(listener.local_addr().unwrap(), "/never");
+    let (release, released) = mpsc::channel::<()>();
+    let report = run_on(listener, LONG, WITHIN_1, async move |start| {
+        start.close_at_the_end("what it uses", async {});
+        let (asks, mut asked) = tokio::sync::mpsc::channel(1);
+        let never = get(move || async move {
+            asks.send(()).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let ends_at_the_request = async move {
+            asked.recv().await;
+        };
+        let blocks = async move {
+            let _ = released.recv_timeout(LONG);
+        };
+        let work = Work::http_only(Router::new().route("/never", never), Duration::ZERO);
+        Ok(work
+            .beside("one", Some(ends_at_the_request))
+            .beside("another", Some(blocks)))
+    });
+    drop(release);
+    assert_eq!(report.http, HttpEnd::Cut);
+    assert!(matches!(report.work, WorkEnd::StillThere), "{report:?}");
+    assert_eq!(report.not_closed, ["what it uses"]);
+}
+
+#[test]
 fn nothing_is_gathered_for_the_metrics_while_the_rest_closes() {
     let report = run_with(Duration::ZERO, UNHURRIED, async |start| {
         let used = Arc::new(());
