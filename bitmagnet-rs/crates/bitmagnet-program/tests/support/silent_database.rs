@@ -1,6 +1,6 @@
 //! For the tests of programs that have a database. They include this file beside `support`.
 
-use std::net::{SocketAddr, TcpListener};
+use std::net::SocketAddr;
 
 use crate::support::{a_free_address, get, Running};
 
@@ -8,10 +8,14 @@ use crate::support::{a_free_address, get, Running};
 /// up the start for a long time, but a signal ends it well. Returns what the program said.
 ///
 /// `start` gets the database's address, and those for HTTP and for the metrics.
+#[expect(
+    clippy::disallowed_types,
+    reason = "it is the database, and later looks who has the port"
+)]
 pub(crate) fn a_signal_ends_the_wait_for_a_database(
     start: impl FnOnce(&str, SocketAddr, SocketAddr) -> Running,
 ) -> String {
-    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     silent.set_nonblocking(true).unwrap();
     let database = format!("postgres://nobody@{}/none", silent.local_addr().unwrap());
     let (http, metrics) = (a_free_address(), a_free_address());
@@ -30,6 +34,6 @@ pub(crate) fn a_signal_ends_the_wait_for_a_database(
     program.terminate();
     // Nothing was lost.
     let said = program.ends_with(0);
-    drop(TcpListener::bind(http).expect("nobody has its address any more"));
+    drop(std::net::TcpListener::bind(http).expect("nobody has its address any more"));
     said
 }

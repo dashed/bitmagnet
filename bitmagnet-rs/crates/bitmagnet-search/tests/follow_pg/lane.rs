@@ -11,7 +11,7 @@ use bitmagnet_model::InfoHash;
 use bitmagnet_search::follow::{FollowConfig, FollowedIndex, Follower, Refreshed};
 use bitmagnet_search::pathsearch::PathSearchServer;
 use bitmagnet_search::proto::path_search_service_server::PathSearchService;
-use bitmagnet_search::proto::PathCandidatesRequest;
+use bitmagnet_search::proto::{PathCandidate, PathCandidatesRequest, SortBy};
 use bitmagnet_search::SearchServer;
 use sqlx::{PgPool, Row};
 use tokio::sync::Notify;
@@ -161,18 +161,30 @@ impl Subject for PathSearchServer {
 
 /// The hashes that a query of the path index returns.
 pub(crate) async fn candidates(index: &PathSearchServer, query: &str) -> Vec<Vec<u8>> {
+    let found = best(index, query, Vec::new()).await;
+    found.into_iter().map(|found| found.info_hash).collect()
+}
+
+/// All torrents of the path index with their times, the newest first.
+pub(crate) async fn times(index: &PathSearchServer) -> Vec<(Vec<u8>, u64)> {
+    let newest_first = SortBy {
+        field: "published_at".to_owned(),
+        descending: true,
+    };
+    let found = best(index, EVERY_NAME, vec![newest_first]).await;
+    let times = found.into_iter();
+    times.map(|it| (it.info_hash, it.sort_value)).collect()
+}
+
+async fn best(index: &PathSearchServer, query: &str, sort: Vec<SortBy>) -> Vec<PathCandidate> {
     let request = PathCandidatesRequest {
         query: query.to_owned(),
         limit: 100,
         oversample: 0,
-        sort: Vec::new(),
+        sort,
     };
     let response = index.path_candidates(Request::new(request)).await;
-    let candidates = response.expect("path candidates").into_inner().candidates;
-    candidates
-        .into_iter()
-        .map(|found| found.info_hash)
-        .collect()
+    response.expect("path candidates").into_inner().candidates
 }
 
 fn hex(bytes: &[u8]) -> String {
