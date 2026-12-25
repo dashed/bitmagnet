@@ -16,15 +16,32 @@ type batchingChannel[T any] struct {
 	maxBatchSize int
 	maxWaitTime  time.Duration
 	ticker       *time.Ticker
+	hurry        func() bool
 }
 
+// hurryInterval is how often a channel asks whether there is a hurry.
+const hurryInterval = time.Second
+
 func NewBatchingChannel[T any](capacity int, maxBatchSize int, maxWaitTime time.Duration) BatchingChannel[T] {
+	return NewHurryingBatchingChannel[T](capacity, maxBatchSize, maxWaitTime, func() bool { return false })
+}
+
+// NewHurryingBatchingChannel is like NewBatchingChannel, but it also gives out a batch before its time
+// while hurry returns true. So that the batches don't get too small, it asks once a second, and not while
+// nobody has taken the batch before.
+func NewHurryingBatchingChannel[T any](
+	capacity int,
+	maxBatchSize int,
+	maxWaitTime time.Duration,
+	hurry func() bool,
+) BatchingChannel[T] {
 	ch := &batchingChannel[T]{
 		input:        make(chan T, capacity),
 		output:       make(chan []T, 1),
 		maxBatchSize: maxBatchSize,
 		maxWaitTime:  maxWaitTime,
 		ticker:       time.NewTicker(maxWaitTime),
+		hurry:        hurry,
 	}
 	go ch.batch()
 
@@ -46,6 +63,9 @@ func (ch *batchingChannel[T]) batch() {
 
 	defer close(ch.output)
 
+	hurryTicker := time.NewTicker(hurryInterval)
+	defer hurryTicker.Stop()
+
 	for {
 		select {
 		case next, ok = <-ch.input:
@@ -59,6 +79,10 @@ func (ch *batchingChannel[T]) batch() {
 			}
 		case <-ch.ticker.C:
 			if len(ch.buffer) > 0 {
+				ch.flush()
+			}
+		case <-hurryTicker.C:
+			if len(ch.buffer) > 0 && len(ch.output) == 0 && ch.hurry() {
 				ch.flush()
 			}
 		}

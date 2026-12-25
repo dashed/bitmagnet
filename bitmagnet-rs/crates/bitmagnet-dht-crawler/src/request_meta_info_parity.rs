@@ -16,6 +16,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::sync::{oneshot, Notify};
 
+use super::budget::DhtHeldInfo;
 use super::request_meta_info::{request_first_meta_info, RequestMetaInfoAttemptObserver};
 use super::{
     dht_persist_torrent_channel, dht_request_meta_info_channel, DefaultDhtMetaInfoBanningChecker,
@@ -33,7 +34,7 @@ const FIXTURE_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../testdata/parity/dht/dht_crawler_request_meta_info.jsonl"
 ));
-const FIXTURE_SHA256: &str = "1f076ab16fc1f01e2846e1f390bf406eaf176644a30f01001b1f51ade725e0aa";
+const FIXTURE_SHA256: &str = "0d445ec74c4761f698e1887fb3ef748f42c13540b4bc4f819e6a7b3703a6f36d";
 
 const HYBRID_TORRENT: &[u8] = include_bytes!(
     "../../../../internal/protocol/metainfo/testdata/bittorrent-v2-hybrid-test.torrent"
@@ -146,7 +147,7 @@ const NORMALIZED_AST: [(&str, &str); 20] = [
     ),
     (
         "batching.NewBatchingChannel",
-        "2c9a3fa894f82680a8cb8437d8dbad6d3bc2da9a7594c83553ef7650dd472dc6",
+        "2dfb94af6c9f1dd45aac6e4cac3b9a08de7efa594fe803fae44c82b5fcf20066",
     ),
     (
         "batching.Out",
@@ -170,7 +171,7 @@ const NORMALIZED_AST: [(&str, &str); 20] = [
     ),
     (
         "crawler.infoHashWithMetaInfo",
-        "7de701e7f26b3dbbe7f82adc220ec88ffc362afd476bf5899fe20401afa0ce6d",
+        "921df5c5f3c5abf46b006a5ae4d834bbbcef420aeb11894cb1dd0a8b7b888bae",
     ),
     (
         "crawler.infoHashWithPeers",
@@ -186,7 +187,7 @@ const NORMALIZED_AST: [(&str, &str); 20] = [
     ),
     (
         "factory.New",
-        "925b78c06c8551627d9332adb8adb6d0cb80229723a59d659a567b0c22c56b23",
+        "b8deaa2d6bf3f2c2e4d13bfc3b8750579353f04624aaccfa3da978e971de56ec",
     ),
     (
         "metainfo.ParsedInfo",
@@ -198,15 +199,15 @@ const NORMALIZED_AST: [(&str, &str); 20] = [
     ),
     (
         "requester.Response",
-        "4b09076bf112c4fc5f81987da2fc81450f18cd6c5aed01ea5daf4e29b8e4cab1",
+        "f0d648b262ed782c5209bae6ab6b342a267aa597f33f47f301153454f36817f3",
     ),
     (
         "requestmeta.doRequestMetaInfo",
-        "0248bfcc9e0bf4837f4ccd2655453931eaed7110968b5cd98a550d15fd619d58",
+        "82dbf87bd2d86b303c608c59c481f16d47de1c047ad9312665bdae462a36cfcd",
     ),
     (
         "requestmeta.runRequestMetaInfo",
-        "97bde956993ae99f1b52b5eac40e95da84b53a3ee10e1f7f16d6f0c0c8b54b91",
+        "f7036d83a3ea337635da0f793d9835d07dc99336f5cb2a42f4ce3ca64dd5769d",
     ),
 ];
 
@@ -219,7 +220,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 16] = [
     (
         "internal/concurrency/batching_channel.go",
         include_bytes!("../../../../internal/concurrency/batching_channel.go"),
-        "72b3c9fd5fbc8ecbfb0ba2bc2ed5e6c1d45de01f03d3e015b2467f114ec70975",
+        "1bef890c6494e6c91179ca9edbdc50c6a948da172add952eeb30f6080480be71",
     ),
     (
         "internal/concurrency/buffered_concurrent_channel.go",
@@ -234,27 +235,27 @@ const GO_SOURCES: [(&str, &[u8], &str); 16] = [
     (
         "internal/dhtcrawler/crawler.go",
         include_bytes!("../../../../internal/dhtcrawler/crawler.go"),
-        "4165213d40d4cf8fe84c20b763fff8d271781229ff7270e57a6056aacbe446e7",
+        "cdbe9ec768c909309834ba30e2329980169d0058086e10d988d0f8b8cbd88360",
     ),
     (
         "internal/dhtcrawler/factory.go",
         include_bytes!("../../../../internal/dhtcrawler/factory.go"),
-        "7cae22f53c257ab06dc34ea22a02917c2bee881be7d00a13d0006cb56f51d4ef",
+        "c21d0f76eacb3b5e8bac15bbcd8ca4d790d3c239da06b0668ca6f0c3da763d65",
     ),
     (
         "internal/dhtcrawler/persist.go",
         include_bytes!("../../../../internal/dhtcrawler/persist.go"),
-        "4e10204734c1f75ca002a9c04efc98500dc02f07f5bd1dc000d4fc13254c87c8",
+        "a9d118742ebc41fb9350f7d358bf360f58a44e54700a08f8f38822399bf0f315",
     ),
     (
         "internal/dhtcrawler/request_meta_info.go",
         include_bytes!("../../../../internal/dhtcrawler/request_meta_info.go"),
-        "2bff25d795f7716e3c10e96c22dffe69266607ab0ce4b677f6e9872e3b5d8d62",
+        "ed705652500d7133e9dd7934d479d21851017e39cad0bc2b5c71ae86e2529409",
     ),
     (
         "internal/protocol/id.go",
         include_bytes!("../../../../internal/protocol/id.go"),
-        "e1947e2b4af4cc008f5bb8cf5000ebfe784a82e119cb0418c2a74c3ed5f8c26f",
+        "2258d8a0ef4ba12175248d5845227cdc957da969038d3a5d2d26aa3354d13ce3",
     ),
     (
         "internal/protocol/metainfo/banning/checker.go",
@@ -284,12 +285,12 @@ const GO_SOURCES: [(&str, &[u8], &str); 16] = [
     (
         "internal/protocol/metainfo/metainforequester/requester.go",
         include_bytes!("../../../../internal/protocol/metainfo/metainforequester/requester.go"),
-        "74dd71e4d9bd71e57f261b802665beb1896223f2f1d1673db057595096e2654b",
+        "7ea3547cec13f3de0abdf49f237f70353be725553a6b9c97b5bf4a5261b76f06",
     ),
     (
         "internal/protocol/metainfo/parse.go",
         include_bytes!("../../../../internal/protocol/metainfo/parse.go"),
-        "63f15d9d856b1dea15957e36b2d90921fc951f45ec1134831981bac516905c21",
+        "a5664712f2051a1b9f2104d6e46c646ad13def2714a2b8b75abb8bd83a51ce4e",
     ),
 ];
 
@@ -302,12 +303,12 @@ const PREREQUISITE_FIXTURES: [(&str, &[u8], &str); 4] = [
     (
         "testdata/parity/dht/dht_crawler_get_peers.jsonl",
         include_bytes!("../../../../testdata/parity/dht/dht_crawler_get_peers.jsonl"),
-        "353266239805b932abb55dc5cd1c8e6a4abf0b750fe2c00c53862af5002f2d14",
+        "f907c79a122ce445a154bbe137c1a2d03d8682b7e5d42e0b731eb0eed551d083",
     ),
     (
         "testdata/parity/dht/dht_crawler_info_hash_triage.jsonl",
         include_bytes!("../../../../testdata/parity/dht/dht_crawler_info_hash_triage.jsonl"),
-        "75cb4e88f58d26f44c58b5f8ce62fd52b10b3714d09616241663a8d686e418e6",
+        "b9c53bdf0ed13a48b33bf09b526d236d83854d002bac72beb6c4c5195d0dedd9",
     ),
     (
         "testdata/parity/dht/dht_info_hash_block_filter.jsonl",
@@ -843,8 +844,8 @@ impl DhtMetaInfoRequester for TestRequester {
         &self,
         info_hash: Id20,
         peer: SocketAddr,
-    ) -> Result<ParsedInfo, RequestMetaInfoCollaboratorError> {
-        (self.request)(info_hash, peer).await
+    ) -> Result<DhtHeldInfo, RequestMetaInfoCollaboratorError> {
+        Ok((self.request)(info_hash, peer).await?.into())
     }
 }
 
@@ -987,7 +988,7 @@ fn worker_request(value: &Request) -> DhtMetaInfoRequest {
 
 fn projection(value: &ParsedInfo) -> ParsedProjection {
     ParsedProjection {
-        name: String::from_utf8_lossy(value.info().best_name()).into_owned(),
+        name: String::from_utf8_lossy(value.info().name()).into_owned(),
         meta_version: value.meta_version().as_u8(),
         info_hash_v1: value
             .info_hash_v1()
@@ -1258,7 +1259,7 @@ async fn ordered_duplicate_hybrid_success_replays_through_actual_worker() {
         observed_banning
             .lock()
             .unwrap()
-            .push(String::from_utf8_lossy(info.best_name()).into_owned());
+            .push(String::from_utf8_lossy(info.name()).into_owned());
         DefaultDhtMetaInfoBanningChecker.check(info)
     });
 
@@ -1289,11 +1290,11 @@ async fn ordered_duplicate_hybrid_success_replays_through_actual_worker() {
         handoff(
             persisted.info_hash,
             persisted.source_node_addr,
-            persisted.meta_info.as_ref()
+            &persisted.meta_info
         ),
         row.expected.handoff_deliveries[0]
     );
-    assert_eq!(persisted.meta_info.as_ref(), &hybrid);
+    assert_eq!(**persisted.meta_info, hybrid);
     assert_eq!(projection(&hybrid), outcome_projection(&success_outcome));
     assert_eq!(*lock(&events), row.expected.events[1..]);
     assert_eq!(row.expected.events[0], "lane_callback:1");
@@ -1320,7 +1321,7 @@ async fn ordered_duplicate_hybrid_success_replays_through_actual_worker() {
 #[derive(Default)]
 struct AttemptObserver {
     started: usize,
-    failed: usize,
+    errors: Vec<RequestMetaInfoCollaboratorError>,
     succeeded: usize,
 }
 
@@ -1329,8 +1330,8 @@ impl RequestMetaInfoAttemptObserver for AttemptObserver {
         self.started += 1;
     }
 
-    fn request_failed(&mut self) {
-        self.failed += 1;
+    fn request_failed(&mut self, error: RequestMetaInfoCollaboratorError) {
+        self.errors.push(error);
     }
 
     fn request_succeeded(&mut self) {
@@ -1361,18 +1362,20 @@ async fn all_failures_replay_ordered_display_cause_identity_and_worker_drop() {
         Box::pin(ready(Err(fixture_error(index, message))))
     });
     let mut observer = AttemptObserver::default();
-    let failures = request_first_meta_info(
+    let found = request_first_meta_info(
         helper_requester.as_ref(),
         request.info_hash,
         &request.peers,
         &mut observer,
     )
-    .await
-    .unwrap_err();
-    assert_eq!(failures.to_string(), row.expected.do_error);
+    .await;
+    assert!(found.is_none());
+    // Go joins the errors, and nobody reads them.
+    let texts: Vec<_> = observer.errors.iter().map(ToString::to_string).collect();
+    assert_eq!(texts.join("\n"), row.expected.do_error);
     assert_eq!(
-        failures
-            .errors()
+        observer
+            .errors
             .iter()
             .enumerate()
             .map(|(index, error)| {
@@ -1383,10 +1386,7 @@ async fn all_failures_replay_ordered_display_cause_identity_and_worker_drop() {
             .collect::<Vec<_>>(),
         row.expected.do_error_identities.clone().unwrap()
     );
-    assert_eq!(
-        (observer.started, observer.failed, observer.succeeded),
-        (3, 3, 0)
-    );
+    assert_eq!((observer.started, observer.succeeded), (3, 0));
     let actual_calls = lock(&calls)
         .iter()
         .map(|(hash, peer)| RequesterCall {
@@ -1456,9 +1456,9 @@ async fn exact_default_triple_ban_blocks_original_hash_false_and_ignores_error()
     let row = fixture(FIXTURE_IDS[4]);
     let request = worker_request(row.input.request.as_ref().unwrap());
     let parsed = invalid_info();
-    assert_eq!(parsed.info().best_name(), [0xff]);
+    assert_eq!(parsed.info().name(), [0xff]);
     assert_eq!(
-        String::from_utf8_lossy(parsed.info().best_name()),
+        String::from_utf8_lossy(parsed.info().name()),
         row.expected.banning_calls[0]
     );
     assert_ne!(
@@ -1487,7 +1487,7 @@ async fn exact_default_triple_ban_blocks_original_hash_false_and_ignores_error()
         observed_calls
             .lock()
             .unwrap()
-            .push(String::from_utf8_lossy(info.best_name()).into_owned());
+            .push(String::from_utf8_lossy(info.name()).into_owned());
         let result = DefaultDhtMetaInfoBanningChecker.check(info);
         if let Err(error) = &result {
             observed_errors.lock().unwrap().push(error.to_string());
@@ -1645,7 +1645,7 @@ async fn row7_conceptually_replays_owned_blocked_persist_cancellation() {
     let filler = DhtPersistTorrentRequest {
         info_hash: filler_hash,
         source_node_addr: socket_addr(&row.input.request.as_ref().unwrap().node),
-        meta_info: Arc::new(parsed.clone()),
+        meta_info: Arc::new(parsed.clone().into()),
     };
     let (persist, mut output) = dht_persist_torrent_channel();
     for _ in 0..DHT_PERSIST_TORRENT_ROUTE_CAPACITY {
@@ -1661,7 +1661,7 @@ async fn row7_conceptually_replays_owned_blocked_persist_cancellation() {
     let checker_entered = Arc::new(Notify::new());
     let observed_checker = Arc::clone(&checker_entered);
     let checker = checker(move |info| {
-        assert_eq!(info.best_name(), b"allowed.after.cancel");
+        assert_eq!(info.name(), b"allowed.after.cancel");
         observed_checker.notify_one();
         DefaultDhtMetaInfoBanningChecker.check(info)
     });

@@ -1,0 +1,6 @@
+% There is one budget for the memory of what peers send, and the requester holds an info together with its part of it.
+%
+% A second budget would double the limit. An info with another part, or none, would take memory that nobody counts.
+door("bitmagnet_dht_crawler::budget::Budget::new", "crates/bitmagnet-dht-crawler/src/downstream_composition.rs").
+door("bitmagnet_dht_crawler::budget::DhtHeldInfo::new", "crates/bitmagnet-dht-crawler/src/peer_wire_meta_info_requester.rs").
+names(From, To, File, Line), door(To, _), !door(To, File), !at_home(To, File)
