@@ -164,7 +164,7 @@ theorem foreign_spec (answer : Slice RawHash) (asked : Slice Placed) :
       apply spec_bind (was_asked_spec _ asked)
       rintro _ rfl
       by_cases known : answer.val[i.val] ∈ asked.val.map (·.hash)
-      · simp only [known, decide_true, ite_true]
+      · simp only [known, decide_true, ite_true, bind_ok]
         apply spec_bind (next_spec i lt (slice_length answer))
         intro j hj
         simp only [spec_ok, hj]
@@ -191,39 +191,34 @@ theorem foreign_spec (answer : Slice RawHash) (asked : Slice Placed) :
 theorem row_of_spec (hash : RawHash) (rows : Slice Row) :
     row_of hash rows ⦃ row => row.map Row.read = Triage.rowOf (rowsOf rows) hash ⦄ := by
   unfold row_of row_of_loop
-  apply loop.spec_decr_nat (fun (_, i) => rows.val.length - i.val)
-    (fun (found, i) => i.val ≤ rows.val.length ∧
-      found.map Row.read = Triage.rowOf ((rows.val.take i.val).map Row.read) hash)
-  · rintro ⟨found, i⟩ ⟨le, before⟩
-    dsimp only at le before ⊢
+  -- None of the rows after the first `left` has the hash.
+  apply loop.spec_decr_nat (fun left => left.val)
+    (fun left => left.val ≤ rows.val.length ∧
+      Triage.rowOf ((rows.val.take left.val).map Row.read) hash = Triage.rowOf (rowsOf rows) hash)
+  · rintro left ⟨le, before⟩
     unfold row_of_loop.body
-    dsimp only
     split <;> rename_i more
-    · have lt : i.val < rows.val.length := by simpa using more
-      apply spec_bind (Slice.index_usize_spec rows i lt)
-      rintro a rfl
+    · have some_left : 0 < left.val := by simpa using more
+      apply spec_bind (Usize.sub_spec (x := left) (y := 1#usize) (by simp; omega))
+      intro last hlast
+      have less : last.val + 1 = left.val := by simp at hlast; omega
+      have lt : last.val < rows.val.length := by omega
+      apply spec_bind (Slice.index_usize_spec rows last lt)
+      rintro _ rfl
       apply spec_bind (same_spec _ hash)
       rintro _ rfl
-      have step : Triage.rowOf ((rows.val.take (i.val + 1)).map Row.read) hash =
-          if (rows.val[i.val]).hash = hash then some (rows.val[i.val]).read
-          else Triage.rowOf ((rows.val.take i.val).map Row.read) hash := by
-        rw [take_next lt, List.map_append]; exact Triage.rowOf_concat _ _ _
-      by_cases eq : (rows.val[i.val]).hash = hash
-      · simp only [eq, decide_true, ite_true] at step ⊢
-        apply spec_bind (next_spec i lt (slice_length rows))
-        intro j hj
-        simp only [spec_ok, hj]
-        exact ⟨⟨by omega, by rw [step]; rfl⟩, by omega⟩
-      · simp only [eq, decide_false, Bool.false_eq_true, ite_false] at step ⊢
-        apply spec_bind (next_spec i lt (slice_length rows))
-        intro j hj
-        simp only [spec_ok, hj]
-        exact ⟨⟨by omega, by rw [step]; exact before⟩, by omega⟩
-    · have : ¬ i.val < rows.val.length := by simpa using more
-      simp only [spec_ok]
-      rw [List.take_of_length_le (by omega)] at before
-      exact before
-  · simp [Triage.rowOf_nil]
+      rw [← less, take_next lt, List.map_append, List.map_singleton, Triage.rowOf_concat] at before
+      by_cases eq : (rows.val[last.val]).hash = hash
+      · have there : (rows.val[last.val]).read.hash = hash := eq
+        simp only [eq, decide_true, ite_true, spec_ok, there] at before ⊢
+        simpa using before
+      · have there : ¬ (rows.val[last.val]).read.hash = hash := eq
+        simp only [eq, decide_false, Bool.false_eq_true, ite_false, spec_ok, there] at before ⊢
+        exact ⟨⟨by omega, before⟩, by omega⟩
+    · have : left.val = 0 := by simpa using more
+      simp only [this, List.take_zero, List.map_nil, Triage.rowOf_nil] at before
+      simpa only [spec_ok, Option.map_none] using before
+  · exact ⟨by simp, by simp [rowsOf]⟩
 
 theorem hashes_of_spec (placed : Slice Placed) :
     hashes_of placed ⦃ hashes => hashes.val = placed.val.map (·.hash) ⦄ := by
@@ -281,7 +276,7 @@ theorem Batch.of_spec (hashes : Slice RawHash) :
         apply spec_bind (is_among_spec _ hashes i (by omega))
         rintro _ rfl
         by_cases mem : hashes.val[i.val] ∈ hashes.val.take i.val
-        · simp only [mem, decide_true, ite_true, List.append_nil] at step ⊢
+        · simp only [mem, decide_true, ite_true, List.append_nil, bind_ok] at step ⊢
           apply spec_bind (next_spec i lt (slice_length hashes))
           intro j hj
           simp only [spec_ok, hj]
@@ -330,7 +325,7 @@ theorem Batch.allow_spec (batch : Batch) (answer : Slice RawHash) :
     rw [zero] at hn
     have all : ∀ hash ∈ answer.val, hash ∈ batch.read.map (·.1) := by
       simpa using List.countP_eq_zero.1 hn.symm
-    have walk : Batch.allow_loop batch answer (alloc.vec.Vec.new Placed) 0#usize
+    have walk : Batch.allow_loop batch.firsts answer (alloc.vec.Vec.new Placed) 0#usize
         ⦃ hashes => hashes.val.map Placed.read = batch.read.filter (·.1 ∈ answer.val) ⦄ := by
       unfold Batch.allow_loop
       apply loop.spec_decr_nat (fun (_, i) => batch.firsts.val.length - i.val)
@@ -360,7 +355,7 @@ theorem Batch.allow_spec (batch : Batch) (answer : Slice RawHash) :
             refine ⟨⟨by omega, by rw [hmore]; simpa using few, ?_⟩, by omega⟩
             rw [hmore, take_next lt, List.map_append, List.map_append, List.filter_append, before]
             simp [Placed.read, mem]
-          · simp only [mem, decide_false, Bool.false_eq_true, ite_false]
+          · simp only [mem, decide_false, Bool.false_eq_true, ite_false, bind_ok]
             apply spec_bind (next_spec i lt (vec_length batch.firsts))
             intro j hj
             simp only [spec_ok, hj]
@@ -529,7 +524,7 @@ theorem Allowed.without_row_spec (allowed : Allowed) (rows : Slice Row) :
         simp [Placed.read, ← hfound]
       | some row =>
         simp only [Option.map_some] at hfound
-        dsimp only
+        simp only [bind_ok]
         apply spec_bind (next_spec i lt (vec_length allowed.hashes))
         intro j hj
         simp only [spec_ok, hj]

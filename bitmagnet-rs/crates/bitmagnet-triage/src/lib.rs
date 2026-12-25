@@ -297,15 +297,14 @@ pub const fn keeps_file_list(files: u64, limit: u64) -> bool {
 
 /// The last row counts, if a hash has more than one.
 fn row_of(hash: &Hash, rows: &[Row]) -> Option<Row> {
-    let mut found = None;
-    let mut index = 0;
-    while index < rows.len() {
-        if rows[index].hash == *hash {
-            found = Some(rows[index]);
+    let mut left = rows.len();
+    while left > 0 {
+        left -= 1;
+        if rows[left].hash == *hash {
+            return Some(rows[left]);
         }
-        index += 1;
     }
-    found
+    None
 }
 
 /// Whether the hash is one of the first `count` of them.
