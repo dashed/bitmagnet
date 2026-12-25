@@ -114,17 +114,53 @@ jobs:
   # because bitmagnet-rs/rust-toolchain.toml names the moving "stable" channel
   # and would override the version the install step picks. A new stable can move
   # the Unicode tables that goclass_all_scalars measures. Bump both together.
-  fmt:
-    name: rustfmt
+  #
+  # The first job in this file, so that it gets a machine first. It takes a minute. If the code does not
+  # compile, all others fail too, so in a pull request this one stops them, and the proofs.
+  clippy:
+    name: clippy and rustfmt
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # To stop runs. Only the last step has the token.
+      actions: write
     env:
       RUSTUP_TOOLCHAIN: "1.99.1"
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Otherwise the token is in .git/config, for each build script to read.
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
-          components: rustfmt
-      - run: cargo fmt --all --check
+          components: clippy, rustfmt
+      - uses: ./.github/actions/protoc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bitmagnet-rs
+          save-if: ${{ github.event_name == 'push' }}
+      # `--locked` also says whether the lock file fits to all manifests.
+      - id: clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - id: rustfmt
+        if: ${{ !cancelled() && steps.clippy.outcome != 'skipped' }}
+        run: cargo fmt --all --check
+      # Not if something before them has failed, such as a download. That says nothing about the code.
+      - name: Stop the other jobs, and the proofs
+        if: >-
+          ${{ !cancelled() && github.event_name == 'pull_request' &&
+          (steps.clippy.outcome == 'failure' || steps.rustfmt.outcome == 'failure') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          echo "::error::clippy or rustfmt is red, so this job has stopped all others of Rust and Proofs."
+          gh run list --workflow proofs.yml --event pull_request --commit "$HEAD" --json databaseId,status \
+            --jq '.[] | select(.status != "completed").databaseId' |
+            xargs --no-run-if-empty --max-args 1 gh run cancel || echo "::warning::The proofs go on."
+          # This job is in there as well, so it comes last.
+          gh run cancel "$GITHUB_RUN_ID"
 
   # Whether each guarantee has the evidence that docs/dev/rust-rewrite/assurance.md claims, and
   # whether there is a new way around the code that owns it.
@@ -135,24 +171,6 @@ jobs:
       - uses: actions/checkout@v4
       - run: ../docs/dev/rust-rewrite/spec/assurance.py check
       - run: ../docs/dev/rust-rewrite/spec/assurance.py controls
-
-  clippy:
-    name: clippy
-    runs-on: ubuntu-latest
-    env:
-      RUSTUP_TOOLCHAIN: "1.99.1"
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.99.1
-        with:
-          components: clippy
-      - uses: ./.github/actions/protoc
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: bitmagnet-rs
-          save-if: ${{ github.event_name == 'push' }}
-      # `--locked` also says whether the lock file fits to all manifests.
-      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
   test:
     name: test
@@ -562,7 +580,6 @@ jobs:
       github.ref == 'refs/heads/alberto/my-fork'
     needs:
       - docker-graphql
-      - fmt
       - clippy
       - test
       - live-go-parity
