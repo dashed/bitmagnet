@@ -52,8 +52,9 @@ The crate boundary is intentional. `bitmagnet-dht` owns the typed
 `DhtInfoHashTriageRequest`, its bounded input route, and the bounded get-peers
 and scrape output routes. `bitmagnet-model` supplies the shared `FilesStatus`
 domain enum. `bitmagnet-metainfo` owns verified v1/v2 info-dictionary parsing,
-the parsed metainfo domain, normalized file projection, and default
-side-effect-free banning policy. This crate owns the higher-level batching and
+the parsed metainfo domain and normalized file projection. `bitmagnet-metadata-rules`
+owns which metadata is taken, and which peer is asked next.
+This crate owns the higher-level batching and
 routing decision, the owned get-peers, scrape, request-metainfo, and
 scraped-source-persistence stages, their taskless downstream handoffs, the
 blocking-policy and database-projection seams, and the concrete SQLx lookup,
@@ -172,7 +173,7 @@ memory.
   and returns the hashes that are not blocked, in their order. So it knows a hash
   as soon as the transaction that blocked it is committed. Go's crawler reads the
   whole filter every five minutes and learns of it then.
-- To block a torrent whose metadata is banned, it calls `delete_and_block`, which
+- To block a torrent that we don't want, it calls `delete_and_block`, which
   has committed when it returns. Go hands the hash to its manager, which keeps it
   in memory until the next flush. So a stop has nothing to save, and a kill loses
   nothing.
@@ -284,14 +285,18 @@ described below without owning this route.
 `DhtTorrentPlanner` accepts one ordered request slice and an already-resolved
 full-v2-to-primary snapshot. It returns inert writer-eligible rows, exact
 classifier groups and queue-job values, deterministic scrape candidates,
-typed projection failures and availability diagnostics, and conservation
-counters. `v2_lookup_keys` supplies the sorted unique full-v2 keys that a later
+the requests whose metadata has another hash, availability diagnostics, and
+conservation counters. `v2_lookup_keys` supplies the sorted unique full-v2 keys that a later
 lookup adapter must resolve.
+
+The metadata of a request is an `Admitted`, which only `CheckedInfo::admit` makes.
+So nothing is checked here again, and nothing in it can make a projection fail. A
+negative piece length is saved, as Go does.
 
 Planning preserves Go's v2-cross-primary filter before exact-primary
 first-wins collapse. An identity-invalid request is never allowed to reserve a
 full-v2 key, but it still reserves its exact requested primary and scrape
-candidate before its typed projection failure. Successful projections preserve
+candidate before it counts as `projection_failed`. Successful projections preserve
 the default limit of 100 files, optional pieces policy, nullable blob and file
 extension semantics, DHT source association, and 100-hash classifier jobs with
 a 60-second delay. Blob encoding failure retains the relational projection and
@@ -478,7 +483,7 @@ The jobs have to be plain `process_torrent` jobs as the planner makes them, whic
 `bitmagnet-queue` checks when it is asked for them.
 
 Prevalidation additionally checks PostgreSQL signed integer bounds, rejects
-negative summary sizes and piece lengths, rejects NUL in writer-owned text and
+negative summary sizes, rejects NUL in writer-owned text and
 extension arrays, and requires both extension arrays to contain only nonempty
 lowercase ASCII letters or digits in strictly sorted unique order. It requires
 meta version 1 or 2 with a primary matching either the v1 identity or truncated
@@ -894,14 +899,10 @@ or any live service.
 
 `DhtRequestMetaInfoWorker::new` consumes the unique
 `DhtRequestMetaInfoReceiver` and owns the supplied `DhtPersistTorrentInput`,
-`Arc<dyn DhtMetaInfoRequester>`,
-`Arc<dyn DhtMetaInfoBanningChecker>`, and
-`Arc<dyn DhtInfoHashBlocker>`. It returns the unstarted worker and a cloneable,
-sender-free `DhtRequestMetaInfoWorkerStatsHandle`. The requester returns one
-already verified `ParsedInfo`; the checker is synchronous and side-effect-free;
-the blocker receives one hash.
-`DefaultDhtMetaInfoBanningChecker` adapts the default policy from
-`bitmagnet-metainfo` without blocking as a side effect. The separate
+`Arc<dyn DhtMetaInfoRequester>`, and `Arc<dyn DhtInfoHashBlocker>`. It returns the unstarted worker and a cloneable,
+sender-free `DhtRequestMetaInfoWorkerStatsHandle`. The requester returns
+metadata that may be saved, an `Admitted`, or a `DhtMetaInfoFailure` with the
+reason why there is none. The blocker receives one hash. The separate
 `DhtPeerWireMetaInfoRequester` now concretely implements the requester seam;
 tests may continue to inject other implementations. `PgBlockedTorrents` supplies
 `DhtInfoHashBlocker`.
@@ -919,20 +920,28 @@ run future closes input and aborts children but deliberately produces no typed
 exit; non-graceful drop does not manufacture terminal shutdown counters.
 
 Every task tries peer occurrences sequentially in original order, including
-duplicates. Request errors fall through. The first success stops attempts and
-classifies the complete unattempted suffix as skipped. An empty peer vector is
-dropped as Rust hardening, and an all-failed vector is dropped after retaining
-ordered failure display and cause identity within the worker's private parity
-seam. Neither condition emits a zero-valued `ParsedInfo`.
+duplicates. The worker decides nothing about that: `begin` in
+`bitmagnet-metadata-rules` names the first peer, and after each failure its reason
+says what comes next.
 
-Successful metainfo is checked once. A rejection invokes one block call on the
-exact original requested hash, ignores and counts that
-call's error, emits no persistence request, and never tries the suffix. An
-allowed result emits one `DhtPersistTorrentRequest` with the original hash,
-source address, and `Arc<ParsedInfo>`. Normal torrent-route closure is local to
-that child and counted. The worker does not retry, compare the parsed v1 hash
-with the requested hash, persist blocking state itself, or own the downstream
-receiver.
+| Reason | What it means | What comes next |
+| --- | --- | --- |
+| `Peer` | The peer or the connection failed, or its bytes have another hash | The next peer |
+| `NoRoom` | The memory for what peers send is full | The next peer. If all fail, the hash may have another turn |
+| `Unreadable` | The bytes have the right hash, and our parser can't read them | Nobody else is asked, and the hash is not blocked |
+| `Odd` | It can be read, and can't be saved | The same |
+| `Unwanted` | It could be saved, and we don't want it | Nobody else is asked, and the hash is blocked |
+
+Metadata with the right hash ends the attempts, whether it is taken or not, since
+every other peer has the same bytes. The complete unattempted suffix is classified as
+skipped. An empty peer vector is dropped as Rust hardening, and an all-failed vector is
+dropped. Neither condition emits a zero-valued `ParsedInfo`.
+
+Unwanted metadata invokes one block call on the exact original requested hash,
+ignores and counts that call's error, and emits no persistence request. An allowed
+result emits one `DhtPersistTorrentRequest` with the original hash, source address, and
+`Arc<DhtHeldInfo>`. Normal torrent-route closure is local to that child and counted. The
+worker does not retry, persist blocking state itself, or own the downstream receiver.
 
 At quiescent normal EOF, the exact statistics equations are:
 
@@ -942,10 +951,17 @@ peer_occurrences
   = request_attempts_failed
   + request_attempts_succeeded
   + peer_occurrences_skipped
+  + peer_occurrences_too_late
 request_attempts_started
   = request_attempts_failed + request_attempts_succeeded
-request_attempts_succeeded = allowed + banned
-tasks_completed = empty_peers_dropped + all_peers_failed + allowed + banned
+request_attempts_succeeded = allowed + refused + banned
+tasks_completed
+  = empty_peers_dropped
+  + all_peers_failed
+  + out_of_time
+  + allowed
+  + refused
+  + banned
 banned = block_calls_started = block_succeeded + block_failed_ignored
 allowed = persist_queued + persist_closed_dropped
 ```
@@ -962,6 +978,7 @@ peer_occurrences
   = request_attempts_failed
   + request_attempts_succeeded
   + peer_occurrences_skipped
+  + peer_occurrences_too_late
   + shutdown_peer_occurrences_dropped
 request_attempts_started
   = request_attempts_failed
@@ -969,11 +986,17 @@ request_attempts_started
   + shutdown_request_attempts_cancelled
 request_attempts_succeeded
   = allowed
+  + refused
   + banned
   + shutdown_block_calls_cancelled
   + shutdown_persist_requests_dropped
 block_calls_started = banned + shutdown_block_calls_cancelled
 ```
+
+An attempt succeeds if it gave the metadata, also if we don't take it. `refused`
+counts the hashes whose metadata is unreadable or odd, and `banned` those that we don't
+want. `refusals` says why, with a counter for each of twelve labels. Metadata that breaks
+several rules counts for each of them.
 
 Completed tasks, completed block calls, and completed persistence sends retain
 their normal classification equations. Queued shutdown drops were never
@@ -983,8 +1006,8 @@ its peers are in no counter. No counter ever goes down. The counts of requests,
 results and blocking calls are of one moment in a snapshot. The others are read one
 by one, so their equations are promised only after exit.
 
-Fifteen focused worker tests freeze defaults, type and default-checker shape,
-saturation, empty/all-failed behavior, ordered duplicates and first success,
+The focused worker tests freeze defaults, saturation, empty/all-failed behavior,
+ordered duplicates and first success,
 exact banned and allowed effects, output closure, capacity and EOF joining,
 shutdown during a request, block, and persistence send, pre-ready drain,
 child-panic cleanup, and active-run drop. At the worker checkpoint, all 116
@@ -1295,6 +1318,18 @@ caller can forget it:
 
 Go counts how many peers it has asked for each hash, in the histogram
 `bitmagnet_dht_crawler_peers_asked`. This port has the sums only.
+
+Which torrents are blocked is the same as in Go: a name of less than 8 bytes, less than
+1,024 bytes in all, or a text that is no UTF-8 or has a zero byte. Three things differ:
+
+- Go saves a torrent of version 1 if it was found by the SHA-256 of its metadata, and one
+  of version 2 if it was found by the SHA-1. In the network, such a torrent has another
+  hash than the one that was asked for. This port doesn't save it, and doesn't block the
+  hash. It counts it under the reason `other_hash`.
+- If metadata has the right hash and can't be read, Go asks the next peer. Every other
+  peer has the same bytes, so this port asks nobody else.
+- What can't be saved is not asked if we want it. So a hash is never blocked for metadata
+  that this port may have read wrongly.
 
 Go has one limit that this port does not have yet. If PostgreSQL refuses a value of
 a batch of torrents, Go divides the batch until only the torrent with that value is
@@ -1868,7 +1903,7 @@ extra, missing, reordered, or duplicated entries fail closed.
 
 The six Rust runtime rows exercise the actual owned worker or its private
 ordered-attempt seam, the real typed routes, the actual Rust parser, and the
-default banning checker:
+rules for metadata:
 
 1. row two proves the empty-peer hardening drop and absence of a zero
    `ParsedInfo` handoff;
@@ -1891,6 +1926,9 @@ observation to owned Rust output cancellation; it is not an exact replay of
 Go's peer sequence. Row eight partitions Go's swallowed manual-lane error from
 Rust's typed `InputClosed` behavior and does not claim that the latter is a Go
 runtime result. The source-only row is never executed as Rust runtime behavior.
+
+Go records its banning check as an event of its own, `ban_check:1`. Here the check belongs
+to the parser, so the consumer takes that event out of Go's list before it compares.
 
 The banned row's scripted parsed v1 hash
 `80b26192d4afd1a76f8a52d1899bc59af904c0b8` intentionally differs from its
