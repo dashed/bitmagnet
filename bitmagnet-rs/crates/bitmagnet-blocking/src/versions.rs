@@ -41,8 +41,10 @@ pub(crate) enum Hold {
     /// a source, as a crawler does each time it finds the torrent again. A hint
     /// that comes in like this was written after the comparison.
     Save,
-    /// To delete the torrent. Nobody else can write it or anything that refers
-    /// to it.
+    /// To delete the torrent. Nobody else can write it, its associations or its
+    /// hint, or add any row that refers to it. A row that refers to it already
+    /// and is not compared, such as a source, a file or a tag, can still be
+    /// written until the delete reaches it. It goes with the torrent.
     Delete,
     /// As [`Self::Delete`], but wait for whoever is writing the torrent. Only
     /// for a transaction that nobody waits for in turn.
@@ -341,3 +343,6 @@ fn info_hash(row: &sqlx::postgres::PgRow) -> Result<InfoHash, sqlx::Error> {
         source: Box::new(error),
     })
 }
+
+#[cfg(test)]
+mod beside_lean;

@@ -4,8 +4,18 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"io/fs"
+	"strconv"
 	"strings"
 	"testing"
+
+	migrationssql "github.com/bitmagnet-io/bitmagnet/migrations"
+)
+
+var (
+	up   = strconv.FormatInt(UpVersion, 10)
+	down = strconv.FormatInt(DownVersion, 10)
 )
 
 type recordingMigrator struct {
@@ -67,9 +77,39 @@ func (h *harness) run(args ...string) error {
 	return NewApp(h.params()).RunContext(context.Background(), args)
 }
 
+// Whoever adds a migration has to give it to this program too, or a deployment that uses the program
+// stays behind without a word.
+func TestUpVersionIsTheNewestMigration(t *testing.T) {
+	names, err := fs.Glob(migrationssql.FS, "*.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var newest int64
+
+	for _, name := range names {
+		number, _, _ := strings.Cut(name, "_")
+
+		version, err := strconv.ParseInt(number, 10, 64)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+
+		newest = max(newest, version)
+	}
+
+	if UpVersion != newest {
+		t.Fatalf("UpVersion is %d and the newest migration %d: set UpVersion in app.go", UpVersion, newest)
+	}
+
+	if DownVersion < 1 || DownVersion >= UpVersion {
+		t.Fatalf("DownVersion %d is not a version before %d", DownVersion, UpVersion)
+	}
+}
+
 func TestExactUpTargetUsesOnlyUpTo(t *testing.T) {
 	h := &harness{}
-	if err := h.run("bitmagnet-schema-migrator", "migrate", "up", "--version", "36"); err != nil {
+	if err := h.run("bitmagnet-schema-migrator", "migrate", "up", "--version", up); err != nil {
 		t.Fatal(err)
 	}
 	if got, want := h.migrator.upTargets, []int64{UpVersion}; !equalTargets(got, want) {
@@ -85,7 +125,7 @@ func TestExactUpTargetUsesOnlyUpTo(t *testing.T) {
 
 func TestExactDownTargetUsesOnlyDownTo(t *testing.T) {
 	h := &harness{}
-	if err := h.run("bitmagnet-schema-migrator", "migrate", "down", "--version", "29"); err != nil {
+	if err := h.run("bitmagnet-schema-migrator", "migrate", "down", "--version", down); err != nil {
 		t.Fatal(err)
 	}
 	if got, want := h.migrator.downTargets, []int64{DownVersion}; !equalTargets(got, want) {
@@ -100,12 +140,15 @@ func TestRejectsUnboundedAndWrongTargetsBeforeOpeningDatabase(t *testing.T) {
 	tests := [][]string{
 		{"bitmagnet-schema-migrator", "migrate", "up"},
 		{"bitmagnet-schema-migrator", "migrate", "down"},
-		{"bitmagnet-schema-migrator", "migrate", "up", "--version", "35"},
-		{"bitmagnet-schema-migrator", "migrate", "down", "--version", "28"},
-		{"bitmagnet-schema-migrator", "migrate", "up", "--version", "036"},
-		{"bitmagnet-schema-migrator", "migrate", "up", "--version", "+36"},
+		{"bitmagnet-schema-migrator", "migrate", "up", "--version", strconv.FormatInt(UpVersion-1, 10)},
+		{"bitmagnet-schema-migrator", "migrate", "up", "--version", strconv.FormatInt(UpVersion+1, 10)},
+		{"bitmagnet-schema-migrator", "migrate", "up", "--version", down},
+		{"bitmagnet-schema-migrator", "migrate", "down", "--version", strconv.FormatInt(DownVersion-1, 10)},
+		{"bitmagnet-schema-migrator", "migrate", "down", "--version", up},
+		{"bitmagnet-schema-migrator", "migrate", "up", "--version", "0" + up},
+		{"bitmagnet-schema-migrator", "migrate", "up", "--version", "+" + up},
 		{"bitmagnet-schema-migrator", "migrate", "up", "--version", "latest"},
-		{"bitmagnet-schema-migrator", "migrate", "up", "--version", "36", "extra"},
+		{"bitmagnet-schema-migrator", "migrate", "up", "--version", up, "extra"},
 	}
 	for _, args := range tests {
 		t.Run(strings.Join(args[1:], "_"), func(t *testing.T) {
@@ -123,7 +166,7 @@ func TestRejectsUnboundedAndWrongTargetsBeforeOpeningDatabase(t *testing.T) {
 func TestMigrationErrorStillClosesSession(t *testing.T) {
 	h := &harness{}
 	h.migrator.err = errors.New("migration failed")
-	err := h.run("bitmagnet-schema-migrator", "migrate", "up", "--version", "36")
+	err := h.run("bitmagnet-schema-migrator", "migrate", "up", "--version", up)
 	if !errors.Is(err, h.migrator.err) {
 		t.Fatalf("error = %v, want migration failure", err)
 	}
@@ -137,8 +180,9 @@ func TestVersionReportsExactBuildIdentityWithoutDatabase(t *testing.T) {
 	if err := h.run("bitmagnet-schema-migrator", "version"); err != nil {
 		t.Fatal(err)
 	}
-	want := `{"schema":"bitmagnet.schema-migrator-version/v1","version":"v-test","sourceCommit":"` +
-		strings.Repeat("a", 40) + `","sourceTree":"` + strings.Repeat("b", 40) + `"}` + "\n"
+	want := `{"schema":"bitmagnet.schema-migrator-version/v2","version":"v-test","sourceCommit":"` +
+		strings.Repeat("a", 40) + `","sourceTree":"` + strings.Repeat("b", 40) +
+		fmt.Sprintf(`","contract":"goose-%s-%s/v1"}`, down, up) + "\n"
 	if got := h.stdout.String(); got != want {
 		t.Fatalf("version output = %q, want %q", got, want)
 	}
