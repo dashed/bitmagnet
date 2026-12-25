@@ -20,10 +20,8 @@ from functools import cache
 from pathlib import Path
 
 sys.dont_write_bytecode = True
-from campaigns import split
+from campaigns import ROOT, SPEC, split
 
-SPEC = Path(__file__).resolve().parent
-ROOT = SPEC.parents[3]
 CRATES = ROOT / "bitmagnet-rs" / "crates"
 PAGE = SPEC.parent / "assurance.md"
 
@@ -379,8 +377,8 @@ def main():
     if not wrong:
         text = "\n".join(page(guarantees, abstractions, spare))
         if command == "write":
-            PAGE.write_text(text)
-        elif not PAGE.exists() or PAGE.read_text() != text:
+            PAGE.write_bytes(text.encode())
+        elif not PAGE.exists() or PAGE.read_bytes() != text.encode():
             wrong.append(f"{PAGE.name} is out of date: run assurance.py write")
     count = {level: sum(level in guarantee.get("levels", []) for guarantee in guarantees)
              for level in LEVELS}
