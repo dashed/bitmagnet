@@ -152,6 +152,8 @@ model crawler_save::bug_does_not_divide                                  invaria
 model crawler_save::bug_does_not_ask                                     invariant State::no_torrent_is_lost_while_nothing_can_be_saved
 model crawler_save::bug_asks_before_the_try                              invariant State::no_torrent_is_lost_while_nothing_can_be_saved
 model crawler_save::bug_gives_up_at_once                                 invariant State::no_torrent_is_lost_for_nothing
+model crawler_save::bug_goes_on_without_an_answer                        invariant State::nothing_is_saved_without_an_answer_about_it
+model crawler_save::bug_gives_up_without_an_answer                       invariant State::no_torrent_is_lost_for_nothing
 model crawler_save::driven                                               ok in only 1 states
 model crawler_save::driven_as_before                                     ok in only 1 states
 model crawler_save::driven_with_several_jobs                             ok in only 1 states
@@ -810,6 +812,7 @@ driver crawler_save::bug_real_crawler_fails_the_batch          works  diverges
 driver crawler_save::bug_real_crawler_saves_nothing            works  diverges
 driver crawler_save::bug_real_crawler_takes_silence_for_success  works  diverges
 driver crawler_save::bug_real_crawler_takes_success_for_silence  works  diverges
+driver crawler_save::bug_real_crawler_goes_on_without_an_answer  works  diverges
 
 driver torrent_two_names::real_crawler                                     works  ok in 60 runs
 driver torrent_two_names::real_crawler_with_a_wrong_filter                 works  ok in 200 runs

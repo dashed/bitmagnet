@@ -11,6 +11,9 @@
 // for the torrent, and SaveTorrent saves it. Scrape asks a node for the seeders of that torrent, or of
 // one whose counts are old, and SaveSource saves them.
 //
+// If the database gives Triage or SaveTorrent no answer, they ask again (`questions.rs`). That is no step
+// here: the batch stays where it is, and the stop still ends it.
+//
 // Triage sends a batch on in order. So a hash that waits for room in the queue of GetPeers holds up
 // those behind it, also the ones for Scrape. That is meant so. Go's triage waits in the same way, in an
 // order that is left to chance.
