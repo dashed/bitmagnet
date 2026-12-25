@@ -24,6 +24,10 @@ impl Id20 {
         Ok(Self(bytes))
     }
 
+    fn write_to(self, output: &mut Vec<u8>) {
+        output.extend_from_slice(&self.0);
+    }
+
     pub fn from_hex(value: &str) -> Result<Self, CompactCodecError> {
         Self::from_digits(value.as_bytes())
     }
@@ -162,7 +166,7 @@ impl CompactNode {
     }
 
     fn write_to(self, output: &mut Vec<u8>) {
-        output.extend_from_slice(self.id.as_bytes());
+        self.id.write_to(output);
         self.addr.write_to(output);
     }
 
@@ -177,18 +181,28 @@ impl CompactNode {
     }
 }
 
+/// Writes a node behind those that a list of one family has already.
+fn write_next(
+    node: &CompactNode,
+    ipv6: bool,
+    output: &mut Vec<u8>,
+) -> Result<(), CompactCodecError> {
+    if node.addr.ip.is_ipv6() != ipv6 {
+        return Err(CompactCodecError::WrongAddressFamily {
+            expected: if ipv6 { "IPv6" } else { "IPv4" },
+        });
+    }
+    node.write_to(output);
+    Ok(())
+}
+
 pub(crate) fn encode_nodes(
     nodes: &[CompactNode],
     ipv6: bool,
 ) -> Result<Vec<u8>, CompactCodecError> {
     let mut output = Vec::with_capacity(nodes.len() * if ipv6 { 38 } else { 26 });
     for node in nodes {
-        if node.addr.ip.is_ipv6() != ipv6 {
-            return Err(CompactCodecError::WrongAddressFamily {
-                expected: if ipv6 { "IPv6" } else { "IPv4" },
-            });
-        }
-        node.write_to(&mut output);
+        write_next(node, ipv6, &mut output)?;
     }
     Ok(output)
 }
@@ -201,15 +215,26 @@ fn entries(value: &[u8], width: usize) -> Option<ChunksExact<'_, u8>> {
         .then(|| value.chunks_exact(width))
 }
 
+/// Reads the next entry behind those that have been read. False if there is none.
+fn read_next<T>(
+    entries: &mut ChunksExact<'_, u8>,
+    read: impl Fn(&[u8]) -> Result<T, CompactCodecError>,
+    each: &mut Vec<T>,
+) -> Result<bool, CompactCodecError> {
+    let Some(entry) = entries.next() else {
+        return Ok(false);
+    };
+    each.push(read(entry)?);
+    Ok(true)
+}
+
 /// Reads each entry. A list says how many it has, so the room for them is taken once.
 fn read_each<T>(
-    entries: ChunksExact<'_, u8>,
+    mut entries: ChunksExact<'_, u8>,
     read: impl Fn(&[u8]) -> Result<T, CompactCodecError>,
 ) -> Result<Vec<T>, CompactCodecError> {
     let mut each = Vec::with_capacity(entries.len());
-    for entry in entries {
-        each.push(read(entry)?);
-    }
+    while read_next(&mut entries, &read, &mut each)? {}
     Ok(each)
 }
 
@@ -228,7 +253,7 @@ pub(crate) fn decode_nodes(
 pub(crate) fn encode_samples(samples: &[Id20]) -> Vec<u8> {
     let mut output = Vec::with_capacity(samples.len() * 20);
     for sample in samples {
-        output.extend_from_slice(sample.as_bytes());
+        sample.write_to(&mut output);
     }
     output
 }
