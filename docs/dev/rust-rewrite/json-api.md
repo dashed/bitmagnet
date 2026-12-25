@@ -184,6 +184,16 @@ The time of a job is when it ran, or when it was made if it is `pending`. With a
 used to count jobs of any time, queue and status, because its conditions with `OR` had no parentheses.
 That is repaired in Go too.
 
+**Torrents are counted for eight days at once at the most.** This differs from Go, which counts them from
+the beginning if a request has no start time. Each torrent of that time is read, so on a large database all
+of them would take longer than a request may, and every such request would end without an answer. The API
+refuses it at once and says why. The longest time that the dashboard needs is a week. To count all of them,
+the database would have to keep a number for each day.
+
+One request at a time counts torrents, as PostgreSQL can work on a week for seconds. Another one waits for a
+quarter of the time limit, and then gets `busy`. A count whose request has ended keeps its turn until
+PostgreSQL has finished, so asking again and again does not start several.
+
 These reads change nothing, so there is no Spock model of them.
 
 ## What a server says about its health

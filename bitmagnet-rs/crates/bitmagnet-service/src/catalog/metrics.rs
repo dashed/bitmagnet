@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use bitmagnet_db::Reader;
 use bitmagnet_queue::QueueJobStatus;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use sqlx::FromRow;
 
 use super::queue_jobs;
@@ -15,6 +15,9 @@ use crate::torrents::{Error, Result};
 
 /// The most buckets that one answer has.
 const MOST_BUCKETS: usize = 50_000;
+/// The longest time whose torrents are counted. Each of them is read, and all that a large database has
+/// would take longer than a request may. The web app asks for a week at the most.
+const LONGEST_COUNT: TimeDelta = TimeDelta::days(8);
 /// The most sources. There is one for each place that torrents come from, so a handful.
 const MOST_SOURCES: usize = 1_000;
 
@@ -68,14 +71,42 @@ pub struct JobBucket {
     pub waited: Option<Duration>,
 }
 
-/// Which torrents to count.
+/// Which torrents to count, of a few days.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TorrentMetricsQuery {
-    pub length: BucketLength,
-    /// When a source had the torrent the last time.
-    pub span: Span,
-    /// One of these. Nothing means any.
-    pub sources: Option<Vec<String>>,
+    length: BucketLength,
+    from: DateTime<Utc>,
+    until: Option<DateTime<Utc>>,
+    sources: Option<Vec<String>>,
+}
+
+impl TorrentMetricsQuery {
+    /// Torrents that one of `sources` had for the last time in `span`. Without `sources` it is any.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Refused`] if `span` has no beginning, or is longer than eight days.
+    pub fn new(length: BucketLength, span: Span, sources: Option<Vec<String>>) -> Result<Self> {
+        let from = few_days(span, Utc::now())?;
+        Ok(Self {
+            length,
+            from,
+            until: span.until,
+            sources,
+        })
+    }
+}
+
+/// The beginning of `span`, if it is short enough. Without an end it goes on until `now`.
+fn few_days(span: Span, now: DateTime<Utc>) -> Result<DateTime<Utc>> {
+    let short = |from: &DateTime<Utc>| span.until.unwrap_or(now) - *from <= LONGEST_COUNT;
+    span.from.filter(short).ok_or_else(|| {
+        let days = LONGEST_COUNT.num_days();
+        Error::Refused(format!(
+            "Torrents can be counted for {days} days at once at the most, since each of them is read. \
+             Ask from a later time, or until an earlier one."
+        ))
+    })
 }
 
 /// Torrents that one source had for the last time in the same bucket.
@@ -121,7 +152,7 @@ SELECT source,
        date_trunc($1, updated_at, 'UTC') AS at,
        count(*) AS count
 FROM torrents_torrent_sources
-WHERE ($2::timestamptz IS NULL OR updated_at >= $2)
+WHERE updated_at >= $2
   AND ($3::timestamptz IS NULL OR updated_at <= $3)
   AND ($4::text[] IS NULL OR source = ANY($4))
 GROUP BY source, at, updated
@@ -178,8 +209,8 @@ pub(super) async fn torrents(
 ) -> Result<Vec<TorrentBucket>> {
     let buckets = sqlx::query(TORRENTS)
         .bind(query.length.as_sql())
-        .bind(query.span.from)
-        .bind(query.span.until)
+        .bind(query.from)
+        .bind(query.until)
         .bind(&query.sources)
         .bind(one_more(MOST_BUCKETS));
     let rows = reader.fetch_all(buckets).await?;
@@ -219,5 +250,26 @@ mod tests {
         assert!(no_more_than(2, 2).is_ok());
         assert!(matches!(no_more_than(2, 3), Err(Error::Refused(_))));
         assert_eq!(one_more(2), 3);
+    }
+
+    #[test]
+    fn torrents_are_counted_for_a_few_days_only() {
+        let now = DateTime::from_timestamp(1_700_000_000, 0).expect("a time");
+        let ago =
+            |days, micros| Some(now - TimeDelta::days(days) - TimeDelta::microseconds(micros));
+        let asked = |from, until| few_days(Span { from, until }, now);
+        assert_eq!(asked(ago(7, 0), None).ok(), ago(7, 0));
+        assert_eq!(asked(ago(8, 0), None).ok(), ago(8, 0));
+        // Long ago is fine, if it is not long.
+        assert_eq!(asked(ago(400, 0), ago(393, 0)).ok(), ago(400, 0));
+        for (from, until) in [
+            (None, None),
+            (None, ago(1, 0)),
+            (ago(8, 1), None),
+            (ago(400, 0), None),
+            (ago(400, 1), ago(392, 0)),
+        ] {
+            assert!(matches!(asked(from, until), Err(Error::Refused(_))));
+        }
     }
 }

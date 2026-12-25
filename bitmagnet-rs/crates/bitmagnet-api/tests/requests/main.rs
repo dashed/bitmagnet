@@ -264,6 +264,22 @@ async fn a_time_that_makes_no_sense_is_refused() {
     }
 }
 
+/// Go counts them from the beginning if nobody says from when.
+#[tokio::test]
+async fn torrents_are_not_counted_for_a_long_time() {
+    let from = "2024-01-01T00:00:00Z";
+    for (request, field) in [
+        (json!({ "bucket": "day" }), None),
+        (json!({ "bucket": "day", "from": from }), Some("from")),
+        (
+            json!({ "bucket": "day", "from": from, "until": "2024-01-09T00:00:00.000001Z" }),
+            Some("from"),
+        ),
+    ] {
+        refused("/api/torrents/metrics", &request.to_string(), field).await;
+    }
+}
+
 /// Every endpoint refuses `request`, and calls nothing.
 async fn refused(path: &str, request: &str, field: Option<&str>) {
     let (router, torrents) = server(Some(from_postgresql));
@@ -428,13 +444,15 @@ async fn health_is_not_up_without_a_database() {
 #[tokio::test(start_paused = true)]
 async fn a_database_that_is_away_is_no_empty_answer() {
     let one = json!({ "infoHash": "0123456789abcdef0123456789abcdef01234567" });
+    let (from, until) = ("2024-01-31T00:00:00Z", "2024-02-01T00:00:00Z");
+    let a_day = json!({ "bucket": "hour", "from": from, "until": until });
     for (path, body) in [
         ("/api/torrents/detail", &one),
         ("/api/torrents/files", &one),
         ("/api/torrents/tags/suggest", &json!({})),
         ("/api/queue/jobs", &json!({})),
         ("/api/queue/metrics", &json!({ "bucket": "day" })),
-        ("/api/torrents/metrics", &json!({ "bucket": "day" })),
+        ("/api/torrents/metrics", &a_day),
     ] {
         let since = tokio::time::Instant::now();
         let (status, _, answer) = post(server(None).0, path, body.to_string()).await;

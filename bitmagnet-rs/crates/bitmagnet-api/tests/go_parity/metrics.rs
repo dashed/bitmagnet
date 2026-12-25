@@ -4,8 +4,10 @@
 
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{ensure, Context as _, Result};
+use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use ephyra::prelude::*;
 use ephyra::TestResult;
 use serde_json::{json, Map, Value};
@@ -29,12 +31,14 @@ const TORRENTS: &str = "query($input: TorrentMetricsQueryInput!) {
 
 /// Each source with its name. The order of the names is not that of the keys.
 const SOURCES: &[(&str, &str)] = &[("dht", "Trackers"), ("a_b", ""), ("rarbg", "DHT é")];
-/// Where buckets begin and end, and some that are exactly an hour, or a little more, apart.
+/// Where buckets begin and end, and some that are exactly an hour, or a little more, apart. The first is
+/// more than eight days before the others.
 #[rustfmt::skip]
 const MOMENTS: &[&str] = &[
+    "2024-01-20T12:30:30Z",
     "2024-01-31T22:59:59.999999Z", "2024-01-31T23:00:00Z", "2024-01-31T23:59:00Z",
     "2024-01-31T23:59:59.999999Z", "2024-02-01T00:00:00Z", "2024-02-01T00:00:00.000001Z",
-    "2024-02-01T00:59:59.123456Z", "2024-02-01T01:00:00Z", "2024-02-29T12:30:30.5Z",
+    "2024-02-01T00:59:59.123456Z", "2024-02-01T01:00:00Z", "2024-02-03T12:30:30.5Z",
 ];
 
 /// One torrent as one source had it.
@@ -66,6 +70,8 @@ struct Asked {
 
 #[derive(Debug, Clone, PartialEq)]
 struct Scenario {
+    /// The last of the `MOMENTS` was yesterday. So there is a short time that has no end.
+    recent: bool,
     jobs: Vec<Timed>,
     seen: Vec<Seen>,
     asked: Vec<Asked>,
@@ -90,10 +96,37 @@ fn scenario(g: &mut Source) -> Scenario {
         last: moment(g),
     });
     Scenario {
+        recent: g.bool(),
         jobs,
         seen: seen.collect(),
         asked: (0..4).map(|_| asked(g)).collect(),
     }
+}
+
+impl Scenario {
+    /// All `MOMENTS`. If they are `recent`, they have moved by whole days.
+    fn moments(&self) -> Vec<DateTime<Utc>> {
+        let as_written = MOMENTS
+            .iter()
+            .map(|moment| moment.parse().expect("a moment"));
+        let as_written: Vec<DateTime<Utc>> = as_written.collect();
+        let days = (now() - as_written[MOMENTS.len() - 1]).num_days() - 1;
+        let later = TimeDelta::days(if self.recent { days } else { 0 });
+        as_written
+            .into_iter()
+            .map(|moment| moment + later)
+            .collect()
+    }
+}
+
+fn now() -> DateTime<Utc> {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
+    let seconds = i64::try_from(since.expect("after 1970").as_secs()).expect("a small number");
+    DateTime::from_timestamp(seconds, 0).expect("a year of four digits")
+}
+
+fn text(moment: DateTime<Utc>) -> String {
+    moment.to_rfc3339_opts(SecondsFormat::AutoSi, true)
 }
 
 fn moment(g: &mut Source) -> usize {
@@ -110,7 +143,7 @@ fn asked(g: &mut Source) -> Asked {
     let sources = some(&SOURCES.iter().map(|(key, _)| *key).collect::<Vec<_>>());
     Asked {
         bucket: g.pick(&["minute", "hour", "day"]),
-        from: g.bool().then_some(one.min(other)),
+        from: g.bool_with(0.8).then_some(one.min(other)),
         until: g.bool().then_some(one.max(other)),
         queues,
         statuses,
@@ -137,7 +170,7 @@ fn shrink(it: &Scenario, visit: &mut dyn FnMut(Scenario) -> ControlFlow<()>) -> 
     ControlFlow::Continue(())
 }
 
-async fn write(it: &Scenario, pool: &PgPool) -> Result<()> {
+async fn write(it: &Scenario, moments: &[DateTime<Utc>], pool: &PgPool) -> Result<()> {
     let clean = "DELETE FROM queue_jobs; DELETE FROM torrents; DELETE FROM torrent_sources";
     sqlx::raw_sql(clean).execute(pool).await?;
     for timed in &it.jobs {
@@ -147,9 +180,9 @@ async fn write(it: &Scenario, pool: &PgPool) -> Result<()> {
              ran_at = $4::timestamptz WHERE id = $1",
         )
         .bind(&timed.job.id)
-        .bind(MOMENTS[timed.created])
-        .bind(MOMENTS[timed.run_after])
-        .bind(timed.ran.map(|ran| MOMENTS[ran]))
+        .bind(text(moments[timed.created]))
+        .bind(text(moments[timed.run_after]))
+        .bind(timed.ran.map(|ran| text(moments[ran])))
         .execute(pool)
         .await?;
     }
@@ -175,8 +208,8 @@ async fn write(it: &Scenario, pool: &PgPool) -> Result<()> {
         )
         .bind(seen.source)
         .bind(&info_hash)
-        .bind(MOMENTS[seen.first])
-        .bind(MOMENTS[seen.last])
+        .bind(text(moments[seen.first]))
+        .bind(text(moments[seen.last]))
         .execute(pool)
         .await?;
     }
@@ -184,7 +217,11 @@ async fn write(it: &Scenario, pool: &PgPool) -> Result<()> {
 }
 
 /// The two requests for the same thing. A filter without a value is left out.
-fn both(asked: &Asked, filters: &[(&str, &str, &BTreeSet<&str>)]) -> (Value, Value) {
+fn both(
+    asked: &Asked,
+    moments: &[DateTime<Utc>],
+    filters: &[(&str, &str, &BTreeSet<&str>)],
+) -> (Value, Value) {
     let (mut go, mut rust) = (Map::new(), Map::new());
     go.insert("bucketDuration".to_owned(), json!(asked.bucket));
     rust.insert("bucket".to_owned(), json!(asked.bucket));
@@ -193,8 +230,8 @@ fn both(asked: &Asked, filters: &[(&str, &str, &BTreeSet<&str>)]) -> (Value, Val
         ("endTime", "until", asked.until),
     ] {
         if let Some(at) = at {
-            go.insert(for_go.to_owned(), json!(MOMENTS[at]));
-            rust.insert(for_rust.to_owned(), json!(MOMENTS[at]));
+            go.insert(for_go.to_owned(), json!(text(moments[at])));
+            rust.insert(for_rust.to_owned(), json!(text(moments[at])));
         }
     }
     for (for_go, for_rust, values) in filters {
@@ -248,12 +285,17 @@ fn microseconds(duration: &str) -> Result<f64> {
     Ok((sum * 1e6).round())
 }
 
-async fn compare_jobs(sides: &Sides, asked: &Asked, found: &mut Differences) -> Result<()> {
+async fn compare_jobs(
+    sides: &Sides,
+    asked: &Asked,
+    moments: &[DateTime<Utc>],
+    found: &mut Differences,
+) -> Result<()> {
     let filters = [
         ("queues", "queue", &asked.queues),
         ("statuses", "status", &asked.statuses),
     ];
-    let requests = both(asked, &filters);
+    let requests = both(asked, moments, &filters);
     let (go, mut rust) = answers(sides, JOBS, "/api/queue/metrics", requests).await?;
     let go = go["queue"]["metrics"]["buckets"].as_array();
     let go = go.context("Go's buckets")?.iter().map(|bucket| {
@@ -292,9 +334,31 @@ async fn compare_jobs(sides: &Sides, asked: &Asked, found: &mut Differences) -> 
     Ok(())
 }
 
-async fn compare_torrents(sides: &Sides, asked: &Asked, found: &mut Differences) -> Result<()> {
-    let requests = both(asked, &[("sources", "source", &asked.sources)]);
-    let (go, rust) = answers(sides, TORRENTS, "/api/torrents/metrics", requests).await?;
+/// Whether torrents can be counted for this time. Go counts them for any.
+fn a_few_days(asked: &Asked, moments: &[DateTime<Utc>]) -> bool {
+    let until = asked.until.map_or_else(now, |until| moments[until]);
+    let from = asked.from.map(|from| moments[from]);
+    from.is_some_and(|from| until - from <= TimeDelta::days(8))
+}
+
+async fn compare_torrents(
+    sides: &Sides,
+    asked: &Asked,
+    moments: &[DateTime<Utc>],
+    found: &mut Differences,
+) -> Result<()> {
+    const PATH: &str = "/api/torrents/metrics";
+    let requests = both(asked, moments, &[("sources", "source", &asked.sources)]);
+    if !a_few_days(asked, moments) {
+        let (status, rust) = sides.servers().ask_rust(PATH, &requests.1).await?;
+        let refused = json!([400, "invalid_request"]);
+        let answer = json!([status.as_u16(), rust["error"]["code"]]);
+        differences("torrents of a long time", &refused, &answer, found);
+        classify(true, "torrents of a long time");
+        return Ok(());
+    }
+    classify(asked.until.is_none(), "torrents until now");
+    let (go, rust) = answers(sides, TORRENTS, PATH, requests).await?;
     let buckets = go["torrent"]["metrics"]["buckets"].as_array();
     let buckets = buckets.context("Go's buckets")?.iter().map(|bucket| {
         json!({
@@ -322,7 +386,8 @@ async fn compare_torrents(sides: &Sides, asked: &Asked, found: &mut Differences)
 }
 
 async fn compare(sides: &Sides, it: &Scenario) -> Result<Differences> {
-    write(it, &sides.pool).await?;
+    let moments = it.moments();
+    write(it, &moments, &sides.pool).await?;
     let hour_apart = it.seen.iter().any(|seen| {
         let (first, last) = (MOMENTS[seen.first], MOMENTS[seen.last]);
         (first, last) == ("2024-01-31T23:00:00Z", "2024-02-01T00:00:00Z")
@@ -331,8 +396,8 @@ async fn compare(sides: &Sides, it: &Scenario) -> Result<Differences> {
     classify(hour_apart, "a torrent that came back after exactly an hour");
     let mut found = Differences::new();
     for asked in &it.asked {
-        compare_jobs(sides, asked, &mut found).await?;
-        compare_torrents(sides, asked, &mut found).await?;
+        compare_jobs(sides, asked, &moments, &mut found).await?;
+        compare_torrents(sides, asked, &moments, &mut found).await?;
         classify(true, format!("buckets of a {}", asked.bucket));
     }
     Ok(found)
@@ -349,6 +414,8 @@ const AT_LEAST: &[(&str, u64)] = &[
     ("jobs that have not run", 100),
     ("two jobs in a bucket", 30),
     ("jobs by time and queue", 30),
+    ("torrents of a long time", 200),
+    ("torrents until now", 50),
     ("no torrent", 100),
     ("new torrents", 100),
     ("torrents that were there before", 100),
