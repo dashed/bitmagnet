@@ -344,6 +344,7 @@ test by_time {
 test before_by_place {
     ..by_relevance;
     model = driven_after_a_page;
+    disabled_every = 0;
     args = ["page=1", "changes=6", "bug=by_place"];
     expect = diverges;
 }
@@ -352,6 +353,7 @@ test before_by_place {
 test bug_real_index_by_last_update {
     ..by_relevance;
     model = driven_after_a_page;
+    disabled_every = 0;
     args = ["page=1", "changes=6", "bug=by_last_update"];
     expect = diverges;
 }
