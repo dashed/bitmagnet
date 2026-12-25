@@ -7,6 +7,7 @@ GRANT SELECT ON
   content_attributes,
   content_collections,
   content_collections_content,
+  goose_db_version,
   metadata_sources,
   queue_jobs,
   torrent_contents,

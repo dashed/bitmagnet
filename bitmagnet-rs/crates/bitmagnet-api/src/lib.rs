@@ -10,6 +10,7 @@ mod failure;
 mod health;
 mod input;
 mod json;
+mod measure;
 mod metrics;
 mod queue;
 mod search;

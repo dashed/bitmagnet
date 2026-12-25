@@ -43,7 +43,7 @@ pub(crate) struct Servers {
     rust: Server,
 }
 
-struct Server {
+pub(crate) struct Server {
     process: Child,
     address: SocketAddr,
     /// What it writes, for the case that it fails.
@@ -51,7 +51,7 @@ struct Server {
 }
 
 impl Server {
-    fn start(command: &mut Command, listen: &str) -> Result<Self> {
+    pub(crate) fn start(command: &mut Command, listen: &str) -> Result<Self> {
         let address = a_free_address();
         let log = format!("go_parity_{}.log", address.port());
         let log = Path::new(env!("CARGO_TARGET_TMPDIR")).join(log);
@@ -75,8 +75,21 @@ impl Server {
         format!("http://{}/graphql", self.address)
     }
 
+    pub(crate) const fn address(&self) -> SocketAddr {
+        self.address
+    }
+
+    /// The most memory that it has had, in bytes.
+    pub(crate) fn peak_memory(&self) -> Result<u64> {
+        let status = std::fs::read_to_string(format!("/proc/{}/status", self.process.id()))?;
+        let peak = status.lines().find_map(|line| line.strip_prefix("VmHWM:"));
+        let peak = peak.and_then(|peak| peak.trim().strip_suffix(" kB"));
+        let peak: u64 = peak.context("Linux does not say it")?.parse()?;
+        Ok(peak * 1024)
+    }
+
     /// The end of what it wrote.
-    fn last_words(&self) -> String {
+    pub(crate) fn last_words(&self) -> String {
         let log = std::fs::read(&self.log).unwrap_or_default();
         let log = String::from_utf8_lossy(&log);
         let lines: Vec<_> = log.lines().collect();
@@ -111,6 +124,10 @@ impl Servers {
         let mut rust = Command::new(env!("CARGO_BIN_EXE_bitmagnet-api"));
         rust.env("BITMAGNET_POSTGRES_DSN", for_rust)
             .env("HEALTH_PEER_GRAPHQL_URLS", go.graphql())
+            .env(
+                "BITMAGNET_API_EXPECTED_GOOSE_VERSION",
+                bitmagnet_db::NEWEST_MIGRATION.to_string(),
+            )
             // Go's is empty, as nobody gives this build a tag.
             .env("BITMAGNET_VERSION", "v0-rust");
         let mut servers = Self {

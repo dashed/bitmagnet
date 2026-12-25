@@ -276,10 +276,11 @@ pub enum JobVerdict {
     /// retry/failed lifecycle.
     Fail(String),
     /// The job can never succeed: settle it failed now, with this exact error
-    /// text, whatever retries it has left. Go has no such verdict; only a
+    /// text, whatever retries it has left. Of the handlers, only that of a
     /// worker that is the queue's only consumer gives it
     /// ([`ProcessTorrentAdmission::Sole`]), for a job no consumer will
-    /// process.
+    /// process. Go's have no such verdict. Every claim, in Go too, ends a job
+    /// past its deadline this way, without its handler.
     FailNow(String),
     /// The job is replaced by these jobs. The claim transaction settles the job
     /// `processed`, and then makes sure that each of them runs

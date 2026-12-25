@@ -110,7 +110,7 @@ struct QueueJob {
     run_after: String,
     /// `null` if it has not run yet.
     ran_at: Option<String>,
-    /// Why it failed the last time.
+    /// Why it failed the last time. A URL in it has no query.
     error: Option<String>,
     created_at: String,
 }

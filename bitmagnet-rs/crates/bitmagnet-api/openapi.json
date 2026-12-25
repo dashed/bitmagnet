@@ -920,7 +920,7 @@
             "type": "string"
           },
           "error": {
-            "description": "Why it failed the last time.",
+            "description": "Why it failed the last time. A URL in it has no query.",
             "type": [
               "string",
               "null"

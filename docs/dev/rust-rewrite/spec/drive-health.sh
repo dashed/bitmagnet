@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Takes the steps `spock test` picks from health.spock with the real health check, on
-# PostgreSQL. BITMAGNET_SEARCH_TEST_DATABASE_URL names a migrated database, to which nothing
-# is written.
+# PostgreSQL. BITMAGNET_SEARCH_TEST_DATABASE_URL names a database on the server to ask. The
+# driver uses that server's own database "postgres", and writes nothing.
 #
 #   drive-health.sh peers=a,b every=N limit=N peer_limit=N faults=N can_end=BOOL most=N
 #
@@ -10,7 +10,7 @@ set -euo pipefail
 
 spec="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$spec/../../../../bitmagnet-rs"
-: "${BITMAGNET_SEARCH_TEST_DATABASE_URL:?names a migrated database}"
+: "${BITMAGNET_SEARCH_TEST_DATABASE_URL:?names a database on the server to ask}"
 
 # Cargo builds what has changed, so this is never a stale program.
 driver="$(cargo test -p bitmagnet-service --lib --no-run \

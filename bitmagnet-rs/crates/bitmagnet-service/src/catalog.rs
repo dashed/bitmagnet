@@ -6,6 +6,7 @@
 mod detail;
 mod metrics;
 mod queue_jobs;
+mod room;
 mod stored_files;
 
 use std::time::Duration;
@@ -16,6 +17,8 @@ use sqlx::FromRow;
 use tokio::time::Instant;
 
 use crate::torrents::{Error, Result};
+
+use room::Rooms;
 
 pub use detail::{Classified, ExternalLink, TorrentDetail};
 pub use metrics::{
@@ -30,6 +33,8 @@ pub use stored_files::{FileOrder, FileOrderBy, FilePage, StoredFiles};
 pub struct Catalog {
     pool: PgPool,
     time_limit: Duration,
+    /// For lists of files.
+    rooms: Rooms,
 }
 
 /// A tag, and how many torrents have it.
@@ -52,8 +57,12 @@ LIMIT 10";
 impl Catalog {
     /// Each read may take `time_limit`.
     #[must_use]
-    pub const fn new(pool: PgPool, time_limit: Duration) -> Self {
-        Self { pool, time_limit }
+    pub fn new(pool: PgPool, time_limit: Duration) -> Self {
+        Self {
+            pool,
+            time_limit,
+            rooms: Rooms::new(),
+        }
     }
 
     /// All about one torrent but for its files, or nothing if there is no such torrent.
@@ -66,14 +75,24 @@ impl Catalog {
         detail::read(self.reader(), info_hash).await
     }
 
-    /// The files of one torrent, or nothing if there is no such torrent.
+    /// What `take` makes of the files of one torrent, or nothing if there is no such torrent.
+    ///
+    /// Only a few requests at once have a whole list in memory. The others wait for a quarter of the
+    /// time limit. So `take` gets all files, and should return what has to leave.
     ///
     /// # Errors
     ///
-    /// As [`Self::torrent`], and [`Error::Refused`] if there are more files than one request may
-    /// read.
-    pub async fn files(&self, info_hash: InfoHash) -> Result<Option<StoredFiles>> {
-        stored_files::read(self.reader(), info_hash).await
+    /// As [`Self::torrent`], [`Error::Refused`] if there are more files than one request may read,
+    /// and [`Error::Busy`] if others have needed the memory for too long.
+    pub async fn files<T: Send + 'static>(
+        &self,
+        info_hash: InfoHash,
+        take: impl FnOnce(StoredFiles) -> T + Send + 'static,
+    ) -> Result<Option<T>> {
+        let began = Instant::now();
+        let room = self.rooms.one(began + self.time_limit / 4).await?;
+        let reader = Reader::until(&self.pool, began + self.time_limit);
+        stored_files::read(room, reader, info_hash, take).await
     }
 
     /// The ten tags that most torrents have, of those that start with `prefix` and are not in

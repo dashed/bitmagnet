@@ -30,7 +30,7 @@ use super::{Health, HealthCheck, HealthConfig, HealthReport, HealthStatus, Heard
 use crate::search_drive::relay::{Relay, Verdict};
 use crate::spock::{answer, option, stop_the_clock, Args, Driven, Outcome};
 
-/// Names a migrated database. Nothing is written to it.
+/// Names a database on the server to ask.
 const DATABASE_URL: &str = "BITMAGNET_SEARCH_TEST_DATABASE_URL";
 /// The arguments of drive-health.sh.
 const SETUP: &str = "SPOCK_DRIVE_HEALTH";
@@ -155,6 +155,8 @@ impl Driver {
         };
         let relay = Relay::start(server, asks).await?;
         let through_relay = database
+            // Another driver copies the named one, which PostgreSQL refuses while anybody is in it.
+            .database("postgres")
             .host(&relay.address.ip().to_string())
             .port(relay.address.port())
             // Each statement then goes through the relay with its text.
@@ -364,10 +366,12 @@ impl Driven for Driver {
             check: Some(0),
             question: Question::Nobody,
         });
-        self.settle().await?;
-        // All that is due at a full unit is then over at its end.
-        tokio::time::advance(Duration::from_millis(5)).await;
-        Ok(())
+        // The task counts its time from its first moment, which must come before the clock moves.
+        tokio::task::yield_now().await;
+        // Tokio rounds a due time up to a whole millisecond. So the first check, which is due at
+        // once, only begins now, and all that is due at a full unit is over at its end.
+        tokio::time::advance(Duration::from_millis(2)).await;
+        self.settle().await
     }
 
     async fn step(&mut self, action: &str, args: &[Value]) -> Result<Outcome> {
