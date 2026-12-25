@@ -483,7 +483,7 @@ mod tests {
             _options: QueryOptions,
             _limit: u32,
             _offset: u32,
-            _order: Vec<bitmagnet_search_serve::SortBy>,
+            _order: Vec<bitmagnet_proto::v1::SortBy>,
         ) -> bitmagnet_search_serve::Result<PathAnswer<SearchResult>> {
             Ok(PathAnswer::Unsuited)
         }
