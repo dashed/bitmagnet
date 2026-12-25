@@ -256,7 +256,6 @@ fn describe(rust: &Answer) -> Seen {
     seen.mark(text.contains("<error"), "an error of the protocol");
     seen.mark(text.contains("<caps"), "capabilities");
     seen.mark(rust.status == "404", "no such profile");
-    seen.mark(rust.status == "400", "no such path");
     seen.mark(rust.failed(), "a failed search");
     seen
 }

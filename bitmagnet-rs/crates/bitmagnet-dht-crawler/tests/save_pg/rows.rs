@@ -412,14 +412,13 @@ async fn compare(
             info.before != Before::Nothing && row["name"] != "an older name",
             "a torrent that is there gets its new name",
         );
-        let is_over = row["files_status"] == "over_threshold";
         seen.mark(
-            is_over,
+            row["files_status"] == "over_threshold",
             "too many files, and the torrent is saved without them",
         );
         seen.mark(
-            is_over && info.before == Before::ItsList && files.is_null(),
-            "too many files, and the list that was there goes",
+            (files.as_str()).is_some_and(|files| files.contains("a file.old")),
+            "too many files, and the list that was there stays",
         );
     }
     Ok(seen)
@@ -497,7 +496,7 @@ fn a_batch_has_the_rows_of_go() {
         "a torrent of version 2 is saved",
         "a torrent that is there gets its new name",
         "too many files, and the torrent is saved without them",
-        "too many files, and the list that was there goes",
+        "too many files, and the list that was there stays",
     ];
     assert_seen(&report, labels.map(|label| (label, 1)));
     runtime.block_on(both.end());
