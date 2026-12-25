@@ -863,24 +863,35 @@ class KaniControls(unittest.TestCase):
 
 
 class PlantedBugs(unittest.TestCase):
-    """With stand-ins for cargo and psql. The code that cargo gets says how its only test ends."""
+    """With stand-ins for cargo, Spock, go and psql. The code that they get says how the only test ends, and
+    the only driver."""
 
     CARGO = r"""#!/bin/sh
-program="$CARGO_TARGET_DIR/program"
+program="$CARGO_TARGET_DIR/program" server="$CARGO_TARGET_DIR/server"
 case "$*" in
 *--no-run*)
   code="$(cat crates/one/src/lib.rs)"
   case "$code" in
   *broken*) echo "error: it is broken" >&2; exit 101 ;;
-  *unnoticed*) ;;
-  *) echo "$code" > "$program" ;;
+  *killed*) exit 137 ;;
+  *private*) printf 'error[E0451]: field `0` of `Saved` is private\n --> src/lib.rs:1:2\n\n' >&2 ;;
   esac
-  echo '{"reason":"compiler-artifact","executable":"/a/server","profile":{"test":false}}'
+  case "$code" in
+  *private*typo*) printf 'error[E0425]: cannot find it\n --> src/lib.rs:1:9\n\n' >&2 ;;
+  esac
+  case "$code" in
+  *private*) echo 'error: could not compile `one` (lib test) due to 1 previous error' >&2; exit 101 ;;
+  *unnoticed*) ;;
+  *served*) echo "$code" > "$server"; echo fine > "$program" ;;
+  *) echo fine > "$server"; echo "$code" > "$program" ;;
+  esac
+  echo '{"reason":"compiler-artifact","executable":"'"$server"'","profile":{"test":false}}'
   echo '{"reason":"compiler-artifact","executable":"'"$program"'","profile":{"test":true}}'
   echo '{"reason":"build-finished","success":true}'
   exit ;;
 esac
 echo "$DATABASE" >> "$CARGO_TARGET_DIR/databases"
+[ -z "$OTHER_SIDE" ] || "$OTHER_SIDE" >> "$CARGO_TARGET_DIR/helped"
 panicked() { printf "\nthread '%s' (7) panicked at src/lib.rs:1:2:\n%s\n" "$1" "$2"; }
 fails() {
   printf 'test a::b ... FAILED\n\nfailures:\n\n---- a::b stdout ----\n'
@@ -889,8 +900,7 @@ fails() {
   exit 101
 }
 elsewhere() { panicked worker "it is 2"; panicked a::b "it is 3"; }
-case "$(cat "$program")" in
-fine | well) printf 'test a::b ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored\n' ;;
+case "$(cat "$program" "$server")" in
 *two*) fails panicked a::b "it is 2, not 1" ;;
 *sides*) fails panicked a::b "the sides differ
   left: 2
@@ -901,35 +911,95 @@ fine | well) printf 'test a::b ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 
 *hangs*) sleep 60 ;;
 *aborts*) echo "it is 2" ;;
 *nameless*) printf 'test result: ok. 0 passed; 0 failed; 0 ignored\n' ;;
+*) printf 'test a::b ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored\n' ;;
 esac
 """
 
-    def plant(self, *bugs, code="fine", also="", command="run"):
+    # It starts the script that it is told to, which prints the code beside it. The reports are Spock 0.18.0's,
+    # with the lines that say why.
+    SPOCK = r"""#!/usr/bin/env python3
+import json, subprocess, sys, time
+script = "docs/spec/drive-one.sh"
+if "--list" in sys.argv:
+    print(json.dumps([{"name": "t", "expect": "ok", "entry": script},
+                      {"name": "broken_on_purpose", "expect": "diverges", "entry": script}]))
+    sys.exit()
+entry, _, path = sys.argv[sys.argv.index("--entry-bin") + 1].partition("=")
+code = subprocess.run([path if entry == script else script], stdout=subprocess.PIPE, text=True).stdout.strip()
+code = code.replace("fine but ", "")
+STEP = '''error: no behavior of count matches line 12 of t#seed=0
+  --> t#seed=0:12:1
+   |
+12 | {"action":"State::up","args":[2],"state":{"m":0,"n":1}}
+   | ^^^
+the spec's State::up(2) gives n = 2, and the line says n = 1
+a behavior that matches lines 1 to 11, 11 states:
+  1  State::init  // line 1'''
+ends = {
+    "fine": ("ok", None),
+    "leaves": ("diverges", STEP),
+    "leaves elsewhere": ("diverges", STEP.replace("up", "down").replace(" gives n = 2, and the line says n = 1",
+        " differs from the line:\n  n: the line says 1, the spec gives 2\n  m: the line says 4, the spec gives 0")),
+    "starts elsewhere": ("diverges", '''error: no behavior of count matches line 1 of t#seed=0
+ --> t#seed=0:1:1
+  |
+1 | {"action":"State::init","state":{"m":0,"n":3}}
+  | ^^^
+the spec's State::init gives n = 0, and the line says n = 3'''),
+    "refuses": ("refused_enabled", "driver refused `State::up`([]) which is enabled in every candidate model state"),
+    "breaks a rule": ("invariant(State::few)", '''error: invariant State::few is violated at line 6 of t#seed=0
+ --> t#seed=0:6:1
+  |
+6 | {"action":"State::up","args":[1],"state":{"m":3,"n":1}}'''),
+    "dies": ("error", "driver exited before responding"),
+}
+if code == "hangs":
+    time.sleep(60)
+if code in ends:
+    ended, detail = ends[code]
+    print(json.dumps([{"actual": ended} | ({"detail": detail} if detail else {})]))
+sys.exit(code != "fine")
+"""
+    SCRIPT = """#!/bin/sh
+cd "$(dirname "$0")/../../bitmagnet-rs"
+driver="$(cargo test -p one --no-run)"
+cat crates/one/src/lib.rs
+"""
+    def plant(self, *bugs, code="fine", also="", command="run", catch=None, program="", first=None):
         """The exit code, what was printed, the results, and the databases."""
-        listed = '[programs.p]\ncargo = "-p one"\ndatabases = { DATABASE = "some_test" }\n' + also
+        listed = (f'{also if also.startswith("bugs_on") else ""}[programs.p]\ncargo = "-p one"\nlimit = 2\n'
+                  f'databases = {{ DATABASE = "some_test" }}\n{program}\n[programs.d]\nspec = "some"\nlimit = 2\n'
+                  f'{"" if also.startswith("bugs_on") else also}')
         for bug in bugs:
             message = "left: 2 right: 1" if bug == "sides" else "it is 2"
+            catches = catch or f'program = "p", test = "a::b", message = "{message}"'
             listed += (f'[[bugs]]\nname = "{bug}"\nfile = "crates/one/src/lib.rs"\n'
-                       f'edits = [{{ old = "fine", new = "{bug}" }}]\n'
-                       f'caught_by = [{{ program = "p", test = "a::b", message = "{message}" }}]\n')
+                       f'edits = [{{ old = "fine", new = "{bug}" }}]\ncaught_by = [{{ {catches} }}]\n')
         with tempfile.TemporaryDirectory() as scratch:
             scratch = Path(scratch)
             source = scratch / "repository/bitmagnet-rs/crates/one/src/lib.rs"
-            for folder in (scratch / "bin", scratch / "target", source.parent):
+            spec = scratch / "repository/docs/spec"
+            for folder in (scratch / "bin", scratch / "target", source.parent, spec):
                 folder.mkdir(parents=True)
             source.write_text(code)
             (scratch / "some.toml").write_text(listed)
-            for name, does in (("cargo", self.CARGO), ("psql", f'#!/bin/sh\necho "$*" >> {scratch}/sql\n')):
-                (scratch / "bin" / name).write_text(does)
-                (scratch / "bin" / name).chmod(0o755)
+            for file, does in ((scratch / "bin/cargo", self.CARGO), (scratch / "bin/spock", self.SPOCK),
+                               (spec / "drive-one.sh", self.SCRIPT),
+                               (scratch / "bin/psql", f'#!/bin/sh\necho "$*" >> {scratch}/sql\n')):
+                file.write_text(does)
+                file.chmod(0o755)
             around = {"PATH": f"{scratch}/bin:{os.environ['PATH']}", "CARGO_TARGET_DIR": str(scratch / "target"),
-                      "POSTGRES_DSN": "postgres://me@localhost:5432/migrated?sslmode=disable"}
+                      "POSTGRES_DSN": "postgres://me@localhost:5432/migrated?sslmode=disable",
+                      "HELPERS": str(scratch / "helpers"), "CI": "true"}
             arguments = [command, "some", *(["1/1", str(scratch / "results")] if command == "run" else [])]
-            with (mock.patch.object(campaigns, "WORKSPACE", scratch / "repository/bitmagnet-rs"),
-                  mock.patch.multiple(planted_bugs, LISTS=scratch, LIMIT=2),
+            planted_bugs.driver.cache_clear()
+            with (mock.patch.multiple(campaigns, WORKSPACE=scratch / "repository/bitmagnet-rs", SPEC=spec),
+                  mock.patch.object(planted_bugs, "LISTS", scratch),
                   mock.patch.dict(os.environ, around), mock.patch.object(sys, "argv", ["planted_bugs.py", *arguments]),
                   contextlib.redirect_stdout(io.StringIO()) as printed):
                 try:
+                    if first:
+                        getattr(planted_bugs, first)("some", scratch / "helpers")
                     ended = planted_bugs.main()
                 except SystemExit as error:
                     ended = str(error.code)
@@ -938,6 +1008,7 @@ esac
             def kept(name):
                 return (scratch / name).read_text() if (scratch / name).exists() else ""
 
+            self.helped = kept("target/helped")
             return ended, printed.getvalue(), json.loads(kept("results") or "[]"), kept("target/databases"), kept("sql")
 
     def test_only_the_predicted_failure_counts(self):
@@ -966,10 +1037,77 @@ esac
         self.assertEqual(databases, "postgres://me@localhost:5432/some_test?sslmode=disable\n" * 10)
         self.assertEqual(sql.count('CREATE DATABASE "some_test" TEMPLATE "migrated"'), 10)
 
+    def test_a_driver_has_to_leave_its_model_as_predicted(self):
+        def plant(*bugs, ends="diverges", **more):
+            return self.plant(*bugs, catch=f'program = "d", driver = "t", ends = "{ends}", at = "up"', **more)
+
+        gives = "the spec's State::up(2) gives n = 2, and the line says n = 1"
+        refuses = "driver refused `State::up`([]) which is enabled in every candidate model state"
+        breaks = "error: invariant State::few is violated at line 6 of t#seed=0"
+        ended, _, rows, *_ = plant("leaves", "leaves elsewhere", "starts elsewhere", "refuses",
+                                   "breaks a rule", "dies", "hangs", "silent")
+        self.assertEqual((ended, {row["bug"]: row["said"] for row in rows}), (1, {
+            "leaves": f"diverges at up: {gives}",
+            "leaves elsewhere": "the driver ends in another way: diverges at down: the spec's State::down(2) differs "
+                                "from the line: n: the line says 1, the spec gives 2",
+            "starts elsewhere": "the driver ends in another way: diverges at no action: "
+                                "the spec's State::init gives n = 0, and the line says n = 3",
+            "refuses": f"the driver ends in another way: refused_enabled at up: {refuses}",
+            "breaks a rule": f"the driver ends in another way: invariant(State::few) at up: {breaks}",
+            "dies": "the driver ends in another way: error at no action: driver exited before responding",
+            "hangs": "it still ran after 2 s",
+            "silent": "Spock gave no report"}))
+        self.assertEqual([row["bug"] for row in rows if row["caught"]], ["leaves"])
+        for ends, bug in (("refused_enabled", "refuses"), ("invariant(State::few)", "breaks a rule")):
+            ended, _, rows, *_ = plant("leaves", "refuses", "breaks a rule", ends=ends)
+            self.assertEqual((ended, [row["bug"] for row in rows if row["caught"]]), (1, [bug]))
+        ended, _, rows, *_ = plant("leaves", code="fine but refuses")
+        self.assertEqual((ended, rows), (f"Without a bug, d d::t: it fails: refused_enabled up {refuses}", []))
+
+    def test_only_a_driver_that_fits_its_model_can_notice_a_bug(self):
+        for name in ("broken_on_purpose", "gone"):
+            ended, *_ = self.plant("leaves", catch=f'program = "d", driver = "{name}", ends = "diverges", at = "up"')
+            self.assertEqual(ended, f"some.spock has no driver {name} that fits its model")
+
+    def test_the_compiler_has_to_refuse_it_for_the_predicted_reason_only(self):
+        ended, _, rows, *_ = self.plant("private", "private and typo", "broken", "killed", "two",
+                                        catch='program = "p", refused = "is private"')
+        self.assertEqual((ended, {row["bug"]: (row["caught"], row["said"]) for row in rows}), (1, {
+            "private": (True, "error[E0451]: field `0` of `Saved` is private"),
+            "private and typo": (False, "the compiler says something else: error[E0425]: cannot find it"),
+            "broken": (False, "the compiler says something else: error: it is broken"),
+            "killed": (False, "the compiler says something else: it does not build: cargo says no more"),
+            "two": (False, "the compiler takes it")}))
+
+    def test_helpers(self):
+        builds = r'printf "#!/bin/sh\necho \"$PWD${CI-, no CI}\"" > "$OUT"'
+        with mock.patch.object(planted_bugs, "HELPERS", {"one": builds, "two": "exit 1"}):
+            def plant(helper, **more):
+                return self.plant("two", "sides", program=f'helpers = {{ OTHER_SIDE = "{helper}" }}', **more)
+
+            self.assertEqual(plant("one", command="helpers")[:2], (0, '["one"]\n'))
+            self.assertIn("p: three is not among the HELPERS", str(plant("three")[0]))
+            self.assertIn("one is not in HELPERS", str(plant("one")[0]))
+            # One run of the test without a bug, and one for each.
+            ended, *_ = plant("one", first="helpers")
+            self.assertEqual(ended, 0)
+            self.assertRegex(self.helped, r"\A(/.*/repository, no CI\n)\1\1\Z")
+
     def test_all_caught(self):
-        ended, printed, rows, *_ = self.plant("two", "sides")
-        self.assertEqual((ended, [row["caught"] for row in rows]), (0, [True, True]))
-        self.assertIn("Each of the 2 was refused, for the reason that was predicted.", printed)
+        # The last one is only in a server that the test starts.
+        ended, printed, rows, *_ = self.plant("two", "sides", "served two")
+        self.assertEqual((ended, [row["caught"] for row in rows]), (0, [True, True, True]))
+        self.assertIn("Each of the 3 was refused, for the reason that was predicted.", printed)
+
+    def test_each_test_of_a_bug_has_to_fail(self):
+        ended, _, rows, *_ = self.plant(also="""
+[[bugs]]
+name = "both"
+file = "crates/one/src/lib.rs"
+edits = [{ old = "fine", new = "two" }]
+caught_by = [{ program = "p", test = "a::b", message = "it is 2" }, { program = "p", test = "a::b", message = "it is 3" }]
+""")
+        self.assertEqual((ended, [row["caught"] for row in rows]), (1, [True, False]))
 
     def test_nothing_is_planted_if_the_test_fails_without_a_bug(self):
         for code, why in (("fine but three", "it fails: it is 3"), ("fine but broken", "it does not build"),
@@ -983,10 +1121,17 @@ esac
         bug = '[[bugs]]\nname = "x"\nfile = "crates/one/src/lib.rs"\n'
         edit = 'edits = [{ old = "fine", new = "x" }]\n'
         caught = 'caught_by = [{ program = "p", test = "t", message = "m" }]\n'
+        leaves = 'caught_by = [{ program = "d", driver = "t", ends = "diverges", at = "up" }]\n'
         for also, why in (
             (bug + edit + caught.replace('"p"', '"q"'), "q is not among the programs"),
             (bug + edit + caught.replace('"m"', '" "'), "say what t fails with"),
-            (bug + edit + "caught_by = []\n", "a test that catches it"),
+            (bug + edit + "caught_by = []\n", "something that catches it"),
+            (bug + edit + leaves.replace('"d"', '"p"'), "is for drivers, and only for those"),
+            (bug + edit + caught.replace('"p"', '"d"'), "is for drivers, and only for those"),
+            (bug + edit + leaves.replace("diverges", "error"), "can't end with `error`"),
+            (bug + edit + leaves.replace("diverges", "ok"), "can't end with `ok`"),
+            (bug + edit + leaves.replace('at = "up"', 'at = ""'), "say what d::t fails with"),
+            ('[programs.x]\nlimit = 3\n' + bug + edit + caught, "x: it needs either `cargo` or `spec`"),
             (bug + "edits = []\n" + caught, "it needs an edit"),
             (bug + edit + caught + 'expect = "x"\n', "unexpected keyword argument 'expect'"),
             (bug + edit, "KeyError: 'caught_by'"),
@@ -1003,9 +1148,11 @@ esac
         self.assertEqual(self.plant(*map(str, range(6)), command="parts")[1], '["1/1"]\n')
         self.assertEqual(self.plant(*map(str, range(7)), command="parts")[1], '["1/2", "2/2"]\n')
         self.assertEqual(json.loads(self.plant(*map(str, range(99)), command="parts")[1])[-1], "6/6")
+        self.assertEqual(self.plant(*map(str, range(4)), also="bugs_on_a_machine = 2\n", command="parts")[1],
+                         '["1/2", "2/2"]\n')
 
     def test_the_table_misses_what_did_not_run(self):
-        bugs = [planted_bugs.Bug(name, "f", [], [planted_bugs.Catch("p", "t", "m")]) for name in ("one", "two")]
+        bugs = [planted_bugs.Bug(name, "f", [], [planted_bugs.Fails("p", "t", "m")]) for name in ("one", "two")]
         ran = [{"bug": "one", "program": "p", "test": "t", "caught": True, "said": "a | b", "build": 8.6, "ran": 0.4},
                {"bug": "two", "program": "p", "test": "t", "caught": False, "said": "the test passes", "ran": 1}]
         for rows, code, line in (
@@ -1014,7 +1161,7 @@ esac
             ([ran[0], ran[1] | {"caught": True}], 0, "| one | `t` | a \\| b | 9 + 0 |"),
         ):
             with (self.subTest(line), tempfile.NamedTemporaryFile("w+") as file,
-                  mock.patch.object(planted_bugs, "read", lambda _: ({}, bugs)),
+                  mock.patch.object(planted_bugs, "read", lambda _: planted_bugs.Listed({}, bugs, 6)),
                   contextlib.redirect_stdout(io.StringIO()) as printed):
                 json.dump(rows, file)
                 file.flush()

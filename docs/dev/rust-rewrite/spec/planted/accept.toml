@@ -1,0 +1,63 @@
+# The gRPC servers and their connections.
+
+[programs.common]
+cargo = "-p bitmagnet-common --lib"
+
+[[bugs]]
+name = "tonic accepts TCP connections by itself"
+file = "crates/bitmagnet-common/src/serve.rs"
+edits = [
+  { old = "serve_streams(router, tcp_streams(listener), shutdown).await", new = """
+{
+                drop(listener);
+                let served = router.serve_with_shutdown(addr, shutdown).await;
+                served.map_err(|error| crate::Error::Other(error.to_string()))
+            }""" },
+]
+caught_by = [
+  { program = "common", test = "serve::tests::a_grpc_server_outlasts_a_shortage_of_file_descriptors", message = "tonic tried again by itself" },
+]
+
+[[bugs]]
+name = "a Unix socket is asked again without a pause"
+file = "crates/bitmagnet-common/src/serve.rs"
+edits = [
+  { old = """
+            let streams = Connections::new("gRPC", listener).into_stream();
+            serve_streams(router, streams, shutdown).await
+""", new = """
+            let streams = futures::stream::poll_fn(move |context| {
+                let taken = listener.poll_accept(context);
+                taken.map(|taken| Some(taken.map(|(stream, _)| stream)))
+            });
+            let served = router.serve_with_incoming_shutdown(streams, shutdown).await;
+            served.map_err(|error| crate::Error::Other(error.to_string()))
+""" },
+]
+caught_by = [
+  { program = "common", test = "serve::tests::a_grpc_server_outlasts_a_shortage_of_file_descriptors", message = "tonic tried again by itself" },
+]
+
+[[bugs]]
+name = "a connection waits before it sends little"
+file = "crates/bitmagnet-common/src/serve.rs"
+edits = [
+  { old = "stream.set_nodelay(true)", new = "stream.set_nodelay(false)" },
+]
+caught_by = [
+  { program = "common", test = "serve::tests::a_connection_sends_without_delay", message = "stream.nodelay().unwrap()" },
+]
+
+[[bugs]]
+name = "a gRPC server does not hear its stop"
+file = "crates/bitmagnet-common/src/serve.rs"
+edits = [
+  { old = ".serve_with_incoming_shutdown(streams, shutdown)", new = """
+.serve_with_incoming_shutdown(streams, async move {
+            let _shutdown = shutdown;
+            std::future::pending::<()>().await
+        })""" },
+]
+caught_by = [
+  { program = "common", test = "serve::tests::a_stop_does_not_wait_for_a_listener_that_fails", message = "a stop ends it: Elapsed" },
+]
