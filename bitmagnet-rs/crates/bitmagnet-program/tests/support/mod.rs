@@ -57,15 +57,19 @@ impl Running {
     }
 
     pub(crate) fn terminate(&self) {
+        self.signal("TERM");
+    }
+
+    pub(crate) fn signal(&self, name: &str) {
         let kill = Command::new("kill")
-            .args(["-TERM", &self.child.id().to_string()])
+            .args(["-s", name, &self.child.id().to_string()])
             .status();
         assert!(kill.unwrap().success());
     }
 
     /// Waits for its end, and returns what it said. The comparison is in here, so that a wrong code
-    /// shows that.
-    pub(crate) fn ends_with(mut self, code: i32) -> String {
+    /// shows that. Nobody has a code who was killed.
+    pub(crate) fn ends_with(mut self, code: impl Into<Option<i32>>) -> String {
         let began = Instant::now();
         let status = loop {
             if let Some(status) = self.child.try_wait().unwrap() {
@@ -74,14 +78,7 @@ impl Running {
             assert!(began.elapsed() < PATIENCE, "it does not end");
             std::thread::sleep(Duration::from_millis(50));
         };
-        assert_eq!(status.code(), Some(code), "{status}");
-        self.said()
-    }
-
-    /// Ends it at once, and returns what it said.
-    pub(crate) fn killed(mut self) -> String {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        assert_eq!(status.code(), code.into(), "{status}");
         self.said()
     }
 

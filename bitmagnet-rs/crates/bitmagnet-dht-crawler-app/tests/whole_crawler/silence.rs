@@ -298,7 +298,8 @@ fn outlast(
     let mut said = String::new();
     if silence.is_a_cut() && saved_again.is_some() {
         // Whether it can stop in time while it still dials is no question for this test.
-        said = complaints(&crawler.running.killed());
+        crawler.running.signal("KILL");
+        said = complaints(&crawler.running.ends_with(None));
     } else {
         // It may still wait for an answer that never comes.
         drop(crawler);
