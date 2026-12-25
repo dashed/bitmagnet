@@ -23,6 +23,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `batch_queue.spock` | Does a `process_torrent_batch` job queue every torrent it selected, so that a job reads it after the request? | Yes, unless its insert fails three times in a row. See [below](#a-batch-that-meets-an-active-job) |
 | `ensure_job.spock` | If a transaction changes a torrent and asks for a job, does a job read the change, also if one for the same torrents waits, runs or ends just then? | Yes, with 2 torrents, 2 transactions at a time and 3 in all. See [below](#a-job-for-a-change) |
 | `crawler_save.spock` | Are the torrents that the crawler takes saved with a job that reads them, or counted as lost, whatever happens to the save? | Yes, with 2 crawlers and 2 torrents. See [below](#what-the-crawler-saves) |
+| `torrent_two_names.spock` | A torrent of versions 1 and 2 at once has two info hashes. Is it asked for again once we have it, and does it come back under one of them after somebody has deleted it under the other? | No, neither, since the crawler looks for both hashes. See [below](#a-torrent-with-two-info-hashes) |
 | `lost_replies.spock` | If a commit of a job fails, or its reply is lost, does each torrent end up written, deleted or named by a job? | Yes, with 3 torrents and up to 3 faults. See [below](#a-commit-whose-reply-is-lost) |
 | `delete_jobs.spock` | Does each torrent that the classifier deletes go away, and no other? | Yes in Rust. **No in Go.** See [below](#driving-the-real-worker-through-deletions) |
 | `queue_worker.spock` | Does a queue worker outlive a database error, wait before it polls again, take nothing after a stop, and stop in time? | Yes, both programs do. See [below](#one-loop-for-the-queue-workers) |
@@ -154,6 +155,7 @@ in `late_because`. For the broken models in `campaigns.txt`, CI only shows which
 | A job for each change | `bitmagnet-queue` and migration 38, beside itself and beside `internal/queue/server` | `ensure_job.spock` | `drive-ensure-job.sh`, `bitmagnet-queue/tests/ensure_job/`, `ensure_job_worker_integration_test.go` | `campaigns.py drivers`, `cargo test --test ensure_job` |
 | A job for each change, with any number of callers and workers | migration 38 | theorems in Lean, see [`bitmagnet-lean`](../../../../bitmagnet-lean/README.md) | `lean_ensure_job.rs`, for a call that nobody disturbs; for the steps in between, `drive-ensure-job.sh` | `campaigns.py theorems`, `cargo test --test lean_ensure_job`, in the job `lean` |
 | What the crawler saves | `bitmagnet-dht-crawler`, beside itself and beside the worker of `bitmagnet-queue` | `crawler_save.spock`, histories and rows in `save_pg/` | `drive-crawler-save.sh`, `save_pg/`, `persist_rows_integration_test.go` | `campaigns.py drivers`, `cargo test --test save_pg` |
+| Torrents with two info hashes | `internal/dhtcrawler`, `internal/blocking` | `torrent_two_names.spock` | `drive-two-names.sh`, `spock_two_names_drive_integration_test.go`, `other_hash_integration_test.go` | `campaigns.py drivers`, `go test` |
 | How a batch is planned, at any size | `bitmagnet-queue` | theorems in Lean, see [`bitmagnet-lean`](../../../../bitmagnet-lean/README.md); calls in `lean_batch_planner.rs` | `lean_batch_planner.rs`, beside the definition that the theorems are about | `campaigns.py theorems`, `cargo test --test lean_batch_planner`, in the job `lean` |
 | That a torrent is written only as it was read, with any number of writers | `bitmagnet-blocking` | theorems in Lean, see [`bitmagnet-lean`](../../../../bitmagnet-lean/README.md); histories in `versions/beside_lean.rs` | `versions/beside_lean.rs`: the definition that the theorems are about, and the code on PostgreSQL, step by step | `campaigns.py theorems`, `cargo test -p bitmagnet-blocking beside_lean`, in the job `lean` |
 | The routing tree of the DHT, for every history | `bitmagnet-routing-tree` | theorems in Lean about the translated code, see [`bitmagnet-proofs`](../../../../bitmagnet-proofs/README.md) | none: it is the code | `campaigns.py proofs`, in `proofs.yml` |
@@ -571,6 +573,40 @@ spock test docs/dev/rust-rewrite/spec/crawler_save.spock
 go test -tags integration -c -o /tmp/crawlerrows ./internal/dhtcrawler
 cd bitmagnet-rs
 BITMAGNET_CRAWLER_ROWS_GO=/tmp/crawlerrows cargo test -p bitmagnet-dht-crawler --test save_pg -- --ignored
+```
+
+## A torrent with two info hashes
+
+A torrent of versions 1 and 2 at once (a hybrid) has a hash of each version, and the DHT knows it under
+both. The crawler saves it once, under the hash that comes first. It used to look only for that one. So
+whenever a node named the other hash, it asked for the peers and the metadata again, and dropped them at
+the end as `v2_duplicate`. And if somebody had deleted and blocked the torrent, it came back under the
+hash that nobody had blocked.
+
+Now the triage also looks for torrents that have the hash as one of their two, and the save asks for all
+hashes of a torrent whether they are blocked. The rules of `torrent_two_names.spock`:
+
+- Of a torrent there is one row at most.
+- A torrent that is saved is not asked for, under neither hash. If its files are missing, it still is,
+  but only under the hash that it has here: what comes for the other one would not be saved.
+- Until it is saved, both hashes can be asked for. That is once at most for each of them, start and
+  deletion.
+- A torrent that we don't have is asked for, also after somebody has deleted it without blocking it.
+- One that was deleted and blocked doesn't come back, under neither hash.
+- A row goes only if somebody deletes it, also if the filter of the blocked hashes is wrong. It takes
+  about 1 of 1,000 for a blocked one that isn't. Such a torrent is left out if we don't have it.
+
+`drive-two-names.sh` has the real triage, the real save and the real list of blocked hashes in Go take
+each step on PostgreSQL. The driver plays the nodes, the peers and whoever deletes a torrent. Four `bug_`
+tests must fail: the triage as it was, the save as it was, a save that blocks a torrent which we have,
+and a crawler that refuses everything.
+
+Random steps rarely lead to a save of a torrent that we have already and that seems to be blocked: we estimate
+1 of 400 runs. So `wrong_about_a_row` only has the steps that lead there, and about half of its
+runs do.
+
+```sh
+POSTGRES_DSN=postgres://.. spock test docs/dev/rust-rewrite/spec/torrent_two_names.spock
 ```
 
 ## One loop for the queue workers
@@ -1938,6 +1974,10 @@ time or memory.
   far only their random runs have looked. A worker reads the torrents once, at the claim. A connection
   that is dead but not closed holds up the real crawler for as long as the system keeps it, which is in
   no model.
+- `torrent_two_names.spock` has two torrents, or one if the filter is wrong. All that waits is saved in
+  one batch, and a torrent that is asked for always comes. It leaves out two crawlers at once: then both
+  can save the same torrent, each under another hash. The driver's list of blocked hashes is smaller than
+  the crawler's own, which takes 25 MB. The Rust crawler still looks for one hash only.
 - `torznab_feed.spock` has one client, four torrents with two dates, pages of two and two changes, or
   five torrents and three changes without trouble. A client that begins again is not promised
   anything about its last time. Orders other than by date are left out.
