@@ -19,6 +19,7 @@ from unittest import mock
 sys.dont_write_bytecode = True
 import campaigns
 import kani_controls
+import planted_bugs
 
 LIST = """
 [job]
@@ -803,13 +804,14 @@ class KaniControls(unittest.TestCase):
     def test_the_jobs_plant_each_once(self):
         planted = []
 
-        def refused(place, control, _):
+        def refused(planting, _):
+            place, control = planting
             planted.append((place, control[0]))
             return True
 
         def run(*arguments):
             made = contextlib.nullcontext([Path("one"), Path("two")])
-            with (mock.patch.multiple(kani_controls, refused=refused, copies=lambda _: made),
+            with (mock.patch.multiple(kani_controls, refused=refused, copies=lambda *_: made),
                   mock.patch.object(sys, "argv", ["kani_controls.py", *arguments]),
                   contextlib.redirect_stdout(io.StringIO())):
                 return kani_controls.main()
@@ -858,6 +860,175 @@ class KaniControls(unittest.TestCase):
         # One that runs out of time is not refused, and neither is one that another check refuses.
         self.assertCountEqual(seen, ["0 2", "0 4", "2 1", "0 3"])
         self.assertEqual(printed.getvalue().split("\nNot as predicted:\n")[1], "none\nanother\nbroken\n")
+
+
+class PlantedBugs(unittest.TestCase):
+    """With stand-ins for cargo and psql. The code that cargo gets says how its only test ends."""
+
+    CARGO = r"""#!/bin/sh
+program="$CARGO_TARGET_DIR/program"
+case "$*" in
+*--no-run*)
+  code="$(cat crates/one/src/lib.rs)"
+  case "$code" in
+  *broken*) echo "error: it is broken" >&2; exit 101 ;;
+  *unnoticed*) ;;
+  *) echo "$code" > "$program" ;;
+  esac
+  echo '{"reason":"compiler-artifact","executable":"/a/server","profile":{"test":false}}'
+  echo '{"reason":"compiler-artifact","executable":"'"$program"'","profile":{"test":true}}'
+  echo '{"reason":"build-finished","success":true}'
+  exit ;;
+esac
+echo "$DATABASE" >> "$CARGO_TARGET_DIR/databases"
+panicked() { printf "\nthread '%s' (7) panicked at src/lib.rs:1:2:\n%s\n" "$1" "$2"; }
+fails() {
+  printf 'test a::b ... FAILED\n\nfailures:\n\n---- a::b stdout ----\n'
+  "$@"
+  printf 'note: run with it\n\n\nfailures:\n    a::b\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored\n'
+  exit 101
+}
+elsewhere() { panicked worker "it is 2"; panicked a::b "it is 3"; }
+case "$(cat "$program")" in
+fine | well) printf 'test a::b ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored\n' ;;
+*two*) fails panicked a::b "it is 2, not 1" ;;
+*sides*) fails panicked a::b "the sides differ
+  left: 2
+ right: 1" ;;
+*three*) fails panicked a::b "it is 3" ;;
+*elsewhere*) fails elsewhere ;;
+*silent*) fails true ;;
+*hangs*) sleep 60 ;;
+*aborts*) echo "it is 2" ;;
+*nameless*) printf 'test result: ok. 0 passed; 0 failed; 0 ignored\n' ;;
+esac
+"""
+
+    def plant(self, *bugs, code="fine", also="", command="run"):
+        """The exit code, what was printed, the results, and the databases."""
+        listed = '[programs.p]\ncargo = "-p one"\ndatabases = { DATABASE = "some_test" }\n' + also
+        for bug in bugs:
+            message = "left: 2 right: 1" if bug == "sides" else "it is 2"
+            listed += (f'[[bugs]]\nname = "{bug}"\nfile = "crates/one/src/lib.rs"\n'
+                       f'edits = [{{ old = "fine", new = "{bug}" }}]\n'
+                       f'caught_by = [{{ program = "p", test = "a::b", message = "{message}" }}]\n')
+        with tempfile.TemporaryDirectory() as scratch:
+            scratch = Path(scratch)
+            source = scratch / "repository/bitmagnet-rs/crates/one/src/lib.rs"
+            for folder in (scratch / "bin", scratch / "target", source.parent):
+                folder.mkdir(parents=True)
+            source.write_text(code)
+            (scratch / "some.toml").write_text(listed)
+            for name, does in (("cargo", self.CARGO), ("psql", f'#!/bin/sh\necho "$*" >> {scratch}/sql\n')):
+                (scratch / "bin" / name).write_text(does)
+                (scratch / "bin" / name).chmod(0o755)
+            around = {"PATH": f"{scratch}/bin:{os.environ['PATH']}", "CARGO_TARGET_DIR": str(scratch / "target"),
+                      "POSTGRES_DSN": "postgres://me@localhost:5432/migrated?sslmode=disable"}
+            arguments = [command, "some", *(["1/1", str(scratch / "results")] if command == "run" else [])]
+            with (mock.patch.object(campaigns, "WORKSPACE", scratch / "repository/bitmagnet-rs"),
+                  mock.patch.multiple(planted_bugs, LISTS=scratch, LIMIT=2),
+                  mock.patch.dict(os.environ, around), mock.patch.object(sys, "argv", ["planted_bugs.py", *arguments]),
+                  contextlib.redirect_stdout(io.StringIO()) as printed):
+                try:
+                    ended = planted_bugs.main()
+                except SystemExit as error:
+                    ended = str(error.code)
+            self.assertEqual(source.read_text(), code)
+
+            def kept(name):
+                return (scratch / name).read_text() if (scratch / name).exists() else ""
+
+            return ended, printed.getvalue(), json.loads(kept("results") or "[]"), kept("target/databases"), kept("sql")
+
+    def test_only_the_predicted_failure_counts(self):
+        ended, printed, rows, databases, sql = self.plant(
+            "two", "three", "sides", "elsewhere", "broken", "well", "silent", "hangs", "aborts", "nameless",
+            "unnoticed")
+        self.assertEqual(ended, 1)
+        self.assertEqual({row["bug"]: row["said"] for row in rows}, {
+            "two": "it is 2, not 1",
+            "three": "the test says something else: it is 3",
+            "sides": "the sides differ … left: 2 right: 1",
+            # Its own thread said something else.
+            "elsewhere": "the test says something else: it is 3",
+            "broken": "it does not build: error: it is broken",
+            "well": "the test passes",
+            "silent": "it failed without a panic of its own",
+            "hangs": "it still ran after 2 s",
+            "aborts": "the test program gave no result",
+            "nameless": "no test has that name",
+            "unnoticed": "the program is the same as without this bug"})
+        self.assertEqual([row["bug"] for row in rows if row["caught"]], ["two", "sides"])
+        wrong = printed.split("\nNot as predicted:\n")[1].split("\n")
+        self.assertEqual(wrong, ["three", "elsewhere", "broken", "well", "silent", "hangs", "aborts", "nameless",
+                                 "unnoticed", ""])
+        # Each test has a new copy of the database, also the one without a bug.
+        self.assertEqual(databases, "postgres://me@localhost:5432/some_test?sslmode=disable\n" * 10)
+        self.assertEqual(sql.count('CREATE DATABASE "some_test" TEMPLATE "migrated"'), 10)
+
+    def test_all_caught(self):
+        ended, printed, rows, *_ = self.plant("two", "sides")
+        self.assertEqual((ended, [row["caught"] for row in rows]), (0, [True, True]))
+        self.assertIn("Each of the 2 was refused, for the reason that was predicted.", printed)
+
+    def test_nothing_is_planted_if_the_test_fails_without_a_bug(self):
+        for code, why in (("fine but three", "it fails: it is 3"), ("fine but broken", "it does not build"),
+                          ("fine but nameless", "no test has that name")):
+            with self.subTest(code):
+                ended, _, rows, *_ = self.plant("two", code=code)
+                self.assertIn(f"Without a bug, p a::b: {why}", str(ended))
+                self.assertEqual(rows, [])
+
+    def test_a_list_that_is_wrong_says_so_before_anything_is_built(self):
+        bug = '[[bugs]]\nname = "x"\nfile = "crates/one/src/lib.rs"\n'
+        edit = 'edits = [{ old = "fine", new = "x" }]\n'
+        caught = 'caught_by = [{ program = "p", test = "t", message = "m" }]\n'
+        for also, why in (
+            (bug + edit + caught.replace('"p"', '"q"'), "q is not among the programs"),
+            (bug + edit + caught.replace('"m"', '" "'), "say what t fails with"),
+            (bug + edit + "caught_by = []\n", "a test that catches it"),
+            (bug + "edits = []\n" + caught, "it needs an edit"),
+            (bug + edit + caught + 'expect = "x"\n', "unexpected keyword argument 'expect'"),
+            (bug + edit, "KeyError: 'caught_by'"),
+            (bug + edit.replace("fine", "gone") + caught, "`gone` is 0 times in the code"),
+            (2 * (bug + edit + caught), "each with a name of its own"),
+        ):
+            for command in ("parts", "run"):
+                with self.subTest(why, command=command):
+                    ended, _, _, databases, _ = self.plant(also=also, command=command)
+                    self.assertIn(why, str(ended))
+                    self.assertEqual(databases, "")
+
+    def test_each_machine_gets_some(self):
+        self.assertEqual(self.plant(*map(str, range(6)), command="parts")[1], '["1/1"]\n')
+        self.assertEqual(self.plant(*map(str, range(7)), command="parts")[1], '["1/2", "2/2"]\n')
+        self.assertEqual(json.loads(self.plant(*map(str, range(99)), command="parts")[1])[-1], "6/6")
+
+    def test_the_table_misses_what_did_not_run(self):
+        bugs = [planted_bugs.Bug(name, "f", [], [planted_bugs.Catch("p", "t", "m")]) for name in ("one", "two")]
+        ran = [{"bug": "one", "program": "p", "test": "t", "caught": True, "said": "a | b", "build": 8.6, "ran": 0.4},
+               {"bug": "two", "program": "p", "test": "t", "caught": False, "said": "the test passes", "ran": 1}]
+        for rows, code, line in (
+            (ran, 1, "| two | `t` | **not as predicted:** the test passes | 0 + 1 |"),
+            (ran[:1], 1, "| two | `t` | **not as predicted:** it did not run | 0 + 0 |"),
+            ([ran[0], ran[1] | {"caught": True}], 0, "| one | `t` | a \\| b | 9 + 0 |"),
+        ):
+            with (self.subTest(line), tempfile.NamedTemporaryFile("w+") as file,
+                  mock.patch.object(planted_bugs, "read", lambda _: ({}, bugs)),
+                  contextlib.redirect_stdout(io.StringIO()) as printed):
+                json.dump(rows, file)
+                file.flush()
+                self.assertEqual(planted_bugs.table("some", [file.name]), code)
+                self.assertIn(f"\n{line}\n", printed.getvalue())
+
+    def test_the_lists_can_be_read(self):
+        """Not whether they still fit the code: only a run asks that, and no change waits for it."""
+        lists = sorted(planted_bugs.LISTS.glob("*"))
+        self.assertTrue(lists)
+        for file in lists:
+            with self.subTest(file.name):
+                self.assertEqual(file.suffix, ".toml")
+                self.assertTrue(planted_bugs.read(file.stem)[1])
 
 
 class TestBinaries(unittest.TestCase):

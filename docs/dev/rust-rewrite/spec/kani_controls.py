@@ -15,15 +15,10 @@ It works on copies of the workspace, as many at a time as KANI_JOBS says.
 
 import json
 import os
-import shutil
 import sys
-import tempfile
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
-from pathlib import Path
-from queue import SimpleQueue
 
 import campaigns
+from controls import copies, each, part_of, planted, verdict, with_bug
 
 BLOOM = "bitmagnet-bloom", "src/lib.rs", "proofs"
 ADDRESS = "bitmagnet-dht", "src/compact.rs", "compact::proofs"
@@ -31,6 +26,8 @@ SCRAPE = "bitmagnet-dht", "src/scrape.rs", "scrape::proofs"
 INBOUND = "bitmagnet-dht", "src/inbound.rs", "inbound::proofs"
 MESSAGE = "bitmagnet-dht", "src/inbound.rs", "inbound::message_proofs"
 ANSWER = "bitmagnet-dht", "src/inbound.rs", "inbound::answer_proofs"
+SKIP = "bitmagnet-dht", "src/inbound.rs", "inbound::skip_proofs"
+RECEIVE = "bitmagnet-dht", "src/failed_receive.rs", "failed_receive::proofs"
 WAIT = "bitmagnet-common", "src/backoff.rs", "backoff::proofs"
 BACKOFF = "bitmagnet-queue", "src/backoff.rs", "backoff::proofs"
 
@@ -279,6 +276,37 @@ CONTROLS = {
          ("b\"BFpe\" => {\n                    let (offset, value) = self.parse_bytes(\"r.BFpe\")?;\n                    response.peers_bloom",
           "b\"BFpe\" => {\n                    let (offset, value) = self.parse_bytes(\"r.BFpe\")?;\n                    response.seeders_bloom")),
     ],
+    SKIP: [
+        ("a string takes the byte behind it", "a_string_is_a_part_of_the_input", "end <= cursor.input.len()",
+         ("self.offset = end;\n        Ok((offset, value))", "self.offset = end + 1;\n        Ok((offset, value))")),
+        ("a raw string takes the byte behind it", "a_raw_string_is_a_part_of_the_input", "end <= cursor.input.len()",
+         ("self.offset = end;\n        Ok(value)", "self.offset = end + 1;\n        Ok(value)")),
+        ("a number needs no end", "a_number_is_a_part_of_the_input", "end <= cursor.input.len()",
+         ("\n        if self.input.get(self.offset) != Some(&b'e') {", "\n        if false {")),
+        ("an x is taken for a value", "a_skipped_value_ends_inside_the_input", "start < end",
+         ("b'd' => self.skip_generic_dictionary(depth)?,", "b'd' => self.skip_generic_dictionary(depth)?,\n            b'x' => {}")),
+        ("a skipped list takes the byte behind it", "a_skipped_list_ends_inside_the_input", "end <= cursor.input.len()",
+         ("self.skip_generic(depth + 1)?;\n        }\n        Ok(())\n    }\n\n    fn skip_generic_dictionary",
+          "self.skip_generic(depth + 1)?;\n        }\n        self.offset += 1;\n        Ok(())\n    }\n\n"
+          "    fn skip_generic_dictionary")),
+        ("a skipped dictionary takes the byte behind it", "a_skipped_dictionary_ends_inside_the_input",
+         "end <= cursor.input.len()",
+         ("self.require_dictionary_value()?;\n            self.skip_generic(depth + 1)?;\n        }\n",
+          "self.require_dictionary_value()?;\n            self.skip_generic(depth + 1)?;\n        }\n        self.offset += 1;\n")),
+        ("a raw number needs no end", "a_skipped_raw_value_ends_inside_the_input", "end <= cursor.input.len()",
+         ("\n                if self.input.get(self.offset) != Some(&b'e') {", "\n                if false {")),
+        ("a raw container takes the byte behind it", "a_skipped_raw_container_ends_inside_the_input",
+         "end <= cursor.input.len()",
+         ("self.skip_raw(depth + 1)?;\n        }\n", "self.skip_raw(depth + 1)?;\n        }\n        self.offset += 1;\n")),
+    ],
+    RECEIVE: [
+        ("after a failed receive there is no wait", "each_failure_in_a_row_waits_twice_as_long_and_the_fifth_is_the_last",
+         "wait == expected", ("FIRST_WAIT_MS: u64 = 100;", "FIRST_WAIT_MS: u64 = 0;")),
+        ("a socket that is gone is tried for ever", "each_failure_in_a_row_waits_twice_as_long_and_the_fifth_is_the_last",
+         "wait == expected", ("if in_a_row >= GONE_AFTER {", "if in_a_row == GONE_AFTER {")),
+        ("the socket gets one more try", "the_socket_is_gone_one_and_a_half_seconds_after_the_first_failure",
+         "waited == ", ("GONE_AFTER: u32 = 5;", "GONE_AFTER: u32 = 6;")),
+    ],
     WAIT: [
         ("the first failure waits twice as long", "the_first_failure_waits_the_first_wait",
          "wait == ", ("failures.saturating_sub(1)", "failures")),
@@ -332,47 +360,15 @@ def kani(crate, harness, workspace):
     return ["no verdict"]
 
 
-def planted(text, edits):
-    for old, new in edits:
-        if text.count(old) != 1:
-            raise SystemExit(f"`{old}` is {text.count(old)} times in the code, so this control needs a change")
-        text = text.replace(old, new)
-    return text
-
-
-def refused(place, control, workspace):
+def refused(planting, workspace):
     """Whether this bug is refused as predicted, in this copy of the workspace."""
-    (crate, file, module), (bug, harness, check, *edits) = place, control
-    path = workspace / "crates" / crate / file
-    original = path.read_text()
-    try:
-        path.write_text(planted(original, edits))
+    (crate, file, module), (bug, harness, check, *edits) = planting
+    with with_bug(workspace / "crates" / crate / file, edits):
         failed = kani(crate, f"{module}::{harness}", workspace)
-    finally:
-        path.write_text(original)
     caught = failed is not None and any(check in one for one in failed)
     print(f"{'refused' if caught else 'NOT AS PREDICTED'}: {bug}\n  {harness}: "
           + ("proven" if failed is None else "; ".join(failed)), flush=True)
     return caught
-
-
-@contextmanager
-def copies(count):
-    """Copies of the workspace, with what Kani has built there, beside all else that the repository has."""
-    def other_builds(folder, names):
-        return set(names) - {"kani"} if Path(folder) == campaigns.WORKSPACE / "target" else ()
-
-    with tempfile.TemporaryDirectory() as scratch:
-        made = []
-        for number in range(count):
-            here = Path(scratch) / str(number)
-            here.mkdir()
-            for entry in campaigns.WORKSPACE.parent.iterdir():
-                if entry != campaigns.WORKSPACE:
-                    (here / entry.name).symlink_to(entry)
-            made.append(shutil.copytree(campaigns.WORKSPACE, here / campaigns.WORKSPACE.name,
-                                        symlinks=True, ignore=other_builds))
-        yield made
 
 
 def main():
@@ -384,29 +380,10 @@ def main():
         return 0
     crates = sys.argv[1:]
     part = crates.pop() if crates and "/" in crates[-1] else "1/1"
-    first, step = map(int, part.split("/"))
-    # Each job gets as many as the others, from all files together.
-    mine = [(place, control) for place, controls in CONTROLS.items() if not crates or place[0] in crates
-            for control in controls][first - 1::step]
-    if not mine:
-        sys.exit("no bug is planted in this part")
-    at_once = min(int(os.environ.get("KANI_JOBS", "2")), len(mine))
-    free = SimpleQueue()
-
-    def one(planting):
-        workspace = free.get()
-        try:
-            return refused(*planting, workspace)
-        finally:
-            free.put(workspace)
-
-    with copies(at_once) as made, ThreadPoolExecutor(at_once) as pool:
-        for workspace in made:
-            free.put(workspace)
-        wrong = [control[0] for (_, control), caught in zip(mine, pool.map(one, mine)) if not caught]
-    print(*(["", "Not as predicted:", *wrong] if wrong else
-            [f"Each of the {len(mine)} was refused, for the reason that was predicted."]), sep="\n")
-    return 1 if wrong else 0
+    mine = part_of([(place, control) for place, controls in CONTROLS.items()
+                    if not crates or place[0] in crates for control in controls], part)
+    with copies(min(int(os.environ.get("KANI_JOBS", "2")), len(mine)), "kani") as made:
+        return verdict([control[0] for _, control in mine], each(mine, refused, made))
 
 
 if __name__ == "__main__":

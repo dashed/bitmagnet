@@ -101,6 +101,7 @@ jobs:
           - campaigns.py harnesses bitmagnet-dht::inbound::answer_proofs
           - campaigns.py harnesses bitmagnet-dht::inbound::message_proofs
           - campaigns.py harnesses bitmagnet-dht::inbound::proofs
+          - campaigns.py harnesses bitmagnet-dht::failed_receive bitmagnet-dht::inbound::skip_proofs
           # Bugs planted in the code, a part of them on each machine, and there four at a time. GitHub
           # gives us about 20 machines for everything, so rather fill these than add one.
           - kani_controls.py bitmagnet-bloom bitmagnet-common bitmagnet-queue
@@ -140,7 +141,7 @@ jobs:
           done | sort -u)"
           case "$RUN" in
             campaigns.py*) about="$(echo "$about" | cut -d/ -f1-3 | sort -u) bitmagnet-rs/Cargo.toml" ;;
-            *) about="$about docs/dev/rust-rewrite/spec/kani_controls.py" ;;
+            *) about="$about docs/dev/rust-rewrite/spec/kani_controls.py docs/dev/rust-rewrite/spec/controls.py" ;;
           esac
           if git diff --quiet "$base" HEAD -- $about \
             docs/dev/rust-rewrite/spec/campaigns.py .github/workflows/proofs.yml &&
