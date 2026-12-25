@@ -67,10 +67,10 @@ Every packet from the network becomes a message that keeps the rules, or an erro
 - **Programs:** `bitmagnet-dht-crawler-app`
 - **Choke points:** `KrpcMessage::decode_inbound\(` only in `bitmagnet-dht/src/receive.rs`; `KrpcMessage::decode\(` only in tests
 - **Ways around it:** none known
-- **Now:** none. Whole messages: fixed cases, and recorded answers of Go. The smallest parts are proven for every input: what a string, a number and an ID are, and where a container starts and ends. For fixed keys and lengths, and any content in the strings, it is proven that an odd entry in `values` costs no other one, that an `ip` without a port costs nothing, and that each of the five kinds of queries brings what was in it. An announcement has the port 6881 there.
-- **Evidence:** `harness bitmagnet_dht::inbound::proofs::*`, `harness bitmagnet_dht::inbound::message_proofs::*`
-- **Controls:** 33 bugs planted in the Rust code, one at a time, in CI: `kani_controls.py bitmagnet-dht`
-- **Missing:** Proofs about answers, about an announcement with any port (with any four digits Kani needs more than 4 GB), and about messages of any form, so this has no level 5 yet.
+- **Now:** none. Whole messages: fixed cases, and recorded answers of Go. The smallest parts are proven for every input: what a string, a number and an ID are, and where a container starts and ends. Skipping a value that nobody asked for never leaves the input, which is proven for up to 12 bytes. For fixed keys and lengths, and any content in the strings, it is proven that an odd entry in `values` costs no other one, that an `ip` without a port costs nothing, and that each of the five kinds of queries and seven kinds of answers brings what was in it. Numbers are fixed there, such as the port 6881.
+- **Evidence:** `harness bitmagnet_dht::inbound::proofs::*`, `harness bitmagnet_dht::inbound::message_proofs::*`, `harness bitmagnet_dht::inbound::answer_proofs::*`, `harness bitmagnet_dht::inbound::skip_proofs::*`
+- **Controls:** 49 bugs planted in the Rust code, one at a time, in CI: `kani_controls.py bitmagnet-dht`
+- **Missing:** Proofs about messages with any number in them (with any four digits in a port Kani needs more than 4 GB), and about messages of any form, so this has no level 5 yet.
 - **Architecture:** None before the proof: `decode_inbound` is the only way in.
 - **Way to L5:** Kani on the real decoder: for every packet up to a stated length it ends, stays inside its input and accepts only what keeps the rules. Contracts on the small functions for every length.
 - **Done when:** The harnesses run in CI, each kind of message is shown to be reachable, and two planted bugs for each rule are refused.
@@ -100,14 +100,14 @@ No packet ends the loop that takes every datagram, and a reply that cannot be se
 - **Programs:** `bitmagnet-dht-crawler-app`, `bitmagnet-dht-observe`
 - **Choke points:** `send_dht_reply\(` only in `bitmagnet-dht/src/dht_concurrent_supervisor.rs`; `DhtConcurrentSupervisor::new\(` only in `bitmagnet-dht/src/dht_runtime.rs`
 - **Ways around it:** A panic in the loop or in the responder ends it, on purpose.
-- **Now:** L1, L2, L3. A failed reply has no way to the end of the loop: the one function that sends replies returns nothing.
+- **Now:** L1, L2, L3. A failed reply has no way to the end of the loop: the one function that sends replies returns nothing. How long the loop waits after a failed receive, and that it ends after the fifth in a row, is proven for every number of failures.
 - **Specification:** `docs/dev/rust-rewrite/spec/dht_loop.spock`
-- **Evidence:** `model dht_loop::*`, `driver dht_loop::*`
+- **Evidence:** `model dht_loop::*`, `driver dht_loop::*`, `harness bitmagnet_dht::failed_receive::proofs::*`
 - **Controls:** in the same campaigns
 - **Bounds:** 12 queries, 12 failed receives, 2 replies and 2 refusals at a time, with a scripted socket and a paused clock. Real sockets have a few fixed cases.
-- **Missing:** A proof of the waits, and one that the responder and the decoder never panic.
+- **Missing:** A proof that the responder and the decoder never panic.
 - **Architecture:** None for the waits: `failed_receive.rs` has no clock and no error in it.
-- **Way to L5:** Kani on `wait_after` for every number of failures. The panics belong to `dht-decoder` and to the responder.
+- **Way to L5:** Kani. The waits are done. The panics belong to `dht-decoder` and to the responder.
 - **Done when:** The harness runs in CI, and a wait of nothing and a loop that never gives up are refused.
 - **Depends on:** dht-decoder
 

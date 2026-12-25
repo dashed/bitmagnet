@@ -103,6 +103,12 @@ list, and an Ephyra property always does. When a branch changes a number, its li
 
 In these jobs, Cargo and Go start each test binary through `ran.sh`, which fails if no test ran.
 
+**To see whether the tests notice a bug,** write a list like `planted/worker-loop.toml`: for each bug the
+edit, the test that has to fail and a part of its message, all of it before the first run. Push it, start
+`gh workflow run planted-bugs.yml --ref BRANCH -f list=NAME`, and paste the table from the summary of that
+run into the pull request. Everybody can read both, so a list says nothing about a weakness that is still
+open, and it is only for Rust tests that need no more than PostgreSQL and everystate.
+
 | Contract | Code it is about | Model or generator | Driver or reader | What runs it |
 | --- | --- | --- | --- | --- |
 | Go on standby | `internal/queue/server` | `queue_standby.spock` | `drive-go-queue.sh`, `spock_drive_integration_test.go` | `campaigns.py drivers` |
@@ -1602,11 +1608,12 @@ The line of a harness in `campaigns.txt` ends with the number of its covers and 
 reach. Without one, an assumption that nothing satisfies would make every assertion hold. So these fail the job,
 whatever the list says: a harness without a cover, a cover that is not reached, an assertion of a harness that is not
 reached, and a run without one of Kani's checks. The list has names and not statements, so a proof can get weaker under
-its old name. For that there are the planted bugs: `kani_controls.py` changes the code in 85 places, one at a time, and
+its old name. For that there are the planted bugs: `kani_controls.py` changes the code in 104 places, one at a time, and
 names for each the proof and the check in it that has to fail. A proof that runs out of time or memory has not refused
 anything. CI runs them again if a proof or the code that it is about changes. It divides the modules with harnesses among
 several jobs, and a module that none of them names fails them. The planted bugs are divided too, and
-`campaigns_test.py` checks that the jobs plant each one once.
+`campaigns_test.py` checks that the jobs plant each one once. Each bug gets a copy of the workspace for itself, so a
+machine can try four at a time.
 
 ### The filter of the blocked torrents
 
@@ -1670,6 +1677,10 @@ other. Which indexes an address has comes from SHA-1, and is compared with Go fo
   the standard library reads between the `i` and the `e`. That library is taken on trust for this, both for its parser
   and for ASCII being UTF-8. With its real parser, numbers of up to 5 digits come out as they are written.
 - An ID is a string of 20 bytes.
+- A value that nobody asked for is skipped without leaving the input: that ends inside it and behind the place where it
+  began, or is an error. This holds for up to 12 bytes, at every place in them and at every depth. Each function has a
+  proof of its own, with stand-ins for those that it calls. A stand-in may do anything that the proof of the real one
+  allows. How many values there are is not part of this.
 
 Of the messages themselves, this much is proven, with any content in strings of fixed lengths:
 
@@ -1678,8 +1689,11 @@ Of the messages themselves, this much is proven, with any content in strings of 
 - `ping`, `find_node`, `get_peers`, `sample_infohashes` and `announce_peer` bring exactly what was in them: `t`, who asks,
   the target or the hash, and the token. An announcement is proven only for the port 6881. With any digits in the port,
   Kani doesn't know where the number ends, nor where anything behind it is, and needs more than 4 GB.
+- Answers bring exactly what was in them: only the ID, one or two nodes, two nodes with IPv6, a token and an address of
+  either family, two samples with the interval 300 and the number 1234, both scrape filters, or the error 203 with its
+  text.
 
-Answers are not proven yet, and neither are messages with other keys or in another order.
+Messages with other keys or in another order are not proven yet.
 
 ### The wait before a job runs again
 
@@ -1692,6 +1706,10 @@ today, because every producer allows two retries.
 failure waits the first wait, each further one twice as long, and none more than the longest. Nothing overflows. A loop
 never runs without a pause, and after a failure it waits for at most five minutes. That a loop counts its failures and
 sleeps that long is not part of this.
+
+`failed_receive.rs` in `bitmagnet-dht`, for every number of failures in a row: the loop that takes every datagram waits
+100 milliseconds after the first, then twice as long each time, and ends after the fifth. That is one and a half seconds
+after the first, if a receive itself takes no time.
 
 ### What is trusted
 

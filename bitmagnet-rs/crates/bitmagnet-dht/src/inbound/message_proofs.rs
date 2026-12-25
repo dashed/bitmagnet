@@ -11,20 +11,20 @@ use std::net::IpAddr;
 use std::ops::Range;
 
 /// A datagram that is written piece by piece. What nobody writes can be any byte.
-struct Datagram<const SIZE: usize> {
-    bytes: [u8; SIZE],
-    end: usize,
+pub(super) struct Datagram<const SIZE: usize> {
+    pub(super) bytes: [u8; SIZE],
+    pub(super) end: usize,
 }
 
 impl<const SIZE: usize> Datagram<SIZE> {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             bytes: kani::any(),
             end: 0,
         }
     }
 
-    fn write(&mut self, text: &[u8]) {
+    pub(super) fn write(&mut self, text: &[u8]) {
         for &byte in text {
             self.bytes[self.end] = byte;
             self.end += 1;
@@ -46,7 +46,7 @@ impl<const SIZE: usize> Datagram<SIZE> {
     }
 
     /// Writes a string that can hold anything, and gives back where that is.
-    fn write_any(&mut self, length: usize) -> Range<usize> {
+    pub(super) fn write_any(&mut self, length: usize) -> Range<usize> {
         self.write_length(length);
         let start = self.end;
         self.end += length;
@@ -55,7 +55,7 @@ impl<const SIZE: usize> Datagram<SIZE> {
 }
 
 /// The address that a string holds, if it holds one.
-fn address(bytes: &[u8]) -> Option<CompactAddr> {
+pub(super) fn address(bytes: &[u8]) -> Option<CompactAddr> {
     let (ip, port) = match bytes.len() {
         6 => (
             <[u8; 4]>::try_from(&bytes[..4]).unwrap().into(),
@@ -163,7 +163,7 @@ fn an_ip_without_a_port_costs_nothing() {
 }
 
 /// The ID that a string of 20 bytes holds.
-fn id(bytes: &[u8]) -> Id20 {
+pub(super) fn id(bytes: &[u8]) -> Id20 {
     let mut id = [0; 20];
     id.copy_from_slice(bytes);
     Id20::from(id)

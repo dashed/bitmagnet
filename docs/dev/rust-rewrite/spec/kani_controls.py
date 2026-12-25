@@ -2,25 +2,32 @@
 """Plants bugs in the Rust code that Kani proves something about, one at a time, and runs the proofs that
 have to refuse it.
 
-    kani_controls.py            all of them, after the unmodified code
-    kani_controls.py CRATE K/N  those of a crate, every Nth from the Kth on
-    kani_controls.py list       what there is, if each still fits the code
+    kani_controls.py                     all of them
+    kani_controls.py [CRATE...] [K/N]    those of these crates, every Nth from the Kth on
+    kani_controls.py list                what there is, if each still fits the code
 
 Each control names the harness and the check in it that fails, from before it ran. Another check that
-fails, a proof that runs out of time and code that does not compile are not good enough. Run it on a copy
-or on a clean tree: it changes the files, and puts them back.
+fails, a proof that runs out of time and code that does not compile are not good enough. That the same
+harness holds without the bug is what `campaigns.py harnesses` says.
+
+It works on copies of the workspace, as many at a time as KANI_JOBS says.
 """
 
 import json
+import os
 import sys
 
 import campaigns
+from controls import copies, each, part_of, planted, verdict, with_bug
 
 BLOOM = "bitmagnet-bloom", "src/lib.rs", "proofs"
 ADDRESS = "bitmagnet-dht", "src/compact.rs", "compact::proofs"
 SCRAPE = "bitmagnet-dht", "src/scrape.rs", "scrape::proofs"
 INBOUND = "bitmagnet-dht", "src/inbound.rs", "inbound::proofs"
 MESSAGE = "bitmagnet-dht", "src/inbound.rs", "inbound::message_proofs"
+ANSWER = "bitmagnet-dht", "src/inbound.rs", "inbound::answer_proofs"
+SKIP = "bitmagnet-dht", "src/inbound.rs", "inbound::skip_proofs"
+RECEIVE = "bitmagnet-dht", "src/failed_receive.rs", "failed_receive::proofs"
 WAIT = "bitmagnet-common", "src/backoff.rs", "backoff::proofs"
 BACKOFF = "bitmagnet-queue", "src/backoff.rs", "backoff::proofs"
 
@@ -248,6 +255,58 @@ CONTROLS = {
          ("args.token = ByteString::new(self.parse_scalar_bytes(\"a.token\", depth + 1)?.1)",
           "self.parse_scalar_bytes(\"a.token\", depth + 1)?;")),
     ],
+    ANSWER: [
+        ("who answers is left out", "an_answer_with_only_an_id_comes_out", "read == Ok(expected)",
+         ("b\"id\" => response.id = self.parse_id(\"r.id\", depth + 1)?,",
+          "b\"id\" => { self.parse_id(\"r.id\", depth + 1)?; }")),
+        ("more than one node is taken for none", "an_answer_with_nodes_comes_out", "read == Ok(expected)",
+         ("response.nodes = if value.is_empty() {", "response.nodes = if value.len() > 26 {")),
+        ("nodes with IPv6 are taken for the others", "an_answer_with_ipv6_nodes_comes_out", "read == Ok(expected)",
+         ("response.nodes6 = if value.is_empty() {", "response.nodes = if value.is_empty() {")),
+        ("the token of an answer is left out", "an_answer_with_peers_comes_out", "read == Ok(expected)",
+         ("response.token = Some(ByteString::new(", "response.token = None; drop(ByteString::new(")),
+        ("the interval is taken for the number of hashes", "an_answer_with_samples_comes_out", "read == Ok(expected)",
+         ("response.interval = Some(", "response.num = Some(")),
+        ("the code of an error is left out", "an_error_comes_out", "read == Ok(expected)",
+         ("Ok(KrpcError { code, message })", "Ok(KrpcError { code: 0 * code, message })")),
+        ("the text of an error is left out", "an_error_comes_out", "read == Ok(expected)",
+         ("Ok(KrpcError { code, message })", "drop(message); Ok(KrpcError { code, message: ByteString::default() })")),
+        ("the two scrape filters are taken for each other", "an_answer_with_both_scrape_filters_comes_out",
+         "byte(response.", ("response.seeders_bloom = Some(", "response.peers_bloom = Some("),
+         ("b\"BFpe\" => {\n                    let (offset, value) = self.parse_bytes(\"r.BFpe\")?;\n                    response.peers_bloom",
+          "b\"BFpe\" => {\n                    let (offset, value) = self.parse_bytes(\"r.BFpe\")?;\n                    response.seeders_bloom")),
+    ],
+    SKIP: [
+        ("a string takes the byte behind it", "a_string_is_a_part_of_the_input", "end <= cursor.input.len()",
+         ("self.offset = end;\n        Ok((offset, value))", "self.offset = end + 1;\n        Ok((offset, value))")),
+        ("a raw string takes the byte behind it", "a_raw_string_is_a_part_of_the_input", "end <= cursor.input.len()",
+         ("self.offset = end;\n        Ok(value)", "self.offset = end + 1;\n        Ok(value)")),
+        ("a number needs no end", "a_number_is_a_part_of_the_input", "end <= cursor.input.len()",
+         ("\n        if self.input.get(self.offset) != Some(&b'e') {", "\n        if false {")),
+        ("an x is taken for a value", "a_skipped_value_ends_inside_the_input", "start < end",
+         ("b'd' => self.skip_generic_dictionary(depth)?,", "b'd' => self.skip_generic_dictionary(depth)?,\n            b'x' => {}")),
+        ("a skipped list takes the byte behind it", "a_skipped_list_ends_inside_the_input", "end <= cursor.input.len()",
+         ("self.skip_generic(depth + 1)?;\n        }\n        Ok(())\n    }\n\n    fn skip_generic_dictionary",
+          "self.skip_generic(depth + 1)?;\n        }\n        self.offset += 1;\n        Ok(())\n    }\n\n"
+          "    fn skip_generic_dictionary")),
+        ("a skipped dictionary takes the byte behind it", "a_skipped_dictionary_ends_inside_the_input",
+         "end <= cursor.input.len()",
+         ("self.require_dictionary_value()?;\n            self.skip_generic(depth + 1)?;\n        }\n",
+          "self.require_dictionary_value()?;\n            self.skip_generic(depth + 1)?;\n        }\n        self.offset += 1;\n")),
+        ("a raw number needs no end", "a_skipped_raw_value_ends_inside_the_input", "end <= cursor.input.len()",
+         ("\n                if self.input.get(self.offset) != Some(&b'e') {", "\n                if false {")),
+        ("a raw container takes the byte behind it", "a_skipped_raw_container_ends_inside_the_input",
+         "end <= cursor.input.len()",
+         ("self.skip_raw(depth + 1)?;\n        }\n", "self.skip_raw(depth + 1)?;\n        }\n        self.offset += 1;\n")),
+    ],
+    RECEIVE: [
+        ("after a failed receive there is no wait", "each_failure_in_a_row_waits_twice_as_long_and_the_fifth_is_the_last",
+         "wait == expected", ("FIRST_WAIT_MS: u64 = 100;", "FIRST_WAIT_MS: u64 = 0;")),
+        ("a socket that is gone is tried for ever", "each_failure_in_a_row_waits_twice_as_long_and_the_fifth_is_the_last",
+         "wait == expected", ("if in_a_row >= GONE_AFTER {", "if in_a_row == GONE_AFTER {")),
+        ("the socket gets one more try", "the_socket_is_gone_one_and_a_half_seconds_after_the_first_failure",
+         "waited == ", ("GONE_AFTER: u32 = 5;", "GONE_AFTER: u32 = 6;")),
+    ],
     WAIT: [
         ("the first failure waits twice as long", "the_first_failure_waits_the_first_wait",
          "wait == ", ("failures.saturating_sub(1)", "failures")),
@@ -285,69 +344,46 @@ CONTROLS = {
 }
 
 
-def kani(crate, harnesses):
-    """How each harness ended: the failed checks of one that is refuted, and None if it is proven."""
-    options = [option for name in harnesses for option in ("--harness", name)]
-    ended = dict.fromkeys(harnesses, ["no verdict"])
-    for harness in json.loads(campaigns.kani([crate], "--exact", *options))["harnesses"]:
-        if harness["outcome"] == {"kind": "COMPLETED", "verdict": "SUCCESS"}:
-            ended[harness["name"]] = None
-        elif harness["failed_properties"]:
-            ended[harness["name"]] = sorted({f"{check['description']} in {check['id'].split('.')[0]}"
-                                             for check in harness["failed_properties"]})
-    return ended
+def kani(crate, harness, workspace):
+    """The failed checks of a harness, and None if it is proven."""
+    try:
+        report = campaigns.kani([crate], "--exact", "--harness", harness, workspace=workspace)
+    except campaigns.NoVerdict:
+        return ["no verdict"]
+    for ended in json.loads(report)["harnesses"]:
+        if ended["name"] != harness:
+            continue
+        if ended["outcome"] == {"kind": "COMPLETED", "verdict": "SUCCESS"}:
+            return None
+        return sorted({f"{check['description']} in {check['id'].split('.')[0]}"
+                       for check in ended["failed_properties"]}) or ["no verdict"]
+    return ["no verdict"]
 
 
-def planted(text, edits):
-    for old, new in edits:
-        if text.count(old) != 1:
-            raise SystemExit(f"`{old}` is {text.count(old)} times in the code, so this control needs a change")
-        text = text.replace(old, new)
-    return text
-
-
-def run(crate, file, module, controls):
-    wrong = []
-    print(f"{crate}, unmodified", flush=True)
-    for name, failed in kani(crate, sorted({f"{module}::{harness}" for _, harness, *_ in controls})).items():
-        print(f"  {'proven' if failed is None else failed}  {name}", flush=True)
-        if failed is not None:
-            wrong.append(f"{name} fails without a bug")
-    path = campaigns.WORKSPACE / "crates" / crate / file
-    original = path.read_text()
-    for bug, harness, check, *edits in controls:
-        try:
-            path.write_text(planted(original, edits))
-            failed = kani(crate, [f"{module}::{harness}"])[f"{module}::{harness}"]
-        finally:
-            path.write_text(original)
-        caught = failed is not None and any(check in one for one in failed)
-        print(f"{'refused' if caught else 'NOT AS PREDICTED'}: {bug}\n  {harness}: "
-              + ("proven" if failed is None else "; ".join(failed)), flush=True)
-        if not caught:
-            wrong.append(bug)
-    return wrong
+def refused(planting, workspace):
+    """Whether this bug is refused as predicted, in this copy of the workspace."""
+    (crate, file, module), (bug, harness, check, *edits) = planting
+    with with_bug(workspace / "crates" / crate / file, edits):
+        failed = kani(crate, f"{module}::{harness}", workspace)
+    caught = failed is not None and any(check in one for one in failed)
+    print(f"{'refused' if caught else 'NOT AS PREDICTED'}: {bug}\n  {harness}: "
+          + ("proven" if failed is None else "; ".join(failed)), flush=True)
+    return caught
 
 
 def main():
-    crate, part = (sys.argv[1:] + ["", "1/1"][len(sys.argv) - 1:])[:2]
-    if crate == "list":
+    if sys.argv[1:] == ["list"]:
         for (crate, file, _), controls in CONTROLS.items():
             for bug, harness, _, *edits in controls:
                 planted((campaigns.WORKSPACE / "crates" / crate / file).read_text(), edits)
                 print(f"{crate}: {bug}, refused by {harness}")
         return 0
-    first, step = map(int, part.split("/"))
-    # Each job gets as many as the others, from all files of the crate together.
-    mine = [(place, control) for place, controls in CONTROLS.items() if crate in ("", place[0])
-            for control in controls][first - 1::step]
-    if not mine:
-        sys.exit("no bug is planted in this part")
-    wrong = [one for place in CONTROLS if (here := [control for at, control in mine if at == place])
-             for one in run(*place, here)]
-    print(*(["", "Not as predicted:", *wrong] if wrong else
-            ["Each was refused, for the reason that was predicted."]), sep="\n")
-    return 1 if wrong else 0
+    crates = sys.argv[1:]
+    part = crates.pop() if crates and "/" in crates[-1] else "1/1"
+    mine = part_of([(place, control) for place, controls in CONTROLS.items()
+                    if not crates or place[0] in crates for control in controls], part)
+    with copies(min(int(os.environ.get("KANI_JOBS", "2")), len(mine)), "kani") as made:
+        return verdict([control[0] for _, control in mine], each(mine, refused, made))
 
 
 if __name__ == "__main__":
