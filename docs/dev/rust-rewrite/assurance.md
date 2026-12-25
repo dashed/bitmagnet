@@ -914,7 +914,7 @@ Each line of an import ends as saved, as refused with its reason, or as unknown 
 - **Now:** none. Spock has the model and the driver for two importers at once. What is unknown is not saved again, because somebody else may have changed the torrent since.
 - **Specification:** `docs/dev/rust-rewrite/spec/import_saves.spock`
 - **Evidence:** none that gives a level
-- **Controls:** none yet
+- **Refused:** nothing yet
 - **Bounds:** Two importers, two torrents and groups of two lines in the model. A file of 1,250 lines is a test.
 - **Missing:** A run in CI, also of the proof about the books. An answer of the database to what became of a commit, so that fewer lines stay unknown.
 - **Architecture:** None: `import` is the only way to save an item.

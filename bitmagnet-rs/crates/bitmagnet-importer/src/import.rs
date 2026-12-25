@@ -82,12 +82,6 @@ impl Verdict {
     pub fn is_complete(&self) -> bool {
         self.refused == 0 && self.goes_on_from.is_none()
     }
-
-    /// Whether not a single line is saved, for certain.
-    #[must_use]
-    pub fn saved_nothing(&self) -> bool {
-        self.saved == 0 && self.unknown == 0
-    }
 }
 
 impl fmt::Display for Verdict {
@@ -125,6 +119,11 @@ pub async fn import(
 ) -> Verdict {
     let (mut pieces, mut stop) = (pin!(pieces), pin!(stop));
     let pause = settings.pause;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the lines before a pause of the sender are saved in it"
+    )]
+    let a_pause = || sleep(pause);
     let mut import = Import::new(settings, pool, say);
     // The last line of the bytes counts only if all of them have come.
     let mut all_have_come = false;
@@ -133,7 +132,7 @@ pub async fn import(
             biased;
             () = &mut stop => break,
             piece = pieces.next() => piece,
-            () = sleep(pause), if !import.group.is_empty() => {
+            () = a_pause(), if !import.group.is_empty() => {
                 import.save().await;
                 continue;
             }
@@ -275,6 +274,10 @@ impl<'a, F: FnMut(String) + Send> Import<'a, F> {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "it looks now and then since when the database has been out of reach"
+)]
 async fn waits_too_long(saves: &SavesInParts, patience: Duration) {
     loop {
         sleep(LOOKS_EVERY).await;
