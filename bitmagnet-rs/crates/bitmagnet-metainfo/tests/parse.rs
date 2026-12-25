@@ -1,5 +1,5 @@
 use bitmagnet_metainfo::{
-    check_default_banning, parse_info_bytes, DefaultBanIssue, InfoFilesError, MetaVersion,
+    check_default_banning, parse_info_bytes, CheckedInfo, DefaultBanIssue, Info, MetaVersion,
     ParseInfoError, DEFAULT_MIN_NAME_BYTES, DEFAULT_MIN_TOTAL_LENGTH, MAX_INFO_NESTING_DEPTH,
 };
 use sha1::{Digest as _, Sha1};
@@ -10,6 +10,8 @@ const PURE_V2_TORRENT: &[u8] =
 const HYBRID_TORRENT: &[u8] = include_bytes!(
     "../../../../internal/protocol/metainfo/testdata/bittorrent-v2-hybrid-test.torrent"
 );
+
+const MIN_LENGTH: i64 = DEFAULT_MIN_TOTAL_LENGTH as i64;
 
 fn decode_hex<const N: usize>(value: &str) -> [u8; N] {
     assert_eq!(value.len(), N * 2);
@@ -34,6 +36,16 @@ fn synthetic_v1() -> Vec<u8> {
     raw.extend_from_slice(&[0; 20]);
     raw.push(b'e');
     raw
+}
+
+/// The files of an info, with each path as one text.
+fn files(info: &Info) -> Vec<(String, u64)> {
+    info.files()
+        .map(|file| {
+            let path = file.path.join(&b"/"[..]);
+            (String::from_utf8_lossy(&path).into_owned(), file.length)
+        })
+        .collect()
 }
 
 fn encoded_bytes(value: &[u8]) -> Vec<u8> {
@@ -198,20 +210,11 @@ fn parses_synthetic_v1_identity_and_raw_fields() {
     assert_eq!(parsed.info_hash_v1(), Some(expected));
     assert_eq!(parsed.info_hash_v2(), None);
     assert_eq!(parsed.info().name(), b"synthetic-single.bin");
-    assert_eq!(parsed.info().best_name(), b"synthetic-single.bin");
     assert_eq!(parsed.info().piece_length(), 32_768);
-    assert_eq!(parsed.info().length(), 4_096);
     assert_eq!(parsed.info().pieces(), &[0; 20]);
-    assert_eq!(parsed.info().files(), None);
     assert!(!parsed.info().is_dir());
-    let files = parsed.info().upverted_files().unwrap();
-    assert_eq!(files.len(), 1);
-    assert_eq!(files[0].length(), 4_096);
-    assert!(files[0].path().is_empty());
-    assert!(files[0].path_utf8().is_empty());
-    assert_eq!(files[0].pieces_root(), None);
-    assert_eq!(files[0].torrent_offset(), 0);
-    assert_eq!(parsed.info().total_length(), Ok(4_096));
+    assert_eq!(files(parsed.info()), [(String::new(), 4_096)]);
+    assert_eq!(parsed.info().total_length(), 4_096);
 }
 
 #[test]
@@ -232,10 +235,9 @@ fn parses_pure_v2_fixture_with_full_identity_and_file_tree() {
     assert_eq!(parsed.info().name(), b"bittorrent-v2-test");
     assert_eq!(parsed.info().piece_length(), 4_194_304);
     assert!(parsed.info().pieces().is_empty());
-    assert_eq!(parsed.info().files(), None);
     assert!(parsed.info().is_dir());
-    assert_eq!(parsed.info().upverted_files().unwrap().len(), 11);
-    assert_eq!(parsed.info().total_length(), Ok(1_534_222_888));
+    assert_eq!(parsed.info().files().count(), 11);
+    assert_eq!(parsed.info().total_length(), 1_534_222_888);
 }
 
 #[test]
@@ -259,24 +261,25 @@ fn parses_hybrid_fixture_through_either_discovery_identity() {
     assert_eq!(from_v1.info().name(), b"bittorrent-v1-v2-hybrid-test");
     assert_eq!(from_v1.info().piece_length(), 524_288);
     assert_eq!(from_v1.info().pieces().len(), 34_300);
-    assert_eq!(from_v1.info().files().unwrap().len(), 17);
     assert!(from_v1.info().is_dir());
-    let projected = from_v1.info().upverted_files().unwrap();
-    assert_eq!(projected.len(), 9);
-    assert!(projected
-        .iter()
-        .all(|file| { file.path().iter().all(|part| part.as_slice() != b".pad") }));
-    assert_eq!(from_v1.info().total_length(), Ok(895_544_883));
+    // In version 1 there are 17, with those that only fill up a piece.
+    assert_eq!(from_v1.info().files().count(), 9);
+    assert!(from_v1
+        .info()
+        .files()
+        .all(|file| file.path.iter().all(|part| *part != b".pad")));
+    assert_eq!(from_v1.info().total_length(), 895_544_883);
 }
 
 #[test]
-fn normalizes_v1_multifile_paths_and_offsets_in_source_order() {
+fn the_files_of_version_1_stay_in_their_order() {
     let raw = encoded_dict(vec![
         entry(
             b"files",
             encoded_list(vec![
                 v1_file(3, &[b"raw", &[0xff, b'x']], &["ümlaut.bin".as_bytes()]),
                 v1_file(5, &[b"z.bin"], &[]),
+                v1_file(4, &[b"a", b"", b"b.bin"], &[]),
             ]),
         ),
         entry(b"name", encoded_bytes(b"raw-root")),
@@ -286,143 +289,150 @@ fn normalizes_v1_multifile_paths_and_offsets_in_source_order() {
     let parsed = parse_info_bytes(sha1(&raw), &raw).unwrap();
 
     assert!(parsed.info().is_dir());
-    assert_eq!(parsed.info().best_name(), b"utf8-root");
-    let files = parsed.info().upverted_files().unwrap();
-    assert_eq!(files.len(), 2);
-    assert_eq!(files[0].length(), 3);
-    assert_eq!(files[0].path(), [b"raw".to_vec(), vec![0xff, b'x']]);
-    assert_eq!(files[0].path_utf8(), ["ümlaut.bin".as_bytes().to_vec()]);
-    assert_eq!(files[0].best_path(), files[0].path_utf8());
-    assert_eq!(files[0].torrent_offset(), 0);
-    assert_eq!(files[1].length(), 5);
-    assert_eq!(files[1].best_path(), [b"z.bin".to_vec()]);
-    assert_eq!(files[1].torrent_offset(), 3);
-    assert_eq!(parsed.info().total_length(), Ok(8));
+    assert_eq!(parsed.info().name(), b"utf8-root");
+    assert_eq!(
+        files(parsed.info()),
+        [
+            ("ümlaut.bin".to_owned(), 3),
+            ("z.bin".to_owned(), 5),
+            ("a//b.bin".to_owned(), 4)
+        ]
+    );
+    assert_eq!(parsed.info().total_length(), 12);
 }
 
+/// The size of a directory is not that of a file, so it doesn't count.
 #[test]
-fn normalizes_v2_in_byte_sorted_order_with_piece_aligned_offsets() {
-    let root_a = [0x11; 32];
-    let root_z = [0x22; 32];
+fn the_files_of_version_2_are_in_the_order_of_their_names() {
+    let properties = encoded_dict(vec![entry(b"length", encoded_integer(99))]);
+    let directory = encoded_dict(vec![
+        entry(b"", properties),
+        entry(b"leaf", v2_leaf(0, &[])),
+        entry(b"below", encoded_dict(vec![entry(b"x", v2_leaf(7, &[]))])),
+    ]);
     let raw = v2_info(
         4,
-        vec![(b"z", v2_leaf(5, &root_z)), (b"a", v2_leaf(3, &root_a))],
+        vec![
+            (b"z", v2_leaf(5, &[0x22; 32])),
+            (b"m", directory),
+            (b"a", v2_leaf(3, &[0x11; 32])),
+        ],
     );
     let parsed = parse_info_bytes(sha1(&raw), &raw).unwrap();
-    let files = parsed.info().upverted_files().unwrap();
 
-    assert_eq!(files.len(), 2);
-    assert_eq!(files[0].path(), [b"a".to_vec()]);
-    assert_eq!(files[0].path_utf8(), files[0].path());
-    assert_eq!(files[0].pieces_root(), Some(root_a));
-    assert_eq!(files[0].torrent_offset(), 0);
-    assert_eq!(files[1].path(), [b"z".to_vec()]);
-    assert_eq!(files[1].pieces_root(), Some(root_z));
-    assert_eq!(files[1].torrent_offset(), 4);
-    assert_eq!(parsed.info().total_length(), Ok(8));
+    let want = [("a", 3), ("m/below/x", 7), ("m/leaf", 0), ("z", 5)];
+    assert_eq!(
+        files(parsed.info()),
+        want.map(|(path, length)| (path.to_owned(), length))
+    );
+    assert_eq!(parsed.info().total_length(), 15);
 }
 
 #[test]
-fn v2_directory_properties_are_ignored_and_empty_child_is_a_zero_length_leaf() {
-    let parent = encoded_dict(vec![
-        entry(
-            b"",
-            encoded_dict(vec![entry(b"length", encoded_integer(99))]),
+fn refuses_files_that_nobody_could_save() {
+    use ParseInfoError::{InvalidLength, InvalidPiecesRoot, NoPieceLength};
+    const MAX: i64 = i64::MAX;
+    let v1 = |lengths: &[i64]| {
+        let files = lengths.iter().map(|length| v1_file(*length, &[b"a"], &[]));
+        encoded_dict(vec![entry(b"files", encoded_list(files.collect()))])
+    };
+    let v2 = |lengths: &[i64]| {
+        let names: [&[u8]; 2] = [b"a", b"b"];
+        let files = names.into_iter().zip(lengths);
+        v2_info(
+            1,
+            files
+                .map(|(name, length)| (name, v2_leaf(*length, &[])))
+                .collect(),
+        )
+    };
+    let root = |size: usize| v2_info(1, vec![(b"a", v2_leaf(1, &vec![0x11; size]))]);
+    let of_a_directory = |length: i64| {
+        let properties = encoded_dict(vec![entry(b"length", encoded_integer(length))]);
+        let directory = encoded_dict(vec![entry(b"", properties), entry(b"x", v2_leaf(1, &[]))]);
+        v2_info(1, vec![(b"a", directory)])
+    };
+
+    for (raw, expected) in [
+        (v1(&[0, MAX]), None),
+        (v1(&[1, MAX]), Some(InvalidLength)),
+        (v1(&[1, -1]), Some(InvalidLength)),
+        (v2(&[0, MAX]), None),
+        (v2(&[1, MAX]), Some(InvalidLength)),
+        (v2(&[1, -1]), Some(InvalidLength)),
+        (of_a_directory(5), None),
+        (of_a_directory(-5), Some(InvalidLength)),
+        (b"d6:lengthi-1ee".to_vec(), Some(InvalidLength)),
+        (root(0), None),
+        (root(32), None),
+        (root(1), Some(InvalidPiecesRoot)),
+        (root(33), Some(InvalidPiecesRoot)),
+        (
+            v2_info(0, vec![(b"a", v2_leaf(1, &[]))]),
+            Some(NoPieceLength),
         ),
-        entry(b"leaf", encoded_dict(Vec::new())),
-    ]);
-    let raw = v2_info(4, vec![(b"parent", parent)]);
-    let parsed = parse_info_bytes(sha1(&raw), &raw).unwrap();
-
-    let files = parsed.info().upverted_files().unwrap();
-    assert_eq!(files.len(), 1);
-    assert_eq!(files[0].path(), [b"parent".to_vec(), b"leaf".to_vec()]);
-    assert_eq!(files[0].length(), 0);
-    assert_eq!(files[0].pieces_root(), None);
-    assert_eq!(files[0].torrent_offset(), 0);
-    assert_eq!(parsed.info().total_length(), Ok(0));
-}
-
-#[test]
-fn rejects_negative_lengths_for_v1_and_v2_projections() {
-    let v1 = encoded_dict(vec![
-        entry(b"length", encoded_integer(-1)),
-        entry(b"name", encoded_bytes(b"negative")),
-    ]);
-    let v2 = v2_info(16, vec![(b"negative", v2_leaf(-1, &[]))]);
-
-    for raw in [v1, v2] {
-        let parsed = parse_info_bytes(sha1(&raw), &raw).unwrap();
-        assert!(matches!(
-            parsed.info().upverted_files(),
-            Err(InfoFilesError::NegativeFileLength { length: -1, .. })
-        ));
-        assert!(matches!(
-            parsed.info().total_length(),
-            Err(InfoFilesError::NegativeFileLength { length: -1, .. })
-        ));
+        (
+            v2_info(-1, vec![(b"a", v2_leaf(1, &[]))]),
+            Some(NoPieceLength),
+        ),
+        // Version 1 can do without it.
+        (b"d12:piece lengthi0ee".to_vec(), None),
+    ] {
+        let parsed = parse_info_bytes(sha1(&raw), &raw);
+        assert_eq!(parsed.err(), expected, "{}", String::from_utf8_lossy(&raw));
     }
 }
 
 #[test]
-fn rejects_nonpositive_v2_piece_lengths() {
-    for piece_length in [0, -1] {
-        let raw = v2_info(piece_length, vec![(b"file", v2_leaf(1, &[]))]);
-        let parsed = parse_info_bytes(sha1(&raw), &raw).unwrap();
-        assert_eq!(
-            parsed.info().upverted_files(),
-            Err(InfoFilesError::NonPositiveV2PieceLength(piece_length))
-        );
-        assert_eq!(
-            parsed.info().total_length(),
-            Err(InfoFilesError::NonPositiveV2PieceLength(piece_length))
-        );
+fn refuses_a_file_without_a_length_or_a_path() {
+    use ParseInfoError::{FileWithoutLength, FileWithoutPath};
+    for (files, expected) in [
+        ("d6:lengthi1e4:pathl1:aee", None),
+        ("d6:lengthi1e10:path.utf-8l1:aee", None),
+        // BEP 47: a link has no length of its own, and padding needs no path.
+        ("d4:attr1:l4:pathl1:aee", None),
+        ("d4:attr1:p6:lengthi1ee", None),
+        ("de", Some(FileWithoutLength)),
+        ("d4:pathl1:aee", Some(FileWithoutLength)),
+        ("d4:attr1:x4:pathl1:aee", Some(FileWithoutLength)),
+        ("d6:lengthi1ee", Some(FileWithoutPath)),
+        ("d6:lengthi1e4:pathlee", Some(FileWithoutPath)),
+        // One is enough.
+        ("d6:lengthi1e4:pathl1:aeede", Some(FileWithoutLength)),
+    ] {
+        let raw = format!("d5:filesl{files}ee");
+        let parsed = parse_info_bytes(sha1(raw.as_bytes()), raw.as_bytes());
+        assert_eq!(parsed.err(), expected, "{files}");
+    }
+
+    for (tree, expected) in [
+        ("d1:ad0:d6:lengthi1eeee", None),
+        ("d0:d6:lengthi9ee1:ad0:d6:lengthi1eeee", None),
+        ("de", Some(FileWithoutLength)),
+        ("d1:adee", Some(FileWithoutLength)),
+        ("d1:ad0:deee", Some(FileWithoutLength)),
+        ("d1:ad0:d11:pieces root0:eee", Some(FileWithoutLength)),
+        ("d0:de1:ad0:d6:lengthi1eeee", Some(FileWithoutLength)),
+    ] {
+        let raw = format!("d9:file tree{tree}12:meta versioni2e12:piece lengthi16384ee");
+        let parsed = parse_info_bytes(sha1(raw.as_bytes()), raw.as_bytes());
+        assert_eq!(parsed.err(), expected, "{tree}");
     }
 }
 
 #[test]
-fn rejects_invalid_v2_pieces_root_lengths_without_panicking() {
-    for pieces_root in [vec![0x11], vec![0x22; 33]] {
-        let raw = v2_info(16, vec![(b"file", v2_leaf(1, &pieces_root))]);
-        let parsed = parse_info_bytes(sha1(&raw), &raw).unwrap();
-        let expected = pieces_root.len();
-        assert!(matches!(
-            parsed.info().upverted_files(),
-            Err(InfoFilesError::InvalidPiecesRootLength { actual, .. }) if actual == expected
-        ));
-        assert!(matches!(
-            parsed.info().total_length(),
-            Err(InfoFilesError::InvalidPiecesRootLength { actual, .. }) if actual == expected
-        ));
+fn checks_what_it_does_not_read() {
+    for (value, valid) in [
+        ("li1el1:aed1:ai-1eee", true),
+        ("li9223372036854775807ee", true),
+        ("li9223372036854775808ee", false),
+        ("li01ee", false),
+        ("d1:bi1e1:ai1ee", false),
+    ] {
+        let raw = format!("d7:unknown{value}e");
+        let parsed = parse_info_bytes(sha1(raw.as_bytes()), raw.as_bytes());
+        assert_eq!(parsed.is_ok(), valid, "{value}");
     }
-}
-
-#[test]
-fn rejects_offset_alignment_and_total_length_overflow() {
-    let v1 = encoded_dict(vec![entry(
-        b"files",
-        encoded_list(vec![
-            v1_file(i64::MAX, &[b"first"], &[]),
-            v1_file(1, &[b"second"], &[]),
-        ]),
-    )]);
-    let parsed = parse_info_bytes(sha1(&v1), &v1).unwrap();
-    assert!(matches!(
-        parsed.info().upverted_files(),
-        Err(InfoFilesError::TorrentOffsetOverflow { .. })
-    ));
-    assert!(matches!(
-        parsed.info().total_length(),
-        Err(InfoFilesError::TotalLengthOverflow { .. })
-    ));
-
-    let v2 = v2_info(i64::MAX - 1, vec![(b"file", v2_leaf(i64::MAX, &[]))]);
-    let parsed = parse_info_bytes(sha1(&v2), &v2).unwrap();
-    assert!(matches!(
-        parsed.info().upverted_files(),
-        Err(InfoFilesError::TorrentOffsetOverflow { .. })
-    ));
-    assert_eq!(parsed.info().total_length(), Ok(i64::MAX));
 }
 
 #[test]
@@ -497,29 +507,24 @@ fn bounds_depth_and_rejects_known_fields_with_wrong_types() {
 fn retains_raw_names_and_files_presence_while_ignoring_unknown_fields() {
     let raw_name = b"d4:name2:\xff\x0010:name.utf-82:\xfe\x001:x4:keepe";
     let parsed = parse_info_bytes(sha1(raw_name), raw_name).unwrap();
-    assert_eq!(parsed.info().name(), &[0xff, 0]);
-    assert_eq!(parsed.info().name_utf8(), &[0xfe, 0]);
-    assert_eq!(parsed.info().best_name(), &[0xfe, 0]);
+    assert_eq!(parsed.info().name(), &[0xfe, 0]);
 
-    let omitted = b"d12:meta versioni2ee";
-    let parsed = parse_info_bytes(sha1(omitted), omitted).unwrap();
-    assert!(!parsed.info().has_v1());
-    assert!(parsed.info().has_v2());
-    assert_eq!(parsed.info().files(), None);
-
-    let present_empty = b"d5:filesle12:meta versioni2ee";
-    let parsed = parse_info_bytes(sha1(present_empty), present_empty).unwrap();
-    assert!(parsed.info().has_v1());
-    assert!(parsed.info().has_v2());
-    assert_eq!(parsed.info().files(), Some([].as_slice()));
-
-    let present_empty_v1 = b"d5:fileslee";
-    let parsed = parse_info_bytes(sha1(present_empty_v1), present_empty_v1).unwrap();
-    assert!(parsed.info().has_v1());
-    assert!(!parsed.info().has_v2());
-    assert!(!parsed.info().is_dir());
-    assert_eq!(parsed.info().upverted_files().unwrap().len(), 1);
-    assert_eq!(parsed.info().total_length(), Ok(0));
+    // A list of files counts for version 1, also if there are none in it.
+    for (raw, versions) in [
+        ("d12:meta versioni2e12:piece lengthi1ee", [false, true]),
+        (
+            "d5:filesle12:meta versioni2e12:piece lengthi1ee",
+            [true, true],
+        ),
+        ("d5:fileslee", [true, false]),
+    ] {
+        let parsed = parse_info_bytes(sha1(raw.as_bytes()), raw.as_bytes()).unwrap();
+        let info = parsed.info();
+        assert_eq!([info.has_v1(), info.has_v2()], versions, "{raw}");
+        assert!(!info.is_dir());
+        assert_eq!(files(info), [(String::new(), 0)]);
+        assert_eq!(info.total_length(), 0);
+    }
 }
 
 #[test]
@@ -543,7 +548,6 @@ fn default_banning_replays_oracle_triple_error_in_checker_order() {
         report.to_string(),
         "name too short\nsize too small\nmeta info contains an invalid utf8 string"
     );
-    assert_eq!(report.projection_error(), None);
 }
 
 #[test]
@@ -552,14 +556,14 @@ fn default_banning_name_and_size_boundaries_are_inclusive() {
     assert_eq!(DEFAULT_MIN_TOTAL_LENGTH, 1_024);
 
     let accepted = encoded_dict(vec![
-        entry(b"length", encoded_integer(DEFAULT_MIN_TOTAL_LENGTH)),
+        entry(b"length", encoded_integer(MIN_LENGTH)),
         entry(b"name", encoded_bytes("éééé".as_bytes())),
     ]);
     let parsed = parse_info_bytes(sha1(&accepted), &accepted).unwrap();
     assert_eq!(check_default_banning(parsed.info()), Ok(()));
 
     let short_name = encoded_dict(vec![
-        entry(b"length", encoded_integer(DEFAULT_MIN_TOTAL_LENGTH)),
+        entry(b"length", encoded_integer(MIN_LENGTH)),
         entry(b"name", encoded_bytes(b"1234567")),
     ]);
     let parsed = parse_info_bytes(sha1(&short_name), &short_name).unwrap();
@@ -569,7 +573,7 @@ fn default_banning_name_and_size_boundaries_are_inclusive() {
     );
 
     let small = encoded_dict(vec![
-        entry(b"length", encoded_integer(DEFAULT_MIN_TOTAL_LENGTH - 1)),
+        entry(b"length", encoded_integer(MIN_LENGTH - 1)),
         entry(b"name", encoded_bytes(b"12345678")),
     ]);
     let parsed = parse_info_bytes(sha1(&small), &small).unwrap();
@@ -582,7 +586,7 @@ fn default_banning_name_and_size_boundaries_are_inclusive() {
 #[test]
 fn default_banning_uses_nonempty_name_utf8_in_preference_to_raw_name() {
     let preferred = encoded_dict(vec![
-        entry(b"length", encoded_integer(DEFAULT_MIN_TOTAL_LENGTH)),
+        entry(b"length", encoded_integer(MIN_LENGTH)),
         entry(b"name", encoded_bytes(&[0xff; DEFAULT_MIN_NAME_BYTES])),
         entry(b"name.utf-8", encoded_bytes(b"valid-utf8-name")),
     ]);
@@ -591,7 +595,7 @@ fn default_banning_uses_nonempty_name_utf8_in_preference_to_raw_name() {
 
     for invalid_preferred in [&[0xff; DEFAULT_MIN_NAME_BYTES][..], b"nul\0name".as_slice()] {
         let raw = encoded_dict(vec![
-            entry(b"length", encoded_integer(DEFAULT_MIN_TOTAL_LENGTH)),
+            entry(b"length", encoded_integer(MIN_LENGTH)),
             entry(b"name", encoded_bytes(b"valid-raw-name")),
             entry(b"name.utf-8", encoded_bytes(invalid_preferred)),
         ]);
@@ -608,11 +612,7 @@ fn default_banning_checks_only_best_v1_display_paths() {
     let preferred_path = encoded_dict(vec![
         entry(
             b"files",
-            encoded_list(vec![v1_file(
-                DEFAULT_MIN_TOTAL_LENGTH,
-                &[&[0xff]],
-                &[b"valid.bin"],
-            )]),
+            encoded_list(vec![v1_file(MIN_LENGTH, &[&[0xff]], &[b"valid.bin"])]),
         ),
         entry(b"name", encoded_bytes(b"valid-root")),
     ]);
@@ -624,7 +624,7 @@ fn default_banning_checks_only_best_v1_display_paths() {
             entry(
                 b"files",
                 encoded_list(vec![v1_file(
-                    DEFAULT_MIN_TOTAL_LENGTH,
+                    MIN_LENGTH,
                     &[b"ignored-raw.bin"],
                     &[invalid_path],
                 )]),
@@ -640,40 +640,24 @@ fn default_banning_checks_only_best_v1_display_paths() {
 }
 
 #[test]
-fn default_banning_does_not_inspect_pure_v2_file_tree_names() {
-    let raw = named_v2_info(
-        b"valid-v2-name",
-        16,
-        vec![(&[0xff], v2_leaf(DEFAULT_MIN_TOTAL_LENGTH, &[0x11; 32]))],
-    );
-    let parsed = parse_info_bytes(sha1(&raw), &raw).unwrap();
-
-    assert!(!parsed.info().has_v1());
-    assert!(parsed.info().has_v2());
-    assert_eq!(parsed.info().files(), None);
-    assert_eq!(check_default_banning(parsed.info()), Ok(()));
-}
-
-#[test]
-fn default_banning_rejects_and_exposes_invalid_file_projection() {
-    let raw = named_v2_info(
-        b"valid-v2-name",
-        16,
-        vec![(b"file", v2_leaf(DEFAULT_MIN_TOTAL_LENGTH, &[0x11]))],
-    );
-    let parsed = parse_info_bytes(sha1(&raw), &raw).unwrap();
-    let report = check_default_banning(parsed.info()).unwrap_err();
-
-    assert!(matches!(
-        report.issues(),
-        [DefaultBanIssue::InvalidFileProjection(
-            InfoFilesError::InvalidPiecesRootLength { actual: 1, .. }
-        )]
-    ));
-    assert!(matches!(
-        report.projection_error(),
-        Some(InfoFilesError::InvalidPiecesRootLength { actual: 1, .. })
-    ));
+fn default_banning_checks_every_name_of_version_2() {
+    let leaf = || v2_leaf(MIN_LENGTH, &[0x11; 32]);
+    let below = |name: &[u8]| encoded_dict(vec![entry(name, leaf())]);
+    let invalid = [DefaultBanIssue::InvalidUtf8];
+    for (tree, expected) in [
+        (vec![(&b"valid"[..], leaf())], &[][..]),
+        (vec![(b"valid", leaf()), (&[0xff], leaf())], &invalid),
+        (vec![(&[0xff], below(b"valid"))], &invalid),
+        (vec![(b"valid", below(b"nul\0"))], &invalid),
+    ] {
+        let raw = named_v2_info(b"valid-v2-name", 16, tree);
+        let parsed = parse_info_bytes(sha1(&raw), &raw).unwrap();
+        let report = check_default_banning(parsed.info());
+        let issues = report
+            .as_ref()
+            .map_or_else(|report| report.issues(), |()| &[]);
+        assert_eq!(issues, expected, "{}", String::from_utf8_lossy(&raw));
+    }
 }
 
 /// The info of files that are all in the same directory, inside of others.
@@ -692,19 +676,56 @@ fn shared_dirs(dirs: &[&str], files: usize) -> Vec<u8> {
 
 /// The Go app has the same cases in `parse_test.go`, and the same length is the first refused one there.
 #[test]
-fn the_paths_of_a_file_tree_are_limited_by_the_size_of_the_info() {
+fn the_cost_of_a_file_tree_is_limited_by_the_size_of_the_info() {
     const FILES: usize = 10_000;
-    const FIRST_REFUSED: usize = 657;
+    const FIRST_REFUSED: usize = 411;
 
     let raw = shared_dirs(&[&"x".repeat(FIRST_REFUSED - 1)], FILES);
-    let parsed = parse_info_bytes(sha1(&raw), &raw).expect("just below the limit");
-    assert_eq!(parsed.info().upverted_files().expect("files").len(), FILES);
+    let checked = CheckedInfo::new(sha1(&raw), &raw).expect("just below the limit");
+    let path = FIRST_REFUSED - 1 + 1 + "000000.jpg".len() + 1;
+    let files = FILES * (700 + 2 * 32 + 3 * path);
+    assert_eq!(checked.cost(), 2 * raw.len() + 2 * 1024 + files);
+    let parsed = checked.decode().expect("just below the limit");
+    assert_eq!(parsed.info().files().count(), FILES);
 
-    let raw = shared_dirs(&[&"x".repeat(FIRST_REFUSED)], FILES);
-    assert_eq!(
-        parse_info_bytes(sha1(&raw), &raw),
-        Err(ParseInfoError::PathsTooLong)
-    );
+    // That it is refused at once doesn't take the memory for it.
+    for (dir, files) in [(FIRST_REFUSED, FILES), (5_000_000, 20_000)] {
+        let raw = shared_dirs(&[&"x".repeat(dir)], files);
+        let refused = CheckedInfo::new(sha1(&raw), &raw);
+        assert_eq!(refused.err(), Some(ParseInfoError::TooLarge));
+    }
+}
+
+/// The Go app has the same cases in `decode_test.go`.
+#[test]
+fn infos_that_only_look_small_are_refused() {
+    const SIZE: usize = 2_000_000;
+    let repeat = |text: &str| text.repeat(SIZE / text.len());
+    let numbered = |value: &str, count: usize| -> String {
+        (0..count).map(|i| format!("7:{i:07}{value}")).collect()
+    };
+    let v1 = "4:name9:some name12:piece lengthi16384e6:pieces0:e";
+    let v2 = "12:meta versioni2e4:name9:some name12:piece lengthi16384ee";
+    let one_each = format!("{}d0:d6:lengthi5eee{}", "d1:a".repeat(30), "e".repeat(30));
+    for raw in [
+        format!("d5:filesl{}e{v1}", repeat("de")),
+        format!("d5:filesl{}e{v1}", repeat("d6:lengthi5ee")),
+        format!("d5:filesl{}e{v1}", repeat("d6:lengthi5e4:pathlee")),
+        format!("d5:filesl{}e{v1}", repeat("d4:pathl1:aee")),
+        format!("d9:file treed{}e{v2}", numbered("de", SIZE / 12)),
+        format!("d9:file treed{}e{v2}", numbered("d0:dee", SIZE / 15)),
+        format!("d9:file treed{}e{v2}", numbered(&one_each, SIZE / 180)),
+    ] {
+        let raw = raw.as_bytes();
+        assert!(parse_info_bytes(sha1(raw), raw).is_err());
+    }
+
+    // What nobody reads costs nothing but its bytes.
+    for value in ["le", "de", "0:", "i1e", "d0:0:e", "9:123456789"] {
+        let raw = format!("d1:al{}e6:lengthi5000e{v1}", repeat(value));
+        let checked = CheckedInfo::new(sha1(raw.as_bytes()), raw.as_bytes()).unwrap();
+        assert_eq!(checked.cost(), 2 * raw.len());
+    }
 }
 
 #[test]
@@ -718,19 +739,7 @@ fn a_file_tree_with_very_many_files_is_accepted() {
         200_000,
     );
     let parsed = parse_info_bytes(sha1(&raw), &raw).expect("a large info");
-    assert_eq!(
-        parsed.info().upverted_files().expect("files").len(),
-        200_000
-    );
-}
-
-#[test]
-fn a_very_long_directory_name_is_not_written_for_each_file() {
-    let raw = shared_dirs(&[&"x".repeat(5_000_000)], 20_000);
-    assert_eq!(
-        parse_info_bytes(sha1(&raw), &raw),
-        Err(ParseInfoError::PathsTooLong)
-    );
+    assert_eq!(parsed.info().files().count(), 200_000);
 }
 
 /// The files of a v1 info share nothing: each has its whole path, however long the name of the info is.
@@ -742,7 +751,7 @@ fn a_long_name_does_not_count_for_the_files_of_a_v1_info() {
     raw.extend(vec![b'x'; 1_000_000]);
     raw.extend(b"12:piece lengthi16384e6:pieces0:e");
     let parsed = parse_info_bytes(sha1(&raw), &raw).expect("a v1 info");
-    assert_eq!(parsed.info().upverted_files().expect("files").len(), 10_000);
+    assert_eq!(parsed.info().files().count(), 10_000);
 }
 
 #[test]

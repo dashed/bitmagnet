@@ -8,6 +8,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bitmagnet_dht::{DhtOutboundRateLimiter, Id20};
 
+use crate::budget::DhtHeldInfo;
 use crate::{DhtMetaInfoRequester, RequestMetaInfoCollaboratorError};
 
 pub(crate) const METAINFO_RATE_LIMIT_INTERVAL: Duration = Duration::from_millis(500);
@@ -46,7 +47,7 @@ where
         &self,
         info_hash: Id20,
         peer: std::net::SocketAddr,
-    ) -> Result<bitmagnet_metainfo::ParsedInfo, RequestMetaInfoCollaboratorError> {
+    ) -> Result<DhtHeldInfo, RequestMetaInfoCollaboratorError> {
         self.limiter.wait(peer).await;
         self.requester.request(info_hash, peer).await
     }
@@ -78,7 +79,7 @@ mod tests {
             &self,
             _info_hash: Id20,
             peer: SocketAddr,
-        ) -> Result<bitmagnet_metainfo::ParsedInfo, RequestMetaInfoCollaboratorError> {
+        ) -> Result<DhtHeldInfo, RequestMetaInfoCollaboratorError> {
             self.calls.lock().unwrap().push(peer);
             Err(Box::new(io::Error::other("delegate reached")))
         }
@@ -212,8 +213,7 @@ mod tests {
                 &self,
                 _info_hash: Id20,
                 peer: SocketAddr,
-            ) -> Result<bitmagnet_metainfo::ParsedInfo, RequestMetaInfoCollaboratorError>
-            {
+            ) -> Result<DhtHeldInfo, RequestMetaInfoCollaboratorError> {
                 self.calls.lock().unwrap().push(peer);
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 Err(Box::new(io::Error::other("inner budget elapsed")))

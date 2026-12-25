@@ -1,5 +1,6 @@
 //! Bounded IPv4 BitTorrent peer-wire metadata requester.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 use std::io;
@@ -9,11 +10,12 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bendy::decoding::{Decoder, Object};
 use bitmagnet_dht::Id20;
-use bitmagnet_metainfo::{parse_info_bytes, ParseInfoError, ParsedInfo};
+use bitmagnet_metainfo::{CheckedInfo, ParseInfoError, ParsedInfo};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
-use tokio::time::timeout;
+use tokio::time::{timeout, timeout_at, Instant};
 
+use crate::budget::{Budget, BudgetError, DhtHeldInfo, Share};
 use crate::{DhtMetaInfoRequester, RequestMetaInfoCollaboratorError};
 
 /// Per-connect timeout used by [`DhtPeerWireMetaInfoRequesterConfig::default`].
@@ -24,6 +26,7 @@ pub(crate) const DHT_PEER_WIRE_CONNECT_TIMEOUT: Duration = Duration::from_secs(3
 /// one poll cannot be preempted and may finish after this wall-clock budget.
 pub(crate) const DHT_PEER_WIRE_REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
 /// Inclusive maximum BitTorrent frame body length and exclusive metadata-size upper bound.
+/// See also [`MAX_EXTENSION_MESSAGE_SIZE`].
 pub(crate) const DHT_PEER_WIRE_MAX_METADATA_SIZE: usize = 10 * 1024 * 1024;
 /// BEP 9 metadata piece width.
 pub(crate) const DHT_PEER_WIRE_METADATA_PIECE_SIZE: usize = 16 * 1024;
@@ -33,7 +36,9 @@ pub(crate) const DHT_PEER_WIRE_LOCAL_UT_METADATA_ID: u8 = 1;
 const METAINFO_PEER_ID_CLIENT_PREFIX: &[u8; 8] = b"-BM0001-";
 pub(super) const HANDSHAKE_SIZE: usize = 68;
 const MAX_BENCODE_NESTING_DEPTH: usize = 64;
-const EXTENDED_MESSAGE_ID: u8 = 20;
+pub(super) const EXTENDED_MESSAGE_ID: u8 = 20;
+/// How long an extension message may be after its first two bytes. That of a piece has 16 KiB and a header.
+pub(super) const MAX_EXTENSION_MESSAGE_SIZE: usize = 64 * 1024;
 const EXTENSION_HANDSHAKE_ID: u8 = 0;
 const PROTOCOL: &[u8; 20] = b"\x13BitTorrent protocol";
 pub(super) const ADVERTISED_EXTENSION_BITS: [u8; 8] = [0, 0, 0, 0, 0, 0x10, 0, 0x01];
@@ -167,6 +172,10 @@ pub(crate) enum DhtPeerWireMetaInfoRequesterError {
     InvalidRemoteUtMetadataId(i64),
     #[error("peer frame body length {length} exceeds inclusive maximum {DHT_PEER_WIRE_MAX_METADATA_SIZE}")]
     MessageTooLong { length: usize },
+    #[error("peer sends an extension message of {length} bytes")]
+    ExtensionMessageTooLong { length: usize },
+    #[error("no memory for the metadata: {0}")]
+    Budget(#[from] BudgetError),
     #[error("ut_metadata message is missing {field}")]
     MissingMetadataMessageField { field: &'static str },
     #[error("peer rejected metadata piece {piece}")]
@@ -187,45 +196,52 @@ pub(crate) enum DhtPeerWireMetaInfoRequesterError {
     Parse(#[source] ParseInfoError),
 }
 
+/// Why there was no memory for what a peer sent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum NoMemory {
+    /// The others have it. That says nothing about the torrent.
+    Full,
+    /// Nobody gets this much for one torrent.
+    TooLarge,
+}
+
+impl DhtPeerWireMetaInfoRequesterError {
+    pub(crate) const fn no_memory(&self) -> Option<NoMemory> {
+        match self {
+            Self::Budget(BudgetError::NoRoom) => Some(NoMemory::Full),
+            Self::Budget(BudgetError::NeverFits) | Self::Parse(ParseInfoError::TooLarge) => {
+                Some(NoMemory::TooLarge)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Concrete IPv4 peer-wire implementation of [`DhtMetaInfoRequester`].
 ///
+/// What a peer sends counts against the budget as it arrives.
 /// The injected peer ID is stable for the lifetime of this value. Each call is
 /// attempted once, configures `TCP_NODELAY` and zero linger, and verifies the
 /// exact raw info dictionary against the requested 20-byte identity.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct DhtPeerWireMetaInfoRequester {
     peer_id: Id20,
+    budget: Budget,
     config: DhtPeerWireMetaInfoRequesterConfig,
-}
-
-#[cfg(test)]
-impl DhtPeerWireMetaInfoRequester {
-    pub(crate) const fn new(peer_id: Id20) -> Self {
-        Self {
-            peer_id,
-            config: DhtPeerWireMetaInfoRequesterConfig {
-                connect_timeout: DHT_PEER_WIRE_CONNECT_TIMEOUT,
-                request_timeout: DHT_PEER_WIRE_REQUEST_TIMEOUT,
-            },
-        }
-    }
-
-    pub(crate) const fn peer_id(&self) -> Id20 {
-        self.peer_id
-    }
-
-    pub(crate) const fn config(&self) -> DhtPeerWireMetaInfoRequesterConfig {
-        self.config
-    }
 }
 
 impl DhtPeerWireMetaInfoRequester {
     #[must_use]
     pub(crate) const fn with_config(
         peer_id: Id20,
+        budget: Budget,
         config: DhtPeerWireMetaInfoRequesterConfig,
     ) -> Self {
-        Self { peer_id, config }
+        Self {
+            peer_id,
+            budget,
+            config,
+        }
     }
 
     async fn request_ipv4_with_connector<C, S>(
@@ -233,19 +249,30 @@ impl DhtPeerWireMetaInfoRequester {
         info_hash: Id20,
         peer: SocketAddrV4,
         connector: C,
-    ) -> Result<ParsedInfo, DhtPeerWireMetaInfoRequesterError>
+    ) -> Result<DhtHeldInfo, DhtPeerWireMetaInfoRequesterError>
     where
         C: Future<Output = Result<S, DhtPeerWireMetaInfoRequesterError>>,
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        timeout(self.config.request_timeout, async {
+        let until = Instant::now() + self.config.request_timeout;
+        timeout_at(until, async {
             let mut stream = timeout(self.config.connect_timeout, connector)
                 .await
                 .map_err(|_| DhtPeerWireMetaInfoRequesterError::ConnectTimeout {
                     peer,
                     timeout: self.config.connect_timeout,
                 })??;
-            request_over_stream(&mut stream, peer, info_hash, self.peer_id).await
+            let mut share = self.budget.share();
+            let info = request_over_stream(
+                &mut stream,
+                peer,
+                info_hash,
+                self.peer_id,
+                &mut share,
+                until,
+            )
+            .await?;
+            Ok(DhtHeldInfo::new(info, share))
         })
         .await
         .map_err(|_| DhtPeerWireMetaInfoRequesterError::RequestTimeout {
@@ -281,7 +308,7 @@ impl DhtMetaInfoRequester for DhtPeerWireMetaInfoRequester {
         &self,
         info_hash: Id20,
         peer: SocketAddr,
-    ) -> Result<ParsedInfo, RequestMetaInfoCollaboratorError> {
+    ) -> Result<DhtHeldInfo, RequestMetaInfoCollaboratorError> {
         let SocketAddr::V4(peer) = peer else {
             return Err(Box::new(
                 DhtPeerWireMetaInfoRequesterError::UnsupportedAddressFamily(peer),
@@ -298,6 +325,8 @@ async fn request_over_stream<S>(
     peer: SocketAddrV4,
     info_hash: Id20,
     peer_id: Id20,
+    share: &mut Share,
+    until: Instant,
 ) -> Result<ParsedInfo, DhtPeerWireMetaInfoRequesterError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -311,8 +340,12 @@ where
         extension.remote_ut_metadata_id,
     )
     .await?;
-    let raw_info = read_all_pieces(stream, peer, extension.metadata_size).await?;
-    parse_info_bytes(*info_hash.as_bytes(), &raw_info)
+    let raw_info = read_all_pieces(stream, peer, extension.metadata_size, share, until).await?;
+    let checked = CheckedInfo::new(*info_hash.as_bytes(), &raw_info)
+        .map_err(DhtPeerWireMetaInfoRequesterError::Parse)?;
+    share.resize(checked.cost(), until).await?;
+    checked
+        .decode()
         .map_err(DhtPeerWireMetaInfoRequesterError::Parse)
 }
 
@@ -392,20 +425,13 @@ where
             stage: DhtPeerWireMetaInfoRequesterStage::ExtensionHandshakeWrite,
             source,
         })?;
-    loop {
-        let message = read_message(stream, peer).await?;
-        if message.len() < 2 || message[0] != EXTENDED_MESSAGE_ID {
-            continue;
-        }
-        if message[1] != EXTENSION_HANDSHAKE_ID {
-            return Err(
-                DhtPeerWireMetaInfoRequesterError::FirstExtensionMessageNotHandshake {
-                    actual: message[1],
-                },
-            );
-        }
-        return decode_extension_handshake(&message[2..]);
+    let (id, payload) = read_extension_message(stream, peer).await?;
+    if id != EXTENSION_HANDSHAKE_ID {
+        return Err(
+            DhtPeerWireMetaInfoRequesterError::FirstExtensionMessageNotHandshake { actual: id },
+        );
     }
+    decode_extension_handshake(&payload)
 }
 
 pub(super) fn decode_extension_handshake(
@@ -514,57 +540,91 @@ where
     Ok(())
 }
 
-pub(super) async fn read_message<S>(
+/// The next extension message: its number, and what follows it. All other messages are passed over, and none of
+/// them is kept.
+pub(super) async fn read_extension_message<S>(
     stream: &mut S,
     peer: SocketAddrV4,
-) -> Result<Vec<u8>, DhtPeerWireMetaInfoRequesterError>
+) -> Result<(u8, Vec<u8>), DhtPeerWireMetaInfoRequesterError>
 where
     S: AsyncRead + Unpin,
 {
-    let mut length_bytes = [0_u8; 4];
-    stream
-        .read_exact(&mut length_bytes)
-        .await
-        .map_err(|source| DhtPeerWireMetaInfoRequesterError::Io {
+    let failed = |stage| {
+        move |source| DhtPeerWireMetaInfoRequesterError::Io {
             peer,
-            stage: DhtPeerWireMetaInfoRequesterStage::MessageLengthRead,
-            source,
-        })?;
-    let length = u32::from_be_bytes(length_bytes) as usize;
-    if length > DHT_PEER_WIRE_MAX_METADATA_SIZE {
-        return Err(DhtPeerWireMetaInfoRequesterError::MessageTooLong { length });
-    }
-    let mut message = vec![0; length];
-    stream.read_exact(&mut message).await.map_err(|source| {
-        DhtPeerWireMetaInfoRequesterError::Io {
-            peer,
-            stage: DhtPeerWireMetaInfoRequesterStage::MessageBodyRead,
+            stage,
             source,
         }
-    })?;
-    Ok(message)
+    };
+    let body = DhtPeerWireMetaInfoRequesterStage::MessageBodyRead;
+    loop {
+        let length = stream
+            .read_u32()
+            .await
+            .map_err(failed(DhtPeerWireMetaInfoRequesterStage::MessageLengthRead))?;
+        let mut length = length as usize;
+        if length > DHT_PEER_WIRE_MAX_METADATA_SIZE {
+            return Err(DhtPeerWireMetaInfoRequesterError::MessageTooLong { length });
+        }
+        if length >= 2 {
+            let [kind, id] = stream.read_u16().await.map_err(failed(body))?.to_be_bytes();
+            length -= 2;
+            if kind == EXTENDED_MESSAGE_ID {
+                if length > MAX_EXTENSION_MESSAGE_SIZE {
+                    return Err(DhtPeerWireMetaInfoRequesterError::ExtensionMessageTooLong {
+                        length,
+                    });
+                }
+                let mut payload = Vec::new();
+                copy_all(stream, length, &mut payload)
+                    .await
+                    .map_err(failed(body))?;
+                return Ok((id, payload));
+            }
+        }
+        copy_all(stream, length, &mut tokio::io::sink())
+            .await
+            .map_err(failed(body))?;
+    }
 }
 
+/// The length is only what the peer claims, so `to` gets no room for it in advance.
+async fn copy_all<S>(
+    stream: &mut S,
+    length: usize,
+    to: &mut (impl AsyncWrite + Unpin),
+) -> io::Result<()>
+where
+    S: AsyncRead + Unpin,
+{
+    let length = length as u64;
+    if tokio::io::copy(&mut stream.take(length), to).await? < length {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(())
+}
+
+/// The metadata. It takes room in the share for each piece before it reads the next one, and none for the size
+/// that the peer claims.
 pub(super) async fn read_all_pieces<S>(
     stream: &mut S,
     peer: SocketAddrV4,
     metadata_size: usize,
+    share: &mut Share,
+    until: Instant,
 ) -> Result<Vec<u8>, DhtPeerWireMetaInfoRequesterError>
 where
     S: AsyncRead + Unpin,
 {
     let piece_count = metadata_size.div_ceil(DHT_PEER_WIRE_METADATA_PIECE_SIZE);
-    let mut pieces = vec![None; piece_count];
-    let mut remaining = piece_count;
-    while remaining != 0 {
-        let message = read_message(stream, peer).await?;
-        if message.len() < 2
-            || message[0] != EXTENDED_MESSAGE_ID
-            || message[1] != DHT_PEER_WIRE_LOCAL_UT_METADATA_ID
-        {
+    let mut pieces = BTreeMap::new();
+    let mut received = 0;
+    while pieces.len() < piece_count {
+        let (id, message) = read_extension_message(stream, peer).await?;
+        if id != DHT_PEER_WIRE_LOCAL_UT_METADATA_ID {
             continue;
         }
-        let (header, payload) = decode_metadata_message(&message[2..])?;
+        let (header, payload) = decode_metadata_message(&message)?;
         if header.message_type == 2 {
             return Err(DhtPeerWireMetaInfoRequesterError::MetadataRejected {
                 piece: header.piece,
@@ -590,7 +650,7 @@ where
                 piece: header.piece,
                 piece_count,
             })?;
-        if pieces[piece].is_some() {
+        if pieces.contains_key(&piece) {
             return Err(DhtPeerWireMetaInfoRequesterError::DuplicatePiece { piece });
         }
         let expected = if piece + 1 == piece_count {
@@ -605,13 +665,16 @@ where
                 expected,
             });
         }
-        pieces[piece] = Some(payload.to_vec());
-        remaining -= 1;
+        received += payload.len();
+        // Twice, because the pieces are put together in the end.
+        share.resize(2 * received, until).await?;
+        pieces.insert(piece, payload.to_vec());
     }
-    Ok(pieces
-        .into_iter()
-        .flat_map(|piece| piece.expect("completion requires every unique piece"))
-        .collect())
+    let mut metadata = Vec::with_capacity(metadata_size);
+    for piece in pieces.into_values() {
+        metadata.extend(piece);
+    }
+    Ok(metadata)
 }
 
 fn decode_metadata_message(
@@ -689,6 +752,26 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadBuf};
 
     use super::*;
+    use crate::budget::HELD_LIMIT;
+
+    impl DhtPeerWireMetaInfoRequester {
+        pub(crate) fn new(peer_id: Id20) -> Self {
+            let budget = Budget::new(HELD_LIMIT);
+            Self::with_config(
+                peer_id,
+                budget,
+                DhtPeerWireMetaInfoRequesterConfig::default(),
+            )
+        }
+
+        pub(crate) const fn peer_id(&self) -> Id20 {
+            self.peer_id
+        }
+
+        pub(crate) const fn config(&self) -> DhtPeerWireMetaInfoRequesterConfig {
+            self.config
+        }
+    }
 
     fn id(start: u8) -> Id20 {
         Id20::from_slice(&(start..start + 20).collect::<Vec<_>>()).expect("fixture ID")
@@ -882,6 +965,7 @@ mod tests {
         let remote_peer_id = peer_id(0x40);
         let (mut client, mut server) = tokio::io::duplex(2048);
         let server_raw = raw_info.clone();
+        let raw_size = raw_info.len();
         let server_task = tokio::spawn(async move {
             let mut handshake = [0; HANDSHAKE_SIZE];
             server
@@ -932,12 +1016,36 @@ mod tests {
                 .await
                 .expect("piece response");
         });
-        let parsed = request_over_stream(&mut client, test_peer(), requested, local_peer_id)
-            .await
-            .expect("integrated stream request");
+        let budget = Budget::new(HELD_LIMIT);
+        let mut share = budget.share();
+        let parsed = request_over_stream(
+            &mut client,
+            test_peer(),
+            requested,
+            local_peer_id,
+            &mut share,
+            later(),
+        )
+        .await
+        .expect("integrated stream request");
+        // An info of one file takes no more than its bytes while they are put together.
+        assert_eq!(budget.stats().held, 2 * raw_size, "{budget:?}");
         assert_eq!(parsed.info_hash_v1(), Some(*requested.as_bytes()));
         assert_eq!(parsed.info().name(), b"x");
         server_task.await.expect("server task");
+    }
+
+    fn later() -> Instant {
+        Instant::now() + Duration::from_secs(5)
+    }
+
+    /// With all the memory that one peer can have.
+    async fn read_pieces(
+        input: &mut DuplexStream,
+        size: usize,
+    ) -> Result<Vec<u8>, DhtPeerWireMetaInfoRequesterError> {
+        let mut share = Budget::new(HELD_LIMIT).share();
+        read_all_pieces(input, test_peer(), size, &mut share, later()).await
     }
 
     #[tokio::test]
@@ -955,13 +1063,9 @@ mod tests {
         ));
         wire.extend_from_slice(&metadata_frame(1, 2, &[0xc3]));
         let mut input = duplex_with_input(&wire);
-        let output = read_all_pieces(
-            &mut input,
-            test_peer(),
-            2 * DHT_PEER_WIRE_METADATA_PIECE_SIZE + 1,
-        )
-        .await
-        .expect("out-of-order complete pieces");
+        let output = read_pieces(&mut input, 2 * DHT_PEER_WIRE_METADATA_PIECE_SIZE + 1)
+            .await
+            .expect("out-of-order complete pieces");
         assert_eq!(
             &output[..DHT_PEER_WIRE_METADATA_PIECE_SIZE],
             &[0xa1; DHT_PEER_WIRE_METADATA_PIECE_SIZE]
@@ -980,18 +1084,13 @@ mod tests {
         ));
         let mut input = duplex_with_input(&wire);
         assert!(matches!(
-            read_all_pieces(
-                &mut input,
-                test_peer(),
-                2 * DHT_PEER_WIRE_METADATA_PIECE_SIZE
-            )
-            .await,
+            read_pieces(&mut input, 2 * DHT_PEER_WIRE_METADATA_PIECE_SIZE).await,
             Err(DhtPeerWireMetaInfoRequesterError::DuplicatePiece { piece: 0 })
         ));
 
         let mut input = duplex_with_input(&metadata_frame(1, 1, &[0xc3]));
         assert!(matches!(
-            read_all_pieces(&mut input, test_peer(), 1).await,
+            read_pieces(&mut input, 1).await,
             Err(DhtPeerWireMetaInfoRequesterError::InvalidPieceIndex {
                 piece: 1,
                 piece_count: 1
@@ -1001,33 +1100,182 @@ mod tests {
         let reject = frame(b"\x14\x01d8:msg_typei2e5:piecei0ee");
         let mut input = duplex_with_input(&reject);
         assert!(matches!(
-            read_all_pieces(&mut input, test_peer(), 1).await,
+            read_pieces(&mut input, 1).await,
             Err(DhtPeerWireMetaInfoRequesterError::MetadataRejected { piece: 0 })
         ));
     }
 
-    #[tokio::test]
-    async fn framed_message_maximum_is_inclusive() {
-        let mut input = (DHT_PEER_WIRE_MAX_METADATA_SIZE as u32)
-            .to_be_bytes()
-            .to_vec();
-        input.resize(4 + DHT_PEER_WIRE_MAX_METADATA_SIZE, 0);
-        let mut client = duplex_with_input(&input);
-        assert_eq!(
-            read_message(&mut client, test_peer())
-                .await
-                .expect("inclusive")
-                .len(),
-            DHT_PEER_WIRE_MAX_METADATA_SIZE
-        );
+    /// Sends what it has, and remembers how much room it was offered at most.
+    struct Claims<'a> {
+        left: &'a [u8],
+        most_room: usize,
+    }
 
-        let input = ((DHT_PEER_WIRE_MAX_METADATA_SIZE + 1) as u32).to_be_bytes();
-        let mut client = duplex_with_input(&input);
+    impl AsyncRead for Claims<'_> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buffer: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            self.most_room = self.most_room.max(buffer.remaining());
+            let (now, later) = self.left.split_at(self.left.len().min(buffer.remaining()));
+            buffer.put_slice(now);
+            self.left = later;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_claimed_length_reserves_no_room() {
+        let claims = [
+            // An extension message, and one that is passed over.
+            [&[0, 1, 0, 0, 20, 1][..], &[0; 1_000]].concat(),
+            [&[0, 0x9f, 0, 0, 5, 1][..], &[0; 1_000]].concat(),
+        ];
+        for claim in &claims {
+            let mut peer = Claims {
+                left: claim,
+                most_room: 0,
+            };
+            assert!(matches!(
+                read_extension_message(&mut peer, test_peer()).await,
+                Err(DhtPeerWireMetaInfoRequesterError::Io {
+                    stage: DhtPeerWireMetaInfoRequesterStage::MessageBodyRead,
+                    source,
+                    ..
+                }) if source.kind() == io::ErrorKind::UnexpectedEof
+            ));
+            assert!(peer.most_room <= 8 * 1_024, "{}", peer.most_room);
+        }
+    }
+
+    #[tokio::test]
+    async fn only_extension_messages_are_kept_and_no_long_ones() {
+        const MAX: usize = MAX_EXTENSION_MESSAGE_SIZE;
+        let extension = |size: usize| frame(&[&[20, 7][..], &vec![1; size]].concat());
+        let others = [
+            frame(&[]),
+            frame(&[20]),
+            frame(&vec![5; DHT_PEER_WIRE_MAX_METADATA_SIZE]),
+        ]
+        .concat();
+
+        let mut client = duplex_with_input(&[&others[..], &extension(MAX)].concat());
+        let (id, payload) = read_extension_message(&mut client, test_peer())
+            .await
+            .expect("the longest one");
+        assert_eq!((id, payload), (7, vec![1; MAX]));
+
+        let mut client = duplex_with_input(&extension(MAX + 1));
         assert!(matches!(
-            read_message(&mut client, test_peer()).await,
+            read_extension_message(&mut client, test_peer()).await,
+            Err(DhtPeerWireMetaInfoRequesterError::ExtensionMessageTooLong { length })
+                if length == MAX + 1
+        ));
+
+        let too_long = (DHT_PEER_WIRE_MAX_METADATA_SIZE + 1) as u32;
+        let mut client = duplex_with_input(&too_long.to_be_bytes());
+        assert!(matches!(
+            read_extension_message(&mut client, test_peer()).await,
             Err(DhtPeerWireMetaInfoRequesterError::MessageTooLong { length })
                 if length == DHT_PEER_WIRE_MAX_METADATA_SIZE + 1
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn room_is_taken_for_what_has_arrived_and_not_for_what_is_claimed() {
+        const PIECE: usize = DHT_PEER_WIRE_METADATA_PIECE_SIZE;
+        let budget = Budget::new(HELD_LIMIT);
+        let mut share = budget.share();
+        let mut pieces = Vec::new();
+        for piece in 0..3 {
+            pieces.extend(metadata_frame(1, piece, &[1; PIECE]));
+        }
+        // The peer says that there is far more, and then it says nothing.
+        let (mut client, mut peer) = tokio::io::duplex(pieces.len());
+        peer.write_all(&pieces).await.expect("three pieces");
+        let read = read_all_pieces(&mut client, test_peer(), 600 * PIECE, &mut share, later());
+        assert!(timeout(Duration::from_secs(1), read).await.is_err());
+        assert_eq!(budget.stats().held, 2 * 3 * PIECE);
+        drop(share);
+        assert_eq!(budget.stats().held, 0);
+    }
+
+    /// The connection to a peer that has answered already, with this metadata in one piece.
+    async fn peer_with(info_hash: Id20, metadata: &[u8]) -> (DuplexStream, DuplexStream) {
+        let size = metadata.len();
+        let handshake = format!("d1:md11:ut_metadatai2ee13:metadata_sizei{size}ee");
+        let answers = [
+            &handshake_request(info_hash, id(1))[..],
+            &frame(&[&[20, 0], handshake.as_bytes()].concat()),
+            &metadata_frame(1, 0, metadata),
+        ]
+        .concat();
+        let (client, mut peer) = tokio::io::duplex(answers.len() + 1024);
+        peer.write_all(&answers).await.expect("answers");
+        (client, peer)
+    }
+
+    #[tokio::test]
+    async fn an_info_has_its_part_of_the_memory_until_it_is_dropped() {
+        let files = "d6:lengthi9e4:pathl5:a.txtee".repeat(400);
+        let raw = format!("d5:filesl{files}e4:name1:x12:piece lengthi16384e6:pieces0:e");
+        let raw = raw.as_bytes();
+        let hash = Id20::from_slice(&Sha1::digest(raw)).expect("SHA-1 width");
+        let cost = CheckedInfo::new(*hash.as_bytes(), raw).unwrap().cost();
+        assert!(cost > 4 * raw.len(), "{cost}");
+
+        let budget = Budget::new(HELD_LIMIT);
+        let requester = DhtPeerWireMetaInfoRequester::with_config(
+            peer_id(0x20),
+            budget.clone(),
+            DhtPeerWireMetaInfoRequesterConfig::default(),
+        );
+        let (client, _peer) = peer_with(hash, raw).await;
+        let info = requester
+            .request_ipv4_with_connector(hash, test_peer(), async { Ok(client) })
+            .await
+            .expect("the info");
+        assert_eq!(info.info().files().count(), 400);
+        assert_eq!(budget.stats().held, cost);
+        drop(info);
+        assert_eq!(budget.stats().held, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_without_room_ends_with_its_time() {
+        // One share can have half of it, and that is enough for one piece.
+        let budget = Budget::new(16 * DHT_PEER_WIRE_METADATA_PIECE_SIZE);
+        let taken = [budget.share(), budget.share()];
+        let mut others = Vec::new();
+        for mut share in taken {
+            share
+                .resize(4 * DHT_PEER_WIRE_METADATA_PIECE_SIZE, later())
+                .await
+                .expect("room");
+            others.push(share);
+        }
+        let requester = DhtPeerWireMetaInfoRequester::with_config(
+            peer_id(0x20),
+            budget.clone(),
+            DhtPeerWireMetaInfoRequesterConfig::default(),
+        );
+        let (client, _peer) = peer_with(id(0), &[1; DHT_PEER_WIRE_METADATA_PIECE_SIZE]).await;
+
+        let began = Instant::now();
+        let refused = requester
+            .request_ipv4_with_connector(id(0), test_peer(), async { Ok(client) })
+            .await;
+        assert!(matches!(
+            refused,
+            Err(DhtPeerWireMetaInfoRequesterError::Budget(
+                BudgetError::NoRoom
+            ))
+        ));
+        assert_eq!(began.elapsed(), DHT_PEER_WIRE_REQUEST_TIMEOUT);
+        assert_eq!(budget.stats().waits, 1);
+        drop(others);
+        assert_eq!(budget.stats().held, 0);
     }
 
     #[test]
@@ -1099,6 +1347,7 @@ mod tests {
     async fn connect_and_whole_request_timeouts_are_distinct_and_deterministic() {
         let connector = DhtPeerWireMetaInfoRequester::with_config(
             peer_id(0x20),
+            Budget::new(HELD_LIMIT),
             DhtPeerWireMetaInfoRequesterConfig {
                 connect_timeout: Duration::from_secs(2),
                 request_timeout: Duration::from_secs(5),
@@ -1123,6 +1372,7 @@ mod tests {
 
         let requester = DhtPeerWireMetaInfoRequester::with_config(
             peer_id(0x20),
+            Budget::new(HELD_LIMIT),
             DhtPeerWireMetaInfoRequesterConfig {
                 connect_timeout: Duration::from_secs(5),
                 request_timeout: Duration::from_secs(2),

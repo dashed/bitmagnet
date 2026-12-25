@@ -9,7 +9,7 @@ use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use bitmagnet_common::metrics::register_computed_gauge;
+use bitmagnet_common::metrics::{register_computed_counters, register_computed_gauge};
 use bitmagnet_dht::{register_inbound_metrics, DhtRuntimeHealthFailure, DhtRuntimeHealthStatus};
 use bitmagnet_dht_crawler::{
     DhtCrawlerPipelineObservabilityHandle, DhtCrawlerPipelineObservabilitySnapshot,
@@ -254,6 +254,31 @@ fn register_writer_metrics_from_source(source: WriterSnapshotSource) {
         "Source writer calls with an unknown database outcome.",
         |snapshot| snapshot.downstream.persist_source.writer_outcomes_unknown as f64,
     );
+    register_snapshot_gauge(
+        &source,
+        "bitmagnet_meta_info_requester_held_bytes",
+        "Memory for meta info that is being read or waits to be saved, as we estimate it.",
+        |snapshot| snapshot.downstream.budget.held as f64,
+    );
+    register_snapshot_gauge(
+        &source,
+        "bitmagnet_meta_info_requester_waits_total",
+        "Total number of times that a meta info request had to wait for memory.",
+        |snapshot| snapshot.downstream.budget.waits as f64,
+    );
+    let requests = source.clone();
+    register_computed_counters(
+        "bitmagnet_meta_info_requester_no_room_total",
+        "Total number of meta info requests that failed because of the limit for memory.",
+        "reason",
+        move || {
+            let requests = requests.snapshot().downstream.request_meta_info;
+            [
+                ("full", requests.request_attempts_no_memory),
+                ("too_large", requests.request_attempts_too_large),
+            ]
+        },
+    );
     register_inbound_metrics(move || source.snapshot().runtime.inbound);
 }
 
@@ -344,7 +369,7 @@ mod tests {
     use bitmagnet_common::metrics::gather_text;
     use bitmagnet_dht::{DhtInboundStatsSnapshot, DhtRuntimeHealthSnapshot};
     use bitmagnet_dht_crawler::{
-        DhtCrawlerPipelineDownstreamObservabilitySnapshot,
+        DhtBudgetStats, DhtCrawlerPipelineDownstreamObservabilitySnapshot,
         DhtCrawlerPipelineMaintenanceObservabilitySnapshot,
         DhtCrawlerPipelineRuntimeObservabilitySnapshot, DhtInfoHashTriageStats,
         DhtPersistSourceWorkerStats, DhtPersistTorrentWorkerStats,
@@ -358,6 +383,9 @@ mod tests {
         lifecycle: DhtCrawlerPipelineObservedLifecycle,
         health: DhtRuntimeHealthSnapshot,
     ) -> DhtCrawlerPipelineObservabilitySnapshot {
+        let mut downstream = DhtCrawlerPipelineDownstreamObservabilitySnapshot::default();
+        downstream.request_meta_info.request_attempts_no_memory = 31;
+        downstream.request_meta_info.request_attempts_too_large = 37;
         DhtCrawlerPipelineObservabilitySnapshot {
             lifecycle,
             runtime: DhtCrawlerPipelineRuntimeObservabilitySnapshot {
@@ -386,7 +414,11 @@ mod tests {
                     writer_outcomes_unknown: 7,
                     ..DhtPersistSourceWorkerStats::default()
                 },
-                ..DhtCrawlerPipelineDownstreamObservabilitySnapshot::default()
+                budget: DhtBudgetStats {
+                    held: 23,
+                    waits: 29,
+                },
+                ..downstream
             },
         }
     }
@@ -517,6 +549,10 @@ mod tests {
             "bitmagnet_dht_crawler_sources_persisted 13",
             "bitmagnet_dht_crawler_source_writer_outcomes_unknown 7",
             "bitmagnet_dht_inbound_total{outcome=\"reply_transport_failed\"} 19",
+            "bitmagnet_meta_info_requester_held_bytes 23",
+            "bitmagnet_meta_info_requester_waits_total 29",
+            "bitmagnet_meta_info_requester_no_room_total{reason=\"full\"} 31",
+            "bitmagnet_meta_info_requester_no_room_total{reason=\"too_large\"} 37",
         ] {
             assert!(metrics.lines().any(|line| line == expected), "{expected}");
         }

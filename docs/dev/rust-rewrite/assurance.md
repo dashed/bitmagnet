@@ -35,6 +35,7 @@ Go's behaviour is no specification of a guarantee. Only the parsers and the clas
 | DHT crawler | [A batch of torrents is saved together with jobs that will read it, or not at all](#crawler-save) | L1, L2, L3 | L3 | P0 |
 | DHT crawler | [A torrent with two info hashes is saved once, is not asked for again, and does not come back under one hash after it was blocked under the other](#torrent-two-names) | L1, L2, L3 | L3 | P1 |
 | DHT crawler | [Metadata is taken only if it has the hash that was asked for](#crawler-metadata) | L4, L5 | L5 | P1 |
+| DHT crawler | [What all peers together have sent stays within one limit of memory until it is saved, and the requests never all wait for each other](#peer-memory) | L1, L2, L3 | L5 | P1 |
 | DHT crawler | [The ID of a node is never taken for the hash of a torrent, nor the other way round](#identities) | none | L4 | P2 |
 | Queue | [Each job settles once, whoever fails, disconnects or dies, with Go beside it, through the handoff and back](#queue-one-owner) | L1, L2, L3 | L4 | P1 |
 | Queue | [After a change of a torrent whose transaction calls `ensure_process_torrent_jobs`, a job reads it](#queue-covers-change) | L1, L2, L3 | L3 | P0 |
@@ -346,16 +347,35 @@ Metadata is taken only if it has the hash that was asked for.
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-metainfo/src/lib.rs`, `bitmagnet-rs/crates/bitmagnet-metainfo/src/verified.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`
-- **Choke points:** `\bparse_info_bytes\(` only in `bitmagnet-dht-crawler/src/peer_wire_meta_info_requester.rs`, `bitmagnet-metainfo/src/lib.rs`; `\bVerifiedInfo::new\(|\bParsedInfo \{` only in `bitmagnet-metainfo/src/lib.rs`
+- **Choke points:** `\bparse_info_bytes\(` only in `bitmagnet-metainfo/src/lib.rs`; `\bCheckedInfo::new\(` only in `bitmagnet-dht-crawler/src/peer_wire_meta_info_requester.rs`, `bitmagnet-metainfo/src/lib.rs`; `\bVerifiedInfo::new\(|\bParsedInfo \{` only in `bitmagnet-metainfo/src/lib.rs`
 - **Ways around it:** none known
-- **Now:** L4, L5. Proven for metadata of any length and any hash: it is taken if and only if its SHA-1 is that hash, or the first 20 bytes of its SHA-256 are. That goes for the comparison, and for the one function that calls it with the hash that was asked for.
+- **Now:** L4, L5. Proven for metadata of any length and any hash: it is taken if and only if its SHA-1 is that hash, or the first 20 bytes of its SHA-256 are. That goes for the comparison, and for the one function that calls it with the hash that was asked for. All of what was compared is decoded, and nothing else.
 - **Evidence:** `harness bitmagnet_metainfo::proofs::*`, `harness bitmagnet_metainfo::verified::proofs::*`
-- **Controls:** 12 bugs planted in the Rust code, one at a time, in CI: `kani_controls.py bitmagnet-metainfo`
+- **Controls:** 14 bugs planted in the Rust code, one at a time, in CI: `kani_controls.py bitmagnet-metainfo`
 - **Bounds:** Any 20 and any 32 bytes stand for the two digests. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself).
 - **Missing:** Nothing for level 5. Assumed: `sha1` and `sha2` compute what they say, and nobody finds other metadata with the same digest. Outside of the proof: the sockets, and what the parser makes of the bytes.
 - **Architecture:** Done: the comparison makes a value that nothing else can make, and the parser takes only that.
 - **Way to L5:** Types for the ways around it, and Kani for the comparison.
 - **Done when:** The harnesses run in CI. A comparison that is left out, one of a part of the hash, one with another hash than the one that was asked for, and one that takes nothing are each refused.
+
+### peer-memory
+
+What all peers together have sent stays within one limit of memory until it is saved, and the requests never all wait for each other.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/budget.rs`
+- **Programs:** `bitmagnet-dht-crawler-app`
+- **Choke points:** `\bBudget::new\(` only in `bitmagnet-dht-crawler/src/downstream_composition.rs`; `\bDhtHeldInfo::new\(` only in `bitmagnet-dht-crawler/src/peer_wire_meta_info_requester.rs`
+- **Ways around it:** none known
+- **Now:** L1, L2, L3. A request takes its part of 1 GiB before it reads on, and before it decodes the info. The part belongs to the info and goes back when that is dropped. The driver runs the real budget, and Go's has one for the same model. What a decoded info needs is an estimate from its bytes. One test measures infos of many kinds and finds the estimate above what they take.
+- **Specification:** `docs/dev/rust-rewrite/spec/dht_memory_budget.spock`
+- **Evidence:** `model dht_memory_budget::*`, `driver dht_memory_budget::rust_budget*`, `driver dht_memory_budget::bug_rust_budget*`
+- **Controls:** in the same campaigns
+- **Bounds:** 4 requests and 5 units of memory in the model, and 700 random histories of the budget. The estimate is only measured for the infos of the test. Counted is what a request holds, not the one message that it reads at the moment.
+- **Missing:** For level 5, a proof about the arithmetic of the budget, and one that the estimate is never too low.
+- **Architecture:** The decision, `State::take`, and the estimate move into a crate that the proofs can read.
+- **Way to L5:** Aeneas or Kani for the budget. For the estimate, a proof by the shape of the info.
+- **Done when:** No two requests get the same room, for every sequence of calls and every limit, and an info whose estimate is too low is refused by the proof.
+- **Depends on:** crawler-metadata, [#38](https://github.com/dashed/bitmagnet/issues/38)
 
 ### identities
 

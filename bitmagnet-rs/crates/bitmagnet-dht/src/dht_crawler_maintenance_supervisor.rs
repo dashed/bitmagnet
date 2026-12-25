@@ -19,7 +19,7 @@ use crate::{
     DhtDiscoveredNodePingWorkerConfig, DhtDiscoveredNodePingWorkerExit, DhtDiscoveredNodeScheduler,
     DhtDiscoveredNodeSchedulerConfig, DhtDiscoveredNodeSchedulerConfigError,
     DhtDiscoveredNodeSchedulerExit, DhtDiscoveredNodeSchedulerStatsHandle, DhtDiscoveryReceiver,
-    DhtDiscoveryStatsHandle, DhtInfoHashTriageInput, DhtOldestNodeFindProducer,
+    DhtDiscoveryStatsHandle, DhtInfoHashDeduper, DhtInfoHashTriageInput, DhtOldestNodeFindProducer,
     DhtOldestNodeFindProducerExit, DhtOldestNodeFindProducerStatsHandle, DhtOldestNodePingProducer,
     DhtOldestNodePingProducerExit, DhtOldestNodePingProducerStatsHandle, DhtRuntimeClient,
     DhtSampleInfoHashesProducer, DhtSampleInfoHashesProducerExit,
@@ -468,6 +468,12 @@ impl DhtCrawlerMaintenanceSupervisor {
     #[must_use]
     pub fn stats_handle(&self) -> DhtCrawlerMaintenanceStatsHandle {
         self.stats.clone()
+    }
+
+    /// Knows which sampled info hashes have had their turn.
+    #[must_use]
+    pub fn tried_info_hashes(&self) -> DhtInfoHashDeduper {
+        self.sample_infohashes_worker.tried_info_hashes()
     }
 
     /// Construct and wire the exact-default partial maintenance composition.

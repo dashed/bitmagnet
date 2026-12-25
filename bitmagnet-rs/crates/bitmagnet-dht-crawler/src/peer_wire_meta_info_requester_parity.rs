@@ -5,19 +5,22 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use bitmagnet_dht::Id20;
 use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
+use tokio::time::Instant;
 
+use super::budget::{Budget, HELD_LIMIT};
 use super::peer_wire_meta_info_requester::{
     handshake_request, perform_bit_torrent_handshake, perform_extension_handshake, read_all_pieces,
-    read_message, request_all_pieces, DhtPeerWireMetaInfoRequesterError,
+    read_extension_message, request_all_pieces, DhtPeerWireMetaInfoRequesterError,
     DhtPeerWireMetaInfoRequesterStage, ExtensionHandshake, ADVERTISED_EXTENSION_BITS,
-    EXTENSION_HANDSHAKE_REQUEST, HANDSHAKE_SIZE,
+    EXTENDED_MESSAGE_ID, EXTENSION_HANDSHAKE_REQUEST, HANDSHAKE_SIZE,
 };
 
 const FIXTURE_TEXT: &str = include_str!(concat!(
@@ -344,7 +347,7 @@ struct ParserResult {
     info_hash_v1: String,
     info_hash_v2: Option<String>,
     name: String,
-    length: i64,
+    length: u64,
     wrong_hash_error: String,
 }
 
@@ -532,6 +535,16 @@ fn test_peer() -> SocketAddrV4 {
     SocketAddrV4::new(Ipv4Addr::LOCALHOST, 6881)
 }
 
+/// With all the memory that one peer can have.
+async fn read_pieces(
+    reader: &mut DuplexStream,
+    metadata_size: usize,
+) -> Result<Vec<u8>, DhtPeerWireMetaInfoRequesterError> {
+    let mut share = Budget::new(HELD_LIMIT).share();
+    let until = Instant::now() + Duration::from_secs(5);
+    read_all_pieces(reader, test_peer(), metadata_size, &mut share, until).await
+}
+
 #[derive(Debug)]
 struct WriteSentinel {
     label: &'static str,
@@ -672,21 +685,15 @@ fn fixture_envelope_source_and_execution_partition_are_exact() {
             "PeerExtensionBits.GetBit",
             "btHandshake",
         ],
-        &["exHandshake", "readExMessage", "readMessage"],
-        &["requestAllPieces", "uintToBigEndian4", "readMessage"],
-        &[
-            "readAllPieces",
-            "readUmMessage",
-            "readExMessage",
-            "readMessage",
-        ],
+        &["exHandshake", "readExMessage"],
+        &["requestAllPieces", "uintToBigEndian4"],
+        &["readAllPieces", "readUmMessage", "readExMessage"],
         &["metainfo.ParseMetaInfoBytes"],
         &[
             "btHandshake",
             "readAllPieces",
             "readUmMessage",
             "readExMessage",
-            "readMessage",
         ],
     ];
     for (index, row) in rows.iter().enumerate() {
@@ -833,7 +840,6 @@ fn fixture_envelope_source_and_execution_partition_are_exact() {
         "requester.exHandshake",
         "requester.readAllPieces",
         "requester.readExMessage",
-        "requester.readMessage",
         "requester.readUmMessage",
         "requester.requestAllPieces",
         "requester.uintToBigEndian4",
@@ -874,10 +880,6 @@ fn fixture_envelope_source_and_execution_partition_are_exact() {
         (
             "requester.readExMessage",
             "88bede931c9c6d1d6799dfc405aae4367be571b26bbbf77a517fc1517131c190",
-        ),
-        (
-            "requester.readMessage",
-            "ccf0fe7dfb35db8da739586f26307b3bf2fc6d17937baa620751c1c15c458517",
         ),
         (
             "requester.readUmMessage",
@@ -1361,7 +1363,7 @@ async fn piece_request_message_and_piece_reader_rows_replay() {
         ]
     );
 
-    assert_eq!(request_row.expected.messages.len(), 2);
+    assert_eq!(request_row.expected.messages.len(), 3);
     for row in &request_row.expected.messages {
         assert_eq!(row.replay_disposition, "MUST_MATCH");
         assert!(!row.label.is_empty());
@@ -1382,24 +1384,32 @@ async fn piece_request_message_and_piece_reader_rows_replay() {
         let (mut reader, mut writer) = tokio::io::duplex(wire.len().max(1));
         let task =
             tokio::spawn(async move { writer.write_all(&wire).await.expect("message wire") });
-        let actual = read_message(&mut reader, test_peer()).await;
+        let actual = read_extension_message(&mut reader, test_peer()).await;
         task.await.expect("writer");
         if row.returned {
-            let actual = actual.expect("maximum accepted");
+            let (id, payload) = actual.expect("maximum accepted");
+            // Go returns the whole message.
+            let actual = [&[EXTENDED_MESSAGE_ID, id][..], &payload].concat();
             assert!(!row.returned_is_nil);
             assert_eq!(actual.len() as u64, row.returned_length);
             assert_eq!(sha256(&actual), row.returned_sha256);
             assert!(row.error.is_empty());
         } else {
             assert!(row.returned_is_nil);
-            assert!(matches!(
-                actual,
-                Err(DhtPeerWireMetaInfoRequesterError::MessageTooLong { length })
-                    if length as u64 == row.declared_length
-            ));
+            let error = actual.expect_err("Go refuses it too");
             assert_eq!(
                 row.error,
-                "message is longer than max allowed metadata size"
+                match error {
+                    DhtPeerWireMetaInfoRequesterError::ExtensionMessageTooLong { length } => {
+                        assert_eq!(length as u64 + 2, row.declared_length);
+                        "extension message is too long"
+                    }
+                    DhtPeerWireMetaInfoRequesterError::MessageTooLong { length } => {
+                        assert_eq!(length as u64, row.declared_length);
+                        "message is longer than max allowed metadata size"
+                    }
+                    other => panic!("{other}"),
+                }
             );
         }
     }
@@ -1411,7 +1421,7 @@ async fn piece_request_message_and_piece_reader_rows_replay() {
         let wire = piece_read_wire(row);
         let (mut reader, mut writer) = tokio::io::duplex(wire.len().max(1));
         let task = tokio::spawn(async move { writer.write_all(&wire).await.expect("piece wire") });
-        let actual = read_all_pieces(&mut reader, test_peer(), row.metadata_size as usize).await;
+        let actual = read_pieces(&mut reader, row.metadata_size as usize).await;
         task.await.expect("writer");
         if row.returned {
             let actual = actual.expect("Go and Rust accepted piece sequence");
@@ -1491,7 +1501,7 @@ fn parser_row_replays_requested_hash_and_exact_identity() {
     );
     assert_eq!(parsed.info_hash_v2().map(hex_string), expected.info_hash_v2);
     assert_eq!(parsed.info().name(), expected.name.as_bytes());
-    assert_eq!(parsed.info().length(), expected.length);
+    assert_eq!(parsed.info().total_length(), expected.length);
     let error = bitmagnet_metainfo::parse_info_bytes(
         *id20(&expected.wrong_requested_hash).as_bytes(),
         &raw,
@@ -1568,7 +1578,7 @@ async fn controlled_go_hazards_are_pinned_and_rust_hardenings_reject_corruption(
                 let (mut reader, mut writer) = tokio::io::duplex(wire.len());
                 writer.write_all(&wire).await.expect("hazard wire");
                 assert!(matches!(
-                    read_all_pieces(&mut reader, test_peer(), hazard.metadata_size as usize).await,
+                    read_pieces(&mut reader, hazard.metadata_size as usize).await,
                     Err(DhtPeerWireMetaInfoRequesterError::InvalidPieceIndex {
                         piece: 1,
                         piece_count: 1,
@@ -1599,7 +1609,7 @@ async fn controlled_go_hazards_are_pinned_and_rust_hardenings_reject_corruption(
                 let (mut reader, mut writer) = tokio::io::duplex(wire.len());
                 writer.write_all(&wire).await.expect("hazard wire");
                 assert!(matches!(
-                    read_all_pieces(&mut reader, test_peer(), hazard.metadata_size as usize).await,
+                    read_pieces(&mut reader, hazard.metadata_size as usize).await,
                     Err(DhtPeerWireMetaInfoRequesterError::DuplicatePiece { piece: 0 })
                 ));
             }

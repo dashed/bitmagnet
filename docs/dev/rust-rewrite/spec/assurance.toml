@@ -454,10 +454,10 @@ promise = "Metadata is taken only if it has the hash that was asked for"
 owner = ["bitmagnet-rs/crates/bitmagnet-metainfo/src/lib.rs", "bitmagnet-rs/crates/bitmagnet-metainfo/src/verified.rs"]
 programs = ["bitmagnet-dht-crawler-app"]
 levels = [4, 5]
-state = "Proven for metadata of any length and any hash: it is taken if and only if its SHA-1 is that hash, or the first 20 bytes of its SHA-256 are. That goes for the comparison, and for the one function that calls it with the hash that was asked for."
-by_construction = "The parser takes only a `VerifiedInfo`, and only the comparison makes one. All that the crawler does with metadata needs a `ParsedInfo`, and only the parser makes one."
+state = "Proven for metadata of any length and any hash: it is taken if and only if its SHA-1 is that hash, or the first 20 bytes of its SHA-256 are. That goes for the comparison, and for the one function that calls it with the hash that was asked for. All of what was compared is decoded, and nothing else."
+by_construction = "A `CheckedInfo` needs a `VerifiedInfo`, and only the comparison makes one. All that the crawler does with metadata needs a `ParsedInfo`, and only a `CheckedInfo` makes one."
 evidence = ["harness bitmagnet_metainfo::proofs::*", "harness bitmagnet_metainfo::verified::proofs::*"]
-controls = "12 bugs planted in the Rust code, one at a time, in CI: `kani_controls.py bitmagnet-metainfo`"
+controls = "14 bugs planted in the Rust code, one at a time, in CI: `kani_controls.py bitmagnet-metainfo`"
 bounds = "Any 20 and any 32 bytes stand for the two digests. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself)."
 missing = "Nothing for level 5. Assumed: `sha1` and `sha2` compute what they say, and nobody finds other metadata with the same digest. Outside of the proof: the sockets, and what the parser makes of the bytes."
 change = "Done: the comparison makes a value that nothing else can make, and the parser takes only that."
@@ -466,8 +466,31 @@ accept = "The harnesses run in CI. A comparison that is left out, one of a part 
 priority = "P1"
 target = 5
 [guarantee.only_in]
-'\bparse_info_bytes\(' = ["bitmagnet-dht-crawler/src/peer_wire_meta_info_requester.rs", "bitmagnet-metainfo/src/lib.rs"]
+'\bparse_info_bytes\(' = ["bitmagnet-metainfo/src/lib.rs"]
+'\bCheckedInfo::new\(' = ["bitmagnet-dht-crawler/src/peer_wire_meta_info_requester.rs", "bitmagnet-metainfo/src/lib.rs"]
 '\bVerifiedInfo::new\(|\bParsedInfo \{' = ["bitmagnet-metainfo/src/lib.rs"]
+
+[[guarantee]]
+id = "peer-memory"
+part = "DHT crawler"
+promise = "What all peers together have sent stays within one limit of memory until it is saved, and the requests never all wait for each other"
+owner = ["bitmagnet-rs/crates/bitmagnet-dht-crawler/src/budget.rs"]
+spec = ["docs/dev/rust-rewrite/spec/dht_memory_budget.spock"]
+programs = ["bitmagnet-dht-crawler-app"]
+levels = [1, 2, 3]
+state = "A request takes its part of 1 GiB before it reads on, and before it decodes the info. The part belongs to the info and goes back when that is dropped. The driver runs the real budget, and Go's has one for the same model. What a decoded info needs is an estimate from its bytes. One test measures infos of many kinds and finds the estimate above what they take."
+evidence = ["model dht_memory_budget::*", "driver dht_memory_budget::rust_budget*", "driver dht_memory_budget::bug_rust_budget*"]
+bounds = "4 requests and 5 units of memory in the model, and 700 random histories of the budget. The estimate is only measured for the infos of the test. Counted is what a request holds, not the one message that it reads at the moment."
+missing = "For level 5, a proof about the arithmetic of the budget, and one that the estimate is never too low."
+change = "The decision, `State::take`, and the estimate move into a crate that the proofs can read."
+technique = "Aeneas or Kani for the budget. For the estimate, a proof by the shape of the info."
+accept = "No two requests get the same room, for every sequence of calls and every limit, and an info whose estimate is too low is refused by the proof."
+priority = "P1"
+target = 5
+needs = ["crawler-metadata", "[#38](https://github.com/dashed/bitmagnet/issues/38)"]
+[guarantee.only_in]
+'\bBudget::new\(' = ["bitmagnet-dht-crawler/src/downstream_composition.rs"]
+'\bDhtHeldInfo::new\(' = ["bitmagnet-dht-crawler/src/peer_wire_meta_info_requester.rs"]
 
 [[guarantee]]
 id = "identities"

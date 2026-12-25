@@ -240,6 +240,10 @@ impl DhtSampleInfoHashesWorker {
         )
     }
 
+    pub(crate) fn tried_info_hashes(&self) -> DhtInfoHashDeduper {
+        self.deduper.clone()
+    }
+
     #[cfg(test)]
     pub(crate) const fn config_for_test(&self) -> DhtSampleInfoHashesWorkerConfig {
         DhtSampleInfoHashesWorkerConfig {

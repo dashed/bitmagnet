@@ -16,6 +16,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::sync::{oneshot, Notify};
 
+use super::budget::DhtHeldInfo;
 use super::request_meta_info::{request_first_meta_info, RequestMetaInfoAttemptObserver};
 use super::{
     dht_persist_torrent_channel, dht_request_meta_info_channel, DefaultDhtMetaInfoBanningChecker,
@@ -843,8 +844,8 @@ impl DhtMetaInfoRequester for TestRequester {
         &self,
         info_hash: Id20,
         peer: SocketAddr,
-    ) -> Result<ParsedInfo, RequestMetaInfoCollaboratorError> {
-        (self.request)(info_hash, peer).await
+    ) -> Result<DhtHeldInfo, RequestMetaInfoCollaboratorError> {
+        Ok((self.request)(info_hash, peer).await?.into())
     }
 }
 
@@ -987,7 +988,7 @@ fn worker_request(value: &Request) -> DhtMetaInfoRequest {
 
 fn projection(value: &ParsedInfo) -> ParsedProjection {
     ParsedProjection {
-        name: String::from_utf8_lossy(value.info().best_name()).into_owned(),
+        name: String::from_utf8_lossy(value.info().name()).into_owned(),
         meta_version: value.meta_version().as_u8(),
         info_hash_v1: value
             .info_hash_v1()
@@ -1258,7 +1259,7 @@ async fn ordered_duplicate_hybrid_success_replays_through_actual_worker() {
         observed_banning
             .lock()
             .unwrap()
-            .push(String::from_utf8_lossy(info.best_name()).into_owned());
+            .push(String::from_utf8_lossy(info.name()).into_owned());
         DefaultDhtMetaInfoBanningChecker.check(info)
     });
 
@@ -1289,11 +1290,11 @@ async fn ordered_duplicate_hybrid_success_replays_through_actual_worker() {
         handoff(
             persisted.info_hash,
             persisted.source_node_addr,
-            persisted.meta_info.as_ref()
+            &persisted.meta_info
         ),
         row.expected.handoff_deliveries[0]
     );
-    assert_eq!(persisted.meta_info.as_ref(), &hybrid);
+    assert_eq!(**persisted.meta_info, hybrid);
     assert_eq!(projection(&hybrid), outcome_projection(&success_outcome));
     assert_eq!(*lock(&events), row.expected.events[1..]);
     assert_eq!(row.expected.events[0], "lane_callback:1");
@@ -1329,7 +1330,7 @@ impl RequestMetaInfoAttemptObserver for AttemptObserver {
         self.started += 1;
     }
 
-    fn request_failed(&mut self) {
+    fn request_failed(&mut self, _: &RequestMetaInfoCollaboratorError) {
         self.failed += 1;
     }
 
@@ -1456,9 +1457,9 @@ async fn exact_default_triple_ban_blocks_original_hash_false_and_ignores_error()
     let row = fixture(FIXTURE_IDS[4]);
     let request = worker_request(row.input.request.as_ref().unwrap());
     let parsed = invalid_info();
-    assert_eq!(parsed.info().best_name(), [0xff]);
+    assert_eq!(parsed.info().name(), [0xff]);
     assert_eq!(
-        String::from_utf8_lossy(parsed.info().best_name()),
+        String::from_utf8_lossy(parsed.info().name()),
         row.expected.banning_calls[0]
     );
     assert_ne!(
@@ -1487,7 +1488,7 @@ async fn exact_default_triple_ban_blocks_original_hash_false_and_ignores_error()
         observed_calls
             .lock()
             .unwrap()
-            .push(String::from_utf8_lossy(info.best_name()).into_owned());
+            .push(String::from_utf8_lossy(info.name()).into_owned());
         let result = DefaultDhtMetaInfoBanningChecker.check(info);
         if let Err(error) = &result {
             observed_errors.lock().unwrap().push(error.to_string());
@@ -1645,7 +1646,7 @@ async fn row7_conceptually_replays_owned_blocked_persist_cancellation() {
     let filler = DhtPersistTorrentRequest {
         info_hash: filler_hash,
         source_node_addr: socket_addr(&row.input.request.as_ref().unwrap().node),
-        meta_info: Arc::new(parsed.clone()),
+        meta_info: Arc::new(parsed.clone().into()),
     };
     let (persist, mut output) = dht_persist_torrent_channel();
     for _ in 0..DHT_PERSIST_TORRENT_ROUTE_CAPACITY {
@@ -1661,7 +1662,7 @@ async fn row7_conceptually_replays_owned_blocked_persist_cancellation() {
     let checker_entered = Arc::new(Notify::new());
     let observed_checker = Arc::clone(&checker_entered);
     let checker = checker(move |info| {
-        assert_eq!(info.best_name(), b"allowed.after.cancel");
+        assert_eq!(info.name(), b"allowed.after.cancel");
         observed_checker.notify_one();
         DefaultDhtMetaInfoBanningChecker.check(info)
     });

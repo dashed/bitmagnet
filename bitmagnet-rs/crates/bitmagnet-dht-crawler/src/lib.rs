@@ -14,6 +14,7 @@
 mod app_config;
 mod batch_write;
 mod blocked_torrents;
+mod budget;
 mod downstream_composition;
 mod get_peers;
 mod info_hash_triage;
@@ -67,6 +68,7 @@ pub use app_config::{
     DhtCrawlerObserveOnlyAppConfig,
 };
 pub use blocked_torrents::PgBlockedTorrents;
+pub use budget::{DhtBudgetStats, DhtHeldInfo};
 pub use info_hash_triage::{
     DhtInfoHashBlockFilter, DhtInfoHashTriageStats, DhtInfoHashTriageWorker,
     DhtInfoHashTriageWorkerExit, DhtTorrentTriageLookup,

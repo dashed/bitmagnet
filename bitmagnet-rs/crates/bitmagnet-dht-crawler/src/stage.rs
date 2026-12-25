@@ -9,8 +9,9 @@
 //!   last result is handed on. So a next queue that is full holds up this stage,
 //!   and the results that wait for room there are no more than the limit.
 //! - **A batch** goes to work when it is full, when its first item has waited long
-//!   enough, or when nobody can send any more. While all places are taken, the
-//!   stage takes nothing from its queue.
+//!   enough, or when nobody can send any more. It also does if its items hold much
+//!   memory ([`Batches::early`]). While all places are taken, the stage takes
+//!   nothing from its queue.
 //! - **The queue.** The stage takes items until nobody can send it any more, also
 //!   while the crawler stops. So no sender waits for a stage that no longer
 //!   receives.
@@ -26,7 +27,7 @@
 //!   says what happens: an item can only leave the queue through [`Intake`], and only
 //!   work as [`Held`].
 
-use std::future::Future;
+use std::future::{pending, Future};
 use std::num::NonZeroUsize;
 use std::ops::Deref;
 use std::panic::resume_unwind;
@@ -43,6 +44,7 @@ use tokio::sync::mpsc::error::TryRecvError;
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::{sleep_until, Instant};
 
+use crate::budget::Budget;
 use crate::{
     DhtMetaInfoRequest, DhtPersistSourceReceiver, DhtPersistSourceRequest,
     DhtPersistTorrentReceiver, DhtPersistTorrentRequest, DhtRequestMetaInfoReceiver,
@@ -92,6 +94,7 @@ impl<T> Takes<T> for Singles {
         Batches {
             size: NonZeroUsize::MIN,
             within: Duration::ZERO,
+            early: None,
         }
     }
 
@@ -101,11 +104,34 @@ impl<T> Takes<T> for Singles {
     }
 }
 
+/// How often a stage looks whether a batch has to go to work early. More often, the
+/// batches would get too small.
+const LOOK_INTERVAL: Duration = Duration::from_secs(1);
+
 /// In batches of up to `size` items. The first one waits no longer than `within`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Batches {
     pub(crate) size: NonZeroUsize,
     pub(crate) within: Duration,
+    /// The items have shares of this. While it fills up, they don't wait for more.
+    pub(crate) early: Option<Budget>,
+}
+
+impl Batches {
+    /// Ends when a batch has to go to work early. `look` is when to look for that the
+    /// next time.
+    async fn wait_until_early(&self, look: &mut Instant) {
+        let Some(budget) = &self.early else {
+            return pending().await;
+        };
+        loop {
+            sleep_until(*look).await;
+            *look = Instant::now() + LOOK_INTERVAL;
+            if budget.is_filling() {
+                return;
+            }
+        }
+    }
 }
 
 impl<T> Takes<T> for Batches {
@@ -290,6 +316,7 @@ struct Intake<'a, Q: Queue> {
     batch: Vec<Q::Item>,
     /// When the batch goes to work, even if it is not full.
     due: Instant,
+    look: Instant,
     is_open: bool,
 }
 
@@ -301,6 +328,7 @@ impl<'a, Q: Queue> Intake<'a, Q> {
             books,
             batch: Vec::new(),
             due: Instant::now(),
+            look: Instant::now(),
             is_open: true,
         }
     }
@@ -327,6 +355,7 @@ impl<'a, Q: Queue> Intake<'a, Q> {
         tokio::select! {
             biased;
             () = sleep_until(self.due), if !self.batch.is_empty() => {}
+            () = self.takes.wait_until_early(&mut self.look), if !self.batch.is_empty() => {}
             item = self.queue.recv() => match item {
                 Some(item) => {
                     if self.batch.is_empty() {
@@ -499,6 +528,7 @@ mod tests {
             let batches = Batches {
                 size: NonZeroUsize::new(3).unwrap(),
                 within: Duration::from_secs(1),
+                early: None,
             };
             Self::start_with(|next| InBatches(Scripted(next)), batches, 1, items).await
         }
@@ -744,6 +774,7 @@ mod tests {
         let batches = Batches {
             size: NonZeroUsize::new(3).unwrap(),
             within: Duration::from_secs(1),
+            early: None,
         };
         let stage = InBatches(Scripted(mpsc::channel(1).0));
         let books = Books::default();
@@ -762,6 +793,48 @@ mod tests {
         assert_eq!(counts.taken, 1);
         assert_eq!(counts.dropped, 1);
         assert_eq!(counts.queue_dropped, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_goes_to_work_early_while_memory_fills_up() {
+        let budget = Budget::new(1024);
+        let mut share = budget.share();
+        let (input, mut queue) = mpsc::channel(10);
+        let books = Books::default();
+        let batches = Batches {
+            size: NonZeroUsize::new(100).unwrap(),
+            within: Duration::from_secs(60),
+            early: Some(budget),
+        };
+        let mut intake = Intake::new(&mut queue, batches, &books);
+        let began = Instant::now();
+        // There is an item every 100 ms, and the memory fills up after 5 s.
+        let sender = tokio::spawn(async move {
+            for number in 0.. {
+                if number == 50 {
+                    share.resize(256, Instant::now()).await.unwrap();
+                }
+                if input.send(Finds(0)).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        });
+        let mut sizes = Vec::new();
+        while sizes.len() < 3 {
+            if let Some((batch, held)) = intake.fill::<()>().await {
+                sizes.push((began.elapsed().as_secs(), batch.len()));
+                drop(held);
+            }
+        }
+        sender.abort();
+        // Not at once for each item, but once a second.
+        let [(first, _), (second, few), (third, _)] = sizes[..] else {
+            panic!("{sizes:?}");
+        };
+        assert!((5..=6).contains(&first), "{sizes:?}");
+        assert_eq!([second, third], [first + 1, first + 2], "{sizes:?}");
+        assert!((9..=11).contains(&few), "{sizes:?}");
     }
 
     #[tokio::test]

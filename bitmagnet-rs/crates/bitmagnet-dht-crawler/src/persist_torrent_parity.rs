@@ -1583,10 +1583,8 @@ fn v1_threshold_v2_and_hybrid_rows_pin_hashes_and_go_model_evidence() {
             assert_eq!(v2, model.info_hash_v2);
             assert_eq!(u16::from(parsed.meta_version().as_u8()), model.meta_version);
             if case.label == "pure_v2_top_level_single" {
-                let files = parsed.info().upverted_files().unwrap();
-                assert_eq!(files.len(), 1);
-                assert_eq!(files[0].length(), 1_500_000_000);
-                assert_eq!(files[0].pieces_root(), Some([0x11; 32]));
+                let lengths: Vec<_> = parsed.info().files().map(|file| file.length).collect();
+                assert_eq!(lengths, [1_500_000_000]);
             }
             let primary = if v1.is_empty() {
                 v2[..40].to_owned()

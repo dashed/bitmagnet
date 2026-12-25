@@ -1,7 +1,8 @@
 // How much memory we use for what peers send, when they send it slowly, or much, or only say that they will.
 //
-// Code: untrusted.Budget, readAllPieces (internal/protocol/metainfo/metainforequester/requester.go), and
-// runPersistTorrents (internal/dhtcrawler/persist.go).
+// Code in Go: untrusted.Budget, readAllPieces (internal/protocol/metainfo/metainforequester/requester.go), and
+// runPersistTorrents (internal/dhtcrawler/persist.go). In Rust: budget.rs, peer_wire_meta_info_requester.rs and stage.rs
+// of bitmagnet-dht-crawler.
 //
 // We ask many peers at once for the info of a torrent. It comes in pieces, and once it is whole it waits until it is
 // saved. All that we hold meanwhile comes out of one budget. A unit is a piece here. In the code it is what a piece and
@@ -531,8 +532,9 @@ model bug_one_may_take_all {
     expect = invariant(State::one_has_a_limit);
 }
 
+// In `budget` there is only room for one large one. Two of them fit here.
 model bug_large_ones_may_take_all {
-    ..budget;
+    ..tight;
     const LARGE_ONES_MAY_TAKE_ALL = true;
     expect = invariant(State::large_ones_leave_room_for_small_ones);
 }
@@ -615,7 +617,7 @@ model bug_waiting_never_helps {
     expect = ok;
 }
 
-// ---- The real budget
+// ---- The real budgets, of Go and of Rust
 
 model jam {
     ..budget;
@@ -675,6 +677,52 @@ test bug_real_budget_one_may_take_all {
 
 test bug_real_budget_nobody_is_small {
     ..real_budget_in_a_jam;
+    args = ["nobody-is-small"];
+    expect = diverges;
+}
+
+test rust_budget {
+    ..real_budget;
+    entry = "docs/dev/rust-rewrite/spec/drive-memory-budget-rust.sh";
+}
+
+test rust_budget_in_a_jam {
+    ..real_budget_in_a_jam;
+    entry = "docs/dev/rust-rewrite/spec/drive-memory-budget-rust.sh";
+}
+
+test bug_rust_budget_refuses_everything {
+    ..rust_budget;
+    args = ["refuses-everything"];
+    expect = refused_enabled;
+}
+
+test bug_rust_budget_keeps_the_room_of_a_failed_one {
+    ..rust_budget;
+    args = ["keeps-the-room-of-a-failed-one"];
+    expect = diverges;
+}
+
+test bug_rust_budget_goes_on_without_room {
+    ..rust_budget_in_a_jam;
+    args = ["goes-on-without-room"];
+    expect = diverges;
+}
+
+test bug_rust_budget_large_ones_may_take_all {
+    ..rust_budget_in_a_jam;
+    args = ["large-ones-may-take-all"];
+    expect = diverges;
+}
+
+test bug_rust_budget_one_may_take_all {
+    ..rust_budget_in_a_jam;
+    args = ["one-may-take-all"];
+    expect = diverges;
+}
+
+test bug_rust_budget_nobody_is_small {
+    ..rust_budget_in_a_jam;
     args = ["nobody-is-small"];
     expect = diverges;
 }
