@@ -942,6 +942,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use bitmagnet_blocking::BlockError;
     use bitmagnet_classifier::ClassifierInput;
     use bitmagnet_model::InfoHash;
     use bitmagnet_queue::{
@@ -1262,9 +1263,9 @@ mod tests {
             assert!(
                 matches!(
                     error,
-                    PersistWriterPlanError::Persist(PersistError::Database(
+                    PersistWriterPlanError::Persist(PersistError::Blocking(BlockError::Begin(
                         sqlx::Error::PoolClosed
-                    ))
+                    )))
                 ),
                 "{error:?}"
             );

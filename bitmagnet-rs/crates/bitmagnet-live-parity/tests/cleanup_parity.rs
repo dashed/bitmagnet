@@ -423,8 +423,8 @@ impl Sides {
             }
         };
         self.runtime.block_on(async {
-            let stopped = work(&self.db, &Idle, &PACE, &counts, Some(&cleanup), ended).await;
-            assert_eq!(stopped.dropped, None);
+            let dropped = work(&self.db, &Idle, &PACE, &counts, Some(&cleanup), ended).await;
+            assert_eq!(dropped, None);
         });
         Said {
             deleted: value("deleted_jobs_total"),

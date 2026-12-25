@@ -565,7 +565,19 @@ impl Workers {
             .filter(|(id, _)| !now_free.contains_key(id));
         let (_, job) = taken.next().context("the worker has taken no job")?;
         ensure!(taken.next().is_none(), "the worker has taken two jobs");
+        let torrents: Vec<_> = (job.torrents.iter()).map(|name| self.hash(name)).collect();
         self.sides[index].has = Some(job);
+        // If none of them is there, it asks only the filter, and nobody else decides
+        // how that ends.
+        let some_are_there: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM torrents WHERE encode(info_hash, 'hex') = ANY ($1))",
+        )
+        .bind(torrents)
+        .fetch_one(&self.pool)
+        .await?;
+        if reached == Some(Step::Asking) && !some_are_there {
+            self.pass(index, Step::Asking).await?;
+        }
         Ok(())
     }
 
