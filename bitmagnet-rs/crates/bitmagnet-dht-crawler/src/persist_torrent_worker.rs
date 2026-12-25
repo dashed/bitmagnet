@@ -168,7 +168,7 @@ pub struct DhtPersistTorrentWorkerStats {
 
 impl DhtPersistTorrentWorkerStatsHandle {
     #[must_use]
-    pub fn places(&self) -> DhtCrawlerStagePlaces {
+    pub(crate) fn places(&self) -> DhtCrawlerStagePlaces {
         self.items.places()
     }
 
