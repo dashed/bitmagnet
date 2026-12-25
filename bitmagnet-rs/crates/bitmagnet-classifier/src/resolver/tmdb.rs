@@ -912,7 +912,7 @@ impl TvDetailsResponse {
 /// Go `tmdb.ExternalSource`: which `/find/{id}` external source a content ref
 /// maps onto, or `None` for Go's `ErrUnmatched`.
 #[must_use]
-pub fn external_source(content_type: ContentType, source: &str) -> Option<&'static str> {
+pub(crate) fn external_source(content_type: ContentType, source: &str) -> Option<&'static str> {
     match (content_type, source) {
         (ContentType::Movie | ContentType::TvShow | ContentType::Xxx, SOURCE_IMDB) => {
             Some("imdb_id")
