@@ -1,11 +1,12 @@
 //! The JSON API lists the jobs that Go's GraphQL server lists.
 //!
-//! Two of the answers are meant to be different:
+//! Three of the answers are meant to be different:
 //!
 //! - Go counts the jobs of two queues, and is silent about all others. The JSON API counts those of
 //!   every queue. Go is asked for each of the others by its name.
 //! - Go leaves the order of jobs that are level to PostgreSQL. In the JSON API they are in the order in
 //!   which they were made, and then in that of their `id`.
+//! - Go can't read a job that is kept for days instead of hours, and then lists none at all.
 
 use std::ops::ControlFlow;
 
@@ -26,6 +27,9 @@ const JOBS: &str = "query($input: QueueJobsQueryInput!) {
     aggregations { queue { value count } status { value count } }
   } }
 }";
+
+/// How long Go, Rust and the triggers let a job be kept.
+pub(crate) const AS_ALL_JOBS: &str = "168 hours";
 
 /// Those that Go counts.
 const KNOWN: [&str; 2] = ["process_torrent", "process_torrent_batch"];
@@ -152,14 +156,15 @@ impl Job {
         (missing, first, self.created_at, &self.id)
     }
 
-    pub(crate) async fn write(&self, pool: &PgPool) -> sqlx::Result<()> {
+    /// `kept` is an interval of PostgreSQL. For it, seven days are not the same as 168 hours.
+    pub(crate) async fn write(&self, pool: &PgPool, kept: &str) -> sqlx::Result<()> {
         sqlx::query(
             "INSERT INTO queue_jobs (id, fingerprint, queue, status, payload, priority, retries, \
              max_retries, run_after, ran_at, error, created_at, archival_duration) \
              SELECT $1, $1, $2, $3::queue_job_status, $4::jsonb, $5, $6, $7, \
              'epoch'::timestamptz + $8 * interval '1 microsecond', \
              'epoch'::timestamptz + $9 * interval '1 microsecond', $10, \
-             'epoch'::timestamptz + $11 * interval '1 microsecond', interval '1 day'",
+             'epoch'::timestamptz + $11 * interval '1 microsecond', $12::text::interval",
         )
         .bind(&self.id)
         .bind(self.queue)
@@ -172,6 +177,7 @@ impl Job {
         .bind(self.ran_at)
         .bind(self.error)
         .bind(self.created_at)
+        .bind(kept)
         .execute(pool)
         .await?;
         Ok(())
@@ -217,10 +223,8 @@ impl Asked {
 }
 
 async fn go(sides: &Sides, input: Value) -> Result<Value> {
-    let answer = sides
-        .servers()
-        .ask_go(JOBS, json!({ "input": input }))
-        .await?;
+    let asked = json!({ "input": input });
+    let answer = sides.servers().ask_go(JOBS, asked).await?;
     let mut data = answer.map_err(|errors| anyhow::anyhow!("Go refused {input}: {errors}"))?;
     Ok(data["queue"]["jobs"].take())
 }
@@ -243,7 +247,7 @@ async fn compare(sides: &Sides, it: &Scenario) -> Result<Differences> {
         .execute(&sides.pool)
         .await?;
     for job in &it.jobs {
-        job.write(&sides.pool).await?;
+        job.write(&sides.pool, AS_ALL_JOBS).await?;
     }
     let mut found = Differences::new();
     for asked in &it.asked {
@@ -398,4 +402,46 @@ fn both_list_the_same_jobs() {
     println!("{report}");
     report.assert_passed();
     reached(&report, AT_LEAST);
+}
+
+/// Nobody writes such a job. If somebody ever does, the list is needed most.
+#[test]
+#[ignore = "needs BITMAGNET_GO_SERVER and BITMAGNET_SEARCH_TEST_DATABASE_URL"]
+fn a_job_that_is_kept_for_days_hides_no_other() {
+    let sides = Sides::start("kept").expect("start both servers");
+    let job = |id: &str, created_at| Job {
+        id: id.to_owned(),
+        queue: KNOWN[0],
+        status: "pending",
+        payload: "{}",
+        priority: 0,
+        retries: 0,
+        max_retries: 0,
+        run_after: MOMENTS[0],
+        ran_at: None,
+        error: None,
+        created_at,
+    };
+    let asked = Asked {
+        page: 1,
+        limit: 10,
+        order: None,
+        queues: Vec::new(),
+        statuses: Vec::new(),
+    };
+    let answers = async {
+        job("hours", 1).write(&sides.pool, AS_ALL_JOBS).await?;
+        job("days", 0).write(&sides.pool, "7 days").await?;
+        let servers = sides.servers();
+        let rust = servers.ask_rust("/api/queue/jobs", &asked.json()).await?;
+        let go = go(&sides, asked.graphql(1, 10)).await;
+        anyhow::Ok((rust, go))
+    };
+    let ((status, rust), go) = sides.runtime.block_on(answers).expect("two answers");
+    assert_eq!(status, 200, "{rust}");
+    let ids = [&rust["items"][0]["id"], &rust["items"][1]["id"]];
+    assert_eq!(ids, ["hours", "days"]);
+    assert_eq!(rust["total"], 2);
+    let error = go.expect_err("Go can read it now, so the contract is out of date");
+    assert!(error.to_string().contains("archival_duration"), "{error}");
 }

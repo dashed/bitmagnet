@@ -11,7 +11,7 @@ use ephyra::TestResult;
 use serde_json::{json, Map, Value};
 use sqlx::PgPool;
 
-use crate::jobs::{job, Job, QUEUES, STATUSES};
+use crate::jobs::{job, Job, AS_ALL_JOBS, QUEUES, STATUSES};
 use crate::{differences, reached, Differences, Sides};
 
 const JOBS: &str = "query($input: QueueMetricsQueryInput!) {
@@ -141,7 +141,7 @@ async fn write(it: &Scenario, pool: &PgPool) -> Result<()> {
     let clean = "DELETE FROM queue_jobs; DELETE FROM torrents; DELETE FROM torrent_sources";
     sqlx::raw_sql(clean).execute(pool).await?;
     for timed in &it.jobs {
-        timed.job.write(pool).await?;
+        timed.job.write(pool, AS_ALL_JOBS).await?;
         sqlx::query(
             "UPDATE queue_jobs SET created_at = $2::timestamptz, run_after = $3::timestamptz, \
              ran_at = $4::timestamptz WHERE id = $1",

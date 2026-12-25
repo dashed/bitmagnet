@@ -11,6 +11,11 @@ import { runnerImport } from "vite";
 
 /** Mistakes in the real source: `[file in src/api, what is there, what is there instead]`. */
 const EDITS = {
+  "asks-only-after-a-yes": [
+    "hooks.ts",
+    "      askAgain();\n\n      if (outcome",
+    '      if (outcome === "done") askAgain();\n\n      if (outcome',
+  ],
   "has-no-time-limit": ["client.ts", "}, backend.timeLimitMs);", "}, 2 ** 31 - 1);"],
   "keeps-the-old-request": [
     "hooks.ts",
@@ -18,6 +23,7 @@ const EDITS = {
     "",
   ],
   "last-answer-wins": ["client.ts", "      stop.signal.throwIfAborted();\n", ""],
+  "takes-silence-for-a-no": ["client.ts", "!IS_A_NO[error.reason]", "error.reason === null"],
   "never-cancels": [
     "questions.ts",
     "client.ask(question, request, signal)",

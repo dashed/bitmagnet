@@ -59,6 +59,7 @@ def crates():
 class Image:
     def __init__(self, name, workspace):
         self.name = name
+        self.workflow = (ROOT / WORKFLOW).read_text()
         text = (RUST / f"docker/Dockerfile.{name}").read_text()
         commands = re.sub(r"\\\n", " ", re.sub(r"(?m)^\s*#.*\n", "", text))
         todo = [package for line in re.findall(r"cargo build[^\n]*", commands)
@@ -134,7 +135,8 @@ class Image:
         if parts[1] in (".semguard", "semguard.toml"):
             return False
         if parts[1] == "docker":
-            return parts[2] in (f"Dockerfile.{self.name}", f"Dockerfile.{self.name}.dockerignore")
+            return (parts[2] in (f"Dockerfile.{self.name}", f"Dockerfile.{self.name}.dockerignore")
+                    or f"docker/{parts[2]} " in self.job(self.workflow))
         if parts[1] == "crates":
             return parts[2] in self.crates.values()
         return True
@@ -359,7 +361,7 @@ def proofs_to_run():
 
 
 ALL = ["search", "filesearch", "api", "graphql", "process-torrent-batch", "process-torrent-worker",
-       "dht-observe"]
+       "dht-observe", "torznab"]
 WORKERS = ["process-torrent-batch", "process-torrent-worker"]
 RELEASED = '[profile.release]\nlto = "thin"\n'
 # A file, what is replaced in it, and the images that this changes. Written by hand, from what each
@@ -370,6 +372,7 @@ CONTROLS = [
     # The GraphQL API reprocesses torrents with it.
     ("bitmagnet-rs/crates/bitmagnet-processor/src/persist.rs", None, ["graphql", *WORKERS]),
     ("bitmagnet-rs/crates/bitmagnet-dht-observe/src/main.rs", None, ["dht-observe"]),
+    ("bitmagnet-rs/crates/bitmagnet-torznab/src/service.rs", None, ["torznab"]),
     # The GraphQL API searches with it, too.
     ("bitmagnet-rs/crates/bitmagnet-service/src/lib.rs", None, ["api", "graphql"]),
     ("bitmagnet-rs/crates/bitmagnet-live-parity/Cargo.toml", None, []),
@@ -377,6 +380,7 @@ CONTROLS = [
     ("bitmagnet-rs/rust-toolchain.toml", None, ALL),
     ("bitmagnet-rs/docker/Dockerfile.search", None, ["search"]),
     ("bitmagnet-rs/docker/Dockerfile.graphql.dockerignore", None, ["graphql"]),
+    ("bitmagnet-rs/docker/process-torrent-worker-memory.py", None, ["process-torrent-worker"]),
     ("bitmagnet-rs/README.md", None, []),
     ("bitmagnet-rs/semguard.toml", None, []),
     ("bitmagnet-rs/.semguard/check.py", None, []),

@@ -9,6 +9,7 @@ file = "crates/bitmagnet-common/src/serve.rs"
 edits = [
   { old = "serve_streams(router, tcp_streams(listener), shutdown).await", new = """
 {
+                let addr = listener.local_addr()?;
                 drop(listener);
                 let served = router.serve_with_shutdown(addr, shutdown).await;
                 served.map_err(|error| crate::Error::Other(error.to_string()))
@@ -23,8 +24,8 @@ name = "a Unix socket is asked again without a pause"
 file = "crates/bitmagnet-common/src/serve.rs"
 edits = [
   { old = """
-            let streams = Connections::new("gRPC", listener).into_stream();
-            serve_streams(router, streams, shutdown).await
+                let streams = Connections::new("gRPC", listener).into_stream();
+                serve_streams(router, streams, shutdown).await
 """, new = """
             let streams = futures::stream::poll_fn(move |context| {
                 let taken = listener.poll_accept(context);
