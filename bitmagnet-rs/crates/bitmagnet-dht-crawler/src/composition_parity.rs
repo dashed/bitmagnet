@@ -15,7 +15,7 @@ const FIXTURE_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../testdata/parity/dht/dht_crawler_composition.jsonl"
 ));
-const FIXTURE_SHA256: &str = "68b27b9d73b3f19c56c0dbfe7980b33b5f1ce04ae9a4f45ead02594a8d8d46ab";
+const FIXTURE_SHA256: &str = "b8840b4c43dc8cffb9f98ca4b348618eaa78514e7b6ab80f632f8e31e35d8850";
 const FIXTURE_BYTE_LENGTH: usize = 14_725;
 const FIXTURE_ID: &str = "production_construction_and_lifecycle_source_contract";
 
@@ -214,7 +214,7 @@ const NORMALIZED_AST_SHA256: [(&str, &str); 16] = [
     ),
     (
         "blocking.New",
-        "b0b08a55e7683980c3140ff4d8a9d41b0a70926e999fb22d83f5c5103e27362f",
+        "4fa31523ec42488b3a50b4e71e30a1e962db7e7440964f89f8429448cee51344",
     ),
     (
         "buffered.NewBufferedConcurrentChannel",
@@ -383,12 +383,12 @@ const PREREQUISITES: [(&str, &[u8], &str); 9] = [
     (
         "testdata/parity/dht/dht_crawler_persist_torrents.jsonl",
         include_bytes!("../../../../testdata/parity/dht/dht_crawler_persist_torrents.jsonl"),
-        "25188b969bb1d476405e0380c9be94abe553e98893849351f78e066594b56726",
+        "38233a21711e87cc371c5f54b996711045f7b77834b91f01a7a0e8be21191290",
     ),
     (
         "testdata/parity/dht/dht_crawler_request_meta_info.jsonl",
         include_bytes!("../../../../testdata/parity/dht/dht_crawler_request_meta_info.jsonl"),
-        "81bfe6c1869f3d048affd17bfd347a2701b2921d65ec15b39b5fd337cbef9a02",
+        "4580b08bd729845ab70b700674ceaa5de02fbb95544c9ed583af3c4919376c65",
     ),
     (
         "testdata/parity/dht/dht_crawler_scrape.jsonl",
@@ -398,7 +398,7 @@ const PREREQUISITES: [(&str, &[u8], &str); 9] = [
     (
         "testdata/parity/dht/dht_info_hash_block_filter.jsonl",
         include_bytes!("../../../../testdata/parity/dht/dht_info_hash_block_filter.jsonl"),
-        "4521cfa57b4c5492a872997fe4a522aa8741a2c0c6eccb50852e35e904865695",
+        "1d9239bda37212cca3cd2b93c1b9cc1238d9ce54eb465aa0bdcf6a9141321b72",
     ),
     (
         "testdata/parity/dht/keyed_limiter.jsonl",

@@ -81,7 +81,7 @@ The owned scrape-worker checkpoint is
 checkpoint is `6f45f7b6eeb29b0c3d41c327246d9a27df0f5ac5`.
 The frozen Go request-metainfo oracle checkpoint is
 `2f1f7c7292b749b8ef8af3aae6bf1214d2d26651`, and its fixture SHA-256 is
-`81bfe6c1869f3d048affd17bfd347a2701b2921d65ec15b39b5fd337cbef9a02`.
+`4580b08bd729845ab70b700674ceaa5de02fbb95544c9ed583af3c4919376c65`.
 The executable Go peer-wire requester oracle checkpoint is
 `7fa9c4ad6da0aa2188b185a0f02c2501b73facee`, and
 `testdata/parity/dht/metainfo_requester.jsonl` has SHA-256
@@ -1752,7 +1752,7 @@ documented above. They do not retroactively execute Go `runPersistSources`.
 Go oracle checkpoint `2f1f7c7292b749b8ef8af3aae6bf1214d2d26651`
 generated `testdata/parity/dht/dht_crawler_request_meta_info.jsonl` with
 SHA-256
-`81bfe6c1869f3d048affd17bfd347a2701b2921d65ec15b39b5fd337cbef9a02`.
+`4580b08bd729845ab70b700674ceaa5de02fbb95544c9ed583af3c4919376c65`.
 It contains exactly eight ordered rows:
 
 1. `production_source_factory_and_lifecycle_contract` (`SOURCE_ONLY`) pins the

@@ -8,7 +8,7 @@ use super::{fnv1_64, hash_indices, DecrementStartSource, StableBloomFilter, Stab
 
 const FIXTURE: &str =
     include_str!("../../../../testdata/parity/dht/dht_info_hash_block_filter.jsonl");
-const FIXTURE_SHA256: &str = "4521cfa57b4c5492a872997fe4a522aa8741a2c0c6eccb50852e35e904865695";
+const FIXTURE_SHA256: &str = "1d9239bda37212cca3cd2b93c1b9cc1238d9ce54eb465aa0bdcf6a9141321b72";
 const GO_MOD: &str = include_str!("../../../../go.mod");
 const GO_SUM: &str = include_str!("../../../../go.sum");
 const LOCAL_SOURCES: [(&str, &[u8]); 6] = [
@@ -473,7 +473,7 @@ fn expected_ast_digests() -> BTreeMap<String, String> {
         [
             (
                 "blocking.New",
-                "b0b08a55e7683980c3140ff4d8a9d41b0a70926e999fb22d83f5c5103e27362f",
+                "4fa31523ec42488b3a50b4e71e30a1e962db7e7440964f89f8429448cee51344",
             ),
             (
                 "blocking.manager.Block",
@@ -489,7 +489,7 @@ fn expected_ast_digests() -> BTreeMap<String, String> {
             ),
             (
                 "blocking.manager.flush",
-                "49ba912d948c048df8fa149414287156b145a57223ee20d8bdfd5fae1b2ddc94",
+                "e78ba6fb05664c2f06ecf04740d3c22757e02ac2c29fc50094c90603f79c264f",
             ),
             (
                 "blocking.manager.shouldFlush",
