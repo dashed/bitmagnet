@@ -322,10 +322,18 @@ After each step both must agree whether it could be done or had to wait, which s
 last one has locked, and which transaction wrote each committed row, as a connection of its own reads them. In the end
 they must agree which torrents are held, changed and gone.
 
+The definition lets a statement pass over a row that is no longer the one of its snapshot, because it can't tell an
+updated row from one that was deleted and added again. The comparison is stricter. The program knows which it was, and
+says in advance whether the statement gets the row, passes over it or has to wait. It isn't told what PostgreSQL did.
+So a `hold_unchanged` that passes over a row that nobody has locked disagrees, also where the answer would be the same.
+Only while a statement waits is the number of its rows not compared, because it hasn't sent any yet.
+
 - **1,500 generated histories**, with three torrents and up to three open transactions beside ours. Each kind of step
   and each answer has to come up in at least one of a hundred, or the test fails. In four of ten, others may add
   associations without a lock on the torrent, as Go does.
-- **The runs of the theorems about weaker rules**, one by one, with the answer that the real rule has to give.
+- **Twelve fixed runs**, each with the answer that the real rule has to give. Ten are those of the theorems about weaker
+  rules and known limits. In the other two, a flush waits for a writer that commits while a third transaction holds the
+  torrent through a foreign key, and somebody holds the torrent `FOR SHARE`.
 - **A freeze is no change.** `VACUUM FREEZE` and `VACUUM FULL` leave `xmin` as it was, and an `UPDATE` that changes no
   value gives a new one.
 

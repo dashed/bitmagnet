@@ -66,7 +66,8 @@ partial def State.turn (s : State) : State :=
 
 /-- A locking statement goes on until it is over or has to wait. PostgreSQL takes the newest version of a row that
 has changed, and passes over one that was deleted, also if there is a new one in its place. `World.step` knows only
-versions, so it lets a statement do either with a row that isn't the one of its snapshot. -/
+versions, so it lets a statement do either with a row that isn't the one of its snapshot. Here it is decided, and
+the test has to see the same. -/
 partial def State.goesOn (s : State) : State :=
   match s.world.mine.call.bind (·.visiting) with
   | some [] => (s.step .finishes).getD s

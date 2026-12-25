@@ -287,9 +287,9 @@ pub(super) fn shrink(
 }
 
 /// The runs of the theorems `without_..` and `known_limit_..`: what happens, whether
-/// the last of it can be done, and what becomes of the torrent. The others are one
-/// transaction.
-pub(super) const RUNS: [(&str, &str, &str); 10] = [
+/// the last of it can be done, and what becomes of the torrent. Two more have come
+/// up beside PostgreSQL. The others are transaction 2, unless a step says 3.
+pub(super) const RUNS: [(&str, &str, &str); 12] = [
     // Without a second read, or with one before the locks, this would be missed.
     (
         "reads, save, next, locks torrent, adds second, commits, next, next",
@@ -337,13 +337,30 @@ pub(super) const RUNS: [(&str, &str, &str); 10] = [
     ),
     // As Go's worker does it, without a lock on the torrent.
     ("reads, save, next, next, next, adds second", "yes", "saved"),
+    // A flush waits for a writer. That one commits while a third transaction holds
+    // the torrent through a foreign key, so the flush waits on, for the third one.
+    (
+        "reads, writes torrent, flush, next, next, next, 3 adds hint, commits",
+        "yes",
+        "changed",
+    ),
+    // Whoever holds the torrent `FOR SHARE` is in the way as well.
+    (
+        "reads, shares torrent, save, next, next, next",
+        "yes",
+        "changed",
+    ),
 ];
 
 pub(super) fn step_of(words: &str) -> Step {
-    let calls = |saves: &[u8], deletes: &[u8]| Step::Calls {
+    let (by, words) = match words.split_once(' ') {
+        Some(("3", words)) => (3, words),
+        _ => (2, words),
+    };
+    let calls = |saves: &[u8], deletes: &[u8], flush| Step::Calls {
         saves: saves.to_vec(),
         deletes: deletes.to_vec(),
-        flush: false,
+        flush,
     };
     let (verb, part) = words.split_once(' ').unwrap_or((words, ""));
     let part = match part {
@@ -353,14 +370,16 @@ pub(super) fn step_of(words: &str) -> Step {
         "second" => Part::Content(2),
         _ => Part::Source,
     };
-    let does = |verb| Step::Does(2, verb, Key { torrent: 7, part });
+    let does = |verb| Step::Does(by, verb, Key { torrent: 7, part });
     match verb {
         "reads" => Step::Reads,
-        "save" => calls(&[7], &[]),
-        "delete" => calls(&[], &[7]),
+        "save" => calls(&[7], &[], false),
+        "delete" => calls(&[], &[7], false),
+        "flush" => calls(&[], &[7], true),
         "next" => Step::Next,
-        "commits" => Step::Commits(2),
+        "commits" => Step::Commits(by),
         "locks" => does(Verb::Locks("NO KEY UPDATE")),
+        "shares" => does(Verb::Locks("SHARE")),
         "writes" => does(Verb::Writes),
         "adds" => does(Verb::Adds),
         "deletes" => does(Verb::Deletes),
