@@ -699,7 +699,12 @@ fn the_work(
     )
     .beside(
         "a part",
-        Some(async { part_ends.await.expect("the driver is there") }),
+        Some(async {
+            // The work has the other half. If that ends first, this goes on until the stop.
+            if part_ends.await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }),
     );
     // A task that is dropped may be in the middle of something. This one is until a step says so.
     let begin = work.begin;
