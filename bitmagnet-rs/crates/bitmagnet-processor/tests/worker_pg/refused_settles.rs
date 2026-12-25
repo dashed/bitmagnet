@@ -117,6 +117,54 @@ async fn a_job_that_cannot_be_settled_lets_the_others_pass() {
     }
 }
 
+/// The first job is replaced by two others, and PostgreSQL refuses to add them. The settle is
+/// in the same transaction, so it is refused as well.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
+async fn a_job_that_cannot_be_split_lets_the_others_pass() {
+    let pool = connect().await;
+    repair(&pool).await;
+    seed_tmdb_fixture(&pool).await;
+    // The two torrents can't be saved together, as in `a_split_commits_with_its_settle_or_not_at_all`.
+    seed_hint(
+        &pool,
+        HASH_FOUND,
+        "movie",
+        &[("content_source", "'imdb'"), ("content_id", "'tt0000042'")],
+    )
+    .await;
+    seed_torrent(&pool, HASH_A, "Synthetic Story.m4b", 60_000_000).await;
+    let both = format!(r#"{{"InfoHashes":["{HASH_LOCAL}","{HASH_FOUND}"]}}"#);
+    let refused = enqueue_raw_at(&pool, &both, 0).await;
+    let one = serde_json::to_string(&supported_params(&[HASH_A])).expect("a payload");
+    let other = enqueue_raw_at(&pool, &one, 1).await;
+    let before = job_row(&pool, &refused).await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION refuse_settle() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN RAISE EXCEPTION 'no right' USING ERRCODE = '42501'; END $$; \
+         CREATE TRIGGER refuse_settle BEFORE INSERT ON queue_jobs \
+         FOR EACH ROW EXECUTE FUNCTION refuse_settle()",
+    )
+    .execute(&pool)
+    .await
+    .expect("refuse new jobs");
+    let tmdb = FakeTmdb::new(vec![
+        ("/find/tt0000042", answer(200, None, FIND_42)),
+        ("/movie/42", answer(200, None, DETAILS_42)),
+    ]);
+    let worker = sole_worker(&pool, &tmdb);
+
+    let error = worker.run_once().await.expect_err("the split is refused");
+    assert!(error.to_string().contains("no right"), "{error}");
+    assert_eq!(job_row(&pool, &refused).await, before);
+    worker.run_once().await.expect("the other job");
+    assert_eq!(job_status(&pool, &other).await, "processed");
+    // Nobody but the two that were there, and the first one is as it was.
+    assert_eq!(queue_job_count(&pool).await, 2);
+    assert_eq!(job_row(&pool, &refused).await, before);
+    repair(&pool).await;
+}
+
 /// It is left alone for a while only, so it is done once the cause is repaired.
 #[tokio::test]
 #[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]

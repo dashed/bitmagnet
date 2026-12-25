@@ -472,7 +472,7 @@ Each job settles once, whoever fails, disconnects or dies, with Go beside it, th
 - **Evidence from elsewhere:** `driver queue_standby::*`: Here Go's own server stands by, to which the handoff gives the queue back. It runs no Rust
 - **Refused:** L2: 15 in the same campaigns; L3: 9 in the same campaigns
 - **Bounds:** Up to three jobs in the model, 100 histories with both real programs, and 50 with deadlines.
-- **Missing:** Nothing for level 3. Types keep a job from being settled twice, but nothing says so here yet.
+- **Missing:** Nothing for level 3. Types keep a job from being settled twice, but nothing says so here yet. A job whose process dies is not counted as tried.
 - **Architecture:** All claims go through one function. `process_torrent_pg.rs` still brings four statements of its own.
 - **Way to L4:** One statement with the admission as its parameter. `Held` is used up by the settle.
 - **Done when:** `SKIP LOCKED` on jobs is left in one file, and a second settle does not compile.
