@@ -1,7 +1,7 @@
 import { MantineProvider, createTheme, localStorageColorSchemeManager } from "@mantine/core";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { PropsWithChildren } from "react";
 
+import { ApiProvider } from "../api";
 import { ToastProvider } from "../components/toast";
 
 export const COLOR_SCHEME_STORAGE_KEY = "bitmagnet-color-scheme";
@@ -15,19 +15,9 @@ const theme = createTheme({
   primaryColor: "blue",
 });
 
-const queryClient = new QueryClient({
-  defaultOptions: {
-    queries: {
-      refetchOnWindowFocus: false,
-      retry: 1,
-      staleTime: 30_000,
-    },
-  },
-});
-
 export function AppProviders({ children }: PropsWithChildren) {
   return (
-    <QueryClientProvider client={queryClient}>
+    <ApiProvider>
       <MantineProvider
         colorSchemeManager={colorSchemeManager}
         defaultColorScheme="auto"
@@ -35,6 +25,6 @@ export function AppProviders({ children }: PropsWithChildren) {
       >
         <ToastProvider>{children}</ToastProvider>
       </MantineProvider>
-    </QueryClientProvider>
+    </ApiProvider>
   );
 }

@@ -1213,7 +1213,7 @@ mod tests {
                 vector.sample_infohashes_capacity
             );
             assert_eq!(
-                i64::try_from(projection.maintenance.sample_infohashes_places.get()).unwrap(),
+                i64::try_from(projection.maintenance.sample_infohashes_places.get().get()).unwrap(),
                 vector.sample_infohashes_concurrency
             );
             assert_eq!(
@@ -1230,6 +1230,7 @@ mod tests {
                         .downstream
                         .get_peers_lane
                         .worker_max_inflight
+                        .get()
                         .get()
                 )
                 .unwrap(),
@@ -1260,6 +1261,7 @@ mod tests {
                         .downstream
                         .request_meta_info_lane
                         .worker_max_inflight
+                        .get()
                         .get()
                 )
                 .unwrap(),

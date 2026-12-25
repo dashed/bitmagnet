@@ -1,16 +1,11 @@
 import { describe, expect, it } from "vitest";
 
-import {
-  normalizeBucket,
-  normalizeQueueMetrics,
-  normalizeTorrentMetrics,
-  type RawQueueMetricsBucket,
-  type RawTorrentMetricsBucket,
-} from "./normalize";
+import type { QueueMetricsBucket, TorrentMetricsBucket } from "../api";
+import { normalizeBucket, normalizeQueueMetrics, normalizeTorrentMetrics } from "./normalize";
 
 const now = "2026-07-04T12:00:00.000Z";
 
-function bucket(overrides: Partial<RawQueueMetricsBucket>): RawQueueMetricsBucket {
+function bucket(overrides: Partial<QueueMetricsBucket>): QueueMetricsBucket {
   return {
     count: 1,
     createdAtBucket: "2026-07-04T11:00:00.000Z",
@@ -22,7 +17,7 @@ function bucket(overrides: Partial<RawQueueMetricsBucket>): RawQueueMetricsBucke
   };
 }
 
-function torrentBucket(overrides: Partial<RawTorrentMetricsBucket>): RawTorrentMetricsBucket {
+function torrentBucket(overrides: Partial<TorrentMetricsBucket>): TorrentMetricsBucket {
   return {
     bucket: "2026-07-04T11:00:00.000Z",
     count: 1,
