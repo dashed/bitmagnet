@@ -9,12 +9,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use bitmagnet_db::{BoundedError, SaveError};
+use bitmagnet_db::{BoundedError, OpenTransaction, SaveError};
 use bitmagnet_queue::{
     ensure_jobs_statement, process_torrent_job, ProcessTorrentParams, ProtocolId, QueueJobOptions,
 };
 use chrono::{DateTime, Utc};
-use sqlx::{PgConnection, Row as _};
+use sqlx::Row as _;
 
 use crate::{Hint, Item};
 
@@ -52,7 +52,7 @@ impl<'a> Rows<'a> {
     }
 
     /// Makes sure that each source has a row.
-    pub(crate) async fn name_sources(&self, tx: &mut PgConnection) -> sqlx::Result<()> {
+    pub(crate) async fn name_sources(&self, mut tx: OpenTransaction<'_>) -> sqlx::Result<()> {
         let names: BTreeSet<&str> = self.links.keys().map(|(source, _)| *source).collect();
         sqlx::query(
             "INSERT INTO torrent_sources (key, name, created_at, updated_at) \
@@ -62,7 +62,7 @@ impl<'a> Rows<'a> {
              ON CONFLICT DO NOTHING",
         )
         .bind(Vec::from_iter(names))
-        .execute(tx)
+        .execute(&mut *tx)
         .await?;
         Ok(())
     }
@@ -73,7 +73,7 @@ impl<'a> Rows<'a> {
     /// could end in a deadlock.
     pub(crate) async fn hold_torrents(
         &self,
-        tx: &mut PgConnection,
+        tx: OpenTransaction<'_>,
     ) -> sqlx::Result<BTreeSet<InfoHash>> {
         let torrents = || self.torrents.values();
         let query = sqlx::query(
@@ -101,7 +101,7 @@ impl<'a> Rows<'a> {
     /// hints don't count as different.
     pub(crate) async fn save_hints(
         &self,
-        tx: &mut PgConnection,
+        tx: OpenTransaction<'_>,
     ) -> sqlx::Result<BTreeSet<InfoHash>> {
         if self.hints.is_empty() {
             return Ok(BTreeSet::new());
@@ -175,7 +175,7 @@ impl<'a> Rows<'a> {
     /// torrents. `import` is the import that has written a row last.
     pub(crate) async fn save_links(
         &self,
-        tx: &mut PgConnection,
+        tx: OpenTransaction<'_>,
         import: &str,
     ) -> sqlx::Result<BTreeSet<InfoHash>> {
         let links = || self.links.keys();
@@ -204,16 +204,16 @@ impl<'a> Rows<'a> {
 /// The torrents of the rows that `query` has written.
 async fn written(
     query: sqlx::query::Query<'_, sqlx::Postgres, sqlx::postgres::PgArguments>,
-    tx: &mut PgConnection,
+    mut tx: OpenTransaction<'_>,
 ) -> sqlx::Result<BTreeSet<InfoHash>> {
-    let rows = query.fetch_all(tx).await?;
+    let rows = query.fetch_all(&mut *tx).await?;
     rows.iter().map(|row| row.try_get("info_hash")).collect()
 }
 
 /// Asks for one job that reads all of these torrents once the transaction has committed.
 pub(crate) async fn ask_for_a_job(
     changed: BTreeSet<InfoHash>,
-    tx: &mut PgConnection,
+    mut tx: OpenTransaction<'_>,
 ) -> Result<(), SaveError> {
     if changed.is_empty() {
         return Ok(());
@@ -227,6 +227,9 @@ pub(crate) async fn ask_for_a_job(
         process_torrent_job(&params, options).map_err(|error| SaveError::Failed(error.into()))?;
     let statement = ensure_jobs_statement(std::slice::from_ref(&job))
         .map_err(|error| SaveError::Failed(error.into()))?;
-    statement.execute(tx).await.map_err(BoundedError::from)?;
+    statement
+        .execute(&mut *tx)
+        .await
+        .map_err(BoundedError::from)?;
     Ok(())
 }
