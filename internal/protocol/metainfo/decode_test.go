@@ -10,7 +10,9 @@ import (
 
 	"github.com/anacrolix/torrent/bencode"
 	ami "github.com/anacrolix/torrent/metainfo"
+	"github.com/bitmagnet-io/bitmagnet/internal/protocol"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol/metainfo"
+	"github.com/bitmagnet-io/bitmagnet/internal/protocol/untrusted"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -401,4 +403,42 @@ func TestVeryManyRealFiles(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, parsed.Info.UpvertedFiles(), n)
 	assert.Less(t, cost, 256*1024*1024)
+}
+
+// An error says whether another peer can have anything better.
+func TestErrorOfAnInfoWithTheRightHashIsARefusal(t *testing.T) {
+	t.Parallel()
+
+	good := "d6:lengthi5e4:name1:x12:piece lengthi16384e6:pieces0:e"
+	noRoom := fmt.Errorf("later: %w", untrusted.ErrNoRoom)
+
+	for name, test := range map[string]struct {
+		info    string
+		hash    protocol.ID
+		reserve error
+		refused bool
+		err     error
+	}{
+		"good":              {info: good},
+		"another hash":      {info: good, hash: protocol.ID{1}, err: nil},
+		"no room":           {info: good, reserve: noRoom, err: untrusted.ErrNoRoom},
+		"never fits":        {info: good, reserve: untrusted.ErrNeverFits, refused: true, err: untrusted.ErrNeverFits},
+		"no bencode":        {info: "d6:length", refused: true},
+		"more behind it":    {info: good + "i1e", refused: true, err: untrusted.ErrTrailing},
+		"a file of no size": {info: "d5:filesld4:pathl1:aeee4:name1:x12:piece lengthi16384e6:pieces0:e", refused: true},
+		"a negative size":   {info: "d6:lengthi-5e4:name1:x12:piece lengthi16384e6:pieces0:e", refused: true},
+	} {
+		hash := test.hash
+		if hash == (protocol.ID{}) {
+			hash = v1Hash([]byte(test.info))
+		}
+
+		_, err := metainfo.ParseMetaInfoWithin(hash, []byte(test.info), func(int) error { return test.reserve })
+		assert.Equal(t, name == "good", err == nil, name)
+		assert.Equal(t, test.refused, errors.Is(err, metainfo.ErrRefused), name)
+
+		if test.err != nil {
+			require.ErrorIs(t, err, test.err, name)
+		}
+	}
 }

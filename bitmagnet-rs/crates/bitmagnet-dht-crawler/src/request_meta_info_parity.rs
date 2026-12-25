@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{oneshot, Notify};
 
 use super::budget::DhtHeldInfo;
+use super::failure::Failure;
 use super::request_meta_info::{request_first_meta_info, RequestMetaInfoAttemptObserver};
 use super::{
     dht_persist_torrent_channel, dht_request_meta_info_channel, DefaultDhtMetaInfoBanningChecker,
@@ -1330,7 +1331,7 @@ impl RequestMetaInfoAttemptObserver for AttemptObserver {
         self.started += 1;
     }
 
-    fn request_failed(&mut self, error: RequestMetaInfoCollaboratorError) {
+    fn request_failed(&mut self, error: RequestMetaInfoCollaboratorError, _: Failure) {
         self.errors.push(error);
     }
 
@@ -1369,7 +1370,7 @@ async fn all_failures_replay_ordered_display_cause_identity_and_worker_drop() {
         &mut observer,
     )
     .await;
-    assert!(found.is_none());
+    assert!(found.is_err());
     // Go joins the errors, and nobody reads them.
     let texts: Vec<_> = observer.errors.iter().map(ToString::to_string).collect();
     assert_eq!(texts.join("\n"), row.expected.do_error);

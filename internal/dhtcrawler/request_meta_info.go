@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol"
+	"github.com/bitmagnet-io/bitmagnet/internal/protocol/metainfo"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol/metainfo/metainforequester"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol/outbound"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol/untrusted"
@@ -38,7 +39,7 @@ const maxTimePerHash = 5 * time.Minute
 
 // newPeersAsked counts how many peers were asked for a hash. The result is "found" if the last of them
 // had the metadata, "none" if all peers were asked and none had it, and "time" if the time was up. It is "no_room"
-// if there was no memory for what one of them sent.
+// if there was no memory for what one of them sent, and "refused" if the last of them had metadata that we don't take.
 func newPeersAsked() *prometheus.HistogramVec {
 	return prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Namespace: "bitmagnet",
@@ -84,6 +85,13 @@ func (c *crawler) doRequestMetaInfo(
 
 		if errors.Is(err, untrusted.ErrNoRoom) {
 			noRoom++
+		}
+
+		// The other peers have the same.
+		if errors.Is(err, metainfo.ErrRefused) {
+			c.peersAsked.WithLabelValues("refused").Observe(float64(asked))
+
+			return metainforequester.Response{}, err
 		}
 
 		if err != nil {

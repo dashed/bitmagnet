@@ -84,6 +84,32 @@ where
     }
 }
 
+/// A count that somebody else keeps, as a counter.
+struct ComputedCounter<F> {
+    /// For its description only.
+    empty: prometheus::IntCounter,
+    opts: prometheus::Opts,
+    count: F,
+}
+
+impl<F> prometheus::core::Collector for ComputedCounter<F>
+where
+    F: Fn() -> u64 + Send + Sync,
+{
+    fn desc(&self) -> Vec<&prometheus::core::Desc> {
+        prometheus::core::Collector::desc(&self.empty)
+    }
+
+    fn collect(&self) -> Vec<prometheus::proto::MetricFamily> {
+        // A new one for each scrape, so that two scrapes at a time don't add up.
+        let Ok(counter) = prometheus::IntCounter::with_opts(self.opts.clone()) else {
+            unreachable!("`empty` was made in the same way");
+        };
+        counter.inc_by((self.count)());
+        prometheus::core::Collector::collect(&counter)
+    }
+}
+
 /// Values that somebody else keeps, as one metric.
 struct ComputedGauges<F> {
     /// For its description only.
@@ -191,6 +217,26 @@ where
         .register(Box::new(ComputedGauge { gauge, value }))
         .unwrap_or_else(|error| {
             panic!("failed to register Prometheus computed gauge {name}: {error}")
+        });
+}
+
+/// Create and register a counter whose count is asked for at each scrape. It may never fall.
+///
+/// # Panics
+///
+/// Panics when the metric is invalid or conflicts with a registered collector.
+pub fn register_computed_counter<F>(name: &str, help: &str, count: F)
+where
+    F: Fn() -> u64 + Send + Sync + 'static,
+{
+    let opts = prometheus::Opts::new(name, help);
+    let empty = prometheus::IntCounter::with_opts(opts.clone()).unwrap_or_else(|error| {
+        panic!("failed to construct Prometheus computed counter {name}: {error}")
+    });
+    registry()
+        .register(Box::new(ComputedCounter { empty, opts, count }))
+        .unwrap_or_else(|error| {
+            panic!("failed to register Prometheus computed counter {name}: {error}")
         });
 }
 

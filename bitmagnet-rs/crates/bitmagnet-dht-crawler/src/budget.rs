@@ -1,11 +1,11 @@
 //! One limit for the memory of what all peers together have sent, until their torrents are saved.
 
-use std::error::Error;
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use bitmagnet_metadata_exchange::TOO_LARGE;
-use bitmagnet_metainfo::{ParseInfoError, ParsedInfo};
+use bitmagnet_metainfo::ParsedInfo;
 use tokio::sync::Notify;
 use tokio::time::{timeout_at, Instant};
 
@@ -22,17 +22,6 @@ pub(crate) enum BudgetError {
     NoRoom,
     #[error("more than one sender may ever make us hold")]
     NeverFits,
-}
-
-impl BudgetError {
-    /// The one that is behind an error, if it is about memory at all.
-    pub(crate) fn behind(error: &(dyn Error + 'static)) -> Option<Self> {
-        let mut causes = std::iter::successors(Some(error), |error| (*error).source());
-        causes.find_map(|cause| match cause.downcast_ref() {
-            Some(ParseInfoError::TooLarge) => Some(Self::NeverFits),
-            _ => cause.downcast_ref().copied(),
-        })
-    }
 }
 
 /// How many bytes we hold at most of what others send. Each of them has a [`Share`], which only grows with
@@ -75,6 +64,8 @@ struct State {
     shares: u64,
     /// The share that waits although it has something: a small one, and a large one.
     waiting: [Option<u64>; 2],
+    /// When the log last said that somebody got nothing.
+    said: Option<Instant>,
 }
 
 /// How much of a [`Budget`] is in use.
@@ -134,6 +125,20 @@ impl Inner {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// Says that somebody got nothing, but not each time. How often it happens is in the metrics.
+    fn say_that_it_is_full(&self) {
+        let mut state = self.lock();
+        if state.is_worth_a_line(Instant::now()) {
+            let held = state.held;
+            drop(state);
+            tracing::warn!(
+                held,
+                limit = self.limits.all,
+                "there is no memory left for the metadata that a peer sends"
+            );
+        }
+    }
 }
 
 /// What we hold of one sender. It goes back when this is dropped.
@@ -148,6 +153,14 @@ impl Share {
     /// Makes the share this large. If that is more than before and there is no room, it waits, but no longer
     /// than `until`. After an error the share is as it was, and whoever has it should drop it.
     pub(crate) async fn resize(&mut self, size: usize, until: Instant) -> Result<(), BudgetError> {
+        let resized = self.resize_or_wait(size, until).await;
+        if resized == Err(BudgetError::NoRoom) {
+            self.budget.say_that_it_is_full();
+        }
+        resized
+    }
+
+    async fn resize_or_wait(&mut self, size: usize, until: Instant) -> Result<(), BudgetError> {
         let budget = Arc::clone(&self.budget);
         // It stops waiting in any case, also if whoever asked has gone away.
         let _waits = StopWaiting {
@@ -219,6 +232,17 @@ impl State {
             self.waiting[kind] = Some(id);
         }
         Ok(false)
+    }
+
+    /// One line a minute.
+    fn is_worth_a_line(&mut self, now: Instant) -> bool {
+        let is_worth_it = self
+            .said
+            .is_none_or(|said| now.duration_since(said) >= Duration::from_secs(60));
+        if is_worth_it {
+            self.said = Some(now);
+        }
+        is_worth_it
     }
 
     /// Lets another share wait in place of this one, if it does.
@@ -294,8 +318,6 @@ mod drive;
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use futures::FutureExt as _;
 
     use super::*;
@@ -304,6 +326,17 @@ mod tests {
 
     fn later(seconds: u64) -> Instant {
         Instant::now() + Duration::from_secs(seconds)
+    }
+
+    #[test]
+    fn it_says_once_a_minute_that_it_is_full() {
+        let (mut state, start) = (State::default(), Instant::now());
+        let says = [0, 1, 59, 60, 61, 119, 120, 1_000, 1_059, 1_060].map(|second| {
+            let now = start + Duration::from_secs(second);
+            state.is_worth_a_line(now).then_some(second)
+        });
+        let said: Vec<_> = says.into_iter().flatten().collect();
+        assert_eq!(said, [0, 60, 120, 1_000, 1_060]);
     }
 
     /// A share with this much, which has to be there at once.

@@ -10,7 +10,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use bitmagnet_common::metrics::{
-    register_computed_counters, register_computed_gauge, register_computed_gauges,
+    register_computed_counter, register_computed_counters, register_computed_gauge,
+    register_computed_gauges,
 };
 use bitmagnet_dht::{register_inbound_metrics, DhtRuntimeHealthFailure, DhtRuntimeHealthStatus};
 use bitmagnet_dht_crawler::{
@@ -262,11 +263,11 @@ fn register_writer_metrics_from_source(source: WriterSnapshotSource) {
         "Memory for meta info that is being read or waits to be saved, as we estimate it.",
         |snapshot| snapshot.downstream.budget.held as f64,
     );
-    register_snapshot_gauge(
-        &source,
+    let requests = source.clone();
+    register_computed_counter(
         "bitmagnet_meta_info_requester_waits_total",
         "Total number of times that a meta info request had to wait for memory.",
-        |snapshot| snapshot.downstream.budget.waits as f64,
+        move || requests.snapshot().downstream.budget.waits,
     );
     let requests = source.clone();
     register_computed_counters(
@@ -637,6 +638,14 @@ mod tests {
             "bitmagnet_meta_info_requester_no_room_total{reason=\"too_large\"} 71",
         ] {
             assert!(metrics.lines().any(|line| line == expected), "{expected}");
+        }
+        let types = metrics
+            .lines()
+            .filter_map(|line| line.strip_prefix("# TYPE "));
+        let totals: Vec<_> = types.filter(|line| line.contains("_total ")).collect();
+        assert!(totals.len() >= 3, "{totals:?}");
+        for line in totals {
+            assert!(line.ends_with(" counter"), "{line}");
         }
     }
 }

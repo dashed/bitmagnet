@@ -1072,7 +1072,10 @@ impl Crawler {
                 ["NotLookedUp", triage.lookup_failure_dropped],
                 ["NoNode", get_peers.queries_failed + get_peers.queries_not_sent],
                 ["NoPeers", get_peers.responses_without_peers],
-                ["NoInfo", meta_info.all_peers_failed + meta_info.out_of_time],
+                [
+                    "NoInfo",
+                    meta_info.all_peers_failed + meta_info.torrents_refused + meta_info.out_of_time,
+                ],
                 ["IsBanned", meta_info.banned],
                 ["TorrentRefused", torrent.writer_rejected_projected],
                 ["TorrentUnheard", torrent.writer_outcome_unknown_projected],

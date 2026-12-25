@@ -11,6 +11,10 @@ import (
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol/untrusted"
 )
 
+// ErrRefused is for an info that has the hash that was asked for, and that we don't take. Whoever has the torrent has
+// the same info.
+var ErrRefused = errors.New("the info of this torrent is refused")
+
 // ParsedInfo is the result of parsing and verifying a raw info dictionary: the
 // decoded info plus its BitTorrent v1/v2 (BEP 52) identity.
 type ParsedInfo struct {
@@ -38,6 +42,8 @@ func ParseMetaInfoBytes(infoHash protocol.ID, metaInfoBytes []byte) (ParsedInfo,
 
 // ParseMetaInfoWithin is ParseMetaInfoBytes for bytes that count against a budget. Before anything is
 // decoded, it calls reserve with about how much memory the info will take until it is saved.
+//
+// Any error about an info with the right hash is an ErrRefused, unless there is no room for it at the moment.
 func ParseMetaInfoWithin(
 	infoHash protocol.ID,
 	metaInfoBytes []byte,
@@ -56,6 +62,20 @@ func ParseMetaInfoWithin(
 		return ParsedInfo{}, errors.New("info bytes have wrong hash")
 	}
 
+	parsed, err := parseVerified(metaInfoBytes, v1, protocol.InfoHashV2(v2), reserve)
+	if err != nil && !errors.Is(err, untrusted.ErrNoRoom) {
+		err = fmt.Errorf("%w: %w", ErrRefused, err)
+	}
+
+	return parsed, err
+}
+
+func parseVerified(
+	metaInfoBytes []byte,
+	v1 protocol.ID,
+	v2 protocol.InfoHashV2,
+	reserve func(size int) error,
+) (ParsedInfo, error) {
 	checked, rest, checkErr := untrusted.Check(metaInfoBytes)
 	if checkErr != nil {
 		return ParsedInfo{}, fmt.Errorf("error checking info bytes: %w", checkErr)
@@ -89,8 +109,7 @@ func ParseMetaInfoWithin(
 	}
 
 	if info.HasV1() {
-		hashV1 := v1
-		parsed.InfoHashV1 = &hashV1
+		parsed.InfoHashV1 = &v1
 	}
 
 	if info.HasV2() {
@@ -99,8 +118,7 @@ func ParseMetaInfoWithin(
 			return ParsedInfo{}, errors.New("info has no piece length")
 		}
 
-		hashV2 := protocol.InfoHashV2(v2)
-		parsed.InfoHashV2 = &hashV2
+		parsed.InfoHashV2 = &v2
 		parsed.MetaVersion = 2
 	}
 

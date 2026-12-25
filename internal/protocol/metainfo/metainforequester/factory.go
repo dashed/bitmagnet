@@ -60,9 +60,8 @@ func New(p Params) Result {
 				requester: collector,
 				// we make way to many requests to usefully log everything, but having a sample is
 				// helpful:
-				logger: p.Logger.WithOptions(zap.WrapCore(func(core zapcore.Core) zapcore.Core {
-					return zapcore.NewSamplerWithOptions(core, time.Minute, 10, 0)
-				})).Named("meta_info_requester"),
+				logger:   linesPerMinute(p.Logger, 10),
+				noMemory: linesPerMinute(p.Logger, 1),
 			},
 			limiter: concurrency.NewKeyedLimiter(rate.Every(time.Second/2), 4, 1000, time.Second*20),
 		},
@@ -75,4 +74,11 @@ func New(p Params) Result {
 		WaitsTotal:          collector.waitsTotal,
 		NoRoomTotal:         collector.noRoomTotal,
 	}
+}
+
+// linesPerMinute returns a logger that drops all but the first lines of a minute with the same text.
+func linesPerMinute(logger *zap.SugaredLogger, lines int) *zap.SugaredLogger {
+	return logger.WithOptions(zap.WrapCore(func(core zapcore.Core) zapcore.Core {
+		return zapcore.NewSamplerWithOptions(core, time.Minute, lines, 0)
+	})).Named("meta_info_requester")
 }

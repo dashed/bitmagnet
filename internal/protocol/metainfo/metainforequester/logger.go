@@ -2,15 +2,19 @@ package metainforequester
 
 import (
 	"context"
+	"errors"
 	"net/netip"
 	"time"
 
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol"
+	"github.com/bitmagnet-io/bitmagnet/internal/protocol/untrusted"
 	"go.uber.org/zap"
 )
 
 type requestLogger struct {
-	logger    *zap.SugaredLogger
+	logger *zap.SugaredLogger
+	// noMemory gets a line when there was no memory for what a peer sent.
+	noMemory  *zap.SugaredLogger
 	requester Requester
 }
 
@@ -35,6 +39,10 @@ func (r requestLogger) Request(ctx context.Context, infoHash protocol.ID, addr n
 	}
 
 	r.logger.Debugw(message, keyValues...)
+
+	if errors.Is(err, untrusted.ErrNoRoom) {
+		r.noMemory.Warn("there is no memory left for the metadata that a peer sends")
+	}
 
 	return resp, err
 }

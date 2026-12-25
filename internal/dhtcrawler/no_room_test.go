@@ -4,24 +4,32 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol"
+	"github.com/bitmagnet-io/bitmagnet/internal/protocol/metainfo"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol/untrusted"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-var errNoAnswer = errors.New("no answer")
+var (
+	errNoAnswer = errors.New("no answer")
+	errRefused  = fmt.Errorf("%w: %w", metainfo.ErrRefused, metainfo.ErrTooLarge)
+)
 
 func TestNoRoomIsAResultOfItsOwn(t *testing.T) {
 	t.Parallel()
 
 	for name, test := range map[string]struct {
+		// The peers after the last answer are not asked.
 		answers []error
 		result  string
 	}{
+		"refused by us":           {[]error{errNoAnswer, errRefused}, "refused"},
+		"refused, after no room":  {[]error{untrusted.ErrNoRoom, errRefused}, "refused"},
 		"nobody has it":           {[]error{errNoAnswer, errNoAnswer}, "none"},
 		"no room for one":         {[]error{errNoAnswer, untrusted.ErrNoRoom, errNoAnswer}, "no_room"},
 		"the next one is smaller": {[]error{untrusted.ErrNoRoom, nil}, "found"},
@@ -34,7 +42,12 @@ func TestNoRoomIsAResultOfItsOwn(t *testing.T) {
 			return test.answers[asked-1]
 		})
 
-		_, err := c.doRequestMetaInfo(context.Background(), protocol.ID{}, numberedPeers(len(test.answers)))
+		peers := len(test.answers)
+		if test.result == "refused" {
+			peers += 3
+		}
+
+		_, err := c.doRequestMetaInfo(context.Background(), protocol.ID{}, numberedPeers(peers))
 		assert.Equal(t, test.answers[len(test.answers)-1] == nil, err == nil, name)
 		assert.Equal(t, len(test.answers), asked, name)
 
@@ -52,7 +65,7 @@ func TestHashWithoutRoomIsTakenAgain(t *testing.T) {
 	for _, test := range []struct {
 		err   error
 		again bool
-	}{{errNoAnswer, false}, {untrusted.ErrNoRoom, true}, {untrusted.ErrNeverFits, false}} {
+	}{{errNoAnswer, false}, {untrusted.ErrNoRoom, true}, {errRefused, false}} {
 		c, table := replyCrawler(replies{})
 		c.metainfoRequester = requesterFunc(func(context.Context) error { return test.err })
 

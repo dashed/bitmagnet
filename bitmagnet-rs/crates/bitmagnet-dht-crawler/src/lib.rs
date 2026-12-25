@@ -20,6 +20,7 @@ mod chunks;
 mod counted_memory;
 mod course;
 mod downstream_composition;
+mod failure;
 mod get_peers;
 mod info_hash_triage;
 mod node_query;
