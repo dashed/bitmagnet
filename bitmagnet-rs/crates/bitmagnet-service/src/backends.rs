@@ -104,7 +104,7 @@ mod tests {
     fn an_error_says_whether_to_try_again() {
         let boom = || "boom".to_owned();
         for (error, expected, is_temporary) in [
-            (Index::Busy.into(), "too many searches at once", true),
+            (Index::Busy.into(), "too many large requests at once", true),
             (Index::Other(boom()).into(), "boom", true),
             (
                 Index::TimedOut.into(),

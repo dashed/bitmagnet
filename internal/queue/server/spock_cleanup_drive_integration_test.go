@@ -352,7 +352,7 @@ func (d *cleanupDrive) step(action string, args []json.RawMessage) error {
 	read := func(into ...any) error { return spockdrive.Args(args, into...) }
 
 	switch action {
-	case "enqueue", "claim":
+	case stepEnqueue, "claim":
 		if err := read(&job); err != nil {
 			return err
 		}

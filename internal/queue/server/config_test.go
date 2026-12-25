@@ -122,20 +122,21 @@ func TestConfigResolvesStandbyFromEnv(t *testing.T) {
 func TestConfigRejectsUnparsableStandbyLag(t *testing.T) {
 	t.Parallel()
 
-	_, err := config.New(config.Params{
-		Specs: []config.Spec{{
-			Key:          "queue_server",
-			DefaultValue: NewDefaultConfig(),
-		}},
-		Resolvers: []configresolver.Resolver{
-			configresolver.NewEnv(map[string]string{
-				"QUEUE_SERVER_STANDBY_LAG": "fifteen minutes",
-			}),
-		},
-		Validate: validator.New(),
-	})
-	if err == nil {
-		t.Fatal("resolving an unparsable QUEUE_SERVER_STANDBY_LAG succeeded, want an error")
+	// A number without a unit would be nanoseconds, and then Go takes every due job.
+	for _, lag := range []string{"fifteen minutes", "15"} {
+		_, err := config.New(config.Params{
+			Specs: []config.Spec{{
+				Key:          "queue_server",
+				DefaultValue: NewDefaultConfig(),
+			}},
+			Resolvers: []configresolver.Resolver{
+				configresolver.NewEnv(map[string]string{"QUEUE_SERVER_STANDBY_LAG": lag}),
+			},
+			Validate: validator.New(),
+		})
+		if err == nil {
+			t.Errorf("QUEUE_SERVER_STANDBY_LAG=%q was accepted, want an error", lag)
+		}
 	}
 }
 

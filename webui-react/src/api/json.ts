@@ -45,6 +45,20 @@ function post<Path extends PathsWith<"post">, Request, Answer>(
 /** The server's own limit is 30 seconds, and then it says so. */
 const TIME_LIMIT_MS = 60_000;
 
+/** With each code that a server can give. One that is missing here does not compile. */
+const REASONS: Record<Schemas["ErrorCode"], Failure["reason"]> = {
+  busy: "refused",
+  // Something broke in the middle of it.
+  internal: "unclear",
+  invalid_request: "refused",
+  method_not_allowed: "other_server",
+  not_found: "other_server",
+  not_json: "refused",
+  timed_out: "timed_out",
+  too_large: "refused",
+  unavailable: "refused",
+};
+
 function failure(status: number, body: unknown): Failure | null {
   if (status < 400 && body !== undefined) {
     return null;
@@ -57,25 +71,22 @@ function failure(status: number, body: unknown): Failure | null {
       ? OTHER_SERVER
       : {
           message: `The server answered with the status ${status}.`,
-          reason: "refused",
+          reason: "unclear",
           temporary: status >= 500,
         };
   }
 
-  switch (error.code) {
-    case "method_not_allowed":
-    case "not_found":
-      return OTHER_SERVER;
-    case "timed_out":
-      return { message: error.message, reason: "timed_out", temporary: error.temporary };
-    default:
-      return {
+  // A newer server can have a code that this page doesn't know.
+  const reason = (REASONS as Partial<Record<string, Failure["reason"]>>)[error.code] ?? "unclear";
+
+  return reason === "other_server"
+    ? OTHER_SERVER
+    : {
         field: error.field ?? undefined,
         message: error.message,
-        reason: "refused",
+        reason,
         temporary: error.temporary,
       };
-  }
 }
 
 // The torrent search
