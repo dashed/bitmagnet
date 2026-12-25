@@ -1,0 +1,143 @@
+# What the JSON API says about one torrent, its files and the tags.
+
+[programs.go_parity]
+cargo = "-p bitmagnet-api --test go_parity"
+databases = { BITMAGNET_SEARCH_TEST_DATABASE_URL = "bitmagnet_reads_test" }
+helpers = { BITMAGNET_GO_SERVER = "go-server" }
+
+[programs.api_requests]
+cargo = "-p bitmagnet-api --test requests"
+
+[programs.service]
+cargo = "-p bitmagnet-service --lib"
+
+[[bugs]]
+name = "the content that was saved first is shown"
+file = "crates/bitmagnet-service/src/catalog/detail.rs"
+edits = [
+  { old = "ORDER BY torrent_contents.updated_at DESC", new = "ORDER BY torrent_contents.updated_at" },
+]
+caught_by = [
+  { program = "go_parity", test = "reads::both_know_the_same_about_a_torrent", message = "detail.classified." },
+]
+
+[[bugs]]
+name = "a torrent that nobody has looked at is not there"
+file = "crates/bitmagnet-service/src/catalog/detail.rs"
+edits = [
+  { old = "LEFT JOIN LATERAL (", new = "JOIN LATERAL (" },
+]
+caught_by = [
+  { program = "go_parity", test = "reads::both_know_the_same_about_a_torrent", message = "is there: go: true rust: false" },
+]
+
+[[bugs]]
+name = "a source that does not know when is believed"
+file = "crates/bitmagnet-service/src/catalog/detail.rs"
+edits = [
+  { old = ".filter(|given| *given > YEAR_2000)", new = ".filter(|given| *given > YEAR_2000 || true)" },
+]
+caught_by = [
+  { program = "service", test = "catalog::detail::tests::it_was_published_when_the_first_source_had_it", message = "left: UnixMicros(0) right: UnixMicros(1999999999000000)" },
+]
+
+[[bugs]]
+name = "a film has no page but the one at its own source"
+file = "crates/bitmagnet-service/src/catalog/detail.rs"
+edits = [
+  { old = "at_home.chain(elsewhere)", new = "at_home.chain(elsewhere.take(0))" },
+]
+caught_by = [
+  { program = "go_parity", test = "reads::both_know_the_same_about_a_torrent", message = "detail.classified.content.externalLinks" },
+]
+
+[[bugs]]
+name = "files that are kept as rows are not found"
+file = "crates/bitmagnet-service/src/catalog/stored_files.rs"
+edits = [
+  { old = "torrent.too_large.is_none() && torrent.has_rows", new = "torrent.too_large.is_none() && torrent.has_rows && false" },
+]
+caught_by = [
+  { program = "go_parity", test = "reads::both_know_the_same_about_a_torrent", message = "rows and list.items" },
+]
+
+[[bugs]]
+name = "a list that can't be read is empty"
+file = "crates/bitmagnet-service/src/catalog/stored_files.rs"
+edits = [
+  { old = "Err(error) => Err(damaged(", new = "Err(_) if true => Ok(Vec::new()), Err(error) => Err(damaged(" },
+]
+caught_by = [
+  { program = "service", test = "catalog::stored_files::tests::a_list_that_cannot_be_read_is_not_empty", message = "matches!(unpacked(b\"no list\", hash), Err(Error::Damaged))" },
+]
+
+[[bugs]]
+name = "files that are level turn around with the order"
+file = "crates/bitmagnet-service/src/catalog/stored_files.rs"
+edits = [
+  { old = "            by.reverse()", new = "            by.then_with(|| place(left).cmp(&place(right))).reverse()" },
+]
+caught_by = [
+  { program = "go_parity", test = "reads::both_know_the_same_about_a_torrent", message = "files.items" },
+  { program = "service", test = "catalog::stored_files::tests::files_that_are_level_keep_the_order_of_the_torrent", message = "left: [3, 2, 0, 1] right: [3, 0, 2, 1]" },
+]
+
+[[bugs]]
+name = "the last page offers another one"
+file = "crates/bitmagnet-service/src/catalog/stored_files.rs"
+edits = [
+  { old = "listed > offset.saturating_add(limit)", new = "listed >= offset.saturating_add(limit)" },
+]
+caught_by = [
+  { program = "go_parity", test = "reads::both_know_the_same_about_a_torrent", message = "files.hasNextPage" },
+]
+
+[[bugs]]
+name = "a torrent with a part of its list has no more files"
+file = "crates/bitmagnet-service/src/catalog/stored_files.rs"
+edits = [
+  { old = "count.map(|count| count.max(listed))", new = "count.map(|_| listed)" },
+]
+caught_by = [
+  { program = "service", test = "catalog::stored_files::tests::it_says_how_many_files_there_are_and_how_many_are_listed", message = "left: (Some(2), 2) right: (Some(1001), 2): OverThreshold" },
+]
+
+[[bugs]]
+name = "a prefix is a pattern"
+file = "crates/bitmagnet-service/src/catalog.rs"
+edits = [
+  { old = "starts_with(name, $1)", new = "name LIKE $1 || '%'" },
+]
+caught_by = [
+  { program = "go_parity", test = "reads::both_know_the_same_about_a_torrent", message = "tags.suggestions" },
+]
+
+[[bugs]]
+name = "the rarest tags come first"
+file = "crates/bitmagnet-service/src/catalog.rs"
+edits = [
+  { old = "ORDER BY count DESC, name", new = "ORDER BY count, name" },
+]
+caught_by = [
+  { program = "go_parity", test = "reads::both_know_the_same_about_a_torrent", message = "tags.suggestions" },
+]
+
+[[bugs]]
+name = "a read has no limit of its own"
+file = "crates/bitmagnet-service/src/catalog.rs"
+edits = [
+  { old = "Instant::now() + self.time_limit", new = "Instant::now() + self.time_limit * 100" },
+]
+caught_by = [
+  { program = "api_requests", test = "a_database_that_is_away_is_no_empty_answer", message = "left: 30 right: 5" },
+]
+
+[[bugs]]
+name = "the API's role may not read files that are kept as rows"
+file = "crates/bitmagnet-api/rights.sql"
+edits = [
+  { old = "GRANT SELECT ON torrent_files TO bitmagnet_api;", new = "" },
+]
+caught_by = [
+  { program = "go_parity", test = "reads::both_know_the_same_about_a_torrent", message = "503 Service Unavailable" },
+]

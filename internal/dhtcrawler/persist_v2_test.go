@@ -159,9 +159,10 @@ func TestCreateTorrentModelV2OverThreshold(t *testing.T) {
 	torrent, err := createTorrentModel(hash, parsed, false, 3)
 	require.NoError(t, err)
 
-	// Over threshold: status flips, full count retained, rows capped at threshold.
+	// Over the limit it has its count, and no list.
 	assert.Equal(t, model.FilesStatusOverThreshold, torrent.FilesStatus)
 	require.True(t, torrent.FilesCount.Valid)
 	assert.Equal(t, uint(total), torrent.FilesCount.Uint)
-	assert.Len(t, torrent.Files, 3)
+	assert.Empty(t, torrent.Files)
+	assert.Nil(t, torrent.FilesData)
 }

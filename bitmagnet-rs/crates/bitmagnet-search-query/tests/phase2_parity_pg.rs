@@ -28,6 +28,7 @@ use serde_json::{json, Map, Value};
 use sqlx::PgPool;
 use std::collections::BTreeSet;
 use tokio::runtime::Handle;
+use tokio::time::{Duration, Instant};
 
 const SUBSYSTEM: &str = "searchquery_phase2";
 
@@ -50,7 +51,7 @@ impl Driver for Phase2SearchDriver {
     fn run(&self, input: &Value) -> Result<Value> {
         let input: FixtureInput = serde_json::from_value(input.clone())?;
         let result = self.handle.block_on(search(
-            Reader::without_limit(&self.pool),
+            Reader::until(&self.pool, Instant::now() + Duration::from_secs(60)),
             &input.options,
             &input.config,
             HydrateOptions::default(),
