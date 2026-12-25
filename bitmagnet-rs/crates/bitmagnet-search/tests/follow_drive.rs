@@ -3,10 +3,11 @@
 //! index. `docs/dev/rust-rewrite/spec/drive-index-follower.sh` starts it.
 //!
 //! What is real: the follower, in a process of its own, which is killed with
-//! `SIGKILL`; PostgreSQL, whose triggers record the deletions and what is pruned of them,
-//! by the statement of `merge-base`; and the Tantivy index and the watermark file, on disk. The errors are real too: a table is missing, or a
-//! directory cannot be written. Only a lost answer is made up, and a commit whose last step
-//! or whose sync fails.
+//! `SIGKILL`; PostgreSQL, whose triggers record the deletions and how far they were
+//! pruned; the statement with which `merge-base` prunes; and the Tantivy index and the
+//! watermark file, on disk. The errors are real too: a table is missing, or a directory
+//! cannot be written. Only a lost answer is made up, and a commit whose last step or
+//! whose sync fails.
 //! What stands in: the driver sets the clock and the time of each change. The follower
 //! stops where it asks its index to refresh a batch, and goes on when spock says so. The
 //! index lies on a [`Disk`], which fails those two, and which can lose what was not synced

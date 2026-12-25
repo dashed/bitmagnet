@@ -16,7 +16,7 @@ edits = [
   { old = "        self.look_for_missed_deletions(pool).await?;\n        write_watermark", new = "        let _ = pool;\n        write_watermark" },
 ]
 caught_by = [
-  { program = "model", driver = "main_follower_prunes", ends = "diverges" },
+  { program = "model", driver = "main_follower_prunes", ends = "diverges", at = "refresh" },
 ]
 
 [[bugs]]
@@ -27,7 +27,7 @@ edits = [
 ]
 caught_by = [
   { program = "follow_pg", test = "cases::a_deletion_pruned_before_it_is_read_needs_a_new_index", message = "assertion `left == right` failed" },
-  { program = "model", driver = "main_follower_prunes", ends = "diverges" },
+  { program = "model", driver = "main_follower_prunes", ends = "diverges", at = "take_up" },
 ]
 
 [[bugs]]
@@ -38,7 +38,7 @@ edits = [
 ]
 caught_by = [
   { program = "follow_pg", test = "cases::a_prune_of_what_was_read_stops_nobody", message = "assertion `left == right` failed" },
-  { program = "model", driver = "main_follower_prunes", ends = "diverges" },
+  { program = "model", driver = "main_follower_prunes", ends = "diverges", at = "take_up" },
 ]
 
 [[bugs]]
