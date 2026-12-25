@@ -55,6 +55,7 @@ jobs:
           enclosed "$(go env GOPATH)/bin/goose" -dir migrations postgres \
             "$BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL?sslmode=disable" up
       - name: Whole crawlers
+        if: ${{ !cancelled() }}
         working-directory: bitmagnet-rs
         run: |
           BITMAGNET_GO_PROGRAM="$RUNNER_TEMP/bitmagnet" enclosed \

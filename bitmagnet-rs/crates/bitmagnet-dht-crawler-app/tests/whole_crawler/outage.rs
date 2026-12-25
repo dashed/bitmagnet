@@ -86,7 +86,7 @@ fn wait(crawler: &mut Crawler, time: Duration) {
 }
 
 /// What became of it, and whether it saved again by itself.
-fn lose_the_database(life: &Life, after: Duration, is_watched: bool) -> (String, bool) {
+fn lose_the_database(life: &Life<'_>, after: Duration, is_watched: bool) -> (String, bool) {
     let mut told = format!(
         "Life {}, database gone after {:.1} s, {}: ",
         life.number,
@@ -154,7 +154,7 @@ fn live(enclosed: &Enclosed, runtime: &Runtime, number: u16, world: &World) -> (
         door,
     };
     let after = FIRST + APART * u32::from(number);
-    let outcome = lose_the_database(&life, after, number % 2 == 0);
+    let outcome = lose_the_database(&life, after, number.is_multiple_of(2));
     assert_eq!(life.network.seen().strange, [""; 0]);
     runtime.block_on(life.database.drop());
     println!("{}", outcome.0);
