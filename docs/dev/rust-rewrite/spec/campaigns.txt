@@ -211,6 +211,26 @@ model crawler_stages::driven_with_room_for_two                   ok in only 1 st
 model crawler_stages::busy                                       ok in only 1 states
 model crawler_stages::busy_with_room_for_two                     ok in only 1 states
 
+model metadata_exchange::two_pieces                            ok
+model metadata_exchange::one_piece                             ok
+model metadata_exchange::three_pieces                          ok
+model metadata_exchange::bug_takes_any_greeting                invariant State::it_asks_only_for_what_it_can_take
+model metadata_exchange::bug_takes_metadata_that_is_too_large  invariant State::it_asks_only_for_what_it_can_take
+model metadata_exchange::bug_refuses_the_largest               invariant State::who_sends_all_pieces_once_is_heard
+model metadata_exchange::bug_passes_over_a_rejection           invariant State::what_is_wrong_ends_it_at_once
+model metadata_exchange::bug_takes_a_piece_twice               invariant State::what_is_wrong_ends_it_at_once
+model metadata_exchange::bug_takes_any_length                  invariant State::what_is_wrong_ends_it_at_once
+model metadata_exchange::bug_takes_the_short_piece_only_last   invariant State::who_sends_all_pieces_once_is_heard
+model metadata_exchange::bug_writes_at_the_next_place          invariant State::who_sends_all_pieces_once_is_heard
+model metadata_exchange::bug_stops_one_piece_early             invariant State::who_sends_all_pieces_once_is_heard
+model metadata_exchange::bug_compares_nothing                  invariant State::metadata_is_what_was_asked_for
+model metadata_exchange::bug_goes_on_after_its_end             step_property State::an_end_is_an_end
+model metadata_exchange::bug_refuses_everything                invariant State::who_sends_all_pieces_once_is_heard
+model metadata_exchange::driven                                ok in only 1 states
+model metadata_exchange::driven_by_one_who_has_it              ok in only 1 states
+model metadata_exchange::driven_with_one_piece                 ok in only 1 states
+model metadata_exchange::driven_with_three_pieces              ok in only 1 states
+
 model stage_ledger::small                                         ok
 model stage_ledger::small_one_at_a_time                           ok
 model stage_ledger::a_closed_stage_ends                           ok
@@ -646,6 +666,15 @@ driver crawler_stages::bug_the_real_maintenance_waits_for_the_way_back  works  d
 driver crawler_stages::before_the_real_crawler_was_dropped              works  diverges
 driver crawler_stages::before_the_real_crawler_waited_for_a_signal      works  diverges
 
+driver metadata_exchange::metadata_exchange                                       works  ok in 150 runs
+driver metadata_exchange::metadata_exchange_with_who_has_it                       works  ok in 60 runs
+driver metadata_exchange::metadata_exchange_to_every_corner                       works  ok in 60 runs
+driver metadata_exchange::metadata_exchange_of_one_full_piece                     works  ok in 20 runs
+driver metadata_exchange::metadata_exchange_of_three_full_pieces                  works  ok in 60 runs
+driver metadata_exchange::bug_metadata_exchange_gives_each_piece_the_next_number  works  diverges
+driver metadata_exchange::bug_metadata_exchange_overlooks_a_rejection             works  diverges
+driver metadata_exchange::bug_metadata_exchange_refuses_everything                works  refused_enabled before its first step
+
 driver stage_ledger::real_ledger                                  works  ok in 200 runs
 driver stage_ledger::real_ledger_one_at_a_time                    works  ok in 200 runs
 driver stage_ledger::bug_refuses_everything                       works  refused_enabled before its first step
@@ -941,9 +970,11 @@ generated crawler_histories::asks-on                         failed 0 tests
 generated crawler_histories::maintenance-waits               failed 0 tests
 generated crawler_histories::drops-the-crawler               failed 23 tests
 generated crawler_histories::only-a-signal-starts-the-clock  failed 0 tests
+generated metadata_exchange                                  passed 1000 tests
 
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::every_history_of_the_crawler_is_one_of_the_model  ok
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::histories_find_each_broken_crawler                ok
+test bitmagnet_dht_crawler::peer_wire_meta_info_requester::histories::every_conversation_ends_as_it_should                             ok
 
 [stores-pg]
 

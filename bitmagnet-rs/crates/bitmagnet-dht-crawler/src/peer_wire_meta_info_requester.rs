@@ -32,6 +32,10 @@ pub(crate) const DHT_PEER_WIRE_MAX_METADATA_SIZE: usize = TOO_LARGE;
 pub(crate) const DHT_PEER_WIRE_LOCAL_UT_METADATA_ID: u8 = 1;
 
 #[cfg(test)]
+mod drive;
+#[cfg(test)]
+mod histories;
+#[cfg(test)]
 mod steps;
 #[cfg(test)]
 pub(super) use steps::*;

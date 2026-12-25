@@ -1,0 +1,607 @@
+// One peer is asked for the metadata of a torrent: which of its messages count, and when the crawler has it.
+//
+// Code: bitmagnet-metadata-exchange decides, and peer_wire_meta_info_requester.rs in the crawler reads and writes.
+// A peer first greets, then says how large the metadata is and how it wants to be asked, and then sends pieces.
+// It can send anything at any time, also after the crawler has left.
+//
+// A step is one message of the peer. The crawler answers each at once: it goes on, or it has ended.
+
+const PIECES: Nat;
+// Messages after the offer, in all.
+const MESSAGES: Nat;
+// Metadata of the largest size that is taken has so many pieces.
+const MOST_PIECES: Nat = 640;
+
+type Flaw =
+    | TakesAnyGreeting
+    // The limit is off by one.
+    | TakesMetadataThatIsTooLarge
+    | RefusesTheLargest
+    | PassesOverARejection
+    | TakesAPieceTwice
+    | TakesAnyLength
+    // It counts the bytes, and so a short last piece can't come before the others. The Go crawler does that.
+    | TakesTheShortPieceOnlyLast
+    // A piece gets the place of the one that is missing first.
+    | WritesAtTheNextPlace
+    | StopsOnePieceEarly
+    | ComparesNothing
+    | GoesOnAfterItsEnd
+    | RefusesEverything
+
+const FLAWS: Set<Flaw>;
+
+type Greeting =
+    | AsAsked
+    | OfAnotherProtocol
+    | WithoutExtensions
+    | AboutAnotherTorrent
+
+type Size =
+    | TheSize
+    // One byte less than what is too large. No torrent here has it, so no piece comes after it.
+    | Largest
+    | TooLarge
+    | Zero
+    | Negative
+    | NoSize
+
+// How the peer wants to be asked.
+type Number =
+    | First
+    | Last
+    | AfterTheLast
+    | BeforeTheFirst
+    | NoNumber
+
+type Length =
+    | Whole
+    | Short
+    | Long
+
+// What the message of a piece says about the size of all.
+type Says =
+    | NothingMore
+    | TheSame
+    | Another
+
+// Messages that bring no piece and reject none.
+type Other =
+    | Question
+    | OfUnknownKind
+    | OfAnotherExtension
+    | OfTheProtocol
+    | KeepAlive
+
+type Message =
+    | Piece { at: Int, length: Length, says: Says, is_true: Bool }
+    | Rejection
+    | Passing { what: Other }
+
+type Why =
+    | Protocol
+    | Extensions
+    | Torrent
+    | ItsSize
+    | ItsNumber
+    | Rejected
+    | OtherSize
+    | NoSuchPiece
+    | Twice
+    | ItsLength
+
+type End =
+    | Refused { why: Why }
+    // It has all pieces, and they aren't the metadata of this torrent.
+    | WrongHash
+    | Got
+
+fn is_piece(message: Message) -> Bool {
+    match message {
+        Piece { .. } => true,
+        _ => false,
+    }
+}
+
+struct State {
+    greeting: Option<Greeting>,
+    offer: Option<Size>,
+    // So many pieces it has asked for.
+    asked: Nat,
+    sent: Seq<Message>,
+    // What of that has come after the end.
+    late: Nat,
+    end: Option<End>,
+}
+
+impl State {
+    action init() -> State {
+        State { greeting: None, offer: None, asked: 0, sent: [], late: 0, end: None, }
+    }
+
+    // ---- What the crawler does
+
+    fn refuse(self, why: Why) -> State {
+        Self {
+            ..self,
+            end: Some(Refused { why: why }),
+        }
+    }
+
+    action greets(self, how: Greeting) -> State {
+        require self.greeting == None;
+        let next = Self {
+            ..self,
+            greeting: Some(how),
+        };
+        if RefusesEverything in FLAWS {
+            next.refuse(Protocol)
+        } else if TakesAnyGreeting in FLAWS {
+            next
+        } else {
+            match how {
+                AsAsked => next,
+                OfAnotherProtocol => next.refuse(Protocol),
+                WithoutExtensions => next.refuse(Extensions),
+                AboutAnotherTorrent => next.refuse(Torrent),
+            }
+        }
+    }
+
+    action offers(self, size: Size, number: Number) -> State {
+        require self.greeting != None && self.offer == None && self.end == None;
+        let next = Self {
+            ..self,
+            offer: Some(size),
+        };
+        let is_size = size == TheSize
+        || (size == Largest && !(RefusesTheLargest in FLAWS))
+        || (size == TooLarge && TakesMetadataThatIsTooLarge in FLAWS);
+        if !is_size {
+            next.refuse(ItsSize)
+        } else if !(number in {First, Last}) {
+            next.refuse(ItsNumber)
+        } else {
+            Self {
+                ..next,
+                asked: if size == TheSize { PIECES } else { MOST_PIECES },
+            }
+        }
+    }
+
+    // Whether the crawler has a piece with this number.
+    fn has(self, n: Int) -> Bool {
+        self.sent.any(
+            fn(message) {
+                match message {
+                    Piece { at,.. } => at == n,
+                    _ => false,
+                }
+            }
+        )
+    }
+
+    fn pieces(self) -> Seq<Message> {
+        self.sent.filter(is_piece)
+    }
+
+    // One message after the end shows whether it still counts.
+    fn can_send(self) -> Bool {
+        self.offer == Some(TheSize)
+        && self.asked > 0
+        && self.sent.len() < MESSAGES
+        && self.late == 0
+    }
+
+    fn with(self, message: Message) -> State {
+        Self {
+            ..self,
+            sent: self.sent.push(message),
+            late: self.late + if self.end == None { 0 } else { 1 },
+        }
+    }
+
+    fn is_true_so_far(self) -> Bool {
+        self.sent.all(
+            fn(message) {
+                match message {
+                    Piece { is_true,.. } => is_true,
+                    _ => true,
+                }
+            }
+        )
+    }
+
+    fn is_deaf(self) -> Bool {
+        self.end != None && !(GoesOnAfterItsEnd in FLAWS)
+    }
+
+    action sends_a_piece(self, at: Int, length: Length, says: Says, is_true: Bool) -> State {
+        require self.can_send();
+        // Bytes that are too few or too many are never the right ones.
+        require length == Whole || !is_true;
+        // After the end only what could have helped before.
+        require self.end == None || (is_true && says == NothingMore && 0 <= at && at < PIECES);
+        let next = self.with(Piece { at: at, length: length, says: says, is_true: is_true });
+        let needed = if StopsOnePieceEarly in FLAWS && PIECES > 1 { PIECES - 1 } else { PIECES };
+        if self.is_deaf() {
+            next
+        } else if says == Another {
+            next.refuse(OtherSize)
+        } else if at < 0 || at >= PIECES {
+            next.refuse(NoSuchPiece)
+        } else if self.has(at) && !(TakesAPieceTwice in FLAWS) {
+            next.refuse(Twice)
+        } else if length != Whole && !(TakesAnyLength in FLAWS) {
+            next.refuse(ItsLength)
+        } else if TakesTheShortPieceOnlyLast in FLAWS
+        && at == PIECES - 1
+        && self.pieces().len() + 1 < PIECES {
+            next.refuse(ItsLength)
+        } else if next.pieces().len() < needed {
+            next
+        } else {
+            let is_right = next.is_true_so_far()
+            && !(WritesAtTheNextPlace in FLAWS && !next.is_in_order())
+            && all n in 0..PIECES {
+                next.has(n)
+            };
+            Self {
+                ..next,
+                end: Some(if is_right || ComparesNothing in FLAWS { Got } else { WrongHash }),
+            }
+        }
+    }
+
+    // Whether each piece comes after the one before it.
+    fn is_in_order(self) -> Bool {
+        let pieces = self.pieces();
+        all n in 0..pieces.len() {
+            match pieces[n] {
+                Piece { at,.. } => at == n,
+                _ => true,
+            }
+        }
+    }
+
+    action rejects(self) -> State {
+        require self.can_send();
+        let next = self.with(Rejection);
+        if self.is_deaf() || PassesOverARejection in FLAWS { next } else { next.refuse(Rejected) }
+    }
+
+    action sends_something_else(self, what: Other) -> State {
+        require self.can_send();
+        self.with(Passing { what: what })
+    }
+
+    action next(self) -> State {
+        any {
+            any how: Greeting {
+                self.greets(how)
+            },
+            any size: Size,
+            number: Number {
+                self.offers(size, number)
+            },
+            any at in -1..=PIECES {
+                any length: Length,
+                says: Says,
+                is_true: Bool {
+                    self.sends_a_piece(at, length, says, is_true)
+                }
+            },
+            self.rejects(),
+            any what: Other {
+                self.sends_something_else(what)
+            },
+        }
+    }
+
+    action next_who_has_it(self) -> State {
+        any {
+            self.greets(AsAsked),
+            any number in {First, Last} {
+                self.offers(TheSize, number)
+            },
+            any at in 0..PIECES {
+                self.sends_a_piece(at, Whole, NothingMore, true),
+                self.sends_a_piece(at, Whole, TheSame, true),
+                self.sends_a_piece(at, Whole, TheSame, false),
+            },
+            self.rejects(),
+            any what: Other {
+                self.sends_something_else(what)
+            },
+        }
+    }
+
+    fn is_only_for_tests(self) -> Bool {
+        true
+    }
+
+    // ---- What has to hold. These rules only look at what the peer has sent, and at the end.
+
+    fn before_the_end(self) -> Seq<Message> {
+        self.sent.slice(0, self.sent.len() - self.late)
+    }
+
+    fn brings(self, message: Message, n: Int) -> Bool {
+        match message {
+            Piece { at, length, says,.. } => at == n && length == Whole && says != Another,
+            _ => false,
+        }
+    }
+
+    // A piece of this metadata that says nothing wrong.
+    fn is_honest(self, message: Message) -> Bool {
+        match message {
+            Piece { at, is_true,.. } => is_true
+            && 0 <= at
+            && at < PIECES
+            && self.brings(message, at),
+            Rejection => false,
+            _ => true,
+        }
+    }
+
+    fn times(self, n: Int) -> Nat {
+        self.before_the_end().count(fn(message) { self.brings(message, n) }).to_nat()
+    }
+
+    fn metadata_is_what_was_asked_for(self) -> Bool {
+        self.end == Some(Got)
+        ==> (
+            self.greeting == Some(AsAsked)
+            && self.offer == Some(TheSize)
+            && self.before_the_end().all(fn(message) { self.is_honest(message) })
+            && all n in 0..PIECES {
+                self.times(n) == 1
+            }
+        )
+    }
+
+    // A crawler that refuses everything breaks this one.
+    fn who_sends_all_pieces_once_is_heard(self) -> Bool {
+        (
+            self.greeting in {None, Some(AsAsked)}
+            && self.offer in {None, Some(TheSize), Some(Largest)}
+            && self.end != Some(Refused { why: ItsNumber })
+            && self.before_the_end().all(fn(message) { self.is_honest(message) })
+            && all n in 0..PIECES {
+                self.times(n) <= 1
+            }
+        )
+        ==> self.end == if all n in 0..PIECES {
+            self.times(n) == 1
+        } {
+            Some(Got)
+        } else {
+            None
+        }
+    }
+
+    // Even if the pieces were true. Without this only the hash would tell that one is missing.
+    fn what_is_wrong_ends_it_at_once(self) -> Bool {
+        self.end in {None, Some(Got), Some(WrongHash)}
+        ==> (
+            self.before_the_end().all(
+                fn(message) {
+                    match message {
+                        Piece { at,.. } => 0 <= at && at < PIECES && self.brings(message, at),
+                        Rejection => false,
+                        _ => true,
+                    }
+                }
+            )
+            && all n in 0..PIECES {
+                self.times(n) <= 1
+            }
+        )
+    }
+
+    fn it_asks_only_for_what_it_can_take(self) -> Bool {
+        self.asked > 0
+        ==> self.greeting == Some(AsAsked) && self.offer in {Some(TheSize), Some(Largest)}
+    }
+
+    // At most the pieces of the metadata, so never more bytes than it has.
+    fn it_keeps_no_more_than_the_metadata(self) -> Bool {
+        self.end in {None, Some(Got)} ==> self.before_the_end().filter(is_piece).len() <= PIECES
+    }
+
+    // Of every step.
+    fn an_end_is_an_end(self, next: State) -> Bool {
+        self.end != None ==> next.end == self.end && next.asked == self.asked
+    }
+}
+
+model two_pieces {
+    const PIECES = 2;
+    const MESSAGES = 3;
+    const FLAWS = {};
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::metadata_is_what_was_asked_for,
+        State::who_sends_all_pieces_once_is_heard,
+        State::what_is_wrong_ends_it_at_once,
+        State::it_asks_only_for_what_it_can_take,
+        State::it_keeps_no_more_than_the_metadata,
+    ];
+    step_properties = [State::an_end_is_an_end];
+    deadlock = false;
+}
+
+model one_piece {
+    ..two_pieces;
+    const PIECES = 1;
+}
+
+model three_pieces {
+    ..two_pieces;
+    const PIECES = 3;
+    const MESSAGES = 4;
+}
+
+// ---- Crawlers that are wrong, each in one way
+
+model bug_takes_any_greeting {
+    ..two_pieces;
+    const FLAWS = {TakesAnyGreeting};
+    expect = invariant(State::it_asks_only_for_what_it_can_take);
+}
+
+model bug_takes_metadata_that_is_too_large {
+    ..two_pieces;
+    const FLAWS = {TakesMetadataThatIsTooLarge};
+    expect = invariant(State::it_asks_only_for_what_it_can_take);
+}
+
+model bug_refuses_the_largest {
+    ..two_pieces;
+    const FLAWS = {RefusesTheLargest};
+    expect = invariant(State::who_sends_all_pieces_once_is_heard);
+}
+
+model bug_passes_over_a_rejection {
+    ..two_pieces;
+    const FLAWS = {PassesOverARejection};
+    expect = invariant(State::what_is_wrong_ends_it_at_once);
+}
+
+model bug_takes_a_piece_twice {
+    ..two_pieces;
+    const FLAWS = {TakesAPieceTwice};
+    expect = invariant(State::what_is_wrong_ends_it_at_once);
+}
+
+model bug_takes_any_length {
+    ..two_pieces;
+    const FLAWS = {TakesAnyLength};
+    expect = invariant(State::what_is_wrong_ends_it_at_once);
+}
+
+model bug_takes_the_short_piece_only_last {
+    ..two_pieces;
+    const FLAWS = {TakesTheShortPieceOnlyLast};
+    expect = invariant(State::who_sends_all_pieces_once_is_heard);
+}
+
+model bug_writes_at_the_next_place {
+    ..two_pieces;
+    const FLAWS = {WritesAtTheNextPlace};
+    expect = invariant(State::who_sends_all_pieces_once_is_heard);
+}
+
+model bug_stops_one_piece_early {
+    ..two_pieces;
+    const FLAWS = {StopsOnePieceEarly};
+    expect = invariant(State::who_sends_all_pieces_once_is_heard);
+}
+
+model bug_compares_nothing {
+    ..two_pieces;
+    const FLAWS = {ComparesNothing};
+    expect = invariant(State::metadata_is_what_was_asked_for);
+}
+
+model bug_goes_on_after_its_end {
+    ..two_pieces;
+    const FLAWS = {GoesOnAfterItsEnd};
+    invariants = [];
+    expect = step_property(State::an_end_is_an_end);
+}
+
+model bug_refuses_everything {
+    ..two_pieces;
+    const FLAWS = {RefusesEverything};
+    expect = invariant(State::who_sends_all_pieces_once_is_heard);
+}
+
+// ---- The real requester
+
+// What it is checked against below. `spock check` stops at the first state.
+model driven {
+    ..two_pieces;
+    const MESSAGES = 6;
+    view = State::is_only_for_tests;
+}
+
+// A peer that has the metadata, and sends mostly that. Otherwise few of the runs would get to the end.
+model driven_by_one_who_has_it {
+    ..driven;
+    next = State::next_who_has_it;
+}
+
+test metadata_exchange {
+    model = driven;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-metadata-exchange.sh";
+    args = ["pieces=2", "messages=6", "last=1000"];
+    seeds = 150;
+    steps = 8;
+    strategy = random;
+    disabled_every = 8;
+}
+
+// No step that the model refuses is tried: it refuses them only to keep to such a peer.
+test metadata_exchange_with_who_has_it {
+    ..metadata_exchange;
+    model = driven_by_one_who_has_it;
+    seeds = 60;
+    disabled_every = 0;
+}
+
+test metadata_exchange_to_every_corner {
+    ..metadata_exchange;
+    strategy = coverage;
+    seeds = 60;
+}
+
+model driven_with_one_piece {
+    ..driven_by_one_who_has_it;
+    const PIECES = 1;
+}
+
+// One full piece, and three pieces of which the last is full too.
+test metadata_exchange_of_one_full_piece {
+    ..metadata_exchange_with_who_has_it;
+    model = driven_with_one_piece;
+    args = ["pieces=1", "messages=6", "last=16384"];
+    seeds = 20;
+}
+
+model driven_with_three_pieces {
+    ..driven_by_one_who_has_it;
+    const PIECES = 3;
+}
+
+test metadata_exchange_of_three_full_pieces {
+    ..metadata_exchange_with_who_has_it;
+    model = driven_with_three_pieces;
+    args = ["pieces=3", "messages=6", "last=16384"];
+}
+
+// Requesters that are wrong.
+test bug_metadata_exchange_gives_each_piece_the_next_number {
+    ..metadata_exchange_with_who_has_it;
+    args = ["pieces=2", "messages=6", "last=1000", "bug=each-piece-gets-the-next-number"];
+    shrink = false;
+    expect = diverges;
+}
+
+test bug_metadata_exchange_overlooks_a_rejection {
+    ..metadata_exchange_with_who_has_it;
+    args = ["pieces=2", "messages=6", "last=1000", "bug=a-rejection-is-lost"];
+    shrink = false;
+    expect = diverges;
+}
+
+test bug_metadata_exchange_refuses_everything {
+    ..metadata_exchange;
+    args = ["pieces=2", "messages=6", "last=1000", "bug=refuses-everything"];
+    shrink = false;
+    expect = refused_enabled;
+}
