@@ -4,18 +4,15 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import "../i18n/i18n";
 import { createAppRouter } from "../appRouter";
-import { execute } from "../graphql/client";
 import { AppProviders } from "../providers/AppProviders";
 import { getSavedSearchesSnapshot } from "../searches/savedSearches";
+import { type GoServer, startGoServer } from "../test/goServer";
 import { PATH_TYPEAHEAD_DEBOUNCE_MS } from "./searchModes/PathBrowseView";
 
-vi.mock("../graphql/client", () => ({
-  execute: vi.fn(),
-}));
-
-const executeMock = vi.mocked(execute);
 const RECENT_SEARCHES_STORAGE_KEY = "bitmagnet-recent-searches";
 const SAVED_SEARCHES_STORAGE_KEY = "bitmagnet-saved-searches";
+
+let go: GoServer;
 
 function getEmptyTorrentSearchResult() {
   return {
@@ -62,44 +59,27 @@ describe("SearchPage", () => {
         key: RECENT_SEARCHES_STORAGE_KEY,
       }),
     );
-    executeMock.mockReset();
-    executeMock.mockImplementation((_document, variables) => {
-      const input = "input" in variables ? variables.input : undefined;
-
-      if (input && typeof input === "object" && "prefix" in input) {
-        return Promise.resolve({
-          torrentContent: {
-            pathTypeahead: {
-              suggestions: ["movies/action", "movies/drama"],
-            },
+    go = startGoServer({
+      CollapsePaths: { torrentContent: { collapsePaths: { groups: [] } } },
+      FileSearch: {
+        torrentContent: {
+          fileSearch: {
+            hasNextPage: false,
+            items: [],
+            totalCount: 0,
+            totalCountIsEstimate: false,
           },
-        });
-      }
-
-      if (input && typeof input === "object" && "queryString" in input) {
-        return Promise.resolve({
-          torrentContent: {
-            collapsePaths: {
-              groups: [],
-            },
+        },
+      },
+      PathTypeahead: {
+        torrentContent: {
+          pathTypeahead: {
+            suggestions: ["movies/action", "movies/drama"],
           },
-        });
-      }
-
-      if (input && typeof input === "object" && "query" in input) {
-        return Promise.resolve({
-          torrentContent: {
-            fileSearch: {
-              hasNextPage: false,
-              items: [],
-              totalCount: 0,
-              totalCountIsEstimate: false,
-            },
-          },
-        });
-      }
-
-      return Promise.resolve(getEmptyTorrentSearchResult());
+        },
+      },
+      TorrentContentSearch: getEmptyTorrentSearchResult(),
+      Version: { version: "v0.0.0-test" },
     });
   });
 
@@ -126,7 +106,7 @@ describe("SearchPage", () => {
         vi.advanceTimersByTime(PATH_TYPEAHEAD_DEBOUNCE_MS - 1);
       });
 
-      expect(executeMock).not.toHaveBeenCalled();
+      expect(go.asked("PathTypeahead")).toEqual([]);
 
       await act(async () => {
         await vi.advanceTimersByTimeAsync(1);
@@ -135,13 +115,14 @@ describe("SearchPage", () => {
       vi.useRealTimers();
 
       await waitFor(() => {
-        expect(executeMock).toHaveBeenCalledTimes(1);
-      });
-      expect(executeMock.mock.calls[0]?.[1]).toEqual({
-        input: {
-          limit: 8,
-          prefix: "mov",
-        },
+        expect(go.asked("PathTypeahead")).toEqual([
+          {
+            input: {
+              limit: 8,
+              prefix: "mov",
+            },
+          },
+        ]);
       });
     } finally {
       vi.useRealTimers();
@@ -151,29 +132,16 @@ describe("SearchPage", () => {
   it("does not select or submit a path suggestion while Enter confirms IME composition", async () => {
     const router = await renderAt("/app/?mode=paths");
     const input = await screen.findByRole("combobox", { name: "Browse paths" });
+    fireEvent.change(input, { target: { value: "mov" } });
 
-    vi.useFakeTimers();
+    const suggestion = await screen.findByRole("option", { name: "movies/action" });
+    fireEvent.keyDown(input, { key: "ArrowDown" });
 
-    try {
-      fireEvent.change(input, { target: { value: "mov" } });
-
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(PATH_TYPEAHEAD_DEBOUNCE_MS);
-      });
-
-      vi.useRealTimers();
-
-      const suggestion = await screen.findByRole("option", { name: "movies/action" });
-      fireEvent.keyDown(input, { key: "ArrowDown" });
-
-      expect(input.getAttribute("aria-activedescendant")).toBe(suggestion.id);
-      expect(fireEvent.keyDown(input, { isComposing: true, key: "Enter" })).toBe(true);
-      expect((input as HTMLInputElement).value).toBe("mov");
-      expect(router.latestLocation.search).toEqual({ mode: "paths" });
-      expect(screen.getByRole("option", { name: "movies/action" })).toBe(suggestion);
-    } finally {
-      vi.useRealTimers();
-    }
+    expect(input.getAttribute("aria-activedescendant")).toBe(suggestion.id);
+    expect(fireEvent.keyDown(input, { isComposing: true, key: "Enter" })).toBe(true);
+    expect((input as HTMLInputElement).value).toBe("mov");
+    expect(router.latestLocation.search).toEqual({ mode: "paths" });
+    expect(screen.getByRole("option", { name: "movies/action" })).toBe(suggestion);
   });
 
   it("writes custom published ranges and torrent page size to URL search params", async () => {
@@ -266,9 +234,7 @@ describe("SearchPage", () => {
 
     expect(await screen.findByRole("group", { name: "Filters applied" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Remove Movie filter" })).toBeTruthy();
-    expect(
-      screen.getByRole("button", { name: "Remove 700 MiB – 2 GiB filter" }),
-    ).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Remove 700 MiB – 2 GiB filter" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Remove Last week filter" })).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "Remove Genre: action filter" }));
@@ -287,40 +253,37 @@ describe("SearchPage", () => {
     });
   });
 
-  it(
-    "offers filter recovery and a simplified query when constrained results are empty",
-    async () => {
-      const router = await renderAt(
-        "/app/?content_type=movie&query=%22The.Matrix-Reloaded%21%21%21%22",
-      );
+  it("offers filter recovery and a simplified query when constrained results are empty", async () => {
+    const router = await renderAt(
+      "/app/?content_type=movie&query=%22The.Matrix-Reloaded%21%21%21%22",
+    );
 
-      expect(
-        await screen.findByRole("heading", { level: 1, name: "No matching torrents" }),
-      ).toBeTruthy();
-      expect(screen.getByRole("button", { name: "Clear filters and retry" })).toBeTruthy();
-      expect(
-        screen.getByRole("button", {
-          name: "Search instead for “The Matrix Reloaded”",
-        }),
-      ).toBeTruthy();
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "No matching torrents" }),
+    ).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Clear filters and retry" })).toBeTruthy();
+    expect(
+      screen.getByRole("button", {
+        name: "Search instead for “The Matrix Reloaded”",
+      }),
+    ).toBeTruthy();
 
-      fireEvent.click(screen.getByRole("button", { name: "Clear filters and retry" }));
+    fireEvent.click(screen.getByRole("button", { name: "Clear filters and retry" }));
 
-      await waitFor(() => {
-        expect(router.latestLocation.search).toEqual({ query: "The.Matrix-Reloaded!!!" });
-      });
+    await waitFor(() => {
+      expect(router.latestLocation.search).toEqual({ query: "The.Matrix-Reloaded!!!" });
+    });
 
-      fireEvent.click(
-        screen.getByRole("button", {
-          name: "Search instead for “The Matrix Reloaded”",
-        }),
-      );
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Search instead for “The Matrix Reloaded”",
+      }),
+    );
 
-      await waitFor(() => {
-        expect(router.latestLocation.search).toEqual({ query: "The Matrix Reloaded" });
-      });
-    },
-  );
+    await waitFor(() => {
+      expect(router.latestLocation.search).toEqual({ query: "The Matrix Reloaded" });
+    });
+  });
 
   it("records a submitted query and shows it in Recent after reloading", async () => {
     const router = await renderAt("/app/");
@@ -347,12 +310,8 @@ describe("SearchPage", () => {
   });
 
   it("shows the exact summed contentType count, not the totalCount estimate", async () => {
-    executeMock.mockImplementation((_document, variables) => {
-      if ("input" in variables) {
-        return Promise.resolve(getEmptyTorrentSearchResult());
-      }
-
-      return Promise.resolve({
+    go.answer({
+      TorrentContentSearch: {
         torrentContent: {
           search: {
             aggregations: {
@@ -389,7 +348,7 @@ describe("SearchPage", () => {
             totalCountIsEstimate: true,
           },
         },
-      });
+      },
     });
 
     await renderAt("/app/?query=lehman+trilogy");
@@ -399,25 +358,19 @@ describe("SearchPage", () => {
   });
 
   it("labels the files-mode headline as an estimate when totalCount is approximate", async () => {
-    executeMock.mockImplementation((_document, variables) => {
-      const input = "input" in variables ? variables.input : undefined;
-
-      if (input && typeof input === "object" && "query" in input) {
-        return Promise.resolve({
-          torrentContent: {
-            fileSearch: {
-              hasNextPage: false,
-              items: [],
-              // L3 candidate_total: a torrent-doc recall upper bound, not an
-              // exact matching-file count — the UI must not present it as exact.
-              totalCount: 669,
-              totalCountIsEstimate: true,
-            },
+    go.answer({
+      FileSearch: {
+        torrentContent: {
+          fileSearch: {
+            hasNextPage: false,
+            items: [],
+            // L3 candidate_total: a torrent-doc recall upper bound, not an
+            // exact matching-file count — the UI must not present it as exact.
+            totalCount: 669,
+            totalCountIsEstimate: true,
           },
-        });
-      }
-
-      return Promise.resolve(getEmptyTorrentSearchResult());
+        },
+      },
     });
 
     await renderAt("/app/?mode=files&query=lehman+trilogy");
@@ -427,23 +380,17 @@ describe("SearchPage", () => {
   });
 
   it("shows an exact files-mode headline when totalCount is not an estimate", async () => {
-    executeMock.mockImplementation((_document, variables) => {
-      const input = "input" in variables ? variables.input : undefined;
-
-      if (input && typeof input === "object" && "query" in input) {
-        return Promise.resolve({
-          torrentContent: {
-            fileSearch: {
-              hasNextPage: false,
-              items: [],
-              totalCount: 11,
-              totalCountIsEstimate: false,
-            },
+    go.answer({
+      FileSearch: {
+        torrentContent: {
+          fileSearch: {
+            hasNextPage: false,
+            items: [],
+            totalCount: 11,
+            totalCountIsEstimate: false,
           },
-        });
-      }
-
-      return Promise.resolve(getEmptyTorrentSearchResult());
+        },
+      },
     });
 
     await renderAt("/app/?mode=files&query=exact+file+count");
@@ -456,13 +403,7 @@ describe("SearchPage", () => {
     await renderAt("/app/?query=ubuntu");
 
     await waitFor(() => {
-      const torrentCall = executeMock.mock.calls.find(
-        ([, variables]) =>
-          variables && !("input" in variables) && "queryString" in variables,
-      );
-
-      expect(torrentCall).toBeTruthy();
-      expect((torrentCall?.[1] as { limit?: number }).limit).toBe(20);
+      expect(go.asked("TorrentContentSearch")).toMatchObject([{ limit: 20 }]);
     });
   });
 });

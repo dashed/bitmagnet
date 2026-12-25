@@ -1,14 +1,14 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
-import type { QueueFilterSelection } from "./variables";
+import type { JobFilters } from "../../api";
 import { getErrorMessage } from "./format";
 import { useDialogFocus } from "../../utils/dialogFocus";
 import styles from "../QueuePage.module.css";
 
 type QueuePurgeDialogProps = {
   error: unknown;
-  filters: QueueFilterSelection;
+  filters: JobFilters;
   isPending: boolean;
   onClose: () => void;
   onConfirm: () => void;

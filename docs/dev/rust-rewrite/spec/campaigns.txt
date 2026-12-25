@@ -211,6 +211,14 @@ model crawler_stages::driven_with_room_for_two                   ok in only 1 st
 model crawler_stages::busy                                       ok in only 1 states
 model crawler_stages::busy_with_room_for_two                     ok in only 1 states
 
+model webui_question::question                                ok
+model webui_question::every_question_ends                     ok
+model webui_question::bug_never_cancels                       invariant State::waits_for_one_request
+model webui_question::bug_shows_whatever_comes                invariant State::nothing_old_looks_new
+model webui_question::before_a_change_keeps_the_old_request   invariant State::nothing_old_looks_new
+model webui_question::bug_waits_forever                       property State::every_question_ends
+model webui_question::driven                                  ok in only 1 states
+
 model stage_ledger::small                                         ok
 model stage_ledger::small_one_at_a_time                           ok
 model stage_ledger::a_closed_stage_ends                           ok
@@ -1071,6 +1079,7 @@ driver user_changes::a_server_classifies  works  diverges at State::commit in co
 # Ephyra, with the JSON API beside Go's GraphQL server.
 generated search_parity  passed 500 tests
 test go_parity::both_find_the_same_torrents  ok
+test go_parity::the_web_app_has_recorded_answers_of_today  ok
 test go_parity::what_was_found_before_is_equal  ok
 
 [live-go-parity]
@@ -1340,3 +1349,15 @@ harness bitmagnet_program::stop::proofs::the_work_can_have_a_time_of_its_own    
 harness bitmagnet_queue::backoff::proofs::every_draw_is_below_its_limit                   2 covers
 harness bitmagnet_queue::backoff::proofs::every_wait_lies_within_its_envelope             2 covers
 harness bitmagnet_queue::backoff::proofs::the_wait_is_the_formula_up_to_the_longest_wait  4 covers
+
+# In webui-react.yml.
+[drive-webui]
+
+tool spock  0.18.0
+
+driver webui_question::real_client                                  works  ok in 100 runs
+driver webui_question::bug_never_cancels_a_request                  works  diverges
+driver webui_question::before_an_old_answer_counts_after_a_change   works  diverges
+driver webui_question::bug_has_no_time_limit                        works  refused_enabled
+driver webui_question::bug_the_last_answer_wins                     works  diverges
+driver webui_question::bug_refuses_everything                       works  refused_enabled before its first step
