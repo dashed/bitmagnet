@@ -10,16 +10,21 @@ use bitmagnet_stage_places::{places, Stage};
 /// The stages one after the other: asking nodes for hashes, looking up peers, and fetching
 /// metadata.
 ///
-/// The budget counts places, so each costs 1.
+/// The budget counts places, so each costs 1. None has a `most`: nobody has measured how long
+/// a piece of work takes, so how many places a rate limit leaves empty is not known.
 ///
 /// **`held` is provisional.** Nobody has measured it. 1 : 2 : 4 is how Go divides its places
 /// between the three (10, 20 and 40 for each unit of the scaling factor), and so the split
 /// that changes nothing. Measured values replace it, see [`Stage::held`] for what counts.
-const STAGES: [Stage; 3] = [
-    Stage { cost: 1, held: 1 },
-    Stage { cost: 1, held: 2 },
-    Stage { cost: 1, held: 4 },
-];
+const STAGES: [Stage; 3] = [held_for(1), held_for(2), held_for(4)];
+
+const fn held_for(held: u32) -> Stage {
+    Stage {
+        cost: 1,
+        held,
+        most: None,
+    }
+}
 
 /// How many pieces of work each stage has in hand at once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,12 +54,8 @@ impl StagePlaces {
         get_peers: Option<NonZeroUsize>,
         request_meta_info: Option<NonZeroUsize>,
     ) -> Option<Self> {
-        // 2 more than the sum of Go's numbers, because the split rounds down and leaves
-        // these 2 over.
-        let budget = u64::try_from(scaling_factor)
-            .ok()?
-            .checked_mul(70)?
-            .checked_add(2)?;
+        // The sum of Go's numbers.
+        let budget = u64::try_from(scaling_factor).ok()?.checked_mul(70)?;
         let go = Self::divide(budget)?;
         Some(Self {
             sample_infohashes: sample_infohashes.unwrap_or(go.sample_infohashes),
@@ -93,7 +94,7 @@ mod tests {
 
     #[test]
     fn without_a_budget_each_stage_gets_what_go_gives_it() {
-        for factor in (1..=20_000).chain([1 << 40, usize::MAX / 70 - 1]) {
+        for factor in (1..=20_000).chain([1 << 40, usize::MAX / 70]) {
             assert_eq!(
                 go(factor),
                 Some([10 * factor, 20 * factor, 40 * factor]),
@@ -107,6 +108,7 @@ mod tests {
     fn a_budget_is_divided_in_the_same_proportions() {
         assert_eq!(divide(2), None, "not enough for one place in each stage");
         assert_eq!(divide(3), Some([1, 1, 1]));
-        assert_eq!(divide(1_000), Some([143, 285, 570]));
+        assert_eq!(divide(7), Some([1, 2, 4]));
+        assert_eq!(divide(1_000), Some([143, 286, 571]));
     }
 }

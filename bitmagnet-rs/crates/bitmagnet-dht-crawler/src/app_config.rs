@@ -1562,7 +1562,7 @@ mod tests {
         assert_eq!(today, [100, 200, 400]);
 
         for (setting, number, expected) in [
-            ("--dht-crawler-places", "1000", [143, 285, 570]),
+            ("--dht-crawler-places", "1000", [143, 286, 571]),
             ("--dht-crawler-places", "3", [1, 1, 1]),
             ("--dht-crawler-sample-infohashes-places", "7", [7, 200, 400]),
             ("--dht-crawler-get-peers-places", "7", [100, 7, 400]),
