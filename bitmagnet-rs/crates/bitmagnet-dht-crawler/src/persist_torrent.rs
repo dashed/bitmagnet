@@ -1620,7 +1620,7 @@ mod tests {
                 assert_eq!(torrent.files_count.map(u64::from), Some(count), "{case}");
                 assert_eq!(saved.sources.len(), 1, "{case}");
                 assert_eq!(saved.queue_jobs.len(), 1, "{case}");
-                assert_eq!(plan.scrape_candidates.len(), 1, "{case}");
+                assert_eq!(plan.scrapes.0.len(), 1, "{case}");
 
                 let is_over = count > limit;
                 let status = match is_over {
