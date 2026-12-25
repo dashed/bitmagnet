@@ -32,6 +32,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `blocked_hashes.spock` | Is the hash of a deleted torrent safe from the moment of the deletion, and who hears of it when? | Yes in Rust, where the transaction that deletes the torrent also writes the hash. **No in Go.** See [below](#where-a-blocked-hash-is-kept) |
 | `deletion_locks.spock` | Can transactions that delete torrents wait for each other? | Not ours: they take the torrents in the order of their hashes, and the filter last. Go's flush can still take two torrents in another order. See [below](#where-a-blocked-hash-is-kept) |
 | `lock_order.spock` | Can transactions wait for each other in a circle? | Not if each waits only for kinds of locks that come later than all it holds, takes several of one kind sorted and in one go, and counts what it took without waiting, and the claim on its other connection, as held. Without any one of these they can |
+| `two_statements.spock` | If PostgreSQL may take a bad plan for a read and a second statement is tried beside the first, does the read get the first answer that comes, and do slow reads not take the connections from each other? | Yes, with 3 reads and up to 3 connections, one of which is kept for second statements. No program has it yet. See [below](#a-read-with-two-statements) |
 | `shared_filter.spock` | Can real processes, ours and Go's, delete and block side by side without undoing each other's work or waiting for each other? | Yes, also if they are killed. Nobody deletes later what it reported as failed. See [below](#where-a-blocked-hash-is-kept) |
 | `stable_filter.spock` | Is a blocked hash found in the filter from then on? | **No.** The filter has a fixed size and forgets. See [below](#where-a-blocked-hash-is-kept) |
 | `queue_worker.spock` | Does a queue worker outlive a database error, wait before it polls again, take nothing after a stop, and stop in time? | Yes, both programs do. See [below](#one-loop-for-the-queue-workers) |
@@ -226,6 +227,7 @@ in `late_because`. For the broken models in `campaigns.txt`, CI only shows which
 | What whole crawlers find and save | `internal/dhtcrawler`, `bitmagnet-dht-crawler-app` and all that they are made of | worlds of `bitmagnet-crawler-network` | `bitmagnet-dht-crawler-app/tests/whole_crawler/`, which starts both programs | `cargo test --test whole_crawler`, in the job `crawler-network` |
 | The books of one stage | `bitmagnet-stage-ledger` | `stage_ledger.spock` | `drive-stage-ledger.sh`, `bitmagnet-stage-ledger/src/drive.rs` | `campaigns.py models` and `drivers` |
 | How a torrent search picks its backend | `bitmagnet-service`, `bitmagnet-search-serve`, `bitmagnet-search-query` | `search_route.spock` | `drive-search.sh`, `bitmagnet-service/src/search_drive` | `campaigns.py drivers` |
+| A read with two statements | `Racer` in `bitmagnet-db` | `two_statements.spock` | `drive-two-statements.sh`, `racer_drive.rs`; `racer_pg.rs` for what is left behind | `campaigns.py drivers`, `cargo test --test racer_pg` |
 | What a server says about its health | `bitmagnet-service` | `health.spock` | `drive-health.sh`, `bitmagnet-service/src/health/drive.rs` | `campaigns.py drivers` |
 | What a user changes, beside a worker | the changes in `bitmagnet-graphql`, `bitmagnet-processor`, `bitmagnet-queue`, `bitmagnet-blocking` | `user_changes.spock` | `drive-changes.sh`, `bitmagnet-graphql/tests/changes_drive/` | `campaigns.py drivers`, and a step that looks for the evidence |
 | What a torrent search finds, over JSON and in Go | `bitmagnet-api`, `bitmagnet-service`, `bitmagnet-search-query`, `internal/gql` | `bitmagnet-api/tests/go_parity/` | `go_parity/main.rs`, which starts both servers | `cargo test --test go_parity` |
@@ -1337,6 +1339,40 @@ watermark. A backlog drains by itself. To apply changes again, stop the server a
 time into the watermark file: that costs a read and a commit per page. If deletions since then have
 been pruned, or the watermark is lost, run the backfill into an empty directory. It also writes the
 watermark from which the server goes on.
+
+### A read with two statements
+
+For some questions nobody can say beforehand which statement is fast. A word in three torrents and
+one in a million look the same to PostgreSQL's planner. To sort hits by date, it can follow the dates
+until it has a page, which is right for the frequent word. Or it can collect all hits and sort them,
+which is right for the rare one. The wrong choice takes minutes.
+
+`Racer` in `bitmagnet-db` runs the first statement alone for a while, and then the second one beside it.
+The first answer counts, and the other statement is ended in PostgreSQL before the reader gets it. An
+error of one is no answer as long as the other one may still have one.
+
+A read with two statements needs two connections, and a pool has few. So one connection is kept for
+second statements, and all others are for reads. The model shows why:
+
+| Design | What goes wrong |
+| --- | --- |
+| A second statement starts only if a connection is free (`bug_only_if_one_is_free`) | As many slow reads as there are connections, and none of them gets its second statement |
+| It also waits for one, in front of later reads (`bug_waits_in_front_of_others`) | Two slow reads take four connections, and a third one waits although only two are under way |
+| One is kept, but a second statement that failed holds it (`bug_keeps_the_place_of_a_failed_one`) | The next slow read has no help until that read is over |
+
+With one connection there is no second statement. The kept one is shared, so of several slow reads one
+has its second statement at a time. They get on one after the other, and not all at once.
+
+In the `test` blocks, Spock picks who asks, who gets late, which statement answers or fails, and who
+leaves. The driver has a real `Racer` do it on PostgreSQL. The statements wait for locks that the driver
+holds. After each step it reads from `pg_stat_activity` what runs, and compares that with the model.
+`racer_pg.rs` has what the model leaves out: the time limit, a statement that ignores the request to
+end, and that the next read finds the connections as they were.
+
+```sh
+export BITMAGNET_SEARCH_TEST_DATABASE_URL='postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable'
+spock test docs/dev/rust-rewrite/spec/two_statements.spock
+```
 
 ### Driving the real health check
 
