@@ -244,7 +244,10 @@ async fn refused(path: &str, request: &str, field: Option<&str>) {
 }
 
 /// The field and the message with which the endpoint refuses `request`, or what is wrong with that.
-async fn refusal(path: &str, request: &str) -> Result<(Option<String>, String), String> {
+async fn refusal(
+    path: &str,
+    request: &str,
+) -> std::result::Result<(Option<String>, String), String> {
     let (router, torrents) = server(Some(from_postgresql));
     let post = Request::post(path).header(header::CONTENT_TYPE, "application/json");
     let post = post.body(Body::from(request.to_owned())).unwrap();
