@@ -45,8 +45,8 @@ caught_by = [
 name = "a look that fails counts as one that can't tell"
 file = "crates/bitmagnet-db/src/deleted.rs"
 edits = [
-  { old = "error.code().as_deref() == Some(UNDEFINED_FUNCTION)", new = "error.code().is_some()" },
+  { old = "error.code().as_deref() == Some(UNDEFINED_TABLE)", new = "error.code().is_some()" },
 ]
 caught_by = [
-  { program = "follow_pg", test = "cases::a_look_that_fails_is_a_tick_that_fails", message = "assertion `left == right` failed" },
+  { program = "follow_pg", test = "cases::without_the_right_to_look_the_follower_stays_where_it_is", message = "assertion `left == right` failed" },
 ]

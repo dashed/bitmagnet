@@ -184,7 +184,10 @@ fn template() -> Result<PgConnectOptions> {
 /// To the driver's copy of the database.
 async fn connect(setup: &Setup) -> Result<PgPool> {
     ensure!(!setup.database.is_empty(), "no database=");
-    let copy = template()?.database(&setup.database);
+    // The follower says `public.` where it looks for prunes, so it never sees the first one.
+    let copy = template()?
+        .database(&setup.database)
+        .options([("search_path", "hidden,public")]);
     let pool = PgPoolOptions::new().max_connections(2);
     Ok(pool.connect_with(copy).await?)
 }
@@ -411,18 +414,25 @@ async fn answer_all(setup: &Setup) -> Result<()> {
     Ok(())
 }
 
-/// The bugs that are in PostgreSQL.
+/// The bugs that are in PostgreSQL. The triggers go on, with a table that the follower does
+/// not look at, and the driver does ([`connect`]).
 async fn plant(setup: &Setup, pool: &PgPool) -> Result<()> {
-    let sql = match setup.bug.as_str() {
-        // Before migration 44. The follower goes on, and only its log says anything.
-        "cannot-tell" => "DROP FUNCTION deletions_pruned_up_to()",
+    let instead = match setup.bug.as_str() {
+        // As before migration 44. The follower goes on, and only its log says anything.
+        "cannot-tell" => "",
         "trusts-the-oldest" => {
-            "CREATE OR REPLACE FUNCTION deletions_pruned_up_to() RETURNS timestamptz \
-             LANGUAGE sql STABLE AS 'SELECT min(deleted_at) FROM deleted_torrents'"
+            "CREATE VIEW public.deleted_torrents_pruned AS \
+             SELECT min(deleted_at) AS up_to FROM public.deleted_torrents"
         }
         _ => return Ok(()),
     };
-    sqlx::raw_sql(sql).execute(pool).await?;
+    let hide = "CREATE SCHEMA hidden; \
+         ALTER TABLE public.deleted_torrents_pruned SET SCHEMA hidden; \
+         DO $$ BEGIN EXECUTE replace( \
+             pg_get_functiondef('public.record_pruned_deletions'::regproc), \
+             'public.deleted_torrents_pruned', 'hidden.deleted_torrents_pruned'); END $$";
+    sqlx::raw_sql(hide).execute(pool).await?;
+    sqlx::raw_sql(instead).execute(pool).await?;
     Ok(())
 }
 

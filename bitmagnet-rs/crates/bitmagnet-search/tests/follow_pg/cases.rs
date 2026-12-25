@@ -9,7 +9,8 @@ use bitmagnet_search::follow::{FollowConfig, Follower};
 use bitmagnet_search::pathsearch::watermark::current_epoch;
 use bitmagnet_search::pathsearch::PathSearchServer;
 use bitmagnet_search::SearchServer;
-use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
+use sqlx::{Executor, PgPool};
 
 use super::disk::{self, Commits};
 use super::fixture::*;
@@ -146,55 +147,89 @@ async fn a_prune_of_what_was_read_stops_nobody() {
     assert!(is_equal(&lane, &pool).await);
 }
 
-/// Only a function that is not there means that nobody can tell.
+/// Migration 44 gives nobody a right. A follower whose role may not read the time of the last
+/// prune must not go on as if there was none, or as if nobody could tell.
 #[tokio::test]
 #[ignore = "requires BITMAGNET_SEARCH_TEST_DATABASE_URL, a disposable migrated database"]
-async fn a_look_that_fails_is_a_tick_that_fails() {
+async fn without_the_right_to_look_the_follower_stays_where_it_is() {
     let pool = empty_database().await;
-    let mut lane = four_torrents::<SearchServer>(&pool).await;
-    let before = lane.watermark();
-    lane.tick(BEGIN + 20, Trouble::NoTable("deleted_torrents_pruned"))
-        .await;
-    assert_eq!(lane.watermark(), before);
+    let run = |sql: &'static str| sqlx::raw_sql(sql).execute(&pool);
+    run("DO $$ BEGIN IF to_regrole('reads') IS NOT NULL THEN \
+         DROP OWNED BY reads; DROP ROLE reads; END IF; END $$; \
+         CREATE ROLE reads; GRANT USAGE ON SCHEMA public TO reads; \
+         GRANT SELECT ON ALL TABLES IN SCHEMA public TO reads; \
+         REVOKE SELECT ON deleted_torrents_pruned FROM reads")
+    .await
+    .expect("a role that only reads");
+    let reads = PgPoolOptions::new()
+        .after_connect(|connection, _| {
+            Box::pin(async move {
+                connection.execute("SET ROLE reads").await?;
+                Ok(())
+            })
+        })
+        .connect(&database_url())
+        .await
+        .expect("connect as that role");
+
+    put_torrent(&pool, 1, "any", BEGIN).await;
+    let mut lane = Lane::<SearchServer>::new(&reads, BEGIN - 1, small_pages());
+    lane.tick(BEGIN + 20, Trouble::None).await;
+    assert_eq!((lane.watermark(), lane.deletions()), (BEGIN - 1, None));
+
+    run("GRANT SELECT ON deleted_torrents_pruned TO reads")
+        .await
+        .expect("grant");
     lane.tick(BEGIN + 20, Trouble::None).await;
     assert_eq!(lane.watermark(), BEGIN + 20 - LAG);
+    assert_eq!(lane.deletions(), Some(&DeletionsAfter::AllThere));
+    assert!(is_equal(&lane, &pool).await);
+
+    for change in [
+        "INSERT INTO deleted_torrents_pruned (up_to) VALUES (now())",
+        "UPDATE deleted_torrents_pruned SET up_to = now()",
+        "DELETE FROM deleted_torrents_pruned",
+        "TRUNCATE deleted_torrents_pruned",
+        "SELECT record_pruned_deletions()",
+    ] {
+        let refused = reads.execute(change).await.expect_err(change);
+        let code = refused.as_database_error().and_then(|error| error.code());
+        assert_eq!(code.as_deref(), Some("42501"), "{change}: {refused}");
+    }
+    drop(lane);
+    reads.close().await;
+    run("DROP OWNED BY reads; DROP ROLE reads")
+        .await
+        .expect("drop the role");
 }
 
 /// The follower goes on as before migration 44, and says that it can't tell.
 #[tokio::test]
 #[ignore = "requires BITMAGNET_SEARCH_TEST_DATABASE_URL, a disposable migrated database"]
-async fn without_the_function_the_follower_goes_on_and_cannot_tell() {
+async fn without_the_table_the_follower_goes_on_and_cannot_tell() {
     let pool = empty_database().await;
     let mut lane = four_torrents::<SearchServer>(&pool).await;
     delete(&pool, &[1], BEGIN + 10).await;
-    let rename = |from: &str, to: &str| {
-        let sql = format!("ALTER FUNCTION {from}() RENAME TO {to}");
-        sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&pool)
-    };
-    rename("deletions_pruned_up_to", "gone")
-        .await
-        .expect("rename");
-    // A new connection has not prepared the statement.
-    lane.tick(BEGIN + 20, Trouble::None).await;
-    let said = lane.deletions().cloned();
-    rename("gone", "deletions_pruned_up_to")
-        .await
-        .expect("rename");
-    assert_eq!(said, Some(DeletionsAfter::Unknown));
+    lane.tick(BEGIN + 20, Trouble::NoTable("deleted_torrents_pruned"))
+        .await;
+    assert_eq!(lane.deletions(), Some(&DeletionsAfter::Unknown));
     assert_eq!(lane.watermark(), BEGIN + 20 - LAG);
     assert!(is_equal(&lane, &pool).await);
 }
 
-/// What the triggers of migration 44 remember, whoever prunes and in whatever way. The roles
-/// have no right on the table that has the time.
+/// What the triggers of migration 44 remember, whoever prunes and in whatever way. The role
+/// that prunes has no right on the table that has the time.
 #[tokio::test]
 #[ignore = "requires BITMAGNET_SEARCH_TEST_DATABASE_URL, a disposable migrated database"]
 async fn every_prune_that_is_committed_leaves_its_time() {
     let pool = empty_database().await;
     let run = |sql: &'static str| sqlx::raw_sql(sql).execute(&pool);
     let up_to = || async {
-        let read = "SELECT extract(epoch FROM deletions_pruned_up_to())::bigint";
-        let at: Option<i64> = sqlx::query_scalar(read).fetch_one(&pool).await.unwrap();
+        let read = "SELECT extract(epoch FROM up_to)::bigint FROM deleted_torrents_pruned";
+        let at: Option<i64> = sqlx::query_scalar(read)
+            .fetch_optional(&pool)
+            .await
+            .unwrap();
         at.map(|at| at - BEGIN)
     };
     for number in 1..=6 {
@@ -232,19 +267,6 @@ async fn every_prune_that_is_committed_leaves_its_time() {
     .await
     .unwrap();
     assert_eq!(up_to().await, Some(3), "by a role with no other right");
-
-    // The followers' role can only read.
-    let mut reads = pool.begin().await.unwrap();
-    sqlx::raw_sql("CREATE ROLE reads; SET LOCAL ROLE reads")
-        .execute(&mut *reads)
-        .await
-        .unwrap();
-    let seen: Option<bool> = sqlx::query_scalar("SELECT deletions_pruned_up_to() IS NOT NULL")
-        .fetch_one(&mut *reads)
-        .await
-        .unwrap();
-    assert_eq!(seen, Some(true));
-    reads.rollback().await.unwrap();
 
     run("TRUNCATE deleted_torrents").await.unwrap();
     assert_eq!(up_to().await, Some(6));

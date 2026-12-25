@@ -14,6 +14,10 @@
 -- delete these rows needs no new right.
 -- docs/dev/rust-rewrite/spec/index_follow.spock is the model.
 
+-- The followers read this table, so their role needs SELECT on it. This migration
+-- grants nothing, on purpose: a grant to PUBLIC, or a function for everybody that
+-- runs as the owner, would give every role one more right. Whoever checks a role
+-- against an exact list of its rights, or for such functions, would refuse it.
 CREATE TABLE public.deleted_torrents_pruned (
   one_row boolean PRIMARY KEY DEFAULT true CHECK (one_row),
   up_to timestamptz NOT NULL
@@ -70,27 +74,12 @@ FROM public.deleted_torrents
 WHERE octet_length(info_hash) = 20
 HAVING min(deleted_at) IS NOT NULL;
 
--- For the followers of the search indexes, whose roles can only read. NULL if
--- nothing was ever pruned.
-CREATE FUNCTION public.deletions_pruned_up_to()
-RETURNS timestamptz
-LANGUAGE sql
-STABLE
-SECURITY DEFINER
-SET search_path = pg_catalog, pg_temp
-AS $function$
-  SELECT (SELECT up_to FROM public.deleted_torrents_pruned);
-$function$;
-
-GRANT EXECUTE ON FUNCTION public.deletions_pruned_up_to() TO PUBLIC;
-
 -- +goose StatementEnd
 
 -- +goose Down
 -- +goose StatementBegin
 
 -- A follower then works as before, and says that it cannot tell.
-DROP FUNCTION public.deletions_pruned_up_to();
 DROP TRIGGER deleted_torrents_truncated ON public.deleted_torrents;
 DROP TRIGGER deleted_torrents_pruned ON public.deleted_torrents;
 DROP FUNCTION public.record_pruned_deletions();

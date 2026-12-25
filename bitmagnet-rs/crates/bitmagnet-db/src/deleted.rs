@@ -45,13 +45,16 @@ pub enum DeletionsAfter {
 
 const PRUNED_SQL: &str = "\
 SELECT up_to::text \
-FROM public.deletions_pruned_up_to() AS up_to \
+FROM public.deleted_torrents_pruned \
 WHERE up_to > to_timestamp($1)";
 
-/// SQLSTATE `undefined_function`.
-const UNDEFINED_FUNCTION: &str = "42883";
+/// SQLSTATE `undefined_table`.
+const UNDEFINED_TABLE: &str = "42P01";
 
 /// Whether deletions after `since_epoch` were pruned, by whomever.
+///
+/// The role needs SELECT on `deleted_torrents_pruned`. Without it, this is an error and not
+/// [`DeletionsAfter::Unknown`], or a forgotten grant would switch this off.
 ///
 /// Rows can be pruned while a caller reads them in pages. So it must ask after the last
 /// page: whatever was pruned before a page was read is in this answer.
@@ -63,9 +66,7 @@ pub async fn deletions_after(pool: &PgPool, since_epoch: i64) -> Result<Deletion
     match pruned {
         Ok(None) => Ok(DeletionsAfter::AllThere),
         Ok(Some(up_to)) => Ok(DeletionsAfter::Pruned { up_to }),
-        Err(sqlx::Error::Database(error))
-            if error.code().as_deref() == Some(UNDEFINED_FUNCTION) =>
-        {
+        Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some(UNDEFINED_TABLE) => {
             Ok(DeletionsAfter::Unknown)
         }
         Err(error) => Err(error.into()),

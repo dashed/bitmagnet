@@ -1242,6 +1242,9 @@ spock test docs/dev/rust-rewrite/spec/search_route.spock
   stops: its watermark stays and ages, and its log says that a new index is needed. Until
   migration 44 is there, it can't tell. It goes on, says so in its log once, and the index may keep
   torrents that are gone.
+- **The role of a follower needs SELECT on `deleted_torrents_pruned`,** which migration 44 creates
+  and gives to nobody. Without that right, the follower stops too, with "permission denied" in its
+  log. It does not go on as it would before migration 44: a forgotten grant would switch this off.
 - **A prune that keeps too little** stops a new index as well. The watermark of a backfill lies an
   hour before its start. So whoever prunes has to keep the deletions of that hour, and of the time
   that a backfill takes. `merge-base` keeps a day.
