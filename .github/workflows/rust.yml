@@ -14,6 +14,8 @@ on:
     branches: [main, develop, alberto/my-fork]
     paths:
       - "bitmagnet-rs/**"
+      - "!bitmagnet-rs/.semguard/**"
+      - "!bitmagnet-rs/semguard.toml"
       - "bitmagnet-lean/**"
       - "docs/dev/rust-rewrite/spec/**"
       - "go.mod"
@@ -48,6 +50,8 @@ on:
   pull_request:
     paths:
       - "bitmagnet-rs/**"
+      - "!bitmagnet-rs/.semguard/**"
+      - "!bitmagnet-rs/semguard.toml"
       - "bitmagnet-lean/**"
       - "docs/dev/rust-rewrite/spec/**"
       - "go.mod"
@@ -156,6 +160,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.99.1
       - uses: ./.github/actions/protoc
+      - uses: ./.github/actions/optimised-dependencies
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: bitmagnet-rs
@@ -201,6 +206,12 @@ jobs:
           cargo test --release -p bitmagnet-classifier --lib -- --ignored
       - name: Classify 119,991 real names as Go did
         run: cargo test --release -p bitmagnet-diff --test classifier_replay -- --ignored --nocapture
+      - name: Run generated histories of the crawler, and check each against its Spock model
+        run: cargo test --release -p bitmagnet-dht-crawler --lib histories -- --include-ignored --nocapture
+      - name: Compare what ran with campaigns.txt
+        if: ${{ !cancelled() }}
+        working-directory: ${{ github.workspace }}
+        run: docs/dev/rust-rewrite/spec/campaigns.py verdict
       - name: Keep the record for every-test-ran
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -1043,20 +1054,6 @@ jobs:
           go test -tags integration -count=1 ./internal/queue ./internal/queue/server \
             ./internal/processor/batch/queue ./internal/dhtcrawler
           docs/dev/rust-rewrite/spec/campaigns.py drivers
-      # Needs no database, and the drivers have built its binary already.
-      - name: Run generated histories of the crawler, and check each against its Spock model
-        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
-        run: |
-          cargo test -p bitmagnet-dht-crawler --lib -- --nocapture \
-            --exact pipeline_supervisor::crawler_stages_drive::histories::every_history_of_the_crawler_is_one_of_the_model
-      # The job `test` runs this too, but shows nothing of a test that passes. Not recorded, as
-      # each broken crawler would be a campaign of its own.
-      - name: Show the shortest history that finds each broken crawler
-        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
-        run: |
-          env -u CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER \
-            cargo test -p bitmagnet-dht-crawler --lib -- --nocapture \
-            --exact pipeline_supervisor::crawler_stages_drive::histories::histories_find_each_broken_crawler
       - name: Compare what ran with campaigns.txt
         if: ${{ !cancelled() }}
         working-directory: ${{ github.workspace }}
@@ -1193,8 +1190,9 @@ jobs:
           - 5432:5432
     env:
       RUSTUP_TOOLCHAIN: "1.99.1"
-      # Both tests copy it.
+      # Every test copies it.
       BITMAGNET_SEARCH_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet?sslmode=disable
+      BITMAGNET_PROCESSOR_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet?sslmode=disable
     steps:
       - uses: actions/checkout@v4
         with:
@@ -1211,6 +1209,7 @@ jobs:
           "$(go env GOPATH)/bin/goose" -dir migrations postgres "$BITMAGNET_SEARCH_TEST_DATABASE_URL" up
       - uses: dtolnay/rust-toolchain@1.99.1
       - uses: ./.github/actions/protoc
+      - uses: ./.github/actions/optimised-dependencies
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: bitmagnet-rs
@@ -1221,9 +1220,16 @@ jobs:
         run: |
           npm install --global spock-cli@0.18.0
           docs/dev/rust-rewrite/spec/campaigns.py start "$RUNNER_TEMP/campaigns" >> "$GITHUB_ENV"
-      - name: Drive the real search through its Spock model
+      # A driver's own failure at its end does not count for spock. So user_changes leaves a file if
+      # everything came up that it is about.
+      - name: Drive the real search and the web app's changes through their Spock models
         working-directory: ${{ github.workspace }}
-        run: docs/dev/rust-rewrite/spec/campaigns.py drivers
+        env:
+          SPOCK_DRIVE_HAPPENED: ${{ runner.temp }}/changes-happened
+        run: |
+          rm -f "$SPOCK_DRIVE_HAPPENED"
+          docs/dev/rust-rewrite/spec/campaigns.py drivers
+          cat "$SPOCK_DRIVE_HAPPENED"
       - name: Send generated searches to the JSON API and to Go's server
         working-directory: ${{ github.workspace }}
         env:
@@ -1761,8 +1767,7 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: "1.99.1"
       BITMAGNET_QUEUE_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet?sslmode=disable
-      LEAN_ARCHIVE: lean-4.36.0-linux.tar.zst
-      LEAN_SHA256: 2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb
+      BITMAGNET_BLOCKING_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet?sslmode=disable
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -1779,21 +1784,7 @@ jobs:
         with:
           workspaces: bitmagnet-rs
           save-if: ${{ github.event_name == 'push' }}
-      - name: Keep the download of Lean
-        uses: actions/cache@v4
-        with:
-          path: ~/lean-download
-          key: lean-${{ env.LEAN_SHA256 }}
-      - name: Install Lean
-        run: |
-          mkdir -p ~/lean-download "$RUNNER_TEMP/lean"
-          cd ~/lean-download
-          [ -f "$LEAN_ARCHIVE" ] || curl --fail --silent --show-error --location --retry 3 \
-            --output "$LEAN_ARCHIVE" \
-            "https://github.com/leanprover/lean4/releases/download/v4.36.0/$LEAN_ARCHIVE"
-          echo "$LEAN_SHA256  $LEAN_ARCHIVE" | sha256sum --check
-          tar --zstd --extract --file "$LEAN_ARCHIVE" --directory "$RUNNER_TEMP/lean" --strip-components 1
-          echo "$RUNNER_TEMP/lean/bin" >> "$GITHUB_PATH"
+      - uses: ./.github/actions/lean
       - name: Start the record of what runs
         run: ../docs/dev/rust-rewrite/spec/campaigns.py start "$RUNNER_TEMP/campaigns" >> "$GITHUB_ENV"
       - name: Build the proofs, and check which theorems there are and what they rest on
@@ -1802,9 +1793,11 @@ jobs:
         env:
           BITMAGNET_LEAN_BATCH_PLANNER: ${{ github.workspace }}/bitmagnet-lean/.lake/build/bin/batch-planner
           BITMAGNET_LEAN_ENSURE_JOB: ${{ github.workspace }}/bitmagnet-lean/.lake/build/bin/ensure-job
+          BITMAGNET_LEAN_VERSIONS: ${{ github.workspace }}/bitmagnet-lean/.lake/build/bin/versions
         run: |
           cargo test -p bitmagnet-queue --test lean_batch_planner --test lean_ensure_job -- \
             --ignored --nocapture
+          cargo test -p bitmagnet-blocking beside_lean -- --ignored --nocapture
       - name: Compare what ran with campaigns.txt
         if: ${{ !cancelled() }}
         run: ../docs/dev/rust-rewrite/spec/campaigns.py verdict

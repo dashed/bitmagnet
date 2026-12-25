@@ -15,7 +15,7 @@ const FIXTURE_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../testdata/parity/dht/dht_crawler_composition.jsonl"
 ));
-const FIXTURE_SHA256: &str = "9ecb4ab60c8ce787001dfb90ca0a2885701eba4e65f8b151a02a4f3e54e5a7ba";
+const FIXTURE_SHA256: &str = "ac8468e6d62dfc0843fabcee38448c7d010ccaaa13c675de72ad78fdd72d0abb";
 const FIXTURE_BYTE_LENGTH: usize = 14_725;
 const FIXTURE_ID: &str = "production_construction_and_lifecycle_source_contract";
 
@@ -258,7 +258,7 @@ const NORMALIZED_AST_SHA256: [(&str, &str); 16] = [
     ),
     (
         "persist.runPersistTorrents",
-        "98a1c56c96dd294758dc8f16e647065fb5a25777a488cdf83b0c14ac15181528",
+        "9faa2468866a8cc2770b64361ff1106c538cce44d2213624430d06a6835a345c",
     ),
     (
         "protocol.RandomNodeIDWithClientSuffix",
@@ -293,7 +293,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 17] = [
     (
         "internal/dhtcrawler/config.go",
         include_bytes!("../../../../internal/dhtcrawler/config.go"),
-        "b3cac15378cdca0f21c5f21f37aeb0679815d5bacd16bfa0c3bac2af56db87ef",
+        "a3a40dac688addedf02bcceda6f085e314cf2ad90d83a9fef6773aff7f4e34a3",
     ),
     (
         "internal/dhtcrawler/crawler.go",
@@ -313,12 +313,12 @@ const GO_SOURCES: [(&str, &[u8], &str); 17] = [
     (
         "internal/dhtcrawler/infohash_triage.go",
         include_bytes!("../../../../internal/dhtcrawler/infohash_triage.go"),
-        "7950da30f12ec9d54ba830c7465a749d4625ad0fd7e0aa2bebbdc4cef2027f02",
+        "ba3c83e0715de79b360a6680410f9330ac39a0b056a2b227f14a424cbc103d66",
     ),
     (
         "internal/dhtcrawler/persist.go",
         include_bytes!("../../../../internal/dhtcrawler/persist.go"),
-        "343646a84b39aa4f3049d724076e605af5d56e21977bfd16798edca9b0937f86",
+        "4e10204734c1f75ca002a9c04efc98500dc02f07f5bd1dc000d4fc13254c87c8",
     ),
     (
         "internal/dhtcrawler/request_meta_info.go",
@@ -368,32 +368,32 @@ const PREREQUISITES: [(&str, &[u8], &str); 9] = [
     (
         "testdata/parity/dht/dht_crawler_get_peers.jsonl",
         include_bytes!("../../../../testdata/parity/dht/dht_crawler_get_peers.jsonl"),
-        "e034b1eb6ddcc03dca492a04ae8106f69bd72440bf1c34b524735192f756963f",
+        "90e786046c6b0d62a2d03e9c8c6d54cf7b12eb5869b2feb6f3a4e8f112c1f99e",
     ),
     (
         "testdata/parity/dht/dht_crawler_info_hash_triage.jsonl",
         include_bytes!("../../../../testdata/parity/dht/dht_crawler_info_hash_triage.jsonl"),
-        "1077af64bffa40d79e5c2276d91b29928268a51aaed7b33aeb2c3de940278cb1",
+        "75cb4e88f58d26f44c58b5f8ce62fd52b10b3714d09616241663a8d686e418e6",
     ),
     (
         "testdata/parity/dht/dht_crawler_persist_sources.jsonl",
         include_bytes!("../../../../testdata/parity/dht/dht_crawler_persist_sources.jsonl"),
-        "77b5244caf5a0395b8cf76057f29bde7e74fe6622a00233a3689d09cc738d92f",
+        "a55760226f9e9998040e8d5be42cf3ab9bf37a428ceb3ba8709f98f6fe9cbb14",
     ),
     (
         "testdata/parity/dht/dht_crawler_persist_torrents.jsonl",
         include_bytes!("../../../../testdata/parity/dht/dht_crawler_persist_torrents.jsonl"),
-        "c64d54995098196c46c62b8e4a86268fe0c34a784a9a67594ccfa98cb4300781",
+        "a6df49f8dd6c26e3b1ab1e2fd8b09da72fc196a068e7bda8f2e2e241576b9eee",
     ),
     (
         "testdata/parity/dht/dht_crawler_request_meta_info.jsonl",
         include_bytes!("../../../../testdata/parity/dht/dht_crawler_request_meta_info.jsonl"),
-        "f2dc1b37509b2e14695b7752fe7e9ee92d1115597be27ae7beba7bcaecf73d82",
+        "c67e0b551db381b8506df8747a5d15348f0ba693cd4a6f3224245f26e5f3f2cf",
     ),
     (
         "testdata/parity/dht/dht_crawler_scrape.jsonl",
         include_bytes!("../../../../testdata/parity/dht/dht_crawler_scrape.jsonl"),
-        "4b798adf530cca0ecb0741979065d79e0b5291b5f7699ac6c5f535e9606af2da",
+        "9d73e2963a33aaa66e5f31d0695e27b04f0d5938e5298e244cefc1e6bbb5224f",
     ),
     (
         "testdata/parity/dht/dht_info_hash_block_filter.jsonl",
@@ -1213,7 +1213,7 @@ mod tests {
                 vector.sample_infohashes_capacity
             );
             assert_eq!(
-                vector.sample_infohashes_capacity,
+                i64::try_from(projection.maintenance.sample_infohashes_places.get()).unwrap(),
                 vector.sample_infohashes_concurrency
             );
             assert_eq!(

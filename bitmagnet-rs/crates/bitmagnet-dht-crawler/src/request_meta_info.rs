@@ -1189,6 +1189,36 @@ mod tests {
         assert_shutdown_conservation(snapshot);
     }
 
+    #[tokio::test]
+    async fn a_request_whose_question_the_stop_ends_is_given_up_and_not_done() {
+        let (input, worker, stats, _, _) = worker(
+            1,
+            requester(|_, _| Box::pin(pending())),
+            allowing_checker(),
+            successful_blocker(),
+        );
+        let (search, search_end) = Search::new();
+        let peers = vec![addr(1), addr(2)];
+        input.send(request(1, peers)).await.unwrap();
+        drop(input);
+        let run = tokio::spawn(worker.searching(search).run(pending()));
+        yield_until(|| stats.snapshot().request_attempts_started == 1).await;
+        search_end.end();
+
+        assert_eq!(
+            run.await.unwrap(),
+            DhtRequestMetaInfoWorkerExit::InputClosed
+        );
+        let counts = stats.snapshot();
+        assert_eq!(
+            (counts.dequeued, counts.stopped, counts.tasks_completed),
+            (1, 1, 0),
+            "the request is given up"
+        );
+        assert_eq!(counts.stopped_peer_occurrences, 2);
+        assert_eq!(counts.stopped_request_attempts, 1);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn shutdown_cancels_a_real_limiter_wait_and_rolls_back_its_reservation() {
         use crate::rate_limited_meta_info_requester::DhtRateLimitedMetaInfoRequester;

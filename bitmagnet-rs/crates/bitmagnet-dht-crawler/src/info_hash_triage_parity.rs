@@ -29,7 +29,7 @@ const FIXTURE_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../testdata/parity/dht/dht_crawler_info_hash_triage.jsonl"
 ));
-const FIXTURE_SHA256: &str = "1077af64bffa40d79e5c2276d91b29928268a51aaed7b33aeb2c3de940278cb1";
+const FIXTURE_SHA256: &str = "75cb4e88f58d26f44c58b5f8ce62fd52b10b3714d09616241663a8d686e418e6";
 const FIXTURE_IDS: [&str; 7] = [
     "production_source_factory_and_lifecycle_contract",
     "dedup_filter_lookup_and_decision_matrix",
@@ -136,7 +136,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 15] = [
     (
         "internal/dhtcrawler/config.go",
         include_bytes!("../../../../internal/dhtcrawler/config.go"),
-        "b3cac15378cdca0f21c5f21f37aeb0679815d5bacd16bfa0c3bac2af56db87ef",
+        "a3a40dac688addedf02bcceda6f085e314cf2ad90d83a9fef6773aff7f4e34a3",
     ),
     (
         "internal/dhtcrawler/crawler.go",
@@ -151,7 +151,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 15] = [
     (
         "internal/dhtcrawler/infohash_triage.go",
         include_bytes!("../../../../internal/dhtcrawler/infohash_triage.go"),
-        "7950da30f12ec9d54ba830c7465a749d4625ad0fd7e0aa2bebbdc4cef2027f02",
+        "ba3c83e0715de79b360a6680410f9330ac39a0b056a2b227f14a424cbc103d66",
     ),
     (
         "internal/dhtcrawler/sample_infohashes.go",
@@ -878,15 +878,15 @@ fn assert_conserved(stats: DhtInfoHashTriageStats) {
     assert_eq!(
         stats.dequeued,
         stats.input_duplicates_dropped
-            + stats.filter_suppressed
+            + stats.blocked
             + stats.filter_failure_dropped
             + stats.filter_contract_dropped
             + stats.lookup_failure_dropped
-            + stats.get_peers_queued
-            + stats.scrape_queued
-            + stats.discarded
+            + stats.new
+            + stats.scraped
+            + stats.known
             + stats.shutdown_batch_dropped
-            + stats.route_closed_batch_dropped,
+            + stats.route_closed_dropped,
         "every dequeued occurrence has one terminal classification: {stats:?}"
     );
 }
@@ -961,7 +961,7 @@ fn assert_source_contract(source: &Source) {
             ),
             (
                 "infohash.runInfoHashTriage".to_owned(),
-                "1009e7775daf5ee49c53f7655130e98ec6a8f1e9574fb0f0b044ff3156f54b96".to_owned()
+                "16bcce4617f94752c8e02f6a621b40a4c77373a35136cec507564528686ac822".to_owned()
             ),
             (
                 "infohash.triageResult".to_owned(),
@@ -1138,11 +1138,11 @@ async fn decision_matrix_replays_through_actual_worker_as_an_action_multiset() {
             input_duplicates_dropped: 1,
             filter_calls: 2,
             filter_hashes_returned: 9,
-            filter_suppressed: 2,
+            blocked: 2,
             lookup_calls: 1,
-            get_peers_queued: 5,
-            scrape_queued: 2,
-            discarded: 2,
+            new: 5,
+            scraped: 2,
+            known: 2,
             ..DhtInfoHashTriageStats::default()
         }
     );
@@ -1168,7 +1168,7 @@ async fn empty_filter_replays_database_and_output_skip_then_continues_to_eof() {
             dequeued: 2,
             batches: 2,
             filter_calls: 2,
-            filter_suppressed: 2,
+            blocked: 2,
             ..DhtInfoHashTriageStats::default()
         }
     );
@@ -1195,7 +1195,7 @@ async fn filter_error_replays_batch_drop_and_continuation_to_eof() {
             batches: 2,
             filter_calls: 2,
             filter_failures: 1,
-            filter_suppressed: 1,
+            blocked: 1,
             filter_failure_dropped: 1,
             ..DhtInfoHashTriageStats::default()
         }
@@ -1223,7 +1223,7 @@ async fn database_error_replays_batch_drop_and_continuation_to_eof() {
             batches: 2,
             filter_calls: 2,
             filter_hashes_returned: 1,
-            filter_suppressed: 1,
+            blocked: 1,
             lookup_calls: 1,
             lookup_failures: 1,
             lookup_failure_dropped: 1,
@@ -1241,8 +1241,9 @@ async fn replay_blocked_route(fixture: &Fixture, expected_route: Route) -> Repla
     let (scrape, mut scrape_receiver) = dht_scrape_channel();
     let mut prefix = Vec::new();
     let prefix_len = match expected_route {
-        Route::GetPeers => DHT_GET_PEERS_ROUTE_CAPACITY,
-        Route::Scrape => DHT_SCRAPE_ROUTE_CAPACITY,
+        Route::New => DHT_GET_PEERS_ROUTE_CAPACITY,
+        Route::Scraped => DHT_SCRAPE_ROUTE_CAPACITY,
+        Route::Known | Route::Blocked => unreachable!("nothing holds it up"),
     };
     for index in 0..prefix_len {
         let value = DhtInfoHashTriageRequest {
@@ -1250,8 +1251,8 @@ async fn replay_blocked_route(fixture: &Fixture, expected_route: Route) -> Repla
             source_node_addr: format!("198.51.100.1:{}", 10_000 + index).parse().unwrap(),
         };
         match expected_route {
-            Route::GetPeers => get_peers.send(value).await.unwrap(),
-            Route::Scrape => scrape.send(value).await.unwrap(),
+            Route::New => get_peers.send(value).await.unwrap(),
+            _ => scrape.send(value).await.unwrap(),
         }
         prefix.push(value);
     }
@@ -1295,12 +1296,12 @@ async fn replay_blocked_route(fixture: &Fixture, expected_route: Route) -> Repla
     let exit = task.await.unwrap();
     assert_eq!(hook_calls.load(Ordering::Relaxed), 1);
     let observed_prefix = match expected_route {
-        Route::GetPeers => {
+        Route::New => {
             let values = drain_route(&mut get_peers_receiver);
             assert!(drain_route(&mut scrape_receiver).is_empty());
             values
         }
-        Route::Scrape => {
+        _ => {
             let values = drain_route(&mut scrape_receiver);
             assert!(drain_route(&mut get_peers_receiver).is_empty());
             values
@@ -1388,7 +1389,7 @@ async fn cancellation_at_blocked_get_peers_replays_through_run_with_hook() {
     assert_runtime_fixture_contract(&fixture);
     assert_eq!(fixture.expected.get_peers_in_calls, 1);
     assert_eq!(fixture.expected.scrape_in_calls, 0);
-    let replay = replay_blocked_route(&fixture, Route::GetPeers).await;
+    let replay = replay_blocked_route(&fixture, Route::New).await;
     assert_blocked_replay(&fixture, replay);
 }
 
@@ -1398,6 +1399,6 @@ async fn cancellation_at_blocked_scrape_replays_through_run_with_hook() {
     assert_runtime_fixture_contract(&fixture);
     assert_eq!(fixture.expected.get_peers_in_calls, 0);
     assert_eq!(fixture.expected.scrape_in_calls, 1);
-    let replay = replay_blocked_route(&fixture, Route::Scrape).await;
+    let replay = replay_blocked_route(&fixture, Route::Scraped).await;
     assert_blocked_replay(&fixture, replay);
 }

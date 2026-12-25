@@ -28,10 +28,26 @@ The 12 queries are in `webui-react/src/graphql/operations/`. The Rust files are 
 | `HealthCheck`          | dashboard, health page                           | `health.rs`: PostgreSQL, this process, and other servers that it asks over GraphQL                                                       | `GET /api/health`                                            |
 | `Version`              | every page                                       | `schema/roots.rs`                                                                                                                        | `GET /api/version`                                           |
 
-The app also has 7 mutations. They belong to #36.
-
 Not in the Rust answer to `TorrentDetail`: `releaseDate`, `attributes`, `collections` and
 `externalLinks` of `content` (`map_content`). Go fills them. The search page does not ask for them.
+
+## What the React app changes
+
+The app has 7 mutations, in the same folder. None has an endpoint yet (#36). This table was read from the
+code at `efd879b3`. The Rust server has all of them behind settings that are off by default.
+
+| Mutation                             | Used by                    | What Go does, and Rust's GraphQL server too                                                                                                                                   | Planned endpoint, and what it does differently                                                                                           |
+| ------------------------------------ | -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `TorrentPutTags`                     | search page, torrent page  | adds each tag to each torrent. If one of the torrents is gone, PostgreSQL refuses all of it                                                                                   | `POST /api/torrents/tags`. If a torrent is gone, nothing changes, and the answer names it                                                 |
+| `TorrentSetTags`                     | the same                   | replaces the tags of each torrent, in one transaction                                                                                                                         | the same endpoint                                                                                                                        |
+| `TorrentDeleteTags`                  | the same                   | takes tags away. Without torrents, it takes them away from all torrents, which the app never asks for                                                                          | the same endpoint. It always needs the torrents                                                                                          |
+| `TorrentReprocess`                   | the same                   | Go classifies the torrents in the request, beside the worker. Rust does too, but only without other services and without its own content, and refuses the rest                  | `POST /api/torrents/reprocess`. It only queues a job for each torrent, which is due now, also if that job waited for its next try         |
+| `TorrentDelete`                      | the same                   | deletes the torrents, and blocks their hashes                                                                                                                                 | `POST /api/torrents/delete`. It says which torrent the user saw, and leaves one alone that was imported since                            |
+| `QueuePurgeJobs`                     | queue page                 | deletes the jobs of some queues and statuses in one statement. Without either, it is a `TRUNCATE`. Both wait for the jobs that a worker has                                    | `POST /api/queue/purge`. Each request deletes a limited number, leaves alone what a worker has, and says how many are left               |
+| `QueueEnqueueReprocessTorrentsBatch` | queue page                 | queues one job that goes through many torrents. With `purge`, it empties the queue first. Each request adds another job                                                       | `POST /api/queue/reprocess`. It has no `purge`: the app purges first. A request that is sent again does not add a second job             |
+
+A request names from 1 to 100 torrents, as many as a page of the app can have. Over GraphQL, Rust takes
+10,000 for tags and deletions, and any number for a reprocess. Go takes any number for all of them.
 
 ## Who else calls `/graphql` in this repository
 

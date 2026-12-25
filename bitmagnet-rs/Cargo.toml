@@ -43,6 +43,7 @@ members = [
     "crates/bitmagnet-dht",
     # What a crawler stage holds, in numbers. Without I/O, so that it can be proven.
     "crates/bitmagnet-stage-ledger",
+    "crates/bitmagnet-stage-places",
     "crates/bitmagnet-dht-crawler",
     "crates/bitmagnet-dht-crawler-app",
     "crates/bitmagnet-dht-observe",
@@ -154,8 +155,6 @@ reqwest = { version = "0.12", default-features = false, features = [
     "json",
     "rustls-tls",
 ] }
-# UDS / TCP listener wrappers for the gRPC transport.
-tokio-stream = { version = "0.1", features = ["net"] }
 # Hex for info-hash <-> text at the export/Parquet boundary.
 hex = "0.4"
 

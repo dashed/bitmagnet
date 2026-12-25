@@ -15,14 +15,16 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | Spec | Question | Answer in the model |
 | --- | --- | --- |
 | `queue_ownership.spock` | Does some consumer settle every kind of job through the rollout and back, in any order the guards allow? | Yes, once a rejected TMDB key is replaced |
-| `sole_settlement.spock` | Can carving, splitting, a retry or a crash lose a torrent, fail a good one, skip a deletion or delete a torrent that changed? | No, with 3 torrents, up to 2 crashes and 1 change |
+| `sole_settlement.spock` | Can splitting, a retry or a crash lose a torrent, fail a good one, fail one twice, skip a deletion or delete a torrent that changed? | No, with 3 torrents, up to 2 crashes and 1 change |
 | `queue_standby.spock` | Does Go on standby leave the worker its jobs until the lag has passed, and settle every job if the worker is gone? | Yes, with a lag of 3 ticks |
 | `both_workers.spock` | With Go and the worker on one queue, does each job settle once, written, whoever fails, disconnects or dies? And with Go off? | Yes, while both skip locked rows, and with Go off only if the worker is sole. That holds through the handoff and back, if the installs keep their guards |
 | `same_torrent.spock` | With two jobs for one torrent, one in each worker, does the torrent keep one content row? And with both in Rust? | **No,** as long as Go runs. With both in Rust, yes. See [below](#two-jobs-for-one-torrent) |
 | `stale_results.spock` | Two Rust workers have jobs that share torrents. Does each torrent end with the row for what it is now, without running the others again? | Yes, with 2 torrents, up to 3 jobs from outside and a crash. See [below](#two-jobs-for-one-torrent). |
 | `batch_queue.spock` | Does a `process_torrent_batch` job queue every torrent it selected, so that a job reads it after the request? | Yes, unless its insert fails three times in a row. See [below](#a-batch-that-meets-an-active-job) |
+| `job_due_now.spock` | If a user asks for a job, is one due after the commit, also if the crawler or a worker holds the one that waits for its next try? | Yes, with 2 users beside the crawler. In two statements, no. See [below](#a-job-that-is-due-now) |
 | `ensure_job.spock` | If a transaction changes a torrent and asks for a job, does a job read the change, also if one for the same torrents waits, runs or ends just then? | Yes, with 2 torrents, 2 transactions at a time and 3 in all. See [below](#a-job-for-a-change) |
 | `crawler_save.spock` | Are the torrents that the crawler takes saved with a job that reads them, whatever happens to the save, and does one that can't be saved cost no other? | Yes, with 2 crawlers and 2 torrents. See [below](#what-the-crawler-saves) |
+| `torrent_two_names.spock` | A torrent of versions 1 and 2 at once has two info hashes. Is it asked for again once we have it, and does it come back under one of them after somebody has deleted it under the other? | No, neither, since the crawler looks for both hashes. See [below](#a-torrent-with-two-info-hashes) |
 | `lost_replies.spock` | If a commit of a job fails, or its reply is lost, does each torrent end up written, deleted or named by a job? | Yes, with 3 torrents and up to 3 faults. See [below](#a-commit-whose-reply-is-lost) |
 | `delete_jobs.spock` | Does each torrent that the classifier deletes go away, and no other? | Yes in Rust. **No in Go.** See [below](#driving-the-real-worker-through-deletions) |
 | `queue_worker.spock` | Does a queue worker outlive a database error, wait before it polls again, take nothing after a stop, and stop in time? | Yes, both programs do. See [below](#one-loop-for-the-queue-workers) |
@@ -31,10 +33,12 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `import_stream.spock` | Is every item that `POST /import` takes saved or reported, and does a group fail only for a reason of its own? | Yes, since each group creates its own sources. See [below](#an-import-stream) |
 | `index_follow.spock` | Does a search index have every change up to its follower's watermark, and catch up with a backlog of any size? | Yes, if no commit is later than the lag. See [below](#the-followers-of-the-search-indexes) |
 | `search_route.spock` | With an index that is behind, stalls or breaks, does each torrent search get one answer in time, and is an error never shown as "no results"? | Yes in Rust. An index that falls behind can still hide a new torrent until the next health check. See [below](#driving-the-real-torrent-search) |
+| `user_changes.spock` | A user deletes a torrent, tags it, has it classified again or purges the queue, while a worker is in the middle of its job. Is each answer true, and does a deleted torrent stay away? | Yes for the changes to come (#36). Today a purge waits for the worker. See [below](#what-a-user-changes) |
 | `parquet_publish.spock` | Is every Parquet file on disk before a name leads to it, and does the watermark only cover what is on disk? | Yes, since only one module names files. See [below](#the-files-of-the-parquet-store) |
 | `parquet_fold.spock` | Does a backlog of sealed segments shrink, although a fold that needs too much memory is killed? | Yes, since a fold takes only what fits. See [below](#the-files-of-the-parquet-store) |
 | `torznab_feed.spock` | Is each page of the Torznab feed right or an error, and does a client that reads page by page see each torrent once? | Yes, as far as an offset can promise it. See [below](#the-torznab-feed) |
 | `dht_loop.spock` | Does the loop that takes every datagram of the DHT go on whatever a peer does, and end if its socket is gone? | Yes. See [below](#the-loop-that-takes-every-datagram) |
+| `dht_transactions.spock` | Does each query to another node end once, with that node's answer or error or because its time is up? | Yes, with two known limits. See [below](#the-open-queries-of-the-dht) |
 | `maintenance_stop.spock` | Does the crawler's maintenance tell a stop from a child that ended by itself, whoever hears the stop first? | Yes. See [below](#the-end-of-the-crawlers-maintenance) |
 | `crawler_stages.spock` | Does each hash get through the stages of the crawler, or leave for a reason that is counted, also at a stop? | Yes, also if the stop takes too long. See [below](#the-stages-of-the-crawler) |
 | `stage_ledger.spock` | Do the numbers of one stage add up after every step, whatever its limit and however many hashes it takes? | Yes. Proven for every size, but for what is [below](#the-books-of-one-stage) |
@@ -83,17 +87,32 @@ warning that shows it.
 
 `campaigns.py drivers` runs as many `test` blocks at once as there are processors. So a driver needs a
 database of its own, and should wait for what it has to see, not for a time. If it does depend on a
-limit of less than 30 seconds, name it in `REAL_TIME` in `campaigns.py`, with the reason: of those,
-three at most run at once. Before the first driver it builds what their scripts build with
-`cargo test ... --no-run`, because a compiler takes all processors. A script that calls cargo in
-another way fails the job. A driver refuses a step that would change nothing: otherwise a run can be
-long and still go nowhere. In CI, a job leaves out the drivers that the list gives to another job. Each
-section of the list has to be of a job that compares it, or every verdict fails.
+limit of less than 30 seconds, name it in `REAL_TIME` in `campaigns.py`, with the reason. Of those that
+keep a processor busy, three at most run at once.
+
+The line of a driver also says how it spends its time, as in `driver SPEC::TEST  works  END`. One that
+`waits` uses less than half a processor, for example because its program polls once a second. Two of
+those run beside the others, and more when no others are left. The limit of three doesn't count them,
+also if `REAL_TIME` names them: they take little from the others. They can still get a processor late
+themselves, but in four runs of the job on GitHub none missed its limit. A line that says neither fails
+the job at its start. If you aren't sure, write `works`: a driver that works among those that wait takes
+time from all others, and the opposite only costs a place.
+
+Before the first driver, `campaigns.py drivers` builds what their scripts build with `cargo test ...
+--no-run`, because a compiler takes all processors. A script that calls cargo in another way fails the
+job. A driver refuses a step that would change nothing: otherwise a run can be long and still go
+nowhere. In CI, a job leaves out the drivers that the list gives to another job. Each section of the
+list has to be of a job that compares it, or every verdict fails.
 
 ```sh
 docs/dev/rust-rewrite/spec/campaigns.py models    # the same check for one kind; also charts, traces, drivers
 docs/dev/rust-rewrite/spec/campaigns_test.py      # the verdict on real reports with one thing wrong
 ```
+
+`NO VERDICT … Out of available memory` says nothing about a model, only that all of them together need
+more memory than Spock may use. Check that file alone: with a limit of 4 GB,
+`delete_jobs::driven_without_a_flush` ends like that in `campaigns.py models`, and passes in
+`spock check delete_jobs.spock`. CI has enough for all of them.
 
 Both the command for a kind and the last step of the job print the lines that are missing, ready to
 paste, with the section they go in. First check that each ended as you meant it to. One line has to be
@@ -104,10 +123,20 @@ list, and an Ephyra property always does. When a branch changes a number, its li
 In these jobs, Cargo and Go start each test binary through `ran.sh`, which fails if no test ran.
 
 **To see whether the tests notice a bug,** write a list like `planted/worker-loop.toml`: for each bug the
-edit, the test that has to fail and a part of its message, all of it before the first run. Push it, start
+edit and what catches it, all of it before the first run. That is a test with a part of its message, a
+driver with how it ends and at which action, or the compiler with a part of its errors. The head of
+`planted_bugs.py` shows each. Plant a bug so that it happens each time. If it needs a certain moment, the
+test can pass, and nobody knows why. Push the list, start
 `gh workflow run planted-bugs.yml --ref BRANCH -f list=NAME`, and paste the table from the summary of that
 run into the pull request. Everybody can read both, so a list says nothing about a weakness that is still
-open, and it is only for Rust tests that need no more than PostgreSQL and everystate.
+open. If a test starts a program that is not Rust, such as Go's server, the list asks for it by its name in
+`HELPERS` in `planted_bugs.py`.
+
+A driver has to notice the bug within the first tenth of its runs, or in the first one if there are few, and
+the table says in which run it did. Later is luck: the seeds are always the same, but with any change of the
+model they pick other steps. Then give the bug a path of its own, a `test` in the spec whose model takes only
+the steps that lead to it. If only numbers make it late, such as a limit that few runs reach, the list says so
+in `late_because`. For the broken models in `campaigns.txt`, CI only shows which of them are refused late.
 
 | Contract | Code it is about | Model or generator | Driver or reader | What runs it |
 | --- | --- | --- | --- | --- |
@@ -125,17 +154,23 @@ open, and it is only for Rust tests that need no more than PostgreSQL and everys
 | The cleanup of finished jobs, and its switch from Go to Rust | `internal/queue/server`, `bitmagnet-queue`, `queue_delete_overdue_jobs()` | `queue_cleanup.spock`, `cleanup_owner.spock`, jobs in `cleanup_parity.rs` | `drive-queue-cleanup.sh`, `spock_cleanup_drive_integration_test.go`, `cleanup_drive.rs`, `cleanup_parity.rs`, `queue_pg.rs` | `campaigns.py drivers`, `cargo test --test cleanup_parity`, `--test queue_pg` |
 | Batches | `bitmagnet-queue`, migrations 37 to 39, and `internal/processor/batch/queue` | `batch_queue.spock` | `drive-batch-worker.sh`, `batch_drive.rs`, `handler_integration_test.go` | `campaigns.py drivers`, `go test` |
 | A job for each change | `bitmagnet-queue` and migration 38, beside itself and beside `internal/queue/server` | `ensure_job.spock` | `drive-ensure-job.sh`, `bitmagnet-queue/tests/ensure_job/`, `ensure_job_worker_integration_test.go` | `campaigns.py drivers`, `cargo test --test ensure_job` |
+| A job that is due now | `bitmagnet-queue` and migration 43, beside the crawler's call in Rust or Go | `job_due_now.spock` | `drive-job-due-now.sh`, `bitmagnet-queue/tests/ensure_job/due_now.rs`, `ensure_jobs_integration_test.go` | `campaigns.py drivers`, `cargo test --test ensure_job` |
 | A job for each change, with any number of callers and workers | migration 38 | theorems in Lean, see [`bitmagnet-lean`](../../../../bitmagnet-lean/README.md) | `lean_ensure_job.rs`, for a call that nobody disturbs; for the steps in between, `drive-ensure-job.sh` | `campaigns.py theorems`, `cargo test --test lean_ensure_job`, in the job `lean` |
 | What the crawler saves | `bitmagnet-dht-crawler`, beside itself and beside the worker of `bitmagnet-queue` | `crawler_save.spock`, histories and rows in `save_pg/` | `drive-crawler-save.sh`, `save_pg/`, `persist_rows_integration_test.go` | `campaigns.py drivers`, `cargo test --test save_pg` |
+| Torrents with two info hashes | `internal/dhtcrawler`, `internal/blocking` | `torrent_two_names.spock` | `drive-two-names.sh`, `spock_two_names_drive_integration_test.go`, `other_hash_integration_test.go` | `campaigns.py drivers`, `go test` |
 | How a batch is planned, at any size | `bitmagnet-queue` | theorems in Lean, see [`bitmagnet-lean`](../../../../bitmagnet-lean/README.md); calls in `lean_batch_planner.rs` | `lean_batch_planner.rs`, beside the definition that the theorems are about | `campaigns.py theorems`, `cargo test --test lean_batch_planner`, in the job `lean` |
+| That a torrent is written only as it was read, with any number of writers | `bitmagnet-blocking` | theorems in Lean, see [`bitmagnet-lean`](../../../../bitmagnet-lean/README.md); histories in `versions/beside_lean.rs` | `versions/beside_lean.rs`: the definition that the theorems are about, and the code on PostgreSQL, step by step | `campaigns.py theorems`, `cargo test -p bitmagnet-blocking beside_lean`, in the job `lean` |
 | The routing tree of the DHT, for every history | `bitmagnet-routing-tree` | theorems in Lean about the translated code, see [`bitmagnet-proofs`](../../../../bitmagnet-proofs/README.md) | none: it is the code | `campaigns.py proofs`, in `proofs.yml` |
 | The books of a crawler stage, for every history | `bitmagnet-stage-ledger` | theorems in Lean about the translated code, see [`bitmagnet-proofs`](../../../../bitmagnet-proofs/README.md) | none: it is the code | `campaigns.py proofs`, in `proofs.yml` |
+| The places of the crawler's stages, for every budget | `bitmagnet-stage-places` | theorems in Lean about the translated code, see [`bitmagnet-proofs`](../../../../bitmagnet-proofs/README.md) | none: it is the code | `campaigns.py proofs`, in `proofs.yml` |
 | The cells of the Bloom filter and of the scrape filter, compact addresses, nodes and IDs, and both waits after a failure, for every value | `bitmagnet-bloom`, `bitmagnet-common`, `bitmagnet-dht`, `bitmagnet-queue` | none: the harnesses in `proofs.rs` are about [the code itself](#proofs-about-the-rust-code-itself) | none: it is the code | `campaigns.py harnesses`, in `proofs.yml` |
 | An import stream | `internal/importer` | `import_stream.spock`, `import_close/`, streams in `importer_integration_test.go` | `drive-go-importer.sh`, `spock_drive_integration_test.go`, `importer_integration_test.go` | `campaigns.py drivers` and `charts`, `go test ./internal/importer/...` |
 | The followers of the search indexes | `bitmagnet-search`, `bitmagnet-db` | `index_follow.spock`, `index_follow/`, histories and schedules in `follow_pg/` | `drive-index-follower.sh`, `follow_drive.rs`, `follow_pg/` | `campaigns.py drivers` and `charts`, `cargo test --test follow_pg` |
+| The open queries of the DHT | `bitmagnet-dht` | `dht_transactions.spock` | `drive-dht-transactions.sh`, `bitmagnet-dht/src/transaction/drive.rs` | `campaigns.py drivers` |
 | The stages of the crawler | `bitmagnet-dht-crawler` | `crawler_stages.spock`, histories in `crawler_stages_histories.rs` | `drive-crawler-stages.sh`, `crawler_stages_drive.rs`, `crawler_stages_histories.rs` | `campaigns.py drivers`, `cargo test -p bitmagnet-dht-crawler --lib histories` |
 | The books of one stage | `bitmagnet-stage-ledger` | `stage_ledger.spock` | `drive-stage-ledger.sh`, `bitmagnet-stage-ledger/src/drive.rs` | `campaigns.py models` and `drivers` |
 | How a torrent search picks its backend | `bitmagnet-service`, `bitmagnet-search-serve`, `bitmagnet-search-query` | `search_route.spock` | `drive-search.sh`, `bitmagnet-service/src/search_drive` | `campaigns.py drivers` |
+| What a user changes, beside a worker | the changes in `bitmagnet-graphql`, `bitmagnet-processor`, `bitmagnet-queue`, `bitmagnet-blocking` | `user_changes.spock` | `drive-changes.sh`, `bitmagnet-graphql/tests/changes_drive/` | `campaigns.py drivers`, and a step that looks for the evidence |
 | What a torrent search finds, over JSON and in Go | `bitmagnet-api`, `bitmagnet-service`, `bitmagnet-search-query`, `internal/gql` | `bitmagnet-api/tests/go_parity/` | `go_parity/main.rs`, which starts both servers | `cargo test --test go_parity` |
 | The files of the Parquet store | `bitmagnet-parquet`, `bitmagnet-common/src/on_disk.rs` | `parquet_publish.spock`, `parquet_fold.spock`, histories in `publish_pg/` | `drive-parquet-publish.sh`, `publish_drive.rs`, `publish_pg/`, `merge_memory.rs` | `campaigns.py drivers`, `cargo test --test publish_pg`, and `--test merge_memory` in the job `docker-filesearch` |
 | Who owns the queue | none: design only | `queue_ownership.spock` | none | `campaigns.py models` |
@@ -147,8 +182,10 @@ What this does not show:
 
 - A test that no step runs. A new Ephyra test needs its step in the workflow before it can be missed.
 - A single test that is gone from a module or a Go package of which `campaigns.txt` lists none.
-- Where a driver that must diverge does so. `spock test` 0.18 reports only that it did, and after how
-  many steps, which the job prints. It must have taken at least one step first.
+- Where a driver that must diverge does so, unless its line says it, such as
+  `diverges at State::commit in contents`. `spock test` 0.18 reports the place only of a test that was
+  not to diverge. So `campaigns.py` runs a test with such a line without its `expect`. Any other must
+  have taken at least one step first, and the job prints how many.
 - That a recorded run is complete, beyond its number of lines.
 
 ## The rights of each program
@@ -160,7 +197,7 @@ others, from a file in `testdata/roles`:
 | Program | Role | Drivers |
 | --- | --- | --- |
 | The batch worker | `process_torrent_batch.sql`: calls functions, and reaches no table | `drive-batch-worker.sh`, `drive-queue-worker.sh`, `drive-queue-cleanup.sh` |
-| The `process_torrent` worker | `process_torrent.sql`: tables, by column | `drive-queue-worker.sh`, `drive-both-workers.sh`, `drive-lost-replies.sh`, `drive-two-rust-workers.sh`, and `each_commit_can_fail_or_go_unheard` in `worker_pg/lost_replies.rs` |
+| The `process_torrent` worker | `process_torrent.sql`: tables, by column | `drive-queue-worker.sh`, `drive-both-workers.sh`, `drive-lost-replies.sh`, `drive-two-rust-workers.sh`, `drive-changes.sh`, and `each_commit_can_fail_or_go_unheard` in `worker_pg/lost_replies.rs` |
 
 The last one is the test that needs all rights of its role: it finds content, deletes, and splits a
 job. No driver needs all rights of the batch worker: none of its jobs fails for good, and none asks for
@@ -183,7 +220,9 @@ worker. The drivers themselves, and the Go worker beside a Rust one, stay superu
 - **A standby that ignores the lag, or a claim that ignores row locks:** Go takes jobs the worker
   should have, or is working on.
 - **Either side claiming a row the other has locked:** both work on the job, and it settles twice.
-- **Publishing the retry job after the settle:** a crash between the two loses the carved torrents.
+- **Publishing the retry job after the settle:** a crash between the two loses the torrents that failed.
+- **Publishing it before the write, as in Go:** if the settle fails, the job runs again beside the new
+  one, and a torrent can end in two failed jobs.
 - **A sole worker while Go still runs:** it fails jobs that Go could do.
 - **A deletion that needs a classified neighbour, as in Go:** a job that only deletes ends as
   processed with nothing done. Beside a torrent that fails, the deletion fails too.
@@ -373,7 +412,9 @@ in the middle of their own statements and commits, so imports, new sources and t
 to get past the locks that they hold there. Spock compares every state with the model.
 `a_job_beside_a_running_one` goes straight to the history above, and `is_not_refused_in_silence` must
 fail: in its model the queue refuses the job of step 3. `a_worker_that_is_stopped_before_it_ends` ends
-the connection that holds the job, after the worker has written and before the job is done. In
+the connection that holds the job, after the worker has written and before the job is done.
+`a_worker_that_is_stopped_beside_a_failure` does that when TMDB has failed for the other torrent of
+the job. No job of its own names that torrent yet, so the old job has to come back. In
 `a_job_that_runs_out_of_time` TMDB does not answer, and the worker drops the run.
 
 ```sh
@@ -496,6 +537,26 @@ export BITMAGNET_QUEUE_TEST_DATABASE_URL=...   # migrated, and used by nothing e
 spock test docs/dev/rust-rewrite/spec/ensure_job.spock
 ```
 
+### A job that is due now
+
+A job that has failed waits for its next try, for hours in the end. That is enough for the crawler,
+and not for a user who asks for a new classification. With its last argument, `due_now`, the function
+makes the job that it finds due (migration 43, and `ensure_jobs_due_now` in Rust).
+
+The obvious way is a statement of its own that makes the job due, before the function or after it.
+`bug_a_pull_before_the_look` and `bug_a_pull_after_the_look` show why that isn't enough. The crawler
+holds the job, the statement passes over it, and the function takes it, as it can share the crawler's
+lock. The user hears that it is done, and nothing is due for hours. So it is one step: the lock that
+finds the job is the one under which it changes, and if somebody else holds the job, there is a copy.
+
+That has a price, which `limit_one_copy_for_a_lock` shows: the lock of a transaction can cost a copy,
+and not only a job that runs.
+
+`drive-job-due-now.sh` has the real functions and the real worker take the steps. Three transactions
+are open at once, two users and the crawler, in Rust or in Go. The worker claims a job only if it is
+due, so the driver doesn't have to believe the row. A call that has to wait for another is taken back,
+because the model doesn't take that step then. The two ways above are driven too, and must fail.
+
 ## What the crawler saves
 
 The crawler collects up to 1,000 torrents, and saves them with their jobs in one transaction. An active
@@ -556,6 +617,40 @@ spock test docs/dev/rust-rewrite/spec/crawler_save.spock
 go test -tags integration -c -o /tmp/crawlerrows ./internal/dhtcrawler
 cd bitmagnet-rs
 BITMAGNET_CRAWLER_ROWS_GO=/tmp/crawlerrows cargo test -p bitmagnet-dht-crawler --test save_pg -- --ignored
+```
+
+## A torrent with two info hashes
+
+A torrent of versions 1 and 2 at once (a hybrid) has a hash of each version, and the DHT knows it under
+both. The crawler saves it once, under the hash that comes first. It used to look only for that one. So
+whenever a node named the other hash, it asked for the peers and the metadata again, and dropped them at
+the end as `v2_duplicate`. And if somebody had deleted and blocked the torrent, it came back under the
+hash that nobody had blocked.
+
+Now the triage also looks for torrents that have the hash as one of their two, and the save asks for all
+hashes of a torrent whether they are blocked. The rules of `torrent_two_names.spock`:
+
+- Of a torrent there is one row at most.
+- A torrent that is saved is not asked for, under neither hash. If its files are missing, it still is,
+  but only under the hash that it has here: what comes for the other one would not be saved.
+- Until it is saved, both hashes can be asked for. That is once at most for each of them, start and
+  deletion.
+- A torrent that we don't have is asked for, also after somebody has deleted it without blocking it.
+- One that was deleted and blocked doesn't come back, under neither hash.
+- A row goes only if somebody deletes it, also if the filter of the blocked hashes is wrong. It takes
+  about 1 of 1,000 for a blocked one that isn't. Such a torrent is left out if we don't have it.
+
+`drive-two-names.sh` has the real triage, the real save and the real list of blocked hashes in Go take
+each step on PostgreSQL. The driver plays the nodes, the peers and whoever deletes a torrent. Four `bug_`
+tests must fail: the triage as it was, the save as it was, a save that blocks a torrent which we have,
+and a crawler that refuses everything.
+
+Random steps rarely lead to a save of a torrent that we have already and that seems to be blocked: we estimate
+1 of 400 runs. So `wrong_about_a_row` only has the steps that lead there, and about half of its
+runs do.
+
+```sh
+POSTGRES_DSN=postgres://.. spock test docs/dev/rust-rewrite/spec/torrent_two_names.spock
 ```
 
 ## One loop for the queue workers
@@ -808,25 +903,23 @@ two refused jobs and a list of one.
 
 ## A commit whose reply is lost
 
-A `process_torrent` job in the Rust worker has up to four commits, each on its own. If the
+A `process_torrent` job in the Rust worker has up to three commits, each on its own. If the
 connection breaks at one of them, the worker can't know whether PostgreSQL committed. It treats
 both cases as a failure, so the job runs again, or its claim ends as PostgreSQL left it. Each commit
 can be repeated, so every torrent of the job is still written, deleted or named by a job:
 
 | Commit | If it failed | If it succeeded and the reply was lost |
 | --- | --- | --- |
-| Publish the retry job for missing torrents | The job runs again and publishes it | The job runs again, and its insert skips the retry job if that is still active |
 | Write the filter of blocked torrents, which also deletes them | The job runs again. The hashes stay in memory for the next flush | The same, but the torrents are gone |
 | Persist the other torrents | The job runs again and writes them | The job runs again and writes the same |
-| Settle the job | The claim rolls back, and the job runs again | The job has settled |
+| Settle the job, and queue one for missing torrents | The claim rolls back, and the job runs again | The job has settled, and the new one is there |
 
 What can be left over:
 
 - **A failed job for a deleted torrent.** A job that runs again after it deleted a torrent finds it
-  missing, and publishes a retry job for it, which fails after its three runs. If the job has nothing
+  missing, and queues a job for it, which fails after its three runs. If the job has nothing
   else to write, it fails itself. `known_limit_a_deleted_torrent_fails` is this case. Go deletes before
   it settles too.
-- **A second retry job.** If the first one has ended when the job runs again, another is published.
 - **Used-up runs.** A fault before the settle costs the job one of its three runs. After three, a good
   job is `failed`. Its row names the torrents until the queue deletes it, after 7 days.
 - **A blocked hash for a torrent that is there.** After the filter's lost reply the worker still has
@@ -1098,6 +1191,56 @@ watermark. A backlog drains by itself. To apply changes again, stop the server a
 time into the watermark file: that costs a read and a commit per page. If deletions since then have
 been pruned, or the watermark is lost, run the backfill into an empty directory. It also writes the
 watermark from which the server goes on.
+
+## What a user changes
+
+`user_changes.spock` has one torrent, two requests of users, and a worker. A user can delete the
+torrent, tag it, take the tag away, have it classified again, or purge the queue. A client can lose the
+answer and send its request again. Meanwhile the worker reads the torrent, writes what it found and
+ends its job, fails or is killed; the crawler finds the torrent; and someone imports it on purpose.
+
+| Rule | What breaks it |
+| --- | --- |
+| Only an import brings a deleted torrent back | `bug_a_worker_writes_blindly`, `bug_a_crawler_asked_too_early`, `bug_a_deletion_does_not_block` |
+| A deletion that is sent again leaves alone what was imported since | `before_a_repeated_deletion_undoes_an_import` |
+| An answer is true: what it says is committed, a refused request changed nothing, and a purge says what is left | `bug_answers_before_the_commit`, `bug_a_refused_request_leaves_something`, `bug_a_purge_hides_the_rest`, `bug_a_deletion_does_nothing` |
+| No purge takes the job of a worker, and none waits for it | `bug_a_purge_takes_a_running_job`, `before_a_purge_waits_for_the_worker` |
+| A torrent has one row of content | `before_the_server_classifies_itself`, with the worker as it was before [#85](https://github.com/dashed/bitmagnet/pull/85) |
+| After a reprocess, a job reads the torrent, and soon | `bug_a_running_job_is_enough`, `bug_a_failed_job_is_soon_enough` |
+| Requests that are sent again don't fill the queue | `bug_each_reprocess_adds_a_job` |
+| Every request gets done or hears why not, unless the database fails | `bug_refuses_everything` |
+
+`changes` is what [#36](https://github.com/dashed/bitmagnet/issues/36) is to build. The filter of
+deleted torrents is exact there. The real one forgets with age, and says "blocked" of a few hashes that
+nobody deleted.
+
+### Driving today's changes
+
+`drive-changes.sh` has the changes of `bitmagnet-graphql`, as they are, take the steps that `spock test`
+picks, beside the real sole worker on PostgreSQL. Each request and the worker reach PostgreSQL through a
+gate, which holds a request before its first statement, and the worker after it has read the torrent and
+before it ends its job. A request that fails does so in a trigger, or loses its connection. A job fails
+because the search for films does, or because the connection breaks that the worker reads with. If all
+of them break, the worker can't say so, and the job is there for the next one. The search for films is a
+stand-in, and so is the importer. The crawler isn't there, and a rematch is not driven: without one, a
+film that was found before stays.
+
+| Test | The model | Must |
+| --- | --- | --- |
+| `as_before` | The changes as they are: a purge waits for the worker, and the server classifies a torrent itself | Agree at every step |
+| `a_purge_waits` | A purge skips the job that a worker has | Refuse a step that the model allows, the commit of a purge. If any other request has to wait, the test ends with an error |
+| `a_server_classifies` | A reprocess only queues a job | Be left at the commit of a reprocess, in `contents` |
+
+`spock test` doesn't mind if a driver ends with an error. So `as_before` writes a file, only if each of
+these came up: every change but the purge between the worker's read and its write, every change a
+second time, a torrent that is gone, a database that fails, a deletion that hits an import, a reprocess
+with a job that waits for its next try, a torrent that the worker puts back, and a job that fails for
+each of the two reasons. CI looks for that file. That a purge has to wait is what `a_purge_waits` shows.
+
+```sh
+export BITMAGNET_PROCESSOR_TEST_DATABASE_URL='postgres://postgres:postgres@localhost:5432/bitmagnet_processor_writer_load_test?sslmode=disable'
+SPOCK_DRIVE_HAPPENED=/tmp/happened spock test docs/dev/rust-rewrite/spec/user_changes.spock
+```
 
 ## The files of the Parquet store
 
@@ -1382,7 +1525,7 @@ short one. `histories_find_each_broken_crawler` breaks the crawler in each way t
 
 ```sh
 spock test docs/dev/rust-rewrite/spec/crawler_stages.spock     # needs no database
-cd bitmagnet-rs && cargo test -p bitmagnet-dht-crawler --lib histories -- --nocapture
+cd bitmagnet-rs && cargo test --release -p bitmagnet-dht-crawler --lib histories -- --include-ignored --nocapture
 ```
 
 ### The books of one stage
@@ -1440,11 +1583,55 @@ clock that only a step moves. The driver reads the state from what the loop asks
 counters and from its free places. The real socket is not in here; the tests in
 `bitmagnet-dht/tests/no_peer_ends_the_loop.rs` have that.
 
-Five failed receives in a row hardly ever come up by chance. So two of the blocks have a history of their
-own: four failures in a row, then a query, and all of it once more; and exactly five.
+Five failed receives in a row hardly ever come up by chance, and a second refusal after one that failed
+seldom does. So three of the blocks have a history of their own: four failures in a row, then a query, and
+all of it once more; exactly five; and one reply and one refusal that fail beside one that does not.
 
 ```sh
 spock test docs/dev/rust-rewrite/spec/dht_loop.spock     # needs no database
+```
+
+## The open queries of the DHT
+
+A query to another node gets an ID of two bytes, and the answer brings it back. `TransactionRegistry` has the
+open queries by their ID. All that it knows of an answer is that ID and where it comes from.
+
+`dht_transactions.spock` is the model of that. A step is a call of the registry, or a look of the task that waits
+for an answer. Calls come from many tasks, so the model takes them in any order. These hold in all of the
+90,350 states of `transactions`, with 2 queries, 2 messages, 2 nodes and 2 IDs, and in all of the 406,217 of
+`none_is_free`, with 3 queries and 1 message:
+
+- A query ends once: with an answer or an error of the node that was asked, because its time is up, because
+  nobody waits for it any more, or because the registry was closed.
+- The first answer counts. A second one, one from another node and one after the end change nothing.
+- An answer in time is never overlooked. If it is there when the time is up, it still counts.
+- Nobody waits longer than the timeout.
+- No two open queries have the same ID. When a query that was sent has ended, its ID rests until twice the timeout
+  after the send, and is free again after that. An answer that comes meanwhile is late and ends nothing.
+- A new query gets an ID that rests only if none is free. If every ID rests, and none has rested for long enough,
+  the query isn't refused: it gets the one whose rest ends first. `every_id_rests` shows how that comes about.
+  Only if every ID belongs to an open query, it gets none, and the others keep theirs.
+
+Before, an ID was free as soon as its query had ended. If the same node was asked again and got the same ID by
+chance, a late answer to the first query ended the second one. `bug_frees_the_id_at_once` is that. The other
+`bug_` models break one of these rules each, and one of them overlooks every answer.
+
+**Two limits are known.** The network has the last word on how long an answer takes. One that takes twice the
+timeout or longer can still end the next query to the same node, if that has the same ID by chance.
+`known_limit_a_slower_answer_on_the_real_registry` shows it in the real registry, with a chosen ID. And the same
+can happen if an ID was given out early, since none was free. With a timeout of 4 seconds that takes more than
+8,000 queries a second for as long as the rest lasts.
+
+The `test` blocks run the real registry (`bitmagnet-dht/src/transaction/drive.rs`) on a clock that only a step
+moves. A step says which ID comes up next. The registry has two IDs there, and in one of the blocks all 65,536, of
+which all but two are taken. The driver runs in one thread. So a message that arrives just between the end of a
+wait and the end of its query in the table is in no test here.
+
+Which ID a query gets, and what an answer does, is decided in `transaction/table.rs`, without a lock, a channel or
+a clock. That is [proven](#the-ids-of-the-open-queries) for every table of three IDs.
+
+```sh
+spock test docs/dev/rust-rewrite/spec/dht_transactions.spock     # needs no database
 ```
 
 ## The end of the crawler's maintenance
@@ -1505,6 +1692,19 @@ those that are under way get the time to finish that other work has. If one of t
 does not say that all went well. A handler that panics costs only its own connection. The model
 `clients_are_the_work` has these rules, and a part of the driver's runs takes it.
 
+Such a program says how long a request may take, and the frame doesn't start it if a stop leaves less.
+The model leaves that out. The crate's tests have it.
+
+Chance finds some ends seldom or never. So the driver has a path of its own to each of these five:
+
+| Test | The end |
+| --- | --- |
+| `frame_cuts_a_client` | A client that only asks how the work is gets cut, and all else is good. That is a good end |
+| `frame_stops_during_the_start` | A signal comes before the work begins, and what was opened is closed. That is a good end |
+| `frame_drops_the_work` | The time is up, and the work is dropped. Two closers wait until it has gone |
+| `frame_loses_its_http_server` | A handler panics. What was opened is closed all the same |
+| `frame_leaves_the_metrics` | The work asks for a stop, and the metrics server never ends |
+
 Each `bug_` model breaks one of these in one way, and is refused by the rule that it names. For example, in
 `bug_only_a_signal_starts_the_clock` a program whose work asks for a stop itself never ends.
 
@@ -1539,15 +1739,15 @@ rematch, turn each classifier flag on or off, name torrents that are gone or nam
 have an importer's priority. TMDB can fail or send a bad date. In 40% of the jobs the worker runs
 with `--sole`.
 
-Go has no answer for a job that the worker leaves alone, splits or carves up. There the contract
+Go has no answer for a job that the worker leaves alone or splits. There the contract
 says what must happen, and the test works it out from the request, before the worker runs:
 
 - **Left to Go:** the job's row and every other table are as they were.
-- **Split:** the job is processed, and there is one new job for each torrent, with exactly the
-  request's mode and flags. A child that was queued already is not queued twice. Then the worker runs
-  the new jobs, and the result must be what Go commits for them one by one.
-- **Refused in part:** the rest of the job is as Go leaves it without those torrents, and a retry job
-  names exactly them.
+- **Split:** the job is processed, and there is one new job for each torrent. If the worker refuses
+  some of them by themselves, there is one for these and one for the others. The new jobs have exactly
+  the request's mode, flags and priority. One that was queued already is not queued twice. Then the
+  worker runs the new jobs, and the result must be what Go commits for the torrents that are not
+  refused.
 - **Failed for good:** only where each torrent is refused by itself.
 
 The rows are read on a new connection, not taken from the worker's answer. A tenth of the jobs
@@ -1626,7 +1826,7 @@ The line of a harness in `campaigns.txt` ends with the number of its covers and 
 reach. Without one, an assumption that nothing satisfies would make every assertion hold. So these fail the job,
 whatever the list says: a harness without a cover, a cover that is not reached, an assertion of a harness that is not
 reached, and a run without one of Kani's checks. The list has names and not statements, so a proof can get weaker under
-its old name. For that there are the planted bugs: `kani_controls.py` changes the code in 104 places, one at a time, and
+its old name. For that there are the planted bugs: `kani_controls.py` changes the code in 116 places, one at a time, and
 names for each the proof and the check in it that has to fail. A proof that runs out of time or memory has not refused
 anything. CI runs them again if a proof or the code that it is about changes. It divides the modules with harnesses among
 several jobs, and a module that none of them names fails them. The planted bugs are divided too, and
@@ -1729,6 +1929,25 @@ sleeps that long is not part of this.
 100 milliseconds after the first, then twice as long each time, and ends after the fifth. That is one and a half seconds
 after the first, if a receive itself takes no time.
 
+### The IDs of the open queries
+
+`table.rs` in `bitmagnet-dht` has a slot for each ID: free, open or resting. Each proof is about one step, from any
+table of three IDs and with any time, so it holds after every history:
+
+- A new query gets an ID that is free, or else the one whose rest ends first. It never gets one that is open, and no
+  other slot changes.
+- It gets none only if all are open, if the source of IDs fails, or if that source came up with taken ones as often
+  as there are IDs. If all are open, the registry hears that, whatever the source says.
+- An answer reaches whoever waits only if its ID is open, it comes from the node that was asked, and it is the first.
+  Otherwise nothing changes, and the registry hears what it was: a second one, a late one, one of another node, or
+  one of no query.
+- After a query that was sent, its ID rests until the time that the registry says. After one that was not, it is free.
+
+The table of the program has 65,536 IDs. Nothing in the code depends on that number but how often a loop runs, and
+that step from three to all of them is not proven. An address is a number there, since the table only asks whether two
+of them are the same. When the rest ends is up to the registry, and the driver and a test
+check that.
+
 ### What is trusted
 
 Kani with its models of the standard library, CBMC with its SAT solver, and the compiler. Kani translates what its own
@@ -1751,6 +1970,9 @@ time or memory.
   waits, however long that takes. When a job puts torrents back, that and its end are one step, with
   the look in it. The limits of 100 copies and 1,000 rounds are not in the model, but in the cases of
   `tests/ensure_job`.
+- `job_due_now.spock` has one torrent, one crawler, two users and one failure. A look is one step. Due
+  is yes or no, so priorities and the order of the claims are not in it, but in a case of
+  `tests/ensure_job/due_now.rs`.
 - `queue_worker.spock` has two jobs, two stops, one kill, two errors and one claim that hangs. A pause
   is a step without a length, and the driver measures the real one. The driven programs run one at a
   time. The timed flush, the last flush and the health check are not in it, and the programs are not
@@ -1766,7 +1988,7 @@ time or memory.
   beside it.
 - `stale_results.spock` has two torrents, two workers, and at most three jobs from outside, one write
   by something else, one new source, one failure of TMDB, one timeout, one split and one crash, not
-  all of them in one model. It has no pause before a new job, no priorities and no flags, and each
+  all of them in one model. One model has two failures, and only the steps around a crash. It has no pause before a new job, no priorities and no flags, and each
   commit is one step. `worker_pg/stale.rs` has the pause, the priority and the flags. The driver leaves
   the blocking filter out, and never splits a job.
 - `delete_jobs.spock` has three torrents and one job at a time. A write and a flush are one step each,
@@ -1799,11 +2021,15 @@ time or memory.
   far only their random runs have looked. A worker reads the torrents once, at the claim. A batch has at
   most two torrents, so it is halved once. Larger ones are in the generated runs. Where 100 torrents stand
   for one, the only error is a lock.
+- `torrent_two_names.spock` has two torrents, or one if the filter is wrong. All that waits is saved in
+  one batch, and a torrent that is asked for always comes. It leaves out two crawlers at once: then both
+  can save the same torrent, each under another hash. The driver's list of blocked hashes is smaller than
+  the crawler's own, which takes 25 MB. The Rust crawler still looks for one hash only.
 - `torznab_feed.spock` has one client, four torrents with two dates, pages of two and two changes, or
   five torrents and three changes without trouble. A client that begins again is not promised
   anything about its last time. Orders other than by date are left out.
 - `crawler_stages.spock` has three hashes and room for one or two of everything, or up to 24 hashes in
-  the driven runs, or seven in the generated histories. A hash comes only once, a batch fails or
+  the driven runs, or eight in the generated histories. A hash comes only once, a batch fails or
   succeeds as a whole, and no stage panics. The nine tasks of the maintenance are one object there, and
   so are the routing table and the blocking filter, which never fail.
 - `stage_ledger.spock` has integers without a largest value, and the code has 64 bits. It assumes fewer

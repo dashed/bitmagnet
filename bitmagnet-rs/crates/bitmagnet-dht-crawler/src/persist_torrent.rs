@@ -23,7 +23,7 @@ use bitmagnet_queue::{
 use crate::batch_write::{Saved, SavedTogether};
 use crate::DhtPersistTorrentRequest;
 
-/// Go's production default retained-file threshold.
+/// The largest number of files with which a torrent keeps its list, as in Go.
 pub(crate) const DHT_TORRENT_DEFAULT_SAVE_FILES_THRESHOLD: u64 = 100;
 /// Go's exact classifier job payload limit.
 pub const DHT_TORRENT_CLASSIFIER_BATCH_LIMIT: usize = 100;
@@ -35,6 +35,13 @@ pub(crate) const DHT_TORRENT_SOURCE: &str = "dht";
 /// An already-resolved full-v2-to-primary snapshot supplied by a later lookup
 /// adapter. The planner neither queries nor resolves conflicting database rows.
 pub(crate) type DhtResolvedExistingV2 = BTreeMap<[u8; 32], Id20>;
+
+/// Whether a torrent with so many files is saved with its list of files. The list is saved whole or not at
+/// all, because whoever reads a torrent over the limit takes it to have none. The triage asks for such a
+/// torrent again once this says yes.
+pub(crate) const fn keeps_file_list(files: u64, limit: u64) -> bool {
+    files <= limit
+}
 
 /// Pure torrent-projection policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -585,14 +592,16 @@ fn project_request(
                     normalized.len(),
                 ));
             }
-            files_status = FilesStatus::Multi;
             files_count = Some(normalized.len() as u32);
-            for (index, file) in normalized.iter().enumerate() {
+            let has_list = keeps_file_list(normalized.len() as u64, config.save_files_threshold);
+            files_status = if has_list {
+                FilesStatus::Multi
+            } else {
+                FilesStatus::OverThreshold
+            };
+            let listed = if has_list { &normalized[..] } else { &[] };
+            for (index, file) in listed.iter().enumerate() {
                 let index_u64 = u64::try_from(index).expect("usize fits in u64");
-                if index_u64 >= config.save_files_threshold {
-                    files_status = FilesStatus::OverThreshold;
-                    break;
-                }
                 if index > i32::MAX as usize {
                     return Err(DhtTorrentProjectionError::FileIndexOutOfRange(index));
                 }
@@ -781,7 +790,7 @@ mod tests {
     use bitmagnet_queue::{QueueJobStatus, DEFAULT_ARCHIVAL_DURATION};
     use serde_json::Value;
     use sha1::Sha1;
-    use sha2::Digest;
+    use sha2::{Digest, Sha256};
 
     use super::*;
 
@@ -1132,6 +1141,39 @@ mod tests {
         raw.extend_from_slice(&[0x33; 20]);
         raw.push(b'e');
         raw
+    }
+
+    /// A torrent of version 1 or 2, with so many files of one byte in a directory. By itself, one file of
+    /// version 2 would be no list.
+    fn request_with_files(count: u64, is_v2: bool) -> DhtPersistTorrentRequest {
+        let source = SocketAddr::from((Ipv4Addr::LOCALHOST, 6881));
+        let names = (0..count).map(|n| format!("{n:06}.mkv"));
+        if !is_v2 {
+            let mut raw = b"d5:filesl".to_vec();
+            for name in names {
+                raw.extend_from_slice(b"d6:lengthi1e4:pathl3:dir");
+                append_bytes(&mut raw, name.as_bytes());
+                raw.extend_from_slice(b"ee");
+            }
+            raw.extend_from_slice(b"e4:name4:root12:piece lengthi16384e6:pieces20:");
+            raw.extend_from_slice(&[0x33; 20]);
+            raw.push(b'e');
+            return request_from_raw(raw, source);
+        }
+        let mut raw = b"d9:file treed3:dird".to_vec();
+        for name in names {
+            append_bytes(&mut raw, name.as_bytes());
+            raw.extend_from_slice(b"d0:d6:lengthi1e11:pieces root32:");
+            raw.extend_from_slice(&[0x11; 32]);
+            raw.extend_from_slice(b"ee");
+        }
+        raw.extend_from_slice(b"ee12:meta versioni2e4:name4:root12:piece lengthi16384ee");
+        let info_hash: [u8; 20] = Sha256::digest(&raw)[..20].try_into().unwrap();
+        DhtPersistTorrentRequest {
+            info_hash: Id20::from_slice(&info_hash).unwrap(),
+            source_node_addr: source,
+            meta_info: Arc::new(parse_info_bytes(info_hash, &raw).expect("metainfo parses")),
+        }
     }
 
     fn request_from_raw(raw: Vec<u8>, source_node_addr: SocketAddr) -> DhtPersistTorrentRequest {
@@ -1550,6 +1592,61 @@ mod tests {
         assert!(plan.transaction.torrents[0].file_extensions.is_none());
         assert_eq!(plan.transaction.sources.len(), 1);
         assert_eq!(plan.classifier_groups.len(), 1);
+    }
+
+    /// Over the limit, a torrent has no list of files, and not the first part of one. The rest is as for any
+    /// other.
+    #[test]
+    fn a_list_of_files_is_saved_whole_or_not_at_all() {
+        let of_each = |is_v2| (0..=12).map(move |limit| (is_v2, limit));
+        for (is_v2, limit) in of_each(false).chain(of_each(true)) {
+            let planner = DhtTorrentPlanner::new(DhtTorrentPlanConfig {
+                save_files_threshold: limit,
+                ..DhtTorrentPlanConfig::default()
+            });
+            let below = limit.saturating_sub(1).max(1);
+            for count in [below, limit.max(1), limit + 1, limit + 2, 10 * limit + 100] {
+                let case = format!("{count} files, limit {limit}, v2 {is_v2}");
+                let plan = planner.plan(&[request_with_files(count, is_v2)], &BTreeMap::new());
+                let saved = plan.transaction;
+                let [torrent] = &saved.torrents[..] else {
+                    panic!("{case}: {:?}", plan.projection_failures);
+                };
+                assert_eq!(
+                    (torrent.name.as_str(), torrent.size),
+                    ("root", count),
+                    "{case}"
+                );
+                assert_eq!(torrent.files_count.map(u64::from), Some(count), "{case}");
+                assert_eq!(saved.sources.len(), 1, "{case}");
+                assert_eq!(saved.queue_jobs.len(), 1, "{case}");
+                assert_eq!(plan.scrape_candidates.len(), 1, "{case}");
+
+                let is_over = count > limit;
+                let status = match is_over {
+                    true => FilesStatus::OverThreshold,
+                    false => FilesStatus::Multi,
+                };
+                assert_eq!(torrent.files_status, status, "{case}");
+                let list: Vec<_> = (0..if is_over { 0 } else { count })
+                    .map(|n| format!("dir/{n:06}.mkv"))
+                    .collect();
+                let files: Vec<_> = saved.files.iter().map(|file| file.path.clone()).collect();
+                assert_eq!(files, list, "{case}");
+                let data = torrent.files_data.as_deref().map(|data| {
+                    let files = deserialize_files(data).expect("the list unpacks");
+                    files.into_iter().map(|file| file.path).collect::<Vec<_>>()
+                });
+                assert_eq!(data, (!is_over).then_some(list), "{case}");
+                let extensions = (!is_over).then(|| vec!["mkv".to_owned()]);
+                assert_eq!(torrent.file_extensions, extensions, "{case}");
+                let summaries = saved.file_summaries.iter();
+                let counts: Vec<_> = summaries
+                    .map(|it| u64::from(it.summary.file_count))
+                    .collect();
+                assert_eq!(counts, if is_over { vec![] } else { vec![count] }, "{case}");
+            }
+        }
     }
 
     #[test]

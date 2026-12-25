@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"testing"
@@ -18,6 +19,7 @@ import (
 	"github.com/bitmagnet-io/bitmagnet/internal/processor"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol"
 	"github.com/bitmagnet-io/bitmagnet/internal/queue"
+	goose "github.com/pressly/goose/v3"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
@@ -76,6 +78,95 @@ func TestEnsureJobsAfterCommit(t *testing.T) {
 	tooMany := newJob(t, []protocol.ID{{4}}, model.QueueJobMaxRetries(math.MaxInt32+1))
 	require.ErrorContains(t, ensure(nil, tooMany), "greater than maximum value for int4")
 	require.Len(t, stored(t, db), len(made))
+}
+
+// The crawler and the importer call the function without its last argument, which migration 43 has
+// added, and with the rights that they had before it. The second call finds the job, and locks it.
+func TestEnsureJobsAfterCommitNeedsNoNewRight(t *testing.T) {
+	db := open(t, databasetest.New(t, "ensure_jobs_role"))
+	// Roles belong to the server, so the name has to be free.
+	role := fmt.Sprintf("ensure_jobs_%d", time.Now().UnixNano())
+
+	require.NoError(t, db.Exec("CREATE ROLE "+role).Error)
+	t.Cleanup(func() {
+		require.NoError(t, db.Exec("DROP OWNED BY "+role).Error)
+		require.NoError(t, db.Exec("DROP ROLE "+role).Error)
+	})
+	require.NoError(t, db.Exec(
+		"GRANT SELECT, INSERT, UPDATE (run_after) ON queue_jobs TO "+role).Error)
+
+	job := newJob(t, []protocol.ID{{1}}, model.QueueJobDelayBy(time.Hour))
+
+	for range 2 {
+		require.NoError(t, dao.Use(db).Transaction(func(tx *dao.Query) error {
+			if err := tx.QueueJob.UnderlyingDB().Exec("SET LOCAL ROLE " + role).Error; err != nil {
+				return err
+			}
+
+			return queue.EnsureJobsAfterCommit(context.Background(), tx, job)
+		}))
+	}
+
+	jobs := stored(t, db)
+	require.Len(t, jobs, 1)
+	require.WithinDuration(t, job.RunAfter, jobs[0].RunAfter, time.Millisecond)
+}
+
+// Migration 43 replaces the function. The way down gives back the one of migration 38, with its
+// rights, and there is always one of that name. A program that runs meanwhile has prepared its call
+// on a connection that it keeps, and goes on.
+func TestEnsureJobsDueNowGoesDownAndUp(t *testing.T) {
+	dsn := databasetest.New(t, "ensure_jobs_down")
+	db := open(t, dsn)
+	pool, err := db.DB()
+	require.NoError(t, err)
+
+	ctx := context.Background()
+
+	type function struct{ Definition, Owner, Rights string }
+
+	read := func() (found []function) {
+		require.NoError(t, db.Raw(`SELECT pg_get_functiondef(oid) AS definition,
+			proowner::regrole::text AS owner, coalesce(proacl::text, 'none') AS rights
+			FROM pg_proc WHERE proname = 'ensure_process_torrent_jobs'`).Scan(&found).Error)
+
+		return found
+	}
+
+	program := open(t, dsn)
+	connections, err := program.DB()
+	require.NoError(t, err)
+	connections.SetMaxOpenConns(1)
+
+	calls := func() {
+		t.Helper()
+		require.NoError(t, dao.Use(program).Transaction(func(tx *dao.Query) error {
+			return queue.EnsureJobsAfterCommit(ctx, tx, newJob(t, []protocol.ID{{1}}))
+		}))
+		require.Len(t, stored(t, program), 1)
+	}
+
+	calls()
+
+	newest := read()
+	require.Len(t, newest, 1)
+	require.Contains(t, newest[0].Definition, "due_now boolean DEFAULT false")
+
+	require.NoError(t, goose.DownToContext(ctx, pool, ".", 42))
+	calls()
+
+	down := read()
+
+	require.NoError(t, goose.DownToContext(ctx, pool, ".", 37))
+	require.Empty(t, read())
+	require.NoError(t, goose.UpToContext(ctx, pool, ".", 42))
+	require.Len(t, down, 1)
+	require.NotContains(t, down[0].Definition, "due_now")
+	require.Equal(t, read(), down)
+
+	require.NoError(t, goose.UpToContext(ctx, pool, ".", 43))
+	require.Equal(t, newest, read())
+	calls()
 }
 
 // TestEnsureJobCaller is a caller for the driver of ensure_job.spock, which starts it

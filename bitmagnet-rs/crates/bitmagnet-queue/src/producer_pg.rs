@@ -379,7 +379,7 @@ where
 ///   this takes the one that is due first
 /// - if one runs, this adds a copy: the same job under a fingerprint of its own
 ///
-/// The rule is in PostgreSQL, in `ensure_process_torrent_jobs` of migration 38, so
+/// The rule is in PostgreSQL, in `ensure_process_torrent_jobs` of migration 43, so
 /// that Go and other functions in the database follow it too.
 ///
 /// It does not wait for a job that runs. So two jobs for one torrent can run at
@@ -388,7 +388,7 @@ where
 ///
 /// A job that waits keeps its own delay, priority and retries. So this promises
 /// that a job reads the change, not when: one that has failed waits for its next
-/// try, which can be hours away.
+/// try, which can be hours away. [`ensure_jobs_due_now`] promises more.
 ///
 /// New jobs with the same delay and priority are due in the order of `jobs`. That
 /// matters if one writes what the next one reads, such as the film that both name.
@@ -435,6 +435,67 @@ pub async fn ensure_jobs_after_commit(
 pub fn ensure_jobs_statement(
     jobs: &[QueueJob],
 ) -> Result<Query<'_, Postgres, PgArguments>, QueuePgError> {
+    statement(
+        jobs,
+        "SELECT public.ensure_process_torrent_jobs(\
+           $1::text[], $2::timestamptz[], $3::integer[], $4::integer[], $5::timestamptz\
+         )",
+    )
+}
+
+/// [`ensure_jobs_after_commit`] for somebody who waits for the result, such as a
+/// user who asks for a new classification: each job is also due once `transaction`
+/// has committed.
+///
+/// A job that waits becomes what a new one would be: pending, with all its tries,
+/// due now and with the priority of the one in `jobs`. It keeps an earlier time and
+/// a priority that comes first. If another transaction holds the job that waits,
+/// this adds a copy, since that one may leave it as it is.
+///
+/// Due is not started: jobs that come first are still in front of it, and a worker
+/// has to be free. A job that runs is left alone, and gets a copy.
+///
+/// Only for what a person asks for. New tries are right because somebody wants to
+/// know the result now. A program that asked for them with each change would keep a
+/// job that always fails from ever ending.
+///
+/// # The transaction
+///
+/// What [`ensure_jobs_after_commit`] says, and
+///
+/// - Whoever asks for the same job meanwhile waits until this transaction ends,
+///   also through [`ensure_jobs_after_commit`]. So keep it short.
+/// - Its role needs `UPDATE` on `status`, `retries`, `run_after` and `priority` of
+///   `queue_jobs`.
+///
+/// # Errors
+///
+/// Those of [`ensure_jobs_after_commit`]. A job with a delay is an invalid one.
+pub async fn ensure_jobs_due_now(
+    transaction: &mut Transaction<'_, Postgres>,
+    jobs: &[QueueJob],
+) -> Result<(), QueuePgError> {
+    if jobs.iter().any(|job| !job.delay.is_zero()) {
+        return Err(QueuePgError::InvalidProducerJob(
+            "a job that is due now has no delay",
+        ));
+    }
+    statement(
+        jobs,
+        "SELECT public.ensure_process_torrent_jobs(\
+           $1::text[], $2::timestamptz[], $3::integer[], $4::integer[], $5::timestamptz, \
+           due_now => true\
+         )",
+    )?
+    .execute(&mut **transaction)
+    .await?;
+    Ok(())
+}
+
+fn statement<'q>(
+    jobs: &'q [QueueJob],
+    sql: &'static str,
+) -> Result<Query<'q, Postgres, PgArguments>, QueuePgError> {
     let now = Utc::now();
     // PostgreSQL counts microseconds, so no two of them are due at the same time.
     let order = (0..).map(|place| now + TimeDelta::microseconds(place));
@@ -454,16 +515,12 @@ pub fn ensure_jobs_statement(
         priorities.push(job.priority);
         max_retries.push(values.max_retries);
     }
-    Ok(sqlx::query(
-        "SELECT public.ensure_process_torrent_jobs(\
-           $1::text[], $2::timestamptz[], $3::integer[], $4::integer[], $5::timestamptz\
-         )",
-    )
-    .bind(payloads)
-    .bind(run_afters)
-    .bind(priorities)
-    .bind(max_retries)
-    .bind(now))
+    Ok(sqlx::query(sql)
+        .bind(payloads)
+        .bind(run_afters)
+        .bind(priorities)
+        .bind(max_retries)
+        .bind(now))
 }
 
 fn validate_common_job(job: &QueueJob) -> Result<serde_json::Value, QueuePgError> {

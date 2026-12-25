@@ -16,6 +16,7 @@ bitmagnet-metainfo = { path = "../bitmagnet-metainfo" }
 bitmagnet-model = { path = "../bitmagnet-model" }
 bitmagnet-queue = { path = "../bitmagnet-queue" }
 bitmagnet-stage-ledger = { path = "../bitmagnet-stage-ledger" }
+bitmagnet-stage-places = { path = "../bitmagnet-stage-places" }
 async-trait.workspace = true
 bendy.workspace = true
 clap.workspace = true

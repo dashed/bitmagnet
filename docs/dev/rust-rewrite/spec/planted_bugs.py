@@ -1,17 +1,31 @@
 #!/usr/bin/env python3
-"""Plants the bugs of a list in the Rust code, one at a time, and runs the tests that have to catch them.
+"""Plants the bugs of a list in the Rust code, one at a time, and runs what has to catch them.
 
     planted_bugs.py run LIST [K/N] [FILE]   every Nth bug from the Kth on. FILE gets the results
     planted_bugs.py parts LIST              the parts for the machines of planted-bugs.yml, as JSON
+    planted_bugs.py helpers LIST [FOLDER]   the programs that its tests start, as JSON, or builds them there
     planted_bugs.py table LIST FILE...      the results of all parts as a table for a pull request
 
-A list is planted/LIST.toml. It names for each bug the test that fails and a part of what that test says,
-from before it ran. Another message, a test that runs out of time and code that does not compile are not
-good enough. Each test first has to pass without a bug, on the same machine.
+A list is planted/LIST.toml. It says for each bug what catches it, from before it ran:
 
-A program with a database gets a new one for each test, made from the one in POSTGRES_DSN.
+    { program = "p", test = "a::b", message = "it is 2" }            a test, and a part of its panic
+    { program = "p", driver = "t", ends = "diverges", at = "claim" } a driver of a Spock spec, how it ends
+                                                                     and at which action
+    { program = "p", refused = "is private" }                        the compiler, and a part of its errors
+
+Nothing else is good enough, such as another message, a driver that does not start or a test that runs out of
+time. Each test and driver first has to pass without a bug, on the same machine.
+
+A driver has to leave its model within the first tenth of its runs, or in the first run if there are few. Later
+is luck: any change of the model picks other steps. Give such a bug a path of its own, a `test` in the spec
+whose model takes only the steps that lead to it. If it only needs so many runs because of numbers, such as a
+limit that few runs reach, say so in words: `late_because = "…"`.
+
+A program with a database gets a new one for each run, made from the one in POSTGRES_DSN. HELPERS is the
+folder with the programs that `helpers` built.
 """
 
+import functools
 import hashlib
 import json
 import os
@@ -30,16 +44,35 @@ import campaigns
 from controls import copies, each, part_of, planted, verdict, with_bug
 
 LISTS = campaigns.SPEC / "planted"
+# `error` is not among them: Spock says that of a driver that did not start.
+ENDS = r"diverges|refused_enabled|invariant\(\w+::\w+\)"
 BUGS_ON_A_MACHINE, MACHINES = 6, 6
-# In seconds. The slowest test takes 10 without a bug.
-LIMIT = 300
+
+# Programs that tests start, such as the other side of a comparison. No bug is planted in them, so they are
+# built once, in the repository, as `$OUT`. The first word of a name says what planted-bugs.yml installs for
+# that: `go` or `lean`.
+LAKE = 'cd bitmagnet-lean && lake build {0} && cp .lake/build/bin/{0} "$OUT"'
+HELPERS = {
+    "go-server": 'CGO_ENABLED=0 go build -o "$OUT" .',
+    "go-feed": 'CGO_ENABLED=0 go test -tags integration -c -o "$OUT" ./internal/torznab',
+    "lean-batch-planner": LAKE.format("batch-planner"),
+    "lean-ensure-job": LAKE.format("ensure-job"),
+    "lean-versions": LAKE.format("versions"),
+}
 
 
 class Program(NamedTuple):
-    """A test program: what `cargo test` needs to know to build only this one, and the databases that it
-    uses, as {environment variable: name}."""
-    cargo: str
+    """A test program, or the drivers of a Spock spec."""
+    # What `cargo test` needs to know to build only this program.
+    cargo: str = ""
+    # Or the name of a spec. Its scripts say what they build.
+    spec: str = ""
+    # {environment variable: name}
     databases: dict = {}
+    # {environment variable: one of HELPERS}
+    helpers: dict = {}
+    # How many seconds a test may take.
+    limit: int = 300
 
 
 class Edit(NamedTuple):
@@ -47,11 +80,36 @@ class Edit(NamedTuple):
     new: str
 
 
-class Catch(NamedTuple):
+class Fails(NamedTuple):
     """The test that has to fail, and a part of the message of its panic."""
     program: str
     test: str
     message: str
+
+
+class Leaves(NamedTuple):
+    """The driver that has to leave its model, how that ends in Spock's words, and at which action."""
+    program: str
+    driver: str
+    ends: str
+    at: str
+    # Why it may be late, if it may.
+    late_because: str | None = None
+
+    @property
+    def test(self):
+        return f"{self.program}::{self.driver}"
+
+
+class Refused(NamedTuple):
+    """The compiler has to refuse the program. Each of its errors has this in it."""
+    program: str
+    refused: str
+    test = "the compiler"
+
+
+def as_catch(catch):
+    return (Leaves if "driver" in catch else Refused if "refused" in catch else Fails)(**catch)
 
 
 class Bug(NamedTuple):
@@ -61,8 +119,14 @@ class Bug(NamedTuple):
     caught_by: list
 
 
+class Listed(NamedTuple):
+    programs: dict
+    bugs: list
+    # Fewer for tests that take minutes.
+    bugs_on_a_machine: int
+
+
 def read(name):
-    """The programs and bugs of a list."""
     path = LISTS / f"{name}.toml"
     if not re.fullmatch(r"[a-z0-9-]+", name) or not path.exists():
         sys.exit(f"there is no list {name} in {LISTS}")
@@ -70,55 +134,133 @@ def read(name):
         listed = tomllib.loads(path.read_text())
         programs = {key: Program(**program) for key, program in listed.pop("programs").items()}
         bugs = [Bug(**bug | {"edits": [Edit(**edit) for edit in bug["edits"]],
-                             "caught_by": [Catch(**catch) for catch in bug["caught_by"]]})
+                             "caught_by": [as_catch(catch) for catch in bug["caught_by"]]})
                 for bug in listed.pop("bugs")]
+        bugs_on_a_machine = listed.pop("bugs_on_a_machine", BUGS_ON_A_MACHINE)
     except (KeyError, TypeError, tomllib.TOMLDecodeError) as error:
         sys.exit(f"{path.name}: {type(error).__name__}: {error}")
     wrong = [f"it has more than programs and bugs: {', '.join(listed)}"] if listed else []
     if not bugs or len({bug.name for bug in bugs}) != len(bugs):
         wrong.append("it needs bugs, each with a name of its own")
+    wrong += [f"{key}: it needs either `cargo` or `spec`" for key, program in programs.items()
+              if bool(program.cargo) == bool(program.spec)]
+    wrong += [f"{key}: {helper} is not among the HELPERS of planted_bugs.py" for key, program in programs.items()
+              for helper in program.helpers.values() if helper not in HELPERS]
     for bug in bugs:
         if not bug.edits or not bug.caught_by:
-            wrong.append(f"{bug.name}: it needs an edit, and a test that catches it")
+            wrong.append(f"{bug.name}: it needs an edit, and something that catches it")
         for catch in bug.caught_by:
             if catch.program not in programs:
                 wrong.append(f"{bug.name}: {catch.program} is not among the programs")
-            if not catch.message.strip():
+            elif isinstance(catch, Leaves) != bool(programs[catch.program].spec):
+                wrong.append(f"{bug.name}: a program with a `spec` is for drivers, and only for those")
+            if not all(part.strip() for part in catch if part is not None):
                 wrong.append(f"{bug.name}: say what {catch.test} fails with")
+            if isinstance(catch, Leaves) and not re.fullmatch(ENDS, catch.ends):
+                wrong.append(f"{bug.name}: a driver can't end with `{catch.ends}` because of a bug")
     if wrong:
         sys.exit("\n".join(f"{path.name}: {one}" for one in wrong))
-    return programs, bugs
+    return Listed(programs, bugs, bugs_on_a_machine)
 
 
 def that_fit(name):
     """The same, if every bug still fits the code. A list that no longer does says so at once."""
-    programs, bugs = read(name)
-    for bug in bugs:
+    listed = read(name)
+    for bug in listed.bugs:
         planted((campaigns.WORKSPACE / bug.file).read_text(), bug.edits)
-    return programs, bugs
+    return listed
 
 
 class NotCaught(Exception):
     """What happened instead."""
 
 
+class DoesNotBuild(NotCaught):
+    def __init__(self, errors):
+        super().__init__(f"it does not build: {errors[0] if errors else 'cargo says no more'}")
+        self.errors = errors
+
+
 def in_one_line(text):
     return " ".join(text.split())
 
 
-def build(program, workspace):
-    """Builds the test program, and says which one it is."""
-    done = subprocess.run(["cargo", "test", "--no-run", "--message-format=json-render-diagnostics",
-                           *shlex.split(program.cargo)], cwd=workspace, capture_output=True, text=True)
+def short(text):
+    return text if len(text) <= 120 else f"{text[:120]}…"
+
+
+def output(command, limit, **around):
+    """What it prints, if it ends within this many seconds."""
+    running = subprocess.Popen(command, text=True, errors="replace", stdout=subprocess.PIPE,
+                               start_new_session=True, **around)
+    try:
+        return running.communicate(timeout=limit)[0]
+    except subprocess.TimeoutExpired:
+        # Also what it started.
+        os.killpg(running.pid, signal.SIGKILL)
+        running.communicate()
+        raise NotCaught(f"it still ran after {limit} s") from None
+
+
+@functools.cache
+def driver(spec, name):
+    """Its `test` block in the spec."""
+    listed = campaigns.run(campaigns.SPOCK, "test", "--list", "--json", str(campaigns.SPEC / f"{spec}.spock"))
+    found = [test for test in json.loads(listed) if test["name"] == name and test["expect"] == "ok"]
+    if not found:
+        sys.exit(f"{spec}.spock has no driver {name} that fits its model")
+    return found[0]
+
+
+def built_by(program, catch):
+    """The arguments of `cargo test` for what this runs."""
+    if program.cargo:
+        return program.cargo
+    script = campaigns.SPEC / Path(driver(program.spec, catch.driver)["entry"]).name
+    builds = campaigns.cargo_builds(script)
+    if len(builds) != 1:
+        sys.exit(f"{script.name} builds {len(builds)} Rust programs, so a bug could be in another one")
+    return builds[0]
+
+
+def build(cargo, workspace):
+    """Builds the test program, and says which one it is. A server that it starts is a program of its own."""
+    done = subprocess.run(["cargo", "test", "--no-run", "--color", "never",
+                           "--message-format=json-render-diagnostics", *shlex.split(cargo)],
+                          cwd=workspace, capture_output=True, text=True)
     if done.returncode:
         print(done.stderr[-4000:], flush=True)
-        error = re.search(r"^error.*", done.stderr, re.M)
-        raise NotCaught(f"it does not build: {error[0] if error else 'cargo says no more'}")
-    binaries = [message["executable"] for message in map(json.loads, done.stdout.splitlines())
-                if message.get("executable") and message["profile"]["test"]]
-    if len(binaries) != 1:
-        sys.exit(f"`cargo test {program.cargo}` builds {len(binaries)} test programs instead of one")
-    return hashlib.sha256(Path(binaries[0]).read_bytes()).hexdigest()
+        # But not those that only count the others.
+        raise DoesNotBuild(re.findall(r"^error(?!: could not compile |: aborting due to ).*", done.stderr, re.M))
+    made = {message["executable"]: message["profile"]["test"] for message in map(json.loads, done.stdout.splitlines())
+            if message.get("executable")}
+    if (tests := sum(made.values())) != 1:
+        sys.exit(f"`cargo test {cargo}` builds {tests} test programs instead of one")
+    return tuple(hashlib.sha256(Path(program).read_bytes()).hexdigest() for program in sorted(made))
+
+
+def helpers(name, folder=None):
+    """Builds what the tests of the list start, or only says what that is."""
+    wanted = sorted({helper for program in read(name).programs.values() for helper in program.helpers.values()})
+    if not folder:
+        print(json.dumps(wanted))
+    # In CI, Lake would build libraries again that it has.
+    environment = {key: value for key, value in os.environ.items() if key != "CI"}
+    for helper in wanted if folder else ():
+        path = Path(folder).resolve() / helper
+        path.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["bash", "-euc", HELPERS[helper]], cwd=campaigns.WORKSPACE.parent, check=True,
+                       env=environment | {"OUT": str(path)})
+    return 0
+
+
+def built_helper(name):
+    path = Path(os.environ.get("HELPERS", "")).resolve() / name
+    if not path.is_file():
+        sys.exit(f"{name} is not in HELPERS. `planted_bugs.py helpers LIST FOLDER` builds it")
+    # An artifact of GitHub's does not keep that.
+    path.chmod(0o755)
+    return str(path)
 
 
 def fresh(database):
@@ -137,22 +279,23 @@ def fresh(database):
     return server._replace(path=f"/{database}").geturl()
 
 
-def run_test(program, test, workspace):
-    """What this one test prints."""
+def printed_by(program, catch, workspace):
+    """What the test or the driver prints on this code."""
     environment = os.environ | {"RUST_BACKTRACE": "0"}
+    for variable, helper in program.helpers.items():
+        environment[variable] = built_helper(helper)
     for variable, database in program.databases.items():
         environment[variable] = fresh(database)
-    running = subprocess.Popen(["cargo", "test", *shlex.split(program.cargo), "--", "--exact", test,
-                                "--include-ignored"], cwd=workspace, env=environment, text=True,
-                               errors="replace", stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                               start_new_session=True)
-    try:
-        return running.communicate(timeout=LIMIT)[0]
-    except subprocess.TimeoutExpired:
-        # Also what the test started.
-        os.killpg(running.pid, signal.SIGKILL)
-        running.communicate()
-        raise NotCaught(f"it still ran after {LIMIT} s") from None
+    if isinstance(catch, Leaves):
+        repository = workspace.parent
+        spec = repository / campaigns.SPEC.relative_to(campaigns.WORKSPACE.parent) / f"{program.spec}.spock"
+        script = driver(program.spec, catch.driver)["entry"]
+        # Spock would start the script of the folder that it is in, and that one the program without the bug.
+        command = [campaigns.SPOCK, "test", spec, "--test", catch.driver, "--json",
+                   "--entry-bin", f"{script}={repository / script}"]
+        return output(command, program.limit, cwd=repository, env=environment)
+    command = ["cargo", "test", *shlex.split(program.cargo), "--", "--exact", catch.test, "--include-ignored"]
+    return output(command, program.limit, cwd=workspace, env=environment, stderr=subprocess.STDOUT)
 
 
 def panics(printed, test):
@@ -161,74 +304,134 @@ def panics(printed, test):
     if results == [("1", "0")]:
         return []
     if results != [("0", "1")]:
-        print(printed[-4000:], flush=True)
         raise NotCaught("no test has that name" if results == [("0", "0")] else "the test program gave no result")
     own = printed.split(f"\n---- {test} stdout ----\n", 1)[-1]
     # Not what another thread said, such as a task whose failure the test expects.
     said = re.findall(rf"^thread '(?:main|{re.escape(test)})'(?: \(\d+\))? panicked at [^\n]*:\n"
                       r"(.*?)(?=^note: run with |^stack backtrace:|^thread '|^failures:$|\Z)", own, re.M | re.S)
     if not said:
-        print(printed[-4000:], flush=True)
         raise NotCaught("it failed without a panic of its own")
     return said
 
 
-def catch_it(catch, printed):
-    """The first line of the failure, if it is the one that was predicted."""
-    said = panics(printed, catch.test)
-    if not said:
+def departure(printed):
+    """How the driver left its model, at which action, what Spock says of that, and in which run. Nothing if
+    it fits."""
+    try:
+        [report] = json.loads(printed)
+    except ValueError:
+        raise NotCaught("Spock gave no report") from None
+    if (ended := report["actual"]) == "ok":
+        return []
+    detail = report.get("detail") or ""
+    # If more than one field differs, the first is on the next line.
+    said = re.search(r"^(?:the spec's|the closest step) .*(?:(?<=:)\n.*)?", detail, re.M) or re.match(r".*", detail)
+    return [ended, (campaigns.place(detail)[0] or "no action").split("::")[-1], short(in_one_line(said[0])),
+            report["seeds_run"]]
+
+
+def failure(catch, printed):
+    """How it failed, for `catch_it` to compare. Nothing if it passed."""
+    return departure(printed) if isinstance(catch, Leaves) else panics(printed, catch.test)
+
+
+def in_time(catch, run, runs):
+    """In which run it left its model, if that is no luck, or if the list says why it is late."""
+    when = f"in run {run} of {runs}"
+    if not campaigns.is_late(run, runs):
+        return when
+    if not catch.late_because:
+        raise NotCaught(f"noticed only {when}, which is luck: any change of the model picks other steps. Give this "
+                        "bug a path of its own, a `test` in the spec whose model takes only the steps that lead to "
+                        "it. If it is only a matter of numbers, say so in `late_because`")
+    return f"{when} (late, because {catch.late_because})"
+
+
+def catch_it(catch, printed, runs=None):
+    """How it failed, in a line, if that is what was predicted. `runs` is how many a driver may take."""
+    if not (failed := failure(catch, printed)):
         raise NotCaught("the test passes")
-    first = in_one_line(said[0].strip().split("\n")[0])
-    first = first if len(first) <= 120 else f"{first[:120]}…"
+    if isinstance(catch, Leaves):
+        ended, action, said, run = failed
+        if (ended, action) != (catch.ends, catch.at):
+            raise NotCaught(f"the driver ends in another way: {ended} at {action}: {said}")
+        return f"{ended} at {action} {in_time(catch, run, runs)}: {said}"
+    first = short(in_one_line(failed[0].strip().split("\n")[0]))
     message = in_one_line(catch.message)
-    if not any(message in in_one_line(text) for text in said):
-        print(printed[-4000:], flush=True)
+    if not any(message in in_one_line(text) for text in failed):
         raise NotCaught(f"the test says something else: {first}")
     return first if message in first else f"{first} … {message}"
 
 
+def refusal(catch, cargo, workspace):
+    """The first error of the compiler, if each is one that was predicted."""
+    try:
+        build(cargo, workspace)
+    except DoesNotBuild as why:
+        for error in why.errors or [str(why)]:
+            if catch.refused not in error:
+                raise NotCaught(f"the compiler says something else: {short(error)}") from None
+        return short(why.errors[0])
+    raise NotCaught("the compiler takes it")
+
+
 def run(name, part="1/1", file=None):
-    programs, bugs = that_fit(name)
+    programs, bugs, _ = that_fit(name)
     mine = part_of(bugs, part)
     os.environ.setdefault("CARGO_TARGET_DIR", str(campaigns.WORKSPACE / "target"))
+    # Those without a bug first, for each `cargo test`.
     rows, built = [], {}
 
     def without_a_bug(workspace):
-        for key, test in dict.fromkeys((catch.program, catch.test) for bug in mine for catch in bug.caught_by):
+        done = set()
+        for catch in (catch for bug in mine for catch in bug.caught_by):
+            program = programs[catch.program]
+            if (catch.program, catch.test) in done:
+                continue
+            done.add((catch.program, catch.test))
             try:
-                if key not in built:
-                    built[key] = {build(programs[key], workspace)}
-                if said := panics(run_test(programs[key], test, workspace), test):
-                    raise NotCaught(f"it fails: {said[0]}")
+                if (cargo := built_by(program, catch)) not in built:
+                    built[cargo] = {build(cargo, workspace)}
+                if not isinstance(catch, Refused) and (
+                        failed := failure(catch, printed_by(program, catch, workspace))):
+                    raise NotCaught(f"it fails: {' '.join(map(str, failed))}")
             except NotCaught as why:
-                sys.exit(f"Without a bug, {key} {test}: {why}")
-            print(f"passes without a bug: {test}", flush=True)
+                sys.exit(f"Without a bug, {catch.program} {catch.test}: {why}")
+            print(f"passes without a bug: {catch.program} {catch.test}", flush=True)
 
     def caught(bug, workspace):
-        before = len(rows)
+        before, seen = len(rows), set()
         with with_bug(workspace / bug.file, bug.edits):
             for catch in bug.caught_by:
                 row = {"bug": bug.name, "program": catch.program, "test": catch.test, "caught": False}
-                began = time.monotonic()
+                program, began, printed = programs[catch.program], time.monotonic(), ""
                 try:
-                    which = build(programs[catch.program], workspace)
-                    row["build"] = time.monotonic() - began
-                    # The first test with this program shows whether the bug is in it: cargo compares only
-                    # the times of the files.
-                    if catch.program not in {row["program"] for row in rows[before:]}:
-                        if which in built[catch.program]:
+                    cargo = built_by(program, catch)
+                    if isinstance(catch, Refused):
+                        row["said"] = refusal(catch, cargo, workspace)
+                    else:
+                        which = build(cargo, workspace)
+                        row["build"] = time.monotonic() - began
+                        # The first use of this program shows whether the bug is in it: cargo compares only
+                        # the times of the files.
+                        if cargo not in seen and which in built[cargo]:
                             raise NotCaught("the program is the same as without this bug")
-                        built[catch.program].add(which)
-                    began = time.monotonic()
-                    row["said"] = catch_it(catch, run_test(programs[catch.program], catch.test, workspace))
+                        built[cargo].add(which)
+                        seen.add(cargo)
+                        began = time.monotonic()
+                        printed = printed_by(program, catch, workspace)
+                        runs = driver(program.spec, catch.driver)["seeds"] if program.spec else None
+                        row["said"] = catch_it(catch, printed, runs)
                     row["caught"] = True
                 except NotCaught as why:
                     row["said"] = str(why)
+                    # Spock's report has many lines in one text.
+                    print(printed[-10_000:].replace("\\n", "\n"), flush=True)
                 row["ran"] = time.monotonic() - began
                 rows.append(row)
                 print(f"{'caught' if row['caught'] else 'NOT AS PREDICTED'}: {bug.name}\n  {catch.test}: "
                       f"{row['said']}", flush=True)
-        return all(row["caught"] for row in rows[before:])
+        return [row["caught"] for row in rows[before:]] == [True] * len(bug.caught_by)
 
     with copies(1) as made:
         without_a_bug(made[0])
@@ -240,7 +443,7 @@ def run(name, part="1/1", file=None):
 
 def table(name, files):
     """Prints the results of all parts. Returns the exit code."""
-    _, bugs = read(name)
+    bugs = read(name).bugs
     rows = {(row["bug"], row["program"], row["test"]): row for file in files
             for row in json.loads(Path(file).read_text())}
     lines, missed = [], 0
@@ -267,9 +470,12 @@ def main():
         case ["run", name, *rest] if len(rest) <= 2:
             return run(name, *rest)
         case ["parts", name]:
-            machines = min(MACHINES, -(-len(that_fit(name)[1]) // BUGS_ON_A_MACHINE))
+            listed = that_fit(name)
+            machines = min(MACHINES, -(-len(listed.bugs) // listed.bugs_on_a_machine))
             print(json.dumps([f"{number}/{machines}" for number in range(1, machines + 1)]))
             return 0
+        case ["helpers", name, *folder] if len(folder) <= 1:
+            return helpers(name, *folder)
         case ["table", name, *files]:
             return table(name, files)
     sys.exit(__doc__)

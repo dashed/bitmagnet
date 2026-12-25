@@ -15,10 +15,10 @@ use super::caller::{job, Asks, Caller, Insert, Stop};
 use super::database::Database;
 use super::worker::{End, Worker};
 
-const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+pub(super) const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+pub(super) const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
-fn list(torrents: &[&str]) -> Vec<String> {
+pub(super) fn list(torrents: &[&str]) -> Vec<String> {
     torrents
         .iter()
         .map(|torrent| (*torrent).to_owned())
@@ -33,7 +33,7 @@ pub(super) fn numbered(job: &QueueJob, number: usize) -> String {
     }
 }
 
-fn inserted(job: &QueueJob, number: usize, result: Insert) -> Stop {
+pub(super) fn inserted(job: &QueueJob, number: usize, result: Insert) -> Stop {
     Stop::Inserted {
         fingerprint: numbered(job, number)[..16].to_owned(),
         result,
@@ -56,7 +56,7 @@ async fn ask(database: &Database, name: &str, torrents: &[&str]) -> Vec<Stop> {
 }
 
 /// The ID of the active job with this number.
-async fn id_of(database: &Database, job: &QueueJob, number: usize) -> String {
+pub(super) async fn id_of(database: &Database, job: &QueueJob, number: usize) -> String {
     let wanted = numbered(job, number);
     let active = database.active_jobs().await;
     let found = active.iter().find(|job| job.fingerprint == wanted);
@@ -66,7 +66,7 @@ async fn id_of(database: &Database, job: &QueueJob, number: usize) -> String {
         .clone()
 }
 
-async fn active_numbers(database: &Database, job: &QueueJob) -> Vec<usize> {
+pub(super) async fn active_numbers(database: &Database, job: &QueueJob) -> Vec<usize> {
     let mut numbers: Vec<_> = (database.active_jobs().await.iter())
         .map(|active| {
             (1..=100)
@@ -539,7 +539,7 @@ async fn an_invalid_job_is_refused_before_the_first_statement() {
 async fn a_transaction_that_asks_twice_adds_one_job() {
     let database = Database::copy("twice").await;
     let params = ProcessTorrentParams {
-        info_hashes: vec![ProtocolId::from_hex(A).unwrap()],
+        info_hashes: ProtocolId::from_hex(A).unwrap().into(),
         ..ProcessTorrentParams::default()
     };
     let options = QueueJobOptions {
@@ -743,7 +743,7 @@ async fn the_fingerprint_is_that_of_the_text() {
     database.drop().await;
 }
 
-fn sqlstate(result: Result<(), QueuePgError>) -> String {
+pub(super) fn sqlstate(result: Result<(), QueuePgError>) -> String {
     match result {
         Err(QueuePgError::Database(sqlx::Error::Database(error))) => {
             error.code().expect("an SQLSTATE").into_owned()

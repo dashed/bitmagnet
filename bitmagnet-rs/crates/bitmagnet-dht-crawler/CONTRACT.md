@@ -77,20 +77,20 @@ Rust-consumer checkpoint is `7c49c4be0a5d8465d234b4c63d2ac5bf190572ca`.
 The scraped-source route checkpoint is
 `a76591e92430ceb65fc7eb62af4ffbbaa791dad7`. The frozen Go scrape-oracle
 checkpoint is `c6b365ab0a62000351baf76ec78cfca38506b5ee`, and its fixture SHA-256
-is `4b798adf530cca0ecb0741979065d79e0b5291b5f7699ac6c5f535e9606af2da`.
+is `9d73e2963a33aaa66e5f31d0695e27b04f0d5938e5298e244cefc1e6bbb5224f`.
 The owned scrape-worker checkpoint is
 `c9921be38a9d68a9812d4647bf1c33b74812ad5f`, and its strict Rust-consumer
 checkpoint is `6f45f7b6eeb29b0c3d41c327246d9a27df0f5ac5`.
 The frozen Go request-metainfo oracle checkpoint is
 `2f1f7c7292b749b8ef8af3aae6bf1214d2d26651`, and its fixture SHA-256 is
-`f2dc1b37509b2e14695b7752fe7e9ee92d1115597be27ae7beba7bcaecf73d82`.
+`c67e0b551db381b8506df8747a5d15348f0ba693cd4a6f3224245f26e5f3f2cf`.
 The executable Go peer-wire requester oracle checkpoint is
 `7fa9c4ad6da0aa2188b185a0f02c2501b73facee`, and
 `testdata/parity/dht/metainfo_requester.jsonl` has SHA-256
 `6c517c2d64b4b91849a94b68f4643df458865179312d57bf1b82fd7492f54bd2`.
 The frozen Go source-persistence oracle checkpoint is
 `445385c62be25e221dfb8b8f3efe9a25abd0b364`, and its fixture SHA-256 is
-`77b5244caf5a0395b8cf76057f29bde7e74fe6622a00233a3689d09cc738d92f`.
+`a55760226f9e9998040e8d5be42cf3ab9bf37a428ceb3ba8709f98f6fe9cbb14`.
 Its recorded contract checkpoint is
 `ad4b62c4d699fb6cd601f69fe289d00c2574f2da`. The owned source-persistence
 worker checkpoint is `600e8e7e4eeff4c8427130c8bd1f1566834ad883`, and its strict
@@ -296,11 +296,25 @@ Planning preserves Go's v2-cross-primary filter before exact-primary
 first-wins collapse. An identity-invalid request is never allowed to reserve a
 full-v2 key, but it still reserves its exact requested primary and scrape
 candidate before its typed projection failure. Successful projections preserve
-the default 100-file threshold, optional pieces policy, nullable blob and file
+the default limit of 100 files, optional pieces policy, nullable blob and file
 extension semantics, DHT source association, and 100-hash classifier jobs with
 a 60-second delay. Blob encoding failure retains the relational projection and
 classifier group while leaving blob, file extensions, and compressed byte
 count null.
+
+A list of files is saved whole or not at all. A torrent with more files than
+`save_files_threshold` has the status `over_threshold` and its number of files, but
+no rows in `torrent_files`, no blob, no extensions and no summary. The search and the
+classifier take a torrent with this status to have no list. It gets its job and its
+scrape like any other. `keeps_file_list` is the rule, for the triage as well: it asks
+for the torrent again only if the limit is at least its number of files.
+
+A list that is saved already stays. If a torrent has the status `multi` and the
+crawler now finds it over the limit, the update keeps `files_status`, `files_data`
+and `file_extensions`, and only fills in a missing `files_count`. The status decides,
+as for whoever reads the torrent: a list from before `files_data` is in
+`torrent_files` alone. So a torrent that says `multi` and has no list anywhere stays
+like that.
 
 The classifier jobs go to `process_torrent`, as Go's do. There was a second queue
 for a comparison with Go. The program that took its jobs is gone, and so is the
@@ -491,7 +505,8 @@ worker and this writer.
 The SQL conflict policy is source-derived from Go:
 
 - `torrents` conflicts on `info_hash` and updates only `name`, `files_status`,
-  `files_count`, `updated_at`, `files_data`, and `file_extensions`;
+  `files_count`, `updated_at`, `files_data`, and `file_extensions`. Those about files
+  stay where a torrent over the limit has its list already;
 - `torrent_files`, `torrents_torrent_sources`, and `torrent_pieces` use
   targetless `ON CONFLICT DO NOTHING`;
 - `torrent_file_summary` conflicts on `info_hash` and updates exactly
@@ -663,7 +678,7 @@ state.
 
 The strict consumer pins
 `testdata/parity/dht/dht_crawler_persist_sources.jsonl` at SHA-256
-`77b5244caf5a0395b8cf76057f29bde7e74fe6622a00233a3689d09cc738d92f`,
+`a55760226f9e9998040e8d5be42cf3ab9bf37a428ceb3ba8709f98f6fe9cbb14`,
 requires exactly four LF-terminated rows in order, and recursively denies
 unknown fields across all twenty fixture schema shapes. Its execution
 partition is one `SOURCE_ONLY` row, two `RUNTIME_EXACT` rows, and one
@@ -1152,15 +1167,11 @@ application pool configuration.
 
 - `InputClosed` means every input clone is gone and all queued input, including
   the final partial batch, was processed;
-- `Shutdown { queued_dropped, batch_dropped }` means caller shutdown won;
-- `GetPeersClosed { request, queued_dropped, batch_dropped }` returns the exact
-  get-peers request that could not commit; and
-- `ScrapeClosed { request, queued_dropped, batch_dropped }` returns the exact
-  scrape request that could not commit.
+- `Shutdown { queued_dropped, batch_dropped }` means that the time was up.
 
-Construction starts no task. `run` is the single owned worker future and does
-not detach a batcher or child. Dropping that future drops its owned receiver
-and capabilities, but produces no typed exit or terminal-accounting guarantee.
+A route that has closed is no reason to end: see
+[the loop of a stage](#the-loop-of-a-stage). Construction starts no task. If the
+future of `run` is dropped, there is no exit, but the counters are right.
 
 ## Bounded Go behavior
 
@@ -1249,7 +1260,7 @@ retains the whole vector.
 
 The eight-line fixture is
 `testdata/parity/dht/dht_crawler_get_peers.jsonl`, with SHA-256
-`e034b1eb6ddcc03dca492a04ae8106f69bd72440bf1c34b524735192f756963f`.
+`90e786046c6b0d62a2d03e9c8c6d54cf7b12eb5869b2feb6f3a4e8f112c1f99e`.
 It fixes one source-only row, three exact runtime rows, three deliberate
 Rust-owned-shutdown-delta rows, and one Go-only lane-error row. Runtime rows
 execute the actual `runGetPeers` and `requestPeersForHash` through a manual
@@ -1321,6 +1332,25 @@ these limits is reached.
 
 ## Lifecycle, cancellation, and accounting
 
+### How many places the stages have
+
+Three stages do most of the waiting: asking nodes for hashes, looking up peers, and
+fetching metadata. They get their places out of one budget, `DHT_CRAWLER_PLACES`.
+`src/stage_places.rs` divides it with `bitmagnet-stage-places`, in the proportions
+1 : 2 : 4. Those are the proportions of Go's numbers, not measured ones.
+
+Without a budget each stage gets what Go gives it, which is 10, 20 and 40 places for
+each unit of `DHT_CRAWLER_SCALING_FACTOR`. The queues and all other stages follow the
+scaling factor in any case.
+
+A number for one stage replaces Go's, and the other stages keep theirs:
+`DHT_CRAWLER_SAMPLE_INFOHASHES_PLACES`, `DHT_CRAWLER_GET_PEERS_PLACES` and
+`DHT_CRAWLER_REQUEST_META_INFO_PLACES`.
+
+The program refuses to start with a budget and one of these numbers, so the three never
+take more than a budget that is set. It also refuses a budget of fewer than three. The
+budget counts places, not sockets or memory.
+
 ### How the pipeline stops
 
 A stop of the supervisor means that no node and no peer is asked any more
@@ -1369,8 +1399,7 @@ about. The supervisor also uses it when another stage has failed.
 
 ### The loop of a stage
 
-Get-peers, scrape, request-metainfo and both persistence stages do not receive,
-collect batches, limit, stop or count by themselves. That is `stage.rs`, whose
+No stage receives, collects batches, limits, stops or counts by itself. That is `stage.rs`, whose
 documentation has the rules. A stage says what to do with a request or a batch and
 where the results go.
 
@@ -1389,71 +1418,58 @@ stage: the rest of `stage.rs` can reach neither its entry nor its books. Its mod
   it and tells the other stages to end. Before, a panic counted nothing. Only the
   request that the task worked on is in no public counter: the exit has the panic.
 
-**Triage** takes its batches from the module too (`Intake`), so it shares when a
-batch goes to work, that the queue is taken until all senders are gone, and what
-happens to the queue and to a batch that fills up when the stage ends. It has a
-loop of its own, because it ends when a next route is closed, and gives back the
-request that it could not hand on. So it still has to see to these by itself:
+**Triage** has two routes behind it. It says for each hash which of four ways it goes:
 
-- It works on one batch at a time, and takes nothing meanwhile.
-- When it ends within a batch, it counts what is left of it, each request once.
-- It hands requests on one after the other and in order, and waits for room.
+| Route     | What becomes of the hash                                   |
+| --------- | ---------------------------------------------------------- |
+| `new`     | It goes to get-peers, for its torrent.                     |
+| `scraped` | It goes to scrape, for new counts.                         |
+| `known`   | It ends here: the database has all of it.                  |
+| `blocked` | It ends here: nobody may save it, and nobody is asked.     |
+
+A batch is sent on in order. So a hash that waits for room in one route holds up those
+behind it, also the ones for the other route.
 
 ### How a stage ends early
 
-For `DhtInfoHashTriageWorker`, shutdown is biased before first input,
-batch-delay completion, input receive,
-filter completion, lookup completion, and output-send commitment. During a
-final EOF-flushed batch, an already-ready shutdown is polled once more before
-returning `InputClosed`. A shutdown while collecting classifies the dequeued
-local batch separately from the still-queued suffix.
+When the time is up, `DhtInfoHashTriageWorker` drops the batch at work wherever it
+waits: for the filter, the lookup, or room in a route. `queued_dropped` counts what
+was in its queue. `batch_dropped` counts the hashes of the batch without a double, and
+without those that are blocked or have taken their route already.
 
-On shutdown, the worker closes its unique input receiver, drains already
-queued requests, and returns their count as `queued_dropped`. If cancellation
-occurs before deduplication, `batch_dropped` counts the raw dequeued local
-batch. After deduplication it counts only unique requests not already
-classified as duplicate, suppressed, failed, routed, or discarded. During
-routing it counts the current uncommitted request and untouched routing suffix,
-never an already committed prefix.
+If a route has closed, each hash for it is counted as `route_closed_dropped`, and
+triage goes on. A route closes early only if its stage has ended by itself. Then the
+supervisor ends all stages at once.
 
-On downstream closure, the worker similarly closes and drains the input,
-returns the exact current unsent request, and classifies that request plus the
-untouched routing suffix as `batch_dropped`. A get-peers closure never becomes
-a scrape result, and a scrape closure never becomes a get-peers result.
-
-`DhtInfoHashTriageStatsHandle::snapshot` independently reads saturating atomic
-counters. At a terminal snapshot, every dequeued input occurrence has exactly
-one terminal classification:
+`DhtInfoHashTriageStatsHandle::snapshot` reads the books of the stage in one moment, and
+triage's own counters one by one. Once the worker has ended, every hash that it took is
+in exactly one of these:
 
 ```text
 dequeued
   = input_duplicates_dropped
-  + filter_suppressed
+  + blocked
   + filter_failure_dropped
   + filter_contract_dropped
   + lookup_failure_dropped
-  + get_peers_queued
-  + scrape_queued
-  + discarded
+  + new
+  + scraped
+  + known
   + shutdown_batch_dropped
-  + route_closed_batch_dropped
+  + route_closed_dropped
 ```
 
-`shutdown_queued_dropped` and `route_closed_queued_dropped` are excluded from
-that identity because those requests were drained before dequeue. The
-diagnostic counters `batches`, `filter_calls`, `filter_failures`,
-`filter_hashes_returned`, `lookup_calls`, `lookup_failures`,
-`unknown_filtered_hashes_dropped`, and `route_closures` also do not add new
-terminal outcomes. Because a snapshot is not an atomic multi-counter
-transaction, the conservation identity is a terminal-state contract rather
-than a guarantee for every concurrently observed intermediate snapshot.
+`shutdown_queued_dropped` is not among them, because triage never took those. The others
+(`batches`, `filter_calls`, `filter_failures`, `filter_hashes_returned`, `lookup_calls`,
+`lookup_failures` and `unknown_filtered_hashes_dropped`) count something else than
+hashes that it took.
 
 ## Differential oracle and strict consumer
 
 Go oracle commit `6aece7ac7605507aaf5ccdcc9adf2497170b071d` generated
 `testdata/parity/dht/dht_crawler_info_hash_triage.jsonl`. The checked fixture's
 SHA-256 is
-`1077af64bffa40d79e5c2276d91b29928268a51aaed7b33aeb2c3de940278cb1`.
+`75cb4e88f58d26f44c58b5f8ce62fd52b10b3714d09616241663a8d686e418e6`.
 It contains exactly seven ordered rows:
 
 1. `production_source_factory_and_lifecycle_contract` (`SOURCE_ONLY`);
@@ -1477,13 +1493,13 @@ The source row binds exact SHA-256 values for fifteen live Go files:
 - `internal/database/dao/torrents_torrent_sources.gen.go`:
   `8efbb42ea9fa9aee021ef41528d0821600ebf703db8c76a4dc706a22e64ca31a`;
 - `internal/dhtcrawler/config.go`:
-  `b3cac15378cdca0f21c5f21f37aeb0679815d5bacd16bfa0c3bac2af56db87ef`;
+  `a3a40dac688addedf02bcceda6f085e314cf2ad90d83a9fef6773aff7f4e34a3`;
 - `internal/dhtcrawler/crawler.go`:
   `4165213d40d4cf8fe84c20b763fff8d271781229ff7270e57a6056aacbe446e7`;
 - `internal/dhtcrawler/factory.go`:
   `7cae22f53c257ab06dc34ea22a02917c2bee881be7d00a13d0006cb56f51d4ef`;
 - `internal/dhtcrawler/infohash_triage.go`:
-  `7950da30f12ec9d54ba830c7465a749d4625ad0fd7e0aa2bebbdc4cef2027f02`;
+  `ba3c83e0715de79b360a6680410f9330ac39a0b056a2b227f14a424cbc103d66`;
 - `internal/dhtcrawler/sample_infohashes.go`:
   `3bf0715b5c4d377a9044a474b9d5ef80425abba4967ec2f33ae14713d846b86e`;
 - `internal/model/files_status_enum.go`:
@@ -1555,7 +1571,7 @@ whitespace checks. Those gates use no live PostgreSQL instance.
 
 Go oracle checkpoint `c6b365ab0a62000351baf76ec78cfca38506b5ee`
 generated `testdata/parity/dht/dht_crawler_scrape.jsonl` with SHA-256
-`4b798adf530cca0ecb0741979065d79e0b5291b5f7699ac6c5f535e9606af2da`.
+`9d73e2963a33aaa66e5f31d0695e27b04f0d5938e5298e244cefc1e6bbb5224f`.
 It contains exactly eight ordered rows:
 
 1. `production_source_factory_and_lifecycle_contract` (`SOURCE_ONLY`) pins the
@@ -1634,7 +1650,7 @@ the oracle checkpoint.
 Go oracle checkpoint `445385c62be25e221dfb8b8f3efe9a25abd0b364`
 generated `testdata/parity/dht/dht_crawler_persist_sources.jsonl` with
 SHA-256
-`77b5244caf5a0395b8cf76057f29bde7e74fe6622a00233a3689d09cc738d92f`.
+`a55760226f9e9998040e8d5be42cf3ab9bf37a428ceb3ba8709f98f6fe9cbb14`.
 It contains exactly four ordered, recursively strict-ready rows:
 
 1. `production_source_factory_batcher_lifecycle_model_sql_and_schema_contract`
@@ -1733,7 +1749,7 @@ documented above. They do not retroactively execute Go `runPersistSources`.
 Go oracle checkpoint `2f1f7c7292b749b8ef8af3aae6bf1214d2d26651`
 generated `testdata/parity/dht/dht_crawler_request_meta_info.jsonl` with
 SHA-256
-`f2dc1b37509b2e14695b7752fe7e9ee92d1115597be27ae7beba7bcaecf73d82`.
+`c67e0b551db381b8506df8747a5d15348f0ba693cd4a6f3224245f26e5f3f2cf`.
 It contains exactly eight ordered rows:
 
 1. `production_source_factory_and_lifecycle_contract` (`SOURCE_ONLY`) pins the
