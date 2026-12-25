@@ -8,7 +8,7 @@
 
 use bitmagnet_commit_trace::observer::{Commit, HistoryError, Look, Write};
 use bitmagnet_commit_trace::process_torrent::{
-    Poll, RecordError, Recorder, Reply, Run, Torrent, COMMITS, PRODUCER, UNOBSERVED, WORKER,
+    Poll, Recorder, Reply, Run, Torrent, COMMITS, PRODUCER, UNOBSERVED, WORKER,
 };
 use bitmagnet_commit_trace::reader::{Campaign, Expected, Reason, Recording, Verdict};
 use serde_json::json;
