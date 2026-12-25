@@ -18,7 +18,7 @@ pub mod filters;
 pub mod health;
 pub mod metrics;
 pub mod pg;
-pub mod refine;
+mod refine;
 
 pub use answer::{Missing, PathAnswer, Reason, Trust};
 pub use api::{Disabled, SearchServe};
@@ -28,22 +28,17 @@ pub use composer::Composer;
 pub use config::{
     ComposerConfig, DEFAULT_MAX_CANDIDATES, DEFAULT_MAX_CHUNK_TORRENTS,
     DEFAULT_MAX_DECODE_CANDIDATES, DEFAULT_MAX_REFINE_DECOMPRESSED_BYTES, DEFAULT_MAX_REFINE_FILES,
-    DEFAULT_MIN_QUERY_LENGTH, DEFAULT_OVERSAMPLE_FACTOR, DEFAULT_REFINE_DECODED_BYTE_BUDGET,
-    DEFAULT_REFINE_FILE_BUDGET, DEFAULT_RETAINED_BYTE_BUDGET, DEFAULT_RETAINED_FILE_BUDGET,
-    DEFAULT_ROUTE_TIMEOUT,
+    DEFAULT_REFINE_DECODED_BYTE_BUDGET, DEFAULT_REFINE_FILE_BUDGET, DEFAULT_RETAINED_BYTE_BUDGET,
+    DEFAULT_RETAINED_FILE_BUDGET,
 };
 pub use filters::{FileRow, FileRowSort, FileRowsResult, Filters, PathGroup};
-pub use health::{
-    gate, poll_once, poll_once_with_metrics, spawn_health_poller, spawn_health_poller_with_metrics,
-    HealthConfig, HealthState, DEFAULT_MAX_WATERMARK_LAG,
-};
-pub use metrics::{PathsearchMetrics, RouteResult, ServeMetrics};
+pub use health::{gate, poll_once, spawn_health_poller_with_metrics, HealthConfig, HealthState};
+pub use metrics::{PathsearchMetrics, ServeMetrics};
 pub use pg::{
     AggregationGroup, AggregationItem, Aggregations, Criteria, HydrateOptions, PgSearch,
     PgSearchBackend, QueryOptions, RefineMetadata, SearchBuildConfig, SearchOptions, SearchRequest,
     SearchResult, SearchResultItem,
 };
-pub use refine::{distinct_matched_paths, paginate, torrent_matches, RefinePredicate};
 
 /// Errors produced by the search-serving contract and its future implementations.
 #[derive(Debug, thiserror::Error)]

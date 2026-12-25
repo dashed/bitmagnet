@@ -119,7 +119,7 @@ impl RefineMetadataCandidateState {
 
 /// Stable labels for `bitmagnet_search_pathsearch_route_total`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RouteResult {
+pub(crate) enum RouteResult {
     /// L3 candidates and exact refine produced the served result.
     Served,
     /// The route declined cleanly and the resolver should use PostgreSQL.
@@ -275,7 +275,7 @@ impl PathsearchMetrics {
     }
 
     /// Publishes the cached L3 health snapshot.
-    pub fn set_health(
+    pub(crate) fn set_health(
         &self,
         healthy: bool,
         doc_count: i64,
@@ -289,39 +289,39 @@ impl PathsearchMetrics {
     }
 
     /// Records one health-check outcome.
-    pub fn inc_health_check(&self, ok: bool) {
+    pub(crate) fn inc_health_check(&self, ok: bool) {
         self.health_checks
             .with_label_values(&[if ok { "ok" } else { "error" }])
             .inc();
     }
 
     /// Records one terminal composer route outcome.
-    pub fn inc_route(&self, result: RouteResult) {
+    pub(crate) fn inc_route(&self, result: RouteResult) {
         self.routes.with_label_values(&[result.label()]).inc();
     }
 
     /// Records one candidate declined before or after decode as oversized.
-    pub fn inc_refine_declined_oversized(&self) {
+    pub(crate) fn inc_refine_declined_oversized(&self) {
         self.refine_declined.inc();
     }
 
     /// Records one request stopped by a cumulative retained-file or byte cap.
-    pub fn inc_refine_retained_capped(&self) {
+    pub(crate) fn inc_refine_retained_capped(&self) {
         self.retained_capped.inc();
     }
 
     /// Records one request stopped by the whole-route deadline.
-    pub fn inc_refine_deadline_capped(&self) {
+    pub(crate) fn inc_refine_deadline_capped(&self) {
         self.deadline_capped.inc();
     }
 
     /// Records one multi-chunk request shed by the concurrency limiter.
-    pub fn inc_refine_shed(&self) {
+    pub(crate) fn inc_refine_shed(&self) {
         self.refine_shed.inc();
     }
 
     /// Records one non-deadline refined-set aggregation failure.
-    pub fn inc_refine_agg_error(&self) {
+    pub(crate) fn inc_refine_agg_error(&self) {
         self.refine_agg_error.inc();
     }
 
@@ -447,7 +447,7 @@ pub struct ServeMetrics {
 impl ServeMetrics {
     /// Constructs the canonical collectors without registering them.
     #[must_use]
-    pub fn new() -> Self {
+    fn new() -> Self {
         let metrics = Self {
             serve_total: int_counter_vec(
                 &format!("{SERVE_PREFIX}_total"),
@@ -491,12 +491,6 @@ impl ServeMetrics {
             Box::new(self.sidecar_healthy.clone()),
             Box::new(self.watermark_epoch.clone()),
         ]
-    }
-}
-
-impl Default for ServeMetrics {
-    fn default() -> Self {
-        Self::new()
     }
 }
 

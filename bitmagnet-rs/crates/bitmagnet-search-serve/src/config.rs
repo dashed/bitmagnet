@@ -23,11 +23,11 @@ pub const DEFAULT_MAX_CANDIDATES: u32 = 2000;
 /// Default per-request latency cap on candidate torrents decoded.
 pub const DEFAULT_MAX_DECODE_CANDIDATES: u32 = 200;
 /// Default timeout for the complete L3 candidate and L1 refine route.
-pub const DEFAULT_ROUTE_TIMEOUT: Duration = Duration::from_secs(8);
+const DEFAULT_ROUTE_TIMEOUT: Duration = Duration::from_secs(8);
 /// Default server-side broad-gram query-length guard.
-pub const DEFAULT_MIN_QUERY_LENGTH: u32 = 3;
+const DEFAULT_MIN_QUERY_LENGTH: u32 = 3;
 /// Default multiplier used to oversample the requested page window.
-pub const DEFAULT_OVERSAMPLE_FACTOR: u32 = 4;
+const DEFAULT_OVERSAMPLE_FACTOR: u32 = 4;
 
 /// Bounds and gates the L3 candidate plus L1 exact-refine composer.
 ///
@@ -101,7 +101,7 @@ impl Default for ComposerConfig {
 impl ComposerConfig {
     /// Resolves the blob-decode refine limit, using available CPU parallelism for zero.
     #[must_use]
-    pub fn resolved_max_concurrent_refines(&self) -> usize {
+    pub(crate) fn resolved_max_concurrent_refines(&self) -> usize {
         if self.max_concurrent_refines == 0 {
             std::thread::available_parallelism()
                 .map(NonZeroUsize::get)
