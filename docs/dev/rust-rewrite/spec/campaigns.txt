@@ -3,7 +3,7 @@
 # job prints the line to add. A pull request that takes a line out, or changes one, says so.
 #
 # KIND NAME  END, under the job of .github/workflows/rust.yml that runs it. A job may come more than
-# once.
+# once. A driver that must fail can say where: `diverges at STEP in FIELD`, `refused_enabled at STEP`.
 
 [test-pg]
 
@@ -120,6 +120,22 @@ model dht_loop::driven                               ok in only 1 states
 model dht_loop::driven_one_failure_less              ok in only 1 states
 model dht_loop::driven_exactly_the_limit             ok in only 1 states
 
+model dht_transactions::transactions                                   ok
+model dht_transactions::known_limit_a_late_answer_ends_the_next_query  invariant State::an_answer_ends_only_its_own_query
+model dht_transactions::bug_takes_answers_of_other_nodes               invariant State::only_the_node_that_was_asked_answers
+model dht_transactions::bug_takes_the_second_answer                    invariant State::the_first_answer_counts
+model dht_transactions::bug_takes_a_late_answer                        invariant State::the_first_answer_counts
+model dht_transactions::bug_takes_a_question                           invariant State::a_question_is_no_answer
+model dht_transactions::bug_overlooks_errors                           invariant State::no_answer_in_time_is_overlooked
+model dht_transactions::bug_overlooks_every_answer                     invariant State::no_answer_in_time_is_overlooked
+model dht_transactions::bug_waits_for_ever                             invariant State::nobody_waits_longer
+model dht_transactions::bug_keeps_the_id                               invariant State::the_table_has_the_open_queries
+model dht_transactions::bug_keeps_the_id_of_who_gave_up                invariant State::the_table_has_the_open_queries
+model dht_transactions::bug_takes_an_id_that_is_in_use                 invariant State::the_table_has_the_open_queries
+model dht_transactions::bug_throws_another_out                         invariant State::the_table_has_the_open_queries
+model dht_transactions::driven                                         ok in only 1 states
+model dht_transactions::known_limit_the_same_node_is_asked_again       invariant State::an_answer_ends_only_its_own_query
+
 model maintenance_stop::maintenance                              ok
 model maintenance_stop::bug_takes_a_closed_queue_for_an_own_end  invariant State::a_stop_from_outside_is_a_good_end
 model maintenance_stop::bug_is_clean_after_every_signal          invariant State::a_good_end_is_true
@@ -175,6 +191,7 @@ inductive stage_ledger::any_size~IgnoresTheLimit                  refused State:
 inductive stage_ledger::any_size~StartsWhenClosed                 refused State::start satisfies State::nothing_starts_once_closed
 
 model program_frame::program                                              ok
+model program_frame::cuts_a_client                                        ok in only 7 states
 model program_frame::clients_are_the_work                                 ok
 model program_frame::bug_never_runs_the_work                              invariant State::it_runs_the_work
 model program_frame::bug_misses_a_signal_during_the_start                 invariant State::hears_every_reason_to_stop
@@ -360,6 +377,28 @@ model index_follow::driven_cuts                                           ok
 model index_follow::driven_path_cuts                                      ok
 model index_follow::driven_late                                           invariant State::the_watermark_is_true
 
+model user_changes::changes                                      ok
+model user_changes::every_change_gets_done                       ok
+model user_changes::driven                                       ok
+model user_changes::driven_as_before                             ok
+model user_changes::purge_skips                                  ok
+model user_changes::reprocess_queues                             ok
+model user_changes::bug_a_worker_writes_blindly                  invariant State::a_deleted_torrent_stays_away
+model user_changes::bug_a_crawler_asked_too_early                invariant State::a_deleted_torrent_stays_away
+model user_changes::bug_a_deletion_does_not_block                invariant State::a_deleted_torrent_stays_away
+model user_changes::before_a_repeated_deletion_undoes_an_import  invariant State::an_import_stays
+model user_changes::bug_a_deletion_does_nothing                  invariant State::answers_are_true
+model user_changes::bug_a_purge_hides_the_rest                   invariant State::answers_are_true
+model user_changes::bug_a_failed_job_is_soon_enough              invariant State::a_reprocess_runs_soon
+model user_changes::bug_a_purge_takes_a_running_job              invariant State::a_job_is_recorded_whole
+model user_changes::before_a_purge_waits_for_the_worker          invariant State::nobody_waits_for_a_worker
+model user_changes::before_the_server_classifies_itself          invariant State::one_content
+model user_changes::bug_a_running_job_is_enough                  invariant State::a_reprocess_has_its_job
+model user_changes::bug_each_reprocess_adds_a_job                invariant State::few_jobs_wait
+model user_changes::bug_answers_before_the_commit                invariant State::answers_are_true
+model user_changes::bug_a_refused_request_leaves_something       invariant State::answers_are_true
+model user_changes::bug_refuses_everything                       property State::every_request_is_answered
+
 model search_route::one_search                                            ok
 model search_route::two_searches                                          ok
 model search_route::a_search_that_does_not_wait                           ok
@@ -513,6 +552,14 @@ driver dht_loop::bug_dht_loop_stops_at_a_failed_reply      diverges
 driver dht_loop::bug_dht_loop_never_tries_again            diverges
 driver dht_loop::bug_dht_loop_refuses_everything           refused_enabled before its first step
 
+driver dht_transactions::dht_transactions                                   ok in 150 runs
+driver dht_transactions::dht_transactions_to_every_corner                   ok in 50 runs
+driver dht_transactions::dht_transactions_in_a_full_table                   ok in 10 runs
+driver dht_transactions::known_limit_a_late_answer_on_the_real_registry     invariant(State::an_answer_ends_only_its_own_query)
+driver dht_transactions::bug_dht_transactions_takes_answers_of_other_nodes  diverges
+driver dht_transactions::bug_dht_transactions_never_times_out               diverges
+driver dht_transactions::bug_dht_transactions_refuses_everything            refused_enabled before its first step
+
 driver maintenance_stop::maintenance_stop                                          ok in 300 runs
 driver maintenance_stop::maintenance_stop_to_every_corner                          ok in 50 runs
 driver maintenance_stop::bug_maintenance_stop_takes_a_closed_queue_for_an_own_end  diverges
@@ -555,6 +602,7 @@ driver stage_ledger::bug_has_a_higher_limit                       diverges
 driver stage_ledger::bug_has_a_lower_limit                        refused_enabled
 
 driver program_frame::frame                                               ok in 150 runs
+driver program_frame::frame_cuts_a_client                                 ok in 1 runs
 driver program_frame::frame_to_every_corner                               ok in 50 runs
 driver program_frame::clients_are_the_work_of_the_frame                   ok in 100 runs
 driver program_frame::bug_frame_misses_the_second_signal                  diverges
@@ -882,6 +930,11 @@ driver search_route::bug_always_refuses                           diverges
 driver search_route::bug_never_trusts_again                       diverges
 driver search_route::bug_hides_the_fallback                       diverges
 driver search_route::bug_hides_lost_facets                        diverges
+
+# spock test, with the real changes of the web app and the real worker.
+driver user_changes::as_before            ok in 30 runs
+driver user_changes::a_purge_waits        refused_enabled at State::commit
+driver user_changes::a_server_classifies  diverges at State::commit in contents
 
 # Ephyra, with the JSON API beside Go's GraphQL server.
 generated search_parity  passed 500 tests

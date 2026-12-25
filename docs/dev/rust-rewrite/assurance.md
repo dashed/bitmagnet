@@ -24,7 +24,7 @@ Go's behaviour is no specification of a guarantee. Only the parsers and the clas
 | DHT messages | [No packet ends the loop that takes every datagram, and a reply that cannot be sent costs no other peer its answer. A socket that is gone ends the loop](#dht-loop) | L1, L2, L3 | L5 | P1 |
 | DHT messages | [The routing tree is exactly the set of IDs that were admitted and not dropped, and its counts are true](#dht-routing-tree) | L1, L5 | L5 | P0 |
 | DHT messages | [The node table, the hash table and the map by address agree with each other after every change](#dht-table) | none | L5 | P1 |
-| DHT messages | [Each query ends exactly once: with the answer of the node that was asked, with its error, or with the timeout](#dht-transactions) | none | L5 | P1 |
+| DHT messages | [Each query ends exactly once: with the answer of the node that was asked, with its error, or with the timeout](#dht-transactions) | L1, L2, L3 | L5 | P1 |
 | DHT crawler | [Each hash gets through the stages, or leaves for a reason that is counted](#crawler-stages) | L1, L2, L3 | L5 | P0 |
 | DHT crawler | [The books of a stage count each hash and each result once, and let no more batches work than its limit](#stage-books) | L1, L2, L3, L4, L5 | L5 | P0 |
 | DHT crawler | [A stop ends the crawler in time, from outside or inside, also with a silent database, and says what it cut off](#crawler-stop) | L1, L2, L3 | L4 | P1 |
@@ -46,6 +46,7 @@ Go's behaviour is no specification of a guarantee. Only the parsers and the clas
 | Classification and deletion | [A commit whose reply is lost counts as unknown, never as done or as rolled back](#commit-outcome) | L1, L2, L3 | L4 | P0 |
 | Classification and deletion | [A torrent that the classifier deletes goes away, and no other, nor one that changed since it was read](#deletions) | L1, L2, L3 | L4 | P1 |
 | Classification and deletion | [A result is saved only for the version of the torrent that it was made from, and one row is left](#fresh-classification) | L1, L2, L3 | L3 | P1 |
+| Classification and deletion | [What a user is told of a deletion, a tag, a reprocess or a purge is true, a refused request changed nothing, and only an import brings a deleted torrent back](#user-changes) | L1, L2, L3 | L4 | P1 |
 | Classification and deletion | [The hash of a deleted torrent is in the filter once the deletion is reported, whoever else writes it and whatever is killed](#blocked-stays-blocked) | L1 | L3 | P0 |
 | Classification and deletion | [A write to a cell of the filter changes no other cell, a cell never goes below zero, and right after an entry is added it is found](#filter-cells) | L5 | L5 | P0 |
 | Classification and deletion | [The parsers and the classifier answer as Go's do](#parsers) | L3 | L3 | P2 |
@@ -154,11 +155,13 @@ Each query ends exactly once: with the answer of the node that was asked, with i
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-dht/src/transaction.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`
 - **Choke points:** `TransactionRegistry::(new|default)\(` only in `bitmagnet-dht/src/dht_runtime.rs`
-- **Ways around it:** none known
-- **Now:** none. Fixed cases.
-- **Evidence:** none that gives a level
-- **Controls:** none yet
-- **Missing:** A model with late, repeated and forged answers, and a driver of the real registry.
+- **Ways around it:** An ID is free again as soon as its query has ended. If the same node is asked again and gets the same ID by chance, a late answer to the first query ends the second one.
+- **Now:** L1, L2, L3. One table by ID has the open queries, and whoever waits takes its entry out at the end, however the wait ends.
+- **Specification:** `docs/dev/rust-rewrite/spec/dht_transactions.spock`
+- **Evidence:** `model dht_transactions::*`, `driver dht_transactions::*`
+- **Controls:** in the same campaigns
+- **Bounds:** 3 queries, 2 messages, 2 nodes and 2 free IDs in the model, and 12 queries and 16 messages with the real registry, on a paused clock and in one thread.
+- **Missing:** A rest for the ID of a query that has ended, and a proof of the table. An answer in the moment between the end of a wait and the release of its ID is in no test.
 - **Architecture:** Take the table of open queries out of the lock and the channels, so that it can be proven by itself.
 - **Way to L5:** Spock for the protocol, driven on the real registry. Kani for the table.
 - **Done when:** An answer from another address, a second answer and an answer after the timeout are each shown to be ignored, and planted bugs for all three are refused.
@@ -246,7 +249,7 @@ A program hears every signal, closes what it opened in order, ends within its li
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-program/src/frame.rs`
 - **Programs:** `bitmagnet-api`, `bitmagnet-dht-crawler-app`, `bitmagnet-dht-observe`
-- **Choke points:** `SignalKind::terminate|signal::ctrl_c\(` only in `bitmagnet-common/src/signals.rs`; `hyper(_util)?::server|serve_connection\(` only in `bitmagnet-program/src/http.rs`
+- **Choke points:** `SignalKind::terminate|signal::ctrl_c\(` only in `bitmagnet-common/src/signals.rs`; `hyper(_util)?::server|serve_connection\(` only in `bitmagnet-program/src/http.rs`; `\.accept\(\)|TcpListenerStream|UnixListenerStream|TcpIncoming|\.serve_with_shutdown\(` only in `bitmagnet-common/src/accept.rs`
 - **Ways around it:** All other programs. Work that blocks every thread of tokio, and a start that blocks its own thread, stop the clock.
 - **Now:** L1, L2, L3. Work can't be made without the stop, and `main` can only return an end that the frame has made.
 - **Specification:** `docs/dev/rust-rewrite/spec/program_frame.spock`
@@ -549,6 +552,24 @@ A result is saved only for the version of the torrent that it was made from, and
 - **Way to L3:** Lean for the rule of versions, for any number of writers.
 - **Done when:** `known_limit_go_leaves_two_rows` is gone from campaigns.txt, together with Go's worker.
 - **Depends on:** queue-covers-change, [#48](https://github.com/dashed/bitmagnet/issues/48), [#85](https://github.com/dashed/bitmagnet/pull/85)
+
+### user-changes
+
+What a user is told of a deletion, a tag, a reprocess or a purge is true, a refused request changed nothing, and only an import brings a deleted torrent back.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-graphql/src/schema/queue_mutations.rs`, `bitmagnet-rs/crates/bitmagnet-graphql/src/schema/torrent_delete_mutations.rs`, `bitmagnet-rs/crates/bitmagnet-graphql/src/schema/torrent_reprocess_mutations.rs`, `bitmagnet-rs/crates/bitmagnet-graphql/src/schema/torrent_tag_mutations.rs`
+- **Programs:** `bitmagnet-graphql`
+- **Ways around it:** Go's server, for as long as it runs: nothing drives its changes beside a worker.
+- **Now:** L1, L2, L3.
+- **Specification:** `docs/dev/rust-rewrite/spec/user_changes.spock`
+- **Evidence:** `model user_changes::*`, `driver user_changes::*`
+- **Controls:** in the same campaigns
+- **Bounds:** One torrent, two requests, one worker, and up to one import and one failure of the worker. 30 histories on PostgreSQL. The crawler is only in the model, and a rematch is not driven.
+- **Missing:** One path for all changes. Today a purge waits for the worker, and a deletion that is sent again hits a torrent that was imported since.
+- **Architecture:** Each change is one type with an answer, and one function opens the transaction, makes the change, commits and answers.
+- **Way to L4:** The same driver, with the new functions and without the exceptions of today's.
+- **Done when:** `driven` replaces `driven_as_before` in the tests, and a change that answers before its commit does not compile.
+- **Depends on:** blocked-stays-blocked, [#36](https://github.com/dashed/bitmagnet/issues/36)
 
 ### blocked-stays-blocked
 
