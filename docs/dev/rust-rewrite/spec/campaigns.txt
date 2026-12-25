@@ -1586,6 +1586,20 @@ harness bitmagnet_dht::transaction::table::proofs::an_answer_ends_only_the_wait_
 harness bitmagnet_dht::transaction::table::proofs::the_count_is_that_of_the_open_queries                                          2 covers
 harness bitmagnet_dht::transaction::table::proofs::the_id_rests_after_a_query_that_was_sent_and_is_free_after_another             2 covers
 
+harness bitmagnet_dht_crawler::course::proofs::a_course_begins_in_a_possible_state_and_has_told_nothing             1 covers
+harness bitmagnet_dht_crawler::course::proofs::a_course_goes_only_forward                                           2 covers
+harness bitmagnet_dht_crawler::course::proofs::a_stop_begins_once_with_the_first_thing_that_ends_the_crawler        2 covers
+harness bitmagnet_dht_crawler::course::proofs::each_order_is_given_once                                             5 covers
+harness bitmagnet_dht_crawler::course::proofs::it_is_over_exactly_when_everything_has_ended                         2 covers
+harness bitmagnet_dht_crawler::course::proofs::it_is_ready_exactly_while_all_parts_have_started_and_none_has_ended  1 covers
+harness bitmagnet_dht_crawler::course::proofs::it_knows_what_has_happened                                           3 covers
+harness bitmagnet_dht_crawler::course::proofs::nothing_is_dropped_without_a_reason                                  2 covers
+harness bitmagnet_dht_crawler::course::proofs::the_first_queue_is_closed_exactly_when_the_maintenance_has_ended     1 covers
+harness bitmagnet_dht_crawler::course::proofs::the_network_is_told_to_end_exactly_after_all_parts_have              1 covers
+harness bitmagnet_dht_crawler::course::proofs::what_is_said_twice_changes_nothing                                   1 covers
+harness bitmagnet_dht_crawler::course::proofs::whatever_happens_leads_to_a_possible_state                           2 covers
+harness bitmagnet_dht_crawler::course::proofs::whatever_still_runs_has_been_told_to_end                             3 covers
+
 harness bitmagnet_metainfo::proofs::metadata_is_parsed_exactly_if_it_has_the_hash_that_was_asked_for  3 covers, finds_nothing for parse, any_sha1 for sha1, any_sha256 for sha256
 
 harness bitmagnet_metainfo::verified::proofs::metadata_is_taken_exactly_if_it_has_the_hash_that_was_asked_for  3 covers, any_sha1 for sha1, any_sha256 for sha256
