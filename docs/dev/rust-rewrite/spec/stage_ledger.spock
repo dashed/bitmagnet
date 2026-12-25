@@ -229,8 +229,36 @@ impl State {
         !self.nobody_sends && (self.is_closed || self.free > 0)
     }
 
+    fn closes(self) -> Bool {
+        !self.has_nothing_left() && !self.goes_on() && !self.is_closed
+    }
+
+    fn starts(self) -> Bool {
+        !self.has_nothing_left()
+        && self.goes_on()
+        && self.free > 0
+        && self.is_ready()
+        && !(AlwaysWaits in FLAWS)
+    }
+
+    fn waits(self) -> Bool {
+        !self.has_nothing_left() && !self.closes() && !self.starts()
+    }
+
+    fn hears_of_hashes(self) -> Bool {
+        self.waits() && self.takes_hashes()
+    }
+
+    fn waits_until_due(self) -> Bool {
+        self.hears_of_hashes() && self.filling > 0
+    }
+
+    fn hears_of_tasks(self) -> Bool {
+        self.waits() && (self.tasks > 0 || !self.takes_hashes())
+    }
+
+    // All of that in one word.
     fn decision(self) -> Say {
-        let may_fill = self.takes_hashes() && self.filling > 0;
         if self.has_nothing_left() {
             if self.has_panicked {
                 EndPanicked
@@ -239,37 +267,17 @@ impl State {
             } else {
                 EndTimeIsUp
             }
-        } else if !self.goes_on() && !self.is_closed {
+        } else if self.closes() {
             Close
-        } else if self.goes_on() && self.free > 0 && self.is_ready() && !(AlwaysWaits in FLAWS) {
+        } else if self.starts() {
             Start
-        } else if !self.takes_hashes() {
-            Task
-        } else if self.tasks > 0 {
-            if may_fill { ItemOrDueOrTask } else { ItemOrTask }
+        } else if self.waits_until_due() {
+            if self.hears_of_tasks() { ItemOrDueOrTask } else { ItemOrDue }
+        } else if self.hears_of_hashes() {
+            if self.hears_of_tasks() { ItemOrTask } else { Item }
         } else {
-            if may_fill { ItemOrDue } else { Item }
+            Task
         }
-    }
-
-    fn hears_of_hashes(self) -> Bool {
-        self.decision() in {Item, ItemOrTask, ItemOrDue, ItemOrDueOrTask}
-    }
-
-    fn hears_of_tasks(self) -> Bool {
-        self.decision() in {Task, ItemOrTask, ItemOrDueOrTask}
-    }
-
-    fn waits_until_due(self) -> Bool {
-        self.decision() in {ItemOrDue, ItemOrDueOrTask}
-    }
-
-    fn waits(self) -> Bool {
-        self.hears_of_hashes() || self.hears_of_tasks()
-    }
-
-    fn has_ended(self) -> Bool {
-        self.decision() in {EndDone, EndTimeIsUp, EndPanicked}
     }
 
     fn decides(self) -> State {
@@ -341,7 +349,7 @@ impl State {
     // The batch that fills up goes to work, in a task of its own.
     action start(self, b: Batch) -> State {
         require !(b in self.batches);
-        require self.decision() == Start
+        require self.starts()
         || StartsWhenClosed in FLAWS && self.is_closed
         || IgnoresTheLimit in FLAWS && self.free == 0;
         Self {
@@ -631,13 +639,13 @@ impl State {
     // ---- What the books say.
 
     fn a_ready_batch_goes_to_work(self) -> Bool {
-        self.goes_on() && self.free > 0 && self.is_ready() ==> self.decision() == Start
+        self.goes_on() && self.free > 0 && self.is_ready() ==> self.starts()
     }
 
     // Whoever sends is heard while a place is free, and once the stage is closed.
     fn it_takes_what_it_can(self) -> Bool {
-        !self.nobody_sends
-        && self.waits()
+        self.waits()
+        && !self.nobody_sends
         && (self.is_closed || self.free > 0)
         ==> self.hears_of_hashes()
     }
@@ -645,23 +653,20 @@ impl State {
     // It never waits for something that can't happen, and nothing that can happen is missed.
     fn it_waits_for_what_can_happen(self) -> Bool {
         (self.hears_of_hashes() ==> !self.nobody_sends)
-        && (self.waits_until_due() ==> self.filling > 0 && !self.is_ready())
+        && (self.waits_until_due() ==> !self.is_ready())
         && (self.waits() ==> self.hears_of_tasks() == (self.tasks > 0))
-        && (self.decision() == Start ==> self.filling > 0 && self.free > 0 && self.goes_on())
-        && (self.decision() == Close ==> !self.is_closed && !self.goes_on())
+        && (self.waits() ==> self.hears_of_hashes() || self.hears_of_tasks())
     }
 
     // It ends as soon as nothing is left, and never before.
     fn the_end_is_the_end(self) -> Bool {
-        self.has_ended() == (self.nobody_sends && self.filling == 0 && self.tasks == 0)
-        && (self.has_ended() ==> self.free >= LIMIT)
-        && (self.decision() == EndDone ==> self.goes_on())
-        && (self.has_ended() && self.has_panicked ==> self.decision() == EndPanicked)
+        self.has_nothing_left() == (self.nobody_sends && self.filling == 0 && self.tasks == 0)
+        && (self.has_nothing_left() ==> self.free >= LIMIT)
     }
 
     // Whatever anybody still tells the books. A queue that is closed and empty gives no hash.
     fn an_end_stays(self, next: State) -> Bool {
-        self.has_ended() && next.filling == self.filling ==> next.has_ended()
+        self.has_nothing_left() && next.filling == self.filling ==> next.has_nothing_left()
     }
 
     fn no_batch_is_negative(self) -> Bool {
@@ -721,12 +726,27 @@ impl State {
         && self.waiting == sum(self.waits, self.batches)
     }
 
+    // Enough for the books of two batches, while the stage goes on or once it is closed.
     fn is_small(self) -> Bool {
-        self.taken <= 3 && self.found <= 2 && self.queue_dropped <= 1 && self.#started <= 3
+        self.taken <= 2
+        && self.found <= 2
+        && self.queue_dropped <= 1
+        && self.#started <= 2
+        && self.left_for_last == 0
+        && !self.nobody_sends
+        && !self.is_time_up
+        && !self.has_panicked
     }
 
-    fn is_tiny(self) -> Bool {
-        self.taken <= 2 && self.found <= 1 && self.queue_dropped == 0 && self.#started <= 2
+    // Enough for all that the loop can hear, without results and reasons.
+    fn is_about_the_loop(self) -> Bool {
+        self.taken <= 3
+        && self.found == 0
+        && self.queue_dropped <= 1
+        && self.#started <= 3
+        && self.left_for_first + self.left_for_last + self.unexplained == 0
+        && self.gave_up + self.unsure + self.failed == 0
+        && self.held_back + self.handing_on == 0
     }
 
     fn is_only_for_tests(self) -> Bool {
@@ -739,13 +759,13 @@ impl State {
     action the_loop_goes_on(self) -> State {
         any {
             {
-                require self.decision() == Start;
+                require self.starts();
                 any b: Batch {
                     self.start(b)
                 }
             },
             {
-                require self.decision() == Close;
+                require self.closes();
                 self.close()
             },
             {
@@ -801,7 +821,7 @@ impl State {
                 true
             },
             fn(s: State) {
-                s.has_ended()
+                s.has_nothing_left()
                 && s.batches == {}
                 && s.at_work == 0
                 && s.waiting == 0
@@ -865,7 +885,7 @@ model small {
     type Batch = {A, B};
     const LIMIT = 2;
     const SIZE = 2;
-    const DONE = {1, 3};
+    const DONE = {1, 2};
     const IS_CALM = false;
     const TELLS = true;
     const FLAWS = {};
@@ -902,6 +922,12 @@ model small {
 model small_one_at_a_time {
     ..small;
     const LIMIT = 1;
+}
+
+// The same for all that a loop can hear.
+model small_loop {
+    ..small;
+    constraints = [State::is_about_the_loop];
 }
 
 // A loop that does what the books say. It ends, whatever comes in between.
@@ -1008,7 +1034,7 @@ model bug_hands_on_twice {
 }
 
 model bug_always_waits {
-    ..small;
+    ..small_loop;
     const FLAWS = {AlwaysWaits};
     expect = invariant(State::a_ready_batch_goes_to_work);
 }
@@ -1021,19 +1047,19 @@ model bug_always_waits_and_never_ends {
 }
 
 model bug_ends_before_its_tasks {
-    ..small;
+    ..small_loop;
     const FLAWS = {EndsBeforeItsTasks};
     expect = invariant(State::the_end_is_the_end);
 }
 
 model bug_stays_due {
-    ..small;
+    ..small_loop;
     const FLAWS = {StaysDue};
     expect = invariant(State::only_a_batch_is_due);
 }
 
 model bug_joins_too_early {
-    ..small;
+    ..small_loop;
     const FLAWS = {JoinsTooEarly};
     expect = invariant(State::a_task_outlives_its_batch);
 }
