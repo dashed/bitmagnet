@@ -1038,6 +1038,7 @@ dependencies = [
  "bendy",
  "bitmagnet-blocking",
  "bitmagnet-commit-trace",
+ "bitmagnet-common",
  "bitmagnet-db",
  "bitmagnet-dht",
  "bitmagnet-metadata-exchange",

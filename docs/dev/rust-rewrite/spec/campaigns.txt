@@ -143,18 +143,21 @@ model crawler_save::a_batch_that_keeps_failing                           ok
 model crawler_save::everything_is_read_once_the_crawlers_stop            ok
 model crawler_save::beside_workers_that_look_again                       ok
 model crawler_save::a_job_for_each_torrent                               ok
-model crawler_save::as_before                                            invariant State::no_batch_is_lost_for_nothing
+model crawler_save::as_before                                            invariant State::no_torrent_is_lost_for_nothing
 model crawler_save::as_before_keeps_the_other_rules                      ok
 model crawler_save::bug_an_active_job_is_enough                          invariant State::every_change_is_read
 model crawler_save::bug_an_active_job_is_enough_beside_a_last_look       invariant State::every_change_is_read
 model crawler_save::a_job_after_the_commit                               ok
 model crawler_save::bug_a_job_after_the_commit                           invariant State::every_change_is_read
 model crawler_save::bug_a_job_after_the_commit_beside_go                 invariant State::every_change_is_read
-model crawler_save::bug_saves_nothing                                    invariant State::no_batch_is_lost_for_nothing
+model crawler_save::bug_saves_nothing                                    invariant State::no_torrent_is_lost_for_nothing
 model crawler_save::bug_takes_silence_for_success                        invariant State::answers_are_true
 model crawler_save::bug_takes_silence_for_failure                        invariant State::answers_are_true
 model crawler_save::bug_forgets_that_it_heard_nothing                    invariant State::answers_are_true
-model crawler_save::bug_gives_up_at_once                                 invariant State::no_batch_is_lost_for_nothing
+model crawler_save::bug_does_not_divide                                  invariant State::no_torrent_is_lost_because_of_another
+model crawler_save::bug_does_not_ask                                     invariant State::no_torrent_is_lost_while_nothing_can_be_saved
+model crawler_save::bug_asks_before_the_try                              invariant State::no_torrent_is_lost_while_nothing_can_be_saved
+model crawler_save::bug_gives_up_at_once                                 invariant State::no_torrent_is_lost_for_nothing
 model crawler_save::driven                                               ok in only 1 states
 model crawler_save::driven_as_before                                     ok in only 1 states
 model crawler_save::driven_with_several_jobs                             ok in only 1 states
@@ -1245,8 +1248,11 @@ test reader::a_campaign_that_misses_a_step_fails                                
 
 test bounded_pg::a_commit_gives_out_what_it_has_written                               ok
 test bounded_pg::a_commit_that_fails_gives_out_the_error                              ok
+test bounded_pg::a_commit_that_is_answered_with_unknown_is_unknown                    ok
 test bounded_pg::without_a_commit_nothing_is_written                                  ok
 test bounded_pg::a_commit_without_an_answer_is_unknown                                ok
+test bounded_pg::too_much_work_is_told_from_a_lock_and_from_silence                   ok
+test bounded_pg::nothing_is_saved_only_if_something_could_be                          ok
 test bounded_pg::work_is_there_as_a_whole_or_not_at_all                               ok
 test bounded_pg::a_write_says_what_became_of_it                                       ok
 test bounded_pg::a_part_of_a_step_can_be_taken_back                                   ok

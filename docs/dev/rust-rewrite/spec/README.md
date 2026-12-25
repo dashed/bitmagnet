@@ -25,7 +25,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `job_due_now.spock` | If a user asks for a job, is one due after the commit, also if the crawler or a worker holds the one that waits for its next try? | Yes, with 2 users beside the crawler. In two statements, no. See [below](#a-job-that-is-due-now) |
 | `ensure_job.spock` | If a transaction changes a torrent and asks for a job, does a job read the change, also if one for the same torrents waits, runs or ends just then? | Yes, with 2 torrents, 2 transactions at a time and 3 in all. See [below](#a-job-for-a-change) |
 | `metadata_admission.spock` | A peer has sent metadata with the right hash. Is the torrent saved, left for another time, or is its hash blocked for good? | It is saved exactly if it keeps the rules, and blocked only if we don't want it. The crawler doesn't use this decision yet. See [below](#which-metadata-is-saved) |
-| `crawler_save.spock` | Are the torrents that the crawler takes saved with a job that reads them, or counted as lost, whatever happens to the save? | Yes, with 2 crawlers and 2 torrents. See [below](#what-the-crawler-saves) |
+| `crawler_save.spock` | Are the torrents that the crawler takes saved with a job that reads them, whatever happens to the save, and does one that can't be saved cost no other? | Yes, with 2 crawlers and 2 torrents. See [below](#what-the-crawler-saves) |
 | `torrent_two_names.spock` | A torrent of versions 1 and 2 at once has two info hashes. Is it asked for again once we have it, and does it come back under one of them after somebody has deleted it under the other? | No, neither, since the crawler looks for both hashes. See [below](#a-torrent-with-two-info-hashes) |
 | `lost_replies.spock` | If a commit of a job fails, or its reply is lost, does each torrent end up written, deleted or named by a job? | Yes, with 3 torrents and up to 3 faults. See [below](#a-commit-whose-reply-is-lost) |
 | `delete_jobs.spock` | Does each torrent that the classifier deletes go away, and no other? | Yes in Rust. **No in Go.** See [below](#driving-the-real-worker-through-deletions) |
@@ -655,21 +655,37 @@ because the model doesn't take that step then. The two ways above are driven too
 
 The crawler collects up to 1,000 torrents, and saves them with their jobs in one transaction. An active
 job for the same torrents used to roll back all of them, in Go and in Rust. Now the writer asks for its
-jobs as [above](#a-job-for-a-change). After an error that has nothing to do with the batch, such as a
-broken connection or a deadlock, it saves the batch again, three times at most.
+jobs as [above](#a-job-for-a-change).
+
+One name that PostgreSQL refuses, or a restart of PostgreSQL, used to cost the Rust crawler the whole
+batch too. Now it asks of each error what that says about the batch:
+
+| Error | What the crawler does |
+| --- | --- |
+| A lock that somebody keeps, a deadlock, no connection, no right, a full disk | It saves the same batch again, for as long as it takes |
+| A value that is refused, too much time or memory | It halves the batch, down to one torrent |
+| Anything else, such as a connection that breaks | It saves the same batch again. After three times it halves it |
+
+A torrent that is not refused is given up only if PostgreSQL can save something else at that moment. If
+a commit got no reply, the batch may be saved. Then it is not halved, and counts as unknown if no later
+try succeeds.
 
 `crawler_save.spock` has two crawlers whose batches overlap, and jobs that wait, run and fail. A
-statement can fail, a commit can fail, its reply can get lost, and a crawler can be killed. The rules:
+statement can fail for each of these reasons, PostgreSQL can be unable to save anything for a while, a
+commit can fail, its reply can get lost, and a crawler can be killed. The rules:
 
 - Each torrent that is new or has changed has a job that will read it as it is now, or has been read.
-- A batch is saved whole, or nothing of it is.
-- What a crawler counts as saved is saved, and what it counts as rejected is not. If it got no reply to
-  a commit and gives up, it counts the batch as unknown.
-- An active job costs no batch, and neither does one error that may pass.
+- A batch is saved whole, or nothing of it is. If it was halved, that goes for each half.
+- What a crawler counts as saved is saved, and what it counts as refused or given up is not.
+- An active job costs no torrent, and neither does one error that may pass.
+- No torrent is lost because of another one in its batch.
+- No torrent is given up while PostgreSQL can save nothing.
 
-`as_before` is what Go and Rust did, and breaks the last rule. The `bug_` models show why a job can't be
-skipped if one is active, or added after the commit: a job that runs may have read the torrents before
-they changed, and a crawler can be killed in between.
+`as_before` is what Go and Rust did, and loses a batch to an active job. The `bug_` models show why a job
+can't be skipped if one is active, or added after the commit: a job that runs may have read the torrents
+before they changed, and a crawler can be killed in between. Three more are about the last two rules: a
+crawler that doesn't halve, one that doesn't ask whether anything can be saved, and one that asks before
+the try and not after it.
 
 `drive-crawler-save.sh` has the real worker and the real writer take each step on PostgreSQL. All their
 connections go through a proxy that holds each `BEGIN` and `COMMIT` until a step decides what becomes of
@@ -679,9 +695,14 @@ to an active job, one that saves nothing, and one each that takes a missing repl
 for a missing reply.
 
 Two generated campaigns are beside it. In `crawler_saves` two crawlers, two workers and others who ask
-for jobs run at once on real batches of up to 180 torrents, with failing statements, lost replies and
-kills. At the end the last change of each torrent must have been read. `crawler_rows` gives generated
+for jobs run at once on real batches of up to 180 torrents, with failing statements, lost replies, kills,
+and up to two torrents that PostgreSQL refuses. Each try must end as in the table, and at the end the last
+change of each torrent must have been read. `crawler_rows` gives generated
 info dictionaries to the crawlers in Go and in Rust, and compares all rows that they write.
+
+Not in the model, but as cases in `save_pg/`: a real lock, a torrent that really takes too long, a commit
+that is never answered, and one that PostgreSQL refuses. `sources` has them for the crawler's other writer,
+which counts how often a torrent was seen. It doesn't save again what may be saved.
 
 ```sh
 export BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL=...   # migrated, and used by nothing else
@@ -2748,9 +2769,9 @@ time or memory.
   the real follower and the backfill give it the time of the creation is a test in `follow_pg/cases.rs`.
 - `crawler_save.spock` has two torrents, and up to three batches with one fault or two with three. The
   tests on the real crawler go up to four batches with six faults, so that every step is common, and that
-  far only their random runs have looked. A worker reads the torrents once, at the claim. A connection
-  that is dead but not closed holds up the real crawler for as long as the system keeps it, which is in
-  no model.
+  far only their random runs have looked. A worker reads the torrents once, at the claim. A batch has at
+  most two torrents, so it is halved once. Larger ones are in the generated runs. Where 100 torrents stand
+  for one, the only error is a lock.
 - `torrent_two_names.spock` has two torrents, or one if the filter is wrong. All that waits is saved in
   one batch, and a torrent that is asked for always comes. It leaves out two crawlers at once: then both
   can save the same torrent, each under another hash. The Go driver's list of blocked hashes is
