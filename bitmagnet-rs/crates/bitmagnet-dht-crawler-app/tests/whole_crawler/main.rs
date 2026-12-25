@@ -267,7 +267,7 @@ fn both_crawlers_save_the_same_torrents() {
             "{number}"
         );
     }
-    let outcomes = run::crawl(&[world.clone()]);
+    let outcomes = run::crawl(std::slice::from_ref(&world));
     run::compare(&world, &outcomes[0]).unwrap();
     for (program, outcome) in Program::BOTH.iter().zip(&outcomes[0]) {
         let gave = outcome.seen.count(|event| matches!(event, Event::Gave(..)));
