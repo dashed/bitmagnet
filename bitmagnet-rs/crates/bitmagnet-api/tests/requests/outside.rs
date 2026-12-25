@@ -117,14 +117,12 @@ impl<'a> Schema<'a> {
 /// A request with one part replaced.
 type Around<'a> = dyn Fn(Value) -> Value + 'a;
 
-/// Adds requests that are wrong at `path`, or in a part of it, with the field that is wrong.
-pub(crate) fn find(
-    schema: &Schema<'_>,
-    path: &str,
-    around: &Around<'_>,
-    found: &mut Vec<(Value, String)>,
-) {
-    let mut wrong = |value: Value| found.push((around(value), path.to_owned()));
+/// A request that is wrong, and the fields that its error can name.
+pub(crate) type Wrong = (Value, Vec<String>);
+
+/// Adds requests that are wrong at `path`, or in a part of it.
+pub(crate) fn find(schema: &Schema<'_>, path: &str, around: &Around<'_>, found: &mut Vec<Wrong>) {
+    let mut wrong = |value: Value| found.push((around(value), vec![path.to_owned()]));
     if !schema.takes_null {
         wrong(Value::Null);
     }
@@ -142,14 +140,16 @@ pub(crate) fn find(
         if all.len() > 1 {
             wrong(Value::Object(all));
         }
-        // A name without a value has none, and one with a value needs it.
+        // A name without a value has none, and one with a value needs it. Some names are read as a text,
+        // and then the object is what is wrong. The description is the same for both.
         for name in names {
             let name = name.as_str().expect("a name");
-            found.push((around(json!({ name: null })), format!("{path}.{name}")));
+            let fields = vec![path.to_owned(), format!("{path}.{name}")];
+            found.push((around(json!({ name: null })), fields));
         }
         for (name, value) in objects {
             let path = format!("{path}.{name}");
-            found.push((around(json!(name)), path.clone()));
+            found.push((around(json!(name)), vec![path.clone()]));
             find(
                 &value,
                 &path,
@@ -172,12 +172,13 @@ pub(crate) fn find(
             object[name] = value;
             around(object)
         };
-        found.push((with("no such field", json!(1)), at("no such field")));
+        let unknown = with("no such field", json!(1));
+        found.push((unknown, vec![at("no such field")]));
         for name in schema.schema["required"].as_array().into_iter().flatten() {
             let mut object = schema.smallest();
             let fields = object.as_object_mut().expect("an object");
             fields.remove(name.as_str().expect("a name"));
-            found.push((around(object), path.to_owned()));
+            found.push((around(object), vec![path.to_owned()]));
         }
         let properties = schema.schema["properties"].as_object().expect("properties");
         for (name, property) in properties {

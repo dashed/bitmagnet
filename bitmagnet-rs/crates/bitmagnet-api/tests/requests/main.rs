@@ -236,18 +236,28 @@ async fn a_request_that_makes_no_sense_is_refused_and_says_where() {
     }
 }
 
-/// Every endpoint refuses `request`, and calls nothing.
+/// The endpoint refuses `request` because of `field`, and calls nothing.
 async fn refused(path: &str, request: &str, field: Option<&str>) {
+    let refusal = refusal(path, request).await;
+    let named = refusal.as_ref().map(|(field, _)| field.as_deref());
+    assert_eq!(named, Ok(field), "{request}: {refusal:?}");
+}
+
+/// The field and the message with which the endpoint refuses `request`, or what is wrong with that.
+async fn refusal(path: &str, request: &str) -> Result<(Option<String>, String), String> {
     let (router, torrents) = server(Some(from_postgresql));
     let post = Request::post(path).header(header::CONTENT_TYPE, "application/json");
     let post = post.body(Body::from(request.to_owned())).unwrap();
     let (status, _, answer) = send(router, post).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{request}: {answer}");
     let error = &answer["error"];
-    assert_eq!(error["code"], "invalid_request");
-    assert_eq!(error["temporary"], false);
-    assert_eq!(error["field"].as_str(), field, "{request}: {error}");
-    assert!(torrents.queries.lock().unwrap().is_empty(), "{request}");
+    let is_refused = status == StatusCode::BAD_REQUEST
+        && error["code"] == "invalid_request"
+        && error["temporary"] == false;
+    if !is_refused || !torrents.queries.lock().unwrap().is_empty() {
+        return Err(format!("{status} {answer}"));
+    }
+    let field = error["field"].as_str().map(str::to_owned);
+    Ok((field, error["message"].to_string()))
 }
 
 /// Whoever adds an endpoint gets this for nothing: it takes only what its description says.
@@ -256,6 +266,7 @@ async fn nothing_outside_the_description_is_taken() {
     let api = Api::new();
     let description = api.description();
     let mut tried = 0;
+    let mut others = Vec::new();
     for (path, operations) in description["paths"].as_object().expect("paths") {
         let body = "/post/requestBody/content/application~1json/schema";
         let Some(schema) = operations.pointer(body) else {
@@ -268,13 +279,24 @@ async fn nothing_outside_the_description_is_taken() {
             &|value| value,
             &mut wrong,
         );
-        for (request, field) in wrong {
-            let field = (!field.is_empty()).then_some(field.as_str());
-            refused(path, &request.to_string(), field).await;
+        for (request, fields) in wrong {
+            let request = request.to_string();
+            let refusal = refusal(path, &request).await;
+            // An error that is about the whole request names none.
+            let is_right = refusal.as_ref().is_ok_and(|(field, _)| {
+                let field = field.as_deref().unwrap_or_default();
+                fields.iter().any(|one| one == field)
+            });
+            if !is_right {
+                others.push(format!(
+                    "{path} {request:.300}: {refusal:?}, not {fields:?}"
+                ));
+            }
             tried += 1;
         }
     }
     assert!(tried > 100, "only {tried} requests");
+    assert!(others.is_empty(), "{}", others.join("\n"));
 
     for (twice, field) in [
         (r#"{ "limit": 5, "limit": 10 }"#, "limit"),
