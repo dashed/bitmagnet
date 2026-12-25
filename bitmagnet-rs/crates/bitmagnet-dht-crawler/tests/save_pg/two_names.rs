@@ -13,7 +13,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{bail, Context as _, Result};
+use anyhow::{bail, ensure, Context as _, Result};
 use async_trait::async_trait;
 use bitmagnet_blocking::delete_and_block;
 use bitmagnet_db::PgPool;
@@ -24,8 +24,9 @@ use bitmagnet_dht::{
 use bitmagnet_dht_crawler::{
     dht_persist_torrent_channel, DhtInfoHashBlockFilter, DhtInfoHashTriageWorker,
     DhtPersistTorrentRequest, DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig,
-    DhtSaveFilter, DhtTorrentTriageLookup, PgBlockedTorrents, PgDhtTorrentBatchWriter,
-    PgDhtTorrentTriageLookup, PgDhtTorrentV2Lookup,
+    DhtPersistTorrentWorkerExit, DhtPersistTorrentWorkerStatsHandle, DhtSaveFilter,
+    DhtTorrentTriageLookup, PgBlockedTorrents, PgDhtTorrentBatchWriter, PgDhtTorrentTriageLookup,
+    PgDhtTorrentV2Lookup,
 };
 use bitmagnet_metainfo::CheckedInfo;
 use bitmagnet_model::InfoHash;
@@ -269,7 +270,7 @@ impl Drive {
                     return Ok(false);
                 }
                 let batch = self.take_batch(Name::One);
-                self.save_in(&self.gone, batch).await?;
+                self.loses(batch).await?;
                 Ok(true)
             }
             "misses_files" => {
@@ -373,7 +374,7 @@ impl Drive {
             return Ok(false);
         }
         let batch = self.take_batch(first);
-        self.save_in(&self.database.pool, batch).await?;
+        self.save(batch).await?;
         Ok(true)
     }
 
@@ -386,7 +387,36 @@ impl Drive {
     }
 
     /// The save gets one batch, and ends.
-    async fn save_in(&self, pool: &PgPool, batch: Vec<DhtPersistTorrentRequest>) -> Result<()> {
+    async fn save(&self, batch: Vec<DhtPersistTorrentRequest>) -> Result<()> {
+        let (worker, _) = self.worker(&self.database.pool, batch).await?;
+        let exit = tokio::time::timeout(TIMEOUT, worker.run(std::future::pending())).await?;
+        ensure!(exit == DhtPersistTorrentWorkerExit::InputClosed, "{exit:?}");
+        Ok(())
+    }
+
+    /// The database is gone, so the batch waits for it. Then the process ends, and the batch with it. A
+    /// batch that the database doesn't refuse is lost in no other way.
+    async fn loses(&self, batch: Vec<DhtPersistTorrentRequest>) -> Result<()> {
+        let (worker, stats) = self.worker(&self.gone, batch).await?;
+        let it_waits = async {
+            while stats.snapshot().not_saving_for.is_none() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let exit = tokio::time::timeout(TIMEOUT, worker.run(it_waits)).await?;
+        ensure!(
+            exit != DhtPersistTorrentWorkerExit::InputClosed,
+            "nothing was lost"
+        );
+        Ok(())
+    }
+
+    /// The stage that saves, with one batch in its queue, and nobody who sends another one.
+    async fn worker(
+        &self,
+        pool: &PgPool,
+        batch: Vec<DhtPersistTorrentRequest>,
+    ) -> Result<(DhtPersistTorrentWorker, DhtPersistTorrentWorkerStatsHandle)> {
         let filter = DhtSaveFilter::new(
             self.filter(pool, &batch),
             Arc::new(PgBlockedTorrents::new(pool.clone())),
@@ -394,20 +424,21 @@ impl Drive {
         );
         let (input, requests) = dht_persist_torrent_channel();
         let (scrape, _scrapes) = dht_scrape_channel();
-        let (worker, _stats) = DhtPersistTorrentWorker::with_config(
+        let worker = DhtPersistTorrentWorker::with_config(
             requests,
             scrape,
             filter,
             Arc::new(PgDhtTorrentV2Lookup::new(pool.clone())),
-            Arc::new(PgDhtTorrentBatchWriter::new(pool.clone()).with_pause(Duration::ZERO)),
-            DhtPersistTorrentWorkerConfig::default(),
+            Arc::new(PgDhtTorrentBatchWriter::new(pool.clone())),
+            DhtPersistTorrentWorkerConfig {
+                pause: Duration::ZERO,
+                ..DhtPersistTorrentWorkerConfig::default()
+            },
         );
         for torrent in batch {
             input.send(torrent).await?;
         }
-        drop(input);
-        tokio::time::timeout(TIMEOUT, worker.run(std::future::pending())).await?;
-        Ok(())
+        Ok(worker)
     }
 
     async fn is_deleted(&mut self, torrent: &str, blocks: bool) -> Result<bool> {
