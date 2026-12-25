@@ -25,19 +25,19 @@ use crate::rate_limited_meta_info_requester::DhtRateLimitedMetaInfoRequester;
 use crate::{
     dht_persist_source_channel, dht_persist_torrent_channel,
     dht_request_meta_info_channel_with_capacity, DefaultDhtMetaInfoBanningChecker,
-    DhtGetPeersWorker, DhtGetPeersWorkerConfig, DhtGetPeersWorkerStatsHandle,
-    DhtInfoHashBlockFilter, DhtInfoHashBlocker, DhtInfoHashTriageConfig,
-    DhtInfoHashTriageStatsHandle, DhtInfoHashTriageWorker, DhtMetaInfoBanningChecker,
-    DhtMetaInfoRequester, DhtPeerWireMetaInfoRequester, DhtPeerWireMetaInfoRequesterConfig,
-    DhtPersistSourceInput, DhtPersistSourceReceiver, DhtPersistSourceWorker,
-    DhtPersistSourceWorkerStatsHandle, DhtPersistTorrentInput, DhtPersistTorrentReceiver,
-    DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig, DhtPersistTorrentWorkerStatsHandle,
-    DhtRequestMetaInfoInput, DhtRequestMetaInfoReceiver, DhtRequestMetaInfoWorker,
-    DhtRequestMetaInfoWorkerConfig, DhtRequestMetaInfoWorkerStatsHandle, DhtScrapeWorker,
-    DhtScrapeWorkerConfig, DhtScrapeWorkerStatsHandle, DhtSourceBatchWriter, DhtTorrentBatchWriter,
-    DhtTorrentTriageLookup, DhtTorrentV2Lookup, PgDhtSourceBatchWriter, PgDhtTorrentBatchWriter,
-    PgDhtTorrentTriageLookup, PgDhtTorrentV2Lookup, SystemDhtInfoHashTriageClock,
-    DHT_REQUEST_META_INFO_ROUTE_CAPACITY,
+    DhtCrawlerPipelinePlaces, DhtGetPeersWorker, DhtGetPeersWorkerConfig,
+    DhtGetPeersWorkerStatsHandle, DhtInfoHashBlockFilter, DhtInfoHashBlocker,
+    DhtInfoHashTriageConfig, DhtInfoHashTriageStatsHandle, DhtInfoHashTriageWorker,
+    DhtMetaInfoBanningChecker, DhtMetaInfoRequester, DhtPeerWireMetaInfoRequester,
+    DhtPeerWireMetaInfoRequesterConfig, DhtPersistSourceInput, DhtPersistSourceReceiver,
+    DhtPersistSourceWorker, DhtPersistSourceWorkerStatsHandle, DhtPersistTorrentInput,
+    DhtPersistTorrentReceiver, DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig,
+    DhtPersistTorrentWorkerStatsHandle, DhtRequestMetaInfoInput, DhtRequestMetaInfoReceiver,
+    DhtRequestMetaInfoWorker, DhtRequestMetaInfoWorkerConfig, DhtRequestMetaInfoWorkerStatsHandle,
+    DhtScrapeWorker, DhtScrapeWorkerConfig, DhtScrapeWorkerStatsHandle, DhtSourceBatchWriter,
+    DhtTorrentBatchWriter, DhtTorrentTriageLookup, DhtTorrentV2Lookup, PgDhtSourceBatchWriter,
+    PgDhtTorrentBatchWriter, PgDhtTorrentTriageLookup, PgDhtTorrentV2Lookup,
+    SystemDhtInfoHashTriageClock, DHT_REQUEST_META_INFO_ROUTE_CAPACITY,
 };
 
 /// One downstream route budget and its matching owned worker concurrency.
@@ -268,6 +268,21 @@ pub struct DhtCrawlerDownstreamStatsHandle {
     pub scrape: DhtScrapeWorkerStatsHandle,
     pub persist_torrent: DhtPersistTorrentWorkerStatsHandle,
     pub persist_source: DhtPersistSourceWorkerStatsHandle,
+}
+
+impl DhtCrawlerDownstreamStatsHandle {
+    /// What the places of each stage do now. Each stage is looked at by itself.
+    #[must_use]
+    pub fn places(&self) -> DhtCrawlerPipelinePlaces {
+        DhtCrawlerPipelinePlaces {
+            triage: self.triage.places(),
+            get_peers: self.get_peers.places(),
+            request_meta_info: self.request_meta_info.places(),
+            persist_torrent: self.persist_torrent.places(),
+            scrape: self.scrape.places(),
+            persist_source: self.persist_source.places(),
+        }
+    }
 }
 
 /// Taskless concrete downstream construction result.

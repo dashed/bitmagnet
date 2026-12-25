@@ -25,7 +25,7 @@ theorem every_history (limit : U64) (cs : List Call) (h : cs.length ≤ U64.max)
       x.1 = r.1 ∧ x.2.ledger.counts.shown = r.2.numbers ∧ Stands limit.val x.2 r.2 ⦄ := by
   apply spec_bind (with_limit_spec limit)
   intro t ht
-  have h0 : Stands limit.val { ledger := t } {} := ⟨ht, rfl, fun b => by simp [Stage.acts]⟩
+  have h0 : Stands limit.val { ledger := t } {} := ⟨ht, rfl, fun b => by simp [Stage.batch]⟩
   apply spec_mono (calls_spec cs h0 (by simpa [Stage.size] using h))
   rintro x ⟨h1, h2⟩
   exact ⟨h1, h2.shows.counts, h2⟩
@@ -45,10 +45,22 @@ theorem no_result_is_lost (h : Shows limit t s) : t.counts.found.val = t.counts.
     + t.counts.handed_on.val + t.counts.refused.val + t.counts.results_dropped.val := by
   have := h.each; have := (Stage.numbers_sum s).2.1; omega
 
-/-- 2. No more batches than the limit are at work. -/
-theorem the_limit_holds (h : Shows limit t s) :
-    t.batches.val = s.batches.length ∧ t.batches.val ≤ limit :=
-  ⟨h.batches, h.batches ▸ h.sound.room⟩
+/-- 2. Each place is free, working or handing on, and never two of these. So no more batches than the limit are
+at work. It holds after every call, also after the end of the stage and after the end of a batch that was
+dropped or panicked. -/
+theorem each_place_is_one_of_three (h : Shows limit t s) :
+    t.counts.free.val + t.counts.working.val + t.counts.handing_on.val = limit ∧
+    t.counts.working.val + t.counts.handing_on.val = s.batches.length := by
+  have := h.each; have := (Stage.places_sum h.sound).1; have := h.places; omega
+
+/-- 2. The work on each batch that started goes on, or it has ended once. -/
+theorem no_work_is_lost (h : Shows limit t s) :
+    t.counts.working.val + t.counts.works_ended.val = s.started := by
+  have := h.each; have := (Stage.places_sum h.sound).2; omega
+
+/-- 2. When no batch is at work any more, every place is free. -/
+theorem every_place_is_free (h : Shows limit t s) (hb : s.batches = []) : t.counts.free.val = limit := by
+  have := h.places; simpa [hb] using this
 
 /-- 2. A batch gets to work exactly if the stage is open and there is room. So books that refuse everything
 could not have these theorems. -/
@@ -81,7 +93,7 @@ theorem items_is_what_is_left {o : Office} (h : Stands limit o s) {b : Nat} {e :
     Entry.impl.items e ⦃ n => n.val = s.items.count (.atWork b) ⦄ := by
   have hb := h.entries b
   rw [he] at hb
-  cases ha : s.acts b with
+  cases ha : s.batch b with
   | none => simp [ha] at hb
   | some a => rw [ha] at hb; simpa [Entry.impl.items] using hb.items
 
@@ -94,7 +106,7 @@ theorem nothing_starts_after_the_end {o : Office} (h : Stands limit o s) (hc : s
   rintro x ⟨_, h2⟩
   have h3 := closed_run (limit := limit) (cs.map Call.step) hc
   refine ⟨by rw [h2.started, h.started, h3.2.1], ?_⟩
-  rw [h2.shows.each.1, h.shows.each.1]
+  rw [h2.shows.each.2.2.2.1, h.shows.each.2.2.2.1]
   exact h3.2.2
 
 /-- 3. When the last batch has ended after the end of the stage, all that it took is worked, given up,

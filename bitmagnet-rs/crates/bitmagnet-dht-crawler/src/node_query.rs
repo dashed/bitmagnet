@@ -19,7 +19,7 @@ use bitmagnet_dht::{
 use tokio::time::{sleep_until, Instant};
 
 use crate::search::Search;
-use crate::stage::Counter;
+use crate::stage::{Counter, Held};
 
 /// How long the nodes of one answer wait for room.
 pub(crate) const WAY_BACK_TIMEOUT: Duration = Duration::from_secs(1);
@@ -121,12 +121,14 @@ impl<A: NodeAnswer> NodeQuery<A> {
         }
     }
 
-    /// Sends the nodes of an answer back to the maintenance.
-    pub(crate) async fn send_back(&self, nodes: Vec<RoutingNode>) {
+    /// Sends the nodes of an answer back to the maintenance. That is the last thing that a
+    /// request waits for, before its result goes to the next stage. Its work is through.
+    pub(crate) async fn send_back<F>(&self, nodes: Vec<RoutingNode>, held: &mut Held<F>) {
         self.counts.nodes.add(nodes.len());
         if nodes.is_empty() {
             return;
         }
+        held.only_hands_on();
         let mut left = NodesLeft {
             count: nodes.len(),
             counts: &self.counts,

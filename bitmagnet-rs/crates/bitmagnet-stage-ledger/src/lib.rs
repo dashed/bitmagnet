@@ -30,7 +30,7 @@
 //! ```compile_fail,E0451
 //! # use bitmagnet_stage_ledger::{Ending, Entry, Ledger};
 //! # let mut ledger = Ledger::new(core::num::NonZeroU64::MIN);
-//! ledger.end(Entry { items: 1, waiting: 0, acts: false }, Ending::Worked);
+//! ledger.end(Entry { items: 1, waiting: 0, acts: false, hands_on: false }, Ending::Worked);
 //! ```
 //!
 //! After every step, for any number of items and in any order:
@@ -38,16 +38,21 @@
 //! ```text
 //! taken = filling + at_work + worked + gave_up + dropped + unsure + failed
 //! found = waiting + handed_on + refused + results_dropped
+//! limit = free + working + handing_on
 //! ```
 //!
-//! No more batches than the limit are at work, and once the ledger is closed, nothing
-//! goes to work any more. The model is `stage_ledger.spock`: each function here is one
-//! of its actions.
+//! The last one is about the places. Each batch at work has one. It is `working` while the
+//! batch is worked on, and `handing_on` once the batch only waits for somebody else to have
+//! room. So a stage that is held up by others looks different from one that has too few
+//! places.
 //!
-//! **Overflow.** Only what comes in makes a sum larger: `taken`, `found` and
-//! `queue_dropped`. Every other number is a part of one of these. So all of this holds
-//! for fewer than 2^64 items and results. A stage that takes a million a second needs
-//! 584,000 years for that.
+//! Once the ledger is closed, nothing goes to work any more. The model is
+//! `stage_ledger.spock`: each function here is one of its actions.
+//!
+//! **Overflow.** Only what comes in makes a sum larger: `taken`, `found`,
+//! `queue_dropped` and the batches. Every other number is a part of one of these. So all
+//! of this holds for fewer than 2^64 items, results and batches. A stage that takes a
+//! million a second needs 584,000 years for that.
 //!
 //! **Not checked here:** an entry has to go back to the ledger that made it. Whoever
 //! has two ledgers has to see to that.
@@ -63,6 +68,16 @@ use core::num::NonZeroU64;
 /// What a stage holds, and what became of the rest. A copy shows one moment.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counts {
+    /// The places for more batches.
+    pub free: u64,
+    /// The places of the batches that are worked on.
+    pub working: u64,
+    /// The places of the batches that are through with their work, and only wait for
+    /// somebody else. That is mostly the next stage.
+    pub handing_on: u64,
+    /// How many batches are through with their work, whichever way it ended.
+    pub works_ended: u64,
+
     pub taken: u64,
     /// In the batch that fills up.
     pub filling: u64,
@@ -97,7 +112,6 @@ pub struct Counts {
 #[derive(Debug)]
 pub struct Ledger {
     counts: Counts,
-    batches: u64,
     limit: u64,
     is_closed: bool,
 }
@@ -112,6 +126,8 @@ pub struct Entry {
     waiting: u64,
     /// A side effect about all of them runs.
     acts: bool,
+    /// It only waits for somebody else.
+    hands_on: bool,
 }
 
 /// Whether the next stage took a result.
@@ -142,8 +158,10 @@ impl Ledger {
     /// does not know `NonZeroU64`. With a limit of 0 nothing would ever go to work.
     fn with_limit(limit: u64) -> Self {
         Self {
-            counts: Counts::default(),
-            batches: 0,
+            counts: Counts {
+                free: limit,
+                ..Counts::default()
+            },
             limit,
             is_closed: false,
         }
@@ -159,7 +177,7 @@ impl Ledger {
 
     /// Whether one more batch may go to work.
     pub const fn has_room(&self) -> bool {
-        !self.is_closed && self.batches < self.limit
+        !self.is_closed && self.counts.free > 0
     }
 
     /// An item came out of the queue. `true`: it is in the batch that fills up now.
@@ -183,11 +201,13 @@ impl Ledger {
         let items = self.counts.filling;
         self.counts.filling = 0;
         self.counts.at_work += items;
-        self.batches += 1;
+        self.counts.free -= 1;
+        self.counts.working += 1;
         Some(Entry {
             items,
             waiting: 0,
             acts: false,
+            hands_on: false,
         })
     }
 
@@ -196,6 +216,17 @@ impl Ledger {
         entry.waiting += 1;
         self.counts.waiting += 1;
         self.counts.found += 1;
+    }
+
+    /// The work on a batch is through, and from now on it only waits for somebody else. It
+    /// may say so more than once.
+    pub fn only_hands_on(&mut self, entry: &mut Entry) {
+        if !entry.hands_on {
+            entry.hands_on = true;
+            self.counts.working -= 1;
+            self.counts.works_ended += 1;
+            self.counts.handing_on += 1;
+        }
     }
 
     /// A result has left the batch. `false`: none was waiting, so the caller has made a
@@ -232,8 +263,10 @@ impl Ledger {
     ///
     /// A side effect that still runs is dropped too. The items are `unsure` then,
     /// whatever `how` says, unless the batch panicked.
-    pub fn end(&mut self, entry: Entry, how: Ending) {
-        self.batches -= 1;
+    pub fn end(&mut self, mut entry: Entry, how: Ending) {
+        self.only_hands_on(&mut entry);
+        self.counts.handing_on -= 1;
+        self.counts.free += 1;
         self.counts.at_work -= entry.items;
         self.counts.waiting -= entry.waiting;
         self.counts.results_dropped += entry.waiting;

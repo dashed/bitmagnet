@@ -18,7 +18,9 @@ use crate::node_query::{
     Asked, BoxFuture, NodeAnswer, NodeQuery, NodeQueryCounts, Probes, Question,
 };
 use crate::search::Search;
-use crate::stage::{self, as_usize, handed_on, Books, Counter, Ended, Held, Singles, Stage};
+use crate::stage::{
+    self, as_usize, handed_on, Books, Counter, DhtCrawlerStagePlaces, Ended, Held, Singles, Stage,
+};
 use crate::{DhtMetaInfoRequest, DhtRequestMetaInfoInput};
 
 const DEFAULT_MAX_INFLIGHT: NonZeroUsize = NonZeroUsize::new(200).unwrap();
@@ -133,6 +135,11 @@ pub struct DhtGetPeersWorkerStats {
 }
 
 impl DhtGetPeersWorkerStatsHandle {
+    #[must_use]
+    pub fn places(&self) -> DhtCrawlerStagePlaces {
+        self.items.places()
+    }
+
     /// The counts of requests and results are of one moment, so their sums are right
     /// then. The others are read one by one, and theirs are right once the worker has
     /// ended.
@@ -405,7 +412,7 @@ impl Stage for GetPeersStage {
         };
         if values.is_empty() {
             self.answers.without_peers.one();
-            self.node.send_back(nodes).await;
+            self.node.send_back(nodes, held).await;
             return Some(());
         }
         self.answers.with_peers.one();
@@ -416,7 +423,7 @@ impl Stage for GetPeersStage {
             source_node_addr: request.source_node_addr,
             peers: values,
         });
-        self.node.send_back(nodes).await;
+        self.node.send_back(nodes, held).await;
         self.node.tell_table(KTableCommand::PutHash {
             id: request.info_hash,
             peers,
@@ -784,6 +791,8 @@ mod tests {
             .await
         });
         yield_until(|| stats.snapshot().recursive_nodes_queued == 1).await;
+        let places = stats.places();
+        assert_eq!(places.handing_on, 1, "it waits for the maintenance");
         tokio::time::advance(RECURSIVE_FANOUT_TIMEOUT).await;
         assert_eq!(run.await.unwrap(), DhtGetPeersWorkerExit::InputClosed);
         assert_eq!(discovery_receiver.recv().await, Some(node(1)));

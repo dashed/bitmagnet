@@ -13,7 +13,9 @@ use bitmagnet_metainfo::{check_default_banning, Info, ParsedInfo};
 use bitmagnet_stage_ledger::HandedOn;
 
 use crate::search::Search;
-use crate::stage::{self, as_usize, handed_on, Books, Counter, Ended, Held, Singles, Stage};
+use crate::stage::{
+    self, as_usize, handed_on, Books, Counter, DhtCrawlerStagePlaces, Ended, Held, Singles, Stage,
+};
 use crate::{
     DhtMetaInfoRequest, DhtPersistTorrentInput, DhtPersistTorrentRequest,
     DhtRequestMetaInfoReceiver,
@@ -233,6 +235,11 @@ pub struct DhtRequestMetaInfoWorkerStats {
 }
 
 impl DhtRequestMetaInfoWorkerStatsHandle {
+    #[must_use]
+    pub fn places(&self) -> DhtCrawlerStagePlaces {
+        self.items.places()
+    }
+
     /// The counts of requests and results are of one moment, so their sums are right
     /// then. The others are read one by one, and theirs are right once the worker has
     /// ended.

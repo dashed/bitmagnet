@@ -18,7 +18,9 @@ use crate::node_query::{
     Asked, BoxFuture, NodeAnswer, NodeQuery, NodeQueryCounts, Probes, Question,
 };
 use crate::search::Search;
-use crate::stage::{self, as_usize, handed_on, Books, Counter, Ended, Held, Singles, Stage};
+use crate::stage::{
+    self, as_usize, handed_on, Books, Counter, DhtCrawlerStagePlaces, Ended, Held, Singles, Stage,
+};
 use crate::{DhtPersistSourceInput, DhtPersistSourceRequest};
 
 const DEFAULT_MAX_INFLIGHT: NonZeroUsize = NonZeroUsize::new(200).unwrap();
@@ -117,6 +119,11 @@ pub struct DhtScrapeWorkerStats {
 }
 
 impl DhtScrapeWorkerStatsHandle {
+    #[must_use]
+    pub fn places(&self) -> DhtCrawlerStagePlaces {
+        self.items.places()
+    }
+
     /// The counts of requests and results are of one moment, so their sums are right
     /// then. The others are read one by one, and theirs are right once the worker has
     /// ended.
@@ -394,7 +401,7 @@ impl Stage for ScrapeStage {
             seeders_bloom: answer.seeders_bloom,
             peers_bloom: answer.peers_bloom,
         });
-        self.node.send_back(answer.nodes).await;
+        self.node.send_back(answer.nodes, held).await;
         Some(())
     }
 

@@ -235,15 +235,16 @@ function disappear, Lean only complains about a missing name. Plant it in anothe
 `Spec.lean` has each item that a stage took and each result that it found there by itself, with one fate at a
 time: in the batch that fills up, at work in a certain batch, worked, given up, dropped, and so on. The code has
 only numbers. `every_history` ties them together: after `Ledger::with_limit` with any limit and any calls, no
-call has panicked or overflowed, each has answered like the specification, and each of the 15 numbers is how many
-items or results have that fate. The other theorems are about books that are those of such a stage (`Shows`):
+call has panicked or overflowed, each has answered like the specification, and each of the 19 numbers is how many
+items, results or places have that fate. The other theorems are about books that are those of such a stage (`Shows`):
 
-| Promise                                                                  | Theorems                                                            |
-| ------------------------------------------------------------------------ | ------------------------------------------------------------------- |
-| 1. No item and no result is lost or counted twice.                       | `no_item_is_lost`, `no_result_is_lost`                              |
-| 2. No more batches work than the limit, and one starts if there is room. | `the_limit_holds`, `starts_while_there_is_room`, `has_room_is_true` |
-| 2. A batch can say how many of its items are not done yet.               | `items_is_what_is_left`                                             |
-| 3. After the end nothing starts, and in the end nothing is left.         | `nothing_starts_after_the_end`, `nothing_is_left`                   |
+| Promise                                                          | Theorems                                                                 |
+| ---------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| 1. No item and no result is lost or counted twice.               | `no_item_is_lost`, `no_result_is_lost`                                   |
+| 2. Each place is free, works or hands on, so the limit holds.    | `each_place_is_one_of_three`, `no_work_is_lost`                          |
+| 2. A batch starts if there is room.                              | `starts_while_there_is_room`, `has_room_is_true`                         |
+| 2. A batch can say how many of its items are not done yet.       | `items_is_what_is_left`                                                  |
+| 3. After the end nothing starts, and in the end nothing is left. | `nothing_starts_after_the_end`, `nothing_is_left`, `every_place_is_free` |
 
 **Left out of the translation:** the derived `Debug`, and `Ledger::new`. It is one line, which gives the number in
 its `NonZeroU64` to `with_limit`: the translator does not know that type. Nothing is proven about that line. The

@@ -127,6 +127,16 @@ impl Setup {
         setup
     }
 
+    /// How many hashes a stage that asks nodes works on at once, and one that asks peers.
+    fn limits(&self) -> [NonZeroUsize; 2] {
+        let inflight = if self.has_bug("one-too-many") {
+            self.inflight.saturating_add(1)
+        } else {
+            self.inflight
+        };
+        [inflight, self.meta_info_inflight.unwrap_or(inflight)]
+    }
+
     fn has_bug(&self, name: &str) -> bool {
         self.bug.as_deref() == Some(name)
     }
@@ -416,11 +426,7 @@ impl Crawler {
         let get_peers_desk = Desk::default();
         let scrape_desk = Desk::default();
 
-        let inflight = if setup.has_bug("one-too-many") {
-            setup.inflight.saturating_add(1)
-        } else {
-            setup.inflight
-        };
+        let [inflight, meta_info_inflight] = setup.limits();
         let save_queue = setup.save_queue.unwrap_or(setup.queue);
         let (root, triage_receiver) = dht_info_hash_triage_channel(setup.queue);
         let (get_peers_input, get_peers_receiver) =
@@ -471,7 +477,7 @@ impl Crawler {
             asked,
             shared.clone(),
             DhtRequestMetaInfoWorkerConfig {
-                max_inflight: setup.meta_info_inflight.unwrap_or(inflight),
+                max_inflight: meta_info_inflight,
             },
         );
         let request_meta_info = request_meta_info.searching(search.clone());
@@ -935,6 +941,18 @@ impl Crawler {
         }
     }
 
+    /// What the places of each stage do. Each of them does one thing, at every moment.
+    fn places(&self) -> [DhtCrawlerStagePlaces; 6] {
+        let [asks_nodes, asks_peers] = self.setup.limits().map(NonZeroUsize::get);
+        let limits = [1, asks_nodes, asks_peers, 1, asks_nodes, 1];
+        let places = self.stats.places().by_stage();
+        for ((stage, places), limit) in places.iter().zip(limits) {
+            let all = places.free + places.working + places.handing_on;
+            assert_eq!(all, limit as u64, "{stage}: {places:?}");
+        }
+        places.map(|(_, places)| places)
+    }
+
     /// The model's fields that can be seen from outside the stages.
     fn state(&self) -> Value {
         let triage = self.stats.triage.snapshot();
@@ -957,6 +975,7 @@ impl Crawler {
         let requests = self.peers.requests.asked();
         let way_back = self.way_back.snapshot();
         let is_stopped = self.is_stopped();
+        let places = self.places();
         json!({
             "asks": by_stage([
                 sorted(self.database.lookups.asked().concat()),
@@ -1049,6 +1068,8 @@ impl Crawler {
                 ["Known", triage.known],
                 ["Blocked", triage.blocked],
             ],
+            "working": by_stage(places.map(|places| json!(places.working))),
+            "handing_on": by_stage(places.map(|places| json!(places.handing_on))),
             "saved": torrent.projected_persisted,
             "torrents": *self.database.torrents.lock().unwrap(),
             "sources": *self.database.sources.lock().unwrap(),
@@ -1083,6 +1104,7 @@ impl Crawler {
             persist_torrent: self.stats.persist_torrent.snapshot(),
             scrape: self.stats.scrape.snapshot(),
             persist_source: self.stats.persist_source.snapshot(),
+            places: self.stats.places(),
         }
     }
 }

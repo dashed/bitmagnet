@@ -24,6 +24,10 @@ namespace bitmagnet_stage_ledger
     Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 65:0-95:1
     Visibility: public -/
 structure Counts where
+  free : Std.U64
+  working : Std.U64
+  handing_on : Std.U64
+  works_ended : Std.U64
   taken : Std.U64
   filling : Std.U64
   at_work : Std.U64
@@ -52,6 +56,10 @@ def Counts.Insts.CoreCloneClone.clone (self : Counts) : Result Counts := do
 def Counts.Insts.CoreDefaultDefault.default : Result Counts := do
   ok
     {
+      free := (core.default.DefaultU64.default),
+      working := (core.default.DefaultU64.default),
+      handing_on := (core.default.DefaultU64.default),
+      works_ended := (core.default.DefaultU64.default),
       taken := (core.default.DefaultU64.default),
       filling := (core.default.DefaultU64.default),
       at_work := (core.default.DefaultU64.default),
@@ -129,7 +137,6 @@ def Counts.Insts.CoreCmpEq.assert_fields_are_eq
     Visibility: public -/
 structure Ledger where
   counts : Counts
-  batches : Std.U64
   limit : Std.U64
   is_closed : Bool
 
@@ -140,6 +147,7 @@ structure Entry where
   items : Std.U64
   waiting : Std.U64
   acts : Bool
+  hands_on : Bool
 
 /-- [bitmagnet_stage_ledger::HandedOn]
     Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 119:0-123:1
@@ -194,7 +202,7 @@ def Ending.Insts.CoreCmpPartialEqEnding.eq
     Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 143:4-150:5 -/
 def Ledger.with_limit (limit : Std.U64) : Result Ledger := do
   let c ← Counts.Insts.CoreDefaultDefault.default
-  ok { counts := c, batches := 0#u64, limit, is_closed := false }
+  ok { counts := { c with free := limit }, limit, is_closed := false }
 
 /-- [bitmagnet_stage_ledger::{bitmagnet_stage_ledger::Ledger}::counts]:
     Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 152:4-154:5
@@ -214,7 +222,7 @@ def Ledger.impl.limit (self : Ledger) : Result Std.U64 := do
 def Ledger.has_room (self : Ledger) : Result Bool := do
   if self.is_closed
   then ok false
-  else ok (self.batches < self.limit)
+  else ok (self.counts.free > 0#u64)
 
 /-- [bitmagnet_stage_ledger::{bitmagnet_stage_ledger::Ledger}::take]:
     Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 168:4-176:5
@@ -238,13 +246,24 @@ def Ledger.start (self : Ledger) : Result ((Option Entry) × Ledger) := do
   if b
   then
     let i ← self.counts.at_work + self.counts.filling
-    let i1 ← self.batches + 1#u64
-    ok (some { items := self.counts.filling, waiting := 0#u64, acts := false },
+    let i1 ← self.counts.free - 1#u64
+    let i2 ← self.counts.working + 1#u64
+    ok (some
+      {
+        items := self.counts.filling,
+        waiting := 0#u64,
+        acts := false,
+        hands_on := false
+      },
       {
         self
           with
-          counts := { self.counts with filling := 0#u64, at_work := i },
-          batches := i1
+          counts :=
+            {
+              self.counts
+                with
+                free := i1, working := i2, filling := 0#u64, at_work := i
+            }
       })
   else ok (none, self)
 
@@ -258,6 +277,18 @@ def Ledger.find
   let i2 ← self.counts.found + 1#u64
   ok ({ self with counts := { self.counts with found := i2, waiting := i1 } },
     { entry with waiting := i })
+
+/-- [bitmagnet_stage_ledger::{bitmagnet_stage_ledger::Ledger}::only_hands_on]: -/
+def Ledger.only_hands_on
+  (self : Ledger) (entry : Entry) : Result (Ledger × Entry) := do
+  if entry.hands_on
+  then ok (self, entry)
+  else
+    let i ← self.counts.working - 1#u64
+    let i1 ← self.counts.works_ended + 1#u64
+    let i2 ← self.counts.handing_on + 1#u64
+    ok ({ self with counts := { self.counts with working := i, handing_on := i2, works_ended := i1 } },
+      { entry with hands_on := true })
 
 /-- [bitmagnet_stage_ledger::{bitmagnet_stage_ledger::Ledger}::hand_on]:
     Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 204:4-215:5
@@ -308,142 +339,43 @@ def Ledger.done
     Visibility: public -/
 def Ledger.end
   (self : Ledger) (entry : Entry) (how : Ending) : Result Ledger := do
-  let i ← self.batches - 1#u64
-  let i1 ← self.counts.at_work - entry.items
-  let i2 ← self.counts.waiting - entry.waiting
-  let i3 ← self.counts.results_dropped + entry.waiting
+  let (self1, entry1) ← Ledger.only_hands_on self entry
+  let i ← self1.counts.handing_on - 1#u64
+  let i1 ← self1.counts.free + 1#u64
+  let i2 ← self1.counts.at_work - entry1.items
+  let i3 ← self1.counts.waiting - entry1.waiting
+  let i4 ← self1.counts.results_dropped + entry1.waiting
   match how with
   | Ending.Worked =>
-    if entry.acts
+    if entry1.acts
     then
-      let i4 ← self.counts.unsure + entry.items
-      let i5 ← self.counts.acts_dropped + 1#u64
-      ok
-        {
-          self
-            with
-            counts :=
-              {
-                self.counts
-                  with
-                  at_work := i1,
-                  unsure := i4,
-                  waiting := i2,
-                  results_dropped := i3,
-                  acts_dropped := i5
-              },
-            batches := i
-        }
+      let i5 ← self1.counts.unsure + entry1.items
+      let i6 ← self1.counts.acts_dropped + 1#u64
+      ok { self1 with counts := { self1.counts with handing_on := i, free := i1, at_work := i2, unsure := i5, waiting := i3, results_dropped := i4, acts_dropped := i6 } }
     else
-      let i4 ← self.counts.worked + entry.items
-      ok
-        {
-          self
-            with
-            counts :=
-              {
-                self.counts
-                  with
-                  at_work := i1,
-                  worked := i4,
-                  waiting := i2,
-                  results_dropped := i3
-              },
-            batches := i
-        }
+      let i5 ← self1.counts.worked + entry1.items
+      ok { self1 with counts := { self1.counts with handing_on := i, free := i1, at_work := i2, worked := i5, waiting := i3, results_dropped := i4 } }
   | Ending.GaveUp =>
-    if entry.acts
+    if entry1.acts
     then
-      let i4 ← self.counts.unsure + entry.items
-      let i5 ← self.counts.acts_dropped + 1#u64
-      ok
-        {
-          self
-            with
-            counts :=
-              {
-                self.counts
-                  with
-                  at_work := i1,
-                  unsure := i4,
-                  waiting := i2,
-                  results_dropped := i3,
-                  acts_dropped := i5
-              },
-            batches := i
-        }
+      let i5 ← self1.counts.unsure + entry1.items
+      let i6 ← self1.counts.acts_dropped + 1#u64
+      ok { self1 with counts := { self1.counts with handing_on := i, free := i1, at_work := i2, unsure := i5, waiting := i3, results_dropped := i4, acts_dropped := i6 } }
     else
-      let i4 ← self.counts.gave_up + entry.items
-      ok
-        {
-          self
-            with
-            counts :=
-              {
-                self.counts
-                  with
-                  at_work := i1,
-                  gave_up := i4,
-                  waiting := i2,
-                  results_dropped := i3
-              },
-            batches := i
-        }
+      let i5 ← self1.counts.gave_up + entry1.items
+      ok { self1 with counts := { self1.counts with handing_on := i, free := i1, at_work := i2, gave_up := i5, waiting := i3, results_dropped := i4 } }
   | Ending.Dropped =>
-    if entry.acts
+    if entry1.acts
     then
-      let i4 ← self.counts.unsure + entry.items
-      let i5 ← self.counts.acts_dropped + 1#u64
-      ok
-        {
-          self
-            with
-            counts :=
-              {
-                self.counts
-                  with
-                  at_work := i1,
-                  unsure := i4,
-                  waiting := i2,
-                  results_dropped := i3,
-                  acts_dropped := i5
-              },
-            batches := i
-        }
+      let i5 ← self1.counts.unsure + entry1.items
+      let i6 ← self1.counts.acts_dropped + 1#u64
+      ok { self1 with counts := { self1.counts with handing_on := i, free := i1, at_work := i2, unsure := i5, waiting := i3, results_dropped := i4, acts_dropped := i6 } }
     else
-      let i4 ← self.counts.dropped + entry.items
-      ok
-        {
-          self
-            with
-            counts :=
-              {
-                self.counts
-                  with
-                  at_work := i1,
-                  dropped := i4,
-                  waiting := i2,
-                  results_dropped := i3
-              },
-            batches := i
-        }
+      let i5 ← self1.counts.dropped + entry1.items
+      ok { self1 with counts := { self1.counts with handing_on := i, free := i1, at_work := i2, dropped := i5, waiting := i3, results_dropped := i4 } }
   | Ending.Panicked =>
-    let i4 ← self.counts.failed + entry.items
-    ok
-      {
-        self
-          with
-          counts :=
-            {
-              self.counts
-                with
-                at_work := i1,
-                failed := i4,
-                waiting := i2,
-                results_dropped := i3
-            },
-          batches := i
-      }
+      let i5 ← self1.counts.failed + entry1.items
+      ok { self1 with counts := { self1.counts with handing_on := i, free := i1, at_work := i2, failed := i5, waiting := i3, results_dropped := i4 } }
 
 /-- [bitmagnet_stage_ledger::{bitmagnet_stage_ledger::Ledger}::close]:
     Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 254:4-258:5

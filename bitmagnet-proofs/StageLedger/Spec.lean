@@ -47,14 +47,22 @@ def move {α : Type} [DecidableEq α] (a b : α) : Nat → List α → List α
 /-- All of those with the fate `a` get the fate `b`. -/
 def moveAll {α : Type} [DecidableEq α] (a b : α) (l : List α) : List α := move a b (l.count a) l
 
+/-- What goes on with a batch at work. -/
+structure Batch where
+  /-- A side effect about its items runs. -/
+  acts : Bool := false
+  /-- It is through with its work, and only waits for somebody else to have room. -/
+  handsOn : Bool := false
+deriving DecidableEq, Repr
+
 /-- A stage. -/
 structure Stage where
   /-- Every item that was taken, in that order. -/
   items : List Item := []
   /-- Every result that was found. -/
   results : List Found := []
-  /-- The batches at work, and whether a side effect about their items runs. -/
-  batches : List (Nat × Bool) := []
+  /-- The batches at work. Each has one of the stage's places. -/
+  batches : List (Nat × Batch) := []
   /-- How many batches have gone to work so far. -/
   started : Nat := 0
   isClosed : Bool := false
@@ -72,6 +80,7 @@ inductive Step where
   | done (batch : Nat) (items : Nat)
   | act (batch : Nat)
   | hasActed (batch : Nat)
+  | onlyHandsOn (batch : Nat)
   | finish (batch : Nat) (how : Ending)
   | close
 deriving DecidableEq, Repr
@@ -80,7 +89,11 @@ namespace Stage
 
 variable (s : Stage)
 
-def acts (b : Nat) : Option Bool := s.batches.lookup b
+def batch (b : Nat) : Option Batch := s.batches.lookup b
+
+/-- What goes on with the batch `b` is `x` from now on. -/
+def put (b : Nat) (x : Batch) : Stage :=
+  { s with batches := s.batches.map fun y => if y.1 = b then (b, x) else y }
 
 /-- What becomes of the items of a batch that are not done when it ends. -/
 def fate (acts : Bool) : Ending → Item
@@ -101,35 +114,38 @@ def step (limit : Nat) : Step → Bool × Stage
     if s.isClosed ∨ limit ≤ s.batches.length then (false, s)
     else (true, { s with
       items := moveAll .filling (.atWork s.started) s.items
-      batches := (s.started, false) :: s.batches
+      batches := (s.started, {}) :: s.batches
       started := s.started + 1 })
-  | .find b => match s.acts b with
+  | .find b => match s.batch b with
     | none => (false, s)
     | some _ => (true, { s with results := s.results ++ [.waiting b] })
-  | .handOn b isTaken => match s.acts b with
+  | .handOn b isTaken => match s.batch b with
     | none => (false, s)
     | some _ =>
       if s.results.count (.waiting b) = 0 then (false, s)
       else (true, { s with
         results := move (.waiting b) (if isTaken then .handedOn else .refused) 1 s.results })
-  | .done b n => match s.acts b with
+  | .done b n => match s.batch b with
     | none => (false, s)
     | some _ =>
       if s.items.count (.atWork b) < n then (false, s)
       else (true, { s with items := move (.atWork b) .worked n s.items })
-  | .act b => match s.acts b with
+  | .act b => match s.batch b with
     | none => (false, s)
-    | some _ => (true, { s with batches := s.batches.map fun x => if x.1 = b then (b, true) else x })
-  | .hasActed b => match s.acts b with
+    | some x => (true, s.put b { x with acts := true })
+  | .hasActed b => match s.batch b with
     | none => (false, s)
-    | some _ => (true, { s with batches := s.batches.map fun x => if x.1 = b then (b, false) else x })
-  | .finish b how => match s.acts b with
+    | some x => (true, s.put b { x with acts := false })
+  | .onlyHandsOn b => match s.batch b with
     | none => (false, s)
-    | some acts => (true, { s with
-        items := moveAll (.atWork b) (fate acts how) s.items
+    | some x => (true, s.put b { x with handsOn := true })
+  | .finish b how => match s.batch b with
+    | none => (false, s)
+    | some x => (true, { s with
+        items := moveAll (.atWork b) (fate x.acts how) s.items
         results := moveAll (.waiting b) .dropped s.results
         batches := s.batches.filter fun x => x.1 ≠ b
-        actsDropped := s.actsDropped + if acts ∧ how ≠ .panicked then 1 else 0 })
+        actsDropped := s.actsDropped + if x.acts ∧ how ≠ .panicked then 1 else 0 })
   | .close => (true, { s with items := moveAll .filling .dropped s.items, isClosed := true })
 
 /-- One step after the other, with what each is answered. -/
@@ -140,8 +156,13 @@ def run (limit : Nat) (s : Stage) : List Step → List Bool × Stage
     let (answers, s) := run limit s rest
     (answer :: answers, s)
 
-/-- How many items and results have each fate. These are the numbers that the books should show. -/
+/-- How many items and results have each fate, and how many batches do what. These are the numbers that the
+books should show. -/
 structure Numbers where
+  working : Nat
+  handingOn : Nat
+  /-- How many batches are through with their work. -/
+  worksEnded : Nat
   taken : Nat
   filling : Nat
   atWork : Nat
@@ -160,6 +181,9 @@ structure Numbers where
 deriving DecidableEq, Repr
 
 def numbers : Numbers where
+  working := s.batches.countP fun x => !x.2.handsOn
+  handingOn := s.batches.countP fun x => x.2.handsOn
+  worksEnded := s.started - s.batches.countP fun x => !x.2.handsOn
   taken := s.items.length
   filling := s.items.count .filling
   atWork := s.items.countP Item.isAtWork

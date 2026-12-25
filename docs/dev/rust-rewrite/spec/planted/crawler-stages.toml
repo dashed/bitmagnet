@@ -10,8 +10,10 @@ cargo = "-p bitmagnet-dht-crawler --lib"
 name = "a batch gives its place back when it goes to work"
 file = "crates/bitmagnet-stage-ledger/src/lib.rs"
 edits = [
-  { old = "        self.batches += 1;\n", new = "" },
-  { old = "        self.batches -= 1;\n", new = "" },
+  { old = "        self.counts.free -= 1;\n        self.counts.working += 1;\n", new = "" },
+  { old = "            self.counts.working -= 1;\n", new = "" },
+  { old = "            self.counts.handing_on += 1;\n", new = "" },
+  { old = "        self.counts.handing_on -= 1;\n        self.counts.free += 1;\n", new = "" },
 ]
 caught_by = [
   { program = "crawler", test = "stage::tests::an_item_has_its_place_until_its_last_result_is_handed_on", message = "left: [3, 2, 0, 0, 0, 0] right: [1, 0, 0, 0, 0, 0]" },
@@ -51,6 +53,82 @@ edits = [
 caught_by = [
   { program = "crawler", test = "stage::tests::an_item_has_its_place_until_its_last_result_is_handed_on", message = "left: [3, 0, 0, 0, 0, 0] right: [1, 0, 0, 0, 0, 0]" },
   { program = "crawler", test = "stage::tests::while_it_works_on_a_batch_the_rest_stays_in_the_queue", message = "left: [5, 0, 0, 0, 0, 0] right: [3, 0, 0, 0, 0, 0]" },
+]
+
+# What a place does.
+
+[[bugs]]
+name = "a batch that ends leaves its place behind"
+file = "crates/bitmagnet-stage-ledger/src/lib.rs"
+edits = [
+  { old = "        self.counts.handing_on -= 1;\n", new = "" },
+]
+caught_by = [
+  { program = "crawler", test = "stage::tests::an_item_has_its_place_until_its_last_result_is_handed_on", message = "[1, 0, 3] left: 4 right: 1" },
+]
+
+[[bugs]]
+name = "to wait for the next stage counts as work"
+file = "crates/bitmagnet-dht-crawler/src/stage/books.rs"
+edits = [
+  { old = "        self.only_hands_on();\n        while let", new = "        while let" },
+]
+caught_by = [
+  { program = "crawler", test = "stage::tests::an_item_has_its_place_until_its_last_result_is_handed_on", message = "that is no work left: [0, 1, 0] right: [0, 0, 1]" },
+]
+
+[[bugs]]
+name = "to wait for the maintenance counts as work"
+file = "crates/bitmagnet-dht-crawler/src/node_query.rs"
+edits = [
+  { old = "        held.only_hands_on();\n", new = "" },
+]
+caught_by = [
+  { program = "crawler", test = "get_peers::tests::one_absolute_discovery_deadline_keeps_prefix_and_times_out_suffix", message = "it waits for the maintenance left: 0 right: 1" },
+]
+
+[[bugs]]
+name = "the time counts for what a place does when somebody looks"
+file = "crates/bitmagnet-dht-crawler/src/stage/books.rs"
+edits = [
+  { old = """
+        timed.count_until(Instant::now());
+        timed
+""", new = """
+        timed
+""" },
+  { old = "        look(&self.open())\n", new = """
+        let mut timed = self.open();
+        timed.count_until(Instant::now());
+        look(&timed)
+""" },
+]
+caught_by = [
+  { program = "crawler", test = "stage::tests::the_books_say_how_long_its_places_work_and_how_long_they_hand_on", message = "at 6 s left: 10s right: 11s" },
+]
+
+[[bugs]]
+name = "nobody counts the works that have ended"
+file = "crates/bitmagnet-stage-ledger/src/lib.rs"
+edits = [
+  { old = "            self.counts.works_ended += 1;\n", new = "" },
+]
+caught_by = [
+  { program = "crawler", test = "stage::tests::the_books_say_how_long_its_places_work_and_how_long_they_hand_on", message = "at 4 s left: 0 right: 1" },
+]
+
+[[bugs]]
+name = "a work counts as ended when it begins"
+file = "crates/bitmagnet-stage-ledger/src/lib.rs"
+edits = [
+  { old = "            self.counts.works_ended += 1;\n", new = "" },
+  { old = "        self.counts.free -= 1;\n", new = """
+        self.counts.free -= 1;
+        self.counts.works_ended += 1;
+""" },
+]
+caught_by = [
+  { program = "crawler", test = "stage::tests::the_books_say_how_long_its_places_work_and_how_long_they_hand_on", message = "at 2 s left: 2 right: 0" },
 ]
 
 # The queue, and the end.
