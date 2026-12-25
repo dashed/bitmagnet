@@ -201,7 +201,7 @@ mod tests {
     ) -> (String, Duration) {
         let began = Instant::now();
         let mut rest = String::new();
-        timeout(100 * HEAD_WITHIN, client.read_to_string(&mut rest))
+        timeout(4 * HEAD_WITHIN, client.read_to_string(&mut rest))
             .await
             .expect("the server closes it")
             .expect("without an error");
