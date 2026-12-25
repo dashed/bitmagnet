@@ -895,7 +895,7 @@ impl World {
         if !found || self.kills == KILLS || self.gate.held() != Some(READS_THE_HINTS) {
             return Ok(false);
         }
-        let loses_a_connection = self.steps % 2 == 0;
+        let loses_a_connection = self.steps.is_multiple_of(2);
         if loses_a_connection {
             self.gate.drop_held();
         } else {
