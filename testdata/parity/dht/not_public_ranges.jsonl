@@ -1,0 +1,11 @@
+{"range":"0.0.0.0/8","edges":[{"address":"0.0.0.0","public":false},{"address":"0.255.255.255","public":false},{"address":"1.0.0.0","public":true}]}
+{"range":"10.0.0.0/8","edges":[{"address":"9.255.255.255","public":true},{"address":"10.0.0.0","public":false},{"address":"10.255.255.255","public":false},{"address":"11.0.0.0","public":true}]}
+{"range":"100.64.0.0/10","edges":[{"address":"100.63.255.255","public":true},{"address":"100.64.0.0","public":false},{"address":"100.127.255.255","public":false},{"address":"100.128.0.0","public":true}]}
+{"range":"127.0.0.0/8","edges":[{"address":"126.255.255.255","public":true},{"address":"127.0.0.0","public":false},{"address":"127.255.255.255","public":false},{"address":"128.0.0.0","public":true}]}
+{"range":"169.254.0.0/16","edges":[{"address":"169.253.255.255","public":true},{"address":"169.254.0.0","public":false},{"address":"169.254.255.255","public":false},{"address":"169.255.0.0","public":true}]}
+{"range":"172.16.0.0/12","edges":[{"address":"172.15.255.255","public":true},{"address":"172.16.0.0","public":false},{"address":"172.31.255.255","public":false},{"address":"172.32.0.0","public":true}]}
+{"range":"192.0.0.0/24","edges":[{"address":"191.255.255.255","public":true},{"address":"192.0.0.0","public":false},{"address":"192.0.0.255","public":false},{"address":"192.0.1.0","public":true}]}
+{"range":"192.168.0.0/16","edges":[{"address":"192.167.255.255","public":true},{"address":"192.168.0.0","public":false},{"address":"192.168.255.255","public":false},{"address":"192.169.0.0","public":true}]}
+{"range":"198.18.0.0/15","edges":[{"address":"198.17.255.255","public":true},{"address":"198.18.0.0","public":false},{"address":"198.19.255.255","public":false},{"address":"198.20.0.0","public":true}]}
+{"range":"224.0.0.0/4","edges":[{"address":"223.255.255.255","public":true},{"address":"224.0.0.0","public":false},{"address":"239.255.255.255","public":false},{"address":"240.0.0.0","public":false}]}
+{"range":"240.0.0.0/4","edges":[{"address":"239.255.255.255","public":false},{"address":"240.0.0.0","public":false},{"address":"255.255.255.255","public":false}]}
