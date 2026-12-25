@@ -99,6 +99,10 @@ concurrency:
   cancel-in-progress: >-
     ${{ github.event_name != 'push' || github.ref != 'refs/heads/alberto/my-fork' }}
 
+env:
+  # A test that stands still is named long before the job reaches its limit.
+  GOFLAGS: -timeout=5m
+
 defaults:
   run:
     working-directory: bitmagnet-rs
@@ -121,6 +125,7 @@ jobs:
   clippy:
     name: clippy and rustfmt
     runs-on: ubuntu-latest
+    timeout-minutes: 10 # the longest took 3.5
     permissions:
       contents: read
       # To stop runs. Only the last step has the token.
@@ -140,12 +145,13 @@ jobs:
         with:
           workspaces: bitmagnet-rs
           save-if: ${{ github.event_name == 'push' }}
-      # `--locked` also says whether the lock file fits to all manifests.
+      # `--locked` also says whether the lock file fits to all manifests. `--keep-going` shows what is wrong in all
+      # crates, and not only in the first.
       - id: clippy
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets --keep-going -- -D warnings
       # Libraries and programs say why they wait, see clippy.toml.
       - id: waits
-        run: cargo clippy --locked --workspace --lib --bins -- -D warnings -D clippy::disallowed_methods
+        run: cargo clippy --locked --workspace --lib --bins --keep-going -- -D warnings -D clippy::disallowed_methods
       - id: rustfmt
         if: ${{ !cancelled() && steps.clippy.outcome != 'skipped' }}
         run: cargo fmt --all --check
@@ -171,6 +177,7 @@ jobs:
   assurance:
     name: assurance matrix
     runs-on: ubuntu-latest
+    timeout-minutes: 10 # the longest took 1.8
     steps:
       - uses: actions/checkout@v4
       - run: ../docs/dev/rust-rewrite/spec/assurance.py check
@@ -179,6 +186,7 @@ jobs:
   test:
     name: test
     runs-on: ubuntu-latest
+    timeout-minutes: 35 # the longest took 16.3
     env:
       RUSTUP_TOOLCHAIN: "1.99.1"
     steps:
@@ -211,7 +219,7 @@ jobs:
   test-long:
     name: long tests (release)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 20 # the longest took 8.0
     env:
       RUSTUP_TOOLCHAIN: "1.99.1"
     steps:
@@ -250,7 +258,7 @@ jobs:
   test-search-pg:
     name: live-PG search queries (against Go's fixtures, with index backfills)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 10 # the longest took 4.7
     services:
       postgres:
         image: postgres:16-alpine
@@ -340,6 +348,7 @@ jobs:
   live-go-parity:
     name: live Go parity (generated inputs)
     runs-on: ubuntu-latest
+    timeout-minutes: 10 # the longest took 4.1
     env:
       RUSTUP_TOOLCHAIN: "1.99.1"
     steps:
@@ -398,6 +407,7 @@ jobs:
   images:
     name: which images have changed
     runs-on: ubuntu-latest
+    timeout-minutes: 10 # the longest took 0.2
     outputs:
       build: ${{ steps.changed.outputs.build }}
     steps:
@@ -416,6 +426,7 @@ jobs:
     needs: images
     if: contains(fromJSON(needs.images.outputs.build), 'search')
     runs-on: ubuntu-latest
+    timeout-minutes: 15 # the longest took 5.2
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
@@ -431,6 +442,7 @@ jobs:
     needs: images
     if: contains(fromJSON(needs.images.outputs.build), 'filesearch')
     runs-on: ubuntu-latest
+    timeout-minutes: 75 # the longest took 37.5
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
@@ -488,6 +500,7 @@ jobs:
     needs: images
     if: contains(fromJSON(needs.images.outputs.build), 'api')
     runs-on: ubuntu-latest
+    timeout-minutes: 10 # the longest took 4.2
     steps:
       - uses: actions/checkout@v4
       - name: Say what the image is built from
@@ -535,6 +548,7 @@ jobs:
     needs: images
     if: contains(fromJSON(needs.images.outputs.build), 'graphql')
     runs-on: ubuntu-latest
+    timeout-minutes: 15 # the longest took 6.8
     outputs:
       artifact-name: ${{ steps.export.outputs.artifact-name }}
       archive-sha256: ${{ steps.export.outputs.archive-sha256 }}
@@ -665,6 +679,7 @@ jobs:
       - lean
       - crawler-network
     runs-on: ubuntu-latest
+    timeout-minutes: 10 # the longest took 0.4
     permissions:
       packages: write
     env:
@@ -835,6 +850,7 @@ jobs:
     needs: images
     if: contains(fromJSON(needs.images.outputs.build), 'process-torrent-batch')
     runs-on: ubuntu-latest
+    timeout-minutes: 10 # the longest took 4.5
     steps:
       - uses: actions/checkout@v4
       - name: Resolve exact source identity
@@ -889,6 +905,7 @@ jobs:
     needs: images
     if: contains(fromJSON(needs.images.outputs.build), 'process-torrent-worker')
     runs-on: ubuntu-latest
+    timeout-minutes: 15 # the longest took 6.5
     steps:
       - uses: actions/checkout@v4
       - name: Resolve exact source identity
@@ -948,6 +965,7 @@ jobs:
     needs: images
     if: contains(fromJSON(needs.images.outputs.build), 'dht-observe')
     runs-on: ubuntu-latest
+    timeout-minutes: 10 # the longest took 4.6
     steps:
       - uses: actions/checkout@v4
       - name: Resolve exact source identity
@@ -1031,6 +1049,7 @@ jobs:
     needs: images
     if: contains(fromJSON(needs.images.outputs.build), 'torznab')
     runs-on: ubuntu-latest
+    timeout-minutes: 20 # the longest took 9.3
     services:
       postgres:
         image: postgres:16-alpine
@@ -1149,6 +1168,7 @@ jobs:
   docker-writeset-replay:
     name: docker build (write-set and tape parity replay)
     runs-on: ubuntu-latest
+    timeout-minutes: 15 # the longest took 7.2
     steps:
       - uses: actions/checkout@v4
       - name: Resolve exact source identity
@@ -1187,6 +1207,7 @@ jobs:
   cargo-deny:
     name: cargo-deny
     runs-on: ubuntu-latest
+    timeout-minutes: 10 # the longest took 0.4
     steps:
       - uses: actions/checkout@v4
       - uses: taiki-e/install-action@v2
@@ -1202,8 +1223,7 @@ jobs:
   drive-pg:
     name: live-PG programs (Spock drives them through their models)
     runs-on: ubuntu-latest
-    # A test that hangs would hold it for 6 hours.
-    timeout-minutes: 45
+    timeout-minutes: 50 # the longest took 22.8
     services:
       postgres:
         image: postgres:16-alpine
@@ -1291,8 +1311,7 @@ jobs:
   stores-pg:
     name: live-PG stores (the search index followers and the Parquet store)
     runs-on: ubuntu-latest
-    # A test that hangs would hold it for 6 hours.
-    timeout-minutes: 45
+    timeout-minutes: 30 # the longest took 14.9
     services:
       postgres:
         image: postgres:16-alpine
@@ -1393,8 +1412,7 @@ jobs:
   search-service-pg:
     name: live-PG search service (Spock drives it, and Ephyra compares it with Go)
     runs-on: ubuntu-latest
-    # A test that hangs would hold it for 6 hours.
-    timeout-minutes: 30
+    timeout-minutes: 45 # the longest took 20.2
     services:
       postgres:
         image: postgres:16-alpine
@@ -1488,8 +1506,7 @@ jobs:
   test-pg:
     name: live-PG integration (db + queue + processor + DHT + GraphQL reads/mutations + Torznab)
     runs-on: ubuntu-latest
-    # It takes up to 30 minutes on a slow runner. A test that hangs would hold it for 6 hours.
-    timeout-minutes: 45
+    timeout-minutes: 55 # the longest took 25.4
     services:
       postgres:
         image: postgres:16-alpine
@@ -1985,7 +2002,7 @@ jobs:
   lean:
     name: Lean proofs, and their definitions beside the Rust code
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15 # the longest took 6.5
     services:
       postgres:
         image: postgres:16-alpine
@@ -2049,8 +2066,7 @@ jobs:
   crawler-network:
     name: whole crawlers on a made-up DHT
     runs-on: ubuntu-latest
-    # A test that hangs would hold it for 6 hours.
-    timeout-minutes: 30
+    timeout-minutes: 20 # the longest took 8.5
     env:
       RUSTUP_TOOLCHAIN: "1.99.1"
       # The tests only copy it. It exists in the enclosed network and nowhere else.
