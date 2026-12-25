@@ -1,19 +1,20 @@
 //! Entry point for the L3 pathsearch sidecar.
 
-use std::path::PathBuf;
+use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context;
-use bitmagnet_common::metrics::maybe_spawn_metrics_server;
-use bitmagnet_common::serve::{serve_router, shutdown_signal, Listen};
+use bitmagnet_common::serve::Listen;
+use bitmagnet_program::{run, Ended, Program, Start, StopLimit, Work};
 use bitmagnet_proto::v1::path_search_service_server::PathSearchServiceServer;
-use bitmagnet_search::follow::{spawn_follow_loop, FollowConfig};
+use bitmagnet_search::follow::{FollowConfig, Follower};
 use bitmagnet_search::pathsearch::index::DEFAULT_WRITER_HEAP_BYTES;
 use bitmagnet_search::pathsearch::{
     PathSearchServer, PrefixIndex, PrefixIndexConfig, PREFIX_INDEX_FILENAME,
 };
+use bitmagnet_search::{START_WITHIN, TIME_FOR_CLIENTS};
 use clap::Parser;
-use tonic::transport::Server;
 use tracing::info;
 
 /// `bitmagnet-pathsearch` — the L3 path-bag candidate sidecar.
@@ -87,12 +88,59 @@ struct Args {
     watermark_file: PathBuf,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> Ended {
     bitmagnet_common::init_tracing();
     let args = Args::parse();
+    let program = Program {
+        name: "bitmagnet-pathsearch",
+        http: (),
+        start_within: START_WITHIN,
+        stop: StopLimit::OfTheWork(TIME_FOR_CLIENTS),
+    };
+    run(program, async |start| start_pathsearch(args, start).await)
+}
+
+async fn start_pathsearch(args: Args, start: &mut Start) -> anyhow::Result<Work<()>> {
+    let index_path = args.index_path.clone();
     let heap = args.writer_heap_mb * 1024 * 1024;
-    let suggest_path = args.index_path.join(PREFIX_INDEX_FILENAME);
+    let server = start
+        .blocking(move || open(&index_path, heap, args.writer_threads))
+        .await?;
+    // Prefix suggestions are intentionally rebuilt only by backfill. Typeahead
+    // tolerates staleness; the backend can fall back to live path candidates.
+    let follower = if args.follow {
+        let config = FollowConfig {
+            postgres_dsn: args.postgres_dsn,
+            interval_secs: args.follow_secs,
+            carve_lag_secs: args.carve_lag_secs,
+            batch_size: args.follow_batch_size,
+            key_page_size: args.deleted_limit,
+            watermark_file: args.watermark_file,
+            ..FollowConfig::default()
+        };
+        Some(Follower::connect(config, server.clone()).await?)
+    } else {
+        None
+    };
+    info!(index_path = %args.index_path.display(), follow = args.follow, "the index is open");
+
+    let follows = follower.map(Follower::run);
+    serve(server, follows, &Listen::parse(&args.addr)).await
+}
+
+/// An index that nobody follows any more looks healthy from outside, so the follower's end is the end
+/// of the service.
+async fn serve(
+    server: PathSearchServer,
+    follows: Option<impl Future<Output = ()> + Send + 'static>,
+    listen: &Listen,
+) -> anyhow::Result<Work<()>> {
+    let work = Work::grpc(PathSearchServiceServer::new(server), listen).await?;
+    Ok(work.beside("the follower", follows))
+}
+
+fn open(index_path: &Path, heap: usize, threads: usize) -> anyhow::Result<PathSearchServer> {
+    let suggest_path = index_path.join(PREFIX_INDEX_FILENAME);
     let prefix = PrefixIndex::open(&suggest_path, PrefixIndexConfig::default())
         .with_context(|| format!("opening prefix index at {}", suggest_path.display()))?
         .map(Arc::new);
@@ -107,86 +155,23 @@ async fn main() -> anyhow::Result<()> {
             "prefix index absent — Suggest disabled"
         ),
     }
-    let server = PathSearchServer::open(&args.index_path, heap, args.writer_threads, prefix)
-        .with_context(|| format!("opening pathsearch index at {}", args.index_path.display()))?;
-    let _metrics_server = maybe_start_metrics().await?;
-
-    // Prefix suggestions are intentionally rebuilt only by backfill. Typeahead
-    // tolerates staleness; the backend can fall back to live path candidates.
-    let _follow_task = if args.follow {
-        let config = FollowConfig {
-            postgres_dsn: args.postgres_dsn.clone(),
-            interval_secs: args.follow_secs,
-            carve_lag_secs: args.carve_lag_secs,
-            batch_size: args.follow_batch_size,
-            key_page_size: args.deleted_limit,
-            watermark_file: args.watermark_file.clone(),
-            ..FollowConfig::default()
-        };
-        Some(spawn_follow_loop(config, server.clone()).await?)
-    } else {
-        None
-    };
-
-    let service = PathSearchServiceServer::new(server);
-    info!(
-        index_path = %args.index_path.display(),
-        follow = args.follow,
-        "bitmagnet-pathsearch starting"
-    );
-
-    let listen = Listen::parse(&args.addr);
-    let termination_context = match &listen {
-        Listen::Tcp(_) => "gRPC server (TCP) terminated with an error",
-        Listen::Unix(_) => "gRPC server (unix) terminated with an error",
-    };
-    let router = Server::builder().add_service(service);
-    serve_router(router, listen, shutdown_signal())
-        .await
-        .context(termination_context)?;
-
-    info!("bitmagnet-pathsearch stopped");
-    Ok(())
-}
-
-async fn maybe_start_metrics(
-) -> anyhow::Result<Option<(tokio::task::JoinHandle<()>, std::net::SocketAddr)>> {
-    maybe_spawn_metrics_server()
-        .await
-        .context("starting Prometheus metrics listener")
+    PathSearchServer::open(index_path, heap, threads, prefix)
+        .with_context(|| format!("opening pathsearch index at {}", index_path.display()))
 }
 
 #[cfg(test)]
+#[path = "../../../bitmagnet-program/tests/support/parts.rs"]
+mod parts;
+
+#[cfg(test)]
 mod tests {
-    use super::maybe_start_metrics;
-    use std::ffi::OsString;
+    use super::{parts, serve, PathSearchServer};
 
-    struct MetricsAddrRestore(Option<OsString>);
-
-    impl MetricsAddrRestore {
-        fn clear() -> Self {
-            let original = std::env::var_os("BITMAGNET_METRICS_ADDR");
-            std::env::remove_var("BITMAGNET_METRICS_ADDR");
-            Self(original)
-        }
-    }
-
-    impl Drop for MetricsAddrRestore {
-        fn drop(&mut self) {
-            match self.0.take() {
-                Some(value) => std::env::set_var("BITMAGNET_METRICS_ADDR", value),
-                None => std::env::remove_var("BITMAGNET_METRICS_ADDR"),
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn metrics_listener_is_disabled_by_default() {
-        let _restore = MetricsAddrRestore::clear();
-        let server = maybe_start_metrics()
-            .await
-            .expect("an unset metrics address is valid");
-
-        assert!(server.is_none(), "no metrics listener should be created");
+    #[test]
+    fn the_end_of_the_follower_is_the_end_of_the_service() {
+        parts::the_program_ends_with("the follower", |part, listen| async move {
+            let server = PathSearchServer::in_ram().expect("an index in memory");
+            serve(server, Some(part), &listen).await
+        });
     }
 }

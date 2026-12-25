@@ -279,61 +279,75 @@ fn a_list_with_a_part_of_an_entry_is_an_error() {
     }
 }
 
-// The proofs below take each number of entries by itself, from 0 to 8, and in each list one entry after
-// the other. Open are the content and the `place` in an entry.
+// Lists as a whole, for every content. Each number of entries is taken by itself, and in each list one entry
+// after the other. Open is the `place` in an entry.
 
-fn up_to_8_nodes_are_read_as_specified<const BYTES: usize>(ipv6: bool) {
-    let (bytes, width): ([u8; BYTES], _) = (kani::any(), BYTES / 8);
-    let place = kani::any_where(|&place: &usize| place < width);
+fn nodes_are_read_as_specified(bytes: &[u8], ipv6: bool, place: usize) {
+    let width = if ipv6 { 38 } else { 26 };
+    let count = bytes.len() / width;
 
-    for count in 0..=8 {
-        let Ok(nodes) = decode_nodes(&bytes[..count * width], ipv6) else {
-            panic!("a list of whole nodes is refused");
-        };
-        assert_eq!(nodes.len(), count);
-        for number in 0..count {
-            assert_eq!(nodes[number].addr.ip.is_ipv6(), ipv6);
-            assert_eq!(
-                bytes[number * width + place],
-                specified_for(nodes[number], place)
-            );
-            kani::cover!(count == 1, "one");
-            kani::cover!(
-                count == 8 && number == 7 && place == width - 1,
-                "the eighth"
-            );
-        }
+    let Ok(nodes) = decode_nodes(bytes, ipv6) else {
+        panic!("a list of whole nodes is refused");
+    };
+
+    assert_eq!(nodes.len(), count);
+    for number in 0..count {
+        assert_eq!(nodes[number].addr.ip.is_ipv6(), ipv6);
+        assert_eq!(
+            bytes[number * width + place],
+            specified_for(nodes[number], place)
+        );
+        kani::cover!(
+            number == count - 1 && place == width - 1,
+            "the last byte of the last node"
+        );
     }
 }
 
-#[kani::proof]
-#[kani::unwind(10)]
-fn up_to_8_ipv4_nodes_are_read_as_specified() {
-    up_to_8_nodes_are_read_as_specified::<{ 8 * 26 }>(false);
+fn ids_are_read_as_specified(bytes: &[u8], place: usize) {
+    let count = bytes.len() / 20;
+
+    let Ok(ids) = decode_samples(bytes) else {
+        panic!("a list of whole IDs is refused");
+    };
+
+    assert_eq!(ids.len(), count);
+    for number in 0..count {
+        assert_eq!(bytes[number * 20 + place], ids[number].0[place]);
+        kani::cover!(
+            number == count - 1 && place == 19,
+            "the last byte of the last ID"
+        );
+    }
 }
 
-#[kani::proof]
-#[kani::unwind(10)]
-fn up_to_8_ipv6_nodes_are_read_as_specified() {
-    up_to_8_nodes_are_read_as_specified::<{ 8 * 38 }>(true);
+fn nodes_are_written_as_specified(nodes: &[CompactNode], ipv6: bool, place: usize) {
+    let width = if ipv6 { 38 } else { 26 };
+
+    let Ok(written) = encode_nodes(nodes, ipv6) else {
+        panic!("nodes of the right family are refused");
+    };
+
+    assert_eq!(written.len(), nodes.len() * width);
+    for (number, node) in nodes.iter().enumerate() {
+        assert_eq!(written[number * width + place], specified_for(*node, place));
+        kani::cover!(
+            number == nodes.len() - 1 && place == width - 1,
+            "the last byte of the last node"
+        );
+    }
 }
 
-#[kani::proof]
-#[kani::unwind(10)]
-fn up_to_8_ids_are_read_as_specified() {
-    let bytes: [u8; 8 * 20] = kani::any();
-    let place = kani::any_where(|&place: &usize| place < 20);
+fn ids_are_written_as_specified(ids: &[Id20], place: usize) {
+    let written = encode_samples(ids);
 
-    for count in 0..=8 {
-        let Ok(ids) = decode_samples(&bytes[..count * 20]) else {
-            panic!("a list of whole IDs is refused");
-        };
-        assert_eq!(ids.len(), count);
-        for number in 0..count {
-            assert_eq!(bytes[number * 20 + place], ids[number].0[place]);
-            kani::cover!(count == 1, "one");
-            kani::cover!(count == 8 && number == 7 && place == 19, "the eighth");
-        }
+    assert_eq!(written.len(), ids.len() * 20);
+    for (number, id) in ids.iter().enumerate() {
+        assert_eq!(written[number * 20 + place], id.0[place]);
+        kani::cover!(
+            number == ids.len() - 1 && place == 19,
+            "the last byte of the last ID"
+        );
     }
 }
 
@@ -344,57 +358,239 @@ fn any_node(addr: CompactAddr) -> CompactNode {
     }
 }
 
-fn up_to_8_nodes_are_written_as_specified(any_address: fn() -> CompactAddr, ipv6: bool) {
-    let nodes = [(); 8].map(|()| any_node(any_address()));
-    let width = if ipv6 { 38 } else { 26 };
-    let place = kani::any_where(|&place: &usize| place < width);
+fn any_nodes<const COUNT: usize>(any_address: fn() -> CompactAddr) -> [CompactNode; COUNT] {
+    [(); COUNT].map(|()| any_node(any_address()))
+}
 
+fn any_place(width: usize) -> usize {
+    kani::any_where(|&place: &usize| place < width)
+}
+
+#[kani::proof]
+#[kani::unwind(10)]
+fn up_to_8_ipv4_nodes_are_read_as_specified() {
+    let (bytes, place): ([u8; 8 * 26], _) = (kani::any(), any_place(26));
     for count in 0..=8 {
-        let Ok(written) = encode_nodes(&nodes[..count], ipv6) else {
-            panic!("nodes of the right family are refused");
-        };
-        assert_eq!(written.len(), count * width);
-        for number in 0..count {
-            assert_eq!(
-                written[number * width + place],
-                specified_for(nodes[number], place)
-            );
-            kani::cover!(count == 1, "one");
-            kani::cover!(
-                count == 8 && number == 7 && place == width - 1,
-                "the eighth"
-            );
-        }
+        nodes_are_read_as_specified(&bytes[..count * 26], false, place);
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(10)]
+fn up_to_8_ipv6_nodes_are_read_as_specified() {
+    let (bytes, place): ([u8; 8 * 38], _) = (kani::any(), any_place(38));
+    for count in 0..=8 {
+        nodes_are_read_as_specified(&bytes[..count * 38], true, place);
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(10)]
+fn up_to_8_ids_are_read_as_specified() {
+    let (bytes, place): ([u8; 8 * 20], _) = (kani::any(), any_place(20));
+    for count in 0..=8 {
+        ids_are_read_as_specified(&bytes[..count * 20], place);
     }
 }
 
 #[kani::proof]
 #[kani::unwind(10)]
 fn up_to_8_ipv4_nodes_are_written_as_specified() {
-    up_to_8_nodes_are_written_as_specified(any_ipv4, false);
+    let (nodes, place) = (any_nodes::<8>(any_ipv4), any_place(26));
+    for count in 0..=8 {
+        nodes_are_written_as_specified(&nodes[..count], false, place);
+    }
 }
 
 #[kani::proof]
 #[kani::unwind(10)]
 fn up_to_8_ipv6_nodes_are_written_as_specified() {
-    up_to_8_nodes_are_written_as_specified(any_ipv6, true);
+    let (nodes, place) = (any_nodes::<8>(any_ipv6), any_place(38));
+    for count in 0..=8 {
+        nodes_are_written_as_specified(&nodes[..count], true, place);
+    }
 }
 
 #[kani::proof]
 #[kani::unwind(10)]
 fn up_to_8_ids_are_written_as_specified() {
-    let ids: [Id20; 8] = [(); 8].map(|()| Id20(kani::any()));
-    let place = kani::any_where(|&place: &usize| place < 20);
-
+    let ids = [(); 8].map(|()| Id20(kani::any()));
+    let place = any_place(20);
     for count in 0..=8 {
-        let written = encode_samples(&ids[..count]);
-        assert_eq!(written.len(), count * 20);
-        for number in 0..count {
-            assert_eq!(written[number * 20 + place], ids[number].0[place]);
-            kani::cover!(count == 1, "one");
-            kani::cover!(count == 8 && number == 7 && place == 19, "the eighth");
-        }
+        ids_are_written_as_specified(&ids[..count], place);
     }
+}
+
+// The most that an answer of this node has: 40 nodes, all with IPv4, or 20 IDs. To write 40 nodes takes Kani too
+// much memory as a whole. For that there are the steps below.
+
+/// What each node has to be is proven above for every string that is one.
+#[kani::proof]
+#[kani::unwind(42)]
+fn forty_ipv4_nodes_are_read_one_by_one() {
+    let bytes: [u8; 40 * 26] = kani::any();
+
+    let Ok(nodes) = decode_nodes(&bytes, false) else {
+        panic!("a list of whole nodes is refused");
+    };
+
+    assert_eq!(nodes.len(), 40);
+    for number in 0..40 {
+        let alone = CompactNode::decode(&bytes[number * 26..(number + 1) * 26]);
+        assert_eq!(alone, Ok(nodes[number]));
+        kani::cover!(
+            number == 39 && nodes[number].addr.port == 6881,
+            "the last node"
+        );
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(22)]
+fn twenty_ids_are_read_as_specified() {
+    ids_are_read_as_specified(&kani::any::<[u8; 20 * 20]>(), any_place(20));
+}
+
+#[kani::proof]
+#[kani::unwind(22)]
+fn twenty_ids_are_written_as_specified() {
+    let ids = [(); 20].map(|()| Id20(kani::any()));
+    ids_are_written_as_specified(&ids, any_place(20));
+}
+
+// Lists of any length that fits in a datagram, one step at a time. The loops of `read_each`, `encode_nodes`
+// and `encode_samples` do nothing but take the next step. Each proof starts from what any number of steps
+// has left behind, and shows that one more leaves behind the same with one entry more. The list still has
+// the room that was taken for it at the start, so it was never moved.
+
+/// A list with `length` numbers that can have any value, and room for `room`.
+fn any_list<T: Copy + kani::Arbitrary>(length: usize, room: usize) -> Vec<T> {
+    assert!(length <= room);
+    let mut list = Vec::with_capacity(room);
+    // SAFETY: there is room for them. To Kani, new memory has any content, and the numbers that the proofs
+    // take from it have no value that is not allowed.
+    unsafe { list.set_len(length) };
+    list
+}
+
+/// Each step reads one entry, the next one, and puts what it finds behind the others. What `decode` makes of
+/// an entry is proven above for every string, so here stands in for it where the entry begins.
+fn the_next_is_read_behind_the_others<const WIDTH: usize>() {
+    let count = kani::any_where(|&count: &usize| count <= LONGEST_DATAGRAM / WIDTH);
+    let done = kani::any_where(|&done: &usize| done <= count);
+    let value: &[u8] = kani::arbitrary::any_slice_ref_unbounded();
+    kani::assume(value.len() == count * WIDTH);
+    let mut left = value[done * WIDTH..].chunks_exact(WIDTH);
+    let begin = |entry: &[u8]| {
+        assert_eq!(entry.len(), WIDTH);
+        // SAFETY: an entry is a part of the list.
+        Ok(unsafe { entry.as_ptr().offset_from(value.as_ptr()) })
+    };
+    let mut each: Vec<isize> = any_list(done, count);
+    let earlier: usize = kani::any();
+    let before = each.get(earlier).copied();
+
+    let found = read_next(&mut left, begin, &mut each);
+
+    assert_eq!(found, Ok(done < count));
+    assert_eq!(each.capacity(), count);
+    if done < count {
+        assert_eq!(each.len(), done + 1);
+        assert_eq!(each[done], (done * WIDTH) as isize);
+        match left.next() {
+            Some(next) => assert_eq!(begin(next), Ok(((done + 1) * WIDTH) as isize)),
+            None => assert_eq!(done + 1, count),
+        }
+    } else {
+        assert_eq!(each.len(), count);
+    }
+    if before.is_some() {
+        assert_eq!(each.get(earlier).copied(), before);
+    }
+    kani::cover!(done == 0 && count == 0, "an empty list");
+    kani::cover!(done == 0 && count == 1, "the only one");
+    kani::cover!(done == 39 && count == 40, "the fortieth and last");
+    kani::cover!(done == 40 && count == 40, "none after the fortieth");
+    kani::cover!(before.is_some() && done < count, "one behind others");
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn the_next_id_is_read_behind_the_others() {
+    the_next_is_read_behind_the_others::<20>();
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn the_next_ipv4_node_is_read_behind_the_others() {
+    the_next_is_read_behind_the_others::<26>();
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn the_next_ipv6_node_is_read_behind_the_others() {
+    the_next_is_read_behind_the_others::<38>();
+}
+
+/// Whatever stands there already, and however much: `WIDTH` bytes come behind it, and it stays as it is.
+fn is_written_behind_the_others<const WIDTH: usize>(
+    write: impl FnOnce(&mut Vec<u8>),
+    specified: impl Fn(usize) -> u8,
+) {
+    let room = kani::any_where(|&room: &usize| (WIDTH..=LONGEST_DATAGRAM).contains(&room));
+    let start = kani::any_where(|&start: &usize| start <= room - WIDTH);
+    let mut output: Vec<u8> = any_list(start, room);
+    let earlier: usize = kani::any();
+    let before = output.get(earlier).copied();
+
+    write(&mut output);
+
+    assert_eq!(output.len(), start + WIDTH);
+    assert_eq!(output.capacity(), room);
+    let place = any_place(WIDTH);
+    assert_eq!(output[start + place], specified(place));
+    if before.is_some() {
+        assert_eq!(output.get(earlier).copied(), before);
+    }
+    kani::cover!(start == 0 && room == WIDTH, "the only one");
+    kani::cover!(
+        start == 39 * WIDTH && room == 40 * WIDTH,
+        "the fortieth and last"
+    );
+    kani::cover!(before.is_some(), "one behind others");
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn an_id_is_written_behind_the_others() {
+    let id = Id20(kani::any());
+    is_written_behind_the_others::<20>(|output| id.write_to(output), |place| id.0[place]);
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn an_ipv4_node_is_written_behind_the_others() {
+    let node = any_node(any_ipv4());
+    is_written_behind_the_others::<26>(
+        |output| {
+            assert!(
+                write_next(&node, false, output).is_ok(),
+                "a node of the right family is refused"
+            )
+        },
+        |place| specified_for(node, place),
+    );
+}
+
+/// A node of IPv6 is its ID and then this. As a whole it takes Kani too much memory.
+#[kani::proof]
+#[kani::unwind(4)]
+fn an_ipv6_address_is_written_behind_the_others() {
+    let address = any_ipv6();
+    is_written_behind_the_others::<18>(
+        |output| address.write_to(output),
+        |place| specified(address, place),
+    );
 }
 
 /// For lists of three, wherever the one of the other family stands.

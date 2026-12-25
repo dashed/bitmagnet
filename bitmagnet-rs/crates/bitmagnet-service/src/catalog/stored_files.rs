@@ -10,10 +10,11 @@ use bitmagnet_model::{
     deserialize_files_bounded, file_extension_from_path, BlobError, BlobFile, FilesStatus, InfoHash,
 };
 use sqlx::postgres::PgRow;
-use sqlx::FromRow;
+use sqlx::{FromRow, Row as _};
 
 use super::damaged;
-use crate::torrents::{Error, Result};
+use super::room::Room;
+use crate::{Error, Result};
 
 /// The most files that one torrent may have to be read.
 const MOST_FILES: usize = 300_000;
@@ -123,82 +124,115 @@ SELECT name, size, files_status::text AS files_status, files_count::bigint AS fi
        to_regclass('torrent_files') IS NOT NULL AS has_rows
 FROM torrents WHERE info_hash = $1";
 
+/// Has no path from where on all of them together are too large.
 const ROWS: &str = "\
-SELECT index, path, size FROM torrent_files WHERE info_hash = $1 ORDER BY index LIMIT $2";
+SELECT index, CASE WHEN bytes <= $3 THEN path END AS path, size
+FROM (
+  SELECT index, path, size, sum(octet_length(path)) OVER (ORDER BY index) AS bytes
+  FROM torrent_files WHERE info_hash = $1 ORDER BY index LIMIT $2
+) AS files
+ORDER BY index";
 
 #[derive(FromRow)]
-struct TorrentRow {
+struct TorrentRow<'r> {
     name: String,
     #[sqlx(try_from = "i64")]
     size: u64,
     files_status: String,
     files_count: Option<i64>,
-    /// Nothing if there is no list.
-    too_large: Option<bool>,
-    files_data: Option<Vec<u8>>,
-    /// The table of the rows is still there.
-    has_rows: bool,
+    files_data: Option<&'r [u8]>,
 }
 
 #[derive(FromRow)]
 struct FileRow {
     index: i32,
-    path: String,
+    path: Option<String>,
     #[sqlx(try_from = "i64")]
     size: u64,
 }
 
-pub(super) async fn read(reader: Reader<'_>, info_hash: InfoHash) -> Result<Option<StoredFiles>> {
-    let hash = info_hash.as_slice().to_vec();
-    let most_bytes = i32::try_from(MOST_BYTES).expect("64 MiB fit");
-    let query = sqlx::query(TORRENT).bind(hash.clone()).bind(most_bytes);
-    let (rows, snapshot) = reader.snapshot().await?.fetch_all(query).await?;
-    let Some(torrent) = rows.first() else {
-        snapshot.end().await?;
+/// A whole list as PostgreSQL has it, as one value or as rows.
+struct Packed {
+    info_hash: InfoHash,
+    torrent: PgRow,
+    rows: Vec<PgRow>,
+}
+
+/// What `take` makes of the files. All of them stay in their `room`, and only what it returns leaves.
+pub(super) async fn read<T: Send + 'static>(
+    room: Room,
+    reader: Reader<'_>,
+    info_hash: InfoHash,
+    take: impl FnOnce(StoredFiles) -> T + Send + 'static,
+) -> Result<Option<T>> {
+    let Some(packed) = Packed::fetch(&room, reader, info_hash).await? else {
         return Ok(None);
     };
-    let torrent = TorrentRow::from_row(torrent)?;
+    let taken = room.work(move |room| packed.unpack(room).map(take));
+    taken.await.map(Some)
+}
 
-    let rows = if torrent.too_large.is_none() && torrent.has_rows {
-        let one_more = i64::try_from(MOST_FILES + 1).expect("a small number");
-        let query = sqlx::query(ROWS).bind(hash).bind(one_more);
-        let (rows, snapshot) = snapshot.fetch_all(query).await?;
-        snapshot.end().await?;
-        rows
-    } else {
-        snapshot.end().await?;
-        Vec::new()
-    };
-    if torrent.too_large == Some(true) || rows.len() > MOST_FILES {
-        return Err(too_many());
-    }
+impl Packed {
+    async fn fetch(_: &Room, reader: Reader<'_>, info_hash: InfoHash) -> Result<Option<Self>> {
+        let hash = info_hash.as_slice().to_vec();
+        let most_bytes = i32::try_from(MOST_BYTES).expect("64 MiB fit");
+        let query = sqlx::query(TORRENT).bind(hash.clone()).bind(most_bytes);
+        let (torrents, snapshot) = reader.snapshot().await?.fetch_all(query).await?;
+        let Some(torrent) = torrents.into_iter().next() else {
+            snapshot.end().await?;
+            return Ok(None);
+        };
 
-    let mut files = match &torrent.files_data {
-        Some(list) => unpacked(list, info_hash)?,
-        None => {
-            let files = rows.iter().map(|row| stored_as_row(row, info_hash));
-            files.collect::<Result<_>>()?
+        // Nothing if there is no list.
+        let too_large: Option<bool> = torrent.try_get("too_large")?;
+        let (rows, snapshot) = if too_large.is_none() && torrent.try_get("has_rows")? {
+            let one_more = i64::try_from(MOST_FILES + 1).expect("a small number");
+            let query = sqlx::query(ROWS).bind(hash).bind(one_more).bind(most_bytes);
+            snapshot.fetch_all(query).await?
+        } else {
+            (Vec::new(), snapshot)
+        };
+        snapshot.end().await?;
+        if too_large == Some(true) || rows.len() > MOST_FILES {
+            return Err(too_many());
         }
-    };
-    for file in &mut files {
-        // The crawler stores its list without them.
-        file.extension = file_extension_from_path(&file.path).unwrap_or_default();
+        Ok(Some(Self {
+            info_hash,
+            torrent,
+            rows,
+        }))
     }
-    files.sort_by(|left, right| place(left).cmp(&place(right)));
 
-    let status = torrent.files_status.parse();
-    let count = torrent.files_count.map(u32::try_from).transpose();
-    Ok(Some(StoredFiles {
-        status: status.map_err(|_| damaged(info_hash, "a files status is unknown"))?,
-        files,
-        count: count.map_err(|_| damaged(info_hash, "a number of files is out of range"))?,
-        itself: BlobFile {
-            index: 0,
-            extension: file_extension_from_path(&torrent.name).unwrap_or_default(),
-            path: torrent.name,
-            size: torrent.size,
-        },
-    }))
+    fn unpack(self, _: &Room) -> Result<StoredFiles> {
+        let info_hash = self.info_hash;
+        let torrent = TorrentRow::from_row(&self.torrent)?;
+        let mut files = match torrent.files_data {
+            Some(list) => unpacked(list, info_hash)?,
+            None => {
+                let files = self.rows.iter().map(|row| stored_as_row(row, info_hash));
+                files.collect::<Result<_>>()?
+            }
+        };
+        for file in &mut files {
+            // The crawler stores its list without them.
+            file.extension = file_extension_from_path(&file.path).unwrap_or_default();
+        }
+        files.sort_by(|left, right| place(left).cmp(&place(right)));
+
+        let status = torrent.files_status.parse();
+        let count = torrent.files_count.map(u32::try_from).transpose();
+        Ok(StoredFiles {
+            status: status.map_err(|_| damaged(info_hash, "a files status is unknown"))?,
+            files,
+            count: count.map_err(|_| damaged(info_hash, "a number of files is out of range"))?,
+            itself: BlobFile {
+                index: 0,
+                extension: file_extension_from_path(&torrent.name).unwrap_or_default(),
+                path: torrent.name,
+                size: torrent.size,
+            },
+        })
+    }
 }
 
 fn stored_as_row(row: &PgRow, info_hash: InfoHash) -> Result<BlobFile> {
@@ -206,7 +240,7 @@ fn stored_as_row(row: &PgRow, info_hash: InfoHash) -> Result<BlobFile> {
     let index = u32::try_from(index);
     Ok(BlobFile {
         index: index.map_err(|_| damaged(info_hash, "a file has a place below 0"))?,
-        path,
+        path: path.ok_or_else(too_many)?,
         extension: String::new(),
         size,
     })
