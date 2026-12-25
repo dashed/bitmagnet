@@ -36,6 +36,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `queue_cleanup.spock` | Do exactly the finished jobs go whose time is up, whoever cleans up, and is there always somebody who does? | Yes. **Before #33 not in every part.** See [below](#cleaning-up-finished-jobs) |
 | `cleanup_owner.spock` | Does the worker that cleans up get to it, with jobs all the time and with none, and do its jobs get their turn? | Yes, if every job ends. See [below](#cleaning-up-finished-jobs) |
 | `test_lists.spock` | Did every ignored test run in a job of `rust.yml`, although GitHub shows a list late, or that of an older attempt? | Yes, if `verified.py` compares the lists of the last attempts and wants one from each job. See [below](#what-ci-has-to-run) |
+| `verified_runs.spock` | Does each commit get its status `verified`, although GitHub drops most of the runs that would write it? | Yes, if each run judges all commits, never does nothing, and compares what the status is about with what GitHub shows. See [below](#when-a-commit-is-verified) |
 | `import_stream.spock` | Is every item that `POST /import` takes saved or reported, and does a group fail only for a reason of its own? | Yes, since each group creates its own sources. See [below](#an-import-stream) |
 | `index_follow.spock` | Does a search index have every change up to its follower's watermark, and catch up with a backlog of any size? | Yes, if no commit is later than the lag. See [below](#the-followers-of-the-search-indexes) |
 | `path_pages.spock` | Does a client that reads the path index page by page see each torrent once, although the index writes torrents again and merges its files in between? | Yes, as far as an offset can promise it. **Before #134 no.** See [below](#pages-of-the-path-index) |
@@ -213,7 +214,8 @@ What this does not show:
 ### When a commit is verified
 
 A commit is verified if every check that it needs has run on it and passed. `.github/verified.py` says so, and the
-workflow `Verified` writes it down as the status `verified`. These are a no:
+workflow `Verified` writes it down as the status `verified`. It has one queue for all commits, and each run judges
+every commit whose status isn't about what GitHub shows now. These are a no:
 
 - a workflow that should have started and didn't, or that is cancelled or still runs
 - a skipped job without a reason. `changed.py` leaves a notice with what it leaves out, and nothing else counts

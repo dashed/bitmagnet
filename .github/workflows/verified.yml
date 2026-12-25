@@ -1,7 +1,7 @@
 name: Verified
 
-# Writes the status `verified` on a commit as soon as another workflow has ended on it. It is yes only if
-# everything that the commit needs has run and passed, see verified.py. This runs from the main line,
+# Writes the status `verified` on each commit about which another workflow has said something new. It is yes
+# only if everything that the commit needs has run and passed, see verified.py. This runs from the main line,
 # whatever a pull request changes, and only reads the commit.
 on:
   workflow_run:
@@ -16,6 +16,9 @@ on:
       - WebUI React
       - WebUI React Client
     types: [completed]
+  # If the last run could not judge, because GitHub was down, or at one of its limits.
+  schedule:
+    - cron: "23 * * * *"
 
 permissions:
   actions: read
@@ -23,33 +26,23 @@ permissions:
   contents: read
   statuses: write
 
+# One run has its turn and one waits, and GitHub drops all others: with a queue for each commit, this was a
+# quarter of all runs. So a run judges for all commits, whichever it was started for, and must never do nothing.
 concurrency:
-  group: verified-${{ github.event.workflow_run.head_sha }}
-  cancel-in-progress: true
+  group: verified
+  cancel-in-progress: false
 
 jobs:
   status:
-    name: write down whether the commit is verified
-    # A run that somebody cancels can't be the last one that a commit waits for. If it was a second try, the commit
-    # may have a yes already, and loses it.
-    if: >-
-      contains(fromJSON('["push", "pull_request"]'), github.event.workflow_run.event) &&
-      (github.event.workflow_run.conclusion != 'cancelled' || github.event.workflow_run.run_attempt > 1)
+    name: write down which commits are verified
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
           # The whole history, and of older files only what is asked for.
           fetch-depth: 0
           filter: blob:none
-      - env:
+      - run: .github/verified.py status
+        env:
           GH_TOKEN: ${{ github.token }}
-          COMMIT: ${{ github.event.workflow_run.head_sha }}
-        run: |
-          git fetch --quiet origin "$COMMIT"
-          .github/verified.py status "$COMMIT"
-          # The newest commit of the main line can wait for a run on an older one.
-          if [ "${{ github.event.workflow_run.event }}" = push ] && [ "$COMMIT" != "$GITHUB_SHA" ]; then
-            .github/verified.py status "$GITHUB_SHA"
-          fi

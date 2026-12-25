@@ -1,0 +1,296 @@
+// Does each commit get its verdict, if all commits share one queue of runs?
+//
+// Whenever a workflow has ended on a commit, GitHub starts verified.yml, which writes the status `verified`. With a
+// queue for each commit, that was a quarter of all runs, and each waited for a machine. In one queue at most one run
+// has its turn and one waits behind it. GitHub drops the one that waits as soon as there is another, so most ends of
+// a workflow have no run of their own. The next run has to judge for them, and there must always be one.
+//
+// Code: .github/workflows/verified.yml, and `write_what_has_changed` in .github/verified.py. What a verdict says is not in here.
+
+type Commit;
+
+// So often everything runs on a commit.
+const ROUNDS: Nat;
+// A run looks at all commits, and not only at the one that it was started for.
+const JUDGES_ALL: Bool;
+// This is wrong: a run that was started for something without interest does nothing.
+const HAS_A_CONDITION: Bool;
+// So is this: a commit is left alone if its status is newer than the last end of a workflow. Otherwise, if the status
+// is about what GitHub shows now.
+const GOES_BY_TIME: Bool;
+// And this: a new run takes the turn of the one before it.
+const CANCELS: Bool;
+// A run can end without a verdict, for example at one of GitHub's limits.
+const CAN_FAIL: Bool;
+const HAS_A_CLOCK: Bool;
+
+type Run =
+    | Nobody
+    | For(Commit)
+    // For a commit that is of no interest any more, or by the clock.
+    | Other
+
+type Step =
+    | WaitsForAMachine
+    | HasAMachine
+    | HasLooked
+
+type Found =
+    | LeftAlone
+    | StillRuns
+    | Ended(Int)
+
+struct World {
+    runs: Map<Commit, Bool>,
+    round: Map<Commit, 1..=ROUNDS>,
+    // The round that the status is about, or 0 if there is none, or if it only says what the commit waits for.
+    status: Map<Commit, 0..=ROUNDS>,
+    // Nothing has ended since somebody wrote the status.
+    newer: Map<Commit, Bool>,
+    turn: Run,
+    step: Step,
+    behind: Run,
+    found: Map<Commit, Found>,
+    failed: Bool,
+}
+
+impl World {
+    action init() -> World {
+        World {
+            runs: {c -> true for c: Commit},
+            round: {c -> 1 for c: Commit},
+            status: {c -> 0 for c: Commit},
+            newer: {c -> false for c: Commit},
+            turn: Nobody,
+            step: WaitsForAMachine,
+            behind: Nobody,
+            found: {c -> LeftAlone for c: Commit},
+            failed: false,
+        }
+    }
+
+    fn with(self, run: Run) -> World {
+        if self.turn == Nobody || CANCELS {
+            Self {
+                ..self,
+                turn: run,
+                step: WaitsForAMachine,
+                found: {c -> LeftAlone for c: Commit},
+            }
+        } else {
+            Self {
+                ..self,
+                behind: run,
+            }
+        }
+    }
+
+    action end(self, c: Commit) -> World {
+        require self.runs[c];
+        let ended = Self {
+            ..self,
+            runs: self.runs.update(c, false),
+            newer: self.newer.update(c, false),
+        };
+        ended.with(For(c))
+    }
+
+    // Somebody starts it again.
+    action again(self, c: Commit) -> World {
+        require !self.runs[c] && self.round[c] < ROUNDS;
+        Self {
+            ..self,
+            runs: self.runs.update(c, true),
+            round: self.round.update(c, self.round[c] + 1),
+        }
+    }
+
+    action another(self) -> World {
+        self.with(Other)
+    }
+
+    action clock(self) -> World {
+        require HAS_A_CLOCK;
+        self.with(Other)
+    }
+
+    action machine(self) -> World {
+        require self.turn != Nobody && self.step == WaitsForAMachine;
+        Self {
+            ..self,
+            step: HasAMachine,
+        }
+    }
+
+    fn looks_at(self, c: Commit) -> Bool {
+        (JUDGES_ALL || self.turn == For(c))
+        && !(HAS_A_CONDITION && self.turn == Other)
+        && if GOES_BY_TIME {
+            self.status[c] == 0 || !self.newer[c]
+        } else {
+            self.status[c] != self.round[c]
+        }
+    }
+
+    action look(self) -> World {
+        require self.step == HasAMachine;
+        Self {
+            ..self,
+            step: HasLooked,
+            found:
+                {
+                    c -> if !self.looks_at(c) {
+                        LeftAlone
+                    } else if self.runs[c] {
+                        StillRuns
+                    } else {
+                        Ended(self.round[c])
+                    } for c: Commit
+                },
+        }
+    }
+
+    fn leaves(self) -> World {
+        Self {
+            ..self,
+            turn: self.behind,
+            step: WaitsForAMachine,
+            behind: Nobody,
+            found: {c -> LeftAlone for c: Commit},
+        }
+    }
+
+    // Since it has looked, a commit can have changed.
+    action write(self) -> World {
+        require self.step == HasLooked;
+        let written = Self {
+            ..self,
+            status:
+                {
+                    c -> match self.found[c] {
+                        LeftAlone => self.status[c],
+                        StillRuns => 0,
+                        Ended(round) => round,
+                    } for c: Commit
+                },
+            newer: {c -> self.newer[c] || self.found[c] != LeftAlone for c: Commit},
+        };
+        written.leaves()
+    }
+
+    action fail(self) -> World {
+        require CAN_FAIL && !self.failed && self.step != WaitsForAMachine;
+        let failed = Self {
+            ..self,
+            failed: true,
+        };
+        failed.leaves()
+    }
+
+    action next(self) -> World {
+        any {
+            any c: Commit { self.end(c), self.again(c), },
+            self.another(),
+            self.clock(),
+            self.machine(),
+            self.look(),
+            self.write(),
+            self.fail(),
+        }
+    }
+
+    // ---- Rules
+
+    fn waits_for_a_verdict(self) -> Bool {
+        self.runs.keys().any(fn(c) { !self.runs[c] && self.status[c] != self.round[c] })
+    }
+
+    fn each_commit_gets_its_verdict() -> Temporal {
+        always(eventually(fn(w: World) { !w.waits_for_a_verdict() }))
+    }
+
+    // Two runs that wait, or have a machine, however much ends.
+    fn nobody_waits_behind_nobody(self) -> Bool {
+        self.turn == Nobody ==> self.behind == Nobody
+    }
+
+    // This is wrong. What breaks it shows a verdict about a second round.
+    fn no_second_verdict(self) -> Bool {
+        !self.status.keys().any(fn(c) { self.status[c] == 2 })
+    }
+}
+
+model one_queue {
+    type Commit = {a, b};
+    const ROUNDS = 2;
+    const JUDGES_ALL = true;
+    const HAS_A_CONDITION = false;
+    const GOES_BY_TIME = false;
+    const CANCELS = false;
+    const CAN_FAIL = false;
+    const HAS_A_CLOCK = false;
+    init = World::init;
+    next = World::next;
+    invariants = [World::nobody_waits_behind_nobody];
+    properties = [World::each_commit_gets_its_verdict];
+    fairness = [
+        weakly_fair(fn(w: World) { w.machine() }),
+        weakly_fair(fn(w: World) { w.look() }),
+        weakly_fair(fn(w: World) { w.write() }),
+    ];
+    deadlock = false;
+}
+
+model one_queue_that_can_fail {
+    ..one_queue;
+    const CAN_FAIL = true;
+    const HAS_A_CLOCK = true;
+    fairness = [
+        weakly_fair(fn(w: World) { w.machine() }),
+        weakly_fair(fn(w: World) { w.look() }),
+        weakly_fair(fn(w: World) { w.write() }),
+        weakly_fair(fn(w: World) { w.clock() }),
+    ];
+}
+
+model a_second_verdict_is_possible {
+    ..one_queue;
+    invariants = [World::no_second_verdict];
+    properties = [];
+    expect = invariant(World::no_second_verdict);
+}
+
+// Two commits end while a run has its turn. The one that waits behind it is dropped, and with it the first commit.
+model bug_only_its_own_commit {
+    ..one_queue;
+    const JUDGES_ALL = false;
+    expect = property(World::each_commit_gets_its_verdict);
+}
+
+// The run that is dropped would have judged, and the one that takes its place does nothing.
+model bug_a_run_that_does_nothing {
+    ..one_queue;
+    const HAS_A_CONDITION = true;
+    expect = property(World::each_commit_gets_its_verdict);
+}
+
+// Everything runs again between the look and the status, which is about the first round, and newer than the second.
+model bug_goes_by_time {
+    ..one_queue;
+    const GOES_BY_TIME = true;
+    expect = property(World::each_commit_gets_its_verdict);
+}
+
+// With enough other commits, nobody waits long enough to get a machine.
+model bug_a_new_run_takes_the_turn {
+    ..one_queue;
+    const CANCELS = true;
+    expect = property(World::each_commit_gets_its_verdict);
+}
+
+// The last run fails, and nothing ends any more.
+model bug_no_clock {
+    ..one_queue;
+    const CAN_FAIL = true;
+    expect = property(World::each_commit_gets_its_verdict);
+}

@@ -86,6 +86,15 @@ model test_lists::bug_nobody_compares                                     invari
 model test_lists::bug_a_list_of_an_older_attempt                          invariant Run::a_yes_means_that_every_test_ran
 model test_lists::bug_a_list_that_is_not_there                            invariant Run::a_yes_means_that_every_test_ran
 
+model verified_runs::one_queue                                            ok
+model verified_runs::one_queue_that_can_fail                              ok
+model verified_runs::a_second_verdict_is_possible                         invariant World::no_second_verdict
+model verified_runs::bug_only_its_own_commit                              property World::each_commit_gets_its_verdict
+model verified_runs::bug_a_run_that_does_nothing                          property World::each_commit_gets_its_verdict
+model verified_runs::bug_goes_by_time                                     property World::each_commit_gets_its_verdict
+model verified_runs::bug_a_new_run_takes_the_turn                         property World::each_commit_gets_its_verdict
+model verified_runs::bug_no_clock                                         property World::each_commit_gets_its_verdict
+
 model job_due_now::due_now                                                ok
 model job_due_now::every_user_gets_a_worker                               ok
 model job_due_now::bug_a_pull_before_the_look                             invariant State::an_answer_means_now
