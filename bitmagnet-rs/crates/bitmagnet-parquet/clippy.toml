@@ -14,3 +14,7 @@ disallowed-methods = [
   { path = "bitmagnet_common::on_disk::replace", reason = "see src/publish.rs" },
   { path = "bitmagnet_common::on_disk::replace_link", reason = "see src/publish.rs" },
 ]
+# This file takes the place of the one for all crates, so it has what that one has.
+disallowed-types = [
+  { path = "std::net::TcpListener", reason = "for a free address use a_free_address, see ../../clippy.toml" },
+]
