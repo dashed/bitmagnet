@@ -21,8 +21,8 @@
 [[abstraction]]
 name = "A transaction with a limit and three answers"
 owner = "bitmagnet-rs/crates/bitmagnet-db/src/bounded.rs"
-rules_out = "A lost reply taken for success or for a rollback, a statement that hangs, a limit that somebody forgot"
-state = "In use for reads and for the worker's writes to come. Two answers only for `sqlx`, which is why the others have to move."
+rules_out = "A lost reply taken for success or for a rollback, a read that writes, a statement that hangs, a limit that somebody forgot"
+state = "In use for reads, in which PostgreSQL refuses to write, and for the worker's writes to come. Two answers only for `sqlx`, which is why the others have to move."
 next = "The writers of the crawler that save sources, then the claim. GraphQL's go with [#44](https://github.com/dashed/bitmagnet/issues/44)."
 guarantees = ["commit-outcome"]
 
