@@ -17,6 +17,9 @@ tool z3          4.8.12
 # spock check. A good model that ends after fewer than 100 states says so here.
 model batch_queue::batch_queue                                            ok
 model batch_queue::inserts_fail                                           ok
+model batch_queue::jobs_commit_first                                      ok
+model batch_queue::a_chunk_is_always_refused                              ok
+model batch_queue::bug_a_refusal_ends_the_settle                          property State::everything_ends
 model batch_queue::bug_a_running_job_is_enough                            invariant State::every_page_is_read_again
 model batch_queue::bug_a_leftover_drops_the_rest                          invariant State::every_page_is_read_again
 model batch_queue::bug_a_redo_fails                                       invariant State::no_batch_job_fails
