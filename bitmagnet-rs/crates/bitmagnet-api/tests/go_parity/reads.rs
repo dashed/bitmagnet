@@ -135,6 +135,7 @@ impl Asked<'_> {
         for (at, torrent) in library.torrents.iter().enumerate() {
             let info_hash = hash(at);
             let rust = self.rust_detail(&info_hash).await?;
+            self.look_at(&rust, torrent.taken.len());
             let go = self.go_items(&info_hash).await?;
             differences(
                 "contents",
@@ -159,7 +160,6 @@ impl Asked<'_> {
                     unclassified.push((info_hash, rust));
                 }
             }
-            self.look_at(&rust, torrent.taken.len());
         }
 
         // Neither has a torrent that is not there.
