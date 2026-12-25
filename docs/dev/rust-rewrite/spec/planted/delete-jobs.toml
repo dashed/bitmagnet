@@ -79,7 +79,12 @@ caught_by = [
 name = "a torrent is deleted, and its hash is not blocked"
 file = "crates/bitmagnet-blocking/src/filter.rs"
 edits = [
-  { old = "    if !info_hashes.is_empty() {\n        write(", new = "    if false {\n        write(" },
+  { old = "    let connection: &mut PgConnection = &mut transaction;\n", new = """
+    if !info_hashes.is_empty() {
+        return Ok(());
+    }
+    let connection: &mut PgConnection = &mut transaction;
+""" },
 ]
 caught_by = [
   { program = "job_parity", test = "controls::a_deletion_does_not_depend_on_its_neighbours", message = 'alone: the model refuses line 5: Fields({"blocked"})' },

@@ -14,7 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bitmagnet-io/bitmagnet/internal/database/dao"
 	"github.com/bitmagnet-io/bitmagnet/internal/model"
 	"github.com/bitmagnet-io/bitmagnet/internal/processor"
 	migrationssql "github.com/bitmagnet-io/bitmagnet/migrations"
@@ -127,7 +126,6 @@ func TestQueueMutationParityCorpus(t *testing.T) {
 			}
 
 			manager := manager{
-				dao: dao.Use(gormDB),
 				db:  gormDB,
 				now: func() time.Time { return fixed },
 			}
@@ -160,8 +158,7 @@ func TestQueueMutationParityCorpus(t *testing.T) {
 			CHECK (queue <> 'process_torrent_batch') NOT VALID`)
 		require.NoError(t, err)
 		manager := manager{
-			dao: dao.Use(gormDB),
-			db:  gormDB,
+			db: gormDB,
 			now: func() time.Time {
 				return time.Date(2026, time.August, 27, 20, 15, 16, 0, time.UTC)
 			},
