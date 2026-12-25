@@ -1,0 +1,94 @@
+# The open queries of the DHT: which answer counts, how each query ends, and when its ID is free again.
+
+[programs.dht]
+cargo = "-p bitmagnet-dht --lib"
+
+[[bugs]]
+name = "the answer's address isn't compared"
+file = "crates/bitmagnet-dht/src/transaction.rs"
+edits = [
+  { old = "if source != pending.expected_source {", new = "if false {" },
+]
+caught_by = [
+  { program = "dht", test = "transaction::tests::delivery_order_first_wins_and_body_outcomes_are_typed", message = "DeliveryOutcome::AddressMismatch { .. })" },
+]
+
+[[bugs]]
+name = "a second answer counts"
+file = "crates/bitmagnet-dht/src/transaction.rs"
+edits = [
+  { old = "let (sender, receiver) = mpsc::channel(1);", new = "let (sender, receiver) = mpsc::channel(2);" },
+  { old = "if pending.state == EntryState::Delivered {", new = "if false {" },
+]
+caught_by = [
+  { program = "dht", test = "transaction::tests::delivery_order_first_wins_and_body_outcomes_are_typed", message = "left: Delivered right: Duplicate" },
+]
+
+[[bugs]]
+name = "an answer after the timeout counts"
+file = "crates/bitmagnet-dht/src/transaction.rs"
+edits = [
+  { old = "Err(_) => TransactionWaitOutcome::Timeout,", new = "Err(_) => receiver.recv().await.map_or(TransactionWaitOutcome::RegistryClosed, classify_response)," },
+]
+caught_by = [
+  { program = "dht", test = "transaction::tests::an_answer_after_the_timeout_changes_nothing", message = "left: Delivered right: UnknownTransaction" },
+]
+
+[[bugs]]
+name = "an error is no answer"
+file = "crates/bitmagnet-dht/src/transaction.rs"
+edits = [
+  { old = 'if !matches!(message.message_type.as_bytes(), b"r" | b"e") {', new = 'if !matches!(message.message_type.as_bytes(), b"r") {' },
+]
+caught_by = [
+  { program = "dht", test = "transaction::tests::delivery_order_first_wins_and_body_outcomes_are_typed", message = "left: InvalidMessageType right: Delivered" },
+]
+
+[[bugs]]
+name = "an ID stays taken after its query"
+file = "crates/bitmagnet-dht/src/transaction.rs"
+edits = [
+  { old = "    state.pending.remove(&transaction_id);\n    }\n}\n\nfn lock", new = "    let _ = &mut state;\n    }\n}\n\nfn lock" },
+]
+caught_by = [
+  { program = "dht", test = "transaction::tests::timeout_abort_and_close_cleanup", message = "left: 1 right: 0" },
+]
+
+[[bugs]]
+name = "an ID that is in use is given out"
+file = "crates/bitmagnet-dht/src/transaction.rs"
+edits = [
+  { old = "if !state.pending.contains_key(&candidate) {", new = "if true {" },
+]
+caught_by = [
+  { program = "dht", test = "transaction::tests::bounded_issue_failures_are_distinct", message = "Err(RegisterError::CollisionRetryExhausted))" },
+]
+
+[[bugs]]
+name = "the timeout goes before an answer that is here"
+file = "crates/bitmagnet-dht/src/transaction.rs"
+edits = [
+  { old = "        let outcome = match tokio::time::timeout(timeout, receiver.recv()).await {\n", new = """
+        let answer_or_timeout = async {
+            tokio::select! {
+                biased;
+                () = tokio::time::sleep(timeout) => Err(()),
+                answer = receiver.recv() => Ok(answer),
+            }
+        };
+        let outcome = match answer_or_timeout.await {
+""" },
+]
+caught_by = [
+  { program = "dht", test = "transaction::tests::an_answer_that_is_here_counts_even_if_the_time_is_up", message = "matches!(outcome, TransactionWaitOutcome::Response { .. })" },
+]
+
+[[bugs]]
+name = "a closed registry leaves its queries waiting"
+file = "crates/bitmagnet-dht/src/transaction.rs"
+edits = [
+  { old = "        state.pending.clear();\n", new = "" },
+]
+caught_by = [
+  { program = "dht", test = "transaction::tests::timeout_abort_and_close_cleanup", message = "left: Timeout right: RegistryClosed" },
+]
