@@ -437,7 +437,8 @@ PROOF_PATHS = [
     ([f"{SPEC}/campaigns.py"], [], True, ["bitmagnet"]),
     ([MANIFEST], [], True, ["harnesses"]),
     ([f"{SPEC}/kani_controls.py"], [], False, ["kani_controls.py"]),
-    ([f"{SPEC}/controls.py"], [], False, ["kani_controls.py"]),
+    # This one plants for Kani and for Lean.
+    ([f"{SPEC}/controls.py"], [], True, ["kani_controls.py"]),
     # A file without a harness, and one with.
     ([f"{CRATES}/bitmagnet-dht/src/receive.rs"], [], False, ["harnesses bitmagnet-dht"]),
     ([f"{CRATES}/bitmagnet-dht/src/inbound.rs"], [], False, ["bitmagnet-dht"]),
