@@ -471,16 +471,17 @@ until the commit, and one that runs gets a copy.
 - `lock`, for each lock that somebody else has. The answer is `Busy`.
 - `answer`, for how much later than it should an answer may come. Then the
   connection is closed, not used again. After a statement that is `Failed`, and
-  after the `COMMIT` it is `OutcomeUnknown`.
+  after the `COMMIT` it is `OutcomeUnknown`. So is an answer of `40003` to the
+  `COMMIT`, "statement completion unknown".
 
 **What PostgreSQL's code says about the batch:**
 
 | Code                                                                                                        | Answer     |
 | ----------------------------------------------------------------------------------------------------------- | ---------- |
-| `22`, `23`, `54`: a value, a constraint, a row or an index entry that is too large                          | `Rejected` |
+| `22`, `23`, `40002`, `54`: a value, a constraint, a row or an index entry that is too large                          | `Rejected` |
 | `53200`, `53400`, `57014`: memory, temporary files, time                                                    | `TooMuch`  |
-| `55P03`: a lock. `25`, `28`, `3D`, `42`, `53`, `57`: read-only, no right, no table, a full disk, a shutdown | `Busy`     |
-| anything else, such as `40P01`, a deadlock                                                                  | `Failed`   |
+| `55P03`: a lock. `40`: a deadlock or a conflict. `25`, `28`, `3D`, `42`, `53`, `57`: read-only, no right, no table, a full disk, a shutdown | `Busy`     |
+| anything else, such as `58030`, a disk that fails                                                                  | `Failed`   |
 
 No connection is `Busy`, and one that breaks is `Failed`.
 

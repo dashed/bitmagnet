@@ -137,6 +137,43 @@ async fn a_commit_that_fails_gives_out_the_error() {
     table.drop().await;
 }
 
+/// `statement_completion_unknown`. PostgreSQL itself never says so, but something between us and it can.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]
+async fn a_commit_that_is_answered_with_unknown_is_unknown() {
+    let table = Table::new("bounded_unknown_commit").await;
+    sqlx::raw_sql(table.sql(
+        "CREATE OR REPLACE FUNCTION NAME_says() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN RAISE EXCEPTION 'who knows' USING ERRCODE = '40003'; END $$; \
+         CREATE CONSTRAINT TRIGGER says AFTER INSERT ON NAME DEFERRABLE INITIALLY DEFERRED \
+           FOR EACH ROW EXECUTE FUNCTION NAME_says()",
+    ))
+    .execute(&table.pool)
+    .await
+    .expect("answer a commit");
+
+    let committed = table
+        .begin(SOON)
+        .await
+        .execute(sqlx::query(table.sql("INSERT INTO NAME VALUES (1)")))
+        .await
+        .expect("the insert itself works")
+        .commit()
+        .await;
+    assert!(
+        matches!(
+            committed,
+            Err(CommitError::Unknown(BoundedError::Database(_)))
+        ),
+        "{committed:?}"
+    );
+    sqlx::raw_sql(table.sql("DROP FUNCTION NAME_says() CASCADE"))
+        .execute(&table.admin)
+        .await
+        .expect("drop the function");
+    table.drop().await;
+}
+
 #[tokio::test]
 #[ignore = "requires a live PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]
 async fn without_a_commit_nothing_is_written() {

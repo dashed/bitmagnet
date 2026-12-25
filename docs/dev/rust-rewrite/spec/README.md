@@ -630,9 +630,9 @@ batch too. Now it asks of each error what that says about the batch:
 
 | Error | What the crawler does |
 | --- | --- |
-| A lock that somebody keeps, no connection, no right, a full disk | It saves the same batch again, for as long as it takes |
+| A lock that somebody keeps, a deadlock, no connection, no right, a full disk | It saves the same batch again, for as long as it takes |
 | A value that is refused, too much time or memory | It halves the batch, down to one torrent |
-| Anything else, such as a deadlock or a connection that breaks | It saves the same batch again. After three times it halves it |
+| Anything else, such as a connection that breaks | It saves the same batch again. After three times it halves it |
 
 A torrent that is not refused is given up only if PostgreSQL can save something else at that moment. If
 a commit got no reply, the batch may be saved. Then it is not halved, and counts as unknown if no later

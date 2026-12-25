@@ -440,6 +440,27 @@ caught_by = [
 ]
 
 [[bugs]]
+name = "deadlocks are the fault of the batch"
+file = "crates/bitmagnet-dht-crawler/src/pg_save.rs"
+edits = [
+  { old = 'Some("25" | "28" | "3D" | "40" | "42" | "53" | "57") => Says::Busy,', new = 'Some("25" | "28" | "3D" | "42" | "53" | "57") => Says::Busy,' },
+]
+caught_by = [
+  { program = "crate", test = "pg_save::tests::a_code_says_whether_the_batch_is_to_blame", message = "failed: 40P01 left: Little right: Busy" },
+  { program = "save_pg", test = "cases::deadlocks_cost_no_torrent", message = "left: Ended right: Rests" },
+]
+
+[[bugs]]
+name = "a COMMIT that nobody knows about has changed nothing"
+file = "crates/bitmagnet-db/src/bounded.rs"
+edits = [
+  { old = ' && error.code() != "40003"', new = "" },
+]
+caught_by = [
+  { program = "bounded_pg", test = "a_commit_that_is_answered_with_unknown_is_unknown", message = "Err(RolledBack(Database(" },
+]
+
+[[bugs]]
 name = "a missing right is the fault of the batch"
 file = "crates/bitmagnet-dht-crawler/src/pg_save.rs"
 edits = [

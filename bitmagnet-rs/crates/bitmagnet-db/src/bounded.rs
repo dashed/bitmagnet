@@ -268,12 +268,14 @@ pub async fn save_nothing(pool: &PgPool, until: Instant) -> Result<(), BoundedEr
 /// Whether this answer to a `COMMIT` says that there was none.
 ///
 /// A session that ends says so with a worse severity than `ERROR`. It may have committed before: a
-/// `COMMIT` that waits for a standby is durable here already.
+/// `COMMIT` that waits for a standby is durable here already. And `40003` says that it is not known.
 fn refuses(error: &sqlx::Error) -> bool {
     error
         .as_database_error()
         .and_then(|error| error.try_downcast_ref::<PgDatabaseError>())
-        .is_some_and(|error| matches!(error.severity(), PgSeverity::Error))
+        .is_some_and(|error| {
+            matches!(error.severity(), PgSeverity::Error) && error.code() != "40003"
+        })
 }
 
 async fn in_time<T>(

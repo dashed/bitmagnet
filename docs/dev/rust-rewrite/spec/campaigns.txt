@@ -1006,6 +1006,7 @@ test reader::a_campaign_that_misses_a_step_fails                                
 
 test bounded_pg::a_commit_gives_out_what_it_has_written                               ok
 test bounded_pg::a_commit_that_fails_gives_out_the_error                              ok
+test bounded_pg::a_commit_that_is_answered_with_unknown_is_unknown                    ok
 test bounded_pg::without_a_commit_nothing_is_written                                  ok
 test bounded_pg::a_commit_without_an_answer_is_unknown                                ok
 
