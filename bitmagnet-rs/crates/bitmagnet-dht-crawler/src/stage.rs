@@ -49,7 +49,7 @@ use tokio::time::{sleep_until, Instant};
 
 mod books;
 pub use books::DhtCrawlerStagePlaces;
-pub(crate) use books::{Books, Found, Held, Rest};
+pub(crate) use books::{Books, Held, Rest};
 
 /// How many reasons the books have room for.
 pub(crate) const REASONS: usize = 8;
@@ -459,7 +459,7 @@ mod tests {
     }
 
     /// Hands a unit to the next stage for each result.
-    struct Scripted(QueueInput<GetPeers, (), Triage>);
+    pub(super) struct Scripted(QueueInput<GetPeers, (), Triage>);
 
     impl Stage for Scripted {
         type At = Triage;
