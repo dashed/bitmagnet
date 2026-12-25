@@ -35,7 +35,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `parquet_fold.spock` | Does a backlog of sealed segments shrink, although a fold that needs too much memory is killed? | Yes, since a fold takes only what fits. See [below](#the-files-of-the-parquet-store) |
 | `torznab_feed.spock` | Is each page of the Torznab feed right or an error, and does a client that reads page by page see each torrent once? | Yes, as far as an offset can promise it. See [below](#the-torznab-feed) |
 | `dht_loop.spock` | Does the loop that takes every datagram of the DHT go on whatever a peer does, and end if its socket is gone? | Yes. See [below](#the-loop-that-takes-every-datagram) |
-| `dht_transactions.spock` | Does each query to another node end once, with that node's answer or error or because its time is up? | Yes, with one known limit. See [below](#the-open-queries-of-the-dht) |
+| `dht_transactions.spock` | Does each query to another node end once, with that node's answer or error or because its time is up? | Yes, with two known limits. See [below](#the-open-queries-of-the-dht) |
 | `maintenance_stop.spock` | Does the crawler's maintenance tell a stop from a child that ended by itself, whoever hears the stop first? | Yes. See [below](#the-end-of-the-crawlers-maintenance) |
 | `crawler_stages.spock` | Does each hash get through the stages of the crawler, or leave for a reason that is counted, also at a stop? | Yes, also if the stop takes too long. See [below](#the-stages-of-the-crawler) |
 | `stage_ledger.spock` | Do the numbers of one stage add up after every step, whatever its limit and however many hashes it takes? | Yes. Proven for every size, but for what is [below](#the-books-of-one-stage) |
@@ -1435,28 +1435,37 @@ open queries by their ID. All that it knows of an answer is that ID and where it
 
 `dht_transactions.spock` is the model of that. A step is a call of the registry, or a look of the task that waits
 for an answer. Calls come from many tasks, so the model takes them in any order. These hold in all of the
-335,833 states of `transactions`, with 3 queries, 2 messages, 2 nodes and 2 free IDs:
+90,350 states of `transactions`, with 2 queries, 2 messages, 2 nodes and 2 IDs, and in all of the 406,217 of
+`none_is_free`, with 3 queries and 1 message:
 
 - A query ends once: with an answer or an error of the node that was asked, because its time is up, because
   nobody waits for it any more, or because the registry was closed.
-- The first answer counts. A second one, one from another node and one after the end change nothing, but for the
-  limit below.
+- The first answer counts. A second one, one from another node and one after the end change nothing.
 - An answer in time is never overlooked. If it is there when the time is up, it still counts.
 - Nobody waits longer than the timeout.
-- No two open queries have the same ID. An ID is free as soon as its query has ended, however it ended. If
-  none is free, a new query gets none, and the others keep theirs.
+- No two open queries have the same ID. When a query that was sent has ended, its ID rests until twice the timeout
+  after the send, and is free again after that. An answer that comes meanwhile is late and ends nothing.
+- A new query gets an ID that rests only if none is free. If every ID rests, and none has rested for long enough,
+  the query isn't refused: it gets the one whose rest ends first. `every_id_rests` shows how that comes about.
+  Only if every ID belongs to an open query, it gets none, and the others keep theirs.
 
-Each `bug_` model breaks one of these rules, and one of them overlooks every answer.
+Before, an ID was free as soon as its query had ended. If the same node was asked again and got the same ID by
+chance, a late answer to the first query ended the second one. `bug_frees_the_id_at_once` is that. The other
+`bug_` models break one of these rules each, and one of them overlooks every answer.
 
-**One limit is known.** An ID is free again as soon as its query has ended. If the same node is asked again and
-gets the same ID by chance, a late answer to the first query ends the second one. IDs are random, so a new query
-gets that ID in one of 65,536 cases. `known_limit_a_late_answer_ends_the_next_query` is that in the model, and
-`known_limit_a_late_answer_on_the_real_registry` shows it in the real registry, with a chosen ID.
+**Two limits are known.** The network has the last word on how long an answer takes. One that takes twice the
+timeout or longer can still end the next query to the same node, if that has the same ID by chance.
+`known_limit_a_slower_answer_on_the_real_registry` shows it in the real registry, with a chosen ID. And the same
+can happen if an ID was given out early, since none was free. With a timeout of 4 seconds that takes more than
+8,000 queries a second for as long as the rest lasts.
 
 The `test` blocks run the real registry (`bitmagnet-dht/src/transaction/drive.rs`) on a clock that only a step
-moves. A step says which ID comes up next. In one of the blocks all other 65,534 IDs are taken, so that the
-registry really is full. The driver runs in one thread. So a message that arrives just between the end of a wait
-and the release of its ID is in no test here.
+moves. A step says which ID comes up next. The registry has two IDs there, and in one of the blocks all 65,536, of
+which all but two are taken. The driver runs in one thread. So a message that arrives just between the end of a
+wait and the end of its query in the table is in no test here.
+
+Which ID a query gets, and what an answer does, is decided in `transaction/table.rs`, without a lock, a channel or
+a clock. That is [proven](#the-ids-of-the-open-queries) for every table of three IDs.
 
 ```sh
 spock test docs/dev/rust-rewrite/spec/dht_transactions.spock     # needs no database
@@ -1641,7 +1650,7 @@ The line of a harness in `campaigns.txt` ends with the number of its covers and 
 reach. Without one, an assumption that nothing satisfies would make every assertion hold. So these fail the job,
 whatever the list says: a harness without a cover, a cover that is not reached, an assertion of a harness that is not
 reached, and a run without one of Kani's checks. The list has names and not statements, so a proof can get weaker under
-its old name. For that there are the planted bugs: `kani_controls.py` changes the code in 104 places, one at a time, and
+its old name. For that there are the planted bugs: `kani_controls.py` changes the code in 115 places, one at a time, and
 names for each the proof and the check in it that has to fail. A proof that runs out of time or memory has not refused
 anything. CI runs them again if a proof or the code that it is about changes. It divides the modules with harnesses among
 several jobs, and a module that none of them names fails them. The planted bugs are divided too, and
@@ -1743,6 +1752,24 @@ sleeps that long is not part of this.
 `failed_receive.rs` in `bitmagnet-dht`, for every number of failures in a row: the loop that takes every datagram waits
 100 milliseconds after the first, then twice as long each time, and ends after the fifth. That is one and a half seconds
 after the first, if a receive itself takes no time.
+
+### The IDs of the open queries
+
+`table.rs` in `bitmagnet-dht` has a slot for each ID: free, open or resting. Each proof is about one step, from any
+table of three IDs and with any time, so it holds after every history:
+
+- A new query gets an ID that is free, or else the one whose rest ends first. It never gets one that is open, and no
+  other slot changes.
+- It gets none only if all are open, if the source of IDs fails, or if that source came up with taken ones as often
+  as there are IDs.
+- An answer reaches whoever waits only if its ID is open, it comes from the node that was asked, and it is the first.
+  Otherwise nothing changes, and the registry hears what it was: a second one, a late one, one of another node, or
+  one of no query.
+- After a query that was sent, its ID rests until the time that the registry says. After one that was not, it is free.
+
+The table of the program has 65,536 IDs. Nothing in the code depends on that number but how often a loop runs, and
+that step from three to all of them is not proven. When the rest ends is up to the registry, and the driver and a test
+check that.
 
 ### What is trusted
 
