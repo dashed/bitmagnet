@@ -30,6 +30,9 @@ semguard check          # do the rules hold?
 to find those to its own places. It also fails if a place no longer exists, if a file on a list doesn't use its place any
 more, or if Semguard has read fewer files than there are. A rule alone would stay silent in all these cases.
 
+A place that nobody may use and that isn't ours, such as `std::process::exit`, has no definition here. So for that
+`check.py` wants to see that some code of ours names it, for example a test. That code compiles, so the name is real.
+
 ## Add a place
 
 Name the type if only its owner needs it, and not its `new`: `type Mine = Ledger; Mine::new()` gets past a rule about
