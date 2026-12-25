@@ -384,7 +384,7 @@ fn a_freeze_is_no_change_and_every_update_is() {
                     .expect(vacuum);
                 // Otherwise it has frozen nothing, and this would show nothing.
                 let frozen: bool = sqlx::query_scalar(AssertSqlSafe(format!(
-                    "SELECT bool_and(age(xmin) > age(relfrozenxid)) \
+                    "SELECT bool_and(age({table}.xmin) > age(relfrozenxid)) \
                      FROM {table}, pg_class WHERE pg_class.oid = '{table}'::regclass"
                 )))
                 .fetch_one(&mut connection)

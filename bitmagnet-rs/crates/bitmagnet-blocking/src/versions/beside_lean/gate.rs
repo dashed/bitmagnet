@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use sqlx::postgres::PgConnectOptions;
+use sqlx::postgres::{PgConnectOptions, PgSslMode};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
@@ -86,7 +86,8 @@ impl Gate {
                 Self::answers(from_server, to_client, &count, &locks),
             );
         });
-        let options = server.clone().host("127.0.0.1").port(port);
+        // It reads what goes through.
+        let options = (server.clone().host("127.0.0.1").port(port)).ssl_mode(PgSslMode::Disable);
         let gate = Self {
             stops,
             opens,
