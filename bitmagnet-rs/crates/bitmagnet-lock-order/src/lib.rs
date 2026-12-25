@@ -35,7 +35,7 @@ pub enum Lock {
     Hints,
     /// `torrents_torrent_sources`, as well.
     Sources,
-    /// `content` and what hangs on it.
+    /// `content`, all rows of it, and then what several films can share, such as `content_collections`.
     Films,
     /// `deleted_torrents`, the record of deletions.
     Deletions,

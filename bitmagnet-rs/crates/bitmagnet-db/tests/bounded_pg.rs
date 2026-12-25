@@ -263,7 +263,6 @@ async fn a_commit_without_an_answer_is_unknown() {
 #[ignore = "requires a live PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]
 async fn a_write_says_what_became_of_it() {
     let table = Table::new("bounded_write").await;
-    let table = &table;
     // The second step fails at 3.
     let write = async |first: i32, second: i32| {
         let insert = async |mut transaction: OpenTransaction<'_>, number: i32| {

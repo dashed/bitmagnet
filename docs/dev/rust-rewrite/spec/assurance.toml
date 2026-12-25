@@ -22,9 +22,17 @@
 name = "A transaction with a limit and three answers"
 owner = "bitmagnet-rs/crates/bitmagnet-db/src/bounded.rs"
 rules_out = "A lost reply taken for success or for a rollback, a read that writes, a statement that hangs, a limit that somebody forgot"
-state = "In use for reads, in which PostgreSQL refuses to write, and for the worker's writes to come. Two answers only for `sqlx`, which is why the others have to move."
+state = "In use for reads, in which PostgreSQL refuses to write, and as `Write` for the worker's save and deletion of torrents. Two answers only for `sqlx`, which is why the others have to move."
 next = "The writers of the crawler that save sources, then the claim. GraphQL's go with [#44](https://github.com/dashed/bitmagnet/issues/44)."
 guarantees = ["commit-outcome"]
+
+[[abstraction]]
+name = "One order for all locks"
+owner = "bitmagnet-rs/crates/bitmagnet-db/src/write.rs"
+rules_out = "Two transactions that wait for each other, also through a third one or through a second connection of the same program"
+state = "The worker saves and deletes classified torrents with it. A step for a lock that comes too early doesn't compile."
+next = "The crawler's saves, the other deletions, the claim, and the importer. Then a rule that nobody begins a transaction that writes in another way."
+guarantees = ["lock-order", "commit-outcome"]
 
 [[abstraction]]
 name = "A job for a change"
@@ -682,7 +690,7 @@ evidence = ["model lost_replies::*", "driver lost_replies::*", "test worker_pg::
 bypasses = "Everybody who begins a transaction with sqlx: the files under `only_in`. One of them is no program's: `observer.rs` is a tool for tests, and writes only to a test database that is thrown away."
 bounds = "Up to three faults in a history of the worker, and in one of the crawler. The crawler's writer for sources is not driven."
 missing = "The other writers."
-change = "Each write goes through `BoundedTransaction`, whose commit has three answers and a time limit."
+change = "Each write goes through `Write`, whose commit has three answers and a time limit."
 technique = "The list of files that begin a transaction gets shorter with each change, and CI keeps it from growing."
 accept = "Only `bitmagnet-db` begins a transaction that writes."
 priority = "P0"
