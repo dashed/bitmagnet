@@ -13,8 +13,10 @@ pnpm build && pnpm size
 Only through [`src/api`](src/api/index.ts). A page asks with `useQuestion` and changes something with
 `useChange`, in the words of [`types.ts`](src/api/types.ts). ESLint refuses every other way.
 
-A change has three ends: done, refused by the server, or unknown, if its answer was lost. A page has to say
-something in each case. The app never sends a change twice, and asks its questions again after each end.
+A change has four ends: done, refused by the server, unknown, if its answer was lost, or done in part. A page
+has to say something in each case. The app sends a change once. Only if the server says that it has done a part,
+as with a large purge of the queue, the app sends the same again, until nothing is left or it gets nowhere. After
+each end, it asks its questions again.
 [`client.ts`](src/api/client.ts) sends all requests, with one time limit and one kind of error. Each
 server has a file that only translates: [`graphql.ts`](src/api/graphql.ts) for Go and
 [`json.ts`](src/api/json.ts) for Rust, which can't do everything yet.
@@ -22,11 +24,14 @@ server has a file that only translates: [`graphql.ts`](src/api/graphql.ts) for G
 **To add something that the app asks,** add it to `Questions` or `Changes` in `types.ts`. Then it doesn't
 compile until Go's side can do it as well.
 
-**To move something to JSON,** add it to `Ready` in `json.ts` and to `ASKED` in
+**To move a question to JSON,** add it to `Ready` in `json.ts` and to `ASKED` in
 [`sameAnswers.test.ts`](src/test/sameAnswers.test.ts). That test writes the requests of both sides into
 `src/test/recorded/requests.json`, with `pnpm test -u` if there were others. `go_parity` sends them to both
 real servers. Its job in CI keeps the new `answers.json` as `answers-of-today`, or see
 [`recorded.rs`](../bitmagnet-rs/crates/bitmagnet-api/tests/go_parity/recorded.rs) for how to record here.
+
+All changes can go over JSON. [`changes.test.ts`](src/test/changes.test.ts) writes what the app sends for them into
+`src/test/recorded/changes.json`, and `changes_pg.rs` of the API sends that to the real server.
 
 ## Which API the app uses
 

@@ -55,7 +55,8 @@ function operation<Request, Answer, Data, Variables extends object>(
   };
 }
 
-const done = () => undefined;
+/** Go does a change at once. */
+const done = () => 0;
 
 /** The browsers' own limit, as long as Go has none. */
 const TIME_LIMIT_MS = 300_000;
@@ -140,6 +141,7 @@ function torrentPage(result: SearchResult): TorrentPage {
       seeders: item.seeders ?? null,
       title: item.title,
       torrent: {
+        createdAt: item.torrent.createdAt,
         fileExtensions: item.torrent.fileExtensions,
         filesCount: item.torrent.filesCount ?? null,
         magnetUri: item.torrent.magnetUri,
@@ -190,6 +192,7 @@ function torrentDetail(item: DetailItem): TorrentDetail {
       languages: item.languages?.map(({ id, name }) => ({ id, name })) ?? [],
       title: item.title,
     },
+    createdAt: torrent.createdAt,
     dhtFirstSeenAt: item.dhtFirstSeenAt ?? null,
     dhtLastSeenAt: item.dhtLastSeenAt ?? null,
     dhtSeenCount: item.dhtSeenCount,
@@ -222,7 +225,6 @@ const offset = (page: number, limit: number) => Math.max(0, page - 1) * limit;
 
 const startTime = (lastSeconds: number | null) =>
   lastSeconds === null ? undefined : new Date(Date.now() - lastSeconds * 1000).toISOString();
-
 
 const lookup = (where: ContentLookup) => ({
   apisDisabled: where !== "apis",
@@ -281,7 +283,11 @@ export const graphql: Backend = {
         isEstimate: search.totalCountIsEstimate,
       }),
     ),
-    deleteTorrents: operation(TorrentDeleteDocument, ({ infoHashes }) => ({ infoHashes }), done),
+    deleteTorrents: operation(
+      TorrentDeleteDocument,
+      ({ torrents }) => ({ infoHashes: torrents.map(({ infoHash }) => infoHash) }),
+      done,
+    ),
     health: operation(
       HealthCheckDocument,
       () => ({}),
@@ -370,13 +376,13 @@ export const graphql: Backend = {
     ),
     reprocessMany: operation(
       QueueEnqueueReprocessTorrentsBatchDocument,
-      ({ lookup: where, purge, rematch, torrents }) => ({
+      ({ lookup: where, rematch, torrents }) => ({
         input: {
           ...lookup(where),
           classifierRematch: rematch,
           contentTypes: typeof torrents === "string" ? undefined : torrents,
           orphans: torrents === "orphans" ? true : undefined,
-          purge,
+          purge: false,
         },
       }),
       done,
