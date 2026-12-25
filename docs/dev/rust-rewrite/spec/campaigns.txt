@@ -1488,8 +1488,10 @@ driver user_changes::as_before            works  ok in 30 runs, 12 of 15 actions
     never State::ask_again, State::find, State::save: there is no crawler here, and today's purge takes everything at once
 driver user_changes::a_purge_waits        works  refused_enabled at State::commit
 driver user_changes::a_server_classifies  works  diverges at State::commit in contents
-driver user_changes::real_endpoints       works  ok in 30 runs
-driver user_changes::the_endpoints_beside_an_import  works  ok in 5 runs
+driver user_changes::real_endpoints       works  ok in 30 runs, 12 of 15 actions
+    never State::ask_again, State::find, State::save: there is no crawler here, and today's purge takes everything at once
+driver user_changes::the_endpoints_beside_an_import  works  ok in 5 runs, 7 of 9 actions
+    never State::ask_again, State::save: today's purge takes everything at once, and this model has no crawler
 driver user_changes::bug_real_endpoints_only_read  works  diverges at State::send in requests
 
 # What a search that is over leaves behind in PostgreSQL.
