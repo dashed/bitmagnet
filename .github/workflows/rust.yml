@@ -317,6 +317,9 @@ jobs:
       - name: Search for a text without a word
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         run: cargo test -p bitmagnet-search-query --test without_words_pg -- --ignored
+      - name: Search for the same words again and again
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        run: cargo test -p bitmagnet-search-query --test plans_pg -- --ignored
       - name: Fill the indexes from that database
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         run: |
@@ -1424,6 +1427,7 @@ jobs:
           save-if: ${{ github.event_name == 'push' }}
       # From here on, a test binary in which no test runs fails its step.
       - name: Start the record of what runs
+        id: record
         working-directory: ${{ github.workspace }}
         run: |
           npm install --global spock-cli@0.18.0
@@ -1438,7 +1442,9 @@ jobs:
           rm -f "$SPOCK_DRIVE_HAPPENED"
           docs/dev/rust-rewrite/spec/campaigns.py drivers
           cat "$SPOCK_DRIVE_HAPPENED"
+      # Also after a driver has failed, so that one run shows all that is wrong.
       - name: Send generated searches to the JSON API and to Go's server
+        if: ${{ !cancelled() && steps.record.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
         env:
           CGO_ENABLED: "0"
