@@ -26,6 +26,9 @@ use super::{as_usize, Reason, Stage, REASONS};
 /// it, and all places of that one work or are held back. While they wait for the maintenance,
 /// for a second at most, the brake can be there.
 ///
+/// If none is free, the stage is not yet the brake: it can be just large enough for what
+/// arrives. It is only if more and more waits in the queue in front of it, which is not here.
+///
 /// If many are held back, more places don't help much.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DhtCrawlerStagePlaces {

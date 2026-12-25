@@ -267,7 +267,7 @@ fn register_places_metrics(source: &WriterSnapshotSource) {
     let metrics: [(&str, &str, Value); 8] = [
         (
             "bitmagnet_dht_crawler_free_places",
-            "Places of a crawler stage that could take more work.",
+            "Places of a crawler stage that could take more work. If there are none, the stage can still be just large enough for what arrives.",
             |places| places.free as f64,
         ),
         (

@@ -1,0 +1,137 @@
+# How the process_torrent worker counts, logs and reports a deletion that failed, and whether it asks
+# for its rights on the filter before it takes a job. That the program's /metrics has the counter is
+# checked by queue_worker_drive.rs, which this list doesn't run.
+
+[programs.worker_pg]
+cargo = "-p bitmagnet-processor --test worker_pg"
+databases = { BITMAGNET_PROCESSOR_TEST_DATABASE_URL = "bitmagnet_processor_writer_load_test" }
+
+[programs.unit]
+cargo = "-p bitmagnet-processor --lib"
+
+[[bugs]]
+name = "a missing right to lock the torrents is no failed deletion"
+file = "crates/bitmagnet-processor/src/persist.rs"
+edits = [
+  { old = "            error => Self::Blocking(error),\n", new = """
+            BlockError::Hold(source) => Self::Database(source),
+            error => Self::Blocking(error),
+""" },
+]
+caught_by = [
+  { program = "worker_pg", test = "a_failed_deletion_names_its_cause", message = 'right: Some("job failed to process: blocking whole-torrent deletes failed: failed to lock the torrents: permission denied for table torrent_hints")' },
+]
+
+[[bugs]]
+name = "a commit that fails is no failed deletion"
+file = "crates/bitmagnet-processor/src/persist.rs"
+edits = [
+  { old = "            error => Self::Blocking(error),\n", new = """
+            BlockError::Commit(source) => Self::Database(source),
+            error => Self::Blocking(error),
+""" },
+]
+caught_by = [
+  { program = "worker_pg", test = "a_failed_deletion_names_its_cause", message = 'right: Some("job failed to process: blocking whole-torrent deletes failed: failed to commit blocked torrents: refused at the commit")' },
+]
+
+[[bugs]]
+name = "a job that can't ask the filter is not counted"
+file = "crates/bitmagnet-processor/src/worker.rs"
+edits = [
+  { old = "let op = self.count_blocking_failure(&error, sqlstate.as_deref());", new = "let op = error.step().label();" },
+]
+caught_by = [
+  { program = "worker_pg", test = "a_failed_deletion_names_its_cause", message = 'left: {"op=\"bloom_filter\",sqlstate_class=\"42501\"": 3,' },
+]
+
+[[bugs]]
+name = "each failure counts as one of the torrents"
+file = "crates/bitmagnet-processor/src/worker.rs"
+edits = [
+  { old = "let op = error.step().label();", new = 'let op = "delete_torrents";' },
+]
+caught_by = [
+  { program = "worker_pg", test = "a_failed_deletion_names_its_cause", message = 'op=\"bloom_filter\" sqlstate=\"42501\" error=failed to read the filter of blocked torrents: permission denied for table bloom_filters"]' },
+]
+
+[[bugs]]
+name = "a missing right counts with the rest of its class"
+file = "crates/bitmagnet-processor/src/worker.rs"
+edits = [
+  { old = '["42501", "55P03", "08", "40", "42", "53", "57"]', new = '["42", "42501", "55P03", "08", "40", "53", "57"]' },
+]
+caught_by = [
+  { program = "worker_pg", test = "a_failed_deletion_names_its_cause", message = 'left: {"op=\"delete_torrents\",sqlstate_class=\"42\"": 1}' },
+]
+
+[[bugs]]
+name = "the counter does not start at zero"
+file = "crates/bitmagnet-processor/src/worker.rs"
+edits = [
+  { old = "            counter.with_label_values(&[op.label(), class]);\n", new = "" },
+]
+caught_by = [
+  { program = "worker_pg", test = "a_failed_deletion_names_its_cause", message = "left: 0 right: 27" },
+]
+
+[[bugs]]
+name = "a lock that is not free in time counts as other"
+file = "crates/bitmagnet-processor/src/worker.rs"
+edits = [
+  { old = ".find(|class| sqlstate.starts_with(class))", new = '.find(|class| *class != "55P03" && sqlstate.starts_with(class))' },
+]
+caught_by = [
+  { program = "worker_pg", test = "a_job_waits_for_a_locked_filter_without_losing_a_run", message = 'left: {"op=\"bloom_filter\",sqlstate_class=\"other\"": 1}' },
+]
+
+[[bugs]]
+name = "a lock that is not free in time is not counted"
+file = "crates/bitmagnet-processor/src/worker.rs"
+edits = [
+  { old = "        let op = self.count_blocking_failure(error, sqlstate.as_deref());\n", new = """
+        let op = if matches!(error, BlockError::Locked { .. }) {
+            error.step().label()
+        } else {
+            self.count_blocking_failure(error, sqlstate.as_deref())
+        };
+""" },
+]
+caught_by = [
+  { program = "worker_pg", test = "a_job_waits_for_a_locked_filter_without_losing_a_run", message = 'left: {} right: {"op=\"bloom_filter\",sqlstate_class=\"55P03\"": 1}' },
+  { program = "unit", test = "worker::tests::only_a_locked_filter_does_not_fail_the_job", message = "left: 1 right: 2" },
+]
+
+[[bugs]]
+name = "a lock that is not free in time fails the job"
+file = "crates/bitmagnet-processor/src/worker.rs"
+edits = [
+  { old = "        if matches!(error, BlockError::Locked { .. }) {\n", new = "        if false {\n" },
+]
+caught_by = [
+  { program = "worker_pg", test = "a_job_waits_for_a_locked_filter_without_losing_a_run", message = "the job did not wait for the filter" },
+]
+
+[[bugs]]
+name = "the program starts without asking for its rights"
+file = "crates/bitmagnet-processor/src/bin/bitmagnet-process-torrent-worker.rs"
+edits = [
+  { old = """
+    bitmagnet_blocking::check_rights(&pool)
+        .await
+        .context("checking the rights on the filter of deleted torrents")?;
+""", new = "" },
+]
+caught_by = [
+  { program = "worker_pg", test = "start::the_program_takes_no_job_without_its_rights_on_the_filter", message = "the worker runs with None" },
+]
+
+[[bugs]]
+name = "the program asks only for the right to read"
+file = "crates/bitmagnet-blocking/src/filter.rs"
+edits = [
+  { old = "lo_open(f.oid, 131072)", new = "lo_open(f.oid, 262144)" },
+]
+caught_by = [
+  { program = "worker_pg", test = "start::the_program_takes_no_job_without_its_rights_on_the_filter", message = 'the worker runs with Some("SELECT")' },
+]
