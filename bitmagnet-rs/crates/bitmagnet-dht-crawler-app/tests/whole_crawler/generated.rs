@@ -20,6 +20,8 @@ use super::run::{self, is_welcome, Case, Outcome, Trouble, SCALING_FACTOR};
 /// How many nodes hear of each hash.
 const COPIES: usize = 2;
 const WORLDS: usize = 12;
+/// The worlds for this one have all of [`KINDS`]. `new-seeds.yml` takes another one each week.
+const SEED: u64 = 20_261_225;
 /// When a node is asked for hashes a second time.
 const AGAIN: Duration = Duration::from_secs(60);
 
@@ -170,7 +172,7 @@ fn case(g: &mut Source) -> Case {
     }
 }
 
-/// Every kind of trouble. The campaign fails for each one that a program never met.
+/// Every kind of trouble. With [`SEED`] the campaign fails for each one that a program never met.
 const KINDS: [&str; 31] = [
     "a node that never answers",
     "a node that answers late",
@@ -332,7 +334,7 @@ fn met(case: &Case, outcome: &Outcome) -> BTreeSet<&'static str> {
 fn both_crawlers_save_the_same_of_generated_worlds() {
     let config = Config::default()
         .name("whole_crawler")
-        .seed(20_261_225)
+        .seed(SEED)
         .tests(1)
         // A smaller world takes as long as a large one: minutes.
         .no_shrink()
@@ -360,6 +362,9 @@ fn both_crawlers_save_the_same_of_generated_worlds() {
     });
     println!("{report}");
     report.assert_passed();
+    if report.seed != SEED {
+        return;
+    }
     for program in Program::BOTH {
         for kind in KINDS {
             let label = format!("{program:?}: {kind}");
