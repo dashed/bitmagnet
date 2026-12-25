@@ -3,6 +3,7 @@
 bitmagnet-batch-plan        BatchPlan
 bitmagnet-import-lines      ImportLines
 bitmagnet-job-plan          JobPlan
+bitmagnet-lock-order        LockOrder
 bitmagnet-routing-tree      RoutingTree
 bitmagnet-stage-ledger      StageLedger    Ledger::new=with_limit
 bitmagnet-stage-places      StagePlaces

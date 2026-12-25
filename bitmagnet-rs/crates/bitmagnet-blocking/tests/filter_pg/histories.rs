@@ -251,7 +251,9 @@ async fn delete(
             .map(|()| BTreeSet::new()),
         Who::Job => {
             let held = UnchangedTorrents::begin(&pool, &BTreeMap::new(), &read).await?;
-            held.commit().await.map(|left| left.into_iter().collect())
+            held.commit()
+                .await
+                .map(|written| written.changed.into_iter().collect())
         }
     }
 }
