@@ -385,6 +385,7 @@ written out in Rust. The last column has the first wrong answer.
 - **No bug takes the proof of `branch_counts_are_true`, `bucket_counts_are_true` or `at_most_160_levels`.** They say
   what is part of the definition of a tree that stands for a set. What shows that the code keeps to it is
   `every_history`, which falls with each planted bug that leaves a wrong count.
+- **No bug can take the proof of `each_id_has_its_bytes`.** It is about the specification alone.
 
 Two mistakes in `Spec.lean`, with the right code, stop `put_spec` too: a bucket that never has room, and one with
 room for one more than its capacity. CI doesn't run these two.
