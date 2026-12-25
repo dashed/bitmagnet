@@ -255,7 +255,7 @@ caught_by = [
 name = "each table gets only the first rows of a large batch"
 file = "crates/bitmagnet-dht-crawler/src/pg_save.rs"
 edits = [
-  { old = "rows.chunks(at_most).enumerate().map(", new = "rows.chunks(at_most).take(1).enumerate().map(" },
+  { old = "chunks(rows, at_most).map(", new = "chunks(rows, at_most).take(1).map(" },
 ]
 caught_by = [
   { program = "save_pg", test = "cases::a_job_that_waits_is_enough", message = "left: Ended(Rejected) right: Commits" },
