@@ -103,9 +103,15 @@ caught_by = [
 ]
 
 [[bugs]]
-name = "the loop flushes while a job runs"
+name = "the loop flushes while a job runs, instead of between two"
 file = "crates/bitmagnet-queue/src/worker.rs"
 edits = [
+  { old = """
+        worker.flush_if_due().await;
+        worker.clean_up_if_due(&mut stop).await;
+""", new = """
+        worker.clean_up_if_due(&mut stop).await;
+""" },
   { old = "            self.queue.seen(Event::Claimed(&job));\n", new = """
             self.queue.seen(Event::Claimed(&job));
             if self.flush_at.is_some_and(|at| Instant::now() >= at) {

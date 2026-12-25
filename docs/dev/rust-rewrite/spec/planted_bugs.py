@@ -178,7 +178,8 @@ def catch_it(catch, printed):
     said = panics(printed, catch.test)
     if not said:
         raise NotCaught("the test passes")
-    first = in_one_line(said[0].strip().split("\n")[0])[:200]
+    first = in_one_line(said[0].strip().split("\n")[0])
+    first = first if len(first) <= 120 else f"{first[:120]}…"
     message = in_one_line(catch.message)
     if not any(message in in_one_line(text) for text in said):
         print(printed[-4000:], flush=True)
