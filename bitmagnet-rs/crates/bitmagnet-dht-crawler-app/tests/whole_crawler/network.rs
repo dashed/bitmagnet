@@ -27,6 +27,26 @@ const NODES: usize = 8;
 /// A crawler waits for four seconds.
 const LATE: Duration = Duration::from_secs(6);
 
+/// What a hash that nobody has starts with.
+const RUMOUR: [u8; 12] = *b"nobody has: ";
+
+/// A hash that no node has named before, and that no peer has. Both crawlers leave a node alone for
+/// more than five minutes after an answer without a new hash. They often ask twice before the first
+/// answer is there, so the second one would be such an answer, and what appears later would be found
+/// after the end of the test.
+fn a_rumour(node: usize, nth: usize) -> Hash {
+    let mut hash = [0; 20];
+    hash[..12].copy_from_slice(&RUMOUR);
+    let number = |number| u32::try_from(number).expect("a small number").to_be_bytes();
+    hash[12..16].copy_from_slice(&number(node));
+    hash[16..].copy_from_slice(&number(nth));
+    hash
+}
+
+pub(crate) fn is_a_rumour(hash: &Hash) -> bool {
+    hash.starts_with(&RUMOUR)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Asks {
     Ping,
@@ -338,8 +358,11 @@ impl Played {
         hash("id").ok_or("no ID")?;
         let known = || -> Result<_, &'static str> {
             let hash = hash("info_hash").ok_or("no info hash")?;
-            let about = self.directory.find(&hash).ok_or("a hash of nobody")?;
-            Ok((Some(about), hash))
+            let about = self.directory.find(&hash);
+            if about.is_none() && !is_a_rumour(&hash) {
+                return Err("a hash of nobody");
+            }
+            Ok((about, hash))
         };
         let (asks, (about, target)) = match text("q") {
             Some(b"ping") => (Asks::Ping, (None, [0; 20])),
@@ -392,6 +415,8 @@ impl Played {
                 self.directory
                     .hash(*there[(nth * SAMPLES + n) % there.len()])
             });
+            let rumour = (there.len() < SAMPLES).then(|| a_rumour(node, nth));
+            let names = names.chain(rumour.into_iter().flatten());
             answer.push(("samples", Value::Bytes(names.collect())));
             let count = i64::try_from(there.len()).expect("a count");
             answer.push(("num", Value::Number(count)));
