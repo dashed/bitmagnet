@@ -1,0 +1,35 @@
+name: Go's pool (trial)
+on:
+  push:
+    branches: [try/go-pool]
+permissions:
+  contents: read
+jobs:
+  pool:
+    name: the pool keeps places for whoever asks it directly
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      POSTGRES_DSN: postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23.6"
+      - name: With the repair
+        run: go test -tags integration -count=1 -v ./internal/database/postgres
+      - name: Without it, the test has to fail
+        if: ${{ !cancelled() }}
+        run: |
+          sed -i 's/^\(\t*\)db.SetMaxOpenConns(int(p.Config.PoolMaxConns))$/&\n\1db.SetMaxIdleConns(int(p.Config.PoolMaxConns))/' internal/database/postgres/postgres.go
+          git diff --exit-code && exit 1
+          if go test -tags integration -count=1 -v ./internal/database/postgres | tee out; then exit 1; fi
+          grep 'there is no connection left' out
