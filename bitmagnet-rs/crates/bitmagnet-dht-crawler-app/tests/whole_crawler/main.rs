@@ -29,6 +29,7 @@ use std::any::Any;
 use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::net::Ipv4Addr;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use bitmagnet_crawler_network::{
@@ -55,6 +56,14 @@ fn runtime() -> Runtime {
         .enable_all()
         .build()
         .unwrap()
+}
+
+/// Whoever starts crawlers holds this. Side by side, the tests would take each other's addresses, and
+/// one after the other because of `--test-threads=1`, they print in a way that `campaigns.py` can't read.
+fn alone() -> MutexGuard<'static, ()> {
+    static ALONE: Mutex<()> = Mutex::new(());
+    // It guards nothing that a test that failed could have left broken.
+    ALONE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Addresses for tests that don't leave this machine. No crawler would take them.
@@ -297,6 +306,7 @@ fn a_peer_does_what_its_world_says() {
 #[test]
 #[ignore = "requires a network namespace, BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL and BITMAGNET_GO_PROGRAM"]
 fn both_crawlers_save_the_same_torrents() {
+    let _alone = alone();
     let (world, welcome) = small::world();
     // What is expected of a world is worked out from it. Here it's written by hand as well.
     for number in 0..world.torrents.len() {

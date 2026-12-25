@@ -2325,6 +2325,12 @@ What a crawler must do with each torrent follows from the world. Some of it is l
 two nodes is asked first. Then only the rest is compared. The campaign fails for each kind of trouble
 that one of the programs never met.
 
+The checks of a pull request always use the same seed, so a failure there comes from the change. Each
+week `new-seeds.yml` runs this campaign and the next one with a seed of its own, and shows it in the
+summary. It doesn't ask for every kind of trouble. If it fails, the same worlds come again with
+`gh workflow run new-seeds.yml -f seed=SEED`. Once the bug is fixed, write that seed's world into
+`generated.rs` as a case of its own, so that every pull request runs it.
+
 A rollback or a lost reply must hit a batch with torrents. The first trial runs also took a batch of
 counts for one. So they prove nothing about these two kinds for our crawler.
 

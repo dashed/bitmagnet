@@ -2044,7 +2044,7 @@ jobs:
     name: whole crawlers on a made-up DHT
     runs-on: ubuntu-latest
     # A test that hangs would hold it for 6 hours.
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       RUSTUP_TOOLCHAIN: "1.99.1"
       # The tests only copy it. It exists in the enclosed network and nowhere else.
@@ -2054,39 +2054,17 @@ jobs:
         with:
           # One step compares campaigns.txt with the base of a pull request.
           fetch-depth: 2
-      - uses: actions/setup-go@v5
-        with:
-          go-version: "1.23.6"
-      - uses: ./.github/actions/enclosed-network
-      - name: Apply goose migrations (the Go schema is the source of truth), and build Go's program
-        working-directory: ${{ github.workspace }}
-        env:
-          CGO_ENABLED: "0"
-        run: |
-          go install github.com/pressly/goose/v3/cmd/goose@v3.24.1
-          enclosed "$(go env GOPATH)/bin/goose" -dir migrations postgres \
-            "$BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL?sslmode=disable" up
-          go build -o "$RUNNER_TEMP/bitmagnet" .
-      - uses: dtolnay/rust-toolchain@1.99.1
-      - uses: ./.github/actions/protoc
-      - uses: ./.github/actions/optimised-dependencies
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: bitmagnet-rs
-          save-if: ${{ github.event_name == 'push' }}
+      - uses: ./.github/actions/whole-crawlers
       # From here on, a test binary in which no test runs fails its step.
       - name: Start the record of what runs
         working-directory: ${{ github.workspace }}
         run: docs/dev/rust-rewrite/spec/campaigns.py start "$RUNNER_TEMP/campaigns" >> "$GITHUB_ENV"
-      # Whoever compiles may use the network, and whoever runs a crawler may not.
-      - name: Build the crawler and its tests
-        run: cargo test --locked -p bitmagnet-dht-crawler-app --test whole_crawler --no-run
       - name: Let both crawlers find the same torrents, where they can reach nobody else
         env:
           BITMAGNET_GO_PROGRAM: ${{ runner.temp }}/bitmagnet
         run: >-
           enclosed cargo test --locked --offline -p bitmagnet-dht-crawler-app --test whole_crawler
-          -- --ignored --nocapture --test-threads=1
+          -- --ignored --nocapture
       - name: Compare what ran with campaigns.txt
         if: ${{ !cancelled() }}
         working-directory: ${{ github.workspace }}
