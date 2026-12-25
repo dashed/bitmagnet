@@ -8,7 +8,8 @@ use bitmagnet_dht::queue::{
     queue, PersistSource, PersistTorrent, QueueInput, QueueReceiver, RequestMetaInfo,
 };
 use bitmagnet_dht::{Id20, ScrapeBloomFilter};
-use bitmagnet_metainfo::ParsedInfo;
+
+use crate::budget::DhtHeldInfo;
 
 /// How much the queue to request-metainfo takes, as in Go.
 pub(crate) const DHT_REQUEST_META_INFO_ROUTE_CAPACITY: usize = 100;
@@ -32,7 +33,7 @@ pub struct DhtMetaInfoRequest {
 pub struct DhtPersistTorrentRequest {
     pub info_hash: Id20,
     pub source_node_addr: SocketAddr,
-    pub meta_info: Arc<ParsedInfo>,
+    pub meta_info: Arc<DhtHeldInfo>,
 }
 
 /// A hash, the DHT node that named it, and its answer to a scrape. `peers_bloom` becomes the

@@ -27,7 +27,7 @@ const FIXTURE_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../testdata/parity/dht/dht_crawler_persist_sources.jsonl"
 ));
-const FIXTURE_SHA256: &str = "456d51e46e46be84619503544d918425134ef50b69fc3f99fbf9dc36e9370cf0";
+const FIXTURE_SHA256: &str = "082df0ef657f65335b5de2702f5416fbc11f3eabe7c5cd50bbdef73f12c68dc1";
 
 const FIXTURE_IDS: [&str; 4] = [
     "production_source_factory_batcher_lifecycle_model_sql_and_schema_contract",
@@ -94,7 +94,7 @@ const NORMALIZED_AST: [(&str, &str); 16] = [
     ),
     (
         "batching.NewBatchingChannel",
-        "2c9a3fa894f82680a8cb8437d8dbad6d3bc2da9a7594c83553ef7650dd472dc6",
+        "2dfb94af6c9f1dd45aac6e4cac3b9a08de7efa594fe803fae44c82b5fcf20066",
     ),
     (
         "batching.Out",
@@ -102,7 +102,7 @@ const NORMALIZED_AST: [(&str, &str); 16] = [
     ),
     (
         "batching.batch",
-        "ebedd32544fc4a53c3cb016fd883da2e76267dd492a7c5f88ba2ebcf8232858c",
+        "0a65e58a851af5aef9a85ea40bd45b0f22d25a7f3021791fd20780245499ba94",
     ),
     (
         "batching.flush",
@@ -126,7 +126,7 @@ const NORMALIZED_AST: [(&str, &str); 16] = [
     ),
     (
         "factory.New",
-        "925b78c06c8551627d9332adb8adb6d0cb80229723a59d659a567b0c22c56b23",
+        "b8deaa2d6bf3f2c2e4d13bfc3b8750579353f04624aaccfa3da978e971de56ec",
     ),
     (
         "model.NewNullUint",
@@ -173,7 +173,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 16] = [
     (
         "internal/concurrency/batching_channel.go",
         include_bytes!("../../../../internal/concurrency/batching_channel.go"),
-        "72b3c9fd5fbc8ecbfb0ba2bc2ed5e6c1d45de01f03d3e015b2467f114ec70975",
+        "1bef890c6494e6c91179ca9edbdc50c6a948da172add952eeb30f6080480be71",
     ),
     (
         "internal/dhtcrawler/config.go",
@@ -183,17 +183,17 @@ const GO_SOURCES: [(&str, &[u8], &str); 16] = [
     (
         "internal/dhtcrawler/crawler.go",
         include_bytes!("../../../../internal/dhtcrawler/crawler.go"),
-        "4165213d40d4cf8fe84c20b763fff8d271781229ff7270e57a6056aacbe446e7",
+        "cdbe9ec768c909309834ba30e2329980169d0058086e10d988d0f8b8cbd88360",
     ),
     (
         "internal/dhtcrawler/factory.go",
         include_bytes!("../../../../internal/dhtcrawler/factory.go"),
-        "7cae22f53c257ab06dc34ea22a02917c2bee881be7d00a13d0006cb56f51d4ef",
+        "c21d0f76eacb3b5e8bac15bbcd8ca4d790d3c239da06b0668ca6f0c3da763d65",
     ),
     (
         "internal/dhtcrawler/persist.go",
         include_bytes!("../../../../internal/dhtcrawler/persist.go"),
-        "4e10204734c1f75ca002a9c04efc98500dc02f07f5bd1dc000d4fc13254c87c8",
+        "a9d118742ebc41fb9350f7d358bf360f58a44e54700a08f8f38822399bf0f315",
     ),
     (
         "internal/dhtcrawler/scrape.go",
@@ -218,7 +218,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 16] = [
     (
         "internal/protocol/id.go",
         include_bytes!("../../../../internal/protocol/id.go"),
-        "e1947e2b4af4cc008f5bb8cf5000ebfe784a82e119cb0418c2a74c3ed5f8c26f",
+        "2258d8a0ef4ba12175248d5845227cdc957da969038d3a5d2d26aa3354d13ce3",
     ),
     (
         "migrations/00001_init.sql",
@@ -241,7 +241,7 @@ const PREREQUISITE_FIXTURES: [(&str, &[u8], &str); 2] = [
     (
         "testdata/parity/dht/dht_crawler_scrape.jsonl",
         include_bytes!("../../../../testdata/parity/dht/dht_crawler_scrape.jsonl"),
-        "a17d135e6e32ba265fb075dabc1a5537c8b4b1cdf1e1a90834202ddb69179cdd",
+        "1716ce1623ea9d669f1b265a230e0efdc0e60f882498baa8c7bc28e5b9cbb889",
     ),
     (
         "testdata/parity/dht/scrape_bloom.jsonl",

@@ -12,8 +12,9 @@
 //!   ([`DhtCrawlerStagePlaces`]), so a stage that is held up does not look like one
 //!   that has too much to do.
 //! - **A batch** goes to work when it is full, when its first item has waited long
-//!   enough, or when nobody can send any more. While all places are taken, the
-//!   stage takes nothing from its queue.
+//!   enough, or when nobody can send any more. It also does if its items hold much
+//!   memory ([`Batches::early`]). While all places are taken, the stage takes
+//!   nothing from its queue.
 //! - **The queue.** The stage takes items until nobody can send it any more, also
 //!   while the crawler stops. So no sender waits for a stage that no longer
 //!   receives.
@@ -34,7 +35,7 @@
 //!   put a result for the next stage in its place ([`Rest`]). The reasons are an enum of
 //!   the stage. So a hash that ends without one does not compile.
 
-use std::future::Future;
+use std::future::{pending, Future};
 use std::marker::PhantomData;
 use std::ops::Deref;
 use std::panic::resume_unwind;
@@ -47,6 +48,7 @@ use bitmagnet_stage_ledger::{Ended as HowItEnded, HandedOn, Next};
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::{sleep_until, Instant};
 
+use crate::budget::Budget;
 use crate::time_left::TimeLeft;
 
 mod books;
@@ -135,8 +137,8 @@ impl<From> Handed<From> {
 pub(crate) trait Takes<T> {
     type Input;
 
-    /// How long the first item of a batch waits for others.
-    fn within(&self) -> Duration;
+    /// When a batch goes to work that is not full.
+    fn batches(self) -> Batches;
     fn input(batch: Batch<T>) -> Self::Input;
 }
 
@@ -146,8 +148,11 @@ pub(crate) struct Singles;
 impl<T> Takes<T> for Singles {
     type Input = T;
 
-    fn within(&self) -> Duration {
-        Duration::ZERO
+    fn batches(self) -> Batches {
+        Batches {
+            within: Duration::ZERO,
+            early: None,
+        }
     }
 
     fn input(batch: Batch<T>) -> T {
@@ -157,18 +162,24 @@ impl<T> Takes<T> for Singles {
     }
 }
 
+/// How often a stage looks whether a batch has to go to work early. More often, the
+/// batches would get too small.
+const LOOK_INTERVAL: Duration = Duration::from_secs(1);
+
 /// In batches. The first item of one waits no longer than `within`. How many a batch has at
 /// most is in the books.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Batches {
     pub(crate) within: Duration,
+    /// The items have shares of this. While it fills up, they don't wait for more.
+    pub(crate) early: Option<Budget>,
 }
 
 impl<T> Takes<T> for Batches {
     type Input = Batch<T>;
 
-    fn within(&self) -> Duration {
-        self.within
+    fn batches(self) -> Self {
+        self
     }
 
     fn input(batch: Batch<T>) -> Batch<T> {
@@ -258,7 +269,7 @@ where
     books.takes_from(queue.length());
     let stage = Arc::new(stage);
     let mut time = time.into();
-    let mut intake = Intake::new(queue, takes.within(), books);
+    let mut intake = Intake::new(queue, takes.batches(), books);
     let mut tasks = JoinSet::new();
     let mut first_panic = None;
     loop {
@@ -272,8 +283,6 @@ where
                 tasks.abort_all();
             }
             Next::Wait(wait) => {
-                #[expect(clippy::disallowed_methods, reason = "a time limit for the batch")]
-                let batch_is_due = sleep_until(intake.due);
                 tokio::select! {
                     biased;
                     () = time.is_up() => books.time_is_up(),
@@ -282,7 +291,7 @@ where
                         books.task_ended(panic.is_some());
                         first_panic = first_panic.or(panic);
                     }
-                    () = batch_is_due, if wait.is_until_due() => books.is_due(),
+                    () = intake.due.comes(), if wait.is_until_due() => books.is_due(),
                     item = intake.queue.recv(), if wait.is_for_an_item() => match item {
                         Some(item) => intake.take(item),
                         None => books.nobody_sends(),
@@ -306,25 +315,67 @@ async fn see_through<S: Stage>(stage: Arc<S>, input: S::Input, mut held: Held<S>
     held.end(rest);
 }
 
+/// When the batch that fills up goes to work, even if it is not full.
+struct Due {
+    batches: Batches,
+    at: Instant,
+    /// When to look the next time whether it has to go early.
+    look: Instant,
+}
+
+impl Due {
+    fn new(batches: Batches) -> Self {
+        let now = Instant::now();
+        Self {
+            batches,
+            at: now,
+            look: now,
+        }
+    }
+
+    fn first_item_came(&mut self) {
+        self.at = Instant::now() + self.batches.within;
+    }
+
+    /// Ends when it goes. Nothing is lost if this is dropped before.
+    async fn comes(&mut self) {
+        #[expect(clippy::disallowed_methods, reason = "a time limit for the batch")]
+        let mut has_waited = pin!(sleep_until(self.at));
+        let Some(budget) = &self.batches.early else {
+            return has_waited.await;
+        };
+        loop {
+            #[expect(clippy::disallowed_methods, reason = "looks again and again")]
+            let next_look = sleep_until(self.look);
+            tokio::select! {
+                biased;
+                () = &mut has_waited => return,
+                () = next_look => {}
+            }
+            self.look = Instant::now() + LOOK_INTERVAL;
+            if budget.is_filling() {
+                return;
+            }
+        }
+    }
+}
+
 /// The receiving end: the queue, and the batch that fills up. When it is dropped,
 /// nobody can send any more, and what is left is counted.
 struct Intake<'a, P, I, R> {
     queue: &'a mut QueueReceiver<P, I>,
-    within: Duration,
     books: &'a Books<R>,
     batch: Vec<I>,
-    /// When the batch goes to work, even if it is not full.
-    due: Instant,
+    due: Due,
 }
 
 impl<'a, P, I, R> Intake<'a, P, I, R> {
-    fn new(queue: &'a mut QueueReceiver<P, I>, within: Duration, books: &'a Books<R>) -> Self {
+    fn new(queue: &'a mut QueueReceiver<P, I>, batches: Batches, books: &'a Books<R>) -> Self {
         Self {
             queue,
-            within,
             books,
             batch: Vec::new(),
-            due: Instant::now(),
+            due: Due::new(batches),
         }
     }
 
@@ -333,7 +384,7 @@ impl<'a, P, I, R> Intake<'a, P, I, R> {
     fn take(&mut self, item: I) {
         if self.books.take() {
             if self.batch.is_empty() {
-                self.due = Instant::now() + self.within;
+                self.due.first_item_came();
             }
             self.batch.push(item);
         }
@@ -368,6 +419,7 @@ impl<P, I, R> Drop for Intake<'_, P, I, R> {
 mod tests {
     use std::future::{pending, poll_fn};
     use std::num::NonZeroUsize;
+    use std::sync::Mutex;
     use std::task::Poll;
 
     use bitmagnet_dht::queue::{queue, GetPeers, Triage};
@@ -491,6 +543,26 @@ mod tests {
         }
     }
 
+    /// Notes when each batch came, and how many items it had.
+    struct NotesSizes(Instant, Arc<Mutex<Vec<(u64, usize)>>>);
+
+    impl Stage for NotesSizes {
+        type At = Triage;
+        type Input = Batch<Item>;
+        type Found = ();
+        type Reason = Why;
+
+        async fn work(&self, batch: Batch<Item>, _: &mut Held<Self>) -> Rest<Why> {
+            let size = (self.0.elapsed().as_secs(), batch.len());
+            self.1.lock().unwrap().push(size);
+            Rest::Leave(Why::NothingToDo)
+        }
+
+        async fn hand_on(&self, (): ()) -> Handed<Triage> {
+            unreachable!("it finds nothing")
+        }
+    }
+
     fn room_for<To: At, T>(limit: usize) -> (QueueInput<To, T>, QueueReceiver<To, T>) {
         queue(NonZeroUsize::new(limit).unwrap())
     }
@@ -517,6 +589,7 @@ mod tests {
         async fn start_in_batches(items: &[Item]) -> Self {
             let batches = Batches {
                 within: Duration::from_secs(1),
+                early: None,
             };
             Self::start_with(|next| InBatches(Scripted(next)), batches, (1, 3), items).await
         }
@@ -866,6 +939,7 @@ mod tests {
         }
         let batches = Batches {
             within: Duration::from_secs(1),
+            early: None,
         };
         let stage = InBatches(Scripted(room_for(1).0.sent_by()));
         let books = Books::default();
@@ -885,6 +959,51 @@ mod tests {
         assert_eq!(counts.taken, 1);
         assert_eq!(counts.dropped, 1);
         assert_eq!(counts.queue_dropped, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_goes_to_work_early_while_memory_fills_up() {
+        let budget = Budget::new(1024);
+        let mut share = budget.share();
+        let (input, mut queue) = room_for::<Triage, _>(10);
+        let books = Books::default();
+        books.begin(NonZeroUsize::MIN, NonZeroUsize::new(100).unwrap());
+        let batches = Batches {
+            within: Duration::from_secs(60),
+            early: Some(budget),
+        };
+        let began = Instant::now();
+        // There is an item every 100 ms, and the memory fills up after 5 s.
+        let sender = tokio::spawn(async move {
+            for number in 0.. {
+                if number == 50 {
+                    share.resize(256, Instant::now()).await.unwrap();
+                }
+                if input.send(Finds(0)).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        });
+        let sizes = Arc::default();
+        let stage = NotesSizes(began, Arc::clone(&sizes));
+        run(
+            stage,
+            &mut queue,
+            batches,
+            &books,
+            sleep(Duration::from_secs(9)),
+        )
+        .await;
+        sender.abort();
+        let sizes = sizes.lock().unwrap();
+        // Not at once for each item, but once a second.
+        let [(first, _), (second, few), (third, _), ..] = sizes[..] else {
+            panic!("{sizes:?}");
+        };
+        assert!((5..=6).contains(&first), "{sizes:?}");
+        assert_eq!([second, third], [first + 1, first + 2], "{sizes:?}");
+        assert!((9..=11).contains(&few), "{sizes:?}");
     }
 
     #[tokio::test]

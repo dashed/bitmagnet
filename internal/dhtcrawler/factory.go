@@ -14,6 +14,7 @@ import (
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol/dht/ktable"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol/metainfo/banning"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol/metainfo/metainforequester"
+	"github.com/bitmagnet-io/bitmagnet/internal/protocol/untrusted"
 	"github.com/bitmagnet-io/bitmagnet/internal/worker"
 	"github.com/prometheus/client_golang/prometheus"
 	boom "github.com/tylertreat/BoomFilters"
@@ -27,6 +28,7 @@ type Params struct {
 	KTable            ktable.Table
 	Client            lazy.Lazy[client.Client]
 	MetainfoRequester metainforequester.Requester
+	MetainfoBudget    *untrusted.Budget
 	BanningChecker    banning.Checker `name:"metainfo_banning_checker"`
 	Search            lazy.Lazy[search.Search]
 	Dao               lazy.Lazy[*dao.Query]
@@ -114,11 +116,7 @@ func New(params Params) Result {
 							10*scalingFactor,
 							40*scalingFactor,
 						),
-						persistTorrents: concurrency.NewBatchingChannel[infoHashWithMetaInfo](
-							1000,
-							1000,
-							time.Minute,
-						),
+						persistTorrents: newPersistTorrents(params.MetainfoBudget),
 						persistSources: concurrency.NewBatchingChannel[infoHashWithScrape](
 							1000,
 							1000,
