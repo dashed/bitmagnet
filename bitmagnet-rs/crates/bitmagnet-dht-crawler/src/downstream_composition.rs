@@ -985,7 +985,7 @@ mod tests {
         runtime.shutdown().await.unwrap();
     }
 
-    /// The real client may ask an address four times at once, and then once a second.
+    /// With the real client and its rate limit.
     #[tokio::test]
     async fn a_question_that_waits_for_its_turn_is_held_back_and_does_not_work() {
         let node = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();

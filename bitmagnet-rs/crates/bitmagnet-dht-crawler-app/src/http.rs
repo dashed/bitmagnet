@@ -261,8 +261,7 @@ fn register_writer_metrics_from_source(source: WriterSnapshotSource) {
 /// For each stage. Its four numbers of places are always as many as it has.
 ///
 /// If all places of a stage hand on, the brake is a stage somewhere after it, and all places of
-/// that one work or are held back. If many are held back, the limit for single addresses is
-/// the brake ([`DhtCrawlerStagePlaces`]).
+/// that one work or are held back. [`DhtCrawlerStagePlaces`] says more.
 fn register_places_metrics(source: &WriterSnapshotSource) {
     type Value = fn(DhtCrawlerStagePlaces) -> f64;
     let metrics: [(&str, &str, Value); 8] = [
@@ -278,7 +277,7 @@ fn register_places_metrics(source: &WriterSnapshotSource) {
         ),
         (
             "bitmagnet_dht_crawler_held_back_places",
-            "Places of a crawler stage that wait for their turn to ask an address again. If many do, the limit for single addresses is the brake. More places get no more out of a busy address, and help only as far as they reach hashes of other addresses in the queue.",
+            "Places of a crawler stage that wait for one of the crawler's own rate limits. If many do, more places don't help much.",
             |places| places.held_back as f64,
         ),
         (
@@ -298,7 +297,7 @@ fn register_places_metrics(source: &WriterSnapshotSource) {
         ),
         (
             "bitmagnet_dht_crawler_held_back_seconds",
-            "How long the places of a crawler stage have waited for their turn to ask an address again, all together.",
+            "How long the places of a crawler stage have waited for one of the crawler's own rate limits, all together.",
             |places| places.held_back_time.as_secs_f64(),
         ),
         (
