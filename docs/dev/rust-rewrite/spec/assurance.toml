@@ -50,7 +50,7 @@ state = "All six stages say only what they do with a hash or a batch, where a re
 next = "The books say what the loop does next, so that a proof can be about it."
 instead_of = 'request = self\.input\.recv\('
 left = []
-guarantees = ["crawler-stages", "crawler-stop"]
+guarantees = ["crawler-stages", "crawler-stop", "crawler-queues"]
 
 [[abstraction]]
 name = "A write for the version that was read"
@@ -268,6 +268,29 @@ needs = ["stage-books", "[#38](https://github.com/dashed/bitmagnet/issues/38)"]
 '\bFound\(\(\)\)' = ["bitmagnet-dht-crawler/src/stage/books.rs"]
 # No stage has tasks of its own. These are the module, what runs whole programs, and the DHT's own workers.
 'JoinSet::new\(' = ["bitmagnet-dht-crawler/src/stage.rs", "bitmagnet-dht-crawler/src/pipeline_supervisor.rs", "bitmagnet-dht-crawler/src/observe_only_supervisor.rs", "bitmagnet-program/src/http.rs", "bitmagnet-dht/src/dht_concurrent_supervisor.rs", "bitmagnet-dht/src/dht_crawler_maintenance_supervisor.rs", "bitmagnet-dht/src/dht_discovered_node_find_worker.rs", "bitmagnet-dht/src/dht_discovered_node_ping_worker.rs", "bitmagnet-dht/src/dht_sample_infohashes_worker.rs"]
+
+[[guarantee]]
+id = "crawler-queues"
+part = "DHT crawler"
+promise = "The stages never wait for each other in a circle, and a node on its way back waits for a second at most"
+owner = ["bitmagnet-rs/crates/bitmagnet-dht/src/queue.rs", "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs"]
+spec = ["docs/dev/rust-rewrite/spec/crawler_stages.spock"]
+programs = ["bitmagnet-dht-crawler-app"]
+levels = [1, 2, 3, 4]
+state = "One list has all queues between the stages, and one all ways back. The model and the driver have both, with queues for one or two hashes."
+evidence = ["model crawler_stages::*", "driver crawler_stages::*", "generated crawler_histories", "generated crawler_histories::*"]
+by_construction = "Each stage has a position, and each position a rank. The compiler checks that every queue in the list leads to a higher rank. A stage can only hand on a result through a queue that the list has for it, and what it gives back says so (`Handed`). A way back needs a moment at which its wait is over."
+bounds = "Queues only. A stage can still wait for something else in its work, such as a lock, and the maintenance has a circle of its own that the scheduler keeps from locking up."
+missing = "For level 5, that a list whose ranks rise has no circle: a few lines of Lean. Then a rule that keeps a stage from sending in the middle of its work."
+change = "Done: one type for all queues between the stages."
+technique = "Lean, on the list and the ranks."
+accept = "A queue that leads backwards does not compile, and no stage has a channel of its own."
+priority = "P1"
+target = 5
+needs = ["crawler-stages", "[#239](https://github.com/dashed/bitmagnet/issues/239)"]
+[guarantee.only_in]
+'\bmpsc::channel\(' = ["bitmagnet-dht/src/queue.rs", "bitmagnet-dht/src/dht_discovery.rs", "bitmagnet-dht/src/dht_discovered_node_scheduler.rs", "bitmagnet-dht/src/dht_concurrent_supervisor.rs", "bitmagnet-filesearch/src/engine/duck.rs"]
+'\bHandedOn::Refused\b' = ["bitmagnet-dht-crawler/src/stage.rs", "bitmagnet-stage-ledger/src/lib.rs"]
 
 [[guarantee]]
 id = "stage-places"

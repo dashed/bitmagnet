@@ -540,10 +540,11 @@ mod tests {
     async fn a_way_back_waits_until_its_end_and_no_longer() {
         let (sender, mut maintenance) = dht_discovery_channel(NonZeroUsize::MIN);
         let way_back = WayBack::<Scrape>::new(sender);
-        let until = Instant::now() + Duration::from_secs(1);
+        let start = Instant::now();
+        let until = start + Duration::from_secs(1);
         assert_eq!(way_back.offer(node(), until).await, WentBack::Queued);
         assert_eq!(way_back.offer(node(), until).await, WentBack::TooLate);
-        assert_eq!(Instant::now(), until);
+        assert_eq!(start.elapsed(), until - start, "it waits for too long");
         maintenance.recv().await.unwrap();
         assert_eq!(
             way_back.offer(node(), until).await,
