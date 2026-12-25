@@ -37,7 +37,7 @@ use anyhow::{bail, ensure, Context as _, Result};
 use async_trait::async_trait;
 use axum::Router;
 use bitmagnet_api::{Api, Server};
-use bitmagnet_blocking::BlockingManager;
+use bitmagnet_blocking::{blocked, delete_and_block};
 use bitmagnet_classifier::resolver::tmdb;
 use bitmagnet_classifier::{ContentResolver, ContentResultItem, ResolveError};
 use bitmagnet_graphql::schema::{
@@ -715,15 +715,19 @@ impl World {
         for name in REQUESTS {
             clients.insert(name, Client::start(name, &database, ways).await?);
         }
+        // Whoever makes the filter of deleted torrents owns its large object. If a request made
+        // it, the worker could not ask it what a user has deleted.
+        let owner = PgPool::connect(worker).await?;
+        delete_and_block(&owner, &[InfoHash::new([0; 20])]).await?;
+        owner.close().await;
         let (gate, worker_pool) = behind_a_gate("worker", &worker.parse()?).await?;
         let films = Arc::new(Films::default());
         let worker = ProcessTorrentWorker::new(
-            QueueStore::new(worker_pool.clone()),
+            QueueStore::new(worker_pool),
             Materializer::from_core_with_resolver(
                 Arc::clone(&films) as Arc<dyn ContentResolver>,
                 tokio::runtime::Handle::current(),
             )?,
-            Arc::new(BlockingManager::new(worker_pool)),
             ProcessTorrentWorkerConfig {
                 sole: true,
                 ..ProcessTorrentWorkerConfig::default()
@@ -843,8 +847,8 @@ impl World {
 
     async fn look_at_the_filter(&mut self) -> Result<()> {
         let hash = self.info_hash()?;
-        let server = BlockingManager::new(self.pool.clone());
-        self.blocked = server.filter(&[hash]).await?.is_empty();
+        let mut connection = self.pool.acquire().await?;
+        self.blocked = blocked(&mut connection, &[hash]).await?.contains(&hash);
         Ok(())
     }
 
@@ -995,7 +999,8 @@ impl World {
         }
         let wrote = self.version().await? != before;
         let job = self.job.as_mut().context("a job")?;
-        job.puts_back = before.is_some() && !wrote;
+        // It has nothing to put back if it found no torrent, whatever was imported since.
+        job.puts_back = job.found && before.is_some() && !wrote;
         self.happened.put_back |= job.puts_back;
         Ok(true)
     }

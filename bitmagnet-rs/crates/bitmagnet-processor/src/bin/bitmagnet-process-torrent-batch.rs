@@ -1,6 +1,5 @@
 //! Standalone, non-deployed Rust `process_torrent_batch` queue worker.
 
-use std::convert::Infallible;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -44,8 +43,6 @@ struct Batch {
 }
 
 impl QueueWork for Batch {
-    type FlushError = Infallible;
-
     fn claim(&self) -> Claim<'_> {
         Claim::Next(PROCESS_TORRENT_BATCH)
     }
@@ -111,9 +108,6 @@ async fn main() -> Result<()> {
         check_jitter: Duration::ZERO,
         job_timeout: Duration::from_secs(args.job_timeout_seconds),
         stop_grace: Duration::from_secs(args.shutdown_grace_seconds),
-        // The batch queue has nothing to flush.
-        flush_every: None,
-        flush_timeout: Duration::ZERO,
     };
 
     tracing::info!(
@@ -134,9 +128,8 @@ async fn main() -> Result<()> {
         cleanup.as_ref(),
         bitmagnet_common::serve::shutdown_signal(),
     )
-    .await
-    .flushed
-    .context("Rust batch worker stopped")
+    .await;
+    Ok(())
 }
 
 fn validate_args(args: &Args) -> Result<()> {

@@ -74,6 +74,8 @@ const WORKER: AtTheWrite;
 const CRAWLER_LOOKS_AGAIN: Bool;
 // Whether a deletion adds the hash to that filter in its own transaction.
 const DELETES_AND_BLOCKS: Bool;
+// Whether a worker that finds no torrent asks that filter, and takes a deleted one for done.
+const KNOWS_THE_DELETED: Bool;
 // Whether it leaves a torrent alone that came after the one that the user saw.
 const DELETES_WHAT_WAS_SEEN: Bool;
 // Each of these is wrong.
@@ -413,7 +415,8 @@ impl State {
         }
     }
 
-    // It writes the content. If it had found no torrent, the job fails, and runs again later.
+    // It writes the content. If it had found no torrent, there is nothing to do for one that was
+    // deleted. Otherwise the job fails, and runs again later.
     action write(self) -> State {
         require let Working { found, read, changed } = self.worker;
         let writes = match WORKER {
@@ -433,6 +436,11 @@ impl State {
             Self {
                 ..self,
                 worker: Settling { puts_back: self.torrent },
+            }
+        } else if !found && self.blocked && KNOWS_THE_DELETED {
+            Self {
+                ..self,
+                worker: Settling { puts_back: false },
             }
         } else {
             self.fail_the_job()
@@ -631,6 +639,11 @@ impl State {
         }
     }
 
+    // A deletion makes no job fail: only what `fail` stands for does.
+    fn a_job_fails_for_a_reason(self, next: State) -> Bool {
+        next.delayed - self.delayed != {} ==> next.kills > self.kills
+    }
+
     // Nothing but its commit shows a request to others, and only the user's requests touch the tag.
     fn only_a_commit_changes_the_tag(self, next: State) -> Bool {
         self.tagged != next.tagged
@@ -696,6 +709,7 @@ model changes {
     const WORKER = NeedsTheSame;
     const CRAWLER_LOOKS_AGAIN = true;
     const DELETES_AND_BLOCKS = true;
+    const KNOWS_THE_DELETED = true;
     const DELETES_WHAT_WAS_SEEN = true;
     const ANSWERS_BEFORE_THE_COMMIT = false;
     const WRITES_BEFORE_IT_REFUSES = false;
@@ -716,6 +730,7 @@ model changes {
     ];
     step_properties = [
         State::a_refusal_has_a_reason,
+        State::a_job_fails_for_a_reason,
         State::only_a_commit_changes_the_tag,
     ];
     deadlock = false;
@@ -728,7 +743,7 @@ model every_change_gets_done {
     step_properties = [];
     next = State::next_without_failures;
     properties = [State::every_request_is_answered];
-    // A worker can go on forever with a job whose torrent is gone. That must not keep a request.
+    // Nothing is said about the worker: it may stop for good. That must not keep a request.
     fairness = [
         all r: Request {
             weakly_fair(fn(s: State) { s.goes_on(r) })
@@ -803,7 +818,16 @@ model bug_a_crawler_asked_too_early {
 model bug_a_deletion_does_not_block {
     ..changes;
     const DELETES_AND_BLOCKS = false;
+    step_properties = [];
     expect = invariant(State::a_deleted_torrent_stays_away);
+}
+
+// The torrent was deleted before the worker read it. The job failed, and ran again until it had no
+// try left.
+model before_a_deletion_fails_a_job {
+    ..changes;
+    const KNOWS_THE_DELETED = false;
+    expect = step_property(State::a_job_fails_for_a_reason);
 }
 
 // The answer was lost, someone imported the torrent, and the browser sends the request again.
@@ -849,6 +873,7 @@ model before_the_server_classifies_itself {
     ..changes;
     const REPROCESS = ClassifiesItself;
     const WORKER = NeedsTheTorrent;
+    step_properties = [];
     expect = invariant(State::one_content);
 }
 
