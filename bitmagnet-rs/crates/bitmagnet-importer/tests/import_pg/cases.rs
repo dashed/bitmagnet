@@ -250,6 +250,48 @@ async fn a_torrent_that_is_there_keeps_its_row_and_its_numbers() {
         "jobs": 1,
     });
     assert_eq!(rows, [row]);
+
+    // Now only the hint is another one.
+    database.run("DELETE FROM queue_jobs").await;
+    let fields = json!({ "publishedAt": "2020-01-02T03:04:05Z", "contentType": "music" });
+    let file = line(1, &fields);
+    assert_eq!(load(&database, settings(), &file).await.0, complete(1));
+    let rows = database
+        .rows("SELECT content_type, (SELECT count(*) FROM queue_jobs) AS jobs FROM torrent_hints")
+        .await;
+    assert_eq!(rows, [json!({ "content_type": "music", "jobs": 1 })]);
+    database.drop().await;
+}
+
+/// The last hint and the last entry of the source count. The torrent itself is as in its first line, as
+/// one that is there keeps its row.
+#[tokio::test]
+#[ignore = "requires BITMAGNET_IMPORTER_TEST_DATABASE_URL"]
+async fn of_several_lines_of_a_torrent_the_last_one_counts() {
+    let database = Database::copy("several").await;
+    let hint = |title: &str, year: u16| {
+        json!({
+            "name": format!("{title} name"),
+            "contentType": "movie",
+            "title": title,
+            "publishedAt": format!("{year}-01-02T03:04:05Z"),
+        })
+    };
+    let file = line(1, &hint("first", 2020))
+        + &line(1, &hint("second", 2021))
+        // It has no hint, so the one before it stays.
+        + &line(1, &json!({ "publishedAt": "2022-01-02T03:04:05Z" }));
+    let (verdict, said) = load(&database, settings(), &file).await;
+    assert_eq!((verdict, said), (complete(3), vec![]));
+    let rows = database
+        .rows(
+            "SELECT t.name, h.title, extract(year FROM l.published_at AT TIME ZONE 'UTC') AS year \
+             FROM torrents AS t JOIN torrent_hints AS h USING (info_hash) \
+             JOIN torrents_torrent_sources AS l USING (info_hash)",
+        )
+        .await;
+    let row = json!({ "name": "first name", "title": "second", "year": 2022 });
+    assert_eq!(rows, [row]);
     database.drop().await;
 }
 
@@ -375,6 +417,72 @@ async fn a_pause_saves_what_has_come() {
     assert_eq!(importer.run(&database).await, complete(1));
     assert_eq!(importer.said(), Vec::<String>::new());
     importer.kill(&database).await;
+    database.drop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires BITMAGNET_IMPORTER_TEST_DATABASE_URL"]
+async fn a_commit_without_an_answer_is_unknown_and_not_tried_again() {
+    let database = Database::copy("unheard").await;
+    for (fate, is_saved) in [(Fate::ReplyLost, true), (Fate::RolledBack, false)] {
+        database.empty().await;
+        let one_by_one = Settings {
+            group: 1,
+            ..settings()
+        };
+        let mut importer = Importer::start(&database, one_by_one).await;
+        for torrent in [1, 2] {
+            importer.send(Ok(line(torrent, &json!({})).into_bytes()));
+        }
+        importer.end();
+        assert_eq!(importer.go_on(&database).await, Stop::Commits, "{fate:?}");
+        importer.commit(&database, fate).await;
+        let verdict = importer.run(&database).await;
+        let expected = Verdict {
+            unknown: 1,
+            goes_on_from: Some(1),
+            ..complete(1)
+        };
+        assert_eq!(verdict, expected, "{fate:?}");
+        assert_eq!(importer.said(), ["unknown whether saved: line 1"]);
+        importer.kill(&database).await;
+        let asked = if is_saved { vec![1, 2] } else { vec![2] };
+        let expected = asked.into_iter().collect();
+        assert_eq!(database.saved().await.asked, expected, "{fate:?}");
+    }
+    database.drop().await;
+}
+
+/// The database was out of reach, and just before the import gives up it has sent a `COMMIT`.
+#[tokio::test]
+#[ignore = "requires BITMAGNET_IMPORTER_TEST_DATABASE_URL"]
+async fn a_commit_on_its_way_when_the_import_gives_up_is_unknown() {
+    let database = Database::copy("patience").await;
+    let impatient = Settings {
+        patience: Duration::from_secs(5),
+        ..settings()
+    };
+    let mut importer = Importer::start(&database, impatient).await;
+    for torrent in [1, 2] {
+        importer.send(Ok(line(torrent, &json!({})).into_bytes()));
+    }
+    importer.end();
+    importer.lose_a_begin().await;
+    assert_eq!(importer.go_on(&database).await, Stop::Commits);
+    // Nobody answers that one.
+    let verdict = Verdict {
+        unknown: 2,
+        goes_on_from: Some(1),
+        ..complete(0)
+    };
+    assert_eq!(importer.go_on(&database).await, Stop::Ended(verdict));
+    let said = [
+        "unknown whether saved: lines 1 to 2",
+        "the database could save nothing for 5s",
+    ];
+    assert_eq!(importer.said(), said);
+    importer.kill(&database).await;
+    assert_eq!(database.saved().await, Saved::default());
     database.drop().await;
 }
 

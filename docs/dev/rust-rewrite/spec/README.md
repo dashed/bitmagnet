@@ -1047,9 +1047,10 @@ connections. Three `bug_` tests must fail: an importer that saves nothing, and o
 missing reply for success and success for a missing reply.
 
 A line that PostgreSQL refuses is one that a trigger of the test refuses, since the importer checks before
-what it can. A pause of the sender, larger groups, a file that goes on from a line, a database out of reach,
-and each column are cases in `import_pg/`. A worker that runs beside is not in this model: `ensure_job.spock`
-has it, with the same function of the database.
+what it can. A pause of the sender, larger groups, several lines of one torrent, a file that goes on from a
+line, a database out of reach, a commit on its way when the import gives up, and each column are cases in
+`import_pg/`. A worker that runs beside is not in this model: `ensure_job.spock` has it, with the same function
+of the database.
 
 ```sh
 export BITMAGNET_IMPORTER_TEST_DATABASE_URL=...   # migrated, and used by nothing else

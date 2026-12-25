@@ -167,6 +167,16 @@ impl Importer {
         }
     }
 
+    /// Waits until it begins a transaction, and breaks all its connections then.
+    pub(super) async fn lose_a_begin(&mut self) {
+        let deadline = Instant::now() + TIMEOUT;
+        while self.proxy.begin().is_none() {
+            assert!(Instant::now() < deadline, "the importer does not begin");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        self.proxy.cut().await;
+    }
+
     /// Ends the `COMMIT` that is held. Returns once PostgreSQL has ended the transaction. The importer
     /// may be about to begin the next one then.
     pub(super) async fn commit(&mut self, database: &Database, fate: Fate) {
