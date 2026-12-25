@@ -1478,6 +1478,9 @@ those that are under way get the time to finish that other work has. If one of t
 does not say that all went well. A handler that panics costs only its own connection. The model
 `clients_are_the_work` has these rules, and a part of the driver's runs takes it.
 
+One end has a history of its own in the driver, as chance hardly ever finds it: a client that only asks how
+the work is gets cut, and all else is good. That is a good end.
+
 Each `bug_` model breaks one of these in one way, and is refused by the rule that it names. For example, in
 `bug_only_a_signal_starts_the_clock` a program whose work asks for a stop itself never ends.
 
