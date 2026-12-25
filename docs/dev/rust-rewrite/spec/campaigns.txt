@@ -1230,6 +1230,7 @@ generated search_parity      passed 500 tests
 generated torrent_parity     passed 300 tests
 test go_parity::both_find_the_same_torrents  ok
 test go_parity::health::it_passes_on_what_go_says  ok
+test go_parity::jobs::a_job_that_is_kept_for_days_hides_no_other  ok
 test go_parity::jobs::both_list_the_same_jobs  ok
 test go_parity::reads::both_know_the_same_about_a_torrent  ok
 test go_parity::lists::many_large_lists_at_once_do_not_fill_the_memory  ok

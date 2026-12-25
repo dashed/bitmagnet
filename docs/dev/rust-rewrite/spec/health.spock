@@ -19,8 +19,6 @@ const OLD: Nat;
 // How long the other servers have for an answer.
 const PEER_LIMIT: Nat;
 const FAULTS: Nat;
-// The task that checks can end, by a panic or a bug.
-const CAN_END: Bool;
 // A counter that nothing asks about above this.
 const MOST: Nat;
 const BUG: Bug;
@@ -119,8 +117,9 @@ impl State {
         }
     }
 
+    // By a panic or a bug.
     action task_ends(self) -> State {
-        require CAN_END && self.runs;
+        require self.runs;
         Self {
             ..self,
             runs: false,
@@ -272,6 +271,11 @@ impl State {
     }
 
     action next(self) -> State {
+        any { self.goes_on(), self.task_ends(), }
+    }
+
+    // The task never ends.
+    action goes_on(self) -> State {
         any {
             any condition in {Up, Down, Stalled} {
                 self.database_becomes(condition),
@@ -279,7 +283,6 @@ impl State {
                     self.peer_becomes(p, condition)
                 },
             },
-            self.task_ends(),
             self.database_answers(),
             self.ask(),
             any p: Peer {
@@ -357,7 +360,6 @@ model health {
     const OLD = 7;
     const PEER_LIMIT = 1;
     const FAULTS = 2;
-    const CAN_END = true;
     const MOST = 9;
     const BUG = NoBug;
     init = State::init;
@@ -372,7 +374,7 @@ model health {
 
 model a_task_that_goes_on {
     ..health;
-    const CAN_END = false;
+    next = State::goes_on;
     invariants = [
         State::a_recovery_shows_in_time,
         State::a_fault_is_called_down,
@@ -434,7 +436,7 @@ model driven {
 
 model driven_without_an_end {
     ..driven;
-    const CAN_END = false;
+    next = State::goes_on;
     invariants = [
         State::up_was_seen_lately,
         State::an_answer_comes_in_time,
