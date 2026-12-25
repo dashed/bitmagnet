@@ -71,9 +71,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # Before CodeQL, which puts a `go` of its own in front of this one to watch the build.
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "^1.23.6"
+
       # Initializes the CodeQL tools for scanning.
       - name: Initialize CodeQL
-        uses: github/codeql-action/init@v2
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           languages: ${{ matrix.language }}
           # If you wish to specify custom queries, you can do so here or in a config file.
@@ -87,7 +92,7 @@ jobs:
       # If this step fails, then you should remove it and run the build manually (see below)
 
       #   - name: Autobuild
-      #     uses: github/codeql-action/autobuild@v2
+      #     uses: github/codeql-action/autobuild@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
 
       # ℹ️ Command-line programs to run using the OS shell.
       # 📚 See https://docs.github.com/en/actions/using-workflows/workflow-syntax-for-github-actions#jobsjob_idstepsrun
@@ -95,15 +100,11 @@ jobs:
       #   If the Autobuild fails above, remove it and uncomment the following three lines.
       #   modify them (or add more) to build your code if your project, please refer to the EXAMPLE below for guidance.
 
-      - uses: actions/setup-go@v5
-        with:
-          go-version: "^1.23.6"
-
       # - run: |
       #     echo "Run, Build Application using script"
       #     ./location_of_script_within_repo/buildscript.sh
 
       - name: Perform CodeQL Analysis
-        uses: github/codeql-action/analyze@v2
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           category: "/language:${{matrix.language}}"
