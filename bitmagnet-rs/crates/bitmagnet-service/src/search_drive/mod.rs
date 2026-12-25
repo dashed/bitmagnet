@@ -13,12 +13,11 @@
 //! that it causes. It also compares the torrents and the facets of each answer with what it wrote.
 
 mod index;
-mod relay;
+pub(crate) mod relay;
 mod runtime;
 mod torrents;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufRead as _, Write as _};
 use std::net::{SocketAddr, ToSocketAddrs as _};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -42,14 +41,13 @@ use relay::{Kind, Relay, Verdict};
 use runtime::{Bug, Watched};
 
 use crate::service::Health;
+use crate::spock::{answer, option, stop_the_clock, Args, Driven, Outcome};
 use crate::torrents::{Error, Source, TorrentAnswer, TorrentQuery};
 
 /// Names a migrated database. The driver works in a copy of it.
 const TEMPLATE_URL: &str = "BITMAGNET_SEARCH_TEST_DATABASE_URL";
 /// The arguments of drive-search.sh.
 const SETUP: &str = "SPOCK_DRIVE_SEARCH";
-/// Where spock reads the replies. The test harness prints to stdout.
-const REPLIES: &str = "SPOCK_DRIVE_REPLIES";
 /// One unit of the model's time. The service's clock stands still but for `pass_time`.
 const UNIT: Duration = Duration::from_secs(5);
 /// Real time in which each step must have done all that it does.
@@ -73,28 +71,21 @@ struct Setup {
 }
 
 impl Setup {
-    fn from_args(args: impl Iterator<Item = String>) -> Result<Self> {
-        let mut values = BTreeMap::new();
-        for arg in args {
-            let (name, value) = arg
-                .split_once('=')
-                .with_context(|| format!("{arg}: no `=`"))?;
-            values.insert(name.to_owned(), value.to_owned());
-        }
-        let mut take = |name: &str| values.remove(name).with_context(|| format!("no {name}="));
+    fn parse(args: &str) -> Result<Self> {
+        let mut args = Args::parse(args)?;
         let setup = Self {
-            requests: take("requests")?.split(',').map(str::to_owned).collect(),
-            budget: take("budget")?.parse()?,
-            route: take("route")?.parse()?,
-            turn: take("turn")?.parse()?,
-            check: take("check")?.parse()?,
-            slots: take("slots")?.parse()?,
-            faults: take("faults")?.parse()?,
-            falls_behind: take("falls_behind")?.parse()?,
-            begins_trusted: take("begins_trusted")?.parse()?,
-            bug: take("bug").ok().map(|bug| bug.parse()).transpose()?,
+            requests: args.names("requests")?,
+            budget: args.take("budget")?,
+            route: args.take("route")?,
+            turn: args.take("turn")?,
+            check: args.take("check")?,
+            slots: args.take("slots")?,
+            faults: args.take("faults")?,
+            falls_behind: args.take("falls_behind")?,
+            begins_trusted: args.take("begins_trusted")?,
+            bug: args.maybe("bug")?,
         };
-        ensure!(values.is_empty(), "unknown arguments {values:?}");
+        args.end()?;
         ensure!(
             setup.requests.iter().all(|request| request.len() == 1),
             "a request has one letter"
@@ -116,8 +107,7 @@ fn drive() {
         .enable_all()
         .build()
         .expect("a runtime");
-    let answered = Setup::from_args(setup.split_whitespace().map(str::to_owned))
-        .and_then(|setup| runtime.block_on(drive_a_copy(setup)));
+    let answered = Setup::parse(&setup).and_then(|setup| runtime.block_on(drive_a_copy(setup)));
     if let Err(error) = answered {
         panic!("{error:#}");
     }
@@ -172,57 +162,41 @@ async fn answer_all(setup: Setup, database: PgConnectOptions) -> Result<()> {
         .connect_with(through_relay)
         .await?;
 
-    // Tokio's clock stands still from here on, and does not jump while a blocking task runs.
-    tokio::time::pause();
-    let (_running, never) = std::sync::mpsc::channel::<()>();
-    let _blocks = tokio::task::spawn_blocking(move || never.recv());
-
-    let mut world = World {
+    let _stopped = stop_the_clock();
+    let world = World {
         setup,
         relay,
         index,
         address,
         pool,
     };
-    let replies = std::env::var_os(REPLIES).with_context(|| format!("{REPLIES} not set"))?;
-    let mut replies = std::fs::OpenOptions::new().write(true).open(replies)?;
-    let mut run: Option<Run> = None;
-    for line in std::io::stdin().lock().lines() {
-        let request: Value = serde_json::from_str(&line?)?;
-        let took = match request["op"].as_str() {
-            Some("quit") => break,
-            Some("reset") => {
-                if let Some(run) = run.take() {
-                    run.stop(&world).await?;
-                }
-                let odd = request["run"].as_u64().is_some_and(|run| run % 2 == 1);
-                let trusted = world.setup.begins_trusted || odd;
-                Run::start(&mut world, trusted).await.map(|started| {
-                    run = Some(started);
-                    Outcome::Took
-                })
-            }
-            Some("step") => {
-                let run = run.as_mut().context("a step before a reset")?;
-                run.step(&world, &request).await
-            }
-            _ => bail!("unknown request {request}"),
-        };
-        let reply = match (took, &run) {
-            (Ok(took), Some(run)) => run.state(&world).map(|state| {
-                let outcome = match took {
-                    Outcome::Took => "took",
-                    Outcome::Refused => "refused",
-                };
-                json!({ "outcome": outcome, "state": state })
-            }),
-            (Err(error), _) => Err(error),
-            (Ok(_), None) => bail!("no run"),
-        };
-        let reply = reply.unwrap_or_else(|error| json!({ "error": format!("{error:#}") }));
-        writeln!(replies, "{reply}")?;
+    answer(&mut Driver { world, run: None }).await
+}
+
+struct Driver {
+    world: World,
+    run: Option<Run>,
+}
+
+impl Driven for Driver {
+    async fn reset(&mut self, run: u64) -> Result<()> {
+        if let Some(run) = self.run.take() {
+            run.stop(&self.world).await?;
+        }
+        let trusted = self.world.setup.begins_trusted || run % 2 == 1;
+        self.run = Some(Run::start(&mut self.world, trusted).await?);
+        Ok(())
     }
-    Ok(())
+
+    async fn step(&mut self, action: &str, args: &[Value]) -> Result<Outcome> {
+        let run = self.run.as_mut().context("a step before a reset")?;
+        run.step(&self.world, action, args).await
+    }
+
+    fn state(&self) -> Result<Value> {
+        let run = self.run.as_ref().context("no run")?;
+        run.state(&self.world)
+    }
 }
 
 /// What outlives a run.
@@ -232,11 +206,6 @@ struct World {
     index: Index,
     address: SocketAddr,
     pool: PgPool,
-}
-
-enum Outcome {
-    Took,
-    Refused,
 }
 
 /// What a backend does with the questions that it has.
@@ -497,16 +466,13 @@ impl Run {
 
     // --- What the driver does
 
-    async fn step(&mut self, world: &World, step: &Value) -> Result<Outcome> {
+    async fn step(&mut self, world: &World, action: &str, args: &[Value]) -> Result<Outcome> {
         // Only now, so that the model could judge what the answer says first.
         for (request, search) in &self.searches {
             if let Some(Ok(answer)) = &search.answer {
                 check_content(request, &search.query, answer)?;
             }
         }
-        let action = step["action"].as_str().context("no action")?;
-        let action = action.rsplit("::").next().unwrap_or(action);
-        let args = step["args"].as_array().cloned().unwrap_or_default();
         let name = args.first().and_then(Value::as_str).unwrap_or_default();
         let phase = self.phase(world, name);
         let reading = matches!(phase, Phase::Reading { .. });
@@ -845,10 +811,6 @@ fn check_content(request: &str, query: &str, answer: &TorrentAnswer) -> Result<(
 
 fn reason_state(reason: Reason) -> Value {
     json!(format!("{reason:?}"))
-}
-
-fn option(value: Option<Value>) -> Value {
-    value.map_or(json!("None"), |value| json!({ "Some": value }))
 }
 
 /// The real time, which the health check compares with the index's.

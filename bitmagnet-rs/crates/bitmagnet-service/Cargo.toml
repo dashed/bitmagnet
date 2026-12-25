@@ -8,15 +8,20 @@ license = "MIT"
 # GraphQL belongs here: a transport depends on this crate, never the other way round.
 [dependencies]
 bitmagnet-common = { path = "../bitmagnet-common" }
+bitmagnet-blocking = { path = "../bitmagnet-blocking" }
 bitmagnet-db = { path = "../bitmagnet-db" }
 bitmagnet-model = { path = "../bitmagnet-model" }
 bitmagnet-proto = { path = "../bitmagnet-proto" }
+bitmagnet-queue = { path = "../bitmagnet-queue" }
 bitmagnet-search-query = { path = "../bitmagnet-search-query" }
 bitmagnet-search-serve = { path = "../bitmagnet-search-serve" }
 async-trait = { workspace = true }
-chrono = { version = "0.4", default-features = false, features = ["alloc"] }
+chrono = { version = "0.4", default-features = false, features = ["alloc", "clock", "serde"] }
 clap = { workspace = true, features = ["derive", "env"] }
+futures = { workspace = true }
+reqwest = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
 sqlx = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
@@ -28,7 +33,6 @@ tracing = { workspace = true }
 bitmagnet-classifier = { path = "../bitmagnet-classifier" }
 bitmagnet-processor = { path = "../bitmagnet-processor" }
 anyhow = { workspace = true }
-serde_json = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]

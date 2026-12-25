@@ -3,12 +3,10 @@
 //! Lane G: async-graphql code-first schema reproducing the Go gqlgen SDL
 //! (0-diff gate via [`normalize`]) plus the read resolvers.
 
-mod health;
 pub mod normalize;
 pub mod schema;
 
 pub use bitmagnet_db::{admit_pg, PgAdmissionError};
-pub use health::RuntimeConfig;
 pub use schema::SearchRuntimeData;
 pub use schema::{
     admit_torrent_delete_writer_authority, PgTorrentDeleteMutationsRuntime,
@@ -37,12 +35,6 @@ pub use schema::{
 pub use schema::{
     MetricsBucket, MetricsError, MetricsRuntime, MetricsRuntimeData, PgMetricsRuntime,
     QueueMetricsRecord, QueueMetricsRequest, TorrentMetricsRecord, TorrentMetricsRequest,
-};
-pub use schema::{
-    PgQueueJobsRuntime, QueueJobRecord, QueueJobsAggRecord, QueueJobsError, QueueJobsFacetRequest,
-    QueueJobsOrder, QueueJobsOrderField, QueueJobsRecord, QueueJobsRequest, QueueJobsRuntime,
-    QueueJobsRuntimeData, MAX_QUEUE_JOBS_FILTER_VALUES, MAX_QUEUE_JOBS_LIMIT,
-    MAX_QUEUE_JOBS_OFFSET, MAX_QUEUE_NAME_CHARS,
 };
 pub use schema::{
     PgTorrentSourcesRuntime, TorrentSourceRecord, TorrentSourcesError, TorrentSourcesRuntime,
