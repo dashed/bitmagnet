@@ -104,11 +104,14 @@ list, and an Ephyra property always does. When a branch changes a number, its li
 In these jobs, Cargo and Go start each test binary through `ran.sh`, which fails if no test ran.
 
 **To see whether the tests notice a bug,** write a list like `planted/worker-loop.toml`: for each bug the
-edit, the test that has to fail and a part of its message, all of it before the first run. Plant a bug so that
-it happens each time. If it needs a certain moment, the test can pass, and nobody knows why. Push the list,
-start `gh workflow run planted-bugs.yml --ref BRANCH -f list=NAME`, and paste the table from the summary of
-that run into the pull request. Everybody can read both, so a list says nothing about a weakness that is still
-open, and it is only for Rust tests that need no more than PostgreSQL and everystate.
+edit and what catches it, all of it before the first run. That is a test with a part of its message, a
+driver with how it ends and at which action, or the compiler with a part of its errors. The head of
+`planted_bugs.py` shows each. Plant a bug so that it happens each time. If it needs a certain moment, the
+test can pass, and nobody knows why. Push the list, start
+`gh workflow run planted-bugs.yml --ref BRANCH -f list=NAME`, and paste the table from the summary of that
+run into the pull request. Everybody can read both, so a list says nothing about a weakness that is still
+open. If a test starts a program that is not Rust, such as Go's server, the list asks for it by its name in
+`HELPERS` in `planted_bugs.py`.
 
 | Contract | Code it is about | Model or generator | Driver or reader | What runs it |
 | --- | --- | --- | --- | --- |

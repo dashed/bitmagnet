@@ -873,6 +873,7 @@ case "$*" in
   code="$(cat crates/one/src/lib.rs)"
   case "$code" in
   *broken*) echo "error: it is broken" >&2; exit 101 ;;
+  *killed*) exit 137 ;;
   *private*) printf 'error[E0451]: field `0` of `Saved` is private\n --> src/lib.rs:1:2\n\n' >&2 ;;
   esac
   case "$code" in
@@ -1066,12 +1067,13 @@ cat crates/one/src/lib.rs
             self.assertEqual(ended, f"some.spock has no driver {name} that fits its model")
 
     def test_the_compiler_has_to_refuse_it_for_the_predicted_reason_only(self):
-        ended, _, rows, *_ = self.plant("private", "private and typo", "broken", "two",
+        ended, _, rows, *_ = self.plant("private", "private and typo", "broken", "killed", "two",
                                         catch='program = "p", refused = "is private"')
         self.assertEqual((ended, {row["bug"]: (row["caught"], row["said"]) for row in rows}), (1, {
             "private": (True, "error[E0451]: field `0` of `Saved` is private"),
             "private and typo": (False, "the compiler says something else: error[E0425]: cannot find it"),
             "broken": (False, "the compiler says something else: error: it is broken"),
+            "killed": (False, "the compiler says something else: it does not build: cargo says no more"),
             "two": (False, "the compiler takes it")}))
 
     def test_helpers(self):
