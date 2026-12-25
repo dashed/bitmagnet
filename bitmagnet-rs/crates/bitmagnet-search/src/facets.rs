@@ -62,7 +62,7 @@ const TMDB_AGG: &str = "tmdb_id";
 /// # Errors
 /// Returns an error if an aggregation search fails (e.g. the bucket limit is
 /// exceeded).
-pub fn run_facets(
+pub(crate) fn run_facets(
     index: &Index,
     reader: &IndexReader,
     fields: &Fields,
@@ -291,7 +291,7 @@ fn sort_buckets(buckets: &mut [FacetBucket]) {
 /// The ordering matches the Go facet registry so the `GetFacets` gRPC response
 /// is stable across the Go and Rust implementations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum FacetType {
+enum FacetType {
     /// Primary content classification (movie, tv show, ...).
     ContentType,
     /// Number of files in the torrent, bucketed.
@@ -324,7 +324,7 @@ pub enum FacetType {
 
 impl FacetType {
     /// Every facet, in the canonical Go ordering.
-    pub const ALL: [FacetType; 14] = [
+    const ALL: [FacetType; 14] = [
         FacetType::ContentType,
         FacetType::FilesCount,
         FacetType::FileType,

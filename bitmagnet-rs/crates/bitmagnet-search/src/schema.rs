@@ -57,10 +57,10 @@ use crate::tokenizer::TOKENIZER_NAME;
 
 /// Query boost applied to each weight tier. Mirrors the proto `TorrentDocument`
 /// field comments (PG `ts_rank` weights renormalised so A = 4.0).
-pub const BOOST_A: Score = 4.0;
-pub const BOOST_B: Score = 2.0;
-pub const BOOST_C: Score = 1.5;
-pub const BOOST_D: Score = 0.5;
+const BOOST_A: Score = 4.0;
+const BOOST_B: Score = 2.0;
+const BOOST_C: Score = 1.5;
+const BOOST_D: Score = 0.5;
 
 /// Field names, kept as consts so [`build_schema`] and [`Fields::from_schema`]
 /// can never drift apart.
@@ -98,9 +98,9 @@ mod name {
     pub(super) const PUBLISHED_AT: &str = "published_at";
 }
 
-/// Every field name in the schema, in declaration order. Drives the schema
-/// completeness test.
-pub const FIELD_NAMES: [&str; 28] = [
+/// Every field name in the schema, in declaration order.
+#[cfg(test)]
+const FIELD_NAMES: [&str; 28] = [
     name::DOC_ID,
     name::INFO_HASH,
     name::TORRENT_NAME,
@@ -305,7 +305,7 @@ impl Fields {
     /// The four weight-tier text fields paired with their query boost, for the
     /// read path to OR a term across with the right relevance weighting.
     #[must_use]
-    pub fn weighted_text_fields(&self) -> [(Field, Score); 4] {
+    pub(crate) fn weighted_text_fields(&self) -> [(Field, Score); 4] {
         [
             (self.text_a, BOOST_A),
             (self.text_b, BOOST_B),
