@@ -238,6 +238,8 @@ struct Stopped {
     stop: Stop,
     /// What the counters call it, if the job is refused or left.
     reason: Option<AbstainReason>,
+    /// More about it for the log, such as a hint's column.
+    detail: &'static str,
     /// The error that the job gets, if it gets one.
     text: String,
 }
@@ -248,6 +250,7 @@ impl Stopped {
         Self {
             stop: Stop::Transient,
             reason: None,
+            detail: "",
             text: format!("{GO_HANDLER_ERROR_PREFIX}{error}"),
         }
     }
@@ -257,6 +260,7 @@ impl Stopped {
         Self {
             stop: Stop::NotNow,
             reason: Some(reason),
+            detail: "",
             text,
         }
     }
@@ -266,6 +270,7 @@ impl Stopped {
         Self {
             stop: Stop::Refused(Refusal::Payload),
             reason: Some(AbstainReason::Payload),
+            detail: "",
             text: match consumer {
                 Consumer::Sole => {
                     format!("{GO_HANDLER_ERROR_PREFIX}unsupported process_torrent payload: {error}")
@@ -285,6 +290,7 @@ impl Stopped {
         Self {
             stop: Stop::Refused(refusal),
             reason: Some(reason),
+            detail: "",
             text: match consumer {
                 Consumer::Sole => {
                     format!("{GO_HANDLER_ERROR_PREFIX}unsupported process_torrent job: {error}")
@@ -305,7 +311,7 @@ impl Stopped {
             return Self::for_now(error);
         }
         let reason = AbstainReason::of(error);
-        match error {
+        let stopped = match error {
             WriterPlanError::Materialize(MaterializeError::ResolverFailed(failure)) => {
                 Self::not_now(reason, format!("content resolver: {failure}"))
             }
@@ -324,6 +330,10 @@ impl Stopped {
                 Self::by_limit(refusal, reason, &refusal_lines(refused), consumer)
             }
             _ => Self::by_limit(Refusal::Unnamed, reason, error, consumer),
+        };
+        Self {
+            detail: error.abstain_detail(),
+            ..stopped
         }
     }
 
@@ -335,6 +345,7 @@ impl Stopped {
         consumer: Consumer,
         notes: &JobNotes,
     ) -> JobVerdict {
+        let is_refused = matches!(self.stop, Stop::Refused(_));
         let ended = job_plan(params, job.priority).stopped(self.stop, consumer);
         if let Some(reason) = self.reason {
             let _ = notes.refused.set(reason);
@@ -344,14 +355,25 @@ impl Stopped {
                 Verdict::Leave => ("left", 0),
                 Verdict::Failed => ("failed", 0),
             };
-            tracing::warn!(
-                job_id = %job.id,
-                error = %self.text,
-                reason = reason.label(),
-                ends,
-                jobs,
-                "process_torrent job refused"
-            );
+            macro_rules! tell {
+                ($level:ident) => {
+                    tracing::$level!(
+                        job_id = %job.id,
+                        error = %self.text,
+                        reason = reason.label(),
+                        detail = self.detail,
+                        ends,
+                        jobs,
+                        "process_torrent job refused"
+                    )
+                };
+            }
+            // Beside Go this is what happens to each job that is for Go.
+            if is_refused && ends == "left" {
+                tell!(info);
+            } else {
+                tell!(warn);
+            }
         }
         verdict_of(&ended, self.text, job_of)
     }
