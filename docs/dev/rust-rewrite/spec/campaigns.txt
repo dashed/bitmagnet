@@ -184,6 +184,16 @@ model dht_transactions::bug_takes_the_one_that_rests_longest             step_pr
 model dht_transactions::driven                                           ok in only 1 states
 model dht_transactions::known_limit_the_same_node_is_asked_again         invariant State::an_answer_ends_only_its_own_query
 
+model dht_table::dht_table                                     ok
+model dht_table::more_hashes                                   ok
+model dht_table::more_peers                                    ok
+model dht_table::bug_a_dropped_node_is_still_known             invariant State::who_is_known_at_an_address_is_there
+model dht_table::bug_a_node_is_still_known_where_it_was        invariant State::who_is_known_at_an_address_is_there
+model dht_table::bug_a_refused_torrent_becomes_known           invariant State::a_hash_known_at_an_address_has_a_peer_there
+model dht_table::bug_a_peer_too_many_stays                     invariant State::the_limit_holds
+model dht_table::bug_a_hash_is_still_known_where_its_peer_was  invariant State::a_hash_known_at_an_address_has_a_peer_there
+model dht_table::bug_an_empty_address_stays                    invariant State::each_known_address_has_a_node_or_a_peer
+
 model maintenance_stop::maintenance                              ok
 model maintenance_stop::bug_takes_a_closed_queue_for_an_own_end  invariant State::a_stop_from_outside_is_a_good_end
 model maintenance_stop::bug_is_clean_after_every_signal          invariant State::a_good_end_is_true
@@ -735,6 +745,16 @@ driver dht_transactions::known_limit_a_slower_answer_on_the_real_registry   work
 driver dht_transactions::bug_dht_transactions_takes_answers_of_other_nodes  works  diverges
 driver dht_transactions::bug_dht_transactions_never_times_out               works  diverges
 driver dht_transactions::bug_dht_transactions_refuses_everything            works  refused_enabled before its first step
+
+driver dht_table::real_dht_table                                 works  ok in 200 runs
+driver dht_table::real_dht_table_more_hashes                     works  ok in 200 runs
+driver dht_table::real_dht_table_more_peers                      works  ok in 200 runs
+driver dht_table::bug_real_dht_table_still_knows_a_dropped_node  works  diverges
+driver dht_table::bug_real_dht_table_takes_one_peer              works  diverges
+driver dht_table::bug_real_dht_table_loses_the_newest_peer       works  diverges
+driver dht_table::bug_real_dht_table_keeps_a_peer_too_many       works  diverges
+driver dht_table::bug_real_dht_table_has_one_more_place          works  diverges
+driver dht_table::bug_real_dht_table_refuses_everything          works  diverges before its first step
 
 driver maintenance_stop::maintenance_stop                                          works  ok in 300 runs
 driver maintenance_stop::maintenance_stop_to_every_corner                          works  ok in 50 runs
