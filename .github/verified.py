@@ -81,6 +81,7 @@ COUNTS = {
         "docker build (write-set and tape parity replay)",
         "docker build and smoke (DHT observer)",
         "docker build and smoke (GraphQL API, read default)",
+        "docker build and smoke (JSON API)",
         "docker build and smoke (process_torrent worker)",
         "docker build and smoke (process_torrent_batch worker)",
         "Lean proofs, and their definitions beside the Rust code",

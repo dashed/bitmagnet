@@ -27,6 +27,7 @@ INBOUND = "bitmagnet-dht", "src/inbound.rs", "inbound::proofs"
 MESSAGE = "bitmagnet-dht", "src/inbound.rs", "inbound::message_proofs"
 ANSWER = "bitmagnet-dht", "src/inbound.rs", "inbound::answer_proofs"
 SKIP = "bitmagnet-dht", "src/inbound.rs", "inbound::skip_proofs"
+LOOP = "bitmagnet-dht", "src/dht_concurrent_supervisor/step.rs", "dht_concurrent_supervisor::step::proofs"
 RECEIVE = "bitmagnet-dht", "src/failed_receive.rs", "failed_receive::proofs"
 TABLE = "bitmagnet-dht", "src/transaction/table.rs", "transaction::table::proofs"
 ENDS = "bitmagnet-dht", "src/dht_crawler_maintenance_supervisor/ends.rs", "dht_crawler_maintenance_supervisor::ends::proofs"
@@ -34,6 +35,8 @@ WAIT = "bitmagnet-common", "src/backoff.rs", "backoff::proofs"
 PARSER = "bitmagnet-metainfo", "src/lib.rs", "proofs"
 VERIFIED = "bitmagnet-metainfo", "src/verified.rs", "verified::proofs"
 BACKOFF = "bitmagnet-queue", "src/backoff.rs", "backoff::proofs"
+ERRORS = "bitmagnet-queue", "src/cleanup.rs", "cleanup::proofs"
+SWEEP = "bitmagnet-queue", "src/cleanup/sweep.rs", "cleanup::sweep::proofs"
 TIMES = "bitmagnet-program", "src/stop.rs", "stop::proofs"
 REQUESTS = "bitmagnet-program", "src/lib.rs", "stop::proofs"
 
@@ -134,21 +137,62 @@ CONTROLS = {
          ("if ipv6 { 38 } else { 26 };\n    let entries", "if ipv6 { 26 } else { 38 };\n    let entries")),
         ("the eighth node of a list is left out", "up_to_8_ipv6_nodes_are_read_as_specified",
          "nodes.len() == count",
-         ("for entry in entries {", "for entry in entries.take(7) {")),
+         ("while read_next(", "while each.len() < 7 && read_next(")),
+        ("the last of 40 nodes is left out", "forty_ipv4_nodes_are_read_one_by_one",
+         "nodes.len() == 40",
+         ("while read_next(", "while each.len() < 39 && read_next(")),
+        ("the last of 20 IDs is left out", "twenty_ids_are_read_as_specified",
+         "ids.len() == count",
+         ("while read_next(", "while each.len() < 19 && read_next(")),
+        ("behind the eighth entry of a list one is skipped", "the_next_ipv6_node_is_read_behind_the_others",
+         "each[done] == (done * WIDTH) as isize",
+         ("    let Some(entry) = entries.next() else {\n",
+          "    if each.len() == 8 {\n        entries.next();\n    }\n    let Some(entry) = entries.next() else {\n")),
+        ("the last entry of a list is taken for its end", "the_next_ipv4_node_is_read_behind_the_others",
+         "found == Ok(done < count)",
+         ("    let Some(entry) = entries.next() else {\n",
+          "    if entries.len() == 1 {\n        return Ok(false);\n    }\n"
+          "    let Some(entry) = entries.next() else {\n")),
+        ("an entry changes places with the first", "up_to_8_ids_are_read_as_specified",
+         "bytes[number * 20 + place] == ",
+         ("    each.push(read(entry)?);\n",
+          "    each.push(read(entry)?);\n    let last = each.len() - 1;\n    each.swap(0, last);\n")),
         ("a list of IDs is read from its end", "up_to_8_ids_are_read_as_specified",
          "bytes[number * 20 + place] == ",
-         ("for entry in entries {", "for entry in entries.rev() {")),
+         ("entries.next() else", "entries.next_back() else")),
         ("a node of IPv4 is written into a list of IPv6",
          "a_node_of_ipv4_in_a_list_of_ipv6_is_an_error", "a node of the other family is written",
          ("node.addr.ip.is_ipv6() != ipv6", "node.addr.ip.is_ipv6() && !ipv6")),
+        ("only the first node of a list has to be of its family",
+         "a_node_of_ipv6_in_a_list_of_ipv4_is_an_error", "a node of the other family is written",
+         ("node.addr.ip.is_ipv6() != ipv6", "output.is_empty() && node.addr.ip.is_ipv6() != ipv6")),
         ("a list of nodes is written from its end", "up_to_8_ipv4_nodes_are_written_as_specified",
          "written[number * width + place] == ", ("for node in nodes {", "for node in nodes.iter().rev() {")),
         ("each node of a list loses its last byte",
-         "up_to_8_ipv6_nodes_are_written_as_specified", "written.len() == count * width",
-         ("node.write_to(&mut output);", "node.write_to(&mut output);\n        output.pop();")),
+         "up_to_8_ipv6_nodes_are_written_as_specified", "written.len() == nodes.len() * width",
+         ("node.write_to(output);", "node.write_to(output);\n    output.pop();")),
+        ("each node of a list has a byte too many", "an_ipv4_node_is_written_behind_the_others",
+         "output.len() == start + WIDTH",
+         ("node.write_to(output);", "node.write_to(output);\n    output.push(0);")),
+        ("the last of 8 nodes is not written", "up_to_8_ipv6_nodes_are_written_as_specified",
+         "written.len() == nodes.len() * width",
+         ("for node in nodes {", "for node in nodes.iter().take(7) {")),
+        ("behind the eighth entry a port is left out", "an_ipv6_address_is_written_behind_the_others",
+         "output.len() == start + WIDTH",
+         ("        output.extend_from_slice(&self.port.to_be_bytes());\n",
+          "        if output.len() < 9 * 38 {\n            output.extend_from_slice(&self.port.to_be_bytes());\n        }\n")),
+        ("each entry makes more room than it needs", "an_id_is_written_behind_the_others", "output.capacity() == room",
+         ("output.extend_from_slice(&self.0);", "output.reserve(21);\n        output.extend_from_slice(&self.0);")),
         ("the first ID of a list is written again at the end", "up_to_8_ids_are_written_as_specified",
-         "written.len() == count * 20",
+         "written.len() == ids.len() * 20",
          ("for sample in samples {", "for sample in samples.iter().chain(samples.first()) {")),
+        ("the last of 20 IDs is not written", "twenty_ids_are_written_as_specified",
+         "written.len() == ids.len() * 20",
+         ("for sample in samples {", "for sample in samples.iter().take(19) {")),
+        ("an ID changes the first byte of its list", "an_id_is_written_behind_the_others",
+         "output.get(earlier).copied() == before",
+         ("output.extend_from_slice(&self.0);",
+          "output.extend_from_slice(&self.0);\n        output[0] = 0;")),
     ],
     SCRAPE: [
         ("the bits of a byte are counted from the highest", "an_index_sets_its_own_bit_and_no_other",
@@ -303,6 +347,39 @@ CONTROLS = {
         ("a raw container takes the byte behind it", "a_skipped_raw_container_ends_inside_the_input",
          "end <= cursor.input.len()",
          ("self.skip_raw(depth + 1)?;\n        }\n", "self.skip_raw(depth + 1)?;\n        }\n        self.offset += 1;\n")),
+    ],
+    LOOP: [
+        ("a datagram ends the loop", "neither_a_datagram_nor_a_reply_ends_the_loop", "it was asked to stop",
+         ("                self.failed_in_a_row = 0;\n                Next::GoOn\n",
+          "                self.failed_in_a_row = 0;\n                Next::End(Ending::Stopped)\n")),
+        ("a bug in a task is passed over", "neither_a_datagram_nor_a_reply_ends_the_loop", "it goes on after these",
+         ("Event::Fault(fault) => Next::End(Ending::Fault(fault)),", "Event::Fault(_) => Next::GoOn,")),
+        ("a socket is gone after some failures in all",
+         "only_five_failed_receives_in_a_row_mean_that_the_socket_is_gone", "gone exactly after five in a row",
+         ("                self.failed_in_a_row = 0;\n", "")),
+        ("each reply makes the loop forget the failures",
+         "only_five_failed_receives_in_a_row_mean_that_the_socket_is_gone", "gone exactly after five in a row",
+         ("Event::Answered => Next::GoOn,",
+          "Event::Answered => {\n                self.failed_in_a_row = 0;\n                Next::GoOn\n            }")),
+        ("the loop tries again without a pause", "neither_a_datagram_nor_a_reply_ends_the_loop", "it never spins",
+         ("Some(wait) => Next::Pause(wait, error),", "Some(_) => Next::Pause(Duration::ZERO, error),")),
+        ("a query that is not admitted keeps its place", "each_place_is_for_one_answer_or_given_back_at_once",
+         "given back once",
+         ("Err(denial) => Taken::Refuse(Some(denial)),",
+          "Err(denial) => {\n            std::mem::forget(place);\n            Taken::Refuse(Some(denial))\n        }")),
+        ("a query that is not admitted has its answer", "each_place_is_for_one_answer_or_given_back_at_once",
+         "a place, and admitted", ("Err(denial) => Taken::Refuse(Some(denial)),", "Err(_) => Taken::Answer(place),")),
+        ("a query without a place uses up what its peer may ask", "each_place_is_for_one_answer_or_given_back_at_once",
+         "asked once at most",
+         ("        return Taken::Refuse(None);\n", "        return Taken::Refuse(admit().err());\n")),
+        ("a query gives its place back before its answer", "each_place_is_for_one_answer_or_given_back_at_once",
+         "it has its place already",
+         ("pub(super) fn take<P, D>(place: Option<P>, admit: impl FnOnce() -> Result<(), D>) -> Taken<P, D> {\n"
+          "    let Some(place) = place else {\n        return Taken::Refuse(None);\n    };\n    match admit() {\n"
+          "        Ok(()) => Taken::Answer(place),\n",
+          "pub(super) fn take<P, D>(place: Option<P>, admit: impl FnOnce() -> Result<(), D>) -> Taken<(), D> {\n"
+          "    let Some(place) = place else {\n        return Taken::Refuse(None);\n    };\n    drop(place);\n"
+          "    match admit() {\n        Ok(()) => Taken::Answer(()),\n")),
     ],
     RECEIVE: [
         ("after a failed receive there is no wait", "each_failure_in_a_row_waits_twice_as_long_and_the_fifth_is_the_last",
@@ -476,6 +553,52 @@ CONTROLS = {
           "    deterministic_seconds(retry_count) + u64::from(jitter) * u64::from(retry_count)\n")),
         ("a draw can be its limit", "every_draw_is_below_its_limit", "drawn < limit",
          ("(z % u64::from(max)) as u32", "(z % (u64::from(max) + 1)) as u32")),
+    ],
+    ERRORS: [
+        ("a commit without an answer is called rolled back",
+         "a_failure_is_unknown_if_and_only_if_the_batch_can_have_been_committed", "failure == expected",
+         ("Self::NotRun(_) | Self::NotCommitted(CommitError::RolledBack(_)) => Failure::RolledBack,\n"
+          "            Self::NotCommitted(CommitError::Unknown(_)) | Self::Unreadable(_) => Failure::Unknown,",
+          "Self::NotRun(_) | Self::NotCommitted(_) => Failure::RolledBack,\n"
+          "            Self::Unreadable(_) => Failure::Unknown,")),
+        ("a canceled batch is called timed out",
+         "a_failure_is_unknown_if_and_only_if_the_batch_can_have_been_committed", "failure == expected",
+         ("                if time_is_up =>", "                if time_is_up || !time_is_up =>")),
+    ],
+    SWEEP: [
+        ("a full batch ends the sweep",
+         "a_sweep_got_through_if_and_only_if_its_last_batch_is_committed_and_not_full",
+         "matches!(next, Next::PauseAfterSweep { .. }) == last",
+         ("        if batch.more {", "        if batch.more && batch.deleted > 1000 {")),
+        ("an error counts as a sweep that got through",
+         "a_sweep_got_through_if_and_only_if_its_last_batch_is_committed_and_not_full",
+         "matches!(next, Next::PauseAfterSweep { .. }) == last",
+         ("return Next::PauseAfter(failure);",
+          "let _ = failure;\n                return Next::PauseAfterSweep { oldest_overdue: 0.0 };")),
+        ("there is no pause after an error",
+         "the_next_batch_follows_at_once_only_if_this_one_was_full_and_deleted_something",
+         "next.wait().is_zero() == full",
+         ("            Self::Batch => Duration::ZERO,\n"
+          "            Self::PauseAfterSweep { .. } | Self::PauseAfter(_) => INTERVAL,",
+          "            Self::Batch | Self::PauseAfter(_) => Duration::ZERO,\n"
+          "            Self::PauseAfterSweep { .. } => INTERVAL,")),
+        ("a full batch without a job is taken", "an_answer_is_taken_as_it_is_unless_it_contradicts_itself",
+         "batch.is_none() == deleted < 0", ("(deleted > 0 || !more).then_some", "true.then_some")),
+        ("the sweep after an error starts with the old maximum",
+         "the_most_overdue_job_is_that_of_all_batches_of_this_sweep_and_of_no_other",
+         "sweep.oldest_overdue == 0.0",
+         ("                *self = Self::default();\n                return", "                return")),
+        ("only the last batch counts for the most overdue job",
+         "the_most_overdue_job_is_that_of_all_batches_of_this_sweep_and_of_no_other",
+         "sweep.oldest_overdue == so_far(batch)",
+         ("self.oldest_overdue.max(batch.oldest_overdue)", "batch.oldest_overdue")),
+        ("an unknown commit is called rolled back", "a_failure_is_reported_as_what_it_was",
+         "Next::PauseAfter(failure)",
+         ("return Next::PauseAfter(failure);",
+          "return Next::PauseAfter(if failure == Failure::Unknown { Failure::RolledBack } else { failure });")),
+        ("a batch may take the whole grace",
+         "a_batch_is_over_before_the_grace_is_if_that_is_two_seconds_or_more", "limit <= grace - limit",
+         ("(stop_grace / 2)", "(stop_grace)")),
     ],
 }
 

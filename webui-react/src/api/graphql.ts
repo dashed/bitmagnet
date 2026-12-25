@@ -72,7 +72,8 @@ function failure(status: number, body: unknown): Failure | null {
 
   return {
     message: errors?.[0]?.message ?? `The server answered with the status ${status}.`,
-    reason: "refused",
+    // Without an error of Go's this comes from something in between, such as a proxy.
+    reason: errors?.length ? "refused" : "unclear",
     // Go doesn't say. It gives these when the request itself is wrong.
     temporary: status < 400 || status >= 500,
   };
