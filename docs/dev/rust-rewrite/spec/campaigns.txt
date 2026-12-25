@@ -1131,8 +1131,10 @@ driver user_changes::a_purge_waits        works  refused_enabled at State::commi
 driver user_changes::a_server_classifies  works  diverges at State::commit in contents
 
 # Ephyra, with the JSON API beside Go's GraphQL server.
-generated search_parity  passed 500 tests
+generated search_parity   passed 500 tests
+generated torrent_parity  passed 300 tests
 test go_parity::both_find_the_same_torrents  ok
+test go_parity::reads::both_know_the_same_about_a_torrent  ok
 test go_parity::the_web_app_has_recorded_answers_of_today  ok
 test go_parity::what_was_found_before_is_equal  ok
 
