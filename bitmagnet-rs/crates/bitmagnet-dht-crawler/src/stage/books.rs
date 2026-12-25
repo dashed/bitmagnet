@@ -213,10 +213,12 @@ impl<R> Books<R> {
         self.open().ledger.time_is_up();
     }
 
-    /// A task has been joined.
+    /// A task has been joined, and its batch is back in these books.
+    ///
+    /// Otherwise the loop would wait for ever for a task that is gone. So it panics then.
     pub(super) fn task_ended(&self, has_panicked: bool) {
         let had_one = self.open().ledger.task_ended(has_panicked);
-        debug_assert!(had_one, "the batches of all tasks are still at work");
+        assert!(had_one, "a task has ended, and its batch is still at work");
     }
 
     /// The stage ends.

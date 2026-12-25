@@ -181,6 +181,23 @@ caught_by = [
 # The queue, and the end.
 
 [[bugs]]
+name = "a batch that is dropped does not go back into the books"
+file = "crates/bitmagnet-dht-crawler/src/stage/books.rs"
+edits = [
+  { old = """
+        self.back_into_the_books(if std::thread::panicking() {
+""", new = """
+        if !std::thread::panicking() {
+            return;
+        }
+        self.back_into_the_books(if std::thread::panicking() {
+""" },
+]
+caught_by = [
+  { program = "crawler", test = "stage::tests::when_the_time_is_up_everything_is_counted", message = "a task has ended, and its batch is still at work" },
+]
+
+[[bugs]]
 name = "a stage ends as soon as its queue is empty"
 file = "crates/bitmagnet-dht-crawler/src/stage.rs"
 edits = [
