@@ -1231,6 +1231,11 @@ jobs:
         run: |
           cargo test --manifest-path bitmagnet-rs/Cargo.toml \
             -p bitmagnet-api --test changes_pg -- --ignored
+      - name: See what a search leaves behind in PostgreSQL when its time is over
+        working-directory: ${{ github.workspace }}
+        run: |
+          cargo test --manifest-path bitmagnet-rs/Cargo.toml \
+            -p bitmagnet-service --test limit_pg -- --ignored
       - name: Send generated searches to the JSON API and to Go's server
         working-directory: ${{ github.workspace }}
         env:
