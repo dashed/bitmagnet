@@ -36,7 +36,7 @@ var updateDHTCrawlerPersistTorrentsOracle = flag.Bool(
 	"rewrite the DHT crawler persist-torrents oracle fixture",
 )
 
-const crawlerPersistTorrentsFixtureSHA256 = "6d9a14a56954929de153626ca25ea677b16a88e1b0dd0380ea0a82b5a7eb46b8"
+const crawlerPersistTorrentsFixtureSHA256 = "a6df49f8dd6c26e3b1ab1e2fd8b09da72fc196a068e7bda8f2e2e241576b9eee"
 
 var crawlerPersistTorrentsFixtureIDs = [...]string{
 	"production_source_factory_batcher_lifecycle_lookup_dedup_transaction_and_fanout_contract",
@@ -76,7 +76,7 @@ var crawlerPersistTorrentsExpectedNormalizedASTSHA256 = map[string]string{
 	"model.TorrentPieces":                    "db025620774cb761a9a58267163583454c8f1ef039ead228e0aaf7e1c0c4097c",
 	"model.TorrentsTorrentSource":            "f71036cb64dfaa18994e0caa7fe63e394a93e3f29cf00312ce7f7d2e2cf358e5",
 	"persist.buildTorrentFileSummary":        "8762a76dd0e409fb062b141ef9cbbf252f192e974b4dbaece52d57ef41b8b139",
-	"persist.createTorrentModel":             "2b0048fefb6200d8fdde3de19665f384e29838e3c2b0a26665da82e613cc9cf4",
+	"persist.createTorrentModel":             "2ff2a00f2b3d8885870b73dee619f1db02ed434c17bcff45929cfd39ef9401b0",
 	"persist.dropV2Duplicate":                "8f644dca197a59dd99b92c6f3648e2e4a31148be0db3b0aefa573c4e232a1b04",
 	"persist.filterV2Duplicates":             "dde18c5742a58b6290a578c1e397bb94587a40854e0a4b0250860e922df526f5",
 	"persist.lookupExistingV2":               "8e22d9abdb957e5f12a55187e834b0438ba907820160dda8d33a5542138d4b04",
@@ -1302,7 +1302,7 @@ func crawlerPersistTorrentsSourceDigests(t *testing.T) map[string]string {
 func crawlerPersistTorrentsPrerequisiteDigests(t *testing.T) map[string]string {
 	t.Helper()
 	want := map[string]string{
-		"testdata/parity/dht/dht_crawler_request_meta_info.jsonl":        "49e3e441dfe974c32a99a94ca3ff5551c36a39a8b73ca397e0443b46d4729819",
+		"testdata/parity/dht/dht_crawler_request_meta_info.jsonl":        "c67e0b551db381b8506df8747a5d15348f0ba693cd4a6f3224245f26e5f3f2cf",
 		"internal/dhtcrawler/testdata/bittorrent-v2-hybrid-test.torrent": "8ba7575e64e9046cac74ca6523bff6445ff5c3e369d5d132607a793a1834e93f",
 		"testdata/parity/queue/fingerprints.jsonl":                       "5636896337cf3c27cda78eae4d4315f48bc4c447300beecfef55b35a5f831a8b",
 	}

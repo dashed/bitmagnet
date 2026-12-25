@@ -485,7 +485,7 @@ async fn grouped_aggregations_match_per_value_on_scalar_facets() {
     let parity = |options: SearchOptions| {
         let pool = pool.clone();
         async move {
-            let reader = Reader::without_limit(&pool);
+            let reader = Reader::until(&pool, soon());
             let per_value = fetch_aggregations(reader, &options, &config, now)
                 .await
                 .expect("per-value aggregations");
