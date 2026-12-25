@@ -160,10 +160,10 @@ fn film(g: &mut Source) -> Film {
     let collections = (0..g.int(0..=3_u32)).map(|_| g.index(COLLECTIONS.len()));
     let collections = collections.collect();
     Film {
-        kind: *g.pick(&["movie", "tv_show", "xxx"]),
+        kind: g.pick(&["movie", "tv_show", "xxx"]),
         source: g.pick(METADATA).0,
-        id: *g.pick(FILM_IDS),
-        title: *g.pick(NAMES),
+        id: g.pick(FILM_IDS),
+        title: g.pick(NAMES),
         original_title: g.bool().then(|| *g.pick(NAMES)),
         language: g.bool().then(|| *g.pick(LANGUAGES)),
         released: match g.int(0..=3_u32) {
@@ -199,9 +199,9 @@ fn kept(g: &mut Source, films: usize) -> Kept {
             taken.push(Taken {
                 kind,
                 languages: some_of(g, LANGUAGES).into_iter().collect(),
-                episodes: *g.pick(EPISODES),
+                episodes: g.pick(EPISODES),
                 seeders: g.bool().then(|| *g.pick(&[0, 7, i32::MAX])),
-                published_at: *g.pick(TIMES),
+                published_at: g.pick(TIMES),
             });
         }
     }
@@ -210,7 +210,7 @@ fn kept(g: &mut Source, films: usize) -> Kept {
             seeders: g.bool().then(|| *g.pick(&[0, 1, 5, i32::MAX])),
             leechers: g.bool().then(|| *g.pick(&[0, 1, 5, i32::MAX])),
             published_at: g.bool().then(|| *g.pick(TIMES)),
-            first_seen_at: *g.pick(TIMES),
+            first_seen_at: g.pick(TIMES),
             seen: g.int(1..=3),
         };
         (source, origin)
@@ -221,7 +221,7 @@ fn kept(g: &mut Source, films: usize) -> Kept {
         size: *g.pick(SIZES),
         v1: g.bool(),
         v2: g.bool(),
-        created_at: *g.pick(TIMES),
+        created_at: g.pick(TIMES),
         files: files(g),
         sources,
         tags,

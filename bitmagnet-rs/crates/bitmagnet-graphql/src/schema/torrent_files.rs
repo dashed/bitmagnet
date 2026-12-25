@@ -7,10 +7,11 @@ use async_graphql::{Error, MaybeUndefined, Result};
 use bitmagnet_model::{BlobFile, InfoHash};
 use bitmagnet_service::catalog::Catalog;
 
-use super::enums::{FileType, TorrentFilesOrderByField};
+use super::enums::TorrentFilesOrderByField;
 use super::inputs::TorrentFilesQueryInput;
 use super::objects::{TorrentFile, TorrentFilesQueryResult};
 use super::scalars::{DateTime, Hash20};
+use super::search_resolvers::parse_file_type_from_extension;
 
 const DEFAULT_LIMIT: u32 = 10;
 const ZERO_DATETIME: &str = "0001-01-01T00:00:00Z";
@@ -79,7 +80,9 @@ fn map_file(info_hash: InfoHash, file: BlobFile) -> TorrentFile {
     let extension = Some(file.extension).filter(|extension| !extension.is_empty());
     TorrentFile {
         created_at: DateTime(ZERO_DATETIME.to_owned()),
-        file_type: extension.as_deref().and_then(graphql_file_type),
+        file_type: extension
+            .as_deref()
+            .and_then(parse_file_type_from_extension),
         extension,
         index: i64::from(file.index),
         info_hash: Hash20(info_hash.to_string()),

@@ -1232,7 +1232,7 @@ fn parse_video_modifier(value: &str) -> Result<VideoModifier> {
     }
 }
 
-fn parse_file_type_from_extension(extension: &str) -> Option<FileType> {
+pub(super) fn parse_file_type_from_extension(extension: &str) -> Option<FileType> {
     bitmagnet_model::FileType::from_extension(extension).map(|file_type| match file_type {
         bitmagnet_model::FileType::Archive => FileType::Archive,
         bitmagnet_model::FileType::Audio => FileType::Audio,
