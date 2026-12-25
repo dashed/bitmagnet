@@ -527,8 +527,8 @@ A torrent that the classifier deletes goes away, and no other, nor one that chan
 - **Now:** L1, L2, L3.
 - **Specification:** `docs/dev/rust-rewrite/spec/delete_jobs.spock`
 - **Evidence:** `model delete_jobs::*`, `driver delete_jobs::*`, `generated deletes`, `test worker_pg::deletes::*`
-- **Controls:** in the same campaigns
-- **Bounds:** Three torrents and one job at a time in the model, 27 histories for each setup, 80 generated ones.
+- **Controls:** In the same campaigns, and bugs planted in the Rust code, one at a time and started by hand: 11 of [`delete-jobs`](spec/planted/delete-jobs.toml), and those of `stale-results` that delete
+- **Bounds:** Three torrents and one job at a time in the model, 27 histories for each setup, 80 generated ones. A deletion waits for whoever is updating a source of the torrent. The two could deadlock, and then PostgreSQL ends one of them: read, not reproduced.
 - **Missing:** Types that keep a deletion apart that a user asked for (no version) from one that the classifier decided (with a version).
 - **Architecture:** One statement, whose parameter says who decided.
 - **Way to L4:** Lean for the rule of versions, for any number of writers. Types for the parameter.
@@ -546,7 +546,7 @@ A result is saved only for the version of the torrent that it was made from, and
 - **Now:** L1, L2, L3.
 - **Specification:** `docs/dev/rust-rewrite/spec/stale_results.spock`, `docs/dev/rust-rewrite/spec/same_torrent.spock`
 - **Evidence:** `model stale_results::*`, `driver stale_results::*`, `test worker_pg::stale::*`, `model same_torrent::*`, `driver same_torrent::*`
-- **Controls:** in the same campaigns
+- **Controls:** In the same campaigns, and 26 bugs planted in the Rust code, one at a time and started by hand: [`stale-results`](spec/planted/stale-results.toml)
 - **Bounds:** Two workers, two torrents and up to three requests in the model. 30 histories for each setup on PostgreSQL.
 - **Missing:** Anything that holds for more writers, and a save without a comparison that does not compile.
 - **Architecture:** None for this level. The save and the deletion share one comparison, `UnchangedTorrents`.
