@@ -18,8 +18,6 @@
 //! The golden (`testdata/parity/queue/backoff.jsonl`) pins only the
 //! deterministic base and the jitter bounds, never an exact value.
 
-use std::time::Duration;
-
 /// Number of distinct jitter values Go draws (`rand.Intn(30)` → `[0, 29]`).
 pub const JITTER_MODULUS: u32 = 30;
 
