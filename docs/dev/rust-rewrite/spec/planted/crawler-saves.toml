@@ -1,0 +1,352 @@
+# What becomes of a batch of the crawler: the answer that it gets, the books, the transaction and its jobs.
+
+[programs.crate]
+cargo = "-p bitmagnet-dht-crawler --lib"
+
+[programs.save_pg]
+cargo = "-p bitmagnet-dht-crawler --test save_pg"
+databases = { BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL = "bitmagnet_dht_crawler_test" }
+
+# What a stage does with the answer of a writer.
+
+[[bugs]]
+name = "a batch that may be saved or not is saved"
+file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
+edits = [
+  { old = "DhtBatchWriteError::OutcomeUnknown { .. } => Answer::Unknown,", new = "DhtBatchWriteError::OutcomeUnknown { .. } => Answer::Saved," },
+]
+caught_by = [
+  { program = "crate", test = "persist_torrent_worker::tests::whatever_becomes_of_a_batch_each_request_is_counted_once", message = "failed: saved or not" },
+  { program = "save_pg", test = "cases::three_commits_without_a_reply_are_unknown", message = "left: Ended(Saved) right: Ended(Unknown)" },
+]
+
+[[bugs]]
+name = "a batch that may be saved or not is counted as saved"
+file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
+edits = [
+  { old = "Answer::Unknown => (&mut counts.unknown, None),", new = "Answer::Unknown => (&mut counts.saved, None)," },
+]
+caught_by = [
+  { program = "crate", test = "persist_torrent_worker::tests::whatever_becomes_of_a_batch_each_request_is_counted_once", message = "failed: saved or not" },
+]
+
+[[bugs]]
+name = "a batch that may be saved or not is counted as refused"
+file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
+edits = [
+  { old = "Answer::Unknown => (&mut counts.unknown, None),", new = "Answer::Unknown => (&mut counts.rejected, None)," },
+]
+caught_by = [
+  { program = "crate", test = "persist_torrent_worker::tests::whatever_becomes_of_a_batch_each_request_is_counted_once", message = "failed: saved or not" },
+  { program = "save_pg", test = "cases::three_commits_without_a_reply_are_unknown", message = "left: Ended(Rejected) right: Ended(Unknown)" },
+]
+
+[[bugs]]
+name = "the torrents of a batch that is not saved are scraped"
+file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
+edits = [
+  { old = "Answer::Rejected => (&mut counts.rejected, None),", new = "Answer::Rejected => (&mut counts.rejected, Some(Saved(())))," },
+  { old = "Answer::Unknown => (&mut counts.unknown, None),", new = "Answer::Unknown => (&mut counts.unknown, Some(Saved(())))," },
+]
+caught_by = [
+  { program = "crate", test = "persist_torrent_worker::tests::whatever_becomes_of_a_batch_each_request_is_counted_once", message = "failed: refused" },
+  { program = "save_pg", test = "cases::three_commits_without_a_reply_are_unknown", message = "failed: scrapes after Unknown" },
+]
+
+[[bugs]]
+name = "a batch is counted as saved before there is an answer"
+file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
+edits = [
+  { old = "            counts.sent += 1;\n", new = """
+            counts.sent += 1;
+            counts.saved += 1;
+""" },
+  { old = "        *batches += 1;\n", new = """
+        if !matches!(answer, Answer::Saved) {
+            *batches += 1;
+        }
+""" },
+]
+caught_by = [
+  { program = "crate", test = "persist_torrent_worker::tests::whatever_becomes_of_a_batch_each_request_is_counted_once", message = "failed: refused" },
+  { program = "crate", test = "pipeline_supervisor::crawler_stages_drive::a_stop_ends_when_the_time_is_up_and_counts_what_it_drops", message = "left: 6200 right: 7200" },
+]
+
+# The compiler refuses these two.
+
+[[bugs]]
+name = "a stage finds the scrapes of a batch without an answer"
+file = "crates/bitmagnet-dht-crawler/src/persist_torrent_worker.rs"
+edits = [
+  { old = """
+        let (saved, rest) = self.writes.run(held, write).await;
+        if let Some(saved) = saved {
+            for scrape in plan.into_scrapes(saved) {
+                held.found(scrape);
+            }
+        }
+""", new = """
+        let (_, rest) = self.writes.run(held, write).await;
+        for scrape in plan.into_scrapes(crate::batch_write::Saved(())) {
+            held.found(scrape);
+        }
+""" },
+]
+caught_by = [{ program = "crate", refused = "tuple struct constructor `Saved` is private" }]
+
+[[bugs]]
+name = "a stage finds the scrapes before it writes the batch"
+file = "crates/bitmagnet-dht-crawler/src/persist_torrent_worker.rs"
+edits = [
+  { old = "        let write = self.writer", new = """
+        for scrape in &plan.scrape_candidates {
+            held.found(*scrape);
+        }
+        let write = self.writer""" },
+]
+caught_by = [{ program = "crate", refused = "field `scrape_candidates` of struct `persist_torrent::DhtTorrentPersistPlan` is private" }]
+
+# The books of the stage.
+
+[[bugs]]
+name = "a saved torrent that waits for its scrape counts as dropped"
+file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
+edits = [
+  { old = "let rest = held.all_leave(answer.into());", new = "let rest = Rest::Leave(answer.into());" },
+]
+caught_by = [
+  { program = "crate", test = "persist_torrent_worker::tests::a_saved_torrent_that_waits_for_its_scrape_is_not_counted_as_dropped", message = "left: Shutdown { queued_dropped: 0, preplan_dropped: 3, write_abandoned: 0, scrape_abandoned: 3 }" },
+  { program = "crate", test = "pipeline_supervisor::crawler_stages_drive::a_cut_does_not_count_a_saved_torrent_as_dropped", message = "failed: dropped SaveTorrent" },
+]
+
+[[bugs]]
+name = "a torrent that the plan leaves out counts as written"
+file = "crates/bitmagnet-dht-crawler/src/persist_torrent_worker.rs"
+edits = [
+  { old = """
+        held.leave(as_usize(plan.counts.v2_dropped), Why::V2Double);
+        held.leave(as_usize(plan.counts.primary_dropped), Why::Double);
+        held.leave(as_usize(plan.counts.projection_failed), Why::CantBeSaved);
+""", new = "" },
+]
+caught_by = [
+  { program = "crate", test = "persist_torrent_worker::tests::whatever_becomes_of_a_batch_each_request_is_counted_once", message = "failed: saved left: (InputClosed" },
+  { program = "crate", test = "persist_torrent_worker::tests::after_a_failed_lookup_the_rest_counts_as_new", message = "failed: an error left: 5 right: 4" },
+]
+
+[[bugs]]
+name = "two batches of torrents are written at once"
+file = "crates/bitmagnet-dht-crawler/src/persist_torrent_worker.rs"
+edits = [
+  { old = "        let stats = DhtPersistTorrentWorkerStatsHandle::default();\n", new = """
+        let stats = DhtPersistTorrentWorkerStatsHandle::default();
+        stats.items.begin(NonZeroUsize::new(2).unwrap());
+""" },
+]
+caught_by = [
+  { program = "crate", test = "pipeline_supervisor::crawler_stages_drive::a_stop_with_full_queues_and_a_slow_database_ends_in_time", message = "failed: GetPeers left: 0 right: 100" },
+]
+
+# What the writer says about its transaction.
+
+[[bugs]]
+name = "a COMMIT without a reply counts as refused"
+file = "crates/bitmagnet-dht-crawler/src/pg_save.rs"
+edits = [
+  { old = "            Self::outcome_unknown(error)\n", new = "            Self::rejected(error)\n" },
+]
+caught_by = [
+  { program = "save_pg", test = "cases::three_commits_without_a_reply_are_unknown", message = "left: Ended(Rejected) right: Ended(Unknown)" },
+]
+
+[[bugs]]
+name = "a batch that is not saved for certain may be saved"
+file = "crates/bitmagnet-dht-crawler/src/pg_save.rs"
+edits = [
+  { old = "            Self::rejected(error)\n", new = "            Self::outcome_unknown(error)\n" },
+]
+caught_by = [
+  { program = "crate", test = "pg_torrent_batch_writer::tests::validation_precedes_begin_and_empty_and_valid_plans_always_begin", message = "assertion failed: matches!(&error, DhtBatchWriteError::Rejected { .. })" },
+]
+
+[[bugs]]
+name = "after three attempts a batch that may be saved is saved"
+file = "crates/bitmagnet-dht-crawler/src/pg_save.rs"
+edits = [
+  { old = """
+            not_saved.maybe_saved = maybe_saved;
+            return Err(not_saved);
+""", new = """
+            if maybe_saved {
+                return Ok(());
+            }
+            return Err(not_saved);
+""" },
+]
+caught_by = [
+  { program = "save_pg", test = "cases::three_commits_without_a_reply_are_unknown", message = "left: Ended(Saved) right: Ended(Unknown)" },
+]
+
+[[bugs]]
+name = "the answer to the COMMIT is thrown away"
+file = "crates/bitmagnet-dht-crawler/src/pg_save.rs"
+edits = [
+  { old = """
+    transaction.commit().await.map_err(|error| NotSaved {
+        maybe_saved: true,
+        error: PgSaveError::Commit(error),
+    })
+""", new = """
+    let _ = transaction.commit().await;
+    Ok(())
+""" },
+]
+caught_by = [
+  { program = "save_pg", test = "cases::a_commit_without_a_reply_costs_nothing", message = "left: Ended(Saved) right: Rests" },
+]
+
+[[bugs]]
+name = "a batch is rolled back and counts as saved"
+file = "crates/bitmagnet-dht-crawler/src/pg_save.rs"
+edits = [
+  { old = """
+    transaction.commit().await.map_err(|error| NotSaved {
+        maybe_saved: true,
+        error: PgSaveError::Commit(error),
+    })
+""", new = """
+    let _ = transaction.rollback().await;
+    Ok(())
+""" },
+]
+caught_by = [
+  { program = "save_pg", test = "cases::a_job_that_waits_is_enough", message = "left: Ended(Saved) right: Commits" },
+]
+
+# After a failed statement PostgreSQL answers COMMIT with ROLLBACK, and that is no error.
+[[bugs]]
+name = "the COMMIT is sent although a statement has failed"
+file = "crates/bitmagnet-dht-crawler/src/pg_save.rs"
+edits = [
+  { old = """
+    if let Err(error) = write(&mut transaction, inserts, jobs).await {
+        // Without a COMMIT nothing is saved, whether this arrives or not.
+        let _ = transaction.rollback().await;
+        return Err(refused(error));
+    }
+""", new = """
+    if let Err(error) = write(&mut transaction, inserts, jobs).await {
+        tracing::warn!(%error, "ignored");
+    }
+""" },
+]
+caught_by = [
+  { program = "save_pg", test = "histories::every_change_is_read_in_the_end", message = "ends with Commits and not with" },
+]
+
+# Files whose torrent is not there. A foreign key refuses that, so nothing is lost without a word.
+[[bugs]]
+name = "each table gets only the first rows of a large batch"
+file = "crates/bitmagnet-dht-crawler/src/pg_save.rs"
+edits = [
+  { old = "rows.chunks(at_most).enumerate().map(", new = "rows.chunks(at_most).take(1).enumerate().map(" },
+]
+caught_by = [
+  { program = "save_pg", test = "cases::a_job_that_waits_is_enough", message = "left: Ended(Rejected) right: Commits" },
+]
+
+# No other table misses these.
+[[bugs]]
+name = "only the first pieces of a batch are saved"
+file = "crates/bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs"
+edits = [
+  { old = "inserts(PIECES, &self.pieces, few, build_pieces_query)", new = "inserts(PIECES, &self.pieces, few, build_pieces_query).take(1)" },
+]
+caught_by = [
+  { program = "save_pg", test = "cases::a_job_that_waits_is_enough", message = "left: [2, 1, 1, 0] right: [2, 1, 1, 1]" },
+]
+
+# The jobs that read the torrents of a batch.
+
+[[bugs]]
+name = "a job that is there already costs the whole batch"
+file = "crates/bitmagnet-dht-crawler/src/pg_save.rs"
+edits = [
+  { old = "(ensure_jobs_after_commit(transaction, jobs).await).map_err(PgSaveError::Jobs)", new = """
+let now = std::time::SystemTime::now();
+    let jobs: Vec<_> = (jobs.iter())
+        .map(|job| bitmagnet_queue::PreparedQueueJob::materialize_at(job.clone(), now.into()))
+        .collect::<Result<_, _>>()
+        .map_err(PgSaveError::Jobs)?;
+    (bitmagnet_queue::insert_jobs_strict_with_executor(&mut **transaction, &jobs).await)
+        .map_err(PgSaveError::Jobs)""" },
+]
+caught_by = [
+  { program = "save_pg", test = "cases::a_job_that_waits_is_enough", message = "left: Ended(Rejected) right: Commits" },
+  { program = "save_pg", test = "cases::a_job_that_runs_gets_a_copy", message = "left: Ended(Rejected) right: Commits" },
+]
+
+[[bugs]]
+name = "a job that may have read the torrents before is enough"
+file = "crates/bitmagnet-dht-crawler/src/pg_save.rs"
+edits = [
+  { old = "(ensure_jobs_after_commit(transaction, jobs).await).map_err(PgSaveError::Jobs)", new = """
+for job in jobs {
+        (bitmagnet_queue::insert_job_idempotent_with_executor(&mut **transaction, job).await)
+            .map_err(PgSaveError::Jobs)?;
+    }
+    Ok(())""" },
+]
+caught_by = [
+  { program = "save_pg", test = "cases::a_job_that_waits_is_enough", message = "assertion failed: worker::claim(&database, &job).await.is_none()" },
+  { program = "save_pg", test = "cases::a_job_that_runs_gets_a_copy", message = 'queue: "process_torrent", status: "processed"' },
+]
+
+[[bugs]]
+name = "a batch is saved without its jobs"
+file = "crates/bitmagnet-dht-crawler/src/pg_save.rs"
+edits = [
+  { old = "(ensure_jobs_after_commit(transaction, jobs).await).map_err(PgSaveError::Jobs)", new = """
+let _ = (transaction, jobs);
+    Ok(())""" },
+]
+caught_by = [
+  { program = "save_pg", test = "cases::a_commit_without_a_reply_costs_nothing", message = "left: 0 right: 1" },
+]
+
+[[bugs]]
+name = "only the first job of a large batch is made sure of"
+file = "crates/bitmagnet-dht-crawler/src/pg_save.rs"
+edits = [
+  { old = "(ensure_jobs_after_commit(transaction, jobs).await)", new = "(ensure_jobs_after_commit(transaction, &jobs[..jobs.len().min(1)]).await)" },
+]
+caught_by = [
+  { program = "save_pg", test = "cases::a_job_that_waits_is_enough", message = "assertion failed: worker::claim(&database, &job).await.is_none()" },
+]
+
+[[bugs]]
+name = "the jobs get a transaction of their own after the batch"
+file = "crates/bitmagnet-dht-crawler/src/pg_save.rs"
+edits = [
+  { old = "write(&mut transaction, inserts, jobs)", new = "write(&mut transaction, inserts, &[])" },
+  { old = """
+    transaction.commit().await.map_err(|error| NotSaved {
+        maybe_saved: true,
+        error: PgSaveError::Commit(error),
+    })
+""", new = """
+    transaction.commit().await.map_err(|error| NotSaved {
+        maybe_saved: true,
+        error: PgSaveError::Commit(error),
+    })?;
+    if let Ok(mut second) = pool.begin().await {
+        if ensure_jobs_after_commit(&mut second, jobs).await.is_ok() {
+            let _ = second.commit().await;
+        }
+    }
+    Ok(())
+""" },
+]
+caught_by = [
+  { program = "save_pg", test = "cases::a_commit_without_a_reply_costs_nothing", message = "left: Rests right: Ended(Saved)" },
+]
