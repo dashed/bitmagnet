@@ -923,7 +923,8 @@ test as_before {
     entry = "docs/dev/rust-rewrite/spec/drive-changes.sh";
     // It leaves a file as evidence that each situation came up which this is about.
     args = ["--each-happens"];
-    // The driver can't see what only the rules read.
+    // The driver can't see what only the rules read. No driver takes `ask_again`: it belongs to a purge
+    // that says what is left, and today's takes everything at once.
     coverage = partial;
     seeds = 30;
     steps = 40;
