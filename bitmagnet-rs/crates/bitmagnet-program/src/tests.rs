@@ -49,7 +49,7 @@ fn work_can_have_a_time_of_its_own_for_a_stop() {
         let times = Times::new(Duration::ZERO, StopLimit::OfTheWork(time));
         [times.finish, times.count, times.last, times.http].map(|time| time.as_secs_f64())
     };
-    for seconds in [0, 1, 8, 20, 3_600] {
+    for seconds in [0_u32, 1, 8, 20, 3_600] {
         let finish = f64::from(seconds);
         let time = Duration::from_secs(seconds.into());
         assert_eq!(of_the_work(time), [finish, 2.5, 2.5, 1.25]);
