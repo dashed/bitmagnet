@@ -128,10 +128,8 @@ theorem get_peers_does_exactly_this (copyName : core.marker.Copy I) (copyAddress
       ok (NodeAnswers.actions question.means (NodeAnswers.whoHasIt question.means) (asked.means (·.val))) := by
   cases asked with
   | Answer answer =>
-    have empty : alloc.vec.Vec.len answer.knows = 0#usize ↔ answer.knows.val = [] := by
-      rw [← List.length_eq_zero_iff]
-      constructor <;> intro is_zero <;> scalar_tac
-    simp only [allAfterGetPeers, learns, after_get_peers, found, bind_ok, empty, Asked.means, NodeAnswers.actions]
+    simp only [allAfterGetPeers, learns, after_get_peers, found, alloc.vec.Vec.is_empty, bind_ok, Asked.means,
+      NodeAnswers.actions]
     rcases peers : answer.knows.val with _ | ⟨first, others⟩ <;>
       simp [Learns.actions, Ends.actions, Becomes.action, NoPeer.means, Question.means, NodeAnswers.whoHasIt, peers]
   | _ => simp [allAfterGetPeers, learns, after_get_peers, without_nodes, Learns.actions, Ends.actions, Becomes.action,

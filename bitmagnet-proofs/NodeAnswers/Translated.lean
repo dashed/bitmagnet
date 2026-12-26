@@ -151,8 +151,8 @@ def after_get_peers
   := do
   match asked with
   | Asked.Answer answer =>
-    let i := alloc.vec.Vec.len answer.knows
-    if i = 0#usize
+    let b ← alloc.vec.Vec.is_empty answer.knows
+    if b
     then
       ok { nodes := answer.nodes, becomes := (Becomes.Leaves NoPeer.NoPeers) }
     else

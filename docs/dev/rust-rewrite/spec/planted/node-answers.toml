@@ -24,6 +24,8 @@ caught_by = [
   { program = "answers", refused = "expected type parameter `H`, found type parameter `I`" },
 ]
 
+# Without `Copy`, the types already rule this out. With it the function is another one for Lean, which then stops at
+# what the proofs are about and not at a proof. So only the test can notice it.
 [[bugs]]
 name = "the first peer stands for the node that was asked"
 file = "crates/bitmagnet-node-answers/src/lib.rs"
@@ -37,14 +39,13 @@ pub fn after_get_peers<H, I, A: Copy, N>(
 ]
 caught_by = [
   { program = "answers", test = "tests::who_has_a_torrent", message = "GoesOn(Found { hash: Hash, node: \"b\", knows: [\"b\", \"a\", \"b\"] })) right:" },
-  { proof = "get_peers_does_exactly_this", loses = ["a_hash_ends_once_and_last", "each_named_node_goes_back", "it_is_about_what_was_asked", "only_an_answer_goes_on", "only_silence_is_held_against_a_node"] },
 ]
 
 [[bugs]]
 name = "a hash goes on without a peer"
 file = "crates/bitmagnet-node-answers/src/lib.rs"
 edits = [
-  { old = "if answer.knows.len() == 0 {", new = "if answer.knows.len() == usize::MAX {" },
+  { old = "if answer.knows.is_empty() {", new = "if answer.nodes.is_empty() {" },
 ]
 caught_by = [
   { program = "answers", test = "tests::who_has_a_torrent", message = "left: ([\"one\", \"two\", \"one\"], GoesOn(Found {" },
@@ -56,11 +57,11 @@ name = "the nodes of an answer without a peer are lost"
 file = "crates/bitmagnet-node-answers/src/lib.rs"
 edits = [
   { old = """
-            let becomes = if answer.knows.len() == 0 {
+            let becomes = if answer.knows.is_empty() {
                 Becomes::Leaves(NoPeer::NoPeers)
             } else {
 """, new = """
-            let becomes = if answer.knows.len() == 0 {
+            let becomes = if answer.knows.is_empty() {
                 return without_nodes(Becomes::Leaves(NoPeer::NoPeers));
             } else {
 """ },

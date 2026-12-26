@@ -131,7 +131,7 @@ pub fn after_get_peers<H, I, A, N>(
 ) -> Ends<H, A, N, Vec<A>, NoPeer> {
     match asked {
         Asked::Answer(answer) => {
-            let becomes = if answer.knows.len() == 0 {
+            let becomes = if answer.knows.is_empty() {
                 Becomes::Leaves(NoPeer::NoPeers)
             } else {
                 Becomes::GoesOn(found(question, answer.knows))
