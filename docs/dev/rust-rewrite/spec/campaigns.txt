@@ -268,7 +268,7 @@ model dht_limits::bug_forgets_a_busy_address  invariant Inbound::an_address_gets
 model dht_limits::bug_no_total                invariant Inbound::all_together_have_a_limit
 model dht_limits::bug_charges_refusals        step_property Inbound::a_refusal_costs_nothing
 model dht_limits::some_are_answered           invariant Inbound::nobody_is_ever_answered
-model dht_limits::bug_refuses_everything      ok
+model dht_limits::bug_refuses_everything      ok in only 57 states
 model dht_limits::queries                     ok
 model dht_limits::driven_answers              ok in only 1 states
 model dht_limits::driven_queries              ok in only 1 states
