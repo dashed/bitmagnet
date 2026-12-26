@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context as _, Result};
 use bitmagnet_blocking::{delete_and_block, BlockError, Doomed};
-use bitmagnet_db::{PgPool, Reader};
+use bitmagnet_db::{PgPool, Reader, SaveError};
 use bitmagnet_dht::Id20;
 use bitmagnet_dht_crawler::{DhtBatchWriter as _, DhtTorrentWrite, PgDhtTorrentBatchWriter};
 use bitmagnet_model::{FilesStatus, InfoHash};
@@ -632,8 +632,11 @@ impl Drive {
             let writer = PgDhtTorrentBatchWriter::new(pool);
             loop {
                 counted.fetch_add(1, Ordering::SeqCst);
-                if let Ok(left_out) = writer.write_batch(&batch).await {
-                    return left_out;
+                match writer.write_batch(&batch).await {
+                    Ok(left_out) => return left_out,
+                    // It would be the same for ever.
+                    Err(SaveError::Rejected(error)) => panic!("the batch is refused: {error}"),
+                    Err(_) => {}
                 }
             }
         });
@@ -865,7 +868,7 @@ fn with_one_file(info_hash: Id20) -> DhtTorrentWrite {
         info_hash,
         info_hash_v1: Some(info_hash),
         info_hash_v2: None,
-        meta_version: 0,
+        meta_version: 1,
         name: info_hash.to_string(),
         size: 1,
         private: false,
