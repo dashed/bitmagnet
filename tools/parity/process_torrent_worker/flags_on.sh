@@ -254,7 +254,7 @@ drain() {
 wait_abstained() { # log n
   local _
   for _ in $(seq 900); do
-    [[ "$(grep -c 'abstaining from' "$1" 2>/dev/null || true)" -ge "$2" ]] && return 0
+    [[ "$(grep -c 'process_torrent job refused' "$1" 2>/dev/null || true)" -ge "$2" ]] && return 0
     sleep 2
   done
   echo "timed out waiting for $2 Rust abstentions in $1" >&2

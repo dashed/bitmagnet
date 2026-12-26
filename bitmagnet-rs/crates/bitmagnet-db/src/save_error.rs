@@ -32,12 +32,13 @@ pub enum SaveError {
 }
 
 /// What an error means. The argument is that error, or one that says more, such as in which statement.
-pub(crate) type Means = fn(Source) -> SaveError;
+pub type Means = fn(Source) -> SaveError;
 
 impl SaveError {
     /// What it means that a statement before the `COMMIT` has failed like this.
-    pub(crate) fn of_statement(error: &BoundedError) -> Means {
+    pub fn of_statement(error: &BoundedError) -> Means {
         match error {
+            BoundedError::NoConnection => Self::Busy,
             BoundedError::TooLong => Self::TooMuch,
             BoundedError::Database(sqlx::Error::Database(error)) => {
                 let failed: Means = Self::Failed;
@@ -49,10 +50,21 @@ impl SaveError {
     }
 
     /// What it means that the `COMMIT` has failed like this.
-    pub(crate) fn of_commit(error: &CommitError) -> Means {
+    pub fn of_commit(error: &CommitError) -> Means {
         match error {
             CommitError::RolledBack(error) => Self::of_statement(error),
             CommitError::Unknown(_) => Self::Unknown,
+        }
+    }
+
+    /// The error itself, without what it means for something that was to be saved.
+    pub fn into_source(self) -> Source {
+        match self {
+            Self::Busy(source)
+            | Self::Rejected(source)
+            | Self::TooMuch(source)
+            | Self::Failed(source)
+            | Self::Unknown(source) => source,
         }
     }
 
@@ -140,6 +152,7 @@ mod tests {
     fn only_a_commit_without_a_reply_is_unknown() {
         for (error, answer) in [
             (io(), Answer::Failed),
+            (BoundedError::NoConnection, Answer::Busy),
             (BoundedError::TimedOut, Answer::Failed),
             (BoundedError::TooLong, Answer::TooMuch),
         ] {

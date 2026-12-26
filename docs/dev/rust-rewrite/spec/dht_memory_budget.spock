@@ -640,6 +640,7 @@ test real_budget {
 test real_budget_in_a_jam {
     ..real_budget;
     model = jam;
+    disabled_every = 5;
     seeds = 500;
     steps = 40;
     coverage = strict;

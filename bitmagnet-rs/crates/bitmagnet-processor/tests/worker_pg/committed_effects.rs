@@ -57,7 +57,7 @@ impl Stage {
         let producer = pool(PRODUCER).await.expect("connect the producer");
         let worker_pool = pool(WORKER).await.expect("connect the worker");
         Self {
-            worker: sole_worker(&worker_pool, &FakeTmdb::new(answers)),
+            worker: forgetful_sole_worker(&worker_pool, &FakeTmdb::new(answers)),
             recorder,
             producer,
             worker_pool,

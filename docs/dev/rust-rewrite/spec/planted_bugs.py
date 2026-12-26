@@ -18,6 +18,9 @@ A list is planted/LIST.toml. It says for each bug what catches it, from before i
     { proof = "end_spec", loses = ["no_item_is_lost"] }              the first theorem at which Lean stops, and
                                                                      promises that have no proof then
 
+The bug is in a file of the Rust workspace, or in a role: `file = "../testdata/roles/process_torrent.sql"`.
+The test program has to include the role with `include_str!`, or it would be the same as without the bug.
+
 Nothing else is good enough, such as another message, a driver that does not start or a test that runs out of
 time. Each test and driver first has to pass without a bug, on the same machine.
 
@@ -67,6 +70,7 @@ HELPERS = {
     "go-server": 'CGO_ENABLED=0 go build -o "$OUT" .',
     "go-feed": 'CGO_ENABLED=0 go test -tags integration -c -o "$OUT" ./internal/torznab',
     "go-jobs": 'CGO_ENABLED=0 go test -tags integration -c -o "$OUT" ./internal/processor/processortest',
+    "go-limits": 'CGO_ENABLED=0 go test -c -o "$OUT" ./internal/dhtcrawler',
     "go-importer": 'CGO_ENABLED=0 go test -c -o "$OUT" ./internal/importer',
     "lean-batch-planner": LAKE.format("batch-planner"),
     "lean-ensure-job": LAKE.format("ensure-job"),
@@ -177,6 +181,9 @@ def read(name):
     wrong += [f"{key}: {helper} is not among the HELPERS of planted_bugs.py" for key, program in programs.items()
               for helper in program.helpers.values() if helper not in HELPERS]
     for bug in bugs:
+        if ".." in Path(bug.file).parts and not re.fullmatch(r"\.\./testdata/roles/[\w.]+", bug.file):
+            # All else outside of the workspace is a link to the repository, and would keep the bug.
+            wrong.append(f"{bug.name}: a bug can be in the Rust workspace or in ../testdata/roles")
         if not bug.edits or not (bug.caught_by or bug.no_test_yet):
             wrong.append(f"{bug.name}: it needs an edit, and something that catches it" + (
                 ". A proof also stops at right code that is written in another way, so a test has to notice the "

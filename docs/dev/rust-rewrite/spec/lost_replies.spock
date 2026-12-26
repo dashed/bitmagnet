@@ -11,7 +11,7 @@
 // queued earlier or later. stale_results.spock has torrents that change while a job runs, and
 // blocked_hashes.spock what it takes to write the filter.
 //
-// Code: bitmagnet-processor writer_plan.rs (persist_writer_plan), persist.rs, worker.rs,
+// Code: bitmagnet-job-plan, bitmagnet-processor writer_plan.rs (persist_for_job), persist.rs, worker.rs,
 // bitmagnet-queue claim.rs, and bitmagnet-blocking (UnchangedTorrents).
 
 type Torrent;

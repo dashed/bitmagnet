@@ -18,8 +18,9 @@
 //! model's state. It remembers only what the database forgets: the changes and
 //! the failures it caused.
 
+mod drive;
+
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufRead as _, Write as _};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -28,12 +29,14 @@ use async_trait::async_trait;
 use bitmagnet_blocking::blocked;
 use bitmagnet_classifier::resolver::tmdb;
 use bitmagnet_classifier::{ContentResolver, ContentResultItem, ResolveError};
+use bitmagnet_db::Reader;
 use bitmagnet_model::{Content, ContentType, InfoHash};
 use bitmagnet_processor::{Materializer, ProcessTorrentWorker, ProcessTorrentWorkerConfig};
 use bitmagnet_queue::{
     process_torrent_job, ActiveJobInsertReceipt, AdmittedConsumeOutcome, ConsumeOutcome,
     ProcessTorrentParams, ProtocolId, QueueJobOptions, QueueStore,
 };
+use drive::{Database, Drive};
 use serde_json::{json, Value};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{Connection as _, PgConnection, PgPool, Row as _};
@@ -73,23 +76,16 @@ fn main() -> Result<()> {
 }
 
 async fn serve(variant: &str) -> Result<()> {
-    let template =
-        std::env::var(TEMPLATE_URL).with_context(|| format!("{TEMPLATE_URL} not set"))?;
-    let mut url = reqwest::Url::parse(&template)?;
-    let from = url.path().trim_start_matches('/').to_owned();
-    let copy = format!("bitmagnet_delete_drive_{}", std::process::id());
-    url.set_path("/postgres");
-    let mut admin = PgConnection::connect(url.as_str()).await?;
-    // Neither statement runs in a transaction.
-    let drop = format!(r#"DROP DATABASE IF EXISTS "{copy}" WITH (FORCE)"#);
-    let create = format!(r#"CREATE DATABASE "{copy}" TEMPLATE "{from}""#);
-    for statement in [&drop, &create] {
-        execute(&mut admin, statement).await?;
+    let mut database = Database::copy(TEMPLATE_URL, "bitmagnet_delete_drive").await?;
+    let served = async {
+        let program = database.roles("process_torrent.sql").await?;
+        let mut worker = Deletes::new(variant, &database.url, &program).await?;
+        let answered = drive::answer(&mut worker).await;
+        answered.and(worker.release_worker().await)
     }
-    url.set_path(&format!("/{copy}"));
-    let answered = answer_all(variant, url.as_str()).await;
-    execute(&mut admin, &drop).await?;
-    answered
+    .await;
+    let dropped = database.drop().await;
+    served.and(dropped)
 }
 
 async fn execute(connection: &mut PgConnection, sql: &str) -> Result<()> {
@@ -98,31 +94,6 @@ async fn execute(connection: &mut PgConnection, sql: &str) -> Result<()> {
         .await
         .with_context(|| sql.to_owned())?;
     Ok(())
-}
-
-async fn answer_all(variant: &str, url: &str) -> Result<()> {
-    let mut drive = Drive::new(variant, url).await?;
-    for line in std::io::stdin().lock().lines() {
-        let request: Value = serde_json::from_str(&line?)?;
-        let outcome = match request["op"].as_str() {
-            Some("quit") => break,
-            Some("reset") => drive.reset(request["seed"].as_u64()).await.map(|()| "took"),
-            Some("step") => drive.step(&request).await,
-            _ => bail!("unknown request {request}"),
-        };
-        let reply = match outcome {
-            Ok(outcome) => drive
-                .state()
-                .await
-                .map(|state| json!({ "outcome": outcome, "state": state })),
-            Err(error) => Err(error),
-        };
-        let reply = reply.unwrap_or_else(|error| json!({ "error": format!("{error:#}") }));
-        let mut stdout = std::io::stdout().lock();
-        writeln!(stdout, "{reply}")?;
-        stdout.flush()?;
-    }
-    drive.release_worker().await
 }
 
 /// TMDB and the local search are down.
@@ -199,7 +170,7 @@ enum Stopped {
     Settling,
 }
 
-struct Drive {
+struct Deletes {
     pool: PgPool,
     store: QueueStore,
     worker: Arc<ProcessTorrentWorker>,
@@ -213,6 +184,7 @@ struct Drive {
     /// one for the torrents that were there, but no longer as the worker had read
     /// them, and one for those that failed.
     new_jobs: usize,
+    seed: Option<u64>,
     /// Sets the info hashes of a run apart.
     run: u32,
     changes: u64,
@@ -220,9 +192,9 @@ struct Drive {
     failed_settles: u64,
 }
 
-impl Drive {
-    /// `variant` says what is broken on purpose.
-    async fn new(variant: &str, url: &str) -> Result<Self> {
+impl Deletes {
+    /// `variant` says what is broken on purpose. The worker connects as `program`.
+    async fn new(variant: &str, url: &str, program: &str) -> Result<Self> {
         // Puts back what the worker deletes, as that commits. Up to then the
         // torrent is gone, so the worker reports success.
         let undoes = match variant {
@@ -241,7 +213,7 @@ impl Drive {
             .await?;
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "CREATE TABLE drive_fault (what text); \
-             CREATE FUNCTION drive_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+             CREATE FUNCTION drive_commit() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN \
                IF current_setting('application_name') <> '{WORKER}' THEN \
                  RETURN NULL; \
                END IF; \
@@ -256,7 +228,7 @@ impl Drive {
                RETURN NULL; END $$; \
              CREATE CONSTRAINT TRIGGER drive_commit AFTER DELETE ON torrents \
                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION drive_commit(); \
-             CREATE FUNCTION drive_settle() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+             CREATE FUNCTION drive_settle() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN \
                PERFORM pg_advisory_xact_lock_shared({BARRIER}); \
                IF EXISTS (SELECT FROM drive_fault WHERE what = 'settle') THEN \
                  RAISE EXCEPTION 'drive: this settle fails'; \
@@ -269,9 +241,10 @@ impl Drive {
         .await
         .context("install the triggers")?;
 
+        let program: PgConnectOptions = program.parse()?;
         let worker_pool = PgPoolOptions::new()
             .max_connections(4)
-            .connect_with(options.clone().application_name(WORKER))
+            .connect_with(program.application_name(WORKER))
             .await?;
         let worker = ProcessTorrentWorker::new(
             QueueStore::new(worker_pool),
@@ -281,6 +254,8 @@ impl Drive {
             )?,
             ProcessTorrentWorkerConfig {
                 sole: true,
+                // In the model any poll can take a job whose settle has failed.
+                abstain_cooloff: Duration::ZERO,
                 ..ProcessTorrentWorkerConfig::default()
             },
         );
@@ -294,6 +269,7 @@ impl Drive {
             barrier,
             reader: PgConnection::connect_with(&options).await?,
             new_jobs: 0,
+            seed: None,
             run: 0,
             changes: 0,
             failed_commits: 0,
@@ -316,25 +292,6 @@ impl Drive {
         Ok(())
     }
 
-    /// A new run. Its seed picks what each torrent is, so 27 of them have every mix.
-    async fn reset(&mut self, seed: Option<u64>) -> Result<()> {
-        self.release_worker().await?;
-        sqlx::raw_sql("TRUNCATE queue_jobs, torrents, deleted_torrents CASCADE")
-            .execute(&self.pool)
-            .await?;
-        self.run += 1;
-        let mut mix = seed.context("a seed")?;
-        for torrent in TORRENTS {
-            let kinds = KINDS.len() as u64;
-            let (_, name) = KINDS[usize::try_from(mix % kinds)?];
-            write_torrent(&mut *self.pool.acquire().await?, &self.hash(torrent), name).await?;
-            mix /= kinds;
-        }
-        self.changes = 0;
-        (self.failed_commits, self.failed_settles) = (0, 0);
-        Ok(())
-    }
-
     fn hash(&self, torrent: &str) -> String {
         format!("{:08x}{:0>32}", self.run, torrent)
     }
@@ -344,51 +301,6 @@ impl Drive {
             .into_iter()
             .find(|torrent| self.hash(torrent) == hash)
             .with_context(|| format!("{hash} is no torrent of this run"))
-    }
-
-    async fn step(&mut self, request: &Value) -> Result<&'static str> {
-        let action = request["action"].as_str().unwrap_or_default();
-        let args = &request["args"];
-        let job = || -> Result<BTreeSet<String>> { Ok(serde_json::from_value(args[0].clone())?) };
-        let stopped = self.stopped().await?;
-        let took = match (action.rsplit("::").next().unwrap_or_default(), stopped) {
-            ("enqueue", None) => self.enqueue(&job()?).await?,
-            ("read_job", None) => self.read_job(&job()?).await?,
-            ("change", None | Some(Stopped::Reading)) => {
-                let torrent = args[0].as_str().context("a torrent")?;
-                self.change(torrent, args[1].as_str().context("a kind")?, stopped)
-                    .await?
-            }
-            ("write", Some(Stopped::Reading)) => {
-                self.write().await?;
-                true
-            }
-            ("fail_to_write", Some(Stopped::Reading)) => self.fail_to_write().await?,
-            ("settle", Some(Stopped::Settling)) if self.new_jobs == 0 => {
-                match self.pass_barrier().await? {
-                    Ok(AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { .. })) => true,
-                    other => bail!("the job did not settle: {other:?}"),
-                }
-            }
-            ("settle_and_requeue", Some(Stopped::Settling)) if self.new_jobs > 0 => {
-                match self.pass_barrier().await? {
-                    Ok(AdmittedConsumeOutcome::Split { children, .. })
-                        if children == self.new_jobs =>
-                    {
-                        true
-                    }
-                    other => bail!("not {} new jobs: {other:?}", self.new_jobs),
-                }
-            }
-            ("fail_to_settle", Some(Stopped::Settling)) => self.fail_to_settle().await?,
-            (
-                "enqueue" | "read_job" | "change" | "write" | "fail_to_write" | "settle"
-                | "settle_and_requeue" | "fail_to_settle",
-                _,
-            ) => false,
-            _ => return Ok("unsupported"),
-        };
-        Ok(if took { "took" } else { "refused" })
     }
 
     async fn enqueue(&mut self, job: &BTreeSet<String>) -> Result<bool> {
@@ -606,71 +518,12 @@ impl Drive {
         }))
     }
 
-    async fn state(&mut self) -> Result<Value> {
-        let stopped = self.stopped().await?;
-        let names = TORRENTS.map(|name| (name, self.hash(name)));
-        let (mut read, mut touched) = (BTreeMap::new(), BTreeSet::new());
-        if stopped == Some(Stopped::Reading) {
-            for (name, row) in self.read().await? {
-                read.insert(name.clone(), row.was);
-                if row.touched {
-                    touched.insert(name);
-                }
-            }
-        }
-        let jobs = self.jobs().await?;
-        let mut active = BTreeMap::new();
-        for job in jobs.iter().filter(|job| job.active) {
-            let twice = active.insert(job.torrents.clone(), job.failed_runs);
-            ensure!(twice.is_none(), "two active jobs for {:?}", job.torrents);
-        }
-        let failed: BTreeSet<_> = jobs
-            .iter()
-            .filter(|job| job.status == "failed")
-            .flat_map(|job| job.torrents.clone())
-            .collect();
-        // What was written while the worker waits is not committed before it goes on.
-        let mut others = self.pool.acquire().await?;
-        let sees = if stopped == Some(Stopped::Reading) {
-            &mut self.reader
-        } else {
-            &mut *others
-        };
-        let mut torrent = Vec::new();
-        for (name, hash) in names {
-            torrent.push(json!([name, kind_of(sees, &hash).await?]));
-        }
-        let audited = hashes(sees, "deleted_torrents").await?;
-        let classified = hashes(sees, "torrent_contents").await?;
-        let named = |hashes: Vec<String>| -> Result<BTreeSet<_>> {
-            hashes.iter().map(|hash| self.torrent(hash)).collect()
-        };
-        Ok(json!({
-            "torrent": torrent,
-            "jobs": active.into_iter().collect::<Vec<_>>(),
-            "worker": match stopped {
-                None => "Idle",
-                Some(Stopped::Reading) => "Reading",
-                Some(Stopped::Settling) => "Settling",
-            },
-            "claimed": self.claimed().await?,
-            "read": read.into_iter().collect::<Vec<_>>(),
-            "touched": touched,
-            "classified": named(classified)?,
-            "failed": failed,
-            "audited": named(audited)?,
-            "filter": self.blocked().await?,
-            "changes": self.changes,
-            "failed_commits": self.failed_commits,
-            "failed_settles": self.failed_settles,
-        }))
-    }
-
     /// The torrents whose hashes the filter has.
     async fn blocked(&self) -> Result<BTreeSet<&'static str>> {
         let hashes = TORRENTS.map(|name| self.hash(name).parse::<InfoHash>());
         let hashes: Vec<InfoHash> = hashes.into_iter().collect::<Result<_, _>>()?;
-        let blocked = blocked(&mut *self.pool.acquire().await?, &hashes).await?;
+        let soon = tokio::time::Instant::now() + Duration::from_secs(60);
+        let blocked = blocked(Reader::until(&self.pool, soon), &hashes).await?;
         (blocked.iter())
             .map(|hash| self.torrent(&hash.to_string()))
             .collect()
@@ -740,6 +593,134 @@ struct Job {
     active: bool,
     /// The table counts retries, and starts one after the first.
     failed_runs: i64,
+}
+
+impl Drive for Deletes {
+    fn seed(&mut self, seed: Option<u64>) {
+        self.seed = seed;
+    }
+
+    /// A new run. Its seed picks what each torrent is, so 27 of them have every mix.
+    async fn reset(&mut self) -> Result<()> {
+        self.release_worker().await?;
+        sqlx::raw_sql("TRUNCATE queue_jobs, torrents, deleted_torrents CASCADE")
+            .execute(&self.pool)
+            .await?;
+        self.run += 1;
+        let mut mix = self.seed.context("a seed")?;
+        for torrent in TORRENTS {
+            let kinds = KINDS.len() as u64;
+            let (_, name) = KINDS[usize::try_from(mix % kinds)?];
+            write_torrent(&mut *self.pool.acquire().await?, &self.hash(torrent), name).await?;
+            mix /= kinds;
+        }
+        self.changes = 0;
+        (self.failed_commits, self.failed_settles) = (0, 0);
+        Ok(())
+    }
+
+    async fn step(&mut self, action: &str, args: &Value) -> Result<&'static str> {
+        let job = || -> Result<BTreeSet<String>> { Ok(serde_json::from_value(args[0].clone())?) };
+        let stopped = self.stopped().await?;
+        let took = match (action, stopped) {
+            ("enqueue", None) => self.enqueue(&job()?).await?,
+            ("read_job", None) => self.read_job(&job()?).await?,
+            ("change", None | Some(Stopped::Reading)) => {
+                let torrent = args[0].as_str().context("a torrent")?;
+                self.change(torrent, args[1].as_str().context("a kind")?, stopped)
+                    .await?
+            }
+            ("write", Some(Stopped::Reading)) => {
+                self.write().await?;
+                true
+            }
+            ("fail_to_write", Some(Stopped::Reading)) => self.fail_to_write().await?,
+            ("settle", Some(Stopped::Settling)) if self.new_jobs == 0 => {
+                match self.pass_barrier().await? {
+                    Ok(AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { .. })) => true,
+                    other => bail!("the job did not settle: {other:?}"),
+                }
+            }
+            ("settle_and_requeue", Some(Stopped::Settling)) if self.new_jobs > 0 => {
+                match self.pass_barrier().await? {
+                    Ok(AdmittedConsumeOutcome::Split { children, .. })
+                        if children == self.new_jobs =>
+                    {
+                        true
+                    }
+                    other => bail!("not {} new jobs: {other:?}", self.new_jobs),
+                }
+            }
+            ("fail_to_settle", Some(Stopped::Settling)) => self.fail_to_settle().await?,
+            (
+                "enqueue" | "read_job" | "change" | "write" | "fail_to_write" | "settle"
+                | "settle_and_requeue" | "fail_to_settle",
+                _,
+            ) => false,
+            _ => return Ok("unsupported"),
+        };
+        Ok(if took { "took" } else { "refused" })
+    }
+
+    async fn state(&mut self) -> Result<Value> {
+        let stopped = self.stopped().await?;
+        let names = TORRENTS.map(|name| (name, self.hash(name)));
+        let (mut read, mut touched) = (BTreeMap::new(), BTreeSet::new());
+        if stopped == Some(Stopped::Reading) {
+            for (name, row) in self.read().await? {
+                read.insert(name.clone(), row.was);
+                if row.touched {
+                    touched.insert(name);
+                }
+            }
+        }
+        let jobs = self.jobs().await?;
+        let mut active = BTreeMap::new();
+        for job in jobs.iter().filter(|job| job.active) {
+            let twice = active.insert(job.torrents.clone(), job.failed_runs);
+            ensure!(twice.is_none(), "two active jobs for {:?}", job.torrents);
+        }
+        let failed: BTreeSet<_> = jobs
+            .iter()
+            .filter(|job| job.status == "failed")
+            .flat_map(|job| job.torrents.clone())
+            .collect();
+        // What was written while the worker waits is not committed before it goes on.
+        let mut others = self.pool.acquire().await?;
+        let sees = if stopped == Some(Stopped::Reading) {
+            &mut self.reader
+        } else {
+            &mut *others
+        };
+        let mut torrent = Vec::new();
+        for (name, hash) in names {
+            torrent.push(json!([name, kind_of(sees, &hash).await?]));
+        }
+        let audited = hashes(sees, "deleted_torrents").await?;
+        let classified = hashes(sees, "torrent_contents").await?;
+        let named = |hashes: Vec<String>| -> Result<BTreeSet<_>> {
+            hashes.iter().map(|hash| self.torrent(hash)).collect()
+        };
+        Ok(json!({
+            "torrent": torrent,
+            "jobs": active.into_iter().collect::<Vec<_>>(),
+            "worker": match stopped {
+                None => "Idle",
+                Some(Stopped::Reading) => "Reading",
+                Some(Stopped::Settling) => "Settling",
+            },
+            "claimed": self.claimed().await?,
+            "read": read.into_iter().collect::<Vec<_>>(),
+            "touched": touched,
+            "classified": named(classified)?,
+            "failed": failed,
+            "audited": named(audited)?,
+            "filter": self.blocked().await?,
+            "changes": self.changes,
+            "failed_commits": self.failed_commits,
+            "failed_settles": self.failed_settles,
+        }))
+    }
 }
 
 /// The kind that a torrent's row makes it.
