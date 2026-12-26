@@ -250,25 +250,37 @@ impl Drive {
     }
 
     /// The statements that wait for their lock, and whether anything of the pool is on its way.
+    ///
+    /// The locks say which statement waits, and not `query` and `wait_event_type` of
+    /// `pg_stat_activity`: PostgreSQL reads those two one after the other. So for a moment, a connection
+    /// that waits still has the text of its last statement there, such as `BEGIN`.
     async fn running(&mut self) -> Result<(BTreeSet<(i64, usize)>, bool)> {
-        let rows = sqlx::query(
-            "SELECT query, wait_event_type = 'Lock' AND state = 'active' AS waits \
-             FROM pg_stat_activity WHERE application_name = $1 AND state <> 'idle'",
+        let locks_waited_for: Vec<Option<i64>> = sqlx::query_scalar(
+            "SELECT l.classid::bigint << 32 | l.objid::bigint \
+             FROM pg_stat_activity a LEFT JOIN pg_locks l \
+             ON l.pid = a.pid AND l.locktype = 'advisory' AND l.objsubid = 1 AND NOT l.granted \
+             WHERE a.application_name = $1 AND (l.pid IS NOT NULL OR a.state <> 'idle')",
         )
         .bind(&self.name)
         .fetch_all(&mut self.admin)
         .await?;
-        let mut running = BTreeSet::new();
-        let mut moves = false;
-        for row in rows {
-            let query: String = row.try_get("query")?;
-            if row.try_get::<Option<bool>, _>("waits")? != Some(true) {
-                moves = true;
-                continue;
+        let mut statements = BTreeMap::new();
+        for (question, read) in (0..).zip(&self.questions) {
+            for statement in [0, 1] {
+                let [until, _] = locks(question, statement);
+                statements.insert(until, (*read, statement));
             }
-            let (question, statement) = part_of(&query)?;
-            running.insert((self.questions[usize::try_from(question)?], statement));
         }
+        // Whoever isn't idle and waits for none of these locks is on its way.
+        let moves = locks_waited_for.contains(&None);
+        let running = (locks_waited_for.iter().flatten())
+            .map(|lock| {
+                statements
+                    .get(lock)
+                    .copied()
+                    .context("no statement waits for this lock")
+            })
+            .collect::<Result<_>>()?;
         Ok((running, moves))
     }
 
