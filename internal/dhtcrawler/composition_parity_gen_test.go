@@ -29,7 +29,7 @@ var updateDHTCrawlerCompositionParity = flag.Bool(
 	"rewrite the Rust DHT crawler composition source fixture",
 )
 
-const crawlerCompositionFixtureSHA256 = "1115b9b201c24c1d65d1ae0588a7cdc139298e0ec40f503d1cc49b2f8b56edc4"
+const crawlerCompositionFixtureSHA256 = "0b0cf278ecf1cdc6cff20b5c3efd809e9555191f436875751756c1e6b44ce2de"
 
 const crawlerCompositionFixtureID = "production_construction_and_lifecycle_source_contract"
 
@@ -476,13 +476,13 @@ func crawlerCompositionPrerequisiteDigests(t *testing.T) map[string]string {
 	t.Helper()
 	want := map[string]string{
 		"testdata/parity/dht/dht_crawler_info_hash_triage.jsonl":  "2a1ab4df1f25a027defae9dbc570c93806bf004c524be5d022dc5f086bc4df03",
-		"testdata/parity/dht/dht_crawler_get_peers.jsonl":         "742ac43be446d14665028737df2fc7f9a84c2a3e364f87843ef57df0cc2c6ad7",
-		"testdata/parity/dht/dht_crawler_scrape.jsonl":            "326c07c3799b5e9dccb91b6d74cfd218712a2f0aaf4155a6c868e3f8af48414c",
-		"testdata/parity/dht/dht_crawler_request_meta_info.jsonl": "dfc5a4e97a9baf7a944edf5c8d606e0aa5557eea8867c2f7c0e6267254bcb050",
-		"testdata/parity/dht/dht_crawler_persist_sources.jsonl":   "bf0d450b8dcff32994722b6396f66d78e4a807868c3133839154b10393b808e2",
-		"testdata/parity/dht/dht_crawler_persist_torrents.jsonl":  "fb80ceb1cc0d2823ad7fa0ff9e6eb69b38240d6947db549a762449fa154d915b",
+		"testdata/parity/dht/dht_crawler_get_peers.jsonl":         "fb04c22b2aabeed7a33c6a87425cb28ecec862ee765e75bdaa5354787b13b6c8",
+		"testdata/parity/dht/dht_crawler_scrape.jsonl":            "67f18a4f6dc7be5fd9bfd12735475e076bedca342937cd43f6a438fe4eaaa25b",
+		"testdata/parity/dht/dht_crawler_request_meta_info.jsonl": "0d89fd07b3287db8d767445b928a2cafe184500bdfe4d651f510abc96371a1be",
+		"testdata/parity/dht/dht_crawler_persist_sources.jsonl":   "28f2001f2b1dd149e05d31343d55abeed09551a271bd5abfdd6a1d79bc7c1683",
+		"testdata/parity/dht/dht_crawler_persist_torrents.jsonl":  "9dbafe36c45d282f2cd9602018e29900665dc3f51eb180cb07f70ac12b6230d2",
 		"testdata/parity/dht/metainfo_requester.jsonl":            "759df1c66a6501a09f8e3bda9879ecbe7c2a88cfa9d7e2d077bc263d640a51ff",
-		"testdata/parity/dht/keyed_limiter.jsonl":                 "53787bb82f1b4c51519a4e412848ead5d9e03a316bc8403a928004f2446bfac8",
+		"testdata/parity/dht/keyed_limiter.jsonl":                 "c6f143b898bbf64e6152879f888c088b7fe9f657af2241562f19fe3c3598cf61",
 		"testdata/parity/dht/dht_info_hash_block_filter.jsonl":    "49aba799ad843667105f3a1494f0e80989a8228e0e61d9b273c7981e53ff45bf",
 	}
 	for path, expected := range want {

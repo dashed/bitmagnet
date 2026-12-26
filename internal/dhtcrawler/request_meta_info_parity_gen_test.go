@@ -36,7 +36,7 @@ var updateDHTCrawlerRequestMetaInfoParity = flag.Bool(
 	"rewrite the DHT crawler request-metainfo parity fixture",
 )
 
-const crawlerRequestMetaInfoFixtureSHA256 = "dfc5a4e97a9baf7a944edf5c8d606e0aa5557eea8867c2f7c0e6267254bcb050"
+const crawlerRequestMetaInfoFixtureSHA256 = "0d89fd07b3287db8d767445b928a2cafe184500bdfe4d651f510abc96371a1be"
 
 var crawlerRequestMetaInfoFixtureIDs = [...]string{
 	"production_source_factory_and_lifecycle_contract",
@@ -68,7 +68,7 @@ var crawlerRequestMetaInfoExpectedNormalizedASTSHA256 = map[string]string{
 	"metainfo.ParsedInfo":                   "51664f615ffbaff8382bef86eadfc7d0b1c722acfd76b2ca86705a921d3065d0",
 	"requester.Requester":                   "f57bed7d9fea486c6fa441a1576432f9ec03a0914e79784b2b6092e810dd76dd",
 	"requester.Response":                    "f0d648b262ed782c5209bae6ab6b342a267aa597f33f47f301153454f36817f3",
-	"requestmeta.doRequestMetaInfo":         "82dbf87bd2d86b303c608c59c481f16d47de1c047ad9312665bdae462a36cfcd",
+	"requestmeta.doRequestMetaInfo":         "851cc67addfa52b4454fc17e9458cbac831dda3e694e25dfedc934bdf6de7c8d",
 	"requestmeta.runRequestMetaInfo":        "f7036d83a3ea337635da0f793d9835d07dc99336f5cb2a42f4ce3ca64dd5769d",
 }
 
@@ -738,7 +738,7 @@ func crawlerRequestMetaInfoPrerequisiteDigests(t *testing.T) map[string]string {
 
 	want := map[string]string{
 		"internal/protocol/metainfo/testdata/bittorrent-v2-hybrid-test.torrent": "8ba7575e64e9046cac74ca6523bff6445ff5c3e369d5d132607a793a1834e93f",
-		"testdata/parity/dht/dht_crawler_get_peers.jsonl":                       "742ac43be446d14665028737df2fc7f9a84c2a3e364f87843ef57df0cc2c6ad7",
+		"testdata/parity/dht/dht_crawler_get_peers.jsonl":                       "fb04c22b2aabeed7a33c6a87425cb28ecec862ee765e75bdaa5354787b13b6c8",
 		"testdata/parity/dht/dht_crawler_info_hash_triage.jsonl":                "2a1ab4df1f25a027defae9dbc570c93806bf004c524be5d022dc5f086bc4df03",
 		"testdata/parity/dht/dht_info_hash_block_filter.jsonl":                  "49aba799ad843667105f3a1494f0e80989a8228e0e61d9b273c7981e53ff45bf",
 	}

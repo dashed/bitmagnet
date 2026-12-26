@@ -34,7 +34,7 @@ const FIXTURE_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../testdata/parity/dht/dht_crawler_request_meta_info.jsonl"
 ));
-const FIXTURE_SHA256: &str = "dfc5a4e97a9baf7a944edf5c8d606e0aa5557eea8867c2f7c0e6267254bcb050";
+const FIXTURE_SHA256: &str = "0d89fd07b3287db8d767445b928a2cafe184500bdfe4d651f510abc96371a1be";
 
 const HYBRID_TORRENT: &[u8] = include_bytes!(
     "../../../../internal/protocol/metainfo/testdata/bittorrent-v2-hybrid-test.torrent"
@@ -203,7 +203,7 @@ const NORMALIZED_AST: [(&str, &str); 20] = [
     ),
     (
         "requestmeta.doRequestMetaInfo",
-        "82dbf87bd2d86b303c608c59c481f16d47de1c047ad9312665bdae462a36cfcd",
+        "851cc67addfa52b4454fc17e9458cbac831dda3e694e25dfedc934bdf6de7c8d",
     ),
     (
         "requestmeta.runRequestMetaInfo",
@@ -250,7 +250,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 16] = [
     (
         "internal/dhtcrawler/request_meta_info.go",
         include_bytes!("../../../../internal/dhtcrawler/request_meta_info.go"),
-        "ed705652500d7133e9dd7934d479d21851017e39cad0bc2b5c71ae86e2529409",
+        "390ebaab4182167a6389a51280a64802177884ccf2f74e468bfaadd1bba35319",
     ),
     (
         "internal/protocol/id.go",
@@ -303,7 +303,7 @@ const PREREQUISITE_FIXTURES: [(&str, &[u8], &str); 4] = [
     (
         "testdata/parity/dht/dht_crawler_get_peers.jsonl",
         include_bytes!("../../../../testdata/parity/dht/dht_crawler_get_peers.jsonl"),
-        "742ac43be446d14665028737df2fc7f9a84c2a3e364f87843ef57df0cc2c6ad7",
+        "fb04c22b2aabeed7a33c6a87425cb28ecec862ee765e75bdaa5354787b13b6c8",
     ),
     (
         "testdata/parity/dht/dht_crawler_info_hash_triage.jsonl",
@@ -1104,10 +1104,13 @@ fn assert_normal_conservation(stats: DhtRequestMetaInfoWorkerStats) {
         stats.request_attempts_failed
             + stats.request_attempts_succeeded
             + stats.peer_occurrences_skipped
+            + stats.peer_occurrences_busy
     );
     assert_eq!(
         stats.request_attempts_started,
-        stats.request_attempts_failed + stats.request_attempts_succeeded
+        stats.request_attempts_failed
+            + stats.request_attempts_succeeded
+            + stats.request_attempts_busy
     );
     assert_eq!(
         stats.request_attempts_succeeded,
@@ -1332,6 +1335,10 @@ impl RequestMetaInfoAttemptObserver for AttemptObserver {
 
     fn request_failed(&mut self, error: RequestMetaInfoCollaboratorError) {
         self.errors.push(error);
+    }
+
+    fn request_busy(&mut self, _is_over: bool) {
+        unreachable!("nobody is busy");
     }
 
     fn request_succeeded(&mut self) {

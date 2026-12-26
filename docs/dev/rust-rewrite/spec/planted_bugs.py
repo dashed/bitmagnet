@@ -38,7 +38,6 @@ import json
 import os
 import re
 import shlex
-import signal
 import subprocess
 import sys
 import time
@@ -244,14 +243,9 @@ def short(text):
 
 def output(command, limit, **around):
     """What it prints, if it ends within this many seconds."""
-    running = subprocess.Popen(command, text=True, errors="replace", stdout=subprocess.PIPE,
-                               start_new_session=True, **around)
     try:
-        return running.communicate(timeout=limit)[0]
+        return campaigns.within(limit, command, **around)[0]
     except subprocess.TimeoutExpired:
-        # Also what it started.
-        os.killpg(running.pid, signal.SIGKILL)
-        running.communicate()
         raise NotCaught(f"it still ran after {limit} s") from None
 
 
@@ -519,6 +513,7 @@ def table(name, files):
 
 
 def main():
+    campaigns.end_all_with_this()
     match sys.argv[1:]:
         case ["fit"]:
             return fit()

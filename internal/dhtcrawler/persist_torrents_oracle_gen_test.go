@@ -36,7 +36,7 @@ var updateDHTCrawlerPersistTorrentsOracle = flag.Bool(
 	"rewrite the DHT crawler persist-torrents oracle fixture",
 )
 
-const crawlerPersistTorrentsFixtureSHA256 = "fb80ceb1cc0d2823ad7fa0ff9e6eb69b38240d6947db549a762449fa154d915b"
+const crawlerPersistTorrentsFixtureSHA256 = "9dbafe36c45d282f2cd9602018e29900665dc3f51eb180cb07f70ac12b6230d2"
 
 var crawlerPersistTorrentsFixtureIDs = [...]string{
 	"production_source_factory_batcher_lifecycle_lookup_dedup_transaction_and_fanout_contract",
@@ -1303,7 +1303,7 @@ func crawlerPersistTorrentsSourceDigests(t *testing.T) map[string]string {
 func crawlerPersistTorrentsPrerequisiteDigests(t *testing.T) map[string]string {
 	t.Helper()
 	want := map[string]string{
-		"testdata/parity/dht/dht_crawler_request_meta_info.jsonl":        "dfc5a4e97a9baf7a944edf5c8d606e0aa5557eea8867c2f7c0e6267254bcb050",
+		"testdata/parity/dht/dht_crawler_request_meta_info.jsonl":        "0d89fd07b3287db8d767445b928a2cafe184500bdfe4d651f510abc96371a1be",
 		"internal/dhtcrawler/testdata/bittorrent-v2-hybrid-test.torrent": "8ba7575e64e9046cac74ca6523bff6445ff5c3e369d5d132607a793a1834e93f",
 		"testdata/parity/queue/fingerprints.jsonl":                       "5636896337cf3c27cda78eae4d4315f48bc4c447300beecfef55b35a5f831a8b",
 	}
