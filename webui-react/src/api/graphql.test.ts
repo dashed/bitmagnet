@@ -23,7 +23,9 @@ describe("how long jobs waited", () => {
   ])("%s", (latency, waitedSeconds) => {
     const answer: QueueMetricsQuery = { queue: { metrics: { buckets: [{ ...bucket, latency }] } } };
 
-    expect(graphql.operations.queueMetrics.read({ data: answer })).toEqual([
+    const asked = { bucketDuration: "day", lastSeconds: null, queue: null } as const;
+
+    expect(graphql.operations.queueMetrics.read({ data: answer }, asked)).toEqual([
       { ...bucket, waitedSeconds },
     ]);
   });

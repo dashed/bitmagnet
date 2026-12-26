@@ -99,7 +99,7 @@ export function createClient(
     }
 
     try {
-      return operation.read(answer);
+      return operation.read(answer, request);
     } catch {
       throw new ApiError({
         message: "The server gave an answer that this page doesn't understand.",

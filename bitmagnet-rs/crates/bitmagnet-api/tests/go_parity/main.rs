@@ -601,10 +601,11 @@ fn what_was_found_before_is_equal() {
 #[ignore = "needs BITMAGNET_GO_SERVER and BITMAGNET_SEARCH_TEST_DATABASE_URL"]
 fn the_web_app_has_recorded_answers_of_today() {
     let sides = Sides::start("recorded").expect("start both servers");
+    let with_indexes = files::start_with_indexes("recorded_files");
     let check = async {
         // Both know by then how PostgreSQL is.
         health::both(&sides).await?;
-        recorded::check(sides.servers(), &sides.pool).await
+        recorded::check(&sides, &with_indexes).await
     };
     sides
         .runtime

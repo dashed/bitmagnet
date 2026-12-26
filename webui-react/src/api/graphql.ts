@@ -47,11 +47,11 @@ function post(document: { toString: () => string }, variables: object): HttpRequ
 function operation<Request, Answer, Data, Variables extends object>(
   document: TypedDocumentString<Data, Variables>,
   variables: (request: Request) => Variables,
-  read: (data: Data) => Answer,
+  read: (data: Data, request: Request) => Answer,
 ): Operation<Request, Answer> {
   return {
     ask: (request) => post(document, variables(request)),
-    read: (body) => read((body as { data: Data }).data),
+    read: (body, request) => read((body as { data: Data }).data, request),
   };
 }
 
@@ -353,8 +353,12 @@ export const graphql: Backend = {
       ({ limit, page, path }) => ({
         input: { limit, offset: offset(page, limit), queryString: path },
       }),
-      ({ torrentContent }) =>
-        torrentContent.collapsePaths.groups.map(({ infoHashes, path }) => ({ infoHashes, path })),
+      ({ torrentContent: { collapsePaths } }, { limit }) => ({
+        // Go doesn't say. After a full page there may be another one.
+        hasNextPage: collapsePaths.groups.length >= limit,
+        items: collapsePaths.groups.map(({ infoHashes, path }) => ({ infoHashes, path })),
+        moreMatch: false,
+      }),
     ),
     purgeJobs: operation(
       QueuePurgeJobsDocument,
@@ -433,6 +437,7 @@ export const graphql: Backend = {
             updatedAt: of.updatedAt,
           },
         })),
+        moreMatch: false,
         total: { count: fileSearch.totalCount, isEstimate: fileSearch.totalCountIsEstimate },
       }),
     ),

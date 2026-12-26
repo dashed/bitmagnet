@@ -204,14 +204,19 @@ export type FileItem = {
     name: string;
     seeders: number | null;
     title: string;
-    updatedAt: string;
+    updatedAt: string | null;
   };
 };
 
-export type FilePage = { hasNextPage: boolean; items: FileItem[]; total: Count };
+/** `moreMatch`: something else matches, or may, that no page shows. Go doesn't say, so it's `false` there. */
+type FoundPage<Item> = { hasNextPage: boolean; items: Item[]; moreMatch: boolean };
+
+export type FilePage = FoundPage<FileItem> & { total: Count };
 
 /** Files under one path, or one file. */
 export type PathGroup = { infoHashes: string[]; path: string };
+
+export type PathPage = FoundPage<PathGroup>;
 
 // The queue
 
@@ -286,7 +291,7 @@ export type Questions = {
     { filters: JobFilters; limit: number; order: Order<JobOrderField>; page: number },
     JobPage,
   ];
-  pathGroups: [{ limit: number; page: number; path: string }, PathGroup[]];
+  pathGroups: [{ limit: number; page: number; path: string }, PathPage];
   /** `lastSeconds`: `null` is from the beginning. */
   queueMetrics: [
     { bucketDuration: MetricsBucketDuration; lastSeconds: number | null; queue: string | null },

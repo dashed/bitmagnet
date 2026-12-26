@@ -661,19 +661,24 @@ async fn both_trust_the_index_of_paths(sides: &Sides) -> Result<()> {
     anyhow::bail!("a server does not trust the index of paths: {last}")
 }
 
-#[test]
-#[ignore = "needs BITMAGNET_GO_SERVER and BITMAGNET_SEARCH_TEST_DATABASE_URL"]
-fn both_find_the_same_files() {
+/// Both servers, and the two indexes that both ask.
+pub(crate) fn start_with_indexes(test: &str) -> (Sides, Indexes) {
     let mut indexes = None;
-    let sides = Sides::start_with("files", |runtime| {
+    let sides = Sides::start_with(test, |runtime| {
         let (started, address) = runtime.block_on(Indexes::start())?;
         indexes = Some(started);
         Ok(settings(address))
     });
     let sides = sides.expect("start both servers");
-    let indexes = indexes.expect("they run");
     let trust = both_trust_the_index_of_paths(&sides);
     sides.runtime.block_on(trust).expect("both ask both");
+    (sides, indexes.expect("they run"))
+}
+
+#[test]
+#[ignore = "needs BITMAGNET_GO_SERVER and BITMAGNET_SEARCH_TEST_DATABASE_URL"]
+fn both_find_the_same_files() {
+    let (sides, indexes) = start_with_indexes("files");
     let config = Config::default()
         .name("file_search_parity")
         .seed(20_261_225)

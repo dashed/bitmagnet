@@ -128,6 +128,49 @@ const TORRENT_METRICS: Record<string, Questions["torrentMetrics"][0]> = {
   "a week of one source, by hour": { bucketDuration: "hour", lastSeconds: A_WEEK, source: "b" },
 };
 
+const FILES: Record<string, Questions["searchFiles"][0]> = {
+  "by size": {
+    limit: 20,
+    order: { descending: true, field: "size" },
+    page: 1,
+    query: ".mkv",
+    size: {},
+  },
+  "by the seeders of the torrent, second page": {
+    limit: 1,
+    order: { descending: true, field: "seeders" },
+    page: 2,
+    query: ".mkv",
+    size: {},
+  },
+  // The index of paths takes nothing that is so short, so the index of files answers.
+  "by two letters and size, by path": {
+    limit: 20,
+    order: { descending: false, field: "path" },
+    page: 1,
+    query: "a/",
+    size: { max: 1000, min: 1 },
+  },
+  nothing: {
+    limit: 20,
+    order: { descending: true, field: "size" },
+    page: 1,
+    query: "no such file",
+    size: {},
+  },
+};
+
+const PATHS: Record<string, Questions["pathGroups"][0]> = {
+  all: { limit: 20, page: 1, path: ".mkv" },
+  nothing: { limit: 20, page: 1, path: "no such path" },
+  "second page": { limit: 1, page: 2, path: ".mkv" },
+};
+
+const PREFIXES: Record<string, Questions["suggestPaths"][0]> = {
+  "a folder": { limit: 8, prefix: "a/1" },
+  nothing: { limit: 8, prefix: "no such path" },
+};
+
 const ASKED: Record<string, (client: Client) => Promise<unknown>> = {
   "all jobs, counted": (client) => client.ask("countJobs", null),
   "all torrents, counted": (client) => client.ask("countTorrents", null),
@@ -149,6 +192,29 @@ const ASKED: Record<string, (client: Client) => Promise<unknown>> = {
     Object.entries(JOBS).map(([name, asked]) => [
       `jobs: ${name}`,
       (client: Client) => client.ask("jobs", asked),
+    ]),
+  ),
+  ...Object.fromEntries(
+    Object.entries(FILES).map(([name, asked]) => [
+      `found files: ${name}`,
+      // Without the total: Go's is that of the torrents, and the JSON API's is that of the files.
+      async (client: Client) => {
+        const { hasNextPage, items, moreMatch } = await client.ask("searchFiles", asked);
+
+        return { hasNextPage, items, moreMatch };
+      },
+    ]),
+  ),
+  ...Object.fromEntries(
+    Object.entries(PATHS).map(([name, asked]) => [
+      `found paths: ${name}`,
+      (client: Client) => client.ask("pathGroups", asked),
+    ]),
+  ),
+  ...Object.fromEntries(
+    Object.entries(PREFIXES).map(([name, asked]) => [
+      `suggested paths: ${name}`,
+      (client: Client) => client.ask("suggestPaths", asked),
     ]),
   ),
   ...Object.fromEntries(

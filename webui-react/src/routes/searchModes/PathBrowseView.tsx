@@ -35,6 +35,8 @@ type PathEntry =
     };
 
 const EMPTY_PATH_GROUPS: PathGroup[] = [];
+/** The servers suggest nothing for less, and nobody types more. */
+const SUGGESTED_LENGTHS = { max: 128, min: 3 };
 
 function normalizePrefix(value: string) {
   return value.trim().replace(/^\/+/, "");
@@ -211,6 +213,9 @@ export default function PathBrowseView() {
     navigateToPrefix(nextPrefix);
   }
 
+  const canSuggest =
+    normalizedDebouncedPrefix.length >= SUGGESTED_LENGTHS.min &&
+    normalizedDebouncedPrefix.length <= SUGGESTED_LENGTHS.max;
   const {
     answer: suggested,
     isError: isTypeaheadError,
@@ -218,10 +223,10 @@ export default function PathBrowseView() {
   } = useQuestion(
     "suggestPaths",
     { limit: 8, prefix: normalizedDebouncedPrefix },
-    { enabled: normalizedDebouncedPrefix.length >= 3 },
+    { enabled: canSuggest },
   );
 
-  const suggestions = normalizedDebouncedPrefix.length >= 3 ? (suggested ?? []) : [];
+  const suggestions = canSuggest ? (suggested ?? []) : [];
   const suggestionsOpen = suggestions.length > 0 && !suggestionsDismissed;
   const activeSuggestionId =
     activeSuggestionIndex >= 0 ? `${listboxId}-${activeSuggestionIndex}` : undefined;
@@ -279,7 +284,7 @@ export default function PathBrowseView() {
   }
 
   const {
-    answer: groups = EMPTY_PATH_GROUPS,
+    answer: found,
     error: collapseError,
     isError: isCollapseError,
     isFetching: isCollapseFetching,
@@ -293,6 +298,7 @@ export default function PathBrowseView() {
     { enabled: currentPrefix.length > 0, keepPrevious: true },
   );
 
+  const groups = found?.items ?? EMPTY_PATH_GROUPS;
   const entries = useMemo(() => buildPathEntries(groups, currentPrefix), [currentPrefix, groups]);
   const isBusy = isCollapsePending || isCollapseFetching;
 
@@ -350,7 +356,7 @@ export default function PathBrowseView() {
           ) : null}
         </div>
         {isTypeaheadError ? <p className={styles["muted"]}>{t("paths.suggestionsError")}</p> : null}
-        {isTypeaheadFetching && normalizedDebouncedPrefix.length >= 3 ? (
+        {isTypeaheadFetching && canSuggest ? (
           <p className={styles["muted"]}>{t("paths.suggestionsLoading")}</p>
         ) : null}
       </form>
@@ -465,6 +471,10 @@ export default function PathBrowseView() {
             </div>
           )}
 
+          {found?.moreMatch && !found.hasNextPage ? (
+            <p className={styles["muted"]}>{t("search.moreMatch")}</p>
+          ) : null}
+
           <div className={styles["pagination"]}>
             <button
               className={searchStyles["secondaryButton"]}
@@ -477,7 +487,7 @@ export default function PathBrowseView() {
             <span>{t("search.page", { page: search.page })}</span>
             <button
               className={searchStyles["secondaryButton"]}
-              disabled={groups.length < search.limit || isBusy}
+              disabled={!found?.hasNextPage || isBusy}
               onClick={() => navigateSearch({ ...search, page: search.page + 1 }, false)}
               type="button"
             >

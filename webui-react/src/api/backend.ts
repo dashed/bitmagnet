@@ -10,7 +10,7 @@ export type HttpRequest = { body?: unknown; method: "GET" | "POST"; path: string
  */
 export type Operation<Request, Answer> = {
   ask: (request: Request) => HttpRequest;
-  read: (body: unknown) => Answer;
+  read: (body: unknown, request: Request) => Answer;
 };
 
 type Operations = { [Q in Question]: Operation<Questions[Q][0], Questions[Q][1]> } & {

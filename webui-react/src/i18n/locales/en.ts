@@ -576,6 +576,7 @@ const en = {
       paths: "Paths",
       torrents: "Torrents",
     },
+    moreMatch: "There can be more matches than are shown here. A more exact search finds them.",
     nextPage: "Next",
     noResultsBody: "Try another query.",
     noResultsTitle: "No matching torrents",

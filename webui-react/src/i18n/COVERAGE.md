@@ -5,7 +5,7 @@ Generated from the React catalog keys in `src/i18n/locales/en.ts` and the Angula
 ## Source Catalogs
 
 Angular catalogs (14): `ar.json`, `ca.json`, `de.json`, `en.json`, `es.json`, `fr.json`, `hi.json`, `ja.json`, `nl.json`, `pt.json`, `ru.json`, `tr.json`, `uk.json`, `zh.json`.
-React English keys: 442. Static inline defaults folded into English: 158.
+React English keys: 443. Static inline defaults folded into English: 158.
 
 ## P4 React-Only Keys
 
@@ -14,7 +14,7 @@ beyond-parity search surface. Angular never exposed file search, path
 typeahead, or collapse-path browsing, so there is no Angular Transloco source
 catalog to map from.
 
-`changes.*`, `outdated.*` and `health.neverChecked` are en-only too. They came with the client in `src/api`.
+`changes.*`, `outdated.*`, `health.neverChecked` and `search.moreMatch` are en-only too. They came with the client in `src/api`.
 
 ## Mapping Summary
 

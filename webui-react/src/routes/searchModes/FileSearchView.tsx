@@ -232,7 +232,9 @@ export default function FileSearchView() {
                 const title = getTorrentTitle(item);
                 const seeders = getPeerCount(item.torrent.seeders).toLocaleString(locale);
                 const leechers = getPeerCount(item.torrent.leechers).toLocaleString(locale);
-                const updated = formatRelativeTime(item.torrent.updatedAt, undefined, locale);
+                const updated = item.torrent.updatedAt
+                  ? formatRelativeTime(item.torrent.updatedAt, undefined, locale)
+                  : null;
                 const lastSeen = item.torrent.dhtLastSeenAt
                   ? formatRelativeTime(item.torrent.dhtLastSeenAt, undefined, locale)
                   : null;
@@ -267,7 +269,7 @@ export default function FileSearchView() {
                     <p className={styles["metaLine"]}>
                       <span>{formatFileSize(item.size)}</span>
                       <span>{t("fileSearch.peerSummary", { leechers, seeders })}</span>
-                      <span>{t("fileSearch.updated", { time: updated })}</span>
+                      {updated ? <span>{t("fileSearch.updated", { time: updated })}</span> : null}
                       <span>
                         {lastSeen
                           ? t("fileSearch.lastSeen", { time: lastSeen })
@@ -293,6 +295,10 @@ export default function FileSearchView() {
               )}
             </div>
           )}
+
+          {result.moreMatch && !result.hasNextPage ? (
+            <p className={styles["muted"]}>{t("search.moreMatch")}</p>
+          ) : null}
 
           <div className={styles["pagination"]}>
             <label className={styles["pageSizeSelect"]}>
