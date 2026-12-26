@@ -94,4 +94,5 @@ edits = [
 ]
 caught_by = [
   { program = "db", test = "rights::tests::each_overload_needs_its_own_grant", message = "a grant must include every signature" },
+  { program = "db", test = "rights::tests::what_it_does_not_understand_is_no_right", message = "GRANT EXECUTE ON FUNCTION public.f(text), public.g" },
 ]
