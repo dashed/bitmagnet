@@ -1880,9 +1880,11 @@ moves any more. Then it compares who is asked about what, what is saved, and the
 A stop comes from a signal, or because the network or the maintenance has ended. A stage that ends by
 itself is only in the tests of `pipeline_supervisor.rs`.
 
-In half of the runs there are 7 hashes and a stop at any time. Few hashes get far there, as every answer
-is as often a failure. In the other half (`busy_crawler`) there are 24, and the stop comes only after
-half of them, so that the queues fill. In `busy_crawler_in_doubt`, replies about torrents get lost there too.
+`real_crawler` and `real_crawler_with_room_for_two` have eight hashes and can stop at any time.
+The three `busy_crawler` tests have 24 hashes. They let at least half enter before a stop so that
+the queues fill. In `busy_crawler_in_doubt`, replies about torrents get lost too. Each of these five
+tests runs 60 histories. Another 20 in `real_crawler_out_of_time` let the clock run out while the
+crawler asks peers.
 What needs a certain order, chance finds rarely. So these also have
 tests of their own beside the driver, step by step and without the model: the second fault above, the
 limits, a maintenance that waits for the way back, and a stop with every queue full, at the sizes of the

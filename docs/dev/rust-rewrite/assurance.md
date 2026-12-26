@@ -277,10 +277,10 @@ Each hash gets through the stages, or leaves for a reason that is counted.
 - **Evidence:** `model crawler_stages::*`, `driver crawler_stages::*`, `model stage_ledger::*`, `inductive stage_ledger::*`, `driver stage_ledger::*`
 - **Runs too, and counts for no level:** `generated crawler_histories`, `generated crawler_histories::*`
 - **Refused:** L2: 40 in the same campaigns; L3: 11 in the same campaigns
-- **Bounds:** That the reason is the right one, only tests and the driver show. The six stages together: a few hashes and small queues in the model, 60 histories for each setup of the driver, and 1,000 generated ones with eight hashes. One stage alone: its books and its loop at every size, see `stage-books` and `stage-loop`.
+- **Bounds:** The tests and driver check the reason each hash leaves. The model uses a few hashes and small queues. The six stages run together for 60 histories in each of five setups, 20 more for lookup timeouts and 1,000 generated histories with eight hashes. For a single stage, see the bounds in `stage-books` and `stage-loop`.
 - **Missing:** For level 5, proofs that each of the six stages gives back the right reason: triage with [#226](https://github.com/dashed/bitmagnet/issues/226), the two that ask nodes with [#227](https://github.com/dashed/bitmagnet/issues/227), and the others. The books and the loop are proven, see `stage-books` and `stage-loop`.
 - **Architecture:** The books say what the loop does next, so that a proof can be about it.
-- **Way to L5:** The books and the loop are proven, see `stage-books` and `stage-loop`. For each stage, what it decides becomes a crate without tokio.
+- **Way to L5:** The proofs cover the ledger and its decisions about the next step. The driver checks the asynchronous loop against the model. For each stage, move its decisions into a crate without Tokio.
 - **Done when:** Each stage uses the module, no stage has a queue or a set of tasks of its own, and a hash that is dropped without a reason does not compile or is counted.
 - **Depends on:** [#226](https://github.com/dashed/bitmagnet/issues/226), [#227](https://github.com/dashed/bitmagnet/issues/227), stage-books, stage-loop, [#38](https://github.com/dashed/bitmagnet/issues/38)
 
