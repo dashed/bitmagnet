@@ -1,84 +1,55 @@
-name: Compile by hand
+name: Jobs of Rust by hand
 
-# Format, Clippy and the tests that need no database, for a branch that isn't ready for its full run:
+# Single jobs of rust.yml for a branch, before its full run. So tests that need a database run without the other jobs:
 #
-#   gh workflow run compile.yml --ref BRANCH
-#   gh workflow run compile.yml --ref BRANCH -f crates="bitmagnet-queue bitmagnet-processor"
+#   gh workflow run by-hand.yml --ref BRANCH -f jobs="test-pg drive-pg"
 #
-# The branch needs this file, so it has to contain the main line from the day when this came. It is evidence for
-# nothing: verified.py takes no run that somebody has started by hand.
+# These are the short names there. The branch needs this file, so it has to contain the main line from the day when
+# this came. A new run ends the one before it on the same branch, and never that of a pull request.
+#
+# It is evidence for nothing: verified.py takes no run that somebody has started by hand, and GitHub shows its jobs as
+# "by hand / NAME".
 on:
   workflow_dispatch:
     inputs:
-      crates:
-        description: Names of crates, with spaces between them. None means all.
+      jobs:
+        description: Short names of jobs in rust.yml, with spaces between them. Without any, it only lists them.
         default: ""
 
 permissions:
   contents: read
 
 concurrency:
-  group: compile-${{ github.ref }}
+  group: by-hand-${{ github.ref }}
   cancel-in-progress: true
 
-defaults:
-  run:
-    working-directory: bitmagnet-rs
-
-# The names, the toolchain and the actions of both jobs are those of the same jobs in rust.yml, because the key of
-# the cache is made from them. So each finds the main line's dependencies compiled, if GitHub still has them, and
-# saves nothing itself. verified_controls.py compares them.
 jobs:
-  clippy:
-    name: "by hand: clippy and rustfmt"
+  names:
+    name: "by hand: which jobs"
     runs-on: ubuntu-latest
-    timeout-minutes: 15 # not measured
-    env:
-      RUSTUP_TOOLCHAIN: "1.99.1"
-      CRATES: ${{ inputs.crates }}
+    timeout-minutes: 10 # not measured
+    outputs:
+      jobs: ${{ steps.names.outputs.jobs }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.99.1
-        with:
-          components: clippy, rustfmt
-      - uses: ./.github/actions/protoc
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: bitmagnet-rs
-          save-if: false
-      - run: cargo fmt --all --check
-      # Each step runs even if one before it is red, so that one run shows everything.
-      - if: ${{ !cancelled() }}
+      - id: names
+        env:
+          JOBS: ${{ inputs.jobs }}
         run: |
-          read -ra crates <<< "$CRATES"
-          cargo clippy --locked "${crates[@]/#/--package=}" --all-targets --keep-going -- -D warnings
-      # Libraries and programs say why they wait, see clippy.toml.
-      - if: ${{ !cancelled() }}
-        run: |
-          read -ra crates <<< "$CRATES"
-          cargo clippy --locked "${crates[@]/#/--package=}" --lib --bins --keep-going -- \
-            -D warnings -D clippy::disallowed_methods
+          jobs="$(.github/by_hand.py "$JOBS")"
+          echo "jobs=$jobs" | tee -a "$GITHUB_OUTPUT"
 
-  test:
-    name: "by hand: tests without a database"
-    runs-on: ubuntu-latest
-    timeout-minutes: 35 # not measured
-    env:
-      RUSTUP_TOOLCHAIN: "1.99.1"
-      CRATES: ${{ inputs.crates }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.99.1
-      - uses: ./.github/actions/protoc
-      - uses: ./.github/actions/optimised-dependencies
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: bitmagnet-rs
-          save-if: false
-      - run: |
-          read -ra crates <<< "$CRATES"
-          cargo test --locked "${crates[@]/#/--package=}" --no-fail-fast
+  rust:
+    name: by hand
+    needs: names
+    # GitHub starts nothing if a job there asks for more, not even if that job is left out. The one that publishes an
+    # image never runs here.
+    permissions:
+      contents: read
+      actions: write
+      packages: write
+    uses: ./.github/workflows/rust.yml
+    with:
+      jobs: ${{ needs.names.outputs.jobs }}
