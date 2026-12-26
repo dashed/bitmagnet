@@ -697,9 +697,10 @@ impl Drive {
 
     // ---- Whether somebody else would have to wait now. The locks are given back at once.
 
+    /// All programs are held meanwhile. So whoever has to wait for one waits for ever.
     async fn row_is_free(&self) -> Result<bool> {
         let mut transaction = self.database.pool.begin().await?;
-        sqlx::raw_sql("SET LOCAL lock_timeout = '50ms'")
+        sqlx::raw_sql("SET LOCAL lock_timeout = '2ms'")
             .execute(&mut *transaction)
             .await?;
         let saved = save_row(&mut *transaction, self.torrent()).await;

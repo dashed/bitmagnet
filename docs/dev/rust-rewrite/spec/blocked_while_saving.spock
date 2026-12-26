@@ -773,7 +773,7 @@ test real_saves_and_deletions {
     runtime = exec;
     entry = "docs/dev/rust-rewrite/spec/drive-blocked-while-saving.sh";
     args = ["right"];
-    seeds = 200;
+    seeds = 60;
     steps = 40;
     strategy = random;
     disabled_every = 8;

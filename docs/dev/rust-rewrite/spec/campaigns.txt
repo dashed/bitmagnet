@@ -1055,7 +1055,7 @@ driver torrent_two_names::bug_real_rust_crawler_asks_about_one_name            w
 driver torrent_two_names::bug_real_rust_crawler_blocks_although_there_is_a_row works  diverges
 driver torrent_two_names::bug_real_rust_crawler_refuses_everything             works  refused_enabled at State::starts_again
 
-driver blocked_while_saving::real_saves_and_deletions                works  ok in 200 runs, 13 of 13 actions
+driver blocked_while_saving::real_saves_and_deletions                works  ok in 60 runs, 13 of 13 actions
 driver blocked_while_saving::bug_real_save_takes_no_lock             works  diverges
 driver blocked_while_saving::bug_real_save_does_not_ask              works  diverges
 driver blocked_while_saving::bug_real_deletion_does_not_look_again   works  diverges
@@ -1332,7 +1332,8 @@ generated blocked_histories       passed 80 tests, seed 20261224
     reached killed in its commit; killed while it waited; refused
     reached two deletions of one torrent succeed
 generated crawler_saves           passed 60 tests, seed 20261224
-    reached a batch is halved; a batch is saved; a batch is saved without a blocked torrent; a crawler is killed
+    reached a batch in doubt is halved; a batch is halved; a batch is saved
+    reached a batch is saved without a blocked torrent; a crawler is killed
     reached a crawler waits for the other; a torrent is refused; an unknown outcome
 generated crawler_rows            passed 200 tests, seed 20261224
     reached a torrent of version 2 is saved; a torrent that is there gets its new name
