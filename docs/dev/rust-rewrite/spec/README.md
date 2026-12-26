@@ -1076,10 +1076,12 @@ all the same, because others add to it. A deletion that failed is still owed, al
 anything more: `bug_skips_the_write_after_a_failure` only looks for new hashes, and never blocks the old
 ones. Ours has nothing that can wait.
 
-In Rust, `block_and_commit` in `bitmagnet-blocking` is the only way to write the filter. It takes the
-transaction that has deleted the torrents, and commits it. So the filter's lock is always the last one,
-and nobody can delete with it and forget to block. `UnchangedTorrents` in `versions.rs` does that for
-a job. Nothing waits in memory, so there is no flush, on a timer or at the end. A worker that does not
+In Rust, `deletion.rs` in `bitmagnet-blocking` owns the statement that deletes a torrent.
+`delete_and_block` takes the reason a hash should be blocked even if the torrent has changed.
+A job uses `UnchangedTorrents` to compare its input versions. The API uses `delete_seen` to check
+the torrent the user saw. Both take the source locks before deleting the rows they have checked.
+Each path writes the filter last through `block` in the same transaction. The Rust worker has
+nothing to flush at shutdown. A worker that does not
 find a torrent of its job asks the filter: a blocked one is done, and only the others have failed.
 
 Go keeps its buffer. Its own deletions can still be forgotten, and a job that Go takes over after Rust

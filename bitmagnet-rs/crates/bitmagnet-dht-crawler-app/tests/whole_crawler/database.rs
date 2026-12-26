@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::str::FromStr as _;
 
-use bitmagnet_blocking::delete_and_block;
+use bitmagnet_blocking::{delete_and_block, Doomed};
 use bitmagnet_commit_trace::observer::Observer;
 use bitmagnet_crawler_network::{At, World};
 use bitmagnet_model::{deserialize_files, InfoHash};
@@ -150,7 +150,7 @@ impl Database {
             .expect("its counts");
         }
         if !blocked.is_empty() {
-            (delete_and_block(&pool, &blocked).await).expect("block them");
+            (delete_and_block(&pool, Doomed::AskedFor(&blocked)).await).expect("block them");
         }
         pool.close().await;
     }
