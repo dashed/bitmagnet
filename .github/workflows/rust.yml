@@ -1149,7 +1149,7 @@ jobs:
 
           container="$(start "$newest")"
           trap 'docker logs "$container" 2>&1 || true; docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
-          # /readyz says 503 here, as no node has answered yet.
+          # Check the lifecycle. Without a successful reply, /readyz returns 503 after the initial grace period.
           for attempt in $(seq 1 300); do
             if ask 3333/readyz | grep -F '"lifecycle":"ready"'; then break; fi
             test "$attempt" -lt 300
