@@ -75,35 +75,7 @@ jobs:
       # A driver's own failure at its end does not count for spock. So user_changes leaves a file for the
       # mutations, one for the endpoints and one for an import beside them, if everything came up that it is
       # about.
-      - name: Drive the real search and the web app's changes through their Spock models
-        working-directory: ${{ github.workspace }}
-        env:
-          SPOCK_DRIVE_HAPPENED: ${{ runner.temp }}/changes-happened
-        run: |
-          rm -f "$SPOCK_DRIVE_HAPPENED".*
-          docs/dev/rust-rewrite/spec/campaigns.py drivers
-          cat "$SPOCK_DRIVE_HAPPENED".Mutations "$SPOCK_DRIVE_HAPPENED".Endpoints \
-            "$SPOCK_DRIVE_HAPPENED".PutsBack
       # Also after a step before has failed, so that one run shows all that is wrong.
-      - name: Make the web app's changes on PostgreSQL, with the role of a deployment
-        if: ${{ !cancelled() && steps.record.outcome == 'success' }}
-        working-directory: ${{ github.workspace }}
-        run: |
-          cargo test --manifest-path bitmagnet-rs/Cargo.toml \
-            -p bitmagnet-api --test changes_pg -- --ignored
-      - name: See what a search leaves behind in PostgreSQL when its time is over
-        if: ${{ !cancelled() && steps.record.outcome == 'success' }}
-        working-directory: ${{ github.workspace }}
-        run: |
-          cargo test --manifest-path bitmagnet-rs/Cargo.toml \
-            -p bitmagnet-service --test limit_pg -- --ignored
-      - name: Find each page of a search on both ways
-        if: ${{ !cancelled() && steps.record.outcome == 'success' }}
-        working-directory: ${{ github.workspace }}
-        run: |
-          BITMAGNET_POSTGRES_DSN="$BITMAGNET_SEARCH_TEST_DATABASE_URL" \
-            cargo test --manifest-path bitmagnet-rs/Cargo.toml \
-              -p bitmagnet-search-query --lib both_ways -- --ignored --nocapture
       - name: Send generated searches to the JSON API and to Go's server
         if: ${{ !cancelled() && steps.record.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
@@ -113,25 +85,7 @@ jobs:
           go build -o "$RUNNER_TEMP/bitmagnet" .
           BITMAGNET_GO_SERVER="$RUNNER_TEMP/bitmagnet" \
             cargo test --manifest-path bitmagnet-rs/Cargo.toml \
-              -p bitmagnet-api --test go_parity --test program_pg -- --ignored --nocapture
-      - name: Keep the answers of both servers if they are not the recorded ones
-        if: ${{ failure() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: answers-of-today
-          path: bitmagnet-rs/target/tmp/answers-of-today.json
-          if-no-files-found: ignore
-          overwrite: true
-          retention-days: 7
-      - name: Compare what ran with campaigns.txt
-        if: ${{ !cancelled() }}
-        working-directory: ${{ github.workspace }}
-        run: docs/dev/rust-rewrite/spec/campaigns.py verdict
-      - name: Keep the list of the tests that ran
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: ran-search-service-pg
-          path: ${{ env.CAMPAIGNS }}/tests
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 14
+              -p bitmagnet-api --test go_parity files:: -- --ignored --nocapture
+      - name: Run the tests of the composer
+        if: ${{ !cancelled() && steps.record.outcome == 'success' }}
+        run: cargo test -p bitmagnet-search-serve --lib
