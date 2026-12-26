@@ -130,21 +130,19 @@ name = "a job is done before the job for the rest is there"
 file = "crates/bitmagnet-queue/src/claim.rs"
 edits = [
   { old = """
-            // Not every worker may call the function for it.
-            if !children.is_empty() {
-                ensure_jobs_beside_claim(children, &self.fingerprint)?
-                    .execute(&mut *self.claim)
-                    .await?;
+            if let Some(ensure) = ensure {
+                claim = claim.execute(ensure).await?;
             }
-            statement.execute(&mut *self.claim).await?;
+            Ok(claim.execute(statement).await?.commit().await?)
 """, new = """
-            statement.execute(&mut *self.claim).await?;
-            sqlx::raw_sql("COMMIT; BEGIN").execute(&mut *self.claim).await?;
-            if !children.is_empty() {
-                ensure_jobs_beside_claim(children, &self.fingerprint)?
-                    .execute(&mut *self.claim)
-                    .await?;
+            claim = claim.execute(statement).await?;
+            for sql in ["COMMIT", "BEGIN"] {
+                claim = claim.execute(sqlx::query(sql)).await?;
             }
+            if let Some(ensure) = ensure {
+                claim = claim.execute(ensure).await?;
+            }
+            Ok(claim.commit().await?)
 """ },
 ]
 caught_by = [
@@ -156,13 +154,19 @@ name = "an identical job that runs takes the place of the new one"
 file = "crates/bitmagnet-queue/src/claim.rs"
 edits = [
   { old = """
-                ensure_jobs_beside_claim(children, &self.fingerprint)?
-                    .execute(&mut *self.claim)
-                    .await?;
+                claim = claim.execute(ensure).await?;
 """, new = """
-                for child in children {
-                    crate::insert_job_idempotent_with_executor(&mut *self.claim, child).await?;
-                }
+                drop(ensure);
+                let children = children.to_vec();
+                let insert = claim.work(move |mut open| {
+                    Box::pin(async move {
+                        for child in &children {
+                            crate::insert_job_idempotent_with_executor(&mut *open, child).await?;
+                        }
+                        Ok::<_, QueuePgError>(())
+                    })
+                });
+                claim = insert.await?;
 """ },
 ]
 caught_by = [

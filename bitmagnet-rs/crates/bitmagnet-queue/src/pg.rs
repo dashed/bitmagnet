@@ -2,9 +2,14 @@
 
 use std::time::Duration;
 
+use bitmagnet_db::{BoundedError, CommitError};
 use sqlx::PgPool;
 
 use crate::QueueJobStatus;
+
+/// Time to acquire a connection and run one queue operation, such as a claim,
+/// settlement or insertion. The claim rests while its handler runs.
+pub(crate) const STEP: Duration = Duration::from_secs(45);
 
 /// A scratch queue beside `process_torrent`, for jobs that must not reach the
 /// live worker. The crawler can put its jobs here. No program takes them.
@@ -43,6 +48,21 @@ pub enum QueuePgError {
         field: &'static str,
         submicro_nanoseconds: u32,
     },
+}
+
+impl From<BoundedError> for QueuePgError {
+    fn from(error: BoundedError) -> Self {
+        Self::Database(error.into())
+    }
+}
+
+/// An unknown outcome and none are the same here: the job is there, or it is settled.
+impl From<CommitError> for QueuePgError {
+    fn from(error: CommitError) -> Self {
+        match error {
+            CommitError::RolledBack(error) | CommitError::Unknown(error) => error.into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

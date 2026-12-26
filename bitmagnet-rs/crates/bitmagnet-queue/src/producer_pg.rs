@@ -1,11 +1,14 @@
 //! Strict PostgreSQL insertion for constructed queue jobs.
 
+use bitmagnet_db::BoundedTransaction;
 use chrono::{DateTime, TimeDelta, Utc};
 use sqlx::postgres::types::PgInterval;
 use sqlx::postgres::PgArguments;
 use sqlx::query::Query;
 use sqlx::{Postgres, QueryBuilder, Transaction};
+use tokio::time::Instant;
 
+use crate::pg::STEP;
 use crate::{
     fingerprint, QueueJob, QueueJobStatus, QueuePgError, QueueStore, DEFAULT_ARCHIVAL_DURATION,
     PROCESS_TORRENT, PROCESS_TORRENT_BATCH,
@@ -177,9 +180,13 @@ impl QueueStore {
     /// Those of [`ensure_jobs_after_commit`]. If the commit fails, the jobs may be
     /// there or not. To call this again does no harm.
     pub async fn ensure_jobs(&self, jobs: &[QueueJob]) -> Result<(), QueuePgError> {
-        let mut transaction = self.pool().begin().await?;
-        ensure_jobs_after_commit(&mut transaction, jobs).await?;
-        transaction.commit().await?;
+        let statement = ensure_jobs_statement(jobs)?;
+        BoundedTransaction::begin(self.pool(), Instant::now() + STEP)
+            .await?
+            .execute(statement)
+            .await?
+            .commit()
+            .await?;
         Ok(())
     }
 

@@ -484,11 +484,10 @@ pub struct ProcessTorrentWorkerConfig {
     /// a live materializer it is ignored, and beside it
     /// `organic_max_priority` is.
     pub sole: bool,
-    /// What the liveness check allows beyond each wait's own bound: the
-    /// claim, settle and rollback statements, which have no client-side
-    /// bound, and scheduling. The check goes stale once a wait outlives its
-    /// bound by this much: a claim past the pool's acquire timeout, a job past
-    /// the job timeout, or an idle sleep past its poll
+    /// What the liveness check allows beyond each wait's own bound, for
+    /// scheduling. The check goes stale once a wait outlives its bound by this
+    /// much: a claim or a settle past its 45 s, a job past the job timeout, or
+    /// an idle sleep past its poll
     /// ([`DEFAULT_LIVENESS_SLACK`]).
     pub liveness_slack: Duration,
 }
@@ -1060,10 +1059,9 @@ impl QueueWork for Polls<'_> {
             liveness, config, ..
         } = self.worker;
         match event {
-            Event::Polls => {
+            Event::Polls { until } => {
                 *self.notes.lock().expect("notes lock") = JobNotes::new();
-                let wait = self.worker.store.pool().options().get_acquire_timeout();
-                liveness.arm(WorkerPhase::Claiming, wait);
+                liveness.arm_until(WorkerPhase::Claiming, Some(until));
             }
             Event::Claimed(job) => {
                 let _ = self.notes().claimed.set(Instant::now());
@@ -1075,6 +1073,7 @@ impl QueueWork for Polls<'_> {
                     "claimed process_torrent job"
                 );
             }
+            Event::Settles { until } => liveness.arm_until(WorkerPhase::Settling, Some(until)),
             Event::Polled(outcome) => self.worker.observe(outcome, &self.notes()),
             Event::Pauses { until } => liveness.arm_until(WorkerPhase::Idle, Some(until)),
             // This worker does not delete the finished jobs.
@@ -2451,6 +2450,119 @@ mod tests {
         let checks = liveness_while_running(&sleeper, Duration::from_millis(1_500)).await;
         assert!(stale_checks(&checks).is_empty(), "{checks:?}");
         assert!(saw(&checks, "ok: idle"), "{checks:?}");
+    }
+
+    /// A claim and a settle can each take their whole time, also if no handler runs
+    /// between them because the job's deadline has passed.
+    #[tokio::test(start_paused = true)]
+    async fn the_claim_and_the_settle_each_have_their_own_time() {
+        let worker = unreachable_worker(
+            Duration::from_secs(5),
+            ProcessTorrentWorkerConfig::default(),
+        );
+        let (polls, liveness) = (worker.polls(), worker.liveness());
+        let within = Duration::from_secs(45);
+        let most = within + DEFAULT_LIVENESS_SLACK;
+        for (event, phase) in [
+            (
+                Event::Polls {
+                    until: Instant::now() + within,
+                },
+                "claiming",
+            ),
+            (
+                Event::Settles {
+                    until: Instant::now() + within + most,
+                },
+                "settling",
+            ),
+        ] {
+            polls.seen(event);
+            tokio::time::advance(most).await;
+            let check = liveness.check();
+            assert!(
+                check
+                    .as_ref()
+                    .is_ok_and(|text| text.starts_with(&format!("ok: {phase}"))),
+                "{check:?}"
+            );
+        }
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(liveness.check().is_err(), "nothing has moved for too long");
+    }
+
+    /// A server that takes connections and never says a word. The loop goes on by itself
+    /// once there is an answer, so a restart would not help, and the check stays live.
+    ///
+    /// The counters show it. An alert can ask for three failed attempts in five minutes,
+    /// and that nothing else becomes of any.
+    #[tokio::test(start_paused = true)]
+    async fn a_database_that_is_silent_for_an_hour_shows_in_the_errors_only() {
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = server.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut taken = Vec::new();
+            while let Ok(connection) = server.accept().await {
+                taken.push(connection);
+            }
+        });
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_secs(5))
+            .connect_lazy(&format!("postgres://postgres@{address}/silent"))
+            .expect("lazy pool");
+        let registry = prometheus::Registry::new();
+        let worker = ProcessTorrentWorker::new(
+            QueueStore::new(pool),
+            Materializer::from_core().expect("compile embedded classifier"),
+            ProcessTorrentWorkerConfig::default(),
+        )
+        .with_queue_counts(WorkerCounts::register(&registry, PROCESS_TORRENT).unwrap())
+        .with_metrics(register_worker_metrics(&registry).unwrap());
+        let counted = |name: &str, only: &[&str]| -> f64 {
+            let families = registry.gather();
+            let family = families.iter().find(|family| family.name() == name);
+            let counts = family.expect(name).get_metric().iter();
+            let wanted = counts.filter(|count| {
+                let mut labels = count.get_label().iter();
+                only.is_empty() || labels.any(|label| only == [label.name(), label.value()])
+            });
+            wanted.map(|count| count.get_counter().value()).sum()
+        };
+
+        let liveness = worker.liveness();
+        let watches = async {
+            let mut errors = Vec::new();
+            for _ in 0..12 {
+                for _ in 0..300 {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    let check = liveness.check();
+                    assert!(check.is_ok(), "{check:?}");
+                }
+                let attempts = "bitmagnet_process_torrent_worker_jobs_total";
+                let failed = counted(attempts, &["outcome", "error"]);
+                assert_eq!(
+                    counted(attempts, &[]),
+                    failed,
+                    "an attempt that did not fail"
+                );
+                let all = counted("bitmagnet_queue_worker_database_errors_total", &[]);
+                assert_eq!(all, failed);
+                errors.push(failed);
+            }
+            errors
+        };
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let (errors, ()) = tokio::join!(
+            async {
+                let errors = watches.await;
+                stop.send(()).unwrap();
+                errors
+            },
+            worker.run_until(async { stopped.await.unwrap() })
+        );
+        for (before, after) in errors.iter().zip(&errors[1..]) {
+            assert!(after - before >= 3.0, "{errors:?}");
+        }
     }
 
     /// The first check that is `wanted`, however long a busy machine takes.
