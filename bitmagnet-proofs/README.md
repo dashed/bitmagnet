@@ -324,7 +324,9 @@ gives each torrent exactly one end, and that some torrent of each version is sav
 Two stages of the crawler ask a node about a hash: who has the torrent, and how many have it. `bitmagnet-node-answers`
 says what follows from what became of the question. `Spec.lean` has all of that as one list, in the order in which it is
 done: what the routing table hears, which nodes go back to the maintenance, and how the hash ends. It is written without
-the code. IDs, addresses, nodes and counts are any types there, so nothing can depend on what is in them.
+the code. Hashes, the names of nodes, addresses, nodes and counts are any types there, so nothing can depend on what is
+in them. A hash and the name of a node have different types, although both have 20 bytes: a program that takes one for
+the other doesn't compile.
 
 `Promises.lean` reads what the code gives as such a list. The theorems are about every question and everything that can
 become of it:
