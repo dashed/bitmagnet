@@ -29,7 +29,7 @@ const FIXTURE_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../testdata/parity/dht/dht_crawler_get_peers.jsonl"
 ));
-const FIXTURE_SHA256: &str = "742ac43be446d14665028737df2fc7f9a84c2a3e364f87843ef57df0cc2c6ad7";
+const FIXTURE_SHA256: &str = "fb04c22b2aabeed7a33c6a87425cb28ecec862ee765e75bdaa5354787b13b6c8";
 
 const FIXTURE_IDS: [&str; 8] = [
     "production_source_factory_and_lifecycle_contract",
@@ -222,7 +222,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 16] = [
     (
         "internal/dhtcrawler/get_peers.go",
         include_bytes!("../../../../internal/dhtcrawler/get_peers.go"),
-        "e0bd0f78833cc1f09d1fcfe3e46cda705674ff27ad0e7b480ab9d450831cba74",
+        "0f0b9be954a18119a9c6d8c690714067f5f6a4ce686b215ee284ab1cccf34eae",
     ),
     (
         "internal/protocol/id.go",
