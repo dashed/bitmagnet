@@ -121,6 +121,16 @@ caught_by = [
 ]
 
 [[bugs]]
+name = "a cancel that PostgreSQL refuses takes the answer away"
+file = "crates/bitmagnet-db/src/racer.rs"
+edits = [
+  { old = "let (answer, still) = winner.attempt(cancel).await?;", new = "let (answer, still) = winner.fetch_all(cancel).await.map(|(rows, still)| (Ok::<_, sqlx::Error>(rows), still))?;" },
+]
+caught_by = [
+  { program = "left_behind", test = "a_cancel_that_is_refused_takes_no_answer_away", message = "permission denied to cancel query" },
+]
+
+[[bugs]]
 name = "a second statement that lost counts as not started"
 file = "crates/bitmagnet-db/src/racer.rs"
 edits = [

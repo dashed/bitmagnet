@@ -631,8 +631,8 @@ model lock_order::driven_by_three                     ok
 model two_statements::two_statements                          ok
 model two_statements::two_statements_with_two_connections     ok
 model two_statements::two_statements_with_one_connection      ok
-model two_statements::a_second_loses                          ok
-model two_statements::a_second_fails                          ok
+model two_statements::a_second_loses                          ok in only 4 states
+model two_statements::a_second_fails                          ok in only 15 states
 model two_statements::bug_only_if_one_is_free                 invariant State::whoever_is_late_gets_help
 model two_statements::bug_waits_in_front_of_others            invariant State::a_read_waits_only_for_reads
 model two_statements::bug_never_a_second                      invariant State::whoever_is_late_gets_help
@@ -1311,7 +1311,9 @@ generated newest_pg               passed 400 tests, seed 20261225
     reached a newer one of another type; a page behind the ranked; a page that ends early
     reached as many as are ranked; by date; equally new at the border; nothing left out; one more
 generated newest_pg_large         passed 12 tests, seed 20261225
-    reached 10,000 hits; 10,001 hits; 9,999 hits; a page behind the ranked; a page that ends early
+    reached 10,000 hits; 10,001 hits; 9,999 hits; a newer one of another type; a page behind the ranked
+    reached a page that ends early; as many as are ranked; by date; equally new at the border
+    reached nothing left out; one more
 
 # Tests with a verdict of their own. Every test in the module or the Go package of one that is listed
 # needs a line. A skipped one ran no test.
@@ -1382,6 +1384,7 @@ test reader_pg::a_commit_that_fails_is_an_error                                 
 test racer_pg::both_connections_come_back                         ok
 test racer_pg::both_statements_have_one_limit                     ok
 test racer_pg::a_loser_that_ignores_a_cancel_keeps_no_connection  ok
+test racer_pg::a_cancel_that_is_refused_takes_no_answer_away      ok
 test racer_pg::a_pool_of_one_connection_has_no_second_statement   ok
 test racer_pg::a_setting_is_off_for_one_read_only                 ok
 

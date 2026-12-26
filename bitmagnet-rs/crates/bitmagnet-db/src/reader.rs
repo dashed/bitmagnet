@@ -6,7 +6,7 @@ use sqlx::{PgPool, Postgres};
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::Instant;
 
-use crate::{BoundedError, BoundedTransaction};
+use crate::{BoundedError, BoundedTransaction, OpenTransaction};
 
 /// A pool to read from, and until when. For what is written, see [`BoundedTransaction`].
 ///
@@ -104,6 +104,29 @@ impl Snapshot {
         let (rows, transaction) = self.transaction.fetch_all(query).await?.split();
         let place = self.place;
         Ok((rows, Self { transaction, place }))
+    }
+
+    /// As [`Self::fetch_all`], for a query that PostgreSQL may refuse. The snapshot stays as it was then.
+    ///
+    /// # Errors
+    ///
+    /// If there is no snapshot any more, for one of the reasons of [`Self::fetch_all`].
+    pub(crate) async fn attempt(
+        self,
+        query: Query<'_, Postgres, PgArguments>,
+    ) -> Result<(Result<Vec<PgRow>, sqlx::Error>, Self), BoundedError> {
+        let work = async |mut open: OpenTransaction<'_>, ()| {
+            let mut part = open.begin().await?;
+            let answer = query.fetch_all(&mut **part).await;
+            match answer {
+                Ok(_) => part.commit().await?,
+                Err(_) => part.rollback().await?,
+            }
+            Ok::<_, BoundedError>(answer)
+        };
+        let (answer, transaction) = self.transaction.step(work).await?.split();
+        let place = self.place;
+        Ok((answer, Self { transaction, place }))
     }
 
     /// Gives the connection back.

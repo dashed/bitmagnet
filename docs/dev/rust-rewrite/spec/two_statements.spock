@@ -358,7 +358,7 @@ model two_statements_with_one_connection {
     const CONNECTIONS = 1;
 }
 
-// Ways to what comes late if chance picks the steps.
+// Ways to what comes late if chance picks the steps. Each is one way, so it has few states.
 
 model a_second_loses {
     ..two_statements;

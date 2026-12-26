@@ -248,7 +248,8 @@ impl Racer {
 }
 
 /// Ends the statement that `backend` runs, and waits until the loser is `over`: until its connection is
-/// back in the pool. If that takes too long, the caller drops `over`, which closes the connection.
+/// back in the pool. If that takes too long, or PostgreSQL refuses, the caller drops `over`, which closes
+/// the connection. The answer is there already, so nothing about the loser may take it away.
 async fn end(
     backend: i32,
     mut over: Pin<&mut impl Future<Output = ()>>,
@@ -258,7 +259,12 @@ async fn end(
         // The loser gets no turn before the answer to this. So the request can't hit the next statement
         // of its connection, which is maybe somebody else's.
         let cancel = sqlx::query("SELECT pg_cancel_backend($1)").bind(backend);
-        (_, winner) = winner.fetch_all(cancel).await?;
+        let (answer, still) = winner.attempt(cancel).await?;
+        winner = still;
+        if let Err(error) = answer {
+            warn!(%error, "a statement could not be canceled, so its connection is closed");
+            return Ok(winner);
+        }
         if timeout(CANCELED_WITHIN, &mut over).await.is_ok() {
             return Ok(winner);
         }
