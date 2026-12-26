@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use bitmagnet_db::OpenTransaction;
 use bitmagnet_model::InfoHash;
-use sqlx::{PgConnection, PgPool};
+use sqlx::{PgConnection, PgPool, PgTransaction};
 
 use crate::filter::{block, BlockError, LIMITS_SQL};
 
@@ -56,7 +56,11 @@ impl Doomed<'_> {
 pub async fn delete_and_block(pool: &PgPool, doomed: Doomed<'_>) -> Result<(), BlockError> {
     let info_hashes = doomed.info_hashes();
     for _ in 0..ROUNDS {
-        if delete_and_block_what_is_there(pool, &info_hashes).await? {
+        let transaction = pool
+            .begin_with(BEGIN_SQL)
+            .await
+            .map_err(BlockError::Begin)?;
+        if delete_and_block_what_is_there(transaction, &info_hashes).await? {
             return Ok(());
         }
     }
@@ -65,13 +69,9 @@ pub async fn delete_and_block(pool: &PgPool, doomed: Doomed<'_>) -> Result<(), B
 
 /// `false` if one of the torrents was saved meanwhile. Then nothing is deleted or blocked.
 async fn delete_and_block_what_is_there(
-    pool: &PgPool,
+    mut transaction: PgTransaction<'_>,
     info_hashes: &BTreeSet<InfoHash>,
 ) -> Result<bool, BlockError> {
-    let mut transaction = pool
-        .begin_with(BEGIN_SQL)
-        .await
-        .map_err(BlockError::Begin)?;
     sqlx::query(LIMITS_SQL)
         .execute(&mut *transaction)
         .await
