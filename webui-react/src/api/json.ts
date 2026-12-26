@@ -7,6 +7,8 @@ import type {
   Changes,
   Content,
   FacetCount,
+  FileItem,
+  FileOrderField,
   Job,
   JobCounts,
   JobOrderField,
@@ -205,6 +207,38 @@ const torrentPage = (answer: Schemas["TorrentSearchAnswer"]): TorrentPage => ({
   total: { count: answer.total.count, isEstimate: answer.total.isEstimate },
 });
 
+// Files and paths
+
+const FILE_ORDERS = {
+  last_seen: "dhtLastSeenAt",
+  path: "path",
+  published_at: "publishedAt",
+  seeders: "seeders",
+  size: "size",
+  updated_at: "updatedAt",
+} as const satisfies Record<FileOrderField, Schemas["FileSearchOrderBy"]>;
+
+const fileItem = ({ torrent, ...file }: Schemas["FoundFile"]): FileItem => ({
+  extension: file.extension,
+  index: file.index,
+  infoHash: file.infoHash,
+  path: file.path,
+  size: file.size,
+  torrent: {
+    dhtLastSeenAt: torrent.dhtLastSeenAt ?? null,
+    leechers: torrent.leechers ?? null,
+    magnetUri: torrent.magnetUri,
+    name: torrent.name,
+    seeders: torrent.seeders ?? null,
+    title: torrent.title,
+    updatedAt: torrent.updatedAt ?? null,
+  },
+});
+
+/** What there was no time for may match as well. */
+const moreMatch = (answer: Pick<Schemas["PathSearchAnswer"], "incomplete" | "moreMatch">) =>
+  answer.moreMatch || answer.incomplete.length > 0;
+
 // One torrent
 
 const content = (from: Schemas["Content"]): Content => ({
@@ -309,8 +343,11 @@ type Ready =
   | "countTorrents"
   | "health"
   | "jobs"
+  | "pathGroups"
   | "queueMetrics"
+  | "searchFiles"
   | "searchTorrents"
+  | "suggestPaths"
   | "suggestTags"
   | "torrent"
   | "torrentFiles"
@@ -371,6 +408,15 @@ export const json: Backend<Ready> = {
         total,
       }),
     ),
+    pathGroups: post(
+      "/api/files/paths/search",
+      ({ limit, page, path }) => ({ limit, page, query: path }),
+      (answer) => ({
+        hasNextPage: answer.hasNextPage,
+        items: answer.items.map(({ infoHashes, path }) => ({ infoHashes, path })),
+        moreMatch: moreMatch(answer),
+      }),
+    ),
     purgeJobs: post(
       "/api/queue/purge",
       ({ queues, statuses }) => ({
@@ -412,7 +458,28 @@ export const json: Backend<Ready> = {
       ({ infoHashes, lookup, rematch }) => ({ infoHashes, rematch, search: lookup }),
       allDone,
     ),
+    searchFiles: post(
+      "/api/files/search",
+      ({ limit, order: { descending, field }, page, query, size }) => ({
+        limit,
+        order: { by: FILE_ORDERS[field], descending },
+        page,
+        query: query || undefined,
+        size: size.max === undefined && size.min === undefined ? undefined : size,
+      }),
+      (answer) => ({
+        hasNextPage: answer.hasNextPage,
+        items: answer.items.map(fileItem),
+        moreMatch: moreMatch(answer),
+        total: { count: answer.total.count, isEstimate: answer.total.isEstimate },
+      }),
+    ),
     searchTorrents: post("/api/torrents/search", searchBody, torrentPage),
+    suggestPaths: post(
+      "/api/files/paths/suggest",
+      ({ limit, prefix }) => ({ limit, prefix }),
+      ({ suggestions }) => suggestions,
+    ),
     suggestTags: post(
       "/api/torrents/tags/suggest",
       ({ exclude, prefix }) => ({
