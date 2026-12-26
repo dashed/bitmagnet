@@ -11,7 +11,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bitmagnet_db::place::{Films, Torrents};
-use bitmagnet_db::{BoundedError, BoundedTransaction, Commit, CommitError, OpenTransaction, Write};
+use bitmagnet_db::{
+    save_nothing, BoundedError, BoundedTransaction, Commit, CommitError, OpenTransaction, Write,
+};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{PgPool, Row};
 use support::Proxy;
@@ -34,7 +36,9 @@ impl Table {
     async fn new(name: &'static str) -> Self {
         let dsn = std::env::var("BITMAGNET_POSTGRES_DSN").expect("set BITMAGNET_POSTGRES_DSN");
         let options: PgConnectOptions = dsn.parse().expect("a DSN");
-        let (proxy, proxied) = Proxy::start(options.clone().application_name(name)).await;
+        // Whoever needs the disk has to ask for it, whatever the server of the tests is told.
+        let without_disk = options.clone().options([("synchronous_commit", "off")]);
+        let (proxy, proxied) = Proxy::start(without_disk.application_name(name)).await;
         let connect = |options| {
             PgPoolOptions::new()
                 .max_connections(1)
@@ -177,6 +181,43 @@ async fn a_commit_that_fails_gives_out_the_error() {
     table.drop().await;
 }
 
+/// `statement_completion_unknown`. PostgreSQL itself never says so, but something between us and it can.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]
+async fn a_commit_that_is_answered_with_unknown_is_unknown() {
+    let table = Table::new("bounded_unknown_commit").await;
+    sqlx::raw_sql(table.sql(
+        "CREATE OR REPLACE FUNCTION NAME_says() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN RAISE EXCEPTION 'who knows' USING ERRCODE = '40003'; END $$; \
+         CREATE CONSTRAINT TRIGGER says AFTER INSERT ON NAME DEFERRABLE INITIALLY DEFERRED \
+           FOR EACH ROW EXECUTE FUNCTION NAME_says()",
+    ))
+    .execute(&table.pool)
+    .await
+    .expect("answer a commit");
+
+    let committed = table
+        .begin(SOON)
+        .await
+        .execute(sqlx::query(table.sql("INSERT INTO NAME VALUES (1)")))
+        .await
+        .expect("the insert itself works")
+        .commit()
+        .await;
+    assert!(
+        matches!(
+            committed,
+            Err(CommitError::Unknown(BoundedError::Database(_)))
+        ),
+        "{committed:?}"
+    );
+    sqlx::raw_sql(table.sql("DROP FUNCTION NAME_says() CASCADE"))
+        .execute(&table.admin)
+        .await
+        .expect("drop the function");
+    table.drop().await;
+}
+
 #[tokio::test]
 #[ignore = "requires a live PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]
 async fn without_a_commit_nothing_is_written() {
@@ -262,6 +303,88 @@ async fn a_commit_without_an_answer_is_unknown() {
         "{committed:?}"
     );
     assert_eq!(table.numbers().await, [1]);
+    table.drop().await;
+}
+
+/// Each of these asks the caller for something else, so it must hear which one it was.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]
+async fn too_much_work_is_told_from_a_lock_and_from_silence() {
+    let table = Table::new("bounded_limits").await;
+    let short = Duration::from_millis(300);
+    let insert = || sqlx::query(table.sql("INSERT INTO NAME VALUES (1)"));
+
+    let slow = "INSERT INTO NAME SELECT 2 FROM pg_sleep(60)";
+    let transaction = table.begin(SOON).await.with_limits(short, SOON).await;
+    let slow = (transaction.expect("limits"))
+        .fetch_all(sqlx::query(table.sql(slow)))
+        .await;
+    assert!(matches!(slow, Err(BoundedError::TooLong)), "{slow:?}");
+
+    let mut lock = table.admin.begin().await.expect("begin");
+    sqlx::query(table.sql("LOCK TABLE NAME IN ACCESS EXCLUSIVE MODE"))
+        .execute(&mut *lock)
+        .await
+        .expect("lock the table");
+    let transaction = table.begin(SOON).await.with_limits(SOON, short).await;
+    let locked = transaction.expect("limits").fetch_all(insert()).await;
+    lock.rollback().await.expect("let go of the table");
+    let Err(BoundedError::Database(error)) = locked else {
+        panic!("{locked:?}")
+    };
+    let error = error.into_database_error().expect("PostgreSQL's answer");
+    assert_eq!(error.code().as_deref(), Some("55P03"));
+
+    let transaction = table
+        .begin(Duration::from_secs(2))
+        .await
+        .with_limits(SOON, SOON)
+        .await
+        .expect("limits");
+    table.proxy.hold_after(0);
+    let silent = transaction.fetch_all(insert()).await;
+    table.proxy.open();
+    assert!(matches!(silent, Err(BoundedError::TimedOut)), "{silent:?}");
+
+    assert!(table.numbers().await.is_empty());
+    table.drop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]
+async fn nothing_is_saved_only_if_something_could_be() {
+    let table = Table::new("bounded_nothing").await;
+    let lsn =
+        |position: &'static str| sqlx::query_scalar::<_, i64>(position).fetch_one(&table.admin);
+    // It has to get to the disk, and not only to PostgreSQL. Nobody else waits for the disk here, and
+    // the WAL writer comes by too seldom to be the reason each time.
+    for number in 0..20 {
+        let insert = format!("INSERT INTO NAME VALUES ({number})");
+        let insert = format!("BEGIN; SET LOCAL synchronous_commit = off; {insert}; COMMIT");
+        sqlx::raw_sql(table.sql(&insert))
+            .execute(&table.admin)
+            .await
+            .expect("insert");
+        let written = lsn("SELECT (pg_current_wal_insert_lsn() - '0/0'::pg_lsn)::bigint").await;
+        save_nothing(&table.pool, Instant::now() + SOON)
+            .await
+            .expect("PostgreSQL works");
+        let on_disk = lsn("SELECT (pg_current_wal_flush_lsn() - '0/0'::pg_lsn)::bigint").await;
+        let (on_disk, written) = (on_disk.expect("a position"), written.expect("a position"));
+        assert!(
+            on_disk >= written,
+            "{number}: {on_disk} is on the disk, and {written} was written"
+        );
+    }
+
+    // PostgreSQL doesn't answer, and later it does.
+    table.proxy.hold_after(0);
+    let silent = save_nothing(&table.pool, Instant::now() + Duration::from_secs(1)).await;
+    table.proxy.open();
+    assert!(matches!(silent, Err(BoundedError::TimedOut)), "{silent:?}");
+    save_nothing(&table.pool, Instant::now() + SOON)
+        .await
+        .expect("PostgreSQL works again");
     table.drop().await;
 }
 

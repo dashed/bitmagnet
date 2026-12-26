@@ -1369,7 +1369,8 @@ test real_crawler {
         "batch=1",
         "peers=1"
     ];
-    // The queues can't be seen from outside, and `move_on` is not for these models.
+    // The queues can't be seen from outside. No driver takes `move_on`, one move of the crawler alone:
+    // from outside, the driver sees the crawler only once it has made all of them, which is AT_ONCE.
     coverage = partial;
     seeds = 60;
     steps = 50;

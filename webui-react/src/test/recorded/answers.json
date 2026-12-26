@@ -1,5 +1,123 @@
 {
   "answers": {
+    "all jobs, counted": {
+      "graphql": {
+        "status": 200,
+        "body": {
+          "data": {
+            "queue": {
+              "jobs": {
+                "aggregations": {
+                  "queue": [
+                    {
+                      "count": 4,
+                      "label": "process_torrent",
+                      "value": "process_torrent"
+                    },
+                    {
+                      "count": 1,
+                      "label": "process_torrent_batch",
+                      "value": "process_torrent_batch"
+                    }
+                  ],
+                  "status": [
+                    {
+                      "count": 2,
+                      "label": "failed",
+                      "value": "failed"
+                    },
+                    {
+                      "count": 1,
+                      "label": "pending",
+                      "value": "pending"
+                    },
+                    {
+                      "count": 1,
+                      "label": "processed",
+                      "value": "processed"
+                    },
+                    {
+                      "count": 1,
+                      "label": "retry",
+                      "value": "retry"
+                    }
+                  ]
+                },
+                "hasNextPage": false,
+                "items": [
+                  {
+                    "createdAt": "2024-03-01T00:00:05Z",
+                    "error": null,
+                    "id": "e",
+                    "maxRetries": 2,
+                    "payload": "{\"InfoHashes\": []}",
+                    "priority": 3,
+                    "queue": "process_torrent_batch",
+                    "ranAt": "2024-03-02T00:00:03.123456Z",
+                    "retries": 0,
+                    "runAfter": "2024-03-01T00:00:05Z",
+                    "status": "processed"
+                  }
+                ],
+                "totalCount": 5
+              }
+            }
+          }
+        }
+      },
+      "json": {
+        "status": 200,
+        "body": {
+          "counts": {
+            "queue": [
+              {
+                "count": 4,
+                "value": "process_torrent"
+              },
+              {
+                "count": 1,
+                "value": "process_torrent_batch"
+              }
+            ],
+            "status": [
+              {
+                "count": 1,
+                "value": "pending"
+              },
+              {
+                "count": 1,
+                "value": "retry"
+              },
+              {
+                "count": 2,
+                "value": "failed"
+              },
+              {
+                "count": 1,
+                "value": "processed"
+              }
+            ]
+          },
+          "hasNextPage": true,
+          "items": [
+            {
+              "createdAt": "2024-03-01T00:00:05Z",
+              "error": null,
+              "id": "e",
+              "maxRetries": 2,
+              "payload": "{\"InfoHashes\": []}",
+              "priority": 3,
+              "queue": "process_torrent_batch",
+              "ranAt": "2024-03-02T00:00:03.123456Z",
+              "retries": 0,
+              "runAfter": "2024-03-01T00:00:05Z",
+              "status": "processed"
+            }
+          ],
+          "total": 5
+        }
+      }
+    },
     "all torrents, counted": {
       "graphql": {
         "status": 200,
@@ -84,6 +202,713 @@
             "count": 13,
             "isEstimate": false
           }
+        }
+      }
+    },
+    "files: a film with several": {
+      "graphql": {
+        "status": 200,
+        "body": {
+          "data": {
+            "torrent": {
+              "files": {
+                "hasNextPage": false,
+                "items": [],
+                "totalCount": 0
+              }
+            }
+          }
+        }
+      },
+      "json": {
+        "status": 200,
+        "body": {
+          "files": {
+            "hasNextPage": false,
+            "items": [
+              {
+                "fileType": "video",
+                "index": 0,
+                "path": "a/10.mkv",
+                "size": 1
+              },
+              {
+                "fileType": "subtitles",
+                "index": 1,
+                "path": "a/10.srt",
+                "size": 1
+              }
+            ],
+            "listed": 2,
+            "status": "multi",
+            "total": 2
+          }
+        }
+      }
+    },
+    "files: one of several": {
+      "graphql": {
+        "status": 200,
+        "body": {
+          "data": {
+            "torrent": {
+              "files": {
+                "hasNextPage": false,
+                "items": [],
+                "totalCount": 0
+              }
+            }
+          }
+        }
+      },
+      "json": {
+        "status": 200,
+        "body": {
+          "files": {
+            "hasNextPage": true,
+            "items": [
+              {
+                "fileType": "video",
+                "index": 0,
+                "path": "a/10.mkv",
+                "size": 1
+              }
+            ],
+            "listed": 2,
+            "status": "multi",
+            "total": 2
+          }
+        }
+      }
+    },
+    "files: too many": {
+      "graphql": {
+        "status": 200,
+        "body": {
+          "data": {
+            "torrent": {
+              "files": {
+                "hasNextPage": false,
+                "items": [],
+                "totalCount": 0
+              }
+            }
+          }
+        }
+      },
+      "json": {
+        "status": 200,
+        "body": {
+          "files": {
+            "hasNextPage": false,
+            "items": [],
+            "listed": 0,
+            "status": "over_threshold",
+            "total": 1000
+          }
+        }
+      }
+    },
+    "health": {
+      "graphql": {
+        "status": 200,
+        "body": {
+          "data": {
+            "health": {
+              "checks": [
+                {
+                  "error": null,
+                  "key": "blob_consistency",
+                  "status": "up",
+                  "timestamp": "2024-03-01T00:00:00Z"
+                },
+                {
+                  "error": null,
+                  "key": "dht",
+                  "status": "inactive",
+                  "timestamp": "2024-03-01T00:00:00Z"
+                },
+                {
+                  "error": null,
+                  "key": "postgres",
+                  "status": "up",
+                  "timestamp": "2024-03-01T00:00:00Z"
+                },
+                {
+                  "error": null,
+                  "key": "tmdb",
+                  "status": "inactive",
+                  "timestamp": "2024-03-01T00:00:00Z"
+                }
+              ],
+              "status": "up"
+            },
+            "workers": {
+              "listAll": {
+                "workers": [
+                  {
+                    "key": "blob_consistency_checker",
+                    "started": false
+                  },
+                  {
+                    "key": "dht_crawler",
+                    "started": false
+                  },
+                  {
+                    "key": "http_server",
+                    "started": true
+                  },
+                  {
+                    "key": "queue_server",
+                    "started": false
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "json": {
+        "status": 200,
+        "body": {
+          "checks": [
+            {
+              "checkedAt": "2024-03-01T00:00:00Z",
+              "error": null,
+              "key": "blob_consistency",
+              "status": "up"
+            },
+            {
+              "checkedAt": "2024-03-01T00:00:00Z",
+              "error": null,
+              "key": "dht",
+              "status": "inactive"
+            },
+            {
+              "checkedAt": "2024-03-01T00:00:00Z",
+              "error": null,
+              "key": "postgres",
+              "status": "up"
+            },
+            {
+              "checkedAt": "2024-03-01T00:00:00Z",
+              "error": null,
+              "key": "tmdb",
+              "status": "inactive"
+            }
+          ],
+          "readOnly": true,
+          "status": "up",
+          "workers": [
+            {
+              "key": "blob_consistency_checker",
+              "started": false
+            },
+            {
+              "key": "dht_crawler",
+              "started": false
+            },
+            {
+              "key": "http_server",
+              "started": true
+            },
+            {
+              "key": "queue_server",
+              "started": false
+            }
+          ]
+        }
+      }
+    },
+    "jobs: failed ones of one queue": {
+      "graphql": {
+        "status": 200,
+        "body": {
+          "data": {
+            "queue": {
+              "jobs": {
+                "aggregations": {
+                  "queue": [
+                    {
+                      "count": 2,
+                      "label": "process_torrent",
+                      "value": "process_torrent"
+                    }
+                  ],
+                  "status": [
+                    {
+                      "count": 2,
+                      "label": "failed",
+                      "value": "failed"
+                    },
+                    {
+                      "count": 1,
+                      "label": "pending",
+                      "value": "pending"
+                    },
+                    {
+                      "count": 1,
+                      "label": "retry",
+                      "value": "retry"
+                    }
+                  ]
+                },
+                "hasNextPage": false,
+                "items": [
+                  {
+                    "createdAt": "2024-03-01T00:00:04Z",
+                    "error": "No room.",
+                    "id": "d",
+                    "maxRetries": 2,
+                    "payload": "{\"InfoHashes\": []}",
+                    "priority": 2,
+                    "queue": "process_torrent",
+                    "ranAt": "2024-03-02T00:00:02Z",
+                    "retries": 2,
+                    "runAfter": "2024-03-01T00:00:04Z",
+                    "status": "failed"
+                  },
+                  {
+                    "createdAt": "2024-03-01T00:00:03Z",
+                    "error": "No room.",
+                    "id": "c",
+                    "maxRetries": 2,
+                    "payload": "{\"InfoHashes\": []}",
+                    "priority": 1,
+                    "queue": "process_torrent",
+                    "ranAt": "2024-03-02T00:00:01Z",
+                    "retries": 2,
+                    "runAfter": "2024-03-01T00:00:03Z",
+                    "status": "failed"
+                  }
+                ],
+                "totalCount": 2
+              }
+            }
+          }
+        }
+      },
+      "json": {
+        "status": 200,
+        "body": {
+          "counts": {
+            "queue": [
+              {
+                "count": 2,
+                "value": "process_torrent"
+              }
+            ],
+            "status": [
+              {
+                "count": 1,
+                "value": "pending"
+              },
+              {
+                "count": 1,
+                "value": "retry"
+              },
+              {
+                "count": 2,
+                "value": "failed"
+              }
+            ]
+          },
+          "hasNextPage": false,
+          "items": [
+            {
+              "createdAt": "2024-03-01T00:00:04Z",
+              "error": "No room.",
+              "id": "d",
+              "maxRetries": 2,
+              "payload": "{\"InfoHashes\": []}",
+              "priority": 2,
+              "queue": "process_torrent",
+              "ranAt": "2024-03-02T00:00:02Z",
+              "retries": 2,
+              "runAfter": "2024-03-01T00:00:04Z",
+              "status": "failed"
+            },
+            {
+              "createdAt": "2024-03-01T00:00:03Z",
+              "error": "No room.",
+              "id": "c",
+              "maxRetries": 2,
+              "payload": "{\"InfoHashes\": []}",
+              "priority": 1,
+              "queue": "process_torrent",
+              "ranAt": "2024-03-02T00:00:01Z",
+              "retries": 2,
+              "runAfter": "2024-03-01T00:00:03Z",
+              "status": "failed"
+            }
+          ],
+          "total": 2
+        }
+      }
+    },
+    "jobs: the most urgent, second page": {
+      "graphql": {
+        "status": 200,
+        "body": {
+          "data": {
+            "queue": {
+              "jobs": {
+                "aggregations": {
+                  "queue": [
+                    {
+                      "count": 4,
+                      "label": "process_torrent",
+                      "value": "process_torrent"
+                    },
+                    {
+                      "count": 1,
+                      "label": "process_torrent_batch",
+                      "value": "process_torrent_batch"
+                    }
+                  ],
+                  "status": [
+                    {
+                      "count": 2,
+                      "label": "failed",
+                      "value": "failed"
+                    },
+                    {
+                      "count": 1,
+                      "label": "pending",
+                      "value": "pending"
+                    },
+                    {
+                      "count": 1,
+                      "label": "processed",
+                      "value": "processed"
+                    },
+                    {
+                      "count": 1,
+                      "label": "retry",
+                      "value": "retry"
+                    }
+                  ]
+                },
+                "hasNextPage": true,
+                "items": [
+                  {
+                    "createdAt": "2024-03-01T00:00:03Z",
+                    "error": "No room.",
+                    "id": "c",
+                    "maxRetries": 2,
+                    "payload": "{\"InfoHashes\": []}",
+                    "priority": 1,
+                    "queue": "process_torrent",
+                    "ranAt": "2024-03-02T00:00:01Z",
+                    "retries": 2,
+                    "runAfter": "2024-03-01T00:00:03Z",
+                    "status": "failed"
+                  },
+                  {
+                    "createdAt": "2024-03-01T00:00:04Z",
+                    "error": "No room.",
+                    "id": "d",
+                    "maxRetries": 2,
+                    "payload": "{\"InfoHashes\": []}",
+                    "priority": 2,
+                    "queue": "process_torrent",
+                    "ranAt": "2024-03-02T00:00:02Z",
+                    "retries": 2,
+                    "runAfter": "2024-03-01T00:00:04Z",
+                    "status": "failed"
+                  }
+                ],
+                "totalCount": 5
+              }
+            }
+          }
+        }
+      },
+      "json": {
+        "status": 200,
+        "body": {
+          "counts": {
+            "queue": [
+              {
+                "count": 4,
+                "value": "process_torrent"
+              },
+              {
+                "count": 1,
+                "value": "process_torrent_batch"
+              }
+            ],
+            "status": [
+              {
+                "count": 1,
+                "value": "pending"
+              },
+              {
+                "count": 1,
+                "value": "retry"
+              },
+              {
+                "count": 2,
+                "value": "failed"
+              },
+              {
+                "count": 1,
+                "value": "processed"
+              }
+            ]
+          },
+          "hasNextPage": true,
+          "items": [
+            {
+              "createdAt": "2024-03-01T00:00:03Z",
+              "error": "No room.",
+              "id": "c",
+              "maxRetries": 2,
+              "payload": "{\"InfoHashes\": []}",
+              "priority": 1,
+              "queue": "process_torrent",
+              "ranAt": "2024-03-02T00:00:01Z",
+              "retries": 2,
+              "runAfter": "2024-03-01T00:00:03Z",
+              "status": "failed"
+            },
+            {
+              "createdAt": "2024-03-01T00:00:04Z",
+              "error": "No room.",
+              "id": "d",
+              "maxRetries": 2,
+              "payload": "{\"InfoHashes\": []}",
+              "priority": 2,
+              "queue": "process_torrent",
+              "ranAt": "2024-03-02T00:00:02Z",
+              "retries": 2,
+              "runAfter": "2024-03-01T00:00:04Z",
+              "status": "failed"
+            }
+          ],
+          "total": 5
+        }
+      }
+    },
+    "jobs: the newest": {
+      "graphql": {
+        "status": 200,
+        "body": {
+          "data": {
+            "queue": {
+              "jobs": {
+                "aggregations": {
+                  "queue": [
+                    {
+                      "count": 4,
+                      "label": "process_torrent",
+                      "value": "process_torrent"
+                    },
+                    {
+                      "count": 1,
+                      "label": "process_torrent_batch",
+                      "value": "process_torrent_batch"
+                    }
+                  ],
+                  "status": [
+                    {
+                      "count": 2,
+                      "label": "failed",
+                      "value": "failed"
+                    },
+                    {
+                      "count": 1,
+                      "label": "pending",
+                      "value": "pending"
+                    },
+                    {
+                      "count": 1,
+                      "label": "processed",
+                      "value": "processed"
+                    },
+                    {
+                      "count": 1,
+                      "label": "retry",
+                      "value": "retry"
+                    }
+                  ]
+                },
+                "hasNextPage": false,
+                "items": [
+                  {
+                    "createdAt": "2024-03-01T00:00:05Z",
+                    "error": null,
+                    "id": "e",
+                    "maxRetries": 2,
+                    "payload": "{\"InfoHashes\": []}",
+                    "priority": 3,
+                    "queue": "process_torrent_batch",
+                    "ranAt": "2024-03-02T00:00:03.123456Z",
+                    "retries": 0,
+                    "runAfter": "2024-03-01T00:00:05Z",
+                    "status": "processed"
+                  },
+                  {
+                    "createdAt": "2024-03-01T00:00:04Z",
+                    "error": "No room.",
+                    "id": "d",
+                    "maxRetries": 2,
+                    "payload": "{\"InfoHashes\": []}",
+                    "priority": 2,
+                    "queue": "process_torrent",
+                    "ranAt": "2024-03-02T00:00:02Z",
+                    "retries": 2,
+                    "runAfter": "2024-03-01T00:00:04Z",
+                    "status": "failed"
+                  },
+                  {
+                    "createdAt": "2024-03-01T00:00:03Z",
+                    "error": "No room.",
+                    "id": "c",
+                    "maxRetries": 2,
+                    "payload": "{\"InfoHashes\": []}",
+                    "priority": 1,
+                    "queue": "process_torrent",
+                    "ranAt": "2024-03-02T00:00:01Z",
+                    "retries": 2,
+                    "runAfter": "2024-03-01T00:00:03Z",
+                    "status": "failed"
+                  },
+                  {
+                    "createdAt": "2024-03-01T00:00:02.5Z",
+                    "error": "No room.",
+                    "id": "b",
+                    "maxRetries": 2,
+                    "payload": "{\"InfoHashes\": []}",
+                    "priority": 1,
+                    "queue": "process_torrent",
+                    "ranAt": "2024-03-02T00:00:00Z",
+                    "retries": 1,
+                    "runAfter": "2024-03-01T00:00:02.5Z",
+                    "status": "retry"
+                  },
+                  {
+                    "createdAt": "2024-03-01T00:00:01Z",
+                    "error": null,
+                    "id": "a",
+                    "maxRetries": 2,
+                    "payload": "{\"InfoHashes\": []}",
+                    "priority": 0,
+                    "queue": "process_torrent",
+                    "ranAt": null,
+                    "retries": 0,
+                    "runAfter": "2024-03-01T00:00:01Z",
+                    "status": "pending"
+                  }
+                ],
+                "totalCount": 5
+              }
+            }
+          }
+        }
+      },
+      "json": {
+        "status": 200,
+        "body": {
+          "counts": {
+            "queue": [
+              {
+                "count": 4,
+                "value": "process_torrent"
+              },
+              {
+                "count": 1,
+                "value": "process_torrent_batch"
+              }
+            ],
+            "status": [
+              {
+                "count": 1,
+                "value": "pending"
+              },
+              {
+                "count": 1,
+                "value": "retry"
+              },
+              {
+                "count": 2,
+                "value": "failed"
+              },
+              {
+                "count": 1,
+                "value": "processed"
+              }
+            ]
+          },
+          "hasNextPage": false,
+          "items": [
+            {
+              "createdAt": "2024-03-01T00:00:05Z",
+              "error": null,
+              "id": "e",
+              "maxRetries": 2,
+              "payload": "{\"InfoHashes\": []}",
+              "priority": 3,
+              "queue": "process_torrent_batch",
+              "ranAt": "2024-03-02T00:00:03.123456Z",
+              "retries": 0,
+              "runAfter": "2024-03-01T00:00:05Z",
+              "status": "processed"
+            },
+            {
+              "createdAt": "2024-03-01T00:00:04Z",
+              "error": "No room.",
+              "id": "d",
+              "maxRetries": 2,
+              "payload": "{\"InfoHashes\": []}",
+              "priority": 2,
+              "queue": "process_torrent",
+              "ranAt": "2024-03-02T00:00:02Z",
+              "retries": 2,
+              "runAfter": "2024-03-01T00:00:04Z",
+              "status": "failed"
+            },
+            {
+              "createdAt": "2024-03-01T00:00:03Z",
+              "error": "No room.",
+              "id": "c",
+              "maxRetries": 2,
+              "payload": "{\"InfoHashes\": []}",
+              "priority": 1,
+              "queue": "process_torrent",
+              "ranAt": "2024-03-02T00:00:01Z",
+              "retries": 2,
+              "runAfter": "2024-03-01T00:00:03Z",
+              "status": "failed"
+            },
+            {
+              "createdAt": "2024-03-01T00:00:02.5Z",
+              "error": "No room.",
+              "id": "b",
+              "maxRetries": 2,
+              "payload": "{\"InfoHashes\": []}",
+              "priority": 1,
+              "queue": "process_torrent",
+              "ranAt": "2024-03-02T00:00:00Z",
+              "retries": 1,
+              "runAfter": "2024-03-01T00:00:02.5Z",
+              "status": "retry"
+            },
+            {
+              "createdAt": "2024-03-01T00:00:01Z",
+              "error": null,
+              "id": "a",
+              "maxRetries": 2,
+              "payload": "{\"InfoHashes\": []}",
+              "priority": 0,
+              "queue": "process_torrent",
+              "ranAt": null,
+              "retries": 0,
+              "runAfter": "2024-03-01T00:00:01Z",
+              "status": "pending"
+            }
+          ],
+          "total": 5
         }
       }
     },
@@ -296,7 +1121,7 @@
                     "leechers": 10,
                     "publishedAt": "2024-01-31T23:59:59.5Z",
                     "seeders": 5,
-                    "title": "Film 1",
+                    "title": "Film 1 / Le film (1999)",
                     "torrent": {
                       "fileExtensions": [
                         "mkv",
@@ -407,7 +1232,7 @@
                     "leechers": 5,
                     "publishedAt": "1969-12-31T23:59:59.75Z",
                     "seeders": 2,
-                    "title": "Film 1",
+                    "title": "Film 1 / Le film (1999)",
                     "torrent": {
                       "fileExtensions": [
                         "mkv"
@@ -471,7 +1296,7 @@
                     "leechers": null,
                     "publishedAt": "2024-01-01T00:00:00Z",
                     "seeders": null,
-                    "title": "Film 1",
+                    "title": "Film 1 / Le film (1999)",
                     "torrent": {
                       "fileExtensions": [],
                       "filesCount": null,
@@ -619,7 +1444,7 @@
               "leechers": 10,
               "publishedAt": "2024-01-31T23:59:59.5Z",
               "seeders": 5,
-              "title": "Film 1",
+              "title": "Film 1 / Le film (1999)",
               "torrent": {
                 "createdAt": "2024-03-01T00:00:00.123456Z",
                 "fileExtensions": [
@@ -735,7 +1560,7 @@
               "leechers": 5,
               "publishedAt": "1969-12-31T23:59:59.75Z",
               "seeders": 2,
-              "title": "Film 1",
+              "title": "Film 1 / Le film (1999)",
               "torrent": {
                 "createdAt": "2024-03-01T00:00:00.123456Z",
                 "fileExtensions": [
@@ -802,7 +1627,7 @@
               "leechers": null,
               "publishedAt": "2024-01-01T00:00:00Z",
               "seeders": null,
-              "title": "Film 1",
+              "title": "Film 1 / Le film (1999)",
               "torrent": {
                 "createdAt": "2024-03-01T00:00:00.123456Z",
                 "fileExtensions": [],
@@ -921,7 +1746,7 @@
                     "leechers": null,
                     "publishedAt": "2024-01-01T00:00:00Z",
                     "seeders": null,
-                    "title": "Film 1",
+                    "title": "Film 1 / Le film (1999)",
                     "torrent": {
                       "fileExtensions": [],
                       "filesCount": null,
@@ -983,7 +1808,7 @@
                     "leechers": 5,
                     "publishedAt": "1969-12-31T23:59:59.75Z",
                     "seeders": 2,
-                    "title": "Film 1",
+                    "title": "Film 1 / Le film (1999)",
                     "torrent": {
                       "fileExtensions": [
                         "mkv"
@@ -1093,7 +1918,7 @@
                     "leechers": 10,
                     "publishedAt": "2024-01-31T23:59:59.5Z",
                     "seeders": 5,
-                    "title": "Film 1",
+                    "title": "Film 1 / Le film (1999)",
                     "torrent": {
                       "fileExtensions": [
                         "mkv",
@@ -1242,7 +2067,7 @@
               "leechers": null,
               "publishedAt": "2024-01-01T00:00:00Z",
               "seeders": null,
-              "title": "Film 1",
+              "title": "Film 1 / Le film (1999)",
               "torrent": {
                 "createdAt": "2024-03-01T00:00:00.123456Z",
                 "fileExtensions": [],
@@ -1307,7 +2132,7 @@
               "leechers": 5,
               "publishedAt": "1969-12-31T23:59:59.75Z",
               "seeders": 2,
-              "title": "Film 1",
+              "title": "Film 1 / Le film (1999)",
               "torrent": {
                 "createdAt": "2024-03-01T00:00:00.123456Z",
                 "fileExtensions": [
@@ -1422,7 +2247,7 @@
               "leechers": 10,
               "publishedAt": "2024-01-31T23:59:59.5Z",
               "seeders": 5,
-              "title": "Film 1",
+              "title": "Film 1 / Le film (1999)",
               "torrent": {
                 "createdAt": "2024-03-01T00:00:00.123456Z",
                 "fileExtensions": [
@@ -1582,7 +2407,7 @@
                     "leechers": 10,
                     "publishedAt": "2024-01-31T23:59:59.5Z",
                     "seeders": 5,
-                    "title": "Film 1",
+                    "title": "Film 1 / Le film (1999)",
                     "torrent": {
                       "fileExtensions": [
                         "mkv",
@@ -1645,7 +2470,7 @@
                     "leechers": 5,
                     "publishedAt": "1969-12-31T23:59:59.75Z",
                     "seeders": 2,
-                    "title": "Film 1",
+                    "title": "Film 1 / Le film (1999)",
                     "torrent": {
                       "fileExtensions": [
                         "mkv"
@@ -1797,7 +2622,7 @@
                     "leechers": null,
                     "publishedAt": "2024-01-01T00:00:00Z",
                     "seeders": null,
-                    "title": "Film 1",
+                    "title": "Film 1 / Le film (1999)",
                     "torrent": {
                       "fileExtensions": [],
                       "filesCount": null,
@@ -1903,7 +2728,7 @@
               "leechers": 10,
               "publishedAt": "2024-01-31T23:59:59.5Z",
               "seeders": 5,
-              "title": "Film 1",
+              "title": "Film 1 / Le film (1999)",
               "torrent": {
                 "createdAt": "2024-03-01T00:00:00.123456Z",
                 "fileExtensions": [
@@ -1969,7 +2794,7 @@
               "leechers": 5,
               "publishedAt": "1969-12-31T23:59:59.75Z",
               "seeders": 2,
-              "title": "Film 1",
+              "title": "Film 1 / Le film (1999)",
               "torrent": {
                 "createdAt": "2024-03-01T00:00:00.123456Z",
                 "fileExtensions": [
@@ -2128,7 +2953,7 @@
               "leechers": null,
               "publishedAt": "2024-01-01T00:00:00Z",
               "seeders": null,
-              "title": "Film 1",
+              "title": "Film 1 / Le film (1999)",
               "torrent": {
                 "createdAt": "2024-03-01T00:00:00.123456Z",
                 "fileExtensions": [],
@@ -2247,7 +3072,7 @@
                     "leechers": null,
                     "publishedAt": "2024-01-01T00:00:00Z",
                     "seeders": null,
-                    "title": "Film 1",
+                    "title": "Film 1 / Le film (1999)",
                     "torrent": {
                       "fileExtensions": [],
                       "filesCount": null,
@@ -2397,7 +3222,7 @@
                     "leechers": 5,
                     "publishedAt": "1969-12-31T23:59:59.75Z",
                     "seeders": 2,
-                    "title": "Film 1",
+                    "title": "Film 1 / Le film (1999)",
                     "torrent": {
                       "fileExtensions": [
                         "mkv"
@@ -2459,7 +3284,7 @@
                     "leechers": 10,
                     "publishedAt": "2024-01-31T23:59:59.5Z",
                     "seeders": 5,
-                    "title": "Film 1",
+                    "title": "Film 1 / Le film (1999)",
                     "torrent": {
                       "fileExtensions": [
                         "mkv",
@@ -2568,7 +3393,7 @@
               "leechers": null,
               "publishedAt": "2024-01-01T00:00:00Z",
               "seeders": null,
-              "title": "Film 1",
+              "title": "Film 1 / Le film (1999)",
               "torrent": {
                 "createdAt": "2024-03-01T00:00:00.123456Z",
                 "fileExtensions": [],
@@ -2725,7 +3550,7 @@
               "leechers": 5,
               "publishedAt": "1969-12-31T23:59:59.75Z",
               "seeders": 2,
-              "title": "Film 1",
+              "title": "Film 1 / Le film (1999)",
               "torrent": {
                 "createdAt": "2024-03-01T00:00:00.123456Z",
                 "fileExtensions": [
@@ -2790,7 +3615,7 @@
               "leechers": 10,
               "publishedAt": "2024-01-31T23:59:59.5Z",
               "seeders": 5,
-              "title": "Film 1",
+              "title": "Film 1 / Le film (1999)",
               "torrent": {
                 "createdAt": "2024-03-01T00:00:00.123456Z",
                 "fileExtensions": [
@@ -2968,7 +3793,7 @@
                     "leechers": null,
                     "publishedAt": "2024-01-01T00:00:00Z",
                     "seeders": null,
-                    "title": "Film 1",
+                    "title": "Film 1 / Le film (1999)",
                     "torrent": {
                       "fileExtensions": [],
                       "filesCount": null,
@@ -3011,7 +3836,7 @@
                     "leechers": 10,
                     "publishedAt": "2024-01-31T23:59:59.5Z",
                     "seeders": 5,
-                    "title": "Film 1",
+                    "title": "Film 1 / Le film (1999)",
                     "torrent": {
                       "fileExtensions": [
                         "mkv",
@@ -3143,7 +3968,7 @@
                     "leechers": 5,
                     "publishedAt": "1969-12-31T23:59:59.75Z",
                     "seeders": 2,
-                    "title": "Film 1",
+                    "title": "Film 1 / Le film (1999)",
                     "torrent": {
                       "fileExtensions": [
                         "mkv"
@@ -3292,7 +4117,7 @@
               "leechers": null,
               "publishedAt": "2024-01-01T00:00:00Z",
               "seeders": null,
-              "title": "Film 1",
+              "title": "Film 1 / Le film (1999)",
               "torrent": {
                 "createdAt": "2024-03-01T00:00:00.123456Z",
                 "fileExtensions": [],
@@ -3337,7 +4162,7 @@
               "leechers": 10,
               "publishedAt": "2024-01-31T23:59:59.5Z",
               "seeders": 5,
-              "title": "Film 1",
+              "title": "Film 1 / Le film (1999)",
               "torrent": {
                 "createdAt": "2024-03-01T00:00:00.123456Z",
                 "fileExtensions": [
@@ -3475,7 +4300,7 @@
               "leechers": 5,
               "publishedAt": "1969-12-31T23:59:59.75Z",
               "seeders": 2,
-              "title": "Film 1",
+              "title": "Film 1 / Le film (1999)",
               "torrent": {
                 "createdAt": "2024-03-01T00:00:00.123456Z",
                 "fileExtensions": [
@@ -3551,7 +4376,7 @@
                     "leechers": 5,
                     "publishedAt": "1969-12-31T23:59:59.75Z",
                     "seeders": 2,
-                    "title": "Film 1",
+                    "title": "Film 1 / Le film (1999)",
                     "torrent": {
                       "fileExtensions": [
                         "mkv"
@@ -3682,7 +4507,7 @@
                     "leechers": 10,
                     "publishedAt": "2024-01-31T23:59:59.5Z",
                     "seeders": 5,
-                    "title": "Film 1",
+                    "title": "Film 1 / Le film (1999)",
                     "torrent": {
                       "fileExtensions": [
                         "mkv",
@@ -3728,7 +4553,7 @@
                     "leechers": null,
                     "publishedAt": "2024-01-01T00:00:00Z",
                     "seeders": null,
-                    "title": "Film 1",
+                    "title": "Film 1 / Le film (1999)",
                     "torrent": {
                       "fileExtensions": [],
                       "filesCount": null,
@@ -3871,7 +4696,7 @@
               "leechers": 5,
               "publishedAt": "1969-12-31T23:59:59.75Z",
               "seeders": 2,
-              "title": "Film 1",
+              "title": "Film 1 / Le film (1999)",
               "torrent": {
                 "createdAt": "2024-03-01T00:00:00.123456Z",
                 "fileExtensions": [
@@ -4008,7 +4833,7 @@
               "leechers": 10,
               "publishedAt": "2024-01-31T23:59:59.5Z",
               "seeders": 5,
-              "title": "Film 1",
+              "title": "Film 1 / Le film (1999)",
               "torrent": {
                 "createdAt": "2024-03-01T00:00:00.123456Z",
                 "fileExtensions": [
@@ -4056,7 +4881,7 @@
               "leechers": null,
               "publishedAt": "2024-01-01T00:00:00Z",
               "seeders": null,
-              "title": "Film 1",
+              "title": "Film 1 / Le film (1999)",
               "torrent": {
                 "createdAt": "2024-03-01T00:00:00.123456Z",
                 "fileExtensions": [],
@@ -4254,7 +5079,7 @@
                     "leechers": 10,
                     "publishedAt": "2024-01-31T23:59:59.5Z",
                     "seeders": 5,
-                    "title": "Film 1",
+                    "title": "Film 1 / Le film (1999)",
                     "torrent": {
                       "fileExtensions": [
                         "mkv",
@@ -4404,7 +5229,7 @@
                     "leechers": null,
                     "publishedAt": "2024-01-01T00:00:00Z",
                     "seeders": null,
-                    "title": "Film 1",
+                    "title": "Film 1 / Le film (1999)",
                     "torrent": {
                       "fileExtensions": [],
                       "filesCount": null,
@@ -4469,7 +5294,7 @@
                     "leechers": 5,
                     "publishedAt": "1969-12-31T23:59:59.75Z",
                     "seeders": 2,
-                    "title": "Film 1",
+                    "title": "Film 1 / Le film (1999)",
                     "torrent": {
                       "fileExtensions": [
                         "mkv"
@@ -4576,7 +5401,7 @@
               "leechers": 10,
               "publishedAt": "2024-01-31T23:59:59.5Z",
               "seeders": 5,
-              "title": "Film 1",
+              "title": "Film 1 / Le film (1999)",
               "torrent": {
                 "createdAt": "2024-03-01T00:00:00.123456Z",
                 "fileExtensions": [
@@ -4733,7 +5558,7 @@
               "leechers": null,
               "publishedAt": "2024-01-01T00:00:00Z",
               "seeders": null,
-              "title": "Film 1",
+              "title": "Film 1 / Le film (1999)",
               "torrent": {
                 "createdAt": "2024-03-01T00:00:00.123456Z",
                 "fileExtensions": [],
@@ -4801,7 +5626,7 @@
               "leechers": 5,
               "publishedAt": "1969-12-31T23:59:59.75Z",
               "seeders": 2,
-              "title": "Film 1",
+              "title": "Film 1 / Le film (1999)",
               "torrent": {
                 "createdAt": "2024-03-01T00:00:00.123456Z",
                 "fileExtensions": [
@@ -4877,7 +5702,7 @@
                     "leechers": 5,
                     "publishedAt": "1969-12-31T23:59:59.75Z",
                     "seeders": 2,
-                    "title": "Film 1",
+                    "title": "Film 1 / Le film (1999)",
                     "torrent": {
                       "fileExtensions": [
                         "mkv"
@@ -4944,7 +5769,7 @@
                     "leechers": null,
                     "publishedAt": "2024-01-01T00:00:00Z",
                     "seeders": null,
-                    "title": "Film 1",
+                    "title": "Film 1 / Le film (1999)",
                     "torrent": {
                       "fileExtensions": [],
                       "filesCount": null,
@@ -5091,7 +5916,7 @@
                     "leechers": 10,
                     "publishedAt": "2024-01-31T23:59:59.5Z",
                     "seeders": 5,
-                    "title": "Film 1",
+                    "title": "Film 1 / Le film (1999)",
                     "torrent": {
                       "fileExtensions": [
                         "mkv",
@@ -5197,7 +6022,7 @@
               "leechers": 5,
               "publishedAt": "1969-12-31T23:59:59.75Z",
               "seeders": 2,
-              "title": "Film 1",
+              "title": "Film 1 / Le film (1999)",
               "torrent": {
                 "createdAt": "2024-03-01T00:00:00.123456Z",
                 "fileExtensions": [
@@ -5267,7 +6092,7 @@
               "leechers": null,
               "publishedAt": "2024-01-01T00:00:00Z",
               "seeders": null,
-              "title": "Film 1",
+              "title": "Film 1 / Le film (1999)",
               "torrent": {
                 "createdAt": "2024-03-01T00:00:00.123456Z",
                 "fileExtensions": [],
@@ -5421,7 +6246,7 @@
               "leechers": 10,
               "publishedAt": "2024-01-31T23:59:59.5Z",
               "seeders": 5,
-              "title": "Film 1",
+              "title": "Film 1 / Le film (1999)",
               "torrent": {
                 "createdAt": "2024-03-01T00:00:00.123456Z",
                 "fileExtensions": [
@@ -5724,7 +6549,7 @@
                     "leechers": 10,
                     "publishedAt": "2024-01-31T23:59:59.5Z",
                     "seeders": 5,
-                    "title": "Film 1",
+                    "title": "Film 1 / Le film (1999)",
                     "torrent": {
                       "fileExtensions": [
                         "mkv",
@@ -5812,7 +6637,7 @@
                     "leechers": 5,
                     "publishedAt": "1969-12-31T23:59:59.75Z",
                     "seeders": 2,
-                    "title": "Film 1",
+                    "title": "Film 1 / Le film (1999)",
                     "torrent": {
                       "fileExtensions": [
                         "mkv"
@@ -5961,7 +6786,7 @@
                     "leechers": null,
                     "publishedAt": "2024-01-01T00:00:00Z",
                     "seeders": null,
-                    "title": "Film 1",
+                    "title": "Film 1 / Le film (1999)",
                     "torrent": {
                       "fileExtensions": [],
                       "filesCount": null,
@@ -6045,7 +6870,7 @@
               "leechers": 10,
               "publishedAt": "2024-01-31T23:59:59.5Z",
               "seeders": 5,
-              "title": "Film 1",
+              "title": "Film 1 / Le film (1999)",
               "torrent": {
                 "createdAt": "2024-03-01T00:00:00.123456Z",
                 "fileExtensions": [
@@ -6137,7 +6962,7 @@
               "leechers": 5,
               "publishedAt": "1969-12-31T23:59:59.75Z",
               "seeders": 2,
-              "title": "Film 1",
+              "title": "Film 1 / Le film (1999)",
               "torrent": {
                 "createdAt": "2024-03-01T00:00:00.123456Z",
                 "fileExtensions": [
@@ -6293,7 +7118,7 @@
               "leechers": null,
               "publishedAt": "2024-01-01T00:00:00Z",
               "seeders": null,
-              "title": "Film 1",
+              "title": "Film 1 / Le film (1999)",
               "torrent": {
                 "createdAt": "2024-03-01T00:00:00.123456Z",
                 "fileExtensions": [],
@@ -6367,7 +7192,7 @@
                     "leechers": null,
                     "publishedAt": "2024-01-01T00:00:00Z",
                     "seeders": null,
-                    "title": "Film 1",
+                    "title": "Film 1 / Le film (1999)",
                     "torrent": {
                       "fileExtensions": [],
                       "filesCount": null,
@@ -6514,7 +7339,7 @@
                     "leechers": 5,
                     "publishedAt": "1969-12-31T23:59:59.75Z",
                     "seeders": 2,
-                    "title": "Film 1",
+                    "title": "Film 1 / Le film (1999)",
                     "torrent": {
                       "fileExtensions": [
                         "mkv"
@@ -6601,7 +7426,7 @@
                     "leechers": 10,
                     "publishedAt": "2024-01-31T23:59:59.5Z",
                     "seeders": 5,
-                    "title": "Film 1",
+                    "title": "Film 1 / Le film (1999)",
                     "torrent": {
                       "fileExtensions": [
                         "mkv",
@@ -6687,7 +7512,7 @@
               "leechers": null,
               "publishedAt": "2024-01-01T00:00:00Z",
               "seeders": null,
-              "title": "Film 1",
+              "title": "Film 1 / Le film (1999)",
               "torrent": {
                 "createdAt": "2024-03-01T00:00:00.123456Z",
                 "fileExtensions": [],
@@ -6841,7 +7666,7 @@
               "leechers": 5,
               "publishedAt": "1969-12-31T23:59:59.75Z",
               "seeders": 2,
-              "title": "Film 1",
+              "title": "Film 1 / Le film (1999)",
               "torrent": {
                 "createdAt": "2024-03-01T00:00:00.123456Z",
                 "fileExtensions": [
@@ -6932,7 +7757,7 @@
               "leechers": 10,
               "publishedAt": "2024-01-31T23:59:59.5Z",
               "seeders": 5,
-              "title": "Film 1",
+              "title": "Film 1 / Le film (1999)",
               "torrent": {
                 "createdAt": "2024-03-01T00:00:00.123456Z",
                 "fileExtensions": [
@@ -7073,7 +7898,7 @@
                     "leechers": 5,
                     "publishedAt": "1969-12-31T23:59:59.75Z",
                     "seeders": 2,
-                    "title": "Film 1",
+                    "title": "Film 1 / Le film (1999)",
                     "torrent": {
                       "fileExtensions": [
                         "mkv"
@@ -7135,7 +7960,7 @@
                     "leechers": 10,
                     "publishedAt": "2024-01-31T23:59:59.5Z",
                     "seeders": 5,
-                    "title": "Film 1",
+                    "title": "Film 1 / Le film (1999)",
                     "torrent": {
                       "fileExtensions": [
                         "mkv",
@@ -7265,7 +8090,7 @@
                     "leechers": null,
                     "publishedAt": "2024-01-01T00:00:00Z",
                     "seeders": null,
-                    "title": "Film 1",
+                    "title": "Film 1 / Le film (1999)",
                     "torrent": {
                       "fileExtensions": [],
                       "filesCount": null,
@@ -7395,7 +8220,7 @@
               "leechers": 5,
               "publishedAt": "1969-12-31T23:59:59.75Z",
               "seeders": 2,
-              "title": "Film 1",
+              "title": "Film 1 / Le film (1999)",
               "torrent": {
                 "createdAt": "2024-03-01T00:00:00.123456Z",
                 "fileExtensions": [
@@ -7460,7 +8285,7 @@
               "leechers": 10,
               "publishedAt": "2024-01-31T23:59:59.5Z",
               "seeders": 5,
-              "title": "Film 1",
+              "title": "Film 1 / Le film (1999)",
               "torrent": {
                 "createdAt": "2024-03-01T00:00:00.123456Z",
                 "fileExtensions": [
@@ -7596,7 +8421,7 @@
               "leechers": null,
               "publishedAt": "2024-01-01T00:00:00Z",
               "seeders": null,
-              "title": "Film 1",
+              "title": "Film 1 / Le film (1999)",
               "torrent": {
                 "createdAt": "2024-03-01T00:00:00.123456Z",
                 "fileExtensions": [],
@@ -7715,7 +8540,7 @@
                     "leechers": null,
                     "publishedAt": "2024-01-01T00:00:00Z",
                     "seeders": null,
-                    "title": "Film 1",
+                    "title": "Film 1 / Le film (1999)",
                     "torrent": {
                       "fileExtensions": [],
                       "filesCount": null,
@@ -7842,7 +8667,7 @@
                     "leechers": 10,
                     "publishedAt": "2024-01-31T23:59:59.5Z",
                     "seeders": 5,
-                    "title": "Film 1",
+                    "title": "Film 1 / Le film (1999)",
                     "torrent": {
                       "fileExtensions": [
                         "mkv",
@@ -7905,7 +8730,7 @@
                     "leechers": 5,
                     "publishedAt": "1969-12-31T23:59:59.75Z",
                     "seeders": 2,
-                    "title": "Film 1",
+                    "title": "Film 1 / Le film (1999)",
                     "torrent": {
                       "fileExtensions": [
                         "mkv"
@@ -8036,7 +8861,7 @@
               "leechers": null,
               "publishedAt": "2024-01-01T00:00:00Z",
               "seeders": null,
-              "title": "Film 1",
+              "title": "Film 1 / Le film (1999)",
               "torrent": {
                 "createdAt": "2024-03-01T00:00:00.123456Z",
                 "fileExtensions": [],
@@ -8169,7 +8994,7 @@
               "leechers": 10,
               "publishedAt": "2024-01-31T23:59:59.5Z",
               "seeders": 5,
-              "title": "Film 1",
+              "title": "Film 1 / Le film (1999)",
               "torrent": {
                 "createdAt": "2024-03-01T00:00:00.123456Z",
                 "fileExtensions": [
@@ -8235,7 +9060,7 @@
               "leechers": 5,
               "publishedAt": "1969-12-31T23:59:59.75Z",
               "seeders": 2,
-              "title": "Film 1",
+              "title": "Film 1 / Le film (1999)",
               "torrent": {
                 "createdAt": "2024-03-01T00:00:00.123456Z",
                 "fileExtensions": [
@@ -8376,7 +9201,7 @@
                     "leechers": 10,
                     "publishedAt": "2024-01-31T23:59:59.5Z",
                     "seeders": 5,
-                    "title": "Film 1",
+                    "title": "Film 1 / Le film (1999)",
                     "torrent": {
                       "fileExtensions": [
                         "mkv",
@@ -8484,7 +9309,7 @@
                     "leechers": 5,
                     "publishedAt": "1969-12-31T23:59:59.75Z",
                     "seeders": 2,
-                    "title": "Film 1",
+                    "title": "Film 1 / Le film (1999)",
                     "torrent": {
                       "fileExtensions": [
                         "mkv"
@@ -8591,7 +9416,7 @@
                     "leechers": null,
                     "publishedAt": "2024-01-01T00:00:00Z",
                     "seeders": null,
-                    "title": "Film 1",
+                    "title": "Film 1 / Le film (1999)",
                     "torrent": {
                       "fileExtensions": [],
                       "filesCount": null,
@@ -8697,7 +9522,7 @@
               "leechers": 10,
               "publishedAt": "2024-01-31T23:59:59.5Z",
               "seeders": 5,
-              "title": "Film 1",
+              "title": "Film 1 / Le film (1999)",
               "torrent": {
                 "createdAt": "2024-03-01T00:00:00.123456Z",
                 "fileExtensions": [
@@ -8810,7 +9635,7 @@
               "leechers": 5,
               "publishedAt": "1969-12-31T23:59:59.75Z",
               "seeders": 2,
-              "title": "Film 1",
+              "title": "Film 1 / Le film (1999)",
               "torrent": {
                 "createdAt": "2024-03-01T00:00:00.123456Z",
                 "fileExtensions": [
@@ -8922,7 +9747,7 @@
               "leechers": null,
               "publishedAt": "2024-01-01T00:00:00Z",
               "seeders": null,
-              "title": "Film 1",
+              "title": "Film 1 / Le film (1999)",
               "torrent": {
                 "createdAt": "2024-03-01T00:00:00.123456Z",
                 "fileExtensions": [],
@@ -9041,7 +9866,7 @@
                     "leechers": null,
                     "publishedAt": "2024-01-01T00:00:00Z",
                     "seeders": null,
-                    "title": "Film 1",
+                    "title": "Film 1 / Le film (1999)",
                     "torrent": {
                       "fileExtensions": [],
                       "filesCount": null,
@@ -9146,7 +9971,7 @@
                     "leechers": 5,
                     "publishedAt": "1969-12-31T23:59:59.75Z",
                     "seeders": 2,
-                    "title": "Film 1",
+                    "title": "Film 1 / Le film (1999)",
                     "torrent": {
                       "fileExtensions": [
                         "mkv"
@@ -9253,7 +10078,7 @@
                     "leechers": 10,
                     "publishedAt": "2024-01-31T23:59:59.5Z",
                     "seeders": 5,
-                    "title": "Film 1",
+                    "title": "Film 1 / Le film (1999)",
                     "torrent": {
                       "fileExtensions": [
                         "mkv",
@@ -9362,7 +10187,7 @@
               "leechers": null,
               "publishedAt": "2024-01-01T00:00:00Z",
               "seeders": null,
-              "title": "Film 1",
+              "title": "Film 1 / Le film (1999)",
               "torrent": {
                 "createdAt": "2024-03-01T00:00:00.123456Z",
                 "fileExtensions": [],
@@ -9472,7 +10297,7 @@
               "leechers": 5,
               "publishedAt": "1969-12-31T23:59:59.75Z",
               "seeders": 2,
-              "title": "Film 1",
+              "title": "Film 1 / Le film (1999)",
               "torrent": {
                 "createdAt": "2024-03-01T00:00:00.123456Z",
                 "fileExtensions": [
@@ -9584,7 +10409,7 @@
               "leechers": 10,
               "publishedAt": "2024-01-31T23:59:59.5Z",
               "seeders": 5,
-              "title": "Film 1",
+              "title": "Film 1 / Le film (1999)",
               "torrent": {
                 "createdAt": "2024-03-01T00:00:00.123456Z",
                 "fileExtensions": [
@@ -10003,7 +10828,7 @@
                     "leechers": 10,
                     "publishedAt": "2024-01-31T23:59:59.5Z",
                     "seeders": 5,
-                    "title": "Film 1",
+                    "title": "Film 1 / Le film (1999)",
                     "torrent": {
                       "fileExtensions": [
                         "mkv",
@@ -10048,7 +10873,7 @@
                     "leechers": null,
                     "publishedAt": "2024-01-01T00:00:00Z",
                     "seeders": null,
-                    "title": "Film 1",
+                    "title": "Film 1 / Le film (1999)",
                     "torrent": {
                       "fileExtensions": [],
                       "filesCount": null,
@@ -10090,7 +10915,7 @@
                     "leechers": 5,
                     "publishedAt": "1969-12-31T23:59:59.75Z",
                     "seeders": 2,
-                    "title": "Film 1",
+                    "title": "Film 1 / Le film (1999)",
                     "torrent": {
                       "fileExtensions": [
                         "mkv"
@@ -10274,7 +11099,7 @@
               "leechers": 10,
               "publishedAt": "2024-01-31T23:59:59.5Z",
               "seeders": 5,
-              "title": "Film 1",
+              "title": "Film 1 / Le film (1999)",
               "torrent": {
                 "createdAt": "2024-03-01T00:00:00.123456Z",
                 "fileExtensions": [
@@ -10321,7 +11146,7 @@
               "leechers": null,
               "publishedAt": "2024-01-01T00:00:00Z",
               "seeders": null,
-              "title": "Film 1",
+              "title": "Film 1 / Le film (1999)",
               "torrent": {
                 "createdAt": "2024-03-01T00:00:00.123456Z",
                 "fileExtensions": [],
@@ -10365,7 +11190,7 @@
               "leechers": 5,
               "publishedAt": "1969-12-31T23:59:59.75Z",
               "seeders": 2,
-              "title": "Film 1",
+              "title": "Film 1 / Le film (1999)",
               "torrent": {
                 "createdAt": "2024-03-01T00:00:00.123456Z",
                 "fileExtensions": [
@@ -10638,7 +11463,7 @@
                     "leechers": null,
                     "publishedAt": "2024-01-01T00:00:00Z",
                     "seeders": null,
-                    "title": "Film 1",
+                    "title": "Film 1 / Le film (1999)",
                     "torrent": {
                       "fileExtensions": [],
                       "filesCount": null,
@@ -10858,7 +11683,7 @@
               "leechers": null,
               "publishedAt": "2024-01-01T00:00:00Z",
               "seeders": null,
-              "title": "Film 1",
+              "title": "Film 1 / Le film (1999)",
               "torrent": {
                 "createdAt": "2024-03-01T00:00:00.123456Z",
                 "fileExtensions": [],
@@ -10972,7 +11797,7 @@
                     "leechers": 10,
                     "publishedAt": "2024-01-31T23:59:59.5Z",
                     "seeders": 5,
-                    "title": "Film 1",
+                    "title": "Film 1 / Le film (1999)",
                     "torrent": {
                       "fileExtensions": [
                         "mkv",
@@ -11122,7 +11947,7 @@
                     "leechers": null,
                     "publishedAt": "2024-01-01T00:00:00Z",
                     "seeders": null,
-                    "title": "Film 1",
+                    "title": "Film 1 / Le film (1999)",
                     "torrent": {
                       "fileExtensions": [],
                       "filesCount": null,
@@ -11187,7 +12012,7 @@
                     "leechers": 5,
                     "publishedAt": "1969-12-31T23:59:59.75Z",
                     "seeders": 2,
-                    "title": "Film 1",
+                    "title": "Film 1 / Le film (1999)",
                     "torrent": {
                       "fileExtensions": [
                         "mkv"
@@ -11294,7 +12119,7 @@
               "leechers": 10,
               "publishedAt": "2024-01-31T23:59:59.5Z",
               "seeders": 5,
-              "title": "Film 1",
+              "title": "Film 1 / Le film (1999)",
               "torrent": {
                 "createdAt": "2024-03-01T00:00:00.123456Z",
                 "fileExtensions": [
@@ -11451,7 +12276,7 @@
               "leechers": null,
               "publishedAt": "2024-01-01T00:00:00Z",
               "seeders": null,
-              "title": "Film 1",
+              "title": "Film 1 / Le film (1999)",
               "torrent": {
                 "createdAt": "2024-03-01T00:00:00.123456Z",
                 "fileExtensions": [],
@@ -11519,7 +12344,7 @@
               "leechers": 5,
               "publishedAt": "1969-12-31T23:59:59.75Z",
               "seeders": 2,
-              "title": "Film 1",
+              "title": "Film 1 / Le film (1999)",
               "torrent": {
                 "createdAt": "2024-03-01T00:00:00.123456Z",
                 "fileExtensions": [
@@ -11630,7 +12455,7 @@
                     "leechers": null,
                     "publishedAt": "2024-01-01T00:00:00Z",
                     "seeders": null,
-                    "title": "Film 1",
+                    "title": "Film 1 / Le film (1999)",
                     "torrent": {
                       "fileExtensions": [],
                       "filesCount": null,
@@ -11672,7 +12497,7 @@
                     "leechers": 5,
                     "publishedAt": "1969-12-31T23:59:59.75Z",
                     "seeders": 2,
-                    "title": "Film 1",
+                    "title": "Film 1 / Le film (1999)",
                     "torrent": {
                       "fileExtensions": [
                         "mkv"
@@ -11774,7 +12599,7 @@
               "leechers": null,
               "publishedAt": "2024-01-01T00:00:00Z",
               "seeders": null,
-              "title": "Film 1",
+              "title": "Film 1 / Le film (1999)",
               "torrent": {
                 "createdAt": "2024-03-01T00:00:00.123456Z",
                 "fileExtensions": [],
@@ -11818,7 +12643,7 @@
               "leechers": 5,
               "publishedAt": "1969-12-31T23:59:59.75Z",
               "seeders": 2,
-              "title": "Film 1",
+              "title": "Film 1 / Le film (1999)",
               "torrent": {
                 "createdAt": "2024-03-01T00:00:00.123456Z",
                 "fileExtensions": [
@@ -12183,7 +13008,7 @@
                     "leechers": null,
                     "publishedAt": "2024-01-01T00:00:00Z",
                     "seeders": null,
-                    "title": "Film 1",
+                    "title": "Film 1 / Le film (1999)",
                     "torrent": {
                       "fileExtensions": [],
                       "filesCount": null,
@@ -12358,7 +13183,7 @@
               "leechers": null,
               "publishedAt": "2024-01-01T00:00:00Z",
               "seeders": null,
-              "title": "Film 1",
+              "title": "Film 1 / Le film (1999)",
               "torrent": {
                 "createdAt": "2024-03-01T00:00:00.123456Z",
                 "fileExtensions": [],
@@ -12417,6 +13242,732 @@
           "total": {
             "count": 0,
             "isEstimate": false
+          }
+        }
+      }
+    },
+    "tags: letters that no tag has": {
+      "graphql": {
+        "status": 200,
+        "body": {
+          "data": {
+            "torrent": {
+              "suggestTags": {
+                "suggestions": []
+              }
+            }
+          }
+        }
+      },
+      "json": {
+        "status": 200,
+        "body": {
+          "suggestions": []
+        }
+      }
+    },
+    "tags: some letters": {
+      "graphql": {
+        "status": 200,
+        "body": {
+          "data": {
+            "torrent": {
+              "suggestTags": {
+                "suggestions": [
+                  {
+                    "count": 8,
+                    "name": "a9"
+                  },
+                  {
+                    "count": 4,
+                    "name": "a10"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "json": {
+        "status": 200,
+        "body": {
+          "suggestions": [
+            {
+              "count": 8,
+              "name": "a9"
+            },
+            {
+              "count": 4,
+              "name": "a10"
+            }
+          ]
+        }
+      }
+    },
+    "tags: some letters, but for one tag": {
+      "graphql": {
+        "status": 200,
+        "body": {
+          "data": {
+            "torrent": {
+              "suggestTags": {
+                "suggestions": [
+                  {
+                    "count": 4,
+                    "name": "a10"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "json": {
+        "status": 200,
+        "body": {
+          "suggestions": [
+            {
+              "count": 4,
+              "name": "a10"
+            }
+          ]
+        }
+      }
+    },
+    "torrent: a file": {
+      "graphql": {
+        "status": 200,
+        "body": {
+          "data": {
+            "torrentContent": {
+              "search": {
+                "items": [
+                  {
+                    "content": {
+                      "attributes": [],
+                      "collections": [
+                        {
+                          "name": "Action",
+                          "type": "genre"
+                        }
+                      ],
+                      "externalLinks": [
+                        {
+                          "metadataSource": {
+                            "key": "tmdb",
+                            "name": "TMDB"
+                          },
+                          "url": "https://www.themoviedb.org/movie/0"
+                        }
+                      ],
+                      "originalLanguage": null,
+                      "originalTitle": null,
+                      "overview": null,
+                      "releaseDate": null,
+                      "releaseYear": null,
+                      "title": "Film 0",
+                      "voteAverage": null,
+                      "voteCount": null
+                    },
+                    "contentType": "movie",
+                    "dhtFirstSeenAt": null,
+                    "dhtLastSeenAt": null,
+                    "dhtSeenCount": 0,
+                    "episodes": null,
+                    "infoHash": "0101010101010101010101010101010101010101",
+                    "languages": [
+                      {
+                        "id": "en",
+                        "name": "English"
+                      }
+                    ],
+                    "leechers": null,
+                    "publishedAt": "2024-01-01T00:00:00Z",
+                    "seeders": 0,
+                    "title": "Film 0",
+                    "torrent": {
+                      "fileType": "video",
+                      "filesCount": null,
+                      "filesStatus": "single",
+                      "magnetUri": "magnet:?xt=urn:btih:0101010101010101010101010101010101010101&dn=a.mkv&xl=0",
+                      "name": "a.mkv",
+                      "size": 0,
+                      "sources": [
+                        {
+                          "firstSeenAt": "2024-03-01T00:00:00.25Z",
+                          "key": "a",
+                          "lastSeenAt": "2024-03-02T00:00:00Z",
+                          "name": "Tracker 10",
+                          "seenCount": 1
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "json": {
+        "status": 200,
+        "body": {
+          "torrent": {
+            "classified": {
+              "content": {
+                "attributes": [],
+                "collections": [
+                  {
+                    "name": "Action",
+                    "type": "genre"
+                  }
+                ],
+                "externalLinks": [
+                  {
+                    "key": "tmdb",
+                    "name": "TMDB",
+                    "url": "https://www.themoviedb.org/movie/0"
+                  }
+                ],
+                "originalLanguage": null,
+                "originalTitle": null,
+                "overview": null,
+                "releaseDate": null,
+                "releaseYear": null,
+                "title": "Film 0",
+                "voteAverage": null,
+                "voteCount": null
+              },
+              "contentType": "movie",
+              "episodes": null,
+              "languages": [
+                {
+                  "id": "en",
+                  "name": "English"
+                }
+              ],
+              "title": "Film 0"
+            },
+            "createdAt": "2024-03-01T00:00:00.123456Z",
+            "dhtFirstSeenAt": null,
+            "dhtLastSeenAt": null,
+            "dhtSeenCount": 0,
+            "fileType": "video",
+            "filesCount": null,
+            "filesStatus": "single",
+            "infoHash": "0101010101010101010101010101010101010101",
+            "leechers": null,
+            "magnetUri": "magnet:?xt=urn:btih:0101010101010101010101010101010101010101&dn=a.mkv&xl=0",
+            "name": "a.mkv",
+            "publishedAt": "2024-01-01T00:00:00Z",
+            "seeders": 0,
+            "size": 0,
+            "sources": [
+              {
+                "firstSeenAt": "2024-03-01T00:00:00.25Z",
+                "key": "a",
+                "lastSeenAt": "2024-03-02T00:00:00Z",
+                "name": "Tracker 10",
+                "seenCount": 1
+              }
+            ]
+          }
+        }
+      }
+    },
+    "torrent: a film with several files": {
+      "graphql": {
+        "status": 200,
+        "body": {
+          "data": {
+            "torrentContent": {
+              "search": {
+                "items": [
+                  {
+                    "content": {
+                      "attributes": [
+                        {
+                          "key": "id",
+                          "source": "imdb",
+                          "value": "tt0133093"
+                        },
+                        {
+                          "key": "poster_path",
+                          "source": "tmdb",
+                          "value": "/film.jpg"
+                        }
+                      ],
+                      "collections": [
+                        {
+                          "name": "Action",
+                          "type": "genre"
+                        },
+                        {
+                          "name": "Comedy",
+                          "type": "genre"
+                        }
+                      ],
+                      "externalLinks": [
+                        {
+                          "metadataSource": {
+                            "key": "tmdb",
+                            "name": "TMDB"
+                          },
+                          "url": "https://www.themoviedb.org/movie/1"
+                        },
+                        {
+                          "metadataSource": {
+                            "key": "imdb",
+                            "name": "IMDb"
+                          },
+                          "url": "https://www.imdb.com/title/tt0133093"
+                        }
+                      ],
+                      "originalLanguage": {
+                        "id": "fr",
+                        "name": "French"
+                      },
+                      "originalTitle": "Le film",
+                      "overview": "About it.",
+                      "releaseDate": "1999-03-31",
+                      "releaseYear": 1999,
+                      "title": "Film 1",
+                      "voteAverage": 7.5,
+                      "voteCount": 12
+                    },
+                    "contentType": "movie",
+                    "dhtFirstSeenAt": "2024-03-01T00:00:00.25Z",
+                    "dhtLastSeenAt": "2024-03-02T00:00:00Z",
+                    "dhtSeenCount": 10,
+                    "episodes": null,
+                    "infoHash": "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c",
+                    "languages": [
+                      {
+                        "id": "en",
+                        "name": "English"
+                      }
+                    ],
+                    "leechers": 10,
+                    "publishedAt": "2024-01-31T23:59:59.5Z",
+                    "seeders": 5,
+                    "title": "Film 1 / Le film (1999)",
+                    "torrent": {
+                      "fileType": null,
+                      "filesCount": 2,
+                      "filesStatus": "multi",
+                      "magnetUri": "magnet:?xt=urn:btih:0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c&dn=a_10&xl=1000",
+                      "name": "a_10",
+                      "size": 1000,
+                      "sources": [
+                        {
+                          "firstSeenAt": "2024-03-01T00:00:00.25Z",
+                          "key": "dht",
+                          "lastSeenAt": "2024-03-02T00:00:00Z",
+                          "name": "DHT",
+                          "seenCount": 10
+                        },
+                        {
+                          "firstSeenAt": "2024-03-01T00:00:00.25Z",
+                          "key": "a",
+                          "lastSeenAt": "2024-03-02T00:00:00Z",
+                          "name": "Tracker 10",
+                          "seenCount": 10
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "json": {
+        "status": 200,
+        "body": {
+          "torrent": {
+            "classified": {
+              "content": {
+                "attributes": [
+                  {
+                    "key": "id",
+                    "source": "imdb",
+                    "value": "tt0133093"
+                  },
+                  {
+                    "key": "poster_path",
+                    "source": "tmdb",
+                    "value": "/film.jpg"
+                  }
+                ],
+                "collections": [
+                  {
+                    "name": "Action",
+                    "type": "genre"
+                  },
+                  {
+                    "name": "Comedy",
+                    "type": "genre"
+                  }
+                ],
+                "externalLinks": [
+                  {
+                    "key": "tmdb",
+                    "name": "TMDB",
+                    "url": "https://www.themoviedb.org/movie/1"
+                  },
+                  {
+                    "key": "imdb",
+                    "name": "IMDb",
+                    "url": "https://www.imdb.com/title/tt0133093"
+                  }
+                ],
+                "originalLanguage": {
+                  "id": "fr",
+                  "name": "French"
+                },
+                "originalTitle": "Le film",
+                "overview": "About it.",
+                "releaseDate": "1999-03-31",
+                "releaseYear": 1999,
+                "title": "Film 1",
+                "voteAverage": 7.5,
+                "voteCount": 12
+              },
+              "contentType": "movie",
+              "episodes": null,
+              "languages": [
+                {
+                  "id": "en",
+                  "name": "English"
+                }
+              ],
+              "title": "Film 1 / Le film (1999)"
+            },
+            "createdAt": "2024-03-01T00:00:00.123456Z",
+            "dhtFirstSeenAt": "2024-03-01T00:00:00.25Z",
+            "dhtLastSeenAt": "2024-03-02T00:00:00Z",
+            "dhtSeenCount": 10,
+            "fileType": null,
+            "filesCount": 2,
+            "filesStatus": "multi",
+            "infoHash": "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c",
+            "leechers": 10,
+            "magnetUri": "magnet:?xt=urn:btih:0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c&dn=a_10&xl=1000",
+            "name": "a_10",
+            "publishedAt": "2024-01-31T23:59:59.5Z",
+            "seeders": 5,
+            "size": 1000,
+            "sources": [
+              {
+                "firstSeenAt": "2024-03-01T00:00:00.25Z",
+                "key": "a",
+                "lastSeenAt": "2024-03-02T00:00:00Z",
+                "name": "Tracker 10",
+                "seenCount": 10
+              },
+              {
+                "firstSeenAt": "2024-03-01T00:00:00.25Z",
+                "key": "dht",
+                "lastSeenAt": "2024-03-02T00:00:00Z",
+                "name": "DHT",
+                "seenCount": 10
+              }
+            ]
+          }
+        }
+      }
+    },
+    "torrent: nobody has it": {
+      "graphql": {
+        "status": 200,
+        "body": {
+          "data": {
+            "torrentContent": {
+              "search": {
+                "items": []
+              }
+            }
+          }
+        }
+      },
+      "json": {
+        "status": 200,
+        "body": {
+          "torrent": null
+        }
+      }
+    },
+    "torrent: too many files": {
+      "graphql": {
+        "status": 200,
+        "body": {
+          "data": {
+            "torrentContent": {
+              "search": {
+                "items": [
+                  {
+                    "content": null,
+                    "contentType": "ebook",
+                    "dhtFirstSeenAt": "2024-03-01T00:00:00.25Z",
+                    "dhtLastSeenAt": "2024-03-02T00:00:00Z",
+                    "dhtSeenCount": 3,
+                    "episodes": null,
+                    "infoHash": "0505050505050505050505050505050505050505",
+                    "languages": null,
+                    "leechers": null,
+                    "publishedAt": "2024-01-31T23:59:59.5Z",
+                    "seeders": 1,
+                    "title": "ubuntu Amélie",
+                    "torrent": {
+                      "fileType": null,
+                      "filesCount": 1000,
+                      "filesStatus": "over_threshold",
+                      "magnetUri": "magnet:?xt=urn:btih:0505050505050505050505050505050505050505&dn=ubuntu+Am%C3%A9lie&xl=1000",
+                      "name": "ubuntu Amélie",
+                      "size": 1000,
+                      "sources": [
+                        {
+                          "firstSeenAt": "2024-03-01T00:00:00.25Z",
+                          "key": "dht",
+                          "lastSeenAt": "2024-03-02T00:00:00Z",
+                          "name": "DHT",
+                          "seenCount": 3
+                        },
+                        {
+                          "firstSeenAt": "2024-03-01T00:00:00.25Z",
+                          "key": "a",
+                          "lastSeenAt": "2024-03-02T00:00:00Z",
+                          "name": "Tracker 10",
+                          "seenCount": 3
+                        },
+                        {
+                          "firstSeenAt": "2024-03-01T00:00:00.25Z",
+                          "key": "b",
+                          "lastSeenAt": "2024-03-02T00:00:00Z",
+                          "name": "Tracker 9",
+                          "seenCount": 3
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "json": {
+        "status": 200,
+        "body": {
+          "torrent": {
+            "classified": {
+              "content": null,
+              "contentType": "ebook",
+              "episodes": null,
+              "languages": [],
+              "title": "ubuntu Amélie"
+            },
+            "createdAt": "2024-03-01T00:00:00.123456Z",
+            "dhtFirstSeenAt": "2024-03-01T00:00:00.25Z",
+            "dhtLastSeenAt": "2024-03-02T00:00:00Z",
+            "dhtSeenCount": 3,
+            "fileType": null,
+            "filesCount": 1000,
+            "filesStatus": "over_threshold",
+            "infoHash": "0505050505050505050505050505050505050505",
+            "leechers": null,
+            "magnetUri": "magnet:?xt=urn:btih:0505050505050505050505050505050505050505&dn=ubuntu+Am%C3%A9lie&xl=1000",
+            "name": "ubuntu Amélie",
+            "publishedAt": "2024-01-31T23:59:59.5Z",
+            "seeders": 1,
+            "size": 1000,
+            "sources": [
+              {
+                "firstSeenAt": "2024-03-01T00:00:00.25Z",
+                "key": "a",
+                "lastSeenAt": "2024-03-02T00:00:00Z",
+                "name": "Tracker 10",
+                "seenCount": 3
+              },
+              {
+                "firstSeenAt": "2024-03-01T00:00:00.25Z",
+                "key": "b",
+                "lastSeenAt": "2024-03-02T00:00:00Z",
+                "name": "Tracker 9",
+                "seenCount": 3
+              },
+              {
+                "firstSeenAt": "2024-03-01T00:00:00.25Z",
+                "key": "dht",
+                "lastSeenAt": "2024-03-02T00:00:00Z",
+                "name": "DHT",
+                "seenCount": 3
+              }
+            ]
+          }
+        }
+      }
+    },
+    "torrent: unknown files": {
+      "graphql": {
+        "status": 200,
+        "body": {
+          "data": {
+            "torrentContent": {
+              "search": {
+                "items": [
+                  {
+                    "content": {
+                      "attributes": [
+                        {
+                          "key": "id",
+                          "source": "imdb",
+                          "value": "tt0133093"
+                        },
+                        {
+                          "key": "poster_path",
+                          "source": "tmdb",
+                          "value": "/film.jpg"
+                        }
+                      ],
+                      "collections": [
+                        {
+                          "name": "Action",
+                          "type": "genre"
+                        },
+                        {
+                          "name": "Comedy",
+                          "type": "genre"
+                        }
+                      ],
+                      "externalLinks": [
+                        {
+                          "metadataSource": {
+                            "key": "tmdb",
+                            "name": "TMDB"
+                          },
+                          "url": "https://www.themoviedb.org/movie/1"
+                        },
+                        {
+                          "metadataSource": {
+                            "key": "imdb",
+                            "name": "IMDb"
+                          },
+                          "url": "https://www.imdb.com/title/tt0133093"
+                        }
+                      ],
+                      "originalLanguage": {
+                        "id": "fr",
+                        "name": "French"
+                      },
+                      "originalTitle": "Le film",
+                      "overview": "About it.",
+                      "releaseDate": "1999-03-31",
+                      "releaseYear": 1999,
+                      "title": "Film 1",
+                      "voteAverage": 7.5,
+                      "voteCount": 12
+                    },
+                    "contentType": "movie",
+                    "dhtFirstSeenAt": null,
+                    "dhtLastSeenAt": null,
+                    "dhtSeenCount": 0,
+                    "episodes": null,
+                    "infoHash": "0202020202020202020202020202020202020202",
+                    "languages": null,
+                    "leechers": null,
+                    "publishedAt": "2024-01-01T00:00:00Z",
+                    "seeders": null,
+                    "title": "Film 1 / Le film (1999)",
+                    "torrent": {
+                      "fileType": null,
+                      "filesCount": null,
+                      "filesStatus": "no_info",
+                      "magnetUri": "magnet:?xt=urn:btih:0202020202020202020202020202020202020202&dn=ubuntu+0&xl=0",
+                      "name": "ubuntu 0",
+                      "size": 0,
+                      "sources": []
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "json": {
+        "status": 200,
+        "body": {
+          "torrent": {
+            "classified": {
+              "content": {
+                "attributes": [
+                  {
+                    "key": "id",
+                    "source": "imdb",
+                    "value": "tt0133093"
+                  },
+                  {
+                    "key": "poster_path",
+                    "source": "tmdb",
+                    "value": "/film.jpg"
+                  }
+                ],
+                "collections": [
+                  {
+                    "name": "Action",
+                    "type": "genre"
+                  },
+                  {
+                    "name": "Comedy",
+                    "type": "genre"
+                  }
+                ],
+                "externalLinks": [
+                  {
+                    "key": "tmdb",
+                    "name": "TMDB",
+                    "url": "https://www.themoviedb.org/movie/1"
+                  },
+                  {
+                    "key": "imdb",
+                    "name": "IMDb",
+                    "url": "https://www.imdb.com/title/tt0133093"
+                  }
+                ],
+                "originalLanguage": {
+                  "id": "fr",
+                  "name": "French"
+                },
+                "originalTitle": "Le film",
+                "overview": "About it.",
+                "releaseDate": "1999-03-31",
+                "releaseYear": 1999,
+                "title": "Film 1",
+                "voteAverage": 7.5,
+                "voteCount": 12
+              },
+              "contentType": "movie",
+              "episodes": null,
+              "languages": [],
+              "title": "Film 1 / Le film (1999)"
+            },
+            "createdAt": "2024-03-01T00:00:00.123456Z",
+            "dhtFirstSeenAt": null,
+            "dhtLastSeenAt": null,
+            "dhtSeenCount": 0,
+            "fileType": null,
+            "filesCount": null,
+            "filesStatus": "no_info",
+            "infoHash": "0202020202020202020202020202020202020202",
+            "leechers": null,
+            "magnetUri": "magnet:?xt=urn:btih:0202020202020202020202020202020202020202&dn=ubuntu+0&xl=0",
+            "name": "ubuntu 0",
+            "publishedAt": "2024-01-01T00:00:00Z",
+            "seeders": null,
+            "size": 0,
+            "sources": []
           }
         }
       }
