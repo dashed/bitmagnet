@@ -31,5 +31,10 @@ name = "lock_order_drive"
 path = "tests/lock_order_drive.rs"
 harness = false
 
+# `spock test` drives it, see drive-two-statements.sh.
+[[test]]
+name = "racer_drive"
+harness = false
+
 [lints]
 workspace = true

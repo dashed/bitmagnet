@@ -16,10 +16,12 @@ runs:
         sudo ip -n enclosed address add 45.0.0.1/32 dev lo
         sudo ip -n enclosed route add local 45.0.0.0/8 dev lo src 45.0.0.1
         sudo ip netns exec enclosed iptables --append INPUT --destination 45.200.0.0/16 --jump DROP
-        # Only a crash of the machine could lose something without these.
+        # Only a crash of the machine could lose something without the first three. The last one is for
+        # tests that run many crawlers at the same time.
         docker run --detach --name enclosed-postgres --network container:enclosed \
           --env POSTGRES_PASSWORD=postgres --env POSTGRES_DB=bitmagnet postgres:16-alpine \
-          -c fsync=off -c full_page_writes=off -c synchronous_commit=off
+          -c fsync=off -c full_page_writes=off -c synchronous_commit=off \
+          -c max_connections=600
         for _ in {1..60}; do
           # While it sets itself up, it doesn't listen at this address yet.
           if docker exec enclosed-postgres pg_isready --quiet --host 127.0.0.1; then ready=1; break; fi
