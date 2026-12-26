@@ -605,16 +605,21 @@ impl Both<'_> {
     /// Whoever follows `hasNextPage` gets each file once, also after a page that is empty.
     async fn compare_all_pages(&mut self, asked: &Asked, all: Vec<Value>) -> Result<()> {
         let mut seen = Vec::new();
+        let mut part = "all pages";
         for page in 1.. {
             ensure!(page <= ALL, "{asked:?} has no last page");
             let (status, rust) = self.rust("/api/files/search", asked.json(page)).await?;
             ensure!(status == 200, "{asked:?}, page {page}: {status} {rust}");
-            seen.extend(list(&rust["items"])?.iter().map(file_alone));
+            let items = list(&rust["items"])?;
+            seen.extend(items.iter().map(file_alone));
             if rust["hasNextPage"] == false {
+                if items.is_empty() && seen.len() < all.len() {
+                    part = "all pages stopped early on an empty page";
+                }
                 break;
             }
         }
-        self.differ("all pages", &json!(all), &json!(seen));
+        self.differ(part, &json!(all), &json!(seen));
         Ok(())
     }
 
