@@ -799,6 +799,16 @@ impl State {
         }
     }
 
+    // Whoever is asked breaks or takes too long, and nobody answers. So a random run soon gets to the
+    // end of a time limit and to an index that fails.
+    action next_without_an_answer(self) -> State {
+        any {
+            any r: Request { self.begin_any(r), self.index_fails(r), },
+            self.index_is_struck(Broken),
+            self.pass_time(),
+        }
+    }
+
     fn reads_candidates(self, r: Request) -> Bool {
         self.is_reading(r) || self.phase(r) == Counting
     }
@@ -1121,6 +1131,12 @@ model driven_one {
     next = State::next_that_goes_far;
 }
 
+model driven_one_without_an_answer {
+    ..driven_one;
+    init = State::init_trusted;
+    next = State::next_without_an_answer;
+}
+
 model driven_one_file_search {
     ..driven_one;
     const KINDS = {FileSearch};
@@ -1273,6 +1289,8 @@ test one_search_at_a_time {
     seeds = 40;
     steps = 80;
     strategy = random;
+    // A search for torrents never asks the index of files.
+    coverage = partial;
     // This model leaves out steps that the driver can take.
     disabled_every = 0;
 }
@@ -1281,7 +1299,6 @@ test one_search_at_a_time {
 test two_searches_at_once {
     ..one_search_at_a_time;
     model = driven_two;
-    coverage = partial;
     args = [
         "requests=a,b",
         "budget=4",
@@ -1299,9 +1316,8 @@ test two_searches_at_once {
 
 test one_file_search_at_a_time {
     ..one_search_at_a_time;
-    model = driven_one_file_search;
     // Files have no facets.
-    coverage = partial;
+    model = driven_one_file_search;
 }
 
 // A search for torrents and one for files, or two of a kind.
@@ -1365,6 +1381,7 @@ test before_late_rows_are_empty {
 // The Rust code before, too.
 test before_postgresql_has_no_limit {
     ..one_search_at_a_time;
+    model = driven_one_without_an_answer;
     args = [
         "requests=a",
         "budget=5",
@@ -1374,7 +1391,7 @@ test before_postgresql_has_no_limit {
         "slots=1",
         "faults=12",
         "falls_behind=true",
-        "begins_trusted=false",
+        "begins_trusted=true",
         "bug=DatabaseHasNoLimit"
     ];
     expect = diverges;
@@ -1382,6 +1399,7 @@ test before_postgresql_has_no_limit {
 
 test bug_a_failure_is_empty {
     ..one_search_at_a_time;
+    model = driven_one_without_an_answer;
     args = [
         "requests=a",
         "budget=5",
@@ -1391,7 +1409,7 @@ test bug_a_failure_is_empty {
         "slots=1",
         "faults=12",
         "falls_behind=true",
-        "begins_trusted=false",
+        "begins_trusted=true",
         "bug=FailureIsEmpty"
     ];
     expect = diverges;

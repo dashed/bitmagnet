@@ -183,6 +183,7 @@ impl PathSearchService for Indexes {
             status: path_search_health::ServingStatus::Serving.into(),
             doc_count: 1,
             watermark_epoch: now.as_secs().try_into().expect("a time"),
+            writable: true,
             ..PathSearchHealth::default()
         }))
     }
