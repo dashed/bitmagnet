@@ -1565,6 +1565,7 @@ test changes_pg::a_repeated_request_queues_one_batch                    ok
 test changes_pg::a_purge_deletes_what_matches_and_nobody_has            ok
 test changes_pg::a_change_that_has_to_wait_too_long_changes_nothing     ok
 test changes_pg::a_change_that_loses_a_deadlock_starts_again            ok
+test changes_pg::the_web_app_changes_what_it_means_to                   ok
 
 # Ephyra, with the JSON API beside Go's GraphQL server.
 generated queue_jobs_parity  passed 300 tests, seed 20261225
