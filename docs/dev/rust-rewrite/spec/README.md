@@ -2133,8 +2133,9 @@ the worker that asks nodes, the table and `Reach::connect` (`outbound_drive.rs`)
 on this machine that a step names, and must hear nothing. All sockets are bound to this machine, so that no packet
 of the driver leaves it, and the system's error shows that a public address got as far as the socket.
 
-Which addresses are public is a list of ranges. The unit tests go through both edges of each. That nobody goes
-around the two ways out is a [Semguard rule](../../../../bitmagnet-rs/.semguard/rules/dht-addresses.dl). It sees the
+Which addresses are public is a list of ranges. For every address and port, `outbound/proofs.rs` compares what
+passes with a list that is written another way, by the bytes of an address. The unit tests go through both edges of
+each range, and compare the list with Go's. That nobody goes around the two ways out is a [Semguard rule](../../../../bitmagnet-rs/.semguard/rules/dht-addresses.dl). It sees the
 sockets of tokio, and not those of the standard library.
 
 ```sh
@@ -2580,6 +2581,11 @@ sleeps that long is not part of this.
 `failed_receive.rs` in `bitmagnet-dht`, for every number of failures in a row: the loop that takes every datagram waits
 100 milliseconds after the first, then twice as long each time, and ends after the fifth. That is one and a half seconds
 after the first, if a receive itself takes no time.
+
+`outbound.rs` in `bitmagnet-dht`, for every address and port: `Reach::pass` gives back an address of IPv4 exactly if
+somebody on the public network can have it and its port isn't 0. An address of IPv6 passes exactly if it stands for
+such a one, as that one. All others are an error that names the address. That each query and each connection asks
+`Reach::pass` is not part of this, see [whom the DHT programs send something to](#whom-the-dht-programs-send-something-to).
 
 `step.rs` in `dht_concurrent_supervisor` decides what that loop does about each thing that happens to it. For everything
 that can happen, whatever has happened before:

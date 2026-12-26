@@ -30,6 +30,7 @@ SKIP = "bitmagnet-dht", "src/inbound.rs", "inbound::skip_proofs"
 LOOP = "bitmagnet-dht", "src/dht_concurrent_supervisor/step.rs", "dht_concurrent_supervisor::step::proofs"
 RECEIVE = "bitmagnet-dht", "src/failed_receive.rs", "failed_receive::proofs"
 TABLE = "bitmagnet-dht", "src/transaction/table.rs", "transaction::table::proofs"
+OUTBOUND = "bitmagnet-dht", "src/outbound.rs", "outbound::proofs"
 ENDS = "bitmagnet-dht", "src/dht_crawler_maintenance_supervisor/ends.rs", "dht_crawler_maintenance_supervisor::ends::proofs"
 WAIT = "bitmagnet-common", "src/backoff.rs", "backoff::proofs"
 PARSER = "bitmagnet-metainfo", "src/lib.rs", "proofs"
@@ -382,6 +383,22 @@ CONTROLS = {
           "pub(super) fn take<P, D>(place: Option<P>, admit: impl FnOnce() -> Result<(), D>) -> Taken<(), D> {\n"
           "    let Some(place) = place else {\n        return Taken::Refuse(None);\n    };\n    drop(place);\n"
           "    match admit() {\n        Ok(()) => Taken::Answer(()),\n")),
+    ],
+    OUTBOUND: [
+        ("a range ends one address too early", "an_ipv4_address_passes_exactly_if_somebody_can_have_it",
+         "passes == Err(NotPublic(addr))",
+         (">> (32 - bits) == 0)", ">> (32 - bits) == 0 && ip != 0x0aff_ffff)")),
+        ("a range is twice as long", "an_ipv4_address_passes_exactly_if_somebody_can_have_it",
+         "passes == Ok(to)", ("(Ipv4Addr::new(172, 16, 0, 0), 12)", "(Ipv4Addr::new(172, 16, 0, 0), 11)")),
+        ("port 0 passes", "an_ipv4_address_passes_exactly_if_somebody_can_have_it",
+         "passes == Err(NotPublic(addr))", ("    addr.port() != 0\n        && !NOT_PUBLIC", "    !NOT_PUBLIC")),
+        ("the port gets lost", "an_ipv4_address_passes_exactly_if_somebody_can_have_it",
+         "passes == Ok(to)", ("SocketAddrV4::new(ip, addr.port())", "SocketAddrV4::new(ip, 6881)")),
+        ("any address of IPv6 with zeros in front stands for one of IPv4",
+         "an_ipv6_address_passes_exactly_if_it_stands_for_one_of_ipv4", "passes == Err(NotPublic(addr))",
+         ("v6.ip().to_ipv4_mapped()", "v6.ip().to_ipv4()")),
+        ("no address of IPv6 stands for one of IPv4", "an_ipv6_address_passes_exactly_if_it_stands_for_one_of_ipv4",
+         "passes == Ok(", ("SocketAddr::V6(v6) => v6.ip().to_ipv4_mapped()", "SocketAddr::V6(_) => None")),
     ],
     RECEIVE: [
         ("after a failed receive there is no wait", "each_failure_in_a_row_waits_twice_as_long_and_the_fifth_is_the_last",

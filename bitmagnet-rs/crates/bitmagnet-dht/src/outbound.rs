@@ -120,6 +120,9 @@ fn is_public(addr: SocketAddrV4) -> bool {
             .any(|(first, bits)| (ip ^ first.to_bits()) >> (32 - bits) == 0)
 }
 
+#[cfg(kani)]
+mod proofs;
+
 #[cfg(test)]
 #[path = "outbound_drive.rs"]
 mod drive;

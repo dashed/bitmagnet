@@ -304,12 +304,12 @@ promise = "Queries and connections of our own go only to addresses that somebody
 owner = ["bitmagnet-rs/crates/bitmagnet-dht/src/outbound.rs"]
 spec = ["docs/dev/rust-rewrite/spec/dht_addresses.spock"]
 programs = ["bitmagnet-dht-crawler-app", "bitmagnet-dht-observe"]
-levels = [1, 2, 3]
-evidence = ["model dht_addresses::*", "driver dht_addresses::*"]
-planted = ["planted/dht-addresses.toml"]
+levels = [1, 2, 3, 5]
+evidence = ["model dht_addresses::*", "driver dht_addresses::*", "harness bitmagnet_dht::outbound::proofs::*"]
+planted = ["planted/dht-addresses.toml", "kani_controls.py"]
 bounds = "2 nodes and 5 kinds of addresses. In the driver, 12 queries and connections of our own and 4 queries of others in a run, one after another."
-state = "There are two ways out, both in one file: the sender for a query comes with the address that has passed, and connections are opened there. A Semguard rule finds whoever goes around them. Unit tests go through both edges of each range that isn't public, and compare the list with a recording of Go's. The planted bugs have not run yet."
-missing = "A proof about the list of ranges, for every address. The rule doesn't see the sockets of the standard library. Go counts the refused addresses, and Rust doesn't yet."
+state = "There are two ways out, both in one file: the sender for a query comes with the address that has passed, and connections are opened there. A Semguard rule finds whoever goes around them. Which addresses pass is proven for every address and port. Unit tests compare the list with a recording of Go's. The planted bugs have not run yet."
+missing = "Outside of the proof: that each query and each connection asks for a pass, which the types, the driver and the rule cover. The rule doesn't see the sockets of the standard library. Go counts the refused addresses, and Rust doesn't yet."
 change = "Done: `QueryWayOut` and `Reach::connect`."
 technique = "Kani for `Reach::pass`: every address and port gets the answer of a definition that is written another way."
 accept = "The harness runs in CI, and a range that ends one address too early is refused."
@@ -320,6 +320,9 @@ target = 5
 'Reach::Public\.connect\(' = ["bitmagnet-dht-crawler/src/peer_wire_meta_info_requester.rs"]
 
 # ---- Crawler ----
+[guarantee.states]
+"harness bitmagnet_dht::outbound::proofs::an_ipv4_address_passes_exactly_if_somebody_can_have_it" = "An address of IPv4 passes exactly if somebody on the public network can have it and its port isn't 0"
+"harness bitmagnet_dht::outbound::proofs::an_ipv6_address_passes_exactly_if_it_stands_for_one_of_ipv4" = "An address of IPv6 passes exactly if it stands for such an address of IPv4, and as that one"
 
 [[guarantee]]
 id = "crawler-stages"
