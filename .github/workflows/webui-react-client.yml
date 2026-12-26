@@ -29,7 +29,8 @@ jobs:
   drive-webui:
     name: the client (Spock drives it through its model)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # A driver that stands still takes 8 of them, see campaigns.py.
+    timeout-minutes: 20 # the longest took 2.4
     defaults:
       run:
         shell: bash

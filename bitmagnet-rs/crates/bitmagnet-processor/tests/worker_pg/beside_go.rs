@@ -111,6 +111,7 @@ pub(super) fn outcome(polled: Result<AdmittedConsumeOutcome, impl std::fmt::Disp
         }
         Ok(AdmittedConsumeOutcome::Abstained { job, .. }) => ("abstained", Some(job)),
         Ok(AdmittedConsumeOutcome::Split { job, .. }) => ("split", Some(job)),
+        Ok(AdmittedConsumeOutcome::Enqueued { .. }) => unreachable!("this queue has no batches"),
         Err(error) => return json!({"outcome": "error", "error": error.to_string()}),
     };
     json!({"outcome": outcome, "job": job.map(|job| job.id)})

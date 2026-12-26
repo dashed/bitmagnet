@@ -111,7 +111,6 @@ impl<'a> Cursor<'a> {
     }
 
     fn parse_message(mut self) -> Result<KrpcMessage, InboundError> {
-        self.start_dictionary("KRPC message", 1)?;
         let mut message = KrpcMessage {
             transaction_id: ByteString::default(),
             message_type: ByteString::default(),
@@ -123,27 +122,9 @@ impl<'a> Cursor<'a> {
             read_only: false,
             client_id: ByteString::default(),
         };
-        while !self.end_container()? {
-            let (_, key) = self.parse_scalar_bytes("KRPC dictionary key", 2)?;
-            self.require_dictionary_value()?;
-            match key {
-                b"t" => {
-                    message.transaction_id = ByteString::new(self.parse_scalar_bytes("t", 2)?.1)
-                }
-                b"y" => message.message_type = ByteString::new(self.parse_scalar_bytes("y", 2)?.1),
-                b"q" => message.query = ByteString::new(self.parse_scalar_bytes("q", 2)?.1),
-                b"a" => message.args = Some(self.parse_args(2)?),
-                b"r" => message.response = Some(self.parse_return(2)?),
-                b"e" => message.error = Some(self.parse_error(2)?),
-                b"ip" => {
-                    // Some nodes leave out the port. We don't need it, so that doesn't cost the answer.
-                    message.observed_addr = CompactAddr::decode(self.parse_bytes("ip")?.1).ok();
-                }
-                b"ro" => message.read_only = self.parse_bool("ro", 2)?,
-                b"v" => message.client_id = ByteString::new(self.parse_scalar_bytes("v", 2)?.1),
-                _ => self.skip_generic(2)?,
-            }
-        }
+        self.each_field("KRPC message", "KRPC dictionary key", 1, |cursor, key| {
+            cursor.parse_message_field(key, &mut message)
+        })?;
         if self.offset != self.input.len() {
             return Err(InboundError::Syntax {
                 kind: InboundSyntaxKind::TrailingData,
@@ -153,8 +134,30 @@ impl<'a> Cursor<'a> {
         Ok(message)
     }
 
+    fn parse_message_field(
+        &mut self,
+        key: &[u8],
+        message: &mut KrpcMessage,
+    ) -> Result<(), InboundError> {
+        match key {
+            b"t" => message.transaction_id = ByteString::new(self.parse_scalar_bytes("t", 2)?.1),
+            b"y" => message.message_type = ByteString::new(self.parse_scalar_bytes("y", 2)?.1),
+            b"q" => message.query = ByteString::new(self.parse_scalar_bytes("q", 2)?.1),
+            b"a" => message.args = Some(self.parse_args(2)?),
+            b"r" => message.response = Some(self.parse_return(2)?),
+            b"e" => message.error = Some(self.parse_error(2)?),
+            b"ip" => {
+                // Some nodes leave out the port. We don't need it, so that doesn't cost the answer.
+                message.observed_addr = CompactAddr::decode(self.parse_bytes("ip")?.1).ok();
+            }
+            b"ro" => message.read_only = self.parse_bool("ro", 2)?,
+            b"v" => message.client_id = ByteString::new(self.parse_scalar_bytes("v", 2)?.1),
+            _ => self.skip_generic(2)?,
+        }
+        Ok(())
+    }
+
     fn parse_args(&mut self, depth: usize) -> Result<MessageArgs, InboundError> {
-        self.start_dictionary("a", depth)?;
         let mut args = MessageArgs {
             id: Id20::ZERO,
             info_hash: None,
@@ -166,45 +169,48 @@ impl<'a> Cursor<'a> {
             no_seed: 0,
             scrape: 0,
         };
-        while !self.end_container()? {
-            let (_, key) = self.parse_scalar_bytes("a dictionary key", depth + 1)?;
-            self.require_dictionary_value()?;
-            match key {
-                b"id" => args.id = self.parse_id("a.id", depth + 1)?,
-                b"info_hash" => {
-                    args.info_hash = Some(self.parse_id("a.info_hash", depth + 1)?)
-                        .filter(|value| *value != Id20::ZERO);
-                }
-                b"target" => {
-                    args.target = Some(self.parse_id("a.target", depth + 1)?)
-                        .filter(|value| *value != Id20::ZERO);
-                }
-                b"token" => {
-                    args.token = ByteString::new(self.parse_scalar_bytes("a.token", depth + 1)?.1)
-                }
-                b"port" => args.port = Some(self.parse_scalar_integer("a.port", depth + 1)?.1),
-                b"implied_port" => {
-                    args.implied_port = self.parse_bool("a.implied_port", depth + 1)?
-                }
-                b"want" => args.want = Some(self.parse_byte_list("a.want", depth + 1)?),
-                b"noseed" => args.no_seed = self.parse_scalar_integer("a.noseed", depth + 1)?.1,
-                b"scrape" => args.scrape = self.parse_scalar_integer("a.scrape", depth + 1)?.1,
-                // BEP-44 fields are outside this projection but are typed by
-                // Go. Validate their wire shape before discarding them.
-                b"seq" | b"cas" => {
-                    self.parse_scalar_integer("BEP-44 integer", depth + 1)?;
-                }
-                b"k" | b"salt" | b"sig" => {
-                    self.parse_bytes("BEP-44 byte string")?;
-                }
-                _ => self.skip_generic(depth + 1)?,
-            }
-        }
+        self.each_field("a", "a dictionary key", depth, |cursor, key| {
+            cursor.parse_argument(key, depth + 1, &mut args)
+        })?;
         Ok(args)
     }
 
+    fn parse_argument(
+        &mut self,
+        key: &[u8],
+        depth: usize,
+        args: &mut MessageArgs,
+    ) -> Result<(), InboundError> {
+        match key {
+            b"id" => args.id = self.parse_id("a.id", depth)?,
+            b"info_hash" => {
+                args.info_hash =
+                    Some(self.parse_id("a.info_hash", depth)?).filter(|value| *value != Id20::ZERO);
+            }
+            b"target" => {
+                args.target =
+                    Some(self.parse_id("a.target", depth)?).filter(|value| *value != Id20::ZERO);
+            }
+            b"token" => args.token = ByteString::new(self.parse_scalar_bytes("a.token", depth)?.1),
+            b"port" => args.port = Some(self.parse_scalar_integer("a.port", depth)?.1),
+            b"implied_port" => args.implied_port = self.parse_bool("a.implied_port", depth)?,
+            b"want" => args.want = Some(self.parse_byte_list("a.want", depth)?),
+            b"noseed" => args.no_seed = self.parse_scalar_integer("a.noseed", depth)?.1,
+            b"scrape" => args.scrape = self.parse_scalar_integer("a.scrape", depth)?.1,
+            // BEP-44 fields are outside this projection but are typed by
+            // Go. Validate their wire shape before discarding them.
+            b"seq" | b"cas" => {
+                self.parse_scalar_integer("BEP-44 integer", depth)?;
+            }
+            b"k" | b"salt" | b"sig" => {
+                self.parse_bytes("BEP-44 byte string")?;
+            }
+            _ => self.skip_generic(depth)?,
+        }
+        Ok(())
+    }
+
     fn parse_return(&mut self, depth: usize) -> Result<MessageReturn, InboundError> {
-        self.start_dictionary("r", depth)?;
         let mut response = MessageReturn {
             id: Id20::ZERO,
             nodes: None,
@@ -217,75 +223,83 @@ impl<'a> Cursor<'a> {
             seeders_bloom: None,
             peers_bloom: None,
         };
-        while !self.end_container()? {
-            let (_, key) = self.parse_scalar_bytes("r dictionary key", depth + 1)?;
-            self.require_dictionary_value()?;
-            match key {
-                b"id" => response.id = self.parse_id("r.id", depth + 1)?,
-                b"nodes" => {
-                    let (offset, value) = self.parse_scalar_bytes("r.nodes", depth + 1)?;
-                    response.nodes = if value.is_empty() {
-                        None
-                    } else {
-                        Some(
-                            decode_nodes(value, false)
-                                .map_err(|source| InboundError::Compact { offset, source })?,
-                        )
-                    };
-                }
-                b"nodes6" => {
-                    let (offset, value) = self.parse_scalar_bytes("r.nodes6", depth + 1)?;
-                    response.nodes6 = if value.is_empty() {
-                        None
-                    } else {
-                        Some(
-                            decode_nodes(value, true)
-                                .map_err(|source| InboundError::Compact { offset, source })?,
-                        )
-                    };
-                }
-                b"token" => {
-                    response.token = Some(ByteString::new(
-                        self.parse_scalar_bytes("r.token", depth + 1)?.1,
-                    ))
-                }
-                b"values" => response.values = Some(self.parse_addresses(depth + 1)?),
-                b"interval" => {
-                    response.interval = Some(self.parse_scalar_integer("r.interval", depth + 1)?.1)
-                }
-                b"num" => response.num = Some(self.parse_scalar_integer("r.num", depth + 1)?.1),
-                b"samples" => {
-                    let (offset, value) = self.parse_scalar_bytes("r.samples", depth + 1)?;
-                    response.samples = Some(
-                        decode_samples(value)
-                            .map_err(|source| InboundError::Compact { offset, source })?,
-                    );
-                }
-                b"BFsd" => {
-                    let (offset, value) = self.parse_bytes("r.BFsd")?;
-                    response.seeders_bloom = Some(
-                        ScrapeBloomFilter::from_slice(value)
-                            .map_err(|source| InboundError::ScrapeBloom { offset, source })?,
-                    );
-                }
-                b"BFpe" => {
-                    let (offset, value) = self.parse_bytes("r.BFpe")?;
-                    response.peers_bloom = Some(
-                        ScrapeBloomFilter::from_slice(value)
-                            .map_err(|source| InboundError::ScrapeBloom { offset, source })?,
-                    );
-                }
-                b"seq" => {
-                    self.parse_scalar_integer("BEP-44 seq", depth + 1)?;
-                }
-                b"k" | b"sig" => {
-                    self.parse_bytes("BEP-44 byte string")?;
-                }
-                b"v" => self.skip_raw(depth + 1)?,
-                _ => self.skip_generic(depth + 1)?,
-            }
-        }
+        self.each_field("r", "r dictionary key", depth, |cursor, key| {
+            cursor.parse_return_field(key, depth + 1, &mut response)
+        })?;
         Ok(response)
+    }
+
+    fn parse_return_field(
+        &mut self,
+        key: &[u8],
+        depth: usize,
+        response: &mut MessageReturn,
+    ) -> Result<(), InboundError> {
+        match key {
+            b"id" => response.id = self.parse_id("r.id", depth)?,
+            b"nodes" => {
+                let (offset, value) = self.parse_scalar_bytes("r.nodes", depth)?;
+                response.nodes = if value.is_empty() {
+                    None
+                } else {
+                    Some(
+                        decode_nodes(value, false)
+                            .map_err(|source| InboundError::Compact { offset, source })?,
+                    )
+                };
+            }
+            b"nodes6" => {
+                let (offset, value) = self.parse_scalar_bytes("r.nodes6", depth)?;
+                response.nodes6 = if value.is_empty() {
+                    None
+                } else {
+                    Some(
+                        decode_nodes(value, true)
+                            .map_err(|source| InboundError::Compact { offset, source })?,
+                    )
+                };
+            }
+            b"token" => {
+                response.token = Some(ByteString::new(
+                    self.parse_scalar_bytes("r.token", depth)?.1,
+                ))
+            }
+            b"values" => response.values = Some(self.parse_addresses(depth)?),
+            b"interval" => {
+                response.interval = Some(self.parse_scalar_integer("r.interval", depth)?.1)
+            }
+            b"num" => response.num = Some(self.parse_scalar_integer("r.num", depth)?.1),
+            b"samples" => {
+                let (offset, value) = self.parse_scalar_bytes("r.samples", depth)?;
+                response.samples = Some(
+                    decode_samples(value)
+                        .map_err(|source| InboundError::Compact { offset, source })?,
+                );
+            }
+            b"BFsd" => {
+                let (offset, value) = self.parse_bytes("r.BFsd")?;
+                response.seeders_bloom = Some(
+                    ScrapeBloomFilter::from_slice(value)
+                        .map_err(|source| InboundError::ScrapeBloom { offset, source })?,
+                );
+            }
+            b"BFpe" => {
+                let (offset, value) = self.parse_bytes("r.BFpe")?;
+                response.peers_bloom = Some(
+                    ScrapeBloomFilter::from_slice(value)
+                        .map_err(|source| InboundError::ScrapeBloom { offset, source })?,
+                );
+            }
+            b"seq" => {
+                self.parse_scalar_integer("BEP-44 seq", depth)?;
+            }
+            b"k" | b"sig" => {
+                self.parse_bytes("BEP-44 byte string")?;
+            }
+            b"v" => self.skip_raw(depth)?,
+            _ => self.skip_generic(depth)?,
+        }
+        Ok(())
     }
 
     fn parse_error(&mut self, depth: usize) -> Result<KrpcError, InboundError> {
@@ -304,9 +318,7 @@ impl<'a> Cursor<'a> {
                     return Err(self.shape("e", InboundShapeKind::ErrorValue, self.offset - 1));
                 }
                 let message = ByteString::new(self.parse_bytes("e.message")?.1);
-                while !self.end_container()? {
-                    self.skip_generic(depth + 1)?;
-                }
+                self.each_entry(|cursor| cursor.skip_generic(depth + 1))?;
                 Ok(KrpcError { code, message })
             }
             _ => Err(self.shape("e", InboundShapeKind::ErrorValue, self.offset)),
@@ -318,9 +330,6 @@ impl<'a> Cursor<'a> {
         Id20::from_slice(value).map_err(|source| InboundError::Compact { offset, source })
     }
 
-    /// Go's decoder recursively unwraps a singleton list when decoding a list
-    /// into a scalar target. It validates every list entry before rejecting a
-    /// non-singleton list, so this cursor does the same.
     fn parse_scalar_bytes(
         &mut self,
         field: &'static str,
@@ -330,21 +339,8 @@ impl<'a> Cursor<'a> {
             return self.parse_bytes(field);
         }
         let offset = self.offset;
-        self.start_list(field, depth)?;
-        let mut value = None;
-        let mut count = 0;
-        while !self.end_container()? {
-            let parsed = self.parse_scalar_bytes(field, depth + 1)?;
-            if count == 0 {
-                value = Some(parsed);
-            }
-            count += 1;
-        }
-        if count == 1 {
-            Ok(value.expect("one scalar list element was parsed"))
-        } else {
-            Err(self.shape(field, InboundShapeKind::ByteString, offset))
-        }
+        self.only_entry(field, depth, Self::parse_scalar_bytes)?
+            .ok_or_else(|| self.shape(field, InboundShapeKind::ByteString, offset))
     }
 
     fn parse_scalar_integer(
@@ -356,21 +352,8 @@ impl<'a> Cursor<'a> {
             return self.parse_integer(field);
         }
         let offset = self.offset;
-        self.start_list(field, depth)?;
-        let mut value = None;
-        let mut count = 0;
-        while !self.end_container()? {
-            let parsed = self.parse_scalar_integer(field, depth + 1)?;
-            if count == 0 {
-                value = Some(parsed);
-            }
-            count += 1;
-        }
-        if count == 1 {
-            Ok(value.expect("one scalar list element was parsed"))
-        } else {
-            Err(self.shape(field, InboundShapeKind::Integer, offset))
-        }
+        self.only_entry(field, depth, Self::parse_scalar_integer)?
+            .ok_or_else(|| self.shape(field, InboundShapeKind::Integer, offset))
     }
 
     fn parse_byte_list(
@@ -380,21 +363,22 @@ impl<'a> Cursor<'a> {
     ) -> Result<Vec<ByteString>, InboundError> {
         self.start_list(field, depth)?;
         let mut values = Vec::new();
-        while !self.end_container()? {
-            values.push(ByteString::new(
-                self.parse_scalar_bytes(field, depth + 1)?.1,
-            ));
-        }
+        self.each_entry(|cursor| {
+            let (_, value) = cursor.parse_scalar_bytes(field, depth + 1)?;
+            values.push(ByteString::new(value));
+            Ok(())
+        })?;
         Ok(values)
     }
 
     fn parse_addresses(&mut self, depth: usize) -> Result<Vec<CompactAddr>, InboundError> {
         self.start_list("r.values", depth)?;
         let mut values = Vec::new();
-        while !self.end_container()? {
+        self.each_entry(|cursor| {
             // An odd entry doesn't cost the others.
-            values.extend(CompactAddr::decode(self.parse_bytes("r.values entry")?.1));
-        }
+            values.extend(CompactAddr::decode(cursor.parse_bytes("r.values entry")?.1));
+            Ok(())
+        })?;
         Ok(values)
     }
 
@@ -412,23 +396,9 @@ impl<'a> Cursor<'a> {
                     other => !other.is_empty(),
                 })
             }
-            b'l' => {
-                self.start_list(field, depth)?;
-                let mut count = 0;
-                let mut first = false;
-                while !self.end_container()? {
-                    let value = self.parse_bool(field, depth + 1)?;
-                    if count == 0 {
-                        first = value;
-                    }
-                    count += 1;
-                }
-                if count == 1 {
-                    Ok(first)
-                } else {
-                    Err(self.shape(field, InboundShapeKind::Boolean, self.offset - 1))
-                }
-            }
+            b'l' => self
+                .only_entry(field, depth, Self::parse_bool)?
+                .ok_or_else(|| self.shape(field, InboundShapeKind::Boolean, self.offset - 1)),
             _ => Err(self.shape(field, InboundShapeKind::Boolean, self.offset)),
         }
     }
@@ -464,28 +434,24 @@ impl<'a> Cursor<'a> {
 
     fn skip_generic_list(&mut self, depth: usize) -> Result<(), InboundError> {
         self.start_list("unknown value", depth)?;
-        while !self.end_container()? {
-            self.skip_generic(depth + 1)?;
-        }
-        Ok(())
+        self.each_entry(|cursor| cursor.skip_generic(depth + 1))
     }
 
     fn skip_generic_dictionary(&mut self, depth: usize) -> Result<(), InboundError> {
         self.start_dictionary("unknown value", depth)?;
         let mut previous: Option<&[u8]> = None;
-        while !self.end_container()? {
-            let (offset, key) = self.parse_bytes("unknown dictionary key")?;
-            if previous.is_some_and(|last| last.cmp(key) != Ordering::Less) {
+        self.each_entry(|cursor| {
+            let (offset, key) = cursor.parse_bytes("unknown dictionary key")?;
+            if previous.is_some_and(|last| compare_keys(last, key) != Ordering::Less) {
                 return Err(InboundError::Syntax {
                     kind: InboundSyntaxKind::NonCanonicalUnknownDictionary,
                     offset,
                 });
             }
             previous = Some(key);
-            self.require_dictionary_value()?;
-            self.skip_generic(depth + 1)?;
-        }
-        Ok(())
+            cursor.require_dictionary_value()?;
+            cursor.skip_generic(depth + 1)
+        })
     }
 
     /// Validate and discard one raw bencoded value with the same structural
@@ -500,13 +466,7 @@ impl<'a> Cursor<'a> {
             b'i' => {
                 self.begin_value()?;
                 self.offset += 1;
-                while self
-                    .input
-                    .get(self.offset)
-                    .is_some_and(|byte| *byte != b'e')
-                {
-                    self.offset += 1;
-                }
+                self.pass_over(|byte| *byte != b'e');
                 if self.input.get(self.offset) != Some(&b'e') {
                     return Err(self.unexpected_end());
                 }
@@ -534,30 +494,90 @@ impl<'a> Cursor<'a> {
             token,
             depth,
         )?;
-        while !self.end_container()? {
-            self.skip_raw(depth + 1)?;
-        }
+        self.each_entry(|cursor| cursor.skip_raw(depth + 1))
+    }
+
+    /// A dictionary with fields that this program knows. They may come in any order, and more than once.
+    fn each_field(
+        &mut self,
+        field: &'static str,
+        key_field: &'static str,
+        depth: usize,
+        mut read: impl FnMut(&mut Self, &'a [u8]) -> Result<(), InboundError>,
+    ) -> Result<(), InboundError> {
+        self.start_dictionary(field, depth)?;
+        self.each_entry(|cursor| {
+            let (_, key) = cursor.parse_scalar_bytes(key_field, depth + 1)?;
+            cursor.require_dictionary_value()?;
+            read(cursor, key)
+        })
+    }
+
+    /// Go's decoder recursively unwraps a singleton list when decoding a list into a scalar target. It
+    /// validates every list entry before rejecting a non-singleton list, so this cursor does the same.
+    fn only_entry<T>(
+        &mut self,
+        field: &'static str,
+        depth: usize,
+        read: impl Fn(&mut Self, &'static str, usize) -> Result<T, InboundError>,
+    ) -> Result<Option<T>, InboundError> {
+        self.start_list(field, depth)?;
+        let mut first = None;
+        let mut is_alone = true;
+        self.each_entry(|cursor| {
+            let entry = read(cursor, field, depth + 1)?;
+            is_alone = first.is_none();
+            first.get_or_insert(entry);
+            Ok(())
+        })?;
+        Ok(first.filter(|_| is_alone))
+    }
+
+    /// The entries of a list or a dictionary that has begun, up to its end. This is the only loop over
+    /// them, so what is said about one entry holds for all.
+    fn each_entry(
+        &mut self,
+        mut read: impl FnMut(&mut Self) -> Result<(), InboundError>,
+    ) -> Result<(), InboundError> {
+        while self.reads_entry(&mut read)? {}
         Ok(())
+    }
+
+    /// Reads one entry, or says that there is no more.
+    fn reads_entry(
+        &mut self,
+        read: &mut impl FnMut(&mut Self) -> Result<(), InboundError>,
+    ) -> Result<bool, InboundError> {
+        if self.end_container()? {
+            return Ok(false);
+        }
+        read(self)?;
+        Ok(true)
+    }
+
+    /// The bytes from here on that belong together, up to the first one that does not.
+    fn pass_over(&mut self, belongs: impl Fn(&u8) -> bool) -> &'a [u8] {
+        let start = self.offset;
+        while self.input.get(self.offset).is_some_and(&belongs) {
+            self.offset += 1;
+        }
+        &self.input[start..self.offset]
     }
 
     fn parse_raw_bytes(&mut self) -> Result<&'a [u8], InboundError> {
         let offset = self.begin_value()?;
         let length_start = self.offset;
-        while self.input.get(self.offset).is_some_and(u8::is_ascii_digit) {
-            self.offset += 1;
-        }
+        let digits = self.pass_over(u8::is_ascii_digit);
         if self.input.get(self.offset) != Some(&b':') {
             return Err(InboundError::Syntax {
                 kind: InboundSyntaxKind::InvalidByteStringLength,
                 offset: length_start,
             });
         }
-        let length = parse_decimal_usize(&self.input[length_start..self.offset]).ok_or(
-            InboundError::Syntax {
-                kind: InboundSyntaxKind::InvalidByteStringLength,
-                offset,
-            },
-        )?;
+        let length = parse_decimal_usize(digits).ok_or(InboundError::Syntax {
+            kind: InboundSyntaxKind::InvalidByteStringLength,
+            offset,
+        })?;
         self.offset += 1;
         let end = self
             .offset
@@ -583,16 +603,13 @@ impl<'a> Cursor<'a> {
             return Err(self.shape(field, InboundShapeKind::ByteString, offset));
         }
         let length_start = self.offset;
-        while self.input.get(self.offset).is_some_and(u8::is_ascii_digit) {
-            self.offset += 1;
-        }
+        let length_bytes = self.pass_over(u8::is_ascii_digit);
         if self.input.get(self.offset) != Some(&b':') {
             return Err(InboundError::Syntax {
                 kind: InboundSyntaxKind::InvalidByteStringLength,
                 offset: length_start,
             });
         }
-        let length_bytes = &self.input[length_start..self.offset];
         if length_bytes.len() > 1 && length_bytes[0] == b'0' {
             return Err(InboundError::Syntax {
                 kind: InboundSyntaxKind::InvalidByteStringLength,
@@ -627,9 +644,7 @@ impl<'a> Cursor<'a> {
                 offset,
             });
         }
-        let value = std::str::from_utf8(raw)
-            .ok()
-            .and_then(|value| value.parse::<i64>().ok())
+        let value = parse_decimal_i64(raw)
             .ok_or_else(|| self.shape(field, InboundShapeKind::Integer, offset))?;
         Ok((offset, value))
     }
@@ -640,18 +655,10 @@ impl<'a> Cursor<'a> {
             return Err(self.shape("integer", InboundShapeKind::Integer, offset));
         }
         self.offset += 1;
-        let start = self.offset;
-        while self
-            .input
-            .get(self.offset)
-            .is_some_and(|byte| *byte != b'e')
-        {
-            self.offset += 1;
-        }
+        let raw = self.pass_over(|byte| *byte != b'e');
         if self.input.get(self.offset) != Some(&b'e') {
             return Err(self.unexpected_end());
         }
-        let raw = &self.input[start..self.offset];
         self.offset += 1;
         if raw.len() > 1 {
             let digits = raw.strip_prefix(b"-").unwrap_or(raw);
@@ -766,24 +773,40 @@ impl<'a> Cursor<'a> {
     }
 }
 
+fn compare_keys(one: &[u8], other: &[u8]) -> Ordering {
+    one.cmp(other)
+}
+
 fn parse_decimal_usize(raw: &[u8]) -> Option<usize> {
-    raw.iter().try_fold(0usize, |value, byte| {
-        value
-            .checked_mul(10)?
-            .checked_add(usize::from(byte.checked_sub(b'0')?))
-    })
+    raw.iter().try_fold(0, append_digit)
+}
+
+fn append_digit(value: usize, digit: &u8) -> Option<usize> {
+    value
+        .checked_mul(10)?
+        .checked_add(usize::from(digit.checked_sub(b'0')?))
+}
+
+fn parse_decimal_i64(raw: &[u8]) -> Option<i64> {
+    std::str::from_utf8(raw).ok()?.parse().ok()
+}
+
+fn all_digits(raw: &[u8]) -> bool {
+    raw.iter().all(u8::is_ascii_digit)
 }
 
 fn valid_generic_integer(raw: &[u8]) -> bool {
     let digits = raw.strip_prefix(b"-").unwrap_or(raw);
     !digits.is_empty()
-        && digits.iter().all(u8::is_ascii_digit)
+        && all_digits(digits)
         && (digits.len() == 1 || digits[0] != b'0')
         && !(raw.starts_with(b"-") && digits == b"0")
 }
 
 #[cfg(kani)]
 mod answer_proofs;
+#[cfg(kani)]
+mod any_message_proofs;
 #[cfg(kani)]
 mod message_proofs;
 #[cfg(kani)]

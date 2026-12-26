@@ -38,11 +38,21 @@ const PARTS: [&str; 4] = [
 pub(super) struct Database {
     server: PgConnectOptions,
     name: String,
+    /// As a superuser.
     pub(super) options: PgConnectOptions,
     pub(super) pool: PgPool,
+    /// As the crawler, with the role of `testdata/roles/dht_crawler.sql`.
+    pub(super) crawler_options: PgConnectOptions,
+    pub(super) crawler_pool: PgPool,
     /// Nothing is blocked here. All crawlers ask the same one, and not through their proxy, because it
     /// has a transaction of its own.
     pub(super) save_filter: DhtSaveFilter,
+}
+
+fn lazy_pool(options: &PgConnectOptions) -> PgPool {
+    PgPoolOptions::new()
+        .max_connections(8)
+        .connect_lazy_with(options.clone())
 }
 
 fn save_filter(pool: &PgPool) -> DhtSaveFilter {
@@ -92,6 +102,8 @@ impl Database {
         // One statement each: neither runs in a transaction.
         for sql in [
             format!(r#"DROP DATABASE IF EXISTS "{name}" WITH (FORCE)"#),
+            // It belongs to the whole server, so it has the name of the one database that it is for.
+            format!(r#"DROP ROLE IF EXISTS "{name}""#),
             format!(r#"CREATE DATABASE "{name}" TEMPLATE "{from}""#),
         ] {
             sqlx::raw_sql(AssertSqlSafe(sql))
@@ -105,6 +117,18 @@ impl Database {
             .connect_with(options.clone())
             .await
             .expect("connect to the copy");
+        // Whatever the tests add from now on is no part of what the crawler needs, so its role may use it.
+        let role = include_str!("../../../../../testdata/roles/dht_crawler.sql")
+            .replace("{runtime}", &format!(r#""{name}""#));
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "{role}; ALTER DEFAULT PRIVILEGES GRANT ALL ON TABLES TO \"{name}\"; \
+             ALTER DEFAULT PRIVILEGES GRANT USAGE ON SCHEMAS TO \"{name}\""
+        )))
+        .execute(&pool)
+        .await
+        .expect("make the crawler's role");
+        let crawler_options = options.clone().username(&name).password("test");
+        let crawler_pool = lazy_pool(&crawler_options);
         // A write that is rolled back leaves no line here, so the lines are the
         // versions of a torrent. A torrent that is deleted keeps its lines.
         sqlx::raw_sql(
@@ -133,11 +157,32 @@ impl Database {
             server,
             name,
             options,
-            save_filter: save_filter(&pool),
             pool,
+            crawler_options,
+            save_filter: save_filter(&crawler_pool),
+            crawler_pool,
         };
         database.empty().await;
+        database.forget_the_filter(false).await;
         database
+    }
+
+    /// Nothing is blocked any more. The filter belongs to the role that makes it, so the crawler couldn't
+    /// read one that another test has left in the template. `has_row` leaves a row without a filter.
+    pub(super) async fn forget_the_filter(&self, has_row: bool) {
+        let row = if has_row {
+            "INSERT INTO bloom_filters (key, created_at, updated_at) \
+             VALUES ('blocked_torrents', now(), now())"
+        } else {
+            ""
+        };
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "SELECT lo_unlink(oid) FROM bloom_filters WHERE oid IS NOT NULL; \
+             DELETE FROM bloom_filters; {row}"
+        )))
+        .execute(&self.pool)
+        .await
+        .expect("forget the filter");
     }
 
     /// The same database, over connections that nothing has used yet.
@@ -146,27 +191,39 @@ impl Database {
             .connect_with(self.options.clone())
             .await)
             .expect("connect once more");
+        let crawler_pool = lazy_pool(&self.crawler_options);
         Self {
             server: self.server.clone(),
             name: self.name.clone(),
             options: self.options.clone(),
-            save_filter: save_filter(&pool),
             pool,
+            crawler_options: self.crawler_options.clone(),
+            save_filter: save_filter(&crawler_pool),
+            crawler_pool,
         }
     }
 
     pub(super) async fn drop(self) {
         self.pool.close().await;
+        self.crawler_pool.close().await;
         let mut admin = PgConnection::connect_with(&self.server)
             .await
             .expect("connect to drop the copy");
-        sqlx::raw_sql(AssertSqlSafe(format!(
-            r#"DROP DATABASE "{}" WITH (FORCE)"#,
-            self.name
-        )))
-        .execute(&mut admin)
-        .await
-        .expect("drop the copy");
+        // One statement each, and the role last: the database has rights of it.
+        for what in ["DATABASE", "ROLE"] {
+            let force = if what == "DATABASE" {
+                "WITH (FORCE)"
+            } else {
+                ""
+            };
+            sqlx::raw_sql(AssertSqlSafe(format!(
+                r#"DROP {what} "{}" {force}"#,
+                self.name
+            )))
+            .execute(&mut admin)
+            .await
+            .expect("drop the copy and its role");
+        }
     }
 
     /// From now on a statement fails if [`Self::set_fault`] or [`Self::set_stuck`] says so. This is for

@@ -4,56 +4,78 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bitmagnet_db::PgPool;
-use bitmagnet_search_query::SearchBuildConfig;
+use bitmagnet_db::{PgPool, Racer};
+use bitmagnet_search_query::{SearchBuildConfig, SearchResult};
 use bitmagnet_search_serve::{
-    gate, spawn_health_poller_with_metrics, Client, ClientConfig, Composer, ComposerConfig,
-    Disabled, HealthConfig, HealthState, PathsearchMetrics, PgSearch, SearchServe,
+    gate, spawn_health_poller_with_metrics, Client, Composer, ComposerConfig, Disabled,
+    HealthConfig, HealthState, PathsearchMetrics, PgSearch, SearchServe,
 };
 use tokio::task::JoinHandle;
 
 use crate::backends::Connections;
-use crate::file_search_client::{
-    DisabledFileSearchBackend, FileSearchClientConfig, L2FileSearchBackend, TonicFileSearchClient,
-};
-use crate::files::{
-    self, FileFacetsRequest, FileFacetsResult, FilePathTypeaheadRequest, FileRowSort,
-    FileRowsResult, FileSearchRequest, Filters, PathGroup, SearchFeatures, SearchRuntime,
-};
-use crate::settings::Settings;
-use crate::torrents::{self, Result, Rules, TorrentAnswer, TorrentQuery, TorrentSearch};
+use crate::error::{Error, Result, StartError};
+use crate::file_index::FileIndex;
+use crate::file_query::NO_SEARCH;
+use crate::files::{self, ExtensionCount, FilePage, FileQuery, Filters, Offers, PathGroups};
+use crate::query::PageSize;
+use crate::route::Answer;
+use crate::settings::{PathIndexSettings, Settings, Wiring};
+use crate::torrents::{self, Rules, TorrentQuery};
 
-/// What [`Settings`] mean for each part of a [`Service`].
-#[derive(Debug)]
-pub(crate) struct Wiring {
-    pub(crate) rules: Rules,
-    /// Without one, PostgreSQL answers every search.
-    pub(crate) path_index: Option<PathIndexSettings>,
-    /// What the GraphQL server offers for files.
-    pub(crate) features: SearchFeatures,
-    /// The index of files, which only the GraphQL server uses.
-    pub(crate) file_index: Option<FileSearchClientConfig>,
+/// Finds torrents, files and paths.
+///
+/// Each search ends within the time limit that the server was started with. The path index answers if it
+/// can. For torrents and files another backend stands in otherwise, and the answer says why. When the
+/// index found something and there was no turn or no time to read any of it, the search ends with an
+/// error: a second search would only add to the load.
+///
+/// # Errors
+///
+/// What the backend that ran reports, and [`Error::TimedOut`] at the limit. No answer is empty because
+/// something failed. A server that has no index for a search says [`Error::NotConfigured`], and so does
+/// each search here that nobody wrote.
+#[async_trait]
+pub trait Search: Send + Sync {
+    /// Finds torrents by a name, by the paths of their files and by what they contain.
+    async fn torrents(&self, _query: TorrentQuery) -> Result<Answer<SearchResult>> {
+        Err(Error::NotConfigured("torrent search"))
+    }
+
+    /// Finds files.
+    async fn files(&self, _query: FileQuery) -> Result<Answer<FilePage>> {
+        Err(NO_SEARCH)
+    }
+
+    /// Finds paths, with the torrents that have each of them. Only the path index can.
+    async fn path_groups(
+        &self,
+        _text: String,
+        _limit: PageSize,
+        _offset: u32,
+    ) -> Result<Answer<PathGroups>> {
+        Err(NO_SEARCH)
+    }
+
+    /// Finds how the path goes on that begins like this. Only the path index can.
+    async fn suggest_paths(
+        &self,
+        _prefix: String,
+        _limit: PageSize,
+    ) -> Result<Answer<Vec<String>>> {
+        Err(NO_SEARCH)
+    }
+
+    /// Counts files by their extension. Only the GraphQL server asks for it, until it goes (#44).
+    async fn extensions(&self, _filters: Filters) -> Result<Vec<ExtensionCount>> {
+        Err(NO_SEARCH)
+    }
 }
-
-/// Where the path index is, when to trust it, and how much one search may read.
-#[derive(Debug, Clone)]
-pub(crate) struct PathIndexSettings {
-    pub(crate) client: ClientConfig,
-    pub(crate) health: HealthConfig,
-    pub(crate) bounds: ComposerConfig,
-}
-
-/// Settings that no search can start with.
-#[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-pub struct StartError(pub(crate) String);
 
 /// The searches of one server. Its health check of the path index ends with it.
 pub struct Service {
     connections: Connections,
     rules: Rules,
-    files: Arc<dyn L2FileSearchBackend>,
-    features: SearchFeatures,
+    offers: Offers,
     _health_check: Option<HealthCheck>,
 }
 
@@ -100,18 +122,18 @@ impl Service {
         wiring: Wiring,
         metrics: Arc<PathsearchMetrics>,
     ) -> std::result::Result<Self, StartError> {
-        let files: Arc<dyn L2FileSearchBackend> = match wiring.file_index {
-            Some(config) => {
-                Arc::new(TonicFileSearchClient::connect(config).map_err(|error| {
-                    StartError(format!("construct L2 filesearch client: {error}"))
-                })?)
-            }
-            None => Arc::new(DisabledFileSearchBackend),
-        };
         let Wiring {
-            rules, path_index, ..
+            rules,
+            pages,
+            path_index,
+            mut offers,
+            file_index,
         } = wiring;
-        let (connections, health) = connect(pool, rules.build, path_index, &metrics)?;
+        // Without an index there is nobody to ask for suggestions.
+        offers.suggestions &= path_index.is_some();
+        let pages = pages.racer(&pool);
+        let (mut connections, health) = connect(pool, pages, rules.build, path_index, &metrics)?;
+        connections.files = file_index.map(FileIndex::connect).transpose()?;
         let health_check = health.map(|health| {
             let Health {
                 client,
@@ -127,16 +149,16 @@ impl Service {
         Ok(Self {
             connections,
             rules,
-            files,
-            features: wiring.features,
+            offers,
             _health_check: health_check,
         })
     }
 }
 
-/// The backends of torrent searches, which trust the path index as [`Health`] says.
+/// The backends of all searches but the index of files, which trust the path index as [`Health`] says.
 pub(crate) fn connect(
     pool: PgPool,
+    pages: Racer,
     build: SearchBuildConfig,
     index: Option<PathIndexSettings>,
     metrics: &Arc<PathsearchMetrics>,
@@ -162,7 +184,14 @@ pub(crate) fn connect(
         paths = Arc::new(composer.with_metrics(Arc::clone(metrics)));
         health = Some(checked);
     }
-    Ok((Connections { pool, build, paths }, health))
+    let connections = Connections {
+        pool,
+        pages,
+        build,
+        paths,
+        files: None,
+    };
+    Ok((connections, health))
 }
 
 /// A smaller bound must not be above the larger one that contains it.
@@ -202,103 +231,64 @@ fn check(bounds: &ComposerConfig) -> std::result::Result<(), StartError> {
 }
 
 #[async_trait]
-impl TorrentSearch for Service {
-    async fn search(&self, query: TorrentQuery) -> Result<TorrentAnswer> {
+impl Search for Service {
+    async fn torrents(&self, query: TorrentQuery) -> Result<Answer<SearchResult>> {
         torrents::search(&self.connections, self.rules, query).await
     }
-}
 
-#[async_trait]
-impl SearchRuntime for Service {
-    async fn collapse_paths(
+    async fn files(&self, query: FileQuery) -> Result<Answer<FilePage>> {
+        if !self.offers.files {
+            return Err(NO_SEARCH);
+        }
+        files::search(&self.connections, self.rules.times.deadline(), query).await
+    }
+
+    async fn path_groups(
         &self,
-        filters: Filters,
-        limit: u32,
+        text: String,
+        limit: PageSize,
         offset: u32,
-    ) -> Result<(Vec<PathGroup>, bool)> {
-        let paths = &self.connections.paths;
-        Ok(paths
-            .collapse_paths(filters, files::any_candidate(), limit, offset, Vec::new())
-            .await?)
+    ) -> Result<Answer<PathGroups>> {
+        let paths = self.connections.paths.as_ref();
+        files::path_groups(paths, self.rules.times.deadline(), text, limit, offset).await
     }
 
-    async fn search_file_rows(
-        &self,
-        filters: Filters,
-        limit: u32,
-        offset: u32,
-        sort_by: Vec<FileRowSort>,
-    ) -> Result<(FileRowsResult, bool)> {
-        let paths = &self.connections.paths;
-        Ok(paths
-            .search_file_rows(filters, files::any_candidate(), limit, offset, sort_by)
-            .await?)
+    async fn suggest_paths(&self, prefix: String, limit: PageSize) -> Result<Answer<Vec<String>>> {
+        if !self.offers.files {
+            return Err(NO_SEARCH);
+        }
+        let paths = self.connections.paths.as_ref();
+        let own = self.offers.suggestions;
+        files::suggest_paths(paths, own, self.rules.times.deadline(), prefix, limit).await
     }
 
-    async fn path_typeahead(&self, prefix: String, limit: u32) -> Result<(Vec<String>, bool)> {
-        let paths = &self.connections.paths;
-        Ok(paths
-            .path_typeahead(prefix, files::any_candidate(), limit)
-            .await?)
-    }
-
-    async fn suggest(&self, prefix: String, limit: u32) -> Result<(Vec<String>, bool)> {
-        Ok(self.connections.paths.suggest(prefix, limit).await?)
-    }
-
-    async fn file_search(&self, request: FileSearchRequest) -> Result<FileRowsResult> {
-        let until = self.rules.times.deadline();
-        files::search(self.files.as_ref(), &self.connections, &request, until).await
-    }
-
-    async fn file_search_facets(&self, request: FileFacetsRequest) -> Result<FileFacetsResult> {
-        Ok(self.files.facets(&request).await?)
-    }
-
-    async fn file_path_typeahead(&self, request: FilePathTypeaheadRequest) -> Result<Vec<String>> {
-        Ok(self.files.path_typeahead(&request).await?)
-    }
-
-    fn eligible(&self, query: &str) -> bool {
-        self.connections.paths.eligible(query)
-    }
-
-    fn healthy(&self) -> bool {
-        self.connections.paths.healthy()
-    }
-
-    fn typeahead_enabled(&self) -> bool {
-        self.connections.paths.typeahead_enabled()
-    }
-
-    fn file_search_route_text_enabled(&self) -> bool {
-        self.connections.paths.file_search_route_text_enabled()
-    }
-
-    fn collapse_enabled(&self) -> bool {
-        self.connections.paths.collapse_enabled()
-    }
-
-    fn features(&self) -> SearchFeatures {
-        self.features
+    async fn extensions(&self, filters: Filters) -> Result<Vec<ExtensionCount>> {
+        match &self.connections.files {
+            Some(index) if self.offers.files && self.offers.extensions => {
+                index.extensions(&filters).await
+            }
+            _ => Err(Error::NotConfigured("counting files by their extension")),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use bitmagnet_search_serve::Reason;
+    use crate::pages::PageSettings;
+    use bitmagnet_search_serve::{ClientConfig, Reason};
 
     use super::*;
-    use crate::torrents::Error;
 
     fn start(path_index: Option<PathIndexSettings>) -> std::result::Result<Service, StartError> {
         let pool = PgPool::connect_lazy("postgres://127.0.0.1:1/nothing").expect("a valid address");
         let wiring = Wiring {
             rules: Rules::default(),
+            pages: PageSettings::DEFAULT,
             path_index,
-            features: SearchFeatures {
-                file_search_enabled: true,
-                ..SearchFeatures::default()
+            offers: Offers {
+                files: true,
+                extensions: true,
+                suggestions: true,
             },
             file_index: None,
         };
@@ -318,20 +308,25 @@ mod tests {
 
     #[tokio::test]
     async fn without_its_indexes_it_checks_nothing_and_says_what_is_off() {
+        fn off<T>(answer: Result<T>) -> bool {
+            matches!(answer, Err(Error::NotConfigured(_)))
+        }
         let service = start(None).expect("starts without a connection");
         assert!(service._health_check.is_none());
-        assert!(service.features().file_search_enabled);
-        for on in [
-            service.healthy(),
-            service.eligible("a long enough query"),
-            service.typeahead_enabled(),
-            service.file_search_route_text_enabled(),
-            service.collapse_enabled(),
-        ] {
-            assert!(!on);
-        }
-        let error = service.file_search(FileSearchRequest::default()).await;
-        assert!(matches!(error, Err(Error::Refused(why)) if why.contains("is disabled")));
+        let (text, limit) = (|| "a long enough text".to_owned(), PageSize::default());
+        assert!(off(service.files(FileQuery::default()).await));
+        let filters = Filters {
+            query: text(),
+            ..Filters::default()
+        };
+        let with_text = FileQuery {
+            filters: filters.clone(),
+            ..FileQuery::default()
+        };
+        assert!(off(service.files(with_text).await));
+        assert!(off(service.path_groups(text(), limit, 0).await));
+        assert!(off(service.suggest_paths(text(), limit).await));
+        assert!(off(service.extensions(filters).await));
     }
 
     #[tokio::test]
@@ -391,7 +386,7 @@ mod tests {
                 query: "a long enough query".to_owned(),
                 ..Filters::default()
             },
-            candidates: files::any_candidate(),
+            candidates: crate::file_query::any_candidate(),
             limit: 10,
             offset: 0,
         };

@@ -25,8 +25,8 @@ use super::*;
 type Polled = Result<AdmittedConsumeOutcome, String>;
 
 /// The real worker, and the commit that it waits for, if there is one.
-struct Driven {
-    proxy: CommitProxy,
+pub(super) struct Driven {
+    pub(super) proxy: CommitProxy,
     worker: Arc<ProcessTorrentWorker>,
     polling: Option<JoinHandle<Polled>>,
     held: Option<Held>,
@@ -35,7 +35,10 @@ struct Driven {
 }
 
 impl Driven {
-    async fn start(options: PgConnectOptions, tmdb: Vec<(&'static str, Answer)>) -> Self {
+    pub(super) async fn start(
+        options: PgConnectOptions,
+        tmdb: Vec<(&'static str, Answer)>,
+    ) -> Self {
         let server: SocketAddr = tokio::net::lookup_host((options.get_host(), options.get_port()))
             .await
             .expect("look up PostgreSQL")
@@ -117,8 +120,29 @@ impl Driven {
         self.go_on().await
     }
 
+    /// Runs every job to its end, retries included, without a failure.
+    pub(super) async fn run_all(&mut self, pool: &PgPool) {
+        for _ in 0..20 {
+            sqlx::raw_sql(
+                "UPDATE queue_jobs SET run_after = now() - interval '1 second' \
+                 WHERE status IN ('pending', 'retry')",
+            )
+            .execute(pool)
+            .await
+            .expect("end every backoff");
+            let mut polled = self.poll().await;
+            while polled.is_none() {
+                polled = self.end_commit(Fate::Acknowledged).await;
+            }
+            if let Some(Ok(AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty))) = polled {
+                return;
+            }
+        }
+        panic!("the queue does not settle");
+    }
+
     /// Drops the worker with all it has in memory, and its connections.
-    async fn kill(mut self) {
+    pub(super) async fn kill(mut self) {
         if let Some(polling) = self.polling.take() {
             polling.abort();
             let _ = polling.await;
@@ -188,26 +212,17 @@ fn purpose(commit: &observer::Commit) -> Commit {
     }
 }
 
-/// Runs one job, of a torrent with new content, one to delete, and one that is
-/// not there, and ends each `commit` with `fate`. Then drops that worker and
-/// lets a second one finish. Returns what the first one said, and what each left.
-///
-/// The torrent with new content had another classification, which goes. If the
-/// commit is rolled back, `bloom_filters` has had a row without a filter.
-///
-/// The observer's triggers say independently of the proxy which of the first
-/// worker's transactions committed, and whether anything was rolled back.
-async fn run_job(worker: &PgConnectOptions, commit: Commit, fate: Fate) -> (Polled, Left, Left) {
-    let url = std::env::var(TEST_DATABASE_URL).expect("checked by connect");
-    let pool = connect().await;
-    seed_tmdb_fixture(&pool).await;
-    seed_torrent(&pool, HASH_A, BANNED_NAME, 1_000).await;
+/// Queues one job, of a torrent with new content, one to delete, and one that is
+/// not there. The torrent with new content had another classification, which goes.
+pub(super) async fn seed_job(pool: &PgPool) {
+    seed_tmdb_fixture(pool).await;
+    seed_torrent(pool, HASH_A, BANNED_NAME, 1_000).await;
     for sql in [
         "TRUNCATE deleted_torrents",
         "INSERT INTO torrent_tags (info_hash, name, created_at, updated_at) \
          SELECT info_hash, 'by-hand', now(), now() FROM torrents WHERE name LIKE 'Found%'",
     ] {
-        sqlx::raw_sql(sql).execute(&pool).await.expect("seed");
+        sqlx::raw_sql(sql).execute(pool).await.expect("seed");
     }
     sqlx::query(
         "INSERT INTO torrent_contents (info_hash, content_type, languages, created_at, \
@@ -215,9 +230,27 @@ async fn run_job(worker: &PgConnectOptions, commit: Commit, fate: Fate) -> (Poll
          VALUES (decode($1, 'hex'), 'audiobook', '[]', now(), now(), '', now(), 1)",
     )
     .bind(HASH_FOUND)
-    .execute(&pool)
+    .execute(pool)
     .await
     .expect("seed another classification");
+    enqueue(
+        &QueueStore::new(pool.clone()),
+        &flags_on_params(&[HASH_FOUND, HASH_A, HASH_MISSING]),
+    )
+    .await;
+}
+
+/// Runs [`seed_job`]'s job, and ends each `commit` with `fate`. Then drops that
+/// worker and lets a second one finish. Returns what the first one said, and what
+/// each left. If the commit is rolled back, `bloom_filters` has had a row without
+/// a filter.
+///
+/// The observer's triggers say independently of the proxy which of the first
+/// worker's transactions committed, and whether anything was rolled back.
+async fn run_job(worker: &PgConnectOptions, commit: Commit, fate: Fate) -> (Polled, Left, Left) {
+    let url = std::env::var(TEST_DATABASE_URL).expect("checked by connect");
+    let pool = connect().await;
+    seed_job(&pool).await;
     if fate == Fate::RolledBack {
         sqlx::raw_sql(
             "INSERT INTO bloom_filters (key, created_at, updated_at) \
@@ -227,12 +260,6 @@ async fn run_job(worker: &PgConnectOptions, commit: Commit, fate: Fate) -> (Poll
         .await
         .expect("seed a row without a filter");
     }
-    enqueue(
-        &QueueStore::new(pool.clone()),
-        &flags_on_params(&[HASH_FOUND, HASH_A, HASH_MISSING]),
-    )
-    .await;
-
     let mut observer = Observer::start(&url, TEST_DATABASE_NAME, process_torrent::TABLES)
         .await
         .expect("observe the database");
@@ -264,26 +291,11 @@ async fn run_job(worker: &PgConnectOptions, commit: Commit, fate: Fate) -> (Poll
 
     let mut second =
         Driven::start(worker.clone().application_name("second"), found_answers()).await;
-    for _ in 0..20 {
-        sqlx::raw_sql(
-            "UPDATE queue_jobs SET run_after = now() - interval '1 second' \
-             WHERE status IN ('pending', 'retry')",
-        )
-        .execute(&pool)
-        .await
-        .expect("end every backoff");
-        let mut polled = second.poll().await;
-        while polled.is_none() {
-            polled = second.end_commit(Fate::Acknowledged).await;
-        }
-        if let Some(Ok(AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty))) = polled {
-            second.kill().await;
-            observer.finish().await.expect("a whole history");
-            pool.close().await;
-            return (said.expect("the first poll"), by_first, left().await);
-        }
-    }
-    panic!("the queue does not settle");
+    second.run_all(&pool).await;
+    second.kill().await;
+    observer.finish().await.expect("a whole history");
+    pool.close().await;
+    (said.expect("the first poll"), by_first, left().await)
 }
 
 /// Each commit of a job, rolled back and unheard. The worker can't tell the two
@@ -441,7 +453,7 @@ impl Drive {
     /// A new run. Its seed picks what each torrent is, so 27 of them have every mix.
     async fn reset(&mut self, seed: u64) {
         self.replace_worker().await;
-        sqlx::raw_sql("TRUNCATE queue_jobs, torrents, deleted_torrents CASCADE")
+        sqlx::raw_sql("TRUNCATE queue_jobs, queue_job_starts, torrents, deleted_torrents CASCADE")
             .execute(&self.pool)
             .await
             .expect("empty the tables");
@@ -494,6 +506,12 @@ impl Drive {
             }
             "kill" => {
                 self.replace_worker().await;
+                // Its job would pause now, and the model has no pauses. `lost_claims.spock` is
+                // about them.
+                sqlx::raw_sql("DELETE FROM queue_job_starts")
+                    .execute(&self.pool)
+                    .await
+                    .expect("forget the lost claim");
                 self.faults += 1;
                 return true;
             }
@@ -635,8 +653,7 @@ impl Drive {
 
     async fn blocked(&self) -> BTreeSet<&'static str> {
         let hash = |torrent: &str| -> InfoHash { self.hash(torrent).parse().expect("a hash") };
-        let mut connection = self.pool.acquire().await.expect("a connection");
-        let blocked = blocked(&mut connection, &TORRENTS.map(hash))
+        let blocked = blocked(soon(&self.pool), &TORRENTS.map(hash))
             .await
             .expect("ask the filter");
         let is_blocked = |torrent: &&str| blocked.contains(&hash(torrent));

@@ -5,6 +5,7 @@ package server
 import (
 	"bufio"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,6 +26,7 @@ import (
 	"github.com/bitmagnet-io/bitmagnet/internal/model"
 	"github.com/bitmagnet-io/bitmagnet/internal/queue/handler"
 	"github.com/bitmagnet-io/bitmagnet/internal/spockdrive"
+	"github.com/stretchr/testify/require"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
@@ -139,6 +141,73 @@ func TestSpockDriveBoth(t *testing.T) {
 	}
 }
 
+// A pause belongs to one claim of one job. Leave a replacement and another
+// queue's note alone, even when the job ID is the same.
+func TestBothDrivePassesOnlyTheKilledWorkersPause(t *testing.T) {
+	t.Parallel()
+
+	query := newIntegrationQuery(t)
+	d := &bothDrive{db: query.QueueJob.UnderlyingDB(), goSide: &goSide{claims: query}, rust: &rustSide{}}
+
+	require.NoError(t, d.exec(
+		`INSERT INTO queue_jobs
+		 (id, fingerprint, queue, status, payload, max_retries, run_after, archival_duration, created_at)
+		 VALUES ('j1', 'j1', ?, 'pending', '{}', 1, now(), ?, now())`,
+		driveQueue, model.Duration(time.Hour),
+	))
+
+	_, err := d.heldStart("j1")
+	require.ErrorIs(t, err, sql.ErrNoRows)
+
+	const (
+		first   = "00000000-0000-0000-0000-000000000001"
+		second  = "00000000-0000-0000-0000-000000000002"
+		refused = "the killed worker did not leave its start and release job"
+	)
+
+	require.NoError(t, d.exec("SELECT public.queue_job_start('j1', ?)", first))
+	held, err := d.heldStart("j1")
+	require.NoError(t, err)
+
+	tx := d.db.Begin()
+	require.NoError(t, tx.Error)
+	require.NoError(t, tx.Exec("SELECT id FROM queue_jobs WHERE id = 'j1' FOR UPDATE").Error)
+	blocked := d.passPause(held)
+	require.NoError(t, tx.Rollback().Error)
+	require.ErrorContains(t, blocked, refused)
+
+	require.NoError(t, d.exec("SELECT public.queue_job_start('j1', ?)", second))
+	require.ErrorContains(t, d.passPause(held), refused)
+	replaced, err := d.heldStart("j1")
+	require.NoError(t, err)
+	require.Equal(t, second, replaced.claim)
+
+	require.NoError(t, d.exec("UPDATE queue_jobs SET priority = 1 WHERE id = 'j1'"))
+	require.ErrorContains(t, d.passPause(replaced), refused)
+	current, err := d.heldStart("j1")
+	require.NoError(t, err)
+
+	require.NoError(t, d.exec(
+		`INSERT INTO queue_job_starts (job_id, queue, claim, started_at, pauses)
+		 VALUES ('j1', 'other', ?, now(), 0), ('j2', ?, NULL, now(), 1)`,
+		second, driveQueue,
+	))
+	require.NoError(t, d.passPause(current))
+	require.ErrorContains(t, d.passPause(current), refused)
+	_, err = d.heldStart("j1")
+	require.ErrorIs(t, err, sql.ErrNoRows)
+
+	var left []string
+	require.NoError(t, d.db.Raw("SELECT job_id FROM queue_job_starts ORDER BY job_id").Scan(&left).Error)
+	require.Equal(t, []string{"j1", "j2"}, left)
+
+	require.NoError(t, d.reset())
+
+	var starts int
+	require.NoError(t, d.db.Raw("SELECT count(*) FROM queue_job_starts").Scan(&starts).Error)
+	require.Zero(t, starts)
+}
+
 func driveDSN(t *testing.T, database, application string) string {
 	t.Helper()
 
@@ -195,7 +264,8 @@ func (d *bothDrive) reset() error {
 		return err
 	}
 
-	for _, table := range []string{"queue_jobs", "torrent_contents", "torrents"} {
+	// Runs reuse job IDs. A killed worker can leave a start even after its job is gone.
+	for _, table := range []string{"queue_job_starts", "queue_jobs", "torrent_contents", "torrents"} {
 		if err := d.exec("DELETE FROM " + table); err != nil {
 			return err
 		}
@@ -423,11 +493,70 @@ func (d *bothDrive) rustIsKilled() error {
 		return err
 	}
 
+	if job == "" {
+		// The worker held only refusals.
+		return d.killRust()
+	}
+
+	start, err := d.heldStart(job)
+	if err != nil {
+		return err
+	}
+
 	if err := d.killRust(); err != nil {
 		return err
 	}
 
+	if err := d.passPause(start); err != nil {
+		return err
+	}
+
 	return d.age(ticks, "id = ?", job)
+}
+
+// The row version still visible while the claim holds the job, and the note that
+// the worker committed on its other connection before it reached the handler.
+type driveStart struct {
+	job, version, claim string
+}
+
+func (d *bothDrive) heldStart(job string) (driveStart, error) {
+	start := driveStart{job: job}
+	err := d.db.Raw(
+		`SELECT j.xmin::text, s.claim::text
+		 FROM queue_jobs j JOIN queue_job_starts s ON s.job_id = j.id AND s.queue = j.queue
+		 WHERE j.id = ? AND j.queue = ? AND j.status IN ('pending', 'retry')
+		   AND s.claim IS NOT NULL AND s.pauses = 0`,
+		job, driveQueue,
+	).Row().Scan(&start.version, &start.claim)
+	if err != nil {
+		return driveStart{}, fmt.Errorf("read the start of held job %q: %w", job, err)
+	}
+
+	return start, nil
+}
+
+// lost_claims.spock drives the pause after a worker dies. In both_workers.spock
+// the job is due again at once. Pass only this pause, after checking that the
+// claim rolled back: the same job version must be free and the lost start its own.
+func (d *bothDrive) passPause(start driveStart) error {
+	removed := d.db.Exec(
+		`DELETE FROM queue_job_starts s USING
+		   (SELECT id, queue FROM queue_jobs
+		    WHERE id = ? AND queue = ? AND xmin::text = ? FOR UPDATE SKIP LOCKED) AS j
+		 WHERE s.job_id = j.id AND s.queue = j.queue AND s.claim = ?::uuid
+		   AND public.queue_job_lost_claim(j.id) = 0`,
+		start.job, driveQueue, start.version, start.claim,
+	)
+	if removed.Error != nil {
+		return removed.Error
+	}
+
+	if removed.RowsAffected != 1 {
+		return fmt.Errorf("the killed worker did not leave its start and release job %q unchanged", start.job)
+	}
+
+	return nil
 }
 
 // killRust returns once PostgreSQL has noticed, and so has rolled the worker's claim back.

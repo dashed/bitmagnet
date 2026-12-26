@@ -7,6 +7,9 @@ cargo = "-p bitmagnet-dht-crawler --lib"
 [programs.app]
 cargo = "-p bitmagnet-dht-crawler-app --lib"
 
+[programs.db]
+cargo = "-p bitmagnet-db --lib"
+
 [programs.save_pg]
 cargo = "-p bitmagnet-dht-crawler --test save_pg"
 databases = { BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL = "bitmagnet_dht_crawler_test" }
@@ -18,66 +21,34 @@ databases = { BITMAGNET_POSTGRES_DSN = "bitmagnet_db_test" }
 # What a stage does with the answer of a writer.
 
 [[bugs]]
-name = "a batch that may be saved or not is saved"
-file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
-edits = [
-  { old = "(true, _) => End::Unknown,", new = "(true, _) => End::Saved," },
-]
-caught_by = [
-  { program = "crate", test = "persist_torrent_worker::tests::whatever_becomes_of_a_batch_each_request_is_counted_once", message = "failed: saved or not" },
-]
-
-[[bugs]]
 name = "a batch that may be saved or not is counted as saved"
 file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
 edits = [
-  { old = "End::Unknown | End::Halved => &mut counts.unknown,", new = "End::Unknown | End::Halved => &mut counts.saved," },
+  { old = "Ended::Unknown(error) => (&mut counts.unknown, Answer::Unknown, Some(error)),", new = "Ended::Unknown(error) => (&mut counts.saved, Answer::Saved, Some(error))," },
 ]
 caught_by = [
   { program = "crate", test = "persist_torrent_worker::tests::whatever_becomes_of_a_batch_each_request_is_counted_once", message = "failed: saved or not" },
 ]
 
 [[bugs]]
-name = "a batch that may be saved or not is refused"
+name = "once a part of a batch in doubt is saved, the rest of it counts as not saved"
 file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
 edits = [
-  { old = "(true, _) => End::Unknown,", new = "(true, _) => End::Rejected," },
+  { old = "self.maybe_saved = self.maybe_saved.saturating_sub(items);", new = "self.maybe_saved = 0;" },
 ]
 caught_by = [
-  { program = "crate", test = "persist_torrent_worker::tests::whatever_becomes_of_a_batch_each_request_is_counted_once", message = "failed: saved or not" },
-]
-
-[[bugs]]
-name = "a batch that may be saved or not is halved"
-file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
-edits = [
-  { old = "(true, _) => End::Unknown,", new = """
-(true, true) => End::Unknown,
-                            (true, false) => End::Halved,""" },
-]
-caught_by = [
-  { program = "crate", test = "persist_torrent_worker::tests::what_follows_from_an_error_depends_on_what_it_says_about_the_batch", message = "failed: a batch that may be saved is not halved" },
-]
-
-[[bugs]]
-name = "a later try makes one forget that the batch may be saved"
-file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
-edits = [
-  { old = "maybe_saved |= matches!", new = "maybe_saved = matches!" },
-]
-caught_by = [
-  { program = "crate", test = "persist_torrent_worker::tests::what_follows_from_an_error_depends_on_what_it_says_about_the_batch", message = "failed: a batch that may be saved is not halved" },
+  { program = "crate", test = "persist_torrent_worker::tests::while_the_database_can_save_nothing_the_batch_waits_and_the_counters_say_so", message = "left: Shutdown { queued_dropped: 0, preplan_dropped: 2, write_abandoned: 0, scrape_abandoned: 1 }" },
 ]
 
 [[bugs]]
 name = "the torrents of a batch that is not saved are scraped"
 file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
 edits = [
-  { old = "                End::Rejected => &mut counts.rejected,\n", new = """
-                End::Rejected => {
-                    on_saved(held, &Saved(torrents.iter().copied().collect()));
-                    &mut counts.rejected
-                }
+  { old = """
+        self.leave(items.len(), answer);
+""", new = """
+        self.leave(items.len(), answer);
+        (self.on_saved)(self.held, &Saved(items.iter().map(T::torrent).collect()));
 """ },
 ]
 caught_by = [
@@ -98,114 +69,46 @@ caught_by = [
 name = "a part is counted as saved before there is an answer"
 file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
 edits = [
-  { old = "            let end = self.save(", new = """
-            self.lock().saved.add(torrents.len());
-            let end = self.save(""" },
-  { old = "                    counts.saved.add(saved.len());\n", new = "" },
+  { old = "        let tried = self.held.act(", new = """
+        self.writes.lock().saved += 1;
+        let tried = self.held.act(""" },
+  { old = "Ended::Saved => (&mut counts.saved, Answer::Saved, None),", new = "Ended::Saved => return (Answer::Saved, None)," },
 ]
 caught_by = [
   { program = "crate", test = "persist_torrent_worker::tests::whatever_becomes_of_a_batch_each_request_is_counted_once", message = "failed: refused" },
-]
-
-[[bugs]]
-name = "a busy database counts against the batch"
-file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
-edits = [
-  { old = "DhtBatchWriteError::Busy { .. } => true,", new = """
-DhtBatchWriteError::Busy { .. } => {
-                    failed += 1;
-                    if failed == TRIES {
-                        return if maybe_saved { End::Unknown } else if is_one { End::Rejected } else { End::Halved };
-                    }
-                    true
-                }""" },
-]
-caught_by = [
-  { program = "crate", test = "persist_torrent_worker::tests::what_follows_from_an_error_depends_on_what_it_says_about_the_batch", message = "failed: a busy database gets the same batch again" },
-]
-
-[[bugs]]
-name = "one refused torrent costs the whole batch"
-file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
-edits = [
-  { old = "                    return if is_one { End::Rejected } else { End::Halved };\n", new = "                    return End::Rejected;\n" },
-]
-caught_by = [
-  { program = "crate", test = "persist_torrent_worker::tests::whatever_becomes_of_a_batch_each_request_is_counted_once", message = "failed: refused" },
-]
-
-[[bugs]]
-name = "one slow torrent costs the whole batch"
-file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
-edits = [
-  { old = """
-DhtBatchWriteError::TooMuch { .. } if !maybe_saved && !is_one => {
-                    return End::Halved;""", new = """
-DhtBatchWriteError::TooMuch { .. } if !maybe_saved && !is_one => {
-                    return End::TooSlow;""" },
-]
-caught_by = [
-  { program = "crate", test = "persist_torrent_worker::tests::what_follows_from_an_error_depends_on_what_it_says_about_the_batch", message = "failed: one torrent that takes too long is given up if the database works" },
-]
-
-[[bugs]]
-name = "a batch is to blame although the database can save nothing"
-file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
-edits = [
-  { old = "_ if !Self::wait(held, maybe_saved, writer.can_save()).await => true,", new = "_ if !Self::wait(held, maybe_saved, async { true }).await => true," },
-]
-caught_by = [
-  { program = "crate", test = "persist_torrent_worker::tests::what_follows_from_an_error_depends_on_what_it_says_about_the_batch", message = "failed: so does one that can save nothing else either" },
 ]
 
 [[bugs]]
 name = "the database is asked before the try, and not after it"
-file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
+file = "crates/bitmagnet-db/src/save_in_parts.rs"
 edits = [
-  { old = "            let error = match held.act(", new = """
-            let can_save = Self::wait(held, maybe_saved, writer.can_save()).await;
-            let error = match held.act(""" },
-  { old = "_ if !Self::wait(held, maybe_saved, writer.can_save()).await => true,", new = "_ if !can_save => true," },
+  { old = """
+            let tried = whose.save(&current).await;
+""", new = """
+            let can_save = database.can_save().await;
+            let tried = whose.save(&current).await;
+""" },
+  { old = "asking.answered(database.can_save().await)", new = "asking.answered(can_save)" },
 ]
 caught_by = [
   { program = "crate", test = "persist_torrent_worker::tests::what_follows_from_an_error_depends_on_what_it_says_about_the_batch", message = "failed: one torrent that takes too long is given up if the database works" },
 ]
 
 [[bugs]]
-name = "one failure is enough to blame the batch"
-file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
-edits = [
-  { old = "const TRIES: u32 = 3;", new = "const TRIES: u32 = 1;" },
-]
-caught_by = [
-  { program = "crate", test = "persist_torrent_worker::tests::what_follows_from_an_error_depends_on_what_it_says_about_the_batch", message = "failed: so does one that can save nothing else either" },
-]
-
-[[bugs]]
-name = "it takes four failures to blame the batch"
-file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
-edits = [
-  { old = "const TRIES: u32 = 3;", new = "const TRIES: u32 = 4;" },
-]
-caught_by = [
-  { program = "crate", test = "persist_torrent_worker::tests::what_follows_from_an_error_depends_on_what_it_says_about_the_batch", message = "failed: three failures without another reason are the fault of the batch" },
-]
-
-[[bugs]]
 name = "without a pause nobody else gets a turn between two tries"
-file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
+file = "crates/bitmagnet-db/src/pauses.rs"
 edits = [
-  { old = "                    tokio::task::yield_now().await;\n", new = "" },
+  { old = "            tokio::task::yield_now().await;\n", new = "" },
 ]
 caught_by = [
-  { program = "crate", test = "persist_torrent_worker::tests::also_without_a_pause_between_the_tries_the_stage_ends_when_its_time_is_up", message = "left: InputClosed right: Shutdown { queued_dropped: 0, preplan_dropped: 1," },
+  { program = "crate", test = "persist_torrent_worker::tests::also_without_a_pause_between_the_tries_the_stage_ends_when_its_time_is_up", message = "left: Shutdown { queued_dropped: 0, preplan_dropped: 0, write_abandoned: 0, scrape_abandoned: 0 } right: Shutdown { queued_dropped: 0, preplan_dropped: 1," },
 ]
 
 [[bugs]]
 name = "the pause between two tries stays short"
-file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
+file = "crates/bitmagnet-db/src/pauses.rs"
 edits = [
-  { old = "doubled(first, tries, longest)", new = "doubled(first, 1, longest)" },
+  { old = "doubled(self.first, self.failures, longest)", new = "doubled(self.first, 1, longest)" },
 ]
 caught_by = [
   { program = "crate", test = "persist_torrent_worker::tests::while_the_database_can_save_nothing_the_batch_waits_and_the_counters_say_so", message = "left: InputClosed right: Shutdown { queued_dropped: 0, preplan_dropped: 3," },
@@ -215,66 +118,32 @@ caught_by = [
 
 [[bugs]]
 name = "the second half is lost"
-file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
+file = "crates/bitmagnet-db/src/save_in_parts.rs"
 edits = [
-  { old = "                parts.extend([second, first]);\n", new = """
-                drop(second);
-                parts.push(first);
-""" },
+  { old = "open.push(current.split_off(first as usize));", new = "drop(current.split_off(first as usize));" },
 ]
 caught_by = [
   { program = "crate", test = "persist_torrent_worker::tests::whatever_becomes_of_a_batch_each_request_is_counted_once", message = "failed: refused" },
 ]
 
 [[bugs]]
-name = "the first half keeps the jobs of the whole batch"
-file = "crates/bitmagnet-dht-crawler/src/persist_torrent.rs"
-edits = [
-  { old = "queue_jobs: jobs_for(&self.torrents),", new = "queue_jobs: self.queue_jobs," },
-]
-caught_by = [
-  { program = "crate", test = "persist_torrent::tests::the_halves_of_a_batch_are_what_the_planner_makes_of_them", message = "the first half of 2" },
-]
-
-[[bugs]]
-name = "the second half has no job"
-file = "crates/bitmagnet-dht-crawler/src/persist_torrent.rs"
-edits = [
-  { old = "queue_jobs: jobs_for(&second),", new = "queue_jobs: Vec::new()," },
-]
-caught_by = [
-  { program = "crate", test = "persist_torrent::tests::the_halves_of_a_batch_are_what_the_planner_makes_of_them", message = "the second half of 2" },
-]
-
-[[bugs]]
-name = "the second half has no files"
-file = "crates/bitmagnet-dht-crawler/src/persist_torrent.rs"
-edits = [
-  { old = "files: other_files,", new = "files: { drop(other_files); Vec::new() }," },
-]
-caught_by = [
-  { program = "crate", test = "persist_torrent::tests::the_halves_of_a_batch_are_what_the_planner_makes_of_them", message = "the second half of 2" },
-  { program = "save_pg", test = "cases::a_torrent_that_takes_too_long_costs_no_other", message = "left: [0, 1, 1, 1] right: [2, 1, 1, 1]" },
-]
-
-[[bugs]]
 name = "sources that may be saved are saved again"
 file = "crates/bitmagnet-dht-crawler/src/persist_source.rs"
 edits = [
-  { old = "const MAY_BE_SAVED_TWICE: bool = false;", new = "const MAY_BE_SAVED_TWICE: bool = true;" },
+  { old = "const TWICE_IS_THE_SAME: bool = false;", new = "const TWICE_IS_THE_SAME: bool = true;" },
 ]
 caught_by = [
-  { program = "crate", test = "persist_source::tests::writer_unknown_outcome_classifies_only_that_atomic_batch_and_continues", message = "assertion `left == right` failed" },
+  { program = "crate", test = "persist_source::tests::writer_unknown_outcome_classifies_only_that_atomic_batch_and_continues", message = "scripted writer step" },
 ]
 
 [[bugs]]
 name = "torrents that may be saved are not saved again"
 file = "crates/bitmagnet-dht-crawler/src/persist_torrent.rs"
 edits = [
-  { old = "const MAY_BE_SAVED_TWICE: bool = true;", new = "const MAY_BE_SAVED_TWICE: bool = false;" },
+  { old = "const TWICE_IS_THE_SAME: bool = true;", new = "const TWICE_IS_THE_SAME: bool = false;" },
 ]
 caught_by = [
-  { program = "crate", test = "persist_torrent_worker::tests::what_follows_from_an_error_depends_on_what_it_says_about_the_batch", message = "failed: a batch that may be saved is not halved" },
+  { program = "crate", test = "persist_torrent_worker::tests::what_follows_from_an_error_depends_on_what_it_says_about_the_batch", message = "failed: each part of a batch that may be saved may be saved too" },
 ]
 
 # The books of the stage, and what one sees from outside.
@@ -283,7 +152,7 @@ caught_by = [
 name = "a saved torrent that waits for its scrape counts as dropped"
 file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
 edits = [
-  { old = "            held.done(torrents.len());\n", new = "" },
+  { old = "            self.leave(saved.len(), answer);\n", new = "" },
 ]
 caught_by = [
   { program = "crate", test = "persist_torrent_worker::tests::a_saved_torrent_that_waits_for_its_scrape_is_not_counted_as_dropped", message = "left: Shutdown { queued_dropped: 0, preplan_dropped: 3, write_abandoned: 0, scrape_abandoned: 3 }" },
@@ -293,7 +162,11 @@ caught_by = [
 name = "a torrent that the plan leaves out counts as written"
 file = "crates/bitmagnet-dht-crawler/src/persist_torrent_worker.rs"
 edits = [
-  { old = "        held.done(as_usize(plan.counts.left_out()));\n", new = "" },
+  { old = """
+        held.leave(as_usize(plan.counts.v2_dropped), Why::V2Double);
+        held.leave(as_usize(plan.counts.primary_dropped), Why::Double);
+        held.leave(as_usize(plan.counts.projection_failed), Why::CantBeSaved);
+""", new = "" },
 ]
 caught_by = [
   { program = "crate", test = "persist_torrent_worker::tests::whatever_becomes_of_a_batch_each_request_is_counted_once", message = "left: 3 right: 6" },
@@ -303,95 +176,147 @@ caught_by = [
 name = "two batches of torrents are written at once"
 file = "crates/bitmagnet-dht-crawler/src/persist_torrent_worker.rs"
 edits = [
-  { old = "        let stats = DhtPersistTorrentWorkerStatsHandle::default();\n", new = """
-        let stats = DhtPersistTorrentWorkerStatsHandle::default();
-        stats.items.begin(NonZeroUsize::new(2).unwrap());
-""" },
+  { old = "stats.items.begin(NonZeroUsize::MIN, config.batch_limit);", new = "stats.items.begin(NonZeroUsize::new(2).unwrap(), config.batch_limit);" },
 ]
 caught_by = [
-  { program = "crate", test = "pipeline_supervisor::crawler_stages_drive::a_stop_with_full_queues_and_a_slow_database_ends_in_time", message = "failed: GetPeers left: 0 right: 100" },
+  { program = "crate", test = "pipeline_supervisor::crawler_stages_drive::a_stop_with_full_queues_and_a_slow_database_ends_in_time", message = "failed: persist_torrent: DhtCrawlerStagePlaces { free: 2, working: 0," },
 ]
 
 [[bugs]]
 name = "nobody hears that a batch waits"
-file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
+file = "crates/bitmagnet-db/src/save_in_parts.rs"
 edits = [
-  { old = "                counts.not_saving_since.get_or_insert_with(Instant::now);\n", new = "" },
+  { old = """
+        self.seen().waiting.push(since);
+""", new = "" },
 ]
 caught_by = [
   { program = "crate", test = "persist_torrent_worker::tests::while_the_database_can_save_nothing_the_batch_waits_and_the_counters_say_so", message = "a batch waits" },
 ]
 
 [[bugs]]
-name = "a batch is said to wait after it is saved"
-file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
-edits = [
-  { old = "            counts.not_saving_since = None;\n", new = "" },
-]
-caught_by = [
-  { program = "crate", test = "persist_torrent_worker::tests::what_follows_from_an_error_depends_on_what_it_says_about_the_batch", message = "failed: a busy database gets the same batch again" },
-]
-
-[[bugs]]
 name = "the time that a batch waits begins again with each try"
-file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
+file = "crates/bitmagnet-db/src/save_in_parts.rs"
 edits = [
-  { old = "counts.not_saving_since.get_or_insert_with(Instant::now);", new = "counts.not_saving_since = Some(Instant::now());" },
+  { old = "waits.get_or_insert_with(|| self.waits());", new = "waits = Some(self.waits());" },
 ]
 caught_by = [
-  { program = "crate", test = "persist_torrent_worker::tests::while_the_database_can_save_nothing_the_batch_waits_and_the_counters_say_so", message = "assertion failed: (HOUR - Duration::from_secs(1)..=HOUR).contains(&waits)" },
+  { program = "crate", test = "persist_torrent_worker::tests::while_the_database_can_save_nothing_the_batch_waits_and_the_counters_say_so", message = "assertion failed: (HOUR - Duration::from_secs(3)..=HOUR).contains(&waits)" },
 ]
 
 [[bugs]]
 name = "the program is ready although nothing is saved for minutes"
 file = "crates/bitmagnet-dht-crawler-app/src/http.rs"
 edits = [
-  { old = "database_reachable && is_saving;", new = "database_reachable; let _ = is_saving;" },
+  { old = "database_reachable && goes_on;", new = "database_reachable; let _ = goes_on;" },
 ]
 caught_by = [
-  { program = "app", test = "http::tests::a_batch_that_waits_for_long_makes_the_writer_not_ready_and_leaves_it_alive", message = "failed: 300 0 left: 200 right: 503" },
+  { program = "app", test = "http::tests::a_batch_that_waits_for_long_makes_the_writer_not_ready_and_leaves_it_alive", message = "failed: 300 0 0 left: 200 right: 503" },
 ]
 
 [[bugs]]
-name = "only torrents that wait make the program not ready"
+name = "the program is ready although no source is saved for minutes"
 file = "crates/bitmagnet-dht-crawler-app/src/http.rs"
 edits = [
-  { old = "[torrents.not_saving_for, sources.not_saving_for]", new = "[torrents.not_saving_for, None]" },
+  { old = "            sources.not_saving_for,\n        ]\n", new = "        ]\n" },
 ]
 caught_by = [
-  { program = "app", test = "http::tests::a_batch_that_waits_for_long_makes_the_writer_not_ready_and_leaves_it_alive", message = "failed: 0 300 left: 200 right: 503" },
+  { program = "app", test = "http::tests::a_batch_that_waits_for_long_makes_the_writer_not_ready_and_leaves_it_alive", message = "failed: 0 0 300 left: 200 right: 503" },
+]
+
+[[bugs]]
+name = "the program is ready although the triage has no answer for minutes"
+file = "crates/bitmagnet-dht-crawler-app/src/http.rs"
+edits = [
+  { old = "            triage.no_answer_for,\n            torrents.not_saving_for,\n", new = "            torrents.not_saving_for,\n" },
+]
+caught_by = [
+  { program = "app", test = "http::tests::a_batch_that_waits_for_long_makes_the_writer_not_ready_and_leaves_it_alive", message = "failed: 300 0 0 left: 200 right: 503" },
+]
+
+# What a stage asks the database before it goes on.
+
+[[bugs]]
+name = "a batch is dropped because no answer comes"
+file = "crates/bitmagnet-dht-crawler/src/questions.rs"
+edits = [
+  { old = "Err(DhtLookupError::Unusable { source }) => Err(source),", new = "Err(DhtLookupError::Unusable { source } | DhtLookupError::NoAnswer { source }) => Err(source)," },
+]
+caught_by = [
+  { program = "crate", test = "info_hash_triage::tests::without_an_answer_the_same_is_asked_again_and_nothing_is_dropped", message = "left: [[" },
+  { program = "crate", test = "persist_torrent_worker::tests::without_an_answer_the_same_is_asked_again_and_nothing_is_saved_meanwhile", message = "left: [" },
+]
+
+[[bugs]]
+name = "nobody sees that a question has no answer"
+file = "crates/bitmagnet-dht-crawler/src/questions.rs"
+edits = [
+  { old = "                        counts.no_answer_since.get_or_insert_with(Instant::now);\n", new = "" },
+]
+caught_by = [
+  { program = "crate", test = "info_hash_triage::tests::as_long_as_no_answer_comes_the_batch_waits_and_the_counters_say_so", message = "a batch waits" },
+]
+
+[[bugs]]
+name = "the filter has a year for its answer"
+file = "crates/bitmagnet-dht-crawler/src/blocked_torrents.rs"
+edits = [
+  { old = "Instant::now() + self.answer_within", new = "Instant::now() + self.answer_within.max(Duration::from_secs(31_536_000))" },
+]
+caught_by = [
+  { program = "crate", test = "questions::tests::every_question_gives_up_on_a_database_that_never_answers", message = "each gives up" },
+]
+
+[[bugs]]
+name = "the lookup of the triage has a year for its answer"
+file = "crates/bitmagnet-dht-crawler/src/pg_torrent_triage_lookup.rs"
+edits = [
+  { old = "Instant::now() + self.answer_within", new = "Instant::now() + self.answer_within.max(Duration::from_secs(31_536_000))" },
+]
+caught_by = [
+  { program = "crate", test = "questions::tests::every_question_gives_up_on_a_database_that_never_answers", message = "each gives up" },
+]
+
+[[bugs]]
+name = "the lookup of the second hash has a year for its answer"
+file = "crates/bitmagnet-dht-crawler/src/pg_torrent_v2_lookup.rs"
+edits = [
+  { old = "Instant::now() + self.answer_within", new = "Instant::now() + self.answer_within.max(Duration::from_secs(31_536_000))" },
+]
+caught_by = [
+  { program = "crate", test = "questions::tests::every_question_gives_up_on_a_database_that_never_answers", message = "each gives up" },
+]
+
+[[bugs]]
+name = "a client that falls silent keeps its locks"
+file = "crates/bitmagnet-db/src/bounded.rs"
+edits = [
+  { old = "         SET LOCAL idle_in_transaction_session_timeout = {limit}\"\n", new = "         SET LOCAL idle_in_transaction_session_timeout = {limit}0000\"\n" },
+]
+caught_by = [
+  { program = "bounded_pg", test = "a_client_that_falls_silent_does_not_keep_its_locks", message = "PostgreSQL has not ended it" },
 ]
 
 # What the writer says about its transaction.
 
 [[bugs]]
 name = "a COMMIT without a reply counts as refused"
-file = "crates/bitmagnet-dht-crawler/src/pg_save.rs"
+file = "crates/bitmagnet-db/src/save_error.rs"
 edits = [
-  { old = "_ if maybe_saved => Self::OutcomeUnknown { source },", new = "_ if maybe_saved => Self::Rejected { source }," },
+  { old = "CommitError::Unknown(_) => Self::Unknown,", new = "CommitError::Unknown(_) => Self::Rejected," },
 ]
 caught_by = [
-  { program = "crate", test = "pg_save::tests::each_error_gets_its_answer", message = ": Rejected { source: Commit(Unknown(" },
-]
-
-[[bugs]]
-name = "a COMMIT without a reply counts as a failure"
-file = "crates/bitmagnet-dht-crawler/src/pg_save.rs"
-edits = [
-  { old = "matches!(error, PgSaveError::Commit(CommitError::Unknown(_)))", new = "false && matches!(error, PgSaveError::Commit(CommitError::Unknown(_)))" },
-]
-caught_by = [
-  { program = "crate", test = "pg_save::tests::each_error_gets_its_answer", message = ": Failed { source: Commit(Unknown(" },
+  { program = "crate", test = "pg_save::tests::each_error_gets_its_answer", message = ": Rejected(Commit(Unknown(" },
 ]
 
 [[bugs]]
 name = "a batch that is not saved for certain may be saved"
 file = "crates/bitmagnet-dht-crawler/src/pg_save.rs"
 edits = [
-  { old = "Says::Rejected => Self::Rejected { source },", new = "Says::Rejected => Self::OutcomeUnknown { source }," },
+  { old = "PgSaveError::InvalidJob(_) => Self::Rejected,", new = "PgSaveError::InvalidJob(_) => Self::Unknown," },
 ]
 caught_by = [
-  { program = "crate", test = "pg_save::tests::each_error_gets_its_answer", message = ": OutcomeUnknown { source: InvalidJob(" },
+  { program = "crate", test = "pg_save::tests::each_error_gets_its_answer", message = ": Unknown(InvalidJob(" },
 ]
 
 [[bugs]]
@@ -400,10 +325,10 @@ file = "crates/bitmagnet-dht-crawler/src/pg_save.rs"
 edits = [
   { old = """
 .map_err(PgSaveError::Jobs)?;
-        Ok(transaction.commit().await?)
+        Ok(transaction.within(self.limits.answer).commit().await?)
 """, new = """
 .map_err(PgSaveError::Jobs)?;
-        let _ = transaction.commit().await;
+        let _ = transaction.within(self.limits.answer).commit().await;
         Ok(())
 """ },
 ]
@@ -417,7 +342,7 @@ file = "crates/bitmagnet-dht-crawler/src/pg_save.rs"
 edits = [
   { old = """
 .map_err(PgSaveError::Jobs)?;
-        Ok(transaction.commit().await?)
+        Ok(transaction.within(self.limits.answer).commit().await?)
 """, new = """
 .map_err(PgSaveError::Jobs)?;
         drop(transaction);
@@ -435,7 +360,7 @@ edits = [
   { old = "chunks(rows, at_most).map(", new = "chunks(rows, at_most).take(1).map(" },
 ]
 caught_by = [
-  { program = "save_pg", test = "cases::a_job_that_waits_is_enough", message = "assertion failed: worker::claim(&database, &job).await.is_none()" },
+  { program = "save_pg", test = "cases::a_job_that_waits_is_enough", message = "left: Rests right: Commits" },
 ]
 
 [[bugs]]
@@ -449,23 +374,13 @@ caught_by = [
 ]
 
 [[bugs]]
-name = "a lock that somebody keeps is the fault of the batch"
-file = "crates/bitmagnet-dht-crawler/src/pg_save.rs"
-edits = [
-  { old = '"53200" | "53400" | "57014" => Says::TooMuch,', new = '"53200" | "53400" | "57014" | "55P03" => Says::TooMuch,' },
-]
-caught_by = [
-  { program = "crate", test = "pg_save::tests::a_code_says_whether_the_batch_is_to_blame", message = "failed: 55P03 left: TooMuch right: Busy" },
-]
-
-[[bugs]]
 name = "deadlocks are the fault of the batch"
-file = "crates/bitmagnet-dht-crawler/src/pg_save.rs"
+file = "crates/bitmagnet-db/src/save_error.rs"
 edits = [
-  { old = 'Some("25" | "28" | "3D" | "40" | "42" | "53" | "57") => Says::Busy,', new = 'Some("25" | "28" | "3D" | "42" | "53" | "57") => Says::Busy,' },
+  { old = 'Some("25" | "28" | "3D" | "40" | "42" | "53" | "57") => SaveError::Busy,', new = 'Some("25" | "28" | "3D" | "42" | "53" | "57") => SaveError::Busy,' },
 ]
 caught_by = [
-  { program = "crate", test = "pg_save::tests::a_code_says_whether_the_batch_is_to_blame", message = "failed: 40P01 left: Little right: Busy" },
+  { program = "db", test = "save_error::tests::a_code_says_whether_the_batch_is_to_blame", message = "failed: 40P01 left: Failed right: Busy" },
   { program = "save_pg", test = "cases::deadlocks_cost_no_torrent", message = "left: Ended right: Rests" },
 ]
 
@@ -481,22 +396,22 @@ caught_by = [
 
 [[bugs]]
 name = "a missing right is the fault of the batch"
-file = "crates/bitmagnet-dht-crawler/src/pg_save.rs"
+file = "crates/bitmagnet-db/src/save_error.rs"
 edits = [
-  { old = 'Some("22" | "23" | "54") => Says::Rejected,', new = 'Some("22" | "23" | "54" | "42") => Says::Rejected,' },
+  { old = "Some(\"22\" | \"23\" | \"54\") => SaveError::Rejected,", new = "Some(\"22\" | \"23\" | \"54\" | \"42\") => SaveError::Rejected," },
 ]
 caught_by = [
-  { program = "crate", test = "pg_save::tests::a_code_says_whether_the_batch_is_to_blame", message = "failed: 42501 left: Rejected right: Busy" },
+  { program = "db", test = "save_error::tests::a_code_says_whether_the_batch_is_to_blame", message = "failed: 42501 left: Rejected right: Busy" },
 ]
 
 [[bugs]]
 name = "too much work is only a failure"
-file = "crates/bitmagnet-dht-crawler/src/pg_save.rs"
+file = "crates/bitmagnet-db/src/save_error.rs"
 edits = [
-  { old = "BoundedError::TooLong => Says::TooMuch,", new = "BoundedError::TooLong => Says::Little," },
+  { old = "BoundedError::TooLong => Self::TooMuch,", new = "BoundedError::TooLong => Self::Failed," },
 ]
 caught_by = [
-  { program = "crate", test = "pg_save::tests::each_error_gets_its_answer", message = ": Failed { source: Insert {" },
+  { program = "crate", test = "pg_save::tests::each_error_gets_its_answer", message = ": Failed(Insert {" },
 ]
 
 # The limits of a transaction, and the question whether the database can save anything.
@@ -508,7 +423,7 @@ edits = [
   { old = "            millis(lock)\n", new = "            millis(lock) * 0\n" },
 ]
 caught_by = [
-  { program = "bounded_pg", test = "too_much_work_is_told_from_a_lock_and_from_silence", message = "Err(TooLong)" },
+  { program = "bounded_pg", test = "too_much_work_is_told_from_a_lock_and_from_silence", message = "Err(TimedOut)" },
 ]
 
 [[bugs]]
@@ -573,8 +488,8 @@ edits = [
 ''' },
 ]
 caught_by = [
-  { program = "save_pg", test = "cases::a_job_that_waits_is_enough", message = "assertion failed: worker::claim(&database, &job).await.is_none()" },
-  { program = "save_pg", test = "cases::a_job_that_runs_gets_a_copy", message = "left: Commits right: Ended" },
+  { program = "save_pg", test = "cases::a_job_that_waits_is_enough", message = "left: Rests right: Commits" },
+  { program = "save_pg", test = "cases::a_job_that_runs_gets_a_copy", message = "left: Rests right: Commits" },
 ]
 
 [[bugs]]
@@ -609,7 +524,7 @@ edits = [
   { old = "ensure_jobs_statement(jobs)", new = "ensure_jobs_statement(&[])" },
 ]
 caught_by = [
-  { program = "save_pg", test = "cases::a_commit_without_a_reply_costs_nothing", message = "left: 0 right: 1" },
+  { program = "save_pg", test = "cases::a_commit_without_a_reply_costs_nothing", message = "failed: ReplyLost left: 0 right: 1" },
 ]
 
 [[bugs]]
@@ -629,15 +544,31 @@ edits = [
   { old = """
         let jobs = ensure_jobs_statement(jobs).map_err(PgSaveError::InvalidJob)?;
         transaction = transaction.execute(jobs).await.map_err(PgSaveError::Jobs)?;
-        Ok(transaction.commit().await?)
+        Ok(transaction.within(self.limits.answer).commit().await?)
 """, new = """
         transaction.commit().await?;
         let jobs = ensure_jobs_statement(jobs).map_err(PgSaveError::InvalidJob)?;
-        let second = BoundedTransaction::begin(&self.pool, until).await.map_err(PgSaveError::Begin)?;
+        let second = BoundedTransaction::begin(&self.pool, Instant::now() + work).await.map_err(PgSaveError::Begin)?;
         let second = second.execute(jobs).await.map_err(PgSaveError::Jobs)?;
         Ok(second.commit().await?)
 """ },
 ]
 caught_by = [
-  { program = "save_pg", test = "cases::a_commit_without_a_reply_costs_nothing", message = "left: Rests right: Ended" },
+  { program = "save_pg", test = "cases::a_commit_without_a_reply_costs_nothing", message = "failed: ReplyLost left: 0 right: 1" },
+]
+
+[[bugs]]
+name = "the COMMIT may take as long as all statements"
+file = "crates/bitmagnet-dht-crawler/src/pg_save.rs"
+edits = [
+  { old = """
+        transaction = transaction.execute(jobs).await.map_err(PgSaveError::Jobs)?;
+        Ok(transaction.within(self.limits.answer).commit().await?)
+""", new = """
+        transaction = transaction.execute(jobs).await.map_err(PgSaveError::Jobs)?;
+        Ok(transaction.commit().await?)
+""" },
+]
+caught_by = [
+  { program = "save_pg", test = "cases::a_lock_and_silence_end_a_try_and_not_the_batch", message = "the crawler does not go on" },
 ]

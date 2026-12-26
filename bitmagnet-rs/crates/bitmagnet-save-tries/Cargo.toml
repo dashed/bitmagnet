@@ -1,0 +1,15 @@
+[package]
+name = "bitmagnet-save-tries"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+description = "What follows from each try of the crawler to save a batch. The decision only."
+
+# None, so that a proof tool has only this crate to read.
+[dependencies]
+
+[lints]
+workspace = true

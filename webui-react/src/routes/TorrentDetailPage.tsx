@@ -719,8 +719,8 @@ export default function TorrentDetailPage() {
       <section className={styles["section"]}>
         <h2>{t("actions.title")}</h2>
         <TorrentMutationActions
-          infoHashes={[item.infoHash]}
           onDeleteSuccess={() => void navigate({ to: "/" })}
+          torrents={[item]}
         />
       </section>
 

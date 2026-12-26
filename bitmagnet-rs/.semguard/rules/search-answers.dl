@@ -4,5 +4,4 @@
 door("bitmagnet_search_serve::composer::Composer", "crates/bitmagnet-service/src/service.rs").
 door("bitmagnet_search_serve::composer::Composer", "crates/bitmagnet-search-serve/src/bin/search-serve-rss.rs").
 door("bitmagnet_search_query::search::search", "crates/bitmagnet-service/src/backends.rs").
-door("bitmagnet_search_query::search::search", "crates/bitmagnet-search-serve/src/pg.rs").
 names(From, To, File, Line), door(To, _), !door(To, File), !at_home(To, File)

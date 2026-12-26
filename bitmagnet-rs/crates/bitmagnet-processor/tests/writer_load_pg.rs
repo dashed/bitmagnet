@@ -302,7 +302,7 @@ async fn raw_snapshots_share_the_loaded_keyset_and_preserve_database_values() {
         .await
         .expect("compose one disconnected writer plan from PostgreSQL");
     assert_eq!(plan.write_set().torrent_contents.len(), 1);
-    assert!(plan.retry_info_hashes().is_empty());
+    assert!(plan.failures().is_empty());
     let planned_row = &plan.write_set().torrent_contents[0];
     let planned_metadata = plan
         .persistence()

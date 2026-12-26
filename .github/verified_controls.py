@@ -9,6 +9,8 @@ from pathlib import Path
 from zipfile import ZipFile
 
 import verified
+from by_hand import asked, by_hand as jobs_by_hand, chosen, condition
+from changed import ALL as IMAGES
 from verified import WORKFLOWS, git, judge, judge_head, judge_line, names, needed_by, replaced, triggers
 
 COMMIT, OTHER = "a" * 40, "b" * 40
@@ -58,6 +60,15 @@ def no_workflow(world):
 
 def cancelled(world):
     world.runs[1]["conclusion"] = world.check("clippy")["conclusion"] = "cancelled"
+
+
+def at_its_limit(world):
+    world.runs[1]["conclusion"] = world.check("clippy")["conclusion"] = "timed_out"
+
+
+def at_its_limit_and_others_run(world):
+    still_runs(world)
+    world.check("test", 2)["conclusion"] = "timed_out"
 
 
 def cancelled_before_a_job(world):
@@ -322,6 +333,10 @@ FAULTS = [
     (None, "push", []),
     (no_workflow, "pull_request", ["absent: rust.yml has not run"]),
     (cancelled, "pull_request", ["missing: rust.yml, clippy: cancelled"]),
+    (at_its_limit, "pull_request", ["failed: rust.yml, clippy: ended by its time limit"]),
+    (at_its_limit, "push", ["failed: rust.yml, clippy: ended by its time limit"]),
+    (at_its_limit_and_others_run, "pull_request", [
+        "waiting: rust.yml is in_progress, with 1 unfinished jobs", "failed: rust.yml, test: ended by its time limit"]),
     (cancelled_before_a_job, "push", ["missing: rust.yml has no jobs"]),
     (failed_before_a_job, "push", ["failed: rust.yml: startup_failure", "missing: rust.yml has no jobs"]),
     (failed, "pull_request", ["failed: rust.yml, clippy: failure"]),
@@ -391,6 +406,7 @@ FAULTS = [
 def control_judge():
     lists, verified.COUNTS = verified.COUNTS, {"rust.yml": {"clippy", "test"}}
     yield from control_faults()
+    yield from control_started_by_hand()
     verified.COUNTS = lists
     # The jobs of a matrix, of which each has its own name.
     run = {"status": "queued", "conclusion": None}
@@ -401,6 +417,25 @@ def control_judge():
         jobs = verified.spare("ghcr.yml", "push")
         if (verified.without(jobs, "ghcr.yml", "push", run, checks)[0]["status"] == "completed") != expected:
             yield f"only the images {jobs} are there: expected {expected}"
+
+
+def control_started_by_hand():
+    """A run that somebody has started changes no answer, whatever it says and whatever its file is. by-hand.yml runs
+    the jobs of rust.yml, so its lists of tests and its names of jobs look like those that count."""
+    for fault, event, _ in FAULTS:
+        for path in (RUST, WORKFLOWS + "by-hand.yml"):
+            for end in ("success", "failure", "cancelled", None):
+                for inside in ("", "by hand / "):
+                    world = World(event)
+                    if fault:
+                        fault(world)
+                    before, compared = world.wrong(), world.compared
+                    world.run(900, path, {inside + job: end for job in ("clippy", "test", PUBLISH)}, conclusion=end,
+                              event="workflow_dispatch", status="completed" if end else "in_progress")
+                    world.records[world.check(f"{inside}clippy", 900)["id"]] = [{"jobs": ["test"], "since": OTHER}]
+                    if (after := world.wrong()) != before or world.compared != 2 * compared:
+                        yield (f"{fault and fault.__name__}, {event}, and {path} by hand ends with {end}: "
+                               f"expected {before}, found {after}")
 
 
 def control_faults():
@@ -577,6 +612,29 @@ def control_answers():
         github = asked_about()
         if (found := github.judge(COMMIT, "push", {CHECKS, RUST})) != silent:
             yield f"in GitHub's words, {what}: found {found}"
+    # GitHub's words about two real jobs. The second notice is on every job that ends before its last step.
+    late, ended = ({"title": "", "message": text} for text in (
+        "The job has exceeded the maximum execution time of 45m0s", "The operation was canceled."))
+    stopped = [good[0], suite(2, RUST, "CANCELLED", ("clippy", "CANCELLED"), ("test", "SUCCESS"))]
+    for what, suites, notices, expected in (
+            ("a job has reached its limit", stopped, [*says, ("clippy", times(True), [late, ended])],
+             [("failed", "rust.yml, clippy: ended by its time limit")]),
+            ("somebody has cancelled a job", stopped, [*says, ("clippy", times(True), [ended])],
+             [("missing", "rust.yml, clippy: cancelled")]),
+            ("an earlier try of it has reached its limit", stopped, [*says, ("clippy", times(True, 9), [late, ended])],
+             [("missing", "rust.yml, clippy: cancelled")]),
+            ("one is late, and the others are cancelled for it",
+             [good[0], suite(2, RUST, "CANCELLED", ("clippy", "CANCELLED"), ("test", "CANCELLED"))],
+             [*says, ("clippy", times(True), [ended]), ("test", times(True), [late, ended])],
+             [("missing", "rust.yml, clippy: cancelled"), ("failed", "rust.yml, test: ended by its time limit")]),
+            ("one is late while others run",
+             [good[0], suite(2, RUST, None, ("clippy", None), ("test", "CANCELLED"))],
+             [*says, ("test", times(True), [late, ended])],
+             [("waiting", "rust.yml is queued, with 1 unfinished jobs"),
+              ("failed", "rust.yml, test: ended by its time limit")])):
+        github = asked_about()
+        if (found := github.judge(COMMIT, "push", {CHECKS, RUST})) != expected:
+            yield f"in GitHub's words, {what}: expected {expected}, found {found}"
     asked, notices = [], says
     for what, suites, expected in (
             ("all is well", good, []),
@@ -865,6 +923,93 @@ def control_readme(folder):
             yield f"{what}: expected {expected}, found {found}"
 
 
+def matrix(*names, comment="# One row for each promise.", **changed):
+    """An assurance.toml. A row has level 1, if `changed` says nothing else."""
+    lines = [comment, "[unused]", *(f'"{name}.rs" = "{why}"' for name, why in changed.get("unused", {}).items())]
+    for name in names:
+        kind, called = ("abstraction", "name") if name[0] == "_" else ("guarantee", "id")
+        lines += ["", f"[[{kind}]]", f'{called} = "{name}"', f"levels = {changed.get(name, '[1]')}"]
+    return "\n".join([*lines, ""])
+
+
+def control_rows(folder):
+    """A merge in which somebody has solved conflicts in assurance.toml."""
+    repository, file = Repository(folder), Path(folder, verified.ROWS)
+    file.parent.mkdir(parents=True)
+    file.with_name("assurance.py").write_text("")
+
+    def commit(text):
+        if text is None:
+            file.unlink()
+        else:
+            file.write_text(text)
+        return repository.commit()
+
+    def merge(text):
+        git("switch", "-q", "-C", "try", "branch")
+        verified.subprocess.run(["git", "-C", folder, "merge", "-q", "--no-ff", "--no-commit", "line"],
+                                capture_output=True, check=False)
+        at = commit(file.read_text() if text == "as git leaves it" else text)
+        return judge_head(at, lambda it: [] if it == green else [("missing", it)])[0] == green
+
+    commit(matrix("a", "b", "c", "gone", "_x", unused={"old": "why"}))
+    git("switch", "-q", "-c", "branch")
+    green = commit(matrix("a", "b", "c", "mine", "_x", b="[1, 2]", unused={"old": "why", "my": "x"}))
+    git("switch", "-q", "line")
+    commit(matrix("a", "b", "c", "gone", "theirs", "_x", "_y", c="[1, 3]", unused={"old": "other", "their": "x"}))
+    repository.push()
+
+    names, unused = ("a", "b", "c", "mine", "theirs", "_x", "_y"), {"old": "other", "my": "x", "their": "x"}
+    said = {"b": "[1, 2]", "c": "[1, 3]", "unused": unused}
+    good = matrix(*names, **said)
+    for expected, what, text in (
+            (True, "the rows of both", good),
+            (True, "the rows in another order", matrix(*names[::-1], **said)),
+            (False, "our change lost", matrix(*names, **{**said, "b": "[1]"})),
+            (False, "their change lost", matrix(*names, **{**said, "c": "[1]"})),
+            (False, "a change that nobody made", matrix(*names, **said, a="[1, 2]")),
+            (False, "more than they have changed", matrix(*names, **{**said, "c": "[1, 3, 4]"})),
+            (False, "a level that only looks the same", matrix(*names, **{**said, "c": "[1, 3.0]"})),
+            (False, "our row lost", matrix(*(name for name in names if name != "mine"), **said)),
+            (False, "their row lost", matrix(*(name for name in names if name != "theirs"), **said)),
+            (False, "their abstraction lost", matrix(*names[:-1], **said)),
+            (False, "an abstraction changed", matrix(*names, **said, _x="[5]")),
+            (False, "a row that we have removed", matrix(*names, "gone", **said)),
+            (False, "a row that nobody wrote", matrix(*names, "new", **said)),
+            (False, "a row twice", matrix(*names, "mine", **said)),
+            (False, "an unused file lost", matrix(*names, **{**said, "unused": {"old": "other", "my": "x"}})),
+            (False, "an unused file as it was before", matrix(*names, **{**said, "unused": {**unused, "old": "why"}})),
+            (False, "one more part", good + "\n[more]\nx = 1\n"),
+            (False, "one more word", "x = 1\n" + good),
+            (False, "a comment lost", matrix(*names, **said, comment="")),
+            (False, "one more comment", good + "# This is true.\n"),
+            (False, "a comment twice", good + good.splitlines()[0] + "\n"),
+            (False, "a row without a name", good + "\n[[guarantee]]\nlevels = [1]\n"),
+            (False, "text that is no TOML", good + "x\n"),
+            (False, "the marks of the conflict", "as git leaves it"),
+            (False, "no such file", None)):
+        if merge(text) != expected:
+            yield f"an assurance.toml with {what}: expected {'yes' if expected else 'no'}"
+
+    git("switch", "-q", "line")
+    commit(matrix("a", "b", "c", "gone", "theirs", "_x", "_y", b="[1, 5]", c="[1, 3]",
+                  unused={"old": "other", "their": "x"}))
+    repository.push()
+    for whose, levels in (("ours", "[1, 2]"), ("theirs", "[1, 5]"), ("of both", "[1, 2, 5]")):
+        if merge(matrix(*names, **{**said, "b": levels})):
+            yield f"a row that both have changed, and {whose} is there: expected no"
+    if not verified.rows_are_merged(green, green, green):
+        yield "without any change: expected yes"
+    # Each side has taken in the other one, so two commits are what was before.
+    crossed = []
+    for one, other in (("branch", "line"), ("line", "branch")):
+        git("switch", "-q", "--detach", one)
+        git("merge", "-q", "--no-ff", "-s", "ours", "-m", "x", other)
+        crossed.append(git("rev-parse", "HEAD"))
+    if any(verified.rows_are_merged(commit, *crossed) for commit in crossed):
+        yield "two commits that both sides come from: expected no"
+
+
 def control_own_page():
     """The real assurance.py looks at the folder that it is told, and finds its own page there."""
     if not verified.page_is_made("HEAD", "HEAD"):
@@ -928,7 +1073,7 @@ def control_workflows():
     if with_list != (needed := {job for job, part in runs.items() if re.search(
             r"campaigns\.py (start|ignored)\b", part)}):
         yield f"rust.yml: these jobs run tests and upload no list, or the other way round: {with_list ^ needed}"
-    if may_skip := {job for job in with_list if re.search(r"(?m)^    if:", runs[job])} ^ verified.LEFT_OUT.keys():
+    if may_skip := {job for job in with_list if condition(runs[job]) != asked(job)} ^ verified.LEFT_OUT.keys():
         yield f"LEFT_OUT is not what a pull request can leave out: {may_skip}"
     for job, binary in verified.LEFT_OUT.items():
         if f" --test {binary} " not in runs[job]:
@@ -942,8 +1087,7 @@ def control_workflows():
                 continue
             if re.search(r"changed\.py (jobs|images|proofs)\b", part):
                 asks.add(called[job[1]])
-            condition = re.search(r"(?m)^    if:(.*(?:\n      .*)*)", part)
-            if condition and re.search(r"github\.(event_name|ref)\b", condition[1]):
+            if re.search(r"github\.(event_name|ref)\b", condition(part)):
                 elsewhere.add(called[job[1]])
             if "docker buildx imagetools " in part:
                 publishes[path.name] = called[job[1]]
@@ -969,6 +1113,7 @@ def control_workflows():
     if elsewhere != verified.ELSEWHERE.keys():
         yield f"ELSEWHERE is not what depends on the event: {elsewhere ^ verified.ELSEWHERE.keys()}"
     yield from wrong_by_hand((verified.ROOT / WORKFLOWS / "compile.yml").read_text(), runs)
+    yield from wrong_jobs_by_hand(*((verified.ROOT / WORKFLOWS / name).read_text() for name in BY_HAND))
     waits = (verified.ROOT / WORKFLOWS / "verified.yml").read_text().partition("types:")[0]
     own = re.findall(r"(?m)^      - (.+)$", waits)
     if set(own) != listed:
@@ -988,20 +1133,74 @@ def wrong_by_hand(text, needed):
 
     if re.findall(r"(?m)^  (\w+):", text.partition("\non:\n")[2].partition("\n\n")[0]) != ["workflow_dispatch"]:
         yield "compile.yml: only somebody may start it, because a run by hand is evidence for nothing"
-    for part in re.split(r"(?m)^(?=  [\w-]+:\s*$)", text.partition("\njobs:\n")[2])[1:]:
-        job = part.split(":")[0].strip()
+    for job, part in jobs_of(text).items():
         if job not in needed or setup(part) != setup(needed[job])[:len(setup(part))]:
             yield f"compile.yml: {job} has another toolchain or other actions than in rust.yml, and finds no cache"
         if re.findall(r"save-if: (.*)", part) != ["false"]:
             yield f"compile.yml: {job} must not save a cache"
 
 
+def jobs_of(text):
+    parts = re.split(r"(?m)^(?=  [\w-]+:\s*$)", text.partition("\njobs:\n")[2])
+    return {part.split(":")[0].strip(): part for part in parts[1:]}
+
+
+def with_cache(part):
+    """A job, with the steps of our own actions in place of those that bring a cache with them."""
+    def steps(uses):
+        text = (verified.ROOT / ".github/actions" / uses[1] / "action.yml").read_text()
+        return re.sub(r"(?m)^(?=.)", "  ", text.partition("\n  steps:\n")[2]) if "rust-cache@" in text else uses[0]
+
+    return re.sub(r"(?m)^      - uses: \./\.github/actions/([\w-]+)\n", steps, part)
+
+
+def wrong_shared(jobs, savers):
+    """Each job with a `shared-key` reads what the job of that name saves in rust.yml. A difference in the toolchain or
+    in the settings for dependencies makes another key, and then the job compiles everything without a word."""
+    def settings(part):
+        before = part.partition("uses: Swatinem/rust-cache@")[0]
+        # A variable of one step alone isn't there when the key is made.
+        return re.findall(r"(?m)^ {6}(RUSTUP_TOOLCHAIN: .*|- uses: (?:dtolnay/rust-toolchain@.*|"
+                          r"\./\.github/actions/optimised-dependencies))$", before)
+
+    for name, part in jobs.items():
+        part = with_cache(part)
+        if not (key := re.search(r"(?m)^ +shared-key: (.*)$", part)):
+            continue
+        saver = savers.get(key[1], "")
+        if "shared-key" in saver or "save-if: ${{ github.event_name == 'push' }}" not in saver:
+            yield f"{name}: no job {key[1]} saves a cache"
+        elif settings(part) != settings(saver):
+            yield f"{name}: has other settings than {key[1]}, and doesn't find its cache"
+        if re.findall(r"save-if: (.*)", part) != ["false"]:
+            yield f"{name}: must not save a cache with the name of another one"
+
+
+def control_shared():
+    """Whether `wrong_shared` sees each of these, in a job that has everything."""
+    texts = {path.name: path.read_text() for path in (verified.ROOT / WORKFLOWS).glob("*.yml")}
+    savers = jobs_of(texts[verified.LISTS])
+    for name, text in texts.items():
+        yield from (f"{name}, {wrong}" for wrong in wrong_shared(jobs_of(text), savers))
+    if "shared-key: test-pg" not in with_cache(savers["crawler-network"]):
+        yield "crawler-network: nobody looks at the cache in the action whole-crawlers"
+    good = savers["stores-pg"]
+    for before, after in (("shared-key: drive-pg", "shared-key: nobody"), ("shared-key: drive-pg", "shared-key: lean"),
+                          ("shared-key: drive-pg", "shared-key: clippy"), ("save-if: false", "save-if: true"),
+                          ("          save-if: false\n", ""), ("rust-toolchain@", "rust-toolchain@9"),
+                          ('      RUSTUP_TOOLCHAIN: "', '      RUSTUP_TOOLCHAIN: "9'),
+                          ('      RUSTUP_TOOLCHAIN: "', '          RUSTUP_TOOLCHAIN: "'),
+                          ("      - uses: ./.github/actions/optimised-dependencies\n", "")):
+        if before not in good or not list(wrong_shared({"it": good.replace(before, after, 1)}, savers)):
+            yield f"a shared cache: nobody notices `{after.strip() or 'nothing'}` instead of `{before.strip()}`"
+
+
 def control_by_hand():
     """Whether `wrong_by_hand` sees each of these."""
+    yield from control_shared()
     folder = verified.ROOT / WORKFLOWS
     text = (folder / "compile.yml").read_text()
-    parts = re.split(r"(?m)^(?=  [\w-]+:\s*$)", (folder / verified.LISTS).read_text().partition("\njobs:\n")[2])
-    needed = {part.split(":")[0].strip(): part for part in parts}
+    needed = jobs_of((folder / verified.LISTS).read_text())
     for before, after in (("  workflow_dispatch:\n", "  push:\n  workflow_dispatch:\n"),
                           ("save-if: false", "save-if: true"), ("          save-if: false\n", ""),
                           ("rust-toolchain@", "rust-toolchain@9"),
@@ -1009,6 +1208,99 @@ def control_by_hand():
                           ("      - uses: ./.github/actions/optimised-dependencies\n", "")):
         if before not in text or not list(wrong_by_hand(text.replace(before, after, 1), needed)):
             yield f"compile.yml: nobody notices `{after.strip() or 'nothing'}` instead of `{before.strip()}`"
+
+
+# Which workflow starts the jobs of the other.
+BY_HAND = "by-hand.yml", verified.LISTS
+
+
+def rights(text):
+    """What each `permissions:` of a workflow allows, as pairs."""
+    return {(name, level) for block in re.findall(r"(?m)^ *permissions:\n((?:\s+(?:#.*|[\w-]+: \w+)\n)+)", text)
+            for name, level in re.findall(r"(?m)^\s+([\w-]+): (\w+)$", block)}
+
+
+def wrong_jobs_by_hand(starts, needed):
+    """by-hand.yml only starts the jobs that somebody has named, and must not touch the runs that count."""
+    if triggers(starts).keys() != {"workflow_dispatch"}:
+        yield "by-hand.yml: only somebody may start it, because a run by hand is evidence for nothing"
+    if triggers(needed).keys() != {"push", "pull_request", "workflow_call"}:
+        yield "rust.yml: only a push, a pull request and by-hand.yml may start it"
+    groups = [re.search(r"(?m)^concurrency:\n(?:  #.*\n)*  group: (.+)$", text)[1] for text in (starts, needed)]
+    if groups != ["by-hand-${{ github.ref }}", "rust-${{ github.event_name == 'push' && github.sha || github.ref }}"]:
+        yield f"by-hand.yml and rust.yml: does one end the runs of the other? Their groups are {groups}"
+    if ("\n    uses: ./.github/workflows/rust.yml\n    with:\n      jobs: ${{ needs.names.outputs.jobs }}\n"
+            not in starts):
+        yield "by-hand.yml does not start the jobs of rust.yml that by_hand.py gives"
+    # GitHub starts nothing at all then.
+    order = ["none", "read", "write"]
+    gives = dict(rights(starts.partition("\n  rust:\n")[2]))
+    if more := {f"{name}: {level}" for name, level in rights(needed)
+                if order.index(level) > order.index(gives.get(name, "none"))}:
+        yield f"by-hand.yml: jobs in rust.yml ask for more than it gives: {sorted(more)}"
+    can, parts = jobs_by_hand(needed), jobs_of(needed)
+    for job, name in names(needed).items():
+        part = parts[job]
+        if name == verified.PUBLISHES[verified.LISTS]:
+            if condition(part) != ("success() && github.repository == 'dashed/bitmagnet' && "
+                                   f"github.event_name == 'push' && github.ref == 'refs/heads/{verified.MAIN}'"):
+                yield f"rust.yml: {job} must only publish a successful push to the main line"
+            continue
+        if job not in can:
+            yield (f"rust.yml: {job} would also run if somebody asks for other jobs by hand. Its condition is, or "
+                   f"begins with: {asked(job)}")
+            continue
+        # The request is one more condition. Keep what the image decision on a pull request says.
+        expected = asked(job)
+        if image := next((image for image in IMAGES if f"docker/Dockerfile.{image}\n" in part), None):
+            expected += f" && contains(fromJSON(needs.images.outputs.build), '{image}')"
+            if can[job] != ["images"]:
+                yield f"rust.yml: {job} needs the decision of images"
+        if condition(part) != expected:
+            yield f"rust.yml: {job} should run when {expected}"
+        for step in re.split(r"(?m)^      - ", part):
+            if "\n          cache-to:" in step and "\n        if: github.event_name == 'push'\n" not in step:
+                yield f"rust.yml: {job} may only write a Docker cache on a push"
+        for other in can[job]:
+            if other not in can:
+                yield f"rust.yml: {job} needs {other}, which does not run by hand"
+
+
+def control_jobs_by_hand():
+    """Whether `wrong_jobs_by_hand` sees each of these, and what by_hand.py makes of names."""
+    starts, needed = ((verified.ROOT / WORKFLOWS / name).read_text() for name in BY_HAND)
+    for number, before, after in (
+            (0, "  workflow_dispatch:\n", "  push:\n  workflow_dispatch:\n"),
+            (0, "group: by-hand-", "group: rust-"),
+            (0, "jobs: ${{ needs.names.outputs.jobs }}", "jobs: ${{ inputs.jobs }}"),
+            (0, "      packages: write\n", ""), (0, "      actions: write\n", "      actions: read\n"),
+            (1, "  workflow_call:\n", "  workflow_dispatch:\n"),
+            (1, "  workflow_call:\n", "  workflow_dispatch:\n  workflow_call:\n"),
+            (1, "github.sha || github.ref", "github.sha || github.head_ref"),
+            (1, f"    if: {asked('test-pg')}\n", ""), (1, asked("test-pg"), asked("drive-pg")),
+            (1, asked("test-pg"), asked("test-pg") + " || true"), (1, asked("test-pg"), "true || " + asked("test-pg")),
+            (1, f"{asked('docker')}\n      && ", ""), (1, "\n  test-pg:\n", "\n  test-new:\n"),
+            (1, f"    if: {asked('images')}\n", ""),
+            (1, asked("cargo-deny"), asked("cargo-deny") + " && false"),
+            (1, "    needs: images\n", ""),
+            (1, "      && contains(fromJSON(needs.images.outputs.build), 'dht-crawler')\n", ""),
+            (1, "images.outputs.build), 'dht-crawler'", "images.outputs.build), 'dht-observe'"),
+            (1, "      github.event_name == 'push' &&", "      github.event_name != 'pull_request' &&"),
+            (1, "        if: github.event_name == 'push'\n", ""),
+            (1, "\n    permissions:\n      contents: read\n", "\n    permissions:\n      contents: write\n")):
+        texts = [starts, needed]
+        texts[number] = texts[number].replace(before, after, 1)
+        if texts == [starts, needed] or not list(wrong_jobs_by_hand(*texts)):
+            yield f"{BY_HAND[number]}: nobody notices `{after.strip() or 'nothing'}` instead of `{before.strip()}`"
+    jobs = {"a": [], "b": ["c"], "c": ["a"]}
+    for asks, expected in ((["a"], ",a,"), (["b"], ",a,b,c,"), (["c", "a", "c"], ",a,c,"),
+                           ([], None), (["a", "d"], None), (["A"], None), ([","], None)):
+        try:
+            found = chosen(asks, jobs)
+        except SystemExit:
+            found = None
+        if found != expected:
+            yield f"by_hand.py, {asks}: expected {expected}, found {found}"
 
 
 def control_states():
@@ -1024,13 +1316,14 @@ def control_states():
 
 def controls():
     wrong = [wrong for control in (control_judge, control_lists, control_compare, control_answers, control_states,
-                                   control_workflows, control_by_hand, control_own_page) for wrong in control()]
+                                   control_workflows, control_by_hand, control_jobs_by_hand,
+                                   control_own_page) for wrong in control()]
     here = verified.ROOT
-    for control in (control_merges, control_page, control_readme, control_line):
+    for control in (control_merges, control_page, control_readme, control_rows, control_line):
         with tempfile.TemporaryDirectory() as folder:
             verified.ROOT = Path(folder)
             wrong += control(folder)
     verified.ROOT = here
     print(*wrong, sep="\n", end="\n" if wrong else "")
-    print(f"{len(FAULTS)} answers of GitHub, and four small repositories: {len(wrong)} wrong")
+    print(f"{len(FAULTS)} answers of GitHub, and five small repositories: {len(wrong)} wrong")
     return 1 if wrong else 0

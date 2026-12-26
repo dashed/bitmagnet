@@ -7,11 +7,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use bitmagnet_db::SaveError;
 use bitmagnet_dht::{Id20, ScrapeBloomFilter};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use crate::batch_write::{DhtBatchWriteError, DhtBatchWriter};
+use crate::batch_write::DhtBatchWriter;
 
 use super::{
     dht_persist_source_channel, DhtPersistSourceRequest, DhtPersistSourceWorker,
@@ -27,7 +28,7 @@ const FIXTURE_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../testdata/parity/dht/dht_crawler_persist_sources.jsonl"
 ));
-const FIXTURE_SHA256: &str = "3a8886c57e072e979904995083f7ee0c795de129cd3946cf993c80a820c4bb7b";
+const FIXTURE_SHA256: &str = "ca4b89cfa7737c5875b3ed41f6eb9c694be1e31ad859e8330255e9158362d9db";
 
 const FIXTURE_IDS: [&str; 4] = [
     "production_source_factory_batcher_lifecycle_model_sql_and_schema_contract",
@@ -193,7 +194,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 16] = [
     (
         "internal/dhtcrawler/persist.go",
         include_bytes!("../../../../internal/dhtcrawler/persist.go"),
-        "a9d118742ebc41fb9350f7d358bf360f58a44e54700a08f8f38822399bf0f315",
+        "a606d54c325589221fdd3c3ce913e916206fca6bcc15c0869aa935a3dd211a64",
     ),
     (
         "internal/dhtcrawler/scrape.go",
@@ -241,7 +242,7 @@ const PREREQUISITE_FIXTURES: [(&str, &[u8], &str); 2] = [
     (
         "testdata/parity/dht/dht_crawler_scrape.jsonl",
         include_bytes!("../../../../testdata/parity/dht/dht_crawler_scrape.jsonl"),
-        "326c07c3799b5e9dccb91b6d74cfd218712a2f0aaf4155a6c868e3f8af48414c",
+        "6f0cb31dc46acb3b47d50c0d751e1a29bf9bc4d07435c9547a021c7f10d99029",
     ),
     (
         "testdata/parity/dht/scrape_bloom.jsonl",
@@ -519,12 +520,9 @@ impl ScriptWriter {
 }
 
 #[async_trait]
-impl DhtBatchWriter<Vec<DhtSourceWrite>> for ScriptWriter {
-    async fn write_batch(
-        &self,
-        sources: &Vec<DhtSourceWrite>,
-    ) -> Result<Vec<Id20>, DhtBatchWriteError> {
-        self.calls.lock().unwrap().push(sources.clone());
+impl DhtBatchWriter<DhtSourceWrite> for ScriptWriter {
+    async fn write_batch(&self, sources: &[DhtSourceWrite]) -> Result<Vec<Id20>, SaveError> {
+        self.calls.lock().unwrap().push(sources.to_vec());
         Ok(vec![])
     }
 

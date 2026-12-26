@@ -192,7 +192,6 @@ const ru = {
       reprocessLocalSearch: "Сопоставить контент через локальный поиск",
       reprocessOrphansOnly: "Обрабатывать только «осиротевшие» торренты",
       reprocessPending: "Задания добавлены в очередь",
-      reprocessPurge: "Очистить задания очереди",
       title: "Администратор",
     },
     facets: {

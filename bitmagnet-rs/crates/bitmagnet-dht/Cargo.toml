@@ -11,6 +11,8 @@ description = "BitTorrent DHT KRPC contracts and owned Tokio runtime."
 bendy.workspace = true
 bitmagnet-bloom = { path = "../bitmagnet-bloom" }
 bitmagnet-common = { path = "../bitmagnet-common" }
+bitmagnet-hash-rest = { path = "../bitmagnet-hash-rest" }
+bitmagnet-query-ids = { path = "../bitmagnet-query-ids" }
 bitmagnet-routing-tree = { path = "../bitmagnet-routing-tree" }
 fastrand.workspace = true
 getrandom.workspace = true
@@ -31,3 +33,9 @@ tracing-subscriber.workspace = true
 
 [lints]
 workspace = true
+
+# A program that `spock test` talks to on stdin and stdout.
+[[test]]
+name = "dht_drive"
+path = "tests/dht_drive.rs"
+harness = false

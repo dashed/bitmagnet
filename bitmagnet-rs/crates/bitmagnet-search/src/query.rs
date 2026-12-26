@@ -18,7 +18,7 @@
 //!    plus quotes and parens. It tokenises each word as [`crate::tokenizer`],
 //!    the index writer's analyzer, does; both are held to the same Go corpus, so
 //!    query lexemes equal indexed terms byte-for-byte.
-//! 2. [`tsquery_to_tantivy`] parses that `tsquery` string with Postgres operator
+//! 2. `parse_tsquery` parses that `tsquery` string with Postgres operator
 //!    precedence (`!` > `<->` > `&` > `|`) into a Tantivy [`Query`]. Plain
 //!    lexemes are searched across the four weight tiers `text_a..d` with the
 //!    A/B/C/D boosts (a [`DisjunctionMaxQuery`] of per-tier [`BoostQuery`]s).
@@ -35,29 +35,32 @@
 use std::collections::BTreeSet;
 use std::ops::Bound;
 
-use tantivy::collector::{Count, TopDocs};
+use anyhow::Context as _;
 use tantivy::query::{
     AllQuery, BooleanQuery, BoostQuery, DisjunctionMaxQuery, EmptyQuery, EnableScoring, Occur,
     PhrasePrefixQuery, PhraseQuery, Query, RangeQuery, TermQuery, Weight,
 };
-use tantivy::schema::{Field, IndexRecordOption, Schema, Value};
+use tantivy::schema::{Field, IndexRecordOption, Value};
 use tantivy::{
-    DocAddress, Index, IndexReader, Order, Score, Searcher, TantivyDocument, TantivyError, Term,
+    DocAddress, Index, IndexReader, Score, Searcher, TantivyDocument, TantivyError, Term,
 };
 
 pub use bitmagnet_fts::app_query_to_tsquery;
 use bitmagnet_model::ContentType as ModelContentType;
 
+use crate::best::{self, By};
 use crate::proto::{
-    Pagination, SearchFilters, SearchHit, SearchRequest, SearchResponse, SortBy, TorrentDocument,
+    Pagination, SearchFilters, SearchHit, SearchRequest, SearchResponse, TorrentDocument,
 };
 use crate::schema::Fields;
 
 /// Page size used when a request carries no [`Pagination`] message at all.
 const DEFAULT_LIMIT: usize = 20;
-/// Upper bound on the requested page size; `TopDocs` allocates a heap of this
-/// order, so an unbounded client value must not be honoured verbatim.
+/// Upper bound on the requested page size. All of a page is in memory, so an
+/// unbounded client value must not be honoured verbatim.
 const MAX_LIMIT: usize = 10_000;
+/// The fields that a search can be sorted by, besides `published_at`.
+const SORTED_BY: &[&str] = &["size", "seeders", "leechers", "files_count", "release_year"];
 /// `DisjunctionMaxQuery` tie-breaker: the best-scoring tier dominates, with a
 /// small bonus for the term also matching in other tiers. Approximates the
 /// additive nature of PG `ts_rank` without fully summing the tiers.
@@ -82,7 +85,8 @@ const PHRASE_GROUP_MAX_COMBINATIONS: usize = 64;
 /// Ordering is by relevance (the weight-tier boosted score) unless
 /// `request.sort` names a fast field (`size`, `seeders`, `leechers`,
 /// `files_count`, `release_year`, `published_at`); only the first sort key is
-/// honoured. `total_hits` is the full match count, independent of pagination.
+/// honoured, and the `score` is then `0.0`. Equal hits come in an order of their
+/// own, see [`crate::best`]. `total_hits` is the full match count, independent of pagination.
 ///
 /// # Errors
 /// Returns an error if the search or document retrieval fails.
@@ -95,32 +99,17 @@ pub fn run_search(
     let searcher = reader.searcher();
     let query = build_search_query(fields, &request.query, request.filters.as_ref());
 
-    // Total matches, ignoring pagination (Count skips scoring/enumeration).
-    let total_hits = searcher.search(&*query, &Count)? as u64;
-
     let (limit, offset) = pagination(request.pagination.as_ref());
-    let hits = if limit == 0 {
-        Vec::new()
-    } else {
-        collect_hits(&searcher, fields, &*query, limit, offset, &request.sort)?
-    };
-
-    Ok(SearchResponse { hits, total_hits })
-}
-
-/// Parse a Postgres-style `tsquery` string (as produced by
-/// [`app_query_to_tsquery`]) into a Tantivy [`Query`] over the weight tiers.
-///
-/// Supports lexemes (bare or `'single-quoted'`), the prefix marker `:*`, the
-/// operators `!` `<->` `&` `|`, and parentheses, parsed with Postgres precedence
-/// (`!` > `<->` > `&` > `|`). An empty/blank query becomes an [`AllQuery`].
-///
-/// # Errors
-/// Returns a [`tantivy::TantivyError`] if `schema` is missing a tier field — i.e.
-/// it was not produced by [`crate::schema::build_schema`].
-pub fn tsquery_to_tantivy(schema: &Schema, tsquery: &str) -> tantivy::Result<Box<dyn Query>> {
-    let fields = Fields::from_schema(schema)?;
-    Ok(lower(&parse_tsquery(tsquery), &fields))
+    let by = By::new(&request.sort, SORTED_BY);
+    let doc_id = |torrent: &TantivyDocument| doc_id(fields, torrent);
+    let page = offset..offset.saturating_add(limit);
+    let (hits, total) = best::page(&searcher, &*query, by, page, doc_id)?;
+    let hits = hits.into_iter();
+    let hits = hits.map(|hit| make_hit(&searcher, fields, hit.address, hit.score));
+    Ok(SearchResponse {
+        hits: hits.collect::<anyhow::Result<_>>()?,
+        total_hits: total as u64,
+    })
 }
 
 // ===========================================================================
@@ -838,75 +827,10 @@ fn pagination(p: Option<&Pagination>) -> (usize, usize) {
     }
 }
 
-/// A `u64` or `i64` fast field a sort key resolves to.
-enum FastType {
-    U64,
-    I64,
-}
-
-/// Resolve the first [`SortBy`] to a fast field and direction, or `None` to fall
-/// back to relevance ordering (empty sort, or an unknown/`relevance` field).
-fn sort_key(sort: &[SortBy]) -> Option<(&'static str, FastType, Order)> {
-    let first = sort.first()?;
-    let order = if first.descending {
-        Order::Desc
-    } else {
-        Order::Asc
-    };
-    let (name, ty) = match first.field.as_str() {
-        "size" => ("size", FastType::U64),
-        "seeders" => ("seeders", FastType::U64),
-        "leechers" => ("leechers", FastType::U64),
-        "files_count" => ("files_count", FastType::U64),
-        "release_year" => ("release_year", FastType::U64),
-        "published_at" => ("published_at", FastType::I64),
-        _ => return None,
-    };
-    Some((name, ty, order))
-}
-
-/// Collect one page of hits, ordered by relevance or by a fast field. Hits
-/// ordered by a fast field carry a `score` of `0.0` (relevance is not computed).
-fn collect_hits(
-    searcher: &Searcher,
-    fields: &Fields,
-    query: &dyn Query,
-    limit: usize,
-    offset: usize,
-    sort: &[SortBy],
-) -> anyhow::Result<Vec<SearchHit>> {
-    match sort_key(sort) {
-        None => {
-            let collector = TopDocs::with_limit(limit)
-                .and_offset(offset)
-                .order_by_score();
-            searcher
-                .search(query, &collector)?
-                .into_iter()
-                .map(|(score, addr)| make_hit(searcher, fields, addr, score))
-                .collect()
-        }
-        Some((name, FastType::U64, order)) => {
-            let collector = TopDocs::with_limit(limit)
-                .and_offset(offset)
-                .order_by_fast_field::<u64>(name, order);
-            searcher
-                .search(query, &collector)?
-                .into_iter()
-                .map(|(_, addr)| make_hit(searcher, fields, addr, 0.0))
-                .collect()
-        }
-        Some((name, FastType::I64, order)) => {
-            let collector = TopDocs::with_limit(limit)
-                .and_offset(offset)
-                .order_by_fast_field::<i64>(name, order);
-            searcher
-                .search(query, &collector)?
-                .into_iter()
-                .map(|(_, addr)| make_hit(searcher, fields, addr, 0.0))
-                .collect()
-        }
-    }
+/// What tells a row from all others, as `torrent_contents.id` does. A torrent can have several rows.
+fn doc_id(fields: &Fields, torrent: &TantivyDocument) -> anyhow::Result<String> {
+    let id = torrent.get_first(fields.doc_id).and_then(|v| v.as_str());
+    id.map(str::to_owned).context("a hit without its ID")
 }
 
 /// Reconstruct a [`SearchHit`] from a result document.
@@ -1000,9 +924,24 @@ fn u64_field(doc: &TantivyDocument, field: Field) -> u64 {
 mod tests {
     use super::*;
     use crate::index::{reader, register_tokenizer, writer};
+    use crate::proto::SortBy;
     use crate::proto::{ContentType, TorrentDocument};
     use crate::schema::build_schema;
     use tantivy::Index;
+
+    #[test]
+    fn the_tie_breaker_uses_the_whole_row_id() {
+        let fields = Fields::from_schema(&build_schema()).unwrap();
+        let mut doc = TantivyDocument::default();
+        assert!(doc_id(&fields, &doc).is_err());
+        let stored = "0123456789abcdef0123456789abcdef01234567:movie:tmdb:3";
+        doc.add_text(fields.doc_id, stored);
+        assert_eq!(
+            doc_id(&fields, &doc).unwrap(),
+            stored,
+            "a tie needs the complete stored row ID"
+        );
+    }
 
     // ---- Stage 1: app query -> tsquery parity with Go (tsquery_test.go) ----
 

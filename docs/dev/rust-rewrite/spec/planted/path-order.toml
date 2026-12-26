@@ -1,8 +1,11 @@
-# Equal candidates of the path index come in the same order wherever the index has put them, so a client
-# that reads page by page sees each torrent once. ../path_pages.spock models that.
+# Equal torrents come in the same order wherever an index has put them, so a client that reads page by
+# page sees each of them once. The path index and the main index share the code. ../path_pages.spock models that.
 
 [programs.pathsearch_order]
 cargo = "-p bitmagnet-search --test pathsearch_order"
+
+[programs.index_order]
+cargo = "-p bitmagnet-search --test index_order"
 
 [programs.best]
 cargo = "-p bitmagnet-search --lib"
@@ -18,18 +21,19 @@ databases = { BITMAGNET_SEARCH_TEST_DATABASE_URL = "bitmagnet_search_follow_test
 
 [[bugs]]
 name = "equal candidates are in the order of their place"
-file = "crates/bitmagnet-search/src/pathsearch/query.rs"
+file = "crates/bitmagnet-search/src/best.rs"
 edits = [
-  { old = "found.sort_unstable_by(|(left, a), (right, b)| a.place(left).cmp(&b.place(right)));", new = "found.sort_by(|(_, a), (_, b)| a.place(&[]).cmp(&b.place(&[])));" },
+  { old = "found.sort_unstable_by(|(left, a, _), (right, b, _)| (left, a).cmp(&(right, b)));", new = "found.sort_by_key(|(rank, _, _)| *rank);" },
 ]
 caught_by = [
   { program = "pathsearch_order", test = "equal_candidates_are_on_one_page_each", message = "torrents are on no page, and" },
+  { program = "index_order", test = "equal_torrents_are_on_one_page_each", message = "torrents are on no page, and" },
   { program = "path_pages", driver = "by_relevance", ends = "diverges", at = "write_again" },
 ]
 
 [[bugs]]
 name = "the limit counts before the info hashes are compared"
-file = "crates/bitmagnet-search/src/pathsearch/best.rs"
+file = "crates/bitmagnet-search/src/best.rs"
 edits = [
   { old = "found.retain(|it| it.rank >= last);", new = "found.truncate(self.limit);" },
 ]
@@ -39,7 +43,7 @@ caught_by = [
 
 [[bugs]]
 name = "one that is as good as the last is not looked at"
-file = "crates/bitmagnet-search/src/pathsearch/best.rs"
+file = "crates/bitmagnet-search/src/best.rs"
 edits = [
   { old = "if self.last.is_some_and(|last| rank < last) {", new = "if self.last.is_some_and(|last| rank <= last) {" },
 ]
@@ -49,23 +53,25 @@ caught_by = [
 
 [[bugs]]
 name = "scores are compared to the last bit"
-file = "crates/bitmagnet-search/src/pathsearch/best.rs"
+file = "crates/bitmagnet-search/src/best.rs"
 edits = [
   { old = "u64::from((score.to_bits() + (1 << (LOOSE_BITS - 1))) >> LOOSE_BITS)", new = "u64::from(score.to_bits())" },
 ]
 caught_by = [
-  { program = "pathsearch_order", test = "the_same_text_is_equal_in_every_segment", message = "segments " },
+  { program = "pathsearch_order", test = "the_same_text_is_equal_in_every_segment", message = "the same text is not equal in every segment" },
 ]
 
+# No driver sees this one. `by_a_word_that_all_have` has 400 more torrents, and by the formula of the score the better
+# text still is a step ahead of them: 2.6 steps of a 64th against 1.95. With the 4,000 of the unit test it is 0.26
+# against 0.2, and both are rounded to 0.
 [[bugs]]
 name = "scores are rounded to steps of one size"
-file = "crates/bitmagnet-search/src/pathsearch/best.rs"
+file = "crates/bitmagnet-search/src/best.rs"
 edits = [
   { old = "u64::from((score.to_bits() + (1 << (LOOSE_BITS - 1))) >> LOOSE_BITS)", new = "(score * 64.0).round() as u64" },
 ]
 caught_by = [
-  { program = "best", test = "pathsearch::best::tests::only_torrents_that_are_equal_in_everything_cost_more", message = "looked_at: 4000, fetched: 100" },
-  { program = "path_pages", driver = "by_a_word_that_all_have", ends = "diverges", at = "init" },
+  { program = "best", test = "best::tests::only_torrents_that_are_equal_in_everything_cost_more", message = "looked_at: 4000, fetched: 100" },
 ]
 
 # A torrent that is written again comes to the front.
@@ -115,7 +121,7 @@ caught_by = [
 
 [[bugs]]
 name = "only the first file is searched"
-file = "crates/bitmagnet-search/src/pathsearch/best.rs"
+file = "crates/bitmagnet-search/src/best.rs"
 edits = [
   { old = "let mut found = segments.into_iter().flatten().collect();", new = "let mut found = segments.into_iter().take(1).flatten().collect();" },
 ]
@@ -126,7 +132,7 @@ caught_by = [
 
 [[bugs]]
 name = "the smallest first is the largest first"
-file = "crates/bitmagnet-search/src/pathsearch/best.rs"
+file = "crates/bitmagnet-search/src/best.rs"
 edits = [
   { old = "Order::Asc => !value,", new = "Order::Asc => value," },
 ]
@@ -136,7 +142,7 @@ caught_by = [
 
 [[bugs]]
 name = "the newest of the equal ones does not come first"
-file = "crates/bitmagnet-search/src/pathsearch/best.rs"
+file = "crates/bitmagnet-search/src/best.rs"
 edits = [
   { old = "let rank = [first, time(&self.published_at, doc), size];", new = "let rank = [first, 0, size];" },
 ]
@@ -145,10 +151,43 @@ caught_by = [
 ]
 
 [[bugs]]
-name = "a search finds nothing"
-file = "crates/bitmagnet-search/src/pathsearch/query.rs"
+name = "a later page is read from the first place that is in doubt"
+file = "crates/bitmagnet-search/src/best.rs"
 edits = [
-  { old = "found.truncate(limit);", new = "found.clear();" },
+  { old = "found.into_iter().skip(page.start - before)", new = "found.into_iter()" },
+]
+caught_by = [
+  { program = "index_order", test = "equal_torrents_are_on_one_page_each", message = "torrents are on no page, and" },
+  { program = "path_pages", driver = "main_by_relevance", ends = "diverges", at = "read" },
+]
+
+[[bugs]]
+name = "the rows of a torrent have the same ID in the main index"
+file = "crates/bitmagnet-search/src/query.rs"
+edits = [
+  { old = "id.map(str::to_owned).context(", new = "id.map(|id| id[..40].to_owned()).context(" },
+]
+caught_by = [
+  # Both rows can fit on the same page. Check the key even when their order happens to be right.
+  { program = "best", test = "query::tests::the_tie_breaker_uses_the_whole_row_id", message = "a tie needs the complete stored row ID" },
+]
+
+[[bugs]]
+name = "only the page itself is compared by its IDs"
+file = "crates/bitmagnet-search/src/best.rs"
+edits = [
+  { old = "    let before = found.partition_point(|it| it.rank > first);\n    found.truncate(found.partition_point(|it| it.rank >= last));", new = "    let before = page.start;\n    found.truncate(page.end);" },
+]
+caught_by = [
+  { program = "best", test = "best::tests::a_later_page_reads_only_the_ids_that_can_be_on_it", message = "15..25" },
+  { program = "index_order", test = "equal_torrents_are_on_one_page_each", message = "torrents are on no page, and" },
+]
+
+[[bugs]]
+name = "a search finds nothing"
+file = "crates/bitmagnet-search/src/best.rs"
+edits = [
+  { old = "hits.take(page.len())", new = "hits.take(0)" },
 ]
 caught_by = [
   { program = "path_pages", driver = "by_relevance", ends = "diverges", at = "init" },

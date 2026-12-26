@@ -103,7 +103,7 @@ struct ResultFields<'a> {
     published_at: i64,
     seeders: Option<u32>,
     leechers: Option<u32>,
-    files_attr_count: Option<u32>,
+    number_of_files: Option<u32>,
     video_resolution: Option<VideoResolution>,
     video_codec: Option<&'a str>,
     release_group: Option<&'a str>,
@@ -125,7 +125,7 @@ impl<'a> From<&'a SearchResultItem> for ResultFields<'a> {
             published_at: row.published_at.seconds(),
             seeders: row.max_source_seeders,
             leechers: row.max_source_leechers,
-            files_attr_count: row.files_attr_count,
+            number_of_files: row.number_of_files,
             video_resolution: row.video_resolution,
             video_codec: row.video_codec.as_deref(),
             release_group: row.release_group.as_deref(),
@@ -178,13 +178,9 @@ fn map_fields(row: ResultFields<'_>) -> Item {
             (u64::from(seeders) + u64::from(leechers)).to_string(),
         ));
     }
-    // Match live Go's observable `files` attr: emit `len(Torrent.Files)` (which
-    // Go's AfterFind derives from the `files_data` blob), NOT
-    // `torrent_contents.files_count`. `files_attr_count` is the presence-gated
-    // summary count that equals `len(files_data)`; it is `None` (attr omitted)
-    // exactly when Go's blob is absent. See `SearchResultItem::files_attr_count`.
-    if let Some(files_attr_count) = row.files_attr_count.filter(|count| *count > 0) {
-        attrs.push(attr("files", files_attr_count.to_string()));
+    // Go shows the length of the list. MIRROR-SPEC.md says where that differs.
+    if let Some(number_of_files) = row.number_of_files {
+        attrs.push(attr("files", number_of_files.to_string()));
     }
     if let Some(release_year) = row.release_year {
         attrs.push(attr("year", release_year.to_string()));
@@ -284,7 +280,7 @@ mod tests {
             published_at: 0,
             seeders: Some(5),
             leechers: Some(7),
-            files_attr_count: Some(4),
+            number_of_files: Some(4),
             video_resolution: Some(VideoResolution::V1080p),
             video_codec: Some("x265"),
             release_group: Some("ExampleTeam"),

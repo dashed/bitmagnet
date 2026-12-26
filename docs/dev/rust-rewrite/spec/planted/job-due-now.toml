@@ -1,5 +1,4 @@
-# The Rust side of a job that is due now. planted-bugs.yml migrates the database before it plants anything, so
-# bugs in the function itself (migration 43) are not in this list.
+# The Rust side of a job that is due now. Bugs in the function itself are in `ensure-job`.
 
 [programs.ensure_job]
 cargo = "-p bitmagnet-queue --test ensure_job"

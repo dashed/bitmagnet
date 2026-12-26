@@ -590,6 +590,7 @@ test metadata_exchange_with_who_has_it {
 test metadata_exchange_with_a_liar {
     ..metadata_exchange_with_who_has_it;
     model = driven_by_a_liar;
+    disabled_every = 0;
     seeds = 150;
 }
 

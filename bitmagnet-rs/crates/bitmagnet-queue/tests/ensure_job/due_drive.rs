@@ -6,7 +6,6 @@
 //! knows itself which calls have ended, and which jobs were claimed since.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufRead as _, Write as _};
 
 use anyhow::{bail, ensure, Context as _, Result};
 use bitmagnet_queue::QueueJob;
@@ -16,10 +15,10 @@ use super::caller::{job, Asks, Caller, Insert, Stop};
 use super::cases::{list, numbered, A};
 use super::database::Database;
 use super::due_now::add_failed;
+use super::talk::{self, Steps};
 use super::worker::{End, Worker};
 
 const DRIVE: &str = "SPOCK_DRIVE_JOB_DUE_NOW";
-const REPLIES: &str = "SPOCK_DRIVE_REPLIES";
 
 const CRAWLER: &str = "crawler";
 const CALLERS: [&str; 3] = [CRAWLER, "user", "other_user"];
@@ -109,15 +108,9 @@ struct Drive {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "started by docs/dev/rust-rewrite/spec/drive-job-due-now.sh"]
 async fn drive() {
-    let Ok(settings) = std::env::var(DRIVE) else {
-        println!("{DRIVE} is not set, run by spock test");
+    let Some(settings) = talk::settings(DRIVE) else {
         return;
     };
-    let replies = std::env::var_os(REPLIES).expect("the way back to spock");
-    let mut replies = std::fs::OpenOptions::new()
-        .write(true)
-        .open(replies)
-        .expect("open the way back to spock");
     let mut drive = Drive {
         settings: Settings::read(&settings).expect("the settings"),
         database: Database::copy("due_drive").await,
@@ -127,23 +120,7 @@ async fn drive() {
         failures: 0,
         busiest: 0,
     };
-    for line in std::io::stdin().lock().lines() {
-        let request: Value = serde_json::from_str(&line.expect("a request")).expect("JSON");
-        let taken = match request["op"].as_str() {
-            Some("quit") => break,
-            Some("reset") => drive.reset().await.map(|()| true),
-            Some("step") => drive.step(&request).await,
-            _ => panic!("unknown request {request}"),
-        };
-        let reply = match taken {
-            Ok(took) => (drive.state().await).map(
-                |state| json!({ "outcome": if took { "took" } else { "refused" }, "state": state }),
-            ),
-            Err(error) => Err(error),
-        };
-        let reply = reply.unwrap_or_else(|error| json!({ "error": format!("{error:#}") }));
-        writeln!(replies, "{reply}").expect("answer spock");
-    }
+    talk::answer(&mut drive).await;
     drive.end_all().await.expect("end what is open");
     drop(drive.worker);
     drive.database.drop().await;
@@ -157,68 +134,6 @@ impl Drive {
             }
         }
         self.worker.abandon().await
-    }
-
-    /// The job is there, and has failed.
-    async fn reset(&mut self) -> Result<()> {
-        self.end_all().await?;
-        self.database.empty().await;
-        add_failed(&self.database, &self.job, 1).await;
-        self.failures = 0;
-        self.busiest = 0;
-        Ok(())
-    }
-
-    /// Takes spock's step. `false` if that isn't possible now.
-    async fn step(&mut self, request: &Value) -> Result<bool> {
-        if self.settings.refuses {
-            return Ok(false);
-        }
-        let arg = &request["args"][0];
-        let caller = || {
-            (CALLERS.into_iter())
-                .find(|name| arg == *name)
-                .context("a caller")
-        };
-        let number = || -> Result<usize> { Ok(serde_json::from_value(arg.clone())?) };
-        let action = request["action"].as_str().unwrap_or_default();
-        match action.rsplit("::").next().unwrap_or_default() {
-            "looks" => self.looks(caller()?).await,
-            step @ ("commits" | "rolls_back") => {
-                let name = caller()?;
-                if !matches!(self.callers.get(name), Some(Phase::Ready(_))) {
-                    return Ok(false);
-                }
-                let Some(Phase::Ready(caller)) = self.callers.remove(name) else {
-                    unreachable!("it is ready");
-                };
-                if step == "commits" {
-                    caller.commit().await?;
-                    self.callers.insert(name, Phase::Answered { served: false });
-                } else {
-                    caller.kill(&self.database).await?;
-                }
-                Ok(true)
-            }
-            "claims" => self.claims(number()?).await,
-            step @ ("ends" | "fails") => {
-                let jobs = self.jobs().await?;
-                let Some(job) = jobs.get(&number()?).filter(|job| job.runs()) else {
-                    return Ok(false);
-                };
-                let end = if step == "ends" {
-                    End::Done { left: Vec::new() }
-                } else if self.failures < self.settings.failures {
-                    self.failures += 1;
-                    End::Failed
-                } else {
-                    return Ok(false);
-                };
-                self.worker.end(&self.database, &job.id, end).await?;
-                Ok(true)
-            }
-            other => bail!("the driver has no step {other}"),
-        }
     }
 
     /// The whole call. One that has to wait for another is taken back.
@@ -297,6 +212,69 @@ impl Drive {
             jobs.insert(number, Seen { id, is_due, locks });
         }
         Ok(jobs)
+    }
+}
+
+impl Steps for Drive {
+    /// The job is there, and has failed.
+    async fn reset(&mut self, _seed: u64) -> Result<()> {
+        self.end_all().await?;
+        self.database.empty().await;
+        add_failed(&self.database, &self.job, 1).await;
+        self.failures = 0;
+        self.busiest = 0;
+        Ok(())
+    }
+
+    /// Takes spock's step. `false` if that isn't possible now.
+    async fn step(&mut self, action: &str, args: &Value) -> Result<bool> {
+        if self.settings.refuses {
+            return Ok(false);
+        }
+        let arg = &args[0];
+        let caller = || {
+            (CALLERS.into_iter())
+                .find(|name| arg == *name)
+                .context("a caller")
+        };
+        let number = || -> Result<usize> { Ok(serde_json::from_value(arg.clone())?) };
+        match action {
+            "looks" => self.looks(caller()?).await,
+            step @ ("commits" | "rolls_back") => {
+                let name = caller()?;
+                if !matches!(self.callers.get(name), Some(Phase::Ready(_))) {
+                    return Ok(false);
+                }
+                let Some(Phase::Ready(caller)) = self.callers.remove(name) else {
+                    unreachable!("it is ready");
+                };
+                if step == "commits" {
+                    caller.commit().await?;
+                    self.callers.insert(name, Phase::Answered { served: false });
+                } else {
+                    caller.kill(&self.database).await?;
+                }
+                Ok(true)
+            }
+            "claims" => self.claims(number()?).await,
+            step @ ("ends" | "fails") => {
+                let jobs = self.jobs().await?;
+                let Some(job) = jobs.get(&number()?).filter(|job| job.runs()) else {
+                    return Ok(false);
+                };
+                let end = if step == "ends" {
+                    End::Done { left: Vec::new() }
+                } else if self.failures < self.settings.failures {
+                    self.failures += 1;
+                    End::Failed
+                } else {
+                    return Ok(false);
+                };
+                self.worker.end(&self.database, &job.id, end).await?;
+                Ok(true)
+            }
+            other => bail!("the driver has no step {other}"),
+        }
     }
 
     async fn state(&mut self) -> Result<Value> {

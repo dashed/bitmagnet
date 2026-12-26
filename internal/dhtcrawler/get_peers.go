@@ -8,8 +8,8 @@ import (
 	"net/netip"
 	"time"
 
+	"github.com/bitmagnet-io/bitmagnet/internal/concurrency"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol/dht/ktable"
-	"github.com/bitmagnet-io/bitmagnet/internal/protocol/dht/server"
 )
 
 func (c *crawler) runGetPeers(ctx context.Context) {
@@ -107,7 +107,7 @@ func somePeers(peers []netip.AddrPort) []netip.AddrPort {
 // dropUnanswered drops a node that has not answered a query. If the query was never sent, that says
 // nothing about the node, and it stays.
 func (c *crawler) dropUnanswered(err error, command ktable.Command) {
-	if !errors.Is(err, server.ErrAddrBusy) {
+	if !errors.Is(err, concurrency.ErrBusy) {
 		c.kTable.BatchCommand(command)
 	}
 }

@@ -13,9 +13,13 @@ mod caller;
 mod cases;
 #[path = "../consume/mod.rs"]
 mod consume;
+mod cover;
 mod database;
 mod drive;
 mod due_drive;
 mod due_now;
 mod go;
+mod session;
+mod splits_drive;
+mod talk;
 mod worker;

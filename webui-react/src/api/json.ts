@@ -4,6 +4,7 @@ import { type Backend, type HttpRequest, type Operation, secondsAgo, unlessEmpty
 import { type Failure, OTHER_SERVER } from "./failure";
 import type { components, paths } from "./generated/openapi";
 import type {
+  Changes,
   Content,
   FacetCount,
   Job,
@@ -186,6 +187,7 @@ function torrentItem(item: Schemas["TorrentItem"]): TorrentItem {
     seeders: item.seeders ?? null,
     title: item.title,
     torrent: {
+      createdAt: item.torrent.createdAt ?? null,
       fileExtensions: item.torrent.fileExtensions,
       filesCount: item.torrent.filesCount ?? null,
       magnetUri: item.torrent.magnetUri,
@@ -229,6 +231,7 @@ const torrentDetail = (torrent: Schemas["TorrentDetail"]): TorrentDetail => ({
         title: torrent.classified.title,
       }
     : null,
+  createdAt: torrent.createdAt ?? null,
   dhtFirstSeenAt: torrent.dhtFirstSeenAt ?? null,
   dhtLastSeenAt: torrent.dhtLastSeenAt ?? null,
   dhtSeenCount: torrent.dhtSeenCount,
@@ -281,8 +284,27 @@ const job = (from: Schemas["QueueJob"]): Job => ({
 /** The server takes no longer list. The page itself leaves out the tags that the torrent has. */
 const MOST_EXCLUDED_TAGS = 100;
 
+// The changes
+
+const tagChange = ({ change, tags }: Changes["changeTags"]): Schemas["TagChange"] =>
+  change === "put" ? { add: tags } : change === "delete" ? { remove: tags } : { set: tags };
+
+const whichTorrents = (torrents: Changes["reprocessMany"]["torrents"]): Schemas["Which"] =>
+  typeof torrents === "string" ? torrents : { contentTypes: torrents };
+
+/** Browsers have `crypto.randomUUID` only for a page that came over HTTPS. */
+function newId(): string {
+  const bytes = Array.from(crypto.getRandomValues(new Uint8Array(16)));
+  const digits = bytes.map((byte) => byte.toString(16).padStart(2, "0")).join("");
+
+  return digits.replace(/^(.{8})(.{4})(.{4})(.{4})/, "$1-$2-$3-$4-");
+}
+
+const allDone = () => 0;
+
 /** What the server has so far. */
 type Ready =
+  | keyof Changes
   | "countJobs"
   | "countTorrents"
   | "health"
@@ -298,6 +320,11 @@ type Ready =
 export const json: Backend<Ready> = {
   failure,
   operations: {
+    changeTags: post(
+      "/api/torrents/tags",
+      (request) => ({ change: tagChange(request), infoHashes: request.infoHashes }),
+      allDone,
+    ),
     countJobs: post(
       "/api/queue/jobs",
       () => ({ limit: 1 }),
@@ -307,6 +334,17 @@ export const json: Backend<Ready> = {
       "/api/torrents/search",
       () => ({ limit: 1 }),
       ({ total }) => ({ count: total.count, isEstimate: total.isEstimate }),
+    ),
+    deleteTorrents: post(
+      "/api/torrents/delete",
+      ({ torrents }) => ({
+        // The server can't tell one without a time from another one, and then says no.
+        torrents: torrents.map(({ createdAt, infoHash }) => ({
+          createdAt: createdAt ?? "",
+          infoHash,
+        })),
+      }),
+      allDone,
     ),
     health: get("/api/health", ({ checks, status, workers }) => ({
       checks: checks.map(({ checkedAt, error, key, status }) => ({
@@ -333,6 +371,15 @@ export const json: Backend<Ready> = {
         total,
       }),
     ),
+    purgeJobs: post(
+      "/api/queue/purge",
+      ({ queues, statuses }) => ({
+        queues: unlessEmpty(queues) ?? null,
+        statuses: unlessEmpty(statuses) ?? null,
+      }),
+      // Those that a worker has can be left at the end, too.
+      ({ done, left }) => (done ? 0 : left),
+    ),
     queueMetrics: post(
       "/api/queue/metrics",
       ({ bucketDuration, lastSeconds, queue }) => ({
@@ -349,6 +396,21 @@ export const json: Backend<Ready> = {
           status,
           waitedSeconds: waitedSeconds ?? null,
         })),
+    ),
+    reprocessMany: post(
+      "/api/queue/reprocess",
+      ({ lookup, rematch, torrents }) => ({
+        rematch,
+        requestId: newId(),
+        search: lookup,
+        torrents: whichTorrents(torrents),
+      }),
+      allDone,
+    ),
+    reprocessTorrents: post(
+      "/api/torrents/reprocess",
+      ({ infoHashes, lookup, rematch }) => ({ infoHashes, rematch, search: lookup }),
+      allDone,
     ),
     searchTorrents: post("/api/torrents/search", searchBody, torrentPage),
     suggestTags: post(

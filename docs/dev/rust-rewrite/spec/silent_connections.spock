@@ -1,0 +1,588 @@
+// What a program has of its pool of connections when PostgreSQL falls silent on them.
+//
+// Code: Connection in bitmagnet-db. The tests at the end have real transactions take these steps, with
+// a proxy between them and PostgreSQL.
+//
+// A silent connection looks like any other. PostgreSQL's machine is gone, or something on the way has
+// forgotten the connection, and nobody says so. New connections work, or they do again once PostgreSQL
+// is back, and a silent one never does. So nobody may wait for long for a silent one, and it must not
+// keep its place in the pool.
+//
+// "A while" is how long PostgreSQL may take to answer on a connection that nobody uses.
+
+const PLACES: Nat;
+const CALLERS: Nat;
+// How many whiles a caller has, for the wait and for its transaction. If it has no connection until
+// then, it hears that.
+const LIMIT: Nat;
+const DESIGN: Design;
+
+type Design =
+    | Right
+    // As sqlx does it by itself, before a connection is used and when it comes back.
+    | WaitsBeforeTheUse
+    | WaitsOnTheWayBack
+    | AsksOneAfterTheOther
+    // After one was silent.
+    | ClosesTheOthersUnasked
+    | GivesNobodyAny
+    | TellsNobodyThatThereIsNone
+
+type Caller = 0..CALLERS;
+
+type Phase =
+// One connection is being asked for the caller.
+    | AsksOne
+    // All that nobody used are.
+    | AsksAll
+    // For a place.
+    | Queues
+    // It has a place, and a new connection is being opened, on which PostgreSQL does not answer.
+    | Opens
+
+struct State {
+    has: Set<Caller>,
+    waiting: Set<Caller>,
+    // Whoever was told that there is no connection.
+    refused: Set<Caller>,
+    // Connections that nobody uses.
+    idle: Nat,
+    // All places that are taken.
+    open: Nat,
+    // How many the last step has closed and counted because they were silent.
+    counted: Nat,
+
+    // What can't be seen from outside.
+
+    // Whether PostgreSQL answers on new connections.
+    is_there: Bool,
+    phases: Map<Caller, Phase>,
+    // In which order places are given out.
+    queue: Seq<Caller>,
+    // Of the connections in use, those on which nothing is heard any more, and how many of the idle ones.
+    has_silent: Set<Caller>,
+    idle_silent: Nat,
+    // The silent ones that are being asked before their use and on their way back, and those that have
+    // been for longer than a while.
+    asked: Nat,
+    coming_back: Nat,
+    asked_for_long: Nat,
+
+    // For how many whiles callers have waited and had their connection.
+    age: Map<Caller, Nat>,
+
+    // For the rules: how long callers have waited since the last silence, where 2 is "or longer", and
+    // what was closed although it worked.
+    waited: Map<Caller, Nat>,
+    closed_although_good: Nat,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            has: {},
+            waiting: {},
+            refused: {},
+            idle: 0,
+            open: 0,
+            counted: 0,
+            is_there: true,
+            phases: {},
+            queue: [],
+            has_silent: {},
+            idle_silent: 0,
+            asked: 0,
+            coming_back: 0,
+            asked_for_long: 0,
+            age: {},
+            waited: {},
+            closed_although_good: 0,
+        }
+    }
+
+    // --- The code
+
+    fn idle_good(self) -> Nat {
+        (self.idle - self.idle_silent).to_nat()
+    }
+
+    fn no_longer_waits(self, c: Caller) -> State {
+        Self {
+            ..self,
+            waiting: self.waiting - {c},
+            phases: self.phases.remove(c),
+            queue: self.queue.filter(fn(other) { other != c }),
+            waited: self.waited.remove(c),
+        }
+    }
+
+    fn gets_one(self, c: Caller) -> State {
+        Self {
+            ..self.no_longer_waits(c),
+            has: self.has | {c},
+        }
+    }
+
+    fn opening(self) -> Int {
+        {c for c in self.waiting if self.phases[c] == Opens}.len()
+    }
+
+    // What it waits for goes on without it, but not a connection that is being opened.
+    fn gives_up(self, c: Caller) -> State {
+        let opens = self.phases[c] == Opens;
+        Self {
+            ..self.no_longer_waits(c),
+            age: self.age.remove(c),
+            open: if opens { (self.open - 1).to_nat() } else { self.open },
+        }
+    }
+
+    // The silent ones came back before all others, so they are the first to be taken.
+    fn asks_one(self, c: Caller) -> State {
+        if self.idle == 0 {
+            self.queues(c)
+        } else if self.idle_silent > 0 {
+            Self {
+                ..self,
+                idle: (self.idle - 1).to_nat(),
+                idle_silent: (self.idle_silent - 1).to_nat(),
+                asked: self.asked + 1,
+                phases: self.phases.update(c, AsksOne),
+            }
+        } else {
+            Self {
+                ..self,
+                idle: (self.idle - 1).to_nat(),
+            }.gets_one(c)
+        }
+    }
+
+    fn asks_all(self, c: Caller) -> State {
+        if self.idle == 0 {
+            self.queues(c)
+        } else {
+            let good = if DESIGN == ClosesTheOthersUnasked { 0 } else { self.idle_good() };
+            let bad = self.idle_silent;
+            let left = Self {
+                ..self,
+                idle: good,
+                idle_silent: 0,
+                asked: self.asked + bad,
+                open: (self.open - (self.idle_good() - good)).to_nat(),
+                closed_although_good:
+                    self.closed_although_good + (self.idle_good() - good).to_nat(),
+            };
+            if good > 0 {
+                Self {
+                    ..left,
+                    idle: (good - 1).to_nat(),
+                }.gets_one(c)
+            } else {
+                Self {
+                    ..left,
+                    phases: left.phases.update(c, AsksAll),
+                }
+            }
+        }
+    }
+
+    fn queues(self, c: Caller) -> State {
+        Self {
+            ..self,
+            phases: self.phases.update(c, Queues),
+            queue: self.queue ++ [c],
+        }
+    }
+
+    // Whoever is first gets what has come back, or a new one if there is room.
+    fn settled(self) -> State {
+        if self.queue == [] || DESIGN == GivesNobodyAny {
+            self
+        } else {
+            let first = self.queue[0];
+            if self.idle_good() > 0 {
+                Self {
+                    ..self.gets_one(first),
+                    idle: (self.idle - 1).to_nat(),
+                }.settled()
+            } else if self.open >= PLACES {
+                self
+            } else if self.is_there {
+                Self {
+                    ..self.gets_one(first),
+                    open: self.open + 1,
+                }.settled()
+            } else {
+                Self {
+                    ..self,
+                    open: self.open + 1,
+                    phases: self.phases.update(first, Opens),
+                    queue: self.queue.filter(fn(other) { other != first }),
+                }.settled()
+            }
+        }
+    }
+
+    // --- Steps
+
+    action asks(self, c: Caller) -> State {
+        require !(c in self.has) && !(c in self.waiting);
+        Self {
+            ..self,
+            waiting: self.waiting | {c},
+            refused: self.refused - {c},
+            age: self.age.update(c, 0),
+            waited: self.waited.update(c, 0),
+            counted: 0,
+        }.asks_one(c).settled()
+    }
+
+    fn can_commit(self, c: Caller) -> Bool {
+        c in self.has && !(c in self.has_silent) && self.age[c] <= LIMIT
+    }
+
+    // Commits, and the connection goes back.
+    action commits(self, c: Caller) -> State {
+        require self.can_commit(c);
+        Self {
+            ..self,
+            has: self.has - {c},
+            age: self.age.remove(c),
+            idle: self.idle + 1,
+            counted: 0,
+        }.settled()
+    }
+
+    // The answer to the COMMIT is the last that is heard on any connection.
+    action commits_before_a_silence(self, c: Caller) -> State {
+        require self.can_commit(c);
+        let left = Self {
+            ..self,
+            has: self.has - {c},
+            age: self.age.remove(c),
+        }.all_silent();
+        Self {
+            ..left,
+            coming_back: left.coming_back + 1,
+        }
+    }
+
+    // It drops its transaction, or nobody waits for it any more.
+    action leaves(self, c: Caller) -> State {
+        require c in self.has || c in self.waiting;
+        let left = if c in self.has {
+            Self {
+                ..self,
+                open: (self.open - 1).to_nat(),
+                has: self.has - {c},
+                age: self.age.remove(c),
+                has_silent: self.has_silent - {c},
+            }
+        } else {
+            self.gives_up(c)
+        };
+        Self {
+            ..left,
+            counted: 0,
+        }.settled()
+    }
+
+    fn all_silent(self) -> State {
+        Self {
+            ..self,
+            has_silent: self.has,
+            idle_silent: self.idle,
+            waited: {c -> 0 for c in self.waiting},
+            counted: 0,
+        }
+    }
+
+    action falls_silent(self) -> State {
+        require self.idle_good() > 0 || self.has_silent != self.has;
+        self.all_silent()
+    }
+
+    action goes_away(self) -> State {
+        require self.is_there;
+        Self {
+            ..self.all_silent(),
+            is_there: false,
+        }
+    }
+
+    action is_back(self) -> State {
+        require !self.is_there;
+        Self {
+            ..self,
+            is_there: true,
+            counted: 0,
+        }
+    }
+
+    // First, the time of some callers is over. Then those that were waiting for an answer go on, in any
+    // order.
+    action a_while_passes(self) -> State {
+        require self.asked + self.coming_back > 0 || self.waiting != {};
+        let late = if DESIGN == TellsNobodyThatThereIsNone {
+            {}
+        } else {
+            {c for c in self.waiting if self.age[c] == LIMIT}
+        };
+        let told = Self {
+            ..self.all_give_up(late),
+            refused: self.refused | late,
+        };
+        told.settled().is_answered_or_not()
+    }
+
+    fn all_give_up(self, callers: Set<Caller>) -> State {
+        if callers == {} {
+            self
+        } else {
+            let c = callers.min();
+            self.gives_up(c).all_give_up(callers - {c})
+        }
+    }
+
+    action is_answered_or_not(self) -> State {
+        let ended = match DESIGN {
+            WaitsBeforeTheUse => self.coming_back,
+            WaitsOnTheWayBack => self.asked,
+            _ => self.asked + self.coming_back,
+        };
+        let done = Self {
+            ..self,
+            open: (self.open - ended).to_nat(),
+            counted: ended,
+            asked: 0,
+            coming_back: 0,
+            asked_for_long: (self.asked_for_long + self.asked + self.coming_back - ended).to_nat(),
+            age: {c -> {self.age[c] + 1, LIMIT + 1}.min() for c in self.waiting | self.has},
+            waited: {c -> {self.waited[c] + 1, 2}.min() for c in self.waiting},
+        };
+        let asked_one = {c for c in self.waiting if self.phases[c] == AsksOne};
+        let asked_all = {c for c in self.waiting if self.phases[c] == AsksAll};
+        if DESIGN == WaitsBeforeTheUse {
+            done.settled()
+        } else {
+            any order in State::orders(asked_one | asked_all) {
+                done.go_on(order, asked_all).settled()
+            }
+        }
+    }
+
+    fn orders(callers: Set<Caller>) -> Set<Seq<Caller>> {
+        if callers == {} {
+            {[]}
+        } else {
+            {[first] ++ rest for first in callers, rest in State::orders(callers - {first})}
+        }
+    }
+
+    fn go_on(self, order: Seq<Caller>, asked_all: Set<Caller>) -> State {
+        if order == [] {
+            self
+        } else {
+            let c = order[0];
+            let next = if c in asked_all {
+                self.queues(c)
+            } else if DESIGN == AsksOneAfterTheOther {
+                self.asks_one(c)
+            } else {
+                self.asks_all(c)
+            };
+            next.go_on(order.filter(fn(other) { other != c }), asked_all)
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any c: Caller {
+                self.asks(c),
+                self.commits(c),
+                self.commits_before_a_silence(c),
+                self.leaves(c),
+            },
+            self.falls_silent(),
+            self.goes_away(),
+            self.is_back(),
+            self.a_while_passes(),
+        }
+    }
+
+    // All connections are unused when all fall silent, and then one caller asks. Chance seldom gets there.
+    action next_one_asks_after_a_silence(self) -> State {
+        any {
+            any c: Caller {
+                require self.idle == 0;
+                self.asks(c)
+            },
+            any c: Caller {
+                require self.has.len() == CALLERS || self.idle_good() > 0;
+                self.commits(c)
+            },
+            {
+                require self.idle_good() == PLACES;
+                self.falls_silent()
+            },
+            {
+                require self.idle_good() == 0 && self.idle_silent > 0 && self.waiting == {};
+                self.asks(0)
+            },
+            {
+                require self.waiting != {};
+                self.a_while_passes()
+            },
+        }
+    }
+
+    // --- Rules. They do not ask how the code works.
+
+    fn no_more_are_open_than_there_are_places(self) -> Bool {
+        let silent = self.asked + self.coming_back + self.asked_for_long;
+        self.open <= PLACES && self.has.len() + self.opening() + self.idle + silent == self.open
+    }
+
+    fn a_silent_one_soon_loses_its_place(self) -> Bool {
+        self.asked_for_long == 0
+    }
+
+    // One silent connection costs a caller a while, and all others together one more. Then it waits
+    // only for other callers, or for PostgreSQL to answer on a new one.
+    fn whoever_waits_waits_for_others(self) -> Bool {
+        all c in self.waiting {
+            self.waited[c] >= 2
+            ==> self.phases[c] == Opens || self.has.len() + self.opening() == PLACES
+        }
+    }
+
+    fn whoever_waits_hears_in_time(self) -> Bool {
+        all c in self.waiting {
+            self.age[c] <= LIMIT
+        }
+    }
+
+    fn what_works_is_not_closed(self) -> Bool {
+        self.closed_although_good == 0
+    }
+}
+
+model connections {
+    const PLACES = 3;
+    const CALLERS = 2;
+    const LIMIT = 3;
+    const DESIGN = Right;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_more_are_open_than_there_are_places,
+        State::a_silent_one_soon_loses_its_place,
+        State::whoever_waits_waits_for_others,
+        State::whoever_waits_hears_in_time,
+        State::what_works_is_not_closed,
+    ];
+    deadlock = false;
+}
+
+model connections_of_which_there_are_few {
+    ..connections;
+    const PLACES = 1;
+}
+
+model connections_for_more_callers {
+    ..connections;
+    const PLACES = 2;
+    const CALLERS = 3;
+}
+
+// What the rules refuse.
+
+model one_asks_after_a_silence {
+    ..connections;
+    const CALLERS = 3;
+    next = State::next_one_asks_after_a_silence;
+}
+
+model bug_waits_before_the_use {
+    ..connections;
+    const DESIGN = WaitsBeforeTheUse;
+    expect = invariant(State::a_silent_one_soon_loses_its_place);
+}
+
+model bug_waits_on_the_way_back {
+    ..connections;
+    const DESIGN = WaitsOnTheWayBack;
+    expect = invariant(State::a_silent_one_soon_loses_its_place);
+}
+
+model bug_asks_one_after_the_other {
+    ..connections;
+    const CALLERS = 3;
+    const DESIGN = AsksOneAfterTheOther;
+    expect = invariant(State::whoever_waits_waits_for_others);
+}
+
+model bug_closes_the_others_unasked {
+    ..connections;
+    const CALLERS = 3;
+    const DESIGN = ClosesTheOthersUnasked;
+    expect = invariant(State::what_works_is_not_closed);
+}
+
+model bug_gives_nobody_any {
+    ..connections;
+    const DESIGN = GivesNobodyAny;
+    expect = invariant(State::whoever_waits_waits_for_others);
+}
+
+model bug_tells_nobody_that_there_is_none {
+    ..connections;
+    const DESIGN = TellsNobodyThatThereIsNone;
+    expect = invariant(State::whoever_waits_hears_in_time);
+}
+
+// --- The real code
+
+test the_pool {
+    model = connections;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-silent-connections.sh";
+    args = ["places=3", "limit=3"];
+    seeds = 20;
+    steps = 30;
+    strategy = random;
+    disabled_every = 0;
+    // What the pool waits for can't be seen from outside.
+    coverage = partial;
+    expect = ok;
+}
+
+test the_pool_with_one_place {
+    ..the_pool;
+    model = connections_of_which_there_are_few;
+    args = ["places=1", "limit=3"];
+    seeds = 10;
+}
+
+test the_pool_with_more_callers {
+    ..the_pool;
+    model = connections_for_more_callers;
+    args = ["places=2", "limit=3"];
+}
+
+test the_pool_after_a_silence {
+    ..the_pool;
+    model = one_asks_after_a_silence;
+    seeds = 1;
+    steps = 10;
+    // Some conditions of this path only keep to it.
+    disabled_every = 0;
+}
+
+// Broken on purpose, between the pool and spock.
+test bug_the_pool_gives_nobody_any {
+    ..the_pool;
+    args = ["places=3", "limit=3", "bug=gives-nobody-any"];
+    expect = diverges;
+}

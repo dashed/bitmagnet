@@ -2,26 +2,29 @@
 //! `/livez`.
 //!
 //! The loop waits on one thing at a time, and each wait has its own bound in
-//! [`ProcessTorrentWorkerConfig`](crate::ProcessTorrentWorkerConfig). Before
-//! each wait the loop arms a deadline: that bound, plus
+//! [`ProcessTorrentWorkerConfig`](crate::ProcessTorrentWorkerConfig), or in
+//! `bitmagnet_queue` for a claim and a settle. Before each wait the loop arms a
+//! deadline: that bound, plus
 //! [`liveness_slack`](crate::ProcessTorrentWorkerConfig::liveness_slack) for
-//! the database statements and scheduling the bound leaves out. The check is
-//! live until the deadline and stale after it, until the loop arms again.
+//! scheduling. The check is live until the deadline and stale after it, until the
+//! loop arms again.
 //!
 //! | phase | armed | bound |
 //! |---|---|---|
 //! | `starting` | when the worker is built | none |
-//! | `claiming` | before each poll | the pool's acquire timeout |
+//! | `claiming` | before each poll | 45 s, with the wait for a connection |
 //! | `job` | when the poll claims a job, naming it | the job timeout |
+//! | `settling` | when a job is over, or its deadline had passed | 45 s, with the commit |
 //! | `idle` | after an empty or failed poll | until the next poll: at most `check_interval + check_jitter` |
 //!
 //! While a job runs the loop is only awaiting it, so the claim itself is the
-//! progress: the job timeout ends the job, and the slack covers the settle.
-//! Shutdown needs no phase of its own: it never extends a job past its
-//! timeout. So the check goes stale only when a wait outlives its own bound by
-//! the slack: a claim or settle statement that never returns, a job past its
-//! timeout that never yields, a timer that never fires, or a loop stuck between
-//! waits.
+//! progress: the job timeout ends the job. Shutdown needs no phase of its own: it
+//! never extends a job past its timeout. So the check goes stale only when a wait
+//! outlives its own bound by the slack: a job past its timeout that never yields,
+//! a timer that never fires, or a loop stuck between waits.
+//!
+//! A database that falls silent is no reason: the claim and the settle end by
+//! themselves, and the next poll asks for new connections. A restart does the same.
 
 use std::sync::Mutex;
 use std::time::Duration;
@@ -33,10 +36,12 @@ use tokio::time::Instant;
 pub enum WorkerPhase {
     /// Built, and the loop has not polled yet.
     Starting,
-    /// Claiming a job, or settling an empty or expired claim.
+    /// Claiming a job.
     Claiming,
-    /// Running a claimed job, then settling it.
+    /// Running a claimed job.
     Job,
+    /// Settling a job, also one whose deadline had passed.
+    Settling,
     /// Sleeping until the next poll.
     Idle,
 }
@@ -49,6 +54,7 @@ impl WorkerPhase {
             Self::Starting => "starting",
             Self::Claiming => "claiming",
             Self::Job => "job",
+            Self::Settling => "settling",
             Self::Idle => "idle",
         }
     }
@@ -104,11 +110,6 @@ impl WorkerLiveness {
                 deadline: now.checked_add(slack),
             }),
         }
-    }
-
-    /// Enter `phase`, which ends within `bound` from now.
-    pub(crate) fn arm(&self, phase: WorkerPhase, bound: Duration) {
-        self.arm_until(phase, Instant::now().checked_add(bound));
     }
 
     /// Enter `phase`, which ends by `end` (`None`: never representable).
@@ -188,7 +189,7 @@ mod tests {
         let job_timeout = Duration::from_secs(600);
         liveness.arm_until(WorkerPhase::Job, Some(base + job_timeout));
         assert_eq!(liveness.phase(), WorkerPhase::Job);
-        // A job is live for its whole timeout, then for the settle's slack.
+        // A job is live for its whole timeout, then for the slack.
         assert_eq!(
             liveness.status_at(base),
             Ok("ok: job, progress due within 660s\n".to_owned())
@@ -219,7 +220,7 @@ mod tests {
         assert!(liveness.status_at(base + job_timeout).is_err());
     }
 
-    /// `new` and `arm` time the bound from the moment they are called.
+    /// `new` and `arm_job` time the bound from the moment they are called.
     #[test]
     fn a_bound_runs_from_when_it_is_armed() {
         let before = Instant::now();
@@ -232,14 +233,14 @@ mod tests {
             Err("stale: starting, progress overdue by 2s\n".to_owned())
         );
 
-        let acquire_timeout = Duration::from_secs(15);
+        let job_timeout = Duration::from_secs(15);
         let before = Instant::now();
-        liveness.arm(WorkerPhase::Claiming, acquire_timeout);
+        liveness.arm_job("a", job_timeout);
         let after = Instant::now();
-        assert_eq!(liveness.phase(), WorkerPhase::Claiming);
-        assert!(liveness.status_at(before + acquire_timeout + SLACK).is_ok());
+        assert_eq!(liveness.phase(), WorkerPhase::Job);
+        assert!(liveness.status_at(before + job_timeout + SLACK).is_ok());
         assert!(liveness
-            .status_at(after + acquire_timeout + SLACK + Duration::from_millis(1))
+            .status_at(after + job_timeout + SLACK + Duration::from_millis(1))
             .is_err());
     }
 
@@ -247,9 +248,9 @@ mod tests {
     #[test]
     fn an_unrepresentable_deadline_is_always_live() {
         let liveness = WorkerLiveness::new(SLACK);
-        liveness.arm(WorkerPhase::Job, Duration::MAX);
+        liveness.arm_job("a", Duration::MAX);
         let far = Instant::now() + Duration::from_secs(100 * 365 * 24 * 3_600);
-        assert_eq!(liveness.status_at(far), Ok("ok: job\n".to_owned()));
+        assert_eq!(liveness.status_at(far), Ok("ok: job a\n".to_owned()));
         liveness.arm_until(WorkerPhase::Idle, None);
         assert_eq!(liveness.status_at(far), Ok("ok: idle\n".to_owned()));
     }
@@ -320,7 +321,10 @@ mod tests {
             ]
         );
 
-        liveness.arm(WorkerPhase::Claiming, Duration::from_secs(5));
+        liveness.arm_until(
+            WorkerPhase::Claiming,
+            Some(Instant::now() + Duration::from_secs(5)),
+        );
         assert!(liveness
             .status_at(before)
             .is_ok_and(|text| text.starts_with("ok: claiming, ")));

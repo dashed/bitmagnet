@@ -1,10 +1,11 @@
-// What a client of the path index sees that reads its candidates page by page.
+// What a client of the path index or of the main index sees that reads what it finds page by page.
 //
-// Code: bitmagnet-search pathsearch/best.rs. The tests at the end have the real index take these
+// Code: bitmagnet-search best.rs, for both. The tests at the end have the real indexes take these
 // steps.
 //
-// The index gives the best candidates for a text. For page 3 the server asks for the best three
-// pages and shows the last one, so it keeps nothing between two pages. Many torrents fit a text
+// The path index gives the best candidates for a text. For page 3 the server asks for the best three
+// pages and shows the last one. The main index is asked for the page itself. So neither keeps anything
+// between two pages. Many torrents fit a text
 // equally well. Between two pages, the index writes a torrent again whenever its row has changed,
 // and merges its files. Both move documents to another place, and change nothing that a client
 // could see.
@@ -12,7 +13,8 @@
 // Torrents that come, go or get another text between two pages move the others, as with every list
 // that is read by offset. That is a limit of such lists, and torznab_feed.spock has it.
 //
-// The time is the one when the database got the torrent, `torrents.created_at` in seconds. No program
+// The time is the one when the database got the torrent, `torrents.created_at` in seconds. In the main
+// index it is `torrent_contents.published_at`, which is written with the row and not again. No program
 // changes it, or the size, for as long as the torrent is there. One that is deleted and imported again
 // is another torrent. The time of the last update would not do: a torrent that is written again would
 // come to the front.
@@ -347,6 +349,42 @@ test before_by_place {
     disabled_every = 0;
     args = ["page=1", "changes=6", "bug=by_place"];
     expect = diverges;
+}
+
+// The same with the main index.
+test main_by_relevance {
+    ..by_relevance;
+    args = ["index=main", "page=1", "changes=6"];
+}
+
+test main_by_relevance_two_at_a_time {
+    ..by_relevance_two_at_a_time;
+    args = ["index=main", "page=2", "changes=6"];
+}
+
+test main_by_a_word_that_all_have {
+    ..by_relevance;
+    args = ["index=main", "page=1", "changes=6", "others=400"];
+}
+
+test main_by_seeders {
+    ..by_seeders;
+    args = ["index=main", "page=1", "changes=6", "descending=seeders"];
+}
+
+test main_by_size {
+    ..by_size;
+    args = ["index=main", "page=1", "changes=6", "ascending=size"];
+}
+
+test main_by_time {
+    ..by_time;
+    args = ["index=main", "page=1", "changes=6", "ascending=published_at"];
+}
+
+test before_main_by_place {
+    ..before_by_place;
+    args = ["index=main", "page=1", "changes=6", "bug=by_place"];
 }
 
 // The index gets the time of the last update in place of the creation.

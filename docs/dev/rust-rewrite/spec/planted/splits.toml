@@ -1,0 +1,80 @@
+# What a worker does when others take the place of its job, and that it doesn't wait for anybody once it
+# has settled its own. The function in PostgreSQL has its bugs in bitmagnet-lean and ensure_job.spock.
+
+[programs.queue_pg]
+cargo = "-p bitmagnet-queue --test queue_pg"
+databases = { BITMAGNET_QUEUE_TEST_DATABASE_URL = "bitmagnet_queue_test" }
+
+[programs.ensure_job]
+cargo = "-p bitmagnet-queue --test ensure_job"
+databases = { BITMAGNET_QUEUE_TEST_DATABASE_URL = "bitmagnet_queue_test" }
+
+[programs.job_splits]
+spec = "job_splits"
+databases = { BITMAGNET_QUEUE_TEST_DATABASE_URL = "bitmagnet_job_splits" }
+
+[programs.worker_pg]
+cargo = "-p bitmagnet-processor --test worker_pg"
+databases = { BITMAGNET_PROCESSOR_TEST_DATABASE_URL = "bitmagnet_processor_writer_load_test" }
+
+[[bugs]]
+name = "a job is settled before its new jobs are asked for, as before"
+file = "crates/bitmagnet-queue/src/claim.rs"
+edits = [
+  { old = """
+                if !children.is_empty() {
+                    tx.execute(ensure_jobs_beside_claim(children, &self.fingerprint)?).await?;
+                }
+                // A pause keeps how often there was one.
+                if !matches!(settlement, Settlement::Pause { .. }) {
+                    tx.execute(forget(self.settle.notes, id)).await?;
+                }
+                tx.execute(statement).await?;
+""", new = """
+                // A pause keeps how often there was one.
+                if !matches!(settlement, Settlement::Pause { .. }) {
+                    tx.execute(forget(self.settle.notes, id)).await?;
+                }
+                tx.execute(statement).await?;
+                if !children.is_empty() {
+                    tx.execute(ensure_jobs_beside_claim(children, &self.fingerprint)?).await?;
+                }
+""" },
+]
+caught_by = [
+  { program = "queue_pg", test = "splits::two_jobs_that_are_split_into_each_other_both_end", message = "deadlock detected" },
+  { program = "queue_pg", test = "splits::a_split_and_a_save_that_want_the_same_jobs_both_end", message = "deadlock detected" },
+  { program = "job_splits", driver = "real_splits", ends = "refused_enabled", at = "asks" },
+]
+
+[[bugs]]
+name = "a job takes itself for the new one, which is identical"
+file = "crates/bitmagnet-queue/src/producer_pg.rs"
+edits = [
+  { old = "           claimed_fingerprint => $6::text\\\n", new = "           claimed_fingerprint => nullif($6::text, $6::text)\\\n" },
+]
+caught_by = [
+  { program = "ensure_job", test = "cases::a_job_that_puts_itself_back_waits_again", message = "left: [] right: [2]" },
+  { program = "worker_pg", test = "deletes::a_torrent_that_changed_since_it_was_read_is_not_deleted", message = "another name, which is not banned beside []: [] left: 0 right: 1" },
+  { program = "job_splits", driver = "a_real_split_into_the_same_job", ends = "diverges", at = "asks" },
+]
+
+# The commit in between gives up the claim. The driver sees that first with a worker that asks for no job, so
+# that `claims` already takes it to the end of its own.
+[[bugs]]
+name = "the jobs that take a job's place are there before it is done"
+file = "crates/bitmagnet-queue/src/claim.rs"
+edits = [
+  { old = """
+                tx.execute(statement).await?;
+""", new = """
+                for sql in ["COMMIT", "BEGIN"] {
+                    sqlx::query(sql).execute(&mut *tx).await?;
+                }
+                tx.execute(statement).await?;
+""" },
+]
+caught_by = [
+  { program = "worker_pg", test = "a_split_commits_with_its_settle_or_not_at_all", message = "left: 3 right: 1" },
+  { program = "job_splits", driver = "real_splits", ends = "diverges", at = "claims" },
+]

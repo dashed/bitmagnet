@@ -11,7 +11,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use sqlx::FromRow;
 
 use super::queue_jobs;
-use crate::torrents::{Error, Result};
+use crate::error::{Error, Result};
 
 /// The most buckets that one answer has.
 const MOST_BUCKETS: usize = 50_000;

@@ -192,7 +192,6 @@ const fr = {
       reprocessLocalSearch: "Apparier le contenu par recherche locale",
       reprocessOrphansOnly: "Traiter uniquement les torrents orphelins",
       reprocessPending: "Tâches en attente",
-      reprocessPurge: "Purger les tâches de la file d'attente",
       title: "Admin",
     },
     facets: {

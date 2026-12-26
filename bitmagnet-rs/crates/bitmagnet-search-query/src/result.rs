@@ -12,6 +12,9 @@
 //! to implement and Lane G's XML goldens to pin. The struct is `non_exhaustive`
 //! so fields can be added without breaking Lane T.
 
+use std::cmp::Reverse;
+use std::collections::hash_map::{Entry, HashMap};
+
 use crate::aggregations::Aggregations;
 use crate::criteria::{Episodes, Video3D, VideoResolution};
 use bitmagnet_model::{
@@ -62,24 +65,12 @@ pub struct SearchResultItem {
     pub max_source_seeders: Option<u32>,
     /// Like [`Self::max_source_seeders`], for leechers.
     pub max_source_leechers: Option<u32>,
-    /// `torrent_contents.files_count`. The denormalized file count carried for
-    /// ordering and the GraphQL surface; NOT the source of the Torznab `files`
-    /// attribute (see [`Self::files_attr_count`]).
+    /// `torrent_contents.files_count`, which orders a search. How many files the torrent has is
+    /// [`Self::number_of_files`].
     pub files_count: Option<u32>,
-    /// Source of the Torznab `files` attribute, matching live Go's observable
-    /// output. Go's `Torrent.AfterFind` deserialises `torrents.files_data` into
-    /// `Torrent.Files`, so the live serve path emits `files = len(files_data
-    /// entries)` when the blob is present and omits the attribute otherwise —
-    /// it does NOT use `torrent_contents.files_count`. This field reproduces
-    /// that with the presence-gated summary projection `CASE WHEN
-    /// torrents.files_data IS NOT NULL THEN torrent_file_summary.file_count ELSE
-    /// NULL END`: the summary's `file_count` is co-written with `files_data`
-    /// from the same file slice, so it equals `len(files_data)` without
-    /// decoding the heavyweight blob. `None` when the row has no `files_data`
-    /// blob (e.g. single-file torrents with no enumerated file rows), which is
-    /// exactly when Go omits the attribute.
+    /// How many files the torrent has, or nothing if nobody knows. [`crate::number_of_files`] decides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub files_attr_count: Option<u32>,
+    pub number_of_files: Option<u32>,
     /// `torrent_contents.video_resolution`.
     pub video_resolution: Option<VideoResolution>,
     /// `torrent_contents.video_3d`.
@@ -186,6 +177,36 @@ pub struct TorrentSourceInfo {
     pub last_seen_at: UnixMicros,
 }
 
+/// One row for each torrent, in the order in which the torrents come.
+///
+/// A torrent has a row for each content that the classifier took it for. Where only the torrent
+/// matters, the row counts that was saved last, as on the page of one torrent.
+#[must_use]
+pub fn one_row_for_each_torrent(rows: Vec<SearchResultItem>) -> Vec<SearchResultItem> {
+    fn saved(row: &SearchResultItem) -> (UnixMicros, Reverse<&str>) {
+        let id = row.torrent_content.id.as_str();
+        (row.torrent_content_updated_at, Reverse(id))
+    }
+
+    let mut places = HashMap::with_capacity(rows.len());
+    let mut kept: Vec<SearchResultItem> = Vec::with_capacity(rows.len());
+    for row in rows {
+        match places.entry(row.info_hash) {
+            Entry::Vacant(place) => {
+                place.insert(kept.len());
+                kept.push(row);
+            }
+            Entry::Occupied(place) => {
+                let known = &mut kept[*place.get()];
+                if saved(&row) > saved(known) {
+                    *known = row;
+                }
+            }
+        }
+    }
+    kept
+}
+
 impl SearchResultItem {
     /// Test-only constructor for a baseline result row.
     ///
@@ -236,7 +257,7 @@ impl SearchResultItem {
             max_source_seeders: None,
             max_source_leechers: None,
             files_count: None,
-            files_attr_count: None,
+            number_of_files: None,
             video_resolution: None,
             video_3d: None,
             video_codec: None,
@@ -375,6 +396,37 @@ fn format_range(start: i32, end: i32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_torrent_has_the_row_that_was_saved_last() {
+        let row = |digit: char, id: &str, saved: i64| {
+            let info_hash = digit.to_string().repeat(40).parse().expect("a hash");
+            let mut row = SearchResultItem::for_test(info_hash, id, 1);
+            row.torrent_content.id = id.to_owned();
+            row.torrent_content_updated_at = UnixMicros(saved);
+            row
+        };
+        let rows = [
+            row('2', "a", 5),
+            row('1', "b", 7),
+            row('2', "c", 6),
+            row('1', "d", 7),
+            row('2', "e", 1),
+        ];
+        // Whatever order PostgreSQL gives the rows of a torrent in.
+        for turned in [false, true] {
+            let mut rows = rows.to_vec();
+            if turned {
+                rows.reverse();
+            }
+            let first = rows[0].info_hash;
+            let kept = one_row_for_each_torrent(rows);
+            assert_eq!(kept[0].info_hash, first);
+            let mut ids: Vec<_> = kept.iter().map(|row| row.name.as_str()).collect();
+            ids.sort_unstable();
+            assert_eq!(ids, ["b", "c"]);
+        }
+    }
 
     fn content(title: &str) -> Content {
         Content {

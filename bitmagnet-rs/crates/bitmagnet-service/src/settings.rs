@@ -1,16 +1,38 @@
 //! The settings of the searches: their names, their defaults, and what they mean together.
 
+use std::num::NonZeroU32;
 use std::time::Duration;
 
 use bitmagnet_common::go::{parse_go_bool, parse_go_duration};
 use bitmagnet_search_query::SearchBuildConfig;
 use bitmagnet_search_serve::{ClientConfig, ComposerConfig, HealthConfig};
 
-use crate::file_search_client::FileSearchClientConfig;
-use crate::files::SearchFeatures;
-use crate::service::{PathIndexSettings, StartError, Wiring};
+use crate::error::StartError;
+use crate::file_index::FileIndexSettings;
+use crate::files::Offers;
+use crate::pages::PageSettings;
 use crate::times::SearchTimes;
 use crate::torrents::Rules;
+
+/// What [`Settings`] mean for each part of a [`Service`].
+#[derive(Debug)]
+pub(crate) struct Wiring {
+    pub(crate) rules: Rules,
+    pub(crate) pages: PageSettings,
+    /// Without one, PostgreSQL answers every search.
+    pub(crate) path_index: Option<PathIndexSettings>,
+    pub(crate) offers: Offers,
+    /// Without one, only the path index finds files.
+    pub(crate) file_index: Option<FileIndexSettings>,
+}
+
+/// Where the path index is, when to trust it, and how much one search may read.
+#[derive(Debug, Clone)]
+pub(crate) struct PathIndexSettings {
+    pub(crate) client: ClientConfig,
+    pub(crate) health: HealthConfig,
+    pub(crate) bounds: ComposerConfig,
+}
 
 /// What a server searches with, and for how long. A server flattens this into its own arguments.
 ///
@@ -207,6 +229,26 @@ pub struct Settings {
     )]
     search_time_limit: Duration,
 
+    /// Connections that find the pages of PostgreSQL's own search, beside those of the server's pool.
+    /// One of them is for second statements, and each other one for a search. With only one, no search
+    /// has a second statement.
+    #[arg(
+        long,
+        env = "SEARCH_PAGE_CONNECTIONS",
+        default_value_t = PageSettings::DEFAULT.connections
+    )]
+    page_connections: NonZeroU32,
+
+    /// If PostgreSQL has not found a page after this time, it looks for it in another way too, and the
+    /// first answer counts.
+    #[arg(
+        long,
+        env = "SEARCH_SECOND_AFTER",
+        default_value = "250ms",
+        value_parser = parse_go_duration
+    )]
+    search_second_after: Duration,
+
     /// How much counting torrents may cost before the number is an estimate, in PostgreSQL's cost
     /// units.
     #[arg(long, env = "SEARCH_AGGREGATION_BUDGET", default_value_t = 5_000.0)]
@@ -324,16 +366,20 @@ impl Settings {
                 },
                 aggregation_budget: self.aggregation_budget,
             },
-            path_index: self.pathsearch_enabled.then(|| self.path_index(times)),
-            features: SearchFeatures {
-                file_search_enabled: self.features_file_search_enabled,
-                file_search_facets_enabled: self.features_file_search_facets_enabled,
-                file_search_typeahead_rpc_enabled: self.features_file_search_typeahead_rpc_enabled,
+            pages: PageSettings {
+                connections: self.page_connections,
+                second_after: self.search_second_after,
             },
-            file_index: self.file_search_enabled.then(|| {
-                let address = self.file_search_address.clone();
-                FileSearchClientConfig::new(address, self.file_search_timeout)
-                    .with_max_rows(self.file_search_max_rows)
+            path_index: self.pathsearch_enabled.then(|| self.path_index(times)),
+            offers: Offers {
+                files: self.features_file_search_enabled,
+                extensions: self.features_file_search_facets_enabled,
+                suggestions: self.features_file_search_typeahead_rpc_enabled,
+            },
+            file_index: self.file_search_enabled.then(|| FileIndexSettings {
+                address: self.file_search_address.clone(),
+                time_limit: self.file_search_timeout,
+                window: self.file_search_max_rows,
             }),
         })
     }
@@ -416,9 +462,10 @@ mod tests {
     fn by_default_postgresql_searches_alone_within_the_limit() {
         let wiring = read(&[]).wiring().expect("valid");
         assert_same(&wiring.rules, &Rules::default());
+        assert_eq!(wiring.pages, PageSettings::DEFAULT);
         assert!(wiring.path_index.is_none());
         assert!(wiring.file_index.is_none());
-        assert_same(&wiring.features, &SearchFeatures::default());
+        assert_eq!(wiring.offers, Offers::default());
     }
 
     #[test]
@@ -440,14 +487,12 @@ mod tests {
             ..ComposerConfig::default()
         };
         assert_same(&index.bounds, &bounds);
-        let files = FileSearchClientConfig::new(
-            "bitmagnet-filesearch.bitmagnet.svc:50052",
-            Duration::from_secs(5),
-        );
-        assert_same(
-            &wiring.file_index.expect("switched on"),
-            &files.with_max_rows(500),
-        );
+        let files = FileIndexSettings {
+            address: "bitmagnet-filesearch.bitmagnet.svc:50052".to_owned(),
+            time_limit: Duration::from_secs(5),
+            window: 500,
+        };
+        assert_eq!(wiring.file_index, Some(files));
     }
 
     #[test]
@@ -499,13 +544,18 @@ mod tests {
         assert!(wiring.rules.build.file_extensions_jsonb);
         assert!(wiring.rules.build.popularity_sort_default);
         assert_eq!(wiring.rules.aggregation_budget, 123.5);
-        assert!(wiring.features.file_search_enabled);
-        assert!(wiring.features.file_search_facets_enabled);
-        assert!(!wiring.features.file_search_typeahead_rpc_enabled);
-        assert_same(
-            &wiring.file_index.expect("switched on"),
-            &FileSearchClientConfig::new("files.test:15052", Duration::ZERO).with_max_rows(321),
-        );
+        let offers = Offers {
+            files: true,
+            extensions: true,
+            suggestions: false,
+        };
+        assert_eq!(wiring.offers, offers);
+        let files = FileIndexSettings {
+            address: "files.test:15052".to_owned(),
+            time_limit: Duration::ZERO,
+            window: 321,
+        };
+        assert_eq!(wiring.file_index, Some(files));
         assert_same(
             &wiring.path_index.expect("switched on"),
             &PathIndexSettings {
