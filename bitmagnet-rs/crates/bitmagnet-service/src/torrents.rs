@@ -5,72 +5,13 @@ use bitmagnet_search_query::{
     SearchBuildConfig, SearchOptions, SearchResult, TorrentContentFacet, TorrentContentOrder,
     TorrentContentOrderField,
 };
-use bitmagnet_search_serve::{Filters, QueryOptions, Reason, SearchRequest};
+use bitmagnet_search_serve::{Filters, QueryOptions, SearchRequest};
 
 use crate::backends::{Backends, PathRequest};
+use crate::error::Result;
+use crate::query::PageSize;
 use crate::route::{first_the_path_index, Answer};
 use crate::times::SearchTimes;
-
-/// Why a search has no answer.
-#[derive(Debug, thiserror::Error)]
-pub enum Error {
-    /// This server was started without what it takes.
-    #[error("{0} is not configured")]
-    NotConfigured(&'static str),
-    /// No backend can answer such a query.
-    #[error("{0}")]
-    Refused(String),
-    /// A backend failed.
-    #[error("{0}")]
-    Unavailable(String),
-    /// Only the path index can answer this, and it did not.
-    #[error("the path index did not answer ({reason:?})")]
-    NoPathIndex {
-        /// Why it did not.
-        reason: Reason,
-        /// What a client can ask for instead, as a sentence.
-        instead: Option<&'static str>,
-    },
-    /// Others need the memory at the moment. This one was not tried.
-    #[error("too many large requests at once")]
-    Busy,
-    /// The time was over, and there is nothing to show for it. The same search needs as long again,
-    /// so only one that asks for less can help.
-    #[error("the search reached its time limit")]
-    TimedOut,
-    /// A row that belongs to a result is missing, and will be the next time too.
-    #[error("the database is damaged")]
-    Damaged,
-}
-
-impl Error {
-    /// The same search can work later.
-    #[must_use]
-    pub const fn is_temporary(&self) -> bool {
-        match self {
-            Self::Busy | Self::Unavailable(_) | Self::NoPathIndex { .. } => true,
-            Self::NotConfigured(_) | Self::Refused(_) | Self::TimedOut | Self::Damaged => false,
-        }
-    }
-}
-
-impl From<sqlx::Error> for Error {
-    fn from(error: sqlx::Error) -> Self {
-        use sqlx::Error::{ColumnDecode, ColumnNotFound, Decode, TypeNotFound};
-
-        match error {
-            // PostgreSQL did answer, and the next time it will say the same.
-            ColumnDecode { .. } | ColumnNotFound(_) | Decode(_) | TypeNotFound { .. } => {
-                tracing::error!(%error, "a row of the database can't be read");
-                Self::Damaged
-            }
-            error => Self::Unavailable(format!("PostgreSQL failed: {error}")),
-        }
-    }
-}
-
-/// The answer of a search, or why there is none.
-pub type Result<T> = std::result::Result<T, Error>;
 
 /// One torrent search.
 #[derive(Debug, Clone, PartialEq)]
@@ -96,38 +37,6 @@ pub struct TorrentQuery {
     pub aggregation_budget: Option<f64>,
     /// Give an item of the path index the files that were read for it.
     pub with_files: bool,
-}
-
-/// How many rows a page has, from 1 on. Both backends give as many, so the next page starts where this
-/// ends.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PageSize(u32);
-
-impl PageSize {
-    /// The most rows of a page.
-    pub const MOST: u32 = 200;
-
-    /// Nothing if it is 0, or more than [`Self::MOST`].
-    #[must_use]
-    pub const fn new(rows: u32) -> Option<Self> {
-        if 1 <= rows && rows <= Self::MOST {
-            Some(Self(rows))
-        } else {
-            None
-        }
-    }
-
-    /// How many rows.
-    #[must_use]
-    pub const fn rows(self) -> u32 {
-        self.0
-    }
-}
-
-impl Default for PageSize {
-    fn default() -> Self {
-        Self(10)
-    }
 }
 
 impl Default for TorrentQuery {
@@ -294,6 +203,7 @@ fn path_extensions(facets: &[FacetRequest]) -> Vec<String> {
 mod tests {
     use std::sync::Mutex;
 
+    use crate::error::Error;
     use async_trait::async_trait;
     use bitmagnet_search_serve::{Missing, PathAnswer, Reason};
     use tokio::time::Instant;

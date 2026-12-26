@@ -1,5 +1,0 @@
-% Only the save itself says that its outcome is unknown.
-%
-% Whoever gets that answer must not try again as if nothing was saved. So it may only come from a lost commit.
-door("bitmagnet_dht_crawler::batch_write::DhtBatchWriteError::OutcomeUnknown", "crates/bitmagnet-dht-crawler/src/pg_save.rs").
-names(From, To, File, Line), door(To, _), !door(To, File), !at_home(To, File)

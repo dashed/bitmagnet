@@ -45,7 +45,9 @@ pub enum Lock {
     Filter,
     /// Jobs that are added. A job with the same fingerprint may be ending just now.
     Jobs,
-    /// The claimed job is marked as done. From then on, whoever adds the same one waits.
+    /// The last lock for a claim. A separate transaction that records or removes the start
+    /// waits only for that claim's note. It never locks the job. At settlement the worker
+    /// can remove the note and mark its claimed job done. Then anyone adding the same job waits.
     Settled,
 }
 

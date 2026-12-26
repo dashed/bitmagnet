@@ -3,45 +3,20 @@
 use std::collections::{BTreeSet, HashMap};
 use std::future::ready;
 
-use bitmagnet_search_query::{one_row_for_each_torrent, Criteria, HydrateOptions, SearchOptions};
+use bitmagnet_search_query::{one_row_for_each_torrent, Criteria, SearchOptions};
 pub use bitmagnet_search_serve::{
     FileOrder, FileOrderBy, FilePage, FileRow, Filters, PathGroup, PathGroups,
 };
-use bitmagnet_search_serve::{PathAnswer, QueryOptions, Reason, SearchRequest, SearchServe};
+use bitmagnet_search_serve::{PathAnswer, Reason, SearchServe};
 use tokio::time::Instant;
 
 use crate::backends::Backends;
+use crate::error::{Error, Result};
 use crate::file_index::{FileIndex, Hits};
+use crate::file_query::any_candidate;
+pub use crate::file_query::{ExtensionCount, FileQuery};
+use crate::query::PageSize;
 use crate::route::{first_the_path_index, Answer};
-use crate::torrents::{Error, PageSize, Result};
-
-/// One search for files.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct FileQuery {
-    /// Which files. Without a text, those of any name.
-    pub filters: Filters,
-    /// What comes first: the largest, if this is empty. All but the size, the path and the info hash
-    /// needs a text, as only the path index reads the torrents.
-    pub order: Vec<FileOrder>,
-    /// Files of a page. It can have fewer than that before the last one, as an index may still name a
-    /// file whose torrent is gone.
-    pub limit: PageSize,
-    /// Files before the page.
-    pub offset: u32,
-    /// Count all files.
-    pub total_count: bool,
-}
-
-/// How many files have an extension.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExtensionCount {
-    /// Without a dot, and empty for the files that have none.
-    pub extension: String,
-    /// How many.
-    pub files: u64,
-    /// Their size together.
-    pub bytes: u64,
-}
 
 /// What the settings offer for files.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -53,9 +28,6 @@ pub(crate) struct Offers {
     /// Asking the path index for its own suggestions first.
     pub(crate) suggestions: bool,
 }
-
-/// For a server that has no search for files.
-pub(crate) const NO_SEARCH: Error = Error::NotConfigured("file search");
 
 /// See [`crate::Search::files`].
 pub(crate) async fn search(
@@ -146,28 +118,6 @@ pub(crate) async fn suggest_paths(
     first_the_path_index(until, Some(suggestions), nobody).await
 }
 
-/// Reads candidates for a request that has no other filter.
-pub(crate) fn any_candidate() -> QueryOptions {
-    let files = SearchRequest {
-        options: SearchOptions {
-            limit: None,
-            ..SearchOptions::default()
-        },
-        hydrate: HydrateOptions {
-            files_data: true,
-            ..HydrateOptions::default()
-        },
-    };
-    let mut agg = files.clone();
-    agg.hydrate = HydrateOptions::default();
-    QueryOptions {
-        combined: files.clone(),
-        refine: Some(files),
-        agg,
-        retain_refine_files: false,
-    }
-}
-
 /// Reads the torrents of a page in one query, and keeps the page's order. The index can still name a
 /// file whose torrent is gone, and that is left out. Go fails then. What the page says about others
 /// stays, also if it is empty now.
@@ -211,7 +161,7 @@ mod tests {
     use async_trait::async_trait;
     use bitmagnet_model::{BlobFile, InfoHash, UnixMicros};
     use bitmagnet_search_query::{SearchResult, SearchResultItem};
-    use bitmagnet_search_serve::Missing;
+    use bitmagnet_search_serve::{Missing, QueryOptions};
 
     use super::*;
     use crate::backends::PathRequest;

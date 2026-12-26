@@ -347,6 +347,7 @@ var (
 	ansiEscape       = regexp.MustCompile(`\x1b\[[0-9;]*m`)
 	logJobID         = regexp.MustCompile(`job_id=([0-9a-f-]{36})`)
 	logInfoHash      = regexp.MustCompile(`info_hash=([0-9a-f]{40})`)
+	logResolverHash  = regexp.MustCompile(`error=content resolver: \S+ for ([0-9a-f]{40}) failed`)
 	logHintHash      = regexp.MustCompile(`cannot reproduce the complete Go hint/enrichment path for ([0-9a-f]{40})`)
 	logAmbiguousHash = regexp.MustCompile(`cannot reproduce Go's (?:reused association|preserved content type) for ([0-9a-f]{40})`)
 	logReason        = regexp.MustCompile(` reason="?([a-z]+)"?`)
@@ -355,11 +356,16 @@ var (
 // The conflict abstentions' texts name the content, not a torrent; the
 // payload abstentions name neither.
 const (
-	logConflict           = "conflicting attached content images for "
-	logConflictReusable   = "conflicting reusable content images for "
-	logPayloadKeySet      = "abstaining from process_torrent payload outside Go's key set"
-	logPayloadUndecodable = "abstaining from undecodable process_torrent payload"
+	logConflict         = "conflicting attached content images for "
+	logConflictReusable = "conflicting reusable content images for "
+	logPayload          = " error=payload: "
 )
+
+// isAbstention reports whether a line of the Rust worker's log (worker.rs),
+// without its colours, says that it left a job to Go.
+func isAbstention(line string) bool {
+	return strings.Contains(line, "process_torrent job refused") && strings.Contains(line, ` ends="left"`)
+}
 
 // readSeededAssociations reads a seed's association ids, if it has any.
 func readSeededAssociations(seedDir string) ([]string, error) {
@@ -500,32 +506,21 @@ func checkAbstainLog(path string, reasonOf map[string]string, hashesOf map[strin
 	lines := 0
 
 	for _, line := range strings.Split(ansiEscape.ReplaceAllString(string(raw), ""), "\n") {
-		if !strings.Contains(line, "abstaining from") {
+		if !isAbstention(line) {
 			continue
 		}
 
 		lines++
 
-		var kind, wantLabel string
-
-		var hash []string
-
-		switch {
-		case strings.Contains(line, "abstaining from process_torrent job after a content resolver failure"):
-			kind, wantLabel, hash = abstainResolver, abstainResolver, logInfoHash.FindStringSubmatch(line)
-		case strings.Contains(line, "abstaining from unsupported process_torrent job"):
-			kind, wantLabel, hash = unsupportedAbstention(line)
-		case strings.Contains(line, logPayloadKeySet), strings.Contains(line, logPayloadUndecodable):
-			kind, wantLabel = abstainPayload, abstainPayload
-		}
-
+		kind, wantLabel, hash := classifyAbstention(line)
 		id := logJobID.FindStringSubmatch(line)
 		label := logReason.FindStringSubmatch(line)
 
 		switch {
-		case id == nil || kind == "" || (hash == nil && kind != abstainConflict && kind != abstainPayload):
+		case id == nil || label == nil || kind == "" ||
+			(hash == nil && kind != abstainConflict && kind != abstainPayload):
 			violations = append(violations, "unparsed Rust abstention: "+line)
-		case label != nil && label[1] != wantLabel:
+		case label[1] != wantLabel:
 			violations = append(violations, fmt.Sprintf("Rust abstention labelled %s for a %s text: %s", label[1], kind, line))
 		case hashesOf[id[1]] == nil:
 			violations = append(violations, "Rust abstained from a job that is not left: "+line)
@@ -554,12 +549,20 @@ func checkAbstainLog(path string, reasonOf map[string]string, hashesOf map[strin
 	return lines, violations, nil
 }
 
-// unsupportedAbstention classifies an "unsupported" abstention line by its
-// error text, with the reason label the worker gives it: the hint and
-// ambiguity texts name a torrent, the conflict texts name the content. Two
+// classifyAbstention classifies an abstention line by its error text, with the
+// reason label the worker gives it: the resolver, hint and ambiguity texts name
+// a torrent, the conflict texts name the content, the payload texts neither. Two
 // attached images of one content (case E) are labelled unsupported, two
 // reusable ones conflict (worker.rs AbstainReason::of).
-func unsupportedAbstention(line string) (kind, label string, hash []string) {
+func classifyAbstention(line string) (kind, label string, hash []string) {
+	if strings.Contains(line, logPayload) {
+		return abstainPayload, abstainPayload, nil
+	}
+
+	if hash := logResolverHash.FindStringSubmatch(line); hash != nil {
+		return abstainResolver, abstainResolver, hash
+	}
+
 	if hash := logHintHash.FindStringSubmatch(line); hash != nil {
 		return abstainHint, abstainHint, hash
 	}

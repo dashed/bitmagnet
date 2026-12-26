@@ -7,7 +7,8 @@
 #   drive-shared-filter.sh go | rust2 [MISTAKE]
 #
 # `rust` runs beside Go's manager, or beside another of its kind. MISTAKE breaks ours on purpose:
-# reads-before-the-wait, takes-the-filter-first, keeps-what-failed or refuses-everything.
+# reads-before-the-wait, takes-the-filter-first, keeps-what-failed or refuses-everything. And
+# skips-after-a-failure breaks Go's.
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../../../.."

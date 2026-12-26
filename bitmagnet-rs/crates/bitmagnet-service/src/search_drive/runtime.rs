@@ -19,13 +19,15 @@ use tokio::time::Instant;
 
 use super::{torrents, Setup, UNIT};
 use crate::backends::{Backends, Connections, PathRequest};
+use crate::error::Error;
 use crate::file_index::{FileIndex, FileIndexSettings, Hits};
 use crate::files::{self, FileQuery};
 use crate::pages::PageSettings;
 use crate::route::{Answer, Source};
-use crate::service::{connect, Health, PathIndexSettings};
+use crate::service::{connect, Health};
+use crate::settings::PathIndexSettings;
 use crate::times::SearchTimes;
-use crate::torrents::{search, Error, Rules, TorrentQuery};
+use crate::torrents::{search, Rules, TorrentQuery};
 
 /// What the service must not do. The first three are what the Rust code did before.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

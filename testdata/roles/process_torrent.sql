@@ -1,5 +1,6 @@
 -- The role of the process_torrent worker, with the rights that its statements need and no others.
--- No migration says what they are. The drivers run the worker with this file, so a statement that
+-- No migration says what they are. The program contains this file, and does not start if its role has
+-- less. The drivers run the worker with this file, so a statement that
 -- needs one more right fails there. CONTRACT.md of bitmagnet-processor lists them for whoever
 -- deploys the worker.
 --
@@ -18,6 +19,15 @@ GRANT
   INSERT,
   UPDATE (status, retries, ran_at, error, run_after)
 ON public.queue_jobs TO {runtime};
+
+-- Migration 46: the note that the handler of a job runs.
+GRANT EXECUTE ON FUNCTION
+  public.queue_job_start(text, uuid),
+  public.queue_job_start_undone(text, uuid),
+  public.queue_job_start_settled(text),
+  public.queue_job_lost_claim(text),
+  public.queue_job_pause(text, bigint)
+TO {runtime};
 
 -- What it reads of a torrent. A deletion locks the rows, and for that PostgreSQL wants UPDATE of one
 -- column.

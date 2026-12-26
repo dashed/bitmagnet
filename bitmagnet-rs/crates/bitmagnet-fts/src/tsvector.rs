@@ -17,7 +17,7 @@ use crate::tokenize_flat;
 /// The largest single lexeme PostgreSQL accepts in a `tsvector` (Go
 /// `fts.MaxLexemeBytes`). Longer lexemes are silently dropped rather than
 /// failing the whole insert.
-pub const MAX_LEXEME_BYTES: usize = 2046;
+const MAX_LEXEME_BYTES: usize = 2046;
 
 /// A conservative serialized-size ceiling below PostgreSQL's 1,048,575-byte
 /// `tsvector` limit (Go `fts.MaxTsvectorBytes`). Callers use the remaining
@@ -36,7 +36,7 @@ pub enum TsvectorWeight {
 impl TsvectorWeight {
     /// The PostgreSQL label character.
     #[must_use]
-    pub fn as_char(self) -> char {
+    fn as_char(self) -> char {
         match self {
             TsvectorWeight::A => 'A',
             TsvectorWeight::B => 'B',
@@ -73,12 +73,6 @@ impl Tsvector {
     #[must_use]
     pub fn len(&self) -> usize {
         self.0.len()
-    }
-
-    /// The raw lexeme → (position → weight) map.
-    #[must_use]
-    pub fn labels(&self) -> &BTreeMap<String, BTreeMap<i32, TsvectorWeight>> {
-        &self.0
     }
 
     /// Go `Tsvector.AddText` — tokenize `text` and append its lexemes at

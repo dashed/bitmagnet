@@ -46,10 +46,21 @@ caught_by = [
 name = "a torrent that has changed gets no new job"
 file = "crates/bitmagnet-processor/src/writer_plan.rs"
 edits = [
-  { old = ".chain(put_back_job(request, priority, &changed)?)", new = ".chain(put_back_job(request, priority, &changed)?.filter(|_| false))" },
+  { old = "(&written.changed, Seen::Changed),", new = "(&written.changed, Seen::Gone)," },
 ]
 caught_by = [
   { program = "worker_pg", test = "stale::a_torrent_that_changed_since_it_was_read_is_classified_again", message = "another name, which is not banned: []" },
+]
+
+[[bugs]]
+name = "the torrent that failed and the one that had changed take each other's place"
+file = "crates/bitmagnet-processor/src/writer_plan.rs"
+edits = [
+  { old = "(std::slice::from_ref(info_hash), Seen::Failed)", new = "(std::slice::from_ref(info_hash), Seen::Changed)" },
+  { old = "(&written.changed, Seen::Changed),", new = "(&written.changed, Seen::Failed)," },
+]
+caught_by = [
+  { program = "worker_pg", test = "stale::each_torrent_of_a_job_ends_in_one_place", message = 'String("e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5")]}), (true, "pending", 7,' },
 ]
 
 [[bugs]]
@@ -118,9 +129,27 @@ caught_by = [
 name = "a job is done before the job for the rest is there"
 file = "crates/bitmagnet-queue/src/claim.rs"
 edits = [
-  { old = "                ensure_jobs_after_commit(&mut self.claim, children).await?;\n", new = """
-                sqlx::raw_sql("COMMIT; BEGIN").execute(&mut *self.claim).await?;
-                ensure_jobs_after_commit(&mut self.claim, children).await?;
+  { old = """
+                if !children.is_empty() {
+                    tx.execute(ensure_jobs_beside_claim(children, &self.fingerprint)?).await?;
+                }
+                // A pause keeps how often there was one.
+                if !matches!(settlement, Settlement::Pause { .. }) {
+                    tx.execute(forget(self.settle.notes, id)).await?;
+                }
+                tx.execute(statement).await?;
+""", new = """
+                // A pause keeps how often there was one.
+                if !matches!(settlement, Settlement::Pause { .. }) {
+                    tx.execute(forget(self.settle.notes, id)).await?;
+                }
+                tx.execute(statement).await?;
+                for sql in ["COMMIT", "BEGIN"] {
+                    sqlx::query(sql).execute(&mut *tx).await?;
+                }
+                if !children.is_empty() {
+                    tx.execute(ensure_jobs_beside_claim(children, &self.fingerprint)?).await?;
+                }
 """ },
 ]
 caught_by = [
@@ -128,33 +157,16 @@ caught_by = [
 ]
 
 [[bugs]]
-name = "a job takes itself for the new one, which is identical"
-file = "crates/bitmagnet-queue/src/claim.rs"
-edits = [
-  { old = """
-            statement.execute(&mut *self.claim).await?;
-            // Not every worker may call the function for it.
-            if !children.is_empty() {
-                ensure_jobs_after_commit(&mut self.claim, children).await?;
-            }
-""", new = """
-            if !children.is_empty() {
-                ensure_jobs_after_commit(&mut self.claim, children).await?;
-            }
-            statement.execute(&mut *self.claim).await?;
-""" },
-]
-caught_by = [
-  { program = "worker_pg", test = "deletes::a_torrent_that_changed_since_it_was_read_is_not_deleted", message = "another name, which is not banned beside []: [] left: 0 right: 1" },
-]
-
-[[bugs]]
 name = "an identical job that runs takes the place of the new one"
 file = "crates/bitmagnet-queue/src/claim.rs"
 edits = [
-  { old = "                ensure_jobs_after_commit(&mut self.claim, children).await?;\n", new = """
+  { old = """
+                if !children.is_empty() {
+                    tx.execute(ensure_jobs_beside_claim(children, &self.fingerprint)?).await?;
+                }
+""", new = """
                 for child in children {
-                    crate::insert_job_idempotent_with_executor(&mut *self.claim, child).await?;
+                    crate::insert_job_idempotent_with_executor(&mut *tx, child).await?;
                 }
 """ },
 ]
@@ -250,7 +262,7 @@ caught_by = [
 name = "a job with a torrent that has changed fails, and is tried again"
 file = "crates/bitmagnet-processor/src/worker.rs"
 edits = [
-  { old = "let _ = notes.put_back.set(put_back);", new = 'return Ok(JobVerdict::Fail(format!("{put_back} torrents have changed")));' },
+  { old = "let _ = notes.put_back.set(PutBack { torrents, scraped });", new = 'return Err(Stopped::for_now(&format!("{torrents} torrents have changed, {scraped} of them scraped")));' },
 ]
 caught_by = [
   { program = "worker_pg", test = "stale::a_torrent_that_changed_since_it_was_read_is_classified_again", message = 'another name, which is not banned left: "retry" right: "processed"' },
@@ -299,26 +311,31 @@ caught_by = [
 # Those that lose what was asked for.
 
 [[bugs]]
-name = "the new job forgets the mode, the workflow and the flags"
+name = "a new job forgets the mode and the flags"
 file = "crates/bitmagnet-processor/src/writer_plan.rs"
 edits = [
-  { old = "..request.clone()", new = "..ProcessTorrentParams::default()" },
+  { old = "classify_mode: request.classify_mode,", new = "classify_mode: 0," },
+  { old = "classifier_flags: request.classifier_flags.clone(),", new = "classifier_flags: Default::default()," },
 ]
 caught_by = [
-  { program = "worker_pg", test = "stale::the_new_job_keeps_the_request", message = 'payload: Object {"InfoHashes": Array [String("d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4"), String("e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5")]}, status: "pending"' },
+  { program = "worker_pg", test = "stale::the_new_job_keeps_the_request", message = 'payload: Object {"ClassifierWorkflow": String("default"), "InfoHashes": Array [String("f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0")]}, status: "pending"' },
+]
+
+[[bugs]]
+name = "the job for what has changed forgets the workflow"
+file = "crates/bitmagnet-processor/src/writer_plan.rs"
+edits = [
+  { old = "Workflow::AsNamed => request.classifier_workflow.clone(),", new = "Workflow::AsNamed => String::new()," },
+]
+caught_by = [
+  { program = "worker_pg", test = "stale::the_new_job_keeps_the_request", message = '"tmdb_enabled": Bool(true)}, "ClassifyMode": Number(1), "InfoHashes": Array [String("d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4"), String("e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5")]}, status: "pending"' },
 ]
 
 [[bugs]]
 name = "the new job has the default priority"
 file = "crates/bitmagnet-processor/src/writer_plan.rs"
 edits = [
-  { old = """
-        .with_priority(priority)
-        .with_delay(PUT_BACK_PAUSE);
-""", new = """
-        .with_priority(priority * 0)
-        .with_delay(PUT_BACK_PAUSE);
-""" },
+  { old = ".with_priority(child.priority())", new = ".with_priority(child.priority() * 0)" },
 ]
 caught_by = [
   { program = "worker_pg", test = "stale::the_new_job_keeps_the_request", message = "priority: 0, pause: 5 }" },
@@ -328,8 +345,21 @@ caught_by = [
 name = "the new job runs at once, while the torrent may still be written"
 file = "crates/bitmagnet-processor/src/writer_plan.rs"
 edits = [
-  { old = ".with_delay(PUT_BACK_PAUSE)", new = ".with_delay(PUT_BACK_PAUSE * 0)" },
+  { old = "Duration::from_secs(child.pause())", new = "Duration::from_secs(child.pause() * 0)" },
 ]
 caught_by = [
   { program = "worker_pg", test = "stale::the_new_job_keeps_the_request", message = "priority: 7, pause: 0 }" },
+]
+
+# A job with a value that PostgreSQL refuses.
+
+[[bugs]]
+name = "a value that PostgreSQL refuses is tried again, with the whole job"
+file = "crates/bitmagnet-processor/src/persist.rs"
+edits = [
+  { old = 'code.starts_with("22")', new = 'code.starts_with("2X")' },
+]
+caught_by = [
+  { program = "worker_pg", test = "a_sole_worker_splits_a_job_only_for_what_no_retry_changes", message = "22021: Settled(RetryScheduled" },
+  { program = "stale_results", driver = "a_split_and_then_each_torrent", ends = "diverges", at = "splits" },
 ]

@@ -249,6 +249,32 @@ def without_proof(guarantee, counted, level):
                   or any(evidence.noticed(listed, [path], stated) for listed in guarantee.get("planted", []))):
             yield (f"level {level} needs something that is refused for {path}: a list in `planted` with a bug "
                    "that a line in `states` notices. A sentence is no control")
+    # A proof also stops at right code that is written in another way. So alone it doesn't show a mistake.
+    for path, bug, listed in evidence.without_a_test():
+        if path in guarantee["owner"]:
+            yield f"level {level} needs a test that notices each bug planted in {path}, and {listed} has none for `{bug}`"
+
+
+def unwatched(guarantee, lines, rules):
+    """What a proof takes for granted has to stand somewhere, and something has to notice if it is not so."""
+    for one in guarantee.get("assumes", []):
+        what, (path, _, item) = one.get("what", ""), one.get("where", "").partition("::")
+        if vague(what):
+            yield "`assumes` has to say `what`"
+        elif not (ROOT / path).is_file() or not re.search(rf"\b(fn|struct|enum|trait|type) {re.escape(item) or '$'}\b",
+                                                         (ROOT / path).read_text()):
+            yield f"it assumes that {what}, and {one.get('where')} does not exist"
+        elif not one.get("watched"):
+            yield f"it assumes that {what}, and nothing watches over it"
+        for watch in one.get("watched", []):
+            listed, _, bug = watch.partition(".toml: ")
+            if bug:
+                holds = (SPEC / f"{listed}.toml").is_file() and bug in evidence.noticed_by_tests(listed)
+            else:
+                holds = watch.removeprefix("rule ") in rules if watch.startswith("rule ") else lines.get(watch)
+            if not holds:
+                yield (f"`{watch}` does not watch over an assumption: it is no line of campaigns.txt that holds, "
+                       "no `rule` of Semguard, and no bug of a list that a test notices")
 
 
 def has_control(guarantee, counted, level):
@@ -347,6 +373,7 @@ def problems(guarantees, abstractions, lines, sources, spare, calls, rules):
 
         counted, _, wrong = sorted_out(guarantee, lines)
         yield from (f"{name}: {one}" for one in [*wrong, *without_evidence(guarantee, counted)])
+        yield from (f"{name}: {one}" for one in unwatched(guarantee, lines, rules))
         if guarantee["target"] not in LEVELS or guarantee["target"] < max(guarantee.get("levels", []), default=0):
             yield f"{name}: its target is below what it has"
 
@@ -436,6 +463,8 @@ def page(guarantees, abstractions, spare, lines):
             ("Proven", "; ".join(f"{says} (`{line}`)" for line, says in guarantee.get("states", {}).items())),
             ("Not proven", "; ".join(
                 f"`{path}`: {why}" for path, why in guarantee.get("unproven", {}).items())),
+            ("Assumed", "; ".join(f"{one['what']} (`{one['where']}`, watched by {named(one['watched'])})"
+                                  for one in guarantee.get("assumes", []))),
             ("Refused", "; ".join(refusals(guarantee, counted)) or "nothing yet"),
             ("About the controls", guarantee.get("controls", "")),
             ("Bounds", guarantee.get("bounds", "")),
@@ -515,6 +544,26 @@ def faults(lines, sources):
     skipped = next(line for line in lines if line.startswith("test ") and lines[line] is None)
     theorem = next(line for line in lines if line.startswith("proof bitmagnet_routing_tree."))
 
+    # What a proof takes for granted.
+    def assumes(**claims):
+        return lambda at: next(one for one in at["guarantee"] if one["id"] == "stage-books").update(assumes=[{
+            "what": "The loop makes the call that belongs to the answer",
+            "where": "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs::run", "watched": ["rule stage-books"],
+            **claims}])
+
+    yield "`assumes` has to say `what`", assumes(what="It works")
+    yield "stage.rs::walk does not exist", assumes(where="bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs::walk")
+    yield "stage.rs does not exist", assumes(where="bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs")
+    yield "nothing watches over it", assumes(watched=[])
+    yield "does not watch over an assumption", assumes(watched=["rule stage-loops"])
+    yield "does not watch over an assumption", assumes(watched=["driver crawler_stages::the_real_crawler"])
+    # This one ran and was refused.
+    yield "does not watch over an assumption", assumes(watched=["driver crawler_stages::bug_knows_everything"])
+    yield "does not watch over an assumption", assumes(watched=["planted/crawler-stages.toml: a stage ends"])
+    # A good rule cannot stand in for a missing list beside it.
+    yield "does not watch over an assumption", assumes(
+        watched=["rule stage-books", "planted/nobody.toml: a batch goes missing"])
+
     # A level without evidence, or with the wrong kind of it.
     yield "level 1 needs a `spec`", decoder(levels=[1])
     yield "level 4 needs `by_construction`", decoder(levels=[4])
@@ -578,13 +627,13 @@ def faults(lines, sources):
     yield unnoticed, over_http(real, line="test go_parity::jobs::a_job_that_is_kept_for_days_hides_no_other")
     yield "it is in `asks`, but not in `evidence`", over_http(real, evidence=[])
 
-    # The test is built with the first crate, which only it needs. The second one is only for the tests of a
-    # crate below.
-    whole = "test whole_crawler::both_crawlers_save_the_same_torrents"
-    yield "level 3 says nothing about bitmagnet-commit-trace", on(
-        "crawler-save", levels=[3], evidence=[whole], runs={whole: "World"},
-        owner=["bitmagnet-rs/crates/bitmagnet-crawler-network/src/world.rs",
-               "bitmagnet-rs/crates/bitmagnet-commit-trace/src/lib.rs"])
+    # The API tests use the campaign crate directly. Only the tests of the search query crate
+    # need bitmagnet-diff, so a passing API comparison cannot cover it.
+    comparison = "test go_parity::both_find_the_same_torrents"
+    yield "level 3 says nothing about bitmagnet-diff", on(
+        "crawler-save", levels=[3], evidence=[comparison], runs={comparison: "Refusal"},
+        owner=["bitmagnet-rs/crates/bitmagnet-campaign/src/lib.rs",
+               "bitmagnet-rs/crates/bitmagnet-diff/src/lib.rs"])
 
     # Reasons that are none.
     borrowed = "driver lost_replies::real_worker"
@@ -609,9 +658,9 @@ def faults(lines, sources):
     yield "level 3 needs something that is refused", on(
         "batch-plan", levels=[3], evidence=[runs], runs={runs: "BatchPlanner"}, planted=["planted/batch-planner.toml"])
     # No bug of the list takes the proof of this one.
-    counts = "proof bitmagnet_routing_tree.count_is_true"
+    counts = "proof bitmagnet_routing_tree.branch_counts_are_true"
     yield "level 5 needs something that is refused", on(
-        "dht-routing-tree", levels=[5], evidence=[counts], states={counts: "The number of its IDs is right"},
+        "dht-routing-tree", levels=[5], evidence=[counts], states={counts: "The counts in a branch are right"},
         planted=["planted/routing-tree.toml"])
     # It is about the same module, but shows only that a test can fail, and no proof.
     failing = "test bitmagnet_dht::inbound::tests::fails"
@@ -672,6 +721,10 @@ def controls(file, lines, sources):
 
     before = found({**file, "sources": sources, "lines": lines, "calls": forbidden()})
     yield from (f"Without a planted fault: {one}" for one in before)
+    whole = "test whole_crawler::both_crawlers_save_the_same_torrents"
+    for crate in ("bitmagnet-crawler-network", "bitmagnet-commit-trace"):
+        if crate not in evidence.crates_run(whole):
+            yield f"{whole} is missing its direct test dependency {crate}"
     for campaign, ended in SAY_NOTHING.items():
         if evidence.judged(campaign, ended) is not None:
             yield f"PLANTED AND NOT FOUND: `{campaign}  {ended}` counts for something"

@@ -3,13 +3,12 @@
 use std::ops::Range;
 use std::time::Duration;
 
-use bitmagnet_db::{save_nothing, BoundedError, BoundedTransaction, CommitError};
+use bitmagnet_db::{BoundedError, BoundedTransaction, CanSave, CommitError, Means, SaveError};
 use bitmagnet_queue::{ensure_jobs_statement, QueueJob, QueuePgError};
 use sqlx::postgres::PgRow;
 use sqlx::{PgPool, Postgres, QueryBuilder};
-use tokio::time::Instant;
+use tokio::time::{timeout_at, Instant};
 
-use crate::batch_write::DhtBatchWriteError;
 use crate::chunks::chunks;
 
 /// How long one try to save a batch may take. Each limit means something else when it is reached.
@@ -19,7 +18,8 @@ pub struct PgSaveLimits {
     pub work: Duration,
     /// For each lock that somebody else has. The batch is not to blame, and waits.
     pub lock: Duration,
-    /// How much later than it should an answer may come. After that the connection counts as broken.
+    /// How much later than it should an answer may come, and how long the `COMMIT` may take. After that the
+    /// connection counts as broken.
     pub answer: Duration,
 }
 
@@ -56,70 +56,19 @@ pub(crate) enum PgSaveError {
     Commit(#[from] CommitError),
 }
 
-/// What an error says about the batch, if nothing of it is saved.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Says {
-    Busy,
-    Rejected,
-    TooMuch,
-    Little,
-}
-
-/// By PostgreSQL's code for an error, or the class that it begins with.
-fn code_says(code: &str) -> Says {
-    match code {
-        // Memory, the limit for temporary files, and the one for a statement: a smaller batch needs less.
-        "53200" | "53400" | "57014" => Says::TooMuch,
-        // Somebody keeps a lock.
-        "55P03" => Says::Busy,
-        // A constraint that is checked at the end.
-        "40002" => Says::Rejected,
-        // It is not known what became of the statement.
-        "40003" => Says::Little,
-        _ => match code.get(..2) {
-            // A value or a constraint, and the limits for a row and an index.
-            Some("22" | "23" | "54") => Says::Rejected,
-            // The server is read-only, has no room, shuts down or starts, or the crawler lacks a right, a
-            // table or a column. Every batch meets that. Or it was a deadlock or a conflict with somebody
-            // who was there at the same time (`40`).
-            Some("25" | "28" | "3D" | "40" | "42" | "53" | "57") => Says::Busy,
-            _ => Says::Little,
-        },
-    }
-}
-
-impl PgSaveError {
-    fn says(&self) -> Says {
-        let error = match self {
-            Self::Begin(_) => return Says::Busy,
-            Self::TooLong(_) => return Says::TooMuch,
-            Self::InvalidJob(_) => return Says::Rejected,
-            Self::Insert { source, .. } | Self::Jobs(source) => source,
-            Self::Commit(CommitError::RolledBack(error) | CommitError::Unknown(error)) => error,
-        };
-        match error {
-            BoundedError::TooLong => Says::TooMuch,
-            BoundedError::Database(sqlx::Error::Database(error)) => {
-                error.code().map_or(Says::Little, |code| code_says(&code))
-            }
-            // The connection is broken, or no answer came.
-            BoundedError::Database(_) | BoundedError::TimedOut => Says::Little,
-        }
-    }
-}
-
-impl From<PgSaveError> for DhtBatchWriteError {
+impl From<PgSaveError> for SaveError {
+    /// Keeps where it has failed.
     fn from(error: PgSaveError) -> Self {
-        let maybe_saved = matches!(error, PgSaveError::Commit(CommitError::Unknown(_)));
-        let says = error.says();
-        let source = Box::new(error);
-        match says {
-            _ if maybe_saved => Self::OutcomeUnknown { source },
-            Says::Busy => Self::Busy { source },
-            Says::Rejected => Self::Rejected { source },
-            Says::TooMuch => Self::TooMuch { source },
-            Says::Little => Self::Failed { source },
-        }
+        let means: Means = match &error {
+            PgSaveError::Begin(_) => Self::Busy,
+            PgSaveError::TooLong(_) => Self::TooMuch,
+            PgSaveError::InvalidJob(_) => Self::Rejected,
+            PgSaveError::Insert { source, .. } | PgSaveError::Jobs(source) => {
+                Self::of_statement(source)
+            }
+            PgSaveError::Commit(error) => Self::of_commit(error),
+        };
+        means(Box::new(error))
     }
 }
 
@@ -168,25 +117,18 @@ impl PgSaver {
         &self,
         inserts: impl Iterator<Item = Insert> + Send,
         jobs: &[QueueJob],
-    ) -> Result<(), DhtBatchWriteError> {
+    ) -> Result<(), SaveError> {
         Ok(self.attempt(inserts, jobs).await?)
     }
 
     /// Saves with one statement, and gives out the rows that it returns once they are saved.
-    pub(crate) async fn save_at_once(
-        &self,
-        insert: Insert,
-    ) -> Result<Vec<PgRow>, DhtBatchWriteError> {
+    pub(crate) async fn save_at_once(&self, insert: Insert) -> Result<Vec<PgRow>, SaveError> {
         Ok(self.attempt_at_once(insert).await?)
     }
 
     /// Whether PostgreSQL can save anything at the moment.
     pub(crate) async fn can_save(&self) -> bool {
-        let saved = save_nothing(&self.pool, Instant::now() + self.limits.answer).await;
-        if let Err(error) = &saved {
-            tracing::warn!(%error, "PostgreSQL can't save anything");
-        }
-        saved.is_ok()
+        self.pool.can_save().await
     }
 
     /// The transaction, and until when its statements may take.
@@ -195,14 +137,18 @@ impl PgSaver {
     async fn begin(&self) -> Result<(BoundedTransaction, Instant), PgSaveError> {
         let PgSaveLimits { work, lock, answer } = self.limits;
         // One `answer` is for the connection, and one for the last statement.
-        let until = Instant::now() + answer + work + answer;
+        let begun_until = Instant::now() + answer;
+        let until = begun_until + work + answer;
         let begun = async {
             BoundedTransaction::begin(&self.pool, until)
                 .await?
                 .with_limits(work, lock)
                 .await
         };
-        let transaction = begun.await.map_err(PgSaveError::Begin)?;
+        let begun = timeout_at(begun_until, begun).await;
+        let transaction = begun
+            .unwrap_or(Err(BoundedError::TimedOut))
+            .map_err(PgSaveError::Begin)?;
         Ok((transaction, (Instant::now() + work).min(until - answer)))
     }
 
@@ -234,7 +180,7 @@ impl PgSaver {
         in_time()?;
         let jobs = ensure_jobs_statement(jobs).map_err(PgSaveError::InvalidJob)?;
         transaction = transaction.execute(jobs).await.map_err(PgSaveError::Jobs)?;
-        Ok(transaction.commit().await?)
+        Ok(transaction.within(self.limits.answer).commit().await?)
     }
 
     async fn attempt_at_once(&self, insert: Insert) -> Result<Vec<PgRow>, PgSaveError> {
@@ -252,7 +198,7 @@ impl PgSaver {
                 rows,
                 source,
             })?;
-        Ok(transaction.commit().await?)
+        Ok(transaction.within(self.limits.answer).commit().await?)
     }
 }
 
@@ -273,37 +219,12 @@ mod tests {
     }
 
     #[test]
-    fn a_code_says_whether_the_batch_is_to_blame() {
-        for (says, codes) in [
-            (
-                Says::Rejected,
-                &["22001", "22021", "23505", "40002", "54000"][..],
-            ),
-            (Says::TooMuch, &["53200", "53400", "57014"]),
-            (
-                Says::Busy,
-                &[
-                    "55P03", "40P01", "40001", "53100", "53300", "57P01", "57P03", "25006",
-                    "42501", "42P01",
-                ],
-            ),
-            (
-                Says::Little,
-                &["40003", "08006", "58030", "XX000", "P0001", ""],
-            ),
-        ] {
-            for code in codes {
-                assert_eq!(code_says(code), says, "{code}");
-            }
-        }
-    }
-
-    #[test]
     fn each_error_gets_its_answer() {
         let unknown = |error| PgSaveError::Commit(CommitError::Unknown(error));
         let rolled_back = |error| PgSaveError::Commit(CommitError::RolledBack(error));
         for (error, expected) in [
             (PgSaveError::Begin(io()), "Busy"),
+            (PgSaveError::Begin(BoundedError::NoConnection), "Busy"),
             (PgSaveError::Begin(BoundedError::TimedOut), "Busy"),
             (PgSaveError::Begin(sqlx::Error::PoolTimedOut.into()), "Busy"),
             (PgSaveError::TooLong(Duration::from_secs(1)), "TooMuch"),
@@ -316,14 +237,14 @@ mod tests {
                 "Rejected",
             ),
             (rolled_back(io()), "Failed"),
-            (unknown(io()), "OutcomeUnknown"),
-            (unknown(BoundedError::TimedOut), "OutcomeUnknown"),
-            (unknown(BoundedError::TooLong), "OutcomeUnknown"),
+            (unknown(io()), "Unknown"),
+            (unknown(BoundedError::TimedOut), "Unknown"),
+            (unknown(BoundedError::TooLong), "Unknown"),
         ] {
             let text = error.to_string();
-            let answer = format!("{:?}", DhtBatchWriteError::from(error));
+            let answer = format!("{:?}", SaveError::from(error));
             assert!(
-                answer.starts_with(&format!("{expected} ")),
+                answer.starts_with(&format!("{expected}(")),
                 "{text}: {answer}"
             );
         }

@@ -7,18 +7,20 @@ use async_trait::async_trait;
 use bitmagnet_db::{PgPool, Racer};
 use bitmagnet_search_query::{SearchBuildConfig, SearchResult};
 use bitmagnet_search_serve::{
-    gate, spawn_health_poller_with_metrics, Client, ClientConfig, Composer, ComposerConfig,
-    Disabled, HealthConfig, HealthState, PathsearchMetrics, PgSearch, SearchServe,
+    gate, spawn_health_poller_with_metrics, Client, Composer, ComposerConfig, Disabled,
+    HealthConfig, HealthState, PathsearchMetrics, PgSearch, SearchServe,
 };
 use tokio::task::JoinHandle;
 
 use crate::backends::Connections;
-use crate::file_index::{FileIndex, FileIndexSettings};
+use crate::error::{Error, Result, StartError};
+use crate::file_index::FileIndex;
+use crate::file_query::NO_SEARCH;
 use crate::files::{self, ExtensionCount, FilePage, FileQuery, Filters, Offers, PathGroups};
-use crate::pages::PageSettings;
+use crate::query::PageSize;
 use crate::route::Answer;
-use crate::settings::Settings;
-use crate::torrents::{self, Error, PageSize, Result, Rules, TorrentQuery};
+use crate::settings::{PathIndexSettings, Settings, Wiring};
+use crate::torrents::{self, Rules, TorrentQuery};
 
 /// Finds torrents, files and paths.
 ///
@@ -41,7 +43,7 @@ pub trait Search: Send + Sync {
 
     /// Finds files.
     async fn files(&self, _query: FileQuery) -> Result<Answer<FilePage>> {
-        Err(files::NO_SEARCH)
+        Err(NO_SEARCH)
     }
 
     /// Finds paths, with the torrents that have each of them. Only the path index can.
@@ -51,7 +53,7 @@ pub trait Search: Send + Sync {
         _limit: PageSize,
         _offset: u32,
     ) -> Result<Answer<PathGroups>> {
-        Err(files::NO_SEARCH)
+        Err(NO_SEARCH)
     }
 
     /// Finds how the path goes on that begins like this. Only the path index can.
@@ -60,39 +62,14 @@ pub trait Search: Send + Sync {
         _prefix: String,
         _limit: PageSize,
     ) -> Result<Answer<Vec<String>>> {
-        Err(files::NO_SEARCH)
+        Err(NO_SEARCH)
     }
 
     /// Counts files by their extension. Only the GraphQL server asks for it, until it goes (#44).
     async fn extensions(&self, _filters: Filters) -> Result<Vec<ExtensionCount>> {
-        Err(files::NO_SEARCH)
+        Err(NO_SEARCH)
     }
 }
-
-/// What [`Settings`] mean for each part of a [`Service`].
-#[derive(Debug)]
-pub(crate) struct Wiring {
-    pub(crate) rules: Rules,
-    pub(crate) pages: PageSettings,
-    /// Without one, PostgreSQL answers every search.
-    pub(crate) path_index: Option<PathIndexSettings>,
-    pub(crate) offers: Offers,
-    /// Without one, only the path index finds files.
-    pub(crate) file_index: Option<FileIndexSettings>,
-}
-
-/// Where the path index is, when to trust it, and how much one search may read.
-#[derive(Debug, Clone)]
-pub(crate) struct PathIndexSettings {
-    pub(crate) client: ClientConfig,
-    pub(crate) health: HealthConfig,
-    pub(crate) bounds: ComposerConfig,
-}
-
-/// Settings that no search can start with.
-#[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-pub struct StartError(pub(crate) String);
 
 /// The searches of one server. Its health check of the path index ends with it.
 pub struct Service {
@@ -261,7 +238,7 @@ impl Search for Service {
 
     async fn files(&self, query: FileQuery) -> Result<Answer<FilePage>> {
         if !self.offers.files {
-            return Err(files::NO_SEARCH);
+            return Err(NO_SEARCH);
         }
         files::search(&self.connections, self.rules.times.deadline(), query).await
     }
@@ -278,7 +255,7 @@ impl Search for Service {
 
     async fn suggest_paths(&self, prefix: String, limit: PageSize) -> Result<Answer<Vec<String>>> {
         if !self.offers.files {
-            return Err(files::NO_SEARCH);
+            return Err(NO_SEARCH);
         }
         let paths = self.connections.paths.as_ref();
         let own = self.offers.suggestions;
@@ -297,7 +274,8 @@ impl Search for Service {
 
 #[cfg(test)]
 mod tests {
-    use bitmagnet_search_serve::Reason;
+    use crate::pages::PageSettings;
+    use bitmagnet_search_serve::{ClientConfig, Reason};
 
     use super::*;
 
@@ -408,7 +386,7 @@ mod tests {
                 query: "a long enough query".to_owned(),
                 ..Filters::default()
             },
-            candidates: files::any_candidate(),
+            candidates: crate::file_query::any_candidate(),
             limit: 10,
             offset: 0,
         };

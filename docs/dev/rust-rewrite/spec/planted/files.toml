@@ -5,6 +5,9 @@ cargo = "-p bitmagnet-api --test go_parity"
 databases = { BITMAGNET_SEARCH_TEST_DATABASE_URL = "bitmagnet_files_test" }
 helpers = { BITMAGNET_GO_SERVER = "go-server" }
 
+[programs.query]
+cargo = "-p bitmagnet-search-query --lib"
+
 [programs.service]
 cargo = "-p bitmagnet-service --lib"
 
@@ -25,7 +28,8 @@ edits = [
   { old = "if saved(&row) > saved(known) {", new = "if saved(&row) < saved(known) {" },
 ]
 caught_by = [
-  { program = "go_parity", test = "files::both_find_the_same_files", property = "file_search_parity", message = ".torrent" },
+  { program = "go_parity", test = "files::both_find_the_same_files", property = "file_search_parity", message = "index of paths.items:" },
+  { program = "query", test = "result::tests::a_torrent_has_the_row_that_was_saved_last", message = 'left: ["d", "e"]' },
 ]
 
 [[bugs]]
@@ -46,7 +50,7 @@ edits = [
   { old = "has_next_page: page.has_next_page,", new = "has_next_page: page.has_next_page && any," },
 ]
 caught_by = [
-  { program = "go_parity", test = "files::both_find_the_same_files", property = "file_search_parity", message = "index of files.hasNextPage:" },
+  { program = "go_parity", test = "files::both_find_the_same_files", property = "file_search_parity", message = "all pages stopped early on an empty page:" },
 ]
 
 [[bugs]]

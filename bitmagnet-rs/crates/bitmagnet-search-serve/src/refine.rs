@@ -21,9 +21,9 @@ use crate::filters::Filters;
 /// path text nor file extension/size, so every candidate must be checked with
 /// this predicate to remove torrent-level false positives.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RefinePredicate {
+pub(crate) struct RefinePredicate {
     /// Lower-cased real path substring to verify. Stays the whole verbatim query:
-    /// file-level filtering ([`match_file`] / [`matched_files`]) and the
+    /// file-level filtering ([`match_file`]) and the
     /// single-token candidate keep both verify it unchanged.
     substr: String,
     /// Lower-cased whitespace-split query tokens, used by the token-AND candidate
@@ -45,7 +45,7 @@ impl Filters {
     ///
     /// This ports Go's `Filters.predicate` in
     /// `internal/search/pathsearch/refine.go`.
-    pub fn predicate(&self) -> RefinePredicate {
+    pub(crate) fn predicate(&self) -> RefinePredicate {
         let substr = self.query.trim().to_lowercase();
         let tokens = tokenize_query(&substr);
         RefinePredicate {
@@ -63,16 +63,8 @@ impl Filters {
 }
 
 impl RefinePredicate {
-    /// Returns the normalized real-path substring this predicate verifies.
-    ///
-    /// The C3b composer uses this to require path text before selecting the L3
-    /// route, matching Go's `pred.substr == ""` eligibility check.
-    pub fn substr(&self) -> &str {
-        &self.substr
-    }
-
     /// Reports whether the normalized real-path substring is empty.
-    pub fn is_empty_substr(&self) -> bool {
+    pub(crate) fn is_empty_substr(&self) -> bool {
         self.substr.is_empty()
     }
 
@@ -161,24 +153,12 @@ pub(crate) fn match_file(file: &BlobFile, predicate: &RefinePredicate) -> bool {
     true
 }
 
-/// Returns matching files in input order.
-///
-/// This ports Go's `matchedFiles` in
-/// `internal/search/pathsearch/refine.go`.
-fn matched_files(files: &[BlobFile], predicate: &RefinePredicate) -> Vec<BlobFile> {
-    files
-        .iter()
-        .filter(|file| match_file(file, predicate))
-        .cloned()
-        .collect()
-}
-
 /// Reports whether a torrent keeps at least one exact matching file.
 ///
 /// This ports Go's `torrentMatches` in
 /// `internal/search/pathsearch/refine.go`. An L3 candidate with no matching
 /// file is a recall false positive and must be dropped.
-pub fn torrent_matches(files: &[BlobFile], predicate: &RefinePredicate) -> bool {
+fn torrent_matches(files: &[BlobFile], predicate: &RefinePredicate) -> bool {
     files.iter().any(|file| match_file(file, predicate))
 }
 
@@ -372,30 +352,12 @@ pub(crate) fn torrent_refine(torrent: &Torrent, predicate: &RefinePredicate) -> 
 /// `internal/search/pathsearch/refine.go`. It is the only place the L3 route
 /// applies the user's page window. Go's takes 0 for "all the others", but
 /// PostgreSQL gives no rows for it, and so does this.
-pub fn paginate<T>(rows: Vec<T>, offset: u32, limit: u32) -> Vec<T> {
+pub(crate) fn paginate<T>(rows: Vec<T>, offset: u32, limit: u32) -> Vec<T> {
     let place = |rows: u32| usize::try_from(rows).unwrap_or(usize::MAX);
     rows.into_iter()
         .skip(place(offset))
         .take(place(limit))
         .collect()
-}
-
-/// Returns de-duplicated exact-matched paths in first-seen order.
-///
-/// This ports the Go `distinctMatchedPaths` collapse core from
-/// `internal/search/pathsearch/refine.go`.
-pub fn distinct_matched_paths(files: &[BlobFile], predicate: &RefinePredicate) -> Vec<String> {
-    let matched = matched_files(files, predicate);
-    let mut seen = HashSet::new();
-    let mut paths = Vec::new();
-
-    for file in &matched {
-        if seen.insert(file.path.as_str()) {
-            paths.push(file.path.clone());
-        }
-    }
-
-    paths
 }
 
 #[cfg(test)]
@@ -455,7 +417,7 @@ mod tests {
     fn filters_predicate_normalizes_query_and_extensions() {
         let predicate = predicate("  InCePtIoN  ", &["MKV", "mkv", "MP4"], 10, 20);
 
-        assert_eq!(predicate.substr(), "inception");
+        assert_eq!(predicate.substr, "inception");
         assert!(!predicate.is_empty_substr());
         assert_eq!(
             predicate.extensions,
@@ -516,20 +478,7 @@ mod tests {
     }
 
     #[test]
-    fn matched_files_preserves_matching_input_order() {
-        let files = vec![
-            file("show/ep01.mkv", "mkv", 1),
-            file("show/ep02.mkv", "mkv", 2),
-            file("show/poster.jpg", "jpg", 3),
-            file("show/special.avi", "avi", 4),
-        ];
-        let predicate = predicate("ep", &["mkv"], 0, 0);
-
-        assert_eq!(matched_files(&files, &predicate), files[..2]);
-    }
-
-    #[test]
-    fn torrent_matches_and_distinct_paths_deduplicate_in_first_seen_order() {
+    fn a_torrent_matches_with_one_of_its_files() {
         let files = vec![
             file("a/Movie.mkv", "mkv", 1),
             file("b/movie.mkv", "mkv", 2),
@@ -539,10 +488,7 @@ mod tests {
         let predicate = predicate("movie", &[], 0, 0);
 
         assert!(torrent_matches(&files, &predicate));
-        assert_eq!(
-            distinct_matched_paths(&files, &predicate),
-            vec!["a/Movie.mkv".to_owned(), "b/movie.mkv".to_owned()]
-        );
+        assert!(!torrent_matches(&files[3..], &predicate));
     }
 
     #[test]
@@ -762,7 +708,7 @@ mod tests {
                 torrent_token_match(&files, name, p),
                 legacy,
                 "single-token keep must match legacy for substr {:?}",
-                p.substr()
+                p.substr
             );
         }
     }

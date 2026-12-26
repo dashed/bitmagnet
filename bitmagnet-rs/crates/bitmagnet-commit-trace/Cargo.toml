@@ -11,6 +11,7 @@ description = "Test support: records what a program committed to PostgreSQL, and
 # Only tests may depend on this crate, as a dev-dependency: it brings in Spock's checker.
 [dependencies]
 bitmagnet-blocking = { path = "../bitmagnet-blocking" }
+bitmagnet-db = { path = "../bitmagnet-db" }
 bitmagnet-model = { path = "../bitmagnet-model" }
 serde_json = { workspace = true }
 # Upgrade these together with the `spock` binary that CI installs. The last three are

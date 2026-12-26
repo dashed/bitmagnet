@@ -1382,6 +1382,8 @@ test before_late_rows_are_empty {
 test before_postgresql_has_no_limit {
     ..one_search_at_a_time;
     model = driven_one_without_an_answer;
+    // The path withholds replies that the real backend may give.
+    disabled_every = 0;
     args = [
         "requests=a",
         "budget=5",
@@ -1400,6 +1402,8 @@ test before_postgresql_has_no_limit {
 test bug_a_failure_is_empty {
     ..one_search_at_a_time;
     model = driven_one_without_an_answer;
+    // The path withholds replies that the real backend may give.
+    disabled_every = 0;
     args = [
         "requests=a",
         "budget=5",

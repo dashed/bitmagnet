@@ -16,6 +16,7 @@ bitmagnet-db = { path = "../bitmagnet-db" }
 bitmagnet-fts = { path = "../bitmagnet-fts" }
 bitmagnet-model = { path = "../bitmagnet-model" }
 bitmagnet-program = { path = "../bitmagnet-program" }
+bitmagnet-job-plan = { path = "../bitmagnet-job-plan" }
 bitmagnet-queue = { path = "../bitmagnet-queue" }
 anyhow.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
@@ -67,6 +68,16 @@ harness = false
 [[test]]
 name = "delete_drive"
 path = "tests/delete_drive.rs"
+harness = false
+
+[[test]]
+name = "refused_drive"
+path = "tests/refused_drive.rs"
+harness = false
+
+[[test]]
+name = "silent_drive"
+path = "tests/silent_drive.rs"
 harness = false
 
 [[test]]

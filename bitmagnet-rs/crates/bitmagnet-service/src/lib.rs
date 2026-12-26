@@ -8,7 +8,9 @@
 
 mod backends;
 mod changes;
+mod error;
 mod file_index;
+mod file_query;
 mod pages;
 mod route;
 #[cfg(test)]
@@ -32,7 +34,9 @@ pub use changes::{
     Change, ChangeError, ChangeTags, Changes, Classify, ContentSearch, DeleteTorrents, JobScope,
     PurgeQueue, Purged, QueueJobStatus, ReprocessMany, ReprocessTorrents, Tag, TagChange, Which,
 };
+pub use error::{Error, Result, StartError};
+pub use query::PageSize;
 pub use route::{Answer, Source};
-pub use service::{Search, Service, StartError};
+pub use service::{Search, Service};
 pub use settings::Settings;
-pub use torrents::{Error, PageSize, Result, TorrentQuery};
+pub use torrents::TorrentQuery;

@@ -56,7 +56,7 @@ const WINDOW: usize = 8;
 /// The index of paths is not asked for less, in bytes.
 const SHORTEST: usize = 3;
 
-/// Parts of the generated paths, and some that no path has.
+/// Parts of paths, and some that no path has. The other texts are from the paths of the run.
 #[rustfmt::skip]
 const TEXTS: &[&str] = &[
     "mat", "MATRIX", ".mkv", ".MKV", ".srt", "a/m", "a.b/", "S01", "тал", "千", "千と", "quoted", "100%", "\\ back", "m%t",
@@ -78,7 +78,7 @@ struct Scenario {
 
 #[derive(Debug, Clone, PartialEq)]
 struct Asked {
-    text: Option<&'static str>,
+    text: Option<String>,
     extensions: Vec<&'static str>,
     min: Option<u64>,
     max: Option<u64>,
@@ -88,17 +88,107 @@ struct Asked {
 }
 
 fn scenario(g: &mut Source) -> Scenario {
+    let mut library = library(g);
+    if g.bool_with(0.4) {
+        copy_a_list(&mut library);
+    }
+    if g.bool() {
+        share_a_folder(&mut library);
+    }
+    let gone: Vec<_> = (0..g.int(0..=2_u32)).map(|_| files(g).stored).collect();
+    let here = library.torrents.iter().map(|torrent| &torrent.files.stored);
+    let paths = here.chain(&gone).flatten().map(|(path, _)| path.as_str());
+    let paths: Vec<_> = paths.collect();
+    let mut asked: Vec<_> = (0..4).map(|_| asked(g, &paths)).collect();
+    // Keep the four generated questions. Ask for the last page of the file window
+    // and the first path of a shared folder whenever the data allow it.
+    if paths.len() > WINDOW {
+        asked.push(Asked {
+            text: None,
+            extensions: Vec::new(),
+            min: Some(1),
+            max: None,
+            order: Some(("size", false)),
+            page: 2,
+            limit: u32::try_from(WINDOW / 2).expect("a small window"),
+        });
+    }
+    if paths
+        .iter()
+        .filter(|p| p.starts_with(SHARED_FOLDER))
+        .count()
+        > 1
+    {
+        asked.push(Asked {
+            text: Some(SHARED_FOLDER.to_owned()),
+            extensions: Vec::new(),
+            min: None,
+            max: None,
+            order: None,
+            page: 1,
+            limit: 1,
+        });
+    }
     Scenario {
-        library: library(g),
-        gone: (0..g.int(0..=2_u32)).map(|_| files(g).stored).collect(),
-        names_the_unknown: g.bool_with(0.3),
+        library,
+        gone,
+        names_the_unknown: g.bool_with(0.6),
         suggests: g.bool(),
-        asked: (0..4).map(|_| asked(g)).collect(),
+        asked,
     }
 }
 
-fn asked(g: &mut Source) -> Asked {
-    let text = g.bool_with(0.7).then(|| *g.pick(TEXTS));
+/// Two torrents have the same files, as when a film is there twice.
+fn copy_a_list(library: &mut Library) {
+    let torrents = &mut library.torrents;
+    let from = torrents
+        .iter()
+        .position(|torrent| !torrent.files.stored.is_empty());
+    if let Some(from) = from {
+        let files = torrents[from].files.clone();
+        let to = (from + 1) % torrents.len();
+        torrents[to].files = files;
+    }
+}
+
+const SHARED_FOLDER: &str = "Season 1/";
+
+/// All files are in one folder, so many paths have the same text.
+fn share_a_folder(library: &mut Library) {
+    for torrent in &mut library.torrents {
+        for (path, _) in &mut torrent.files.stored {
+            path.insert_str(0, SHARED_FOLDER);
+        }
+    }
+}
+
+/// The folder, the start or the end of a path. The last two often have a space that nobody meant.
+fn part(g: &mut Source, path: &str) -> String {
+    let letters: Vec<_> = path.chars().collect();
+    let length = g.int(1..=8_usize).min(letters.len());
+    let folder = letters.iter().position(|letter| *letter == '/');
+    let part = match (g.int(0..=2_u32), folder) {
+        (0, Some(end)) => &letters[..=end],
+        (0 | 1, _) => &letters[..length],
+        _ => &letters[letters.len() - length..],
+    };
+    part.iter().collect()
+}
+
+fn asked(g: &mut Source, paths: &[&str]) -> Asked {
+    let text = g.bool_with(0.7).then(|| {
+        let part = if paths.is_empty() || g.bool() {
+            String::new()
+        } else {
+            let path = *g.pick(paths);
+            part(g, path)
+        };
+        if part.trim().is_empty() {
+            (*g.pick(TEXTS)).to_owned()
+        } else {
+            part
+        }
+    });
     let of_the_torrent = ["seeders", "publishedAt", "updatedAt", "dhtLastSeenAt"];
     let by = if text.is_some() && g.bool() {
         *g.pick(&of_the_torrent)
@@ -117,7 +207,7 @@ fn asked(g: &mut Source) -> Asked {
         max: (is_filtered && g.bool()).then(|| *g.pick(&[1000, 2_147_483_648])),
         order: g.bool_with(0.8).then(|| (by, g.bool())),
         page: *g.pick(&[1, 1, 1, 2, 3, 4, 50]),
-        limit: *g.pick(&[1, 2, 3, 4, 100]),
+        limit: *g.pick(&[1, 1, 2, 3, 4, 100]),
     }
 }
 
@@ -189,7 +279,7 @@ impl Scenario {
 impl Asked {
     fn json(&self, page: u32) -> Value {
         let mut body = json!({ "page": page, "limit": self.limit });
-        if let Some(text) = self.text {
+        if let Some(text) = &self.text {
             body["query"] = json!(text);
         }
         if !self.extensions.is_empty() {
@@ -232,8 +322,13 @@ impl Asked {
             || self.max.is_some()
     }
 
+    /// Both servers drop the space around it.
+    fn text(&self) -> Option<&str> {
+        self.text.as_deref().map(str::trim)
+    }
+
     fn suits_the_index_of_paths(&self) -> bool {
-        self.text.is_some_and(|text| text.len() >= SHORTEST)
+        self.text().is_some_and(|text| text.len() >= SHORTEST)
     }
 
     fn needs_the_index_of_paths(&self) -> bool {
@@ -245,7 +340,7 @@ impl Asked {
     fn hits(&self, indexes: &Indexes) -> Vec<FileHit> {
         let extensions = self.extensions.iter();
         let wanted = FileFilters {
-            path_query: self.text.map(str::to_owned),
+            path_query: self.text().map(str::to_owned),
             extensions: extensions
                 .map(|written| written.trim().trim_start_matches('.').to_lowercase())
                 .collect(),
@@ -362,7 +457,7 @@ impl Both<'_> {
         self.indexes.contain(it.contents());
         for asked in &it.asked {
             self.compare_files(asked).await?;
-            if let Some(text) = asked.text {
+            if let Some(text) = &asked.text {
                 self.compare_paths(asked, text).await?;
                 self.compare_suggestions(asked, text).await?;
             }
@@ -510,16 +605,21 @@ impl Both<'_> {
     /// Whoever follows `hasNextPage` gets each file once, also after a page that is empty.
     async fn compare_all_pages(&mut self, asked: &Asked, all: Vec<Value>) -> Result<()> {
         let mut seen = Vec::new();
+        let mut part = "all pages";
         for page in 1.. {
             ensure!(page <= ALL, "{asked:?} has no last page");
             let (status, rust) = self.rust("/api/files/search", asked.json(page)).await?;
             ensure!(status == 200, "{asked:?}, page {page}: {status} {rust}");
-            seen.extend(list(&rust["items"])?.iter().map(file_alone));
+            let items = list(&rust["items"])?;
+            seen.extend(items.iter().map(file_alone));
             if rust["hasNextPage"] == false {
+                if items.is_empty() && seen.len() < all.len() {
+                    part = "all pages stopped early on an empty page";
+                }
                 break;
             }
         }
-        self.differ("all pages", &json!(all), &json!(seen));
+        self.differ(part, &json!(all), &json!(seen));
         Ok(())
     }
 
@@ -543,13 +643,21 @@ impl Both<'_> {
             "incomplete": [],
         });
         self.differ("paths", &expected, &rust);
-        let shared = |group: &Value| list(&group["infoHashes"]).is_ok_and(|all| all.len() > 1);
+        let torrents = |group: &Value| group["infoHashes"].as_array().cloned().unwrap_or_default();
+        let shared = |group: &Value| torrents(group).len() > 1;
+        let it = self.it;
+        let two_contents = |hash: &Value| it.has_two_contents(hash);
         self.seen
             .count(rust["items"] != json!([]), "paths on the page");
         self.seen
             .count(rust["hasNextPage"] == true, "another page of paths");
         self.seen
             .count(all.iter().any(shared), "a path that two torrents have");
+        self.seen.count(
+            all.iter()
+                .any(|group| torrents(group).iter().any(two_contents)),
+            "a path of a torrent with two contents",
+        );
         Ok(())
     }
 
@@ -559,8 +667,8 @@ impl Both<'_> {
         let (status, rust) = self.rust("/api/files/paths/suggest", body).await?;
         let go = self.go(SUGGESTIONS, json!({ "prefix": text, "limit": limit }));
         let go = go.await?;
-        let own = self.indexes.suggestions(text, limit);
-        let one_letter = text.chars().count() < 2;
+        let own = self.indexes.suggestions(text.trim(), limit);
+        let one_letter = text.trim().chars().count() < 2;
         self.seen
             .count(own.is_some(), "suggestions of the index itself");
         if one_letter {
@@ -613,7 +721,8 @@ const AT_LEAST: &[(&str, u64)] = &[
     ("files by dhtLastSeenAt", 30),
     ("paths on the page", 100),
     ("another page of paths", 50),
-    ("a path that two torrents have", 10),
+    ("a path that two torrents have", 30),
+    ("a path of a torrent with two contents", 30),
     ("no paths without the index of paths", 50),
     ("suggestions of the index itself", 200),
     ("suggestions from the files", 50),

@@ -4,6 +4,7 @@ import type {
   HealthCheckQuery,
   QueueJobsQuery,
   QueueMetricsQuery,
+  TorrentContentCountQuery,
   TorrentContentSearchQuery,
   TorrentDetailQuery,
   TorrentFilesQuery,
@@ -96,6 +97,12 @@ export const queueMetricsAnswer = {
   },
 } satisfies QueueMetricsQuery;
 
+export const torrentCountAnswer = {
+  torrentContent: {
+    search: { totalCount: 731, totalCountIsEstimate: false },
+  },
+} satisfies TorrentContentCountQuery;
+
 export const searchAnswer = {
   torrentContent: {
     search: {
@@ -179,6 +186,7 @@ export const searchAnswer = {
           seeders: 42,
           title: "Accessibility Demo Torrent",
           torrent: {
+            createdAt: "2026-07-09T10:00:00.123456Z",
             fileExtensions: ["mkv", "srt", "nfo", "jpg", "txt", "sub"],
             filesCount: 2,
             magnetUri: `magnet:?xt=urn:btih:${INFO_HASH}`,
@@ -268,6 +276,7 @@ export const torrentDetailAnswer = {
           seeders: 42,
           title: "Accessibility Demo Torrent",
           torrent: {
+            createdAt: "2026-07-09T10:00:00.123456Z",
             filesCount: 2,
             filesStatus: "multi",
             fileType: "video",

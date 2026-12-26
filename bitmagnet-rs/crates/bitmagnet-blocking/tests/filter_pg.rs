@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use bitmagnet_blocking::{blocked, delete_and_block, BlockError, BlockStep};
 use bitmagnet_bloom::{StableBloomCodecError, StableBloomFilter, StableBloomGeometry};
+use bitmagnet_db::Reader;
 use bitmagnet_model::InfoHash;
 use sqlx::postgres::types::Oid;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
@@ -117,9 +118,13 @@ async fn object(pool: &PgPool) -> Oid {
 }
 
 async fn are_blocked(pool: &PgPool, hashes: &[InfoHash]) -> Vec<InfoHash> {
-    let mut connection = pool.acquire().await.expect("a connection");
-    let blocked = blocked(&mut connection, hashes).await.expect("ask");
+    let blocked = blocked(soon(pool), hashes).await.expect("ask");
     blocked.into_iter().collect()
+}
+
+/// A reader for one question.
+fn soon(pool: &PgPool) -> Reader<'_> {
+    Reader::until(pool, tokio::time::Instant::now() + Duration::from_secs(60))
 }
 
 async fn sql(pool: &PgPool, sql: &'static str) {
@@ -318,8 +323,7 @@ async fn a_damaged_filter_stops_everything() {
             assert!(fits(&error), "{damage}: {error:?}");
             assert!(full(&error).contains("the filter of blocked torrents"));
             assert_eq!(torrents(&pool).await, 1, "{damage}");
-            let mut connection = pool.acquire().await.expect("a connection");
-            let error = blocked(&mut connection, &[hash(1)]).await.unwrap_err();
+            let error = blocked(soon(&pool), &[hash(1)]).await.unwrap_err();
             assert!(fits(&error), "{damage}: {error:?}");
             println!("{}", full(&error));
         }

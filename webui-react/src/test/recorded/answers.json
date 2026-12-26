@@ -125,42 +125,6 @@
           "data": {
             "torrentContent": {
               "search": {
-                "aggregations": {
-                  "contentType": null,
-                  "genre": null,
-                  "language": null,
-                  "releaseYear": null,
-                  "torrentFileType": null,
-                  "torrentSource": null,
-                  "torrentTag": null,
-                  "videoResolution": null,
-                  "videoSource": null
-                },
-                "hasNextPage": false,
-                "items": [
-                  {
-                    "contentType": "movie",
-                    "dhtFirstSeenAt": null,
-                    "dhtLastSeenAt": null,
-                    "dhtSeenCount": 0,
-                    "id": "0101010101010101010101010101010101010101:movie:tmdb:0",
-                    "infoHash": "0101010101010101010101010101010101010101",
-                    "leechers": null,
-                    "publishedAt": "2024-01-01T00:00:00Z",
-                    "seeders": 0,
-                    "title": "Film 0",
-                    "torrent": {
-                      "fileExtensions": [
-                        "mkv"
-                      ],
-                      "filesCount": null,
-                      "magnetUri": "magnet:?xt=urn:btih:0101010101010101010101010101010101010101&dn=a.mkv&xl=0",
-                      "name": "a.mkv",
-                      "singleFile": true,
-                      "size": 0
-                    }
-                  }
-                ],
                 "totalCount": 13,
                 "totalCountIsEstimate": false
               }
@@ -1896,6 +1860,7 @@
                     "seeders": 5,
                     "title": "ubuntu b",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": 1000,
                       "magnetUri": "magnet:?xt=urn:btih:0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d&dn=ubuntu+b&xl=1000",
@@ -1916,6 +1881,7 @@
                     "seeders": 3,
                     "title": "ubuntu Сталкер",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": 1000,
                       "magnetUri": "magnet:?xt=urn:btih:0909090909090909090909090909090909090909&dn=ubuntu+%D0%A1%D1%82%D0%B0%D0%BB%D0%BA%D0%B5%D1%80&xl=9007199254740991",
@@ -1936,6 +1902,7 @@
                     "seeders": 1,
                     "title": "ubuntu Amélie",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": 1000,
                       "magnetUri": "magnet:?xt=urn:btih:0505050505050505050505050505050505050505&dn=ubuntu+Am%C3%A9lie&xl=1000",
@@ -1956,6 +1923,7 @@
                     "seeders": 5,
                     "title": "Film 1 / Le film (1999)",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv",
                         "srt"
@@ -1979,6 +1947,7 @@
                     "seeders": 3,
                     "title": "S01E02_6",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv",
                         "srt"
@@ -2002,6 +1971,7 @@
                     "seeders": 1,
                     "title": "matrix_2",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv",
                         "srt"
@@ -2025,6 +1995,7 @@
                     "seeders": 4,
                     "title": "Don't.9.mkv",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -2047,6 +2018,7 @@
                     "seeders": null,
                     "title": "千と千尋 8",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": null,
                       "magnetUri": "magnet:?xt=urn:btih:0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a&dn=%E5%8D%83%E3%81%A8%E5%8D%83%E5%B0%8B+8&xl=0",
@@ -2067,6 +2039,7 @@
                     "seeders": 2,
                     "title": "Film 1 / Le film (1999)",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -2089,6 +2062,7 @@
                     "seeders": null,
                     "title": "Straße 4",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": null,
                       "magnetUri": "magnet:?xt=urn:btih:0606060606060606060606060606060606060606&dn=Stra%C3%9Fe+4&xl=2147483647",
@@ -2109,6 +2083,7 @@
                     "seeders": 0,
                     "title": "Matrix.1.mkv",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -2131,6 +2106,7 @@
                     "seeders": null,
                     "title": "Film 1 / Le film (1999)",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": null,
                       "magnetUri": "magnet:?xt=urn:btih:0202020202020202020202020202020202020202&dn=ubuntu+0&xl=0",
@@ -2151,6 +2127,7 @@
                     "seeders": 0,
                     "title": "Film 0",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -2559,6 +2536,7 @@
                     "seeders": 0,
                     "title": "Film 0",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -2581,6 +2559,7 @@
                     "seeders": null,
                     "title": "Film 1 / Le film (1999)",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": null,
                       "magnetUri": "magnet:?xt=urn:btih:0202020202020202020202020202020202020202&dn=ubuntu+0&xl=0",
@@ -2601,6 +2580,7 @@
                     "seeders": 0,
                     "title": "Matrix.1.mkv",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -2623,6 +2603,7 @@
                     "seeders": null,
                     "title": "Straße 4",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": null,
                       "magnetUri": "magnet:?xt=urn:btih:0606060606060606060606060606060606060606&dn=Stra%C3%9Fe+4&xl=2147483647",
@@ -2643,6 +2624,7 @@
                     "seeders": 2,
                     "title": "Film 1 / Le film (1999)",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -2665,6 +2647,7 @@
                     "seeders": null,
                     "title": "千と千尋 8",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": null,
                       "magnetUri": "magnet:?xt=urn:btih:0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a&dn=%E5%8D%83%E3%81%A8%E5%8D%83%E5%B0%8B+8&xl=0",
@@ -2685,6 +2668,7 @@
                     "seeders": 4,
                     "title": "Don't.9.mkv",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -2707,6 +2691,7 @@
                     "seeders": 1,
                     "title": "matrix_2",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv",
                         "srt"
@@ -2730,6 +2715,7 @@
                     "seeders": 3,
                     "title": "S01E02_6",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv",
                         "srt"
@@ -2753,6 +2739,7 @@
                     "seeders": 5,
                     "title": "Film 1 / Le film (1999)",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv",
                         "srt"
@@ -2776,6 +2763,7 @@
                     "seeders": 1,
                     "title": "ubuntu Amélie",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": 1000,
                       "magnetUri": "magnet:?xt=urn:btih:0505050505050505050505050505050505050505&dn=ubuntu+Am%C3%A9lie&xl=1000",
@@ -2796,6 +2784,7 @@
                     "seeders": 3,
                     "title": "ubuntu Сталкер",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": 1000,
                       "magnetUri": "magnet:?xt=urn:btih:0909090909090909090909090909090909090909&dn=ubuntu+%D0%A1%D1%82%D0%B0%D0%BB%D0%BA%D0%B5%D1%80&xl=9007199254740991",
@@ -2816,6 +2805,7 @@
                     "seeders": 5,
                     "title": "ubuntu b",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": 1000,
                       "magnetUri": "magnet:?xt=urn:btih:0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d&dn=ubuntu+b&xl=1000",
@@ -3222,6 +3212,7 @@
                     "seeders": 5,
                     "title": "ubuntu b",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": 1000,
                       "magnetUri": "magnet:?xt=urn:btih:0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d&dn=ubuntu+b&xl=1000",
@@ -3242,6 +3233,7 @@
                     "seeders": 5,
                     "title": "Film 1 / Le film (1999)",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv",
                         "srt"
@@ -3265,6 +3257,7 @@
                     "seeders": null,
                     "title": "千と千尋 8",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": null,
                       "magnetUri": "magnet:?xt=urn:btih:0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a&dn=%E5%8D%83%E3%81%A8%E5%8D%83%E5%B0%8B+8&xl=0",
@@ -3285,6 +3278,7 @@
                     "seeders": 3,
                     "title": "ubuntu Сталкер",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": 1000,
                       "magnetUri": "magnet:?xt=urn:btih:0909090909090909090909090909090909090909&dn=ubuntu+%D0%A1%D1%82%D0%B0%D0%BB%D0%BA%D0%B5%D1%80&xl=9007199254740991",
@@ -3305,6 +3299,7 @@
                     "seeders": 2,
                     "title": "Film 1 / Le film (1999)",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -3327,6 +3322,7 @@
                     "seeders": null,
                     "title": "Straße 4",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": null,
                       "magnetUri": "magnet:?xt=urn:btih:0606060606060606060606060606060606060606&dn=Stra%C3%9Fe+4&xl=2147483647",
@@ -3347,6 +3343,7 @@
                     "seeders": 1,
                     "title": "matrix_2",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv",
                         "srt"
@@ -3370,6 +3367,7 @@
                     "seeders": 0,
                     "title": "Matrix.1.mkv",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -3392,6 +3390,7 @@
                     "seeders": 4,
                     "title": "Don't.9.mkv",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -3414,6 +3413,7 @@
                     "seeders": 3,
                     "title": "S01E02_6",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv",
                         "srt"
@@ -3437,6 +3437,7 @@
                     "seeders": 1,
                     "title": "ubuntu Amélie",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": 1000,
                       "magnetUri": "magnet:?xt=urn:btih:0505050505050505050505050505050505050505&dn=ubuntu+Am%C3%A9lie&xl=1000",
@@ -3457,6 +3458,7 @@
                     "seeders": null,
                     "title": "Film 1 / Le film (1999)",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": null,
                       "magnetUri": "magnet:?xt=urn:btih:0202020202020202020202020202020202020202&dn=ubuntu+0&xl=0",
@@ -3477,6 +3479,7 @@
                     "seeders": 0,
                     "title": "Film 0",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -3885,6 +3888,7 @@
                     "seeders": 0,
                     "title": "Film 0",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -3907,6 +3911,7 @@
                     "seeders": null,
                     "title": "Film 1 / Le film (1999)",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": null,
                       "magnetUri": "magnet:?xt=urn:btih:0202020202020202020202020202020202020202&dn=ubuntu+0&xl=0",
@@ -3927,6 +3932,7 @@
                     "seeders": 1,
                     "title": "ubuntu Amélie",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": 1000,
                       "magnetUri": "magnet:?xt=urn:btih:0505050505050505050505050505050505050505&dn=ubuntu+Am%C3%A9lie&xl=1000",
@@ -3947,6 +3953,7 @@
                     "seeders": 3,
                     "title": "S01E02_6",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv",
                         "srt"
@@ -3970,6 +3977,7 @@
                     "seeders": 4,
                     "title": "Don't.9.mkv",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -3992,6 +4000,7 @@
                     "seeders": 0,
                     "title": "Matrix.1.mkv",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -4014,6 +4023,7 @@
                     "seeders": 1,
                     "title": "matrix_2",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv",
                         "srt"
@@ -4037,6 +4047,7 @@
                     "seeders": null,
                     "title": "Straße 4",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": null,
                       "magnetUri": "magnet:?xt=urn:btih:0606060606060606060606060606060606060606&dn=Stra%C3%9Fe+4&xl=2147483647",
@@ -4057,6 +4068,7 @@
                     "seeders": 2,
                     "title": "Film 1 / Le film (1999)",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -4079,6 +4091,7 @@
                     "seeders": 3,
                     "title": "ubuntu Сталкер",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": 1000,
                       "magnetUri": "magnet:?xt=urn:btih:0909090909090909090909090909090909090909&dn=ubuntu+%D0%A1%D1%82%D0%B0%D0%BB%D0%BA%D0%B5%D1%80&xl=9007199254740991",
@@ -4099,6 +4112,7 @@
                     "seeders": null,
                     "title": "千と千尋 8",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": null,
                       "magnetUri": "magnet:?xt=urn:btih:0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a&dn=%E5%8D%83%E3%81%A8%E5%8D%83%E5%B0%8B+8&xl=0",
@@ -4119,6 +4133,7 @@
                     "seeders": 5,
                     "title": "Film 1 / Le film (1999)",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv",
                         "srt"
@@ -4142,6 +4157,7 @@
                     "seeders": 5,
                     "title": "ubuntu b",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": 1000,
                       "magnetUri": "magnet:?xt=urn:btih:0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d&dn=ubuntu+b&xl=1000",
@@ -4548,6 +4564,7 @@
                     "seeders": null,
                     "title": "千と千尋 8",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": null,
                       "magnetUri": "magnet:?xt=urn:btih:0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a&dn=%E5%8D%83%E3%81%A8%E5%8D%83%E5%B0%8B+8&xl=0",
@@ -4568,6 +4585,7 @@
                     "seeders": 3,
                     "title": "ubuntu Сталкер",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": 1000,
                       "magnetUri": "magnet:?xt=urn:btih:0909090909090909090909090909090909090909&dn=ubuntu+%D0%A1%D1%82%D0%B0%D0%BB%D0%BA%D0%B5%D1%80&xl=9007199254740991",
@@ -4588,6 +4606,7 @@
                     "seeders": 5,
                     "title": "ubuntu b",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": 1000,
                       "magnetUri": "magnet:?xt=urn:btih:0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d&dn=ubuntu+b&xl=1000",
@@ -4608,6 +4627,7 @@
                     "seeders": 1,
                     "title": "ubuntu Amélie",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": 1000,
                       "magnetUri": "magnet:?xt=urn:btih:0505050505050505050505050505050505050505&dn=ubuntu+Am%C3%A9lie&xl=1000",
@@ -4628,6 +4648,7 @@
                     "seeders": null,
                     "title": "Film 1 / Le film (1999)",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": null,
                       "magnetUri": "magnet:?xt=urn:btih:0202020202020202020202020202020202020202&dn=ubuntu+0&xl=0",
@@ -4648,6 +4669,7 @@
                     "seeders": 1,
                     "title": "matrix_2",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv",
                         "srt"
@@ -4671,6 +4693,7 @@
                     "seeders": 5,
                     "title": "Film 1 / Le film (1999)",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv",
                         "srt"
@@ -4694,6 +4717,7 @@
                     "seeders": 0,
                     "title": "Film 0",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -4716,6 +4740,7 @@
                     "seeders": null,
                     "title": "Straße 4",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": null,
                       "magnetUri": "magnet:?xt=urn:btih:0606060606060606060606060606060606060606&dn=Stra%C3%9Fe+4&xl=2147483647",
@@ -4736,6 +4761,7 @@
                     "seeders": 3,
                     "title": "S01E02_6",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv",
                         "srt"
@@ -4759,6 +4785,7 @@
                     "seeders": 0,
                     "title": "Matrix.1.mkv",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -4781,6 +4808,7 @@
                     "seeders": 4,
                     "title": "Don't.9.mkv",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -4803,6 +4831,7 @@
                     "seeders": 2,
                     "title": "Film 1 / Le film (1999)",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -5211,6 +5240,7 @@
                     "seeders": 2,
                     "title": "Film 1 / Le film (1999)",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -5233,6 +5263,7 @@
                     "seeders": 4,
                     "title": "Don't.9.mkv",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -5255,6 +5286,7 @@
                     "seeders": 0,
                     "title": "Matrix.1.mkv",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -5277,6 +5309,7 @@
                     "seeders": 3,
                     "title": "S01E02_6",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv",
                         "srt"
@@ -5300,6 +5333,7 @@
                     "seeders": null,
                     "title": "Straße 4",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": null,
                       "magnetUri": "magnet:?xt=urn:btih:0606060606060606060606060606060606060606&dn=Stra%C3%9Fe+4&xl=2147483647",
@@ -5320,6 +5354,7 @@
                     "seeders": 0,
                     "title": "Film 0",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -5342,6 +5377,7 @@
                     "seeders": 5,
                     "title": "Film 1 / Le film (1999)",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv",
                         "srt"
@@ -5365,6 +5401,7 @@
                     "seeders": 1,
                     "title": "matrix_2",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv",
                         "srt"
@@ -5388,6 +5425,7 @@
                     "seeders": null,
                     "title": "Film 1 / Le film (1999)",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": null,
                       "magnetUri": "magnet:?xt=urn:btih:0202020202020202020202020202020202020202&dn=ubuntu+0&xl=0",
@@ -5408,6 +5446,7 @@
                     "seeders": 1,
                     "title": "ubuntu Amélie",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": 1000,
                       "magnetUri": "magnet:?xt=urn:btih:0505050505050505050505050505050505050505&dn=ubuntu+Am%C3%A9lie&xl=1000",
@@ -5428,6 +5467,7 @@
                     "seeders": 5,
                     "title": "ubuntu b",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": 1000,
                       "magnetUri": "magnet:?xt=urn:btih:0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d&dn=ubuntu+b&xl=1000",
@@ -5448,6 +5488,7 @@
                     "seeders": 3,
                     "title": "ubuntu Сталкер",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": 1000,
                       "magnetUri": "magnet:?xt=urn:btih:0909090909090909090909090909090909090909&dn=ubuntu+%D0%A1%D1%82%D0%B0%D0%BB%D0%BA%D0%B5%D1%80&xl=9007199254740991",
@@ -5468,6 +5509,7 @@
                     "seeders": null,
                     "title": "千と千尋 8",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": null,
                       "magnetUri": "magnet:?xt=urn:btih:0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a&dn=%E5%8D%83%E3%81%A8%E5%8D%83%E5%B0%8B+8&xl=0",
@@ -5874,6 +5916,7 @@
                     "seeders": 5,
                     "title": "ubuntu b",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": 1000,
                       "magnetUri": "magnet:?xt=urn:btih:0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d&dn=ubuntu+b&xl=1000",
@@ -5894,6 +5937,7 @@
                     "seeders": null,
                     "title": "Straße 4",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": null,
                       "magnetUri": "magnet:?xt=urn:btih:0606060606060606060606060606060606060606&dn=Stra%C3%9Fe+4&xl=2147483647",
@@ -5914,6 +5958,7 @@
                     "seeders": 5,
                     "title": "Film 1 / Le film (1999)",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv",
                         "srt"
@@ -5937,6 +5982,7 @@
                     "seeders": 1,
                     "title": "ubuntu Amélie",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": 1000,
                       "magnetUri": "magnet:?xt=urn:btih:0505050505050505050505050505050505050505&dn=ubuntu+Am%C3%A9lie&xl=1000",
@@ -5957,6 +6003,7 @@
                     "seeders": 4,
                     "title": "Don't.9.mkv",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -5979,6 +6026,7 @@
                     "seeders": 1,
                     "title": "matrix_2",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv",
                         "srt"
@@ -6002,6 +6050,7 @@
                     "seeders": null,
                     "title": "千と千尋 8",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": null,
                       "magnetUri": "magnet:?xt=urn:btih:0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a&dn=%E5%8D%83%E3%81%A8%E5%8D%83%E5%B0%8B+8&xl=0",
@@ -6022,6 +6071,7 @@
                     "seeders": 3,
                     "title": "ubuntu Сталкер",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": 1000,
                       "magnetUri": "magnet:?xt=urn:btih:0909090909090909090909090909090909090909&dn=ubuntu+%D0%A1%D1%82%D0%B0%D0%BB%D0%BA%D0%B5%D1%80&xl=9007199254740991",
@@ -6042,6 +6092,7 @@
                     "seeders": 0,
                     "title": "Matrix.1.mkv",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -6064,6 +6115,7 @@
                     "seeders": null,
                     "title": "Film 1 / Le film (1999)",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": null,
                       "magnetUri": "magnet:?xt=urn:btih:0202020202020202020202020202020202020202&dn=ubuntu+0&xl=0",
@@ -6084,6 +6136,7 @@
                     "seeders": 0,
                     "title": "Film 0",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -6106,6 +6159,7 @@
                     "seeders": 3,
                     "title": "S01E02_6",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv",
                         "srt"
@@ -6129,6 +6183,7 @@
                     "seeders": 2,
                     "title": "Film 1 / Le film (1999)",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -6537,6 +6592,7 @@
                     "seeders": 2,
                     "title": "Film 1 / Le film (1999)",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -6559,6 +6615,7 @@
                     "seeders": 3,
                     "title": "S01E02_6",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv",
                         "srt"
@@ -6582,6 +6639,7 @@
                     "seeders": 0,
                     "title": "Film 0",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -6604,6 +6662,7 @@
                     "seeders": null,
                     "title": "Film 1 / Le film (1999)",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": null,
                       "magnetUri": "magnet:?xt=urn:btih:0202020202020202020202020202020202020202&dn=ubuntu+0&xl=0",
@@ -6624,6 +6683,7 @@
                     "seeders": 0,
                     "title": "Matrix.1.mkv",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -6646,6 +6706,7 @@
                     "seeders": 3,
                     "title": "ubuntu Сталкер",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": 1000,
                       "magnetUri": "magnet:?xt=urn:btih:0909090909090909090909090909090909090909&dn=ubuntu+%D0%A1%D1%82%D0%B0%D0%BB%D0%BA%D0%B5%D1%80&xl=9007199254740991",
@@ -6666,6 +6727,7 @@
                     "seeders": null,
                     "title": "千と千尋 8",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": null,
                       "magnetUri": "magnet:?xt=urn:btih:0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a&dn=%E5%8D%83%E3%81%A8%E5%8D%83%E5%B0%8B+8&xl=0",
@@ -6686,6 +6748,7 @@
                     "seeders": 1,
                     "title": "matrix_2",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv",
                         "srt"
@@ -6709,6 +6772,7 @@
                     "seeders": 4,
                     "title": "Don't.9.mkv",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -6731,6 +6795,7 @@
                     "seeders": 1,
                     "title": "ubuntu Amélie",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": 1000,
                       "magnetUri": "magnet:?xt=urn:btih:0505050505050505050505050505050505050505&dn=ubuntu+Am%C3%A9lie&xl=1000",
@@ -6751,6 +6816,7 @@
                     "seeders": 5,
                     "title": "Film 1 / Le film (1999)",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv",
                         "srt"
@@ -6774,6 +6840,7 @@
                     "seeders": null,
                     "title": "Straße 4",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": null,
                       "magnetUri": "magnet:?xt=urn:btih:0606060606060606060606060606060606060606&dn=Stra%C3%9Fe+4&xl=2147483647",
@@ -6794,6 +6861,7 @@
                     "seeders": 5,
                     "title": "ubuntu b",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": 1000,
                       "magnetUri": "magnet:?xt=urn:btih:0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d&dn=ubuntu+b&xl=1000",
@@ -7188,6 +7256,7 @@
                     "seeders": 1,
                     "title": "matrix_2",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv",
                         "srt"
@@ -7211,6 +7280,7 @@
                     "seeders": 0,
                     "title": "Matrix.1.mkv",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -7364,6 +7434,7 @@
                     "seeders": 5,
                     "title": "ubuntu b",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": 1000,
                       "magnetUri": "magnet:?xt=urn:btih:0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d&dn=ubuntu+b&xl=1000",
@@ -7384,6 +7455,7 @@
                     "seeders": 5,
                     "title": "Film 1 / Le film (1999)",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv",
                         "srt"
@@ -7407,6 +7479,7 @@
                     "seeders": 4,
                     "title": "Don't.9.mkv",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -7429,6 +7502,7 @@
                     "seeders": 3,
                     "title": "ubuntu Сталкер",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": 1000,
                       "magnetUri": "magnet:?xt=urn:btih:0909090909090909090909090909090909090909&dn=ubuntu+%D0%A1%D1%82%D0%B0%D0%BB%D0%BA%D0%B5%D1%80&xl=9007199254740991",
@@ -7449,6 +7523,7 @@
                     "seeders": 3,
                     "title": "S01E02_6",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv",
                         "srt"
@@ -7472,6 +7547,7 @@
                     "seeders": 2,
                     "title": "Film 1 / Le film (1999)",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -7494,6 +7570,7 @@
                     "seeders": 1,
                     "title": "ubuntu Amélie",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": 1000,
                       "magnetUri": "magnet:?xt=urn:btih:0505050505050505050505050505050505050505&dn=ubuntu+Am%C3%A9lie&xl=1000",
@@ -7514,6 +7591,7 @@
                     "seeders": 1,
                     "title": "matrix_2",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv",
                         "srt"
@@ -7537,6 +7615,7 @@
                     "seeders": 0,
                     "title": "Matrix.1.mkv",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -7559,6 +7638,7 @@
                     "seeders": 0,
                     "title": "Film 0",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -7581,6 +7661,7 @@
                     "seeders": null,
                     "title": "千と千尋 8",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": null,
                       "magnetUri": "magnet:?xt=urn:btih:0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a&dn=%E5%8D%83%E3%81%A8%E5%8D%83%E5%B0%8B+8&xl=0",
@@ -7601,6 +7682,7 @@
                     "seeders": null,
                     "title": "Straße 4",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": null,
                       "magnetUri": "magnet:?xt=urn:btih:0606060606060606060606060606060606060606&dn=Stra%C3%9Fe+4&xl=2147483647",
@@ -7621,6 +7703,7 @@
                     "seeders": null,
                     "title": "Film 1 / Le film (1999)",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": null,
                       "magnetUri": "magnet:?xt=urn:btih:0202020202020202020202020202020202020202&dn=ubuntu+0&xl=0",
@@ -8027,6 +8110,7 @@
                     "seeders": null,
                     "title": "Film 1 / Le film (1999)",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": null,
                       "magnetUri": "magnet:?xt=urn:btih:0202020202020202020202020202020202020202&dn=ubuntu+0&xl=0",
@@ -8047,6 +8131,7 @@
                     "seeders": null,
                     "title": "Straße 4",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": null,
                       "magnetUri": "magnet:?xt=urn:btih:0606060606060606060606060606060606060606&dn=Stra%C3%9Fe+4&xl=2147483647",
@@ -8067,6 +8152,7 @@
                     "seeders": null,
                     "title": "千と千尋 8",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": null,
                       "magnetUri": "magnet:?xt=urn:btih:0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a&dn=%E5%8D%83%E3%81%A8%E5%8D%83%E5%B0%8B+8&xl=0",
@@ -8087,6 +8173,7 @@
                     "seeders": 0,
                     "title": "Film 0",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -8109,6 +8196,7 @@
                     "seeders": 0,
                     "title": "Matrix.1.mkv",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -8131,6 +8219,7 @@
                     "seeders": 1,
                     "title": "matrix_2",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv",
                         "srt"
@@ -8154,6 +8243,7 @@
                     "seeders": 1,
                     "title": "ubuntu Amélie",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": 1000,
                       "magnetUri": "magnet:?xt=urn:btih:0505050505050505050505050505050505050505&dn=ubuntu+Am%C3%A9lie&xl=1000",
@@ -8174,6 +8264,7 @@
                     "seeders": 2,
                     "title": "Film 1 / Le film (1999)",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -8196,6 +8287,7 @@
                     "seeders": 3,
                     "title": "S01E02_6",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv",
                         "srt"
@@ -8219,6 +8311,7 @@
                     "seeders": 3,
                     "title": "ubuntu Сталкер",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": 1000,
                       "magnetUri": "magnet:?xt=urn:btih:0909090909090909090909090909090909090909&dn=ubuntu+%D0%A1%D1%82%D0%B0%D0%BB%D0%BA%D0%B5%D1%80&xl=9007199254740991",
@@ -8239,6 +8332,7 @@
                     "seeders": 4,
                     "title": "Don't.9.mkv",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -8261,6 +8355,7 @@
                     "seeders": 5,
                     "title": "Film 1 / Le film (1999)",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv",
                         "srt"
@@ -8284,6 +8379,7 @@
                     "seeders": 5,
                     "title": "ubuntu b",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": 1000,
                       "magnetUri": "magnet:?xt=urn:btih:0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d&dn=ubuntu+b&xl=1000",
@@ -8690,6 +8786,7 @@
                     "seeders": 3,
                     "title": "ubuntu Сталкер",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": 1000,
                       "magnetUri": "magnet:?xt=urn:btih:0909090909090909090909090909090909090909&dn=ubuntu+%D0%A1%D1%82%D0%B0%D0%BB%D0%BA%D0%B5%D1%80&xl=9007199254740991",
@@ -8710,6 +8807,7 @@
                     "seeders": 3,
                     "title": "S01E02_6",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv",
                         "srt"
@@ -8733,6 +8831,7 @@
                     "seeders": 2,
                     "title": "Film 1 / Le film (1999)",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -8755,6 +8854,7 @@
                     "seeders": null,
                     "title": "Straße 4",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": null,
                       "magnetUri": "magnet:?xt=urn:btih:0606060606060606060606060606060606060606&dn=Stra%C3%9Fe+4&xl=2147483647",
@@ -8775,6 +8875,7 @@
                     "seeders": 5,
                     "title": "ubuntu b",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": 1000,
                       "magnetUri": "magnet:?xt=urn:btih:0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d&dn=ubuntu+b&xl=1000",
@@ -8795,6 +8896,7 @@
                     "seeders": 5,
                     "title": "Film 1 / Le film (1999)",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv",
                         "srt"
@@ -8818,6 +8920,7 @@
                     "seeders": 1,
                     "title": "ubuntu Amélie",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": 1000,
                       "magnetUri": "magnet:?xt=urn:btih:0505050505050505050505050505050505050505&dn=ubuntu+Am%C3%A9lie&xl=1000",
@@ -8838,6 +8941,7 @@
                     "seeders": 1,
                     "title": "matrix_2",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv",
                         "srt"
@@ -8861,6 +8965,7 @@
                     "seeders": 4,
                     "title": "Don't.9.mkv",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -8883,6 +8988,7 @@
                     "seeders": 0,
                     "title": "Matrix.1.mkv",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -8905,6 +9011,7 @@
                     "seeders": null,
                     "title": "千と千尋 8",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": null,
                       "magnetUri": "magnet:?xt=urn:btih:0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a&dn=%E5%8D%83%E3%81%A8%E5%8D%83%E5%B0%8B+8&xl=0",
@@ -8925,6 +9032,7 @@
                     "seeders": null,
                     "title": "Film 1 / Le film (1999)",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": null,
                       "magnetUri": "magnet:?xt=urn:btih:0202020202020202020202020202020202020202&dn=ubuntu+0&xl=0",
@@ -8945,6 +9053,7 @@
                     "seeders": 0,
                     "title": "Film 0",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -9353,6 +9462,7 @@
                     "seeders": 0,
                     "title": "Film 0",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -9375,6 +9485,7 @@
                     "seeders": null,
                     "title": "Film 1 / Le film (1999)",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": null,
                       "magnetUri": "magnet:?xt=urn:btih:0202020202020202020202020202020202020202&dn=ubuntu+0&xl=0",
@@ -9395,6 +9506,7 @@
                     "seeders": null,
                     "title": "千と千尋 8",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": null,
                       "magnetUri": "magnet:?xt=urn:btih:0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a&dn=%E5%8D%83%E3%81%A8%E5%8D%83%E5%B0%8B+8&xl=0",
@@ -9415,6 +9527,7 @@
                     "seeders": 0,
                     "title": "Matrix.1.mkv",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -9437,6 +9550,7 @@
                     "seeders": 4,
                     "title": "Don't.9.mkv",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -9459,6 +9573,7 @@
                     "seeders": 1,
                     "title": "matrix_2",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv",
                         "srt"
@@ -9482,6 +9597,7 @@
                     "seeders": 1,
                     "title": "ubuntu Amélie",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": 1000,
                       "magnetUri": "magnet:?xt=urn:btih:0505050505050505050505050505050505050505&dn=ubuntu+Am%C3%A9lie&xl=1000",
@@ -9502,6 +9618,7 @@
                     "seeders": 5,
                     "title": "Film 1 / Le film (1999)",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv",
                         "srt"
@@ -9525,6 +9642,7 @@
                     "seeders": 5,
                     "title": "ubuntu b",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": 1000,
                       "magnetUri": "magnet:?xt=urn:btih:0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d&dn=ubuntu+b&xl=1000",
@@ -9545,6 +9663,7 @@
                     "seeders": null,
                     "title": "Straße 4",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": null,
                       "magnetUri": "magnet:?xt=urn:btih:0606060606060606060606060606060606060606&dn=Stra%C3%9Fe+4&xl=2147483647",
@@ -9565,6 +9684,7 @@
                     "seeders": 2,
                     "title": "Film 1 / Le film (1999)",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -9587,6 +9707,7 @@
                     "seeders": 3,
                     "title": "S01E02_6",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv",
                         "srt"
@@ -9610,6 +9731,7 @@
                     "seeders": 3,
                     "title": "ubuntu Сталкер",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": 1000,
                       "magnetUri": "magnet:?xt=urn:btih:0909090909090909090909090909090909090909&dn=ubuntu+%D0%A1%D1%82%D0%B0%D0%BB%D0%BA%D0%B5%D1%80&xl=9007199254740991",
@@ -10016,6 +10138,7 @@
                     "seeders": 5,
                     "title": "ubuntu b",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": 1000,
                       "magnetUri": "magnet:?xt=urn:btih:0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d&dn=ubuntu+b&xl=1000",
@@ -10036,6 +10159,7 @@
                     "seeders": 5,
                     "title": "Film 1 / Le film (1999)",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv",
                         "srt"
@@ -10059,6 +10183,7 @@
                     "seeders": 4,
                     "title": "Don't.9.mkv",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -10081,6 +10206,7 @@
                     "seeders": null,
                     "title": "千と千尋 8",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": null,
                       "magnetUri": "magnet:?xt=urn:btih:0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a&dn=%E5%8D%83%E3%81%A8%E5%8D%83%E5%B0%8B+8&xl=0",
@@ -10101,6 +10227,7 @@
                     "seeders": 3,
                     "title": "ubuntu Сталкер",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": 1000,
                       "magnetUri": "magnet:?xt=urn:btih:0909090909090909090909090909090909090909&dn=ubuntu+%D0%A1%D1%82%D0%B0%D0%BB%D0%BA%D0%B5%D1%80&xl=9007199254740991",
@@ -10121,6 +10248,7 @@
                     "seeders": 3,
                     "title": "S01E02_6",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv",
                         "srt"
@@ -10144,6 +10272,7 @@
                     "seeders": 2,
                     "title": "Film 1 / Le film (1999)",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -10166,6 +10295,7 @@
                     "seeders": null,
                     "title": "Straße 4",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": null,
                       "magnetUri": "magnet:?xt=urn:btih:0606060606060606060606060606060606060606&dn=Stra%C3%9Fe+4&xl=2147483647",
@@ -10186,6 +10316,7 @@
                     "seeders": 1,
                     "title": "ubuntu Amélie",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": 1000,
                       "magnetUri": "magnet:?xt=urn:btih:0505050505050505050505050505050505050505&dn=ubuntu+Am%C3%A9lie&xl=1000",
@@ -10206,6 +10337,7 @@
                     "seeders": 1,
                     "title": "matrix_2",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv",
                         "srt"
@@ -10229,6 +10361,7 @@
                     "seeders": 0,
                     "title": "Matrix.1.mkv",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -10251,6 +10384,7 @@
                     "seeders": null,
                     "title": "Film 1 / Le film (1999)",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": null,
                       "magnetUri": "magnet:?xt=urn:btih:0202020202020202020202020202020202020202&dn=ubuntu+0&xl=0",
@@ -10271,6 +10405,7 @@
                     "seeders": 0,
                     "title": "Film 0",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -10679,6 +10814,7 @@
                     "seeders": 0,
                     "title": "Film 0",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -10701,6 +10837,7 @@
                     "seeders": null,
                     "title": "Film 1 / Le film (1999)",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": null,
                       "magnetUri": "magnet:?xt=urn:btih:0202020202020202020202020202020202020202&dn=ubuntu+0&xl=0",
@@ -10721,6 +10858,7 @@
                     "seeders": 0,
                     "title": "Matrix.1.mkv",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -10743,6 +10881,7 @@
                     "seeders": 1,
                     "title": "matrix_2",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv",
                         "srt"
@@ -10766,6 +10905,7 @@
                     "seeders": 1,
                     "title": "ubuntu Amélie",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": 1000,
                       "magnetUri": "magnet:?xt=urn:btih:0505050505050505050505050505050505050505&dn=ubuntu+Am%C3%A9lie&xl=1000",
@@ -10786,6 +10926,7 @@
                     "seeders": null,
                     "title": "Straße 4",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": null,
                       "magnetUri": "magnet:?xt=urn:btih:0606060606060606060606060606060606060606&dn=Stra%C3%9Fe+4&xl=2147483647",
@@ -10806,6 +10947,7 @@
                     "seeders": 2,
                     "title": "Film 1 / Le film (1999)",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -10828,6 +10970,7 @@
                     "seeders": 3,
                     "title": "S01E02_6",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv",
                         "srt"
@@ -10851,6 +10994,7 @@
                     "seeders": 3,
                     "title": "ubuntu Сталкер",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": 1000,
                       "magnetUri": "magnet:?xt=urn:btih:0909090909090909090909090909090909090909&dn=ubuntu+%D0%A1%D1%82%D0%B0%D0%BB%D0%BA%D0%B5%D1%80&xl=9007199254740991",
@@ -10871,6 +11015,7 @@
                     "seeders": null,
                     "title": "千と千尋 8",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": null,
                       "magnetUri": "magnet:?xt=urn:btih:0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a&dn=%E5%8D%83%E3%81%A8%E5%8D%83%E5%B0%8B+8&xl=0",
@@ -10891,6 +11036,7 @@
                     "seeders": 4,
                     "title": "Don't.9.mkv",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -10913,6 +11059,7 @@
                     "seeders": 5,
                     "title": "Film 1 / Le film (1999)",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv",
                         "srt"
@@ -10936,6 +11083,7 @@
                     "seeders": 5,
                     "title": "ubuntu b",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": 1000,
                       "magnetUri": "magnet:?xt=urn:btih:0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d&dn=ubuntu+b&xl=1000",
@@ -11373,6 +11521,7 @@
                     "seeders": 0,
                     "title": "Film 0",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -11643,6 +11792,7 @@
                     "seeders": null,
                     "title": "Straße 4",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": null,
                       "magnetUri": "magnet:?xt=urn:btih:0606060606060606060606060606060606060606&dn=Stra%C3%9Fe+4&xl=2147483647",
@@ -11663,6 +11813,7 @@
                     "seeders": 5,
                     "title": "Film 1 / Le film (1999)",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv",
                         "srt"
@@ -11686,6 +11837,7 @@
                     "seeders": 4,
                     "title": "Don't.9.mkv",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -11708,6 +11860,7 @@
                     "seeders": null,
                     "title": "Film 1 / Le film (1999)",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": null,
                       "magnetUri": "magnet:?xt=urn:btih:0202020202020202020202020202020202020202&dn=ubuntu+0&xl=0",
@@ -11728,6 +11881,7 @@
                     "seeders": 0,
                     "title": "Film 0",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -11750,6 +11904,7 @@
                     "seeders": 2,
                     "title": "Film 1 / Le film (1999)",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -12213,6 +12368,7 @@
                     "seeders": 1,
                     "title": "matrix_2",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv",
                         "srt"
@@ -12236,6 +12392,7 @@
                     "seeders": null,
                     "title": "千と千尋 8",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": null,
                       "magnetUri": "magnet:?xt=urn:btih:0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a&dn=%E5%8D%83%E3%81%A8%E5%8D%83%E5%B0%8B+8&xl=0",
@@ -12256,6 +12413,7 @@
                     "seeders": 3,
                     "title": "ubuntu Сталкер",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": 1000,
                       "magnetUri": "magnet:?xt=urn:btih:0909090909090909090909090909090909090909&dn=ubuntu+%D0%A1%D1%82%D0%B0%D0%BB%D0%BA%D0%B5%D1%80&xl=9007199254740991",
@@ -12276,6 +12434,7 @@
                     "seeders": 0,
                     "title": "Matrix.1.mkv",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -12298,6 +12457,7 @@
                     "seeders": null,
                     "title": "Film 1 / Le film (1999)",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": null,
                       "magnetUri": "magnet:?xt=urn:btih:0202020202020202020202020202020202020202&dn=ubuntu+0&xl=0",
@@ -12592,6 +12752,7 @@
                     "seeders": 5,
                     "title": "ubuntu b",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": 1000,
                       "magnetUri": "magnet:?xt=urn:btih:0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d&dn=ubuntu+b&xl=1000",
@@ -12612,6 +12773,7 @@
                     "seeders": null,
                     "title": "Straße 4",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": null,
                       "magnetUri": "magnet:?xt=urn:btih:0606060606060606060606060606060606060606&dn=Stra%C3%9Fe+4&xl=2147483647",
@@ -12632,6 +12794,7 @@
                     "seeders": 5,
                     "title": "Film 1 / Le film (1999)",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv",
                         "srt"
@@ -12655,6 +12818,7 @@
                     "seeders": 1,
                     "title": "ubuntu Amélie",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": 1000,
                       "magnetUri": "magnet:?xt=urn:btih:0505050505050505050505050505050505050505&dn=ubuntu+Am%C3%A9lie&xl=1000",
@@ -12675,6 +12839,7 @@
                     "seeders": 4,
                     "title": "Don't.9.mkv",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -12697,6 +12862,7 @@
                     "seeders": 1,
                     "title": "matrix_2",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv",
                         "srt"
@@ -12720,6 +12886,7 @@
                     "seeders": null,
                     "title": "千と千尋 8",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": null,
                       "magnetUri": "magnet:?xt=urn:btih:0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a&dn=%E5%8D%83%E3%81%A8%E5%8D%83%E5%B0%8B+8&xl=0",
@@ -12740,6 +12907,7 @@
                     "seeders": 3,
                     "title": "ubuntu Сталкер",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": 1000,
                       "magnetUri": "magnet:?xt=urn:btih:0909090909090909090909090909090909090909&dn=ubuntu+%D0%A1%D1%82%D0%B0%D0%BB%D0%BA%D0%B5%D1%80&xl=9007199254740991",
@@ -12760,6 +12928,7 @@
                     "seeders": 0,
                     "title": "Matrix.1.mkv",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -12782,6 +12951,7 @@
                     "seeders": null,
                     "title": "Film 1 / Le film (1999)",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": null,
                       "magnetUri": "magnet:?xt=urn:btih:0202020202020202020202020202020202020202&dn=ubuntu+0&xl=0",
@@ -12802,6 +12972,7 @@
                     "seeders": 0,
                     "title": "Film 0",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -12824,6 +12995,7 @@
                     "seeders": 3,
                     "title": "S01E02_6",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv",
                         "srt"
@@ -12847,6 +13019,7 @@
                     "seeders": 2,
                     "title": "Film 1 / Le film (1999)",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -13268,6 +13441,7 @@
                     "seeders": 4,
                     "title": "Don't.9.mkv",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -13290,6 +13464,7 @@
                     "seeders": null,
                     "title": "Film 1 / Le film (1999)",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": null,
                       "magnetUri": "magnet:?xt=urn:btih:0202020202020202020202020202020202020202&dn=ubuntu+0&xl=0",
@@ -13310,6 +13485,7 @@
                     "seeders": 0,
                     "title": "Film 0",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -13332,6 +13508,7 @@
                     "seeders": 2,
                     "title": "Film 1 / Le film (1999)",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv"
                       ],
@@ -13554,6 +13731,7 @@
                     "seeders": 1,
                     "title": "matrix_2",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [
                         "mkv",
                         "srt"
@@ -13577,6 +13755,7 @@
                     "seeders": 3,
                     "title": "ubuntu Сталкер",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": 1000,
                       "magnetUri": "magnet:?xt=urn:btih:0909090909090909090909090909090909090909&dn=ubuntu+%D0%A1%D1%82%D0%B0%D0%BB%D0%BA%D0%B5%D1%80&xl=9007199254740991",
@@ -13783,6 +13962,7 @@
                     "seeders": 5,
                     "title": "ubuntu b",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": 1000,
                       "magnetUri": "magnet:?xt=urn:btih:0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d&dn=ubuntu+b&xl=1000",
@@ -13803,6 +13983,7 @@
                     "seeders": 3,
                     "title": "ubuntu Сталкер",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": 1000,
                       "magnetUri": "magnet:?xt=urn:btih:0909090909090909090909090909090909090909&dn=ubuntu+%D0%A1%D1%82%D0%B0%D0%BB%D0%BA%D0%B5%D1%80&xl=9007199254740991",
@@ -13823,6 +14004,7 @@
                     "seeders": 1,
                     "title": "ubuntu Amélie",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": 1000,
                       "magnetUri": "magnet:?xt=urn:btih:0505050505050505050505050505050505050505&dn=ubuntu+Am%C3%A9lie&xl=1000",
@@ -13843,6 +14025,7 @@
                     "seeders": null,
                     "title": "Film 1 / Le film (1999)",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileExtensions": [],
                       "filesCount": null,
                       "magnetUri": "magnet:?xt=urn:btih:0202020202020202020202020202020202020202&dn=ubuntu+0&xl=0",
@@ -14459,6 +14642,7 @@
                     "seeders": 0,
                     "title": "Film 0",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileType": "video",
                       "filesCount": null,
                       "filesStatus": "single",
@@ -14625,6 +14809,7 @@
                     "seeders": 5,
                     "title": "Film 1 / Le film (1999)",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileType": null,
                       "filesCount": 2,
                       "filesStatus": "multi",
@@ -14793,6 +14978,7 @@
                     "seeders": 1,
                     "title": "ubuntu Amélie",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileType": null,
                       "filesCount": 1000,
                       "filesStatus": "over_threshold",
@@ -14954,6 +15140,7 @@
                     "seeders": null,
                     "title": "Film 1 / Le film (1999)",
                     "torrent": {
+                      "createdAt": "2024-03-01T00:00:00.123456Z",
                       "fileType": null,
                       "filesCount": null,
                       "filesStatus": "no_info",

@@ -136,8 +136,13 @@ func readRustPhase(logPath string) (rustPhase, error) {
 		}
 
 		switch {
-		case strings.Contains(line, "abstaining from"):
-			ph.abstention = append(ph.abstention, hash)
+		case isAbstention(line):
+			failed := ""
+			if m := logResolverHash.FindStringSubmatch(line); m != nil {
+				failed = m[1]
+			}
+
+			ph.abstention = append(ph.abstention, failed)
 		case strings.Contains(line, eventCallStarted):
 			ph.events = append(ph.events, guardEvent{eventCallStarted, hash})
 		case strings.Contains(line, eventFailureRecorded):

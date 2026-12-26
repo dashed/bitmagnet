@@ -132,6 +132,12 @@ async fn a_job_that_runs_gets_a_copy_and_the_next_caller_finds_it() {
     .await
     .unwrap();
     assert_eq!(same, 1, "the copy differs in more than its fingerprint");
+    // Go's worker can't read an interval that has days. For `=`, 7 days are 168 hours.
+    let kept: Vec<String> = sqlx::query_scalar("SELECT archival_duration::text FROM queue_jobs")
+        .fetch_all(&database.pool)
+        .await
+        .unwrap();
+    assert_eq!(kept, ["168:00:00", "168:00:00"]);
 
     let stops = ask(&database, "three", &[A, B]).await;
     assert_eq!(stops, [inserted(&job, 1, Insert::Refused), Stop::Commits]);
@@ -194,7 +200,7 @@ async fn a_copy_that_another_adds_first_is_held_until_the_commit() {
 
 /// Lets a caller look, and does this after the look has read the queue and before
 /// it locks a row. The database must [`pause_looks`](Database::pause_looks).
-async fn look_while(
+pub(super) async fn look_while(
     database: &Database,
     caller: &mut Caller,
     meanwhile: impl Future<Output = ()>,
@@ -351,7 +357,8 @@ async fn a_transaction_that_is_rolled_back_leaves_no_job() {
 }
 
 /// The transaction of a claim has locked the job itself, which looks to it like
-/// one that waits. So a job that is split into itself is settled first.
+/// one that waits. So it says which job that is. The new one is a copy, since the
+/// old one keeps its fingerprint until it is settled.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_QUEUE_TEST_DATABASE_URL"]
 async fn a_job_that_puts_itself_back_waits_again() {
@@ -362,8 +369,7 @@ async fn a_job_that_puts_itself_back_waits_again() {
     assert!(worker.claim(&database, &id).await.unwrap());
     let end = End::Done { left: list(&[A]) };
     worker.end(&database, &id, end).await.unwrap();
-    assert_eq!(active_numbers(&database, &job).await, [1]);
-    assert_ne!(id_of(&database, &job, 1).await, id);
+    assert_eq!(active_numbers(&database, &job).await, [2]);
     database.drop().await;
 }
 
@@ -640,8 +646,8 @@ async fn a_transaction_with_an_old_snapshot_fails() {
     database.drop().await;
 }
 
-/// Who calls it needs `SELECT`, `INSERT` and `UPDATE` on one column of the queue,
-/// and no right on the function. That holds for a caller, and for the owner of a
+/// Who calls it needs `INSERT`, `SELECT` on three columns of the queue and `UPDATE` on
+/// one, and no right on the function. That holds for a caller, and for the owner of a
 /// `SECURITY DEFINER` function that calls it for somebody without any right.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_QUEUE_TEST_DATABASE_URL"]
@@ -656,7 +662,7 @@ async fn a_role_needs_three_rights_on_the_queue() {
     };
     run(format!(
         "CREATE ROLE {caller}; CREATE ROLE {nobody}; \
-         GRANT SELECT, INSERT ON queue_jobs TO {caller}; \
+         GRANT SELECT (fingerprint, run_after, status), INSERT ON queue_jobs TO {caller}; \
          CREATE FUNCTION for_nobody(payload text) RETURNS bigint LANGUAGE sql \
          SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$ \
            SELECT public.ensure_process_torrent_jobs(\

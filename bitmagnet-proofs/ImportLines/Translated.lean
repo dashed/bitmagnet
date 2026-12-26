@@ -20,8 +20,206 @@ set_option maxRecDepth 2048
 
 namespace bitmagnet_import_lines
 
+/-- [bitmagnet_import_lines::books::Read]
+    Source: 'crates/bitmagnet-import-lines/src/books.rs', lines 5:0-12:1
+    Visibility: public -/
+@[discriminant isize]
+inductive books.Read where
+| Nothing : books.Read
+| Refused : books.Read
+| Waits : books.Read
+
+/-- [bitmagnet_import_lines::books::{impl core::clone::Clone for bitmagnet_import_lines::books::Read}::clone]:
+    Source: 'crates/bitmagnet-import-lines/src/books.rs', lines 4:9-4:14
+    Visibility: public -/
+def books.Read.Insts.CoreCloneClone.clone
+  (self : books.Read) : Result books.Read := do
+  ok self
+
+/-- [bitmagnet_import_lines::books::{impl core::cmp::PartialEq<bitmagnet_import_lines::books::Read> for bitmagnet_import_lines::books::Read}::eq]:
+    Source: 'crates/bitmagnet-import-lines/src/books.rs', lines 4:29-4:38
+    Visibility: public -/
+def books.Read.Insts.CoreCmpPartialEqRead.eq
+  (self : books.Read) (other : books.Read) : Result Bool := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- [bitmagnet_import_lines::books::End]
+    Source: 'crates/bitmagnet-import-lines/src/books.rs', lines 16:0-22:1
+    Visibility: public -/
+@[discriminant isize]
+inductive books.End where
+| Saved : books.End
+| Refused : books.End
+| Unknown : books.End
+
+/-- [bitmagnet_import_lines::books::{impl core::clone::Clone for bitmagnet_import_lines::books::End}::clone]:
+    Source: 'crates/bitmagnet-import-lines/src/books.rs', lines 15:9-15:14
+    Visibility: public -/
+def books.End.Insts.CoreCloneClone.clone
+  (self : books.End) : Result books.End := do
+  ok self
+
+/-- [bitmagnet_import_lines::books::{impl core::cmp::PartialEq<bitmagnet_import_lines::books::End> for bitmagnet_import_lines::books::End}::eq]:
+    Source: 'crates/bitmagnet-import-lines/src/books.rs', lines 15:29-15:38
+    Visibility: public -/
+def books.End.Insts.CoreCmpPartialEqEnd.eq
+  (self : books.End) (other : books.End) : Result Bool := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- [bitmagnet_import_lines::books::Books]
+    Source: 'crates/bitmagnet-import-lines/src/books.rs', lines 28:0-38:1
+    Visibility: public -/
+structure books.Books where
+  next : Std.U64
+  waiting : alloc.vec.Vec Std.U64
+  ended : Std.Usize
+  first_unknown : Option Std.U64
+  saved : Std.U64
+  refused : Std.U64
+  unknown : Std.U64
+
+/-- [bitmagnet_import_lines::books::{bitmagnet_import_lines::books::Books}::new]:
+    Source: 'crates/bitmagnet-import-lines/src/books.rs', lines 42:4-52:5
+    Visibility: public -/
+def books.Books.new : Result books.Books := do
+  ok
+    {
+      next := 1#u64,
+      waiting := (alloc.vec.Vec.new Std.U64),
+      ended := 0#usize,
+      first_unknown := none,
+      saved := 0#u64,
+      refused := 0#u64,
+      unknown := 0#u64
+    }
+
+/-- [bitmagnet_import_lines::books::{bitmagnet_import_lines::books::Books}::read]:
+    Source: 'crates/bitmagnet-import-lines/src/books.rs', lines 55:4-64:5
+    Visibility: public -/
+def books.Books.read
+  (self : books.Books) (line : books.Read) :
+  Result (Std.U64 × books.Books)
+  := do
+  let i ← self.next + 1#u64
+  match line with
+  | books.Read.Nothing => ok (self.next, { self with next := i })
+  | books.Read.Refused =>
+    let i1 ← self.refused + 1#u64
+    ok (self.next, { self with next := i, refused := i1 })
+  | books.Read.Waits =>
+    let v ← alloc.vec.Vec.push self.waiting self.next
+    ok (self.next, { self with next := i, waiting := v })
+
+/-- [bitmagnet_import_lines::books::{bitmagnet_import_lines::books::Books}::goes_on_from]:
+    Source: 'crates/bitmagnet-import-lines/src/books.rs', lines 87:4-98:5
+    Visibility: public -/
+def books.Books.goes_on_from (self : books.Books) : Result Std.U64 := do
+  match self.first_unknown with
+  | none =>
+    let i := alloc.vec.Vec.len self.waiting
+    if self.ended < i
+    then
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.U64)
+        self.waiting self.ended
+    else ok self.next
+  | some line => ok line
+
+/-- [bitmagnet_import_lines::books::{bitmagnet_import_lines::books::Books}::end]:
+    Source: 'crates/bitmagnet-import-lines/src/books.rs', lines 67:4-84:5
+    Visibility: public -/
+def books.Books.end
+  (self : books.Books) (lines : Std.Usize) («end» : books.End) :
+  Result books.Books
+  := do
+  let (i, v, i1, o, i2, i3, i4) ←
+    match «end» with
+    | books.End.Saved =>
+      do
+      let i5 ← lift (UScalar.cast .U64 lines)
+      let i6 ← self.saved + i5
+      ok (self.next, self.waiting, self.ended, self.first_unknown, i6,
+        self.refused, self.unknown)
+    | books.End.Refused =>
+      do
+      let i5 ← lift (UScalar.cast .U64 lines)
+      let i6 ← self.refused + i5
+      ok (self.next, self.waiting, self.ended, self.first_unknown, self.saved,
+        i6, self.unknown)
+    | books.End.Unknown =>
+      do
+      let self1 ←
+        if lines > 0#usize
+        then
+          do
+          let i5 ← books.Books.goes_on_from self
+          ok { self with first_unknown := (some i5) }
+        else ok self
+      let i5 ← lift (UScalar.cast .U64 lines)
+      let i6 ← self1.unknown + i5
+      ok (self1.next, self1.waiting, self1.ended, self1.first_unknown,
+        self1.saved, self1.refused, i6)
+  let i5 ← i1 + lines
+  let i6 := alloc.vec.Vec.len v
+  if i5 = i6
+  then
+    ok
+      {
+        next := i,
+        waiting := (alloc.vec.Vec.new Std.U64),
+        ended := 0#usize,
+        first_unknown := o,
+        saved := i2,
+        refused := i3,
+        unknown := i4
+      }
+  else
+    ok
+      {
+        next := i,
+        waiting := v,
+        ended := i5,
+        first_unknown := o,
+        saved := i2,
+        refused := i3,
+        unknown := i4
+      }
+
+/-- [bitmagnet_import_lines::books::{bitmagnet_import_lines::books::Books}::next_line]:
+    Source: 'crates/bitmagnet-import-lines/src/books.rs', lines 101:4-103:5
+    Visibility: public -/
+def books.Books.next_line (self : books.Books) : Result Std.U64 := do
+  ok self.next
+
+/-- [bitmagnet_import_lines::books::{bitmagnet_import_lines::books::Books}::saved]:
+    Source: 'crates/bitmagnet-import-lines/src/books.rs', lines 105:4-107:5
+    Visibility: public -/
+def books.Books.impl.saved (self : books.Books) : Result Std.U64 := do
+  ok self.saved
+
+/-- [bitmagnet_import_lines::books::{bitmagnet_import_lines::books::Books}::refused]:
+    Source: 'crates/bitmagnet-import-lines/src/books.rs', lines 109:4-111:5
+    Visibility: public -/
+def books.Books.impl.refused (self : books.Books) : Result Std.U64 := do
+  ok self.refused
+
+/-- [bitmagnet_import_lines::books::{bitmagnet_import_lines::books::Books}::unknown]:
+    Source: 'crates/bitmagnet-import-lines/src/books.rs', lines 113:4-115:5
+    Visibility: public -/
+def books.Books.impl.unknown (self : books.Books) : Result Std.U64 := do
+  ok self.unknown
+
+/-- [bitmagnet_import_lines::books::{impl core::default::Default for bitmagnet_import_lines::books::Books}::default]:
+    Source: 'crates/bitmagnet-import-lines/src/books.rs', lines 119:4-121:5
+    Visibility: public -/
+def books.Books.Insts.CoreDefaultDefault.default : Result books.Books := do
+  books.Books.new
+
 /-- [bitmagnet_import_lines::Line]
-    Source: 'crates/bitmagnet-import-lines/src/lib.rs', lines 42:0-46:1
+    Source: 'crates/bitmagnet-import-lines/src/lib.rs', lines 48:0-52:1
     Visibility: public -/
 @[discriminant isize]
 inductive Line where
@@ -29,7 +227,7 @@ inductive Line where
 | TooLong : Line
 
 /-- [bitmagnet_import_lines::{impl core::clone::Clone for bitmagnet_import_lines::Line}::clone]:
-    Source: 'crates/bitmagnet-import-lines/src/lib.rs', lines 41:9-41:14
+    Source: 'crates/bitmagnet-import-lines/src/lib.rs', lines 47:9-47:14
     Visibility: public -/
 def Line.Insts.CoreCloneClone.clone (self : Line) : Result Line := do
   match self with
@@ -39,7 +237,7 @@ def Line.Insts.CoreCloneClone.clone (self : Line) : Result Line := do
   | Line.TooLong => ok Line.TooLong
 
 /-- [bitmagnet_import_lines::{impl core::cmp::PartialEq<bitmagnet_import_lines::Line> for bitmagnet_import_lines::Line}::eq]:
-    Source: 'crates/bitmagnet-import-lines/src/lib.rs', lines 41:23-41:32
+    Source: 'crates/bitmagnet-import-lines/src/lib.rs', lines 47:23-47:32
     Visibility: public -/
 def Line.Insts.CoreCmpPartialEqLine.eq
   (self : Line) (other : Line) : Result Bool := do
@@ -58,13 +256,13 @@ def Line.Insts.CoreCmpPartialEqLine.eq
   else ok false
 
 /-- [bitmagnet_import_lines::{impl core::cmp::Eq for bitmagnet_import_lines::Line}::assert_fields_are_eq]:
-    Source: 'crates/bitmagnet-import-lines/src/lib.rs', lines 41:34-41:36
+    Source: 'crates/bitmagnet-import-lines/src/lib.rs', lines 47:34-47:36
     Visibility: public -/
 def Line.Insts.CoreCmpEq.assert_fields_are_eq (self : Line) : Result Unit := do
   ok ()
 
 /-- [bitmagnet_import_lines::Cutter]
-    Source: 'crates/bitmagnet-import-lines/src/lib.rs', lines 50:0-55:1
+    Source: 'crates/bitmagnet-import-lines/src/lib.rs', lines 56:0-61:1
     Visibility: public -/
 structure Cutter where
   longest : Std.Usize
@@ -72,20 +270,20 @@ structure Cutter where
   is_too_long : Bool
 
 /-- [bitmagnet_import_lines::{bitmagnet_import_lines::Cutter}::new]:
-    Source: 'crates/bitmagnet-import-lines/src/lib.rs', lines 60:4-66:5
+    Source: 'crates/bitmagnet-import-lines/src/lib.rs', lines 66:4-72:5
     Visibility: public -/
 def Cutter.new (longest : Std.Usize) : Result Cutter := do
   ok { longest, held := (alloc.vec.Vec.new Std.U8), is_too_long := false }
 
 /-- [bitmagnet_import_lines::{bitmagnet_import_lines::Cutter}::line]:
-    Source: 'crates/bitmagnet-import-lines/src/lib.rs', lines 93:4-99:5 -/
+    Source: 'crates/bitmagnet-import-lines/src/lib.rs', lines 99:4-105:5 -/
 def Cutter.line (self : Cutter) : Result Line := do
   if self.is_too_long
   then ok Line.TooLong
   else ok (Line.Whole self.held)
 
 /-- [bitmagnet_import_lines::{bitmagnet_import_lines::Cutter}::push]:
-    Source: 'crates/bitmagnet-import-lines/src/lib.rs', lines 69:4-81:5
+    Source: 'crates/bitmagnet-import-lines/src/lib.rs', lines 75:4-87:5
     Visibility: public -/
 def Cutter.push
   (self : Cutter) (byte : Std.U8) : Result ((Option Line) × Cutter) := do
@@ -104,7 +302,7 @@ def Cutter.push
     else ok (none, { self with is_too_long := true })
 
 /-- [bitmagnet_import_lines::{bitmagnet_import_lines::Cutter}::end]:
-    Source: 'crates/bitmagnet-import-lines/src/lib.rs', lines 85:4-91:5
+    Source: 'crates/bitmagnet-import-lines/src/lib.rs', lines 91:4-97:5
     Visibility: public -/
 def Cutter.end (self : Cutter) : Result (Option Line) := do
   if self.is_too_long

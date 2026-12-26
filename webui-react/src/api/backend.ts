@@ -14,7 +14,11 @@ export type Operation<Request, Answer> = {
 };
 
 type Operations = { [Q in Question]: Operation<Questions[Q][0], Questions[Q][1]> } & {
-  [C in keyof Changes]: Operation<Changes[C], unknown>;
+  /**
+   * The answer says how much of the change is left, 0 if it is done. A server can do a large one in
+   * parts, and then the client sends the same request again.
+   */
+  [C in keyof Changes]: Operation<Changes[C], number>;
 };
 export type OperationName = keyof Operations;
 
