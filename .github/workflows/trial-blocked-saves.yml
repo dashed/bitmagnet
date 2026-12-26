@@ -71,7 +71,8 @@ jobs:
         run: cargo test --locked --no-fail-fast -p bitmagnet-blocking --test filter_pg -- --ignored --test-threads=1
       - name: The fixed cases, and how long a save has the filter
         if: ${{ !cancelled() }}
-        run: cargo test --locked --no-fail-fast -p bitmagnet-dht-crawler --test save_pg -- blocked:: --ignored --test-threads=1 --nocapture
+        run: |
+          cargo test --locked --no-fail-fast -p bitmagnet-dht-crawler --test save_pg -- blocked:: --ignored --test-threads=1 --nocapture
       - name: The other tests of the save
         if: ${{ !cancelled() }}
         run: |
