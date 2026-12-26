@@ -851,11 +851,11 @@ model user_changes::driven                                       ok
 model user_changes::driven_as_before                             ok
 model user_changes::endpoints                                    ok
 model user_changes::an_import_meets_a_job                        ok
-model user_changes::a_tag_is_saved                               ok
-model user_changes::a_failed_job_is_due_again                    ok
-model user_changes::no_job_for_a_missing_torrent                 ok
-model user_changes::no_tag_on_a_missing_torrent                  ok
-model user_changes::an_import_survives_a_repeated_deletion       ok
+model user_changes::a_tag_is_saved                               ok in only 7 states
+model user_changes::a_failed_job_is_due_again                    ok in only 9 states
+model user_changes::no_job_for_a_missing_torrent                 ok in only 19 states
+model user_changes::no_tag_on_a_missing_torrent                  ok in only 19 states
+model user_changes::an_import_survives_a_repeated_deletion       ok in only 13 states
 model user_changes::purge_skips                                  ok
 model user_changes::reprocess_queues                             ok
 model user_changes::bug_a_worker_writes_blindly                  invariant State::a_deleted_torrent_stays_away
