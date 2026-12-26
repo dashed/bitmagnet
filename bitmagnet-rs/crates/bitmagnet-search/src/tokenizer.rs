@@ -41,7 +41,7 @@
 //! | `it's`       | `[it, s]`               | a literal `'` is a word boundary      |
 //! | `ŉ`          | `[_sq_n]`               | `'` *inside* a substitution → `_sq_`  |
 //!
-//! The same [`BitmagnetTokenizer`] is registered (under [`TOKENIZER_NAME`]) for
+//! The same [`analyzer`] is registered (under [`TOKENIZER_NAME`]) for
 //! both the index writer and the query parser, so they share one tokenization
 //! path.
 
@@ -51,9 +51,9 @@ use tantivy::tokenizer::{TextAnalyzer, Token, TokenStream, Tokenizer};
 
 mod tables;
 
-/// Name under which [`BitmagnetTokenizer`] is registered in the index's
+/// Name under which [`analyzer`] is registered in the index's
 /// `TokenizerManager`. The writer and the query parser must use the same name.
-pub const TOKENIZER_NAME: &str = "bitmagnet";
+pub(crate) const TOKENIZER_NAME: &str = "bitmagnet";
 
 /// `unicode.MaxASCII` from Go: runes `< 0x7F` take the verbatim-append path.
 const MAX_ASCII: u32 = 0x7F;
@@ -223,20 +223,13 @@ pub fn tokenize_flat(input: &str) -> Vec<String> {
         .collect()
 }
 
-/// The Tantivy [`Tokenizer`] implementing the `TokenizeFlat` port. Prefer
-/// registering the prebuilt [`analyzer()`] under [`TOKENIZER_NAME`] over using
-/// this type directly:
-/// ```no_run
-/// # use bitmagnet_search::tokenizer::{analyzer, TOKENIZER_NAME};
-/// # let index: tantivy::Index = unimplemented!();
-/// index.tokenizers().register(TOKENIZER_NAME, analyzer());
-/// ```
+/// The Tantivy [`Tokenizer`] implementing the `TokenizeFlat` port.
 #[derive(Clone, Default)]
-pub struct BitmagnetTokenizer;
+struct BitmagnetTokenizer;
 
 /// Token stream produced by [`BitmagnetTokenizer`]. Tokens are computed eagerly
 /// (the algorithm is a single forward pass) and then replayed.
-pub struct BitmagnetTokenStream {
+struct BitmagnetTokenStream {
     tokens: std::vec::IntoIter<Token>,
     current: Token,
 }
@@ -292,7 +285,7 @@ impl TokenStream for BitmagnetTokenStream {
 /// and break parity — transliterated tokens keep their case on purpose
 /// (`北` → `Bei`, never `bei`).
 #[must_use]
-pub fn analyzer() -> TextAnalyzer {
+pub(crate) fn analyzer() -> TextAnalyzer {
     TextAnalyzer::from(BitmagnetTokenizer)
 }
 

@@ -88,6 +88,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Search and storage | [A server says `up` only of what was up a short time ago, and answers in time, whatever PostgreSQL and the other servers do](#server-health) | L1, L2, L3 | L3 | P2 |
 | Search and storage | [The pages of a torrent search neither skip nor repeat a torrent while nothing changes, and they are the same on both ways to them](#search-pages) | L3 | L3 | P2 |
 | Search and storage | [A read with two statements gets the first answer that comes and leaves neither running, and slow reads don't take the connections from each other](#second-statement) | L1, L2, L3 | L5 | P2 |
+| Search and storage | [A connection on which PostgreSQL no longer answers soon loses its place in the pool, and whoever waits for one gets on or hears in time that there is none](#silent-connections) | L1, L2, L3 | L4 | P1 |
 | Search and storage | [Equal candidates of the path index keep their order when it writes a torrent again or merges its files](#path-index-order) | L1, L3 | L5 | P2 |
 | Search and storage | [Each page of the Torznab feed is right or an error, and pages neither skip nor repeat a torrent while none is added or deleted](#torznab-pages) | none | L3 | P1 |
 | Search and storage | [How many files a torrent has is one answer for all: the number saved with it, else that of its summary, else the length of its list](#file-count) | L3 | L3 | P2 |
@@ -1311,6 +1312,26 @@ A read with two statements gets the first answer that comes and leaves neither r
 - **Architecture:** Who may start a statement is decided by a function without I/O, of the reads that wait and the places that are left.
 - **Way to L5:** Kani on that function, for any number of reads and connections.
 - **Done when:** The designs that the model refuses are refused by the proof as well.
+
+### silent-connections
+
+A connection on which PostgreSQL no longer answers soon loses its place in the pool, and whoever waits for one gets on or hears in time that there is none.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-db/src/connection.rs`
+- **Programs:** `bitmagnet-api`, `bitmagnet-dht-crawler-app`, `bitmagnet-processor`, `bitmagnet-queue`, `bitmagnet-search-serve`, `bitmagnet-torznab`
+- **Choke points:** `\breturn_to_pool\(` only in `bitmagnet-db/src/connection.rs`
+- **Ways around it:** Whoever takes a connection from sqlx's pool itself: sqlx asks it without a limit when it comes back, and its place can be lost for good. **The `process_torrent` worker does that for each job**, so this doesn't hold for it yet: its claim in `claim.rs` of `bitmagnet-queue`, its jobs in `producer_pg.rs`, its loads in `load.rs`, `writer_load.rs` and `shadow.rs` of `bitmagnet-processor`, `finish_blocked` in `worker.rs`, and what its classifier asks in `pg.rs` of `bitmagnet-content-search`. Of the worker, only what it saves and deletes goes through the owner, and of the queue the cleanup.
+- **Now:** L1, L2, L3.
+- **Specification:** `docs/dev/rust-rewrite/spec/silent_connections.spock`
+- **Evidence:** `model silent_connections::*`, `driver silent_connections::*`
+- **Runs too, and counts for no level:** `test connections_pg::*`
+- **Refused:** L2: 6 in the same campaigns; L3: 1 in the same campaigns; 4 bugs planted in the code by [`planted/silent-connections.toml`](spec/planted/silent-connections.toml), when somebody starts them
+- **Bounds:** Up to three connections and three callers, and ten connections in a test. A connection counts as silent after two seconds.
+- **Missing:** All waits for PostgreSQL that don't go through this crate.
+- **Architecture:** A type `Pool` that alone gives out connections, so that a program can't take one from sqlx.
+- **Way to L4:** The compiler: sqlx takes no `Pool` in place of its own.
+- **Done when:** Outside of `bitmagnet-db` no program names `PgPool`.
+- **Depends on:** [#304](https://github.com/dashed/bitmagnet/issues/304)
 
 ### path-index-order
 

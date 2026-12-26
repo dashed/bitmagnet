@@ -55,7 +55,7 @@ use std::collections::HashSet;
 
 pub use self::levenshtein::compute_distance;
 pub use self::normalize::{
-    normalize_string, word_token_pattern, word_token_regex, GO_WORD_TOKEN_PATTERN, WORD_CHAR_CLASS,
+    normalize_string, word_token_pattern, GO_WORD_TOKEN_PATTERN, WORD_CHAR_CLASS,
 };
 pub use self::unidecode::unidecode;
 

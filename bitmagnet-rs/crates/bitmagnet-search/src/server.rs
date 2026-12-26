@@ -29,7 +29,7 @@ use crate::writer::SharedWriter;
 /// All current main-search documents for one torrent, used by the in-process
 /// follow loop to supersede stale classifications atomically.
 #[derive(Debug, Clone)]
-pub struct TorrentDocumentReplacement {
+pub(crate) struct TorrentDocumentReplacement {
     pub info_hash: Vec<u8>,
     pub documents: Vec<TorrentDocument>,
 }
@@ -106,7 +106,7 @@ impl SearchServer {
     ///
     /// # Errors
     /// Returns Tantivy write/commit/reload failures.
-    pub async fn apply_follow_batch(
+    pub(crate) async fn apply_follow_batch(
         &self,
         replacements: &[TorrentDocumentReplacement],
     ) -> tantivy::Result<()> {

@@ -120,7 +120,9 @@ impl Catalog {
 impl From<BoundedError> for Error {
     fn from(error: BoundedError) -> Self {
         match error {
-            BoundedError::TimedOut | BoundedError::TooLong => Self::TimedOut,
+            BoundedError::NoConnection | BoundedError::TimedOut | BoundedError::TooLong => {
+                Self::TimedOut
+            }
             BoundedError::Database(error) => error.into(),
         }
     }

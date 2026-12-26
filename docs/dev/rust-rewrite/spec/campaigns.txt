@@ -737,6 +737,17 @@ model two_statements::bug_keeps_the_place_of_a_failed_one     invariant State::w
 model two_statements::bug_nothing_but_errors                  invariant State::an_error_has_a_reason
 model two_statements::bug_says_that_the_first_one_won         invariant State::what_is_counted_is_true
 
+model silent_connections::connections                           ok
+model silent_connections::connections_of_which_there_are_few    ok
+model silent_connections::connections_for_more_callers          ok
+model silent_connections::one_asks_after_a_silence              ok in only 41 states
+model silent_connections::bug_waits_before_the_use              invariant State::a_silent_one_soon_loses_its_place
+model silent_connections::bug_waits_on_the_way_back             invariant State::a_silent_one_soon_loses_its_place
+model silent_connections::bug_asks_one_after_the_other          invariant State::whoever_waits_waits_for_others
+model silent_connections::bug_closes_the_others_unasked         invariant State::what_works_is_not_closed
+model silent_connections::bug_gives_nobody_any                  invariant State::whoever_waits_waits_for_others
+model silent_connections::bug_tells_nobody_that_there_is_none   invariant State::whoever_waits_hears_in_time
+
 model stable_filter::stable_filter                                        ok
 model stable_filter::known_limit_a_hash_that_was_added_is_forgotten       invariant State::a_hash_that_was_added_is_found
 model stable_filter::bug_a_writer_undoes_another                          invariant State::everyones_additions_are_there
@@ -1289,6 +1300,12 @@ driver two_statements::the_racer_with_two_connections  works  ok in 10 runs, 5 o
 driver two_statements::a_second_statement_loses        works  ok in 3 runs, 3 of 3 actions
 driver two_statements::a_second_statement_fails        works  ok in 3 runs, 3 of 3 actions
 
+driver silent_connections::the_pool                       works  ok in 20 runs, 8 of 8 actions
+driver silent_connections::the_pool_with_one_place        works  ok in 10 runs, 8 of 8 actions
+driver silent_connections::the_pool_with_more_callers     works  ok in 20 runs, 8 of 8 actions
+driver silent_connections::the_pool_after_a_silence       works  ok in 1 runs, 4 of 4 actions
+driver silent_connections::bug_the_pool_gives_nobody_any  works  diverges at State::asks in has
+
 driver lost_replies::real_worker                                  works  ok in 54 runs, 10 of 10 actions
 driver lost_replies::real_worker_after_a_deletion                     works  ok in 54 runs, 7 of 7 actions
 driver lost_replies::bug_real_worker_takes_silence_for_success    works  diverges
@@ -1542,6 +1559,12 @@ test racer_pg::a_loser_that_ignores_a_cancel_keeps_no_connection  ok
 test racer_pg::a_cancel_that_is_refused_takes_no_answer_away      ok
 test racer_pg::a_pool_of_one_connection_has_no_second_statement   ok
 test racer_pg::a_setting_is_off_for_one_read_only                 ok
+
+# connections_pg is bitmagnet-db's as well.
+test connections_pg::a_connection_that_falls_silent_on_its_way_back_keeps_no_place  ok
+test connections_pg::one_caller_gets_past_ten_silent_connections                    ok
+test connections_pg::a_caller_that_leaves_takes_no_connection_with_it               ok
+test connections_pg::a_caller_hears_in_time_that_there_is_no_connection             ok
 
 # prune_pg is bitmagnet-db's too.
 test prune_pg::a_prune_and_a_deletion_never_wait_in_a_circle  ok
