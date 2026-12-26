@@ -2,5 +2,5 @@
 
 export { ApiProvider } from "./ApiProvider";
 export { ApiError, type EndOfPage } from "./failure";
-export { useChange, useEndOfPage, useQuestion } from "./hooks";
+export { useChange, useEndOfPage, useIsTrial, useQuestion } from "./hooks";
 export type * from "./types";
