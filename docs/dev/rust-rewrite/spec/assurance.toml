@@ -887,13 +887,13 @@ part = "Queue"
 promise = "Each queue worker does its work with the rights that are listed for it, and no others"
 owner = ["testdata/roles/process_torrent_batch.sql", "testdata/roles/process_torrent.sql"]
 programs = ["bitmagnet-processor"]
-levels = []
-evidence = ["driver batch_queue::batch_worker*", "driver queue_worker::*_worker*", "driver both_workers::*", "driver same_torrent::both_workers_on_one_torrent", "driver stale_results::two_rust_workers*", "driver lost_replies::real_worker*", "test worker_pg::lost_replies::each_commit_can_fail_or_go_unheard", "test worker_pg::start::*", "test queue_pg::rights::*"]
-state = "The drivers of the real workers connect with a role made from the file, so what these runs need is there. `queue_pg::rights` takes each right of the batch worker away once, and one of the worker's statements has to fail each time. **That gives no level 3 yet**: what these campaigns refuse is about other promises, so no line shows that a missing right is noticed, or one too many."
-controls = "Each right taken from its role, one at a time. `queue_pg::rights` fails without any one of the batch worker's. The drivers and `worker_pg` fail without any one of the `process_torrent` worker's, but for the two under Missing."
-bounds = "What the runs of these drivers execute."
-missing = "A list of planted bugs for the files: a right taken away, and one too many. Two rights of the `process_torrent` worker that no test has been seen to miss: `DELETE` on `torrent_contents`, with which it replaces a classification, and `UPDATE` on `bloom_filters`, with which it blocks the hash of a deleted torrent. The driver of the deletions, `delete_drive`, still connects as a superuser. Nothing compares the files with the roles of a deployment."
-change = "None."
+levels = [3]
+planted = ["planted/worker-rights.toml"]
+evidence = ["driver batch_queue::batch_worker*", "driver queue_worker::*_worker*", "driver both_workers::*", "driver same_torrent::both_workers_on_one_torrent", "driver stale_results::two_rust_workers*", "driver lost_replies::real_worker*", "test worker_pg::lost_replies::each_commit_can_fail_or_go_unheard", "driver delete_jobs::*", "test worker_pg::start::*", "test worker_pg::rights::*", "test queue_pg::rights::*"]
+controls = "Each right taken from its role, one at a time: `queue_pg::rights` does that for the batch worker's functions, and `worker_pg::rights` for the statements that the real `process_torrent` worker sends. `queue_pg::rights` does it too for a role that queues jobs and for one that may ask for a job now. All of them also fail for a right too many. The planted list `worker-rights` has one of each for both roles. 31 calls that are not theirs are refused."
+bounds = "The statements of one job that saves, deletes, fails and is split, and those at the start of the program."
+missing = "The `process_torrent` worker writes `queue_jobs` itself, and a right on a table or a column does not tell queues apart. So a bug in this worker could settle a job of another queue, queue one there, or give a job its tries back, and nothing in the database would stop it. The batch worker can do none of that: its functions check the queue. Therefore this has no level 4. Nothing compares the files with the roles of a deployment."
+change = "[#295](https://github.com/dashed/bitmagnet/issues/295): the worker claims and settles through functions that check the queue."
 technique = "The drivers of the real workers connect with a role made from the file."
 accept = "Every driver of a Rust program that writes connects with that program's role. Each bug of that list is noticed."
 priority = "P1"
@@ -905,8 +905,10 @@ target = 3
 "driver same_torrent::both_workers_on_one_torrent" = "The real `process_torrent` worker writes a torrent with the role from the file"
 "driver stale_results::two_rust_workers*" = "Two real `process_torrent` workers write with the role from the file"
 "driver lost_replies::real_worker*" = "The real `process_torrent` worker writes with the role from the file, also after a lost reply"
+"driver delete_jobs::*" = "The real `process_torrent` worker deletes torrents with the role from the file"
 [guarantee.runs]
 "test queue_pg::rights::*" = "testdata/roles/process_torrent_batch.sql"
+"test worker_pg::rights::*" = "testdata/roles/process_torrent.sql"
 
 [[guarantee]]
 id = "queue-cleanup"

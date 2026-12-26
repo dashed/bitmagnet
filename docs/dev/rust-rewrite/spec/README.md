@@ -164,7 +164,7 @@ In these jobs, Cargo and Go start each test binary through `ran.sh`, which fails
 **To see whether the tests notice a bug,** write a list like `planted/worker-loop.toml`: for each bug the
 edit and what catches it, all of it before the first run. That is a test with a part of its message, a
 driver with how it ends and at which action, or the compiler with a part of its errors. The head of
-`planted_bugs.py` shows each. Plant a bug so that it happens each time. If it needs a certain moment, the
+`planted_bugs.py` shows each. The bug can be in the Rust code or in a role of `testdata/roles`. Plant a bug so that it happens each time. If it needs a certain moment, the
 test can pass, and nobody knows why. Push the list, start
 `gh workflow run planted-bugs.yml --ref BRANCH -f list=NAME`, and paste the table from the summary of that
 run into the pull request. Everybody can read both, so a list says nothing about a weakness that is still
@@ -286,10 +286,14 @@ others, from a file in `testdata/roles`:
 | Program | Role | Drivers |
 | --- | --- | --- |
 | The batch worker | `process_torrent_batch.sql`: calls functions, and reaches no table | `drive-batch-worker.sh`, `drive-queue-worker.sh`, `drive-queue-cleanup.sh` |
-| The `process_torrent` worker | `process_torrent.sql`: tables, by column | `drive-queue-worker.sh`, `drive-both-workers.sh`, `drive-lost-replies.sh`, `drive-two-rust-workers.sh`, `drive-changes.sh`, and `each_commit_can_fail_or_go_unheard` in `worker_pg/lost_replies.rs` |
+| The `process_torrent` worker | `process_torrent.sql`: tables, by column | `drive-queue-worker.sh`, `drive-both-workers.sh`, `drive-lost-replies.sh`, `drive-two-rust-workers.sh`, `drive-changes.sh`, `drive-delete-worker.sh`, and `each_commit_can_fail_or_go_unheard` in `worker_pg/lost_replies.rs` |
 
 The last one is the test that needs all rights of its role: it finds content, deletes, and splits a
-job. No driver needs all rights of the batch worker: none of its jobs fails for good, and none asks for
+job. `the_worker_needs_all_its_rights_and_no_more` in `worker_pg/rights.rs` keeps the statements that
+the real worker sends for that job and at its start. It takes each right away, one at a time, and asks
+PostgreSQL about these statements again. So it fails for a right that is missing, and for one too many.
+
+No driver needs all rights of the batch worker: none of its jobs fails for good, and none asks for
 a type of content. So `the_batch_worker_needs_all_its_rights_and_no_more` in `queue_pg/rights.rs` calls
 each of its functions, and again without one right after the other.
 
