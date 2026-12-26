@@ -28,6 +28,15 @@ describe("the choice of the API", () => {
     expect(choose("graphql json=version", null)).toMatchObject({ isTrial: false, problems: [] });
   });
 
+  it("keeps every other read and every change on GraphQL", () => {
+    expect(overJson("graphql json=torrent,torrentFiles,jobs,countJobs")).toEqual([
+      "countJobs",
+      "jobs",
+      "torrent",
+      "torrentFiles",
+    ]);
+  });
+
   it("can send every operation over JSON and still opt into just file search", () => {
     expect(choose("json", null).problems).toEqual([]);
     expect(overJson("graphql json=searchFiles")).toEqual(["searchFiles"]);

@@ -2,9 +2,11 @@
 // on the same database: `bitmagnet-rs/crates/bitmagnet-api/tests/go_parity/recorded.rs` sends them, and
 // CI does that again to see whether the answers are still these.
 
+import { renderHook, waitFor } from "@testing-library/react";
 import { parse, visit } from "graphql";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { ApiProvider, useQuestion } from "../api";
 import { choose } from "../api/choose";
 import { type Client, createClient } from "../api/client";
 import type { Questions } from "../api/types";
@@ -15,6 +17,7 @@ import {
   TORRENT_SEARCH_FACET_KEYS,
 } from "../routes/searchParams";
 import recorded from "./recorded/answers.json?raw";
+import pairedRequests from "./recorded/requests.json";
 
 type Api = "graphql" | "json";
 type Answer = { body: unknown; status: number };
@@ -254,6 +257,10 @@ async function requestOf(api: Api, ask: (client: Client) => Promise<unknown>) {
   await ask(createClient(choose(api, null).choice, "", send)).catch(() => undefined);
   const [path, init] = send.mock.calls[0] ?? [];
 
+  return request(path, init);
+}
+
+function request(path: string, init?: RequestInit) {
   return {
     body: init?.body ? (JSON.parse(init.body as string) as unknown) : null,
     method: init?.method,
@@ -267,6 +274,82 @@ const clientWith = (api: Api, { body, status }: Answer) =>
       new Response(typeof body === "string" ? body : JSON.stringify(body), { status }),
     ),
   );
+
+// Both queue questions use the same path. The body tells them apart.
+const SELECTED = [
+  "torrent: a film with several files",
+  "files: a film with several",
+  "jobs: the newest",
+  "all jobs, counted",
+] as const;
+const UNSELECTED = ["health", "version"] as const;
+
+function useMixedPage(again: number) {
+  const infoHashOfFilm = infoHash(TORRENTS["a film with several files"]);
+  const results = [
+    useQuestion("torrent", { infoHash: infoHashOfFilm }, { again }),
+    useQuestion("torrentFiles", { infoHash: infoHashOfFilm, limit: 1000 }, { again }),
+    useQuestion("jobs", JOBS["the newest"], { again }),
+    useQuestion("countJobs", null, { again }),
+    useQuestion("health", null, { again }),
+    useQuestion("version", null, { again }),
+  ];
+
+  return results.every((result) => result.isSuccess);
+}
+
+it("keeps the four JSON reads until a new page puts them back on GraphQL", async () => {
+  const tag = document.createElement("meta");
+  tag.name = "bitmagnet-api";
+  tag.content = "graphql json=torrent,torrentFiles,jobs,countJobs";
+  document.head.append(tag);
+
+  const replies = new Map<string, Answer>();
+  for (const name of [...SELECTED, ...UNSELECTED]) {
+    for (const api of ["graphql", "json"] as const) {
+      replies.set(JSON.stringify(pairedRequests[name][api]), answers[name][api]);
+    }
+  }
+
+  const sent: ReturnType<typeof request>[] = [];
+  vi.stubGlobal("fetch", (url: string, init: RequestInit) => {
+    const asked = request(new URL(url).pathname, init);
+    sent.push(asked);
+    const answer = replies.get(JSON.stringify(asked));
+
+    return Promise.resolve(
+      answer
+        ? Response.json(answer.body, { status: answer.status })
+        : new Response("", { status: 400 }),
+    );
+  });
+
+  async function check(page: { current: boolean }, selected: Api) {
+    const expected = [
+      ...SELECTED.map((name) => pairedRequests[name][selected]),
+      ...UNSELECTED.map((name) => pairedRequests[name].graphql),
+    ];
+    await waitFor(() => expect(sent.length).toBeGreaterThanOrEqual(expected.length));
+    expect(sent).toEqual(expect.arrayContaining(expected));
+    await waitFor(() => expect(page.current).toBe(true));
+    expect(sent).toHaveLength(expected.length);
+    sent.length = 0;
+  }
+
+  try {
+    const open = () => renderHook(useMixedPage, { initialProps: 0, wrapper: ApiProvider });
+    const first = open();
+    await check(first.result, "json");
+    tag.content = "graphql";
+    first.rerender(1);
+    await check(first.result, "json");
+    first.unmount();
+    await check(open().result, "graphql");
+  } finally {
+    tag.remove();
+    vi.unstubAllGlobals();
+  }
+});
 
 describe("the two servers", () => {
   afterEach(() => {
