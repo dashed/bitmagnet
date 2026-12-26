@@ -6,9 +6,11 @@ use std::sync::Arc;
 
 use tokio::task::{JoinError, JoinSet};
 
+use crate::dht_runtime::DhtQuestionOutcome;
 use crate::{
-    DhtCrawlerTarget, DhtDiscoveredNodeRouteReceiver, DhtDiscoveryOffer, DhtDiscoverySender,
-    DhtRuntimeClient, FindNodeResult, Id20, KTable, KTableCommand, KTableNodeOption, RoutingNode,
+    DhtAsked, DhtCrawlerTarget, DhtDiscoveredNodeRouteReceiver, DhtDiscoveryOffer,
+    DhtDiscoverySender, DhtRuntimeClient, FindNodeResult, Id20, KTable, KTableCommand,
+    KTableNodeOption, RoutingNode,
 };
 
 const DEFAULT_MAX_INFLIGHT: NonZeroUsize = NonZeroUsize::new(100).unwrap();
@@ -50,6 +52,7 @@ struct DhtDiscoveredNodeFindStatsInner {
     tasks_completed: AtomicU64,
     queries_succeeded: AtomicU64,
     queries_failed: AtomicU64,
+    queries_not_sent: AtomicU64,
     put_commands: AtomicU64,
     drop_commands: AtomicU64,
     recursive_nodes: AtomicU64,
@@ -76,6 +79,9 @@ pub struct DhtDiscoveredNodeFindStats {
     pub tasks_completed: u64,
     pub queries_succeeded: u64,
     pub queries_failed: u64,
+    /// Not sent, because too many waited already for their turn to ask the same address.
+    /// The table is not told, since the node was not asked.
+    pub queries_not_sent: u64,
     /// Attempted table puts, including rejected/no-op commands.
     pub put_commands: u64,
     /// Attempted table drops, including absent-ID commands.
@@ -107,6 +113,7 @@ impl DhtDiscoveredNodeFindStatsHandle {
             tasks_completed: self.inner.tasks_completed.load(Ordering::Relaxed),
             queries_succeeded: self.inner.queries_succeeded.load(Ordering::Relaxed),
             queries_failed: self.inner.queries_failed.load(Ordering::Relaxed),
+            queries_not_sent: self.inner.queries_not_sent.load(Ordering::Relaxed),
             put_commands: self.inner.put_commands.load(Ordering::Relaxed),
             drop_commands: self.inner.drop_commands.load(Ordering::Relaxed),
             recursive_nodes: self.inner.recursive_nodes.load(Ordering::Relaxed),
@@ -253,7 +260,7 @@ impl DhtDiscoveredNodeFindWorkerCore {
         }
     }
 
-    async fn run_with_query<F, T, Q, QF, E>(
+    async fn run_with_query<F, T, Q, QF>(
         &mut self,
         shutdown: F,
         mut target_snapshot: T,
@@ -263,8 +270,7 @@ impl DhtDiscoveredNodeFindWorkerCore {
         F: Future<Output = ()>,
         T: FnMut() -> Id20,
         Q: FnMut(std::net::SocketAddr, Id20) -> QF,
-        QF: Future<Output = Result<FindNodeResult, E>> + Send + 'static,
-        E: Send + 'static,
+        QF: Future<Output: DhtQuestionOutcome<Answer = FindNodeResult> + Send> + Send + 'static,
     {
         tokio::pin!(shutdown);
         let mut input_closed = false;
@@ -433,17 +439,17 @@ impl Drop for RecursiveFanoutGuard {
     }
 }
 
-async fn finish_find_query<E>(
+async fn finish_find_query(
     input: RoutingNode,
-    result: Result<FindNodeResult, E>,
+    outcome: impl DhtQuestionOutcome<Answer = FindNodeResult>,
     table: &KTable,
     discovery: &DhtDiscoverySender,
     stats: &DhtDiscoveredNodeFindStatsHandle,
     abandoned_recursive_nodes: Arc<AtomicUsize>,
     shutdown_in_progress: Arc<AtomicBool>,
 ) {
-    let nodes = match result {
-        Ok(FindNodeResult { id: _, nodes }) => {
+    let nodes = match outcome.asked() {
+        DhtAsked::Answer(FindNodeResult { id: _, nodes }) => {
             increment_saturating(&stats.inner.queries_succeeded);
             table.batch_command(&[KTableCommand::PutNode {
                 node: input,
@@ -452,10 +458,15 @@ async fn finish_find_query<E>(
             increment_saturating(&stats.inner.put_commands);
             nodes
         }
-        Err(_) => {
+        DhtAsked::NoAnswer(()) => {
             increment_saturating(&stats.inner.queries_failed);
             table.batch_command(&[KTableCommand::DropNode { id: input.id }]);
             increment_saturating(&stats.inner.drop_commands);
+            increment_saturating(&stats.inner.tasks_completed);
+            return;
+        }
+        DhtAsked::NotSent => {
+            increment_saturating(&stats.inner.queries_not_sent);
             increment_saturating(&stats.inner.tasks_completed);
             return;
         }
@@ -670,6 +681,7 @@ mod tests {
             &stats.inner.tasks_completed,
             &stats.inner.queries_succeeded,
             &stats.inner.queries_failed,
+            &stats.inner.queries_not_sent,
             &stats.inner.put_commands,
             &stats.inner.drop_commands,
             &stats.inner.recursive_nodes,
@@ -693,6 +705,7 @@ mod tests {
                 tasks_completed: u64::MAX,
                 queries_succeeded: u64::MAX,
                 queries_failed: u64::MAX,
+                queries_not_sent: u64::MAX,
                 put_commands: u64::MAX,
                 drop_commands: u64::MAX,
                 recursive_nodes: u64::MAX,
@@ -789,6 +802,30 @@ mod tests {
         assert_eq!(snapshot.queries_failed, 1);
         assert_eq!(snapshot.drop_commands, 1);
         assert_input_closed_conservation(snapshot);
+    }
+
+    #[tokio::test]
+    async fn a_node_that_was_not_asked_stays_as_it_is() {
+        let (sender, mut core, stats, table, _receiver, _probe, _discovery_stats) = core(1, 1, 1);
+        let busy = node(3, 6_883);
+        assert_ne!(table.put_node(busy), RoutingPutResult::Rejected);
+        sender.send(busy).await.unwrap();
+        drop(sender);
+
+        let not_sent = |_, _| ready(DhtAsked::<FindNodeResult>::NotSent);
+        let exit = core.run_with_query(pending(), || id(203), not_sent).await;
+        assert_eq!(exit, DhtDiscoveredNodeFindWorkerExit::InputClosed);
+        assert!(!table.node_handle(busy.id).unwrap().dropped());
+        assert_eq!(
+            stats.snapshot(),
+            DhtDiscoveredNodeFindStats {
+                dequeued: 1,
+                queries_started: 1,
+                queries_not_sent: 1,
+                tasks_completed: 1,
+                ..Default::default()
+            }
+        );
     }
 
     #[tokio::test]

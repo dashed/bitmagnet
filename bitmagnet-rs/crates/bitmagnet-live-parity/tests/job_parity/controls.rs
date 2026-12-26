@@ -6,6 +6,7 @@
 use std::cell::Cell;
 use std::collections::BTreeSet;
 
+use bitmagnet_campaign::Refusal;
 use bitmagnet_commit_trace::process_torrent::UNOBSERVED;
 use bitmagnet_commit_trace::reader::{Campaign, Expected as Covers, Reason, Verdict};
 use bitmagnet_queue::{
@@ -14,7 +15,7 @@ use bitmagnet_queue::{
 
 use crate::scenario::{Details, Hint, Job, Kind, Scenario, Title, Torrent};
 use crate::settlement::{Around, Fate, Objection, Polled, Settled};
-use crate::{has_torrent, judge, store, unlisted, Sides};
+use crate::{has_torrent, judge, store, unlisted, Judged, Sides};
 
 fn torrent(name: &str) -> Torrent {
     Torrent {
@@ -201,12 +202,11 @@ fn each_outcome_is_a_run_of_the_model() {
             }
         );
         let run = run.replace(' ', "-").to_lowercase();
-        let (expected, settled, wrong) =
-            judge(&sides, &run, &scenario, around, &|| sides.poll(&scenario));
-        assert_eq!(expected.fate, fate, "{name}");
-        assert!(!expected.excluded, "{name}");
-        assert!(wrong.is_empty(), "{name}: {}", wrong.join("\n"));
-        campaign.add(name, &settled.verdict.expect("not excluded"));
+        let judged = judge(&sides, &run, &scenario, around, &|| sides.poll(&scenario));
+        assert_eq!(judged.expected.fate, fate, "{name}");
+        assert!(!judged.expected.excluded, "{name}");
+        assert!(judged.wrong.is_empty(), "{name}: {:#?}", judged.wrong);
+        campaign.add(name, &judged.rust.verdict.expect("not excluded"));
     }
     campaign.finish(&Covers {
         seen: &[
@@ -289,7 +289,12 @@ fn a_deletion_does_not_depend_on_its_neighbours() {
     };
     for ((name, scenario, fate), salt) in cases.into_iter().zip(0..) {
         let scenario = own_hashes(salt, scenario);
-        let (expected, settled, wrong) = judge(
+        let Judged {
+            expected,
+            rust: settled,
+            wrong,
+            ..
+        } = judge(
             &sides,
             &unlisted(&scenario),
             &scenario,
@@ -297,7 +302,7 @@ fn a_deletion_does_not_depend_on_its_neighbours() {
             &|| sides.poll(&scenario),
         );
         assert_eq!(expected.fate, fate, "{name}");
-        assert!(wrong.is_empty(), "{name}: {}", wrong.join("\n"));
+        assert!(wrong.is_empty(), "{name}: {wrong:#?}");
         let deletes = fate != Fate::LeftToGo;
         assert!(
             matches!(settled.verdict, Some(Verdict::Conforms(_))),
@@ -312,7 +317,11 @@ fn a_deletion_does_not_depend_on_its_neighbours() {
     // A worker that does what Go does: it reports success, and deletes nothing.
     let scenario = own_hashes(100, alone(true));
     let poll = || by_hand(&sides, &scenario, ByHand::SettlesOnly);
-    let (_, settled, wrong) = judge(
+    let Judged {
+        rust: settled,
+        wrong,
+        ..
+    } = judge(
         &sides,
         &unlisted(&scenario),
         &scenario,
@@ -324,7 +333,9 @@ fn a_deletion_does_not_depend_on_its_neighbours() {
         Some((POLL, &Reason::NotEnabled)),
         "{wrong:#?}"
     );
-    let still_there = |wrong: &String| wrong.contains("torrents\n  rust: ");
+    let still_there = |wrong: &Refusal| {
+        wrong.reason() == "Go and Rust differ in torrents" && wrong.to_string().contains("  rust: ")
+    };
     assert!(wrong.iter().any(still_there), "{wrong:#?}");
 }
 
@@ -426,7 +437,7 @@ fn settled_by_hand(sides: &Sides, scenario: &Scenario, how: ByHand) -> Settled {
         Around::default(),
         &poll,
     )
-    .1
+    .rust
 }
 
 /// The line and the reason of the model's refusal, if it is among `objections`.

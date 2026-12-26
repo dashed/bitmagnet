@@ -28,15 +28,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
 use std::sync::{Mutex, PoisonError};
 
-use ephyra::prelude::*;
-use ephyra::TestResult;
+use bitmagnet_campaign::prelude::*;
+use bitmagnet_campaign::{Refusal, Seen};
 use histories::{case, shrink, step_of, Case, Key, Part, Step, Verb, RUNS, TORRENT, UNTOUCHED};
 use lean_program::{assert_agreed, config, Definition};
 use serde_json::{json, Value};
 use session::{hash, run, Answers, Database, Session, TABLES};
 use sqlx::{AssertSqlSafe, PgPool};
 
-use super::{input_versions, UnchangedTorrents};
+use super::{input_versions, BoundedError, Films, UnchangedTorrents, Written};
 
 /// How a history went, as both agree.
 #[derive(Debug)]
@@ -62,14 +62,15 @@ fn numbers(list: &Value) -> Vec<u8> {
 }
 
 impl Session {
-    async fn follow(&mut self, lean: &Definition, case: &Case) -> Result<Went, String> {
+    async fn follow(&mut self, lean: &Definition, case: &Case) -> Result<Went, Refusal> {
         let steps = case.all_steps();
         let expected = lean.ask(&json!({
             "contentsUnderLock": case.contents_under_lock,
             "rows": case.rows.iter().map(|key| key.json()).collect::<Vec<_>>(),
             "steps": steps.iter().map(Step::json).collect::<Vec<_>>(),
         }));
-        let failed = |error: sqlx::Error| error.to_string();
+        let failed = |error: sqlx::Error| Refusal::new("a statement of the test fails", error);
+        let stuck = |why: String| Refusal::new("the code does not go on", why);
         self.begin(&case.rows).await.map_err(failed)?;
         let mut went = Went {
             steps: Vec::new(),
@@ -89,13 +90,14 @@ impl Session {
                     }
                     Step::Calls { saves, deletes } => {
                         self.call(saves, deletes);
-                        self.settle().await?;
+                        self.settle().await.map_err(stuck)?;
                     }
-                    Step::Snapshot => self.snapshot().await?,
-                    Step::Next => self.next().await?,
-                    Step::Finish => went.answers = self.finish().await?,
+                    Step::Snapshot => self.snapshot().await.map_err(stuck)?,
+                    Step::Next => self.next().await.map_err(stuck)?,
+                    Step::Finish => went.answers = self.finish().await.map_err(stuck)?,
                     Step::Does(by, verb, key) => {
-                        did = self.does(*by, key.sql(*verb), possible == "waits").await?;
+                        let does = self.does(*by, key.sql(*verb), possible == "waits");
+                        did = does.await.map_err(stuck)?;
                     }
                     Step::Commits(by) => self.ends(*by, "COMMIT").await.map_err(failed)?,
                     Step::RollsBack(by) => self.ends(*by, "ROLLBACK").await.map_err(failed)?,
@@ -105,12 +107,22 @@ impl Session {
                 .map(|(key, version)| (key.json().to_string(), version))
                 .collect();
             let got = json!(self.gate.got.load(Ordering::SeqCst));
-            let agree = did == possible && self.at == expected["at"] && got == expected["got"];
-            if !agree || rows != expected_rows(&expected["rows"]) {
-                return Err(format!(
+            let differs = [
+                (did != possible, "whether it can be done"),
+                (expected["at"] != self.at, "where the code is then"),
+                (got != expected["got"], "how many rows it has then"),
+                (rows != expected_rows(&expected["rows"]), "the rows"),
+            ];
+            if let Some((_, what)) = differs.into_iter().find(|(differs, _)| *differs) {
+                let shown = format!(
                     "step {at}, {step:?}\n  real: {did}, {}, {got} rows, {rows:?}\n  lean: {expected}",
                     self.at
-                ));
+                );
+                let step = format!("{step:?}");
+                let step = step.split(|c: char| !c.is_alphanumeric()).next();
+                let step = step.expect("a name");
+                let reason = format!("at {step} Lean and the code differ in {what}");
+                return Err(Refusal::new(reason, shown));
             }
             went.steps.push((step, did.to_owned(), self.at.to_owned()));
         }
@@ -121,7 +133,11 @@ impl Session {
             gone: numbers(&expected["gone"]),
         };
         if went.answers != expected {
-            return Err(format!("real: {:?}\n  lean: {expected:?}", went.answers));
+            let shown = format!("real: {:?}\n  lean: {expected:?}", went.answers);
+            return Err(Refusal::new(
+                "Lean and the code differ in the answer",
+                shown,
+            ));
         }
         Ok(went)
     }
@@ -143,7 +159,7 @@ impl Beside {
         }
     }
 
-    fn follow(&self, case: &Case) -> Result<Went, String> {
+    fn follow(&self, case: &Case) -> Result<Went, Refusal> {
         let mut kept = self.session.lock().unwrap_or_else(PoisonError::into_inner);
         self.database.runtime.block_on(async {
             let mut session = match kept.take() {
@@ -272,15 +288,12 @@ fn kinds_of(went: &Went) -> BTreeSet<&'static str> {
 #[ignore = "needs BITMAGNET_LEAN_VERSIONS and BITMAGNET_BLOCKING_TEST_DATABASE_URL"]
 fn each_step_is_as_in_the_lean_definition() {
     let beside = Beside::start("steps");
-    let report = check(
+    let report = bitmagnet_campaign::run(
         &config("versions", 1_500),
         case.with_shrink(shrink),
-        |case: Case| match beside.follow(&case) {
-            Ok(went) => {
-                kinds_of(&went).into_iter().for_each(label);
-                TestResult::check(true, String::new())
-            }
-            Err(error) => TestResult::check(false, format!("{case:?}\n  {error}")),
+        |case: Case| {
+            let went = beside.follow(&case)?;
+            Ok(Seen::from_iter(kinds_of(&went)))
         },
     );
     beside.end();
@@ -332,7 +345,7 @@ fn the_runs_that_a_weaker_rule_misses() {
         match beside.follow(&case) {
             Ok(went) if went.steps[case.steps.len() - 1].1 == last && went.answers == expected => {}
             Ok(went) => wrong.push(format!("{words}: not {last}, {answer}, but {went:?}")),
-            Err(error) => wrong.push(format!("{words}: {error}")),
+            Err(refusal) => wrong.push(format!("{words}: {}", refusal.shown())),
         }
     }
     beside.end();
@@ -361,15 +374,18 @@ fn a_freeze_is_no_change_and_every_update_is() {
             .expect("connect");
         let answer = async |what: &str| {
             let none = BTreeMap::new();
-            let held = UnchangedTorrents::begin(&pool, &read, &none).await;
-            let held = held.expect(what);
-            let saves = held.to_save().len();
-            held.transaction.rollback().await.expect(what);
-            let held = UnchangedTorrents::begin(&pool, &none, &read).await;
-            let held = held.expect(what);
-            let deletes = held.deletes.len();
-            held.transaction.rollback().await.expect(what);
-            (saves, deletes)
+            let mut unchanged = [0, 0];
+            for (save, delete) in [(&read, &none), (&none, &read)] {
+                let held = UnchangedTorrents::begin(&pool, save, delete).await;
+                let look = held.expect(what).0.step(Films, async |_, held: Written| {
+                    unchanged[0] += held.saved.len();
+                    unchanged[1] += held.deleted.len();
+                    // It is taken back.
+                    Err::<(), _>(BoundedError::TimedOut)
+                });
+                look.await.expect_err(what);
+            }
+            (unchanged[0], unchanged[1])
         };
         assert_eq!(answer("before").await, (1, 1));
         for vacuum in ["VACUUM (FREEZE)", "VACUUM (FULL, FREEZE)"] {
