@@ -727,7 +727,7 @@ Each torrent of a job is saved, deleted, gone or in exactly one job that follows
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-job-plan/src/lib.rs`
 - **Programs:** `bitmagnet-processor`
-- **Choke points:** `JobVerdict::(Complete|Split)\b` only in `bitmagnet-processor/src/bin/bitmagnet-process-torrent-batch.rs`, `bitmagnet-queue/src/claim.rs`, `bitmagnet-queue/src/plan_verdict.rs`
+- **Choke points:** `JobVerdict::(Complete|Split)\b` only in `bitmagnet-queue/src/claim.rs`, `bitmagnet-queue/src/plan_verdict.rs`
 - **Ways around it:** none known
 - **Now:** L4, L5. Proven for every list of torrents, everything that the worker can have seen of them, and every reason to write nothing.
 - **Evidence:** `proof bitmagnet_job_plan.*`
