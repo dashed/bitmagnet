@@ -1298,6 +1298,7 @@ test worker_pg::deletes::a_torrent_that_changed_since_it_was_read_is_not_deleted
 test worker_pg::deletes::a_torrent_that_comes_back_never_has_a_version_from_before  ok
 test worker_pg::deletes::a_torrent_that_someone_is_writing_is_not_deleted  ok
 test worker_pg::deletes::a_deletion_and_a_scrape_never_wait_for_each_other  ok
+test worker_pg::deletes::a_torrent_that_is_being_scraped_is_put_back  ok
 test worker_pg::deletes::a_deletion_needs_update_on_one_column_of_each_table_that_it_locks  ok
 test worker_pg::deletes::deletions_follow_the_model_of_sole_mode  ok
 test worker_pg::deletes::a_torrent_ends_the_same_in_any_grouping_of_jobs  ok
