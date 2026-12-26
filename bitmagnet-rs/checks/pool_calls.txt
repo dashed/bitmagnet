@@ -2,7 +2,6 @@
 # one. If PostgreSQL falls silent, they wait for ever, see https://github.com/dashed/bitmagnet/issues/304. A line has
 # the crate, the function and what it calls. `pool_calls.py write` takes a line off once its call is gone.
 
-bitmagnet-blocking check_rights execute
 bitmagnet-blocking delete_and_block begin_with
 bitmagnet-commit-trace observer::history PgConnection::connect_with
 bitmagnet-commit-trace observer::start PgConnection::connect_with

@@ -57,6 +57,9 @@ use sqlx::PgPool;
 /// `process_torrent` backlog.
 const MIN_GOOSE_VERSION: i64 = 46;
 
+/// What it may do in the database, and has to be allowed to.
+const ROLE: &str = include_str!("../../../../../testdata/roles/process_torrent.sql");
+
 const DEFAULT_CLASSIFY_PARALLELISM: usize = 4;
 
 /// Go `tmdb.NewDefaultConfig`'s base URL.
@@ -219,10 +222,10 @@ async fn run() -> Result<()> {
         "Goose migration head is {}; the process_torrent worker requires at least {MIN_GOOSE_VERSION}",
         head.version
     );
-    // Without them, each job would fail that deletes a torrent, or whose torrent is gone.
-    bitmagnet_blocking::check_rights(&pool)
+    // Without one of them, each job would fail that needs it.
+    bitmagnet_db::check_rights(&pool, ROLE)
         .await
-        .context("checking the rights on the filter of deleted torrents")?;
+        .context("checking what the worker may do in the database")?;
 
     let metrics = register_worker_metrics(bitmagnet_common::metrics::registry())
         .context("registering worker metrics")?;

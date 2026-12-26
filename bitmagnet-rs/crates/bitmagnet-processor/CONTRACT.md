@@ -12,9 +12,10 @@ Contract: [`docs/dev/rust-rewrite/phase3-contracts.md`](../../../docs/dev/rust-r
 
 ## Rights in the database
 
-The worker needs these rights and no others. The drivers of `docs/dev/rust-rewrite/spec/` run it
-with a role that has exactly them, from `testdata/roles/process_torrent.sql`, so a statement that
-needs one more fails there. Whoever deploys the worker can take the list from here or from that
+The worker needs these rights and no others. When it starts, it compares its role with
+`testdata/roles/process_torrent.sql` (`bitmagnet_db::check_rights`). If one is missing, it takes no job,
+and ends with a list of all that are. The drivers of `docs/dev/rust-rewrite/spec/` run it
+with a role that has exactly them, from the same file, so a statement that needs one more fails there. Whoever deploys the worker can take the list from here or from that
 file.
 
 | Table | Rights | For |
@@ -31,8 +32,9 @@ file.
 | `bloom_filters` | `SELECT (key, oid)`; and `INSERT`, `UPDATE (oid, updated_at)` if there is no filter yet | the filter of deleted torrents |
 
 It also needs `USAGE` on the schema `public`. The filter is a large object and belongs to the role
-that made it. If that was another role, the worker needs `SELECT` and `UPDATE` on that object too. It
-asks for them when it starts, and ends with the reason if one is missing.
+that made it. If that was another role, the worker needs `SELECT` and `UPDATE` on that object too, and
+the check at the start covers them. Once there is a filter, the worker writes no row of `bloom_filters`,
+and may lack `INSERT` and `UPDATE` there.
 The built-in classifier adds no tags. One that does would need `INSERT` on `torrent_tags`.
 
 Two tests hold this list: `worker_pg/rights.rs` fails if the real worker lacks a right of the file, or

@@ -191,6 +191,26 @@ The question has one time limit, for a connection and the answer: 60 seconds. Af
 error of the filter nobody can say which hashes are blocked, so it is always `NoAnswer`.
 An error of the deletion goes to the worker as it is.
 
+### Rights in the database
+
+The crawler needs the rights in `testdata/roles/dht_crawler.sql` and no others. The program contains that
+file. When it starts, after the check of the migration and before it binds a socket, it asks PostgreSQL for
+each of them (`bitmagnet_db::check_rights`), and ends with a list of all that are missing. Its role may have
+more.
+
+The filter of blocked torrents is a large object, and those have no rights by name:
+
+- It belongs to the role that made it. Each other role needs `SELECT` and `UPDATE` on it, and the check
+  covers that too.
+- Whoever blocks a torrent first makes it: Go, the `process_torrent` worker or the crawler. If there is
+  none when the crawler starts, it says so in its log and starts. The filter that it makes then belongs
+  to its role, and the others need the grant.
+- Once there is a filter, nobody writes a row of `bloom_filters` any more. A role that lacks `INSERT` and
+  `UPDATE` there is then no reason to refuse.
+
+The crawler checks its rights once at startup. If it later loses access to the filter, the triage
+worker keeps its batch and retries the lookup. A save that lacks a right also waits and retries.
+
 ### Offline concrete composition proof
 
 The integration test at the concrete-composition checkpoint uses only public

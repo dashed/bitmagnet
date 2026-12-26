@@ -441,7 +441,7 @@ jobs:
       - id: changed
         run: |
           build="$(../.github/changed.py images search filesearch api graphql \
-            process-torrent-batch process-torrent-worker dht-observe torznab)"
+            process-torrent-batch process-torrent-worker dht-observe dht-crawler torznab)"
           echo "build=$build" | tee -a "$GITHUB_OUTPUT"
 
   docker:
@@ -1069,6 +1069,105 @@ jobs:
           docker kill --signal TERM "$container"
           test "$(docker wait "$container")" = 0
           docker logs "$container" 2>&1 | grep -F 'bitmagnet-dht-observe stopped cleanly'
+
+  docker-dht-crawler:
+    name: docker build and smoke (DHT crawler)
+    needs: images
+    if: contains(fromJSON(needs.images.outputs.build), 'dht-crawler')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20 # not measured
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: bitmagnet
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+    env:
+      POSTGRES_DSN: postgres://postgres:postgres@localhost:5432/bitmagnet?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve exact source identity
+        id: source
+        working-directory: ${{ github.workspace }}
+        run: |
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: bitmagnet-rs/docker/Dockerfile.dht-crawler
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: bitmagnet-dht-crawler:ci
+          build-args: |
+            REVISION=${{ steps.source.outputs.commit }}
+            SOURCE_TREE=${{ steps.source.outputs.tree }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23.6"
+      - name: Migrate a database
+        working-directory: ${{ github.workspace }}
+        run: |
+          go install github.com/pressly/goose/v3/cmd/goose@v3.24.1
+          "$(go env GOPATH)/bin/goose" -dir migrations postgres "$POSTGRES_DSN" up
+      # The only node that it knows is a port of this machine at which nobody answers, so it talks to no stranger.
+      - name: Verify the image, and start and stop its crawler
+        env:
+          EXPECTED_COMMIT: ${{ steps.source.outputs.commit }}
+          EXPECTED_TREE: ${{ steps.source.outputs.tree }}
+        run: |
+          image=bitmagnet-dht-crawler:ci
+          docker image inspect "$image" | tee /dev/stderr | jq -e --arg commit "$EXPECTED_COMMIT" --arg tree "$EXPECTED_TREE" '
+            length == 1 and
+            .[0].Config.User == "65532:65532" and
+            .[0].Config.Entrypoint == ["/usr/local/bin/bitmagnet-dht-crawler"] and
+            (.[0].Config.Cmd == null or .[0].Config.Cmd == []) and
+            .[0].Config.StopSignal == "SIGTERM" and
+            (.[0].Config.ExposedPorts | keys) == ["3333/tcp", "3334/udp", "9090/tcp"] and
+            .[0].Config.Labels["org.opencontainers.image.revision"] == $commit and
+            .[0].Config.Labels["io.bitmagnet.source-tree"] == $tree'
+
+          newest="$(psql "$POSTGRES_DSN" -qAt -c 'SELECT max(version_id) FROM goose_db_version')"
+          start() {
+            docker run -d --network host --read-only --cap-drop ALL --security-opt no-new-privileges \
+              -e BITMAGNET_POSTGRES_DSN="$POSTGRES_DSN" \
+              -e BITMAGNET_DHT_CRAWLER_EXPECTED_GOOSE_VERSION="$1" \
+              -e BITMAGNET_METRICS_ADDR=127.0.0.1:9090 \
+              -e DHT_CRAWLER_BOOTSTRAP_NODES=127.0.0.1:9 "$image"
+          }
+          ask() { curl -sS --max-time 10 "http://127.0.0.1:$1"; }
+
+          container="$(start "$newest")"
+          trap 'docker logs "$container" 2>&1 || true; docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
+          # Check the lifecycle. Without a successful reply, /readyz returns 503 after the initial grace period.
+          for attempt in $(seq 1 300); do
+            if ask 3333/readyz | grep -F '"lifecycle":"ready"'; then break; fi
+            test "$attempt" -lt 300
+            sleep 0.1
+          done
+          test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:3333/livez)" = 200
+          ask 9090/metrics | grep -Fx 'bitmagnet_dht_crawler_runtime_active 1'
+          docker stop --time 40 "$container"
+          test "$(docker inspect --format '{{.State.ExitCode}}' "$container")" = 0
+
+          # Require the database to be refused for exactly this migration mismatch.
+          docker rm "$container"
+          required=$((newest - 1))
+          container="$(start "$required")"
+          code="$(timeout 60 docker wait "$container")"
+          test "$code" = 1
+          logs="$(docker logs "$container" 2>&1)"
+          grep -Eq "Goose migration head is $newest; required version $required([^0-9]|$)" <<< "$logs"
 
   docker-torznab:
     name: docker build and smoke (Torznab server)

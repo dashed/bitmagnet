@@ -64,19 +64,27 @@ async fn the_program_takes_no_job_without_its_rights_on_the_filter() {
     .await;
 
     let deletes = enqueue_blocking_job(&pool, HASH_A, HASH_B).await;
+    let refuses = async |missing: String| {
+        let ended = tokio::time::timeout(PATIENCE, start(&worker).wait_with_output())
+            .await
+            .unwrap_or_else(|_| panic!("the worker runs without {missing}"))
+            .expect("wait for the worker");
+        let said = String::from_utf8_lossy(&ended.stderr);
+        assert_eq!(ended.status.code(), Some(1), "{missing}: {said}");
+        // regprocedure omits the visible schema and spaces after commas.
+        let normalize = |s: &str| s.replace("public.", "").replace(", ", ",");
+        let why = format!("lacks: {missing}");
+        assert!(
+            normalize(&said).contains(&normalize(&why)),
+            "{missing}: {said}"
+        );
+        assert_eq!(job_status(&pool, &deletes).await, "pending");
+    };
     for too_little in [None, Some("SELECT"), Some("UPDATE")] {
         if let Some(right) = too_little {
             run(format!("GRANT {right} ON LARGE OBJECT {object} TO {role}")).await;
         }
-        let ended = tokio::time::timeout(PATIENCE, start(&worker).wait_with_output())
-            .await
-            .unwrap_or_else(|_| panic!("the worker runs with {too_little:?}"))
-            .expect("wait for the worker");
-        let said = String::from_utf8_lossy(&ended.stderr);
-        assert_eq!(ended.status.code(), Some(1), "{too_little:?}: {said}");
-        let why = format!("permission denied for large object {object}");
-        assert!(said.contains(&why), "{too_little:?}: {said}");
-        assert_eq!(job_status(&pool, &deletes).await, "pending");
+        refuses(format!("SELECT, UPDATE ON LARGE OBJECT {object}")).await;
         run(format!("REVOKE ALL ON LARGE OBJECT {object} FROM {role}")).await;
     }
 
@@ -84,6 +92,24 @@ async fn the_program_takes_no_job_without_its_rights_on_the_filter() {
         "GRANT SELECT, UPDATE ON LARGE OBJECT {object} TO {role}"
     ))
     .await;
+    // Ask PostgreSQL independently of the parser in check_rights.
+    let grants: Vec<(String, String)> =
+        sqlx::query_as(include_str!("../../../../../testdata/roles/rights.sql"))
+            .bind([role.as_str()].as_slice())
+            .bind(None::<&str>)
+            .fetch_all(&pool)
+            .await
+            .expect("read the worker's grants");
+    let mut checked = 0;
+    for (right, grantee) in grants {
+        if right.starts_with("EXECUTE ON FUNCTION ") {
+            run(format!("REVOKE {right} FROM {grantee}")).await;
+            refuses(right.clone()).await;
+            run(format!("GRANT {right} TO {grantee}")).await;
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 5, "check every start, pause and settlement call");
     let mut running = start(&worker);
     let is_processed = async |id: &str| {
         let processed = async {

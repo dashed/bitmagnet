@@ -325,6 +325,15 @@ No driver needs all rights of the batch worker: none of its jobs fails for good,
 a type of content. So `the_batch_worker_needs_all_its_rights_and_no_more` in `queue_pg/rights.rs` calls
 each of its functions, and again without one right after the other.
 
+The crawler has a role too, `dht_crawler.sql`, and all tests of `save_pg` run it with that. Its
+`the_crawler_needs_all_its_rights_and_no_more` does all that the crawler asks of PostgreSQL, and again
+without one right after the other.
+
+**The `process_torrent` worker and the crawler compare their role with their file when they start**, and
+end if something is missing (`check_rights` of `bitmagnet-db`). So the file is the only list: what a
+deployment has to grant, what the tests grant, and what the program asks for. `planted/rights.toml` has
+the faults that this has to notice, in the check and in the file.
+
 `CONTRACT.md` of `bitmagnet-processor` has the same list for whoever deploys the `process_torrent`
 worker. The drivers themselves, and the Go worker beside a Rust one, stay superusers.
 
@@ -450,6 +459,10 @@ Neither worker's code is changed for this. Go waits before its handler starts, a
 the classifier first asks for content, so both can be in the middle of a job at once. From there a
 step can let the job end, let it fail, cut the claim's connection, or kill the Rust process with
 SIGKILL.
+
+After a kill the driver checks that the same job is free and unchanged, then removes only the
+killed claim's start so the job can run again at once. `lost_claims.spock` separately drives the
+pause that a real worker gives the job after a kill.
 
 After every step the database must match the model. The driver asks PostgreSQL which rows are locked,
 which torrents have their content row, and each job's status, retries and `run_after`. Only two

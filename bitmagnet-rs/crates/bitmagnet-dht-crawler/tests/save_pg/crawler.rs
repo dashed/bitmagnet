@@ -146,7 +146,7 @@ impl Crawler {
         goes_on: bool,
         set: impl FnOnce(PgDhtTorrentBatchWriter) -> PgDhtTorrentBatchWriter,
     ) -> Self {
-        let (questions, options) = Proxy::start(database.options.clone()).await;
+        let (questions, options) = Proxy::start(database.crawler_options.clone()).await;
         let asks = PgPoolOptions::new()
             .max_connections(2)
             .connect_lazy_with(options);
@@ -395,8 +395,8 @@ pub(super) async fn save_directly(
         requests,
         scrape,
         database.save_filter.clone(),
-        Arc::new(PgDhtTorrentV2Lookup::new(database.pool.clone())),
-        Arc::new(PgDhtTorrentBatchWriter::new(database.pool.clone())),
+        Arc::new(PgDhtTorrentV2Lookup::new(database.crawler_pool.clone())),
+        Arc::new(PgDhtTorrentBatchWriter::new(database.crawler_pool.clone())),
     );
     for request in batch {
         input.send(request.clone()).await.expect("a request");
@@ -420,7 +420,7 @@ pub(super) async fn server(database: &Database) -> SocketAddr {
 
 /// Connections of a crawler with this name, all through the proxy.
 pub(super) fn pool_through(proxy: &CommitProxy, database: &Database, name: &str) -> PgPool {
-    let options = (database.options.clone())
+    let options = (database.crawler_options.clone())
         .host(&proxy.address.ip().to_string())
         .port(proxy.address.port())
         .ssl_mode(PgSslMode::Disable)

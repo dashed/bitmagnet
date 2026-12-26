@@ -854,11 +854,11 @@ model user_changes::driven                                       ok
 model user_changes::driven_as_before                             ok
 model user_changes::endpoints                                    ok
 model user_changes::an_import_meets_a_job                        ok
-model user_changes::a_tag_is_saved                               ok
-model user_changes::a_failed_job_is_due_again                    ok
-model user_changes::no_job_for_a_missing_torrent                 ok
-model user_changes::no_tag_on_a_missing_torrent                  ok
-model user_changes::an_import_survives_a_repeated_deletion       ok
+model user_changes::a_tag_is_saved                               ok in only 7 states
+model user_changes::a_failed_job_is_due_again                    ok in only 9 states
+model user_changes::no_job_for_a_missing_torrent                 ok in only 19 states
+model user_changes::no_tag_on_a_missing_torrent                  ok in only 19 states
+model user_changes::an_import_survives_a_repeated_deletion       ok in only 13 states
 model user_changes::purge_skips                                  ok
 model user_changes::reprocess_queues                             ok
 model user_changes::bug_a_worker_writes_blindly                  invariant State::a_deleted_torrent_stays_away
@@ -1569,6 +1569,8 @@ test queue_pg::lost_claims::the_cleanup_removes_the_notes_of_jobs_that_are_gone 
 test queue_pg::rights::a_worker_is_refused_what_is_not_its_own  ok
 test queue_pg::lost_claims::a_custom_queue_uses_the_rights_of_its_caller  ok
 test queue_pg::rights::a_producer_needs_its_rights_and_no_more  ok
+test save_pg::rights::the_crawler_needs_all_its_rights_and_no_more        ok
+test save_pg::rights::a_filter_that_another_role_made_needs_a_grant       ok
 test writer_load_pg::the_version_is_that_of_the_rows_that_were_loaded              ok
 test writer_load_pg::raw_snapshots_share_the_loaded_keyset_and_preserve_database_values  ok
 test worker_pg::worker_loop::the_hard_cases_follow_the_model     ok
