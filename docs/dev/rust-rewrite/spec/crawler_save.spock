@@ -958,6 +958,13 @@ model driven_as_before {
     ];
 }
 
+// Nothing goes wrong, so a crawler that saves nothing is noticed at its first save.
+model driven_without_faults {
+    ..driven;
+    const FAULTS = 0;
+    const FAILURES = 0;
+}
+
 // The real crawler takes the steps, in the order that a seed gives.
 test real_crawler {
     model = driven;
@@ -995,7 +1002,8 @@ test bug_real_crawler_fails_the_batch {
 // Broken on purpose, so the tests must fail. A crawler that saves nothing, and says so:
 test bug_real_crawler_saves_nothing {
     ..real_crawler;
-    args = ["saves=4", "requests=1", "faults=6", "failures=1", "saves-nothing"];
+    model = driven_without_faults;
+    args = ["saves=4", "requests=1", "faults=0", "failures=0", "saves-nothing"];
     expect = diverges;
 }
 
