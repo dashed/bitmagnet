@@ -260,6 +260,36 @@ def crates_with(package, lock):
             if package in {needed.split()[0] for needed in crate.get("dependencies", [])}}
 
 
+class Together:
+    """Drivers that go on until `enough` of them run at the same time. If they went on for a length of time, a busy
+    machine could begin the last one after the first has ended. Without enough they end after ten seconds."""
+
+    def __init__(self, enough):
+        self.enough, self.seen, self.running = enough, [], set()
+        self.changed, self.ends = threading.Condition(), time.monotonic() + 10
+
+    def drive(self, name):
+        with self.changed:
+            self.running.add(name)
+            self.seen.append(frozenset(self.running))
+            self.changed.notify_all()
+            self.changed.wait_for(lambda: any(map(self.enough, self.seen)), max(0, self.ends - time.monotonic()))
+        time.sleep(0.02)  # One too many would come now.
+        with self.changed:
+            self.running.remove(name)
+
+
+def only_late_if(stands_still):
+    """campaigns.py, where only a command that stands still reaches its limit. Each other has a minute, because a busy
+    machine can take longer for it than the short limit of a test."""
+    within = campaigns.within
+
+    def patient(seconds, command, **around):
+        return within(seconds if stands_still(list(map(str, command)), around) else 60, command, **around)
+
+    return mock.patch.object(campaigns, "within", patient)
+
+
 class GeneratedCampaigns(unittest.TestCase):
     def test_only_one_crate_can_run_them(self):
         """So each takes its labels from what the code did, and is made smaller for one reason."""
@@ -723,21 +753,17 @@ model m  ok
         listed = [{"spec": "s.spock", "name": f"n{number}", "seeds": 300, "entry": entries[number % 4]}
                   for number in range(24)]
         passes = json.loads(SPOCK_TEST)[0] | {"spec": "s.spock"}
-        running, most, lock = set(), {}, threading.Lock()
+
+        def in_real_time(names):
+            return sum(entries[int(name[1:]) % 4] in campaigns.REAL_TIME for name in names)
+
+        drivers = Together(lambda names: (in_real_time(names), len(names)) == (campaigns.REAL_TIME_AT_ONCE, 8))
 
         def run(_, command, *rest, **__):
             if "--list" in rest:
                 return json.dumps(listed)
-            name = rest[2]
-            kind = Path(entries[int(name[1:]) % 4]).name in campaigns.REAL_TIME
-            with lock:
-                running.add((kind, name))
-                most[kind] = max(most.get(kind, 0), sum(k == kind for k, _ in running))
-                most["all"] = max(most.get("all", 0), len(running))
-            time.sleep(0.02)
-            with lock:
-                running.remove((kind, name))
-            return json.dumps([passes | {"name": name}])
+            drivers.drive(rest[2])
+            return json.dumps([passes | {"name": rest[2]}])
 
         with (tempfile.TemporaryDirectory() as scratch,
               mock.patch.multiple(campaigns, SPEC=Path(scratch), run=run, version=lambda _: ()),
@@ -745,26 +771,21 @@ model m  ok
             results, broken = campaigns.collect(campaigns.drivers())
         self.assertEqual(broken, [])
         self.assertEqual([name for name, *_ in results], [f"driver s::n{n}" for n in range(24)])
-        self.assertEqual((most[True], most["all"]), (campaigns.REAL_TIME_AT_ONCE, 8))
+        self.assertEqual((max(map(in_real_time, drivers.seen)), max(map(len, drivers.seen))),
+                         (campaigns.REAL_TIME_AT_ONCE, 8))
 
-    def drive(self, text, seconds):
-        """Runs drivers with this list on 4 processors: (what `drivers` gave, which ones ran whenever
+    def drive(self, text, names, enough=lambda _: True):
+        """Runs drivers with this list on 4 processors, see `Together`: (what `drivers` gave, which ones ran whenever
         one began)."""
-        listed = [{"spec": "s.spock", "name": name, "seeds": 300, "entry": "drive-a.sh"} for name in seconds]
+        listed = [{"spec": "s.spock", "name": name, "seeds": 300, "entry": "drive-a.sh"} for name in names]
         passes = json.loads(SPOCK_TEST)[0] | {"spec": "s.spock"}
-        running, seen, lock = set(), [], threading.Lock()
+        drivers = Together(enough)
 
         def run(_, command, *rest, **__):
             if "--list" in rest:
                 return json.dumps(listed)
-            name = rest[2]
-            with lock:
-                running.add(name)
-                seen.append(set(running))
-            time.sleep(seconds[name])
-            with lock:
-                running.remove(name)
-            return json.dumps([passes | {"name": name}])
+            drivers.drive(rest[2])
+            return json.dumps([passes | {"name": rest[2]}])
 
         with tempfile.TemporaryDirectory() as scratch:
             lines = Path(scratch) / "campaigns.txt"
@@ -773,15 +794,19 @@ model m  ok
                                       version=lambda _: ()),
                   mock.patch.object(os, "sched_getaffinity", lambda _: range(4)),
                   mock.patch.dict(os.environ, GITHUB_JOB="job")):
-                return campaigns.collect(campaigns.drivers()), seen
+                return campaigns.collect(campaigns.drivers()), drivers.seen
 
     def test_two_drivers_that_wait_run_beside_those_that_work(self):
         works, waits = [f"work{n}" for n in range(8)], [f"wait{n}" for n in range(8)]
         text = "[job]\n" + "".join(f"driver s::{name}  {'works' if name in works else 'waits'}  ok in 300 runs\n"
                                    for name in works + waits)
-        (results, broken), seen = self.drive(text, dict.fromkeys(works, 0.1) | dict.fromkeys(waits, 0.02))
+
+        def kinds(names):
+            return len(names & set(works)), len(names & set(waits))
+
+        (results, broken), seen = self.drive(text, works + waits, lambda names: kinds(names) == (4, 2))
         self.assertEqual((len(results), broken), (16, []))
-        at_once = {(len(names & set(works)), len(names & set(waits))) for names in seen}
+        at_once = set(map(kinds, seen))
         self.assertIn((4, 2), at_once)
         self.assertEqual({(work, wait) for work, wait in at_once if work > 4 or work + wait > 6}, set())
         self.assertEqual({(work, wait) for work, wait in at_once if work == 4 and wait > 2}, set())
@@ -789,13 +814,13 @@ model m  ok
     def test_who_has_no_more_work_helps_with_those_that_wait(self):
         waits = [f"wait{n}" for n in range(6)]
         text = "[job]\n" + "".join(f"driver s::{name}  waits  ok in 300 runs\n" for name in waits)
-        (results, broken), seen = self.drive(text, dict.fromkeys(waits, 0.1))
+        (results, broken), seen = self.drive(text, waits, lambda names: len(names) == 6)
         self.assertEqual((len(results), broken), (6, []))
         self.assertIn(set(waits), seen)
 
     def test_a_driver_line_has_to_say_whether_it_works_or_waits(self):
         text = "[job]\ndriver s::a  works  ok in 300 runs\ndriver s::new  ok in 300 runs\n"
-        (results, (why,)), seen = self.drive(text, {"a": 0, "new": 0})
+        (results, (why,)), seen = self.drive(text, ["a", "new"])
         self.assertEqual((results, seen), ([], []))
         self.assertIn("campaigns.txt has to say of each driver whether it works or waits.", why)
         self.assertEqual(why.splitlines()[1:], ["driver s::new  works  ok in 300 runs"])
@@ -832,8 +857,9 @@ esac
 """)
             (scratch / "spock").chmod(0o755)
             began = time.monotonic()
-            with mock.patch.multiple(campaigns, SPEC=scratch, LIST=scratch / "campaigns.txt", SPOCK=scratch / "spock",
-                                     DRIVER_MINUTES=0.05, PATIENCE=1):
+            with (only_late_if(lambda command, _: "stands" in command),
+                  mock.patch.multiple(campaigns, SPEC=scratch, LIST=scratch / "campaigns.txt", SPOCK=scratch / "spock",
+                                      DRIVER_MINUTES=0.05, PATIENCE=1)):
                 results, broken = campaigns.collect(campaigns.drivers())
             self.assertLess(time.monotonic() - began, 40)
             self.assertEqual([name for name, *_ in results], ["tool spock", "driver s::goes_on"])
@@ -851,6 +877,7 @@ esac
                 script = subprocess.Popen([campaigns.SPEC / "campaigns.py", "models"],
                                           env=os.environ | {"SPOCK": f"{scratch}/spock"})
                 while not child.exists() or not child.read_text().strip():
+                    self.assertIsNone(script.poll(), "it has ended without starting anything")
                     time.sleep(0.05)
                 script.send_signal(sent)
                 self.assertEqual(script.wait(timeout=30), 128 + sent)
@@ -1504,7 +1531,12 @@ cat crates/one/src/lib.rs
                       "HELPERS": str(scratch / "helpers"), "CI": "true"}
             arguments = [command, "some", *(["1/1", str(scratch / "results")] if command == "run" else [])]
             planted_bugs.driver.cache_clear()
-            with (mock.patch.multiple(campaigns, WORKSPACE=scratch / "repository/bitmagnet-rs", SPEC=spec),
+
+            def stands_still(command, around):
+                return "--no-run" not in command and any(
+                    "hangs" in file.read_text() for file in Path(around["cwd"]).rglob("lib.rs"))
+
+            with (only_late_if(stands_still), mock.patch.multiple(campaigns, WORKSPACE=scratch / "repository/bitmagnet-rs", SPEC=spec),
                   mock.patch.object(planted_bugs, "LISTS", scratch),
                   mock.patch.dict(os.environ, around), mock.patch.object(sys, "argv", ["planted_bugs.py", *arguments]),
                   contextlib.redirect_stdout(io.StringIO()) as printed):

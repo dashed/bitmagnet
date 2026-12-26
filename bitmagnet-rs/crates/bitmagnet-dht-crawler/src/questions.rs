@@ -139,10 +139,12 @@ mod tests {
             .host(&address.ip().to_string())
             .port(address.port())
             .ssl_mode(PgSslMode::Disable);
-        PgPoolOptions::new().connect_lazy_with(options)
+        PgPoolOptions::new()
+            .acquire_timeout(Duration::from_secs(30))
+            .connect_lazy_with(options)
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn every_question_gives_up_on_a_database_that_never_answers() {
         let pool = silent_database().await;
         let within = Duration::from_millis(20);
@@ -159,7 +161,9 @@ mod tests {
                 v2.lookup_existing_v2(&[[1; 32]]).await.map(drop),
             ]
         };
-        let answers = tokio::time::timeout(Duration::from_secs(60), answers);
+        // All four deadlines must beat this timer, which must beat the pool's own timeout.
+        // Otherwise the pool could give up for us and hide a missing deadline.
+        let answers = tokio::time::timeout(Duration::from_secs(5), answers);
         for answer in answers.await.expect("each gives up") {
             assert!(
                 matches!(answer, Err(DhtLookupError::NoAnswer { .. })),

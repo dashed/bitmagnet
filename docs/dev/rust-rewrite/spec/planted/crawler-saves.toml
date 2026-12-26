@@ -208,7 +208,7 @@ edits = [
   { old = "waits.get_or_insert_with(|| self.waits());", new = "waits = Some(self.waits());" },
 ]
 caught_by = [
-  { program = "crate", test = "persist_torrent_worker::tests::while_the_database_can_save_nothing_the_batch_waits_and_the_counters_say_so", message = "assertion failed: (HOUR - Duration::from_secs(1)..=HOUR).contains(&waits)" },
+  { program = "crate", test = "persist_torrent_worker::tests::while_the_database_can_save_nothing_the_batch_waits_and_the_counters_say_so", message = "assertion failed: (HOUR - Duration::from_secs(3)..=HOUR).contains(&waits)" },
 ]
 
 [[bugs]]

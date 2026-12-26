@@ -63,6 +63,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Queue | [The cleanup deletes a finished job once its time is up and never another one, and somebody does it in every step of the switch from Go to Rust and back](#queue-cleanup) | L1, L2, L3 | L3 | P1 |
 | Queue | [A sweep of the cleanup is said to have got through only if it did, the next batch follows without a pause only after one that deleted something, and an error is reported as what it was](#cleanup-sweep) | L5 | L5 | P1 |
 | Queue | [The wait before a retry stays within its limits for every number of retries](#backoff) | L5 | L5 | P2 |
+| Queue | [The only consumer of process_torrent claims jobs of every priority. Beside Go, a worker claims them up to the bound that is set, and no worker claims what it can't do](#claimed-priorities) | L5 | L5 | P0 |
 | Queue | [A claimed job runs unless it is late or can't be counted. What its handler says decides how it ends, and each new try leaves one less](#job-settlement) | L5 | L5 | P0 |
 | Classification and deletion | [A commit whose reply is lost counts as unknown, never as done or as rolled back](#commit-outcome) | L1, L2 | L4 | P0 |
 | Classification and deletion | [Transactions that are written with `Write` never wait for each other in a circle](#lock-order) | L1, L2, L3 | L5 | P1 |
@@ -273,7 +274,7 @@ Each hash gets through the stages, or leaves for a reason that is counted.
 - **Specification:** `docs/dev/rust-rewrite/spec/crawler_stages.spock`, `docs/dev/rust-rewrite/spec/stage_ledger.spock`
 - **Evidence:** `model crawler_stages::*`, `driver crawler_stages::*`, `model stage_ledger::*`, `inductive stage_ledger::*`, `driver stage_ledger::*`
 - **Runs too, and counts for no level:** `generated crawler_histories`, `generated crawler_histories::*`
-- **Refused:** L2: 34 in the same campaigns; L3: 9 in the same campaigns
+- **Refused:** L2: 35 in the same campaigns; L3: 10 in the same campaigns
 - **Bounds:** That the reason is the right one, only tests and the driver show. The six stages together: a few hashes and small queues in the model, 60 histories for each setup of the driver, and 1,000 generated ones with eight hashes. One stage alone: its books at every size, see `stage-books`, and its loop only in these histories.
 - **Missing:** For level 5, anything about the code of the loop: only that of the books is proven.
 - **Architecture:** The books say what the loop does next, so that a proof can be about it.
@@ -393,7 +394,7 @@ A stop ends the crawler in time, from outside or inside, also with a silent data
 - **Specification:** `docs/dev/rust-rewrite/spec/crawler_stages.spock`, `docs/dev/rust-rewrite/spec/stage_ledger.spock`
 - **Evidence:** `model crawler_stages::*`, `driver crawler_stages::*`, `inductive stage_ledger::*`, `driver stage_ledger::*`
 - **Runs too, and counts for no level:** `generated crawler_histories`, `generated crawler_histories::*`
-- **Refused:** L2: 22 in the same campaigns; L3: 9 in the same campaigns
+- **Refused:** L2: 23 in the same campaigns; L3: 10 in the same campaigns
 - **Bounds:** One stop for each run, with a paused clock. That nothing starts once a stage is closed holds for every size. That a closed stage ends is checked for two batches.
 - **Missing:** For level 4, a value for the stop that only the supervisor's clock makes. For level 5, the proof about what a stage does next.
 - **Architecture:** All stages use the module, so none can miss the stop. What is left is that value, and that the ledger decides what the loop of a stage does next, `Ledger::next`.
@@ -431,7 +432,7 @@ The crawler is ready only while all its parts run. What ends it first starts the
 - **Specification:** `docs/dev/rust-rewrite/spec/crawler_stages.spock`
 - **Evidence:** `model crawler_stages::*`, `driver crawler_stages::*`, `harness bitmagnet_dht_crawler::course::proofs::*`
 - **Proven:** The crawler is ready if and only if all parts have started and nothing has ended it (`harness bitmagnet_dht_crawler::course::proofs::it_is_ready_exactly_while_all_parts_have_started_and_none_has_ended`); Whatever ends the crawler first gives the order to start the clock, and nothing after it does so again (`harness bitmagnet_dht_crawler::course::proofs::a_stop_begins_once_with_the_first_thing_that_ends_the_crawler`); No order is given twice (`harness bitmagnet_dht_crawler::course::proofs::each_order_is_given_once`); The first queue is closed once the maintenance has ended, and not before (`harness bitmagnet_dht_crawler::course::proofs::the_first_queue_is_closed_exactly_when_the_maintenance_has_ended`); The network is told to end once all parts have ended, and not before (`harness bitmagnet_dht_crawler::course::proofs::the_network_is_told_to_end_exactly_after_all_parts_have`); The maintenance is dropped only once the time is up. The stages drop their work only then, or after something in the crawler has failed (`harness bitmagnet_dht_crawler::course::proofs::nothing_is_dropped_without_a_reason`); In a stop, whatever has not ended has been told all that it needs to end (`harness bitmagnet_dht_crawler::course::proofs::whatever_still_runs_has_been_told_to_end`); The crawler is over if and only if everything in it has ended (`harness bitmagnet_dht_crawler::course::proofs::it_is_over_exactly_when_everything_has_ended`); All of this is proven for the states that the invariant allows, and each step from one of them leads to another one (`harness bitmagnet_dht_crawler::course::proofs::whatever_happens_leads_to_a_possible_state`); The first state is one of them, and no order has been given in it (`harness bitmagnet_dht_crawler::course::proofs::a_course_begins_in_a_possible_state_and_has_told_nothing`)
-- **Refused:** L2: 17 in the same campaigns; L3: 7 in the same campaigns; 20 bugs planted in the code by [`kani_controls.py`](spec/kani_controls.py), in CI
+- **Refused:** L2: 18 in the same campaigns; L3: 8 in the same campaigns; 20 bugs planted in the code by [`kani_controls.py`](spec/kani_controls.py), in CI
 - **About the controls:** Bugs in the supervisor that carries the orders out are in the registry: `planted/crawler-stages.toml`.
 - **Bounds:** None for the decisions. The supervisor around them is driven with 60 histories for each setup, a paused clock and one stop for each.
 - **Missing:** Nothing for the decisions. Whether what was at work counts as saved, lost or unsure when the time is up belongs to the books of the stages.
@@ -821,6 +822,24 @@ The wait before a retry stays within its limits for every number of retries.
 - **Architecture:** Done: the wait has a limit. It differs from Go from 310 retries on, where Go's overflows. No job gets there with today's limit of two retries.
 - **Way to L5:** Kani, for every value.
 - **Done when:** The harness runs in CI, and an overflow planted in the code is refused.
+
+### claimed-priorities
+
+The only consumer of process_torrent claims jobs of every priority. Beside Go, a worker claims them up to the bound that is set, and no worker claims what it can't do.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-queue/src/admission.rs`
+- **Programs:** `bitmagnet-processor`
+- **Ways around it:** none known
+- **Now:** L5. Proven for all settings and every priority. One function chooses the claim from the worker's settings, and one has its statement together with the bound.
+- **Evidence:** `harness bitmagnet_queue::admission::proofs::*`
+- **Proven:** The claim of the only consumer has no bound, also if one is set. With a live classifier it takes every payload (`harness bitmagnet_queue::admission::proofs::the_only_consumer_leaves_no_priority_out`); Beside Go a job is left out for its priority exactly if that is above the bound that is set (`harness bitmagnet_queue::admission::proofs::beside_go_the_bound_is_the_one_that_is_set`); A worker claims every payload only as the only consumer, and one that needs TMDB or the search only with a live classifier (`harness bitmagnet_queue::admission::proofs::a_worker_claims_only_what_it_can_do`)
+- **Refused:** 5 bugs planted in the code by [`kani_controls.py`](spec/kani_controls.py), in CI
+- **Bounds:** None for the settings and the priority. An only consumer without a live classifier would claim only the jobs that need none, and nobody else would do the others. The program refuses to start like that: `validate_args` in `bitmagnet-process-torrent-worker.rs` takes `--sole` only with `--admit-organic`, that only with `--admit-flags-on`, and that only with a TMDB key. This is tested, not proven. Which payloads a statement takes is SQL and outside: tests on PostgreSQL compare it with what the worker accepts. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself).
+- **Missing:** A retry is claimed only when no new job is due, in Go as well. So it waits for as long as new ones keep coming, and nothing here says that it gets its turn. Images from before [#71](https://github.com/dashed/bitmagnet/pull/71) still have a bound as the only consumer.
+- **Architecture:** Done: the choice was in the worker, and the statement and its bound came from two functions.
+- **Way to L5:** Kani, for every value.
+- **Done when:** The harnesses run in CI, and each planted bug is refused.
+- **Depends on:** [#50](https://github.com/dashed/bitmagnet/issues/50)
 
 ### job-settlement
 
