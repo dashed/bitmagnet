@@ -1021,6 +1021,10 @@ pub fn register_worker_metrics(
         ),
         &["outcome", "reason"],
     )?;
+    // An alert on an increase would miss the first error of a series that is new.
+    for reason in ["", SETTLE_REFUSED] {
+        counter.with_label_values(&["error", reason]);
+    }
     registry.register(Box::new(counter.clone()))?;
     Ok(counter)
 }
@@ -1905,6 +1909,21 @@ mod tests {
                 .get(),
             1
         );
+    }
+
+    #[test]
+    fn the_errors_are_shown_before_there_is_one() {
+        let registry = prometheus::Registry::new();
+        register_worker_metrics(&registry).unwrap();
+        let exposition = prometheus::TextEncoder::new()
+            .encode_to_string(&registry.gather())
+            .unwrap();
+        for reason in ["", "settle_refused"] {
+            let series = format!(
+                "bitmagnet_process_torrent_worker_jobs_total{{outcome=\"error\",reason=\"{reason}\"}} 0\n"
+            );
+            assert!(exposition.contains(&series), "no {series}in {exposition}");
+        }
     }
 
     /// A split is counted `processed`, and by its refusal's reason: a
