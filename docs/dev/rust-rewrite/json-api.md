@@ -128,6 +128,8 @@ protection from it: a page can give its own name the address of the server, and 
 
 ## Importing a file
 
+See [Import torrents with Rust](../../../bitmagnet-rs/import.md) for a sample file, commands and recovery steps.
+
 `POST /import` takes one JSON object per line, as does `bitmagnet-import save`. Existing senders can
 keep their content type. A line has at most 64 KiB. An upload can be much larger than the 256 KiB
 allowed for a single JSON request. `BITMAGNET_API_TIME_LIMIT` limits the wait for more input. A pause of
