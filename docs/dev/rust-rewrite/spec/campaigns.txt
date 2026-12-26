@@ -70,7 +70,7 @@ model health::bug_up_before_the_first_check             invariant State::up_was_
 model health::bug_up_for_ever_as_before                 invariant State::up_was_seen_lately
 model health::driven                                    ok
 model health::driven_after_the_task                     ok
-model health::driven_by_a_silent_database               ok
+model health::driven_by_a_silent_database               ok in only 61 states
 model health::driven_without_an_end                     ok
 model health::health                                    ok
 
@@ -316,8 +316,8 @@ model hash_rest::bug_resting_take_a_slot         step_property State::a_sample_i
 model hash_rest::bug_refuses_everything          step_property State::a_sample_is_used
 model hash_rest::bug_never_soon                  step_property State::a_node_is_asked_soon_for_new_hashes_only
 model hash_rest::bug_nodes_speak_for_others      invariant State::a_node_speaks_for_itself
-model hash_rest::driven                          ok
-model hash_rest::driven_rust                     ok
+model hash_rest::driven                          ok in only 1 states
+model hash_rest::driven_rust                     ok in only 1 states
 
 model maintenance_stop::maintenance                              ok
 model maintenance_stop::bug_takes_a_closed_queue_for_an_own_end  invariant State::a_stop_from_outside_is_a_good_end
@@ -1021,7 +1021,7 @@ driver dht_table::bug_real_dht_table_refuses_everything          works  diverges
 
 driver hash_rest::rust_crawler                              works  ok in 100 runs, 3 of 3 actions
 driver hash_rest::bug_rust_crawler_never_rests              works  diverges
-driver hash_rest::bug_rust_crawler_refuses_everything       works  diverges
+driver hash_rest::bug_rust_crawler_refuses_everything       works  diverges at State::sample in filter
 driver hash_rest::bug_rust_crawler_busy_is_a_failure        works  diverges
 driver hash_rest::bug_rust_crawler_unreadable_is_a_failure  works  diverges
 driver hash_rest::bug_rust_crawler_silence_is_a_failure     works  diverges

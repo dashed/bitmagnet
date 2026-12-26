@@ -9,7 +9,6 @@ bitmagnet-bloom StableBloomGeometry::encoded_bytes
 bitmagnet-bloom StableBloomGeometry::hash_functions
 bitmagnet-bloom StableBloomGeometry::max_cell_value
 bitmagnet-bloom StableBloomGeometry::packed_bytes
-bitmagnet-commit-trace Image::apply
 bitmagnet-common Config
 bitmagnet-common LIVENESS_PATH
 bitmagnet-common LONGEST_WAIT_SECS
