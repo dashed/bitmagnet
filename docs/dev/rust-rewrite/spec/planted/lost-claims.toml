@@ -13,7 +13,7 @@ databases = { BITMAGNET_QUEUE_TEST_DATABASE_URL = "bitmagnet_lost_claims" }
 name = "nobody looks for a note, as before"
 file = "crates/bitmagnet-queue/src/claim.rs"
 edits = [
-  { old = "lost: lost_claim(&mut tx, &id).await?,", new = "lost: lost_claim(&mut tx, &id).await?.and(None)," },
+  { old = "lost: lost_claim(settle.notes, &mut tx, &id).await?,", new = "lost: lost_claim(settle.notes, &mut tx, &id).await?.and(None)," },
 ]
 caught_by = [
   { program = "queue_pg", test = "lost_claims::a_job_whose_claim_was_lost_pauses_and_the_next_one_runs", message = 'left: [Claimed("first"), Ended("first")] right: [Claimed("second"), Ended("second")]' },
@@ -26,15 +26,16 @@ name = "the handler doesn't wait for its note"
 file = "crates/bitmagnet-queue/src/started.rs"
 edits = [
   { old = """
-        let note = self.call("SELECT public.queue_job_start($1, $2::text::uuid)");
+        let note = self.call(self.statements.start);
         tokio::time::timeout(NOTE_LIMIT, note.execute(pool))
             .await
             .unwrap_or_else(|_| Err(IoError::from(ErrorKind::TimedOut).into()))
             .map_err(QueuePgError::NotNoted)?;
 """, new = """
+        let start = self.statements.start;
         let (pool, job_id, claim) = (pool.clone(), self.job_id.clone(), self.claim.clone());
         tokio::spawn(async move {
-            let note = sqlx::query("SELECT public.queue_job_start($1, $2::text::uuid)")
+            let note = sqlx::query(start)
                 .bind(job_id)
                 .bind(claim);
             tokio::time::timeout(NOTE_LIMIT, note.execute(&pool))
@@ -96,7 +97,7 @@ caught_by = [
 name = "a worker takes back whatever note is there"
 file = "crates/bitmagnet-queue/src/started.rs"
 edits = [
-  { old = "SELECT public.queue_job_start_undone($1, $2::text::uuid)", new = "SELECT public.queue_job_start_settled($1) WHERE $2::text IS NOT NULL" },
+  { old = "self.call(self.statements.undo)", new = "sqlx::query(self.statements.settled).bind(&self.job_id)" },
 ]
 caught_by = [
   { program = "queue_pg", test = "lost_claims::a_worker_takes_back_no_note_of_another", message = "left: None right: Some((true, 0))" },

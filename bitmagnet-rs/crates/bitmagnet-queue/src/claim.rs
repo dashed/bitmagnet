@@ -40,7 +40,7 @@ use crate::backoff::Jitter;
 use crate::error_text::ErrorText;
 use crate::pg::{panic_message, parse_status, ConsumeOutcome, DequeuedJob};
 use crate::settlement::{Begun, Refused, Said, Seen, Settlement, Waiting};
-use crate::started::{lost_claim, Note, Started, LAST};
+use crate::started::{self, lost_claim, Started, LAST};
 use crate::{
     AdmittedConsumeOutcome, JobVerdict, ProcessTorrentAdmission, QueueJobStatus, QueuePgError,
     PROCESS_TORRENT, PROCESS_TORRENT_BATCH,
@@ -80,6 +80,10 @@ mod held {
             }
         }
 
+        pub(super) fn note(&self) -> Note {
+            Note::new(&self.id, self.settle.notes)
+        }
+
         /// Make sure that `children` run in place of the job, forget that it was
         /// started, write its settlement, and commit all of it at once.
         ///
@@ -115,11 +119,9 @@ mod held {
                     .bind(id)
                     .bind(retries)
                     .bind(error),
-                Settlement::Pause { seconds } => {
-                    sqlx::query("SELECT public.queue_job_pause($1, $2)")
-                        .bind(id)
-                        .bind(i64::from(seconds))
-                }
+                Settlement::Pause { seconds } => sqlx::query(self.settle.notes.pause)
+                    .bind(id)
+                    .bind(i64::from(seconds)),
                 Settlement::Unchanged => {
                     if let Some(note) = note {
                         note.undo().execute(&mut *self.claim).await?;
@@ -129,7 +131,7 @@ mod held {
             };
             // A pause keeps how often there was one.
             if !matches!(settlement, Settlement::Pause { .. }) {
-                forget(&mut self.claim, id).await?;
+                forget(self.settle.notes, &mut self.claim, id).await?;
             }
             // Not every worker may call the function for it.
             if !children.is_empty() {
@@ -170,12 +172,14 @@ LIMIT 1";
 /// for a failure take the error as `$3`, and `retry` the delay in seconds as
 /// `$4`.
 struct SettleSql {
+    notes: &'static started::Statements,
     processed: &'static str,
     retry: &'static str,
     failed: &'static str,
 }
 
 const SETTLE_TABLE: SettleSql = SettleSql {
+    notes: &started::TABLE,
     processed: "\
 UPDATE queue_jobs SET status = 'processed', retries = $2, \
 ran_at = clock_timestamp() WHERE id = $1",
@@ -190,9 +194,15 @@ UPDATE queue_jobs SET status = 'failed', retries = $2, \
 ran_at = clock_timestamp(), error = $3 WHERE id = $1",
 };
 
+const SETTLE_PROCESS_TORRENT: SettleSql = SettleSql {
+    notes: &started::TORRENTS,
+    ..SETTLE_TABLE
+};
+
 /// For `process_torrent_batch`. Its runtime role has no `UPDATE` on
 /// `queue_jobs`, only these functions (migration 00030).
 const SETTLE_PROCESS_TORRENT_BATCH: SettleSql = SettleSql {
+    notes: &started::BATCH,
     processed: "SELECT public.process_torrent_batch_settle_processed($1::text, $2::bigint)",
     retry: "SELECT public.process_torrent_batch_settle_retry(\
               $1::text, $2::bigint, $3::text, $4::bigint)",
@@ -231,6 +241,10 @@ impl<'a> Claim<'a> {
                 sqlx::query("SELECT * FROM public.process_torrent_batch_claim_job()"),
                 &SETTLE_PROCESS_TORRENT_BATCH,
             ),
+            Self::Next(PROCESS_TORRENT) => (
+                sqlx::query(NEXT_CLAIM_SQL).bind(PROCESS_TORRENT),
+                &SETTLE_PROCESS_TORRENT,
+            ),
             Self::Next(queue) => (sqlx::query(NEXT_CLAIM_SQL).bind(queue), &SETTLE_TABLE),
             Self::ProcessTorrent {
                 admission,
@@ -240,7 +254,7 @@ impl<'a> Claim<'a> {
                     ClaimSql::OfAnyPriority(sql) => sqlx::query(sql).bind(excluded_ids),
                     ClaimSql::UpTo(sql, last) => sqlx::query(sql).bind(excluded_ids).bind(last),
                 };
-                (claim, &SETTLE_TABLE)
+                (claim, &SETTLE_PROCESS_TORRENT)
             }
         }
     }
@@ -283,7 +297,7 @@ impl Claimed {
             retries: row.try_get("retries")?,
             max_retries: row.try_get("max_retries")?,
             expired: row.try_get("deadline_exceeded")?,
-            lost: lost_claim(&mut tx, &id).await?,
+            lost: lost_claim(settle.notes, &mut tx, &id).await?,
         };
         let job = DequeuedJob {
             id,
@@ -356,7 +370,7 @@ impl Claimed {
             }
         };
 
-        let note = Note::new(&job.id);
+        let note = held.note();
         let stored_retries = job.retries;
         job.retries = attempt.retries();
         let answer = async {

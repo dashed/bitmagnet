@@ -1440,11 +1440,11 @@ async fn queue_runtime_matches_go_contract() {
              text[], timestamptz[], integer[], text, timestamptz, timestamptz\
            ), \
            public.process_torrent_batch_status_counts(), \
-           public.queue_job_start(text, uuid), \
-           public.queue_job_start_undone(text, uuid), \
-           public.queue_job_start_settled(text), \
-           public.queue_job_lost_claim(text), \
-           public.queue_job_pause(text, bigint) \
+           public.process_torrent_batch_queue_job_start(text, uuid), \
+           public.process_torrent_batch_queue_job_start_undone(text, uuid), \
+           public.process_torrent_batch_queue_job_start_settled(text), \
+           public.process_torrent_batch_queue_job_lost_claim(text), \
+           public.process_torrent_batch_queue_job_pause(text, bigint) \
          TO bitmagnet_queue_batch_test",
     )
     .execute(&pool)

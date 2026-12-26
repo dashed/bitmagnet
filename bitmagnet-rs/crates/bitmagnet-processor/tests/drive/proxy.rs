@@ -23,6 +23,8 @@ use tokio::sync::watch;
 const CLAIM: &[u8] = b"SET LOCAL lock_timeout = '30s'";
 /// What a worker writes before the handler of a claimed job runs, and nothing else.
 const NOTE: &[u8] = b"SELECT public.queue_job_start($1, $2::text::uuid)";
+const BATCH_NOTE: &[u8] =
+    b"SELECT public.process_torrent_batch_queue_job_start($1, $2::text::uuid)";
 /// The first statement of the `process_torrent` handler, and of nothing else in that
 /// program.
 const READ: &[u8] = b"SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY";
@@ -351,7 +353,7 @@ fn request(message: &[u8], places: &mut HashMap<Vec<u8>, Place>) -> Request {
         b'P' => {
             let place = match second {
                 CLAIM => Some(Place::Claim),
-                NOTE => Some(Place::Note),
+                NOTE | BATCH_NOTE => Some(Place::Note),
                 READ => Some(Place::Read),
                 _ => None,
             };

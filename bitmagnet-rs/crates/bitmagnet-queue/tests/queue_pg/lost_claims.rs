@@ -9,8 +9,9 @@ use bitmagnet_queue::worker::poll_once;
 
 /// A process has started this job, and has died.
 async fn lose(pool: &PgPool, id: &str) {
-    sqlx::query("SELECT queue_job_start($1, gen_random_uuid())")
+    sqlx::query("SELECT public.queue_job_start_for($1, gen_random_uuid(), $2)")
         .bind(id)
+        .bind(LOOP_QUEUE)
         .execute(pool)
         .await
         .expect("note a start");
@@ -291,7 +292,8 @@ async fn a_note_from_before_the_last_settle_says_nothing() {
 #[ignore = "requires the disposable migrated PostgreSQL database"]
 async fn the_cleanup_removes_the_notes_of_jobs_that_are_gone() {
     let pool = connect().await;
-    seed_loop_jobs(&pool, &["old", "waits"]).await;
+    let jobs = ["old", "waits", "reused", "held by another cleanup"];
+    seed_loop_jobs(&pool, &jobs).await;
     sqlx::query(
         "UPDATE queue_jobs SET status = 'processed', ran_at = clock_timestamp() - interval '8 days' \
          WHERE id = 'old'",
@@ -299,9 +301,46 @@ async fn the_cleanup_removes_the_notes_of_jobs_that_are_gone() {
     .execute(&pool)
     .await
     .expect("finish a job long ago");
-    for id in ["old", "waits", "deleted by hand", "held by another cleanup"] {
+    for id in jobs {
         lose(&pool, id).await;
     }
+    sqlx::query("DELETE FROM queue_jobs WHERE id IN ('reused', 'held by another cleanup')")
+        .execute(&pool)
+        .await
+        .expect("delete two jobs without their notes");
+    // A replacement in a different queue has its own note. The cleanup can
+    // remove the old one even though the same job ID exists again.
+    seed(
+        &pool,
+        "reused",
+        PROCESS_TORRENT,
+        "pending",
+        0,
+        -1,
+        0,
+        2,
+        "{}",
+    )
+    .await;
+    let lost: Option<i32> = sqlx::query_scalar("SELECT public.queue_job_lost_claim('reused')")
+        .fetch_one(&pool)
+        .await
+        .expect("look for the new job's note");
+    assert_eq!(lost, None);
+    sqlx::raw_sql(
+        "SELECT public.queue_job_start('reused', gen_random_uuid()); \
+         SELECT public.queue_job_start_settled('reused')",
+    )
+    .execute(&pool)
+    .await
+    .expect("note and settle the new job");
+    let remaining: Vec<String> =
+        sqlx::query_scalar("SELECT queue FROM public.queue_job_starts WHERE job_id = 'reused'")
+            .fetch_all(&pool)
+            .await
+            .expect("look for the old job's note");
+    assert_eq!(remaining, [LOOP_QUEUE]);
+
     let mut another = pool.begin().await.expect("begin");
     sqlx::query("SELECT FROM queue_job_starts WHERE job_id LIKE 'held%' FOR UPDATE")
         .execute(&mut *another)
