@@ -15,6 +15,7 @@ mod app_config;
 mod batch_write;
 mod blocked_torrents;
 mod budget;
+mod causes;
 mod chunks;
 #[cfg(test)]
 mod counted_memory;
@@ -22,6 +23,7 @@ mod course;
 mod downstream_composition;
 mod get_peers;
 mod info_hash_triage;
+mod lookup_end;
 mod node_query;
 mod observe_info_hash;
 mod observe_only_supervisor;

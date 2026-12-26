@@ -1500,7 +1500,7 @@ async fn mutated_interface_row_replays_retained_candidate_recheck_without_query(
                 query_calls_clone.fetch_add(1, Ordering::SeqCst);
                 ready(Err::<SampleInfoHashesResult, ()>(()))
             },
-            |_| panic!("candidate skip reached deduper"),
+            |_, _| panic!("candidate skip reached deduper"),
             Instant::now,
             || tokio::time::Instant::now() + Duration::from_secs(60),
             |_, _| {},
@@ -1559,7 +1559,7 @@ async fn error_row_replays_typed_drop_without_downstream_work() {
                     "oracle sample_infohashes failure",
                 ))
             },
-            |_| panic!("query error reached deduper"),
+            |_, _| panic!("query error reached deduper"),
             Instant::now,
             || tokio::time::Instant::now() + Duration::from_secs(60),
             |_, _| {},
@@ -1648,7 +1648,7 @@ async fn ordered_dedupe_row_replays_triage_prefix_and_shutdown_suffix() {
                     .push((remote, actual_target));
                 ready(Ok::<_, ()>(response.clone()))
             },
-            move |info_hash| {
+            move |info_hash, _| {
                 let mut order = dedup_order_clone.lock().unwrap();
                 order.push(info_hash);
                 let index = order.len() - 1;
@@ -1674,7 +1674,7 @@ async fn ordered_dedupe_row_replays_triage_prefix_and_shutdown_suffix() {
                     }
                     _ => {}
                 }
-                dedup_results_clone.lock().unwrap().pop_front().unwrap()
+                !dedup_results_clone.lock().unwrap().pop_front().unwrap()
             },
             Instant::now,
             || tokio::time::Instant::now() + Duration::from_secs(60),
@@ -1809,13 +1809,13 @@ async fn clamp_put_and_recursive_row_replays_owned_prefix_and_shutdown_suffix() 
                     .push((remote, actual_target));
                 ready(Ok::<_, ()>(response.clone()))
             },
-            move |info_hash| {
+            move |info_hash, _| {
                 dedup_order_clone.lock().unwrap().push(info_hash);
                 table_for_dedup.put_node(RoutingNode {
                     id: advertised_id,
                     addr: addrs_for_dedup[1],
                 });
-                false
+                true
             },
             move || base,
             move || {
