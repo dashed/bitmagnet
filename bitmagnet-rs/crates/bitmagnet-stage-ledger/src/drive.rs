@@ -332,11 +332,11 @@ fn a_driver_whose_batches_end_empty_is_refused() {
     let mut stage = Stage::new(setup);
     let batch = json!("A");
     let runs = |stage: &mut Stage, is_empty: bool, acts: bool, how: &str| {
-        assert!(stage.step("take", &[]) && stage.step("start", &[batch.clone()]));
+        assert!(stage.step("take", &[]) && stage.step("start", std::slice::from_ref(&batch)));
         // Its hash leaves before the batch ends.
         let leaves = [batch.clone(), json!(1), json!("First")];
         assert!(!is_empty || stage.step("leave", &leaves));
-        assert!(!acts || stage.step("act", &[batch.clone()]));
+        assert!(!acts || stage.step("act", std::slice::from_ref(&batch)));
         assert!(stage.step("end", &[batch.clone(), json!(how)]));
     };
     for how in &ENDS[..ENDS.len() - 1] {
