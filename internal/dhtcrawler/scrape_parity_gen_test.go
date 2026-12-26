@@ -39,7 +39,7 @@ var updateDHTCrawlerScrapeParity = flag.Bool(
 	"rewrite the Rust DHT crawler scrape parity fixture",
 )
 
-const crawlerScrapeFixtureSHA256 = "326c07c3799b5e9dccb91b6d74cfd218712a2f0aaf4155a6c868e3f8af48414c"
+const crawlerScrapeFixtureSHA256 = "67f18a4f6dc7be5fd9bfd12735475e076bedca342937cd43f6a438fe4eaaa25b"
 
 var crawlerScrapeFixtureIDs = [...]string{
 	"production_source_factory_and_lifecycle_contract",
@@ -983,7 +983,7 @@ func crawlerScrapePrerequisiteDigests(t *testing.T) map[string]string {
 		"testdata/parity/dht/ktable_temporal.jsonl":              "03178e62efbc40519ccc0496204a081469ef49cf6b1a2336cff39b474a745444",
 		"testdata/parity/dht/dht_crawler_info_hash_triage.jsonl": "2a1ab4df1f25a027defae9dbc570c93806bf004c524be5d022dc5f086bc4df03",
 		"testdata/parity/dht/dht_crawler_discovered_nodes.jsonl": "273a52438cf2238f4945d6364163164f94adfe53ca6d5ca45cf077be067ddbf0",
-		"testdata/parity/dht/dht_crawler_get_peers.jsonl":        "742ac43be446d14665028737df2fc7f9a84c2a3e364f87843ef57df0cc2c6ad7",
+		"testdata/parity/dht/dht_crawler_get_peers.jsonl":        "fb04c22b2aabeed7a33c6a87425cb28ecec862ee765e75bdaa5354787b13b6c8",
 	}
 	crawlerScrapeValidateDigests(t, want)
 	return want

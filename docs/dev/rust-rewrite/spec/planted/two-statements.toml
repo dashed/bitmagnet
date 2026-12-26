@@ -1,0 +1,158 @@
+# A read with two statements, see two_statements.spock.
+
+[programs.racer]
+spec = "two_statements"
+databases = { BITMAGNET_SEARCH_TEST_DATABASE_URL = "racer" }
+
+[programs.left_behind]
+cargo = "-p bitmagnet-db --test racer_pg"
+databases = { BITMAGNET_POSTGRES_DSN = "racer" }
+
+[[bugs]]
+name = "the first statement goes on after the second one has answered"
+file = "crates/bitmagnet-db/src/racer.rs"
+edits = [
+  { old = "let snapshot = end(first_backend, over, snapshot).await?;", new = "let _ = (first_backend, over);" },
+]
+caught_by = [
+  { program = "racer", driver = "the_racer", ends = "diverges", at = "answers_it" },
+  { program = "left_behind", test = "both_connections_come_back", message = "pg_sleep(600), SELECT 1 AS answer: [(" },
+]
+
+[[bugs]]
+name = "the second statement goes on after the first one has answered"
+file = "crates/bitmagnet-db/src/racer.rs"
+edits = [
+  { old = "let snapshot = end(*backend, over, snapshot).await?;", new = "let _ = (backend, over);" },
+]
+caught_by = [
+  { program = "racer", driver = "a_second_statement_loses", ends = "diverges", at = "answers_it" },
+  { program = "left_behind", test = "both_connections_come_back", message = "pg_sleep(0.5), SELECT 1 AS answer FROM pg_sleep(600): [(" },
+]
+
+[[bugs]]
+name = "an error of the first statement ends the read, although the second one still runs"
+file = "crates/bitmagnet-db/src/racer.rs"
+edits = [
+  { old = '''
+                    let (_kept, answer) = second.await;
+''', new = '''
+                    if second_backend.get().is_some() {
+                        return Err(error);
+                    }
+                    let (_kept, answer) = second.await;
+''' },
+]
+caught_by = [
+  { program = "racer", driver = "the_racer", ends = "diverges", at = "fails" },
+]
+
+[[bugs]]
+name = "an error of the second statement ends the read, although the first one still runs"
+file = "crates/bitmagnet-db/src/racer.rs"
+edits = [
+  { old = '''
+                    let answer = first.await?;
+''', new = '''
+                    if true {
+                        return Err(error);
+                    }
+                    let answer = first.await?;
+''' },
+]
+caught_by = [
+  { program = "racer", driver = "the_racer", ends = "diverges", at = "fails" },
+  { program = "left_behind", test = "both_connections_come_back", message = "pg_sleep(0.5), SELECT 1 / (SELECT 0) AS answer: Err(" },
+]
+
+[[bugs]]
+name = "a second statement that failed keeps its place until the read is over"
+file = "crates/bitmagnet-db/src/racer.rs"
+edits = [
+  { old = '''
+                    // Somebody else may need it now.
+                    drop(kept);
+''', new = '''
+                    let _keeps_it = kept;
+''' },
+]
+caught_by = [
+  { program = "racer", driver = "a_second_statement_fails", ends = "diverges", at = "fails" },
+]
+
+[[bugs]]
+name = "no connection is kept for second statements"
+file = "crates/bitmagnet-db/src/racer.rs"
+edits = [
+  { old = "let kept = usize::from(connections > 1);", new = "let kept = 0;" },
+]
+caught_by = [
+  { program = "racer", driver = "the_racer", ends = "diverges", at = "gets_late" },
+]
+
+[[bugs]]
+name = "each read has two statements from the start"
+file = "crates/bitmagnet-db/src/racer.rs"
+edits = [
+  { old = "let alone = sleep(self.second_after);", new = "let alone = sleep(Duration::ZERO);" },
+]
+caught_by = [
+  { program = "racer", driver = "the_racer", ends = "diverges", at = "ask" },
+]
+
+[[bugs]]
+name = "the second statement has a time limit of its own"
+file = "crates/bitmagnet-db/src/racer.rs"
+edits = [
+  { old = "self.begin(until, second.without).await?", new = "self.begin(until + self.second_after * 20, second.without).await?" },
+]
+caught_by = [
+  { program = "left_behind", test = "both_statements_have_one_limit", message = "took " },
+]
+
+[[bugs]]
+name = "it waits for a loser that ignores a cancel"
+file = "crates/bitmagnet-db/src/racer.rs"
+edits = [
+  { old = "const CANCELS: usize = 20;", new = "const CANCELS: usize = usize::MAX;" },
+]
+caught_by = [
+  { program = "left_behind", test = "a_loser_that_ignores_a_cancel_keeps_no_connection", message = "an answer: TimedOut" },
+]
+
+[[bugs]]
+name = "a cancel that PostgreSQL refuses takes the answer away"
+file = "crates/bitmagnet-db/src/racer.rs"
+edits = [
+  { old = "let (answer, still) = winner.attempt(cancel).await?;", new = "let (answer, still) = winner.fetch_all(cancel).await.map(|(rows, still)| (Ok::<_, sqlx::Error>(rows), still))?;" },
+]
+caught_by = [
+  { program = "left_behind", test = "a_cancel_that_is_refused_takes_no_answer_away", message = "permission denied to cancel query" },
+]
+
+[[bugs]]
+name = "a second statement that lost counts as not started"
+file = "crates/bitmagnet-db/src/racer.rs"
+edits = [
+  { old = '''
+                    report.1 = Second::Lost;
+                    (rows, snapshot)
+''', new = '''
+                    report.1 = Second::NotStarted;
+                    (rows, snapshot)
+''' },
+]
+caught_by = [
+  { program = "racer", driver = "a_second_statement_loses", ends = "diverges", at = "answers_it" },
+  { program = "left_behind", test = "both_connections_come_back", message = "pg_sleep(0.5), SELECT 1 AS answer FROM pg_sleep(600)" },
+]
+
+[[bugs]]
+name = "what the planner may not use for one statement stays off for the next user of the connection"
+file = "crates/bitmagnet-db/src/racer.rs"
+edits = [
+  { old = "set_config(name, 'off', true)", new = "set_config(name, 'off', false)" },
+]
+caught_by = [
+  { program = "left_behind", test = "a_setting_is_off_for_one_read_only", message = "the settings of a read without []" },
+]

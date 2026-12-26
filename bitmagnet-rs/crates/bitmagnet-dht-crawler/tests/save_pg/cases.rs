@@ -104,6 +104,9 @@ async fn a_commit_without_a_reply_costs_nothing() {
         assert_eq!(crawler.save(&database, &batch).await, Stop::Commits);
         assert_eq!(crawler.end(&database, fate).await, Stop::Rests);
         assert_eq!(saved(&database, &batch).await, before, "{fate:?}");
+        // One commit has both, or neither.
+        let jobs = usize::from(before > 0);
+        assert_eq!(database.jobs().await.len(), jobs, "{fate:?}");
         assert_eq!(crawler.again(&database).await, Stop::Commits);
         commit(&database, &mut crawler, &batch).await;
         assert_eq!(database.jobs().await.len(), 1);
@@ -184,7 +187,7 @@ async fn a_lock_and_silence_end_a_try_and_not_the_batch() {
     let limits = PgSaveLimits {
         work: Duration::from_secs(1),
         lock: TIMEOUT,
-        answer: Duration::from_secs(1),
+        answer: Duration::from_secs(2),
     };
     let set = |writer: PgDhtTorrentBatchWriter| writer.with_limits(limits);
     let mut crawler = Crawler::start_with(&database, "two", 3, set).await;

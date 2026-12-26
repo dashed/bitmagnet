@@ -25,8 +25,8 @@ use std::time::Duration;
 
 use bitmagnet_dht::{
     dht_discovery_channel, dht_get_peers_channel_with_capacity, dht_info_hash_triage_channel,
-    dht_scrape_channel_with_capacity, DhtInfoHashTriageRequest, GetPeersResult,
-    GetPeersScrapeResult, Id20, RoutingNode, ScrapeBloomFilter,
+    dht_scrape_channel_with_capacity, DhtInfoHashTriageRequest, DhtOutboundRateLimiter, Door,
+    GetPeersResult, GetPeersScrapeResult, Id20, NotAsked, RoutingNode, ScrapeBloomFilter,
 };
 use bitmagnet_metainfo::{parse_info_bytes, Info, ParsedInfo};
 use bitmagnet_model::FilesStatus;
@@ -47,7 +47,7 @@ use crate::scrape::DhtScrapeWorkerCore;
 use crate::{
     dht_request_meta_info_channel_with_capacity, DhtGetPeersWorkerStatsHandle,
     DhtInfoHashBlockFilter, DhtInfoHashBlocker, DhtInfoHashTriageConfig, DhtInfoHashTriageWorker,
-    DhtMetaInfoBanningChecker, DhtMetaInfoRequester, DhtPersistSourceWorker,
+    DhtLookupError, DhtMetaInfoBanningChecker, DhtMetaInfoRequester, DhtPersistSourceWorker,
     DhtPersistSourceWorkerConfig, DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig,
     DhtRequestMetaInfoWorker, DhtSaveFilter, DhtScrapeWorkerStatsHandle, DhtSourceWrite,
     DhtTorrentTransactionPlan, DhtTorrentTriageLookup, DhtTorrentTriageRow, DhtTorrentV2Lookup,
@@ -263,7 +263,7 @@ struct Database {
     blocked: BTreeSet<usize>,
     /// How many of these triage asked the filter about.
     turned_away: Arc<AtomicUsize>,
-    lookups: Desk<Vec<usize>, Result<Vec<DhtTorrentTriageRow>, AnyError>>,
+    lookups: Desk<Vec<usize>, Result<Vec<DhtTorrentTriageRow>, DhtLookupError>>,
     torrent_writes: Writer,
     source_writes: Writer,
     torrents: Arc<Mutex<BTreeSet<usize>>>,
@@ -327,7 +327,7 @@ impl Writer {
 
 #[async_trait::async_trait]
 impl DhtInfoHashBlockFilter for Database {
-    async fn filter(&self, info_hashes: &[Id20]) -> Result<Vec<Id20>, AnyError> {
+    async fn filter(&self, info_hashes: &[Id20]) -> Result<Vec<Id20>, DhtLookupError> {
         let is_blocked = |hash: &Id20| self.blocked.contains(&self.items[hash]);
         let (blocked, others): (Vec<_>, Vec<_>) = info_hashes.iter().copied().partition(is_blocked);
         self.turned_away.fetch_add(blocked.len(), Ordering::Relaxed);
@@ -337,12 +337,15 @@ impl DhtInfoHashBlockFilter for Database {
 
 #[async_trait::async_trait]
 impl DhtTorrentTriageLookup for Database {
-    async fn lookup(&self, info_hashes: &[Id20]) -> Result<Vec<DhtTorrentTriageRow>, AnyError> {
+    async fn lookup(
+        &self,
+        info_hashes: &[Id20],
+    ) -> Result<Vec<DhtTorrentTriageRow>, DhtLookupError> {
         let items = info_hashes.iter().map(|hash| self.items[hash]).collect();
         self.lookups.ask(items).await
     }
 
-    async fn saved_under_other_hash(&self, _: &[Id20]) -> Result<HashSet<Id20>, AnyError> {
+    async fn saved_under_other_hash(&self, _: &[Id20]) -> Result<HashSet<Id20>, DhtLookupError> {
         Ok(HashSet::new())
     }
 }
@@ -359,7 +362,7 @@ impl DhtTorrentV2Lookup for Database {
     async fn lookup_existing_v2(
         &self,
         _: &[[u8; 32]],
-    ) -> Result<Vec<crate::DhtExistingV2Row>, AnyError> {
+    ) -> Result<Vec<crate::DhtExistingV2Row>, DhtLookupError> {
         unreachable!("no torrent here has a v2 hash")
     }
 }
@@ -746,6 +749,7 @@ impl Crawler {
                 persist_torrent: torrent_stats,
                 persist_source: source_stats,
                 budget: Budget::new(HELD_LIMIT),
+                peers_not_asked: NotAsked::new(&DhtOutboundRateLimiter::new(), &Door::default()),
             },
             over,
             lifecycle,
@@ -950,7 +954,8 @@ impl Crawler {
                 if well {
                     Ok(items.iter().filter_map(row).collect())
                 } else {
-                    Err(failed("no database"))
+                    // Without an answer it would ask again, which is no step of the model.
+                    Err(DhtLookupError::unusable(failed("no rows")))
                 }
             },
         )
@@ -1181,6 +1186,7 @@ impl Crawler {
             scrape: self.stats.scrape.snapshot(),
             persist_source: self.stats.persist_source.snapshot(),
             budget: self.stats.budget.stats(),
+            peers_not_asked: self.stats.peers_not_asked.snapshot(),
             places: self.stats.places(),
         }
     }

@@ -7,7 +7,7 @@ use bitmagnet_db::{save_nothing, BoundedError, BoundedTransaction, CommitError};
 use bitmagnet_queue::{ensure_jobs_statement, QueueJob, QueuePgError};
 use sqlx::postgres::PgRow;
 use sqlx::{PgPool, Postgres, QueryBuilder};
-use tokio::time::Instant;
+use tokio::time::{timeout_at, Instant};
 
 use crate::batch_write::DhtBatchWriteError;
 use crate::chunks::chunks;
@@ -97,15 +97,25 @@ impl PgSaveError {
             Self::Insert { source, .. } | Self::Jobs(source) => source,
             Self::Commit(CommitError::RolledBack(error) | CommitError::Unknown(error)) => error,
         };
-        match error {
-            BoundedError::TooLong => Says::TooMuch,
-            BoundedError::Database(sqlx::Error::Database(error)) => {
-                error.code().map_or(Says::Little, |code| code_says(&code))
-            }
-            // The connection is broken, or no answer came.
-            BoundedError::Database(_) | BoundedError::TimedOut => Says::Little,
-        }
+        error_says(error)
     }
+}
+
+fn error_says(error: &BoundedError) -> Says {
+    match error {
+        BoundedError::NoConnection => Says::Busy,
+        BoundedError::TooLong => Says::TooMuch,
+        BoundedError::Database(sqlx::Error::Database(error)) => {
+            error.code().map_or(Says::Little, |code| code_says(&code))
+        }
+        // The connection is broken, or no answer came.
+        BoundedError::Database(_) | BoundedError::TimedOut => Says::Little,
+    }
+}
+
+/// Whether PostgreSQL refuses a value of the statement, and so would do it again.
+pub(crate) fn is_refused(error: &BoundedError) -> bool {
+    error_says(error) == Says::Rejected
 }
 
 impl From<PgSaveError> for DhtBatchWriteError {
@@ -195,14 +205,18 @@ impl PgSaver {
     async fn begin(&self) -> Result<(BoundedTransaction, Instant), PgSaveError> {
         let PgSaveLimits { work, lock, answer } = self.limits;
         // One `answer` is for the connection, and one for the last statement.
-        let until = Instant::now() + answer + work + answer;
+        let begun_until = Instant::now() + answer;
+        let until = begun_until + work + answer;
         let begun = async {
             BoundedTransaction::begin(&self.pool, until)
                 .await?
                 .with_limits(work, lock)
                 .await
         };
-        let transaction = begun.await.map_err(PgSaveError::Begin)?;
+        let begun = timeout_at(begun_until, begun).await;
+        let transaction = begun
+            .unwrap_or(Err(BoundedError::TimedOut))
+            .map_err(PgSaveError::Begin)?;
         Ok((transaction, (Instant::now() + work).min(until - answer)))
     }
 
@@ -304,6 +318,7 @@ mod tests {
         let rolled_back = |error| PgSaveError::Commit(CommitError::RolledBack(error));
         for (error, expected) in [
             (PgSaveError::Begin(io()), "Busy"),
+            (PgSaveError::Begin(BoundedError::NoConnection), "Busy"),
             (PgSaveError::Begin(BoundedError::TimedOut), "Busy"),
             (PgSaveError::Begin(sqlx::Error::PoolTimedOut.into()), "Busy"),
             (PgSaveError::TooLong(Duration::from_secs(1)), "TooMuch"),

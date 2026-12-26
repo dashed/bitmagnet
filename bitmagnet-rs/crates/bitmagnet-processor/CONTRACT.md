@@ -35,6 +35,28 @@ that made it. If that was another role, the worker needs `SELECT` and `UPDATE` o
 asks for them when it starts, and ends with the reason if one is missing.
 The built-in classifier adds no tags. One that does would need `INSERT` on `torrent_tags`.
 
+Two tests hold this list: `worker_pg/rights.rs` fails if the real worker lacks a right of the file, or
+does not need one, and `queue_pg/rights.rs` has calls that the worker must be refused.
+
+To see whether a deployment still has these rights, and no others, compare what this query says there
+with what it says of a new database with all migrations and the role from the file. It only reads.
+
+```sql
+SELECT coalesce(c.relname, p.oid::regprocedure::text) AS on_what, a.attname AS "column",
+       acl.privilege_type
+FROM (SELECT 'pg_class'::regclass AS class, oid, 0 AS attnum, relacl AS acl FROM pg_class
+      UNION ALL SELECT 'pg_class'::regclass, attrelid, attnum, attacl FROM pg_attribute
+      UNION ALL SELECT 'pg_proc'::regclass, oid, 0, proacl FROM pg_proc) AS o
+CROSS JOIN LATERAL aclexplode(o.acl) AS acl
+LEFT JOIN pg_class AS c ON o.class = 'pg_class'::regclass AND c.oid = o.oid
+LEFT JOIN pg_attribute AS a ON o.attnum > 0 AND a.attrelid = o.oid AND a.attnum = o.attnum
+LEFT JOIN pg_proc AS p ON o.class = 'pg_proc'::regclass AND p.oid = o.oid
+WHERE acl.grantee = 'WORKER'::regrole
+ORDER BY 1, 2 NULLS FIRST, 3;
+```
+
+It leaves out what the role may do as a member of another role, and what everybody may do.
+
 ## Milestone 1: write-set materialization
 
 The crate now implements the pure classifier-to-write-set boundary and gates it
@@ -1510,19 +1532,13 @@ instead of failing every later call for the life of the process. Calls
 inside the backoff fail with the latched error, so their torrents take Go's
 retry path. A 401 and a disabled client still latch.
 
-**Redaction.** Under sole every stored error (`Fail` and `FailNow`) has the
-value of each `api_key` query parameter replaced by `REDACTED`, with Go's
-M2c pattern `([?&]api_key=)[^&#"\s]*`. The Rust client never renders a
-request URL, so this is a backstop. A panic in the job's handler is caught
-by the worker rather than by the queue, which stores what it catches as it
-is. It takes Go's retry path with the queue's text, `job handler panicked:
-<message>`, redacted under every admission, beside Go too: Go has no such
-text, so there is no parity to keep, and a job failed at max retries logs
-its stored error at error, which reaches the log store. Beside Go any other
-error is stored as before. What a panic prints is redacted too, under
-every admission: the binary's first act is to install a panic hook
-(`install_redacting_panic_hook`) that prints Rust's default report with
-each `api_key` value redacted, since its stderr goes to the log store.
+**What an error shows.** An error of a job shows a URL without its query, and without a user and a
+password: `https://u:p@h/3/x?a=1` becomes `https://…@h/3/x?…`. The queue does that to every error that it stores, under every admission,
+and also takes out what PostgreSQL can't store (`ErrorText` in `bitmagnet-queue`). The worker adds
+nothing to it. A panic in the job's handler is such an error too: it takes Go's retry path with
+`job handler panicked: <message>`. What a panic prints shows its URLs in the same way, since the
+binary's first act is to install a panic hook for it (`install_redacting_panic_hook`). The records
+below are older and show `REDACTED` there.
 
 **Metrics.** `bitmagnet_process_torrent_worker_jobs_total` is unchanged: a
 job failed at once is `outcome="failed"`, and a split job and each job split
@@ -1852,8 +1868,12 @@ starts, and `bitmagnet-graphql`'s CONTRACT.md has the exact list.
 queued, the caller gets an error, though the others are saved.
 
 **What to watch.** `bitmagnet_process_torrent_worker_put_back_torrents_total` counts the
-torrents that were put back, and each such job logs one line with their number and its id. A
-steady rise means that something writes the same torrents all the time.
+torrents that were put back, and each such job logs one line with their number and its id. The
+label `reason` is `changed` for a torrent that somebody wrote or was writing, and `scraped` for
+one that was to be deleted while somebody was writing one of its sources. Each of the two should
+rise now and then. A torrent that is put back again and again adds up to 12 a minute, because it
+is left alone for 5 seconds each time. So a steady rise means that something writes the same
+torrents all the time.
 
 **Limits.**
 

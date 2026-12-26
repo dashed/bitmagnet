@@ -32,6 +32,8 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `blocked_hashes.spock` | Is the hash of a deleted torrent safe from the moment of the deletion, and who hears of it when? | Yes in Rust, where the transaction that deletes the torrent also writes the hash. **No in Go.** See [below](#where-a-blocked-hash-is-kept) |
 | `deletion_locks.spock` | Can transactions that delete torrents wait for each other? | Not ours: they take the torrents in the order of their hashes, and the filter last. Go's flush can still take two torrents in another order. See [below](#where-a-blocked-hash-is-kept) |
 | `lock_order.spock` | Can transactions wait for each other in a circle? | Not if each waits only for kinds of locks that come later than all it holds, takes several of one kind sorted and in one go, and counts what it took without waiting, and the claim on its other connection, as held. Without any one of these they can |
+| `two_statements.spock` | If PostgreSQL may take a bad plan for a read and a second statement is tried beside the first, does the read get the first answer that comes, and do slow reads not take the connections from each other? | Yes, with 3 reads and up to 3 connections, one of which is kept for second statements. The search of the JSON API and Torznab have it. See [below](#a-read-with-two-statements) |
+| `silent_connections.spock` | If PostgreSQL falls silent on some connections of a pool, does each soon lose its place, and does whoever waits for one get on or hear that there is none? | Yes, with up to 3 connections and 3 callers. See [below](#connections-that-fall-silent) |
 | `shared_filter.spock` | Can real processes, ours and Go's, delete and block side by side without undoing each other's work or waiting for each other? | Yes, also if they are killed. Nobody deletes later what it reported as failed. See [below](#where-a-blocked-hash-is-kept) |
 | `stable_filter.spock` | Is a blocked hash found in the filter from then on? | **No.** The filter has a fixed size and forgets. See [below](#where-a-blocked-hash-is-kept) |
 | `queue_worker.spock` | Does a queue worker outlive a database error, wait before it polls again, take nothing after a stop, and stop in time? | Yes, both programs do. See [below](#one-loop-for-the-queue-workers) |
@@ -47,10 +49,13 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `parquet_publish.spock` | Is every Parquet file on disk before a name leads to it, and does the watermark only cover what is on disk? | Yes, since only one module names files. See [below](#the-files-of-the-parquet-store) |
 | `parquet_fold.spock` | Does a backlog of sealed segments shrink, although a fold that needs too much memory is killed? | Yes, since a fold takes only what fits. See [below](#the-files-of-the-parquet-store) |
 | `torznab_feed.spock` | Is each page of the Torznab feed right or an error, and does a client that reads page by page see each torrent once? | Yes, as far as an offset can promise it. See [below](#the-torznab-feed) |
+| `torznab_newest.spock` | If a word is in more torrents than are ranked, are all pages of the search from the same newest ones, and does a client hear that something is missing? | Yes. See [below](#a-word-in-very-many-torrents) |
 | `dht_loop.spock` | Does the loop that takes every datagram of the DHT go on whatever a peer does, and end if its socket is gone? | Yes. See [below](#the-loop-that-takes-every-datagram) |
 | `dht_memory_budget.spock` | Do the infos that all peers together have sent stay within one limit until they are saved, also if peers are slow or the database is? | Yes, and the requests never all wait for each other. See [below](#the-memory-for-what-peers-send) |
 | `dht_transactions.spock` | Does each query to another node end once, with that node's answer or error or because its time is up? | Yes, with two known limits. See [below](#the-open-queries-of-the-dht) |
 | `dht_addresses.spock` | Do our own queries and connections go to public addresses only, whatever others name, and does whoever asks us get a reply? | Yes. See [below](#whom-the-dht-programs-send-something-to) |
+| `dht_limits.spock` | Does one address get no more than its share of what we answer and ask, and do all together have a limit? | Yes. See [below](#how-often-the-dht-programs-answer-and-ask-an-address) |
+| `dht_busy_address.spock` | Do requests for a busy address leave the places of the workers to the others? | Yes, since a request that would wait for longer than the limiter allows is refused at once. See [below](#how-often-the-dht-programs-answer-and-ask-an-address) |
 | `dht_table.spock` | Is every node and hash that the map by address names there, after every change, and does a hash keep the last 50 peers? | Yes. See [below](#the-table-of-the-dht) |
 | `maintenance_stop.spock` | Does the crawler's maintenance tell a stop from a child that ended by itself, whoever hears the stop first? | Yes. See [below](#the-end-of-the-crawlers-maintenance) |
 | `crawler_stages.spock` | Does each hash get through the stages of the crawler, or leave for a reason that is counted, also at a stop? | Yes, also if the stop takes too long. See [below](#the-stages-of-the-crawler) |
@@ -105,6 +110,11 @@ how it must end. The last step of a job compares that with what the tools report
   says where, such as `refused_enabled at State::take`
 - an action that a driver doesn't reach has no reason in the list: `never STEP: WHY`, below the line
 - a generated campaign had another seed or didn't get to a label: `reached LABEL; LABEL`, below the line
+
+The drivers don't even start if one of their tests takes `disabled_every` over from a test whose model has another
+`next`. That number makes spock offer steps that `next` refuses, and the program has to refuse them too. If a `next` has
+a `require` only to keep to its path, the program rightly takes such a step, and the driver "diverges". So a test for a
+path says its number itself: 0 if the path has such a condition.
 
 **Generated campaigns run through `bitmagnet-campaign`.** No other crate may depend on Ephyra, and what this
 one passes on can generate, but not run. The function that judges a case returns either what the code was
@@ -163,7 +173,7 @@ In these jobs, Cargo and Go start each test binary through `ran.sh`, which fails
 **To see whether the tests notice a bug,** write a list like `planted/worker-loop.toml`: for each bug the
 edit and what catches it, all of it before the first run. That is a test with a part of its message, a
 driver with how it ends and at which action, or the compiler with a part of its errors. The head of
-`planted_bugs.py` shows each. Plant a bug so that it happens each time. If it needs a certain moment, the
+`planted_bugs.py` shows each. The bug can be in the Rust code or in a role of `testdata/roles`. Plant a bug so that it happens each time. If it needs a certain moment, the
 test can pass, and nobody knows why. Push the list, start
 `gh workflow run planted-bugs.yml --ref BRANCH -f list=NAME`, and paste the table from the summary of that
 run into the pull request. Everybody can read both, so a list says nothing about a weakness that is still
@@ -174,6 +184,10 @@ open. If a test starts a program that is not Rust, such as Go's server, the list
 Rust code or a list, so whoever changes the line of a planted bug changes its list too. A bug that fits may still be
 one that nothing catches any more: only a run of its list says that. So after you have given a bug its new line, start
 one.
+
+After it is merged, a list runs by itself in its turn, but not more than once a week: `planted-nightly.yml` starts a
+sixth of all lists each evening, those whose last run is the longest ago. `planted_runs.py late` says how each one
+stands. A list without a good run in 14 days makes that workflow red, and the matrix's job warns in each pull request.
 
 In a crate that Aeneas translates, a bug can also name the proof that has to stop. `proof_controls.py` plants those
 in the job for the Lean proofs, see [`bitmagnet-proofs`](../../../../bitmagnet-proofs/README.md#planted-bugs). The
@@ -194,9 +208,10 @@ in `late_because`. For the broken models in `campaigns.txt`, CI only shows which
 | The worker's loop | `bitmagnet-processor` | `worker_loop/`, schedules in `worker_pg/worker_loop.rs` | `worker_pg/worker_loop.rs` | `campaigns.py charts`, `cargo test --test worker_pg` |
 | Whole jobs | `internal/processor`, `bitmagnet-processor` | `job_parity/scenario.rs` | `job_parity/main.rs`, `internal/processor/processortest` | `cargo test --test job_parity` |
 | The Torznab feed, read page by page | `bitmagnet-torznab`, `bitmagnet-search-query`, `Snapshot` in `bitmagnet-db` | `torznab_feed.spock` | `drive-torznab-feed.sh`, `feed_drive.rs` | `campaigns.py drivers` |
+| A word in very many torrents | `search_newest` in `bitmagnet-search-query` | `torznab_newest.spock` | `drive-torznab-newest.sh`, `newest_drive.rs`, `newest/tests.rs` | `campaigns.py drivers`, `cargo test --lib newest::tests` |
 | Torznab requests | `internal/torznab`, `bitmagnet-torznab` | `feed_parity/request.rs`, `feed_parity/store.rs` | `feed_parity/main.rs`, `feed_oracle_test.go` | `cargo test --test feed_parity` |
 | Parsers and classifier | `internal/classifier`, `bitmagnet-classifier` | `bitmagnet-live-parity/src` | `live_parity.rs` | `cargo test --test live_parity`, in the job `live-go-parity` |
-| Two limits of the crawler: the peers of a reply, and the wait for a turn | `internal/dhtcrawler`, `bitmagnet-dht` | `crawler_limits.rs` | `crawler_limits.rs`, `limits_oracle_test.go` | `cargo test --test crawler_limits`, in the job `live-go-parity` |
+| Two limits of the crawler, the peers of a reply and the wait for a turn, and the nodes that are due for a sample | `internal/dhtcrawler`, `bitmagnet-dht` | `crawler_limits.rs` | `crawler_limits.rs`, `limits_oracle_test.go` | `cargo test --test crawler_limits`, in the job `live-go-parity` |
 | A line of an import | `internal/importer`, `bitmagnet-importer` | `import_parity.rs` | `import_parity.rs`, `live_import_test.go` | `cargo test --test import_parity`, in the job `live-go-parity` |
 | Deletions | `bitmagnet-processor` | `delete_jobs.spock`, jobs in `worker_pg/deletes.rs` | `drive-delete-worker.sh`, `delete_drive.rs`, `worker_pg/deletes.rs` | `campaigns.py drivers`, `cargo test --test worker_pg` |
 | Blocked hashes | `bitmagnet-blocking`, `bitmagnet-bloom`, and Go's `internal/blocking` | `shared_filter.spock`, filters in `bitmagnet-bloom` | `drive-shared-filter.sh`, `shared_filter_drive.rs`, `filter_pg.rs`, `partial.rs` | `campaigns.py drivers`, `cargo test --test filter_pg`, `cargo test -p bitmagnet-bloom` |
@@ -220,12 +235,15 @@ in `late_because`. For the broken models in `campaigns.txt`, CI only shows which
 | The open queries of the DHT | `bitmagnet-dht` | `dht_transactions.spock` | `drive-dht-transactions.sh`, `bitmagnet-dht/src/transaction/drive.rs` | `campaigns.py drivers` |
 | The memory for what peers send | `internal/protocol/untrusted`, `bitmagnet-dht-crawler` | `dht_memory_budget.spock` | `drive-memory-budget.sh`, `spock_budget_drive_integration_test.go`; `drive-memory-budget-rust.sh`, `bitmagnet-dht-crawler/src/budget/drive.rs` | `campaigns.py drivers` |
 | Whom the DHT programs send something to | `bitmagnet-dht` | `dht_addresses.spock` | `drive-dht-addresses.sh`, `bitmagnet-dht/src/outbound_drive.rs` | `campaigns.py drivers`, and Semguard for the ways around it |
+| How often the DHT programs answer and ask an address | `bitmagnet-dht` | `dht_limits.spock` | `drive-dht.sh`, `bitmagnet-dht/tests/dht_drive.rs` | `campaigns.py drivers` |
 | The table of the DHT | `bitmagnet-dht` | `dht_table.spock` | `drive-dht-table.sh`, `bitmagnet-dht/src/ktable_core_drive.rs` | `campaigns.py drivers` |
 | The stages of the crawler | `bitmagnet-dht-crawler` | `crawler_stages.spock`, histories in `crawler_stages_histories.rs` | `drive-crawler-stages.sh`, `crawler_stages_drive.rs`, `crawler_stages_histories.rs` | `campaigns.py drivers`, `cargo test -p bitmagnet-dht-crawler --lib histories` |
 | Metadata from one peer | `bitmagnet-metadata-exchange`, `bitmagnet-dht-crawler` | `metadata_exchange.spock`, histories in `peer_wire_meta_info_requester/histories.rs` | `drive-metadata-exchange.sh`, `peer_wire_meta_info_requester/drive.rs` | `campaigns.py drivers`, `cargo test -p bitmagnet-dht-crawler --lib histories` |
 | What whole crawlers find and save | `internal/dhtcrawler`, `bitmagnet-dht-crawler-app` and all that they are made of | worlds of `bitmagnet-crawler-network` | `bitmagnet-dht-crawler-app/tests/whole_crawler/`, which starts both programs | `cargo test --test whole_crawler`, in the job `crawler-network` |
 | The books of one stage | `bitmagnet-stage-ledger` | `stage_ledger.spock` | `drive-stage-ledger.sh`, `bitmagnet-stage-ledger/src/drive.rs` | `campaigns.py models` and `drivers` |
 | How a torrent search picks its backend | `bitmagnet-service`, `bitmagnet-search-serve`, `bitmagnet-search-query` | `search_route.spock` | `drive-search.sh`, `bitmagnet-service/src/search_drive` | `campaigns.py drivers` |
+| A read with two statements | `Racer` in `bitmagnet-db` | `two_statements.spock` | `drive-two-statements.sh`, `racer_drive.rs`; `racer_pg.rs` for what is left behind | `campaigns.py drivers`, `cargo test --test racer_pg` |
+| Connections that fall silent | `Connection` in `bitmagnet-db`, below everything that has a limit | `silent_connections.spock` | `drive-silent-connections.sh`, `connections_drive.rs`; `connections_pg.rs` with ten connections | `campaigns.py drivers`, `cargo test --test connections_pg` |
 | What a server says about its health | `bitmagnet-service` | `health.spock` | `drive-health.sh`, `bitmagnet-service/src/health/drive.rs` | `campaigns.py drivers` |
 | What a user changes, beside a worker | the changes in `bitmagnet-graphql`, `bitmagnet-processor`, `bitmagnet-queue`, `bitmagnet-blocking` | `user_changes.spock` | `drive-changes.sh`, `bitmagnet-graphql/tests/changes_drive/` | `campaigns.py drivers`, and a step that looks for the evidence |
 | What a torrent search finds, over JSON and in Go | `bitmagnet-api`, `bitmagnet-service`, `bitmagnet-search-query`, `internal/gql` | `bitmagnet-api/tests/go_parity/` | `go_parity/main.rs`, which starts both servers | `cargo test --test go_parity` |
@@ -280,10 +298,14 @@ others, from a file in `testdata/roles`:
 | Program | Role | Drivers |
 | --- | --- | --- |
 | The batch worker | `process_torrent_batch.sql`: calls functions, and reaches no table | `drive-batch-worker.sh`, `drive-queue-worker.sh`, `drive-queue-cleanup.sh` |
-| The `process_torrent` worker | `process_torrent.sql`: tables, by column | `drive-queue-worker.sh`, `drive-both-workers.sh`, `drive-lost-replies.sh`, `drive-two-rust-workers.sh`, `drive-changes.sh`, and `each_commit_can_fail_or_go_unheard` in `worker_pg/lost_replies.rs` |
+| The `process_torrent` worker | `process_torrent.sql`: tables, by column | `drive-queue-worker.sh`, `drive-both-workers.sh`, `drive-lost-replies.sh`, `drive-two-rust-workers.sh`, `drive-changes.sh`, `drive-delete-worker.sh`, and `each_commit_can_fail_or_go_unheard` in `worker_pg/lost_replies.rs` |
 
 The last one is the test that needs all rights of its role: it finds content, deletes, and splits a
-job. No driver needs all rights of the batch worker: none of its jobs fails for good, and none asks for
+job. `the_worker_needs_all_its_rights_and_no_more` in `worker_pg/rights.rs` keeps the statements that
+the real worker sends for that job and at its start. It takes each right away, one at a time, and asks
+PostgreSQL about these statements again. So it fails for a right that is missing, and for one too many.
+
+No driver needs all rights of the batch worker: none of its jobs fails for good, and none asks for
 a type of content. So `the_batch_worker_needs_all_its_rights_and_no_more` in `queue_pg/rights.rs` calls
 each of its functions, and again without one right after the other.
 
@@ -682,6 +704,11 @@ A torrent that is not refused is given up only if PostgreSQL can save something 
 a commit got no reply, the batch may be saved. Then it is not halved, and counts as unknown if no later
 try succeeds.
 
+Before it saves, it asks which torrents of the batch are blocked, and which are there under another hash.
+A question has a minute for its answer. Without one it asks again, for as long as it takes, as nobody can
+say whether the batch may be saved. The triage asks in the same way before it drops a hash or asks peers
+for its torrent. Go drops the whole batch there.
+
 `crawler_save.spock` has two crawlers whose batches overlap, and jobs that wait, run and fail. A
 statement can fail for each of these reasons, PostgreSQL can be unable to save anything for a while, a
 commit can fail, its reply can get lost, and a crawler can be killed. The rules:
@@ -692,19 +719,21 @@ commit can fail, its reply can get lost, and a crawler can be killed. The rules:
 - An active job costs no torrent, and neither does one error that may pass.
 - No torrent is lost because of another one in its batch.
 - No torrent is given up while PostgreSQL can save nothing.
+- Nothing is saved as long as the question about it has no answer.
 
 `as_before` is what Go and Rust did, and loses a batch to an active job. The `bug_` models show why a job
 can't be skipped if one is active, or added after the commit: a job that runs may have read the torrents
 before they changed, and a crawler can be killed in between. Three more are about the last two rules: a
 crawler that doesn't halve, one that doesn't ask whether anything can be saved, and one that asks before
-the try and not after it.
+the try and not after it. And without an answer a crawler can neither go on nor give up.
 
 `drive-crawler-save.sh` has the real worker and the real writer take each step on PostgreSQL. All their
 connections go through a proxy that holds each `BEGIN` and `COMMIT` until a step decides what becomes of
-it. The jobs are claimed and settled by the Rust queue, with a handler that only reads the torrents.
-What is saved is read over other connections. Four `bug_` tests must fail: a crawler that loses its batch
-to an active job, one that saves nothing, and one each that takes a missing reply for success and success
-for a missing reply.
+it. What it asks goes through another one, which can hold every answer. The jobs are claimed and settled
+by the Rust queue, with a handler that only reads the torrents. What is saved is read over other
+connections. Five `bug_` tests must fail: a crawler that loses its batch to an active job, one that saves
+nothing, one each that takes a missing reply for success and success for a missing reply, and one that
+saves without an answer.
 
 Two generated campaigns are beside it. In `crawler_saves` two crawlers, two workers and others who ask
 for jobs run at once on real batches of up to 180 torrents, with failing statements, lost replies, kills,
@@ -1255,6 +1284,7 @@ committed, as only the path server did.
 | --- | --- | --- |
 | `main_follower`, `main_follower_longer`, `path_follower` | As it is | Agree at every step |
 | `main_follower_prunes`, `path_follower_prunes` | As it is. Deletions are pruned at any moment, or a prune is rolled back | Agree at every step |
+| `main_follower_prunes_what_it_read_last` | As it is. Each deletion is read in a window that ends at its very time, and pruned right after | Agree at every step |
 | `main_follower_power_cuts`, `path_follower_power_cuts` | As it is, with two failures or power cuts in a run | Agree at every step |
 | `before_a_large_window_is_refused` | Fails a window with more deletions than a page, as before | Be caught |
 | `before_a_classification_is_ignored` | Does not read `torrent_contents`, as before | Be caught |
@@ -1358,6 +1388,77 @@ watermark. A backlog drains by itself. To apply changes again, stop the server a
 time into the watermark file: that costs a read and a commit per page. If deletions since then have
 been pruned, or the watermark is lost, run the backfill into an empty directory. It also writes the
 watermark from which the server goes on.
+
+### A read with two statements
+
+For some questions nobody can say beforehand which statement is fast. A word in three torrents and
+one in a million look the same to PostgreSQL's planner. To sort hits by date, it can follow the dates
+until it has a page, which is right for the frequent word. Or it can collect all hits and sort them,
+which is right for the rare one. The wrong choice takes minutes.
+
+`Racer` in `bitmagnet-db` runs the first statement alone for a while, and then the second one beside it.
+The first answer counts, and the other statement is ended in PostgreSQL before the reader gets it. An
+error of one is no answer as long as the other one may still have one. The JSON API finds the pages of
+a search with it, see `json-api.md`.
+
+A read with two statements needs two connections, and a pool has few. So one connection is kept for
+second statements, and all others are for reads. The model shows why:
+
+| Design | What goes wrong |
+| --- | --- |
+| A second statement starts only if a connection is free (`bug_only_if_one_is_free`) | As many slow reads as there are connections, and none of them gets its second statement |
+| It also waits for one, in front of later reads (`bug_waits_in_front_of_others`) | Two slow reads take four connections, and a third one waits although only two are under way |
+| One is kept, but a second statement that failed holds it (`bug_keeps_the_place_of_a_failed_one`) | The next slow read has no help until that read is over |
+
+With one connection there is no second statement. The kept one is shared, so of several slow reads one
+has its second statement at a time. They get on one after the other, and not all at once.
+
+In the `test` blocks, Spock picks who asks, who gets late, which statement answers or fails, and who
+leaves. The driver has a real `Racer` do it on PostgreSQL. The statements wait for locks that the driver
+holds. After each step it reads from `pg_stat_activity` what runs, and compares that with the model.
+Two of the blocks only have the few steps that lead to a second statement that loses or fails.
+`racer_pg.rs` has what the model leaves out: the time limit, a statement that ignores the request to
+end, and that the next read finds the connections as they were.
+
+```sh
+export BITMAGNET_SEARCH_TEST_DATABASE_URL='postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable'
+spock test docs/dev/rust-rewrite/spec/two_statements.spock
+```
+
+### Connections that fall silent
+
+A firewall can forget a connection, or a server goes away without a word. Then nobody says that the
+connection is over: whoever asks on it waits. sqlx asks PostgreSQL on every connection that comes back
+to the pool, and again before somebody gets it. The first question had no limit, so a connection that
+fell silent just then kept its place in the pool for good. The second one ended only with the caller's
+time, and the next caller had the next silent connection.
+
+`Connection` in `bitmagnet-db` gives each such question two seconds. After that the connection is closed,
+its place is free, and `bitmagnet_postgres_silent_connections_total` counts it. The model shows why it
+does what it does:
+
+| Design | What goes wrong |
+| --- | --- |
+| No limit on the way back (`bug_waits_on_the_way_back`), or before the use (`bug_waits_before_the_use`) | The place is lost for as long as the connection is silent |
+| Silent ones are asked one after the other (`bug_asks_one_after_the_other`) | Each costs a caller two seconds, and ten of them take longer than most callers have |
+| After one that is silent, all others are closed unasked (`bug_closes_the_others_unasked`) | One lost connection costs the pool those that work |
+| Whoever finds no connection isn't told (`bug_tells_nobody_that_there_is_none`) | It waits for as long as PostgreSQL is away |
+
+So a caller asks one connection, and if that one is silent, all others at once. It gets the first that
+answers, or a new one. If there is none within its time, the error is `BoundedError::NoConnection`, and
+nothing of its work has begun.
+
+In the `test` blocks, Spock picks who asks, commits or leaves, and when PostgreSQL falls silent, goes
+away and is back. The driver has real transactions do it, with a proxy in front of PostgreSQL that stops
+to answer. The clock of the pool stands still but for a step of the model. After each step the driver
+compares who has a connection, who waits, who was refused, how many are open and idle, and how many were
+counted. `the_pool_after_a_silence` goes one path: all connections are unused and fall silent, and one
+caller asks. Without the limit before the use, or if they are asked one after the other, it always fails.
+
+```sh
+export BITMAGNET_SEARCH_TEST_DATABASE_URL='postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable'
+spock test docs/dev/rust-rewrite/spec/silent_connections.spock
+```
 
 ### Driving the real health check
 
@@ -1612,6 +1713,38 @@ page goes away, one that did not change is on no page. If one arrives in front, 
 change is on two pages. A client that reads again sees both right. This limit stays: a Torznab request
 names a page only by its offset, and the server can't tell which requests belong together.
 
+### A word in very many torrents
+
+The feed lists the torrents with a word by how well they match. To know that of a torrent, PostgreSQL has
+to read it, and with a word in millions of torrents that takes longer than a client waits. So if a search
+matches more than 10,000 torrents, the best matches are chosen among the 10,000 newest, and older ones are
+left out. Up to 10,000, nothing is different.
+
+`torznab_newest.spock` has a client that asks for the pages of a search in any order, with and without a
+filter, and torrents that change between two searches. Its rules:
+
+- All pages of a search are from the same torrents: the newest that match the words and the filter. None
+  comes twice, none of them is missing, and a better one is listed before.
+- Of torrents with one date, those with the greater id count as newer. Without this, two pages could come
+  from two different sets.
+- A page behind the last torrent that is ranked is an error, if there are more. A client takes an empty
+  page for the end. If nothing was left out, it is empty.
+- The server counts each search that left something out.
+
+Of the designs that the rules refuse, one is dangerous: to take the newest torrents with the word first,
+and to filter them after that. Then films go missing, and nothing shows it.
+
+There are two ways to find the newest torrents with a word. PostgreSQL can read all of them and sort them,
+or follow the dates and stop at the last one that it needs. The first takes minutes for a frequent word, and
+the second does for a rare one. With a filter, PostgreSQL's own guess can be wrong by a factor of a thousand.
+So the server begins with the first way, and after half a second it tries the second one beside it. Both find
+the same torrents, and the first answer counts.
+
+`newest_drive` in `bitmagnet-torznab` has the real server take these steps, with three torrents that count
+instead of 10,000. `newest_pg` compares the pages of both ways with those of a search that ranks everything,
+for 400 generated sets of torrents. `newest_pg_large` does so for 12 sets with exactly 9,999, 10,000 or
+10,001 hits.
+
 ### Driving the real Torznab server
 
 The `test` blocks in `torznab_feed.spock` have Spock pick the steps, and the real server take them, in
@@ -1854,6 +1987,7 @@ it, no other peer has anything else to send, since the same bytes have the same 
 | Why                                                                                                                             | What becomes of the hash               |
 | ------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------- |
 | The peer or the connection failed                                                                                               | The next peer is asked                 |
+| There was no room for what it sent                                                                                              | The same. It is counted apart          |
 | Our parser can't read the metadata, or it is of a version that we don't know                                                    | The lookup ends. It may be found again |
 | We can read it, and it can't be saved: it has the hash of its other version, or more bytes or files than fit into their columns | The same. It is counted apart          |
 | We don't want it: the name has fewer than 8 bytes, the files have fewer than 1,024, or a text is no UTF-8 or has a zero byte    | It is blocked for good                 |
@@ -1862,16 +1996,19 @@ So metadata that our parser can't read is asked for once, since every other peer
 the parser loses no torrent for good. Only what Go blocks is blocked, and only if nothing else is wrong with it.
 
 `metadata_admission.spock` has one hash, metadata with any of these defects, and lookups with up to three peers that
-have the metadata or fail. The rules are that only what keeps all rules is saved, that nothing else is blocked than
-what we don't want, that nobody is asked for the same bytes again, that a failed peer isn't the end while others are
-left, and that each lookup is counted under what became of it. As long as the hash is found again and somebody has the
-metadata, a good torrent is saved at last, also if a later version of the parser has to mend a mistake first.
+have the metadata, fail, or send more than there is room for. The rules are that only what keeps all rules is saved,
+that nothing else is blocked than what we don't want, that nobody is asked for the same bytes again, that no peer is
+asked twice, that a failed peer isn't the end while others are left and there is time, that nobody is asked once it is
+too late, and that each lookup is counted under what became of it. As long as the hash is found again and somebody has
+the metadata, a good torrent is saved at last, also if a later version of the parser has to mend a mistake first.
 
 Each `bug_` model breaks one of them, among them one that refuses everything, one that overlooks a name that is one
-byte too short, and one where one reason more blocks a hash.
+byte too short, one where one reason more blocks a hash, one that makes one attempt too many, and one that asks on when
+it is too late.
 
 The decision is in a crate of its own, `bitmagnet-metadata-rules`, and
-[proven](../../../../bitmagnet-proofs/README.md#which-metadata-is-saved) for all facts. **The crawler doesn't use it
+[proven](../../../../bitmagnet-proofs/README.md#which-metadata-is-saved) for all facts. So is the order in which the
+peers are asked, and when that ends, for any number of peers. **The crawler doesn't use it
 yet,** so this says nothing about the crawler that runs. No driver takes these steps in the real code yet either.
 
 ### A split that follows the measurements
@@ -2038,6 +2175,9 @@ an answer, an error or nothing comes, somebody changes a torrent, the page close
 - The app says that a change is done, or that it isn't, only if that is so. If no answer comes, it says that it
   doesn't know: the server may have done it, or may still do it.
 - A late answer changes nothing. One that the page waits for is shown.
+- Each question goes the way that was chosen when the page was loaded, over GraphQL or over JSON, also after
+  an error. A change is sent once, so never both ways. `both_ways` looks at this with every list that a server
+  can deliver the page with, and with 3 requests, in 30,384 states. The way changes nothing about the rest.
 - Each question and each change ends, also if the server never answers (`every_question_ends`, with 2
   questions and 4 requests).
 
@@ -2048,10 +2188,13 @@ answer counted as an error, and the page didn't ask again. So it went on showing
 
 The `test` blocks run the real code, `useQuestion`, `useChange` and the client in `webui-react/src/api`,
 with the real React Query and React, in a page without a browser (`webui-react/src/test/drive.tsx`). The
-server behind `fetch` and the time are the driver's. It reads the state from the page, from what the server
+server behind `fetch`, with both APIs, and the time are the driver's. It reads the state from the page, from what the server
 got and from what React Query remembers. The broken versions are edits in the real source, which
 `webui-react/scripts/drive.mjs` makes while it loads, but for `bug_the_last_answer_wins`: that is a page
 that asks by itself.
+
+A history can begin with a list. The app can't send a change over JSON yet, so the driver also shows that a
+name on the list that this build can't do stays at GraphQL.
 
 Not in here: two pages that ask the same, two changes at once, the pages themselves, and what an answer says.
 If the server makes a change after the app has given up on it and asked again, the page doesn't learn of it.
@@ -2147,13 +2290,14 @@ socket for them. Whoever is refused gets nothing, and a refused node leaves the 
 A reply is no request of our own: it goes to where the query came from.
 
 A node can get another address after somebody has named it. So the address is checked right before something is
-sent. In Rust there are two ways out, both in `bitmagnet-dht/src/outbound.rs`: `QueryWayOut` gives out the sender
-for a query together with the address that has passed, and `Reach::connect` opens connections. In Go each query and
-each connection passes `outbound.Door`, which also counts the refused ones: `refused_addresses_total`.
+sent, by a `Door`: in Rust in `bitmagnet-dht/src/outbound.rs`, in Go in `outbound.Door`. It counts the refused
+ones, and both programs show them as `refused_addresses_total`. In Rust there are two ways on from there.
+`QueryWayOut` gives out the sender for a query together with the address that has passed, and only an address that
+has `Passed` can be connected to.
 
 `dht_addresses.spock` is the model of that, and each `bug_` model breaks it in one way. In
 `bug_checks_an_address_when_it_is_named`, a node moves after the check. The `test` blocks run the real runtime,
-the worker that asks nodes, the table and `Reach::connect` (`outbound_drive.rs`). Somebody listens at each address
+the worker that asks nodes, the table and the connections (`outbound_drive.rs`). Somebody listens at each address
 on this machine that a step names, and must hear nothing. All sockets are bound to this machine, so that no packet
 of the driver leaves it, and the system's error shows that a public address got as far as the socket.
 
@@ -2163,6 +2307,41 @@ sockets of tokio, and not those of the standard library.
 
 ```sh
 spock test docs/dev/rust-rewrite/spec/dht_addresses.spock     # needs no database
+```
+
+## How often the DHT programs answer and ask an address
+
+An address gets a few answers or queries at once, and then one for each interval:
+
+| What | At once | Then | Longest wait |
+| --- | --- | --- | --- |
+| Queries that we answer, for each address | 10 | one a second | none: refused at once |
+| Queries that we answer, for all together | 20 | 50 a second | none: refused at once |
+| Queries that we send, for each address | 4 | one a second | 20 seconds |
+| Requests for metadata, for each address | 4 | two a second | one second |
+
+Ports don't count: all of an address have one share. The limiter keeps a bucket of tokens for each address, as
+one point in time, when it is full again. Only a full bucket is dropped, since there is nothing to remember. So an
+address gets a new burst only when its bucket is full again, and the limiter only knows addresses that got a token within twice
+the time that it takes to fill a bucket. A query that is refused uses up nothing.
+
+A request that waits keeps the place of a worker. So the limiter also has a longest wait. Whoever would wait for
+longer is refused at once (`DhtAddressBusy`, and `ErrBusy` in Go), and nobody was asked. That says nothing about the node, so
+it stays in the table. A peer that is busy gets a second turn after the other peers of the torrent. The two limiters
+of Go count how many wait and how many were refused: `limiter_waiting` and `limiter_refused_total`.
+
+- **`dht_limits.spock`** has two addresses that ask, a crowd of others, and the queries that wait. The rules hold
+  from any moment on: an address gets a burst, and one for each interval since. The `test` blocks run both limiters
+  of Rust on a clock that only the driver moves.
+- **`dht_busy_address.spock`** has the places of the workers. A busy address never has more of them than may wait
+  for it, and the one that asks it. All others are for the rest, whenever time goes on. In Go,
+  `TestBusyAddressTakesNoPlacesFromOthers` runs 400 workers for half an hour on a clock of its own.
+
+Go and Rust give the same answers: Go records what its limiter says to 1,000 random uses and how long each waits,
+and Rust's has to agree with every one (`dht_rate_limit_parity.rs`).
+
+```sh
+spock test docs/dev/rust-rewrite/spec/dht_limits.spock     # needs no database
 ```
 
 ## The table of the DHT
@@ -2231,8 +2410,8 @@ the order in which all of that ends. The copies had drifted apart. Now `bitmagne
 and a program brings only its start, its work and what has to be closed.
 
 `program_frame.spock` is the model of that crate. A step is something that happens to the program: time
-passes, a signal comes, the start or the work ends, a client begins a request. After each step the frame
-does all it can. These hold in all of the 227,952 states of `program`, with 3 signals, 2 closers and
+passes, a signal comes, the start or the work ends, a client asks or reads. After each step the frame
+does all it can. These hold in all of the 243,279 states of `program`, with 3 signals, 2 closers and
 2 stops that the work asks for:
 
 - The first reason to stop starts the only clock. Nothing starts it again, and a second signal ends the
@@ -2240,6 +2419,8 @@ does all it can. These hold in all of the 227,952 states of `program`, with 3 si
 - The work hears that its time is up before it is dropped, and has time in between to count what it leaves.
 - The HTTP server answers as long as the work runs. A client that does not end its request is dropped after
   a part of the time, and that alone is no failure.
+- A client also counts while its answer is still being written. If the server says that it was closed in
+  time, every client that it had taken has its whole answer.
 - Nothing is closed while the work or a request still uses it. What was opened last is closed first, and
   the metrics server ends after everything else.
 - What is left open is left because the time was over. Nothing else is an excuse, also not a handler that
@@ -2262,11 +2443,14 @@ loss. Beside it a follower keeps the index up to date. When such a part ends, th
 For the model it is the same as work that asks for a stop, and the driver does both: at an even time the
 work asks, and at an odd time the part ends.
 
-Chance finds some ends seldom or never. So the driver has a path of its own to each of these five:
+Chance finds some ends seldom or never. So the driver has a path of its own to each of these:
 
 | Test | The end |
 | --- | --- |
 | `frame_cuts_a_client` | A client that only asks how the work is gets cut, and all else is good. That is a good end |
+| `frame_waits_for_who_still_reads` | The handler is done during the stop, and its client reads only after that. It gets the whole answer, and that is a good end |
+| `frame_waits_for_who_already_reads` | The same, but the handler was done before the stop. `…_and_stays` has a client that would like to ask again |
+| `frame_fails_to_start` | The start fails after something was opened, and that is closed |
 | `frame_stops_during_the_start` | A signal comes before the work begins, and what was opened is closed. That is a good end |
 | `frame_drops_the_work` | The time is up, and the work is dropped. Two closers wait until it has gone |
 | `frame_loses_its_http_server` | A handler panics. What was opened is closed all the same |
@@ -2281,6 +2465,20 @@ panic of a handler it took the HTTP server for one that still runs, and closed n
 The `test` blocks run the real frame (`bitmagnet-program/src/drive.rs`). Its HTTP server has real sockets
 and clients. The clock stands still until a step moves it. What the driver plays is the rest: the start, the
 work, the closers and the metrics server do what a step says, and say when the frame calls or drops them.
+
+A short answer is with the kernel as soon as its handler is done. With only such answers nobody would see a
+server that waits for its handlers and not for its clients. So the answer of the driver is longer than all that
+the kernel takes for a connection, and the server can't get rid of it before the client reads.
+
+The first run with that found a fault. If a client had asked for `connection: close` and still read when the stop
+came, the server closed the connection at once. The end of the answer was missing, and the program said that all
+went well. That was hyper before 1.11, which forgot what was still in its own buffer (hyperium/hyper#4018).
+
+Three of four runs by chance end before the work has begun, because the start fails or a signal comes. So
+`frame_once_it_works` has a start that succeeds, and it has to take every step that is left.
+
+The metrics server is the exception. It ends last and waits for nobody, so whoever asks for the metrics at
+that moment may get a closed connection.
 
 Two things are not in here. If the work blocks every thread of the process, no signal is heard and no time
 passes. And a start that blocks its own thread cannot be given up.
@@ -2438,6 +2636,14 @@ summary. It doesn't ask for every kind of trouble. If it fails, the same worlds 
 A rollback or a lost reply must hit a batch with torrents. The first trial runs also took a batch of
 counts for one. So they prove nothing about these two kinds for our crawler.
 
+**Each network has 70 nodes more than its world.** They answer in time and know of no torrent. Both crawlers ask a
+node for hashes only if it has answered nothing for five seconds. By the same rule they ask for its neighbours, ten
+nodes a second, those first that have answered nothing for the longest time. Among ten nodes, that question can
+come first every time. Then nobody is asked for hashes for minutes: Go once took 335 seconds, and once more than
+900. With 80 nodes, their turn for that question comes only every seven or eight seconds, so there is time for the
+other one. What the 70 are asked is not written down. With them, a world still notices a crawler that keeps its
+places, see `planted/crawler-places.toml`.
+
 Both crawlers leave a node alone for more than five minutes after an answer without a new hash, and
 what appears then would be found after the end of the test. So a node that has room for more names in
 its answer adds one that it made up, and that no peer has.
@@ -2457,7 +2663,8 @@ is counted before its commit is noticed. All lives of a crawler have the same da
 - It is killed during a save, before the server gets the commit, and after it.
 - The database refuses connections for about a minute. Go gives up a batch, and the test wants to see that:
   it must be missing after Go's next save. Ours must lose nothing.
-- It does so until ours has failed three times, by its own count. It must still lose nothing.
+- It does so until ours has said for 70 seconds that it can't save, and has failed three times by then. It
+  must still lose nothing.
 
 A last life goes on until every torrent of the world is saved.
 
@@ -2583,6 +2790,11 @@ other. Which indexes an address has comes from SHA-1, and is compared with Go fo
   the standard library reads between the `i` and the `e`. That library is taken on trust for this, both for its parser
   and for ASCII being UTF-8. With its real parser, numbers of up to 5 digits come out as they are written.
 - An ID is a string of 20 bytes.
+- No string and no number makes the decoder panic, and it reads nothing beyond the message for one, however long the
+  message is and whatever is in it. The same goes for a yes or no, an ID, and any of these in lists with only that.
+- One loop reads the entries of every container. After each entry less of the message is left, and the place never leaves
+  the message: that is proven for every message. So the loop ends, since a length can't fall for ever. As a whole it is
+  proven for up to 6 bytes.
 - A value that nobody asked for is skipped without leaving the input: that ends inside it and behind the place where it
   began, or is an error. This holds for up to 12 bytes, at every place in them and at every depth. Each function has a
   proof of its own, with stand-ins for those that it calls. A stand-in may do anything that the proof of the real one
@@ -2834,10 +3046,15 @@ time or memory.
 - `torznab_feed.spock` has one client, four torrents with two dates, pages of two and two changes, or
   five torrents and three changes without trouble. A client that begins again is not promised
   anything about its last time. Orders other than by date are left out.
+- `torznab_newest.spock` has four torrents with two dates and two ranks, of which two or three count.
+  A torrent that changes ends the search, as nobody promises anything across a change.
 - `crawler_stages.spock` has three hashes and room for one or two of everything, or up to 24 hashes in
   the driven runs, or eight in the generated histories. A hash comes only once, a batch fails or
   succeeds as a whole, and no stage panics. The nine tasks of the maintenance are one object there, and
   so are the routing table and the blocking filter, which never fail.
+- `dht_limits.spock` has two addresses, and a share is for one address.
+- `dht_busy_address.spock` has seven places and two busy addresses, and each request takes one tick. The limit is
+  for each address.
 - `stage_ledger.spock` has integers without a largest value, and the code has 64 bits. It assumes fewer
   than 2^64 hashes and results, and that a batch goes back to the ledger that it came from. The driven
   runs have two batches and 60 steps.
