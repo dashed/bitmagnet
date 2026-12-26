@@ -1975,6 +1975,9 @@ generated file_search_parity  passed 300 tests, seed 20261225
     reached no suggestions without the index of paths; paths on the page
     reached suggestions from the files; suggestions of the index itself
     reached the index of paths has no answer
+generated import_cut_parity  passed 24 tests, seed 20261226
+    reached 100 complete records; 99 complete records; Go committed prefix; Rust committed prefix
+    reached Rust writer available again; one record; unexpected EOF; unexpected end of JSON input
 generated import_stream_parity  passed 100 tests, seed 20261226
     reached 0 links; 1 links; 100 links; 101 links; 99 links; Go reply and committed effects
     reached Go saved only the prefix; Rust reply and committed effects
@@ -2020,6 +2023,7 @@ test go_parity::files::both_find_the_same_files  ok
 test go_parity::health::it_passes_on_what_go_says  ok
 test go_parity::imports::both_import_the_whole_file  ok
 test go_parity::imports::both_keep_the_prefix_of_a_cut_upload  ok
+test go_parity::imports::cuts::both_endpoints_keep_only_complete_lines_on_a_cut  ok
 test go_parity::imports::streams::both_endpoints_account_for_the_imported_lines  ok
 test go_parity::jobs::a_job_that_is_kept_for_days_hides_no_other  ok
 test go_parity::jobs::both_list_the_same_jobs  ok
