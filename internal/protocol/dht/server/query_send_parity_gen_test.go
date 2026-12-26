@@ -208,7 +208,7 @@ func runQuerySendParityScenario(
 	}
 	s := &server{
 		socket: socket, queryTimeout: time.Minute, queries: make(map[string]pendingQuery),
-		idIssuer: issuer, logger: zap.NewNop().Sugar(),
+		idIssuer: issuer, pass: anywhere, logger: zap.NewNop().Sugar(),
 	}
 	socket.server = s
 	if scenario.preexistingTID != "" {
