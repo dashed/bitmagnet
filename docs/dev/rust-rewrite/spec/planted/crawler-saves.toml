@@ -335,10 +335,10 @@ file = "crates/bitmagnet-dht-crawler/src/pg_save.rs"
 edits = [
   { old = """
 .map_err(PgSaveError::Jobs)?;
-        Ok(transaction.commit().await?)
+        Ok(transaction.within(self.limits.answer).commit().await?)
 """, new = """
 .map_err(PgSaveError::Jobs)?;
-        let _ = transaction.commit().await;
+        let _ = transaction.within(self.limits.answer).commit().await;
         Ok(())
 """ },
 ]
@@ -352,7 +352,7 @@ file = "crates/bitmagnet-dht-crawler/src/pg_save.rs"
 edits = [
   { old = """
 .map_err(PgSaveError::Jobs)?;
-        Ok(transaction.commit().await?)
+        Ok(transaction.within(self.limits.answer).commit().await?)
 """, new = """
 .map_err(PgSaveError::Jobs)?;
         drop(transaction);
@@ -554,7 +554,7 @@ edits = [
   { old = """
         let jobs = ensure_jobs_statement(jobs).map_err(PgSaveError::InvalidJob)?;
         transaction = transaction.execute(jobs).await.map_err(PgSaveError::Jobs)?;
-        Ok(transaction.commit().await?)
+        Ok(transaction.within(self.limits.answer).commit().await?)
 """, new = """
         transaction.commit().await?;
         let jobs = ensure_jobs_statement(jobs).map_err(PgSaveError::InvalidJob)?;
