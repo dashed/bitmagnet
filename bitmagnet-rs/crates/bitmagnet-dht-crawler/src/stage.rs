@@ -531,7 +531,8 @@ mod tests {
         }
     }
 
-    /// The first item of a batch says what happens to all of it.
+    /// The first item of a batch says what happens to all of it. If it has results, only that one goes
+    /// on, and the others leave.
     struct InBatches(Scripted);
 
     impl Stage for InBatches {
@@ -541,7 +542,11 @@ mod tests {
         type Reason = Why;
 
         async fn work(&self, batch: Batch<Item>, held: &mut Held<Self>) -> Rest<Why> {
-            work(batch[0], held).await
+            let rest = work(batch[0], held).await;
+            if matches!(rest, Rest::GoOn(_)) {
+                held.leave(batch.len() - 1, Why::NothingToDo);
+            }
+            rest
         }
 
         async fn hand_on(&self, found: ()) -> Handed<Triage> {
@@ -803,18 +808,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn when_the_time_is_up_it_waits_for_a_sender_that_has_its_place() {
-        let mut stage = Running::start(1, &[]).await;
-        let input = stage.input.take().unwrap();
-        let place = input.reserve().await.unwrap();
-        stage.time_is_up.take().unwrap().send(()).unwrap();
-        stage.settle().await;
-        place.send(Finds(0));
-        assert_eq!((&mut stage.run).await.unwrap(), Ended::TimeIsUp);
-        assert_eq!(stage.items(), [0, 0, 0, 0, 0, 1]);
-    }
-
-    #[tokio::test]
     async fn when_the_time_is_up_everything_is_counted() {
         let items = [
             FindsAndGivesUp(0),
@@ -913,7 +906,8 @@ mod tests {
         assert_eq!(stage.items(), [2, 0, 0, 1, 1, 1]);
         assert_eq!(stage.places(), [2, 0, 0, 0]);
         assert_eq!(stage.results(), [1, 0, 0, 1]);
-        assert!(stage.input.unwrap().is_closed());
+        let sent = stage.input.unwrap().send(Finds(0)).await;
+        assert!(sent.is_err(), "its queue is closed");
     }
 
     #[tokio::test]

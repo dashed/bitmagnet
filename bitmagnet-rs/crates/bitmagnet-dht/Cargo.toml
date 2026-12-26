@@ -11,6 +11,7 @@ description = "BitTorrent DHT KRPC contracts and owned Tokio runtime."
 bendy.workspace = true
 bitmagnet-bloom = { path = "../bitmagnet-bloom" }
 bitmagnet-common = { path = "../bitmagnet-common" }
+bitmagnet-hash-rest = { path = "../bitmagnet-hash-rest" }
 bitmagnet-routing-tree = { path = "../bitmagnet-routing-tree" }
 fastrand.workspace = true
 getrandom.workspace = true
@@ -23,7 +24,7 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-ephyra = "=0.0.1"
+bitmagnet-campaign = { path = "../bitmagnet-campaign" }
 serde_json.workspace = true
 sha2 = "0.10"
 tokio = { workspace = true, features = ["test-util"] }

@@ -25,13 +25,14 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `job_due_now.spock` | If a user asks for a job, is one due after the commit, also if the crawler or a worker holds the one that waits for its next try? | Yes, with 2 users beside the crawler. In two statements, no. See [below](#a-job-that-is-due-now) |
 | `ensure_job.spock` | If a transaction changes a torrent and asks for a job, does a job read the change, also if one for the same torrents waits, runs or ends just then? | Yes, with 2 torrents, 2 transactions at a time and 3 in all. See [below](#a-job-for-a-change) |
 | `metadata_admission.spock` | A peer has sent metadata with the right hash. Is the torrent saved, left for another time, or is its hash blocked for good? | It is saved exactly if it keeps the rules, and blocked only if we don't want it. The crawler doesn't use this decision yet. See [below](#which-metadata-is-saved) |
-| `crawler_save.spock` | Are the torrents that the crawler takes saved with a job that reads them, or counted as lost, whatever happens to the save? | Yes, with 2 crawlers and 2 torrents. See [below](#what-the-crawler-saves) |
+| `crawler_save.spock` | Are the torrents that the crawler takes saved with a job that reads them, whatever happens to the save, and does one that can't be saved cost no other? | Yes, with 2 crawlers and 2 torrents. See [below](#what-the-crawler-saves) |
 | `torrent_two_names.spock` | A torrent of versions 1 and 2 at once has two info hashes. Is it asked for again once we have it, and does it come back under one of them after somebody has deleted it under the other? | No, neither, since the crawler looks for both hashes. See [below](#a-torrent-with-two-info-hashes) |
 | `lost_replies.spock` | If a commit of a job fails, or its reply is lost, does each torrent end up written, deleted or named by a job? | Yes, with 3 torrents and up to 3 faults. See [below](#a-commit-whose-reply-is-lost) |
 | `delete_jobs.spock` | Does each torrent that the classifier deletes go away, and no other? | Yes in Rust. **No in Go.** See [below](#driving-the-real-worker-through-deletions) |
 | `blocked_hashes.spock` | Is the hash of a deleted torrent safe from the moment of the deletion, and who hears of it when? | Yes in Rust, where the transaction that deletes the torrent also writes the hash. **No in Go.** See [below](#where-a-blocked-hash-is-kept) |
 | `deletion_locks.spock` | Can transactions that delete torrents wait for each other? | Not ours: they take the torrents in the order of their hashes, and the filter last. Go's flush can still take two torrents in another order. See [below](#where-a-blocked-hash-is-kept) |
 | `lock_order.spock` | Can transactions wait for each other in a circle? | Not if each waits only for kinds of locks that come later than all it holds, takes several of one kind sorted and in one go, and counts what it took without waiting, and the claim on its other connection, as held. Without any one of these they can |
+| `two_statements.spock` | If PostgreSQL may take a bad plan for a read and a second statement is tried beside the first, does the read get the first answer that comes, and do slow reads not take the connections from each other? | Yes, with 3 reads and up to 3 connections, one of which is kept for second statements. No program has it yet. See [below](#a-read-with-two-statements) |
 | `shared_filter.spock` | Can real processes, ours and Go's, delete and block side by side without undoing each other's work or waiting for each other? | Yes, also if they are killed. Nobody deletes later what it reported as failed. See [below](#where-a-blocked-hash-is-kept) |
 | `stable_filter.spock` | Is a blocked hash found in the filter from then on? | **No.** The filter has a fixed size and forgets. See [below](#where-a-blocked-hash-is-kept) |
 | `queue_worker.spock` | Does a queue worker outlive a database error, wait before it polls again, take nothing after a stop, and stop in time? | Yes, both programs do. See [below](#one-loop-for-the-queue-workers) |
@@ -52,6 +53,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `dht_transactions.spock` | Does each query to another node end once, with that node's answer or error or because its time is up? | Yes, with two known limits. See [below](#the-open-queries-of-the-dht) |
 | `dht_addresses.spock` | Do our own queries and connections go to public addresses only, whatever others name, and does whoever asks us get a reply? | Yes. See [below](#whom-the-dht-programs-send-something-to) |
 | `dht_table.spock` | Is every node and hash that the map by address names there, after every change, and does a hash keep the last 50 peers? | Yes. See [below](#the-table-of-the-dht) |
+| `hash_rest.spock` | Does a hash that wasn't found rest before the next lookup, never too long, and no other hash? | Yes, if the crawler is set so. See [below](#a-hash-that-wasnt-found-rests) |
 | `maintenance_stop.spock` | Does the crawler's maintenance tell a stop from a child that ended by itself, whoever hears the stop first? | Yes. See [below](#the-end-of-the-crawlers-maintenance) |
 | `crawler_stages.spock` | Does each hash get through the stages of the crawler, or leave for a reason that is counted, also at a stop? | Yes, also if the stop takes too long. See [below](#the-stages-of-the-crawler) |
 | `metadata_exchange.spock` | Does the crawler take metadata from a peer only if it is what it asked for, and does it hear every peer that has it? | Yes. The code between the greeting and the comparison is proven for every size, the rest is driven. See [below](#metadata-from-one-peer) |
@@ -100,6 +102,18 @@ how it must end. The last step of a job compares that with what the tools report
 - a line did not run, or ended in another way: another rule, another step, fewer runs
 - something ran that has no line, or ran twice
 - a tool or a recording was missing or broken
+- a driver took another number of actions than its line says, or none. One that fails for want of a
+  database refuses every action too. So a driver that has to fail before its first step needs a line that
+  says where, such as `refused_enabled at State::take`
+- an action that a driver doesn't reach has no reason in the list: `never STEP: WHY`, below the line
+- a generated campaign had another seed or didn't get to a label: `reached LABEL; LABEL`, below the line
+
+**Generated campaigns run through `bitmagnet-campaign`.** No other crate may depend on Ephyra, and what this
+one passes on can generate, but not run. The function that judges a case returns either what the code was
+seen to do, which are the labels, or a refusal with a reason. **A label comes from the code's answer, from
+what it wrote or from what it asked for.** One that counts what was generated is there too if the code does
+nothing. A smaller case is taken only if it is refused for the same reason as the first one. Ephyra alone
+takes each that fails, so that a rare bug can end as a common one.
 
 `campaigns.txt` covers the models and what is tested against them. For all other tests: `cargo test` leaves the
 `#[ignore]`d ones out and passes. So the job `test` lists them all, each job that runs some uploads which ones as
@@ -209,11 +223,13 @@ in `late_because`. For the broken models in `campaigns.txt`, CI only shows which
 | The memory for what peers send | `internal/protocol/untrusted`, `bitmagnet-dht-crawler` | `dht_memory_budget.spock` | `drive-memory-budget.sh`, `spock_budget_drive_integration_test.go`; `drive-memory-budget-rust.sh`, `bitmagnet-dht-crawler/src/budget/drive.rs` | `campaigns.py drivers` |
 | Whom the DHT programs send something to | `bitmagnet-dht` | `dht_addresses.spock` | `drive-dht-addresses.sh`, `bitmagnet-dht/src/outbound_drive.rs` | `campaigns.py drivers`, and Semguard for the ways around it |
 | The table of the DHT | `bitmagnet-dht` | `dht_table.spock` | `drive-dht-table.sh`, `bitmagnet-dht/src/ktable_core_drive.rs` | `campaigns.py drivers` |
+| Hashes that rest | `bitmagnet-hash-rest`, `bitmagnet-dht` | `hash_rest.spock` | `drive-hash-rest-rust.sh`, `bitmagnet-dht/src/dht_tried_info_hashes_drive.rs` | `campaigns.py models` and `drivers` |
 | The stages of the crawler | `bitmagnet-dht-crawler` | `crawler_stages.spock`, histories in `crawler_stages_histories.rs` | `drive-crawler-stages.sh`, `crawler_stages_drive.rs`, `crawler_stages_histories.rs` | `campaigns.py drivers`, `cargo test -p bitmagnet-dht-crawler --lib histories` |
 | Metadata from one peer | `bitmagnet-metadata-exchange`, `bitmagnet-dht-crawler` | `metadata_exchange.spock`, histories in `peer_wire_meta_info_requester/histories.rs` | `drive-metadata-exchange.sh`, `peer_wire_meta_info_requester/drive.rs` | `campaigns.py drivers`, `cargo test -p bitmagnet-dht-crawler --lib histories` |
 | What whole crawlers find and save | `internal/dhtcrawler`, `bitmagnet-dht-crawler-app` and all that they are made of | worlds of `bitmagnet-crawler-network` | `bitmagnet-dht-crawler-app/tests/whole_crawler/`, which starts both programs | `cargo test --test whole_crawler`, in the job `crawler-network` |
 | The books of one stage | `bitmagnet-stage-ledger` | `stage_ledger.spock` | `drive-stage-ledger.sh`, `bitmagnet-stage-ledger/src/drive.rs` | `campaigns.py models` and `drivers` |
 | How a torrent search picks its backend | `bitmagnet-service`, `bitmagnet-search-serve`, `bitmagnet-search-query` | `search_route.spock` | `drive-search.sh`, `bitmagnet-service/src/search_drive` | `campaigns.py drivers` |
+| A read with two statements | `Racer` in `bitmagnet-db` | `two_statements.spock` | `drive-two-statements.sh`, `racer_drive.rs`; `racer_pg.rs` for what is left behind | `campaigns.py drivers`, `cargo test --test racer_pg` |
 | What a server says about its health | `bitmagnet-service` | `health.spock` | `drive-health.sh`, `bitmagnet-service/src/health/drive.rs` | `campaigns.py drivers` |
 | What a user changes, beside a worker | the changes in `bitmagnet-graphql`, `bitmagnet-processor`, `bitmagnet-queue`, `bitmagnet-blocking` | `user_changes.spock` | `drive-changes.sh`, `bitmagnet-graphql/tests/changes_drive/` | `campaigns.py drivers`, and a step that looks for the evidence |
 | What a torrent search finds, over JSON and in Go | `bitmagnet-api`, `bitmagnet-service`, `bitmagnet-search-query`, `internal/gql` | `bitmagnet-api/tests/go_parity/` | `go_parity/main.rs`, which starts both servers | `cargo test --test go_parity` |
@@ -655,21 +671,37 @@ because the model doesn't take that step then. The two ways above are driven too
 
 The crawler collects up to 1,000 torrents, and saves them with their jobs in one transaction. An active
 job for the same torrents used to roll back all of them, in Go and in Rust. Now the writer asks for its
-jobs as [above](#a-job-for-a-change). After an error that has nothing to do with the batch, such as a
-broken connection or a deadlock, it saves the batch again, three times at most.
+jobs as [above](#a-job-for-a-change).
+
+One name that PostgreSQL refuses, or a restart of PostgreSQL, used to cost the Rust crawler the whole
+batch too. Now it asks of each error what that says about the batch:
+
+| Error | What the crawler does |
+| --- | --- |
+| A lock that somebody keeps, a deadlock, no connection, no right, a full disk | It saves the same batch again, for as long as it takes |
+| A value that is refused, too much time or memory | It halves the batch, down to one torrent |
+| Anything else, such as a connection that breaks | It saves the same batch again. After three times it halves it |
+
+A torrent that is not refused is given up only if PostgreSQL can save something else at that moment. If
+a commit got no reply, the batch may be saved. Then it is not halved, and counts as unknown if no later
+try succeeds.
 
 `crawler_save.spock` has two crawlers whose batches overlap, and jobs that wait, run and fail. A
-statement can fail, a commit can fail, its reply can get lost, and a crawler can be killed. The rules:
+statement can fail for each of these reasons, PostgreSQL can be unable to save anything for a while, a
+commit can fail, its reply can get lost, and a crawler can be killed. The rules:
 
 - Each torrent that is new or has changed has a job that will read it as it is now, or has been read.
-- A batch is saved whole, or nothing of it is.
-- What a crawler counts as saved is saved, and what it counts as rejected is not. If it got no reply to
-  a commit and gives up, it counts the batch as unknown.
-- An active job costs no batch, and neither does one error that may pass.
+- A batch is saved whole, or nothing of it is. If it was halved, that goes for each half.
+- What a crawler counts as saved is saved, and what it counts as refused or given up is not.
+- An active job costs no torrent, and neither does one error that may pass.
+- No torrent is lost because of another one in its batch.
+- No torrent is given up while PostgreSQL can save nothing.
 
-`as_before` is what Go and Rust did, and breaks the last rule. The `bug_` models show why a job can't be
-skipped if one is active, or added after the commit: a job that runs may have read the torrents before
-they changed, and a crawler can be killed in between.
+`as_before` is what Go and Rust did, and loses a batch to an active job. The `bug_` models show why a job
+can't be skipped if one is active, or added after the commit: a job that runs may have read the torrents
+before they changed, and a crawler can be killed in between. Three more are about the last two rules: a
+crawler that doesn't halve, one that doesn't ask whether anything can be saved, and one that asks before
+the try and not after it.
 
 `drive-crawler-save.sh` has the real worker and the real writer take each step on PostgreSQL. All their
 connections go through a proxy that holds each `BEGIN` and `COMMIT` until a step decides what becomes of
@@ -679,9 +711,14 @@ to an active job, one that saves nothing, and one each that takes a missing repl
 for a missing reply.
 
 Two generated campaigns are beside it. In `crawler_saves` two crawlers, two workers and others who ask
-for jobs run at once on real batches of up to 180 torrents, with failing statements, lost replies and
-kills. At the end the last change of each torrent must have been read. `crawler_rows` gives generated
+for jobs run at once on real batches of up to 180 torrents, with failing statements, lost replies, kills,
+and up to two torrents that PostgreSQL refuses. Each try must end as in the table, and at the end the last
+change of each torrent must have been read. `crawler_rows` gives generated
 info dictionaries to the crawlers in Go and in Rust, and compares all rows that they write.
+
+Not in the model, but as cases in `save_pg/`: a real lock, a torrent that really takes too long, a commit
+that is never answered, and one that PostgreSQL refuses. `sources` has them for the crawler's other writer,
+which counts how often a torrent was seen. It doesn't save again what may be saved.
 
 ```sh
 export BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL=...   # migrated, and used by nothing else
@@ -1326,6 +1363,40 @@ time into the watermark file: that costs a read and a commit per page. If deleti
 been pruned, or the watermark is lost, run the backfill into an empty directory. It also writes the
 watermark from which the server goes on.
 
+### A read with two statements
+
+For some questions nobody can say beforehand which statement is fast. A word in three torrents and
+one in a million look the same to PostgreSQL's planner. To sort hits by date, it can follow the dates
+until it has a page, which is right for the frequent word. Or it can collect all hits and sort them,
+which is right for the rare one. The wrong choice takes minutes.
+
+`Racer` in `bitmagnet-db` runs the first statement alone for a while, and then the second one beside it.
+The first answer counts, and the other statement is ended in PostgreSQL before the reader gets it. An
+error of one is no answer as long as the other one may still have one.
+
+A read with two statements needs two connections, and a pool has few. So one connection is kept for
+second statements, and all others are for reads. The model shows why:
+
+| Design | What goes wrong |
+| --- | --- |
+| A second statement starts only if a connection is free (`bug_only_if_one_is_free`) | As many slow reads as there are connections, and none of them gets its second statement |
+| It also waits for one, in front of later reads (`bug_waits_in_front_of_others`) | Two slow reads take four connections, and a third one waits although only two are under way |
+| One is kept, but a second statement that failed holds it (`bug_keeps_the_place_of_a_failed_one`) | The next slow read has no help until that read is over |
+
+With one connection there is no second statement. The kept one is shared, so of several slow reads one
+has its second statement at a time. They get on one after the other, and not all at once.
+
+In the `test` blocks, Spock picks who asks, who gets late, which statement answers or fails, and who
+leaves. The driver has a real `Racer` do it on PostgreSQL. The statements wait for locks that the driver
+holds. After each step it reads from `pg_stat_activity` what runs, and compares that with the model.
+`racer_pg.rs` has what the model leaves out: the time limit, a statement that ignores the request to
+end, and that the next read finds the connections as they were.
+
+```sh
+export BITMAGNET_SEARCH_TEST_DATABASE_URL='postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable'
+spock test docs/dev/rust-rewrite/spec/two_statements.spock
+```
+
 ### Driving the real health check
 
 The `test` blocks in `health.spock` have Spock pick what happens, and the real health check answer:
@@ -1835,6 +1906,7 @@ it, no other peer has anything else to send, since the same bytes have the same 
 | Why                                                                                                                             | What becomes of the hash               |
 | ------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------- |
 | The peer or the connection failed                                                                                               | The next peer is asked                 |
+| There was no room for what it sent                                                                                              | The same. It is counted apart          |
 | Our parser can't read the metadata, or it is of a version that we don't know                                                    | The lookup ends. It may be found again |
 | We can read it, and it can't be saved: it has the hash of its other version, or more bytes or files than fit into their columns | The same. It is counted apart          |
 | We don't want it: the name has fewer than 8 bytes, the files have fewer than 1,024, or a text is no UTF-8 or has a zero byte    | It is blocked for good                 |
@@ -1843,16 +1915,19 @@ So metadata that our parser can't read is asked for once, since every other peer
 the parser loses no torrent for good. Only what Go blocks is blocked, and only if nothing else is wrong with it.
 
 `metadata_admission.spock` has one hash, metadata with any of these defects, and lookups with up to three peers that
-have the metadata or fail. The rules are that only what keeps all rules is saved, that nothing else is blocked than
-what we don't want, that nobody is asked for the same bytes again, that a failed peer isn't the end while others are
-left, and that each lookup is counted under what became of it. As long as the hash is found again and somebody has the
-metadata, a good torrent is saved at last, also if a later version of the parser has to mend a mistake first.
+have the metadata, fail, or send more than there is room for. The rules are that only what keeps all rules is saved,
+that nothing else is blocked than what we don't want, that nobody is asked for the same bytes again, that no peer is
+asked twice, that a failed peer isn't the end while others are left and there is time, that nobody is asked once it is
+too late, and that each lookup is counted under what became of it. As long as the hash is found again and somebody has
+the metadata, a good torrent is saved at last, also if a later version of the parser has to mend a mistake first.
 
 Each `bug_` model breaks one of them, among them one that refuses everything, one that overlooks a name that is one
-byte too short, and one where one reason more blocks a hash.
+byte too short, one where one reason more blocks a hash, one that makes one attempt too many, and one that asks on when
+it is too late.
 
 The decision is in a crate of its own, `bitmagnet-metadata-rules`, and
-[proven](../../../../bitmagnet-proofs/README.md#which-metadata-is-saved) for all facts. **The crawler doesn't use it
+[proven](../../../../bitmagnet-proofs/README.md#which-metadata-is-saved) for all facts. So is the order in which the
+peers are asked, and when that ends, for any number of peers. **The crawler doesn't use it
 yet,** so this says nothing about the crawler that runs. No driver takes these steps in the real code yet either.
 
 ### A split that follows the measurements
@@ -2019,6 +2094,9 @@ an answer, an error or nothing comes, somebody changes a torrent, the page close
 - The app says that a change is done, or that it isn't, only if that is so. If no answer comes, it says that it
   doesn't know: the server may have done it, or may still do it.
 - A late answer changes nothing. One that the page waits for is shown.
+- Each question goes the way that was chosen when the page was loaded, over GraphQL or over JSON, also after
+  an error. A change is sent once, so never both ways. `both_ways` looks at this with every list that a server
+  can deliver the page with, and with 3 requests, in 30,384 states. The way changes nothing about the rest.
 - Each question and each change ends, also if the server never answers (`every_question_ends`, with 2
   questions and 4 requests).
 
@@ -2029,10 +2107,13 @@ answer counted as an error, and the page didn't ask again. So it went on showing
 
 The `test` blocks run the real code, `useQuestion`, `useChange` and the client in `webui-react/src/api`,
 with the real React Query and React, in a page without a browser (`webui-react/src/test/drive.tsx`). The
-server behind `fetch` and the time are the driver's. It reads the state from the page, from what the server
+server behind `fetch`, with both APIs, and the time are the driver's. It reads the state from the page, from what the server
 got and from what React Query remembers. The broken versions are edits in the real source, which
 `webui-react/scripts/drive.mjs` makes while it loads, but for `bug_the_last_answer_wins`: that is a page
 that asks by itself.
+
+A history can begin with a list. The app can't send a change over JSON yet, so the driver also shows that a
+name on the list that this build can't do stays at GraphQL.
 
 Not in here: two pages that ask the same, two changes at once, the pages themselves, and what an answer says.
 If the server makes a change after the app has given up on it and asked again, the page doesn't learn of it.
@@ -2172,6 +2253,38 @@ lists to the real core, and compares each result with putting one peer after the
 
 ```sh
 spock test docs/dev/rust-rewrite/spec/dht_table.spock     # needs no database
+```
+
+## A hash that wasn't found rests
+
+Nodes name the same hashes again and again. If a lookup of one fails, the next one at once would hardly do
+better. With `DHT_CRAWLER_REST_FAILED_HASHES` such a hash rests: 1 hour after the first failure, then 2, 4 and
+6 hours, and 6 hours at once if its metadata can't be read. It is off by default. `half` rests only half of the
+hashes, chosen by their last two bits, to compare them with the others.
+
+`hash_rest.spock` is the model of that, with the memory of failures, the filter of hashes that went on lately,
+and the time at which a node is asked again. These hold after every step:
+
+- Only a hash that a lookup has failed for rests, and nobody rests for longer than the longest rest.
+- Only the end of a lookup changes what is remembered. Another sample of a hash that rests doesn't.
+- Each end counts as it should. If a node doesn't answer, that says nothing about the hash.
+- The memory has a fixed size. If it is full, the hash whose rest is over first makes room.
+- As many hashes of a sample go on as may. One that rests takes no place of another.
+
+A hash that keeps turning up is looked up again and again, until it is found. Each `bug_` model breaks one of
+these.
+
+The `test` blocks run the real `DhtTriedInfoHashes`, and the code that goes through a sample, with a clock that
+the driver sets (`bitmagnet-dht/src/dht_tried_info_hashes_drive.rs`). The filter in it forgets after a time and
+not at random, and the memory has two places. How long a hash rests, and what is remembered of it, is also
+[proven](../../../../bitmagnet-proofs/README.md) for the real code. What calls it in the stages of the crawler
+has tests alone.
+
+One thing differs from the model on purpose: the Rust crawler asks a node again soon if any of its hashes goes
+on, also one that failed before. In the model that is the flaw `SoonForTheSame`, and the driven model has it.
+
+```sh
+spock test docs/dev/rust-rewrite/spec/hash_rest.spock     # needs no database
 ```
 
 ## The end of the crawler's maintenance
@@ -2393,11 +2506,42 @@ cargo test -p bitmagnet-crawler-network
 cargo test -p bitmagnet-dht-crawler-app --test whole_crawler
 ```
 
-What this doesn't show:
+### Worlds that Ephyra makes up
+
+`generated.rs` has a campaign, `whole_crawler`. Each of its worlds is drawn from the seed, down to the
+hashes, so the same seed gives the same network:
+
+- nodes that never answer, answer late, with an error or with something else, that forget the peers
+  they know of, have no counts, or leave on the way
+- peers that refuse, close, say nothing, lie, or break off
+- torrents that the database has already, has with old counts, or has blocked. Names that are no text,
+  and more files than are saved
+- a database whose commits take seconds, one that rolls the first save back, and one whose reply to it
+  gets lost
+
+What a crawler must do with each torrent follows from the world. Some of it is luck, such as which of
+two nodes is asked first. Then only the rest is compared. The campaign fails for each kind of trouble
+that one of the programs never met.
+
+A rollback or a lost reply must hit a batch with torrents. The first trial runs also took a batch of
+counts for one. So they prove nothing about these two kinds for our crawler.
+
+Both crawlers leave a node alone for more than five minutes after an answer without a new hash, and
+what appears then would be found after the end of the test. So a node that has room for more names in
+its answer adds one that it made up, and that no peer has.
+
+`crowded.rs` is a world with more silent peers than a crawler has places. The good ones appear after
+those, so a crawler that doesn't get its places back saves none of them.
+
+### What this doesn't show
 
 - Anything about the real network: who is there, what they send, and how many of them answer.
-- Load. The world is small, and all its nodes answer.
-- A database that is slow or fails, and a crawler that is stopped or killed on the way.
+- Load, and how fast a crawler is. The worlds are small.
+- A crawler that is stopped or killed on the way, and a database that goes away.
+- How long a crawler takes. In a network of a few nodes, both can take minutes until they ask a node for
+  hashes again: only a node that hasn't answered for five seconds is asked, and an answer about its
+  neighbours counts too. The campaign waits for that, and prints who was late and what it asked
+  in that time.
 
 ## Reading the standby counter
 
@@ -2743,9 +2887,9 @@ time or memory.
   the real follower and the backfill give it the time of the creation is a test in `follow_pg/cases.rs`.
 - `crawler_save.spock` has two torrents, and up to three batches with one fault or two with three. The
   tests on the real crawler go up to four batches with six faults, so that every step is common, and that
-  far only their random runs have looked. A worker reads the torrents once, at the claim. A connection
-  that is dead but not closed holds up the real crawler for as long as the system keeps it, which is in
-  no model.
+  far only their random runs have looked. A worker reads the torrents once, at the claim. A batch has at
+  most two torrents, so it is halved once. Larger ones are in the generated runs. Where 100 torrents stand
+  for one, the only error is a lock.
 - `torrent_two_names.spock` has two torrents, or one if the filter is wrong. All that waits is saved in
   one batch, and a torrent that is asked for always comes. It leaves out two crawlers at once: then both
   can save the same torrent, each under another hash. The Go driver's list of blocked hashes is

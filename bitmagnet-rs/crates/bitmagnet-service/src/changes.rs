@@ -44,7 +44,7 @@ pub enum ChangeError {
 impl From<BoundedError> for ChangeError {
     fn from(error: BoundedError) -> Self {
         match error {
-            BoundedError::TimedOut => Self::TimedOut,
+            BoundedError::TimedOut | BoundedError::TooLong => Self::TimedOut,
             BoundedError::Database(error) => Self::Failed(error),
         }
     }

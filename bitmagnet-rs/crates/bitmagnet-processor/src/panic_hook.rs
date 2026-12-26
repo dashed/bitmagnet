@@ -1,19 +1,16 @@
-//! A panic hook that redacts `api_key` query values from what it prints.
-//!
-//! Rust's default hook prints a panic's message to stderr as it is, and the
-//! worker's stderr goes to the cluster's log store. A panic whose message
-//! names a TMDB request URL would put the key there.
+//! A panic hook that prints each URL without its query, as an error of a job
+//! shows it. Rust's default hook prints a panic's message to stderr as it is.
 
 use std::backtrace::{Backtrace, BacktraceStatus};
 use std::io::Write;
 use std::panic::PanicHookInfo;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::worker::redact_api_key;
+use bitmagnet_queue::without_url_queries;
 
 /// Replace the panic hook with one that prints the default hook's report,
 /// `thread '<name>' panicked at <file>:<line>:<column>:` and then the
-/// message, with every `api_key` query value redacted ([`redact_api_key`]).
+/// message, with each URL without its query ([`without_url_queries`]).
 /// A backtrace follows when `RUST_BACKTRACE` asks for one; otherwise the
 /// first panic notes how to get one, as the default hook does. Unlike the
 /// default hook, it does not print the OS thread id.
@@ -47,7 +44,7 @@ fn panic_report(info: &PanicHookInfo<'_>) -> String {
         ),
         _ => {}
     }
-    redact_api_key(&report)
+    without_url_queries(&report)
 }
 
 #[cfg(test)]
@@ -59,12 +56,12 @@ mod tests {
     /// Set in the child process this test runs.
     const CHILD: &str = "BITMAGNET_PANIC_HOOK_TEST_CHILD";
 
-    /// A process with the hook prints a panic carrying an API key as the
-    /// default hook would, with the key redacted, and never prints the key.
+    /// A process with the hook prints a panic whose message has a URL as the
+    /// default hook would, but without the query.
     /// The test runs itself in a child process, which installs the hook and
     /// panics, so the hook never replaces this harness's own.
     #[test]
-    fn a_panic_prints_its_api_key_redacted() {
+    fn a_panic_prints_a_url_without_its_query() {
         if std::env::var_os(CHILD).is_some() {
             install_redacting_panic_hook();
             panic!(
@@ -73,7 +70,7 @@ mod tests {
         }
         let output = Command::new(std::env::current_exe().expect("the test binary"))
             .args([
-                "panic_hook::tests::a_panic_prints_its_api_key_redacted",
+                "panic_hook::tests::a_panic_prints_a_url_without_its_query",
                 "--exact",
                 "--nocapture",
                 "--test-threads=1",
@@ -92,7 +89,7 @@ mod tests {
         );
         assert!(
             stderr.contains(
-                ":\nTMDB request http://tmdb.invalid/3/configuration?api_key=REDACTED&language=en \
+                ":\nTMDB request http://tmdb.invalid/3/configuration?… \
                  fell over\nnote: run with `RUST_BACKTRACE=1`"
             ),
             "{stderr}"

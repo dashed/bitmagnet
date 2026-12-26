@@ -616,3 +616,43 @@ edits = [
 caught_by = [
   { program = "crawler", test = "stage::tests::while_it_works_on_a_batch_the_rest_stays_in_the_queue", message = "left: (0, 0) right: (2, 10)" },
 ]
+
+[[bugs]]
+name = "a hash whose time is up rests as one whose peers were busy"
+file = "crates/bitmagnet-dht-crawler/src/request_meta_info.rs"
+edits = [
+  { old = """
+        } else if self.out_of_time {
+            Why::OutOfTime
+        } else if self.was_busy {
+            Why::Busy
+""", new = """
+        } else if self.was_busy {
+            Why::Busy
+        } else if self.out_of_time {
+            Why::OutOfTime
+""" },
+]
+caught_by = [
+  { program = "crawler", test = "request_meta_info::tests::it_says_how_a_lookup_ends_whose_time_is_up", message = "left: [([\"as_before\", \"0\", \"busy\"], 1)] right: [([\"as_before\", \"0\", \"failed\"], 1)]" },
+]
+
+[[bugs]]
+name = "a lookup that goes on to the metadata counts as found"
+file = "crates/bitmagnet-dht-crawler/src/get_peers.rs"
+edits = [
+  { old = "const GOES_ON: Option<DhtLookupEnd> = None;", new = "const GOES_ON: Option<DhtLookupEnd> = Some(DhtLookupEnd::Found);" },
+]
+caught_by = [
+  { program = "crawler", test = "get_peers::tests::it_says_how_each_lookup_ends_that_ends_here", message = "left: [([\"as_before\", \"0\", \"found\"], 1)] right: []" },
+]
+
+[[bugs]]
+name = "a lookup that the stop ends has failed"
+file = "crates/bitmagnet-dht-crawler/src/lookup_end.rs"
+edits = [
+  { old = "Rest::GivenUp => None,", new = "Rest::GivenUp => Some(DhtLookupEnd::Failed)," },
+]
+caught_by = [
+  { program = "crawler", test = "request_meta_info::tests::a_request_whose_question_the_stop_ends_is_given_up_and_not_done", message = "([\"as_before\", \"0\", \"failed\"], 1)" },
+]
