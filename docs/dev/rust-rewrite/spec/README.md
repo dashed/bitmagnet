@@ -38,6 +38,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `shared_filter.spock` | Can real processes, ours and Go's, delete and block side by side without undoing each other's work or waiting for each other? | Yes, also if they are killed. Nobody deletes later what it reported as failed. See [below](#where-a-blocked-hash-is-kept) |
 | `stable_filter.spock` | Is a blocked hash found in the filter from then on? | **No.** The filter has a fixed size and forgets. See [below](#where-a-blocked-hash-is-kept) |
 | `queue_worker.spock` | Does a queue worker outlive a database error, wait before it polls again, take nothing after a stop, and stop in time? | Yes, both programs do. See [below](#one-loop-for-the-queue-workers) |
+| `refused_settles.spock` | PostgreSQL never lets a worker settle a job, and that job comes first. Do the others get done, and this one after the repair? | Yes, while the worker has a place for each such job, and has tried them all before the first one is back |
 | `queue_cleanup.spock` | Do exactly the finished jobs go whose time is up, whoever cleans up, and is there always somebody who does? | Yes. **Before #33 not in every part.** See [below](#cleaning-up-finished-jobs) |
 | `cleanup_owner.spock` | Does the worker that cleans up get to it, with jobs all the time and with none, and do its jobs get their turn? | Yes, if every job ends. See [below](#cleaning-up-finished-jobs) |
 | `test_lists.spock` | Did every ignored test run in a job of `rust.yml`, although GitHub shows a list late, or that of an older attempt? | Yes, if `verified.py` compares the lists of the last attempts and wants one from each job. See [below](#what-ci-has-to-run) |
@@ -207,6 +208,7 @@ in `late_because`. For the broken models in `campaigns.txt`, CI only shows which
 | A line of an import | `internal/importer`, `bitmagnet-importer` | `import_parity.rs` | `import_parity.rs`, `live_import_test.go` | `cargo test --test import_parity`, in the job `live-go-parity` |
 | Deletions | `bitmagnet-processor` | `delete_jobs.spock`, jobs in `worker_pg/deletes.rs` | `drive-delete-worker.sh`, `delete_drive.rs`, `worker_pg/deletes.rs` | `campaigns.py drivers`, `cargo test --test worker_pg` |
 | Blocked hashes | `bitmagnet-blocking`, `bitmagnet-bloom`, and Go's `internal/blocking` | `shared_filter.spock`, filters in `bitmagnet-bloom` | `drive-shared-filter.sh`, `shared_filter_drive.rs`, `filter_pg.rs`, `partial.rs` | `campaigns.py drivers`, `cargo test --test filter_pg`, `cargo test -p bitmagnet-bloom` |
+| A job that PostgreSQL doesn't let a worker settle | `bitmagnet-queue`, `bitmagnet-processor` | `refused_settles.spock` | `drive-refused-settles.sh`, `refused_drive.rs`, `worker_pg/refused_settles.rs` | `campaigns.py drivers`, `cargo test --test worker_pg` |
 | When a queue worker claims, waits and stops | `bitmagnet-queue`, `bitmagnet-processor` and its two programs | `queue_worker.spock` | `drive-queue-worker.sh`, `queue_worker_drive.rs` | `campaigns.py drivers` |
 | The cleanup of finished jobs, and its switch from Go to Rust | `internal/queue/server`, `bitmagnet-queue`, `queue_delete_overdue_jobs()` | `queue_cleanup.spock`, `cleanup_owner.spock`, jobs in `cleanup_parity.rs` | `drive-queue-cleanup.sh`, `spock_cleanup_drive_integration_test.go`, `cleanup_drive.rs`, `cleanup_parity.rs`, `queue_pg.rs` | `campaigns.py drivers`, `cargo test --test cleanup_parity`, `--test queue_pg` |
 | Batches | `bitmagnet-queue`, migrations 37 to 39, and `internal/processor/batch/queue` | `batch_queue.spock` | `drive-batch-worker.sh`, `batch_drive.rs`, `handler_integration_test.go` | `campaigns.py drivers`, `go test` |
@@ -705,6 +707,11 @@ A torrent that is not refused is given up only if PostgreSQL can save something 
 a commit got no reply, the batch may be saved. Then it is not halved, and counts as unknown if no later
 try succeeds.
 
+Before it saves, it asks which torrents of the batch are blocked, and which are there under another hash.
+A question has a minute for its answer. Without one it asks again, for as long as it takes, as nobody can
+say whether the batch may be saved. The triage asks in the same way before it drops a hash or asks peers
+for its torrent. Go drops the whole batch there.
+
 `crawler_save.spock` has two crawlers whose batches overlap, and jobs that wait, run and fail. A
 statement can fail for each of these reasons, PostgreSQL can be unable to save anything for a while, a
 commit can fail, its reply can get lost, and a crawler can be killed. The rules:
@@ -715,19 +722,21 @@ commit can fail, its reply can get lost, and a crawler can be killed. The rules:
 - An active job costs no torrent, and neither does one error that may pass.
 - No torrent is lost because of another one in its batch.
 - No torrent is given up while PostgreSQL can save nothing.
+- Nothing is saved as long as the question about it has no answer.
 
 `as_before` is what Go and Rust did, and loses a batch to an active job. The `bug_` models show why a job
 can't be skipped if one is active, or added after the commit: a job that runs may have read the torrents
 before they changed, and a crawler can be killed in between. Three more are about the last two rules: a
 crawler that doesn't halve, one that doesn't ask whether anything can be saved, and one that asks before
-the try and not after it.
+the try and not after it. And without an answer a crawler can neither go on nor give up.
 
 `drive-crawler-save.sh` has the real worker and the real writer take each step on PostgreSQL. All their
 connections go through a proxy that holds each `BEGIN` and `COMMIT` until a step decides what becomes of
-it. The jobs are claimed and settled by the Rust queue, with a handler that only reads the torrents.
-What is saved is read over other connections. Four `bug_` tests must fail: a crawler that loses its batch
-to an active job, one that saves nothing, and one each that takes a missing reply for success and success
-for a missing reply.
+it. What it asks goes through another one, which can hold every answer. The jobs are claimed and settled
+by the Rust queue, with a handler that only reads the torrents. What is saved is read over other
+connections. Five `bug_` tests must fail: a crawler that loses its batch to an active job, one that saves
+nothing, one each that takes a missing reply for success and success for a missing reply, and one that
+saves without an answer.
 
 Two generated campaigns are beside it. In `crawler_saves` two crawlers, two workers and others who ask
 for jobs run at once on real batches of up to 180 torrents, with failing statements, lost replies, kills,
@@ -795,7 +804,8 @@ programs do:
 | No database at the start | exits with 1 | the same |
 | Nothing is due | polls again after the interval | the same, give or take a jitter if one is set |
 | A job is done | polls again at once | the same |
-| The claim or the settle fails | logs it, and polls again after the interval | the same |
+| The claim fails, or PostgreSQL gives no answer | logs it, and polls again after the interval | the same |
+| PostgreSQL refuses the settle | the same | logs it, skips the job for a while, and polls again at once |
 | The handler fails or takes too long | the job is tried again later | the same |
 | It cannot take a job | takes every job of its queue | leaves it, and skips it for a while |
 | `SIGTERM` while it waits | exits with 0 | the same |
@@ -832,6 +842,25 @@ each database error the worker's `/metrics` must have counted it.
 | `bug_batch_waits_for_its_job` | With a grace of an hour: refused when the time that a stop gives is over, as the worker still runs |
 | `bug_batch_is_restarted_at_once` | With a supervisor that ends it at an error and starts it again: refused at the error, as it polls without a pause |
 | `bug_process_torrent_refuses_everything` | Refused at the first job that it does not take |
+
+### Driving a worker that can't settle a job
+
+`drive-refused-settles.sh` takes the steps of `refused_settles.spock` with the real `process_torrent`
+worker, one poll at a time. A trigger refuses to settle two of the three jobs, until the step `repair`. The
+worker has the rights of its role and its usual ten minutes for such a job, and the driver moves the clock on
+by four minutes before each poll. So a job is left alone for two polls, as in the model.
+
+A job counts as waiting only if its whole row is as it was. What a refused settle has tried is gone with
+the rollback, so the trigger also counts the tries in a sequence, which keeps them.
+
+| Test | Result |
+| --- | --- |
+| `process_torrent_worker` | The jobs behind the two are done, and these as well after the repair |
+| `before_the_repair` | The same without a repair, so that every run has polls in which both are refused |
+| `with_one_place` | With room for one job only, the other one is tried again and again, as the model says |
+| `bug_forgets_it_at_once` | If it leaves no job alone: refused at the next poll, which tries the same job |
+| `bug_leaves_it_alone_for_ever` | Refused at the poll at which the job should have been tried again |
+| `bug_gives_it_up` | If the job ends as failed: refused at that poll |
 
 ```sh
 export BITMAGNET_QUEUE_TEST_DATABASE_URL=...   # migrated, and used by nothing else
@@ -1278,6 +1307,7 @@ committed, as only the path server did.
 | --- | --- | --- |
 | `main_follower`, `main_follower_longer`, `path_follower` | As it is | Agree at every step |
 | `main_follower_prunes`, `path_follower_prunes` | As it is. Deletions are pruned at any moment, or a prune is rolled back | Agree at every step |
+| `main_follower_prunes_what_it_read_last` | As it is. Each deletion is read in a window that ends at its very time, and pruned right after | Agree at every step |
 | `main_follower_power_cuts`, `path_follower_power_cuts` | As it is, with two failures or power cuts in a run | Agree at every step |
 | `before_a_large_window_is_refused` | Fails a window with more deletions than a page, as before | Be caught |
 | `before_a_classification_is_ignored` | Does not read `torrent_contents`, as before | Be caught |
@@ -2672,6 +2702,11 @@ other. Which indexes an address has comes from SHA-1, and is compared with Go fo
   the standard library reads between the `i` and the `e`. That library is taken on trust for this, both for its parser
   and for ASCII being UTF-8. With its real parser, numbers of up to 5 digits come out as they are written.
 - An ID is a string of 20 bytes.
+- No string and no number makes the decoder panic, and it reads nothing beyond the message for one, however long the
+  message is and whatever is in it. The same goes for a yes or no, an ID, and any of these in lists with only that.
+- One loop reads the entries of every container. After each entry less of the message is left, and the place never leaves
+  the message: that is proven for every message. So the loop ends, since a length can't fall for ever. As a whole it is
+  proven for up to 6 bytes.
 - A value that nobody asked for is skipped without leaving the input: that ends inside it and behind the place where it
   began, or is an error. This holds for up to 12 bytes, at every place in them and at every depth. Each function has a
   proof of its own, with stand-ins for those that it calls. A stand-in may do anything that the proof of the real one
@@ -2855,6 +2890,9 @@ time or memory.
 - `expired_jobs.spock` has two jobs, and a poll is one step. A deadline passes only while no worker has
   the job. If it passes during the work, the job ends as it would have without one: neither worker looks
   again. Whether a job counts as expired at the very instant of its deadline is not tested.
+- `refused_settles.spock` has two jobs that can't be settled and one that can, and one worker. It counts all time
+  in polls. The driver takes single polls, so that the loop doesn't pause in between is only tested, in
+  `worker_pg::refused_settles`. So is a server that is in trouble itself.
 - `batch_queue.spock` has two batches over the same four pages, one batch worker, and at most two page
   jobs that run at once. Its driven runs kill the worker between its insert and its settle, not in the
   middle of a statement.

@@ -53,6 +53,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Queue | [Every program that changes a torrent calls `ensure_process_torrent_jobs` in the same transaction](#every-change-asks) | none | L4 | P0 |
 | Queue | [Splitting, a retry, a crash or a lost reply never loses a torrent of a job](#worker-keeps-torrents) | L1, L2, L3 | L5 | P1 |
 | Queue | [A worker outlives errors of the database, waits before it polls again, takes nothing after a stop, and stops in time](#worker-loop) | L1, L2, L3, L4 | L4 | P1 |
+| Queue | [A job that PostgreSQL doesn't let the `process_torrent` worker settle holds up no other, and is done once the cause is repaired](#refused-settles) | L1, L2, L3 | L3 | P1 |
 | Queue | [A batch plans each torrent that it selects exactly once, and ends](#batch-plan) | L1, L3, L5 | L5 | P1 |
 | Queue | [After a batch is requested, a job reads every torrent that it selects, also if equal jobs wait or run](#batch-jobs) | L1, L2, L3 | L3 | P1 |
 | Queue | [Each queue worker does its work with the rights that are listed for it, and no others](#worker-rights) | none | L3 | P1 |
@@ -92,11 +93,11 @@ Every packet from the network becomes a message that keeps the rules, or an erro
 - **Programs:** `bitmagnet-dht-crawler-app`
 - **Choke points:** Semguard's rule [`dht-decoder`](../../../bitmagnet-rs/.semguard/rules/dht-decoder.dl)
 - **Ways around it:** none known
-- **Now:** none. Whole messages: fixed cases, and recorded answers of Go. The smallest parts are proven for every input: what a string, a number and an ID are, and where a container starts and ends. Skipping a value that nobody asked for never leaves the input, which is proven for up to 12 bytes. For fixed keys and lengths, and any content in the strings, it is proven that an odd entry in `values` costs no other one, that an `ip` without a port costs nothing, and that each of the five kinds of queries and seven kinds of answers brings what was in it. Numbers are fixed there, such as the port 6881.
-- **Evidence:** `harness bitmagnet_dht::inbound::proofs::*`, `harness bitmagnet_dht::inbound::message_proofs::*`, `harness bitmagnet_dht::inbound::answer_proofs::*`, `harness bitmagnet_dht::inbound::skip_proofs::*`
-- **Refused:** 49 bugs planted in the code by [`kani_controls.py`](spec/kani_controls.py), in CI
+- **Now:** none. Whole messages: fixed cases, and recorded answers of Go. The smallest parts are proven for every input: what a string, a number and an ID are, and where a container starts and ends. None of them makes the decoder panic or reads beyond the message, whatever its length. Skipping a value that nobody asked for never leaves the input, which is proven for up to 12 bytes. For fixed keys and lengths, and any content in the strings, it is proven that an odd entry in `values` costs no other one, that an `ip` without a port costs nothing, and that each of the five kinds of queries and seven kinds of answers brings what was in it. Numbers are fixed there, such as the port 6881.
+- **Evidence:** `harness bitmagnet_dht::inbound::proofs::*`, `harness bitmagnet_dht::inbound::message_proofs::*`, `harness bitmagnet_dht::inbound::answer_proofs::*`, `harness bitmagnet_dht::inbound::any_message_proofs::*`, `harness bitmagnet_dht::inbound::skip_proofs::*`
+- **Refused:** 52 bugs planted in the code by [`kani_controls.py`](spec/kani_controls.py), in CI
 - **Missing:** Proofs about messages with any number in them (with any four digits in a port Kani needs more than 4 GB), and about messages of any form, so this has no level 5 yet.
-- **Architecture:** None before the proof: `decode_inbound` is the only way in.
+- **Architecture:** One loop reads the entries of all containers. `decode_inbound` is the only way in.
 - **Way to L5:** Kani on the real decoder: for every packet up to a stated length it ends, stays inside its input and accepts only what keeps the rules. Contracts on the small functions for every length.
 - **Done when:** The harnesses run in CI, each kind of message is shown to be reachable, and two planted bugs for each rule are refused.
 - **Depends on:** [#218](https://github.com/dashed/bitmagnet/issues/218), [#38](https://github.com/dashed/bitmagnet/issues/38)
@@ -423,7 +424,7 @@ A torrent is saved together with a job that will read it, or not at all, and one
 - **Specification:** `docs/dev/rust-rewrite/spec/crawler_save.spock`
 - **Evidence:** `model crawler_save::*`, `driver crawler_save::*`
 - **Runs too, and counts for no level:** `generated crawler_saves`, `generated crawler_rows`
-- **Refused:** L2: 13 in the same campaigns; L3: 4 in the same campaigns
+- **Refused:** L2: 15 in the same campaigns; L3: 5 in the same campaigns
 - **Bounds:** Two torrents and up to three batches in the model, so a batch is halved once. The generated runs have batches of up to 180 torrents.
 - **Missing:** For level 5, that function and the proof about it.
 - **Architecture:** What the writer does after each answer of the database becomes a function without a database and without a clock, in a crate of its own.
@@ -542,7 +543,7 @@ Each job settles once, whoever fails, disconnects or dies, with Go beside it, th
 - **Evidence from elsewhere:** `driver queue_standby::*`: Here Go's own server stands by, to which the handoff gives the queue back. It runs no Rust
 - **Refused:** L2: 15 in the same campaigns; L3: 9 in the same campaigns
 - **Bounds:** Up to three jobs in the model, 100 histories with both real programs, and 50 with deadlines.
-- **Missing:** Nothing for level 3. Types keep a job from being settled twice, but nothing says so here yet.
+- **Missing:** Nothing for level 3. Types keep a job from being settled twice, but nothing says so here yet. A job whose process dies is not counted as tried.
 - **Architecture:** All claims go through one function. `process_torrent_pg.rs` still brings four statements of its own.
 - **Way to L4:** One statement with the admission as its parameter. `Held` is used up by the settle.
 - **Done when:** `SKIP LOCKED` on jobs is left in one file, and a second settle does not compile.
@@ -622,6 +623,24 @@ A worker outlives errors of the database, waits before it polls again, takes not
 - **Way to L4:** None beyond this.
 - **Done when:** It holds now: a worker with a loop of its own does not compile, as it can't claim.
 - **Depends on:** [#53](https://github.com/dashed/bitmagnet/issues/53)
+
+### refused-settles
+
+A job that PostgreSQL doesn't let the `process_torrent` worker settle holds up no other, and is done once the cause is repaired.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-queue/src/worker.rs`, `bitmagnet-rs/crates/bitmagnet-processor/src/worker.rs`
+- **Programs:** `bitmagnet-processor`
+- **Ways around it:** none known
+- **Now:** L1, L2, L3.
+- **Specification:** `docs/dev/rust-rewrite/spec/refused_settles.spock`
+- **Evidence:** `model refused_settles::*`, `driver refused_settles::*`, `test worker_pg::refused_settles::*`
+- **Refused:** L2: 3 in the same campaigns; L3: 3 in the same campaigns; 4 bugs planted in the code by [`planted/refused-settles.toml`](spec/planted/refused-settles.toml), when somebody starts them
+- **Bounds:** Two jobs that can't be settled, one that can, and one worker, in the model and in 70 runs of the real one. The driver takes single polls. That the loop doesn't pause between them is only tested, and so is a server that is in trouble itself.
+- **Missing:** Nothing for level 3. The worker leaves at most 1,024 jobs alone, for ten minutes each. If more of them come first, the others wait. The batch worker takes such a job again and again, as its claim can't skip one, and so does Go.
+- **Architecture:** None.
+- **Way to L3:** None beyond this.
+- **Done when:** It holds now: the driver agrees with the model, and refuses a worker that forgets the job at once, leaves it alone for ever, or gives it up.
+- **Depends on:** worker-loop, queue-one-owner
 
 ### batch-plan
 
@@ -920,14 +939,14 @@ The parsers and the classifier answer as Go's do.
 
 A search index has every change up to its watermark, also after a power cut or once old deletions are pruned, and catches up with a backlog of any size.
 
-- **Owner:** `bitmagnet-rs/crates/bitmagnet-search/src/writer.rs`
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-search/src/writer.rs`, `bitmagnet-rs/crates/bitmagnet-search/src/follow.rs`
 - **Programs:** `bitmagnet-search`
 - **Ways around it:** none known
 - **Now:** L1, L2, L3. PostgreSQL remembers how far old deletions were pruned, whoever does it. An index that has missed one stops, and its log asks for a new index.
 - **Specification:** `docs/dev/rust-rewrite/spec/index_follow.spock`, `docs/dev/rust-rewrite/spec/index_follow/IndexFollow.tla`
 - **Evidence:** `model index_follow::*`, `chart index_follow/*`, `driver index_follow::*`
 - **Runs too, and counts for no level:** `generated index_follow_*`, `test follow_pg::*`
-- **Refused:** L2: 20 in the same campaigns; L3: 9 in the same campaigns
+- **Refused:** L2: 20 in the same campaigns; L3: 9 in the same campaigns; 2 bugs planted in the code by [`planted/pruned-deletions.toml`](spec/planted/pruned-deletions.toml), when somebody starts them
 - **Bounds:** Before migration 44, the follower can't tell whether it has missed a deletion. It goes on, and its log says so (`before_prunes_are_noticed`). No commit is later than the lag of 30 seconds (`known_limit_a_commit_later_than_the_lag`).
 - **Missing:** A design without the assumption about late commits, and a proof of the windows for every page size.
 - **Architecture:** The next window and page are chosen by a function without a database.
@@ -963,8 +982,9 @@ What the manifest names is complete and on disk, whenever the power fails.
 - **Now:** L1, L2, L3, L4.
 - **Specification:** `docs/dev/rust-rewrite/spec/parquet_publish.spock`
 - **Evidence:** `model parquet_publish::*`, `driver parquet_publish::*`
-- **Runs too, and counts for no level:** `generated parquet_publish_histories`, `generated parquet_versions`, `test publish_pg::*`
-- **Refused:** L2: 12 in the same campaigns; L3: 4 in the same campaigns
+- **Evidence from elsewhere:** `test publish_pg::*`: They start the finished program, on a tree that loses what was not synced. Only this owner gives its files a name
+- **Runs too, and counts for no level:** `generated parquet_publish_histories`, `generated parquet_versions`
+- **Refused:** L2: 12 in the same campaigns; L3: 4 in the same campaigns; 10 bugs planted in the code by [`planted/parquet-publish.toml`](spec/planted/parquet-publish.toml), when somebody starts them
 - **Bounds:** The disk keeps what it says it has synced, and renames reach it one directory after another. A small merge takes the place of DuckDB's. CI runs clippy without the feature `duckdb-sort`, so in the code of that feature only the searches in the text apply, and `export.rs` may rename a file in a draft.
 - **Missing:** Damage between the first and the last bytes of a file is not noticed.
 - **Architecture:** None.

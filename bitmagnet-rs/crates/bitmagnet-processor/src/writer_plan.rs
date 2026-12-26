@@ -237,9 +237,9 @@ pub async fn persist_writer_plan(
         put_back,
         jobs,
     } = persist_for_job(pool, request, 0, plan).await?;
-    if put_back > 0 {
+    if put_back.torrents > 0 {
         tracing::info!(
-            torrents = put_back,
+            torrents = put_back.torrents,
             "torrents changed while they were being classified; queueing a job for them"
         );
     }
@@ -249,13 +249,20 @@ pub async fn persist_writer_plan(
     Ok(receipt)
 }
 
+/// How many torrents of a job were not written and are put back.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PutBack {
+    pub(crate) torrents: usize,
+    /// Those that were to be deleted, and of which only a source was being written.
+    pub(crate) scraped: usize,
+}
+
 /// What a job has written, and the jobs that do the rest.
 #[derive(Debug, Default)]
 #[must_use = "the jobs have to be queued"]
 pub(crate) struct Persisted {
     pub(crate) receipt: PersistWriterPlanReceipt,
-    /// How many torrents had changed since they were read, and so are put back.
-    pub(crate) put_back: usize,
+    pub(crate) put_back: PutBack,
     /// One for the torrents that failed, and one for those that had changed.
     pub(crate) jobs: Vec<QueueJob>,
 }
@@ -293,9 +300,12 @@ pub(crate) async fn persist_for_job(
             retry: retry.is_some(),
             persisted: plan.write_set.has_work(),
         },
-        put_back: changed.len(),
+        put_back: PutBack {
+            torrents: changed.torrents.len(),
+            scraped: changed.scraped,
+        },
         jobs: (retry.into_iter())
-            .chain(put_back_job(request, priority, &changed)?)
+            .chain(put_back_job(request, priority, &changed.torrents)?)
             .collect(),
     })
 }

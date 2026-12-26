@@ -131,6 +131,16 @@ pub async fn persist_write_set(
         &BTreeSet::new(),
     )
     .await
+    .map(|changed| changed.torrents)
+}
+
+/// The torrents of a job that were left as they are.
+#[derive(Debug, Default)]
+#[must_use = "the torrents must be classified again"]
+pub(crate) struct Changed {
+    pub(crate) torrents: BTreeSet<InfoHash>,
+    /// How many of them only because somebody was writing one of their sources.
+    pub(crate) scraped: usize,
 }
 
 /// [`persist_write_set`] for a classifier result that also knows which empty
@@ -143,7 +153,7 @@ pub(crate) async fn persist_write_set_with_episode_objects(
     content_persistence: &BTreeMap<ContentPersistenceKey, ContentPersistence>,
     versions: &BTreeMap<String, InputVersion>,
     empty_episode_objects: &BTreeSet<String>,
-) -> Result<BTreeSet<InfoHash>, PersistError> {
+) -> Result<Changed, PersistError> {
     let mut prepared =
         PreparedWriteSet::new(write_set, persistence, content_persistence, versions)?;
     for (row, tc) in prepared
@@ -157,7 +167,7 @@ pub(crate) async fn persist_write_set_with_episode_objects(
     }
 
     if prepared.saves.is_empty() && prepared.deletes.is_empty() {
-        return Ok(BTreeSet::new());
+        return Ok(Changed::default());
     }
 
     let deletes = !prepared.deletes.is_empty();
@@ -198,7 +208,10 @@ pub(crate) async fn persist_write_set_with_episode_objects(
         .commit()
         .await
         .map_err(|error| PersistError::of(error, deletes))?;
-    Ok(written.changed.into_iter().collect())
+    Ok(Changed {
+        torrents: written.changed.into_iter().collect(),
+        scraped: written.scraped,
+    })
 }
 
 /// Run every pure persistence-input check without touching the DB.
