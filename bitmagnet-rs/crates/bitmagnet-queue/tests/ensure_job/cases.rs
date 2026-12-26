@@ -200,7 +200,7 @@ async fn a_copy_that_another_adds_first_is_held_until_the_commit() {
 
 /// Lets a caller look, and does this after the look has read the queue and before
 /// it locks a row. The database must [`pause_looks`](Database::pause_looks).
-async fn look_while(
+pub(super) async fn look_while(
     database: &Database,
     caller: &mut Caller,
     meanwhile: impl Future<Output = ()>,

@@ -1046,16 +1046,17 @@ needs = ["[#53](https://github.com/dashed/bitmagnet/issues/53)"]
 [[guarantee]]
 id = "queue-covers-change"
 part = "Queue"
-promise = "After a change of a torrent whose transaction calls `ensure_process_torrent_jobs`, a job reads it"
+promise = "At commit, each payload requested by `ensure_process_torrent_jobs` has a waiting job. A worker that processes it reads after the commit"
 owner = ["migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql", "bitmagnet-rs/crates/bitmagnet-queue/src/producer_pg.rs"]
 spec = ["docs/dev/rust-rewrite/spec/ensure_job.spock", "docs/dev/rust-rewrite/spec/job_splits.spock", "docs/dev/rust-rewrite/spec/job_due_now.spock", "bitmagnet-lean/Bitmagnet/Queue/EnsureJob.lean"]
 programs = ["bitmagnet-api", "bitmagnet-dht-crawler-app", "bitmagnet-importer", "bitmagnet-processor"]
 levels = [1, 2, 3]
 evidence = ["model ensure_job::*", "driver ensure_job::*", "model job_splits::*", "driver job_splits::*", "model job_due_now::*", "driver job_due_now::*", "theorem Bitmagnet.Queue.EnsureJob.*", "generated ensure_job"]
-bounds = "None for the theorems. Two torrents and three transactions in the model, 60 runs of the driver in each of three setups, and 3,000 generated calls that nobody disturbs. For a job that is replaced by others, 80, 40 and 4 runs of two real workers, the first ones beside the call of the crawler, with up to three jobs. The program no longer has the order of statements from before migration 45, so a copy of them in the test takes it. For a job that is due now, one torrent, two users and the crawler."
-state = "The crawlers and importers of Go and Rust call it when they save torrents. The batch job calls it too. When the `process_torrent` worker splits a job it passes the fingerprint of the job it holds, so a child with the same fingerprint gets its own job ([#356](https://github.com/dashed/bitmagnet/pull/356)). Only the JSON API asks for `due_now`, when a user reprocesses individual torrents ([#36](https://github.com/dashed/bitmagnet/issues/36)). The jobs are then due at the commit. The list of writers is in `every-change-asks`."
-missing = "A proof about the function itself. It is written in PL/pgSQL, and the theorems are about a definition in Lean."
-change = "None. One function in the database adds a job, or holds one that waits."
+bounds = "The safety theorems cover arbitrary finite runs. The progress model has two torrents, two callers, three calls, one give-back, one rollback and one worker failure, with weakly fair caller and worker steps. The driver takes 60 runs in each of five setups. The comparison generates 3,000 isolated calls. For a job that is replaced by others, 80, 40 and 4 runs of two real workers, the first ones beside the call of the crawler, with up to three jobs. The program no longer has the order of statements from before migration 45, so a copy of them in the test takes it. For a job that is due now, one torrent, two users and the crawler."
+state = "The crawlers and importers of Go and Rust call it when they save torrents. The batch job calls it too. When the `process_torrent` worker splits a job it passes the fingerprint of the job it holds, so a child with the same fingerprint gets a different waiting job ([#356](https://github.com/dashed/bitmagnet/pull/356)). Only the JSON API asks for `due_now`, when a user reprocesses individual torrents ([#36](https://github.com/dashed/bitmagnet/issues/36)). Each job is then pending with its tries restored and due by the requested time. The list of writers is in `every-change-asks`."
+missing = "The proof covers a Lean definition. PostgreSQL runs the PL/pgSQL function. The theorems assume jobs have no deadline. At commit the rule supplies a waiting job. An eventual read also needs worker progress and a job that avoids permanent failure. The generated comparison uses distinct due times within each payload."
+change = "Keep the choice in SQL. The insert with ON CONFLICT and the look with SKIP LOCKED depend on locks held until commit. Moving each choice of another copy to Rust adds a round trip and leaves Go callers needing the same rule."
+planted = ["planted/ensure-job.toml", "planted/job-due-now.toml"]
 technique = "Spock drives the real function. Lean proves the rule for any number of jobs, workers and changes, about a definition that is compared with the function."
 accept = "Each planted bug in the function is refused by the driver, the comparison or a test."
 priority = "P0"
@@ -1066,6 +1067,10 @@ target = 3
 'ensure_jobs_beside_claim\(' = ["bitmagnet-queue/src/claim.rs"]
 # It gives a job new tries, which is right only if a person has asked. So no crawler and no worker may be here.
 'ensure_jobs_due_now\(' = ["bitmagnet-queue/src/producer_pg.rs", "bitmagnet-service/src/changes/reprocess.rs"]
+# These inserts set no deadline.
+'(?i)insert\s+into\s+(public\.)?queue_jobs' = ["bitmagnet-queue/src/producer_pg.rs"]
+[guarantee.runs]
+"generated ensure_job" = "ensure_jobs_after_commit"
 
 [[guarantee]]
 id = "every-change-asks"
