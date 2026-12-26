@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context as _, Result};
+use anyhow::{bail, Context as _, Result};
 use bitmagnet_db::DbConfig;
 use bitmagnet_import_lines::{Cutter, Line};
 use bitmagnet_importer::{import, Record, Settings, Verdict, LONGEST_LINE};
@@ -114,7 +114,12 @@ fn now() -> String {
 }
 
 async fn save(from: Box<dyn Read + Send>, settings: Settings, stop: Stop) -> Result<Verdict> {
-    let pool = bitmagnet_db::connect(&DbConfig::from_compatible_env()?).await?;
+    let database = DbConfig::from_compatible_env()?;
+    let pool = tokio::select! {
+        biased;
+        () = stop.asked() => bail!("stopped before the database answered, so nothing is saved"),
+        pool = bitmagnet_db::connect(&database) => pool?,
+    };
     let (to, mut pieces) = mpsc::channel(1);
     // Nothing waits for this thread. It may read from a terminal that says nothing any more.
     std::thread::spawn(move || read(from, &to));
