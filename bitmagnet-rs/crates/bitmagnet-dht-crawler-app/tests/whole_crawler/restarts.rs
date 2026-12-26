@@ -207,6 +207,7 @@ fn live(
             network.first_node(),
             3_334 + number,
             SCALING_FACTOR,
+            None,
         );
         loop {
             let next = Instant::now() + BETWEEN_LOOKS;

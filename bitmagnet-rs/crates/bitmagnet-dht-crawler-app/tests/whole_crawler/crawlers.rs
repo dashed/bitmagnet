@@ -70,6 +70,7 @@ impl Program {
         first_node: SocketAddrV4,
         port: u16,
         scaling_factor: u8,
+        connections: Option<u8>,
     ) -> Crawler {
         let [metrics, status] = [a_free_address(), a_free_address()];
         let start = match self {
@@ -77,7 +78,15 @@ impl Program {
             Self::Rust => start_rust,
         };
         Crawler {
-            running: start(database, first_node, port, scaling_factor, metrics, status),
+            running: start(
+                database,
+                first_node,
+                port,
+                scaling_factor,
+                metrics,
+                status,
+                connections,
+            ),
             program: self,
             metrics,
             status,
@@ -92,8 +101,15 @@ fn start_rust(
     scaling_factor: u8,
     metrics: SocketAddr,
     status: SocketAddr,
+    connections: Option<u8>,
 ) -> Running {
     Running::start(env!("CARGO_BIN_EXE_bitmagnet-dht-crawler"), |command| {
+        if let Some(connections) = connections {
+            command.env(
+                "BITMAGNET_POSTGRES_MAX_CONNECTIONS",
+                connections.to_string(),
+            );
+        }
         command
             .env("BITMAGNET_POSTGRES_DSN", database)
             .env("DHT_CRAWLER_SCALING_FACTOR", scaling_factor.to_string())
@@ -112,7 +128,9 @@ fn start_go(
     scaling_factor: u8,
     metrics: SocketAddr,
     _: SocketAddr,
+    connections: Option<u8>,
 ) -> Running {
+    assert_eq!(connections, None, "Go has its own way to say that");
     let program = std::env::var(GO).unwrap_or_else(|_| panic!("{GO} must name Go's program"));
     // It reads settings from the directory in which it starts, and from the user's.
     let empty = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("go-{port}"));
