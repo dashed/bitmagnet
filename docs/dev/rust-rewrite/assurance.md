@@ -74,6 +74,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Search and storage | [Folding layers of the file search never changes an answer, and a deleted torrent never comes back](#parquet-layers) | none | L3 | P1 |
 | Search and storage | [Each torrent search gets one answer in time, an error is never an empty page, and a path index that recovered is asked again](#search-answers) | L1, L2, L3 | L5 | P2 |
 | Search and storage | [The list of the queue jobs has each job that was asked for once, in the order that was asked for, and counts those of every queue](#queue-job-list) | L3 | L3 | P2 |
+| Search and storage | [How many jobs and torrents the API says there were in a minute, an hour or a day is what the database has](#counts-over-time) | none | L3 | P2 |
 | Search and storage | [A server says `up` only of what was up a short time ago, and answers in time, whatever PostgreSQL and the other servers do](#server-health) | L1, L2, L3 | L3 | P2 |
 | Search and storage | [The pages of a torrent search neither skip nor repeat a torrent while nothing changes](#search-pages) | none | L3 | P2 |
 | Search and storage | [A read with two statements gets the first answer that comes and leaves neither running, and slow reads don't take the connections from each other](#second-statement) | L1, L2, L3 | L5 | P2 |
@@ -1023,6 +1024,23 @@ The list of the queue jobs has each job that was asked for once, in the order th
 - **Architecture:** None.
 - **Way to L3:** Ephyra, against Go's server.
 - **Done when:** The bugs in `planted/jobs.toml` are noticed.
+
+### counts-over-time
+
+How many jobs and torrents the API says there were in a minute, an hour or a day is what the database has.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-service/src/catalog/metrics.rs`
+- **Programs:** `bitmagnet-api`, `bitmagnet-graphql`
+- **Ways around it:** none known
+- **Now:** none. The real server and Go's give the same answers. **That gives no level 3 yet**, because the list `planted/metrics.toml` has not run.
+- **Evidence:** `generated metrics_parity`, `test go_parity::metrics::both_count_the_same`
+- **Asks the real server for:** `POST /api/queue/metrics`, `POST /api/torrents/metrics`
+- **Refused:** 10 bugs planted in the code by [`planted/metrics.toml`](spec/planted/metrics.toml), when somebody starts them
+- **Bounds:** 300 generated databases with up to 12 jobs and 12 torrents, and 1,200 requests for each of the two, on the real servers, beside Go's. Torrents are counted for eight days at the most, which Go does not limit, and for one request at a time. Whoever waits too long for that hears `busy`.
+- **Missing:** No model, because this only reads. That torrents are counted for one request at a time is checked by unit tests only.
+- **Architecture:** None.
+- **Way to L3:** Ephyra, against Go's server.
+- **Done when:** The bugs in `planted/metrics.toml` are noticed.
 
 ### server-health
 
