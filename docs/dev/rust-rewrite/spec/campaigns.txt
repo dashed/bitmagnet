@@ -785,6 +785,20 @@ model torznab_feed::driven_to_lose_a_torrent                         ok in only 
 model torznab_feed::driven_with_a_client_that_leaves                 ok in only 13 states
 model torznab_feed::driven_with_a_client_that_waits                  ok in only 23 states
 model torznab_feed::driven_with_failures                             ok
+model torznab_newest::newest                             ok
+model torznab_newest::newest_in_uneven_pages             ok
+model torznab_newest::bug_ranks_all                      invariant State::only_the_newest_are_listed
+model torznab_newest::bug_ranks_the_oldest               invariant State::only_the_newest_are_listed
+model torznab_newest::bug_cuts_before_the_filter         invariant State::a_page_is_full
+model torznab_newest::bug_any_at_the_border              invariant State::only_the_newest_are_listed
+model torznab_newest::bug_any_at_the_border_repeats_one  invariant State::no_torrent_is_listed_twice
+model torznab_newest::bug_only_one_statement_cuts        invariant State::only_the_newest_are_listed
+model torznab_newest::bug_lists_the_newest_first         invariant State::a_better_one_is_listed_before
+model torznab_newest::bug_an_empty_end                   invariant State::an_empty_page_is_the_end
+model torznab_newest::bug_always_an_error_at_the_end     invariant State::an_error_has_a_reason
+model torznab_newest::bug_nothing_but_errors             invariant State::an_error_has_a_reason
+model torznab_newest::bug_nothing_but_empty_pages        invariant State::a_page_is_full
+model torznab_newest::bug_says_nothing                   invariant State::what_is_left_out_is_counted
 
 # everystate, for each configuration of a chart
 chart worker_loop/WorkerLoop                              ok
@@ -1166,6 +1180,7 @@ driver torznab_feed::a_page_is_of_one_moment            works  ok in 40 runs, 5 
 driver torznab_feed::a_torrent_goes_away_under_way      works  ok in 10 runs, 6 of 6 actions
 driver torznab_feed::a_query_ends_with_its_client       works  ok in 40 runs, 4 of 4 actions
 driver torznab_feed::a_request_ends_at_its_limit        waits  ok in 40 runs, 4 of 4 actions
+driver torznab_newest::the_newest                       works  ok in 40 runs, 4 of 4 actions
 
 [test-pg]
 
@@ -1275,6 +1290,11 @@ generated feed_parity             passed 5000 tests, seed 20261224
     reached no such profile; no torrent; one torrent; several torrents
 generated feed_text               passed 5000 tests, seed 20261224
     reached a character that XML can't hold is replaced; markup is escaped
+generated newest_pg               passed 400 tests, seed 20261225
+    reached a newer one of another type; a page behind the ranked; a page that ends early
+    reached as many as are ranked; by date; equally new at the border; nothing left out; one more
+generated newest_pg_large         passed 12 tests, seed 20261225
+    reached 10,000 hits; 10,001 hits; 9,999 hits; a page behind the ranked; a page that ends early
 
 # Tests with a verdict of their own. Every test in the module or the Go package of one that is listed
 # needs a line. A skipped one ran no test.

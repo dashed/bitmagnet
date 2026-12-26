@@ -48,6 +48,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `parquet_publish.spock` | Is every Parquet file on disk before a name leads to it, and does the watermark only cover what is on disk? | Yes, since only one module names files. See [below](#the-files-of-the-parquet-store) |
 | `parquet_fold.spock` | Does a backlog of sealed segments shrink, although a fold that needs too much memory is killed? | Yes, since a fold takes only what fits. See [below](#the-files-of-the-parquet-store) |
 | `torznab_feed.spock` | Is each page of the Torznab feed right or an error, and does a client that reads page by page see each torrent once? | Yes, as far as an offset can promise it. See [below](#the-torznab-feed) |
+| `torznab_newest.spock` | If a word is in more torrents than are ranked, are all pages of the search from the same newest ones, and does a client hear that something is missing? | Yes. See [below](#a-word-in-very-many-torrents) |
 | `dht_loop.spock` | Does the loop that takes every datagram of the DHT go on whatever a peer does, and end if its socket is gone? | Yes. See [below](#the-loop-that-takes-every-datagram) |
 | `dht_memory_budget.spock` | Do the infos that all peers together have sent stay within one limit until they are saved, also if peers are slow or the database is? | Yes, and the requests never all wait for each other. See [below](#the-memory-for-what-peers-send) |
 | `dht_transactions.spock` | Does each query to another node end once, with that node's answer or error or because its time is up? | Yes, with two known limits. See [below](#the-open-queries-of-the-dht) |
@@ -195,6 +196,7 @@ in `late_because`. For the broken models in `campaigns.txt`, CI only shows which
 | The worker's loop | `bitmagnet-processor` | `worker_loop/`, schedules in `worker_pg/worker_loop.rs` | `worker_pg/worker_loop.rs` | `campaigns.py charts`, `cargo test --test worker_pg` |
 | Whole jobs | `internal/processor`, `bitmagnet-processor` | `job_parity/scenario.rs` | `job_parity/main.rs`, `internal/processor/processortest` | `cargo test --test job_parity` |
 | The Torznab feed, read page by page | `bitmagnet-torznab`, `bitmagnet-search-query`, `Snapshot` in `bitmagnet-db` | `torznab_feed.spock` | `drive-torznab-feed.sh`, `feed_drive.rs` | `campaigns.py drivers` |
+| A word in very many torrents | `search_newest` in `bitmagnet-search-query` | `torznab_newest.spock` | `drive-torznab-newest.sh`, `newest_drive.rs`, `newest/tests.rs` | `campaigns.py drivers`, `cargo test --lib newest::tests` |
 | Torznab requests | `internal/torznab`, `bitmagnet-torznab` | `feed_parity/request.rs`, `feed_parity/store.rs` | `feed_parity/main.rs`, `feed_oracle_test.go` | `cargo test --test feed_parity` |
 | Parsers and classifier | `internal/classifier`, `bitmagnet-classifier` | `bitmagnet-live-parity/src` | `live_parity.rs` | `cargo test --test live_parity`, in the job `live-go-parity` |
 | Two limits of the crawler: the peers of a reply, and the wait for a turn | `internal/dhtcrawler`, `bitmagnet-dht` | `crawler_limits.rs` | `crawler_limits.rs`, `limits_oracle_test.go` | `cargo test --test crawler_limits`, in the job `live-go-parity` |
@@ -1648,6 +1650,38 @@ page goes away, one that did not change is on no page. If one arrives in front, 
 change is on two pages. A client that reads again sees both right. This limit stays: a Torznab request
 names a page only by its offset, and the server can't tell which requests belong together.
 
+### A word in very many torrents
+
+The feed lists the torrents with a word by how well they match. To know that of a torrent, PostgreSQL has
+to read it, and with a word in millions of torrents that takes longer than a client waits. So if a search
+matches more than 10,000 torrents, the best matches are chosen among the 10,000 newest, and older ones are
+left out. Up to 10,000, nothing is different.
+
+`torznab_newest.spock` has a client that asks for the pages of a search in any order, with and without a
+filter, and torrents that change between two searches. Its rules:
+
+- All pages of a search are from the same torrents: the newest that match the words and the filter. None
+  comes twice, none of them is missing, and a better one is listed before.
+- Of torrents with one date, those with the greater id count as newer. Without this, two pages could come
+  from two different sets.
+- A page behind the last torrent that is ranked is an error, if there are more. A client takes an empty
+  page for the end. If nothing was left out, it is empty.
+- The server counts each search that left something out.
+
+Of the designs that the rules refuse, one is dangerous: to take the newest torrents with the word first,
+and to filter them after that. Then films go missing, and nothing shows it.
+
+There are two ways to find the newest torrents with a word. PostgreSQL can read all of them and sort them,
+or follow the dates and stop at the last one that it needs. The first takes minutes for a frequent word, and
+the second does for a rare one. With a filter, PostgreSQL's own guess can be wrong by a factor of a thousand.
+So the server begins with the first way, and after half a second it tries the second one beside it. Both find
+the same torrents, and the first answer counts.
+
+`newest_drive` in `bitmagnet-torznab` has the real server take these steps, with three torrents that count
+instead of 10,000. `newest_pg` compares the pages of both ways with those of a search that ranks everything,
+for 400 generated sets of torrents. `newest_pg_large` does so for 12 sets with exactly 9,999, 10,000 or
+10,001 hits.
+
 ### Driving the real Torznab server
 
 The `test` blocks in `torznab_feed.spock` have Spock pick the steps, and the real server take them, in
@@ -2849,6 +2883,8 @@ time or memory.
 - `torznab_feed.spock` has one client, four torrents with two dates, pages of two and two changes, or
   five torrents and three changes without trouble. A client that begins again is not promised
   anything about its last time. Orders other than by date are left out.
+- `torznab_newest.spock` has four torrents with two dates and two ranks, of which two or three count.
+  A torrent that changes ends the search, as nobody promises anything across a change.
 - `crawler_stages.spock` has three hashes and room for one or two of everything, or up to 24 hashes in
   the driven runs, or eight in the generated histories. A hash comes only once, a batch fails or
   succeeds as a whole, and no stage panics. The nine tasks of the maintenance are one object there, and

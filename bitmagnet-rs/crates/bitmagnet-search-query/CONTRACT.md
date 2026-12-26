@@ -284,6 +284,12 @@ impl SearchQuery {
         -> Result<Vec<SearchResultItem>>; // expanded rows; files_data is opt-in
 }
 
+// newest.rs — what Torznab asks: a search for words that ranks only its newest hits
+// Two statements, with one answer: PostgreSQL can't tell beforehand which is faster. `Racer` runs them.
+pub async fn search_newest(params: &TorznabSearchParams, ranked: NonZeroU32, racer: &Racer, until: Instant)
+    -> Result<NewestPage>;
+pub enum NewestPage { Items { items: Vec<SearchResultItem>, left_out: bool }, Behind }
+
 // result.rs — one hydrated row (non_exhaustive); info_hash is the parity key
 pub struct SearchResultItem { pub info_hash: InfoHash, pub name: String, pub size: u64, /* … */ }
 ```

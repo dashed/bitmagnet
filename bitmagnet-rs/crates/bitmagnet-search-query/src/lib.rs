@@ -60,6 +60,7 @@ mod aggregations;
 mod criteria;
 mod facets;
 mod natural;
+mod newest;
 mod options;
 mod order;
 mod params;
@@ -74,6 +75,7 @@ pub use criteria::{
 };
 pub use facets::{fetch_aggregations, fetch_aggregations_grouped_for_candidates};
 pub use natural::natural_cmp;
+pub use newest::{search_newest, NewestPage};
 pub use options::{FacetRequest, SearchBuildConfig, SearchOptions, TorrentContentFacet};
 pub use order::{OrderDirection, TorrentContentOrder, TorrentContentOrderField};
 pub use params::TorznabSearchParams;
