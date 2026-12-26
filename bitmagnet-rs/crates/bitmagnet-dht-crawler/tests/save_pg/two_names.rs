@@ -21,11 +21,11 @@ use bitmagnet_dht::{
     DhtInfoHashTriageRequest, Id20,
 };
 use bitmagnet_dht_crawler::{
-    dht_persist_torrent_channel, DhtBatchWriter, DhtInfoHashTriageWorker, DhtOtherNameBlocker,
-    DhtPersistTorrentRequest, DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig,
-    DhtPersistTorrentWorkerExit, DhtPersistTorrentWorkerStatsHandle, DhtTorrentTriageLookup,
-    DhtTorrentTriageRow, DhtTorrentWrite, PgBlockedTorrents, PgDhtTorrentBatchWriter,
-    PgDhtTorrentTriageLookup, PgDhtTorrentV2Lookup,
+    dht_persist_torrent_channel, DhtBatchWriter, DhtInfoHashTriageWorker, DhtLookupError,
+    DhtOtherNameBlocker, DhtPersistTorrentRequest, DhtPersistTorrentWorker,
+    DhtPersistTorrentWorkerConfig, DhtPersistTorrentWorkerExit, DhtPersistTorrentWorkerStatsHandle,
+    DhtTorrentTriageLookup, DhtTorrentTriageRow, DhtTorrentWrite, PgBlockedTorrents,
+    PgDhtTorrentBatchWriter, PgDhtTorrentTriageLookup, PgDhtTorrentV2Lookup,
 };
 use bitmagnet_metainfo::parse_info_bytes;
 use bitmagnet_model::InfoHash;
