@@ -1045,13 +1045,13 @@ driver ensure_job::real_ensure_job_for_each_torrent            works  ok in 60 r
 driver ensure_job::real_ensure_job_beside_go                   works  ok in 60 runs, 7 of 7 actions
 driver ensure_job::real_ensure_job_called_by_go                works  ok in 60 runs, 7 of 7 actions
 driver ensure_job::real_ensure_job_for_each_torrent_called_by_go  works  ok in 60 runs, 7 of 7 actions
+driver ensure_job::bug_real_ensure_job_only_inserts            works  diverges
+driver ensure_job::bug_real_ensure_job_only_inserts_beside_go  works  diverges
+driver ensure_job::bug_real_ensure_job_does_nothing            works  diverges at State::calls in caller
 
 driver program_settings::parquet                                            works  ok in 60 runs, 3 of 3 actions
 driver program_settings::bug_parquet_refuses_everything                     works  diverges
 driver program_settings::bug_parquet_runs_with_anything                     works  diverges
-driver ensure_job::bug_real_ensure_job_only_inserts            works  diverges
-driver ensure_job::bug_real_ensure_job_only_inserts_beside_go  works  diverges
-driver ensure_job::bug_real_ensure_job_does_nothing            works  diverges at State::calls in caller
 
 driver job_due_now::real_due_now                           works  ok in 60 runs, 6 of 6 actions
 driver job_due_now::real_due_now_beside_go                 works  ok in 60 runs, 6 of 6 actions
