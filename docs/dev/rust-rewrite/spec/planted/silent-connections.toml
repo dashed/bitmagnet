@@ -30,7 +30,7 @@ edits = [
   { old = "match timeout(ANSWERS_WITHIN, asked.ping())", new = "match timeout(ANSWERS_WITHIN * 1000, asked.ping())" },
 ]
 caught_by = [
-  { program = "pool", driver = "the_pool", ends = "diverges", at = "a_while_passes" },
+  { program = "pool", driver = "the_pool_after_a_silence", ends = "diverges", at = "a_while_passes" },
   { program = "silence", test = "one_caller_gets_past_ten_silent_connections", message = "a new connection works: NoConnection" },
 ]
 
@@ -41,7 +41,7 @@ edits = [
   { old = "for at_once in [1, usize::MAX] {", new = "for at_once in [1; 100] {" },
 ]
 caught_by = [
-  { program = "pool", driver = "the_pool", ends = "diverges", at = "a_while_passes" },
+  { program = "pool", driver = "the_pool_after_a_silence", ends = "diverges", at = "a_while_passes" },
   { program = "silence", test = "one_caller_gets_past_ten_silent_connections", message = "a new connection works: NoConnection" },
 ]
 

@@ -1432,7 +1432,8 @@ In the `test` blocks, Spock picks who asks, commits or leaves, and when PostgreS
 away and is back. The driver has real transactions do it, with a proxy in front of PostgreSQL that stops
 to answer. The clock of the pool stands still but for a step of the model. After each step the driver
 compares who has a connection, who waits, who was refused, how many are open and idle, and how many were
-counted.
+counted. `the_pool_after_a_silence` goes one path: all connections are unused and fall silent, and one
+caller asks. Without the limit before the use, or if they are asked one after the other, it always fails.
 
 ```sh
 export BITMAGNET_SEARCH_TEST_DATABASE_URL='postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable'
