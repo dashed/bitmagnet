@@ -800,5 +800,5 @@ test bug_real_deletion_does_not_look_again {
 test bug_real_ones_refuse_everything {
     ..real_saves_and_deletions;
     args = ["refuses-everything"];
-    expect = refused_enabled(State::takes);
+    expect = refused_enabled;
 }
