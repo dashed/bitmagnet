@@ -10,10 +10,10 @@ pub enum SearchQueryError {
     /// with no source). Mirrors the Go builder's option/criteria errors.
     #[error("invalid search params: {0}")]
     InvalidParams(String),
-    /// A database / execution error.
+    /// PostgreSQL failed or no connection became available in time.
     #[error(transparent)]
     Db(#[from] sqlx::Error),
-    /// The time limit of the [`Reader`](bitmagnet_db::Reader) was reached.
+    /// A statement reached its time limit or was canceled.
     #[error("the search reached its time limit")]
     TimedOut,
     /// A row that belongs to a result is not in the database. The log says which.
@@ -24,10 +24,8 @@ pub enum SearchQueryError {
 impl From<BoundedError> for SearchQueryError {
     fn from(error: BoundedError) -> Self {
         match error {
-            BoundedError::NoConnection | BoundedError::TimedOut | BoundedError::TooLong => {
-                Self::TimedOut
-            }
-            BoundedError::Database(error) => Self::Db(error),
+            BoundedError::TimedOut | BoundedError::TooLong => Self::TimedOut,
+            BoundedError::NoConnection | BoundedError::Database(_) => Self::Db(error.into()),
         }
     }
 }

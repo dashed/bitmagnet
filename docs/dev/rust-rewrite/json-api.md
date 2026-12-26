@@ -94,6 +94,11 @@ size range that ends before it starts. Each error has the same form:
 `temporary` says whether the same request can work a little later. What PostgreSQL said is only in the
 log.
 
+If a request fails because no database connection became available in time, the API returns
+503 `unavailable` with `temporary: true` and a `Retry-After` header. The client can retry the same
+request. A statement that takes too long still gives 504 `timed_out`. A lost reply to a commit
+still gives 504 `outcome_unknown` because the change may already have taken effect.
+
 `openapi.json` in the crate describes all of it. It is made from the Rust types, and a test fails if
 it is not up to date, or if a list, text or number of a request has no bound:
 

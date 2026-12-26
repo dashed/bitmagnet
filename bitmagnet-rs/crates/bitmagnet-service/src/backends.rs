@@ -104,6 +104,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_search_without_a_connection_can_be_tried_again() {
+        use bitmagnet_db::BoundedError;
+
+        for error in [
+            Error::from(SearchQueryError::from(BoundedError::NoConnection)),
+            Error::from(Index::from(SearchQueryError::from(
+                BoundedError::NoConnection,
+            ))),
+        ] {
+            assert!(matches!(error, Error::Unavailable(_)), "{error:?}");
+            assert!(error.is_temporary());
+        }
+    }
+
+    #[test]
     fn an_error_says_whether_to_try_again() {
         let boom = || "boom".to_owned();
         for (error, expected, is_temporary) in [
