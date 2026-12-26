@@ -45,7 +45,7 @@ struct Row {
 }
 
 type Trouble =
-    | NoTrouble
+    | AllWell
     | FilterFails
     // It names a hash that nobody has asked about.
     | FilterLies
@@ -180,7 +180,7 @@ impl State {
             counts: [],
             left: nobody(),
             #batch: [],
-            #trouble: NoTrouble,
+            #trouble: AllWell,
         }
     }
 
@@ -191,7 +191,7 @@ impl State {
             counts: [],
             left: nobody(),
             #batch: [],
-            #trouble: NoTrouble,
+            #trouble: AllWell,
         }
     }
 

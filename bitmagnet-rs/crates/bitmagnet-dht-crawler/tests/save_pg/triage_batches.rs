@@ -144,7 +144,7 @@ fn batch(g: &mut Source) -> Batch {
             1 => Trouble::FilterLies,
             2 => Trouble::LookupFails,
             3 => Trouble::OtherHashFails,
-            _ => Trouble::NoTrouble,
+            _ => Trouble::AllWell,
         },
         turned: g.draw(&gens::bool()),
     }
@@ -193,9 +193,9 @@ fn kind(g: &mut Source) -> Kind {
 
 /// Without one of its places, or without the trouble.
 fn shrink(batch: &Batch, visit: &mut dyn FnMut(Batch) -> ControlFlow<()>) -> ControlFlow<()> {
-    if batch.trouble != Trouble::NoTrouble {
+    if batch.trouble != Trouble::AllWell {
         visit(Batch {
-            trouble: Trouble::NoTrouble,
+            trouble: Trouble::AllWell,
             ..batch.clone()
         })?;
     }
