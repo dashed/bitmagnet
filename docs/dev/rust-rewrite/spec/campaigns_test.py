@@ -1663,11 +1663,11 @@ esac
                      "../migrations/sub/2_f.sql", "../migrations/../other/2_f.sql"):
             with self.subTest(file=file):
                 ended, _, rows, _, sql = self.plant("two", file=file)
-                self.assertIn("expected a workspace file, a role or a numbered SQL migration", ended)
+                self.assertEqual(ended, "some.toml: two: expected a workspace file, a role or a numbered SQL migration")
                 self.assertEqual((rows, sql), ([], ""))
         ended, _, rows, _, sql = self.plant(
             "two", file="../migrations/2_f.sql", catch='program = "d", driver = "t", ends = "diverges", at = "up"')
-        self.assertIn("a migration needs a test database for each check", ended)
+        self.assertEqual(ended, "some.toml: two: a migration needs a test database for each check")
         self.assertEqual((rows, sql), ([], ""))
 
     def test_a_bug_in_a_function_of_the_database(self):

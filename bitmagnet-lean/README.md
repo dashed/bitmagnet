@@ -248,7 +248,7 @@ The gaps:
 - **Which of several jobs that wait is taken.** The function takes the one that is due first. In `Step` it is any of
   them. The comparison gives copies of a payload distinct times. On a tie for first place, `pull` in `alone`
   updates every tied job and PostgreSQL updates just one.
-  The PostgreSQL test `a_user_makes_one_of_two_tied_copies_due` checks both allowed winners and
+  The PostgreSQL test `a_user_makes_one_of_two_tied_copies_due` accepts either winner and
   requires exactly one reset after commit.
 - **Rights, the most tries that a job may have**, and the count that the function returns.
 - **A deadline.** A job that is past its own ends as `failed` when a worker claims it, and `due_now` doesn't move a

@@ -191,11 +191,11 @@ def read(name):
     wrong += [f"{key}: {helper} is not among the HELPERS of planted_bugs.py" for key, program in programs.items()
               for helper in program.helpers.values() if helper not in HELPERS]
     for bug in bugs:
-        path = Path(bug.file)
+        source = Path(bug.file)
         if migration(bug.file):
             if bug.unproven or any(not programs[c.program].databases for c in bug.caught_by if c.program in programs):
                 wrong.append(f"{bug.name}: a migration needs a test database for each check")
-        elif path.is_absolute() or (".." in path.parts and not re.fullmatch(r"\.\./testdata/roles/\w+\.sql", bug.file)):
+        elif source.is_absolute() or (".." in source.parts and not re.fullmatch(r"\.\./testdata/roles/\w+\.sql", bug.file)):
             wrong.append(f"{bug.name}: expected a workspace file, a role or a numbered SQL migration")
         if not bug.edits or not (bug.caught_by or bug.no_test_yet):
             wrong.append(f"{bug.name}: it needs an edit, and something that catches it" + (
