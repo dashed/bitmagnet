@@ -230,6 +230,7 @@ in `late_because`. For the broken models in `campaigns.txt`, CI only shows which
 | The stages of the crawler | `bitmagnet-dht-crawler` | `crawler_stages.spock`, histories in `crawler_stages_histories.rs` | `drive-crawler-stages.sh`, `crawler_stages_drive.rs`, `crawler_stages_histories.rs` | `campaigns.py drivers`, `cargo test -p bitmagnet-dht-crawler --lib histories` |
 | Metadata from one peer | `bitmagnet-metadata-exchange`, `bitmagnet-dht-crawler` | `metadata_exchange.spock`, histories in `peer_wire_meta_info_requester/histories.rs` | `drive-metadata-exchange.sh`, `peer_wire_meta_info_requester/drive.rs` | `campaigns.py drivers`, `cargo test -p bitmagnet-dht-crawler --lib histories` |
 | What whole crawlers find and save | `internal/dhtcrawler`, `bitmagnet-dht-crawler-app` and all that they are made of | worlds of `bitmagnet-crawler-network` | `bitmagnet-dht-crawler-app/tests/whole_crawler/`, which starts both programs | `cargo test --test whole_crawler`, in the job `crawler-network` |
+| The whole Rust crawler, on a clock that runs only when everybody waits | `bitmagnet-dht-crawler`, `bitmagnet-dht` | worlds of `bitmagnet-crawler-network`; `crawler_flow/` for how places and queues go together | `bitmagnet-dht-crawler/src/simulation.rs` | `cargo test -p bitmagnet-dht-crawler --lib in_every_network`, `campaigns.py charts` |
 | The books of one stage | `bitmagnet-stage-ledger` | `stage_ledger.spock` | `drive-stage-ledger.sh`, `bitmagnet-stage-ledger/src/drive.rs` | `campaigns.py models` and `drivers` |
 | How a torrent search picks its backend | `bitmagnet-service`, `bitmagnet-search-serve`, `bitmagnet-search-query` | `search_route.spock` | `drive-search.sh`, `bitmagnet-service/src/search_drive` | `campaigns.py drivers` |
 | A read with two statements | `Racer` in `bitmagnet-db` | `two_statements.spock` | `drive-two-statements.sh`, `racer_drive.rs`; `racer_pg.rs` for what is left behind | `campaigns.py drivers`, `cargo test --test racer_pg` |
@@ -1855,14 +1856,16 @@ cd bitmagnet-rs && cargo test --release -p bitmagnet-dht-crawler --lib histories
 `simulation.rs` runs the crawler as the program puts it together: the DHT client, the routing table, the
 maintenance, all stages, the requests to peers, and the stop. Only four things are made up:
 
-- **the network**: nodes that get and send real datagrams, and peers that speak the real protocol over a stream
+- **the network**: nodes that get and send real datagrams, and peers that speak the real protocol over a stream.
+  Who is there comes from `bitmagnet-crawler-network`, as for the tests that run the program on real sockets
 - **the database**, in memory
 - **the time**: the clock runs only while everybody waits, so an hour takes seconds
 - **chance**: the ID of the crawler and its targets follow from the seed
 
 Ephyra picks the network: how many nodes are silent, late or gone, which hashes they name again and again, which
 peers are dead, close, lie or keep silent, which torrents are hybrids, known, blocked or banned, and how often the
-database fails. It also picks how many places and how much room each stage has, and when the crawler is stopped.
+database fails. It also picks how many places and how much room each stage has, which hashes rest after a lookup
+that has failed, and when the crawler is stopped.
 
 **The judge is the network.** It knows what it was asked and what it gave, so no counter of the crawler can prove
 itself right. After each run:
