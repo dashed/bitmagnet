@@ -21,7 +21,7 @@ use super::door::Door;
 use super::enclosed::{connected_to, Enclosed};
 use super::network::{Event, Network};
 use super::run::{complaints, is_a_save, names, SCALING_FACTOR};
-use super::{in_the_namespace, runtime, what_it_said};
+use super::{alone, in_the_namespace, runtime, what_it_said};
 
 const BETWEEN_LOOKS: Duration = Duration::from_millis(500);
 /// Our crawler gives the statements of a batch 300 seconds, and the answer 30 more.
@@ -331,6 +331,7 @@ fn outlast(
 #[test]
 #[ignore = "requires a network namespace, BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL and BITMAGNET_GO_PROGRAM"]
 fn both_crawlers_save_again_after_a_silence() {
+    let _alone = alone();
     let (enclosed, runtime) = (Enclosed::check(), runtime());
     // Some torrents are there at the start, and the others come one after the other. So there is
     // something new whenever the silence ends.

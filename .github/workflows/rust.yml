@@ -666,6 +666,7 @@ jobs:
       - docker-filesearch
       - lean
       - crawler-network
+      - crawler-silence
     runs-on: ubuntu-latest
     permissions:
       packages: write
@@ -2087,7 +2088,7 @@ jobs:
           BITMAGNET_GO_PROGRAM: ${{ runner.temp }}/bitmagnet
         run: >-
           enclosed cargo test --locked --offline -p bitmagnet-dht-crawler-app --test whole_crawler
-          -- --ignored --nocapture
+          -- --ignored --nocapture --skip silence:: --skip lost_client::
       - name: Compare what ran with campaigns.txt
         if: ${{ !cancelled() }}
         working-directory: ${{ github.workspace }}
@@ -2096,6 +2097,44 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ran-crawler-network
+          path: ${{ env.CAMPAIGNS }}/tests
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+
+  crawler-silence:
+    name: whole crawlers whose database falls silent
+    runs-on: ubuntu-latest
+    # Each silence is longer than every limit of a crawler, so this takes about half an hour.
+    timeout-minutes: 60
+    env:
+      RUSTUP_TOOLCHAIN: "1.99.1"
+      # The tests only copy it. It exists in the enclosed network and nowhere else.
+      BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/bitmagnet
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # One step compares campaigns.txt with the base of a pull request.
+          fetch-depth: 2
+      - uses: ./.github/actions/whole-crawlers
+      # From here on, a test binary in which no test runs fails its step.
+      - name: Start the record of what runs
+        working-directory: ${{ github.workspace }}
+        run: docs/dev/rust-rewrite/spec/campaigns.py start "$RUNNER_TEMP/campaigns" >> "$GITHUB_ENV"
+      - name: Let the database of both crawlers fall silent
+        env:
+          BITMAGNET_GO_PROGRAM: ${{ runner.temp }}/bitmagnet
+        run: >-
+          enclosed cargo test --locked --offline -p bitmagnet-dht-crawler-app --test whole_crawler
+          -- --ignored --nocapture silence:: lost_client::
+      - name: Compare what ran with campaigns.txt
+        if: ${{ !cancelled() }}
+        working-directory: ${{ github.workspace }}
+        run: docs/dev/rust-rewrite/spec/campaigns.py verdict
+      - name: Keep the list of the tests that ran
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ran-crawler-silence
           path: ${{ env.CAMPAIGNS }}/tests
           if-no-files-found: error
           overwrite: true

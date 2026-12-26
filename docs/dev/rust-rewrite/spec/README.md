@@ -2513,14 +2513,26 @@ that names all of it. In the model one torrent stands for all those that the sam
 the same jobs name. So a torrent without a job, or with one that came later, is a torrent of its own,
 and no step fits.
 
+### A database that falls silent
+
+One that goes away refuses connections, so a crawler hears of it at once. One that falls silent takes
+them and answers nothing. In `silence.rs` that lasts for 450 seconds, longer than every limit of ours, and it
+begins at one of five moments: while the triage asks, in the middle of a batch, right after a `COMMIT`,
+and with all packets lost, either during a batch or while no question is open.
+
+Both crawlers must save again by themselves afterwards, and answer other nodes in the meantime. After a silence
+that begins right behind the `COMMIT`, "saved" and "unknown" are both right, and "not saved" is wrong. What a
+crawler called saved must be in the database.
+
+`lost_client.rs` asks PostgreSQL alone how long it keeps the locks of a client that it can't reach any more. Which
+of its settings ends that depends on what it was doing.
+
 ### What this doesn't show
 
 - Anything about the real network: who is there, what they send, and how many of them answer.
 - Load, and how fast a crawler is. The worlds are small.
 - How often a crawler asks one node the same. `questions.rs` checks that, but it is switched off: it
   needs a change that comes later.
-- A database that falls silent. One that goes away refuses connections here, so a crawler hears of it
-  at once.
 - How long a crawler takes. In a network of a few nodes, both can take minutes until they ask a node for
   hashes again: only a node that hasn't answered for five seconds is asked, and an answer about its
   neighbours counts too. The campaign waits for that, and prints who was late and what it asked

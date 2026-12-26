@@ -1624,6 +1624,12 @@ generated crawler_lives  passed 1 tests, seed 20261226
     reached Rust was killed before a commit; Rust was killed before it heard of its commit
     reached Rust was killed with torrents that were not saved
 
+[crawler-silence]
+
+# The same programs, with a database that takes their questions and answers none.
+test whole_crawler::silence::both_crawlers_save_again_after_a_silence  ok
+test whole_crawler::lost_client::postgres_lets_go_of_a_lost_client     ok
+
 [live-go-parity]
 
 generated video_content        passed 20000 tests, seed 20261223
