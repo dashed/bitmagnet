@@ -32,7 +32,7 @@ type Line =
     // The importer refuses it itself.
     | Unreadable
     | Good { torrent: Torrent, hint: Option<Hint> }
-    // The importer takes it, and the database refuses it.
+    // The importer takes it, and the database refuses its hint.
     | Bad { torrent: Torrent }
 
 type AfterSilence =
@@ -129,11 +129,25 @@ fn torrents_of(file: Seq<Line>, part: Seq<Nat>) -> Set<Torrent> {
     }
 }
 
+// Of several hints for a torrent only the last one gets to the database.
+fn is_replaced(file: Seq<Line>, part: Seq<Nat>, number: Nat, torrent: Torrent) -> Bool {
+    part.any(
+        fn(later) {
+            later > number
+            && match file[later - 1] {
+                Good { torrent: t, hint } => t == torrent && hint != None,
+                Bad { torrent: t } => t == torrent,
+                Empty | Unreadable => false,
+            }
+        }
+    )
+}
+
 fn has_bad(file: Seq<Line>, part: Seq<Nat>) -> Bool {
     part.any(
         fn(n) {
             match file[n - 1] {
-                Bad { .. } => true,
+                Bad { torrent } => !is_replaced(file, part, n, torrent),
                 _ => REFUSES_ALL,
             }
         }
