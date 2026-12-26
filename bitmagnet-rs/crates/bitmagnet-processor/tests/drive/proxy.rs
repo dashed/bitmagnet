@@ -5,8 +5,10 @@
 //! It can fail or hold a claim, hold that `COMMIT`, and cut the connection on
 //! either side. The worker is not changed for it, and cannot tell it from a
 //! network and a server that do this.
+//!
+//! It can also stop a worker at each [`Place`], and let it go on from there.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -19,6 +21,35 @@ use tokio::sync::watch;
 
 /// The statement that each claim starts with, and nothing else runs.
 const CLAIM: &[u8] = b"SET LOCAL lock_timeout = '30s'";
+/// What a worker writes before the handler of a claimed job runs, and nothing else.
+const NOTE: &[u8] = b"SELECT public.queue_job_start($1, $2::text::uuid)";
+/// The first statement of the `process_torrent` handler, and of nothing else in that
+/// program.
+const READ: &[u8] = b"SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY";
+
+/// Statements before which a worker can be stopped.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(crate) enum Place {
+    Claim,
+    Note,
+    Read,
+}
+
+/// How a worker goes on from a [`Place`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Then {
+    /// The server gets the statement.
+    Passes,
+    /// The connection breaks, and the server never gets it.
+    Breaks,
+}
+
+#[derive(Default)]
+struct Stops {
+    on: bool,
+    /// Where a worker waits, and what it has been told since.
+    waiting: BTreeMap<Place, Option<Then>>,
+}
 
 /// What becomes of the next claims.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -45,6 +76,7 @@ pub(crate) struct Proxy {
     pub(crate) address: SocketAddr,
     server: SocketAddr,
     claims: watch::Sender<Claims>,
+    stops: watch::Sender<Stops>,
     seen: Mutex<Seen>,
 }
 
@@ -102,6 +134,7 @@ impl Proxy {
             address: listener.local_addr()?,
             server,
             claims: watch::Sender::new(Claims::Pass),
+            stops: watch::Sender::default(),
             seen: Mutex::default(),
         });
         let accepting = Arc::clone(&proxy);
@@ -116,6 +149,52 @@ impl Proxy {
 
     pub(crate) fn set_claims(&self, claims: Claims) {
         self.claims.send_replace(claims);
+    }
+
+    /// From now on a worker stops at each [`Place`].
+    pub(crate) fn stop_everywhere(&self) {
+        self.stops.send_modify(|stops| stops.on = true);
+    }
+
+    /// The places where a worker waits, and has not been told yet how to go on.
+    pub(crate) fn stopped_at(&self) -> Vec<Place> {
+        let stops = self.stops.borrow();
+        let waiting = stops.waiting.iter().filter(|(_, then)| then.is_none());
+        waiting.map(|(place, _)| *place).collect()
+    }
+
+    pub(crate) fn go_on(&self, from: Place, then: Then) {
+        self.stops.send_modify(|stops| {
+            if let Some(told) = stops.waiting.get_mut(&from) {
+                *told = Some(then);
+            }
+        });
+    }
+
+    /// Breaks all connections that wait at a [`Place`], and returns when that is done.
+    pub(crate) async fn break_all(&self) {
+        for place in self.stopped_at() {
+            self.go_on(place, Then::Breaks);
+        }
+        let mut stops = self.stops.subscribe();
+        let _ = stops.wait_for(|stops| stops.waiting.is_empty()).await;
+    }
+
+    /// Whether the connection breaks here.
+    async fn breaks_at(&self, place: Place) -> Result<bool> {
+        let mut stops = self.stops.subscribe();
+        if !stops.borrow().on {
+            return Ok(false);
+        }
+        self.stops.send_modify(|stops| {
+            stops.waiting.insert(place, None);
+        });
+        let told = |stops: &Stops| stops.waiting.get(&place).copied().flatten();
+        let then = told(&*stops.wait_for(|stops| told(stops).is_some()).await?);
+        self.stops.send_modify(|stops| {
+            stops.waiting.remove(&place);
+        });
+        Ok(then == Some(Then::Breaks))
     }
 
     /// How many claims have been sent.
@@ -158,12 +237,12 @@ impl Proxy {
     ) -> Result<()> {
         let mut flow = link.flow.subscribe();
         let mut buffer = Vec::new();
-        let mut names = HashSet::new();
+        let mut names = HashMap::new();
         let (mut started, mut claiming) = (false, false);
         loop {
             while let Some(message) = next_message(&mut buffer, &mut started) {
                 let cut = match request(&message, &mut names) {
-                    Request::Claim => {
+                    Request::At(Place::Claim) => {
                         claiming = true;
                         {
                             let mut seen = self.seen.lock().expect("seen");
@@ -172,13 +251,15 @@ impl Proxy {
                         }
                         let mut claims = self.claims.subscribe();
                         link.held.send_replace(*claims.borrow() == Claims::Hang);
-                        tokio::select! {
+                        let fails = tokio::select! {
                             claims = claims.wait_for(|claims| *claims != Claims::Hang) => {
                                 *claims? == Claims::Fail
                             }
                             _ = flow.wait_for(|flow| *flow >= Flow::Severed) => true,
-                        }
+                        };
+                        fails || self.breaks_at(Place::Claim).await?
                     }
+                    Request::At(place) => self.breaks_at(place).await?,
                     Request::End { commits } => {
                         let ends_claim = std::mem::take(&mut claiming);
                         if commits && ends_claim && *link.holds.borrow() {
@@ -247,7 +328,8 @@ fn next_message(buffer: &mut Vec<u8>, started: &mut bool) -> Option<Vec<u8>> {
 }
 
 enum Request {
-    Claim,
+    /// It starts with the statement of this place.
+    At(Place),
     /// `COMMIT` or `ROLLBACK`.
     End {
         commits: bool,
@@ -255,8 +337,8 @@ enum Request {
     Other,
 }
 
-/// `claims` has the names of the prepared statements that start a claim.
-fn request(message: &[u8], claims: &mut HashSet<Vec<u8>>) -> Request {
+/// `places` has the names of the prepared statements that belong to one.
+fn request(message: &[u8], places: &mut HashMap<Vec<u8>, Place>) -> Request {
     let Some((kind, body)) = message.split_first() else {
         return Request::Other;
     };
@@ -266,15 +348,22 @@ fn request(message: &[u8], claims: &mut HashSet<Vec<u8>>) -> Request {
         strings.next().unwrap_or_default(),
     );
     match kind {
-        b'P' if second == CLAIM => {
-            claims.insert(first.to_owned());
-            Request::Other
-        }
         b'P' => {
-            claims.remove(first);
+            let place = match second {
+                CLAIM => Some(Place::Claim),
+                NOTE => Some(Place::Note),
+                READ => Some(Place::Read),
+                _ => None,
+            };
+            match place {
+                Some(place) => places.insert(first.to_owned(), place),
+                None => places.remove(first),
+            };
             Request::Other
         }
-        b'B' if claims.contains(second) => Request::Claim,
+        b'B' => places
+            .get(second)
+            .map_or(Request::Other, |place| Request::At(*place)),
         b'Q' if first == b"COMMIT" => Request::End { commits: true },
         b'Q' if first == b"ROLLBACK" => Request::End { commits: false },
         _ => Request::Other,

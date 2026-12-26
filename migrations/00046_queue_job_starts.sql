@@ -140,9 +140,15 @@ AS $function$
     WHERE job.id = overdue.id
     RETURNING job.id, overdue.seconds
   ), forgotten AS (
+    -- What another cleanup has locked is its own to remove, so the two never wait for each other.
     DELETE FROM public.queue_job_starts AS start
-    WHERE start.job_id IN (SELECT gone.id FROM gone)
-      OR NOT EXISTS (SELECT FROM public.queue_jobs AS job WHERE job.id = start.job_id)
+    WHERE start.job_id IN (
+      SELECT note.job_id
+      FROM public.queue_job_starts AS note
+      WHERE note.job_id IN (SELECT gone.id FROM gone)
+        OR NOT EXISTS (SELECT FROM public.queue_jobs AS job WHERE job.id = note.job_id)
+      FOR UPDATE OF note SKIP LOCKED
+    )
   )
   SELECT
     pg_catalog.count(*),

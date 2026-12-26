@@ -1,6 +1,7 @@
 // A job whose claim is lost, because its process died or its session with PostgreSQL ended.
 //
 // The code is in bitmagnet-rs/crates/bitmagnet-queue/src: claim.rs, started.rs and pause.rs.
+// `spock test` takes two real workers through it, on PostgreSQL (drive-lost-claims.sh).
 //
 // A claim holds the row of its job in an open transaction. If the process dies, the row is free again
 // and as it was: no try is counted, and it comes first again. If that happens each time, no other job
@@ -408,6 +409,36 @@ impl State {
         }
     }
 
+    // Those that can do a step in a run with real workers. A worker waits ten seconds for its note and
+    // no longer, and the steps of others could take more than that. So nobody does one in between.
+    fn may_go_on(self) -> Set<Worker> {
+        let noting = {
+            w for w: Worker if match self.at[w] {
+                Holds { noted: false,.. } => true,
+                _ => false,
+            }
+        };
+        if noting == {} { {w for w: Worker} } else { noting }
+    }
+
+    action next_driven(self) -> State {
+        any {
+            any w in self.may_go_on() {
+                self.claim(w),
+                self.note(w),
+                self.dies_again(w),
+                self.starts_again(w),
+                self.finishes(w),
+                self.ends_in_vain(w),
+                self.dies(w),
+                self.fails(w),
+                self.stops(w),
+                self.is_cut_off(w),
+            },
+            self.wait(),
+        }
+    }
+
     // Two processes never die of the same job without a pause between them.
     fn a_pause_lies_between(self) -> Bool {
         !self.died_twice
@@ -428,6 +459,13 @@ impl State {
                 Holds { job, noted: true } => job in self.notes.keys() && self.notes[job] == w,
                 _ => true,
             }
+        }
+    }
+
+    // Only so that the check of the model below ends. A run with real workers is short anyway.
+    fn few_pauses(self) -> Bool {
+        all j in self.longer.keys() {
+            self.longer[j] <= 8
         }
     }
 
@@ -647,4 +685,59 @@ model bug_a_lost_claim_is_a_try {
     const COUNTS_AS_A_TRY = true;
     invariants = [State::no_other_job_fails];
     expect = invariant(State::no_other_job_fails);
+}
+
+// ---- With real workers
+
+// Here 1 stands for the ten minutes of the first pause, so the longest one is a day.
+model driven {
+    ..lost_claims;
+    const CUTS = 1;
+    const LONGEST = 144;
+    next = State::next_driven;
+    invariants = [
+        State::only_a_lost_claim_pauses,
+        State::no_other_job_fails,
+        State::a_handler_has_its_note,
+        State::a_note_has_a_job,
+    ];
+    properties = [];
+    fairness = [];
+    constraints = [State::few_pauses];
+}
+
+test process_torrent_workers {
+    model = driven;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-lost-claims.sh";
+    // The model's bounds.
+    args = ["deaths=1", "cuts=1", "stops=1", "failures=1"];
+    seeds = 12;
+    steps = 30;
+    strategy = random;
+    disabled_every = 10;
+    // The driver can't give what no worker can read, such as `lost`.
+    coverage = partial;
+}
+
+// Broken on purpose, so the tests must fail. No note gets into the table, as before there were any:
+test bug_without_notes {
+    ..process_torrent_workers;
+    args = ["deaths=1", "cuts=1", "stops=1", "failures=1", "without-notes"];
+    expect = diverges;
+}
+
+// No note ever leaves it:
+test bug_keeps_its_notes {
+    ..process_torrent_workers;
+    args = ["deaths=1", "cuts=1", "stops=1", "failures=1", "keeps-notes"];
+    expect = diverges;
+}
+
+// No note can be written, so no job runs:
+test bug_refuses_everything {
+    ..process_torrent_workers;
+    args = ["deaths=1", "cuts=1", "stops=1", "failures=1", "refuses-everything"];
+    expect = diverges;
 }

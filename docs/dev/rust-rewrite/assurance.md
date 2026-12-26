@@ -766,7 +766,7 @@ A job whose process has died pauses before it runs again, so the others get thei
 - **Evidence:** `model lost_claims::*`
 - **Refused:** L2: 13 in the same campaigns
 - **Bounds:** Three jobs and two workers. Pauses are counted in claims of others, up to 2, and up to 4 with two jobs that are lost each time.
-- **Missing:** A driver for the real worker, for level 3. A handler whose session has ended goes on without its row. If its process dies after that, nobody sees it: at most one death for each ended session. If the claim of a living worker fails, it takes back its note on another connection. If it can't, or another worker is faster, the job pauses once for nothing. A crash of PostgreSQL empties the table of the notes. The worker in Go writes no notes.
+- **Missing:** A run of the driver with two real workers (`drive-lost-claims.sh`), for level 3. A handler whose session has ended goes on without its row. If its process dies after that, nobody sees it: at most one death for each ended session. If the claim of a living worker fails, it takes back its note on another connection. If it can't, or another worker is faster, or the note arrives only after a stop has taken it back, the job pauses once for nothing. A crash of PostgreSQL empties the table of the notes. The worker in Go writes no notes.
 - **Architecture:** None.
 - **Way to L3:** Spock drives the real worker, whose process is ended during a job.
 - **Done when:** The driver agrees with the model, and refuses a worker without the pause, one whose handler doesn't wait for the note, and one that leaves its note at a stop.

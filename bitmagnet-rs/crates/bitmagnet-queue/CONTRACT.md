@@ -353,10 +353,13 @@ run on it.
   note of another claim, that one is gone, as it would still hold the row: its process
   has died. The job then pauses, for ten minutes the first time and twice as long each
   time after that, up to a day. It stays as it was, and no try is counted. The loop
-  goes on with the next job at once. It logs an error with the job's ID and counts it in
-  `bitmagnet_queue_worker_lost_claims_total{queue,job_id}`. Such a job never fails by
-  itself, so somebody has to look at one that comes up there again and again. Asking for
-  the job once more ends its pause, and the next one is longer all the same.
+  goes on with the next job at once. It logs an error with the job's ID, and
+  `bitmagnet_queue_worker_job_lost_claims{queue,job_id}` shows how many claims of the job
+  were lost since its last settle. The number is from the table, as each new process would
+  count from one. A worker shows it until it settles the job itself, so with several of
+  them one can show a job that another has done. Such a job never fails by itself, so
+  somebody has to look at one whose number grows. Asking for the job once more ends its
+  pause, and the next one is longer all the same.
 - A worker that is alive takes its note back when it gives a job up. At a stop, and when the
   handler leaves the job, that is one commit with the claim. After a settle that failed it
   uses another connection, and removes only its own note, as another may have the job by

@@ -57,7 +57,8 @@ fn completes(_: DequeuedJob) -> std::future::Ready<JobVerdict> {
     std::future::ready(JobVerdict::Complete)
 }
 
-/// It is as it was, but for its pause. The loop takes the next job in the same turn.
+/// It is as it was, but for its pause. The loop takes the next job in the same turn. A new
+/// process shows how often this has happened, and not how often it has seen it.
 #[tokio::test]
 #[ignore = "requires the disposable migrated PostgreSQL database"]
 async fn a_job_whose_claim_was_lost_pauses_and_the_next_one_runs() {
@@ -80,9 +81,18 @@ async fn a_job_whose_claim_was_lost_pauses_and_the_next_one_runs() {
     );
     assert_eq!(due_in(&pool, "first").await, 600);
     assert_eq!(noted(&pool, "first").await, Some((false, 1)));
-    let counted =
-        "bitmagnet_queue_worker_lost_claims_total{job_id=\"first\",queue=\"worker_loop_test\"} 1\n";
-    assert!(metrics.contains(counted), "{metrics}");
+    let shown = |times: u32| {
+        format!("bitmagnet_queue_worker_job_lost_claims{{job_id=\"first\",queue=\"{LOOP_QUEUE}\"}} {times}\n")
+    };
+    assert!(metrics.contains(&shown(1)), "{metrics}");
+
+    make_ready(&pool, "first").await;
+    lose(&pool, "first").await;
+    seed(&pool, "third", LOOP_QUEUE, "pending", 1, -1, 0, 2, "{}").await;
+    let (_, metrics) = run_loop(&pool, &queue, &LOOP_PACE, runs.notified()).await;
+
+    assert_eq!(queue.did()[2..], [claimed("third"), ended("third")]);
+    assert!(metrics.contains(&shown(2)), "{metrics}");
 }
 
 /// After a pause the job runs. If its process dies again, the next pause is longer, also
@@ -267,19 +277,25 @@ async fn the_cleanup_removes_the_notes_of_jobs_that_are_gone() {
     .execute(&pool)
     .await
     .expect("finish a job long ago");
-    for id in ["old", "waits", "deleted by hand"] {
+    for id in ["old", "waits", "deleted by hand", "held by another cleanup"] {
         lose(&pool, id).await;
     }
-
-    let deleted: i64 = sqlx::query_scalar("SELECT deleted FROM queue_delete_overdue_jobs()")
-        .fetch_one(&pool)
+    let mut another = pool.begin().await.expect("begin");
+    sqlx::query("SELECT FROM queue_job_starts WHERE job_id LIKE 'held%' FOR UPDATE")
+        .execute(&mut *another)
         .await
-        .expect("clean up");
+        .expect("hold a note");
+    let clean_up = async || -> (i64, Vec<String>) {
+        let deleted = sqlx::query_scalar("SELECT deleted FROM queue_delete_overdue_jobs()");
+        let deleted = tokio::time::timeout(Duration::from_secs(20), deleted.fetch_one(&pool));
+        let deleted = deleted.await.expect("it waits for nobody");
+        let left = sqlx::query_scalar("SELECT job_id FROM queue_job_starts ORDER BY job_id");
+        let left = left.fetch_all(&pool).await.expect("read the notes");
+        (deleted.expect("clean up"), left)
+    };
 
-    assert_eq!(deleted, 1);
-    let left: Vec<String> = sqlx::query_scalar("SELECT job_id FROM queue_job_starts")
-        .fetch_all(&pool)
-        .await
-        .expect("read the notes");
-    assert_eq!(left, ["waits"]);
+    let left = ["held by another cleanup", "waits"].map(str::to_owned);
+    assert_eq!(clean_up().await, (1, left.to_vec()));
+    another.rollback().await.expect("let go");
+    assert_eq!(clean_up().await, (0, vec!["waits".to_owned()]));
 }

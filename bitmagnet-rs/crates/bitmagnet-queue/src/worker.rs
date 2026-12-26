@@ -39,7 +39,7 @@ use std::pin::{pin, Pin};
 use std::time::Duration;
 
 use futures::FutureExt as _;
-use prometheus::{IntCounter, IntCounterVec, Opts, Registry};
+use prometheus::{IntCounter, IntGaugeVec, Opts, Registry};
 use sqlx::postgres::{PgDatabaseError, PgSeverity};
 use sqlx::PgPool;
 use tokio::time::Instant;
@@ -134,7 +134,7 @@ pub struct Pace {
 pub struct WorkerCounts {
     database_errors: IntCounter,
     dropped_jobs: IntCounter,
-    lost_claims: IntCounterVec,
+    lost_claims: IntGaugeVec,
 }
 
 impl WorkerCounts {
@@ -158,10 +158,10 @@ impl WorkerCounts {
                 "bitmagnet_queue_worker_dropped_jobs_total",
                 "Jobs that a Rust queue worker dropped because they were still running when its shutdown grace was over",
             ),
-            lost_claims: IntCounterVec::new(
+            lost_claims: IntGaugeVec::new(
                 opts(
-                    "bitmagnet_queue_worker_lost_claims_total",
-                    "Claims that ended without a settle, because their process died or their session with PostgreSQL did, by the job; the claim after that counts it, and the job pauses, for ten minutes the first time and twice as long each time",
+                    "bitmagnet_queue_worker_job_lost_claims",
+                    "How many claims of a job were lost since it was settled last, because their process died or their session with PostgreSQL did; the worker that finds out shows it until it settles the job, which pauses for ten minutes the first time and twice as long each time",
                 ),
                 &["job_id"],
             )
@@ -177,10 +177,11 @@ impl WorkerCounts {
     /// - `bitmagnet_queue_worker_dropped_jobs_total`: jobs that a stop dropped
     ///   when its grace was over. The process ends soon after, so a scrape can
     ///   miss it. The log line is what stays.
-    /// - `bitmagnet_queue_worker_lost_claims_total{job_id}`: jobs whose last claim
-    ///   was lost, as its process has died. The worker that finds out counts it. A
-    ///   job can come up here again and again, as it never fails by itself. Then
-    ///   somebody has to look at it.
+    /// - `bitmagnet_queue_worker_job_lost_claims{job_id}`: how many claims of this
+    ///   job were lost since it was settled last. The number is from the table, since
+    ///   each new process would count from one. The worker that finds out shows it,
+    ///   until it settles the job. Such a job never fails by itself, so somebody has
+    ///   to look at it if the number grows.
     ///
     /// # Errors
     ///
@@ -394,7 +395,13 @@ impl<Q: QueueWork> Worker<'_, Q> {
                 Some(Ok(Worked::Paused { pauses, settlement })) => {
                     self.found_lost(queue, &id, pauses, settlement);
                 }
-                Some(Ok(Worked::Ended(outcome))) => break (queue, Some(id), Ok(outcome)),
+                Some(Ok(Worked::Ended(outcome))) => {
+                    if !matches!(outcome, AdmittedConsumeOutcome::Abstained { .. }) {
+                        // An error says that this job has no series, as most have none.
+                        let _ = self.counts.lost_claims.remove_label_values(&[&id]);
+                    }
+                    break (queue, Some(id), Ok(outcome));
+                }
                 Some(Err(error)) => break (queue, Some(id), Err(error)),
             }
         };
@@ -455,8 +462,8 @@ impl<Q: QueueWork> Worker<'_, Q> {
             ?settlement,
             "the process that ran this {queue} job has died, or its session with PostgreSQL has ended; the job pauses, and no try is counted"
         );
-        let lost_claims = &self.counts.lost_claims;
-        lost_claims.with_label_values(&[job_id]).inc();
+        let lost_claims = self.counts.lost_claims.with_label_values(&[job_id]);
+        lost_claims.set(i64::from(pauses) + 1);
     }
 
     fn dropped(&self, queue: &str, job_id: &str) -> Turn {
