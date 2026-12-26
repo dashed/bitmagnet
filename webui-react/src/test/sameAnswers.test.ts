@@ -3,7 +3,7 @@
 // CI does that again to see whether the answers are still these.
 
 import { parse, visit } from "graphql";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { choose } from "../api/choose";
 import { type Client, createClient } from "../api/client";
@@ -113,6 +113,22 @@ const JOBS: Record<string, Questions["jobs"][0]> = {
   },
 };
 
+const A_WEEK = 7 * 86_400;
+
+const QUEUE_METRICS: Record<string, Questions["queueMetrics"][0]> = {
+  "a week of one queue, by minute": {
+    bucketDuration: "minute",
+    lastSeconds: A_WEEK,
+    queue: "process_torrent_batch",
+  },
+  "since the beginning, by day": { bucketDuration: "day", lastSeconds: null, queue: null },
+};
+
+const TORRENT_METRICS: Record<string, Questions["torrentMetrics"][0]> = {
+  "a week by day": { bucketDuration: "day", lastSeconds: A_WEEK, source: null },
+  "a week of one source, by hour": { bucketDuration: "hour", lastSeconds: A_WEEK, source: "b" },
+};
+
 const ASKED: Record<string, (client: Client) => Promise<unknown>> = {
   "all jobs, counted": (client) => client.ask("countJobs", null),
   "all torrents, counted": (client) => client.ask("countTorrents", null),
@@ -134,6 +150,18 @@ const ASKED: Record<string, (client: Client) => Promise<unknown>> = {
     Object.entries(JOBS).map(([name, asked]) => [
       `jobs: ${name}`,
       (client: Client) => client.ask("jobs", asked),
+    ]),
+  ),
+  ...Object.fromEntries(
+    Object.entries(QUEUE_METRICS).map(([name, asked]) => [
+      `queue metrics: ${name}`,
+      (client: Client) => client.ask("queueMetrics", asked),
+    ]),
+  ),
+  ...Object.fromEntries(
+    Object.entries(TORRENT_METRICS).map(([name, asked]) => [
+      `torrent metrics: ${name}`,
+      (client: Client) => client.ask("torrentMetrics", asked),
     ]),
   ),
   ...Object.fromEntries(
@@ -174,6 +202,10 @@ const clientWith = (api: Api, { body, status }: Answer) =>
   );
 
 describe("the two servers", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it("asks Go for the count without picking an arbitrary torrent", async () => {
     const { body } = await requestOf("graphql", ASKED["all torrents, counted"]);
     const fields: string[] = [];
@@ -202,6 +234,8 @@ describe("the two servers", () => {
   });
 
   it("are asked what was recorded", async () => {
+    // The app counts back from now, and `recorded.rs` tells the servers that this is where it ends.
+    vi.useFakeTimers({ now: new Date("2024-03-03T00:00:00Z"), toFake: ["Date"] });
     const requests = Object.fromEntries(
       await Promise.all(
         Object.entries(ASKED).map(async ([name, ask]) => [

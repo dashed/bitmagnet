@@ -1,6 +1,6 @@
 // The JSON API of the Rust server. Its types are generated from the server's own description.
 
-import { type Backend, type HttpRequest, type Operation, unlessEmpty } from "./backend";
+import { type Backend, type HttpRequest, type Operation, secondsAgo, unlessEmpty } from "./backend";
 import { type Failure, OTHER_SERVER } from "./failure";
 import type { components, paths } from "./generated/openapi";
 import type {
@@ -309,10 +309,12 @@ type Ready =
   | "countTorrents"
   | "health"
   | "jobs"
+  | "queueMetrics"
   | "searchTorrents"
   | "suggestTags"
   | "torrent"
   | "torrentFiles"
+  | "torrentMetrics"
   | "version";
 
 export const json: Backend<Ready> = {
@@ -378,6 +380,23 @@ export const json: Backend<Ready> = {
       // Those that a worker has can be left at the end, too.
       ({ done, left }) => (done ? 0 : left),
     ),
+    queueMetrics: post(
+      "/api/queue/metrics",
+      ({ bucketDuration, lastSeconds, queue }) => ({
+        bucket: bucketDuration,
+        from: lastSeconds === null ? undefined : secondsAgo(lastSeconds),
+        queue: queue ? [queue] : undefined,
+      }),
+      ({ buckets }) =>
+        buckets.map(({ count, createdAt, queue, ranAt, status, waitedSeconds }) => ({
+          count,
+          createdAtBucket: createdAt,
+          queue,
+          ranAtBucket: ranAt ?? null,
+          status,
+          waitedSeconds: waitedSeconds ?? null,
+        })),
+    ),
     reprocessMany: post(
       "/api/queue/reprocess",
       ({ lookup, rematch, torrents }) => ({
@@ -419,6 +438,23 @@ export const json: Backend<Ready> = {
             size,
           })) ?? [],
         listed: files?.listed ?? 0,
+      }),
+    ),
+    torrentMetrics: post(
+      "/api/torrents/metrics",
+      ({ bucketDuration, lastSeconds, source }) => ({
+        bucket: bucketDuration,
+        from: secondsAgo(lastSeconds),
+        source: source ? [source] : undefined,
+      }),
+      ({ buckets, sources }) => ({
+        buckets: buckets.map(({ at, count, source, updated }) => ({
+          bucket: at,
+          count,
+          source,
+          updated,
+        })),
+        sources: sources.map(({ key, name }) => ({ key, name })),
       }),
     ),
     version: get("/api/version", ({ version }) => version),

@@ -252,16 +252,15 @@ export type JobCounts = {
 
 export type JobPage = { counts: JobCounts; hasNextPage: boolean; items: Job[]; total: number };
 
-/** `lastSeconds`: `null` is from the beginning. */
-type Metrics = { bucketDuration: MetricsBucketDuration; lastSeconds: number | null };
-
+/** Jobs that were made in the same bucket, and ran in the same one. */
 export type QueueMetricsBucket = {
   count: number;
   createdAtBucket: string;
-  latency: string | null;
   queue: string;
   ranAtBucket: string | null;
   status: JobStatus;
+  /** All of them together. `null`: they have not run yet, or did not wait. */
+  waitedSeconds: number | null;
 };
 
 export type TorrentMetricsBucket = {
@@ -297,15 +296,20 @@ export type Questions = {
     JobPage,
   ];
   pathGroups: [{ limit: number; page: number; path: string }, PathGroup[]];
-  queueMetrics: [Metrics & { queue: string | null }, QueueMetricsBucket[]];
+  /** `lastSeconds`: `null` is from the beginning. */
+  queueMetrics: [
+    { bucketDuration: MetricsBucketDuration; lastSeconds: number | null; queue: string | null },
+    QueueMetricsBucket[],
+  ];
   searchFiles: [FileSearch, FilePage];
   searchTorrents: [TorrentSearch, TorrentPage];
   suggestPaths: [{ limit: number; prefix: string }, string[]];
   suggestTags: [{ exclude: string[]; prefix: string }, TagSuggestion[]];
   torrent: [{ infoHash: string }, TorrentDetail | null];
   torrentFiles: [{ infoHash: string; limit: number }, TorrentFiles];
+  /** It has no "from the beginning": to read all torrents would take too long. */
   torrentMetrics: [
-    Metrics & { source: string | null },
+    { bucketDuration: MetricsBucketDuration; lastSeconds: number; source: string | null },
     { buckets: TorrentMetricsBucket[]; sources: { key: string; name: string }[] },
   ];
   version: [null, string];

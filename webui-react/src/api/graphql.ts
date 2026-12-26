@@ -27,7 +27,7 @@ import {
   type TorrentDetailQuery,
   type TypedDocumentString,
 } from "../graphql/generated/graphql";
-import { type Backend, type HttpRequest, type Operation, unlessEmpty } from "./backend";
+import { type Backend, type HttpRequest, type Operation, secondsAgo, unlessEmpty } from "./backend";
 import { type Failure, OTHER_SERVER } from "./failure";
 import type {
   Content,
@@ -224,8 +224,23 @@ function torrentDetail(item: DetailItem): TorrentDetail {
 
 const offset = (page: number, limit: number) => Math.max(0, page - 1) * limit;
 
-const startTime = (lastSeconds: number | null) =>
-  lastSeconds === null ? undefined : new Date(Date.now() - lastSeconds * 1000).toISOString();
+/** What each letter stands for, in the way that Go writes a duration: `P1M2DT3M4.5S`. */
+const SECONDS = {
+  date: { D: 86_400, M: 730 * 3600, W: 7 * 86_400, Y: 365 * 86_400 },
+  time: { H: 3600, M: 60, S: 1 },
+};
+
+/** To the microsecond, as the database has it. */
+function seconds(duration: string): number {
+  const [date = "", time = ""] = duration.split("T");
+  const sum = (part: string, lengths: Record<string, number>) =>
+    [...part.matchAll(/([\d.]+)([A-Z])/g)].reduce(
+      (all, [, count, letter]) => all + Number(count) * (lengths[letter ?? ""] ?? Number.NaN),
+      0,
+    );
+
+  return Math.round((sum(date, SECONDS.date) + sum(time, SECONDS.time)) * 1e6) / 1e6;
+}
 
 const lookup = (where: ContentLookup) => ({
   apisDisabled: where !== "apis",
@@ -362,17 +377,17 @@ export const graphql: Backend = {
         input: {
           bucketDuration,
           queues: queue ? [queue] : undefined,
-          startTime: startTime(lastSeconds),
+          startTime: lastSeconds === null ? undefined : secondsAgo(lastSeconds),
         },
       }),
       ({ queue: { metrics } }) =>
         metrics.buckets.map((bucket) => ({
           count: bucket.count,
           createdAtBucket: bucket.createdAtBucket,
-          latency: bucket.latency ?? null,
           queue: bucket.queue,
           ranAtBucket: bucket.ranAtBucket ?? null,
           status: bucket.status,
+          waitedSeconds: bucket.latency ? seconds(bucket.latency) : null,
         })),
     ),
     reprocessMany: operation(
@@ -487,7 +502,7 @@ export const graphql: Backend = {
         input: {
           bucketDuration,
           sources: source ? [source] : undefined,
-          startTime: startTime(lastSeconds),
+          startTime: secondsAgo(lastSeconds),
         },
       }),
       ({ torrent }) => ({

@@ -493,13 +493,7 @@ function addBucket(
     isInSpan(ranBucket, bucketSpan)
   ) {
     addEventPoint(accumulator, bucket.queue, "processed", ranBucket.index, count);
-    addLatencyPoint(
-      accumulator,
-      bucket.queue,
-      ranBucket.index,
-      count,
-      durationToSeconds(bucket.latency),
-    );
+    addLatencyPoint(accumulator, bucket.queue, ranBucket.index, count, bucket.waitedSeconds);
   }
 
   if (
@@ -508,13 +502,7 @@ function addBucket(
     isInSpan(ranBucket, bucketSpan)
   ) {
     addEventPoint(accumulator, bucket.queue, "failed", ranBucket.index, count);
-    addLatencyPoint(
-      accumulator,
-      bucket.queue,
-      ranBucket.index,
-      count,
-      durationToSeconds(bucket.latency),
-    );
+    addLatencyPoint(accumulator, bucket.queue, ranBucket.index, count, bucket.waitedSeconds);
   }
 }
 
@@ -600,7 +588,7 @@ function addLatencyPoint(
   queue: string,
   bucketIndex: number,
   count: number,
-  latencySeconds: number,
+  latencySeconds: number | null,
 ) {
   if (!latencySeconds) {
     return;
@@ -766,32 +754,4 @@ function range(start: number, end: number) {
   }
 
   return values;
-}
-
-function durationToSeconds(duration: string | null | undefined): number {
-  if (!duration) {
-    return 0;
-  }
-
-  const matches = duration
-    .replace(",", ".")
-    .match(
-      /^P(?:(?<years>\d+(?:\.\d+)?)Y)?(?:(?<months>\d+(?:\.\d+)?)M)?(?:(?<weeks>\d+(?:\.\d+)?)W)?(?:(?<days>\d+(?:\.\d+)?)D)?(?:T(?:(?<hours>\d+(?:\.\d+)?)H)?(?:(?<minutes>\d+(?:\.\d+)?)M)?(?:(?<seconds>\d+(?:\.\d+)?)S)?)?$/,
-    );
-
-  if (!matches?.groups) {
-    return 0;
-  }
-
-  const value = (key: string) => Number.parseFloat(matches.groups?.[key] ?? "0") || 0;
-
-  return (
-    value("seconds") +
-    value("minutes") * 60 +
-    value("hours") * 60 * 60 +
-    value("days") * 60 * 60 * 24 +
-    value("weeks") * 60 * 60 * 24 * 7 +
-    value("months") * 60 * 60 * 24 * 30 +
-    value("years") * 60 * 60 * 24 * 365
-  );
 }

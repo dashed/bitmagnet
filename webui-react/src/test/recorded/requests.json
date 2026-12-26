@@ -431,6 +431,108 @@
       "path": "/api/queue/jobs"
     }
   },
+  "queue metrics: a week of one queue, by minute": {
+    "graphql": {
+      "body": {
+        "query": "\n    query QueueMetrics($input: QueueMetricsQueryInput!) {\n  queue {\n    metrics(input: $input) {\n      buckets {\n        queue\n        status\n        createdAtBucket\n        ranAtBucket\n        count\n        latency\n      }\n    }\n  }\n}\n    ",
+        "variables": {
+          "input": {
+            "bucketDuration": "minute",
+            "queues": [
+              "process_torrent_batch"
+            ],
+            "startTime": "2024-02-25T00:00:00.000Z"
+          }
+        }
+      },
+      "method": "POST",
+      "path": "/graphql"
+    },
+    "json": {
+      "body": {
+        "bucket": "minute",
+        "from": "2024-02-25T00:00:00.000Z",
+        "queue": [
+          "process_torrent_batch"
+        ]
+      },
+      "method": "POST",
+      "path": "/api/queue/metrics"
+    }
+  },
+  "queue metrics: since the beginning, by day": {
+    "graphql": {
+      "body": {
+        "query": "\n    query QueueMetrics($input: QueueMetricsQueryInput!) {\n  queue {\n    metrics(input: $input) {\n      buckets {\n        queue\n        status\n        createdAtBucket\n        ranAtBucket\n        count\n        latency\n      }\n    }\n  }\n}\n    ",
+        "variables": {
+          "input": {
+            "bucketDuration": "day"
+          }
+        }
+      },
+      "method": "POST",
+      "path": "/graphql"
+    },
+    "json": {
+      "body": {
+        "bucket": "day"
+      },
+      "method": "POST",
+      "path": "/api/queue/metrics"
+    }
+  },
+  "torrent metrics: a week by day": {
+    "graphql": {
+      "body": {
+        "query": "\n    query TorrentMetrics($input: TorrentMetricsQueryInput!) {\n  torrent {\n    metrics(input: $input) {\n      buckets {\n        source\n        updated\n        bucket\n        count\n      }\n    }\n    listSources {\n      sources {\n        key\n        name\n      }\n    }\n  }\n}\n    ",
+        "variables": {
+          "input": {
+            "bucketDuration": "day",
+            "startTime": "2024-02-25T00:00:00.000Z"
+          }
+        }
+      },
+      "method": "POST",
+      "path": "/graphql"
+    },
+    "json": {
+      "body": {
+        "bucket": "day",
+        "from": "2024-02-25T00:00:00.000Z"
+      },
+      "method": "POST",
+      "path": "/api/torrents/metrics"
+    }
+  },
+  "torrent metrics: a week of one source, by hour": {
+    "graphql": {
+      "body": {
+        "query": "\n    query TorrentMetrics($input: TorrentMetricsQueryInput!) {\n  torrent {\n    metrics(input: $input) {\n      buckets {\n        source\n        updated\n        bucket\n        count\n      }\n    }\n    listSources {\n      sources {\n        key\n        name\n      }\n    }\n  }\n}\n    ",
+        "variables": {
+          "input": {
+            "bucketDuration": "hour",
+            "sources": [
+              "b"
+            ],
+            "startTime": "2024-02-25T00:00:00.000Z"
+          }
+        }
+      },
+      "method": "POST",
+      "path": "/graphql"
+    },
+    "json": {
+      "body": {
+        "bucket": "hour",
+        "from": "2024-02-25T00:00:00.000Z",
+        "source": [
+          "b"
+        ]
+      },
+      "method": "POST",
+      "path": "/api/torrents/metrics"
+    }
+  },
   "tags: some letters": {
     "graphql": {
       "body": {

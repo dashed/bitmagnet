@@ -896,6 +896,130 @@
         }
       }
     },
+    "queue metrics: a week of one queue, by minute": {
+      "graphql": {
+        "status": 200,
+        "body": {
+          "data": {
+            "queue": {
+              "metrics": {
+                "buckets": [
+                  {
+                    "count": 1,
+                    "createdAtBucket": "2024-03-01T00:00:00Z",
+                    "latency": "PT23H59M58.123456S",
+                    "queue": "process_torrent_batch",
+                    "ranAtBucket": "2024-03-02T00:00:00Z",
+                    "status": "processed"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "json": {
+        "status": 200,
+        "body": {
+          "buckets": [
+            {
+              "count": 1,
+              "createdAt": "2024-03-01T00:00:00Z",
+              "queue": "process_torrent_batch",
+              "ranAt": "2024-03-02T00:00:00Z",
+              "status": "processed",
+              "waitedSeconds": 86398.123456
+            }
+          ]
+        }
+      }
+    },
+    "queue metrics: since the beginning, by day": {
+      "graphql": {
+        "status": 200,
+        "body": {
+          "data": {
+            "queue": {
+              "metrics": {
+                "buckets": [
+                  {
+                    "count": 1,
+                    "createdAtBucket": "2024-03-01T00:00:00Z",
+                    "latency": null,
+                    "queue": "process_torrent",
+                    "ranAtBucket": null,
+                    "status": "pending"
+                  },
+                  {
+                    "count": 1,
+                    "createdAtBucket": "2024-03-01T00:00:00Z",
+                    "latency": "PT23H59M57.5S",
+                    "queue": "process_torrent",
+                    "ranAtBucket": "2024-03-02T00:00:00Z",
+                    "status": "retry"
+                  },
+                  {
+                    "count": 2,
+                    "createdAtBucket": "2024-03-01T00:00:00Z",
+                    "latency": "P1DT23H59M56S",
+                    "queue": "process_torrent",
+                    "ranAtBucket": "2024-03-02T00:00:00Z",
+                    "status": "failed"
+                  },
+                  {
+                    "count": 1,
+                    "createdAtBucket": "2024-03-01T00:00:00Z",
+                    "latency": "PT23H59M58.123456S",
+                    "queue": "process_torrent_batch",
+                    "ranAtBucket": "2024-03-02T00:00:00Z",
+                    "status": "processed"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "json": {
+        "status": 200,
+        "body": {
+          "buckets": [
+            {
+              "count": 1,
+              "createdAt": "2024-03-01T00:00:00Z",
+              "queue": "process_torrent",
+              "ranAt": null,
+              "status": "pending",
+              "waitedSeconds": null
+            },
+            {
+              "count": 1,
+              "createdAt": "2024-03-01T00:00:00Z",
+              "queue": "process_torrent",
+              "ranAt": "2024-03-02T00:00:00Z",
+              "status": "retry",
+              "waitedSeconds": 86397.5
+            },
+            {
+              "count": 2,
+              "createdAt": "2024-03-01T00:00:00Z",
+              "queue": "process_torrent",
+              "ranAt": "2024-03-02T00:00:00Z",
+              "status": "failed",
+              "waitedSeconds": 172796.0
+            },
+            {
+              "count": 1,
+              "createdAt": "2024-03-01T00:00:00Z",
+              "queue": "process_torrent_batch",
+              "ranAt": "2024-03-02T00:00:00Z",
+              "status": "processed",
+              "waitedSeconds": 86398.123456
+            }
+          ]
+        }
+      }
+    },
     "search: a page after the end": {
       "graphql": {
         "status": 200,
@@ -13532,6 +13656,198 @@
             {
               "count": 4,
               "name": "a10"
+            }
+          ]
+        }
+      }
+    },
+    "torrent metrics: a week by day": {
+      "graphql": {
+        "status": 200,
+        "body": {
+          "data": {
+            "torrent": {
+              "listSources": {
+                "sources": [
+                  {
+                    "key": "a",
+                    "name": "Tracker 10"
+                  },
+                  {
+                    "key": "b",
+                    "name": "Tracker 9"
+                  },
+                  {
+                    "key": "dht",
+                    "name": "DHT"
+                  },
+                  {
+                    "key": "null",
+                    "name": "null"
+                  }
+                ]
+              },
+              "metrics": {
+                "buckets": [
+                  {
+                    "bucket": "2024-03-02T00:00:00Z",
+                    "count": 7,
+                    "source": "a",
+                    "updated": true
+                  },
+                  {
+                    "bucket": "2024-03-02T00:00:00Z",
+                    "count": 1,
+                    "source": "b",
+                    "updated": false
+                  },
+                  {
+                    "bucket": "2024-03-02T00:00:00Z",
+                    "count": 2,
+                    "source": "b",
+                    "updated": true
+                  },
+                  {
+                    "bucket": "2024-03-02T00:00:00Z",
+                    "count": 9,
+                    "source": "dht",
+                    "updated": true
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "json": {
+        "status": 200,
+        "body": {
+          "buckets": [
+            {
+              "at": "2024-03-02T00:00:00Z",
+              "count": 7,
+              "source": "a",
+              "updated": true
+            },
+            {
+              "at": "2024-03-02T00:00:00Z",
+              "count": 1,
+              "source": "b",
+              "updated": false
+            },
+            {
+              "at": "2024-03-02T00:00:00Z",
+              "count": 2,
+              "source": "b",
+              "updated": true
+            },
+            {
+              "at": "2024-03-02T00:00:00Z",
+              "count": 9,
+              "source": "dht",
+              "updated": true
+            }
+          ],
+          "sources": [
+            {
+              "key": "a",
+              "name": "Tracker 10"
+            },
+            {
+              "key": "b",
+              "name": "Tracker 9"
+            },
+            {
+              "key": "dht",
+              "name": "DHT"
+            },
+            {
+              "key": "null",
+              "name": "null"
+            }
+          ]
+        }
+      }
+    },
+    "torrent metrics: a week of one source, by hour": {
+      "graphql": {
+        "status": 200,
+        "body": {
+          "data": {
+            "torrent": {
+              "listSources": {
+                "sources": [
+                  {
+                    "key": "a",
+                    "name": "Tracker 10"
+                  },
+                  {
+                    "key": "b",
+                    "name": "Tracker 9"
+                  },
+                  {
+                    "key": "dht",
+                    "name": "DHT"
+                  },
+                  {
+                    "key": "null",
+                    "name": "null"
+                  }
+                ]
+              },
+              "metrics": {
+                "buckets": [
+                  {
+                    "bucket": "2024-03-02T00:00:00Z",
+                    "count": 1,
+                    "source": "b",
+                    "updated": false
+                  },
+                  {
+                    "bucket": "2024-03-02T00:00:00Z",
+                    "count": 2,
+                    "source": "b",
+                    "updated": true
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "json": {
+        "status": 200,
+        "body": {
+          "buckets": [
+            {
+              "at": "2024-03-02T00:00:00Z",
+              "count": 1,
+              "source": "b",
+              "updated": false
+            },
+            {
+              "at": "2024-03-02T00:00:00Z",
+              "count": 2,
+              "source": "b",
+              "updated": true
+            }
+          ],
+          "sources": [
+            {
+              "key": "a",
+              "name": "Tracker 10"
+            },
+            {
+              "key": "b",
+              "name": "Tracker 9"
+            },
+            {
+              "key": "dht",
+              "name": "DHT"
+            },
+            {
+              "key": "null",
+              "name": "null"
             }
           ]
         }
