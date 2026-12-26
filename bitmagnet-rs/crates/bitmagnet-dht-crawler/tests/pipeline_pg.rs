@@ -227,7 +227,7 @@ async fn writer_graph_admits_the_newest_schema_and_drains_without_writes() {
     drop(handles);
 
     let stop = Stop::for_a_test(Duration::from_secs(10));
-    let _ = stop.begin("the test");
+    drop(stop.begin("the test"));
     let exit = supervisor.run(stop).await;
     let DhtCrawlerPipelineExit::ShutdownBeforeStart { runtime } = exit else {
         panic!("ready shutdown must win before any writer worker starts: {exit:?}");
