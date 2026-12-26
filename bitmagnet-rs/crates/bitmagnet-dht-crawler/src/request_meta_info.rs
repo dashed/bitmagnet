@@ -78,11 +78,20 @@ pub trait DhtMetaInfoRequester: Send + Sync {
 
 #[async_trait]
 impl DhtMetaInfoRequester for Arc<dyn DhtMetaInfoRequester> {
+    async fn its_turn<'a>(
+        &'a self,
+        info_hash: Id20,
+        peer: SocketAddr,
+        until: Instant,
+    ) -> DhtMetaInfoAnswer<'a> {
+        self.as_ref().its_turn(info_hash, peer, until).await
+    }
+
     async fn request(
         &self,
         info_hash: Id20,
         peer: SocketAddr,
-    ) -> Result<ParsedInfo, RequestMetaInfoCollaboratorError> {
+    ) -> Result<DhtHeldInfo, RequestMetaInfoCollaboratorError> {
         self.as_ref().request(info_hash, peer).await
     }
 
