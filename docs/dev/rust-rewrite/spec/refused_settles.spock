@@ -72,8 +72,11 @@ impl State {
         }
     }
 
+    // The worker clears its list right before each claim. So a job that this poll still skips keeps
+    // its place until the next one, also if that one may take it.
     action polls(self) -> State {
         let first = self.first();
+        let has_a_place = self.alone.keys().len() < PLACES;
         let after = Self {
             ..self,
             alone: self.later(),
@@ -87,7 +90,7 @@ impl State {
                 ..after,
                 tried: {j},
             };
-            if j in self.refused { tries.is_refused(j) } else { tries.settles(j) }
+            if j in self.refused { tries.is_refused(j, has_a_place) } else { tries.settles(j) }
         }
     }
 
@@ -100,13 +103,13 @@ impl State {
     }
 
     // With no place left, the next poll takes the job again.
-    fn is_refused(self, j: Job) -> State {
+    fn is_refused(self, j: Job, has_a_place: Bool) -> State {
         if GIVES_UP {
             Self {
                 ..self,
                 waiting: self.waiting - {j},
             }
-        } else if self.alone.keys().len() < PLACES {
+        } else if has_a_place {
             Self {
                 ..self,
                 alone: self.alone.update(j, POLLS_ALONE),
