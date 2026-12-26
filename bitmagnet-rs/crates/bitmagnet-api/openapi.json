@@ -1,253 +1,759 @@
 {
-  "components": {
-    "schemas": {
-      "Backend": {
-        "oneOf": [
-          {
-            "enum": [
-              "postgresql"
-            ],
-            "type": "string"
-          },
-          {
-            "const": "path_index",
-            "description": "The index of all file paths.",
-            "type": "string"
-          }
-        ]
-      },
-      "ChangeTagsAnswer": {
-        "properties": {
-          "changed": {
-            "description": "How many torrents have other tags than before. It is 0 if the same request was made before.",
-            "format": "uint32",
-            "minimum": 0,
-            "type": "integer"
+  "openapi": "3.1.0",
+  "info": {
+    "title": "bitmagnet",
+    "version": "1"
+  },
+  "paths": {
+    "/api/torrents/search": {
+      "post": {
+        "summary": "One page of the torrents that match, with their number.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TorrentSearchRequest"
+              }
+            }
           }
         },
-        "required": [
-          "changed"
-        ],
-        "type": "object"
-      },
-      "ChangeTagsRequest": {
-        "additionalProperties": false,
-        "description": "Which torrents, and what happens to the tags of each.",
-        "properties": {
-          "change": {
-            "$ref": "#/components/schemas/TagChange"
+        "responses": {
+          "200": {
+            "description": "The answer.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TorrentSearchAnswer"
+                }
+              }
+            }
           },
-          "infoHashes": {
-            "items": {
-              "$ref": "#/components/schemas/InfoHash"
-            },
-            "maxItems": 100,
-            "minItems": 1,
+          "default": {
+            "description": "Why there is none.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorAnswer"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/torrents/detail": {
+      "post": {
+        "summary": "All that is known about one torrent, but for its files.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TorrentDetailRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The answer.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TorrentDetailAnswer"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Why there is none.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorAnswer"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/torrents/files": {
+      "post": {
+        "summary": "One page of the files of a torrent.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TorrentFilesRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The answer.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TorrentFilesAnswer"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Why there is none.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorAnswer"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/torrents/tags/suggest": {
+      "post": {
+        "summary": "The most used tags that begin like this, ten at most.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TagSuggestionsRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The answer.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TagSuggestionsAnswer"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Why there is none.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorAnswer"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/queue/jobs": {
+      "post": {
+        "summary": "One page of the jobs that match, with their number.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/QueueJobsRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The answer.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueJobsAnswer"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Why there is none.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorAnswer"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/queue/metrics": {
+      "post": {
+        "summary": "How many jobs there were, by queue, status and time.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/QueueMetricsRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The answer.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueMetricsAnswer"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Why there is none.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorAnswer"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/torrents/metrics": {
+      "post": {
+        "summary": "How many torrents came from which source, by time.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TorrentMetricsRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The answer.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TorrentMetricsAnswer"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Why there is none.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorAnswer"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/health": {
+      "get": {
+        "summary": "What works, and which workers run.",
+        "responses": {
+          "200": {
+            "description": "The answer.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Health"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Why there is none.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorAnswer"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/torrents/tags": {
+      "post": {
+        "summary": "Adds tags to torrents, takes some away, or replaces them.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChangeTagsRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The answer.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChangeTagsAnswer"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Why there is none.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorAnswer"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/torrents/reprocess": {
+      "post": {
+        "summary": "Has torrents classified again, before all other jobs.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReprocessTorrentsRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The answer.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReprocessTorrentsAnswer"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Why there is none.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorAnswer"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/torrents/delete": {
+      "post": {
+        "summary": "Deletes torrents, and keeps the crawler from bringing them back.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeleteTorrentsRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The answer.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeleteTorrentsAnswer"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Why there is none.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorAnswer"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/queue/purge": {
+      "post": {
+        "summary": "Deletes jobs, a limited number at a time.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PurgeQueueRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The answer.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PurgeQueueAnswer"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Why there is none.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorAnswer"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/queue/reprocess": {
+      "post": {
+        "summary": "Has all torrents of some kind classified again.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReprocessManyRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The answer.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReprocessManyAnswer"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Why there is none.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorAnswer"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/version": {
+      "get": {
+        "summary": "The version of this server.",
+        "responses": {
+          "200": {
+            "description": "The answer.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Version"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Why there is none.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorAnswer"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "TorrentSearchRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "query": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "maxLength": 500,
+            "pattern": "\\S",
+            "description": "Words of the name or of a file in the torrent. `\"` keeps words together, `|` means \"or\" and\n`!` means \"not\". Without a word, for example `*`, it is as if there were no `query`."
+          },
+          "page": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 10000,
+            "description": "The first page is 1."
+          },
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 100,
+            "description": "How many torrents a page has: 20 if this is left out."
+          },
+          "order": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Order"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "If this is left out, the best match comes first for a `query`, and otherwise the newest."
+          },
+          "filters": {
+            "$ref": "#/components/schemas/TorrentFilters",
+            "description": "A torrent has to match all of them."
+          },
+          "facets": {
             "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TorrentFacet"
+            },
+            "description": "By what to count the torrents that match, on all pages together.",
+            "maxItems": 8,
             "uniqueItems": true
           }
         },
-        "required": [
-          "infoHashes",
-          "change"
-        ],
-        "type": "object"
+        "description": "What to look for. Without anything it is the newest torrents."
       },
-      "Classified": {
-        "description": "What the classifier took the torrent for. It can have taken it for two things, one after the\nother, and then this is the one that was saved last. A search finds both.",
+      "Order": {
+        "type": "object",
+        "additionalProperties": false,
         "properties": {
-          "content": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/Content"
-              },
-              {
-                "type": "null"
-              }
+          "by": {
+            "$ref": "#/components/schemas/OrderBy"
+          },
+          "descending": {
+            "type": [
+              "boolean",
+              "null"
             ],
-            "description": "The film, the series or the like, if the classifier found one."
-          },
-          "contentType": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/ContentType"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "`null` is \"unknown\"."
-          },
-          "episodes": {
-            "description": "For example `S01-03, S05E01-02`.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "languages": {
-            "items": {
-              "$ref": "#/components/schemas/LanguageName"
-            },
-            "type": "array"
-          },
-          "title": {
-            "type": "string"
+            "description": "The largest, the newest or the last in the alphabet first, and not the other way round, as it\nis without this. For `relevance` the best match is always first, and `false` is refused."
           }
         },
         "required": [
-          "title",
-          "languages"
+          "by"
         ],
-        "type": "object"
+        "description": "What comes first."
       },
-      "Content": {
-        "description": "What a source such as TMDB says about a film or a series.",
-        "properties": {
-          "attributes": {
-            "description": "By source and key.",
-            "items": {
-              "$ref": "#/components/schemas/ContentAttribute"
-            },
-            "type": "array"
-          },
-          "collections": {
-            "description": "By type and name.",
-            "items": {
-              "$ref": "#/components/schemas/ContentCollection"
-            },
-            "type": "array"
-          },
-          "externalLinks": {
-            "description": "The page of the content at its own source first, then those at others.",
-            "items": {
-              "$ref": "#/components/schemas/ExternalLink"
-            },
-            "type": "array"
-          },
-          "originalLanguage": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/LanguageName"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "originalTitle": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "overview": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "releaseDate": {
-            "description": "For example `1999-03-31`.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "releaseYear": {
-            "description": "It can be known without the date.",
-            "format": "uint32",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "title": {
-            "type": "string"
-          },
-          "voteAverage": {
-            "description": "From 0 to 10.",
-            "format": "float",
-            "type": [
-              "number",
-              "null"
-            ]
-          },
-          "voteCount": {
-            "format": "uint32",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "title",
-          "attributes",
-          "collections",
-          "externalLinks"
-        ],
-        "type": "object"
-      },
-      "ContentAttribute": {
-        "description": "For example the `poster_path` that `tmdb` has.",
-        "properties": {
-          "key": {
-            "type": "string"
-          },
-          "source": {
-            "type": "string"
-          },
-          "value": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "source",
-          "key",
-          "value"
-        ],
-        "type": "object"
-      },
-      "ContentCollection": {
-        "description": "What the content belongs to, for example the `genre` with the name `Comedy`.",
-        "properties": {
-          "name": {
-            "type": "string"
-          },
-          "type": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "type",
-          "name"
-        ],
-        "type": "object"
-      },
-      "ContentSearch": {
-        "description": "Where to look for the film or the series that a torrent could be, by its title.",
+      "OrderBy": {
         "oneOf": [
           {
-            "const": "none",
-            "description": "Nowhere.",
-            "type": "string"
+            "type": "string",
+            "enum": [
+              "publishedAt",
+              "updatedAt",
+              "size",
+              "filesCount",
+              "seeders",
+              "leechers",
+              "name"
+            ]
           },
           {
-            "const": "local",
-            "description": "Among those that this database has.",
-            "type": "string"
-          },
-          {
-            "const": "apis",
-            "description": "There first, and then at services such as TMDB, which takes longer.",
-            "type": "string"
+            "type": "string",
+            "const": "relevance",
+            "description": "The best match first. This needs a `query`."
           }
         ]
       },
+      "TorrentFilters": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "contentType": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/ContentType"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "minItems": 1,
+            "maxItems": 100
+          },
+          "size": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SizeRange"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "publishedAt": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TimeFrame"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "torrentSource": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 100,
+              "pattern": "\\S"
+            },
+            "minItems": 1,
+            "maxItems": 100
+          },
+          "torrentTag": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 100,
+              "pattern": "\\S"
+            },
+            "minItems": 1,
+            "maxItems": 100
+          },
+          "torrentFileType": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/FileType"
+            },
+            "minItems": 1,
+            "maxItems": 100
+          },
+          "language": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/Language"
+            },
+            "minItems": 1,
+            "maxItems": 100
+          },
+          "genre": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 100,
+              "pattern": "\\S"
+            },
+            "minItems": 1,
+            "maxItems": 100,
+            "description": "Each with its source in front, for example `tmdb:28`."
+          },
+          "videoResolution": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/VideoResolution"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "minItems": 1,
+            "maxItems": 100
+          },
+          "videoSource": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/VideoSource"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "minItems": 1,
+            "maxItems": 100
+          }
+        },
+        "description": "Several values of one filter mean \"one of them\", but a torrent has to have each tag and each\ngenre. `null` is \"unknown\"."
+      },
       "ContentType": {
+        "type": "string",
         "enum": [
           "movie",
           "tv_show",
@@ -258,370 +764,45 @@
           "game",
           "software",
           "xxx"
-        ],
-        "type": "string"
-      },
-      "DeleteTorrentsAnswer": {
-        "properties": {
-          "deleted": {
-            "description": "How many this request deleted. The others were gone already.",
-            "format": "uint32",
-            "minimum": 0,
-            "type": "integer"
-          }
-        },
-        "required": [
-          "deleted"
-        ],
-        "type": "object"
-      },
-      "DeleteTorrentsRequest": {
-        "additionalProperties": false,
-        "description": "If one of the torrents is not the one that the user saw, nothing is deleted, and the error\n`torrents_replaced` names it. One that is gone already is no error.",
-        "properties": {
-          "torrents": {
-            "items": {
-              "$ref": "#/components/schemas/SeenTorrent"
-            },
-            "maxItems": 100,
-            "minItems": 1,
-            "type": "array",
-            "uniqueItems": true
-          }
-        },
-        "required": [
-          "torrents"
-        ],
-        "type": "object"
-      },
-      "Error": {
-        "description": "What went wrong.",
-        "properties": {
-          "code": {
-            "$ref": "#/components/schemas/ErrorCode",
-            "description": "For programs."
-          },
-          "field": {
-            "description": "The part of the request that is wrong, for example `filters.size.min`.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "infoHashes": {
-            "description": "The torrents that the code is about.",
-            "items": {
-              "type": "string"
-            },
-            "type": [
-              "array",
-              "null"
-            ]
-          },
-          "message": {
-            "description": "For people, in English.",
-            "type": "string"
-          },
-          "temporary": {
-            "description": "The same request can work later. If this is false, it takes another request.",
-            "type": "boolean"
-          }
-        },
-        "required": [
-          "code",
-          "message",
-          "temporary"
-        ],
-        "type": "object"
-      },
-      "ErrorAnswer": {
-        "description": "The body of every answer with a status of 400 or more.",
-        "properties": {
-          "error": {
-            "$ref": "#/components/schemas/Error"
-          }
-        },
-        "required": [
-          "error"
-        ],
-        "type": "object"
-      },
-      "ErrorCode": {
-        "description": "The kinds of failure.",
-        "oneOf": [
-          {
-            "const": "invalid_request",
-            "description": "The request makes no sense, and `field` says where.",
-            "type": "string"
-          },
-          {
-            "const": "not_found",
-            "description": "Nothing is at this path.",
-            "type": "string"
-          },
-          {
-            "const": "method_not_allowed",
-            "description": "The path takes another method.",
-            "type": "string"
-          },
-          {
-            "const": "too_large",
-            "description": "The request is larger than any that makes sense.",
-            "type": "string"
-          },
-          {
-            "const": "not_json",
-            "description": "The body is not JSON, by its `Content-Type`.",
-            "type": "string"
-          },
-          {
-            "const": "foreign_page",
-            "description": "A page of another site sent the request, by its `Origin`.",
-            "type": "string"
-          },
-          {
-            "const": "busy",
-            "description": "Too many requests at once.",
-            "type": "string"
-          },
-          {
-            "const": "unavailable",
-            "description": "Something that the answer needs does not work at the moment.",
-            "type": "string"
-          },
-          {
-            "const": "timed_out",
-            "description": "The answer took too long.",
-            "type": "string"
-          },
-          {
-            "const": "read_only",
-            "description": "This server never changes anything, so no request to change something works. `/api/health` says\nso before.",
-            "type": "string"
-          },
-          {
-            "const": "torrents_not_found",
-            "description": "Some of the torrents are not there, and `infoHashes` names them. Nothing has changed.",
-            "type": "string"
-          },
-          {
-            "const": "torrents_replaced",
-            "description": "Some of the torrents are not those that the user saw, and `infoHashes` names them: they were\ndeleted and imported again. Nothing has changed.",
-            "type": "string"
-          },
-          {
-            "const": "outcome_unknown",
-            "description": "Nobody knows whether the change was made. Send the same request again: that is safe for each\nof them, and its answer is certain.",
-            "type": "string"
-          },
-          {
-            "const": "internal",
-            "description": "A mistake in the server.",
-            "type": "string"
-          }
         ]
       },
-      "ExternalLink": {
-        "properties": {
-          "key": {
-            "description": "The source, for example `imdb`.",
-            "type": "string"
-          },
-          "name": {
-            "description": "Its name, for example `IMDb`.",
-            "type": "string"
-          },
-          "url": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "key",
-          "name",
-          "url"
-        ],
-        "type": "object"
-      },
-      "FacetCount": {
-        "description": "How many of the matching torrents have one value.",
-        "properties": {
-          "count": {
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "isEstimate": {
-            "type": "boolean"
-          },
-          "label": {
-            "description": "What to show.",
-            "type": "string"
-          },
-          "value": {
-            "description": "What to put into the filter. `null` is \"unknown\".",
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "label",
-          "count",
-          "isEstimate"
-        ],
-        "type": "object"
-      },
-      "FacetCounts": {
-        "description": "The facets that the request asked for. One that is missing could not be counted, and then\n`incomplete` has `facets`.",
-        "properties": {
-          "contentType": {
-            "items": {
-              "$ref": "#/components/schemas/FacetCount"
-            },
-            "type": [
-              "array",
-              "null"
-            ]
-          },
-          "genre": {
-            "items": {
-              "$ref": "#/components/schemas/FacetCount"
-            },
-            "type": [
-              "array",
-              "null"
-            ]
-          },
-          "language": {
-            "items": {
-              "$ref": "#/components/schemas/FacetCount"
-            },
-            "type": [
-              "array",
-              "null"
-            ]
-          },
-          "torrentFileType": {
-            "items": {
-              "$ref": "#/components/schemas/FacetCount"
-            },
-            "type": [
-              "array",
-              "null"
-            ]
-          },
-          "torrentSource": {
-            "items": {
-              "$ref": "#/components/schemas/FacetCount"
-            },
-            "type": [
-              "array",
-              "null"
-            ]
-          },
-          "torrentTag": {
-            "items": {
-              "$ref": "#/components/schemas/FacetCount"
-            },
-            "type": [
-              "array",
-              "null"
-            ]
-          },
-          "videoResolution": {
-            "items": {
-              "$ref": "#/components/schemas/FacetCount"
-            },
-            "type": [
-              "array",
-              "null"
-            ]
-          },
-          "videoSource": {
-            "items": {
-              "$ref": "#/components/schemas/FacetCount"
-            },
-            "type": [
-              "array",
-              "null"
-            ]
-          }
-        },
-        "type": "object"
-      },
-      "Fallback": {
-        "description": "Why the path index did not answer.",
-        "oneOf": [
-          {
-            "const": "index_unavailable",
-            "description": "It could not be reached when it was last checked.",
-            "type": "string"
-          },
-          {
-            "const": "index_behind",
-            "description": "It was too far behind the database when it was last checked.",
-            "type": "string"
-          },
-          {
-            "const": "index_failed",
-            "description": "It answered with an error.",
-            "type": "string"
-          },
-          {
-            "const": "index_timed_out",
-            "description": "It took too long.",
-            "type": "string"
-          },
-          {
-            "const": "candidates_unreadable",
-            "description": "PostgreSQL could not read the torrents that the index named.",
-            "type": "string"
-          }
-        ]
-      },
-      "FileOrder": {
+      "SizeRange": {
+        "type": "object",
         "additionalProperties": false,
-        "description": "What comes first. Files that are level are in the order of the torrent.",
         "properties": {
-          "by": {
-            "$ref": "#/components/schemas/FileOrderBy"
-          },
-          "descending": {
-            "description": "The largest or the last in the alphabet first.",
+          "min": {
             "type": [
-              "boolean",
+              "integer",
               "null"
-            ]
-          }
-        },
-        "required": [
-          "by"
-        ],
-        "type": "object"
-      },
-      "FileOrderBy": {
-        "oneOf": [
-          {
-            "enum": [
-              "path",
-              "size"
             ],
-            "type": "string"
+            "minimum": 0,
+            "maximum": 9007199254740991
           },
-          {
-            "const": "index",
-            "description": "The place in the torrent.",
-            "type": "string"
-          },
-          {
-            "const": "extension",
-            "description": "Those without one first.",
-            "type": "string"
+          "max": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 9007199254740991
           }
+        },
+        "description": "Bytes. At least one end is needed, and both belong to the range."
+      },
+      "TimeFrame": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 100,
+        "pattern": "\\S",
+        "description": "A number and one of `s`, `m`, `h`, `d`, `w`, `M` and `y`; `today`, `yesterday`, or `this` and `last` with `week`, `month` and `year`; a date; or two dates with ` to ` between them.",
+        "examples": [
+          "7d",
+          "last month",
+          "2024-01-01 to 2024-01-31"
         ]
       },
       "FileType": {
+        "type": "string",
         "enum": [
           "archive",
           "audio",
@@ -631,248 +812,10 @@
           "software",
           "subtitles",
           "video"
-        ],
-        "type": "string"
-      },
-      "FilesStatus": {
-        "description": "What is known about the files of a torrent.",
-        "oneOf": [
-          {
-            "const": "no_info",
-            "description": "Nothing.",
-            "type": "string"
-          },
-          {
-            "const": "single",
-            "description": "The torrent is a file.",
-            "type": "string"
-          },
-          {
-            "const": "multi",
-            "description": "All of them.",
-            "type": "string"
-          },
-          {
-            "const": "over_threshold",
-            "description": "Their number. There were too many to keep them all, so the list has only the first ones, or\nnone.",
-            "type": "string"
-          }
-        ]
-      },
-      "Health": {
-        "description": "This server and those that it asks about themselves.",
-        "properties": {
-          "checks": {
-            "description": "By key. `status_peer` is there if another server did not say how it is.",
-            "items": {
-              "$ref": "#/components/schemas/HealthCheck"
-            },
-            "type": "array"
-          },
-          "readOnly": {
-            "description": "Whether this server refuses every change, with the error `read_only`.",
-            "type": "boolean"
-          },
-          "status": {
-            "$ref": "#/components/schemas/HealthStatus",
-            "description": "`down` if one check is, otherwise `unknown` if one is, otherwise `up`."
-          },
-          "workers": {
-            "description": "By key.",
-            "items": {
-              "$ref": "#/components/schemas/Worker"
-            },
-            "type": "array"
-          }
-        },
-        "required": [
-          "status",
-          "checks",
-          "workers",
-          "readOnly"
-        ],
-        "type": "object"
-      },
-      "HealthCheck": {
-        "properties": {
-          "checkedAt": {
-            "description": "`null` if it was never checked.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "error": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "key": {
-            "description": "For example `postgres`.",
-            "type": "string"
-          },
-          "status": {
-            "$ref": "#/components/schemas/HealthStatus"
-          }
-        },
-        "required": [
-          "key",
-          "status"
-        ],
-        "type": "object"
-      },
-      "HealthStatus": {
-        "oneOf": [
-          {
-            "enum": [
-              "up",
-              "down"
-            ],
-            "type": "string"
-          },
-          {
-            "const": "unknown",
-            "description": "Nobody has checked it yet, or not for a long time.",
-            "type": "string"
-          },
-          {
-            "const": "inactive",
-            "description": "It is switched off, so that is no fault.",
-            "type": "string"
-          }
-        ]
-      },
-      "InfoHash": {
-        "examples": [
-          "0123456789abcdef0123456789abcdef01234567"
-        ],
-        "maxLength": 40,
-        "minLength": 40,
-        "pattern": "^[0-9a-fA-F]{40}$",
-        "type": "string"
-      },
-      "JobCounts": {
-        "description": "How many jobs there are of each kind. Each list leaves its own filter out, so it says what one\nwould get with another value. A value of the filter is there even if it has no job.",
-        "properties": {
-          "queue": {
-            "description": "By name.",
-            "items": {
-              "$ref": "#/components/schemas/QueueCount"
-            },
-            "type": "array"
-          },
-          "status": {
-            "description": "In the order `pending`, `retry`, `failed`, `processed`.",
-            "items": {
-              "$ref": "#/components/schemas/StatusCount"
-            },
-            "type": "array"
-          }
-        },
-        "required": [
-          "queue",
-          "status"
-        ],
-        "type": "object"
-      },
-      "JobFilters": {
-        "additionalProperties": false,
-        "description": "Several values of one filter mean \"one of them\".",
-        "properties": {
-          "queue": {
-            "items": {
-              "maxLength": 100,
-              "minLength": 1,
-              "pattern": "\\S",
-              "type": "string"
-            },
-            "maxItems": 100,
-            "minItems": 1,
-            "type": [
-              "array",
-              "null"
-            ]
-          },
-          "status": {
-            "items": {
-              "$ref": "#/components/schemas/JobStatus"
-            },
-            "maxItems": 100,
-            "minItems": 1,
-            "type": [
-              "array",
-              "null"
-            ]
-          }
-        },
-        "type": "object"
-      },
-      "JobOrder": {
-        "additionalProperties": false,
-        "description": "What comes first. Jobs that are level are in the order in which they were made, turned round as\nwell if this is.",
-        "properties": {
-          "by": {
-            "$ref": "#/components/schemas/JobOrderBy"
-          },
-          "descending": {
-            "description": "The latest or the largest number first.",
-            "type": [
-              "boolean",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "by"
-        ],
-        "type": "object"
-      },
-      "JobOrderBy": {
-        "oneOf": [
-          {
-            "enum": [
-              "createdAt"
-            ],
-            "type": "string"
-          },
-          {
-            "const": "ranAt",
-            "description": "A job that has not run yet counts as the latest.",
-            "type": "string"
-          },
-          {
-            "const": "priority",
-            "description": "A small number is more urgent.",
-            "type": "string"
-          }
-        ]
-      },
-      "JobStatus": {
-        "oneOf": [
-          {
-            "const": "pending",
-            "description": "It has not run yet.",
-            "type": "string"
-          },
-          {
-            "const": "retry",
-            "description": "It failed, and will run again.",
-            "type": "string"
-          },
-          {
-            "const": "failed",
-            "description": "It failed as often as it may.",
-            "type": "string"
-          },
-          {
-            "const": "processed",
-            "description": "It is done.",
-            "type": "string"
-          }
         ]
       },
       "Language": {
+        "type": "string",
         "enum": [
           "af",
           "ar",
@@ -936,798 +879,38 @@
           "yi",
           "zh",
           "zu"
-        ],
-        "type": "string"
-      },
-      "LanguageName": {
-        "properties": {
-          "id": {
-            "description": "For example `en`.",
-            "type": "string"
-          },
-          "name": {
-            "description": "In English.",
-            "type": "string"
-          }
-        },
-        "required": [
-          "id",
-          "name"
-        ],
-        "type": "object"
-      },
-      "MissingPart": {
-        "description": "A part of the answer that something is missing from.",
-        "oneOf": [
-          {
-            "const": "time",
-            "description": "Torrents that the time was too short to check.",
-            "type": "string"
-          },
-          {
-            "const": "memory",
-            "description": "Torrents that there was no memory left to check.",
-            "type": "string"
-          },
-          {
-            "const": "large_torrents",
-            "description": "Torrents with too many files to check.",
-            "type": "string"
-          },
-          {
-            "const": "facets",
-            "description": "The numbers in `facets`.",
-            "type": "string"
-          }
         ]
       },
-      "Order": {
-        "additionalProperties": false,
-        "description": "What comes first.",
-        "properties": {
-          "by": {
-            "$ref": "#/components/schemas/OrderBy"
-          },
-          "descending": {
-            "description": "The largest, the newest or the last in the alphabet first, and not the other way round, as it\nis without this. For `relevance` the best match is always first, and `false` is refused.",
-            "type": [
-              "boolean",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "by"
-        ],
-        "type": "object"
-      },
-      "OrderBy": {
-        "oneOf": [
-          {
-            "enum": [
-              "publishedAt",
-              "updatedAt",
-              "size",
-              "filesCount",
-              "seeders",
-              "leechers",
-              "name"
-            ],
-            "type": "string"
-          },
-          {
-            "const": "relevance",
-            "description": "The best match first. This needs a `query`.",
-            "type": "string"
-          }
+      "VideoResolution": {
+        "type": "string",
+        "enum": [
+          "V360p",
+          "V480p",
+          "V540p",
+          "V576p",
+          "V720p",
+          "V1080p",
+          "V1440p",
+          "V2160p",
+          "V4320p"
         ]
       },
-      "PurgeQueueAnswer": {
-        "properties": {
-          "deleted": {
-            "description": "How many this request deleted.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "done": {
-            "description": "`false` if there were more than one request may delete. Send it again until this is `true`.\nJobs can be left all the same: those that a worker has, and those that came meanwhile.",
-            "type": "boolean"
-          },
-          "left": {
-            "description": "How many jobs match and are still there.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          }
-        },
-        "required": [
-          "deleted",
-          "left",
-          "done"
-        ],
-        "type": "object"
-      },
-      "PurgeQueueRequest": {
-        "additionalProperties": false,
-        "description": "A job that a worker runs at the moment stays. Both fields are needed: a request that leaves one out\nby mistake would delete more than was meant.",
-        "properties": {
-          "queues": {
-            "description": "`null` is all queues.",
-            "items": {
-              "maxLength": 100,
-              "minLength": 1,
-              "pattern": "\\S",
-              "type": "string"
-            },
-            "maxItems": 100,
-            "minItems": 1,
-            "type": [
-              "array",
-              "null"
-            ],
-            "uniqueItems": true
-          },
-          "statuses": {
-            "description": "`null` is all of them.",
-            "items": {
-              "$ref": "#/components/schemas/JobStatus"
-            },
-            "maxItems": 100,
-            "minItems": 1,
-            "type": [
-              "array",
-              "null"
-            ],
-            "uniqueItems": true
-          }
-        },
-        "required": [
-          "queues",
-          "statuses"
-        ],
-        "type": "object"
-      },
-      "QueueCount": {
-        "properties": {
-          "count": {
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "value": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "value",
-          "count"
-        ],
-        "type": "object"
-      },
-      "QueueJob": {
-        "properties": {
-          "createdAt": {
-            "type": "string"
-          },
-          "error": {
-            "description": "Why it failed the last time. A URL in it has no query.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "id": {
-            "type": "string"
-          },
-          "maxRetries": {
-            "format": "uint32",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "payload": {
-            "description": "What the job is about, as JSON in a text.",
-            "type": "string"
-          },
-          "priority": {
-            "description": "A small number is more urgent.",
-            "format": "int32",
-            "type": "integer"
-          },
-          "queue": {
-            "type": "string"
-          },
-          "ranAt": {
-            "description": "`null` if it has not run yet.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "retries": {
-            "format": "uint32",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "runAfter": {
-            "description": "Not before this time.",
-            "type": "string"
-          },
-          "status": {
-            "$ref": "#/components/schemas/JobStatus"
-          }
-        },
-        "required": [
-          "id",
-          "queue",
-          "status",
-          "payload",
-          "priority",
-          "retries",
-          "maxRetries",
-          "runAfter",
-          "createdAt"
-        ],
-        "type": "object"
-      },
-      "QueueJobsAnswer": {
-        "description": "One page, and what is known about the others.",
-        "properties": {
-          "counts": {
-            "$ref": "#/components/schemas/JobCounts"
-          },
-          "hasNextPage": {
-            "type": "boolean"
-          },
-          "items": {
-            "items": {
-              "$ref": "#/components/schemas/QueueJob"
-            },
-            "type": "array"
-          },
-          "total": {
-            "description": "How many jobs match on all pages together.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          }
-        },
-        "required": [
-          "items",
-          "total",
-          "hasNextPage",
-          "counts"
-        ],
-        "type": "object"
-      },
-      "QueueJobsRequest": {
-        "additionalProperties": false,
-        "description": "Which jobs to list. Without anything it is the newest.",
-        "properties": {
-          "filters": {
-            "$ref": "#/components/schemas/JobFilters",
-            "description": "A job has to match both."
-          },
-          "limit": {
-            "description": "How many jobs a page has: 20 if this is left out.",
-            "maximum": 100,
-            "minimum": 1,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "order": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/JobOrder"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "The newest first if this is left out."
-          },
-          "page": {
-            "description": "The first page is 1.",
-            "maximum": 10000,
-            "minimum": 1,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "type": "object"
-      },
-      "ReprocessManyAnswer": {
-        "properties": {
-          "queued": {
-            "description": "`false` if an earlier request with the same `requestId` has done it.",
-            "type": "boolean"
-          }
-        },
-        "required": [
-          "queued"
-        ],
-        "type": "object"
-      },
-      "ReprocessManyRequest": {
-        "additionalProperties": false,
-        "description": "Torrents that are classified after this request are left out.",
-        "properties": {
-          "rematch": {
-            "default": false,
-            "description": "Look for the content as if none were known. Without this, a torrent keeps the content that it\nhas.",
-            "type": "boolean"
-          },
-          "requestId": {
-            "description": "A new one for each time that the user asks, and the same one if a request is sent again.",
-            "examples": [
-              "f81d4fae-7dec-41d0-a765-00a0c91e6bf6"
-            ],
-            "format": "uuid",
-            "maxLength": 36,
-            "minLength": 36,
-            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
-            "type": "string"
-          },
-          "search": {
-            "$ref": "#/components/schemas/ContentSearch"
-          },
-          "torrents": {
-            "$ref": "#/components/schemas/Which"
-          }
-        },
-        "required": [
-          "requestId",
-          "torrents",
-          "search"
-        ],
-        "type": "object"
-      },
-      "ReprocessTorrentsAnswer": {
-        "properties": {
-          "queued": {
-            "description": "How many torrents have a job that is due now. A worker still has to run it.",
-            "format": "uint32",
-            "minimum": 0,
-            "type": "integer"
-          }
-        },
-        "required": [
-          "queued"
-        ],
-        "type": "object"
-      },
-      "ReprocessTorrentsRequest": {
-        "additionalProperties": false,
-        "description": "If one of the torrents is gone, nothing is queued, and the error `torrents_not_found` names it.\n\nA request can be sent again if its answer was lost. A job that waits already counts, so there are\nnot two. If it has run meanwhile, the torrent is classified once more, with the same result.",
-        "properties": {
-          "infoHashes": {
-            "items": {
-              "$ref": "#/components/schemas/InfoHash"
-            },
-            "maxItems": 100,
-            "minItems": 1,
-            "type": "array",
-            "uniqueItems": true
-          },
-          "rematch": {
-            "default": false,
-            "description": "Look for the content as if none were known. Without this, a torrent keeps the content that it\nhas.",
-            "type": "boolean"
-          },
-          "search": {
-            "$ref": "#/components/schemas/ContentSearch"
-          }
-        },
-        "required": [
-          "infoHashes",
-          "search"
-        ],
-        "type": "object"
-      },
-      "SeenTorrent": {
-        "additionalProperties": false,
-        "properties": {
-          "createdAt": {
-            "description": "The `createdAt` of the torrent as the user saw it. Somebody can have deleted it and imported it\nagain since, and then it is another one.",
-            "examples": [
-              "2024-01-31T12:00:00.123456Z"
-            ],
-            "format": "date-time",
-            "maxLength": 32,
-            "minLength": 20,
-            "type": "string"
-          },
-          "infoHash": {
-            "$ref": "#/components/schemas/InfoHash"
-          }
-        },
-        "required": [
-          "infoHash",
-          "createdAt"
-        ],
-        "type": "object"
-      },
-      "SizeRange": {
-        "additionalProperties": false,
-        "description": "Bytes. At least one end is needed, and both belong to the range.",
-        "properties": {
-          "max": {
-            "maximum": 9007199254740991,
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "min": {
-            "maximum": 9007199254740991,
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "type": "object"
-      },
-      "StatusCount": {
-        "properties": {
-          "count": {
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "value": {
-            "$ref": "#/components/schemas/JobStatus"
-          }
-        },
-        "required": [
-          "value",
-          "count"
-        ],
-        "type": "object"
-      },
-      "Tag": {
-        "description": "Letters from `a` to `z`, digits, and a `-` between them.",
-        "maxLength": 30,
-        "minLength": 1,
-        "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
-        "type": "string"
-      },
-      "TagChange": {
-        "oneOf": [
-          {
-            "additionalProperties": false,
-            "description": "Each torrent gets these as well. If one of the torrents is gone, nothing changes, and the\nerror `torrents_not_found` names it.",
-            "properties": {
-              "add": {
-                "items": {
-                  "$ref": "#/components/schemas/Tag"
-                },
-                "maxItems": 100,
-                "minItems": 1,
-                "type": "array",
-                "uniqueItems": true
-              }
-            },
-            "required": [
-              "add"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "description": "No torrent has these afterwards. It is no error if one did not have them, or if it is gone.",
-            "properties": {
-              "remove": {
-                "items": {
-                  "$ref": "#/components/schemas/Tag"
-                },
-                "maxItems": 100,
-                "minItems": 1,
-                "type": "array",
-                "uniqueItems": true
-              }
-            },
-            "required": [
-              "remove"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "description": "Each torrent has these afterwards, and no others. If one of the torrents is gone, nothing\nchanges, and the error `torrents_not_found` names it.",
-            "properties": {
-              "set": {
-                "items": {
-                  "$ref": "#/components/schemas/Tag"
-                },
-                "maxItems": 100,
-                "minItems": 0,
-                "type": "array",
-                "uniqueItems": true
-              }
-            },
-            "required": [
-              "set"
-            ],
-            "type": "object"
-          }
+      "VideoSource": {
+        "type": "string",
+        "enum": [
+          "CAM",
+          "TELESYNC",
+          "TELECINE",
+          "WORKPRINT",
+          "DVD",
+          "TV",
+          "WEBDL",
+          "WEBRip",
+          "BluRay"
         ]
-      },
-      "TagSuggestion": {
-        "properties": {
-          "count": {
-            "description": "How many torrents have it.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "name": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "name",
-          "count"
-        ],
-        "type": "object"
-      },
-      "TagSuggestionsAnswer": {
-        "properties": {
-          "suggestions": {
-            "description": "The most used first, and by name where two are used as often.",
-            "items": {
-              "$ref": "#/components/schemas/TagSuggestion"
-            },
-            "type": "array"
-          }
-        },
-        "required": [
-          "suggestions"
-        ],
-        "type": "object"
-      },
-      "TagSuggestionsRequest": {
-        "additionalProperties": false,
-        "properties": {
-          "exclude": {
-            "description": "Tags that are not wanted, for example because the torrent has them already.",
-            "items": {
-              "maxLength": 100,
-              "minLength": 1,
-              "pattern": "\\S",
-              "type": "string"
-            },
-            "maxItems": 100,
-            "minItems": 1,
-            "type": [
-              "array",
-              "null"
-            ]
-          },
-          "prefix": {
-            "description": "The first letters of the tag. Without them it is the most used tags of all.",
-            "maxLength": 100,
-            "minLength": 1,
-            "pattern": "\\S",
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "type": "object"
-      },
-      "TimeFrame": {
-        "description": "A number and one of `s`, `m`, `h`, `d`, `w`, `M` and `y`; `today`, `yesterday`, or `this` and `last` with `week`, `month` and `year`; a date; or two dates with ` to ` between them.",
-        "examples": [
-          "7d",
-          "last month",
-          "2024-01-01 to 2024-01-31"
-        ],
-        "maxLength": 100,
-        "minLength": 1,
-        "pattern": "\\S",
-        "type": "string"
-      },
-      "Torrent": {
-        "properties": {
-          "createdAt": {
-            "description": "When this database got the torrent, to the microsecond. `null` as for `publishedAt`.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "fileExtensions": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
-          "filesCount": {
-            "format": "uint32",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "magnetUri": {
-            "type": "string"
-          },
-          "name": {
-            "type": "string"
-          },
-          "singleFile": {
-            "type": "boolean"
-          },
-          "size": {
-            "description": "Bytes.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          }
-        },
-        "required": [
-          "name",
-          "size",
-          "singleFile",
-          "fileExtensions",
-          "magnetUri"
-        ],
-        "type": "object"
-      },
-      "TorrentDetail": {
-        "properties": {
-          "classified": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/Classified"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "`null` if the classifier has not looked at the torrent yet."
-          },
-          "createdAt": {
-            "description": "When this database got the torrent, to the microsecond. `null` as for `publishedAt`.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "dhtFirstSeenAt": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "dhtLastSeenAt": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "dhtSeenCount": {
-            "format": "uint32",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "fileType": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/FileType"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Only for a torrent that is a file."
-          },
-          "filesCount": {
-            "format": "uint32",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "filesStatus": {
-            "$ref": "#/components/schemas/FilesStatus"
-          },
-          "infoHash": {
-            "type": "string"
-          },
-          "leechers": {
-            "format": "uint32",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "magnetUri": {
-            "type": "string"
-          },
-          "name": {
-            "type": "string"
-          },
-          "publishedAt": {
-            "description": "`null` for a time that has no year of four digits.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "seeders": {
-            "format": "uint32",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "size": {
-            "description": "Bytes.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "sources": {
-            "items": {
-              "$ref": "#/components/schemas/TorrentSource"
-            },
-            "type": "array"
-          }
-        },
-        "required": [
-          "infoHash",
-          "name",
-          "size",
-          "dhtSeenCount",
-          "filesStatus",
-          "magnetUri",
-          "sources"
-        ],
-        "type": "object"
-      },
-      "TorrentDetailAnswer": {
-        "properties": {
-          "torrent": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/TorrentDetail"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "`null` if there is no such torrent."
-          }
-        },
-        "type": "object"
-      },
-      "TorrentDetailRequest": {
-        "additionalProperties": false,
-        "properties": {
-          "infoHash": {
-            "$ref": "#/components/schemas/InfoHash"
-          }
-        },
-        "required": [
-          "infoHash"
-        ],
-        "type": "object"
       },
       "TorrentFacet": {
-        "description": "By what the matching torrents can be counted.",
+        "type": "string",
         "enum": [
           "contentType",
           "torrentSource",
@@ -1738,289 +921,73 @@
           "videoResolution",
           "videoSource"
         ],
-        "type": "string"
+        "description": "By what the matching torrents can be counted."
       },
-      "TorrentFile": {
+      "TorrentSearchAnswer": {
+        "type": "object",
         "properties": {
-          "fileType": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/FileType"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "index": {
-            "description": "The place in the torrent, from 0 on.",
-            "format": "uint32",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "path": {
-            "type": "string"
-          },
-          "size": {
-            "description": "Bytes.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          }
-        },
-        "required": [
-          "index",
-          "path",
-          "size"
-        ],
-        "type": "object"
-      },
-      "TorrentFiles": {
-        "description": "One page, and what is known about the others.",
-        "properties": {
-          "hasNextPage": {
-            "type": "boolean"
-          },
           "items": {
-            "description": "A torrent that is a file has itself here.",
+            "type": "array",
             "items": {
-              "$ref": "#/components/schemas/TorrentFile"
-            },
-            "type": "array"
-          },
-          "listed": {
-            "description": "How many of them are in the list, on all pages together. If it is less than `total`, no page\nhas the others.",
-            "format": "uint32",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "status": {
-            "$ref": "#/components/schemas/FilesStatus"
+              "$ref": "#/components/schemas/TorrentItem"
+            }
           },
           "total": {
-            "description": "How many files the torrent has. `null` if nobody knows.",
-            "format": "uint32",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
+            "$ref": "#/components/schemas/Total"
+          },
+          "hasNextPage": {
+            "type": "boolean",
+            "description": "If `incomplete` has `time`, `false` does not mean that this is the end."
+          },
+          "facets": {
+            "$ref": "#/components/schemas/FacetCounts"
+          },
+          "incomplete": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MissingPart"
+            },
+            "description": "What there was no time or no memory for. The rest of the answer is right."
+          },
+          "backend": {
+            "$ref": "#/components/schemas/Backend",
+            "description": "Who found the torrents. The two find other torrents, and in another order. If this changes from\none page to the next, start again from the first page: a torrent can be on both, or on neither."
+          },
+          "fallback": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Fallback"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why PostgreSQL found them, although this search could have used the path index. It knows\nthe names of a torrent's files only up to a size limit, and matches whole words. So an\nempty page here does not mean that there is nothing."
           }
         },
         "required": [
-          "status",
-          "listed",
           "items",
-          "hasNextPage"
+          "total",
+          "hasNextPage",
+          "facets",
+          "incomplete",
+          "backend"
         ],
-        "type": "object"
-      },
-      "TorrentFilesAnswer": {
-        "properties": {
-          "files": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/TorrentFiles"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "`null` if there is no such torrent."
-          }
-        },
-        "type": "object"
-      },
-      "TorrentFilesRequest": {
-        "additionalProperties": false,
-        "properties": {
-          "infoHash": {
-            "$ref": "#/components/schemas/InfoHash"
-          },
-          "limit": {
-            "description": "How many files a page has: 100 if this is left out.",
-            "maximum": 1000,
-            "minimum": 1,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "order": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/FileOrder"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "As in the torrent if this is left out."
-          },
-          "page": {
-            "description": "The first page is 1.",
-            "maximum": 1000000,
-            "minimum": 1,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "infoHash"
-        ],
-        "type": "object"
-      },
-      "TorrentFilters": {
-        "additionalProperties": false,
-        "description": "Several values of one filter mean \"one of them\", but a torrent has to have each tag and each\ngenre. `null` is \"unknown\".",
-        "properties": {
-          "contentType": {
-            "items": {
-              "anyOf": [
-                {
-                  "$ref": "#/components/schemas/ContentType"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            },
-            "maxItems": 100,
-            "minItems": 1,
-            "type": [
-              "array",
-              "null"
-            ]
-          },
-          "genre": {
-            "description": "Each with its source in front, for example `tmdb:28`.",
-            "items": {
-              "maxLength": 100,
-              "minLength": 1,
-              "pattern": "\\S",
-              "type": "string"
-            },
-            "maxItems": 100,
-            "minItems": 1,
-            "type": [
-              "array",
-              "null"
-            ]
-          },
-          "language": {
-            "items": {
-              "$ref": "#/components/schemas/Language"
-            },
-            "maxItems": 100,
-            "minItems": 1,
-            "type": [
-              "array",
-              "null"
-            ]
-          },
-          "publishedAt": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/TimeFrame"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "size": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/SizeRange"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "torrentFileType": {
-            "items": {
-              "$ref": "#/components/schemas/FileType"
-            },
-            "maxItems": 100,
-            "minItems": 1,
-            "type": [
-              "array",
-              "null"
-            ]
-          },
-          "torrentSource": {
-            "items": {
-              "maxLength": 100,
-              "minLength": 1,
-              "pattern": "\\S",
-              "type": "string"
-            },
-            "maxItems": 100,
-            "minItems": 1,
-            "type": [
-              "array",
-              "null"
-            ]
-          },
-          "torrentTag": {
-            "items": {
-              "maxLength": 100,
-              "minLength": 1,
-              "pattern": "\\S",
-              "type": "string"
-            },
-            "maxItems": 100,
-            "minItems": 1,
-            "type": [
-              "array",
-              "null"
-            ]
-          },
-          "videoResolution": {
-            "items": {
-              "anyOf": [
-                {
-                  "$ref": "#/components/schemas/VideoResolution"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            },
-            "maxItems": 100,
-            "minItems": 1,
-            "type": [
-              "array",
-              "null"
-            ]
-          },
-          "videoSource": {
-            "items": {
-              "anyOf": [
-                {
-                  "$ref": "#/components/schemas/VideoSource"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            },
-            "maxItems": 100,
-            "minItems": 1,
-            "type": [
-              "array",
-              "null"
-            ]
-          }
-        },
-        "type": "object"
+        "description": "One page, and what is known about the others."
       },
       "TorrentItem": {
-        "description": "A torrent, and what the classifier took it for.",
+        "type": "object",
         "properties": {
+          "id": {
+            "type": "string",
+            "description": "A torrent can be there several times, with another `id` for each content."
+          },
+          "infoHash": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
           "contentType": {
             "anyOf": [
               {
@@ -2030,6 +997,26 @@
                 "type": "null"
               }
             ]
+          },
+          "seeders": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0
+          },
+          "leechers": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0
+          },
+          "dhtSeenCount": {
+            "type": "integer",
+            "format": "int32"
           },
           "dhtFirstSeenAt": {
             "type": [
@@ -2043,42 +1030,12 @@
               "null"
             ]
           },
-          "dhtSeenCount": {
-            "format": "int32",
-            "type": "integer"
-          },
-          "id": {
-            "description": "A torrent can be there several times, with another `id` for each content.",
-            "type": "string"
-          },
-          "infoHash": {
-            "type": "string"
-          },
-          "leechers": {
-            "format": "uint32",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
           "publishedAt": {
-            "description": "`null` for a time that has no year of four digits.",
             "type": [
               "string",
               "null"
-            ]
-          },
-          "seeders": {
-            "format": "uint32",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "title": {
-            "type": "string"
+            ],
+            "description": "`null` for a time that has no year of four digits."
           },
           "torrent": {
             "$ref": "#/components/schemas/Torrent"
@@ -2091,152 +1048,55 @@
           "dhtSeenCount",
           "torrent"
         ],
-        "type": "object"
+        "description": "A torrent, and what the classifier took it for."
       },
-      "TorrentSearchAnswer": {
-        "description": "One page, and what is known about the others.",
+      "Torrent": {
+        "type": "object",
         "properties": {
-          "backend": {
-            "$ref": "#/components/schemas/Backend",
-            "description": "Who found the torrents. The two find other torrents, and in another order. If this changes from\none page to the next, start again from the first page: a torrent can be on both, or on neither."
-          },
-          "facets": {
-            "$ref": "#/components/schemas/FacetCounts"
-          },
-          "fallback": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/Fallback"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Why PostgreSQL found them, although this search could have used the path index. It knows\nthe names of a torrent's files only up to a size limit, and matches whole words. So an\nempty page here does not mean that there is nothing."
-          },
-          "hasNextPage": {
-            "description": "If `incomplete` has `time`, `false` does not mean that this is the end.",
-            "type": "boolean"
-          },
-          "incomplete": {
-            "description": "What there was no time or no memory for. The rest of the answer is right.",
-            "items": {
-              "$ref": "#/components/schemas/MissingPart"
-            },
-            "type": "array"
-          },
-          "items": {
-            "items": {
-              "$ref": "#/components/schemas/TorrentItem"
-            },
-            "type": "array"
-          },
-          "total": {
-            "$ref": "#/components/schemas/Total"
-          }
-        },
-        "required": [
-          "items",
-          "total",
-          "hasNextPage",
-          "facets",
-          "incomplete",
-          "backend"
-        ],
-        "type": "object"
-      },
-      "TorrentSearchRequest": {
-        "additionalProperties": false,
-        "description": "What to look for. Without anything it is the newest torrents.",
-        "properties": {
-          "facets": {
-            "description": "By what to count the torrents that match, on all pages together.",
-            "items": {
-              "$ref": "#/components/schemas/TorrentFacet"
-            },
-            "maxItems": 8,
-            "type": "array",
-            "uniqueItems": true
-          },
-          "filters": {
-            "$ref": "#/components/schemas/TorrentFilters",
-            "description": "A torrent has to match all of them."
-          },
-          "limit": {
-            "description": "How many torrents a page has: 20 if this is left out.",
-            "maximum": 100,
-            "minimum": 1,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "order": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/Order"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "If this is left out, the best match comes first for a `query`, and otherwise the newest."
-          },
-          "page": {
-            "description": "The first page is 1.",
-            "maximum": 10000,
-            "minimum": 1,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "query": {
-            "description": "Words of the name or of a file in the torrent. `\"` keeps words together, `|` means \"or\" and\n`!` means \"not\". Without a word, for example `*`, it is as if there were no `query`.",
-            "maxLength": 500,
-            "minLength": 1,
-            "pattern": "\\S",
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "type": "object"
-      },
-      "TorrentSource": {
-        "description": "Where the torrent was found.",
-        "properties": {
-          "firstSeenAt": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "key": {
-            "type": "string"
-          },
-          "lastSeenAt": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
           "name": {
             "type": "string"
           },
-          "seenCount": {
-            "format": "uint32",
+          "size": {
+            "type": "integer",
+            "format": "uint64",
             "minimum": 0,
-            "type": "integer"
+            "description": "Bytes."
+          },
+          "createdAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When this database got the torrent, to the microsecond. `null` as for `publishedAt`."
+          },
+          "singleFile": {
+            "type": "boolean"
+          },
+          "filesCount": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0
+          },
+          "fileExtensions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "magnetUri": {
+            "type": "string"
           }
         },
         "required": [
-          "key",
           "name",
-          "seenCount"
-        ],
-        "type": "object"
+          "size",
+          "singleFile",
+          "fileExtensions",
+          "magnetUri"
+        ]
       },
       "Total": {
         "description": "How many torrents match on all pages together.",
@@ -2257,64 +1117,1954 @@
         ],
         "type": "object"
       },
-      "Version": {
-        "description": "The version of this server.",
+      "FacetCounts": {
+        "type": "object",
         "properties": {
-          "version": {
+          "contentType": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/FacetCount"
+            }
+          },
+          "torrentSource": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/FacetCount"
+            }
+          },
+          "torrentTag": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/FacetCount"
+            }
+          },
+          "torrentFileType": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/FacetCount"
+            }
+          },
+          "language": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/FacetCount"
+            }
+          },
+          "genre": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/FacetCount"
+            }
+          },
+          "videoResolution": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/FacetCount"
+            }
+          },
+          "videoSource": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/FacetCount"
+            }
+          }
+        },
+        "description": "The facets that the request asked for. One that is missing could not be counted, and then\n`incomplete` has `facets`."
+      },
+      "FacetCount": {
+        "type": "object",
+        "properties": {
+          "value": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What to put into the filter. `null` is \"unknown\"."
+          },
+          "label": {
+            "type": "string",
+            "description": "What to show."
+          },
+          "count": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "isEstimate": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "label",
+          "count",
+          "isEstimate"
+        ],
+        "description": "How many of the matching torrents have one value."
+      },
+      "MissingPart": {
+        "oneOf": [
+          {
+            "type": "string",
+            "const": "time",
+            "description": "Torrents that the time was too short to check."
+          },
+          {
+            "type": "string",
+            "const": "memory",
+            "description": "Torrents that there was no memory left to check."
+          },
+          {
+            "type": "string",
+            "const": "large_torrents",
+            "description": "Torrents with too many files to check."
+          },
+          {
+            "type": "string",
+            "const": "facets",
+            "description": "The numbers in `facets`."
+          }
+        ],
+        "description": "A part of the answer that something is missing from."
+      },
+      "Backend": {
+        "oneOf": [
+          {
+            "type": "string",
+            "enum": [
+              "postgresql"
+            ]
+          },
+          {
+            "type": "string",
+            "const": "path_index",
+            "description": "The index of all file paths."
+          }
+        ]
+      },
+      "Fallback": {
+        "description": "Why the path index did not answer.",
+        "oneOf": [
+          {
+            "const": "index_unavailable",
+            "description": "It could not be reached when it was last checked.",
+            "type": "string"
+          },
+          {
+            "const": "index_behind",
+            "description": "It was too far behind the database when it was last checked.",
+            "type": "string"
+          },
+          {
+            "const": "index_failed",
+            "description": "It answered with an error.",
+            "type": "string"
+          },
+          {
+            "const": "index_timed_out",
+            "description": "It took too long.",
+            "type": "string"
+          },
+          {
+            "const": "candidates_unreadable",
+            "description": "PostgreSQL could not read the torrents that the index named.",
+            "type": "string"
+          }
+        ]
+      },
+      "ErrorAnswer": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/Error"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "description": "The body of every answer with a status of 400 or more."
+      },
+      "Error": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "$ref": "#/components/schemas/ErrorCode",
+            "description": "For programs."
+          },
+          "message": {
+            "type": "string",
+            "description": "For people, in English."
+          },
+          "temporary": {
+            "type": "boolean",
+            "description": "The same request can work later. If this is false, it takes another request."
+          },
+          "field": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The part of the request that is wrong, for example `filters.size.min`."
+          },
+          "infoHashes": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "The torrents that the code is about."
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "temporary"
+        ],
+        "description": "What went wrong."
+      },
+      "ErrorCode": {
+        "oneOf": [
+          {
+            "type": "string",
+            "const": "invalid_request",
+            "description": "The request makes no sense, and `field` says where."
+          },
+          {
+            "type": "string",
+            "const": "not_found",
+            "description": "Nothing is at this path."
+          },
+          {
+            "type": "string",
+            "const": "method_not_allowed",
+            "description": "The path takes another method."
+          },
+          {
+            "type": "string",
+            "const": "too_large",
+            "description": "The request is larger than any that makes sense."
+          },
+          {
+            "type": "string",
+            "const": "not_json",
+            "description": "The body is not JSON, by its `Content-Type`."
+          },
+          {
+            "type": "string",
+            "const": "foreign_page",
+            "description": "A page of another site sent the request, by its `Origin`."
+          },
+          {
+            "type": "string",
+            "const": "busy",
+            "description": "Too many requests at once."
+          },
+          {
+            "type": "string",
+            "const": "unavailable",
+            "description": "Something that the answer needs does not work at the moment."
+          },
+          {
+            "type": "string",
+            "const": "timed_out",
+            "description": "The answer took too long."
+          },
+          {
+            "type": "string",
+            "const": "read_only",
+            "description": "This server never changes anything, so no request to change something works. `/api/health` says\nso before."
+          },
+          {
+            "type": "string",
+            "const": "torrents_not_found",
+            "description": "Some of the torrents are not there, and `infoHashes` names them. Nothing has changed."
+          },
+          {
+            "type": "string",
+            "const": "torrents_replaced",
+            "description": "Some of the torrents are not those that the user saw, and `infoHashes` names them: they were\ndeleted and imported again. Nothing has changed."
+          },
+          {
+            "type": "string",
+            "const": "outcome_unknown",
+            "description": "Nobody knows whether the change was made. Send the same request again: that is safe for each\nof them, and its answer is certain."
+          },
+          {
+            "type": "string",
+            "const": "internal",
+            "description": "A mistake in the server."
+          }
+        ],
+        "description": "The kinds of failure."
+      },
+      "TorrentDetailRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "infoHash": {
+            "$ref": "#/components/schemas/InfoHash"
+          }
+        },
+        "required": [
+          "infoHash"
+        ]
+      },
+      "InfoHash": {
+        "type": "string",
+        "minLength": 40,
+        "maxLength": 40,
+        "pattern": "^[0-9a-fA-F]{40}$",
+        "examples": [
+          "0123456789abcdef0123456789abcdef01234567"
+        ]
+      },
+      "TorrentDetailAnswer": {
+        "type": "object",
+        "properties": {
+          "torrent": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TorrentDetail"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "`null` if there is no such torrent."
+          }
+        }
+      },
+      "TorrentDetail": {
+        "type": "object",
+        "properties": {
+          "infoHash": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "size": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0,
+            "description": "Bytes."
+          },
+          "createdAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When this database got the torrent, to the microsecond. `null` as for `publishedAt`."
+          },
+          "publishedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`null` for a time that has no year of four digits."
+          },
+          "seeders": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0
+          },
+          "leechers": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0
+          },
+          "dhtSeenCount": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          },
+          "dhtFirstSeenAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "dhtLastSeenAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "filesStatus": {
+            "$ref": "#/components/schemas/FilesStatus"
+          },
+          "filesCount": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0
+          },
+          "fileType": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FileType"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Only for a torrent that is a file."
+          },
+          "magnetUri": {
+            "type": "string"
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TorrentSource"
+            }
+          },
+          "classified": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Classified"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "`null` if the classifier has not looked at the torrent yet."
+          }
+        },
+        "required": [
+          "infoHash",
+          "name",
+          "size",
+          "dhtSeenCount",
+          "filesStatus",
+          "magnetUri",
+          "sources"
+        ]
+      },
+      "FilesStatus": {
+        "oneOf": [
+          {
+            "type": "string",
+            "const": "no_info",
+            "description": "Nothing."
+          },
+          {
+            "type": "string",
+            "const": "single",
+            "description": "The torrent is a file."
+          },
+          {
+            "type": "string",
+            "const": "multi",
+            "description": "All of them."
+          },
+          {
+            "type": "string",
+            "const": "over_threshold",
+            "description": "Their number. There were too many to keep them all, so the list has only the first ones, or\nnone."
+          }
+        ],
+        "description": "What is known about the files of a torrent."
+      },
+      "TorrentSource": {
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "seenCount": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          },
+          "firstSeenAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lastSeenAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "key",
+          "name",
+          "seenCount"
+        ],
+        "description": "Where the torrent was found."
+      },
+      "Classified": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "contentType": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ContentType"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "`null` is \"unknown\"."
+          },
+          "languages": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LanguageName"
+            }
+          },
+          "episodes": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For example `S01-03, S05E01-02`."
+          },
+          "content": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Content"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The film, the series or the like, if the classifier found one."
+          }
+        },
+        "required": [
+          "title",
+          "languages"
+        ],
+        "description": "What the classifier took the torrent for. It can have taken it for two things, one after the\nother, and then this is the one that was saved last. A search finds both."
+      },
+      "LanguageName": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "For example `en`."
+          },
+          "name": {
+            "type": "string",
+            "description": "In English."
+          }
+        },
+        "required": [
+          "id",
+          "name"
+        ]
+      },
+      "Content": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "originalTitle": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "originalLanguage": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LanguageName"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "releaseDate": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For example `1999-03-31`."
+          },
+          "releaseYear": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0,
+            "description": "It can be known without the date."
+          },
+          "overview": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "voteAverage": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float",
+            "description": "From 0 to 10."
+          },
+          "voteCount": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0
+          },
+          "attributes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ContentAttribute"
+            },
+            "description": "By source and key."
+          },
+          "collections": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ContentCollection"
+            },
+            "description": "By type and name."
+          },
+          "externalLinks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ExternalLink"
+            },
+            "description": "The page of the content at its own source first, then those at others."
+          }
+        },
+        "required": [
+          "title",
+          "attributes",
+          "collections",
+          "externalLinks"
+        ],
+        "description": "What a source such as TMDB says about a film or a series."
+      },
+      "ContentAttribute": {
+        "type": "object",
+        "properties": {
+          "source": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          },
+          "value": {
             "type": "string"
           }
         },
         "required": [
-          "version"
+          "source",
+          "key",
+          "value"
         ],
-        "type": "object"
+        "description": "For example the `poster_path` that `tmdb` has."
       },
-      "VideoResolution": {
-        "enum": [
-          "V360p",
-          "V480p",
-          "V540p",
-          "V576p",
-          "V720p",
-          "V1080p",
-          "V1440p",
-          "V2160p",
-          "V4320p"
+      "ContentCollection": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "name"
         ],
-        "type": "string"
+        "description": "What the content belongs to, for example the `genre` with the name `Comedy`."
       },
-      "VideoSource": {
-        "enum": [
-          "CAM",
-          "TELESYNC",
-          "TELECINE",
-          "WORKPRINT",
-          "DVD",
-          "TV",
-          "WEBDL",
-          "WEBRip",
-          "BluRay"
+      "ExternalLink": {
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": "string",
+            "description": "The source, for example `imdb`."
+          },
+          "name": {
+            "type": "string",
+            "description": "Its name, for example `IMDb`."
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "name",
+          "url"
+        ]
+      },
+      "TorrentFilesRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "infoHash": {
+            "$ref": "#/components/schemas/InfoHash"
+          },
+          "page": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 1000000,
+            "description": "The first page is 1."
+          },
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 1000,
+            "description": "How many files a page has: 100 if this is left out."
+          },
+          "order": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FileOrder"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "As in the torrent if this is left out."
+          }
+        },
+        "required": [
+          "infoHash"
+        ]
+      },
+      "FileOrder": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "by": {
+            "$ref": "#/components/schemas/FileOrderBy"
+          },
+          "descending": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "The largest or the last in the alphabet first."
+          }
+        },
+        "required": [
+          "by"
         ],
-        "type": "string"
+        "description": "What comes first. Files that are level are in the order of the torrent."
+      },
+      "FileOrderBy": {
+        "oneOf": [
+          {
+            "type": "string",
+            "enum": [
+              "path",
+              "size"
+            ]
+          },
+          {
+            "type": "string",
+            "const": "index",
+            "description": "The place in the torrent."
+          },
+          {
+            "type": "string",
+            "const": "extension",
+            "description": "Those without one first."
+          }
+        ]
+      },
+      "TorrentFilesAnswer": {
+        "type": "object",
+        "properties": {
+          "files": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TorrentFiles"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "`null` if there is no such torrent."
+          }
+        }
+      },
+      "TorrentFiles": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "$ref": "#/components/schemas/FilesStatus"
+          },
+          "total": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0,
+            "description": "How many files the torrent has. `null` if nobody knows."
+          },
+          "listed": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0,
+            "description": "How many of them are in the list, on all pages together. If it is less than `total`, no page\nhas the others."
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TorrentFile"
+            },
+            "description": "A torrent that is a file has itself here."
+          },
+          "hasNextPage": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "status",
+          "listed",
+          "items",
+          "hasNextPage"
+        ],
+        "description": "One page, and what is known about the others."
+      },
+      "TorrentFile": {
+        "type": "object",
+        "properties": {
+          "index": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0,
+            "description": "The place in the torrent, from 0 on."
+          },
+          "path": {
+            "type": "string"
+          },
+          "fileType": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FileType"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "size": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0,
+            "description": "Bytes."
+          }
+        },
+        "required": [
+          "index",
+          "path",
+          "size"
+        ]
+      },
+      "TagSuggestionsRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "prefix": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "maxLength": 100,
+            "pattern": "\\S",
+            "description": "The first letters of the tag. Without them it is the most used tags of all."
+          },
+          "exclude": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 100,
+              "pattern": "\\S"
+            },
+            "minItems": 1,
+            "maxItems": 100,
+            "description": "Tags that are not wanted, for example because the torrent has them already."
+          }
+        }
+      },
+      "TagSuggestionsAnswer": {
+        "type": "object",
+        "properties": {
+          "suggestions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TagSuggestion"
+            },
+            "description": "The most used first, and by name where two are used as often."
+          }
+        },
+        "required": [
+          "suggestions"
+        ]
+      },
+      "TagSuggestion": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "count": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0,
+            "description": "How many torrents have it."
+          }
+        },
+        "required": [
+          "name",
+          "count"
+        ]
+      },
+      "QueueJobsRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "page": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 10000,
+            "description": "The first page is 1."
+          },
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 100,
+            "description": "How many jobs a page has: 20 if this is left out."
+          },
+          "order": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/JobOrder"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The newest first if this is left out."
+          },
+          "filters": {
+            "$ref": "#/components/schemas/JobFilters",
+            "description": "A job has to match both."
+          }
+        },
+        "description": "Which jobs to list. Without anything it is the newest."
+      },
+      "JobOrder": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "by": {
+            "$ref": "#/components/schemas/JobOrderBy"
+          },
+          "descending": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "The latest or the largest number first."
+          }
+        },
+        "required": [
+          "by"
+        ],
+        "description": "What comes first. Jobs that are level are in the order in which they were made, turned round as\nwell if this is."
+      },
+      "JobOrderBy": {
+        "oneOf": [
+          {
+            "type": "string",
+            "enum": [
+              "createdAt"
+            ]
+          },
+          {
+            "type": "string",
+            "const": "ranAt",
+            "description": "A job that has not run yet counts as the latest."
+          },
+          {
+            "type": "string",
+            "const": "priority",
+            "description": "A small number is more urgent."
+          }
+        ]
+      },
+      "JobFilters": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "queue": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 100,
+              "pattern": "\\S"
+            },
+            "minItems": 1,
+            "maxItems": 100
+          },
+          "status": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/JobStatus"
+            },
+            "minItems": 1,
+            "maxItems": 100
+          }
+        },
+        "description": "Several values of one filter mean \"one of them\"."
+      },
+      "JobStatus": {
+        "oneOf": [
+          {
+            "type": "string",
+            "const": "pending",
+            "description": "It has not run yet."
+          },
+          {
+            "type": "string",
+            "const": "retry",
+            "description": "It failed, and will run again."
+          },
+          {
+            "type": "string",
+            "const": "failed",
+            "description": "It failed as often as it may."
+          },
+          {
+            "type": "string",
+            "const": "processed",
+            "description": "It is done."
+          }
+        ]
+      },
+      "QueueJobsAnswer": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/QueueJob"
+            }
+          },
+          "total": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0,
+            "description": "How many jobs match on all pages together."
+          },
+          "hasNextPage": {
+            "type": "boolean"
+          },
+          "counts": {
+            "$ref": "#/components/schemas/JobCounts"
+          }
+        },
+        "required": [
+          "items",
+          "total",
+          "hasNextPage",
+          "counts"
+        ],
+        "description": "One page, and what is known about the others."
+      },
+      "QueueJob": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "queue": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/JobStatus"
+          },
+          "payload": {
+            "type": "string",
+            "description": "What the job is about, as JSON in a text."
+          },
+          "priority": {
+            "type": "integer",
+            "format": "int32",
+            "description": "A small number is more urgent."
+          },
+          "retries": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          },
+          "maxRetries": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          },
+          "runAfter": {
+            "type": "string",
+            "description": "Not before this time."
+          },
+          "ranAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`null` if it has not run yet."
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why it failed the last time. A URL in it has no query."
+          },
+          "createdAt": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "queue",
+          "status",
+          "payload",
+          "priority",
+          "retries",
+          "maxRetries",
+          "runAfter",
+          "createdAt"
+        ]
+      },
+      "JobCounts": {
+        "type": "object",
+        "properties": {
+          "queue": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/QueueCount"
+            },
+            "description": "By name."
+          },
+          "status": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/StatusCount"
+            },
+            "description": "In the order `pending`, `retry`, `failed`, `processed`."
+          }
+        },
+        "required": [
+          "queue",
+          "status"
+        ],
+        "description": "How many jobs there are of each kind. Each list leaves its own filter out, so it says what one\nwould get with another value. A value of the filter is there even if it has no job."
+      },
+      "QueueCount": {
+        "type": "object",
+        "properties": {
+          "value": {
+            "type": "string"
+          },
+          "count": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "value",
+          "count"
+        ]
+      },
+      "StatusCount": {
+        "type": "object",
+        "properties": {
+          "value": {
+            "$ref": "#/components/schemas/JobStatus"
+          },
+          "count": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "value",
+          "count"
+        ]
+      },
+      "QueueMetricsRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "bucket": {
+            "$ref": "#/components/schemas/BucketLength"
+          },
+          "from": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "minLength": 20,
+            "maxLength": 32,
+            "examples": [
+              "2024-01-31T12:00:00.123456Z"
+            ],
+            "description": "Only jobs that ran at this time or later, or were made then if they are `pending`."
+          },
+          "until": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "minLength": 20,
+            "maxLength": 32,
+            "examples": [
+              "2024-01-31T12:00:00.123456Z"
+            ],
+            "description": "Only jobs that ran at this time or earlier, or were made then if they are `pending`."
+          },
+          "queue": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 100,
+              "pattern": "\\S"
+            },
+            "minItems": 1,
+            "maxItems": 100
+          },
+          "status": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/JobStatus"
+            },
+            "minItems": 1,
+            "maxItems": 100
+          }
+        },
+        "required": [
+          "bucket"
+        ],
+        "description": "Which jobs to count, and in how long buckets."
+      },
+      "BucketLength": {
+        "type": "string",
+        "enum": [
+          "minute",
+          "hour",
+          "day"
+        ],
+        "description": "Days begin at midnight UTC."
+      },
+      "QueueMetricsAnswer": {
+        "type": "object",
+        "properties": {
+          "buckets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/QueueMetricsBucket"
+            },
+            "description": "By queue, then by status in the order `pending`, `processed`, `retry`, `failed`, then by time."
+          }
+        },
+        "required": [
+          "buckets"
+        ],
+        "description": "A bucket that would be empty is not there."
+      },
+      "QueueMetricsBucket": {
+        "type": "object",
+        "properties": {
+          "queue": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/JobStatus"
+          },
+          "createdAt": {
+            "type": "string",
+            "description": "The beginning of the bucket in which they were made."
+          },
+          "ranAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The beginning of the bucket in which they ran the last time. `null` if they have not run yet."
+          },
+          "count": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "waitedSeconds": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "For how long all of them together could have run and did not, in seconds. `null` if they have not\nrun yet, or did not wait."
+          }
+        },
+        "required": [
+          "queue",
+          "status",
+          "createdAt",
+          "count"
+        ],
+        "description": "Jobs that were made in the same bucket, and ran in the same one."
+      },
+      "TorrentMetricsRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "bucket": {
+            "$ref": "#/components/schemas/BucketLength"
+          },
+          "from": {
+            "type": "string",
+            "format": "date-time",
+            "minLength": 20,
+            "maxLength": 32,
+            "examples": [
+              "2024-01-31T12:00:00.123456Z"
+            ],
+            "description": "Only torrents that a source had at this time or later. No more than eight days before `until`, or\nbefore now without one: each torrent of that time is read, so all of them would take too long."
+          },
+          "until": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "minLength": 20,
+            "maxLength": 32,
+            "examples": [
+              "2024-01-31T12:00:00.123456Z"
+            ],
+            "description": "Only torrents that a source had for the last time at this time or earlier."
+          },
+          "source": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 100,
+              "pattern": "\\S"
+            },
+            "minItems": 1,
+            "maxItems": 100,
+            "description": "The keys of the sources."
+          }
+        },
+        "required": [
+          "bucket",
+          "from"
+        ],
+        "description": "Which torrents to count, and in how long buckets."
+      },
+      "TorrentMetricsAnswer": {
+        "type": "object",
+        "properties": {
+          "sources": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MetricsTorrentSource"
+            },
+            "description": "All places that torrents come from, by key, also if there is no bucket of one."
+          },
+          "buckets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TorrentMetricsBucket"
+            },
+            "description": "By source, then by time."
+          }
+        },
+        "required": [
+          "sources",
+          "buckets"
+        ],
+        "description": "A bucket that would be empty is not there."
+      },
+      "MetricsTorrentSource": {
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": "string",
+            "description": "For example `dht`."
+          },
+          "name": {
+            "type": "string",
+            "description": "Its name, for people."
+          }
+        },
+        "required": [
+          "key",
+          "name"
+        ]
+      },
+      "TorrentMetricsBucket": {
+        "type": "object",
+        "properties": {
+          "source": {
+            "type": "string",
+            "description": "The key of the source."
+          },
+          "updated": {
+            "type": "boolean",
+            "description": "Whether the source had them before, more than an hour earlier. Otherwise they are new."
+          },
+          "at": {
+            "type": "string",
+            "description": "The beginning of the bucket."
+          },
+          "count": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "source",
+          "updated",
+          "at",
+          "count"
+        ],
+        "description": "Torrents that a source had for the last time in the same bucket."
+      },
+      "Health": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "$ref": "#/components/schemas/HealthStatus",
+            "description": "`down` if one check is, otherwise `unknown` if one is, otherwise `up`."
+          },
+          "checks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HealthCheck"
+            },
+            "description": "By key. `status_peer` is there if another server did not say how it is."
+          },
+          "workers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Worker"
+            },
+            "description": "By key."
+          },
+          "readOnly": {
+            "type": "boolean",
+            "description": "Whether this server refuses every change, with the error `read_only`."
+          }
+        },
+        "required": [
+          "status",
+          "checks",
+          "workers",
+          "readOnly"
+        ],
+        "description": "This server and those that it asks about themselves."
+      },
+      "HealthStatus": {
+        "oneOf": [
+          {
+            "type": "string",
+            "enum": [
+              "up",
+              "down"
+            ]
+          },
+          {
+            "type": "string",
+            "const": "unknown",
+            "description": "Nobody has checked it yet, or not for a long time."
+          },
+          {
+            "type": "string",
+            "const": "inactive",
+            "description": "It is switched off, so that is no fault."
+          }
+        ]
+      },
+      "HealthCheck": {
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": "string",
+            "description": "For example `postgres`."
+          },
+          "status": {
+            "$ref": "#/components/schemas/HealthStatus"
+          },
+          "checkedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`null` if it was never checked."
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "key",
+          "status"
+        ]
+      },
+      "Worker": {
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": "string",
+            "description": "For example `dht_crawler`."
+          },
+          "started": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "key",
+          "started"
+        ]
+      },
+      "ChangeTagsRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "infoHashes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/InfoHash"
+            },
+            "minItems": 1,
+            "maxItems": 100,
+            "uniqueItems": true
+          },
+          "change": {
+            "$ref": "#/components/schemas/TagChange"
+          }
+        },
+        "required": [
+          "infoHashes",
+          "change"
+        ],
+        "description": "Which torrents, and what happens to the tags of each."
+      },
+      "TagChange": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "add": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/Tag"
+                },
+                "minItems": 1,
+                "maxItems": 100,
+                "uniqueItems": true
+              }
+            },
+            "required": [
+              "add"
+            ],
+            "additionalProperties": false,
+            "description": "Each torrent gets these as well. If one of the torrents is gone, nothing changes, and the\nerror `torrents_not_found` names it."
+          },
+          {
+            "type": "object",
+            "properties": {
+              "remove": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/Tag"
+                },
+                "minItems": 1,
+                "maxItems": 100,
+                "uniqueItems": true
+              }
+            },
+            "required": [
+              "remove"
+            ],
+            "additionalProperties": false,
+            "description": "No torrent has these afterwards. It is no error if one did not have them, or if it is gone."
+          },
+          {
+            "type": "object",
+            "properties": {
+              "set": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/Tag"
+                },
+                "minItems": 0,
+                "maxItems": 100,
+                "uniqueItems": true
+              }
+            },
+            "required": [
+              "set"
+            ],
+            "additionalProperties": false,
+            "description": "Each torrent has these afterwards, and no others. If one of the torrents is gone, nothing\nchanges, and the error `torrents_not_found` names it."
+          }
+        ]
+      },
+      "Tag": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 30,
+        "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+        "description": "Letters from `a` to `z`, digits, and a `-` between them."
+      },
+      "ChangeTagsAnswer": {
+        "type": "object",
+        "properties": {
+          "changed": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0,
+            "description": "How many torrents have other tags than before. It is 0 if the same request was made before."
+          }
+        },
+        "required": [
+          "changed"
+        ]
+      },
+      "ReprocessTorrentsRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "infoHashes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/InfoHash"
+            },
+            "minItems": 1,
+            "maxItems": 100,
+            "uniqueItems": true
+          },
+          "search": {
+            "$ref": "#/components/schemas/ContentSearch"
+          },
+          "rematch": {
+            "type": "boolean",
+            "description": "Look for the content as if none were known. Without this, a torrent keeps the content that it\nhas.",
+            "default": false
+          }
+        },
+        "required": [
+          "infoHashes",
+          "search"
+        ],
+        "description": "If one of the torrents is gone, nothing is queued, and the error `torrents_not_found` names it.\n\nA request can be sent again if its answer was lost. A job that waits already counts, so there are\nnot two. If it has run meanwhile, the torrent is classified once more, with the same result."
+      },
+      "ContentSearch": {
+        "oneOf": [
+          {
+            "type": "string",
+            "const": "none",
+            "description": "Nowhere."
+          },
+          {
+            "type": "string",
+            "const": "local",
+            "description": "Among those that this database has."
+          },
+          {
+            "type": "string",
+            "const": "apis",
+            "description": "There first, and then at services such as TMDB, which takes longer."
+          }
+        ],
+        "description": "Where to look for the film or the series that a torrent could be, by its title."
+      },
+      "ReprocessTorrentsAnswer": {
+        "type": "object",
+        "properties": {
+          "queued": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0,
+            "description": "How many torrents have a job that is due now. A worker still has to run it."
+          }
+        },
+        "required": [
+          "queued"
+        ]
+      },
+      "DeleteTorrentsRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "torrents": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SeenTorrent"
+            },
+            "minItems": 1,
+            "maxItems": 100,
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "torrents"
+        ],
+        "description": "If one of the torrents is not the one that the user saw, nothing is deleted, and the error\n`torrents_replaced` names it. One that is gone already is no error."
+      },
+      "SeenTorrent": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "infoHash": {
+            "$ref": "#/components/schemas/InfoHash"
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time",
+            "minLength": 20,
+            "maxLength": 32,
+            "examples": [
+              "2024-01-31T12:00:00.123456Z"
+            ],
+            "description": "The `createdAt` of the torrent as the user saw it. Somebody can have deleted it and imported it\nagain since, and then it is another one."
+          }
+        },
+        "required": [
+          "infoHash",
+          "createdAt"
+        ]
+      },
+      "DeleteTorrentsAnswer": {
+        "type": "object",
+        "properties": {
+          "deleted": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0,
+            "description": "How many this request deleted. The others were gone already."
+          }
+        },
+        "required": [
+          "deleted"
+        ]
+      },
+      "PurgeQueueRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "queues": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 100,
+              "pattern": "\\S"
+            },
+            "minItems": 1,
+            "maxItems": 100,
+            "uniqueItems": true,
+            "description": "`null` is all queues."
+          },
+          "statuses": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/JobStatus"
+            },
+            "minItems": 1,
+            "maxItems": 100,
+            "uniqueItems": true,
+            "description": "`null` is all of them."
+          }
+        },
+        "required": [
+          "queues",
+          "statuses"
+        ],
+        "description": "A job that a worker runs at the moment stays. Both fields are needed: a request that leaves one out\nby mistake would delete more than was meant."
+      },
+      "PurgeQueueAnswer": {
+        "type": "object",
+        "properties": {
+          "deleted": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0,
+            "description": "How many this request deleted."
+          },
+          "left": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0,
+            "description": "How many jobs match and are still there."
+          },
+          "done": {
+            "type": "boolean",
+            "description": "`false` if there were more than one request may delete. Send it again until this is `true`.\nJobs can be left all the same: those that a worker has, and those that came meanwhile."
+          }
+        },
+        "required": [
+          "deleted",
+          "left",
+          "done"
+        ]
+      },
+      "ReprocessManyRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "requestId": {
+            "type": "string",
+            "format": "uuid",
+            "minLength": 36,
+            "maxLength": 36,
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+            "examples": [
+              "f81d4fae-7dec-41d0-a765-00a0c91e6bf6"
+            ],
+            "description": "A new one for each time that the user asks, and the same one if a request is sent again."
+          },
+          "torrents": {
+            "$ref": "#/components/schemas/Which"
+          },
+          "search": {
+            "$ref": "#/components/schemas/ContentSearch"
+          },
+          "rematch": {
+            "type": "boolean",
+            "description": "Look for the content as if none were known. Without this, a torrent keeps the content that it\nhas.",
+            "default": false
+          }
+        },
+        "required": [
+          "requestId",
+          "torrents",
+          "search"
+        ],
+        "description": "Torrents that are classified after this request are left out."
       },
       "Which": {
         "oneOf": [
           {
+            "type": "string",
             "enum": [
               "all"
-            ],
-            "type": "string"
+            ]
           },
           {
+            "type": "string",
             "const": "orphans",
-            "description": "Those that were never classified.",
-            "type": "string"
+            "description": "Those that were never classified."
           },
           {
-            "additionalProperties": false,
-            "description": "`null` is \"unknown\".",
+            "type": "object",
             "properties": {
               "contentTypes": {
+                "type": "array",
                 "items": {
                   "anyOf": [
                     {
@@ -2325,465 +3075,42 @@
                     }
                   ]
                 },
-                "maxItems": 100,
                 "minItems": 1,
-                "type": "array",
+                "maxItems": 100,
                 "uniqueItems": true
               }
             },
             "required": [
               "contentTypes"
             ],
-            "type": "object"
+            "additionalProperties": false,
+            "description": "`null` is \"unknown\"."
           }
         ]
       },
-      "Worker": {
+      "ReprocessManyAnswer": {
+        "type": "object",
         "properties": {
-          "key": {
-            "description": "For example `dht_crawler`.",
-            "type": "string"
-          },
-          "started": {
-            "type": "boolean"
+          "queued": {
+            "type": "boolean",
+            "description": "`false` if an earlier request with the same `requestId` has done it."
           }
         },
         "required": [
-          "key",
-          "started"
+          "queued"
+        ]
+      },
+      "Version": {
+        "type": "object",
+        "properties": {
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "version"
         ],
-        "type": "object"
-      }
-    }
-  },
-  "info": {
-    "title": "bitmagnet",
-    "version": "1"
-  },
-  "openapi": "3.1.0",
-  "paths": {
-    "/api/health": {
-      "get": {
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Health"
-                }
-              }
-            },
-            "description": "The answer."
-          },
-          "default": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorAnswer"
-                }
-              }
-            },
-            "description": "Why there is none."
-          }
-        },
-        "summary": "What works, and which workers run."
-      }
-    },
-    "/api/queue/jobs": {
-      "post": {
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/QueueJobsRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/QueueJobsAnswer"
-                }
-              }
-            },
-            "description": "The answer."
-          },
-          "default": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorAnswer"
-                }
-              }
-            },
-            "description": "Why there is none."
-          }
-        },
-        "summary": "One page of the jobs that match, with their number."
-      }
-    },
-    "/api/queue/purge": {
-      "post": {
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/PurgeQueueRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/PurgeQueueAnswer"
-                }
-              }
-            },
-            "description": "The answer."
-          },
-          "default": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorAnswer"
-                }
-              }
-            },
-            "description": "Why there is none."
-          }
-        },
-        "summary": "Deletes jobs, a limited number at a time."
-      }
-    },
-    "/api/queue/reprocess": {
-      "post": {
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ReprocessManyRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ReprocessManyAnswer"
-                }
-              }
-            },
-            "description": "The answer."
-          },
-          "default": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorAnswer"
-                }
-              }
-            },
-            "description": "Why there is none."
-          }
-        },
-        "summary": "Has all torrents of some kind classified again."
-      }
-    },
-    "/api/torrents/delete": {
-      "post": {
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/DeleteTorrentsRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/DeleteTorrentsAnswer"
-                }
-              }
-            },
-            "description": "The answer."
-          },
-          "default": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorAnswer"
-                }
-              }
-            },
-            "description": "Why there is none."
-          }
-        },
-        "summary": "Deletes torrents, and keeps the crawler from bringing them back."
-      }
-    },
-    "/api/torrents/detail": {
-      "post": {
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/TorrentDetailRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/TorrentDetailAnswer"
-                }
-              }
-            },
-            "description": "The answer."
-          },
-          "default": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorAnswer"
-                }
-              }
-            },
-            "description": "Why there is none."
-          }
-        },
-        "summary": "All that is known about one torrent, but for its files."
-      }
-    },
-    "/api/torrents/files": {
-      "post": {
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/TorrentFilesRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/TorrentFilesAnswer"
-                }
-              }
-            },
-            "description": "The answer."
-          },
-          "default": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorAnswer"
-                }
-              }
-            },
-            "description": "Why there is none."
-          }
-        },
-        "summary": "One page of the files of a torrent."
-      }
-    },
-    "/api/torrents/reprocess": {
-      "post": {
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ReprocessTorrentsRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ReprocessTorrentsAnswer"
-                }
-              }
-            },
-            "description": "The answer."
-          },
-          "default": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorAnswer"
-                }
-              }
-            },
-            "description": "Why there is none."
-          }
-        },
-        "summary": "Has torrents classified again, before all other jobs."
-      }
-    },
-    "/api/torrents/search": {
-      "post": {
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/TorrentSearchRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/TorrentSearchAnswer"
-                }
-              }
-            },
-            "description": "The answer."
-          },
-          "default": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorAnswer"
-                }
-              }
-            },
-            "description": "Why there is none."
-          }
-        },
-        "summary": "One page of the torrents that match, with their number."
-      }
-    },
-    "/api/torrents/tags": {
-      "post": {
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ChangeTagsRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ChangeTagsAnswer"
-                }
-              }
-            },
-            "description": "The answer."
-          },
-          "default": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorAnswer"
-                }
-              }
-            },
-            "description": "Why there is none."
-          }
-        },
-        "summary": "Adds tags to torrents, takes some away, or replaces them."
-      }
-    },
-    "/api/torrents/tags/suggest": {
-      "post": {
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/TagSuggestionsRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/TagSuggestionsAnswer"
-                }
-              }
-            },
-            "description": "The answer."
-          },
-          "default": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorAnswer"
-                }
-              }
-            },
-            "description": "Why there is none."
-          }
-        },
-        "summary": "The most used tags that begin like this, ten at most."
-      }
-    },
-    "/api/version": {
-      "get": {
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Version"
-                }
-              }
-            },
-            "description": "The answer."
-          },
-          "default": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorAnswer"
-                }
-              }
-            },
-            "description": "Why there is none."
-          }
-        },
-        "summary": "The version of this server."
+        "description": "The version of this server."
       }
     }
   }

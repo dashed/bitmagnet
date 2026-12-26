@@ -106,6 +106,21 @@ impl Snapshot {
         Ok((rows, Self { transaction, place }))
     }
 
+    /// Has `work` run its reads, such as those of another crate, and gives out what it returns.
+    ///
+    /// # Errors
+    ///
+    /// What `work` says, or that the time is over.
+    pub async fn work<U, E: From<BoundedError>>(
+        self,
+        work: impl AsyncFnOnce(OpenTransaction<'_>) -> Result<U, E>,
+    ) -> Result<(U, Self), E> {
+        let read = self.transaction.step(async |open, ()| work(open).await);
+        let (read, transaction) = read.await?.split();
+        let place = self.place;
+        Ok((read, Self { transaction, place }))
+    }
+
     /// As [`Self::fetch_all`], for a query that PostgreSQL may refuse. The snapshot stays as it was then.
     ///
     /// # Errors

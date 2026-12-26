@@ -129,9 +129,20 @@ caught_by = [
 name = "a job is done before the job for the rest is there"
 file = "crates/bitmagnet-queue/src/claim.rs"
 edits = [
-  { old = "                ensure_jobs_after_commit(&mut self.claim, children).await?;\n", new = """
-                sqlx::raw_sql("COMMIT; BEGIN").execute(&mut *self.claim).await?;
-                ensure_jobs_after_commit(&mut self.claim, children).await?;
+  { old = """
+            if let Some(ensure) = ensure {
+                claim = claim.execute(ensure).await?;
+            }
+            Ok(claim.execute(statement).await?.commit().await?)
+""", new = """
+            claim = claim.execute(statement).await?;
+            for sql in ["COMMIT", "BEGIN"] {
+                claim = claim.execute(sqlx::query(sql)).await?;
+            }
+            if let Some(ensure) = ensure {
+                claim = claim.execute(ensure).await?;
+            }
+            Ok(claim.commit().await?)
 """ },
 ]
 caught_by = [
@@ -139,34 +150,23 @@ caught_by = [
 ]
 
 [[bugs]]
-name = "a job takes itself for the new one, which is identical"
-file = "crates/bitmagnet-queue/src/claim.rs"
-edits = [
-  { old = """
-            statement.execute(&mut *self.claim).await?;
-            // Not every worker may call the function for it.
-            if !children.is_empty() {
-                ensure_jobs_after_commit(&mut self.claim, children).await?;
-            }
-""", new = """
-            if !children.is_empty() {
-                ensure_jobs_after_commit(&mut self.claim, children).await?;
-            }
-            statement.execute(&mut *self.claim).await?;
-""" },
-]
-caught_by = [
-  { program = "worker_pg", test = "deletes::a_torrent_that_changed_since_it_was_read_is_not_deleted", message = "another name, which is not banned beside []: [] left: 0 right: 1" },
-]
-
-[[bugs]]
 name = "an identical job that runs takes the place of the new one"
 file = "crates/bitmagnet-queue/src/claim.rs"
 edits = [
-  { old = "                ensure_jobs_after_commit(&mut self.claim, children).await?;\n", new = """
-                for child in children {
-                    crate::insert_job_idempotent_with_executor(&mut *self.claim, child).await?;
-                }
+  { old = """
+                claim = claim.execute(ensure).await?;
+""", new = """
+                drop(ensure);
+                let children = children.to_vec();
+                let insert = claim.work(move |mut open| {
+                    Box::pin(async move {
+                        for child in &children {
+                            crate::insert_job_idempotent_with_executor(&mut *open, child).await?;
+                        }
+                        Ok::<_, QueuePgError>(())
+                    })
+                });
+                claim = insert.await?;
 """ },
 ]
 caught_by = [
@@ -348,4 +348,17 @@ edits = [
 ]
 caught_by = [
   { program = "worker_pg", test = "stale::the_new_job_keeps_the_request", message = "priority: 7, pause: 0 }" },
+]
+
+# A job with a value that PostgreSQL refuses.
+
+[[bugs]]
+name = "a value that PostgreSQL refuses is tried again, with the whole job"
+file = "crates/bitmagnet-processor/src/persist.rs"
+edits = [
+  { old = 'code.starts_with("22")', new = 'code.starts_with("2X")' },
+]
+caught_by = [
+  { program = "worker_pg", test = "a_sole_worker_splits_a_job_only_for_what_no_retry_changes", message = "22021: Settled(RetryScheduled" },
+  { program = "stale_results", driver = "a_split_and_then_each_torrent", ends = "diverges", at = "splits" },
 ]

@@ -96,11 +96,18 @@ enum Step {
     /// In the commit of what it saves, or in the statement that deletes. After that
     /// one it takes the filter of blocked torrents, which the other worker may need.
     Writing,
-    /// In the statement that marks its job, before the row changes.
+    /// Before its first new job. If there is none, in the statement that marks its job,
+    /// before the row changes. So nobody waits yet who wants to add the same one.
     Written,
-    /// The same, for a job that failed.
+    /// In that statement, for a job that failed.
     AllFailed,
 }
+
+/// As long as the driver holds this lock of a worker, PostgreSQL refuses what that one saves.
+const REFUSES: i32 = 5;
+/// What PostgreSQL says then: a text has a byte that its encoding doesn't have.
+const NO_SUCH_BYTE: &str = "22021";
+const CANCELLED: &str = "57014";
 
 const STEPS: [Step; 4] = [Step::Asking, Step::Writing, Step::Written, Step::AllFailed];
 
@@ -121,8 +128,8 @@ END $$; \
 CREATE FUNCTION drive_stop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
   PERFORM public.drive_stop_at(TG_ARGV[0]::int); \
   RETURN NEW; END $$; \
-CREATE TRIGGER drive_retry_job BEFORE INSERT ON queue_jobs \
-  FOR EACH ROW EXECUTE FUNCTION drive_stop(1); \
+CREATE TRIGGER drive_new_job BEFORE INSERT ON queue_jobs \
+  FOR EACH ROW EXECUTE FUNCTION drive_stop(3); \
 CREATE CONSTRAINT TRIGGER drive_save AFTER INSERT OR UPDATE OR DELETE ON torrent_contents \
   DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION drive_stop(2); \
 CREATE TRIGGER drive_delete AFTER DELETE ON torrents \
@@ -131,6 +138,18 @@ CREATE TRIGGER drive_done BEFORE UPDATE ON queue_jobs FOR EACH ROW \
   WHEN (NEW.status = 'processed') EXECUTE FUNCTION drive_stop(3); \
 CREATE TRIGGER drive_failed BEFORE UPDATE ON queue_jobs FOR EACH ROW \
   WHEN (NEW.status IN ('retry', 'failed')) EXECUTE FUNCTION drive_stop(4)";
+
+const REFUSAL: &str = "\
+CREATE FUNCTION drive_refuse() RETURNS trigger LANGUAGE plpgsql AS $$ \
+DECLARE worker int := array_position(ARRAY['drive-First', 'drive-Second'], \
+                                     current_setting('application_name')); \
+BEGIN \
+  IF worker IS NOT NULL AND NOT pg_try_advisory_xact_lock_shared(worker, TG_ARGV[0]::int) THEN \
+    RAISE EXCEPTION 'refused by the driver' USING ERRCODE = TG_ARGV[1]; \
+  END IF; \
+  RETURN NEW; END $$; \
+CREATE TRIGGER drive_refuse BEFORE INSERT ON torrent_contents \
+  FOR EACH ROW EXECUTE FUNCTION drive_refuse";
 
 async fn stop_at_asking(connection: &mut PgConnection) -> Result<(), sqlx::Error> {
     sqlx::query("SELECT drive_stop_at(1)")
@@ -343,24 +362,26 @@ struct Workers {
 }
 
 /// What the model counts.
-const COUNTS: [&str; 6] = [
+const COUNTS: [&str; 7] = [
     "asked",
     "touches",
     "sources_added",
     "failures",
     "crashes",
     "timeouts",
+    "splits",
 ];
 
 impl Workers {
-    /// `variant` is the model's MAX_RETRIES, and perhaps `busy`. The two workers
-    /// connect with `program`, and the driver itself with `url`.
+    /// `variant` is the model's MAX_RETRIES, and perhaps `busy` or `is-cancelled`. The two
+    /// workers connect with `program`, and the driver itself with `url`.
     async fn new(variant: &str, url: &str, program: &str) -> Result<Self> {
         let mut words = variant.split_whitespace();
         let max_retries = words.next().context("the number of retries")?.parse()?;
-        let is_busy = match words.next() {
-            None => false,
-            Some("busy") => true,
+        let (is_busy, refusal) = match words.next() {
+            None => (false, NO_SUCH_BYTE),
+            Some("busy") => (true, NO_SUCH_BYTE),
+            Some("is-cancelled") => (false, CANCELLED),
             Some(other) => bail!("unknown variant {other}"),
         };
         // A lock that is too strong must end the test, not hold it up.
@@ -373,11 +394,14 @@ impl Workers {
             .max_connections(2)
             .connect_with(options.clone())
             .await?;
-        execute(&mut *pool.acquire().await?, TRIGGERS).await?;
+        let refusal = format!("{REFUSAL}({REFUSES}, '{refusal}')");
+        for triggers in [TRIGGERS, &refusal] {
+            execute(&mut *pool.acquire().await?, triggers).await?;
+        }
         let mut gates = PgConnection::connect_with(&options).await?;
         for key in 1..=2 {
             for step in STEPS.into_iter().filter(|step| *step != Step::Asking) {
-                gate(&mut gates, "lock", key, step).await?;
+                gate(&mut gates, "lock", key, step as i32).await?;
             }
         }
         Ok(Self {
@@ -528,7 +552,7 @@ impl Workers {
         let side = &mut self.sides[index];
         ensure!(side.poll.is_none(), "{} has a job", side.name);
         side.failures.lock().expect("the failures").titles.clear();
-        gate(&mut self.gates, "lock", side.key, Step::Asking).await?;
+        gate(&mut self.gates, "lock", side.key, Step::Asking as i32).await?;
         let worker = if is_slow {
             let (worker, failures) = worker(&side.pool, SLOW_JOB_TIMEOUT)?;
             side.slow = Some(failures);
@@ -547,7 +571,7 @@ impl Workers {
                 &mut self.gates,
                 "unlock",
                 self.sides[index].key,
-                Step::Asking,
+                Step::Asking as i32,
             )
             .await?;
         }
@@ -583,7 +607,7 @@ impl Workers {
         let side = &mut self.sides[index];
         let failures = side.slow.take().context("a slow run")?;
         failures.lock().expect("the failures").all = true;
-        gate(&mut self.gates, "unlock", side.key, Step::Asking).await?;
+        gate(&mut self.gates, "unlock", side.key, Step::Asking as i32).await?;
         let deadline = Instant::now() + TIMEOUT;
         while self.waits_at(index).await?.contains(&Step::Asking) {
             ensure!(Instant::now() < deadline, "a request to TMDB does not end");
@@ -611,6 +635,17 @@ impl Workers {
         side.failures.lock().expect("the failures").titles =
             titles.map(|(_, title)| title).collect();
         self.pass_from(index, &[Step::Asking]).await
+    }
+
+    /// PostgreSQL refuses what the worker saves, and the worker ends the job.
+    async fn is_refused(&mut self, index: usize) -> Result<()> {
+        let key = self.sides[index].key;
+        gate(&mut self.gates, "lock", key, REFUSES).await?;
+        self.pass_from(index, &[Step::Asking]).await?;
+        while let Some(step) = self.stopped(index).await? {
+            self.pass(index, step).await?;
+        }
+        gate(&mut self.gates, "unlock", key, REFUSES).await
     }
 
     /// PostgreSQL ends the connection that has claimed the job.
@@ -646,10 +681,10 @@ impl Workers {
     /// Lets the worker go on to its next stop, or to the end of its poll.
     async fn pass(&mut self, index: usize, step: Step) -> Result<()> {
         let key = self.sides[index].key;
-        gate(&mut self.gates, "unlock", key, step).await?;
+        gate(&mut self.gates, "unlock", key, step as i32).await?;
         let reached = self.run_to_a_stop(index, Some(step)).await?;
         if step != Step::Asking {
-            gate(&mut self.gates, "lock", key, step).await?;
+            gate(&mut self.gates, "lock", key, step as i32).await?;
         }
         if reached.is_none() {
             let side = &mut self.sides[index];
@@ -804,6 +839,10 @@ impl Drive for Workers {
                 self.compares(worker()?, &failed).await?;
                 (!failed.is_empty()).then_some("failures")
             }
+            "splits" => {
+                self.is_refused(worker()?).await?;
+                Some("splits")
+            }
             "commits" => {
                 self.pass_from(worker()?, &[Step::Writing]).await?;
                 None
@@ -914,9 +953,9 @@ fn waiting(what: &str) -> sqlx::AssertSqlSafe<String> {
     ))
 }
 
-/// Closes or opens a stop: `lock` or `unlock`.
-async fn gate(connection: &mut PgConnection, what: &str, key: i32, step: Step) -> Result<()> {
-    let sql = format!("SELECT pg_advisory_{what}({key}, {})", step as i32);
+/// Closes or opens one of a worker's stops, or [`REFUSES`]: `lock` or `unlock`.
+async fn gate(connection: &mut PgConnection, what: &str, key: i32, lock: i32) -> Result<()> {
+    let sql = format!("SELECT pg_advisory_{what}({key}, {lock})");
     execute(connection, &sql).await
 }
 

@@ -107,7 +107,7 @@ impl UnchangedTorrents {
             .await
             .map_err(|error| BlockError::Begin(error.into()))?;
         // It holds torrents and their contents too, and the hints come last in the order.
-        let hold = write.step(Hints, async |mut transaction, ()| {
+        let hold = write.without_a_job(Hints, async |mut transaction, ()| {
             let saves = hold_unchanged(&mut transaction, save, Hold::Save)
                 .await
                 .map_err(BlockError::Hold)?;
@@ -150,27 +150,13 @@ where
         let deleted = self
             .0
             .step(Deletions, async |mut transaction, mut held: Written| {
-                if !held.deleted.is_empty() {
-                    let busy = lock_sources(&mut transaction, &held.deleted)
-                        .await
-                        .map_err(BlockError::Hold)?;
-                    held.deleted.retain(|info_hash| !busy.contains(info_hash));
-                    held.scraped = busy.len();
-                    held.changed.extend(busy);
-                }
-                if !held.deleted.is_empty() {
-                    // Nobody has anything that goes with these torrents. If that is ever
-                    // wrong, it doesn't wait for long.
-                    sqlx::query(LOCK_LIMIT_SQL)
-                        .execute(&mut *transaction)
-                        .await
-                        .map_err(BlockError::delete)?;
-                    sqlx::query(DELETE_SQL)
-                        .bind(raw(&held.deleted))
-                        .execute(&mut *transaction)
-                        .await
-                        .map_err(BlockError::delete)?;
-                }
+                let busy = lock_sources(&mut transaction, &held.deleted)
+                    .await
+                    .map_err(BlockError::Hold)?;
+                held.deleted.retain(|info_hash| !busy.contains(info_hash));
+                held.scraped = busy.len();
+                held.changed.extend(busy);
+                delete_held(&mut transaction, &held.deleted).await?;
                 Ok::<_, BlockError>(held)
             });
         let blocked = deleted.await?.step(Filter, async |mut transaction, held| {
@@ -322,10 +308,13 @@ async fn hold_unchanged(
 /// A crawler updates the seeders without a lock on the torrent, and Go's in the order in
 /// which they arrived. Whoever waits for one of its rows can be waited for, in any order.
 /// So this waits for none. Nobody adds a source to a torrent that is held to delete it.
-async fn lock_sources(
+pub(crate) async fn lock_sources(
     transaction: &mut PgConnection,
     info_hashes: &[InfoHash],
 ) -> Result<BTreeSet<InfoHash>, sqlx::Error> {
+    if info_hashes.is_empty() {
+        return Ok(BTreeSet::new());
+    }
     let locked = sqlx::query_as::<_, (Vec<u8>, String)>(LOCK_SOURCES_SQL)
         .bind(raw(info_hashes))
         .fetch_all(&mut *transaction)
@@ -340,6 +329,28 @@ async fn lock_sources(
         .iter()
         .map(info_hash)
         .collect()
+}
+
+/// Deletes torrents that are locked `FOR UPDATE`, and their sources by [`lock_sources`].
+pub(crate) async fn delete_held(
+    transaction: &mut PgConnection,
+    info_hashes: &[InfoHash],
+) -> Result<(), BlockError> {
+    if info_hashes.is_empty() {
+        return Ok(());
+    }
+    // Nobody has anything that goes with these torrents. If that is ever wrong, it doesn't wait for
+    // long.
+    sqlx::query(LOCK_LIMIT_SQL)
+        .execute(&mut *transaction)
+        .await
+        .map_err(BlockError::delete)?;
+    sqlx::query(DELETE_SQL)
+        .bind(raw(info_hashes))
+        .execute(transaction)
+        .await
+        .map(drop)
+        .map_err(BlockError::delete)
 }
 
 /// Locks these torrents, and says which are what was read, which are not, and which

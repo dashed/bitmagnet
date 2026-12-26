@@ -34,6 +34,8 @@ mod errors;
 mod rights;
 #[path = "rights/mod.rs"]
 mod rights_of;
+#[path = "queue_pg/splits.rs"]
+mod splits;
 
 const TEST_DATABASE_NAME: &str = "bitmagnet_queue_test";
 
@@ -2291,6 +2293,8 @@ struct Recorded<H> {
     queue: &'static str,
     handle: H,
     did: std::sync::Mutex<Vec<Did>>,
+    /// How often it was told that a claim ends.
+    settles: std::sync::atomic::AtomicUsize,
 }
 
 impl<H> Recorded<H> {
@@ -2299,6 +2303,7 @@ impl<H> Recorded<H> {
             queue: LOOP_QUEUE,
             handle,
             did: std::sync::Mutex::default(),
+            settles: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -2337,6 +2342,10 @@ where
                 | AdmittedConsumeOutcome::Split { job, .. },
             )) => self.note(Did::Ended(job.id.clone())),
             Event::CleansUp => self.note(Did::CleansUp),
+            Event::Settles { .. } => {
+                self.settles
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
             _ => {}
         }
     }
@@ -2513,6 +2522,30 @@ async fn a_job_that_another_leaves_is_taken_without_a_pause() {
         ),
         "{did:?}"
     );
+}
+
+/// Also the claim of a job whose handler does not run, as its deadline has passed. Whoever watches the
+/// loop would otherwise count the settle to the claim.
+#[tokio::test]
+#[ignore = "requires the disposable migrated PostgreSQL database"]
+async fn the_loop_says_that_it_ends_each_claim() {
+    let pool = connect().await;
+    seed_loop_jobs(&pool, &["late", "good"]).await;
+    sqlx::query(
+        "UPDATE queue_jobs SET deadline = clock_timestamp() - interval '1 hour' WHERE id = 'late'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let runs = tokio::sync::Notify::new();
+    let queue = Recorded::new(|_| {
+        runs.notify_one();
+        std::future::ready(JobVerdict::Complete)
+    });
+    run_loop(&pool, &queue, &LOOP_PACE, runs.notified()).await;
+    assert_eq!(queue.did(), [ended("late"), claimed("good"), ended("good")]);
+    let settles = queue.settles.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(settles, 2);
 }
 
 /// The job that runs at a stop ends, and the next one is left alone.

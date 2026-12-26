@@ -25,16 +25,18 @@ use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::time::Duration;
 
+use bitmagnet_db::BoundedTransaction;
 use futures::FutureExt;
-use sqlx::postgres::PgArguments;
+use sqlx::postgres::{PgArguments, PgRow};
 use sqlx::query::Query;
 use sqlx::{PgPool, Postgres, Row};
+use tokio::time::Instant;
 
 use self::held::Held;
 use crate::admission::ClaimSql;
 use crate::backoff::Jitter;
 use crate::error_text::ErrorText;
-use crate::pg::{panic_message, parse_status, ConsumeOutcome, DequeuedJob};
+use crate::pg::{panic_message, parse_status, ConsumeOutcome, DequeuedJob, STEP};
 use crate::settlement::{Begun, Refused, Said, Seen, Settlement, Waiting};
 use crate::{
     AdmittedConsumeOutcome, JobVerdict, ProcessTorrentAdmission, QueueJobStatus, QueuePgError,
@@ -42,42 +44,52 @@ use crate::{
 };
 
 mod held {
-    use sqlx::{Postgres, Transaction};
+    use bitmagnet_db::Resting;
+    use tokio::time::Instant;
 
     use super::SettleSql;
     use crate::error_text::ErrorText;
-    use crate::producer_pg::ensure_jobs_after_commit;
+    use crate::pg::{DequeuedJob, STEP};
+    use crate::producer_pg::ensure_jobs_beside_claim;
     use crate::settlement::Settlement;
     use crate::{QueueJob, QueuePgError};
 
     /// The transaction of a claim. It gives out nothing: whatever happens in it
     /// after the claim happens in [`Held::end`].
     pub(super) struct Held {
-        claim: Transaction<'static, Postgres>,
+        claim: Resting,
         settle: &'static SettleSql,
+        id: String,
+        fingerprint: String,
     }
 
     impl Held {
-        pub(super) const fn new(
-            claim: Transaction<'static, Postgres>,
-            settle: &'static SettleSql,
-        ) -> Self {
-            Self { claim, settle }
+        pub(super) fn new(claim: Resting, settle: &'static SettleSql, job: &DequeuedJob) -> Self {
+            Self {
+                claim,
+                settle,
+                id: job.id.clone(),
+                fingerprint: job.fingerprint.clone(),
+            }
         }
 
-        /// Write the settlement of the job `id`, make sure that `children` run in
-        /// its place, and commit all of it at once.
+        /// Make sure that `children` run in place of the job, write its settlement,
+        /// and commit all of it at once.
         ///
-        /// The job is marked first. Until then, [`ensure_jobs_after_commit`] would
-        /// take it for one that waits, since it cannot tell this transaction's own
-        /// lock from none. The job would end, and nobody would do what it left.
+        /// The settlement comes last, because others can wait for it. Whoever adds
+        /// a job waits for a transaction that has settled the same one and is still
+        /// open. If that one asked for jobs afterwards, the two could wait for each
+        /// other. So a statement after the settlement must not wait for anybody.
         pub(super) async fn end(
-            mut self,
-            id: &str,
+            self,
+            settles: impl FnOnce(Instant),
             settlement: Settlement,
             error: &ErrorText,
             children: &[QueueJob],
         ) -> Result<(), QueuePgError> {
+            let until = Instant::now() + STEP;
+            settles(until);
+            let id = self.id.as_str();
             let error = error.as_str();
             let statement = match settlement {
                 Settlement::Processed { retries } => {
@@ -95,26 +107,28 @@ mod held {
                     .bind(id)
                     .bind(retries)
                     .bind(error),
-                Settlement::Unchanged => return Ok(self.claim.rollback().await?),
+                Settlement::Unchanged => return Ok(self.claim.roll_back().await?),
             };
-            statement.execute(&mut *self.claim).await?;
             // Not every worker may call the function for it.
-            if !children.is_empty() {
-                ensure_jobs_after_commit(&mut self.claim, children).await?;
+            let ensure = match children {
+                [] => None,
+                children => Some(ensure_jobs_beside_claim(children, &self.fingerprint)?),
+            };
+            let mut claim = self.claim.go_on(until).await?;
+            if let Some(ensure) = ensure {
+                claim = claim.execute(ensure).await?;
             }
-            Ok(self.claim.commit().await?)
+            Ok(claim.execute(statement).await?.commit().await?)
         }
     }
 }
 
 pub(crate) const DEADLINE_ERROR: &str = "the job did not complete before its deadline";
 
-/// The first statement of every claim transaction. A claim or settle that
-/// waits on a lock, such as `queue_jobs` held `ACCESS EXCLUSIVE`, then fails as
-/// a database error after 30 s instead of waiting for as long as the lock is
-/// held. `LOCAL` ends it with the transaction, so it never reaches the
-/// handler's statements on other connections, nor this connection's next user.
-const CLAIM_LOCK_TIMEOUT_SQL: &str = "SET LOCAL lock_timeout = '30s'";
+/// A claim or settle that waits on a lock, such as `queue_jobs` held `ACCESS
+/// EXCLUSIVE`, fails as a database error after this instead of waiting for as
+/// long as the lock is held.
+const LOCK: Duration = Duration::from_secs(30);
 
 /// Go's claim: the next due job of one queue.
 const NEXT_CLAIM_SQL: &str = "\
@@ -223,43 +237,28 @@ impl Claimed {
     pub(crate) async fn next(
         pool: &PgPool,
         claim: Claim<'_>,
+        until: Instant,
     ) -> Result<Option<Self>, QueuePgError> {
-        let mut tx = pool.begin().await?;
-        sqlx::query(CLAIM_LOCK_TIMEOUT_SQL)
-            .execute(&mut *tx)
-            .await?;
         let (claim, settle) = claim.statements();
-        let Some(row) = claim.fetch_optional(&mut *tx).await? else {
-            tx.commit().await?;
-            return Ok(None);
+        let claimed = BoundedTransaction::begin(pool, until)
+            .await?
+            .with_limits(STEP, LOCK)
+            .await?
+            .fetch_all(claim)
+            .await?
+            .check(|rows| match rows.first() {
+                Some(row) => read(row).map_err(Some),
+                None => Err(None),
+            })
+            .await;
+        let claimed = match claimed {
+            Ok(claimed) => claimed,
+            Err(None) => return Ok(None),
+            Err(Some(error)) => return Err(error),
         };
-        let status: String = row.try_get("status")?;
-        let original_status = parse_status(&status)?;
-        let seen = Seen {
-            status: match original_status {
-                QueueJobStatus::Pending => Waiting::Pending,
-                QueueJobStatus::Retry => Waiting::Retry,
-                QueueJobStatus::Processed | QueueJobStatus::Failed => {
-                    return Err(QueuePgError::InvalidStatus(status));
-                }
-            },
-            retries: row.try_get("retries")?,
-            max_retries: row.try_get("max_retries")?,
-            expired: row.try_get("deadline_exceeded")?,
-        };
-        let job = DequeuedJob {
-            id: row.try_get("id")?,
-            fingerprint: row.try_get("fingerprint")?,
-            queue: row.try_get("queue")?,
-            original_status,
-            payload: row.try_get("payload")?,
-            // A job whose counts are none doesn't run, so nobody works with a zero from here.
-            retries: u32::try_from(seen.retries).unwrap_or_default(),
-            max_retries: u32::try_from(seen.max_retries).unwrap_or_default(),
-            priority: row.try_get("priority")?,
-        };
+        let ((job, seen), claim) = claimed.rest().await?;
         Ok(Some(Self {
-            held: Held::new(tx, settle),
+            held: Held::new(claim, settle, &job),
             job,
             seen,
         }))
@@ -274,6 +273,7 @@ impl Claimed {
     pub(crate) async fn work<H, Fut>(
         self,
         handler: H,
+        settles: impl FnOnce(Instant),
     ) -> Result<AdmittedConsumeOutcome, QueuePgError>
     where
         H: FnOnce(DequeuedJob) -> Fut,
@@ -295,7 +295,7 @@ impl Claimed {
                     ),
                 };
                 let error = ErrorText::new(&error);
-                held.end(&job.id, settlement, &error, &[]).await?;
+                held.end(settles, settlement, &error, &[]).await?;
                 let failed = ConsumeOutcome::Failed {
                     job,
                     error: error.into(),
@@ -314,13 +314,8 @@ impl Claimed {
         };
         let settlement = attempt.settle(said, Jitter::draw());
         let error = ErrorText::new(&text);
-        held.end(
-            &job.id,
-            settlement,
-            &error,
-            children.as_deref().unwrap_or_default(),
-        )
-        .await?;
+        let children_of = children.as_deref().unwrap_or_default();
+        held.end(settles, settlement, &error, children_of).await?;
         Ok(match settlement {
             Settlement::Processed { .. } => match children {
                 Some(jobs) => AdmittedConsumeOutcome::Split {
@@ -347,6 +342,36 @@ impl Claimed {
             }
         })
     }
+}
+
+/// What a claim has read of its job.
+fn read(row: &PgRow) -> Result<(DequeuedJob, Seen), QueuePgError> {
+    let status: String = row.try_get("status")?;
+    let original_status = parse_status(&status)?;
+    let seen = Seen {
+        status: match original_status {
+            QueueJobStatus::Pending => Waiting::Pending,
+            QueueJobStatus::Retry => Waiting::Retry,
+            QueueJobStatus::Processed | QueueJobStatus::Failed => {
+                return Err(QueuePgError::InvalidStatus(status));
+            }
+        },
+        retries: row.try_get("retries")?,
+        max_retries: row.try_get("max_retries")?,
+        expired: row.try_get("deadline_exceeded")?,
+    };
+    let job = DequeuedJob {
+        id: row.try_get("id")?,
+        fingerprint: row.try_get("fingerprint")?,
+        queue: row.try_get("queue")?,
+        original_status,
+        payload: row.try_get("payload")?,
+        // A job whose counts are none doesn't run, so nobody works with a zero from here.
+        retries: u32::try_from(seen.retries).unwrap_or_default(),
+        max_retries: u32::try_from(seen.max_retries).unwrap_or_default(),
+        priority: row.try_get("priority")?,
+    };
+    Ok((job, seen))
 }
 
 /// What the handler decides. A panic fails the job as well: the handler may

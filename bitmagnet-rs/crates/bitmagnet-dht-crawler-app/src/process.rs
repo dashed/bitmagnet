@@ -11,8 +11,8 @@ const ROLE: &str = include_str!("../../../../testdata/roles/dht_crawler.sql");
 
 /// Connects to PostgreSQL, checks its schema and what the crawler may do there, binds the UDP socket and builds the crawler.
 ///
-/// The work ends well if a stop from outside ended each part of it in order. Whatever way it ends, the
-/// log says how much the database had not saved.
+/// The work ends well if a stop from outside ended each part of it in order, and nothing was left that
+/// the database had not saved. Whatever way it ends, the log says how much that was.
 ///
 /// # Errors
 ///
@@ -55,7 +55,7 @@ pub async fn crawl(projection: DhtCrawlerAppProjection, start: &mut Start) -> an
                 );
             }
             match exit {
-                Some(exit) if exit.is_clean_external_shutdown() => Ok(()),
+                Some(exit) if exit.is_clean_external_shutdown() && unsaved.is_nothing() => Ok(()),
                 exit => anyhow::bail!("the crawler did not stop in order: {exit:?}"),
             }
         },

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -80,8 +81,9 @@ func TestEnsureJobsAfterCommit(t *testing.T) {
 	require.Len(t, stored(t, db), len(made))
 }
 
-// The crawler and the importer call the function without its last argument, which migration 43 has
-// added, and with the rights that they had before it. The second call finds the job, and locks it.
+// The crawler and the importer call the function without its last two arguments, which migrations 43
+// and 45 have added, and with the rights that they had before them, which can be on single columns.
+// The second call finds the job, and locks it.
 func TestEnsureJobsAfterCommitNeedsNoNewRight(t *testing.T) {
 	db := open(t, databasetest.New(t, "ensure_jobs_role"))
 	// Roles belong to the server, so the name has to be free.
@@ -93,7 +95,8 @@ func TestEnsureJobsAfterCommitNeedsNoNewRight(t *testing.T) {
 		require.NoError(t, db.Exec("DROP ROLE "+role).Error)
 	})
 	require.NoError(t, db.Exec(
-		"GRANT SELECT, INSERT, UPDATE (run_after) ON queue_jobs TO "+role).Error)
+		"GRANT SELECT (fingerprint, run_after, status), INSERT, UPDATE (run_after) ON queue_jobs TO "+
+			role).Error)
 
 	job := newJob(t, []protocol.ID{{1}}, model.QueueJobDelayBy(time.Hour))
 
@@ -112,10 +115,10 @@ func TestEnsureJobsAfterCommitNeedsNoNewRight(t *testing.T) {
 	require.WithinDuration(t, job.RunAfter, jobs[0].RunAfter, time.Millisecond)
 }
 
-// Migration 43 replaces the function. The way down gives back the one of migration 38, with its
-// rights, and there is always one of that name. A program that runs meanwhile has prepared its call
-// on a connection that it keeps, and goes on.
-func TestEnsureJobsDueNowGoesDownAndUp(t *testing.T) {
+// Migrations 43 and 45 replace the function. The way down gives back the one before, with its rights,
+// and there is always one of that name. A program that runs meanwhile has prepared its call on a
+// connection that it keeps, and goes on.
+func TestEnsureJobsGoesDownAndUp(t *testing.T) {
 	dsn := databasetest.New(t, "ensure_jobs_down")
 	db := open(t, dsn)
 	pool, err := db.DB()
@@ -148,25 +151,38 @@ func TestEnsureJobsDueNowGoesDownAndUp(t *testing.T) {
 
 	calls()
 
-	newest := read()
-	require.Len(t, newest, 1)
-	require.Contains(t, newest[0].Definition, "due_now boolean DEFAULT false")
+	// The argument that each version has added.
+	versions := []struct {
+		version  int64
+		argument string
+	}{
+		{45, "claimed_fingerprint text DEFAULT NULL"},
+		{43, "due_now boolean DEFAULT false"},
+		{38, "shared_created_at"},
+	}
+	functions := map[int64][]function{}
 
-	require.NoError(t, goose.DownToContext(ctx, pool, ".", 42))
-	calls()
+	for i, at := range versions {
+		require.NoError(t, goose.DownToContext(ctx, pool, ".", at.version))
+		calls()
 
-	down := read()
+		functions[at.version] = read()
+		require.Len(t, functions[at.version], 1)
+		require.Contains(t, functions[at.version][0].Definition, at.argument)
+
+		for _, newer := range versions[:i] {
+			require.NotContains(t, functions[at.version][0].Definition, newer.argument)
+		}
+	}
 
 	require.NoError(t, goose.DownToContext(ctx, pool, ".", 37))
 	require.Empty(t, read())
-	require.NoError(t, goose.UpToContext(ctx, pool, ".", 42))
-	require.Len(t, down, 1)
-	require.NotContains(t, down[0].Definition, "due_now")
-	require.Equal(t, read(), down)
 
-	require.NoError(t, goose.UpToContext(ctx, pool, ".", 43))
-	require.Equal(t, newest, read())
-	calls()
+	for _, at := range slices.Backward(versions) {
+		require.NoError(t, goose.UpToContext(ctx, pool, ".", at.version))
+		require.Equal(t, functions[at.version], read())
+		calls()
+	}
 }
 
 // TestEnsureJobCaller is a caller for the driver of ensure_job.spock, which starts it

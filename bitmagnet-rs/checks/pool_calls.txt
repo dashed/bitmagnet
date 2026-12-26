@@ -2,13 +2,9 @@
 # one. If PostgreSQL falls silent, they wait for ever, see https://github.com/dashed/bitmagnet/issues/304. A line has
 # the crate, the function and what it calls. `pool_calls.py write` takes a line off once its call is gone.
 
-bitmagnet-blocking check_rights execute
 bitmagnet-blocking delete_and_block begin_with
 bitmagnet-commit-trace observer::history PgConnection::connect_with
 bitmagnet-commit-trace observer::start PgConnection::connect_with
-bitmagnet-content-search pg::begin_association_snapshot begin
-bitmagnet-content-search pg::content_by_id fetch_optional
-bitmagnet-content-search pg::content_by_search fetch_all
 bitmagnet-db batch_torrent_files_ext_agg fetch_all
 bitmagnet-db deletions_after fetch_optional
 bitmagnet-db pool::ping execute
@@ -28,13 +24,7 @@ bitmagnet-processor bitmagnet-writeset-replay::fetch_jobs fetch_all
 bitmagnet-processor bitmagnet-writeset-replay::preflight fetch_all
 bitmagnet-processor bitmagnet-writeset-replay::preflight fetch_one
 bitmagnet-processor bitmagnet-writeset-replay::preflight fetch_one
-bitmagnet-processor load_torrents begin
-bitmagnet-processor load_writer_torrents begin
-bitmagnet-processor read_live_snapshot begin
-bitmagnet-processor worker::finish_blocked acquire
 bitmagnet-queue batch_pg::select_process_torrent_batch_page fetch_all
-bitmagnet-queue claim::next begin
-bitmagnet-queue producer_pg::ensure_jobs begin
 bitmagnet-queue producer_pg::insert_job_idempotent insert_job_idempotent_with_executor
 bitmagnet-queue producer_pg::insert_jobs_strict insert_jobs_strict_with_executor
 bitmagnet-queue producer_pg::insert_process_torrent_batch_plan fetch_one

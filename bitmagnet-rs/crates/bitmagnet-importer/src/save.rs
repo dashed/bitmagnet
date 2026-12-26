@@ -2,12 +2,13 @@
 
 use std::time::Duration;
 
-use bitmagnet_db::place::{Hints, Jobs, SourceNames, Sources, Torrents};
+use bitmagnet_db::place::{Hints, SourceNames, Sources, Torrents};
 use bitmagnet_db::{BoundedError, Commit, CommitError, Ended, SaveError, SaveInParts, Write};
+use bitmagnet_queue::NotCovered;
 use sqlx::PgPool;
 use tokio::time::Instant;
 
-use crate::rows::{ask_for_a_job, Rows};
+use crate::rows::{one_job, Rows};
 use crate::Item;
 
 /// An item, and the line that it comes from.
@@ -68,22 +69,25 @@ impl<F: FnMut(&[Numbered], &Ended) + Send> SaveInParts for Group<'_, F> {
                 rows.name_sources(tx).await.map_err(refused)
             })
             .await?
-            .step(Torrents, async |tx, ()| {
-                rows.hold_torrents(tx).await.map_err(refused)
+            .change(Torrents, async |tx, ()| {
+                Ok::<_, SaveError>((rows.hold_torrents(tx).await.map_err(refused)?, ()))
             })
             .await?
-            .step(Hints, async |tx, mut changed| {
-                changed.extend(rows.save_hints(tx).await.map_err(refused)?);
-                Ok::<_, SaveError>(changed)
+            .change(Hints, async |tx, ()| {
+                Ok::<_, SaveError>((rows.save_hints(tx).await.map_err(refused)?, ()))
             })
             .await?
-            .step(Sources, async |tx, mut changed| {
-                changed.extend(rows.save_links(tx, self.import).await.map_err(refused)?);
-                Ok::<_, SaveError>(changed)
+            .change(Sources, async |tx, ()| {
+                let changed = rows.save_links(tx, self.import).await;
+                Ok::<_, SaveError>((changed.map_err(refused)?, ()))
             })
             .await?
-            .step(Jobs, async |tx, changed| ask_for_a_job(changed, tx).await)
-            .await?;
+            .cover(one_job())
+            .await
+            .map_err(|error| match error {
+                NotCovered::Impossible(source) => SaveError::Failed(source),
+                NotCovered::Failed(error) => error.into(),
+            })?;
         self.committing = numbers(items);
         let commit = write.commit().await;
         self.committing.clear();
@@ -99,18 +103,7 @@ impl<F: FnMut(&[Numbered], &Ended) + Send> SaveInParts for Group<'_, F> {
     }
 }
 
-/// PostgreSQL's code for a statement that it ended early.
-const QUERY_CANCELED: &str = "57014";
-
 /// What it means that a statement has failed.
-///
-/// PostgreSQL has the same limit as this program, and either can be the first to notice that it is
-/// reached. That must not make a difference.
 fn refused(error: sqlx::Error) -> SaveError {
-    let code = error.as_database_error().and_then(|error| error.code());
-    if code.as_deref() == Some(QUERY_CANCELED) {
-        BoundedError::TimedOut.into()
-    } else {
-        BoundedError::from(error).into()
-    }
+    BoundedError::in_step(error).into()
 }
