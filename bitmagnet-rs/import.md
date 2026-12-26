@@ -45,12 +45,16 @@ On the server, keep the normal read connection and set `BITMAGNET_API_EXPECTED_G
 the expected schema version. Set `BITMAGNET_API_IMPORT_POSTGRES_DSN` separately for the import role
 on the same database and restart `bitmagnet-api`. Web app write access alone does not enable imports.
 
-With `API_URL` set to the API's base URL, stream a regular file and read the reply as it arrives.
+With `API_URL` set to the API’s base URL, a script can save the reply and check the final line.
 
 ```sh
-curl --no-buffer --fail-with-body --upload-file torrents.jsonl -X POST \
+reply=$(mktemp) || exit 1
+printf 'Import reply saved in %s\n' "$reply"
+status=$(curl --silent --show-error --upload-file torrents.jsonl -X POST \
   -H 'Content-Type: application/x-ndjson' -H 'X-Import-Id: first-pass' \
-  "$API_URL/import"
+  --output "$reply" --write-out '%{http_code}' "$API_URL/import") || exit 1
+[ "$status" = 200 ] || exit 1
+[ "$(tail -n 1 "$reply")" = 'import complete' ] || exit 1
 ```
 
 Each server accepts one upload at a time. A 503 `busy` means this request can be tried later. A
@@ -84,6 +88,21 @@ The optional `--id` or `X-Import-Id` labels an import. Its default is the curren
 An existing torrent keeps its name, size, files and private flag. For repeated hashes, the last
 supplied hint and the last entry for each source count. Replaying a file can overwrite newer
 hints or restore a deleted torrent, even if it was blocked.
+
+## Switch an existing `/import` script
+
+Keep `POST /import` and your current content type. Save the input file and full reply.
+Require a successful transfer, HTTP 200 and an exact final line of `import complete`.
+On a successful upload of 101 records, Go prints `101 items imported` before that line.
+Rust can return just the final line.
+
+Go stops at the first JSON error and can save the preceding records. Rust can save later
+records too and report `import incomplete` with HTTP 200.
+
+Before switching either way, pause new uploads, let the current one finish and check any
+uncertain results. Point the script at the chosen server for the next file. To switch back to
+Go, omit `X-Import-From-Line` and send only records that still need saving. Saved records and
+queued jobs stay in place.
 
 ## Resume or switch off
 
