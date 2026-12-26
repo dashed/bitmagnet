@@ -29,6 +29,7 @@ use sqlx::Row;
 
 const TEST_DATABASE_URL: &str = "BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL";
 const TEST_DATABASE_NAME: &str = "bitmagnet_writer_gate";
+const ROLE: &str = include_str!("../../../../testdata/roles/dht_crawler.sql");
 static FIXTURE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, PartialEq, Eq)]
@@ -207,7 +208,7 @@ async fn writer_graph_admits_the_newest_schema_and_drains_without_writes() {
     let before = writer_table_counts(&pool).await;
 
     let (supervisor, handles) =
-        DhtCrawlerPipelineSupervisor::start(writer_projection(NEWEST_MIGRATION), &pool)
+        DhtCrawlerPipelineSupervisor::start(writer_projection(NEWEST_MIGRATION), &pool, ROLE)
             .await
             .expect("the newest schema admits the complete taskless writer graph");
     let local_addr = supervisor.local_addr();
@@ -235,7 +236,8 @@ async fn writer_graph_rejects_goose_35_without_writes_or_a_bound_runtime() {
     let pool = connect_disposable_database().await;
     let before = writer_table_counts(&pool).await;
 
-    let error = match DhtCrawlerPipelineSupervisor::start(writer_projection(35), &pool).await {
+    let error = match DhtCrawlerPipelineSupervisor::start(writer_projection(35), &pool, ROLE).await
+    {
         Ok((supervisor, handles)) => {
             drop((supervisor, handles));
             panic!("Goose-35 requirement must not admit a newer database");

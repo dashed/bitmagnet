@@ -1116,6 +1116,27 @@ target = 3
 "test worker_pg::rights::*" = "testdata/roles/process_torrent.sql"
 
 [[guarantee]]
+id = "crawler-rights"
+part = "Crawler"
+promise = "The crawler starts only with all rights that it needs in the database, and needs none that isn't listed"
+owner = ["bitmagnet-rs/crates/bitmagnet-db/src/rights.rs", "testdata/roles/dht_crawler.sql"]
+programs = ["bitmagnet-dht-crawler"]
+levels = []
+evidence = ["test save_pg::rights::*"]
+state = "The program contains the file and compares its role with it before it binds a socket. The test takes each right away once: each time one of the crawler's statements fails, and the check names exactly this right. All tests of `save_pg` run the crawler with the role from the file. The `process_torrent` worker makes the same check with its own file."
+planted = ["planted/rights.toml"]
+controls = "One right too many is noticed too. A filter that another role made is refused without `SELECT` or without `UPDATE` on it, and passes with both."
+bounds = "The statements that the test knows, on PostgreSQL 16. The check is made at the start only."
+missing = "The real program in a network, `whole_crawler`, still connects as a superuser. A statement that is new in the crawler and not in the test shows only there. The other programs make no such check."
+change = "None."
+technique = "One list, which the program, the tests and a deployment read. Each right is taken away once."
+accept = "Every program that has a role compares it with its file when it starts."
+priority = "P1"
+target = 3
+[guarantee.runs]
+"test save_pg::rights::*" = "check_rights"
+
+[[guarantee]]
 id = "queue-cleanup"
 part = "Queue"
 promise = "The cleanup deletes a finished job once its time is up and never another one, and somebody does it in every step of the switch from Go to Rust and back"

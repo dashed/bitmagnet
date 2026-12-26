@@ -156,11 +156,11 @@ async fn the_triage_finds_the_other_hash_with_the_indexes() {
     // One connection, since each counts for itself what it has read until it says so.
     let options = PgPoolOptions::new().max_connections(1);
     let pool = options
-        .connect_with(database.options.clone())
+        .connect_with(database.crawler_options.clone())
         .await
         .expect("connect");
     sqlx::raw_sql("ANALYZE torrents")
-        .execute(&pool)
+        .execute(&database.pool)
         .await
         .expect("look at the table");
     let reads = || async {
@@ -248,7 +248,7 @@ async fn drive() {
 impl Drive {
     async fn start(mistake: Mistake) -> Self {
         let database = Database::copy("two_names").await;
-        let gone = PgPool::connect_lazy_with(database.options.clone());
+        let gone = PgPool::connect_lazy_with(database.crawler_options.clone());
         gone.close().await;
         Self {
             mistake,
@@ -351,17 +351,17 @@ impl Drive {
         if self.waiting.contains(&hash) {
             return Ok(false);
         }
-        let pool = &self.database.pool;
+        let crawler = &self.database.crawler_pool;
         let (input, requests) = dht_info_hash_triage_channel(1.try_into()?);
         let (get_peers, mut asked_for) = dht_get_peers_channel();
         let (scrape, _scrapes) = dht_scrape_channel();
         let filter = Arc::new(Filter {
-            pool: pool.clone(),
+            pool: crawler.clone(),
             wrong_about: self.wrong_about.clone(),
             mistake: Mistake::None,
             asked_for: Vec::new(),
         });
-        let lookup = PgDhtTorrentTriageLookup::new(pool.clone());
+        let lookup = PgDhtTorrentTriageLookup::new(crawler.clone());
         let lookup: Arc<dyn DhtTorrentTriageLookup> = match self.mistake {
             Mistake::TriageKnowsOneName => Arc::new(KnowsOneName(lookup)),
             _ => Arc::new(lookup),
@@ -400,7 +400,7 @@ impl Drive {
 
     /// The save gets one batch, and ends.
     async fn save(&self, batch: Vec<DhtPersistTorrentRequest>) -> Result<()> {
-        let (worker, _) = self.worker(&self.database.pool, batch).await?;
+        let (worker, _) = self.worker(&self.database.crawler_pool, batch).await?;
         let exit = tokio::time::timeout(TIMEOUT, worker.run(std::future::pending())).await?;
         ensure!(exit == DhtPersistTorrentWorkerExit::InputClosed, "{exit:?}");
         Ok(())
@@ -467,7 +467,8 @@ impl Drive {
             return Ok(true);
         }
         let hashes: Vec<_> = rows.iter().map(|row| model_hash(self.id(row))).collect();
-        delete_and_block(&self.database.pool, &hashes).await?;
+        // As the crawler, since the filter belongs to whoever makes it.
+        delete_and_block(&self.database.crawler_pool, &hashes).await?;
         Ok(true)
     }
 

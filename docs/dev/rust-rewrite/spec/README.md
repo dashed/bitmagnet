@@ -325,6 +325,15 @@ No driver needs all rights of the batch worker: none of its jobs fails for good,
 a type of content. So `the_batch_worker_needs_all_its_rights_and_no_more` in `queue_pg/rights.rs` calls
 each of its functions, and again without one right after the other.
 
+The crawler has a role too, `dht_crawler.sql`, and all tests of `save_pg` run it with that. Its
+`the_crawler_needs_all_its_rights_and_no_more` does all that the crawler asks of PostgreSQL, and again
+without one right after the other.
+
+**The `process_torrent` worker and the crawler compare their role with their file when they start**, and
+end if something is missing (`check_rights` of `bitmagnet-db`). So the file is the only list: what a
+deployment has to grant, what the tests grant, and what the program asks for. `planted/rights.toml` has
+the faults that this has to notice, in the check and in the file.
+
 `CONTRACT.md` of `bitmagnet-processor` has the same list for whoever deploys the `process_torrent`
 worker. The drivers themselves, and the Go worker beside a Rust one, stay superusers.
 

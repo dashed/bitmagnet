@@ -63,6 +63,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Queue | [A batch plans each torrent that it selects exactly once, and ends](#batch-plan) | L1, L3, L5 | L5 | P1 |
 | Queue | [After a batch is requested, a job reads every torrent that it selects, also if equal jobs wait or run](#batch-jobs) | L1, L2, L3 | L3 | P1 |
 | Queue | [Each queue worker does its work with the rights that are listed for it, and no others](#worker-rights) | L3 | L3 | P1 |
+| Crawler | [The crawler starts only with all rights that it needs in the database, and needs none that isn't listed](#crawler-rights) | none | L3 | P1 |
 | Queue | [The cleanup deletes a finished job once its time is up and never another one, and somebody does it in every step of the switch from Go to Rust and back](#queue-cleanup) | L1, L2, L3 | L3 | P1 |
 | Queue | [A sweep of the cleanup is said to have got through only if it did, the next batch follows without a pause only after one that deleted something, and an error is reported as what it was](#cleanup-sweep) | L5 | L5 | P1 |
 | Queue | [The wait before a retry stays within its limits for every number of retries](#backoff) | L5 | L5 | P2 |
@@ -836,6 +837,27 @@ Each queue worker does its work with the rights that are listed for it, and no o
 - **Architecture:** [#295](https://github.com/dashed/bitmagnet/issues/295): the worker claims and settles through functions that check the queue.
 - **Way to L3:** The drivers of the real workers connect with a role made from the file.
 - **Done when:** Every driver of a Rust program that writes connects with that program's role. Each bug of that list is noticed.
+
+## Crawler
+
+### crawler-rights
+
+The crawler starts only with all rights that it needs in the database, and needs none that isn't listed.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-db/src/rights.rs`, `testdata/roles/dht_crawler.sql`
+- **Programs:** `bitmagnet-dht-crawler`
+- **Ways around it:** none known
+- **Now:** none. The program contains the file and compares its role with it before it binds a socket. The test takes each right away once: each time one of the crawler's statements fails, and the check names exactly this right. All tests of `save_pg` run the crawler with the role from the file. The `process_torrent` worker makes the same check with its own file.
+- **Evidence:** `test save_pg::rights::*`
+- **Refused:** 4 bugs planted in the code by [`planted/rights.toml`](spec/planted/rights.toml), when somebody starts them
+- **About the controls:** One right too many is noticed too. A filter that another role made is refused without `SELECT` or without `UPDATE` on it, and passes with both.
+- **Bounds:** The statements that the test knows, on PostgreSQL 16. The check is made at the start only.
+- **Missing:** The real program in a network, `whole_crawler`, still connects as a superuser. A statement that is new in the crawler and not in the test shows only there. The other programs make no such check.
+- **Architecture:** None.
+- **Way to L3:** One list, which the program, the tests and a deployment read. Each right is taken away once.
+- **Done when:** Every program that has a role compares it with its file when it starts.
+
+## Queue
 
 ### queue-cleanup
 

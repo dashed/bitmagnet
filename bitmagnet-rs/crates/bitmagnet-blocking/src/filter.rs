@@ -50,10 +50,6 @@ const READ_SQL: &str = "SELECT f.oid, p.part, \
      pg_catalog.lo_get(f.oid, p.part * $2::bigint, $2::integer) AS bytes \
      FROM public.bloom_filters f CROSS JOIN unnest($3::bigint[]) AS p(part) \
      WHERE f.key = $1::text";
-/// To open an object to write (`INV_WRITE`) takes the rights to read and to write it. It is
-/// closed again when the statement is over.
-const OPEN_SQL: &str = "SELECT pg_catalog.lo_open(f.oid, 131072) FROM public.bloom_filters f \
-     WHERE f.key = $1::text AND f.oid IS NOT NULL";
 const CREATE_SQL: &str = "SELECT pg_catalog.lo_create(0::oid)";
 const WRITE_SQL: &str = "SELECT pg_catalog.lo_put($1::oid, p.part * $2::bigint, p.bytes) \
      FROM unnest($3::bigint[], $4::bytea[]) AS p(part, bytes)";
@@ -194,17 +190,6 @@ pub async fn blocked(
         PartialStableBloomFilter::from_parts(layout, parts).map_err(BlockError::Damaged)?;
     let is_blocked = |info_hash: &&InfoHash| filter.test(info_hash.as_slice());
     Ok(info_hashes.iter().filter(is_blocked).copied().collect())
-}
-
-/// Whether we may read and write the filter, if there is one. It belongs to the role that
-/// made it. This changes nothing.
-pub async fn check_rights(pool: &PgPool) -> Result<(), BlockError> {
-    sqlx::query(OPEN_SQL)
-        .bind(KEY)
-        .execute(pool)
-        .await
-        .map(drop)
-        .map_err(BlockError::filter("open"))
 }
 
 /// Deletes the torrents with these hashes, if there are any, and blocks the hashes.

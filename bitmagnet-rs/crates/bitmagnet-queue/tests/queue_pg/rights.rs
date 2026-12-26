@@ -48,9 +48,6 @@ async fn call_as_batch_worker(transaction: &mut sqlx::PgConnection) -> Result<()
 /// The rights in `testdata/roles/process_torrent_batch.sql` are enough for all that
 /// the batch worker calls, and each of them is needed. The drivers do not show this:
 /// no job of theirs fails for good, and no batch asks for a type of content.
-///
-/// `USAGE` on the schema and on the type is left out. Everybody has it, unless a
-/// deployment takes it away.
 #[tokio::test]
 #[ignore = "requires the disposable migrated PostgreSQL database"]
 async fn the_batch_worker_needs_all_its_rights_and_no_more() {

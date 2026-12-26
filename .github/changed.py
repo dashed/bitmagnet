@@ -399,7 +399,7 @@ def proofs_to_run():
 
 
 ALL = ["search", "filesearch", "api", "graphql", "process-torrent-batch", "process-torrent-worker",
-       "dht-observe", "torznab"]
+       "dht-observe", "dht-crawler", "torznab"]
 WORKERS = ["process-torrent-batch", "process-torrent-worker"]
 RELEASED = '[profile.release]\nlto = "thin"\n'
 # A file, what is replaced in it, and the images that this changes. Written by hand, from what each
@@ -410,6 +410,7 @@ CONTROLS = [
     # The GraphQL API reprocesses torrents with it.
     ("bitmagnet-rs/crates/bitmagnet-processor/src/persist.rs", None, ["graphql", *WORKERS]),
     ("bitmagnet-rs/crates/bitmagnet-dht-observe/src/main.rs", None, ["dht-observe"]),
+    ("bitmagnet-rs/crates/bitmagnet-dht-crawler-app/src/main.rs", None, ["dht-crawler"]),
     ("bitmagnet-rs/crates/bitmagnet-torznab/src/service.rs", None, ["torznab"]),
     # The GraphQL API searches with it, too.
     ("bitmagnet-rs/crates/bitmagnet-service/src/lib.rs", None, ["api", "graphql"]),
