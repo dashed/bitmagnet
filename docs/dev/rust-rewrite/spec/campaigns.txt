@@ -387,6 +387,7 @@ model stage_ledger::bug_waits_as_work                             invariant Stat
 model stage_ledger::bug_hands_on_twice                            invariant State::sums_are_right
 model stage_ledger::driven                                        ok in only 1 states
 model stage_ledger::driven_one_at_a_time                          ok in only 1 states
+model stage_ledger::driven_to_end_with_hashes                     ok in only 1 states
 # spock prove, for every size. `~FLAW` puts that flaw into the model, and its proof has to fail.
 inductive stage_ledger::any_size                                  proved 253 obligations
 inductive stage_ledger::any_size~DropsUncounted                   refused State::end preserves State::no_hash_is_lost
@@ -1068,6 +1069,7 @@ driver metadata_exchange::bug_metadata_exchange_refuses_everything              
 
 driver stage_ledger::real_ledger                                  works  ok in 200 runs, 12 of 12 actions
 driver stage_ledger::real_ledger_one_at_a_time                    works  ok in 200 runs, 12 of 12 actions
+driver stage_ledger::real_ledger_ends_with_hashes                 works  ok in 100 runs, 4 of 4 actions
 driver stage_ledger::bug_refuses_everything                       works  refused_enabled at State::take
 driver stage_ledger::bug_forgets_a_batch                          works  diverges
 driver stage_ledger::bug_has_a_higher_limit                       works  diverges at State::init in free
