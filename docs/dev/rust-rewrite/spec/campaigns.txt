@@ -741,6 +741,7 @@ model silent_claims::again_and_again_at_the_claim    ok in only 4 states
 model silent_claims::again_and_again_at_the_settle   ok in only 4 states
 model silent_claims::dropped_in_a_silence            ok in only 3 states
 model silent_claims::dropped_after_return            ok in only 6 states
+model silent_claims::after_a_lost_claim              ok in only 5 states
 model silent_connections::connections                           ok
 model silent_connections::connections_of_which_there_are_few    ok
 model silent_connections::connections_for_more_callers          ok
@@ -1312,6 +1313,7 @@ driver silent_claims::three_silences_at_the_claim     works  ok in 1 runs, 2 of 
 driver silent_claims::three_silences_at_the_settle    works  ok in 1 runs, 2 of 2 actions
 driver silent_claims::a_job_is_dropped_in_a_silence   works  ok in 1 runs, 2 of 2 actions
 driver silent_claims::a_job_is_dropped_after_a_silent_return  works  ok in 1 runs, 3 of 3 actions
+driver silent_claims::a_job_falls_silent_after_a_lost_claim   works  ok in 1 runs, 2 of 2 actions
 driver silent_claims::bug_does_nothing                works  diverges at State::is_dropped in stuck
 driver silent_claims::bug_has_one_place               works  diverges
 driver silent_connections::the_pool                       works  ok in 20 runs, 8 of 8 actions
