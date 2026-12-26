@@ -9,7 +9,7 @@
 //! It knows PostgreSQL's protocol without TLS, and nothing of the program but the tables in
 //! [`Commit::of`].
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
@@ -113,6 +113,7 @@ pub(super) struct Rules {
 #[derive(Clone)]
 struct Hold {
     commits: mpsc::UnboundedSender<Held>,
+    asked: Arc<Mutex<BTreeSet<String>>>,
     begins: Option<mpsc::UnboundedSender<Begin>>,
     rules: Rules,
 }
@@ -129,6 +130,7 @@ pub(super) struct CommitProxy {
     begins: mpsc::UnboundedReceiver<Begin>,
     connections: Arc<Mutex<Connections>>,
     accepting: JoinHandle<()>,
+    asked: Arc<Mutex<BTreeSet<String>>>,
 }
 
 impl CommitProxy {
@@ -153,8 +155,10 @@ impl CommitProxy {
         let address = listener.local_addr().expect("the proxy's address");
         let (commits, held) = mpsc::unbounded_channel();
         let (sender, begins) = mpsc::unbounded_channel();
+        let asked = Arc::default();
         let hold = Hold {
             commits,
+            asked: Arc::clone(&asked),
             begins: holds_begins.then_some(sender),
             rules,
         };
@@ -178,7 +182,13 @@ impl CommitProxy {
             begins,
             connections,
             accepting,
+            asked,
         }
+    }
+
+    /// The text of each statement that the program has sent.
+    pub(super) fn statements(&self) -> BTreeSet<String> {
+        self.asked.lock().expect("the statements").clone()
     }
 
     /// The program's next commit.
@@ -331,6 +341,17 @@ fn rewritten(message: Vec<u8>, rewrites: &[(&str, &str)]) -> Vec<u8> {
     [&b"P"[..], &length.to_be_bytes(), &body].concat()
 }
 
+/// The text of a statement that the server is to prepare, or to run at once.
+fn statement(message: &[u8]) -> Option<String> {
+    let text = match message[0] {
+        b'P' => 1,
+        b'Q' => 0,
+        _ => return None,
+    };
+    let sql = message[5..].split(|byte| *byte == 0).nth(text)?;
+    Some(String::from_utf8_lossy(sql).into_owned())
+}
+
 /// Passes on what the two sides send, up to the end of the connection.
 async fn relay(mut client: Pipe, mut server: Pipe, hold: &Hold, mut cut: watch::Receiver<()>) {
     let mut done = None;
@@ -371,6 +392,9 @@ async fn pass(
         // Only the first message has no type.
         while let Some(message) = client.take(usize::from(started)) {
             let commit = if started {
+                if let Some(sql) = statement(&message) {
+                    hold.asked.lock().expect("the statements").insert(sql);
+                }
                 session.follow(&message)
             } else {
                 None
@@ -441,12 +465,15 @@ async fn pass(
                 }
                 assert!(server.fill().await, "the server left during a commit");
             }
+            // Told at the latest when the connection ends, also if the program has gone by now.
+            *last = Some(done);
             if fate == Fate::ReplyLost {
-                *last = Some(done);
                 return Ok(());
             }
             client.write(&reply).await?;
-            let _ = done.send(());
+            if let Some(done) = last.take() {
+                let _ = done.send(());
+            }
         }
     }
 }

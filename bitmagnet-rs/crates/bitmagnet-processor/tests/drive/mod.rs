@@ -13,6 +13,8 @@ use roles::Roles;
 
 /// Real code whose steps spock picks.
 pub(crate) trait Drive {
+    /// The seed of the run that starts next, for a driver that picks something itself.
+    fn seed(&mut self, _: Option<u64>) {}
     /// Starts a new run.
     async fn reset(&mut self) -> Result<()>;
     /// `took`, `refused` or `unsupported`.
@@ -27,7 +29,10 @@ pub(crate) async fn answer(drive: &mut impl Drive) -> Result<()> {
         let request: Value = serde_json::from_str(&line?)?;
         let outcome = match request["op"].as_str() {
             Some("quit") => break,
-            Some("reset") => drive.reset().await.map(|()| "took"),
+            Some("reset") => {
+                drive.seed(request["seed"].as_u64());
+                drive.reset().await.map(|()| "took")
+            }
             Some("step") => {
                 let action = request["action"].as_str().unwrap_or_default();
                 let action = action.rsplit("::").next().unwrap_or_default();
@@ -90,7 +95,14 @@ impl Database {
 
     /// Makes the roles of `testdata/roles/FILE`, and returns the URL that the
     /// deployed program connects with.
+    ///
+    /// A filter of deleted torrents that came with the copy belongs to somebody else,
+    /// and the program may not use it. So it goes, and the program makes its own.
     pub(crate) async fn roles(&mut self, file: &str) -> Result<String> {
+        let mut admin = PgConnection::connect(&self.url).await?;
+        sqlx::raw_sql("TRUNCATE bloom_filters")
+            .execute(&mut admin)
+            .await?;
         let (roles, url) = Roles::make(&self.url, file).await?;
         self.roles = Some(roles);
         Ok(url)
