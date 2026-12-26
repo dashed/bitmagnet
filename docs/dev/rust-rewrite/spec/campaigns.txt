@@ -822,6 +822,8 @@ model index_follow::driven_longer                                         ok
 model index_follow::driven_path                                           ok
 model index_follow::driven_cuts                                           ok
 model index_follow::driven_path_cuts                                      ok
+model index_follow::driven_retry                                          ok in only 14 states
+model index_follow::driven_path_retry                                     ok in only 14 states
 model index_follow::driven_prunes                                         ok
 model index_follow::driven_path_prunes                                    ok
 model index_follow::driven_last_read                                    ok
@@ -1397,6 +1399,8 @@ driver index_follow::path_follower_prunes                             works  ok 
 driver index_follow::main_follower_prunes_what_it_read_last           works  ok in 40 runs, 5 of 5 actions
 driver index_follow::main_follower_power_cuts                     works  ok in 40 runs, 10 of 10 actions
 driver index_follow::path_follower_power_cuts                     works  ok in 40 runs, 10 of 10 actions
+driver index_follow::main_follower_retries_a_sync                 works  ok in 1 runs, 5 of 5 actions
+driver index_follow::path_follower_retries_a_sync                 works  ok in 1 runs, 5 of 5 actions
 driver index_follow::before_a_large_window_is_refused             works  refused_enabled
 driver index_follow::before_a_classification_is_ignored           works  diverges
 driver index_follow::before_the_sync_is_skipped                   works  diverges
