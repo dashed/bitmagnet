@@ -241,6 +241,20 @@ impl State {
         }
     }
 
+    // Seed 5. A claim lost before COMMIT never sends an end message. A ping on
+    // another connection before the next claim cannot belong to the next job.
+    action next_after_a_lost_claim(self) -> State {
+        if self.waiting == {} {
+            self.enqueue(0)
+        } else if self.met == Never {
+            self.polls(AtTheSettle)
+        } else if self.met == AtTheSettle {
+            self.polls(DuringTheJob)
+        } else {
+            self.polls(Never)
+        }
+    }
+
     // --- Rules. They do not ask how the code works.
 
     fn every_poll_ends(self) -> Bool {
@@ -372,6 +386,12 @@ model dropped_after_return {
     next = State::next_drop_after_return;
 }
 
+model after_a_lost_claim {
+    ..driven;
+    const JOBS = 1;
+    next = State::next_after_a_lost_claim;
+}
+
 test process_torrent_worker {
     model = driven;
     mode = drive;
@@ -416,6 +436,12 @@ test a_job_is_dropped_after_a_silent_return {
     ..three_silences_on_the_way_back;
     model = dropped_after_return;
     steps = 5;
+}
+
+test a_job_falls_silent_after_a_lost_claim {
+    ..three_silences_on_the_way_back;
+    model = after_a_lost_claim;
+    steps = 4;
 }
 
 // Broken on purpose, so the tests must fail. A worker that never gets a connection:

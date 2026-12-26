@@ -79,6 +79,9 @@ struct Silence {
     at: Moment,
     /// All connections that are open then, and not only the one of that request.
     on_all: bool,
+    /// Only a claim that started after this silence was requested can reach its job.
+    /// A claim lost in an earlier poll might never have sent COMMIT or ROLLBACK.
+    claiming: bool,
 }
 
 /// What one connection lets through: less and less.
@@ -106,8 +109,6 @@ struct Seen {
     polls: Vec<Instant>,
     /// The connection of the last claim.
     claimer: Option<Arc<Link>>,
-    /// Its transaction is still open.
-    is_claiming: bool,
     links: Vec<Weak<Link>>,
     /// The next one, until it comes.
     silence: Option<Silence>,
@@ -245,7 +246,11 @@ impl Proxy {
 
     /// The connections fall silent at this moment, once.
     pub(crate) fn fall_silent(&self, at: Moment, on_all: bool) {
-        self.seen.lock().expect("seen").silence = Some(Silence { at, on_all });
+        self.seen.lock().expect("seen").silence = Some(Silence {
+            at,
+            on_all,
+            claiming: false,
+        });
     }
 
     /// The silence has not come yet. It is called off if it hasn't.
@@ -269,8 +274,10 @@ impl Proxy {
     fn comes_to(&self, at: Option<Moment>, link: &Arc<Link>) {
         let mut seen = self.seen.lock().expect("seen");
         let is_other = !(seen.claimer.as_ref()).is_some_and(|claimer| Arc::ptr_eq(claimer, link));
-        let at = at.or((seen.is_claiming && is_other).then_some(Moment::DuringTheJob));
-        let Some(silence) = seen.silence.take_if(|silence| Some(silence.at) == at) else {
+        let Some(silence) = seen.silence.take_if(|silence| {
+            let at = at.or((silence.claiming && is_other).then_some(Moment::DuringTheJob));
+            Some(silence.at) == at
+        }) else {
             return;
         };
         link.keep_answers();
@@ -335,7 +342,9 @@ impl Proxy {
                             let mut seen = self.seen.lock().expect("seen");
                             seen.polls.push(Instant::now());
                             seen.claimer = Some(Arc::clone(link));
-                            seen.is_claiming = true;
+                            if let Some(silence) = &mut seen.silence {
+                                silence.claiming = true;
+                            }
                         }
                         let mut claims = self.claims.subscribe();
                         link.held.send_replace(*claims.borrow() == Claims::Hang);
@@ -351,7 +360,9 @@ impl Proxy {
                     Request::End { commits } => {
                         let ends_claim = std::mem::take(&mut claiming);
                         if ends_claim {
-                            self.seen.lock().expect("seen").is_claiming = false;
+                            if let Some(silence) = &mut self.seen.lock().expect("seen").silence {
+                                silence.claiming = false;
+                            }
                             goes_back = commits;
                         }
                         if commits && ends_claim && *link.holds.borrow() {
