@@ -11,6 +11,7 @@ import {
   queueJobsAnswer,
   queueMetricsAnswer,
   searchAnswer,
+  torrentCountAnswer,
   torrentDetailAnswer,
   torrentFilesAnswer,
   torrentMetricsAnswer,
@@ -18,8 +19,8 @@ import {
 } from "./goAnswers";
 import { type GoServer, startGoServer } from "./goServer";
 
-// What Go is asked by each page and each action. The snapshot is from before the pages got a client
-// of their own (#41), so it shows that Go still gets the same requests.
+// Record the operations and variables each page sends to Go. The dashboard count has fixed
+// arguments in its query, which the recorded request in sameAnswers.test.ts checks.
 
 const NOW = new Date("2026-07-10T12:30:00Z");
 
@@ -88,6 +89,7 @@ describe("what Go is asked", () => {
       QueueJobs: queueJobsAnswer,
       QueueMetrics: queueMetricsAnswer,
       QueuePurgeJobs: { queue: { purgeJobs: null } },
+      TorrentContentCount: torrentCountAnswer,
       TorrentContentSearch: searchAnswer,
       TorrentDelete: { torrent: { delete: null } },
       TorrentDeleteTags: { torrent: { deleteTags: null } },
@@ -174,10 +176,12 @@ describe("what Go is asked", () => {
         "HealthCheck",
         "QueueJobs",
         "QueueMetrics",
-        "TorrentContentSearch",
+        "TorrentContentCount",
         "TorrentMetrics",
       ),
     ).toMatchSnapshot();
+    expect(await screen.findByText("731")).toBeTruthy();
+    expect(go.asked("TorrentContentSearch")).toEqual([]);
   });
 
   it("by the page of the health checks", async () => {
