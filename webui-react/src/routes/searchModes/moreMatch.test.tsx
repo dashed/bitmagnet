@@ -19,12 +19,14 @@ async function open(page: string, found: Found) {
       ...found,
       items: [{ infoHashes: ["aa".repeat(20)], path: "movies/one.mkv" }],
     },
+    "/api/files/paths/suggest": { incomplete: [], suggestions: [] },
     "/api/files/search": {
       ...found,
       backend: "file_index",
       items: [],
       total: { count: 10_000, isEstimate: true },
     },
+    "/api/version": { version: "v0.0.0-test" },
   });
   const router = createAppRouter({ history: createMemoryHistory({ initialEntries: [page] }) });
   await router.load();

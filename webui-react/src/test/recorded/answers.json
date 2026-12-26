@@ -711,16 +711,59 @@
       "graphql": {
         "status": 200,
         "body": {
-          "data": null,
-          "errors": [
-            {
-              "message": "file search offset exceeds the sidecar result window: offset=0 limit=20 max_rows=8",
-              "path": [
-                "torrentContent",
-                "fileSearch"
-              ]
+          "data": {
+            "torrentContent": {
+              "fileSearch": {
+                "hasNextPage": false,
+                "items": [
+                  {
+                    "extension": "mkv",
+                    "index": 0,
+                    "infoHash": "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c",
+                    "path": "a/10.mkv",
+                    "size": 1,
+                    "torrentContent": {
+                      "dhtLastSeenAt": "2024-03-02T00:00:00Z",
+                      "dhtSeenCount": 10,
+                      "infoHash": "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c",
+                      "leechers": 10,
+                      "publishedAt": "2024-01-31T23:59:59.5Z",
+                      "seeders": 5,
+                      "title": "Film 1 / Le film (1999)",
+                      "torrent": {
+                        "magnetUri": "magnet:?xt=urn:btih:0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c&dn=a_10&xl=1000",
+                        "name": "a_10"
+                      },
+                      "updatedAt": "2024-01-01T00:00:00Z"
+                    }
+                  },
+                  {
+                    "extension": "srt",
+                    "index": 1,
+                    "infoHash": "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c",
+                    "path": "a/10.srt",
+                    "size": 1,
+                    "torrentContent": {
+                      "dhtLastSeenAt": "2024-03-02T00:00:00Z",
+                      "dhtSeenCount": 10,
+                      "infoHash": "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c",
+                      "leechers": 10,
+                      "publishedAt": "2024-01-31T23:59:59.5Z",
+                      "seeders": 5,
+                      "title": "Film 1 / Le film (1999)",
+                      "torrent": {
+                        "magnetUri": "magnet:?xt=urn:btih:0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c&dn=a_10&xl=1000",
+                        "name": "a_10"
+                      },
+                      "updatedAt": "2024-01-01T00:00:00Z"
+                    }
+                  }
+                ],
+                "totalCount": 2,
+                "totalCountIsEstimate": false
+              }
             }
-          ]
+          }
         }
       },
       "json": {
