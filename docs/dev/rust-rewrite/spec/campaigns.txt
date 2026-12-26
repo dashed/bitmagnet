@@ -179,6 +179,17 @@ model crawler_save::driven_as_before                                     ok in o
 model crawler_save::driven_with_several_jobs                             ok in only 1 states
 model crawler_save::whole_crawler                                        ok in only 1 states
 
+model import_saves::import_saves                                          ok
+model import_saves::one_importer_with_several_groups                      ok
+model import_saves::one_importer_with_a_large_group                       ok
+model import_saves::asks_first                                            ok
+model import_saves::bug_tries_again_blindly                               invariant State::no_change_is_undone
+model import_saves::bug_takes_silence_for_success                         invariant State::it_says_the_truth
+model import_saves::bug_a_group_is_lost_as_a_whole                        invariant State::only_bad_lines_are_refused
+model import_saves::bug_refuses_everything                                invariant State::only_bad_lines_are_refused
+model import_saves::bug_asks_for_what_has_not_changed                     step_property State::only_a_change_asks
+model import_saves::driven                                                ok in only 1 states
+
 model torrent_two_names::two_names                                     ok
 model torrent_two_names::wrong_filter                                  ok
 model torrent_two_names::wrong_about_a_row                             ok in only 51 states
@@ -1077,6 +1088,11 @@ driver crawler_save::bug_real_crawler_takes_silence_for_success  works  diverges
 driver crawler_save::bug_real_crawler_takes_success_for_silence  works  diverges
 driver crawler_save::bug_real_crawler_goes_on_without_an_answer  works  diverges at State::save_unanswered in crawler
 
+driver import_saves::real_importer                                  works  ok in 100 runs, 8 of 8 actions
+driver import_saves::bug_real_importer_refuses_everything           works  diverges
+driver import_saves::bug_real_importer_takes_silence_for_success    works  diverges
+driver import_saves::bug_real_importer_takes_success_for_silence    works  diverges
+
 driver torrent_two_names::real_crawler                                     works  ok in 60 runs, 6 of 6 actions
 driver torrent_two_names::real_crawler_with_a_wrong_filter                 works  ok in 200 runs, 7 of 7 actions
 driver torrent_two_names::real_crawler_with_a_wrong_answer_about_a_row     works  ok in 60 runs, 4 of 4 actions
@@ -1945,11 +1961,15 @@ proof bitmagnet_hash_rest.the_last_two_bits_decide                         Class
 proof bitmagnet_hash_rest.whose_rest_is_over_first_makes_room              Classical.choice, Quot.sound, propext
 proof bitmagnet_hash_rest.with_a_place_for_each_hash_nothing_is_forgotten  Classical.choice, Quot.sound, propext
 
-proof Bitmagnet.Import.every_text_has_one_cut                    Quot.sound, propext
-proof bitmagnet_import_lines.a_line_comes_out_with_its_newline   Classical.choice, Quot.sound, propext
-proof bitmagnet_import_lines.no_more_is_held_than_the_limit      Classical.choice, Quot.sound, propext
-proof bitmagnet_import_lines.the_lines_are_those_of_the_text     Classical.choice, Quot.sound, propext
-proof bitmagnet_import_lines.where_a_piece_ends_does_not_matter  Classical.choice, Quot.sound, propext
+proof Bitmagnet.Import.every_text_has_one_cut                         Quot.sound, propext
+proof bitmagnet_import_lines.a_line_comes_out_with_its_newline        Classical.choice, Quot.sound, propext
+proof bitmagnet_import_lines.books.going_on_begins_as_late_as_it_can  Classical.choice, Quot.sound, propext
+proof bitmagnet_import_lines.books.going_on_leaves_no_line_out        Classical.choice, Quot.sound, propext
+proof bitmagnet_import_lines.books.the_counts_are_those_of_the_lines  Classical.choice, Quot.sound, propext
+proof bitmagnet_import_lines.no_more_is_held_than_the_limit           Classical.choice, Quot.sound, propext
+proof bitmagnet_import_lines.the_lines_are_those_of_the_text          Classical.choice, Quot.sound, propext
+proof bitmagnet_import_lines.where_a_piece_ends_does_not_matter       Classical.choice, Quot.sound, propext
+
 proof bitmagnet_job_plan.a_child_runs_as_its_reason_says  Classical.choice, Quot.sound, propext
 proof bitmagnet_job_plan.a_saved_b_failed_c_changed       Classical.choice, Quot.sound, propext
 proof bitmagnet_job_plan.a_split_is_smaller               Classical.choice, Quot.sound, propext
