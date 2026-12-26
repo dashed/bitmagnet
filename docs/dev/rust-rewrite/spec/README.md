@@ -208,6 +208,7 @@ in `late_because`. For the broken models in `campaigns.txt`, CI only shows which
 | A line of an import | `internal/importer`, `bitmagnet-importer` | `import_parity.rs` | `import_parity.rs`, `live_import_test.go` | `cargo test --test import_parity`, in the job `live-go-parity` |
 | Deletions | `bitmagnet-processor` | `delete_jobs.spock`, jobs in `worker_pg/deletes.rs` | `drive-delete-worker.sh`, `delete_drive.rs`, `worker_pg/deletes.rs` | `campaigns.py drivers`, `cargo test --test worker_pg` |
 | Blocked hashes | `bitmagnet-blocking`, `bitmagnet-bloom`, and Go's `internal/blocking` | `shared_filter.spock`, filters in `bitmagnet-bloom` | `drive-shared-filter.sh`, `shared_filter_drive.rs`, `filter_pg.rs`, `partial.rs` | `campaigns.py drivers`, `cargo test --test filter_pg`, `cargo test -p bitmagnet-bloom` |
+| A job that PostgreSQL doesn't let a worker settle | `bitmagnet-queue`, `bitmagnet-processor` | `refused_settles.spock` | `drive-refused-settles.sh`, `refused_drive.rs`, `worker_pg/refused_settles.rs` | `campaigns.py drivers`, `cargo test --test worker_pg` |
 | When a queue worker claims, waits and stops | `bitmagnet-queue`, `bitmagnet-processor` and its two programs | `queue_worker.spock` | `drive-queue-worker.sh`, `queue_worker_drive.rs` | `campaigns.py drivers` |
 | The cleanup of finished jobs, and its switch from Go to Rust | `internal/queue/server`, `bitmagnet-queue`, `queue_delete_overdue_jobs()` | `queue_cleanup.spock`, `cleanup_owner.spock`, jobs in `cleanup_parity.rs` | `drive-queue-cleanup.sh`, `spock_cleanup_drive_integration_test.go`, `cleanup_drive.rs`, `cleanup_parity.rs`, `queue_pg.rs` | `campaigns.py drivers`, `cargo test --test cleanup_parity`, `--test queue_pg` |
 | Batches | `bitmagnet-queue`, migrations 37 to 39, and `internal/processor/batch/queue` | `batch_queue.spock` | `drive-batch-worker.sh`, `batch_drive.rs`, `handler_integration_test.go` | `campaigns.py drivers`, `go test` |
@@ -789,7 +790,8 @@ programs do:
 | No database at the start | exits with 1 | the same |
 | Nothing is due | polls again after the interval | the same, give or take a jitter if one is set |
 | A job is done | polls again at once | the same |
-| The claim or the settle fails | logs it, and polls again after the interval | the same |
+| The claim fails, or PostgreSQL gives no answer | logs it, and polls again after the interval | the same |
+| PostgreSQL refuses the settle | the same | logs it, skips the job for a while, and polls again at once |
 | The handler fails or takes too long | the job is tried again later | the same |
 | It cannot take a job | takes every job of its queue | leaves it, and skips it for a while |
 | `SIGTERM` while it waits | exits with 0 | the same |
@@ -826,6 +828,25 @@ each database error the worker's `/metrics` must have counted it.
 | `bug_batch_waits_for_its_job` | With a grace of an hour: refused when the time that a stop gives is over, as the worker still runs |
 | `bug_batch_is_restarted_at_once` | With a supervisor that ends it at an error and starts it again: refused at the error, as it polls without a pause |
 | `bug_process_torrent_refuses_everything` | Refused at the first job that it does not take |
+
+### Driving a worker that can't settle a job
+
+`drive-refused-settles.sh` takes the steps of `refused_settles.spock` with the real `process_torrent`
+worker, one poll at a time. A trigger refuses to settle two of the three jobs, until the step `repair`. The
+worker has the rights of its role and its usual ten minutes for such a job, and the driver moves the clock on
+by four minutes before each poll. So a job is left alone for two polls, as in the model.
+
+A job counts as waiting only if its whole row is as it was. What a refused settle has tried is gone with
+the rollback, so the trigger also counts the tries in a sequence, which keeps them.
+
+| Test | Result |
+| --- | --- |
+| `process_torrent_worker` | The jobs behind the two are done, and these as well after the repair |
+| `before_the_repair` | The same without a repair, so that every run has polls in which both are refused |
+| `with_one_place` | With room for one job only, the other one is tried again and again, as the model says |
+| `bug_forgets_it_at_once` | If it leaves no job alone: refused at the next poll, which tries the same job |
+| `bug_leaves_it_alone_for_ever` | Refused at the poll at which the job should have been tried again |
+| `bug_gives_it_up` | If the job ends as failed: refused at that poll |
 
 ```sh
 export BITMAGNET_QUEUE_TEST_DATABASE_URL=...   # migrated, and used by nothing else
@@ -2669,6 +2690,11 @@ other. Which indexes an address has comes from SHA-1, and is compared with Go fo
   the standard library reads between the `i` and the `e`. That library is taken on trust for this, both for its parser
   and for ASCII being UTF-8. With its real parser, numbers of up to 5 digits come out as they are written.
 - An ID is a string of 20 bytes.
+- No string and no number makes the decoder panic, and it reads nothing beyond the message for one, however long the
+  message is and whatever is in it. The same goes for a yes or no, an ID, and any of these in lists with only that.
+- One loop reads the entries of every container. After each entry less of the message is left, and the place never leaves
+  the message: that is proven for every message. So the loop ends, since a length can't fall for ever. As a whole it is
+  proven for up to 6 bytes.
 - A value that nobody asked for is skipped without leaving the input: that ends inside it and behind the place where it
   began, or is an error. This holds for up to 12 bytes, at every place in them and at every depth. Each function has a
   proof of its own, with stand-ins for those that it calls. A stand-in may do anything that the proof of the real one
@@ -2853,8 +2879,8 @@ time or memory.
   the job. If it passes during the work, the job ends as it would have without one: neither worker looks
   again. Whether a job counts as expired at the very instant of its deadline is not tested.
 - `refused_settles.spock` has two jobs that can't be settled and one that can, and one worker. It counts all time
-  in polls. No run steers the real worker through it: `worker_pg::refused_settles` tests what it does with one
-  such job, and with a server that is in trouble itself.
+  in polls. The driver takes single polls, so that the loop doesn't pause in between is only tested, in
+  `worker_pg::refused_settles`. So is a server that is in trouble itself.
 - `batch_queue.spock` has two batches over the same four pages, one batch worker, and at most two page
   jobs that run at once. Its driven runs kill the worker between its insert and its settle, not in the
   middle of a statement.

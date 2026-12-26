@@ -104,6 +104,9 @@ async fn a_commit_without_a_reply_costs_nothing() {
         assert_eq!(crawler.save(&database, &batch).await, Stop::Commits);
         assert_eq!(crawler.end(&database, fate).await, Stop::Rests);
         assert_eq!(saved(&database, &batch).await, before, "{fate:?}");
+        // One commit has both, or neither.
+        let jobs = usize::from(before > 0);
+        assert_eq!(database.jobs().await.len(), jobs, "{fate:?}");
         assert_eq!(crawler.again(&database).await, Stop::Commits);
         commit(&database, &mut crawler, &batch).await;
         assert_eq!(database.jobs().await.len(), 1);
