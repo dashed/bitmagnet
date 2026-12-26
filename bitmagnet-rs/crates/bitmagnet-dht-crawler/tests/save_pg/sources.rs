@@ -359,7 +359,8 @@ async fn scrapes_and_deletions_at_once_have_no_deadlock() {
         })
     });
     let deletions = (11..=12).map(|number| {
-        let pool = pool(&database);
+        // The worker has other rights than the crawler.
+        let pool = database.pool.clone();
         tokio::spawn(async move {
             let mut state = number;
             while Instant::now() < until {
@@ -379,7 +380,6 @@ async fn scrapes_and_deletions_at_once_have_no_deadlock() {
                 .await
                 .expect("the torrents again");
             }
-            pool.close().await;
         })
     });
     let (scrapes, deletions): (Vec<_>, Vec<_>) = (scrapes.collect(), deletions.collect());
