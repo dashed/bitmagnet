@@ -983,7 +983,7 @@ run future closes input and aborts children but deliberately produces no typed
 exit; non-graceful drop does not manufacture terminal shutdown counters.
 
 Every task tries peer occurrences sequentially in original order, including
-duplicates. The worker decides nothing about that: `begin` in
+duplicates, and then once more those whose address was busy. The worker decides nothing about that: `begin` in
 `bitmagnet-metadata-rules` names the first peer, and after each failure its reason
 says what comes next.
 
@@ -991,6 +991,7 @@ says what comes next.
 | --- | --- | --- |
 | `Peer` | The peer or the connection failed, or its bytes have another hash | The next peer |
 | `NoRoom` | The memory for what peers send is full | The next peer. If all fail, the hash may have another turn |
+| `Busy` | Too many wait for its address, so it was not asked | The next peer. This one gets a second turn after all others, and no third one |
 | `Unreadable` | The bytes have the right hash, and our parser can't read them | Nobody else is asked, and the hash is not blocked |
 | `Odd` | It can be read, and can't be saved | The same |
 | `Unwanted` | It could be saved, and we don't want it | Nobody else is asked, and the hash is blocked |
