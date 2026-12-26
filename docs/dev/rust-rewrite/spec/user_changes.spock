@@ -1052,6 +1052,7 @@ test the_endpoints_beside_an_import {
     disabled_every = 0;
 }
 
+// Each path leaves out other legal requests. A skipped step is not a forbidden operation.
 test a_tag_is_saved {
     ..as_before;
     model = a_tag_is_saved;
@@ -1063,21 +1064,25 @@ test a_tag_is_saved {
 
 test a_failed_job_is_due_again {
     ..a_tag_is_saved;
+    disabled_every = 0;
     model = a_failed_job_is_due_again;
 }
 
 test no_job_for_a_missing_torrent {
     ..a_tag_is_saved;
+    disabled_every = 0;
     model = no_job_for_a_missing_torrent;
 }
 
 test no_tag_on_a_missing_torrent {
     ..a_tag_is_saved;
+    disabled_every = 0;
     model = no_tag_on_a_missing_torrent;
 }
 
 test an_import_survives_a_repeated_deletion {
     ..a_tag_is_saved;
+    disabled_every = 0;
     model = an_import_survives_a_repeated_deletion;
 }
 
