@@ -30,20 +30,32 @@ concurrency:
 jobs:
   status:
     name: write down whether the commit is verified
-    # A run that somebody cancels can't be the last one that a commit waits for. If it was a second try, the commit
-    # may have a yes already, and loses it.
-    if: >-
-      contains(fromJSON('["push", "pull_request"]'), github.event.workflow_run.event) &&
-      (github.event.workflow_run.conclusion != 'cancelled' || github.event.workflow_run.run_attempt > 1)
+    if: contains(fromJSON('["push", "pull_request"]'), github.event.workflow_run.event)
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 10 # the longest took 2.2
     steps:
+      # GitHub also says "cancelled" of a run in which a job has reached its time limit, so this can't pass over all
+      # of those. Most are cancelled by a new push, and nobody asks about the commit before it.
+      - id: branch
+        if: github.event.workflow_run.conclusion == 'cancelled' && github.event.workflow_run.event == 'pull_request'
+        env:
+          REPOSITORY: ${{ github.event.workflow_run.head_repository.full_name }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+          COMMIT: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          # Without an answer it goes on.
+          if now="$(git ls-remote "$GITHUB_SERVER_URL/$REPOSITORY" "refs/heads/$BRANCH")" &&
+              [ "${now%%[[:space:]]*}" != "$COMMIT" ]; then
+            echo "old=yes" | tee -a "$GITHUB_OUTPUT"
+          fi
       - uses: actions/checkout@v4
+        if: steps.branch.outputs.old != 'yes'
         with:
           # The whole history, and of older files only what is asked for.
           fetch-depth: 0
           filter: blob:none
-      - env:
+      - if: steps.branch.outputs.old != 'yes'
+        env:
           GH_TOKEN: ${{ github.token }}
           COMMIT: ${{ github.event.workflow_run.head_sha }}
         run: |

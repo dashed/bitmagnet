@@ -44,12 +44,16 @@ members = [
     "crates/bitmagnet-metainfo",
     "crates/bitmagnet-metadata-rules",
     "crates/bitmagnet-routing-tree",
+    # Which open query has which transaction ID. Arithmetic only, so that it can be proven.
+    "crates/bitmagnet-query-ids",
     "crates/bitmagnet-dht",
     # In which order transactions take locks. Without I/O, so that it can be proven.
     "crates/bitmagnet-lock-order",
     # Which finds of a batch the crawler saves. Without I/O, so that it can be proven.
     "crates/bitmagnet-save-plan",
     "crates/bitmagnet-node-answers",
+    # What follows from a try to save a batch. Without I/O, so that it can be proven.
+    "crates/bitmagnet-save-tries",
     # What a crawler stage holds, in numbers. Without I/O, so that it can be proven.
     "crates/bitmagnet-stage-ledger",
     "crates/bitmagnet-stage-places",
