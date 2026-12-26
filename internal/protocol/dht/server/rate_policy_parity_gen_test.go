@@ -18,7 +18,7 @@ import (
 	"github.com/bitmagnet-io/bitmagnet/internal/concurrency"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol/dht"
-	"golang.org/x/time/rate"
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 var updateDHTQueryLimiterParity = flag.Bool(
@@ -27,14 +27,14 @@ var updateDHTQueryLimiterParity = flag.Bool(
 	"rewrite the Rust DHT query-limiter parity fixture",
 )
 
-const queryLimiterGoldenSHA256 = "5663ad7046f423269b718c293ab769ce69c1cb3e127c2bbfe3bdd889dfce5d36"
+const queryLimiterGoldenSHA256 = "b43a8e099223a76f05ce7e06946f0581965ab0338afeb0018baa0831ac9d7131"
 
 // queryLimiterMaxWait is the production value.
 const queryLimiterMaxWait = 20 * time.Second
 
 var queryLimiterFixtureIDs = [...]string{
 	"wait_barrier_precedes_delegate",
-	"wait_error_becomes_addr_busy_before_delegate",
+	"wait_error_identity_before_delegate",
 	"delegate_error_identity_after_wait",
 	"pre_canceled_actual_keyed_limiter",
 	"expired_deadline_actual_keyed_limiter",
@@ -59,8 +59,6 @@ type queryLimiterRuntime struct {
 type queryLimiterDefaults struct {
 	PerIPEveryNanos int64 `json:"perIpEveryNanos"`
 	PerIPBurst      int   `json:"perIpBurst"`
-	PerIPCapacity   int   `json:"perIpCapacity"`
-	PerIPTTLNanos   int64 `json:"perIpTtlNanos"`
 	MaxWaitNanos    int64 `json:"maxWaitNanos"`
 }
 
@@ -100,6 +98,8 @@ type queryLimiterScriptedKeyed struct {
 }
 
 var _ concurrency.KeyedLimiter = (*queryLimiterScriptedKeyed)(nil)
+
+func (*queryLimiterScriptedKeyed) Collector(string, string) prometheus.Collector { return nil }
 
 func (*queryLimiterScriptedKeyed) Allow(string) bool {
 	panic("unexpected query-limiter Allow call")
@@ -166,7 +166,6 @@ func generateQueryLimiterFixtures(t *testing.T) []queryLimiterFixture {
 	}
 	defaults := queryLimiterDefaults{
 		PerIPEveryNanos: int64(time.Second), PerIPBurst: 4,
-		PerIPCapacity: 1000, PerIPTTLNanos: int64(20 * time.Second),
 		MaxWaitNanos: int64(queryLimiterMaxWait),
 	}
 	return []queryLimiterFixture{
@@ -242,7 +241,7 @@ func generateQueryLimiterBarrierFixture(t *testing.T, runtime queryLimiterRuntim
 	waiter := &queryLimiterScriptedKeyed{sequence: &sequence, entered: make(chan struct{}), release: make(chan struct{})}
 	returnID := protocol.ID{0x11, 0x22}
 	delegate := &queryLimiterScriptedServer{sequence: &sequence, ret: dht.RecvMsg{Msg: dht.Msg{R: &dht.Return{ID: returnID}}}}
-	production := queryLimiter{maxWait: queryLimiterMaxWait, server: delegate, queryLimiter: waiter}
+	production := queryLimiter{server: delegate, queryLimiter: waiter}
 	type result struct {
 		ret dht.RecvMsg
 		err error
@@ -275,13 +274,13 @@ func generateQueryLimiterWaitErrorFixture(t *testing.T, runtime queryLimiterRunt
 	sequence := []string{}
 	waiter := &queryLimiterScriptedKeyed{waits: []error{waitErr}, sequence: &sequence}
 	delegate := &queryLimiterScriptedServer{sequence: &sequence, ret: dht.RecvMsg{Msg: dht.Msg{R: &dht.Return{}}}}
-	production := queryLimiter{maxWait: queryLimiterMaxWait, server: delegate, queryLimiter: waiter}
+	production := queryLimiter{server: delegate, queryLimiter: waiter}
 	ret, err := production.Query(context.Background(), queryLimiterAddr(address), dht.QPing, dht.MsgArgs{})
 	event := queryLimiterEventFrom(1, address, waiter, delegate, sequence, ret, err, waitErr, nil)
-	if err != ErrAddrBusy || event.DelegateCalls != 0 || event.ErrorMessage != ErrAddrBusy.Error() {
+	if !event.ErrorIsWaitSentinel || event.DelegateCalls != 0 {
 		t.Fatalf("error of a refused wait changed: %#v", event)
 	}
-	return queryLimiterBaseFixture("wait_error_becomes_addr_busy_before_delegate", runtime, defaults, input, []queryLimiterEvent{event})
+	return queryLimiterBaseFixture("wait_error_identity_before_delegate", runtime, defaults, input, []queryLimiterEvent{event})
 }
 
 func generateQueryLimiterDelegateErrorFixture(t *testing.T, runtime queryLimiterRuntime, defaults queryLimiterDefaults) queryLimiterFixture {
@@ -295,7 +294,7 @@ func generateQueryLimiterDelegateErrorFixture(t *testing.T, runtime queryLimiter
 	sequence := []string{}
 	waiter := &queryLimiterScriptedKeyed{sequence: &sequence}
 	delegate := &queryLimiterScriptedServer{sequence: &sequence, err: delegateErr, ret: dht.RecvMsg{Msg: dht.Msg{R: &dht.Return{}}}}
-	production := queryLimiter{maxWait: queryLimiterMaxWait, server: delegate, queryLimiter: waiter}
+	production := queryLimiter{server: delegate, queryLimiter: waiter}
 	ret, err := production.Query(context.Background(), queryLimiterAddr(address), dht.QPing, dht.MsgArgs{})
 	event := queryLimiterEventFrom(1, address, waiter, delegate, sequence, ret, err, nil, delegateErr)
 	if !event.ErrorIsDelegateSentinel || event.DelegateCalls != 1 || len(event.Sequence) != 2 || event.Sequence[0] != "wait" || event.Sequence[1] != "delegate" {
@@ -308,14 +307,13 @@ func generateQueryLimiterPreCanceledFixture(t *testing.T, runtime queryLimiterRu
 	t.Helper()
 	address := "192.0.2.14"
 	input := queryLimiterInput{
-		LimiterKind: "actual_keyed_rate_1_per_hour_burst_1_ttl_0", ContextKind: "pre_canceled_then_background",
+		LimiterKind: "actual_keyed_rate_1_per_hour_burst_1", ContextKind: "pre_canceled_then_background",
 		Addresses: []string{address, address}, ScriptedWaits: []string{}, Delegate: "success",
 	}
 	delegate := &queryLimiterScriptedServer{ret: dht.RecvMsg{Msg: dht.Msg{R: &dht.Return{ID: protocol.ID{0x14}}}}}
 	production := queryLimiter{
-		maxWait:      queryLimiterMaxWait,
 		server:       delegate,
-		queryLimiter: concurrency.NewKeyedLimiter(rate.Every(time.Hour), 1, 8, 0),
+		queryLimiter: concurrency.NewKeyedLimiter(time.Hour, 1, queryLimiterMaxWait),
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -341,11 +339,11 @@ func generateQueryLimiterExpiredDeadlineFixture(t *testing.T, runtime queryLimit
 	t.Helper()
 	address := "192.0.2.15"
 	input := queryLimiterInput{
-		LimiterKind: "actual_keyed_rate_1_per_hour_burst_1_ttl_0", ContextKind: "expired_deadline",
+		LimiterKind: "actual_keyed_rate_1_per_hour_burst_1", ContextKind: "expired_deadline",
 		Addresses: []string{address}, ScriptedWaits: []string{}, Delegate: "must_not_run",
 	}
 	delegate := &queryLimiterScriptedServer{ret: dht.RecvMsg{Msg: dht.Msg{R: &dht.Return{}}}}
-	production := queryLimiter{maxWait: queryLimiterMaxWait, server: delegate, queryLimiter: concurrency.NewKeyedLimiter(rate.Every(time.Hour), 1, 8, 0)}
+	production := queryLimiter{server: delegate, queryLimiter: concurrency.NewKeyedLimiter(time.Hour, 1, queryLimiterMaxWait)}
 	ctx, cancel := context.WithDeadline(context.Background(), time.Unix(1, 0))
 	defer cancel()
 	ret, err := production.Query(ctx, queryLimiterAddr(address), dht.QPing, dht.MsgArgs{})
@@ -365,11 +363,11 @@ func generateQueryLimiterFutureDeadlineFixture(t *testing.T, runtime queryLimite
 	t.Helper()
 	address := "192.0.2.16"
 	input := queryLimiterInput{
-		LimiterKind: "actual_keyed_rate_1_per_hour_burst_1_ttl_0", ContextKind: "background_then_1_second_deadline",
+		LimiterKind: "actual_keyed_rate_1_per_hour_burst_1", ContextKind: "background_then_1_second_deadline",
 		Addresses: []string{address, address}, ScriptedWaits: []string{}, Delegate: "first_only",
 	}
 	delegate := &queryLimiterScriptedServer{ret: dht.RecvMsg{Msg: dht.Msg{R: &dht.Return{ID: protocol.ID{0x16}}}}}
-	production := queryLimiter{maxWait: queryLimiterMaxWait, server: delegate, queryLimiter: concurrency.NewKeyedLimiter(rate.Every(time.Hour), 1, 8, 0)}
+	production := queryLimiter{server: delegate, queryLimiter: concurrency.NewKeyedLimiter(time.Hour, 1, queryLimiterMaxWait)}
 	ret1, err1 := production.Query(context.Background(), queryLimiterAddr(address), dht.QPing, dht.MsgArgs{})
 	event1 := queryLimiterEvent{
 		Call: 1, Address: address, WaitKeys: []string{}, Sequence: []string{}, DelegateCalls: int(delegate.calls.Load()),
@@ -383,7 +381,7 @@ func generateQueryLimiterFutureDeadlineFixture(t *testing.T, runtime queryLimite
 		ReturnIDHex: queryLimiterReturnIDHex(ret2), ErrorMessage: err2.Error(),
 		ErrorIsCanceled: errors.Is(err2, context.Canceled), ErrorIsDeadlineExceeded: errors.Is(err2, context.DeadlineExceeded),
 	}
-	if err1 != nil || event1.DelegateCalls != 1 || err2 != ErrAddrBusy || event2.DelegateCalls != 1 || event2.ErrorIsDeadlineExceeded {
+	if err1 != nil || event1.DelegateCalls != 1 || err2 != concurrency.ErrBusy || event2.DelegateCalls != 1 || event2.ErrorIsDeadlineExceeded {
 		t.Fatalf("future deadline reservation behavior changed: %#v %#v", event1, event2)
 	}
 	return queryLimiterBaseFixture("future_deadline_rejected_before_delegate", runtime, defaults, input, []queryLimiterEvent{event1, event2})
@@ -398,7 +396,7 @@ func generateQueryLimiterKeysFixture(t *testing.T, runtime queryLimiterRuntime, 
 	}
 	waiter := &queryLimiterScriptedKeyed{}
 	delegate := &queryLimiterScriptedServer{ret: dht.RecvMsg{Msg: dht.Msg{R: &dht.Return{}}}}
-	production := queryLimiter{maxWait: queryLimiterMaxWait, server: delegate, queryLimiter: waiter}
+	production := queryLimiter{server: delegate, queryLimiter: waiter}
 	events := make([]queryLimiterEvent, 0, len(addresses))
 	for index, address := range addresses {
 		ret, err := production.Query(context.Background(), queryLimiterAddr(address), dht.QPing, dht.MsgArgs{})
