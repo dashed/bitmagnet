@@ -1150,8 +1150,8 @@ driver refused_settles::process_torrent_worker                    works  ok in 4
 driver refused_settles::before_the_repair                         works  ok in 10 runs, 2 of 2 actions
 driver refused_settles::with_one_place                            works  ok in 20 runs, 3 of 3 actions
 driver refused_settles::bug_forgets_it_at_once                    works  diverges at State::polls in tried
-driver refused_settles::bug_leaves_it_alone_for_ever              works  diverges at State::polls
-driver refused_settles::bug_gives_it_up                           works  diverges at State::polls
+driver refused_settles::bug_leaves_it_alone_for_ever              works  diverges at State::polls in tried
+driver refused_settles::bug_gives_it_up                           works  diverges at State::polls in waiting
 
 driver shared_filter::ours_and_go                                 works  ok in 30 runs, 8 of 8 actions
 driver shared_filter::two_of_ours                                 works  ok in 30 runs, 8 of 8 actions
