@@ -89,7 +89,8 @@ const ASKS: Asks;
 type Cause =
 // Somebody keeps a lock, there is a deadlock, or no connection.
     | IsBusy
-    // PostgreSQL refuses a value.
+    // PostgreSQL refuses a value. What the writer refuses itself, before it begins, ends in the same way:
+    // see `a_torrent_that_the_writer_refuses_costs_no_other` in `cases.rs`.
     | IsRefused
     | TakesTooLong
     // The connection breaks, or the disk fails.

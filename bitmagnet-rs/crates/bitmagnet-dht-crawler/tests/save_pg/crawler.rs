@@ -16,8 +16,8 @@ use bitmagnet_dht::{dht_scrape_channel, DhtScrapeReceiver, Id20};
 use bitmagnet_dht_crawler::{
     dht_persist_torrent_channel, DhtPersistTorrentInput, DhtPersistTorrentRequest,
     DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig, DhtPersistTorrentWorkerExit,
-    DhtPersistTorrentWorkerStats, DhtPersistTorrentWorkerStatsHandle, DhtTorrentPlanConfig,
-    PgDhtTorrentBatchWriter, PgDhtTorrentV2Lookup, PgSaveLimits,
+    DhtPersistTorrentWorkerStats, DhtPersistTorrentWorkerStatsHandle, DhtTorrentBatchWriter,
+    DhtTorrentPlanConfig, PgDhtTorrentBatchWriter, PgDhtTorrentV2Lookup, PgSaveLimits,
 };
 use bitmagnet_metainfo::parse_info_bytes;
 use sha1::{Digest as _, Sha1};
@@ -379,6 +379,15 @@ pub(super) async fn save_directly(
     database: &Database,
     batch: &[DhtPersistTorrentRequest],
 ) -> DhtPersistTorrentWorkerStats {
+    let writer = PgDhtTorrentBatchWriter::new(database.pool.clone());
+    save_directly_with(database, batch, Arc::new(writer)).await
+}
+
+pub(super) async fn save_directly_with(
+    database: &Database,
+    batch: &[DhtPersistTorrentRequest],
+    writer: Arc<DhtTorrentBatchWriter>,
+) -> DhtPersistTorrentWorkerStats {
     let (input, requests) = dht_persist_torrent_channel();
     let (scrape, _scrapes) = dht_scrape_channel();
     let (worker, stats) = DhtPersistTorrentWorker::new(
@@ -386,7 +395,7 @@ pub(super) async fn save_directly(
         scrape,
         database.other_names(),
         Arc::new(PgDhtTorrentV2Lookup::new(database.pool.clone())),
-        Arc::new(PgDhtTorrentBatchWriter::new(database.pool.clone())),
+        writer,
     );
     for request in batch {
         input.send(request.clone()).await.expect("a request");

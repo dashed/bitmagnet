@@ -18,6 +18,19 @@ databases = { BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL = "bitmagnet_dht_crawler_t
 cargo = "-p bitmagnet-db --test bounded_pg"
 databases = { BITMAGNET_POSTGRES_DSN = "bitmagnet_db_test" }
 
+# What the writer says of a batch that it refuses itself.
+
+[[bugs]]
+name = "a torrent that the writer refuses is tried again for ever"
+file = "crates/bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs"
+edits = [
+  { old = "SaveError::Rejected(error.into())", new = "SaveError::Busy(error.into())" },
+]
+caught_by = [
+  { program = "crate", test = "pg_torrent_batch_writer::tests::validation_precedes_begin_and_empty_and_valid_batches_always_begin", message = "assertion failed: matches!(&error, SaveError::Rejected(_))" },
+  { program = "save_pg", test = "cases::a_torrent_that_the_writer_refuses_costs_no_other", message = "the crawler ends once nobody sends it anything: Elapsed(())" },
+]
+
 # What a stage does with the answer of a writer.
 
 [[bugs]]

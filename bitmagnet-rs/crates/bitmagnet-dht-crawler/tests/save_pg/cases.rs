@@ -1,14 +1,21 @@
 //! One batch at a time, with one thing in its way.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
+use bitmagnet_db::SaveError;
+use bitmagnet_dht::Id20;
 use bitmagnet_dht_crawler::{
-    DhtPersistTorrentRequest, DhtPersistTorrentWorkerExit, PgDhtTorrentBatchWriter, PgSaveLimits,
+    DhtBatchWriter, DhtPersistTorrentRequest, DhtPersistTorrentWorkerExit, DhtTorrentWrite,
+    PgDhtTorrentBatchWriter, PgSaveLimits,
 };
 use bitmagnet_queue::JobVerdict;
 
 use super::commit_proxy::Fate;
-use super::crawler::{hashes, request, save_directly, torrent, Counted, Crawler, Stop, FILES};
+use super::crawler::{
+    hashes, request, save_directly, save_directly_with, torrent, Counted, Crawler, Stop, FILES,
+};
 use super::database::{Database, STAGES};
 use super::worker;
 
@@ -360,6 +367,52 @@ async fn deadlocks_cost_no_torrent() {
     assert_eq!(saved(&database, &batch).await, 1);
 
     crawler.kill(&database).await;
+    database.drop().await;
+}
+
+/// The real writer gets one torrent with a version that doesn't exist. The crawler never makes such a one.
+struct SpoilsOne {
+    writer: PgDhtTorrentBatchWriter,
+    info_hash: Id20,
+}
+
+#[async_trait]
+impl DhtBatchWriter<DhtTorrentWrite> for SpoilsOne {
+    async fn write_batch(&self, torrents: &[DhtTorrentWrite]) -> Result<Vec<Id20>, SaveError> {
+        let mut torrents = torrents.to_vec();
+        for torrent in &mut torrents {
+            if torrent.info_hash == self.info_hash {
+                torrent.meta_version = 0;
+            }
+        }
+        self.writer.write_batch(&torrents).await
+    }
+
+    async fn can_save(&self) -> bool {
+        self.writer.can_save().await
+    }
+}
+
+/// The writer refuses a torrent itself, before it begins. That is as final as a refusal by PostgreSQL: the
+/// torrent isn't tried for ever, and the others of its batch are saved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
+async fn a_torrent_that_the_writer_refuses_costs_no_other() {
+    let database = Database::copy("unwritable").await;
+    let batch = torrents("unwritable", 5);
+    let writer = SpoilsOne {
+        writer: PgDhtTorrentBatchWriter::new(database.pool.clone()),
+        info_hash: batch[2].info_hash,
+    };
+    let stats = save_directly_with(&database, &batch, Arc::new(writer)).await;
+    let counted = (
+        stats.projected_persisted,
+        stats.writer_rejected_projected,
+        stats.writer_busy,
+    );
+    assert_eq!(counted, (4, 1, 0), "{stats:?}");
+    assert_eq!(saved(&database, &batch).await, 4);
+    assert_eq!(saved(&database, &batch[2..3]).await, 0);
     database.drop().await;
 }
 
