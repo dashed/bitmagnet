@@ -281,10 +281,10 @@ async fn a_stop_finishes_the_group_and_names_the_next_line() -> Result<()> {
     .await
 }
 
-/// A new empty upload is harmless. It may start as soon as the writer and its answer are gone.
-fn another_upload(api: &mut Running, http: SocketAddr) {
+/// Another upload may start as soon as the writer and its answer are gone.
+fn another_upload(api: &mut Running, http: SocketAddr, file: &str) {
     api.runs_until("another upload can start", || {
-        let (status, text) = ask(http, "POST /import", "").expect("the API is still serving");
+        let (status, text) = ask(http, "POST /import", file).expect("the API is still serving");
         if status == 503 {
             let failure: Value = serde_json::from_str(&text).unwrap();
             assert_eq!(failure["error"]["code"], "busy");
@@ -310,7 +310,7 @@ async fn a_client_leaves_while_postgresql_has_the_group() -> Result<()> {
         );
         effects(pool, &[]).await;
         commit.end(Fate::Acknowledged).await;
-        another_upload(&mut api, http);
+        another_upload(&mut api, http, "");
         effects(pool, &[1]).await;
         api.terminate();
         api.ends_with(0);
@@ -336,9 +336,18 @@ async fn the_client_can_read_progress_before_ending_the_upload() -> Result<()> {
         .await
         .expect("progress while the file is still open");
         effects(pool, &[1]).await;
-        drop(client);
-        another_upload(&mut api, http);
+
+        // PostgreSQL has finished the group, but the client is still sending its file.
+        // Never send the second torrent again, so a late save cannot pass as a retry.
+        let (status, text) = ask(http, "POST /import", &line(2)).expect("a competing upload");
+        assert_eq!(status, 503, "an open upload still owns its place");
+        let failure: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(failure["error"]["code"], "busy");
         effects(pool, &[1]).await;
+
+        drop(client);
+        another_upload(&mut api, http, &line(3));
+        effects(pool, &[1, 3]).await;
         api.terminate();
         api.ends_with(0);
     })

@@ -144,3 +144,13 @@ edits = [
 caught_by = [
   { program = "api", test = "import::owner::tests::two_uploads_across_a_stop", message = "second admission [Stop, Finished, Released, Request] left: true right: false" },
 ]
+
+[[bugs]]
+name = "only an abandoned writer keeps another upload out"
+file = "crates/bitmagnet-api/src/import/owner.rs"
+edits = [
+  { old = "if !open.writer.is_empty()\n            || open.reader.upgrade().is_some()", new = "if !open.writer.is_empty() && open.reader.upgrade().is_none()" },
+]
+caught_by = [
+  { program = "upload", test = "imports::the_client_can_read_progress_before_ending_the_upload", message = "an open upload still owns its place left: 200 right: 503" },
+]
