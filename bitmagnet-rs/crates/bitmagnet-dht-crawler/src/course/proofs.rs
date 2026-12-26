@@ -42,7 +42,7 @@ fn is_possible(course: &Course) -> bool {
     course.started.0 < 128
         && course.ended.0 < 128
         // Before the stop nothing has ended, or nothing ever began.
-        && (ends || !(drops || course.runtime_ended))
+        && (ends || !(drops || course.runtime_ended || course.has_failed))
         && (ends || course.ended == Parts(0) || all_ended)
         && given.begin == ends
         && given.close_first_queue == (ends && maintenance_ended)
@@ -111,7 +111,8 @@ fn it_knows_what_has_happened() {
     assert_eq!(each(course.started)[i], has_started);
     let has_ended = was_ended || ends;
     assert_eq!(each(course.ended)[i], has_ended);
-    let runtime_ended = before.runtime_ended || happened == Happened::RuntimeEnded;
+    let runtime_ends = matches!(happened, Happened::RuntimeEnded { .. });
+    let runtime_ended = before.runtime_ended || runtime_ends;
     assert_eq!(course.runtime_ended, runtime_ended);
     // Before the stop there is no clock whose time could be up.
     let is_time_up =
@@ -186,7 +187,7 @@ fn a_stop_begins_once_with_the_first_thing_that_ends_the_crawler() {
         let trigger = course.trigger;
         assert!(match happened {
             Happened::StopAsked => trigger == Some(ExternalShutdown),
-            Happened::RuntimeEnded => trigger == Some(Runtime),
+            Happened::RuntimeEnded { .. } => trigger == Some(Runtime),
             Happened::Ended {
                 part: Part::Stage(stage),
                 ..
@@ -324,6 +325,33 @@ fn it_is_over_exactly_when_everything_has_ended() {
     }
     kani::cover!(!was_over && course.is_over(), "it ends");
     kani::cover!(was_over, "it had ended before");
+}
+
+/// What has failed is not forgotten, whatever ends well after that, and nothing else counts as a
+/// failure. So a stop from outside is clean if everything ends well, and only then.
+#[kani::proof]
+fn an_end_is_clean_exactly_if_somebody_asked_for_it_and_everything_ended_well() {
+    let before = any_possible();
+    let happened: Happened = kani::any();
+    let mut course = before;
+
+    let _ = course.after(happened);
+
+    let fails = match happened {
+        Happened::Ended { badly, .. } | Happened::RuntimeEnded { badly } => badly,
+        _ => false,
+    };
+    let has_failed = before.has_failed || fails;
+    assert_eq!(course.has_failed, has_failed);
+    // Of what ended well, only the end of a stage can have come too early, see `is_broken`.
+    let was_asked = course.trigger == Some(DhtCrawlerPipelineTrigger::ExternalShutdown);
+    let expected = course.lifecycle() == Stopped && was_asked && !has_failed && !course.is_broken;
+    assert_eq!(course.is_clean(), expected);
+    kani::cover!(course.is_clean(), "a clean end");
+    kani::cover!(
+        course.is_over() && was_asked && course.is_time_up && !course.is_clean(),
+        "something was dropped"
+    );
 }
 
 #[kani::proof]

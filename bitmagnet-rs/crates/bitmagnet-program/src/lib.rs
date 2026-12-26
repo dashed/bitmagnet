@@ -24,6 +24,7 @@ mod frame;
 mod grpc;
 mod http;
 mod measures;
+mod order;
 mod stop;
 mod task;
 
@@ -404,16 +405,8 @@ where
     let name = program.name;
     let is_clean = match try_run(program, start) {
         Ok((report, tasks_left)) => {
-            let is_clean = report.is_clean();
-            if report.http == http::HttpEnd::Cut {
-                tracing::warn!("a client did not end its request in time and was dropped");
-            }
-            if is_clean {
-                tracing::info!(?report, tasks_left, "{name} stopped cleanly");
-            } else {
-                tracing::error!(?report, tasks_left, "{name} did not stop cleanly");
-            }
-            is_clean
+            report.log(name, tasks_left);
+            report.is_clean()
         }
         Err(error) => {
             tracing::error!(error = format!("{error:#}"), "{name} could not start");

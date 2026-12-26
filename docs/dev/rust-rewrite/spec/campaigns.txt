@@ -2251,19 +2251,20 @@ harness bitmagnet_dht::inbound::any_message_proofs::the_text_of_any_number_stays
 harness bitmagnet_dht::scrape::proofs::an_index_sets_its_own_bit_and_no_other        4 covers
 harness bitmagnet_dht::scrape::proofs::only_strings_of_256_bytes_are_scrape_filters  3 covers
 
-harness bitmagnet_dht_crawler::course::proofs::a_course_begins_in_a_possible_state_and_has_told_nothing             1 covers
-harness bitmagnet_dht_crawler::course::proofs::a_course_goes_only_forward                                           2 covers
-harness bitmagnet_dht_crawler::course::proofs::a_stop_begins_once_with_the_first_thing_that_ends_the_crawler        2 covers
-harness bitmagnet_dht_crawler::course::proofs::each_order_is_given_once                                             5 covers
-harness bitmagnet_dht_crawler::course::proofs::it_is_over_exactly_when_everything_has_ended                         2 covers
-harness bitmagnet_dht_crawler::course::proofs::it_is_ready_exactly_while_all_parts_have_started_and_none_has_ended  1 covers
-harness bitmagnet_dht_crawler::course::proofs::it_knows_what_has_happened                                           3 covers
-harness bitmagnet_dht_crawler::course::proofs::nothing_is_dropped_without_a_reason                                  2 covers
-harness bitmagnet_dht_crawler::course::proofs::the_first_queue_is_closed_exactly_when_the_maintenance_has_ended     1 covers
-harness bitmagnet_dht_crawler::course::proofs::the_network_is_told_to_end_exactly_after_all_parts_have              1 covers
-harness bitmagnet_dht_crawler::course::proofs::what_is_said_twice_changes_nothing                                   1 covers
-harness bitmagnet_dht_crawler::course::proofs::whatever_happens_leads_to_a_possible_state                           2 covers
-harness bitmagnet_dht_crawler::course::proofs::whatever_still_runs_has_been_told_to_end                             3 covers
+harness bitmagnet_dht_crawler::course::proofs::a_course_begins_in_a_possible_state_and_has_told_nothing                    1 covers
+harness bitmagnet_dht_crawler::course::proofs::a_course_goes_only_forward                                                  2 covers
+harness bitmagnet_dht_crawler::course::proofs::a_stop_begins_once_with_the_first_thing_that_ends_the_crawler               2 covers
+harness bitmagnet_dht_crawler::course::proofs::an_end_is_clean_exactly_if_somebody_asked_for_it_and_everything_ended_well  2 covers
+harness bitmagnet_dht_crawler::course::proofs::each_order_is_given_once                                                    5 covers
+harness bitmagnet_dht_crawler::course::proofs::it_is_over_exactly_when_everything_has_ended                                2 covers
+harness bitmagnet_dht_crawler::course::proofs::it_is_ready_exactly_while_all_parts_have_started_and_none_has_ended         1 covers
+harness bitmagnet_dht_crawler::course::proofs::it_knows_what_has_happened                                                  3 covers
+harness bitmagnet_dht_crawler::course::proofs::nothing_is_dropped_without_a_reason                                         2 covers
+harness bitmagnet_dht_crawler::course::proofs::the_first_queue_is_closed_exactly_when_the_maintenance_has_ended            1 covers
+harness bitmagnet_dht_crawler::course::proofs::the_network_is_told_to_end_exactly_after_all_parts_have                     1 covers
+harness bitmagnet_dht_crawler::course::proofs::what_is_said_twice_changes_nothing                                          1 covers
+harness bitmagnet_dht_crawler::course::proofs::whatever_happens_leads_to_a_possible_state                                  2 covers
+harness bitmagnet_dht_crawler::course::proofs::whatever_still_runs_has_been_told_to_end                                    3 covers
 
 harness bitmagnet_metainfo::proofs::metadata_is_read_exactly_if_it_has_the_hash_that_was_asked_for    3 covers, finds_nothing for in_whole, any_sha1 for sha1, any_sha256 for sha256
 harness bitmagnet_metainfo::proofs::the_metadata_that_was_compared_is_decoded                         1 covers, finds_nothing for in_whole, any_sha1 for sha1, any_sha256 for sha256
@@ -2276,6 +2277,11 @@ harness bitmagnet_program::stop::proofs::a_stop_takes_its_whole_limit_and_the_wo
 harness bitmagnet_program::stop::proofs::each_part_of_the_end_has_its_share                              1 covers
 harness bitmagnet_program::stop::proofs::the_grace_period_is_the_shortest_that_is_enough                 2 covers
 harness bitmagnet_program::stop::proofs::the_work_can_have_a_time_of_its_own                             1 covers
+
+harness bitmagnet_program::order::proofs::a_program_is_clean_exactly_if_nothing_was_lost                 3 covers
+harness bitmagnet_program::order::proofs::a_start_that_fails_closes_what_it_has_opened                   1 covers
+harness bitmagnet_program::order::proofs::each_closer_comes_after_the_one_that_was_registered_behind_it  3 covers
+harness bitmagnet_program::order::proofs::nothing_is_closed_while_somebody_may_use_it                    3 covers
 
 harness bitmagnet_queue::backoff::proofs::every_draw_is_below_its_limit                   2 covers
 harness bitmagnet_queue::backoff::proofs::every_wait_lies_within_its_envelope             2 covers

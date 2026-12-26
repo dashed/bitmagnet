@@ -197,10 +197,10 @@ caught_by = [
 name = "a part that is still there counts as gone"
 file = "crates/bitmagnet-program/src/frame.rs"
 edits = [
-  { old = "if part.ends_before(stop.end()).await.is_none() {", new = "if false {" },
+  { old = "is_gone &= part.ends_before(stop.end()).await.is_some();", new = "let _ = part.ends_before(stop.end()).await;" },
 ]
 caught_by = [
-  { program = "frame", test = "tests::a_part_that_blocks_its_thread_is_not_gone", message = "work: Ended(Ok(()))" },
+  { program = "frame", test = "tests::a_part_that_blocks_its_thread_is_not_gone", message = "work_is_gone: true" },
 ]
 
 [[bugs]]
@@ -211,16 +211,6 @@ edits = [
 ]
 caught_by = [
   { program = "api_description", test = "a_description_that_nobody_gets_is_a_failure", message = "right: Some(1)" },
-]
-
-[[bugs]]
-name = "a client that was cut hides a part that is still there"
-file = "crates/bitmagnet-program/src/frame.rs"
-edits = [
-  { old = "HttpEnd::Cut) if !work.may_still_run() =>", new = "HttpEnd::Cut) =>" },
-]
-caught_by = [
-  { program = "frame", test = "tests::a_client_that_is_cut_does_not_hide_a_part_that_is_still_there", message = "work: Dropped" },
 ]
 
 [[bugs]]

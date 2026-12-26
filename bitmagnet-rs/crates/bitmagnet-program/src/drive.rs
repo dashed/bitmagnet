@@ -792,8 +792,9 @@ fn the_work(
                 }
             }
         },
+        // This says nothing about work that was dropped. So the frame has to know that by itself.
         |ok| {
-            anyhow::ensure!(ok == Some(&true), "the work ended as it should not");
+            anyhow::ensure!(ok != Some(&false), "the work ended as it should not");
             Ok(())
         },
     )
