@@ -38,27 +38,55 @@ pub(crate) fn without_differences(
     files_of: &FilesOf,
     seen: &mut Seen,
 ) -> Result<(String, String), Refusal> {
-    let (mut of_go, mut of_rust) = (items(go), items(rust));
-    for (go, rust) in of_go.iter_mut().zip(&mut of_rust).skip(1) {
-        let Some(files) = value(rust, "infohash").and_then(|hash| files_of.get(hash)) else {
-            return Err(Refusal::new("an item is about no torrent", rust));
-        };
-        for (whose, item, number) in [("Go", &*go, files.go()), ("Rust", &*rust, files.rust())] {
-            if value(item, FILES) != number.as_deref() {
+    // The feeds may have different items or put them in a different order. Check each number
+    // against the torrent that the item itself names, including any items the other side lacks.
+    let mut checked = |text, whose, number: fn(Files) -> Option<String>| {
+        let mut feed = items(text);
+        for item in feed.iter_mut().skip(1) {
+            let Some(files) = value(item, "infohash").and_then(|hash| files_of.get(hash)) else {
+                return Err(Refusal::new("an item is about no torrent", item));
+            };
+            if value(item, FILES) != number(*files).as_deref() {
                 let reason = format!("{whose} says another number of files");
                 return Err(Refusal::new(reason, format!("{files:?}: {item}")));
             }
-        }
-        if files.go() != files.rust() {
-            seen.mark(true, "another number of files than the list has");
-            for item in [go, rust] {
+            if files.go() != files.rust() {
+                seen.mark(true, "another number of files than the list has");
                 if let Some((from, to)) = place(item, FILES) {
                     item.replace_range(from..to, "");
                 }
             }
         }
+        Ok(feed.concat())
+    };
+    Ok((
+        checked(go, "Go", Files::go)?,
+        checked(rust, "Rust", Files::rust)?,
+    ))
+}
+
+/// A torrent can have a row for each of two categories. Keep both, in the order received.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Row<'a> {
+    hash: &'a str,
+    pub(crate) date: &'a str,
+    pub(crate) category: &'a str,
+}
+
+pub(crate) fn page(text: &str) -> Option<Vec<Row<'_>>> {
+    if !text.contains("<channel>") || !text.contains("</channel>") {
+        return None;
     }
-    Ok((of_go.concat(), of_rust.concat()))
+    text.split(ITEM)
+        .skip(1)
+        .map(|item| {
+            Some(Row {
+                hash: value(item, "infohash")?,
+                date: value(item, "publishdate")?,
+                category: value(item, "category")?,
+            })
+        })
+        .collect()
 }
 
 const FILES: &str = "files";
@@ -140,6 +168,19 @@ mod tests {
         assert_eq!(compared(&feed(&GO, 1), &feed(&RUST, 1)), Ok(true));
         // Everything else still has to be the same.
         assert_eq!(compared(&feed(&GO, 1), &feed(&RUST, 2)), Ok(false));
+        // Swapping valid items still changes the page, without making either file count wrong.
+        let mut other = items(&feed(&RUST, 1));
+        other.swap(1, 2);
+        assert_eq!(compared(&feed(&GO, 1), &other.concat()), Ok(false));
+        // A wrong number on an extra item is still wrong.
+        assert_eq!(
+            compared(&feed(&GO[..1], 1), &feed(&[Some(35), Some(7)], 1)),
+            Err("Rust says another number of files".to_owned())
+        );
+        assert_eq!(
+            compared(&feed(&[Some(30), Some(7)], 1), &feed(&RUST[..1], 1)),
+            Err("Go says another number of files".to_owned())
+        );
         for torrent in 0..RUST.len() {
             // Another number, and none.
             for number in [Some(7), None] {
