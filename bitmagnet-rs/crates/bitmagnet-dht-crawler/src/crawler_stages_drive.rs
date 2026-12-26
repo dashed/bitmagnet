@@ -271,8 +271,9 @@ struct Database {
     sources: Arc<Mutex<BTreeSet<usize>>>,
 }
 
-/// What the model says becomes of a batch. How often the crawler tries that is not its business
-/// (`crawler_save.spock`), so all tries of a batch end in the same way.
+/// What the model says becomes of a batch, or of a part of one. How often the crawler tries the same part is
+/// not its business (`crawler_save.spock`), so all those tries end in the same way. If several torrents get no
+/// reply, the crawler halves them, and the model is asked about each half.
 #[derive(Clone, Copy)]
 enum Wrote {
     Saved,
@@ -287,6 +288,8 @@ struct Writer {
     refused: Arc<Mutex<BTreeSet<usize>>>,
     /// So many more tries get no reply either.
     unheard: Arc<AtomicU64>,
+    /// A mistake: nor does any later try of a batch in doubt. So the crawler gives up all of it, as it once did.
+    gives_up_in_doubt: bool,
 }
 
 impl Writer {
@@ -319,7 +322,12 @@ impl Writer {
                 Err(SaveError::Rejected(source()))
             }
             Wrote::Unheard => {
-                self.unheard.store(tries - 1, Ordering::Relaxed);
+                // Halved down to one, `n` items make `2 * n - 1` parts, and each part gets `tries`.
+                let parts = match items.len() as u64 {
+                    several @ 2.. if self.gives_up_in_doubt => 2 * several - 1,
+                    _ => 1,
+                };
+                self.unheard.store(tries * parts - 1, Ordering::Relaxed);
                 Err(SaveError::Unknown(source()))
             }
         }
@@ -486,7 +494,10 @@ impl Crawler {
             blocked: setup.blocked.clone(),
             turned_away: Arc::default(),
             lookups: Desk::default(),
-            torrent_writes: Writer::default(),
+            torrent_writes: Writer {
+                gives_up_in_doubt: setup.has_bug("gives-up-in-doubt"),
+                ..Writer::default()
+            },
             source_writes: Writer::default(),
             torrents: Arc::default(),
             sources: Arc::default(),
@@ -845,7 +856,12 @@ impl Crawler {
                 .peers
                 .requests
                 .answer(|(i, _)| *i == item(0), |_| Err(failed("no such torrent"))),
-            "wrote" => self.wrote(word(0), word(1)),
+            // Several torrents without a reply are a step of their own.
+            "wrote" => {
+                let halves = word(0) == "SaveTorrent" && word(1) == "Unheard";
+                !(halves && self.torrents_asked_about() > 1) && self.wrote(word(0), word(1))
+            }
+            "halves" => self.torrents_asked_about() > 1 && self.wrote("SaveTorrent", "Unheard"),
             "time_passes" => {
                 if self.is_cut_off {
                     return false;
@@ -991,6 +1007,10 @@ impl Crawler {
             ),
             _ => false,
         }
+    }
+
+    fn torrents_asked_about(&self) -> usize {
+        self.database.torrent_writes.desk.asked().concat().len()
     }
 
     fn wrote(&self, stage: &str, answer: &str) -> bool {
