@@ -283,7 +283,10 @@ jobs in the order of their fingerprints, and the copies of each in the order of 
 worker settles its job last, right before the commit, so it waits for nobody once others can wait for
 it. Until migration 45 the settle came first: two workers that split their jobs into each other's
 waited for each other, and so did a worker and a call that had added one of its new jobs
-(`docs/dev/rust-rewrite/spec/job_splits.spock`).
+(`docs/dev/rust-rewrite/spec/job_splits.spock`). A purge in Go or in `bitmagnet-graphql` still can:
+its `DELETE` waits for the job that a worker has claimed, and that worker may want to add one that the
+purge has just deleted, so PostgreSQL ends one of the two, and nothing is lost (`purge.rs` passes over
+locked rows).
 
 A transaction that has claimed one of the jobs itself has to say so, as the queue can't tell its own
 lock from none. That is the last argument of the function, `claimed`: the job with this ID counts as
