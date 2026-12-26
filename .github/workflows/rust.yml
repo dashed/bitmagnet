@@ -178,12 +178,20 @@ jobs:
     name: assurance matrix
     runs-on: ubuntu-latest
     timeout-minutes: 10 # the longest took 1.8
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v4
       # Whoever changes the line of a planted bug changes its list too. This doesn't say whether it is still caught.
       - run: ../docs/dev/rust-rewrite/spec/planted_bugs.py fit
       - run: ../docs/dev/rust-rewrite/spec/assurance.py check
       - run: ../docs/dev/rust-rewrite/spec/assurance.py controls
+      # Only warns, as no change is to blame for it. planted-nightly.yml fails.
+      - name: Say which lists of planted bugs have had no good run in 14 days
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ../docs/dev/rust-rewrite/spec/planted_runs.py late
 
   test:
     name: test
@@ -2084,7 +2092,7 @@ jobs:
   crawler-network:
     name: whole crawlers on a made-up DHT
     runs-on: ubuntu-latest
-    timeout-minutes: 35 # the longest took 12.4
+    timeout-minutes: 45 # the longest took 16.3
     env:
       RUSTUP_TOOLCHAIN: "1.99.1"
       # The tests only copy it. It exists in the enclosed network and nowhere else.
