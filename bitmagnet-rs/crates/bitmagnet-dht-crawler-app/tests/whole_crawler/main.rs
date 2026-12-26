@@ -13,7 +13,6 @@ mod commits;
 mod crawlers;
 mod crowded;
 mod database;
-#[path = "../../../bitmagnet-processor/tests/worker_pg/door.rs"]
 mod door;
 mod enclosed;
 mod generated;
