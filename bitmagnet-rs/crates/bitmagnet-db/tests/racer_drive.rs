@@ -101,6 +101,8 @@ struct Drive {
     late: BTreeSet<i64>,
     failed: BTreeSet<(i64, usize)>,
     answers: BTreeMap<i64, Value>,
+    /// The read that has its answer, or its last error, because of the last step.
+    is_due: Option<i64>,
     /// What ran for the reads that had their answer in the last step, when they had it.
     still_ran: BTreeSet<(i64, usize)>,
 }
@@ -160,6 +162,7 @@ impl Drive {
             late: BTreeSet::new(),
             failed: BTreeSet::new(),
             answers: BTreeMap::new(),
+            is_due: None,
             still_ran: BTreeSet::new(),
         })
     }
@@ -297,7 +300,9 @@ impl Drive {
             (self.asked.iter()).any(|(read, _)| self.late.contains(read) && !has(*read, 1));
         let seconds = running.iter().filter(|(_, statement)| *statement == 1);
         let all_are_asked = (running.iter()).all(|(read, _)| self.question(*read).is_some());
+        let has_its_answer = (self.is_due).is_none_or(|read| self.question(read).is_none());
         all_are_asked
+            && has_its_answer
             && begun == self.asked.len().min(places)
             && (seconds.count() == kept || !wants_a_second)
     }
@@ -380,6 +385,7 @@ impl Run for Drive {
         let statement = args[1].as_str().map(|name| usize::from(name == NAMES[1]));
         let (running, _) = self.running().await?;
         self.still_ran.clear();
+        self.is_due = None;
         let now = Instant::now();
         if (self.asked.iter()).any(|(_, asked)| asked.since == Some(now)) {
             self.pass(BETWEEN).await;
@@ -417,6 +423,13 @@ impl Run for Drive {
                 self.unlock(question, statement, action == "fails").await?;
                 if action == "fails" {
                     self.failed.insert((read, statement));
+                }
+                // An error is the answer if no other statement runs, or can still start.
+                let other = 1 - statement;
+                let has_another = !self.failed.contains(&(read, other))
+                    && (other == 0 || self.late.contains(&read) && self.connections > 1);
+                if action == "answers_it" || !has_another {
+                    self.is_due = Some(read);
                 }
             }
             "leaves" => {
