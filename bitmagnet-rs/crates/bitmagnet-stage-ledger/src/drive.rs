@@ -23,7 +23,23 @@ struct Stage {
     is_calm: bool,
     /// Breaks it on purpose.
     bug: Option<String>,
+    /// How many batches with hashes ended in each way.
+    ended: BTreeMap<&'static str, u32>,
+    /// How many have to by which run, or most steps are empty ones.
+    ends: Option<(u32, u64)>,
 }
+
+/// The ways in which a batch ends. The last is not up to who ends it: a side effect still ran.
+const ENDS: [&str; 8] = [
+    "LeftForFirst",
+    "LeftForLast",
+    "LeftForNoSuchReason",
+    "WentOn",
+    "GaveUp",
+    "Dropped",
+    "Panicked",
+    "a side effect was dropped",
+];
 
 impl Stage {
     fn new(setup: &str) -> Self {
@@ -39,6 +55,32 @@ impl Stage {
             batches: BTreeMap::new(),
             is_calm: words.remove("is") == Some("calm"),
             bug: words.remove("bug").map(str::to_owned),
+            ended: ENDS.map(|how| (how, 0)).into(),
+            ends: words.remove("ends").map(|ends| {
+                let (least, run) = ends.split_once('@').expect("ends=N@RUN");
+                (
+                    least.parse().expect("a number"),
+                    run.parse().expect("a run"),
+                )
+            }),
+        }
+    }
+
+    /// A run starts with new books. What the runs before have reached stays.
+    fn reset(&mut self, setup: &str, run: u64) -> Result<(), String> {
+        let ended = std::mem::take(&mut self.ended);
+        *self = Self {
+            ended,
+            ..Self::new(setup)
+        };
+        match self.ends {
+            Some((least, by)) if by == run && self.ended.values().any(|count| *count < least) => {
+                Err(format!(
+                    "too few batches with hashes ended by run {run}: {:?}",
+                    self.ended
+                ))
+            }
+            _ => Ok(()),
         }
     }
 
@@ -133,6 +175,16 @@ impl Stage {
                     "Panicked" => Ending::Panicked,
                     other => panic!("{other} is no ending"),
                 };
+                if entry.items() > 0 {
+                    let as_said = ENDS.iter().find(|end| args[1] == **end);
+                    let sure = !entry.acts || how == Ending::Panicked;
+                    let end = if sure {
+                        as_said.expect("a way to end")
+                    } else {
+                        &ENDS[ENDS.len() - 1]
+                    };
+                    *self.ended.get_mut(end).expect("it is one of them") += 1;
+                }
                 self.ledger.end(entry, how);
             }
             other => panic!("{other} is no action"),
@@ -253,8 +305,11 @@ fn drive() {
         let request: Value = serde_json::from_str(&line.unwrap()).expect("a request");
         let reply = match request["op"].as_str().unwrap() {
             "reset" => {
-                stage = Stage::new(&setup);
-                json!({ "state": stage.state() })
+                // Spock does not look at how a driver ends, so it has to say this in a run.
+                match stage.reset(&setup, request["run"].as_u64().expect("a run")) {
+                    Ok(()) => json!({ "state": stage.state() }),
+                    Err(error) => json!({ "error": error }),
+                }
             }
             "step" => {
                 let action = request["action"].as_str().unwrap();
@@ -268,4 +323,36 @@ fn drive() {
         };
         writeln!(replies, "{reply}").unwrap();
     }
+}
+
+/// What `ends` is for: a driver that ends batches without hashes, or not in each way, is refused.
+#[test]
+fn a_driver_whose_batches_end_empty_is_refused() {
+    let setup = "limit=1 size=1 ends=2@3";
+    let mut stage = Stage::new(setup);
+    let batch = json!("A");
+    let runs = |stage: &mut Stage, is_empty: bool, acts: bool, how: &str| {
+        assert!(stage.step("take", &[]) && stage.step("start", &[batch.clone()]));
+        // Its hash leaves before the batch ends.
+        let leaves = [batch.clone(), json!(1), json!("First")];
+        assert!(!is_empty || stage.step("leave", &leaves));
+        assert!(!acts || stage.step("act", &[batch.clone()]));
+        assert!(stage.step("end", &[batch.clone(), json!(how)]));
+    };
+    for how in &ENDS[..ENDS.len() - 1] {
+        runs(&mut stage, false, false, how);
+        runs(&mut stage, false, false, how);
+        // These don't count.
+        runs(&mut stage, true, true, how);
+        runs(&mut stage, true, true, how);
+    }
+    runs(&mut stage, false, true, "Dropped");
+    assert_eq!(stage.reset(setup, 2), Ok(()));
+    let refused = stage.reset(setup, 3).unwrap_err();
+    assert!(
+        refused.contains(r#""a side effect was dropped": 1"#),
+        "{refused}"
+    );
+    runs(&mut stage, false, true, "Dropped");
+    assert_eq!(stage.reset(setup, 3), Ok(()));
 }

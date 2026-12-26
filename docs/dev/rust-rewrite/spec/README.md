@@ -1872,6 +1872,11 @@ same steps with the real ledger and compare every number. `any_size~DropsUncount
 model with that flaw. `campaigns.py` puts the flaw in, and the proof has to fail at the step that the line
 names.
 
+**By chance, a batch seldom has hashes when it ends.** The stage closes early, and then only empty steps are
+left. So the driver `real_ledger_ends_with_hashes` takes only the steps that lead there. It counts such batches for
+each way to end, and refuses a run if there were too few before it. Two planted bugs that lose or misjudge these
+hashes got through before.
+
 ## Metadata from one peer
 
 A hash says nothing about a torrent. Its name and its files are in the metadata, which the crawler gets from a peer
