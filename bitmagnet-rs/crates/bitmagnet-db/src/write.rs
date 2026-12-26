@@ -9,8 +9,9 @@ use sqlx::PgPool;
 use tokio::time::Instant;
 
 use crate::bounded::{BoundedError, BoundedTransaction, CommitError, OpenTransaction};
+use crate::changed::Changed;
 use debt::{Debt, Free, Owes, Paid};
-use place::{After, Jobs, Nothing, Place};
+use place::{After, Jobs, Nothing, Place, Plain, ReadByJobs};
 
 /// The places in the order in which transactions wait for locks.
 pub mod place {
@@ -81,6 +82,29 @@ pub mod place {
     }
 
     places!(Claim SourceNames Torrents Hints Sources Films Deletions Filter Jobs Settled);
+
+    /// What a job reads of a torrent. Whoever has got here says whether it changes any.
+    #[diagnostic::on_unimplemented(
+        message = "no job reads what is at `{Self}`",
+        label = "is a place for `Write::step`"
+    )]
+    pub trait ReadByJobs: Place {}
+
+    /// All other places.
+    #[diagnostic::on_unimplemented(
+        message = "a step at `{Self}` has to say whether it changes a torrent",
+        label = "is what a job reads of a torrent",
+        note = "`Write::change` returns the torrents that it has changed, and `Write::without_a_job` is \
+                for work that no job has to see, such as a lock"
+    )]
+    pub trait Plain: Place {}
+
+    macro_rules! each_is {
+        ($what:ident: $($place:ident)*) => { $(impl $what for $place {})* };
+    }
+
+    each_is!(ReadByJobs: Torrents Hints Sources);
+    each_is!(Plain: Claim SourceNames Films Deletions Filter Jobs Settled);
 }
 
 /// What a transaction has to do before it can commit.
@@ -96,6 +120,7 @@ pub mod debt {
     /// Whether a transaction owes something.
     pub trait Debt: sealed::Debt {
         /// The torrents that it has changed, and that no job covers yet.
+        #[doc(hidden)]
         fn owed(self) -> BTreeSet<InfoHash>;
     }
 
@@ -162,7 +187,7 @@ pub trait Cover {
 /// let until = Instant::now() + Duration::from_secs(10);
 /// let commit = Write::begin(pool, until)
 ///     .await?
-///     .step(Torrents, async |tx, ()| lock_torrents(tx, hashes).await)
+///     .without_a_job(Torrents, async |tx, ()| lock_torrents(tx, hashes).await)
 ///     .await?
 ///     .step(Films, async |tx, held| write_films(tx, held).await)
 ///     .await?
@@ -183,7 +208,7 @@ pub trait Cover {
 /// # use bitmagnet_db::{place::{Films, Torrents}, BoundedError, Write};
 /// # async fn wrong(write: Write) -> Result<(), BoundedError> {
 /// let write = write.step(Films, async |_, ()| Ok::<_, BoundedError>(())).await?;
-/// let write = write.step(Torrents, async |_, ()| Ok::<_, BoundedError>(())).await?;
+/// let write = write.without_a_job(Torrents, async |_, ()| Ok::<_, BoundedError>(())).await?;
 /// # Ok(())
 /// # }
 /// ```
@@ -194,8 +219,8 @@ pub trait Cover {
 /// ```compile_fail,E0277
 /// # use bitmagnet_db::{place::Torrents, BoundedError, Write};
 /// # async fn wrong(write: Write) -> Result<(), BoundedError> {
-/// let write = write.step(Torrents, async |_, ()| Ok::<_, BoundedError>(())).await?;
-/// let write = write.step(Torrents, async |_, ()| Ok::<_, BoundedError>(())).await?;
+/// let write = write.without_a_job(Torrents, async |_, ()| Ok::<_, BoundedError>(())).await?;
+/// let write = write.without_a_job(Torrents, async |_, ()| Ok::<_, BoundedError>(())).await?;
 /// # Ok(())
 /// # }
 /// ```
@@ -206,17 +231,17 @@ pub trait Cover {
 /// that with [`change`](Write::change), and then there is no commit before [`cover`](Write::cover):
 ///
 /// ```no_run
-/// # use bitmagnet_db::{BoundedError, Commit, Cover, OpenTransaction, Write};
-/// # use bitmagnet_model::InfoHash;
-/// # use std::collections::BTreeSet;
-/// # type Changed = Result<(BTreeSet<InfoHash>, ()), BoundedError>;
-/// # async fn write_torrents(_: OpenTransaction<'_>) -> Changed { Ok((BTreeSet::new(), ())) }
-/// # async fn write_hints(_: OpenTransaction<'_>) -> Changed { Ok((BTreeSet::new(), ())) }
+/// # use bitmagnet_db::{BoundedError, Changed, Commit, Cover, OpenTransaction, Write};
+/// # async fn write_hints(_: OpenTransaction<'_>) -> Result<(Changed, ()), BoundedError> { todo!() }
 /// # async fn save(write: Write, jobs: impl Cover<Error = BoundedError>) -> Result<Commit<()>, BoundedError> {
 /// use bitmagnet_db::place::{Hints, Torrents};
 ///
+/// let insert = "INSERT INTO torrents SELECT * FROM found ORDER BY info_hash \
+///               ON CONFLICT DO NOTHING RETURNING info_hash";
 /// let commit = write
-///     .change(Torrents, async |tx, ()| write_torrents(tx).await)
+///     .change(Torrents, async |mut tx, ()| {
+///         Ok::<_, BoundedError>((Changed::by(sqlx::query(insert), &mut tx).await?, ()))
+///     })
 ///     .await?
 ///     .change(Hints, async |tx, ()| write_hints(tx).await)
 ///     .await?
@@ -228,20 +253,30 @@ pub trait Cover {
 /// # }
 /// ```
 ///
-/// Without it, this doesn't compile:
+/// Without `cover`, it doesn't compile:
 ///
 /// ```compile_fail,E0277
-/// # use bitmagnet_db::{place::Torrents, BoundedError, Write};
-/// # use std::collections::BTreeSet;
-/// # async fn wrong(write: Write) -> Result<(), BoundedError> {
-/// let nothing = async |_, ()| Ok::<_, BoundedError>((BTreeSet::new(), ()));
-/// let _ = write.change(Torrents, nothing).await?.commit().await;
+/// # use bitmagnet_db::{place::Torrents, BoundedError, Changed, Write};
+/// # async fn wrong(write: Write, changed: Changed) -> Result<(), BoundedError> {
+/// let work = async |_, ()| Ok::<_, BoundedError>((changed, ()));
+/// let _ = write.change(Torrents, work).await?.commit().await;
 /// # Ok(())
 /// # }
 /// ```
 ///
-/// **What the type can't see:** a [`step`](Write::step) that changes a torrent and says nothing of it,
-/// and a `change` that leaves out a torrent that it has written.
+/// Nor does a plain step for one of the three. Work that no job has to see says so, with
+/// [`without_a_job`](Write::without_a_job):
+///
+/// ```compile_fail,E0277
+/// # use bitmagnet_db::{place::Torrents, BoundedError, Write};
+/// # async fn wrong(write: Write) -> Result<(), BoundedError> {
+/// let write = write.step(Torrents, async |_, ()| Ok::<_, BoundedError>(())).await?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// **What the type can't see:** a change `without_a_job`, or in a step for another place, and a statement
+/// that hides what it writes, as a `WITH` in front of a `SELECT` can.
 ///
 /// # What a step still has to do itself
 ///
@@ -295,40 +330,60 @@ impl<At: Place, T, D: Debt> Write<At, T, D> {
     /// # Errors
     ///
     /// What `work` says, or that the time is over. The transaction is rolled back.
-    pub async fn step<Next: After<At>, U, E: From<BoundedError>>(
+    pub async fn step<Next: After<At> + Plain, U, E: From<BoundedError>>(
         self,
         _: Next,
         work: impl AsyncFnOnce(OpenTransaction<'_>, T) -> Result<U, E>,
     ) -> Result<Write<Next, U, D>, E> {
-        Ok(Write {
-            transaction: self.transaction.step(work).await?,
-            at: PhantomData,
-            debt: self.debt,
-        })
+        self.go_on(work).await
     }
 
-    /// As [`Self::step`], for `work` that changes what a job reads of a torrent. It returns the torrents
-    /// of the rows that it has written, beside what the next step gets. One whose rows it left alone owes
-    /// nothing.
+    /// As [`Self::step`], for `work` that changes nothing that a job has to see: it only locks, or
+    /// deletes, or writes the numbers of a scrape.
     ///
     /// # Errors
     ///
     /// As [`Self::step`].
-    pub async fn change<Next: After<At>, U, E: From<BoundedError>>(
+    pub async fn without_a_job<Next: After<At> + ReadByJobs, U, E: From<BoundedError>>(
         self,
         _: Next,
-        work: impl AsyncFnOnce(OpenTransaction<'_>, T) -> Result<(BTreeSet<InfoHash>, U), E>,
+        work: impl AsyncFnOnce(OpenTransaction<'_>, T) -> Result<U, E>,
+    ) -> Result<Write<Next, U, D>, E> {
+        self.go_on(work).await
+    }
+
+    /// As [`Self::step`], for `work` that changes what a job reads of a torrent. It returns what it has
+    /// changed, beside what the next step gets. A torrent whose rows it left alone owes nothing.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::step`].
+    pub async fn change<Next: After<At> + ReadByJobs, U, E: From<BoundedError>>(
+        self,
+        _: Next,
+        work: impl AsyncFnOnce(OpenTransaction<'_>, T) -> Result<(Changed, U), E>,
     ) -> Result<Write<Next, U, Owes>, E> {
         let mut owed = self.debt.owed();
         let transaction = self.transaction.step(async |transaction, returned| {
             let (changed, returned) = work(transaction, returned).await?;
-            owed.extend(changed);
+            owed.extend(changed.into_torrents());
             Ok::<_, E>(returned)
         });
         Ok(Write {
             transaction: transaction.await?,
             at: PhantomData,
             debt: Owes(owed),
+        })
+    }
+
+    async fn go_on<Next: After<At>, U, E: From<BoundedError>>(
+        self,
+        work: impl AsyncFnOnce(OpenTransaction<'_>, T) -> Result<U, E>,
+    ) -> Result<Write<Next, U, D>, E> {
+        Ok(Write {
+            transaction: self.transaction.step(work).await?,
+            at: PhantomData,
+            debt: self.debt,
         })
     }
 

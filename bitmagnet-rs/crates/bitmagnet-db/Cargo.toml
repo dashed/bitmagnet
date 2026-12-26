@@ -12,6 +12,7 @@ bitmagnet-common = { path = "../bitmagnet-common" }
 bitmagnet-lock-order = { path = "../bitmagnet-lock-order" }
 bitmagnet-model = { path = "../bitmagnet-model" }
 bitmagnet-save-tries = { path = "../bitmagnet-save-tries" }
+futures.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

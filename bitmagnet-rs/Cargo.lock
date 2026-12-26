@@ -1005,6 +1005,7 @@ dependencies = [
  "bitmagnet-lock-order",
  "bitmagnet-model",
  "bitmagnet-save-tries",
+ "futures",
  "reqwest",
  "serde_json",
  "sqlx",

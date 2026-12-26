@@ -1,12 +1,10 @@
 //! What a transaction owes for the torrents that it has changed, and [`AfterCommit`], which asks for it.
 
-use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use bitmagnet_db::place::{Hints, Torrents};
-use bitmagnet_db::{BoundedError, Commit, OpenTransaction, Write};
-use bitmagnet_model::InfoHash;
+use bitmagnet_db::{BoundedError, Changed, Commit, OpenTransaction, Write};
 use bitmagnet_queue::{AfterCommit, NotCovered, QueueJobOptions};
 use sqlx::types::Json;
 use tokio::time::Instant;
@@ -30,13 +28,13 @@ fn in_pairs() -> AfterCommit {
 async fn write(
     mut transaction: OpenTransaction<'_>,
     torrents: &[&str],
-) -> Result<(BTreeSet<InfoHash>, ()), BoundedError> {
-    sqlx::query("INSERT INTO test_changes SELECT unnest($1::text[])")
-        .bind(torrents)
-        .execute(&mut *transaction)
-        .await?;
-    let changed = torrents.iter().map(|hash| hash.parse().expect("a hash"));
-    Ok((changed.collect(), ()))
+) -> Result<(Changed, ()), BoundedError> {
+    let statement = sqlx::query(
+        "INSERT INTO test_changes SELECT unnest($1::text[]) \
+         RETURNING decode(torrent, 'hex') AS info_hash",
+    );
+    let changed = Changed::by(statement.bind(torrents), &mut transaction);
+    Ok((changed.await?, ()))
 }
 
 /// Changes some torrents, and then some more.
@@ -125,6 +123,26 @@ async fn without_its_jobs_nothing_is_changed() {
             if error.code().as_deref() == Some("42883")
     );
     assert!(failed, "{saved:?}");
+    assert!(database.changes().await.is_empty());
+    database.drop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires BITMAGNET_QUEUE_TEST_DATABASE_URL naming a migrated PostgreSQL database"]
+async fn a_statement_says_which_torrents_it_has_changed() {
+    let database = Database::copy("cover_silent").await;
+    let until = Instant::now() + Duration::from_secs(30);
+    let silent = Write::begin(&database.pool, until)
+        .await
+        .expect("begin")
+        .change(Torrents, async |mut transaction, ()| {
+            let statement = sqlx::query("INSERT INTO test_changes VALUES ($1), ($1)").bind(A);
+            let changed = Changed::by(statement, &mut transaction);
+            Ok::<_, BoundedError>((changed.await?, ()))
+        })
+        .await;
+    let error = silent.expect_err("it says nothing").to_string();
+    assert!(error.contains("2 rows"), "{error}");
     assert!(database.changes().await.is_empty());
     database.drop().await;
 }

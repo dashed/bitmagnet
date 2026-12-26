@@ -166,3 +166,13 @@ edits = [
 caught_by = [
   { program = "jobs", test = "cover::the_jobs_have_each_changed_torrent_once", message = "left: []" },
 ]
+
+[[bugs]]
+name = "a statement without RETURNING is taken for one that has changed nothing"
+file = "crates/bitmagnet-db/src/changed.rs"
+edits = [
+  { old = "if written != returned {", new = "if false {" },
+]
+caught_by = [
+  { program = "jobs", test = "cover::a_statement_says_which_torrents_it_has_changed", message = "it says nothing: " },
+]

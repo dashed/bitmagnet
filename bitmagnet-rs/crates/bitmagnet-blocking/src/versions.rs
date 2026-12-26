@@ -102,7 +102,7 @@ impl UnchangedTorrents {
             .await
             .map_err(|error| BlockError::Begin(error.into()))?;
         // It holds torrents and their contents too, and the hints come last in the order.
-        let hold = write.step(Hints, async |mut transaction, ()| {
+        let hold = write.without_a_job(Hints, async |mut transaction, ()| {
             let saves = hold_unchanged(&mut transaction, save, Hold::Save)
                 .await
                 .map_err(BlockError::Hold)?;

@@ -31,6 +31,7 @@
 
 mod agg;
 mod bounded;
+mod changed;
 mod changes;
 mod config;
 mod deleted;
@@ -49,6 +50,7 @@ pub use bounded::{
     save_nothing, BoundedError, BoundedTransaction, CommitError, OpenTransaction, Savepoint,
     Working,
 };
+pub use changed::Changed;
 pub use changes::{read_changed_torrent_keys, ChangeSource, ChangedTorrentKey};
 pub use config::DbConfig;
 pub use deleted::{deletions_after, prune_deleted_torrents, read_deleted_torrents, DeletionsAfter};
