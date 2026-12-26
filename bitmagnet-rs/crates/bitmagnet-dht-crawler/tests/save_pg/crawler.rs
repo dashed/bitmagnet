@@ -36,6 +36,12 @@ const ANSWER_WITHIN: Duration = Duration::from_millis(500);
 /// The crawler lists at most this many files of a torrent.
 pub(super) const FILES: u64 = 3;
 
+/// Both ways of starting the worker exercise every table checked by the save fixtures.
+const PLAN: DhtTorrentPlanConfig = DhtTorrentPlanConfig {
+    save_pieces: true,
+    save_files_threshold: FILES,
+};
+
 /// Where a crawler has stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Stop {
@@ -176,10 +182,7 @@ impl Crawler {
                 batch_limit: NonZeroUsize::new(batch_limit).expect("a batch"),
                 batch_interval: Duration::from_secs(3_600),
                 pause: Duration::from_millis(1),
-                plan_config: DhtTorrentPlanConfig {
-                    save_pieces: true,
-                    save_files_threshold: FILES,
-                },
+                plan_config: PLAN,
                 ..DhtPersistTorrentWorkerConfig::default()
             },
         );
@@ -394,12 +397,16 @@ pub(super) async fn save_directly_with(
 ) -> DhtPersistTorrentWorkerStats {
     let (input, requests) = dht_persist_torrent_channel();
     let (scrape, _scrapes) = dht_scrape_channel();
-    let (worker, stats) = DhtPersistTorrentWorker::new(
+    let (worker, stats) = DhtPersistTorrentWorker::with_config(
         requests,
         scrape,
         database.other_names(),
         Arc::new(PgDhtTorrentV2Lookup::new(database.crawler_pool.clone())),
         writer,
+        DhtPersistTorrentWorkerConfig {
+            plan_config: PLAN,
+            ..DhtPersistTorrentWorkerConfig::default()
+        },
     );
     for request in batch {
         input.send(request.clone()).await.expect("a request");
