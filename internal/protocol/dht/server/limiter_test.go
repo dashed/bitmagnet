@@ -4,7 +4,6 @@ import (
 	"context"
 	"net/netip"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -12,7 +11,6 @@ import (
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol/dht"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/time/rate"
 )
 
 // countingServer answers every query, and counts them for each address.
@@ -36,70 +34,92 @@ func (s *countingServer) Query(
 	return dht.RecvMsg{}, nil
 }
 
+// standingClock doesn't move. Whoever sleeps by it sleeps until it is released.
+type standingClock struct {
+	released chan struct{}
+	mutex    sync.Mutex
+	sleeps   []time.Duration
+}
+
+func (*standingClock) Now() time.Time { return time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC) }
+
+func (c *standingClock) Sleep(_ context.Context, wait time.Duration) error {
+	c.mutex.Lock()
+	c.sleeps = append(c.sleeps, wait)
+	c.mutex.Unlock()
+
+	<-c.released
+
+	return nil
+}
+
 func TestQueryLimiterRefusesALongWait(t *testing.T) {
 	t.Parallel()
 
 	const (
+		every   = 50 * time.Millisecond
 		burst   = 4
+		waiting = 10
 		queries = 1000
 	)
 
-	// Nobody can wait for an hour here, so whoever isn't refused at once makes the test run out of time.
+	clock := &standingClock{released: make(chan struct{})}
 	sent := &countingServer{queries: map[netip.Addr]int{}}
 	limiter := queryLimiter{
 		server:       sent,
-		queryLimiter: concurrency.NewKeyedLimiter(rate.Every(time.Hour), burst, 1000, 10*time.Hour),
-		maxWait:      30 * time.Minute,
+		queryLimiter: concurrency.NewKeyedLimiterWithClock(clock, every, burst, waiting*every),
 	}
-	query := func(addr netip.AddrPort) error {
+	busy, other := netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.2.2")
+	results := make(chan error, queries+1)
+	query := func(addr netip.AddrPort) {
 		_, err := limiter.Query(context.Background(), addr, dht.QPing, dht.MsgArgs{})
-		return err
+		results <- err
 	}
-	busy := netip.MustParseAddr("192.0.2.1")
-
-	var (
-		wait    sync.WaitGroup
-		refused atomic.Int64
-	)
+	next := func() error {
+		select {
+		case err := <-results:
+			return err
+		case <-time.After(time.Minute):
+			require.FailNow(t, "a query that needn't wait doesn't end")
+			return nil
+		}
+	}
 
 	for port := range queries {
-		wait.Add(1)
-
-		go func() {
-			defer wait.Done()
-
-			if err := query(netip.AddrPortFrom(busy, uint16(port+1))); err != nil {
-				assert.ErrorIs(t, err, ErrAddrBusy)
-				refused.Add(1)
-			}
-		}()
+		go query(netip.AddrPortFrom(busy, uint16(port+1)))
 	}
 
-	wait.Wait()
-	assert.Equal(t, burst, sent.queries[busy])
-	assert.Equal(t, int64(queries-burst), refused.Load())
+	// All but those that wait for their turn end at once.
+	refused := 0
 
-	// Another address has a share of its own.
-	require.NoError(t, query(netip.MustParseAddrPort("192.0.2.2:1")))
-}
+	for range queries - waiting {
+		if err := next(); err != nil {
+			require.ErrorIs(t, err, concurrency.ErrBusy)
 
-func TestQueryLimiterWaitsForItsTurn(t *testing.T) {
-	t.Parallel()
-
-	sent := &countingServer{queries: map[netip.Addr]int{}}
-	limiter := queryLimiter{
-		server:       sent,
-		queryLimiter: concurrency.NewKeyedLimiter(rate.Every(10*time.Millisecond), 1, 1000, time.Hour),
-		maxWait:      time.Hour,
-	}
-	addr := netip.MustParseAddrPort("192.0.2.1:1")
-
-	for range 5 {
-		_, err := limiter.Query(context.Background(), addr, dht.QPing, dht.MsgArgs{})
-		require.NoError(t, err)
+			refused++
+		}
 	}
 
-	assert.Equal(t, 5, sent.queries[addr.Addr()])
+	assert.Equal(t, queries-waiting-burst, refused)
+
+	// Another address doesn't have to wait for this one.
+	go query(netip.AddrPortFrom(other, 1))
+	require.NoError(t, next())
+
+	close(clock.released)
+
+	for range waiting {
+		require.NoError(t, next())
+	}
+
+	assert.Equal(t, map[netip.Addr]int{busy: burst + waiting, other: 1}, sent.queries)
+
+	want := make([]time.Duration, waiting)
+	for i := range want {
+		want[i] = time.Duration(i+1) * every
+	}
+
+	assert.ElementsMatch(t, want, clock.sleeps)
 }
 
 func TestQueryLimiterEndsWithItsCaller(t *testing.T) {
@@ -107,8 +127,7 @@ func TestQueryLimiterEndsWithItsCaller(t *testing.T) {
 
 	limiter := queryLimiter{
 		server:       &countingServer{queries: map[netip.Addr]int{}},
-		queryLimiter: concurrency.NewKeyedLimiter(rate.Every(time.Hour), 1, 1000, time.Hour),
-		maxWait:      2 * time.Hour,
+		queryLimiter: concurrency.NewKeyedLimiter(time.Hour, 1, 2*time.Hour),
 	}
 	addr := netip.MustParseAddrPort("192.0.2.1:1")
 
