@@ -28,8 +28,13 @@ describe("the choice of the API", () => {
     expect(choose("graphql json=version", null)).toMatchObject({ isTrial: false, problems: [] });
   });
 
+  it("can send every operation over JSON and still opt into just file search", () => {
+    expect(choose("json", null).problems).toEqual([]);
+    expect(overJson("graphql json=searchFiles")).toEqual(["searchFiles"]);
+  });
+
   // `constructor` and `toString` are there in every object.
-  it.each(["searchFiles", "notThere", "constructor", "toString"])(
+  it.each(["notThere", "constructor", "toString"])(
     "stays at GraphQL and says so if this page can't ask for it over JSON: %s",
     (name) => {
       const { problems } = choose(`graphql json=version,${name}`, null);

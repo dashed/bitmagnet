@@ -130,6 +130,35 @@ describe("SearchPage", () => {
     }
   });
 
+  it("counts Unicode characters at both limits for path suggestions", async () => {
+    await renderAt("/app/?mode=paths");
+    const input = await screen.findByRole("combobox", { name: "Browse paths" });
+    const ask = async (value: string) => {
+      fireEvent.change(input, { target: { value } });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(PATH_TYPEAHEAD_DEBOUNCE_MS);
+      });
+    };
+    const short = "a🎞";
+    const longest = "a".repeat(127) + "🎞";
+
+    vi.useFakeTimers();
+
+    try {
+      await ask(short);
+      await ask(short + "b");
+      await ask(longest);
+      await ask(longest + "b");
+
+      expect(go.asked("PathTypeahead")).toEqual([
+        { input: { limit: 8, prefix: short + "b" } },
+        { input: { limit: 8, prefix: longest } },
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("does not select or submit a path suggestion while Enter confirms IME composition", async () => {
     const router = await renderAt("/app/?mode=paths");
     const input = await screen.findByRole("combobox", { name: "Browse paths" });
