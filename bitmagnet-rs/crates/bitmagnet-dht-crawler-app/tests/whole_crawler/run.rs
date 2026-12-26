@@ -20,8 +20,7 @@ use super::{in_the_namespace, runtime};
 const QUIET: Duration = Duration::from_secs(70);
 const BETWEEN_LOOKS: Duration = Duration::from_secs(3);
 /// How long a crawler may take to find everything. Usually it needs five minutes, since it waits for three
-/// batches, one after the other. But in a network of a few nodes, both programs can take minutes until they ask
-/// a node for hashes again, and nothing limits that.
+/// batches, one after the other.
 const PATIENCE: Duration = Duration::from_secs(900);
 /// So long it may take to save what it was given last: 60 seconds for the batch, and then the commit, which
 /// is slow or breaks in some cases. A crawler that is still within this time has lost nothing yet.
@@ -187,8 +186,8 @@ fn late(seen: &Seen, world: &World) -> Option<String> {
         return None;
     }
     let mut told = format!(
-        "it asked for torrent {torrent} only {} seconds after that had appeared. Questions to all nodes \
-         together, in steps of 20 seconds:",
+        "it asked for torrent {torrent} only {} seconds after that had appeared. Questions to its \
+         nodes together, in steps of 20 seconds:",
         took.as_secs()
     );
     for kind in [
