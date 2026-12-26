@@ -172,3 +172,37 @@ fn without_a_torrent_there_is_nothing_to_ask_for() {
         [[0; 20]; 0]
     );
 }
+
+#[test]
+fn the_next_round_checks_even_a_torrent_that_was_locked_before() {
+    let [busy, edited] = HASHES;
+    let last = [3; 20];
+    for hold in [Hold::Save, Hold::Delete] {
+        for removed in [false, true] {
+            let read = [busy, edited, last].map(|hash| (hash, version(READ)));
+            let first = Rounds::new(read.to_vec(), hold);
+            let Next::GiveBack(second) = first.after(&read[1..], &read) else {
+                panic!("the busy torrent must release the other locks");
+            };
+            assert_eq!(second.asks(), [edited, last]);
+
+            // The hint was written after the first rollback.
+            let now = [(edited, version(["7", "10", "a=9"])), (last, version(READ))];
+            let Next::GiveBack(third) = second.after(&now, &now) else {
+                panic!("the new hint must release the last lock");
+            };
+            assert_eq!(third.asks(), [last]);
+
+            let remaining = if removed { &now[2..] } else { &now[1..] };
+            let held = keeps(third.after(remaining, remaining));
+            assert_eq!(held.changed, [busy, edited]);
+            if removed {
+                assert!(held.unchanged.is_empty());
+                assert_eq!(held.gone, [last]);
+            } else {
+                assert_eq!(held.unchanged, [last]);
+                assert!(held.gone.is_empty());
+            }
+        }
+    }
+}
