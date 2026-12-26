@@ -1,84 +1,73 @@
-name: Compile by hand
-
-# Format, Clippy and the tests that need no database, for a branch that isn't ready for its full run:
-#
-#   gh workflow run compile.yml --ref BRANCH
-#   gh workflow run compile.yml --ref BRANCH -f crates="bitmagnet-queue bitmagnet-processor"
-#
-# The branch needs this file, so it has to contain the main line from the day when this came. It is evidence for
-# nothing: verified.py takes no run that somebody has started by hand.
-on:
-  workflow_dispatch:
-    inputs:
-      crates:
-        description: Names of crates, with spaces between them. None means all.
-        default: ""
-
+name: Crawler metadata and save checks
+on: workflow_dispatch
 permissions:
   contents: read
-
-concurrency:
-  group: compile-${{ github.ref }}
-  cancel-in-progress: true
-
-defaults:
-  run:
-    working-directory: bitmagnet-rs
-
-# The names, the toolchain and the actions of both jobs are those of the same jobs in rust.yml, because the key of
-# the cache is made from them. So each finds the main line's dependencies compiled, if GitHub still has them, and
-# saves nothing itself. verified_controls.py compares them.
 jobs:
-  clippy:
-    name: "by hand: clippy and rustfmt"
+  crawler:
     runs-on: ubuntu-latest
-    timeout-minutes: 15 # not measured
+    timeout-minutes: 45 # not measured
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: bitmagnet_writer_gate
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
     env:
       RUSTUP_TOOLCHAIN: "1.99.1"
-      CRATES: ${{ inputs.crates }}
+      BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_writer_gate?sslmode=disable
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: actions/setup-go@v5
         with:
-          components: clippy, rustfmt
-      - uses: ./.github/actions/protoc
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: bitmagnet-rs
-          save-if: false
-      - run: cargo fmt --all --check
-      # Each step runs even if one before it is red, so that one run shows everything.
-      - if: ${{ !cancelled() }}
-        run: |
-          read -ra crates <<< "$CRATES"
-          cargo clippy --locked "${crates[@]/#/--package=}" --all-targets --keep-going -- -D warnings
-      # Libraries and programs say why they wait, see clippy.toml.
-      - if: ${{ !cancelled() }}
-        run: |
-          read -ra crates <<< "$CRATES"
-          cargo clippy --locked "${crates[@]/#/--package=}" --lib --bins --keep-going -- \
-            -D warnings -D clippy::disallowed_methods
-
-  test:
-    name: "by hand: tests without a database"
-    runs-on: ubuntu-latest
-    timeout-minutes: 35 # not measured
-    env:
-      RUSTUP_TOOLCHAIN: "1.99.1"
-      CRATES: ${{ inputs.crates }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
+          go-version: "1.23.6"
       - uses: dtolnay/rust-toolchain@1.99.1
       - uses: ./.github/actions/protoc
       - uses: ./.github/actions/optimised-dependencies
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: bitmagnet-rs
+          shared-key: test-pg
           save-if: false
-      - run: |
-          read -ra crates <<< "$CRATES"
-          cargo test --locked "${crates[@]/#/--package=}" --no-fail-fast
+      - run: npm install --global spock-cli@0.18.0
+      - run: spock test docs/dev/rust-rewrite/spec/metadata_admission.spock
+      - if: ${{ !cancelled() }}
+        run: spock test docs/dev/rust-rewrite/spec/metadata_exchange.spock
+      - if: ${{ !cancelled() }}
+        run: spock test docs/dev/rust-rewrite/spec/crawler_stages.spock
+      - if: ${{ !cancelled() }}
+        working-directory: bitmagnet-rs
+        run: |
+          set -o pipefail
+          cargo test --locked -p bitmagnet-dht-crawler --lib request_meta_info::histories::each_hash_gets_what_its_metadata_deserves -- --exact --nocapture | tee "$RUNNER_TEMP/metadata"
+          grep 'test result: ok. 1 passed' "$RUNNER_TEMP/metadata"
+      - if: ${{ !cancelled() }}
+        uses: ./.github/actions/postgres-without-disk
+      - if: ${{ !cancelled() }}
+        id: database
+        run: |
+          go install github.com/pressly/goose/v3/cmd/goose@v3.24.1
+          "$(go env GOPATH)/bin/goose" -dir migrations postgres "$BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL" up
+          CGO_ENABLED=0 go test -tags integration -c -o "$RUNNER_TEMP/crawlerrows" ./internal/dhtcrawler
+      - if: ${{ !cancelled() && steps.database.outcome == 'success' }}
+        working-directory: bitmagnet-rs
+        run: |
+          set -o pipefail
+          cargo test --locked -p bitmagnet-dht-crawler --test pipeline_pg -- --ignored --test-threads=1 | tee "$RUNNER_TEMP/pipeline"
+          grep 'test result: ok. 3 passed' "$RUNNER_TEMP/pipeline"
+      - if: ${{ !cancelled() && steps.database.outcome == 'success' }}
+        working-directory: bitmagnet-rs
+        run: |
+          set -o pipefail
+          BITMAGNET_CRAWLER_ROWS_GO="$RUNNER_TEMP/crawlerrows" cargo test --locked -p bitmagnet-dht-crawler --test save_pg -- --ignored --test-threads=1 | tee "$RUNNER_TEMP/saves"
+          grep 'a_batch_has_the_rows_of_go .* ok' "$RUNNER_TEMP/saves"
+          grep 'a_large_batch_has_the_rows_of_go .* ok' "$RUNNER_TEMP/saves"
