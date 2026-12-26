@@ -1242,7 +1242,7 @@ spec = ["docs/dev/rust-rewrite/spec/lost_replies.spock"]
 programs = ["bitmagnet-processor"]
 levels = [1, 2]
 evidence = ["model lost_replies::*", "driver lost_replies::*", "test worker_pg::lost_replies::*", "driver crawler_save::*"]
-state = "The drivers lose replies on the commits of the real `process_torrent` worker, and those of `crawler_save.spock` on the crawler's. Both take a lost reply as unknown. The crawler commits through this owner, and the worker saves and deletes through it, but the worker's claim commits with sqlx and keeps the rule by itself. **So that is no level 3 for it.** Two tests of its own lose a reply too, `a_commit_without_an_answer_is_unknown` and `a_write_says_what_became_of_it`."
+state = "The drivers lose replies on the commits of the real `process_torrent` worker, and those of `crawler_save.spock` on the crawler's. Both take a lost reply as unknown. The crawler and the worker commit through this owner, the worker's claim too. Two tests of its own lose a reply too, `a_commit_without_an_answer_is_unknown` and `a_write_says_what_became_of_it`."
 bypasses = "Everybody who begins a transaction with sqlx: the files under `only_in`. One of them is no program's: `observer.rs` is a tool for tests, and writes only to a test database that is thrown away."
 bounds = "Up to three faults in a history of the worker, and in one of the crawler. The crawler's writer for sources has cases on PostgreSQL, but no model."
 missing = "For level 3, a run of the list `transactions` of `planted_bugs.py`, which has two bugs in this owner. And the other writers have to use it."
@@ -1258,14 +1258,8 @@ needs = ["[#52](https://github.com/dashed/bitmagnet/issues/52)"]
 '\b(pool(\(\))?|connection)\s*\.begin(_with)?\(' = [
   "bitmagnet-blocking/src/filter.rs",
   "bitmagnet-commit-trace/src/observer.rs",
-  "bitmagnet-content-search/src/pg.rs",
   "bitmagnet-graphql/src/schema/queue_mutations.rs",
   "bitmagnet-graphql/src/schema/torrent_tag_mutations.rs",
-  "bitmagnet-processor/src/load.rs",
-  "bitmagnet-processor/src/shadow.rs",
-  "bitmagnet-processor/src/writer_load.rs",
-  "bitmagnet-queue/src/claim.rs",
-  "bitmagnet-queue/src/producer_pg.rs",
 ]
 
 [[guarantee]]
@@ -1649,7 +1643,7 @@ levels = [1, 2, 3]
 evidence = ["model silent_connections::*", "driver silent_connections::*", "test connections_pg::*"]
 planted = ["planted/silent-connections.toml"]
 bounds = "Up to three connections and three callers, and ten connections in a test. A connection counts as silent after two seconds."
-bypasses = "Whoever takes a connection from sqlx's pool itself: sqlx asks it without a limit when it comes back, and its place can be lost for good. **The `process_torrent` worker does that for each job**, so this doesn't hold for it yet: its claim in `claim.rs` of `bitmagnet-queue`, its jobs in `producer_pg.rs`, its loads in `load.rs`, `writer_load.rs` and `shadow.rs` of `bitmagnet-processor`, `finish_blocked` in `worker.rs`, and what its classifier asks in `pg.rs` of `bitmagnet-content-search`. Of the worker, only what it saves and deletes goes through the owner, and of the queue the cleanup."
+bypasses = "Whoever takes a connection from sqlx's pool itself: sqlx asks it without a limit when it comes back, and its place can be lost for good. `bitmagnet-rs/checks/pool_calls.txt` lists them, among them `delete_and_block` of `bitmagnet-blocking`."
 missing = "All waits for PostgreSQL that don't go through this crate."
 change = "A type `Pool` that alone gives out connections, so that a program can't take one from sqlx."
 technique = "The compiler: sqlx takes no `Pool` in place of its own."
@@ -1659,6 +1653,26 @@ target = 4
 needs = ["[#304](https://github.com/dashed/bitmagnet/issues/304)"]
 [guarantee.only_in]
 '\breturn_to_pool\(' = ["bitmagnet-db/src/connection.rs"]
+
+[[guarantee]]
+id = "silent-claims"
+part = "Queue"
+promise = "Whatever moment of a job PostgreSQL falls silent at, the poll ends, no connection is lost, the job is settled or free again, and the worker says that it is done only if it is"
+owner = ["bitmagnet-rs/crates/bitmagnet-queue/src/claim.rs", "bitmagnet-rs/crates/bitmagnet-db/src/bounded/resting.rs"]
+spec = ["docs/dev/rust-rewrite/spec/silent_claims.spock"]
+programs = ["bitmagnet-processor", "bitmagnet-queue"]
+levels = [1, 2, 3]
+evidence = ["model silent_claims::*", "driver silent_claims::*", "test worker_pg::resting::*"]
+planted = ["planted/silent-claims.toml"]
+bounds = "One worker with three connections, three jobs, and six cases for a poll. PostgreSQL either answers throughout or falls silent on all connections at one of five points. New connections work. In the driven runs PostgreSQL hears when the worker closes a connection. If it doesn't, the limit of the worker's role ends the claim, and `worker_pg::resting` tests that."
+missing = "The `process_torrent_batch` worker is not driven through a silence. It has the same claim."
+change = "What a poll does after each answer or silence is decided by a function without I/O."
+technique = "Lean or Aeneas on that function."
+accept = "A design that keeps the claim's connection after a silence is refused by the proof."
+priority = "P2"
+target = 5
+[guarantee.only_in]
+'\.rest\(\)' = ["bitmagnet-queue/src/claim.rs"]
 
 [[guarantee]]
 id = "path-index-order"

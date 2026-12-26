@@ -44,5 +44,5 @@ GRANT
   DELETE
 ON public.queue_jobs TO {runtime};
 GRANT EXECUTE ON FUNCTION public.ensure_process_torrent_jobs(
-  text[], timestamptz[], integer[], integer[], timestamptz, boolean
+  text[], timestamptz[], integer[], integer[], timestamptz, boolean, text
 ) TO {runtime};

@@ -22,20 +22,16 @@ name = "a job is settled before its new jobs are asked for, as before"
 file = "crates/bitmagnet-queue/src/claim.rs"
 edits = [
   { old = """
-            // Not every worker may call the function for it.
-            if !children.is_empty() {
-                ensure_jobs_beside_claim(children, &self.fingerprint)?
-                    .execute(&mut *self.claim)
-                    .await?;
+            if let Some(ensure) = ensure {
+                claim = claim.execute(ensure).await?;
             }
-            statement.execute(&mut *self.claim).await?;
+            Ok(claim.execute(statement).await?.commit().await?)
 """, new = """
-            statement.execute(&mut *self.claim).await?;
-            if !children.is_empty() {
-                ensure_jobs_beside_claim(children, &self.fingerprint)?
-                    .execute(&mut *self.claim)
-                    .await?;
+            claim = claim.execute(statement).await?;
+            if let Some(ensure) = ensure {
+                claim = claim.execute(ensure).await?;
             }
+            Ok(claim.commit().await?)
 """ },
 ]
 caught_by = [
@@ -62,9 +58,11 @@ caught_by = [
 name = "the jobs that take a job's place are there before it is done"
 file = "crates/bitmagnet-queue/src/claim.rs"
 edits = [
-  { old = "            statement.execute(&mut *self.claim).await?;\n", new = """
-            sqlx::raw_sql("COMMIT; BEGIN").execute(&mut *self.claim).await?;
-            statement.execute(&mut *self.claim).await?;
+  { old = "            Ok(claim.execute(statement).await?.commit().await?)\n", new = """
+            for sql in ["COMMIT", "BEGIN"] {
+                claim = claim.execute(sqlx::query(sql)).await?;
+            }
+            Ok(claim.execute(statement).await?.commit().await?)
 """ },
 ]
 caught_by = [

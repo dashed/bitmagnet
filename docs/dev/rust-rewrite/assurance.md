@@ -88,6 +88,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Search and storage | [The pages of a torrent search neither skip nor repeat a torrent while nothing changes, and they are the same on both ways to them](#search-pages) | L3 | L3 | P2 |
 | Search and storage | [A read with two statements gets the first answer that comes and leaves neither running, and slow reads don't take the connections from each other](#second-statement) | L1, L2, L3 | L5 | P2 |
 | Search and storage | [A connection on which PostgreSQL no longer answers soon loses its place in the pool, and whoever waits for one gets on or hears in time that there is none](#silent-connections) | L1, L2, L3 | L4 | P1 |
+| Queue | [Whatever moment of a job PostgreSQL falls silent at, the poll ends, no connection is lost, the job is settled or free again, and the worker says that it is done only if it is](#silent-claims) | L1, L2, L3 | L5 | P2 |
 | Search and storage | [Equal candidates of the path index keep their order when it writes a torrent again or merges its files](#path-index-order) | L1, L3 | L5 | P2 |
 | Search and storage | [Each page of the Torznab feed is right or an error, and pages neither skip nor repeat a torrent while none is added or deleted](#torznab-pages) | none | L3 | P1 |
 | Search and storage | [How many files a torrent has is one answer for all: the number saved with it, else that of its summary, else the length of its list](#file-count) | L3 | L3 | P2 |
@@ -934,9 +935,9 @@ A commit whose reply is lost counts as unknown, never as done or as rolled back.
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-db/src/bounded.rs`
 - **Programs:** `bitmagnet-processor`
-- **Choke points:** Semguard's rule [`save-outcome`](../../../bitmagnet-rs/.semguard/rules/save-outcome.dl); `\b(pool(\(\))?|connection)\s*\.begin(_with)?\(` only in `bitmagnet-blocking/src/filter.rs`, `bitmagnet-commit-trace/src/observer.rs`, `bitmagnet-content-search/src/pg.rs`, `bitmagnet-graphql/src/schema/queue_mutations.rs`, `bitmagnet-graphql/src/schema/torrent_tag_mutations.rs`, `bitmagnet-processor/src/load.rs`, `bitmagnet-processor/src/shadow.rs`, `bitmagnet-processor/src/writer_load.rs`, `bitmagnet-queue/src/claim.rs`, `bitmagnet-queue/src/producer_pg.rs`
+- **Choke points:** Semguard's rule [`save-outcome`](../../../bitmagnet-rs/.semguard/rules/save-outcome.dl); `\b(pool(\(\))?|connection)\s*\.begin(_with)?\(` only in `bitmagnet-blocking/src/filter.rs`, `bitmagnet-commit-trace/src/observer.rs`, `bitmagnet-graphql/src/schema/queue_mutations.rs`, `bitmagnet-graphql/src/schema/torrent_tag_mutations.rs`
 - **Ways around it:** Everybody who begins a transaction with sqlx: the files under `only_in`. One of them is no program's: `observer.rs` is a tool for tests, and writes only to a test database that is thrown away.
-- **Now:** L1, L2. The drivers lose replies on the commits of the real `process_torrent` worker, and those of `crawler_save.spock` on the crawler's. Both take a lost reply as unknown. The crawler commits through this owner, and the worker saves and deletes through it, but the worker's claim commits with sqlx and keeps the rule by itself. **So that is no level 3 for it.** Two tests of its own lose a reply too, `a_commit_without_an_answer_is_unknown` and `a_write_says_what_became_of_it`.
+- **Now:** L1, L2. The drivers lose replies on the commits of the real `process_torrent` worker, and those of `crawler_save.spock` on the crawler's. Both take a lost reply as unknown. The crawler and the worker commit through this owner, the worker's claim too. Two tests of its own lose a reply too, `a_commit_without_an_answer_is_unknown` and `a_write_says_what_became_of_it`.
 - **Specification:** `docs/dev/rust-rewrite/spec/lost_replies.spock`
 - **Evidence:** `model lost_replies::*`, `driver lost_replies::*`
 - **Evidence from elsewhere:** `driver crawler_save::*`: The real crawler loses replies on its commits here, and they go through this owner
@@ -1289,7 +1290,7 @@ A connection on which PostgreSQL no longer answers soon loses its place in the p
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-db/src/connection.rs`
 - **Programs:** `bitmagnet-api`, `bitmagnet-dht-crawler-app`, `bitmagnet-processor`, `bitmagnet-queue`, `bitmagnet-search-serve`, `bitmagnet-torznab`
 - **Choke points:** `\breturn_to_pool\(` only in `bitmagnet-db/src/connection.rs`
-- **Ways around it:** Whoever takes a connection from sqlx's pool itself: sqlx asks it without a limit when it comes back, and its place can be lost for good. **The `process_torrent` worker does that for each job**, so this doesn't hold for it yet: its claim in `claim.rs` of `bitmagnet-queue`, its jobs in `producer_pg.rs`, its loads in `load.rs`, `writer_load.rs` and `shadow.rs` of `bitmagnet-processor`, `finish_blocked` in `worker.rs`, and what its classifier asks in `pg.rs` of `bitmagnet-content-search`. Of the worker, only what it saves and deletes goes through the owner, and of the queue the cleanup.
+- **Ways around it:** Whoever takes a connection from sqlx's pool itself: sqlx asks it without a limit when it comes back, and its place can be lost for good. `bitmagnet-rs/checks/pool_calls.txt` lists them, among them `delete_and_block` of `bitmagnet-blocking`.
 - **Now:** L1, L2, L3.
 - **Specification:** `docs/dev/rust-rewrite/spec/silent_connections.spock`
 - **Evidence:** `model silent_connections::*`, `driver silent_connections::*`
@@ -1301,6 +1302,29 @@ A connection on which PostgreSQL no longer answers soon loses its place in the p
 - **Way to L4:** The compiler: sqlx takes no `Pool` in place of its own.
 - **Done when:** Outside of `bitmagnet-db` no program names `PgPool`.
 - **Depends on:** [#304](https://github.com/dashed/bitmagnet/issues/304)
+
+## Queue
+
+### silent-claims
+
+Whatever moment of a job PostgreSQL falls silent at, the poll ends, no connection is lost, the job is settled or free again, and the worker says that it is done only if it is.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-queue/src/claim.rs`, `bitmagnet-rs/crates/bitmagnet-db/src/bounded/resting.rs`
+- **Programs:** `bitmagnet-processor`, `bitmagnet-queue`
+- **Choke points:** `\.rest\(\)` only in `bitmagnet-queue/src/claim.rs`
+- **Ways around it:** none known
+- **Now:** L1, L2, L3.
+- **Specification:** `docs/dev/rust-rewrite/spec/silent_claims.spock`
+- **Evidence:** `model silent_claims::*`, `driver silent_claims::*`
+- **Runs too, and counts for no level:** `test worker_pg::resting::*`
+- **Refused:** L2: 4 in the same campaigns; L3: 2 in the same campaigns; 2 bugs planted in the code by [`planted/silent-claims.toml`](spec/planted/silent-claims.toml), when somebody starts them
+- **Bounds:** One worker with three connections, three jobs, and six cases for a poll. PostgreSQL either answers throughout or falls silent on all connections at one of five points. New connections work. In the driven runs PostgreSQL hears when the worker closes a connection. If it doesn't, the limit of the worker's role ends the claim, and `worker_pg::resting` tests that.
+- **Missing:** The `process_torrent_batch` worker is not driven through a silence. It has the same claim.
+- **Architecture:** What a poll does after each answer or silence is decided by a function without I/O.
+- **Way to L5:** Lean or Aeneas on that function.
+- **Done when:** A design that keeps the claim's connection after a silence is refused by the proof.
+
+## Search and storage
 
 ### path-index-order
 

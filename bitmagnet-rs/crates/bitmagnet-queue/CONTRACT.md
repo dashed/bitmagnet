@@ -187,8 +187,13 @@ Nothing in the table keeps a count from being negative or full. Without the seco
 of the first rule, no claim could settle such a job, and it would come first again each
 time.
 
-The transaction starts with `SET LOCAL lock_timeout = '30s'`, as a statement of
-its own, so the claim SQL is unchanged. A claim or settle that waits on a lock
+The transaction starts with `SET LOCAL` statements of its own, so the claim SQL is
+unchanged. A claim takes at most 45 s, with the wait for its connection, and so does a
+settle with its commit, whether PostgreSQL answers or not. While the handler runs, the
+transaction has no limit but the `idle_in_transaction_session_timeout` of the worker's
+role. `silent_claims.spock` has what that is for.
+
+The lock timeout is 30 s. A claim or settle that waits on a lock
 longer, as behind `queue_jobs` held `ACCESS EXCLUSIVE`, fails as a database error
 (SQLSTATE `55P03`) and rolls back, instead of waiting for as long as the lock is
 held. Go's claim sets no lock timeout. The setting ends with the transaction, so

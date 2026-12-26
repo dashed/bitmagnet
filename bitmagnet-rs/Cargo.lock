@@ -974,6 +974,7 @@ name = "bitmagnet-content-search"
 version = "0.1.0"
 dependencies = [
  "bitmagnet-classifier",
+ "bitmagnet-db",
  "bitmagnet-fts",
  "bitmagnet-model",
  "sqlx",
