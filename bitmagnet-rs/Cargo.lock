@@ -1292,6 +1292,7 @@ version = "0.1.0"
 dependencies = [
  "bitmagnet-common",
  "bitmagnet-fts",
+ "rmp",
  "rmp-serde",
  "serde",
  "serde_json",
@@ -1478,6 +1479,7 @@ name = "bitmagnet-search-query"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bitmagnet-campaign",
  "bitmagnet-common",
  "bitmagnet-db",
  "bitmagnet-diff",
