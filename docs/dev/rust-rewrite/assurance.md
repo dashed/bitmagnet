@@ -19,6 +19,8 @@ Go's behaviour is no specification of a guarantee. Only the parsers and the clas
 
 CI can't tell whether a theorem or a model says what the promise means. So each proof that counts for L5 has a sentence here, for a reader to compare.
 
+**A check counts only as long as it notices planted bugs.** The bugs for the proofs are planted again when the code or the proofs change. Each list in [`planted`](spec/planted) runs in its turn on the main line, about once a week, and [these runs](https://github.com/dashed/bitmagnet/actions/workflows/planted-nightly.yml) are red if one has had no good run in 14 days.
+
 ## Overview
 
 | Part | Guarantee | Now | Target | Priority |
@@ -378,12 +380,12 @@ A program hears every signal, closes what it opened in order, ends within its li
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-program/src/frame.rs`
 - **Programs:** `bitmagnet-api`, `bitmagnet-dht-crawler-app`, `bitmagnet-dht-observe`, `bitmagnet-filesearch`, `bitmagnet-processor`, `bitmagnet-search`, `bitmagnet-torznab`
 - **Choke points:** Semguard's rule [`program-end`](../../../bitmagnet-rs/.semguard/rules/program-end.dl); `SignalKind::terminate|signal::ctrl_c\(` only in `bitmagnet-common/src/signals.rs`; `hyper(_util)?::server|serve_connection\(` only in `bitmagnet-program/src/http.rs`; `\.accept\(\)|TcpListenerStream|UnixListenerStream|TcpIncoming|\.serve_with_shutdown\(` only in `bitmagnet-common/src/accept.rs`
-- **Ways around it:** All other programs, also the `process_torrent` worker of `bitmagnet-processor`. Work that blocks every thread of tokio, and a start that blocks its own thread, stop the clock. For such a start there is `Start::blocking`. A task that blocks its thread also holds up the one that it woke last, as tokio gives that to no other thread. The frame itself is not such a task.
+- **Ways around it:** All other programs, also the `process_torrent` worker of `bitmagnet-processor`. The metrics: their server ends last and waits for nobody, so whoever asks for them at that moment may get a closed connection. Work that blocks every thread of tokio, and a start that blocks its own thread, stop the clock. For such a start there is `Start::blocking`. A task that blocks its thread also holds up the one that it woke last, as tokio gives that to no other thread. The frame itself is not such a task.
 - **Now:** L1, L2, L3. Work can't be made without the stop, and `main` can only return an end that the frame has made.
 - **Specification:** `docs/dev/rust-rewrite/spec/program_frame.spock`
 - **Evidence:** `model program_frame::*`, `driver program_frame::*`
-- **Refused:** L2: 24 in the same campaigns; L3: 3 in the same campaigns
-- **Bounds:** 3 signals, 2 closers and 2 stops that the work asks for, with a paused clock and real sockets for HTTP. The metrics server and the signals are played by the driver. Real signals have a few fixed cases, and so have the gRPC server and the comparison of a request's limit with the stop.
+- **Refused:** L2: 26 in the same campaigns; L3: 3 in the same campaigns
+- **Bounds:** 3 signals, 2 closers and 2 stops that the work asks for, with a paused clock and real sockets for HTTP. One client at a time, whose answer is longer than what the kernel takes, so that it is still being written when the stop comes. That is not tried with gRPC, see [#336](https://github.com/dashed/bitmagnet/issues/336). The metrics server and the signals are played by the driver. Real signals have a few fixed cases, and so have the gRPC server and the comparison of a request's limit with the stop.
 - **Missing:** For level 5, a proof about the code that decides what the frame does next. How it shares out the time is proven, see `stop-times`.
 - **Architecture:** What the frame does after a signal, an end or a limit becomes a function without Tokio. The other programs move in one after the other.
 - **Way to L5:** A proof about that function. Types for the ways around it. Real signals, sockets and Tokio's clock stay at level 3, with the driver.
@@ -594,8 +596,8 @@ Splitting, a retry, a crash or a lost reply never loses a torrent of a job.
 - **Runs too, and counts for no level:** `test worker_pg::committed_effects::*`
 - **Refused:** L2: 16 in the same campaigns; L3: 23 in the same campaigns
 - **Bounds:** Three torrents, two crashes or three faults.
-- **Missing:** The rule for any number of torrents and faults, and a proof about the code that decides.
-- **Architecture:** What to do with each torrent of a job is decided by a function without a database, and one place carries it out.
+- **Missing:** The worker doesn't use the crate `bitmagnet-job-plan` yet, which decides what becomes of each torrent. The rule for any number of torrents is proven for that crate alone, see `bitmagnet-proofs/JobPlan`. Nothing is proven about any number of faults.
+- **Architecture:** The worker asks that crate, and has no other way to call a job done.
 - **Way to L5:** `spock prove` for every size, then Aeneas or Kani on that function.
 - **Done when:** The decision is a pure function with a proof that its parts are exactly the job's torrents.
 - **Depends on:** [#34](https://github.com/dashed/bitmagnet/issues/34), [#52](https://github.com/dashed/bitmagnet/issues/52)
@@ -759,7 +761,7 @@ A commit whose reply is lost counts as unknown, never as done or as rolled back.
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-db/src/bounded.rs`
 - **Programs:** `bitmagnet-processor`
-- **Choke points:** `\b(pool(\(\))?|connection)\s*\.begin(_with)?\(` only in `bitmagnet-blocking/src/filter.rs`, `bitmagnet-commit-trace/src/observer.rs`, `bitmagnet-content-search/src/pg.rs`, `bitmagnet-graphql/src/schema/queue_mutations.rs`, `bitmagnet-graphql/src/schema/torrent_tag_mutations.rs`, `bitmagnet-processor/src/load.rs`, `bitmagnet-processor/src/shadow.rs`, `bitmagnet-processor/src/writer_load.rs`, `bitmagnet-queue/src/claim.rs`, `bitmagnet-queue/src/producer_pg.rs`
+- **Choke points:** Semguard's rule [`save-outcome`](../../../bitmagnet-rs/.semguard/rules/save-outcome.dl); `\b(pool(\(\))?|connection)\s*\.begin(_with)?\(` only in `bitmagnet-blocking/src/filter.rs`, `bitmagnet-commit-trace/src/observer.rs`, `bitmagnet-content-search/src/pg.rs`, `bitmagnet-graphql/src/schema/queue_mutations.rs`, `bitmagnet-graphql/src/schema/torrent_tag_mutations.rs`, `bitmagnet-processor/src/load.rs`, `bitmagnet-processor/src/shadow.rs`, `bitmagnet-processor/src/writer_load.rs`, `bitmagnet-queue/src/claim.rs`, `bitmagnet-queue/src/producer_pg.rs`
 - **Ways around it:** Everybody who begins a transaction with sqlx: the files under `only_in`. One of them is no program's: `observer.rs` is a tool for tests, and writes only to a test database that is thrown away.
 - **Now:** L1, L2. The drivers lose replies on the commits of the real `process_torrent` worker, and those of `crawler_save.spock` on the crawler's. Both take a lost reply as unknown. The crawler commits through this owner, and the worker saves and deletes through it, but the worker's claim commits with sqlx and keeps the rule by itself. **So that is no level 3 for it.** Two tests of its own lose a reply too, `a_commit_without_an_answer_is_unknown` and `a_write_says_what_became_of_it`.
 - **Specification:** `docs/dev/rust-rewrite/spec/lost_replies.spock`
@@ -1133,6 +1135,7 @@ A page never shows an old answer as if it were the one to its question, and neve
 | Abstraction | Rules out | Now | Next |
 | --- | --- | --- | --- |
 | **A transaction with a limit and three answers**<br>`bitmagnet-db/src/bounded.rs` | A lost reply taken for success or for a rollback, a read that writes, a statement that hangs, a limit that somebody forgot | In use for reads, in which PostgreSQL refuses to write, for the cleanup of the queue, for both writers of the crawler, and as `Write` for the worker's save and deletion of torrents. Two answers only for `sqlx`, which is why the others have to move. | The claim. GraphQL's go with [#44](https://github.com/dashed/bitmagnet/issues/44). |
+| **A batch that is saved in parts**<br>`bitmagnet-db/src/save_in_parts.rs` | One bad item that costs the others, a batch given up because the database was busy, one that may be saved and is counted as refused, an item that ends twice or never | No program uses it yet. What follows from a try is decided in `bitmagnet-save-tries`, which is made so that it can be translated into Lean. `save_error.rs` says what an error means. | The writers of the importer, with its next pull request for [#40](https://github.com/dashed/bitmagnet/issues/40). Then those of the crawler, with [#230](https://github.com/dashed/bitmagnet/issues/230). They have a loop of their own until then. |
 | **One order for all locks**<br>`bitmagnet-db/src/write.rs` | Two transactions that wait for each other, also through a third one or through a second connection of the same program | The worker saves and deletes classified torrents with it. A step for a lock that comes too early doesn't compile. | The crawler's saves, the other deletions, the claim, and the importer. Then a rule that nobody begins a transaction that writes in another way. |
 | **A job for a change**<br>`bitmagnet-queue/src/producer_pg.rs` | A change that no job reads, a batch that fails because an equal job waits, two programs that disagree on what a duplicate is | One function in the database, so that Go and Rust share it, and rights can enforce it. | Every writer moves to it, and roles lose the right to insert jobs in any other way. |
 | **One loop for all queues**<br>`bitmagnet-queue/src/worker.rs` | A claim after a stop, a retry without a pause, a worker that ends on its first error | The batch worker and the `process_torrent` worker use it. The cleanup is a step of it. | Every new queue worker starts on it. |
