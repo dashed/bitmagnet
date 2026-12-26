@@ -19,6 +19,7 @@
 //!   and [`read_torrents_with_files`] then read what they are now.
 //! * [`Reader`] and [`BoundedTransaction`] — reads and writes with a time limit that
 //!   PostgreSQL keeps too.
+//! * [`Racer`] — reads with a second statement, for when the first one takes long.
 //!
 //! All queries use the runtime [`sqlx::query()`] API (not the compile-time
 //! `query!` macros), so the crate builds and tests green without a live
@@ -34,13 +35,15 @@ mod deleted;
 mod error;
 mod goose;
 mod pool;
+mod racer;
 mod reader;
 mod stream;
 mod write;
 
 pub use agg::{batch_torrent_files_ext_agg, FileExtAgg};
 pub use bounded::{
-    BoundedError, BoundedTransaction, CommitError, OpenTransaction, Savepoint, Working,
+    save_nothing, BoundedError, BoundedTransaction, CommitError, OpenTransaction, Savepoint,
+    Working,
 };
 pub use changes::{read_changed_torrent_keys, ChangeSource, ChangedTorrentKey};
 pub use config::DbConfig;
@@ -51,6 +54,7 @@ pub use goose::{
     GooseHeadMismatch, PgAdmissionError, NEWEST_MIGRATION,
 };
 pub use pool::{connect, ping};
+pub use racer::{Racer, Second, Statement};
 pub use reader::{Reader, Snapshot};
 pub use stream::{
     read_torrents_with_files, stream_changed_torrents, stream_torrents_for_index,

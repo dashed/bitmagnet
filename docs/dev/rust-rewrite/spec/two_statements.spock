@@ -1,0 +1,447 @@
+// Reads with two statements for one question, of which nobody can say beforehand which is faster.
+//
+// Code: Racer in bitmagnet-db. The tests at the end have it take these steps with real PostgreSQL.
+//
+// The second statement starts once the first one has been alone for long enough. The first answer
+// counts, and the other statement is ended in PostgreSQL before the reader gets it. A read takes a
+// connection for each of its statements, and there are few. So the reads must not take the connections
+// from each other in a way in which none of them gets on.
+
+const READS: Nat;
+const CONNECTIONS: Nat;
+const DESIGN: Design;
+
+type Design =
+// One connection is kept for second statements.
+    | Right
+    // No connection is kept, so a second statement starts if there is one at that moment.
+    | OnlyIfOneIsFree
+    // The same, but a second statement also waits for a connection, before reads that come later.
+    | WaitsInFrontOfOthers
+    | NeverASecond
+    | ASecondAtOnce
+    | TheLoserGoesOn
+    | AnErrorOfTheFirstEndsIt
+    | AnErrorOfTheSecondEndsIt
+    // A second statement that failed keeps its connection until the read is over.
+    | KeepsThePlaceOfAFailedOne
+    | NothingButErrors
+    | SaysThatTheFirstOneWon
+
+type Read = 0..READS;
+
+type Statement =
+    | First
+    | Second
+
+// What the reader is told, and what is counted.
+type End =
+    | NotNeeded
+    | Won
+    | Lost
+    | NotStarted
+    | NoAnswer
+
+struct Answer {
+    // None is an error.
+    from: Option<Statement>,
+    second: End,
+}
+
+struct State {
+    // Whoever has no answer yet, in the order in which they came.
+    asked: Seq<Read>,
+    // Those whose first statement has been alone for long enough.
+    late: Set<Read>,
+    failed: Set<(Read, Statement)>,
+    // What runs in PostgreSQL.
+    running: Set<(Read, Statement)>,
+    answers: Map<Read, Answer>,
+}
+
+impl State {
+    action init() -> State {
+        State { asked: [], late: {}, failed: {}, running: {}, answers: {} }
+    }
+
+    // --- The code
+
+    // So many reads can have their first statement at once.
+    fn places() -> Nat {
+        if CONNECTIONS == 1 || DESIGN == OnlyIfOneIsFree || DESIGN == WaitsInFrontOfOthers {
+            CONNECTIONS
+        } else {
+            (CONNECTIONS - 1).to_nat()
+        }
+    }
+
+    fn has_begun(self, r: Read) -> Bool {
+        (r, First) in self.running || (r, First) in self.failed
+    }
+
+    fn unanswered(self) -> Set<Read> {
+        {self.asked[i] for i in 0..self.asked.len()}
+    }
+
+    fn free(self) -> Int {
+        CONNECTIONS - self.running.len()
+    }
+
+    // Whoever may have a second statement, and has none.
+    fn wants_a_second(self, r: Read) -> Bool {
+        (r in self.late || DESIGN == ASecondAtOnce && self.has_begun(r))
+        && !((r, Second) in self.running)
+        && !((r, Second) in self.failed)
+    }
+
+    fn place_of_the_second_is_free(self) -> Bool {
+        match DESIGN {
+            OnlyIfOneIsFree => self.free() > 0,
+            WaitsInFrontOfOthers => self.free() > 0,
+            NeverASecond => false,
+            KeepsThePlaceOfAFailedOne => CONNECTIONS > 1
+            && all r in self.unanswered() {
+                !((r, Second) in self.running) && !((r, Second) in self.failed)
+            },
+            _ => CONNECTIONS > 1
+            && all r in 0..READS {
+                !((r, Second) in self.running)
+            },
+        }
+    }
+
+    // Everybody who can start something does.
+    fn settled(self) -> State {
+        self.with_a_second_if(DESIGN == WaitsInFrontOfOthers).with_firsts().with_a_second_if(true,)
+    }
+
+    fn with_firsts(self) -> State {
+        let waiting = self.asked.filter(fn(r) { !self.has_begun(r) });
+        let taken = self.asked.len() - waiting.len();
+        if waiting == [] || taken >= State::places() || self.free() <= 0 {
+            self
+        } else {
+            Self {
+                ..self,
+                running: self.running | {(waiting[0], First)},
+            }.with_firsts()
+        }
+    }
+
+    fn with_a_second_if(self, now: Bool) -> State {
+        let waiting = self.asked.filter(fn(r) { self.wants_a_second(r) });
+        if !now || waiting == [] || !self.place_of_the_second_is_free() {
+            self
+        } else {
+            Self {
+                ..self,
+                running: self.running | {(waiting[0], Second)},
+            }.with_a_second_if(now,)
+        }
+    }
+
+    fn over(self, r: Read, from: Option<Statement>) -> State {
+        let second = if !(r in self.late) {
+            NotNeeded
+        } else if from == None {
+            NoAnswer
+        } else if from == Some(Second) && DESIGN != SaysThatTheFirstOneWon {
+            Won
+        } else if (r, Second) in self.running
+        || (r, Second) in self.failed
+        || from == Some(Second) {
+            Lost
+        } else {
+            NotStarted
+        };
+        let from = if DESIGN == NothingButErrors { None } else { from };
+        Self {
+            ..self.without(r),
+            answers: self.answers.update(r, Answer { from, second }),
+        }
+    }
+
+    fn without(self, r: Read) -> State {
+        Self {
+            ..self,
+            asked: self.asked.filter(fn(other) { other != r }),
+            running:
+                if DESIGN == TheLoserGoesOn {
+                    self.running
+                } else {
+                    {(other, s) for (other, s) in self.running if other != r}
+                },
+        }
+    }
+
+    // --- Steps
+
+    action ask(self, r: Read) -> State {
+        require !(r in self.unanswered());
+        Self {
+            ..self,
+            asked: self.asked ++ [r],
+            late: self.late - {r},
+            failed: {(other, s) for (other, s) in self.failed if other != r},
+            answers: self.answers.remove(r),
+        }.settled()
+    }
+
+    // Time passes for all, so whoever came first is late first.
+    action gets_late(self, r: Read) -> State {
+        let alone = self.asked.filter(fn(r) { (r, First) in self.running && !(r in self.late) });
+        require alone != [] && alone[0] == r;
+        Self {
+            ..self,
+            late: self.late | {r},
+        }.settled()
+    }
+
+    action answers_it(self, r: Read, s: Statement) -> State {
+        require r in self.unanswered() && (r, s) in self.running;
+        let done = Self {
+            ..self,
+            running: self.running - {(r, s)},
+        };
+        done.over(r, Some(s)).settled()
+    }
+
+    action fails(self, r: Read, s: Statement) -> State {
+        require r in self.unanswered() && (r, s) in self.running;
+        let left = Self {
+            ..self,
+            running: self.running - {(r, s)},
+            failed: self.failed | {(r, s)},
+        };
+        let may_still_have_one = match s {
+            First => r in self.late
+            && !((r, Second) in self.failed)
+            && DESIGN != AnErrorOfTheFirstEndsIt,
+            Second => !((r, First) in self.failed) && DESIGN != AnErrorOfTheSecondEndsIt,
+        };
+        if may_still_have_one { left.settled() } else { left.over(r, None).settled() }
+    }
+
+    // Nobody waits for the answer any more.
+    action leaves(self, r: Read) -> State {
+        require r in self.unanswered();
+        self.without(r).settled()
+    }
+
+    action next(self) -> State {
+        any {
+            any r: Read {
+                self.ask(r),
+                self.gets_late(r),
+                self.leaves(r),
+                any s: Statement { self.answers_it(r, s), self.fails(r, s), },
+            },
+        }
+    }
+
+    // --- Rules. They do not ask how the code works.
+
+    fn no_more_run_than_there_are_connections(self) -> Bool {
+        self.running.len() <= CONNECTIONS
+    }
+
+    // PostgreSQL works for nobody who has an answer, or who has left.
+    fn nothing_runs_for_nobody(self) -> Bool {
+        all (r, _) in self.running {
+            r in self.unanswered()
+        }
+    }
+
+    // A read that can't begin waits for other reads, and never for the second statement of one.
+    fn a_read_waits_only_for_reads(self) -> Bool {
+        let begun = {r for r in self.unanswered() if self.has_begun(r)};
+        begun.len() < self.asked.len() ==> begun.len() >= {CONNECTIONS - 1, 1}.max()
+    }
+
+    // However many reads take long at once, one of them has its second statement. So one gets on.
+    fn whoever_is_late_gets_help(self) -> Bool {
+        let without_help = {
+            r for r in self.unanswered() if r in self.late
+            && !((r, Second) in self.running)
+            && !((r, Second) in self.failed)
+        };
+        without_help != {}
+        && CONNECTIONS > 1
+        ==> exists r in self.unanswered() {
+            (r, Second) in self.running
+        }
+    }
+
+    // Otherwise every read would take two connections.
+    fn a_second_has_a_reason(self) -> Bool {
+        all (r, s) in self.running {
+            s == Second ==> r in self.late
+        }
+    }
+
+    // Nobody hears of an error as long as there can be an answer.
+    fn an_error_has_a_reason(self) -> Bool {
+        all r in self.answers.keys() {
+            self.answers[r].from == None
+            ==> (r, First) in self.failed && (r in self.late ==> (r, Second) in self.failed)
+        }
+    }
+
+    fn an_answer_is_from_a_statement_that_has_one(self) -> Bool {
+        all r in self.answers.keys() {
+            match self.answers[r].from {
+                Some(s) => !((r, s) in self.failed) && (s == Second ==> r in self.late),
+                None => true,
+            }
+        }
+    }
+
+    fn what_is_counted_is_true(self) -> Bool {
+        all r in self.answers.keys() {
+            let answer = self.answers[r];
+            (answer.second == NotNeeded) == !(r in self.late)
+            && (answer.second == Won) == (answer.from == Some(Second))
+            && (answer.second == NoAnswer ==> answer.from == None)
+        }
+    }
+}
+
+// Two reads can begin at once, and one can have a second statement.
+model two_statements {
+    const READS = 3;
+    const CONNECTIONS = 3;
+    const DESIGN = Right;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::no_more_run_than_there_are_connections,
+        State::nothing_runs_for_nobody,
+        State::a_read_waits_only_for_reads,
+        State::whoever_is_late_gets_help,
+        State::a_second_has_a_reason,
+        State::an_error_has_a_reason,
+        State::an_answer_is_from_a_statement_that_has_one,
+        State::what_is_counted_is_true,
+    ];
+    deadlock = false;
+}
+
+model two_statements_with_two_connections {
+    ..two_statements;
+    const CONNECTIONS = 2;
+}
+
+// There is no second statement then.
+model two_statements_with_one_connection {
+    ..two_statements;
+    const CONNECTIONS = 1;
+}
+
+// What the rules refuse.
+
+// Three slow reads take all connections, and none of them gets on.
+model bug_only_if_one_is_free {
+    ..two_statements;
+    const DESIGN = OnlyIfOneIsFree;
+    expect = invariant(State::whoever_is_late_gets_help);
+}
+
+// Two slow reads take all four connections. With three, only one second statement ever fits.
+model bug_waits_in_front_of_others {
+    ..two_statements;
+    const READS = 4;
+    const CONNECTIONS = 4;
+    const DESIGN = WaitsInFrontOfOthers;
+    invariants = [State::a_read_waits_only_for_reads];
+    expect = invariant(State::a_read_waits_only_for_reads);
+}
+
+model bug_never_a_second {
+    ..two_statements;
+    const DESIGN = NeverASecond;
+    expect = invariant(State::whoever_is_late_gets_help);
+}
+
+model bug_a_second_at_once {
+    ..two_statements;
+    const DESIGN = ASecondAtOnce;
+    expect = invariant(State::a_second_has_a_reason);
+}
+
+model bug_the_loser_goes_on {
+    ..two_statements;
+    const DESIGN = TheLoserGoesOn;
+    expect = invariant(State::nothing_runs_for_nobody);
+}
+
+model bug_an_error_of_the_first_ends_it {
+    ..two_statements;
+    const DESIGN = AnErrorOfTheFirstEndsIt;
+    expect = invariant(State::an_error_has_a_reason);
+}
+
+model bug_an_error_of_the_second_ends_it {
+    ..two_statements;
+    const DESIGN = AnErrorOfTheSecondEndsIt;
+    expect = invariant(State::an_error_has_a_reason);
+}
+
+model bug_keeps_the_place_of_a_failed_one {
+    ..two_statements;
+    const DESIGN = KeepsThePlaceOfAFailedOne;
+    expect = invariant(State::whoever_is_late_gets_help);
+}
+
+model bug_nothing_but_errors {
+    ..two_statements;
+    const DESIGN = NothingButErrors;
+    expect = invariant(State::an_error_has_a_reason);
+}
+
+model bug_says_that_the_first_one_won {
+    ..two_statements;
+    const DESIGN = SaysThatTheFirstOneWon;
+    expect = invariant(State::what_is_counted_is_true);
+}
+
+// --- The real code
+
+test the_racer {
+    model = two_statements;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-two-statements.sh";
+    args = ["reads=3", "connections=3"];
+    seeds = 40;
+    steps = 30;
+    strategy = random;
+    disabled_every = 10;
+    expect = ok;
+}
+
+// It has no second statement, and says so.
+test the_racer_with_one_connection {
+    model = two_statements_with_one_connection;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-two-statements.sh";
+    args = ["reads=3", "connections=1"];
+    seeds = 10;
+    steps = 30;
+    strategy = random;
+    disabled_every = 10;
+    expect = ok;
+}
+
+test the_racer_with_two_connections {
+    model = two_statements_with_two_connections;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-two-statements.sh";
+    args = ["reads=3", "connections=2"];
+    seeds = 10;
+    steps = 30;
+    strategy = random;
+    disabled_every = 10;
+    expect = ok;
+}

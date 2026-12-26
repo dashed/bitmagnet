@@ -1,0 +1,226 @@
+# What a change of the web app does to PostgreSQL, and what its answer says.
+#
+# Not here: an answer before the commit. No code can do that, as only the commit gives the answer out.
+
+[programs.pg]
+cargo = "-p bitmagnet-api --test changes_pg"
+databases = { BITMAGNET_PROCESSOR_TEST_DATABASE_URL = "bitmagnet_processor_test" }
+
+[programs.api]
+cargo = "-p bitmagnet-api --lib"
+
+[programs.requests]
+cargo = "-p bitmagnet-api --test requests"
+
+[programs.model]
+spec = "user_changes"
+databases = { BITMAGNET_PROCESSOR_TEST_DATABASE_URL = "bitmagnet_processor_test" }
+
+[[bugs]]
+name = "an answer says done, and nothing is committed"
+file = "crates/bitmagnet-db/src/bounded.rs"
+edits = [
+  { old = "        match run(&mut self.connection, self.until, \"COMMIT\").await {\n            Ok(()) => {", new = "        match run(&mut self.connection, self.until, \"ROLLBACK\").await {\n            Ok(()) => {" },
+]
+caught_by = [
+  { program = "pg", test = "tags_change_on_all_torrents_or_on_none", message = "left: 2 right: 0" },
+  { program = "model", driver = "real_endpoints", ends = "diverges", at = "commit" },
+]
+
+[[bugs]]
+name = "a reprocess leaves a job that waits for its next try"
+file = "crates/bitmagnet-queue/src/producer_pg.rs"
+edits = [
+  { old = "due_now => true", new = "due_now => false" },
+]
+caught_by = [
+  { program = "pg", test = "a_reprocess_leaves_a_job_that_is_due_for_each_torrent", message = "retry 10 2 later" },
+  { program = "model", driver = "real_endpoints", ends = "diverges", at = "commit" },
+]
+
+[[bugs]]
+name = "a purge waits for a worker"
+file = "crates/bitmagnet-queue/src/purge.rs"
+edits = [
+  { old = "FOR UPDATE SKIP LOCKED", new = "FOR UPDATE" },
+]
+caught_by = [
+  { program = "pg", test = "a_purge_deletes_what_matches_and_nobody_has", message = "timed_out" },
+  { program = "model", driver = "real_endpoints", ends = "refused_enabled", at = "commit" },
+]
+
+[[bugs]]
+name = "a purge hides that there are more"
+file = "crates/bitmagnet-service/src/changes/queue.rs"
+edits = [
+  { old = "done: !more", new = "done: more || !more" },
+]
+caught_by = [
+  { program = "pg", test = "a_purge_deletes_what_matches_and_nobody_has", message = "\"done\": Bool(true)" },
+]
+
+[[bugs]]
+name = "a purge ignores the status"
+file = "crates/bitmagnet-queue/src/purge.rs"
+edits = [
+  { old = "               AND ($2::text[] IS NULL OR status = ANY($2::queue_job_status[])) \\\n               LIMIT", new = "               AND ($2::text[] IS NULL OR status = ANY($2::queue_job_status[]) OR true) \\\n               LIMIT" },
+]
+caught_by = [
+  { program = "pg", test = "a_purge_deletes_what_matches_and_nobody_has", message = "left: Object {\"deleted\": Number(" },
+]
+
+[[bugs]]
+name = "a torrent that is gone is passed over"
+file = "crates/bitmagnet-service/src/changes.rs"
+edits = [
+  { old = "IfGone::Refuse if !gone.is_empty() =>", new = "IfGone::Refuse if gone.len() > usize::MAX - 1 =>" },
+]
+caught_by = [
+  { program = "pg", test = "a_reprocess_leaves_a_job_that_is_due_for_each_torrent", message = "left: 200 right: 404" },
+  { program = "model", driver = "real_endpoints", ends = "diverges", at = "commit" },
+]
+
+[[bugs]]
+name = "two that set the tags of a torrent leave those of both"
+file = "crates/bitmagnet-service/src/changes/tags.rs"
+edits = [
+  { old = "lock(transaction, &self.torrents, Lock::Alone, if_gone)", new = "lock(transaction, &self.torrents, Lock::Stays, if_gone)" },
+]
+caught_by = [
+  { program = "pg", test = "two_that_set_the_tags_leave_those_of_one", message = "[\"1 a\", \"1 b\"]" },
+]
+
+# The next two are how it was at first.
+[[bugs]]
+name = "a tag is taken away before its torrent is locked"
+file = "crates/bitmagnet-service/src/changes/tags.rs"
+edits = [
+  { old = "        let (transaction, there) = lock(transaction, &self.torrents, Lock::Alone, if_gone).await?;", new = "        let (transaction, there) = match if_gone {\n            IfGone::LeaveOut => (transaction, self.torrents.clone()),\n            IfGone::Refuse => lock(transaction, &self.torrents, Lock::Alone, if_gone).await?,\n        };" },
+]
+caught_by = [
+  { program = "pg", test = "a_tag_is_taken_away_beside_a_deletion", message = "the deletion was ended" },
+]
+
+[[bugs]]
+name = "whoever adds a tag lets others write tags too"
+file = "crates/bitmagnet-service/src/changes/tags.rs"
+edits = [
+  { old = "        let (transaction, there) = lock(transaction, &self.torrents, Lock::Alone, if_gone).await?;", new = "        let kept = match &self.change {\n            TagChange::Add(_) => Lock::Stays,\n            TagChange::Remove(_) | TagChange::Set(_) => Lock::Alone,\n        };\n        let (transaction, there) = lock(transaction, &self.torrents, kept, if_gone).await?;" },
+]
+caught_by = [
+  { program = "pg", test = "tags_are_added_beside_a_request_that_sets_them", message = "timed_out" },
+]
+
+[[bugs]]
+name = "to set tags leaves the others"
+file = "crates/bitmagnet-service/src/changes/tags.rs"
+edits = [
+  { old = "name <> ALL($2::text[])", new = "name <> ALL($2::text[]) AND false" },
+]
+caught_by = [
+  { program = "pg", test = "tags_change_on_all_torrents_or_on_none", message = "\"1 seen\"" },
+]
+
+[[bugs]]
+name = "a tag can't be taken away from a torrent that is gone"
+file = "crates/bitmagnet-service/src/changes/tags.rs"
+edits = [
+  { old = "TagChange::Remove(tags) => (IfGone::LeaveOut, tags, REMOVE)", new = "TagChange::Remove(tags) => (IfGone::Refuse, tags, REMOVE)" },
+]
+caught_by = [
+  { program = "pg", test = "tags_change_on_all_torrents_or_on_none", message = "torrents_not_found" },
+  { program = "model", driver = "real_endpoints", ends = "diverges", at = "commit" },
+]
+
+[[bugs]]
+name = "a request that is sent again queues another batch"
+file = "crates/bitmagnet-queue/src/producer_pg.rs"
+edits = [
+  { old = "VALUES ($1, $2, $3, 'pending', $4::jsonb", new = "VALUES ($1 || gen_random_uuid(), $2, $3, 'pending', $4::jsonb" },
+]
+caught_by = [
+  { program = "pg", test = "a_repeated_request_queues_one_batch", message = "left: [true, true] right: [false, true]" },
+]
+
+[[bugs]]
+name = "a search among the known content asks other services too"
+file = "crates/bitmagnet-service/src/changes/reprocess.rs"
+edits = [
+  { old = "ContentSearch::Local => &[\"apis_enabled\"],", new = "ContentSearch::Local => &[]," },
+]
+caught_by = [
+  { program = "pg", test = "a_job_says_where_to_look", message = "left: Object {\"ClassifierFlags\": Object {}" },
+]
+
+[[bugs]]
+name = "a change that loses a deadlock fails"
+file = "crates/bitmagnet-service/src/changes.rs"
+edits = [
+  { old = "Some(\"40P01\" | \"40001\")", new = "Some(\"40001\")" },
+]
+caught_by = [
+  { program = "pg", test = "a_change_that_loses_a_deadlock_starts_again", message = "left: 503 right: 404" },
+]
+
+[[bugs]]
+name = "a lost answer to a commit sounds as if nothing had changed"
+file = "crates/bitmagnet-api/src/change.rs"
+edits = [
+  { old = "                tracing::warn!(%error, \"a commit has no answer\");\n                outcome_unknown()", new = "                tracing::warn!(%error, \"a commit has no answer\");\n                Self::from(ChangeError::TimedOut)" },
+]
+caught_by = [
+  { program = "api", test = "change::tests::a_failure_says_whether_something_can_have_changed", message = "left: String(\"timed_out\") right: \"outcome_unknown\"" },
+]
+
+[[bugs]]
+name = "a deletion takes a torrent that was imported since"
+file = "crates/bitmagnet-blocking/src/seen.rs"
+edits = [
+  { old = "t.created_at = seen.created_at AS is_same", new = "t.created_at >= seen.created_at AS is_same" },
+]
+caught_by = [
+  { program = "pg", test = "a_deletion_takes_the_torrents_that_were_seen_and_blocks_them", message = "left: 200 right: 409" },
+  { program = "model", driver = "real_endpoints", ends = "diverges", at = "commit" },
+]
+
+[[bugs]]
+name = "a deletion says done, and does nothing"
+file = "crates/bitmagnet-blocking/src/seen.rs"
+edits = [
+  { old = "    for hash in &same {", new = "    for hash in same.iter().take(0) {" },
+]
+caught_by = [
+  { program = "pg", test = "a_deletion_takes_the_torrents_that_were_seen_and_blocks_them", message = "left: Object {\"deleted\": Number(2)} right: Object {\"deleted\": Number(0)}" },
+  { program = "model", driver = "real_endpoints", ends = "diverges", at = "commit" },
+]
+
+[[bugs]]
+name = "a deletion does not block"
+file = "crates/bitmagnet-blocking/src/seen.rs"
+edits = [
+  { old = "    if gone > 0 {", new = "    if gone > usize::MAX - 1 {" },
+]
+caught_by = [
+  { program = "pg", test = "a_deletion_takes_the_torrents_that_were_seen_and_blocks_them", message = "left: [] right: [1, 2]" },
+  { program = "model", driver = "real_endpoints", ends = "diverges", at = "commit" },
+]
+
+[[bugs]]
+name = "a page of another site can ask"
+file = "crates/bitmagnet-api/src/endpoint.rs"
+edits = [
+  { old = "    if is_ours && origins.next().is_none() {", new = "    if (is_ours || host.is_some()) && origins.next().is_none() {" },
+]
+caught_by = [
+  { program = "requests", test = "a_page_of_another_site_cannot_ask_anything", message = "right: (403, String(\"foreign_page\"))" },
+]
+
+[[bugs]]
+name = "only the first of two origins counts"
+file = "crates/bitmagnet-api/src/endpoint.rs"
+edits = [
+  { old = "    if is_ours && origins.next().is_none() {", new = "    if is_ours {" },
+]
+caught_by = [
+  { program = "requests", test = "a_page_of_another_site_cannot_ask_anything", message = "right: (403, String(\"foreign_page\"))" },
+]
