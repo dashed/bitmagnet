@@ -85,6 +85,7 @@ COUNTS = {
         "docker build (filesearch sidecar)",
         "docker build (search sidecar)",
         "docker build (write-set and tape parity replay)",
+        "docker build and smoke (DHT crawler)",
         "docker build and smoke (DHT observer)",
         "docker build and smoke (GraphQL API, read default)",
         "docker build and smoke (JSON API)",
