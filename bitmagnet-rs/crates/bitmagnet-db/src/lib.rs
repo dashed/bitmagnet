@@ -47,12 +47,13 @@ mod write;
 
 pub use agg::{batch_torrent_files_ext_agg, FileExtAgg};
 pub use bounded::{
-    save_nothing, BoundedTransaction, CommitError, OpenTransaction, Savepoint, Working,
+    save_nothing, BoundedError, BoundedTransaction, CommitError, OpenTransaction, Savepoint,
+    Working,
 };
 pub use changes::{read_changed_torrent_keys, ChangeSource, ChangedTorrentKey};
 pub use config::DbConfig;
 pub use deleted::{deletions_after, prune_deleted_torrents, read_deleted_torrents, DeletionsAfter};
-pub use error::{BoundedError, DbError, Result};
+pub use error::{DbError, Result};
 pub use goose::{
     admit_pg, assert_goose_applied_head, read_goose_applied_head, GooseAppliedHead,
     GooseHeadMismatch, PgAdmissionError, GOOSE_VERSION_HISTORY_SQL, NEWEST_MIGRATION,

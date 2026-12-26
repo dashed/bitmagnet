@@ -31,34 +31,3 @@ impl From<DbError> for bitmagnet_common::Error {
         bitmagnet_common::Error::Other(err.to_string())
     }
 }
-
-/// Why a query has no answer. Nothing was saved.
-#[derive(Debug, thiserror::Error)]
-pub enum BoundedError {
-    /// The time limit was reached before there was a connection. PostgreSQL was asked nothing.
-    #[error("there was no connection to PostgreSQL in time")]
-    NoConnection,
-    /// The time limit was reached, or an administrator canceled the query.
-    #[error("the time limit was reached, or the query was canceled")]
-    TimedOut,
-    /// PostgreSQL ended the statement at the limit of [`crate::BoundedTransaction::with_limits`], or an
-    /// administrator canceled it. PostgreSQL works, and the statement asks for too much.
-    #[error("the statement took too long, or was canceled")]
-    TooLong,
-    /// PostgreSQL, or the way to it, failed.
-    #[error(transparent)]
-    Database(#[from] sqlx::Error),
-}
-
-/// For whoever tells only PostgreSQL's errors apart.
-impl From<BoundedError> for sqlx::Error {
-    fn from(error: BoundedError) -> Self {
-        match error {
-            BoundedError::NoConnection => Self::PoolTimedOut,
-            BoundedError::TimedOut | BoundedError::TooLong => {
-                Self::Io(std::io::ErrorKind::TimedOut.into())
-            }
-            BoundedError::Database(error) => error,
-        }
-    }
-}

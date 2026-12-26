@@ -83,9 +83,9 @@ caught_by = [
 
 [[bugs]]
 name = "whoever gets no connection hears that PostgreSQL took too long"
-file = "crates/bitmagnet-db/src/connection.rs"
+file = "crates/bitmagnet-db/src/bounded.rs"
 edits = [
-  { old = "| Err(_) => Err(BoundedError::NoConnection),", new = "| Err(_) => Err(BoundedError::TimedOut)," },
+  { old = "connection::NoConnection::InTime => Self::NoConnection,", new = "connection::NoConnection::InTime => Self::TimedOut," },
 ]
 caught_by = [
   { program = "silence", test = "a_caller_hears_in_time_that_there_is_no_connection", message = "the only one is in use: Err(TimedOut)" },
