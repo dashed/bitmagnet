@@ -133,3 +133,14 @@ edits = [
 caught_by = [
   { program = "api", test = "import::owner::tests::leaving_does_not_free_a_live_writer_or_let_shutdown_pass_it", message = "shutdown must join the writer" },
 ]
+
+[[bugs]]
+name = "collecting a finished writer skips the stop check"
+file = "crates/bitmagnet-api/src/import/owner.rs"
+edits = [
+  { old = "if let Some(ended) = open.writer.try_join_next() {\n            joined(ended);\n        }", new = "let stopping = if let Some(ended) = open.writer.try_join_next() { joined(ended); false } else { asked.now_or_never().is_some() };" },
+  { old = "|| asked.now_or_never().is_some()", new = "|| stopping" },
+]
+caught_by = [
+  { program = "api", test = "import::owner::tests::two_uploads_across_a_stop", message = "second admission [Stop, Finished, Released, Request] left: true right: false" },
+]

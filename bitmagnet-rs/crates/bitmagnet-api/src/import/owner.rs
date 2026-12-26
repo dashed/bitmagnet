@@ -110,6 +110,86 @@ mod tests {
         );
     }
 
+    #[derive(Clone, Copy, Debug)]
+    enum Step {
+        Finished,
+        Released,
+        Stop,
+        Request,
+    }
+
+    async fn replay(order: [Step; 4], allowed: bool) {
+        let owner = Owner::new();
+        let (stop, notice) = oneshot::channel();
+        let asked = notice.map(|stop| stop.unwrap()).boxed().shared();
+        let mut stop = Some(stop);
+
+        let (go, wait) = oneshot::channel();
+        let (done, ended) = oneshot::channel();
+        let mut finish = Some((go, ended));
+        let first = owner.admit(asked.clone(), async move {
+            wait.await.unwrap();
+            done.send(()).unwrap();
+        });
+        let mut reader = Some(first.expect("the first upload"));
+
+        let (started, mut observed) = oneshot::channel();
+        let mut second = Some(async move { started.send(()).unwrap() });
+        for step in order {
+            match step {
+                Step::Finished => {
+                    let (go, ended) = finish.take().unwrap();
+                    go.send(()).unwrap();
+                    // On this single thread the first task returns before we can resume.
+                    ended.await.unwrap();
+                }
+                Step::Released => drop(reader.take().unwrap()),
+                Step::Stop => stop.take().unwrap().send(()).unwrap(),
+                Step::Request => {
+                    let next = owner.admit(asked.clone(), second.take().unwrap());
+                    assert_eq!(next.is_some(), allowed, "second admission {order:?}");
+                }
+            }
+        }
+        owner.drain().await;
+        let expected = if allowed {
+            Ok(())
+        } else {
+            Err(oneshot::error::TryRecvError::Closed)
+        };
+        assert_eq!(observed.try_recv(), expected, "second writer {order:?}");
+    }
+
+    /// The second request is the first opportunity to collect the old writer. A stop
+    /// can have arrived in the meantime, even when both halves are now finished.
+    #[tokio::test(start_paused = true)]
+    async fn two_uploads_across_a_stop() {
+        use std::time::Duration;
+        use Step::{Finished, Released, Request, Stop};
+
+        let mut outcomes = [0; 2];
+        for [x, y] in [[Finished, Released], [Released, Finished]] {
+            for [a, b, c] in [[Stop, x, y], [x, Stop, y], [x, y, Stop]] {
+                for order in [
+                    [Request, a, b, c],
+                    [a, Request, b, c],
+                    [a, b, Request, c],
+                    [a, b, c, Request],
+                ] {
+                    let allowed = matches!(
+                        order,
+                        [Finished, Released, Request, Stop] | [Released, Finished, Request, Stop]
+                    );
+                    tokio::time::timeout(Duration::from_secs(1), replay(order, allowed))
+                        .await
+                        .unwrap_or_else(|_| panic!("the owner did not finish {order:?}"));
+                    outcomes[usize::from(allowed)] += 1;
+                }
+            }
+        }
+        assert_eq!(outcomes, [22, 2]);
+    }
+
     #[tokio::test]
     async fn a_stop_closes_admission_before_the_owner_drains() {
         let owner = Owner::new();
