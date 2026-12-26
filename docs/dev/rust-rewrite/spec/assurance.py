@@ -556,9 +556,9 @@ def faults(lines, sources):
     # This one ran and was refused.
     yield "does not watch over an assumption", assumes(watched=["driver crawler_stages::bug_knows_everything"])
     yield "does not watch over an assumption", assumes(watched=["planted/crawler-stages.toml: a stage ends"])
-    # Only a proof notices it.
+    # A good rule cannot stand in for a missing list beside it.
     yield "does not watch over an assumption", assumes(
-        watched=["planted/stage-ledger.toml: the items of a dropped batch are in no counter"])
+        watched=["rule stage-books", "planted/nobody.toml: a batch goes missing"])
 
     # A level without evidence, or with the wrong kind of it.
     yield "level 1 needs a `spec`", decoder(levels=[1])
