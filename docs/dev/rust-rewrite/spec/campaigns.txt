@@ -1175,7 +1175,7 @@ driver stage_ledger::bug_refuses_everything                       works  refused
 driver stage_ledger::bug_forgets_a_batch                          works  diverges
 driver stage_ledger::bug_has_a_higher_limit                       works  diverges at State::init in free
 driver stage_ledger::bug_has_a_lower_limit                        works  diverges at State::init in free
-driver stage_ledger::bug_waits_for_a_larger_batch                 works  diverges
+driver stage_ledger::bug_waits_for_a_larger_batch                 works  diverges at State::take in says
 
 driver program_frame::frame                                               works  ok in 150 runs, 13 of 14 actions
     never State::client_reads: most of its runs end before the work begins, and `frame_once_it_works` gets there
