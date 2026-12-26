@@ -115,14 +115,13 @@ async fn a_commit_without_a_reply_costs_nothing() {
     database.drop().await;
 }
 
-/// It gives up after three attempts, and then says that it doesn't know. The next
-/// batch is saved.
+/// It gives up a torrent after three attempts, and then says that it doesn't know. The next one is saved.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
 async fn three_commits_without_a_reply_are_unknown() {
     let database = Database::copy("silence").await;
-    let mut crawler = Crawler::start(&database, "one", 3).await;
-    let batch = torrents("lost", 3);
+    let mut crawler = Crawler::start(&database, "one", 1).await;
+    let batch = torrents("lost", 1);
     assert_eq!(crawler.save(&database, &batch).await, Stop::Commits);
     for _ in 0..2 {
         let stop = crawler.end(&database, Fate::RolledBack).await;
@@ -132,15 +131,46 @@ async fn three_commits_without_a_reply_are_unknown() {
     let stop = crawler.end(&database, Fate::RolledBack).await;
     assert_eq!(stop, Stop::Ended);
     let unknown = Counted {
-        unknown: 3,
+        unknown: 1,
         ..Counted::default()
     };
     assert_eq!(crawler.counted(), unknown);
     assert_eq!(saved(&database, &batch).await, 0);
 
-    let next = torrents("next", 3);
+    let next = torrents("next", 1);
     assert_eq!(crawler.save(&database, &next).await, Stop::Commits);
     commit(&database, &mut crawler, &next).await;
+
+    crawler.kill(&database).await;
+    database.drop().await;
+}
+
+/// A batch of several is halved after three attempts, and nobody hears of the first half either. That costs
+/// the others nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
+async fn a_batch_in_doubt_is_halved() {
+    let database = Database::copy("doubt").await;
+    let mut crawler = Crawler::start(&database, "one", 3).await;
+    let batch = torrents("doubt", 3);
+    assert_eq!(crawler.save(&database, &batch).await, Stop::Commits);
+    // Three times all of them, and three times the first one.
+    for _ in 0..6 {
+        let stop = crawler.end(&database, Fate::RolledBack).await;
+        assert_eq!(stop, Stop::Rests);
+        assert_eq!(crawler.again(&database).await, Stop::Commits);
+    }
+    let stop = crawler.end(&database, Fate::Acknowledged).await;
+    assert_eq!(stop, Stop::Ended);
+    let counted = Counted {
+        saved: 2,
+        unknown: 1,
+        halved: 1,
+        ..Counted::default()
+    };
+    assert_eq!(crawler.counted(), counted);
+    assert_eq!(saved(&database, &batch[..1]).await, 0);
+    assert_eq!(saved(&database, &batch).await, 2);
 
     crawler.kill(&database).await;
     database.drop().await;
