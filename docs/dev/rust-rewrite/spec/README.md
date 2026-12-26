@@ -251,6 +251,7 @@ in `late_because`. For the broken models in `campaigns.txt`, CI only shows which
 | What a torrent search finds, over JSON and in Go | `bitmagnet-api`, `bitmagnet-service`, `bitmagnet-search-query`, `internal/gql` | `bitmagnet-api/tests/go_parity/` | `go_parity/main.rs`, which starts both servers | `cargo test --test go_parity` |
 | What the web app asks, and what it shows meanwhile | `webui-react/src/api` | `webui_question.spock` | `drive-webui-question.sh`, `webui-react/src/test/drive.tsx` | `campaigns.py drivers`, in the job `drive-webui` of `webui-react-client.yml` |
 | What the web app makes of the answers, over GraphQL and over JSON | `webui-react/src/api/graphql.ts` and `json.ts`, beside both servers | the requests of the app's own client, in `webui-react/src/test/recorded/requests.json` | `go_parity/recorded.rs`, which compares the answers of both servers with `answers.json`, and `sameAnswers.test.ts`, which reads them | `cargo test --test go_parity`, and `pnpm test` |
+| What the web app changes over JSON | `webui-react/src/api/json.ts` | the requests of the app's own client, in `webui-react/src/test/recorded/changes.json` | `changes_pg.rs`, which sends them to the API and looks into the database, and `changes.test.ts`, which writes them | `cargo test --test changes_pg`, and `pnpm test` |
 | The files of the Parquet store | `bitmagnet-parquet`, `bitmagnet-common/src/on_disk.rs` | `parquet_publish.spock`, `parquet_fold.spock`, histories in `publish_pg/` | `drive-parquet-publish.sh`, `publish_drive.rs`, `publish_pg/`, `merge_memory.rs` | `campaigns.py drivers`, `cargo test --test publish_pg`, and `--test merge_memory` in the job `docker-filesearch` |
 | A split of the places that follows the measurements | none: design only | `stage_tuner/`, `stage_gate.spock`, `stage_tuner.spock` | none | `campaigns.py models` and `charts` |
 | Who owns the queue | none: design only | `queue_ownership.spock` | none | `campaigns.py models` |
@@ -2147,7 +2148,7 @@ spock test docs/dev/rust-rewrite/spec/dht_loop.spock     # needs no database
 A person types faster than a server answers. So a page of the web app (`webui-react`) can have a question,
 the answer to the one before, and a request that nobody waits for any more. `webui_question.spock` is the
 model of one page and its requests. A step is something that happens to it: the page asks another question,
-an answer, an error or nothing comes, somebody changes a torrent, the page closes. These hold in all of the
+an answer, an error or nothing comes, somebody changes something, the page closes. These hold in all of the
 95,499 states of `question`, with 3 questions and 4 requests:
 
 - The page waits for one request at most, and only for one about its question.
@@ -2158,7 +2159,11 @@ an answer, an error or nothing comes, somebody changes a torrent, the page close
 - A late answer changes nothing. One that the page waits for is shown.
 - Each question goes the way that was chosen when the page was loaded, over GraphQL or over JSON, also after
   an error. A change is sent once, so never both ways. `both_ways` looks at this with every list that a server
-  can deliver the page with, and with 3 requests, in 30,384 states. The way changes nothing about the rest.
+  can deliver the page with, and with 3 requests, in 120,432 states. The way changes nothing about the rest.
+- Over JSON, the server can do a change in parts, and says each time how much is left. That is how it purges
+  the queue, 10,000 jobs at a time. Only then the app sends the same request again, and it stops if there isn't less
+  left than before, as others can add jobs meanwhile. After the first part it no longer says that nothing was
+  done, but that a part was.
 - Each question and each change ends, also if the server never answers (`every_question_ends`, with 2
   questions and 4 requests).
 
@@ -2174,8 +2179,9 @@ got and from what React Query remembers. The broken versions are edits in the re
 `webui-react/scripts/drive.mjs` makes while it loads, but for `bug_the_last_answer_wins`: that is a page
 that asks by itself.
 
-A history can begin with a list. The app can't send a change over JSON yet, so the driver also shows that a
-name on the list that this build can't do stays at GraphQL.
+A history can begin with a list. The driver's page asks for the jobs of a queue, and its change is the purge, as
+that is the one that can come in parts. Chance seldom picks the steps for that one after the other, so
+`real_client_in_parts` and its two broken versions have no others.
 
 Not in here: two pages that ask the same, two changes at once, the pages themselves, and what an answer says.
 If the server makes a change after the app has given up on it and asked again, the page doesn't learn of it.

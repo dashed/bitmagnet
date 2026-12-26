@@ -1276,11 +1276,11 @@ A page never shows an old answer as if it were the one to its question, and neve
 - **Owner:** `webui-react/src/api/choose.ts`, `webui-react/src/api/client.ts`, `webui-react/src/api/questions.ts`, `webui-react/src/api/hooks.ts`
 - **Programs:** `webui-react`
 - **Ways around it:** A page that asks by itself. ESLint refuses `fetch`, React Query and the generated types outside `src/api`, and `src/api/bypass.test.ts` tries each of these. Someone could still switch the rule off for a line.
-- **Now:** L1, L2, L3. One client asks for all pages, over GraphQL or JSON. It gives up what nobody waits for, has the time limit, and asks again after a change, however that has ended. If the answer to a change is lost, it says that nobody knows. Which API each thing goes over is decided once, when the page is loaded, and a change is sent once.
+- **Now:** L1, L2, L3. One client asks for all pages, over GraphQL or JSON. It gives up what nobody waits for, has the time limit, and asks again after a change, however that has ended. If the answer to a change is lost, it says that nobody knows. Which API each thing goes over is decided once, when the page is loaded, and a change is sent once, or once more after each part that the server has done.
 - **Specification:** `docs/dev/rust-rewrite/spec/webui_question.spock`
 - **Evidence:** `model webui_question::*`, `driver webui_question::*`
-- **Refused:** L2: 8 in the same campaigns; L3: 9 in the same campaigns
-- **Bounds:** One page, 3 questions, 4 requests and one change at a time in the model. 3 requests with each list of what goes over JSON. 100 histories of 40 steps for the real client, where questions go over either API and changes only over GraphQL. What an answer says is not in here.
+- **Refused:** L2: 10 in the same campaigns; L3: 11 in the same campaigns
+- **Bounds:** One page, 3 questions, 4 requests and one change at a time in the model. 3 requests with each list of what goes over JSON, and at most 2 left of a change after a part of it. 100 histories of 40 steps for the real client, and 20 with nothing but a change in parts. What an answer says is not in here.
 - **Missing:** Two pages with the same question at once. A change that the server makes only after the app has given up on it and asked again: the page says that this can be, but doesn't show it.
 - **Architecture:** None.
 - **Way to L3:** None beyond this.

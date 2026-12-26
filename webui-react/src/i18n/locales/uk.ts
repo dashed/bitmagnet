@@ -192,7 +192,6 @@ const uk = {
       reprocessLocalSearch: "Зіставити контент через локальний пошук",
       reprocessOrphansOnly: "Обробляти лише «сиротливі» торренти",
       reprocessPending: "Завдання додано в чергу",
-      reprocessPurge: "Очистити завдання черги",
       title: "Адміністратор",
     },
     facets: {
