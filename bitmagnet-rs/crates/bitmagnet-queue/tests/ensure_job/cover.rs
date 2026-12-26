@@ -127,6 +127,27 @@ async fn without_its_jobs_nothing_is_changed() {
     database.drop().await;
 }
 
+/// This program and PostgreSQL have the same limit. Here PostgreSQL is always the first to notice.
+#[tokio::test]
+#[ignore = "requires BITMAGNET_QUEUE_TEST_DATABASE_URL naming a migrated PostgreSQL database"]
+async fn it_makes_no_difference_who_notices_the_limit() {
+    let database = Database::copy("cover_limit").await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION test_limit() RETURNS trigger LANGUAGE plpgsql AS \
+         $$BEGIN RAISE EXCEPTION 'the limit' USING ERRCODE = '57014'; END$$; \
+         CREATE TRIGGER test_limit BEFORE INSERT ON queue_jobs \
+         FOR EACH ROW EXECUTE FUNCTION test_limit()",
+    )
+    .execute(&database.pool)
+    .await
+    .expect("end each insert");
+    let saved = save(&database, [&[A], &[]], in_pairs()).await;
+    let late = matches!(&saved, Err(NotCovered::Failed(BoundedError::TimedOut)));
+    assert!(late, "{saved:?}");
+    assert!(database.changes().await.is_empty());
+    database.drop().await;
+}
+
 #[tokio::test]
 #[ignore = "requires BITMAGNET_QUEUE_TEST_DATABASE_URL naming a migrated PostgreSQL database"]
 async fn a_statement_says_which_torrents_it_has_changed() {

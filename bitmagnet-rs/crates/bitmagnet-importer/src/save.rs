@@ -103,18 +103,7 @@ impl<F: FnMut(&[Numbered], &Ended) + Send> SaveInParts for Group<'_, F> {
     }
 }
 
-/// PostgreSQL's code for a statement that it ended early.
-const QUERY_CANCELED: &str = "57014";
-
 /// What it means that a statement has failed.
-///
-/// PostgreSQL has the same limit as this program, and either can be the first to notice that it is
-/// reached. That must not make a difference.
 fn refused(error: sqlx::Error) -> SaveError {
-    let code = error.as_database_error().and_then(|error| error.code());
-    if code.as_deref() == Some(QUERY_CANCELED) {
-        BoundedError::TimedOut.into()
-    } else {
-        BoundedError::from(error).into()
-    }
+    BoundedError::in_step(error).into()
 }

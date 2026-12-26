@@ -67,7 +67,7 @@ impl Cover for AfterCommit {
         statement
             .execute(&mut *transaction)
             .await
-            .map_err(BoundedError::from)?;
+            .map_err(BoundedError::in_step)?;
         Ok(())
     }
 }

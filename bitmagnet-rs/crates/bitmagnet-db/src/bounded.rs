@@ -33,6 +33,22 @@ pub enum BoundedError {
     Database(#[from] sqlx::Error),
 }
 
+impl BoundedError {
+    /// What it means that a statement in a step of [`Write`](crate::Write) has failed.
+    ///
+    /// PostgreSQL has the same limit as this program there, and either can be the first to notice that
+    /// it is reached. That must not make a difference.
+    #[must_use]
+    pub fn in_step(error: sqlx::Error) -> Self {
+        match error {
+            sqlx::Error::Database(error) if error.code().as_deref() == Some(QUERY_CANCELED) => {
+                Self::TimedOut
+            }
+            error => error.into(),
+        }
+    }
+}
+
 /// For whoever tells only PostgreSQL's errors apart.
 impl From<BoundedError> for sqlx::Error {
     fn from(error: BoundedError) -> Self {
