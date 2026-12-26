@@ -352,8 +352,8 @@ A server of the JSON API has up to 16 connections for reading: these, and the 10
 the other role.
 
 Go starts up to three statements for a page: the plain one, after a quarter of a second the same
-without sequential scans, and for some searches at once one that collects up to 50,000 hits. It has no
-bound for all searches together.
+without sequential scans, and for some searches at once one that collects all hits first. That one gives
+up if there are 50,000 or more, and ours has no such bound. Go has no bound for all searches together.
 
 ## Torrents with an equal value are in the order of their `id`
 
