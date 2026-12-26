@@ -239,6 +239,27 @@ impl State {
         }
     }
 
+    // Only what leads to a second statement that loses, over and over.
+    action a_second_that_loses(self) -> State {
+        any {
+            self.ask(0),
+            self.gets_late(0),
+            any r in {r for r in {0} if r in self.late} {
+                self.answers_it(r, First)
+            },
+        }
+    }
+
+    // Two reads are late, and the second statement of one of them fails. Then the other one gets its place.
+    action a_second_that_fails(self) -> State {
+        any {
+            any r in {0, 1} { self.ask(r), self.gets_late(r), },
+            any r in {r for r in {0, 1} if self.late == {0, 1}} {
+                self.fails(r, Second)
+            },
+        }
+    }
+
     // --- Rules. They do not ask how the code works.
 
     fn no_more_run_than_there_are_connections(self) -> Bool {
@@ -335,6 +356,18 @@ model two_statements_with_two_connections {
 model two_statements_with_one_connection {
     ..two_statements;
     const CONNECTIONS = 1;
+}
+
+// Ways to what comes late if chance picks the steps. Each is one way, so it has few states.
+
+model a_second_loses {
+    ..two_statements;
+    next = State::a_second_that_loses;
+}
+
+model a_second_fails {
+    ..two_statements;
+    next = State::a_second_that_fails;
 }
 
 // What the rules refuse.
@@ -444,4 +477,21 @@ test the_racer_with_two_connections {
     strategy = random;
     disabled_every = 10;
     expect = ok;
+}
+
+// No step that the model refuses is tried in these two. They leave out much that the code is right to take.
+test a_second_statement_loses {
+    ..the_racer;
+    model = a_second_loses;
+    seeds = 3;
+    steps = 9;
+    disabled_every = 0;
+}
+
+test a_second_statement_fails {
+    ..the_racer;
+    model = a_second_fails;
+    seeds = 3;
+    steps = 9;
+    disabled_every = 0;
 }

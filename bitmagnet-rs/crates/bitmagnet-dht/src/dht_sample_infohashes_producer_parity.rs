@@ -761,6 +761,7 @@ async fn ordered_prefix_replays_with_exact_retained_handles_and_attempted_third_
             let _ = shutdown_rx.await;
         },
         |_| std::future::pending::<()>(),
+        |_| 0,
         move |index, handle| {
             attempted_for_hook
                 .lock()

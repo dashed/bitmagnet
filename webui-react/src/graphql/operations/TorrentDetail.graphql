@@ -19,6 +19,7 @@ query TorrentDetail($infoHashes: [Hash20!]!, $limit: Int) {
           label
         }
         torrent {
+          createdAt
           name
           size
           filesStatus

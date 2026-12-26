@@ -9,7 +9,6 @@ bitmagnet-bloom StableBloomGeometry::encoded_bytes
 bitmagnet-bloom StableBloomGeometry::hash_functions
 bitmagnet-bloom StableBloomGeometry::max_cell_value
 bitmagnet-bloom StableBloomGeometry::packed_bytes
-bitmagnet-commit-trace Image::apply
 bitmagnet-common Config
 bitmagnet-common LIVENESS_PATH
 bitmagnet-common LONGEST_WAIT_SECS
@@ -22,10 +21,6 @@ bitmagnet-common register_gauge
 bitmagnet-common register_int_gauge
 bitmagnet-db DbConfig::from_compatible_lookup
 bitmagnet-db GOOSE_VERSION_HISTORY_SQL
-bitmagnet-db InTheWay
-bitmagnet-db SavesInParts
-bitmagnet-db SavesInParts::in_the_way
-bitmagnet-db SavesInParts::new
 bitmagnet-dht DHT_DISCOVERY_QUEUE_CAPACITY
 bitmagnet-dht DHT_RUNTIME_HEALTH_INITIAL_GRACE
 bitmagnet-dht DHT_RUNTIME_HEALTH_SUCCESS_FRESHNESS
@@ -212,7 +207,6 @@ bitmagnet-model Content::content_ref
 bitmagnet-model ContentRef
 bitmagnet-model FileType::from_path
 bitmagnet-model FileType::to_proto_value
-bitmagnet-model TorrentFileSummary::from_files
 bitmagnet-parquet AGG_EXT
 bitmagnet-parquet AGG_TORRENT_EXT
 bitmagnet-parquet FACT

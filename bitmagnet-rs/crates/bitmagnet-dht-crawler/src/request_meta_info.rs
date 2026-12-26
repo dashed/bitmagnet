@@ -606,8 +606,8 @@ impl RequestMetaInfoAttemptObserver for Attempts<'_> {
         self.is_running = false;
         self.counts.busy_attempts.one();
         if is_over {
-            self.was_busy = true;
             self.left -= 1;
+            self.was_busy = true;
             self.counts.busy.one();
         }
     }
@@ -1357,56 +1357,108 @@ mod tests {
         }
     }
 
-    /// The first peer fails in this way, and the second takes longer than the time that is left. Only
-    /// a busy address counts for less than the time: the hash had its turn.
+    /// Every two things that can go wrong with the peers of a hash. All ten pairs can happen together, and
+    /// the reason is the one that is higher up here. Before the test looks at it, both were noticed.
+    ///
+    /// Metadata that nobody can read has no counter of its own. There this sees only that the peer has
+    /// failed, and that it gives the hash its reason is what the case with this peer alone shows.
     #[tokio::test(start_paused = true)]
-    async fn it_says_how_a_lookup_ends_whose_time_is_up() {
+    async fn of_two_reasons_it_gives_the_first() {
         use bitmagnet_dht::DhtWhichHashesRest;
         use DhtPeerWireMetaInfoRequesterError::{Budget, Parse};
 
-        type Fails = fn() -> RequestMetaInfoCollaboratorError;
-        let cases: [(Fails, &str, u64); 4] = [
-            (|| boxed_error("peer failed"), "failed", 1),
-            (
-                || DhtRateLimitWaitError::WouldExceedDeadline.into(),
-                "failed",
-                1,
-            ),
-            (|| Budget(BudgetError::NoRoom).into(), "no_room", 0),
-            (|| Parse(ParseInfoError::TooLarge).into(), "unreadable", 0),
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Peer {
+            /// It has the metadata of the hash, but nobody can read that.
+            Unreadable,
+            /// There is no memory for its metadata.
+            NoRoom,
+            /// It is busy once. In its second turn it says nothing until the time is up.
+            Silent,
+            /// It is busy in both turns.
+            Busy,
+            Fails,
+        }
+        use Peer::{Busy, Fails, NoRoom, Silent, Unreadable};
+        /// With the end of the lookup.
+        const REASONS: [(Peer, &str); 5] = [
+            (Unreadable, "unreadable"),
+            (NoRoom, "no_room"),
+            // The hash had its turn, so it rests like one whose peers all fail.
+            (Silent, "failed"),
+            (Busy, "busy"),
+            (Fails, "failed"),
         ];
-        for (fails, end, out_of_time) in cases {
+        const BUSY: DhtRateLimitWaitError = DhtRateLimitWaitError::WouldExceedDeadline;
+
+        let mut cases = Vec::new();
+        for (at, (first, end)) in REASONS.into_iter().enumerate() {
+            cases.push((vec![first], first, end));
+            for (second, _) in REASONS.into_iter().skip(at + 1) {
+                cases.push((vec![first, second], first, end));
+                cases.push((vec![second, first], first, end));
+            }
+        }
+        // Nobody is asked after the silent one.
+        cases.retain(|(peers, ..)| !peers.contains(&Silent) || peers.last() == Some(&Silent));
+        assert_eq!(cases.len(), 5 + 2 * 10 - 4);
+
+        for (peers, reason, end) in cases {
+            let answers = peers.clone();
+            let was_silent = AtomicBool::new(false);
             let (input, worker, stats, _output, _) = worker(
                 1,
                 requester(move |_, peer| {
-                    Box::pin(async move {
-                        if peer != addr(1) {
-                            pending::<()>().await;
+                    let peer = answers[usize::from(peer.port() - 10_000)];
+                    let error: RequestMetaInfoCollaboratorError = match peer {
+                        Unreadable => Parse(ParseInfoError::TooLarge).into(),
+                        NoRoom => Budget(BudgetError::NoRoom).into(),
+                        Silent if was_silent.swap(true, TestOrdering::Relaxed) => {
+                            return Box::pin(pending());
                         }
-                        Err(fails())
-                    })
+                        Silent | Busy => BUSY.into(),
+                        Fails => boxed_error("peer failed"),
+                    };
+                    Box::pin(ready(Err(error)))
                 }),
                 allowing_checker(),
                 successful_blocker(),
             );
             let tried = DhtTriedInfoHashes::new(Some(DhtWhichHashesRest::Count));
-            input
-                .send(request(1, vec![addr(1), addr(2)]))
-                .await
-                .unwrap();
+            let addrs = (0..).map(addr).take(peers.len()).collect();
+            input.send(request(1, addrs)).await.unwrap();
             drop(input);
+            let began = Instant::now();
             worker
                 .telling(Lookups::heard_by(tried.clone()))
                 .run(pending())
                 .await;
 
-            let case = fails().to_string();
+            let case = format!("{peers:?}");
+            let stats = stats.snapshot();
+            let how_many =
+                |of: &[Peer]| peers.iter().filter(|peer| of.contains(peer)).count() as u64;
+            assert_eq!(
+                (
+                    stats.request_attempts_failed,
+                    stats.request_attempts_no_memory,
+                    stats.peer_occurrences_busy,
+                    began.elapsed() >= TIME_FOR_ONE_HASH,
+                ),
+                (
+                    how_many(&[Unreadable, NoRoom, Silent, Fails]),
+                    how_many(&[NoRoom]),
+                    how_many(&[Busy]),
+                    peers.contains(&Silent),
+                ),
+                "not all of {case} was noticed"
+            );
             let ends = tried.counts().lookups.into_iter();
             let ends: Vec<_> = ends.filter(|(_, count)| *count > 0).collect();
             assert_eq!(ends, [(["as_before", "0", end], 1)], "{case}");
-            let stats = stats.snapshot();
-            assert_eq!(stats.out_of_time, out_of_time, "{case}");
-            assert_eq!(stats.all_peers_failed, 1 - out_of_time, "{case}");
+            let is_time = u64::from(reason == Silent);
+            assert_eq!(stats.out_of_time, is_time, "{case}");
+            assert_eq!(stats.all_peers_failed, 1 - is_time, "{case}");
             assert_normal_conservation(stats);
         }
     }

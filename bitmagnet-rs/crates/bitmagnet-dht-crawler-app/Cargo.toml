@@ -29,6 +29,7 @@ tracing.workspace = true
 [dev-dependencies]
 bitmagnet-blocking = { path = "../bitmagnet-blocking" }
 bitmagnet-campaign = { path = "../bitmagnet-campaign" }
+bitmagnet-commit-trace = { path = "../bitmagnet-commit-trace" }
 bitmagnet-crawler-network = { path = "../bitmagnet-crawler-network" }
 bitmagnet-model = { path = "../bitmagnet-model" }
 serde_json.workspace = true

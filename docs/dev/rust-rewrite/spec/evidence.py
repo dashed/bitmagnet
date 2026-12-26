@@ -5,6 +5,7 @@ owner. The name of the line says that. For a test that has no such name, the gua
 owner it runs. A line counts as a control only if something ran and was refused.
 """
 
+import posixpath
 import re
 import tomllib
 from fnmatch import fnmatchcase
@@ -313,7 +314,8 @@ def bugs_for_tests(name):
         for catch in bug.unproven:
             folder = proof_controls.folder_of(bug)
             lines |= {f"proof {proof_controls.promises(folder)[name]}" for name in catch.loses}
-        yield f"bitmagnet-rs/{bug.file}", lines
+        # A role is beside the workspace.
+        yield posixpath.normpath(f"bitmagnet-rs/{bug.file}"), lines
 
 
 @cache

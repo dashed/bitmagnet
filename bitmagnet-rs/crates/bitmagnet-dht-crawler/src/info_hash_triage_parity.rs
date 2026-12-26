@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 use std::future::pending;
-use std::io;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -333,7 +332,7 @@ impl ScriptFilter {
 
 #[async_trait]
 impl DhtInfoHashBlockFilter for ScriptFilter {
-    async fn filter(&self, info_hashes: &[Id20]) -> Result<Vec<Id20>, TriageCollaboratorError> {
+    async fn filter(&self, info_hashes: &[Id20]) -> Result<Vec<Id20>, DhtLookupError> {
         self.calls.lock().unwrap().push(info_hashes.to_vec());
         match self
             .steps
@@ -343,7 +342,8 @@ impl DhtInfoHashBlockFilter for ScriptFilter {
             .expect("scripted filter step")
         {
             Step::Ok(result) => Ok(result),
-            Step::Err(message) => Err(Box::new(io::Error::other(message))),
+            // Go drops the batch after every error. Here that is so after an answer that can't be used.
+            Step::Err(message) => Err(DhtLookupError::unusable(message)),
         }
     }
 }
@@ -371,7 +371,7 @@ impl DhtTorrentTriageLookup for ScriptLookup {
     async fn lookup(
         &self,
         info_hashes: &[Id20],
-    ) -> Result<Vec<DhtTorrentTriageRow>, TriageCollaboratorError> {
+    ) -> Result<Vec<DhtTorrentTriageRow>, DhtLookupError> {
         self.calls.lock().unwrap().push(info_hashes.to_vec());
         match self
             .steps
@@ -381,14 +381,12 @@ impl DhtTorrentTriageLookup for ScriptLookup {
             .expect("scripted lookup step")
         {
             Step::Ok(result) => Ok(result),
-            Step::Err(message) => Err(Box::new(io::Error::other(message))),
+            // Go drops the batch after every error. Here that is so after an answer that can't be used.
+            Step::Err(message) => Err(DhtLookupError::unusable(message)),
         }
     }
 
-    async fn saved_under_other_hash(
-        &self,
-        _: &[Id20],
-    ) -> Result<HashSet<Id20>, TriageCollaboratorError> {
+    async fn saved_under_other_hash(&self, _: &[Id20]) -> Result<HashSet<Id20>, DhtLookupError> {
         Ok(HashSet::new())
     }
 }
@@ -779,6 +777,7 @@ fn worker_config(input: &Input) -> DhtInfoHashTriageConfig {
         rescrape_threshold: Duration::from_secs(
             input.rescrape_threshold_seconds.try_into().unwrap(),
         ),
+        pause: Duration::ZERO,
     }
 }
 
