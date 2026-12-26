@@ -8,6 +8,7 @@
 //! Each step plays the whole conversation again, with a new connection, and then the peer closes its side. A
 //! requester that wants to hear more finds the end of the stream, and so nobody has to guess how long to wait for it.
 
+use std::future::ready;
 use std::io::{BufRead as _, ErrorKind, Write as _};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
@@ -17,7 +18,7 @@ use bitmagnet_metadata_exchange::PIECE_SIZE;
 use bitmagnet_metainfo::ParseInfoError;
 use serde_json::{json, Value};
 use sha1::{Digest as _, Sha1};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpListener;
 use tokio::runtime::Runtime;
 use tokio::task::JoinHandle;
@@ -27,7 +28,8 @@ use super::{
     DhtPeerWireMetaInfoRequesterError as Error, DhtPeerWireMetaInfoRequesterStage as Stage,
     EXTENSION_HANDSHAKE_REQUEST, HANDSHAKE_SIZE,
 };
-use crate::budget::{Budget, HELD_LIMIT};
+use crate::budget::{Budget, DhtHeldInfo, HELD_LIMIT};
+use crate::request_meta_info::DhtMetaInfoFailure;
 
 const US: [u8; 20] = *b"-XX0001-us0123456789";
 const PEER: [u8; 20] = *b"-YY0001-peer01234567";
@@ -35,9 +37,10 @@ const PEER: [u8; 20] = *b"-YY0001-peer01234567";
 /// What the peer says it is, before its hash and its ID. It knows the extension protocol.
 const GREETING: &[u8; 28] = b"\x13BitTorrent protocol\0\0\0\0\0\x10\0\0";
 
-/// A torrent whose metadata has exactly this size. The key of its padding sorts after all others, as it has to.
+/// A torrent that may be saved, whose metadata has exactly this size. The key of its padding sorts after all others, as it has to.
 pub(super) fn metadata(size: usize) -> Vec<u8> {
-    let start = "d6:lengthi1e4:name4:name12:piece lengthi16384e6:pieces20:aaaaaaaaaaaaaaaaaaaa2:zz";
+    let start =
+        "d6:lengthi1024e4:name8:metadata12:piece lengthi16384e6:pieces20:aaaaaaaaaaaaaaaaaaaa2:zz";
     let all = |padding: usize| start.len() + padding.to_string().len() + 1 + padding + 1;
     let padding = (0..size).find(|padding| all(*padding) == size);
     let padding = padding.expect("no size here is one that a longer number skips");
@@ -50,19 +53,19 @@ pub(super) fn metadata(size: usize) -> Vec<u8> {
 }
 
 /// A BitTorrent message.
-pub(super) fn message(body: &[u8]) -> Vec<u8> {
+pub(crate) fn message(body: &[u8]) -> Vec<u8> {
     let mut message = u32::try_from(body.len()).unwrap().to_be_bytes().to_vec();
     message.extend(body);
     message
 }
 
 /// A message about metadata, under the number that the requester has given out for them.
-pub(super) fn about_metadata(header: &str, bytes: &[u8]) -> Vec<u8> {
+pub(crate) fn about_metadata(header: &str, bytes: &[u8]) -> Vec<u8> {
     message(&[b"\x14\x01", header.as_bytes(), bytes].concat())
 }
 
 /// What the peer has got in the meantime.
-pub(super) struct Heard(Vec<u8>);
+pub(crate) struct Heard(Vec<u8>);
 
 impl Heard {
     /// The numbers of the pieces that it was asked for, and under which number each time.
@@ -88,21 +91,21 @@ impl Heard {
 
 /// What a peer does when it has said everything.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum PeerEnd {
+pub(crate) enum PeerEnd {
     Closes,
     /// The connection stays until the other side leaves.
     FallsSilent,
 }
 
 /// A peer on this machine that sends these parts, one after the other.
-pub(super) struct Peer {
-    pub(super) address: SocketAddr,
+pub(crate) struct Peer {
+    pub(crate) address: SocketAddr,
     /// Ends with the connection.
-    pub(super) talk: JoinHandle<Heard>,
+    pub(crate) talk: JoinHandle<Heard>,
 }
 
 impl Peer {
-    pub(super) async fn start(parts: Vec<Vec<u8>>, end: PeerEnd) -> Self {
+    pub(crate) async fn start(parts: Vec<Vec<u8>>, end: PeerEnd) -> Self {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
         let talk = tokio::spawn(async move {
@@ -138,6 +141,54 @@ impl Peer {
     }
 }
 
+impl DhtPeerWireMetaInfoRequester {
+    /// As `request`, but the peer may be on this machine.
+    pub(crate) async fn request_anybody(
+        &self,
+        info_hash: Id20,
+        address: SocketAddr,
+    ) -> Result<DhtHeldInfo, DhtMetaInfoFailure> {
+        self.ask_anybody(info_hash, address)
+            .await
+            .map_err(DhtMetaInfoFailure::from)
+    }
+
+    async fn ask_anybody(
+        &self,
+        info_hash: Id20,
+        address: SocketAddr,
+    ) -> Result<DhtHeldInfo, Error> {
+        let SocketAddr::V4(peer) = address else {
+            panic!("{address} is not an IPv4 address");
+        };
+        let connection = async {
+            let passed = Door::new(Reach::Anybody).pass(address).unwrap();
+            let opened = passed.connect().await;
+            opened.map_err(|source| Error::Connect { peer, source })
+        };
+        self.request_ipv4_with_connector(info_hash, peer, connection)
+            .await
+    }
+
+    /// As `request`, with a peer at the other end of this stream.
+    pub(crate) async fn request_through<S>(
+        &self,
+        info_hash: Id20,
+        peer: SocketAddr,
+        stream: S,
+    ) -> Result<DhtHeldInfo, DhtMetaInfoFailure>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let SocketAddr::V4(peer) = peer else {
+            panic!("{peer} is not an IPv4 address");
+        };
+        self.request_ipv4_with_connector(info_hash, peer, ready(Ok(stream)))
+            .await
+            .map_err(DhtMetaInfoFailure::from)
+    }
+}
+
 /// What the real requester makes of the peer at this address, in the words of the model.
 pub(super) async fn request(
     address: SocketAddr,
@@ -152,18 +203,8 @@ pub(super) async fn request(
             request_timeout,
         },
     );
-    let SocketAddr::V4(peer) = address else {
-        panic!("{address} is not an IPv4 address");
-    };
-    let connection = async {
-        let passed = Door::new(Reach::Anybody).pass(address).unwrap();
-        let opened = passed.connect().await;
-        opened.map_err(|source| Error::Connect { peer, source })
-    };
     let hash_to_ask = Id20::from_slice(&hash).unwrap();
-    let result = requester
-        .request_ipv4_with_connector(hash_to_ask, peer, connection)
-        .await;
+    let result = requester.ask_anybody(hash_to_ask, address).await;
     match result {
         Ok(info) if info.info_hash_v1() == Some(hash) => "Got",
         Ok(_) => "it has got the metadata of another torrent",
@@ -201,7 +242,7 @@ pub(super) async fn request(
 }
 
 /// The hello of a peer that was asked for this torrent.
-pub(super) fn greeting(how: &str, hash: [u8; 20]) -> Vec<u8> {
+pub(crate) fn greeting(how: &str, hash: [u8; 20]) -> Vec<u8> {
     let mut greeting = [&GREETING[..], &hash, &PEER].concat();
     match how {
         "AsAsked" => {}

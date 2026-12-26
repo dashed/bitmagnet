@@ -7,14 +7,16 @@
 
 use std::collections::VecDeque;
 use std::future::Future;
+use std::marker::PhantomData;
 use std::num::{NonZeroU64, NonZeroUsize};
+use std::ops::Deref;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use bitmagnet_stage_ledger::{Counts, Ending, Entry, Ledger};
 use tokio::time::Instant;
 
-use super::{as_usize, Stage};
+use super::{as_usize, Reason, Stage, REASONS};
 
 /// The places of a stage, each for one batch at work, and what they do.
 ///
@@ -56,8 +58,67 @@ pub struct DhtCrawlerStagePlaces {
 ///
 /// The lock is held for one step of the [`Ledger`], and never while anything waits. So
 /// whoever reads the counts sees them between two steps, where the sums are right.
-#[derive(Clone, Default)]
-pub(crate) struct Books(Arc<OnceLock<Mutex<Timed>>>);
+///
+/// `R` are the reasons of the stage, so nobody can ask them for one of another stage.
+pub(crate) struct Books<R>(Arc<OnceLock<Mutex<Timed>>>, PhantomData<fn(R)>);
+
+impl<R> Clone for Books<R> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0), PhantomData)
+    }
+}
+
+impl<R> Default for Books<R> {
+    fn default() -> Self {
+        Self(Arc::default(), PhantomData)
+    }
+}
+
+/// Why the items that are worked are through. They add up to [`Counts::worked`].
+#[derive(Clone, Copy, Default)]
+struct Worked {
+    went_on: u64,
+    /// By the index of the [`Reason`].
+    left: [u64; REASONS],
+}
+
+#[derive(Clone, Copy)]
+enum Why {
+    WentOn,
+    /// They left, for the reason with this index.
+    Left(usize),
+}
+
+impl Worked {
+    fn count(&mut self, items: u64, why: Why) {
+        *match why {
+            Why::WentOn => &mut self.went_on,
+            Why::Left(reason) => &mut self.left[reason],
+        } += items;
+    }
+}
+
+/// The counts of a stage at one moment.
+pub(crate) struct ItemCounts<R> {
+    counts: Counts,
+    worked: Worked,
+    reasons: PhantomData<fn(R)>,
+}
+
+impl<R: Reason> ItemCounts<R> {
+    /// How many have left the crawler here for this reason.
+    pub(crate) fn left(&self, reason: R) -> u64 {
+        self.worked.left[reason.index()]
+    }
+}
+
+impl<R> Deref for ItemCounts<R> {
+    type Target = Counts;
+
+    fn deref(&self) -> &Counts {
+        &self.counts
+    }
+}
 
 /// A ledger, and how long its places have done what they do.
 ///
@@ -65,6 +126,7 @@ pub(crate) struct Books(Arc<OnceLock<Mutex<Timed>>>);
 /// what the ledger says of it, and that includes the batches that are dropped or panic.
 struct Timed {
     ledger: Ledger,
+    worked: Worked,
     /// The times are counted until here.
     until: Instant,
     work_time: Duration,
@@ -76,6 +138,7 @@ impl Timed {
     fn new(limit: NonZeroU64) -> Self {
         Self {
             ledger: Ledger::new(limit),
+            worked: Worked::default(),
             until: Instant::now(),
             work_time: Duration::ZERO,
             held_back_time: Duration::ZERO,
@@ -125,7 +188,7 @@ impl DhtCrawlerStagePlaces {
     }
 }
 
-impl Books {
+impl<R> Books<R> {
     /// For a stage that works on so many `at_once`. Without this it is one at a time.
     /// This is for whoever makes the stage, once and before the stage runs.
     pub(crate) fn begin(&self, at_once: NonZeroUsize) {
@@ -142,8 +205,12 @@ impl Books {
         NonZeroUsize::new(as_usize(self.open().ledger.limit())).unwrap()
     }
 
-    pub(crate) fn counts(&self) -> Counts {
-        self.look(|timed| timed.ledger.counts())
+    pub(crate) fn counts(&self) -> ItemCounts<R> {
+        self.look(|timed| ItemCounts {
+            counts: timed.ledger.counts(),
+            worked: timed.worked,
+            reasons: PhantomData,
+        })
     }
 
     pub(crate) fn places(&self) -> DhtCrawlerStagePlaces {
@@ -183,18 +250,32 @@ impl Books {
     }
 }
 
-/// A batch at work, by what it found. It goes back into the books when it is dropped, if
-/// not before.
-pub(crate) struct Held<F> {
-    books: Books,
-    /// From these books, and `None` once it is back in them.
-    entry: Option<Entry>,
-    waiting: VecDeque<F>,
+/// What becomes of the items that are still at work when a stage is through with them. The
+/// others have left before ([`Held::leave`]) or gone on ([`Held::goes_on`]).
+pub(crate) enum Rest<R> {
+    /// They leave the crawler here, for this reason.
+    Leave(R),
+    /// Something goes to the next stage for it: only one is left.
+    GoOn(Found),
+    /// The crawler stops, and the stage gives them up.
+    GivenUp,
 }
 
-impl<F> Held<F> {
+/// A result waits for the next stage. Only [`Held::found`] makes one.
+pub(crate) struct Found(());
+
+/// A batch at work, and what it found. It goes back into the books when it is dropped, if
+/// not before.
+pub(crate) struct Held<S: Stage> {
+    books: Books<S::Reason>,
+    /// From these books, and `None` once it is back in them.
+    entry: Option<Entry>,
+    waiting: VecDeque<S::Found>,
+}
+
+impl<S: Stage> Held<S> {
     /// What the stage has taken goes to work, if there is room for one more batch.
-    pub(super) fn start(books: &Books) -> Option<Self> {
+    pub(super) fn start(books: &Books<S::Reason>) -> Option<Self> {
         let entry = books.open().ledger.start()?;
         Some(Self {
             books: books.clone(),
@@ -209,30 +290,57 @@ impl<F> Held<F> {
         Some(step(&mut self.books.open().ledger, entry))
     }
 
-    pub(crate) fn found(&mut self, result: F) {
+    /// This goes to the next stage once the work is through.
+    pub(crate) fn found(&mut self, result: S::Found) -> Found {
         self.step(Ledger::find);
         self.waiting.push_back(result);
+        Found(())
     }
 
-    /// How many items are not [`Self::done`].
+    /// How many items are still at work.
     pub(crate) fn items(&self) -> usize {
         self.entry
             .as_ref()
             .map_or(0, |entry| as_usize(entry.items()))
     }
 
-    /// There is nothing more to do for so many of the items.
-    pub(crate) fn done(&mut self, items: usize) {
-        let was_there = self.step(|ledger, entry| ledger.done(entry, items as u64));
-        debug_assert_eq!(was_there, Some(true), "it has fewer than {items} items");
+    /// So many of the items leave the crawler here and now, for this reason.
+    pub(crate) fn leave(&mut self, items: usize, reason: S::Reason) {
+        self.is_through(items, Why::Left(reason.index()));
+    }
+
+    /// The same for all that are still at work. So a stop does not drop them while the
+    /// results wait for the next stage.
+    pub(crate) fn all_leave(&mut self, reason: S::Reason) -> Rest<S::Reason> {
+        self.leave(self.items(), reason);
+        Rest::Leave(reason)
+    }
+
+    /// The work on one of the items is through, and this goes to the next stage for it.
+    pub(crate) fn goes_on(&mut self, result: S::Found) {
+        self.is_through(1, Why::WentOn);
+        self.found(result);
+    }
+
+    fn is_through(&mut self, items: usize, why: Why) {
+        let Some(entry) = &mut self.entry else {
+            return;
+        };
+        let mut books = self.books.open();
+        let was_there = books.ledger.done(entry, items as u64);
+        if was_there {
+            books.worked.count(items as u64, why);
+        }
+        drop(books);
+        debug_assert!(was_there, "it has fewer than {items} items");
     }
 
     /// Waits for a limit of the crawler. The place is held back as long as this lives, so
     /// also if it is dropped before the turn comes.
     pub(crate) async fn wait_its_turn<T>(&mut self, turn: impl Future<Output = T>) -> T {
-        struct Waits<'a, F>(&'a mut Held<F>);
+        struct Waits<'a, S: Stage>(&'a mut Held<S>);
 
-        impl<F> Drop for Waits<'_, F> {
+        impl<S: Stage> Drop for Waits<'_, S> {
             fn drop(&mut self) {
                 self.0.step(Ledger::go_on);
             }
@@ -252,7 +360,7 @@ impl<F> Held<F> {
     }
 
     /// Hands on its results, one after the other.
-    pub(super) async fn hand_on(&mut self, stage: &impl Stage<Found = F>) {
+    pub(super) async fn hand_on(&mut self, stage: &S) {
         self.only_hands_on();
         while let Some(result) = self.waiting.pop_front() {
             let how = stage.hand_on(result).await;
@@ -261,7 +369,7 @@ impl<F> Held<F> {
         }
     }
 
-    /// Runs a side effect that is about all items that are not [`Self::done`]. If it is
+    /// Runs a side effect that is about all items that are still at work. If it is
     /// dropped before it ends, they are counted as `unsure`: it may have taken place or
     /// not.
     pub(crate) async fn act<T>(&mut self, effect: impl Future<Output = T>) -> T {
@@ -272,37 +380,56 @@ impl<F> Held<F> {
     }
 
     /// Whether a side effect that has ended, such as a `COMMIT` without a reply, may have taken place all
-    /// the same. Until that is taken back or something else [`Self::act`]s, the items that are not
-    /// [`Self::done`] are `unsure`.
+    /// the same. Until that is taken back or something else [`Self::act`]s, the items that are still at
+    /// work are `unsure` if they are dropped.
     pub(crate) fn may_have_acted(&mut self, may: bool) {
         self.step(|_, entry| if may { entry.act() } else { entry.has_acted() });
     }
 
     /// Takes it out of the stage. Its place is free then.
-    pub(crate) fn end(&mut self, how: Ending) {
+    pub(super) fn end(&mut self, rest: Rest<S::Reason>) {
+        match rest {
+            Rest::Leave(reason) => {
+                self.back_into_the_books(Ending::Worked, Some(Why::Left(reason.index())));
+            }
+            Rest::GoOn(Found(())) => {
+                debug_assert!(self.items() <= 1, "something was found for one item");
+                self.back_into_the_books(Ending::Worked, Some(Why::WentOn));
+            }
+            Rest::GivenUp => self.back_into_the_books(Ending::GaveUp, None),
+        }
+    }
+
+    fn back_into_the_books(&mut self, how: Ending, why: Option<Why>) {
         if let Some(entry) = self.entry.take() {
-            self.books.open().ledger.end(entry, how);
+            let mut books = self.books.open();
+            if let Some(why) = why {
+                books.worked.count(entry.items(), why);
+            }
+            books.ledger.end(entry, how);
         }
     }
 }
 
-impl<F> Drop for Held<F> {
+impl<S: Stage> Drop for Held<S> {
     fn drop(&mut self) {
-        self.end(if std::thread::panicking() {
+        let how = if std::thread::panicking() {
             Ending::Panicked
         } else {
             Ending::Dropped
-        });
+        };
+        self.back_into_the_books(how, None);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stage::tests::{Scripted, Why as Reason};
 
     #[test]
     fn whoever_looks_at_books_does_not_begin_them() {
-        let books = Books::default();
+        let books = Books::<Reason>::default();
         assert_eq!(books.counts().taken, 0);
         assert_eq!(books.places().free, 1, "without a word it is one at a time");
         let two = NonZeroUsize::new(2).unwrap();
@@ -316,7 +443,7 @@ mod tests {
     fn books_that_have_begun_keep_their_ledger() {
         let books = Books::default();
         assert!(books.take());
-        let _held = Held::<()>::start(&books).unwrap();
+        let _held = Held::<Scripted>::start(&books).unwrap();
         books.begin(NonZeroUsize::MIN);
     }
 }

@@ -24,7 +24,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `batch_queue.spock` | Does a `process_torrent_batch` job queue every torrent it selected, so that a job reads it after the request? | Yes, unless its insert fails three times in a row. See [below](#a-batch-that-meets-an-active-job) |
 | `job_due_now.spock` | If a user asks for a job, is one due after the commit, also if the crawler or a worker holds the one that waits for its next try? | Yes, with 2 users beside the crawler. In two statements, no. See [below](#a-job-that-is-due-now) |
 | `ensure_job.spock` | If a transaction changes a torrent and asks for a job, does a job read the change, also if one for the same torrents waits, runs or ends just then? | Yes, with 2 torrents, 2 transactions at a time and 3 in all. See [below](#a-job-for-a-change) |
-| `metadata_admission.spock` | A peer has sent metadata with the right hash. Is the torrent saved, left for another time, or is its hash blocked for good? | It is saved exactly if it keeps the rules, and blocked only if we don't want it. The crawler doesn't use this decision yet. See [below](#which-metadata-is-saved) |
+| `metadata_admission.spock` | A peer has sent metadata with the right hash. Is the torrent saved, left for another time, or is its hash blocked for good? | It is saved exactly if it keeps the rules, and blocked only if we don't want it. Each peer gets a turn, and one that was busy gets another. See [below](#which-metadata-is-saved) |
 | `crawler_save.spock` | Are the torrents that the crawler takes saved with a job that reads them, whatever happens to the save, and does one that can't be saved cost no other? | Yes, with 2 crawlers and 2 torrents. See [below](#what-the-crawler-saves) |
 | `torrent_two_names.spock` | A torrent of versions 1 and 2 at once has two info hashes. Is it asked for again once we have it, and does it come back under one of them after somebody has deleted it under the other? | No, neither, since the crawler looks for both hashes. See [below](#a-torrent-with-two-info-hashes) |
 | `lost_replies.spock` | If a commit of a job fails, or its reply is lost, does each torrent end up written, deleted or named by a job? | Yes, with 3 torrents and up to 3 faults. See [below](#a-commit-whose-reply-is-lost) |
@@ -247,6 +247,7 @@ in `late_because`. For the broken models in `campaigns.txt`, CI only shows which
 | Hashes that rest | `bitmagnet-hash-rest`, `bitmagnet-dht` | `hash_rest.spock` | `drive-hash-rest-rust.sh`, `bitmagnet-dht/src/dht_tried_info_hashes_drive.rs` | `campaigns.py models` and `drivers` |
 | The stages of the crawler | `bitmagnet-dht-crawler` | `crawler_stages.spock`, histories in `crawler_stages_histories.rs` | `drive-crawler-stages.sh`, `crawler_stages_drive.rs`, `crawler_stages_histories.rs` | `campaigns.py drivers`, `cargo test -p bitmagnet-dht-crawler --lib histories` |
 | Metadata from one peer | `bitmagnet-metadata-exchange`, `bitmagnet-dht-crawler` | `metadata_exchange.spock`, histories in `peer_wire_meta_info_requester/histories.rs` | `drive-metadata-exchange.sh`, `peer_wire_meta_info_requester/drive.rs` | `campaigns.py drivers`, `cargo test -p bitmagnet-dht-crawler --lib histories` |
+| Which metadata is saved | `bitmagnet-metadata-rules`, `bitmagnet-metainfo`, `bitmagnet-dht-crawler` | `metadata_admission.spock`, histories in `request_meta_info/histories.rs` | `drive-metadata-admission.sh`, `request_meta_info/drive.rs` | `campaigns.py drivers`, `cargo test -p bitmagnet-dht-crawler --lib histories` |
 | What whole crawlers find and save | `internal/dhtcrawler`, `bitmagnet-dht-crawler-app` and all that they are made of | worlds of `bitmagnet-crawler-network` | `bitmagnet-dht-crawler-app/tests/whole_crawler/`, which starts both programs | `cargo test --test whole_crawler`, in the job `crawler-network` |
 | The books of one stage | `bitmagnet-stage-ledger` | `stage_ledger.spock` | `drive-stage-ledger.sh`, `bitmagnet-stage-ledger/src/drive.rs` | `campaigns.py models` and `drivers` |
 | How a torrent search picks its backend | `bitmagnet-service`, `bitmagnet-search-serve`, `bitmagnet-search-query` | `search_route.spock` | `drive-search.sh`, `bitmagnet-service/src/search_drive` | `campaigns.py drivers` |
@@ -2074,6 +2075,7 @@ it, no other peer has anything else to send, since the same bytes have the same 
 | ------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------- |
 | The peer or the connection failed                                                                                               | The next peer is asked                 |
 | There was no room for what it sent                                                                                              | The same. It is counted apart          |
+| Its address was busy, so it was not asked                                                                                       | The same. It gets one more turn        |
 | Our parser can't read the metadata, or it is of a version that we don't know                                                    | The lookup ends. It may be found again |
 | We can read it, and it can't be saved: it has the hash of its other version, or more bytes or files than fit into their columns | The same. It is counted apart          |
 | We don't want it: the name has fewer than 8 bytes, the files have fewer than 1,024, or a text is no UTF-8 or has a zero byte    | It is blocked for good                 |
@@ -2082,20 +2084,39 @@ So metadata that our parser can't read is asked for once, since every other peer
 the parser loses no torrent for good. Only what Go blocks is blocked, and only if nothing else is wrong with it.
 
 `metadata_admission.spock` has one hash, metadata with any of these defects, and lookups with up to three peers that
-have the metadata, fail, or send more than there is room for. The rules are that only what keeps all rules is saved,
-that nothing else is blocked than what we don't want, that nobody is asked for the same bytes again, that no peer is
-asked twice, that a failed peer isn't the end while others are left and there is time, that nobody is asked once it is
-too late, and that each lookup is counted under what became of it. As long as the hash is found again and somebody has
-the metadata, a good torrent is saved at last, also if a later version of the parser has to mend a mistake first.
+have the metadata, fail, are busy, or send more than there is room for. The rules are that only what keeps all rules is
+saved, that nothing else is blocked than what we don't want, that nobody is asked for the same bytes again, that no peer
+is asked twice, that a failed peer isn't the end while others are left and there is time, that nobody is asked once it
+is too late, and that each lookup is counted under what became of it. A peer that was busy has not been asked. It gets
+one more turn after all others, and no third one. As long as the hash is found again and somebody has the metadata, a
+good torrent is saved at last, also if a later version of the parser has to mend a mistake first.
 
 Each `bug_` model breaks one of them, among them one that refuses everything, one that overlooks a name that is one
-byte too short, one where one reason more blocks a hash, one that makes one attempt too many, and one that asks on when
-it is too late.
+byte too short, one where one reason more blocks a hash, one that makes one attempt too many, one that asks on when it is
+too late, and one that asks a busy peer again before the others.
 
 The decision is in a crate of its own, `bitmagnet-metadata-rules`, and
 [proven](../../../../bitmagnet-proofs/README.md#which-metadata-is-saved) for all facts. So is the order in which the
-peers are asked, and when that ends, for any number of peers. **The crawler doesn't use it
-yet,** so this says nothing about the crawler that runs. No driver takes these steps in the real code yet either.
+peers are asked, and when that ends, for any number of peers.
+
+The proof takes the facts as they are. Whether the parser reads them out of the metadata as they are, and whether the
+crawler does what the decision says, is for the driver and the histories. `CheckedInfo::admit` is the only way from the
+bytes of a peer to an `Admitted`, and only an `Admitted` can be handed to the save.
+
+`drive-metadata-admission.sh` takes the model's steps with the real stage, requester, parser, rules and memory budget.
+The peers, the database and the clock are the driver's, and it says which address is busy. `drive.rs` makes real metadata for each defect, in both
+versions. Two defects stay in the model alone: a mistake of our parser, since we know of none, and files that are too
+large together. The parser refuses those itself, before the rules see them. A separate run, `real_lookups_check_texts`,
+saves one valid torrent and then blocks three. Two have a path with invalid UTF-8 and one has a zero byte in its
+name. The driver always reaches all three cases in the same order.
+
+`request_meta_info/histories.rs` has 1,000 lookups of Ephyra, with up to five hashes at once and peers on 127.0.0.1. The
+names, sizes and texts are at the limits, one step to either side. What each hash deserves is worked out from its
+torrent, in other words than those of the rules. The test fails if one of the nine ends never came up.
+
+```sh
+spock test docs/dev/rust-rewrite/spec/metadata_admission.spock     # needs no database
+```
 
 ### A split that follows the measurements
 

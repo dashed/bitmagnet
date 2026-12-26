@@ -20,7 +20,7 @@ use bitmagnet_db::{CanSave, Ended, InTheWay, SaveError, SaveInParts, SavesInPart
 use bitmagnet_dht::Id20;
 use tokio::time::Instant;
 
-use crate::stage::Held;
+use crate::stage::{Held, Rest, Stage};
 
 /// The pause before the second try, unless the stage says otherwise.
 pub(crate) const PAUSE: Duration = Duration::from_secs(1);
@@ -57,36 +57,34 @@ impl Saved {
     }
 }
 
-/// Batches or parts of them, and the items in them.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Tally {
-    pub(crate) batches: u64,
-    pub(crate) items: u64,
+/// What became of an item that was sent to the writer. That is why it leaves, so each stage that saves
+/// makes one of its reasons of it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Answer {
+    Saved,
+    /// Left out of a part that is saved, as the database doesn't have the torrent.
+    WithoutTorrent,
+    /// The database refuses it, or each try has failed.
+    Rejected,
+    /// One item took too long by itself.
+    TooSlow,
+    /// Saved or not.
+    Unknown,
 }
 
-impl Tally {
-    fn add(&mut self, items: usize) {
-        self.batches += 1;
-        self.items += items as u64;
-    }
-}
-
-/// Every item that was sent is in one of the others, unless its writer has not answered. Those that never
-/// will are in the stage's books, as `unsure`. So is every part: there is one for each batch, and one more
-/// for each time that something was halved.
+/// The parts of batches. There is one for each batch, and one more for each time that something was halved.
+/// Every part is in one of the others, unless its writer has not answered. Those that never will are in the
+/// stage's books, as `acts_dropped`. What became of the items is in the books too.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct WriteCounts {
-    pub(crate) sent: Tally,
+    /// The batches.
+    pub(crate) sent: u64,
+    pub(crate) items_sent: u64,
     pub(crate) halved: u64,
-    pub(crate) saved: Tally,
-    /// Items of saved parts that were left out, as the database doesn't have the torrent.
-    pub(crate) without_torrent: u64,
-    /// The database refuses it, or each try has failed.
-    pub(crate) rejected: Tally,
-    /// One item took too long by itself.
-    pub(crate) too_slow: Tally,
-    /// Saved or not.
-    pub(crate) unknown: Tally,
+    pub(crate) saved: u64,
+    pub(crate) rejected: u64,
+    pub(crate) too_slow: u64,
+    pub(crate) unknown: u64,
     /// Tries that have failed without fault of the batch.
     pub(crate) busy: u64,
     /// Since when a batch waits for a database that can't save. `None` if none does.
@@ -109,21 +107,31 @@ impl Writes {
         }
     }
 
-    /// Has the batch saved, whose items are those that are not [`Held::done`] yet. Calls `on_saved` for
-    /// each part that is.
+    /// Has the batch saved, whose items are all that are still at work. Calls `on_saved` for each part that
+    /// is.
     ///
-    /// The items of a part are done once it has ended, however that is. So if the time is up while the
-    /// results of a saved part wait for the next stage, its items don't count as dropped. The others count
-    /// as unsure if a writer is at work then, or if some of them may be saved already.
-    pub(crate) async fn run<F: Send, T: OfTorrent>(
+    /// The items of a part leave once it has ended, however that is. So if the time is up while the results
+    /// of a saved part wait for the next stage, its items don't count as dropped. The others count as unsure
+    /// if a writer is at work then, or if some of them may be saved already.
+    pub(crate) async fn run<S, T>(
         &self,
-        held: &mut Held<F>,
+        held: &mut Held<S>,
         batch: Vec<T>,
         writer: &dyn DhtBatchWriter<T>,
-        on_saved: impl FnMut(&mut Held<F>, &Saved) + Send,
-    ) {
-        debug_assert_eq!(batch.len(), held.items());
-        self.lock().sent.add(batch.len());
+        on_saved: impl FnMut(&mut Held<S>, &Saved) + Send,
+    ) -> Rest<S::Reason>
+    where
+        S: Stage,
+        S::Reason: From<Answer>,
+        T: OfTorrent,
+    {
+        let items = held.items();
+        debug_assert_eq!(batch.len(), items);
+        {
+            let mut counts = self.lock();
+            counts.sent += 1;
+            counts.items_sent += items as u64;
+        }
         let mut saving = Saving {
             writes: self,
             held,
@@ -131,9 +139,11 @@ impl Writes {
             on_saved,
             left_out: vec![],
             maybe_saved: 0,
+            answer: Answer::Unknown,
         };
         let database = Database(writer);
         self.in_parts.save(&mut saving, batch, &database).await;
+        Rest::Leave(saving.answer.into())
     }
 
     pub(crate) fn counts(&self) -> WriteCounts {
@@ -165,9 +175,9 @@ impl<T> CanSave for Database<'_, T> {
 }
 
 /// A batch on its way, with the books of its stage.
-struct Saving<'a, F, T, G> {
+struct Saving<'a, S: Stage, T, G> {
     writes: &'a Writes,
-    held: &'a mut Held<F>,
+    held: &'a mut Held<S>,
     writer: &'a dyn DhtBatchWriter<T>,
     on_saved: G,
     /// What the last try has left out.
@@ -175,13 +185,16 @@ struct Saving<'a, F, T, G> {
     /// How many of the items that have not ended may be saved. They are the first ones, as no part is tried
     /// before those in front of it have ended.
     maybe_saved: usize,
+    /// What became of the last part that has ended.
+    answer: Answer,
 }
 
-impl<F, T, G> SaveInParts for Saving<'_, F, T, G>
+impl<S, T, G> SaveInParts for Saving<'_, S, T, G>
 where
-    F: Send,
+    S: Stage,
+    S::Reason: From<Answer>,
     T: OfTorrent,
-    G: FnMut(&mut Held<F>, &Saved) + Send,
+    G: FnMut(&mut Held<S>, &Saved) + Send,
 {
     type Item = T;
     const TWICE_IS_THE_SAME: bool = T::TWICE_IS_THE_SAME;
@@ -198,33 +211,49 @@ where
     }
 
     fn ended(&mut self, items: Vec<T>, end: Ended) {
-        self.held.done(items.len());
-        self.maybe_saved = self.maybe_saved.saturating_sub(items.len());
-        self.held.may_have_acted(self.maybe_saved > 0);
-        let mut counts = self.writes.lock();
-        let (tally, error) = match end {
-            Ended::Saved => {
-                let mut saved: BTreeSet<_> = items.iter().map(T::torrent).collect();
-                let all = saved.len();
-                for torrent in &self.left_out {
-                    saved.remove(torrent);
-                }
-                counts.saved.add(saved.len());
-                counts.without_torrent += (all - saved.len()) as u64;
-                drop(counts);
-                return (self.on_saved)(self.held, &Saved(saved));
+        let (answer, error) = self.count(end);
+        self.answer = answer;
+        let Some(error) = error else {
+            let mut saved: BTreeSet<_> = items.iter().map(T::torrent).collect();
+            for torrent in &self.left_out {
+                saved.remove(torrent);
             }
-            Ended::Refused(error) => (&mut counts.rejected, error),
-            Ended::TooSlow(error) => (&mut counts.too_slow, error),
-            Ended::Unknown(error) => (&mut counts.unknown, error),
+            self.leave(items.len() - saved.len(), Answer::WithoutTorrent);
+            self.leave(saved.len(), answer);
+            return (self.on_saved)(self.held, &Saved(saved));
         };
-        tally.add(items.len());
-        drop(counts);
+        self.leave(items.len(), answer);
         if let [item] = &items[..] {
             let info_hash = item.torrent();
             tracing::warn!(%info_hash, %error, "a torrent of the crawler is given up");
         } else {
             tracing::warn!(items = items.len(), %error, "a batch of the crawler is given up");
         }
+    }
+}
+
+impl<S, T, G> Saving<'_, S, T, G>
+where
+    S: Stage,
+    S::Reason: From<Answer>,
+{
+    /// Counts the end of a part, and says why its items leave. The error is `None` if they are saved.
+    fn count(&self, end: Ended) -> (Answer, Option<SaveError>) {
+        let mut counts = self.writes.lock();
+        let (parts, answer, error) = match end {
+            Ended::Saved => (&mut counts.saved, Answer::Saved, None),
+            Ended::Refused(error) => (&mut counts.rejected, Answer::Rejected, Some(error)),
+            Ended::TooSlow(error) => (&mut counts.too_slow, Answer::TooSlow, Some(error)),
+            Ended::Unknown(error) => (&mut counts.unknown, Answer::Unknown, Some(error)),
+        };
+        *parts += 1;
+        (answer, error)
+    }
+
+    /// So many items have ended. They are the first of those that have not.
+    fn leave(&mut self, items: usize, answer: Answer) {
+        self.held.leave(items, answer.into());
+        self.maybe_saved = self.maybe_saved.saturating_sub(items);
+        self.held.may_have_acted(self.maybe_saved > 0);
     }
 }

@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use bitmagnet_metainfo::parse_info_bytes;
+use bitmagnet_metainfo::CheckedInfo;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -1575,7 +1575,8 @@ fn v1_threshold_v2_and_hybrid_rows_pin_hashes_and_go_model_evidence() {
                 .map(|index| u8::from_str_radix(&case.raw_info_hex[index..index + 2], 16).unwrap())
                 .collect::<Vec<_>>();
             assert_eq!(sha256(&raw), case.raw_info_sha256);
-            let parsed = parse_info_bytes(decode_lower_hex(&case.requested_info_hash), &raw)
+            let parsed = CheckedInfo::new(decode_lower_hex(&case.requested_info_hash), &raw)
+                .and_then(CheckedInfo::admit)
                 .unwrap_or_else(|error| panic!("Rust parser rejected {}: {error}", case.label));
             let v1 = parsed.info_hash_v1().map(encode_hex).unwrap_or_default();
             let v2 = parsed.info_hash_v2().map(encode_hex).unwrap_or_default();

@@ -119,8 +119,9 @@ type End =
     // The node did not answer, or named no peer.
     | NoNode
     | NoPeers
-    // No peer gave the torrent, or it is banned.
+    // All peers failed, the time for the hash ran out, or the torrent is banned.
     | NoInfo
+    | OutOfTime
     | IsBanned
     | TorrentRefused
     | TorrentUnheard
@@ -473,8 +474,6 @@ impl State {
                 ..self,
                 batch: self.batch.update(from, []),
             }
-        } else if from == Triage && route(rest.head()) == Known {
-            self.end(IsKnown, 1).takes(Known, 1).send_all(from, rest.tail())
         } else if from == Triage && route(rest.head()) == New && TakesNoRoute in FLAWS {
             self.send_all(from, rest.tail())
         } else {
@@ -558,7 +557,8 @@ impl State {
         }.enqueue(Triage, i).settle()
     }
 
-    // The database says which hashes are new, or fails.
+    // The database says which hashes are new, or fails. Those that are known leave at once, so
+    // they don't wait until the ones before them have been sent.
     action looked_up(self, well: Bool) -> State {
         require self.asks[Triage] != {};
         let rest = self.batch[Triage];
@@ -567,7 +567,9 @@ impl State {
             asks: self.asks.update(Triage, {}),
         };
         if well {
-            s.send_all(Triage, rest).settle()
+            let on = rest.filter(fn(i) { route(i) != Known });
+            let known = rest.len() - on.len();
+            s.end(IsKnown, known).takes(Known, known).send_all(Triage, on).settle()
         } else {
             s.send_all(Triage, []).end(NotLookedUp, rest.len()).settle()
         }
@@ -755,7 +757,7 @@ impl State {
             ..self,
             asks: self.asks.update(MetaInfo, {}),
             failed_peers: {},
-        }.end(NoInfo, self.asks[MetaInfo].len()).timers_end(waiters)
+        }.end(OutOfTime, self.asks[MetaInfo].len()).timers_end(waiters)
     }
 
     // Nobody says who of those that wait for the way back is told first.

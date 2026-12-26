@@ -29,6 +29,9 @@
 //!   [`Books`], and the rules behind them of `bitmagnet-stage-ledger`. This file only
 //!   says what happens: an item can only leave the queue through [`Intake`], and only
 //!   work as [`Held`].
+//! - **The reason.** A stage has to say of each item why it leaves the crawler here, or
+//!   put a result for the next stage in its place ([`Rest`]). The reasons are an enum of
+//!   the stage. So a hash that ends without one does not compile.
 
 use std::future::{pending, Future};
 use std::num::NonZeroUsize;
@@ -42,7 +45,7 @@ use std::time::Duration;
 use bitmagnet_dht::{
     DhtGetPeersReceiver, DhtInfoHashTriageReceiver, DhtInfoHashTriageRequest, DhtScrapeReceiver,
 };
-use bitmagnet_stage_ledger::{Ending, HandedOn};
+use bitmagnet_stage_ledger::HandedOn;
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::{sleep_until, Instant};
@@ -55,26 +58,56 @@ use crate::{
 
 mod books;
 pub use books::DhtCrawlerStagePlaces;
-pub(crate) use books::{Books, Held};
+pub(crate) use books::{Books, Held, Rest};
+
+/// How many reasons the books have room for.
+pub(crate) const REASONS: usize = 8;
+
+/// Why an item can leave the crawler in a stage. [`reasons`] makes the enum for it.
+pub(crate) trait Reason: Copy + Send + 'static {
+    /// Less than [`REASONS`].
+    fn index(self) -> usize;
+}
+
+macro_rules! reasons {
+    ($(#[$about:meta])* enum $name:ident { $($(#[$why:meta])* $reason:ident,)+ }) => {
+        $(#[$about])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(crate) enum $name {
+            $($(#[$why])* $reason,)+
+        }
+
+        impl $crate::stage::Reason for $name {
+            fn index(self) -> usize {
+                const _: () = assert!([$($name::$reason),+].len() <= $crate::stage::REASONS);
+                self as usize
+            }
+        }
+    };
+}
+pub(crate) use reasons;
 
 /// What a stage does with what it takes. [`run`] does the rest.
-pub(crate) trait Stage: Send + Sync + 'static {
+pub(crate) trait Stage: Sized + Send + Sync + 'static {
     /// An item, or a [`Batch`] of them.
     type Input: Send + 'static;
     /// What goes to the next stage.
     type Found: Send + 'static;
+    /// Why an item can leave the crawler here.
+    type Reason: Reason;
 
-    /// Works on its input, and puts what it finds into `held` as soon as it has it.
+    /// Works on its input, and puts what it finds into `held` as soon as it has it. In the end
+    /// it says what becomes of the items that are left.
     ///
-    /// `None` if it gave up the input because the crawler stops
+    /// [`Rest::GivenUp`] if it gave up the input because the crawler stops
     /// ([`crate::search::Search::ask`]). What it had found is handed on all the
     /// same. When the time is up, this is dropped wherever it waits, and what it
     /// did until then stays.
     fn work(
         &self,
         input: Self::Input,
-        held: &mut Held<Self::Found>,
-    ) -> impl Future<Output = Option<()>> + Send;
+        held: &mut Held<Self>,
+    ) -> impl Future<Output = Rest<Self::Reason>> + Send;
 
     /// Puts a result into the next queue, and waits for room there.
     fn hand_on(&self, found: Self::Found) -> impl Future<Output = HandedOn> + Send;
@@ -268,7 +301,7 @@ pub(crate) async fn run<S, Q, T>(
     stage: S,
     queue: &mut Q,
     takes: T,
-    books: &Books,
+    books: &Books<S::Reason>,
     time_is_up: impl Future<Output = ()>,
 ) -> Ended
 where
@@ -304,21 +337,18 @@ where
 }
 
 /// One input, until its last result is handed on.
-async fn see_through<S: Stage>(stage: Arc<S>, input: S::Input, mut held: Held<S::Found>) {
-    let worked = stage.work(input, &mut held).await;
+async fn see_through<S: Stage>(stage: Arc<S>, input: S::Input, mut held: Held<S>) {
+    let rest = stage.work(input, &mut held).await;
     held.hand_on(&*stage).await;
-    held.end(match worked {
-        Some(()) => Ending::Worked,
-        None => Ending::GaveUp,
-    });
+    held.end(rest);
 }
 
 /// The receiving end: the queue, and the batch that fills up. When it is dropped,
 /// nobody can send any more, and what is left is counted.
-struct Intake<'a, Q: Queue> {
+struct Intake<'a, Q: Queue, R> {
     queue: &'a mut Q,
     takes: Batches,
-    books: &'a Books,
+    books: &'a Books<R>,
     batch: Vec<Q::Item>,
     /// When the batch goes to work, even if it is not full.
     due: Instant,
@@ -326,8 +356,8 @@ struct Intake<'a, Q: Queue> {
     is_open: bool,
 }
 
-impl<'a, Q: Queue> Intake<'a, Q> {
-    fn new(queue: &'a mut Q, takes: Batches, books: &'a Books) -> Self {
+impl<'a, Q: Queue, R> Intake<'a, Q, R> {
+    fn new(queue: &'a mut Q, takes: Batches, books: &'a Books<R>) -> Self {
         Self {
             queue,
             takes,
@@ -354,7 +384,10 @@ impl<'a, Q: Queue> Intake<'a, Q> {
     /// loses nothing if it is dropped before it ends.
     ///
     /// The caller first makes sure that there is room for one more batch.
-    async fn fill<F>(&mut self) -> Option<(Batch<Q::Item>, Held<F>)> {
+    async fn fill<S>(&mut self) -> Option<(Batch<Q::Item>, Held<S>)>
+    where
+        S: Stage<Reason = R>,
+    {
         if !self.is_open {
             return None;
         }
@@ -420,7 +453,7 @@ impl<'a, Q: Queue> Intake<'a, Q> {
     }
 }
 
-impl<Q: Queue> Drop for Intake<'_, Q> {
+impl<Q: Queue, R> Drop for Intake<'_, Q, R> {
     fn drop(&mut self) {
         self.close();
         while let Ok(item) = self.queue.try_recv() {
@@ -451,7 +484,7 @@ mod tests {
 
     /// What becomes of an item.
     #[derive(Clone, Copy, Debug)]
-    enum Item {
+    pub(super) enum Item {
         /// It has so many results.
         Finds(usize),
         FindsAndGivesUp(usize),
@@ -471,67 +504,85 @@ mod tests {
         Waits,
     };
 
+    reasons! {
+        enum Why {
+            NothingToDo,
+            /// Its turn came, and it is through.
+            HadItsTurn,
+        }
+    }
+
     /// Hands a unit to the next stage for each result.
-    struct Scripted(mpsc::Sender<()>);
+    pub(super) struct Scripted(mpsc::Sender<()>);
 
     impl Stage for Scripted {
         type Input = Item;
         type Found = ();
+        type Reason = Why;
 
-        async fn work(&self, item: Item, held: &mut Held<()>) -> Option<()> {
-            if let ActsForEver(done) = item {
-                held.done(done);
-                held.act(pending::<()>()).await;
-            }
-            if let FindsAfter(seconds) = item {
-                sleep(Duration::from_secs(seconds)).await;
-                held.found(());
-                return Some(());
-            }
-            if let Waits(turn, work) = item {
-                let its_turn = sleep(Duration::from_secs(turn));
-                held.wait_its_turn(its_turn).await;
-                sleep(Duration::from_secs(work)).await;
-                return Some(());
-            }
-            if let StopsWaiting(seconds) = item {
-                tokio::select! {
-                    () = held.wait_its_turn(pending()) => {}
-                    () = sleep(Duration::from_secs(seconds)) => {}
-                }
-                pending::<()>().await;
-            }
-            let (Finds(results) | FindsAndGivesUp(results) | FindsAndNeverEnds(results)) = item
-            else {
-                panic!("on purpose");
-            };
-            for _ in 0..results {
-                held.found(());
-            }
-            match item {
-                FindsAndNeverEnds(_) => pending().await,
-                FindsAndGivesUp(_) => None,
-                _ => Some(()),
-            }
+        async fn work(&self, item: Item, held: &mut Held<Self>) -> Rest<Why> {
+            work(item, held).await
         }
 
         async fn hand_on(&self, found: ()) -> HandedOn {
-            match self.0.send(found).await {
-                Ok(()) => HandedOn::Taken,
-                Err(_) => HandedOn::Refused,
-            }
+            handed_on(self.0.send(found).await)
         }
     }
 
-    /// The first item of a batch says what happens to all of it.
+    async fn work<S>(item: Item, held: &mut Held<S>) -> Rest<Why>
+    where
+        S: Stage<Found = (), Reason = Why>,
+    {
+        if let ActsForEver(done) = item {
+            held.leave(done, Why::NothingToDo);
+            held.act(pending::<()>()).await;
+        }
+        if let FindsAfter(seconds) = item {
+            sleep(Duration::from_secs(seconds)).await;
+            return Rest::GoOn(held.found(()));
+        }
+        if let Waits(turn, work) = item {
+            let its_turn = sleep(Duration::from_secs(turn));
+            held.wait_its_turn(its_turn).await;
+            sleep(Duration::from_secs(work)).await;
+            return Rest::Leave(Why::HadItsTurn);
+        }
+        if let StopsWaiting(seconds) = item {
+            tokio::select! {
+                () = held.wait_its_turn(pending()) => {}
+                () = sleep(Duration::from_secs(seconds)) => {}
+            }
+            pending::<()>().await;
+        }
+        let (Finds(results) | FindsAndGivesUp(results) | FindsAndNeverEnds(results)) = item else {
+            panic!("on purpose");
+        };
+        let mut found = None;
+        for _ in 0..results {
+            found = Some(held.found(()));
+        }
+        match item {
+            FindsAndNeverEnds(_) => pending().await,
+            FindsAndGivesUp(_) => Rest::GivenUp,
+            _ => found.map_or(Rest::Leave(Why::NothingToDo), Rest::GoOn),
+        }
+    }
+
+    /// The first item of a batch says what happens to all of it. If it has results, only that one goes
+    /// on, and the others leave.
     struct InBatches(Scripted);
 
     impl Stage for InBatches {
         type Input = Batch<Item>;
         type Found = ();
+        type Reason = Why;
 
-        async fn work(&self, batch: Batch<Item>, held: &mut Held<()>) -> Option<()> {
-            self.0.work(batch[0], held).await
+        async fn work(&self, batch: Batch<Item>, held: &mut Held<Self>) -> Rest<Why> {
+            let rest = work(batch[0], held).await;
+            if matches!(rest, Rest::GoOn(_)) {
+                held.leave(batch.len() - 1, Why::NothingToDo);
+            }
+            rest
         }
 
         async fn hand_on(&self, found: ()) -> HandedOn {
@@ -547,7 +598,7 @@ mod tests {
     struct Running {
         input: Option<mpsc::Sender<Item>>,
         output: mpsc::Receiver<()>,
-        books: Books,
+        books: Books<Why>,
         at_once: usize,
         started: Instant,
         time_is_up: Option<oneshot::Sender<()>>,
@@ -578,7 +629,7 @@ mod tests {
             items: &[Item],
         ) -> Self
         where
-            S: Stage,
+            S: Stage<Reason = Why>,
             T: Takes<Item, Input = S::Input> + Send + 'static,
         {
             let (input, mut queue) = mpsc::channel(10);
@@ -848,7 +899,8 @@ mod tests {
     fn a_debug_build_stops_a_stage_that_is_done_with_more_than_it_has() {
         let books = Books::default();
         assert!(books.take());
-        Held::<()>::start(&books).unwrap().done(2);
+        let mut held = Held::<Scripted>::start(&books).unwrap();
+        held.leave(2, Why::NothingToDo);
     }
 
     #[tokio::test]
@@ -952,7 +1004,7 @@ mod tests {
         });
         let mut sizes = Vec::new();
         while sizes.len() < 3 {
-            if let Some((batch, held)) = intake.fill::<()>().await {
+            if let Some((batch, held)) = intake.fill::<InBatches>().await {
                 sizes.push((began.elapsed().as_secs(), batch.len()));
                 drop(held);
             }

@@ -385,8 +385,11 @@ saved and when we want it. It doesn't mention the order in which the code asks, 
 
 The crate also says whom to ask for the metadata and when to stop: its answer to each failure is the place of the next
 peer, or that it is over. `lookupOf` in `Proof/Lookup.lean` is the loop around that. What the peers give is an input of
-the theorems, and so is the number of peers for which there is time. So they hold for any number of peers, whatever each
+the theorems, and so is the number of turns for which there is time. So they hold for any number of peers, whatever each
 of them does and however long it takes.
+
+A lookup is a list of turns. First all peers have theirs, in their order. Then those whose address was busy get another
+one, in the same order.
 
 | Promise                                                                                                               | Theorems                                                 |
 | --------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
@@ -396,13 +399,15 @@ of them does and however long it takes.
 | 4. Then the name has fewer than 8 bytes, or the files have fewer than 1,024, or a text is none that PostgreSQL takes. | `a_blocked_hash_breaks_one_of_the_three_rules`           |
 | 5. Another peer is asked only if we have no metadata with this hash.                                                  | `asks_another_iff`                                       |
 | 6. Every lookup ends, without a panic, and goes the one way that the specification allows.                            | `every_lookup_goes_as_it_should`, `a_lookup_has_one_way` |
-| 7. The peers are asked in their order, none of them twice, and none once the time is up.                              | `no_peer_is_asked_twice`                                 |
-| 8. If nobody had the metadata, all were asked for whom there was time. It is said if there was no room for an answer. | `without_metadata_all_have_been_asked`                   |
-| 9. A torrent that keeps the rules is saved if a peer has it for which there is time, wherever it is among the others. | `what_one_peer_has_is_saved`                             |
-| 10. A lookup blocks a hash only if a peer has sent its metadata, and only for that.                                   | `a_lookup_blocks_only_for_the_metadata`                  |
+| 7. No peer is asked twice, and none once the time is up. One whose address was busy has not been asked.               | `no_peer_is_asked_twice`                                 |
+| 8. A peer gets a second turn only if it was busy in its first one, and nobody gets a third turn.                      | `no_peer_gets_a_third_turn`                              |
+| 9. If nobody had the metadata, there were all turns for which there was time, and it is said what was in the way.     | `without_metadata_all_have_had_their_turns`              |
+| 10. A torrent that keeps the rules is saved if a peer has it in a turn for which there is time.                       | `what_one_peer_has_is_saved`                             |
+| 11. So is one that only a busy peer has, in its second turn, if there is time for two turns of each peer.             | `what_a_busy_peer_has_is_saved`                          |
+| 12. A lookup blocks a hash only if a peer has sent its metadata, and only for that.                                   | `a_lookup_blocks_only_for_the_metadata`                  |
 
-2 and 9 are there so that code that refuses everything, or gives up early, would not pass. `Spec.lean` also shows that
-the specification itself gives each torrent exactly one end, and that some torrent of each version is saved.
+2, 10 and 11 are there so that code that refuses everything, or gives up early, would not pass. `Spec.lean` also shows
+that the specification itself gives each torrent exactly one end, and that some torrent of each version is saved.
 
 **Left out of the translation:** the derived `Debug`.
 
@@ -411,10 +416,10 @@ the specification itself gives each torrent exactly one end, and that some torre
 - **That the facts are true of the metadata** is not proven here: its version, the length of the name, whether all names
   are UTF-8 without a zero byte, the size of all files and their number.
 - **What the crawler does with the answer** is not in the crate: that it saves, asks the next peer or writes the block.
-  **It doesn't ask the crate yet.**
-- **The loop is written by hand** in Lean, with one answer for each peer. In Rust it is in the crawler, with the network
-  in it. When the time is up, and that a lookup breaks off when the crawler stops, belongs there.
-- 9 takes for granted that all who have the hash have the same metadata.
+- **The loop is written by hand** in Lean, with one answer of each peer for each of its turns. In Rust it is in the
+  crawler, with the network in it. When the time is up, and that a lookup breaks off when the crawler stops, belongs
+  there.
+- 10 and 11 take for granted that all who have the hash have the same metadata.
 - **That these are the right rules** is no question for a proof. The three that block a hash are those of the Go app.
 
 The planted bugs are those of [`metadata-rules.toml`](../docs/dev/rust-rewrite/spec/planted/metadata-rules.toml), see

@@ -74,8 +74,8 @@ guarantees = ["worker-loop", "refused-settles", "queue-cleanup", "cleanup-sweep"
 name = "One stage of the crawler"
 owner = "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs"
 rules_out = "A hash lost without a trace, a stage that misses the stop, a limit that one stage counts differently"
-state = "All stages but triage say only what they do with a hash and where the result goes. Triage shares the queue's end and the books, and has a loop of its own. The two stages that save also share what the writer's answer means, in `batch_write.rs`."
-next = "Triage's loop, if the module can end a stage because a next queue has closed."
+state = "All six stages say only what they do with a hash or a batch, where a result goes, and why a hash leaves. The two that save also share what the writer's answer means, in `batch_write.rs`."
+next = "The books say what the loop does next, so that a proof can be about it."
 instead_of = 'request = self\.input\.recv\('
 left = []
 guarantees = ["crawler-stages", "crawler-stop"]
@@ -388,19 +388,21 @@ promise = "Each hash gets through the stages, or leaves for a reason that is cou
 owner = ["bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs", "bitmagnet-rs/crates/bitmagnet-stage-ledger/src/lib.rs"]
 spec = ["docs/dev/rust-rewrite/spec/crawler_stages.spock", "docs/dev/rust-rewrite/spec/stage_ledger.spock"]
 programs = ["bitmagnet-dht-crawler-app"]
-levels = [1, 2, 3]
-state = "For one stage, the model is proven for every number of hashes, results and batches and every limit. In the code, what a stage works on is a value that counts itself when it is dropped, and a batch that ends twice does not compile. All six stages use the module, and triage gives each hash one of five routes."
+levels = [1, 2, 3, 4]
+state = "For one stage, the model is proven for every number of hashes, results and batches and every limit. In the code, all six stages use the module. Each has an enum of its reasons, and the books count them."
 evidence = ["model crawler_stages::*", "driver crawler_stages::*", "generated crawler_histories", "generated crawler_histories::*", "model stage_ledger::*", "inductive stage_ledger::*", "driver stage_ledger::*"]
-bypasses = "A stage whose work on a hash ends without a result counts the reason itself, such as a node that named no peer. If it forgets that, the books only say that the hash was worked on."
-bounds = "The six stages together: a few hashes and small queues in the model, 60 histories for each setup of the driver, and 1,000 generated ones with eight hashes. One stage alone: its books at every size, see `stage-books`, and its loop only in these histories."
-missing = "For level 4, a type for the reason, which a stage has to give back with each hash. For level 5, anything about the code of the loop: only that of the books is proven."
-change = "The work of a stage ends with a result or a reason, and the module counts both."
+by_construction = "The work of a stage has to give back what becomes of the hashes that are left: a reason of its own, a result that waits in the books, or that the stop has ended it. So work that ends without a reason does not compile. Work that is dropped or panics counts itself, since what a stage works on is a value that goes back into the books when it is dropped. A batch that ends twice does not compile."
+bounds = "That the reason is the right one, only tests and the driver show. The six stages together: a few hashes and small queues in the model, 60 histories for each setup of the driver, and 1,000 generated ones with eight hashes. One stage alone: its books at every size, see `stage-books`, and its loop only in these histories."
+missing = "For level 5, anything about the code of the loop: only that of the books is proven."
+change = "The books say what the loop does next, so that a proof can be about it."
 technique = "The books are proven, see `stage-books`. For the loop, a kernel that decides what comes next, without tokio."
 accept = "Each stage uses the module, no stage has a queue or a set of tasks of its own, and a hash that is dropped without a reason does not compile or is counted."
 priority = "P0"
 target = 5
 needs = ["[#226](https://github.com/dashed/bitmagnet/issues/226)", "[#227](https://github.com/dashed/bitmagnet/issues/227)", "stage-books", "[#38](https://github.com/dashed/bitmagnet/issues/38)"]
 [guarantee.only_in]
+# The proof that a result waits.
+'\bFound\(\(\)\)' = ["bitmagnet-dht-crawler/src/stage/books.rs"]
 # No stage has tasks of its own. These are the module, what runs whole programs, and the DHT's own workers.
 'JoinSet::new\(' = ["bitmagnet-dht-crawler/src/stage.rs", "bitmagnet-dht-crawler/src/pipeline_supervisor.rs", "bitmagnet-dht-crawler/src/observe_only_supervisor.rs", "bitmagnet-program/src/http.rs", "bitmagnet-dht/src/dht_concurrent_supervisor.rs", "bitmagnet-dht/src/dht_crawler_maintenance_supervisor.rs", "bitmagnet-dht/src/dht_discovered_node_find_worker.rs", "bitmagnet-dht/src/dht_discovered_node_ping_worker.rs", "bitmagnet-dht/src/dht_sample_infohashes_worker.rs"]
 
@@ -755,7 +757,7 @@ controls = "CI plants bugs in the Rust code, translates it again, and Lean refus
 state = "All decisions between the first bytes to a peer and the comparison are in one crate without I/O. There are theorems about its translated code, for every size, every message and every order: no panic, no more bytes than the metadata has, each piece in its place, and a peer that sends each piece once is heard. They rest on Charon and Aeneas for the translation, which nothing proves. Recorded answers of Go run through the crate too."
 by_construction = "Each step takes the one before it: the greeting, the offer, the assembly, the complete pieces, the metadata. So nothing goes on after a refusal, only a complete assembly can be joined, and the hash goes with it from the first step to the last. Nobody outside the crate can make one of these but the first."
 bounds = "The theorems have none for the crate. Sockets, time limits, bencode and the length of a message are outside of it, and only driven: metadata with one to three pieces and up to six messages in the model, up to four pieces in the histories."
-missing = "Outside of the proof: the socket, the time limits, bencode and the length of a message. How many peers are asked for one hash is still decided in `request_meta_info.rs`."
+missing = "Outside of the proof: the socket, the time limits, bencode and the length of a message. How many peers are asked for one hash is part of `metadata-rules`."
 change = "The crate is new."
 technique = "Aeneas translates the real code into Lean. Spock drives the real requester with a peer that lies, and Ephyra cuts what the peer sends anywhere."
 accept = "Official Lean accepts the proofs in CI, the translation is made again and compared there, and each planted bug in the Rust code breaks a proof."
@@ -773,6 +775,47 @@ needs = ["[#228](https://github.com/dashed/bitmagnet/issues/228)"]
 "proof bitmagnet_metadata_exchange.never_more_than_the_metadata" = "The pieces that are kept never have more bytes than the metadata, which has less than 10 MiB"
 "proof bitmagnet_metadata_exchange.it_waits_only_while_a_piece_is_missing" = "It waits only while a piece is missing, so it ends at the latest with as many pieces as there are"
 "proof bitmagnet_metadata_exchange.we_greet_as_the_protocol_says" = "Our greeting is the one of the protocol, with the hash that we want"
+
+[[guarantee]]
+id = "metadata-rules"
+rules = ["metadata-rules"]
+part = "DHT crawler"
+promise = "A torrent is handed to the save exactly if its metadata has the hash that was asked for, can be saved and is wanted. Its hash is blocked only if it could be saved and isn't wanted. Each peer is asked at most once and in order, and one that was busy gets one more turn after all others, until one has the metadata or the time is up"
+owner = ["bitmagnet-rs/crates/bitmagnet-metadata-rules/src/lib.rs", "bitmagnet-rs/crates/bitmagnet-metadata-rules/src/lookup.rs", "bitmagnet-rs/crates/bitmagnet-metainfo/src/admission.rs"]
+spec = ["docs/dev/rust-rewrite/spec/metadata_admission.spock", "bitmagnet-proofs/MetadataRules/Spec.lean"]
+programs = ["bitmagnet-dht-crawler-app"]
+levels = [1, 2, 3, 4, 5]
+evidence = ["model metadata_admission::*", "driver metadata_admission::*", "generated metadata_admission", "proof bitmagnet_metadata_rules.*"]
+planted = ["planted/metadata-rules.toml", "planted/metadata-admission.toml"]
+controls = "CI plants bugs in the rules, translates them again, and Lean refuses the proofs. A test of the crate gives a wrong answer for each of them. Among them: a limit that is off by one, a reason more that blocks a hash, one attempt too many, and everything refused. The tests and drivers caught all 11 bugs in the code around the rules in [run 51916512275](https://github.com/dashed/bitmagnet/actions/runs/51916512275). A fixed sequence of lookups checks invalid paths and a name containing a zero byte."
+state = "What is taken, what becomes of a hash whose metadata isn't, whom to ask next and when to stop is in one crate without I/O. There are theorems about its translated code, for all facts about metadata, any number of peers and whatever they give. They rest on Charon and Aeneas for the translation, which nothing proves."
+by_construction = "The save takes only an `Admitted`, and only `CheckedInfo::admit` makes one, after the rules have taken the metadata. The stage gets the number of the next peer from the rules, and has none of its own to ask."
+bounds = "The theorems have none for the crate. The model has one hash and up to three peers, the histories up to five hashes at once and four peers each. The rules also refuse a torrent whose files are too large together for the database. No real metadata gets there, since the parser refuses it before: `refuses_files_that_nobody_could_save` in `bitmagnet-metainfo/tests/parse.rs` holds that."
+missing = "Outside of the proof: reading the facts out of the metadata, which is in `admission.rs`, and the loop in `request_meta_info.rs` that asks the peers and passes on the reason that the rules give. In the theorems about a lookup that loop is written by hand in Lean. Both are only driven. The histories have no busy addresses. That the limiter's refusal means busy is held by its tests."
+change = "The crate is new, and the checks that were in the parser, the planner and the writer are gone."
+technique = "Aeneas translates the rules into Lean. Spock drives the real stage, requester and parser with metadata that has each defect, and Ephyra goes to the limits, one step to either side."
+accept = "Official Lean accepts the proofs in CI, the translation is made again and compared there, and each planted bug in the rules breaks a proof. A crawler that refuses everything fails the driver, the histories and the proofs."
+priority = "P1"
+target = 5
+needs = ["crawler-metadata", "metadata-exchange", "[#229](https://github.com/dashed/bitmagnet/issues/229)"]
+
+[guarantee.states]
+"proof bitmagnet_metadata_rules.every_metadata_ends_as_it_should" = "Whatever the facts are, the rules don't panic, and what they make of the metadata is what the specification says"
+"proof bitmagnet_metadata_rules.saved_iff" = "Metadata is taken if and only if it is of a version that we know, has the hash of that version, fits into the database, has a name of at least 8 bytes, at least 1,024 bytes in all, and only text that the database takes"
+"proof bitmagnet_metadata_rules.blocked_iff" = "A hash is blocked if and only if the reason is that we don't want the torrent"
+"proof bitmagnet_metadata_rules.a_blocked_hash_breaks_one_of_the_three_rules" = "If metadata makes a hash blocked, it could be saved, and its name is too short, it is too small, or it has a wrong text"
+"proof bitmagnet_metadata_rules.asks_another_iff" = "Another peer is asked if and only if this one gave no metadata with the right hash, or there was no room for it, or its address was busy"
+"proof bitmagnet_metadata_rules.every_lookup_goes_as_it_should" = "Whatever the peers give, and whenever the time is up, a lookup ends without a panic and as the specification says"
+"proof bitmagnet_metadata_rules.a_lookup_has_one_way" = "The specification allows exactly one way for each lookup, so it leaves nothing open"
+"proof bitmagnet_metadata_rules.no_peer_is_asked_twice" = "No peer is asked twice, and nobody gets a turn when the time is up. A peer whose address was busy has not been asked"
+"proof bitmagnet_metadata_rules.no_peer_gets_a_third_turn" = "A peer is put back at most once, and only if it was busy"
+"proof bitmagnet_metadata_rules.without_metadata_all_have_had_their_turns" = "If nothing came of it, there were all turns for which there was time. It is said if there was no room for what a peer sent, or else if one was busy in both of its turns"
+"proof bitmagnet_metadata_rules.what_one_peer_has_is_saved" = "If a torrent keeps the rules and one peer has it in a turn for which there is time, it is handed on, whatever the others do"
+"proof bitmagnet_metadata_rules.what_a_busy_peer_has_is_saved" = "That also holds for a peer that was busy at first and has the torrent in its second turn, if there is time for two turns of each peer"
+"proof bitmagnet_metadata_rules.a_lookup_blocks_only_for_the_metadata" = "A lookup blocks a hash only if a peer has sent its metadata, which could be saved and isn't wanted"
+
+[guarantee.unproven]
+"bitmagnet-rs/crates/bitmagnet-metainfo/src/admission.rs" = "Reads the facts out of the metadata, and gives an `Admitted` only if the rules take them. The driver and the histories make metadata for each defect and at each limit. It adds up the sizes of the files without a check of its own. That is right only because the parser has refused an info whose files are too large together, with `Lengths` in `info.rs`, which `refuses_files_that_nobody_could_save` in `bitmagnet-metainfo/tests/parse.rs` holds"
 
 [[guarantee]]
 id = "torrent-two-names"

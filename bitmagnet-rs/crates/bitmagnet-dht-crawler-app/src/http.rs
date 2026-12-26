@@ -360,8 +360,19 @@ fn register_writer_metrics_from_source(source: WriterSnapshotSource) {
             let requests = requests.snapshot().downstream.request_meta_info;
             [
                 (["full"], requests.request_attempts_no_memory),
-                (["too_large"], requests.request_attempts_too_large),
+                (["too_large"], requests.refusals.too_large()),
             ]
+        },
+    );
+    let requests = source.clone();
+    register_computed_counters(
+        "bitmagnet_meta_info_requester_refused_total",
+        "Total number of times that a peer had the meta info of a torrent and it was not taken. Meta info that breaks several rules counts for each of them. `short_name`, `small` and `no_text` block the torrent's hash, and the others don't. Many of `bencode` or `field` can mean that our parser has a mistake.",
+        ["reason"],
+        move || {
+            let requests = requests.snapshot().downstream.request_meta_info;
+            let refusals = requests.refusals.by_reason();
+            refusals.map(|(reason, count)| ([reason], count))
         },
     );
     register_tried_info_hashes_metrics(&source);
@@ -562,7 +573,7 @@ mod tests {
     ) -> DhtCrawlerPipelineObservabilitySnapshot {
         let mut downstream = DhtCrawlerPipelineDownstreamObservabilitySnapshot::default();
         downstream.request_meta_info.request_attempts_no_memory = 67;
-        downstream.request_meta_info.request_attempts_too_large = 71;
+        downstream.request_meta_info.refusals.0 = [73, 0, 0, 0, 71, 0, 0, 0, 0, 0, 0, 79];
         DhtCrawlerPipelineObservabilitySnapshot {
             lifecycle,
             runtime: DhtCrawlerPipelineRuntimeObservabilitySnapshot {
@@ -823,6 +834,10 @@ mod tests {
             "bitmagnet_meta_info_requester_waits_total 61",
             "bitmagnet_meta_info_requester_no_room_total{reason=\"full\"} 67",
             "bitmagnet_meta_info_requester_no_room_total{reason=\"too_large\"} 71",
+            "bitmagnet_meta_info_requester_refused_total{reason=\"empty\"} 73",
+            "bitmagnet_meta_info_requester_refused_total{reason=\"too_large\"} 71",
+            "bitmagnet_meta_info_requester_refused_total{reason=\"other_hash\"} 0",
+            "bitmagnet_meta_info_requester_refused_total{reason=\"no_text\"} 79",
             "bitmagnet_dht_crawler_sampled_hashes_total{group=\"by_hash\",result=\"rests\"} 73",
             "bitmagnet_dht_crawler_lookups_by_history_total{failures=\"4+\",group=\"by_address\",result=\"failed\"} 79",
         ] {

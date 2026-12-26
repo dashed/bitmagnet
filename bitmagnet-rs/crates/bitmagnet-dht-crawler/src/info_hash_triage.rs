@@ -16,8 +16,8 @@ use crate::batch_write::PAUSE;
 use crate::persist_torrent::keeps_file_list;
 use crate::questions::Questions;
 use crate::stage::{
-    self, as_usize, handed_on, Batch, Batches, Books, Counter, DhtCrawlerStagePlaces, Ended, Held,
-    Stage,
+    self, as_usize, handed_on, reasons, Batch, Batches, Books, Counter, DhtCrawlerStagePlaces,
+    Ended, Held, Rest, Stage,
 };
 use crate::DhtLookupError;
 
@@ -111,45 +111,70 @@ impl Default for DhtInfoHashTriageConfig {
     }
 }
 
-/// Where triage's work on a hash ends. The Go crawler counts its hashes under the same
-/// names.
-///
-/// Some hashes leave without a route: a double in the batch, those of a batch for which the
-/// filter or the lookup gives an answer that can't be used, and what is left at a stop.
+/// Where a hash goes on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Route {
     /// To get-peers, for its torrent.
     New,
     /// To scrape, for new counts.
     Scraped,
-    /// The database has all of it.
-    Known,
-    /// The database has the torrent, but under its other hash. What comes for this one would not
-    /// be saved.
-    KnownOtherName,
-    /// Nobody may save it. The database is not asked about it.
-    Blocked,
+}
+
+/// What the database is missing of a hash, and so why the hash goes on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lacks {
+    Torrent,
+    /// It has the torrent, but nothing about its files.
+    Files,
+    NumberOfFiles,
+    /// It has only their number, as there were too many to save. Now more may be saved.
+    SavedFiles,
+    /// It has no number of seeders or of leechers.
+    Counts,
+    /// It has old ones.
+    NewCounts,
+}
+
+impl Lacks {
+    const fn route(self) -> Route {
+        match self {
+            Self::Torrent | Self::Files | Self::NumberOfFiles | Self::SavedFiles => Route::New,
+            Self::Counts | Self::NewCounts => Route::Scraped,
+        }
+    }
+}
+
+reasons! {
+    /// Why a hash does not go on.
+    enum Why {
+        /// The batch had it already.
+        Double,
+        FilterFailed,
+        /// The filter gave a hash that was not in the batch.
+        FilterLied,
+        LookupFailed,
+        /// Nobody may save it. The database is not asked about it.
+        Blocked,
+        /// The database has all of it.
+        Known,
+        /// The database has the torrent, but under its other hash. What comes for this one would not
+        /// be saved.
+        KnownOtherName,
+    }
 }
 
 /// What the books of the stage do not have.
 #[derive(Default)]
 struct TriageCounts {
     batches: Counter,
-    input_duplicates_dropped: Counter,
     filter_calls: Counter,
     filter_failures: Counter,
     filter_hashes_returned: Counter,
-    filter_failure_dropped: Counter,
-    filter_contract_dropped: Counter,
     lookup_calls: Counter,
     lookup_failures: Counter,
-    lookup_failure_dropped: Counter,
     unknown_filtered_hashes_dropped: Counter,
     new: Counter,
     scraped: Counter,
-    known: Counter,
-    known_other_name: Counter,
-    blocked: Counter,
     other_hash_lookup_failures: Counter,
 }
 
@@ -158,9 +183,6 @@ impl TriageCounts {
         match route {
             Route::New => &self.new,
             Route::Scraped => &self.scraped,
-            Route::Known => &self.known,
-            Route::KnownOtherName => &self.known_other_name,
-            Route::Blocked => &self.blocked,
         }
     }
 }
@@ -168,7 +190,7 @@ impl TriageCounts {
 /// Cloneable sender-free counter view.
 #[derive(Clone, Default)]
 pub struct DhtInfoHashTriageStatsHandle {
-    items: Books,
+    items: Books<Why>,
     counts: Arc<TriageCounts>,
     questions: Arc<Questions>,
 }
@@ -228,22 +250,22 @@ impl DhtInfoHashTriageStatsHandle {
         DhtInfoHashTriageStats {
             dequeued: items.taken,
             batches: counts.batches.get(),
-            input_duplicates_dropped: counts.input_duplicates_dropped.get(),
+            input_duplicates_dropped: items.left(Why::Double),
             filter_calls: counts.filter_calls.get(),
             filter_failures: counts.filter_failures.get(),
             filter_hashes_returned: counts.filter_hashes_returned.get(),
-            filter_failure_dropped: counts.filter_failure_dropped.get(),
-            filter_contract_dropped: counts.filter_contract_dropped.get(),
+            filter_failure_dropped: items.left(Why::FilterFailed),
+            filter_contract_dropped: items.left(Why::FilterLied),
             lookup_calls: counts.lookup_calls.get(),
             lookup_failures: counts.lookup_failures.get(),
-            lookup_failure_dropped: counts.lookup_failure_dropped.get(),
+            lookup_failure_dropped: items.left(Why::LookupFailed),
             other_hash_lookup_failures: counts.other_hash_lookup_failures.get(),
             unknown_filtered_hashes_dropped: counts.unknown_filtered_hashes_dropped.get(),
             new: counts.new.get(),
             scraped: counts.scraped.get(),
-            known: counts.known.get(),
-            known_other_name: counts.known_other_name.get(),
-            blocked: counts.blocked.get(),
+            known: items.left(Why::Known),
+            known_other_name: items.left(Why::KnownOtherName),
+            blocked: items.left(Why::Blocked),
             route_closed_dropped: items.refused,
             shutdown_queued_dropped: items.queue_dropped,
             // A hash is either not decided yet, or on its way.
@@ -286,7 +308,7 @@ pub enum DhtInfoHashTriageWorkerExit {
 pub struct DhtInfoHashTriageWorker {
     input: DhtInfoHashTriageReceiver,
     triage: Triage,
-    items: Books,
+    items: Books<Why>,
 }
 
 /// What it does with a batch.
@@ -409,8 +431,9 @@ impl DhtInfoHashTriageWorker {
 impl Stage for Triage {
     type Input = Batch<DhtInfoHashTriageRequest>;
     type Found = (Route, DhtInfoHashTriageRequest);
+    type Reason = Why;
 
-    async fn work(&self, batch: Self::Input, held: &mut Held<Self::Found>) -> Option<()> {
+    async fn work(&self, batch: Self::Input, held: &mut Held<Self>) -> Rest<Why> {
         let counts = &*self.counts;
         counts.batches.one();
         let mut requests = HashMap::with_capacity(batch.len());
@@ -421,9 +444,7 @@ impl Stage for Triage {
                 hashes.push(request.info_hash);
             }
         }
-        let doubles = batch.len() - hashes.len();
-        counts.input_duplicates_dropped.add(doubles);
-        held.done(doubles);
+        held.leave(batch.len() - hashes.len(), Why::Double);
 
         counts.filter_calls.one();
         let pause = self.config.pause;
@@ -432,9 +453,8 @@ impl Stage for Triage {
             Ok(filtered) => filtered,
             Err(error) => {
                 counts.filter_failures.one();
-                counts.filter_failure_dropped.add(hashes.len());
                 tracing::warn!(%error, "the filter of blocked torrents gave no usable answer; dropping batch");
-                return Some(());
+                return Rest::Leave(Why::FilterFailed);
             }
         };
         counts.filter_hashes_returned.add(filtered.len());
@@ -443,23 +463,19 @@ impl Stage for Triage {
             .count();
         if foreign_hashes > 0 {
             counts.unknown_filtered_hashes_dropped.add(foreign_hashes);
-            counts.filter_contract_dropped.add(hashes.len());
             tracing::warn!(
                 foreign_hashes,
                 "DHT info-hash filter returned hashes outside the input batch; dropping batch"
             );
-            return Some(());
+            return Rest::Leave(Why::FilterLied);
         }
         let mut seen = HashSet::with_capacity(filtered.len());
         let mut allowed = filtered.clone();
         allowed.retain(|info_hash| seen.insert(*info_hash));
-        // The others get their route once those before them have left. These have nothing to
-        // wait for, and a stop during the lookup does not change what they are.
-        let blocked = hashes.len() - allowed.len();
-        counts.of(Route::Blocked).add(blocked);
-        held.done(blocked);
+        // A stop during the lookup does not change what these are.
+        held.leave(hashes.len() - allowed.len(), Why::Blocked);
         if allowed.is_empty() {
-            return Some(());
+            return Rest::Leave(Why::Blocked);
         }
 
         counts.lookup_calls.one();
@@ -468,28 +484,25 @@ impl Stage for Triage {
             Ok(rows) => rows,
             Err(error) => {
                 counts.lookup_failures.one();
-                counts.lookup_failure_dropped.add(allowed.len());
                 tracing::warn!(%error, "the lookup of torrents gave no usable answer; dropping batch");
-                return Some(());
+                return Rest::Leave(Why::LookupFailed);
             }
         };
         // Of several rows for one hash, the last one counts.
         let rows: HashMap<_, _> = rows.into_iter().map(|row| (row.info_hash, row)).collect();
         let under_other_hash = self.saved_under_other_hash(&allowed, &rows).await;
         for info_hash in allowed {
-            let route = if under_other_hash.contains(&info_hash) {
-                Route::KnownOtherName
-            } else {
-                self.route(rows.get(&info_hash))
-            };
-            held.done(1);
-            held.found((route, requests[&info_hash]));
+            if under_other_hash.contains(&info_hash) {
+                held.leave(1, Why::KnownOtherName);
+            } else if let Some(lacks) = self.lacks(rows.get(&info_hash)) {
+                held.goes_on((lacks.route(), requests[&info_hash]));
+            }
         }
-        Some(())
+        // The others wait for nobody. So a stop while these are handed on does not drop them.
+        held.all_leave(Why::Known)
     }
 
-    /// The one place where a hash that the database was asked about takes its route, and is
-    /// counted.
+    /// The one place where a hash takes its route, and is counted.
     async fn hand_on(&self, (route, request): Self::Found) -> HandedOn {
         if let Some(before) = &self.before_hand_on {
             before(route, &request);
@@ -497,8 +510,6 @@ impl Stage for Triage {
         let how = match route {
             Route::New => handed_on(self.get_peers.send(request).await),
             Route::Scraped => handed_on(self.scrape.send(request).await),
-            // It ends here.
-            Route::Known | Route::KnownOtherName | Route::Blocked => HandedOn::Taken,
         };
         if how == HandedOn::Taken {
             self.counts.of(route).one();
@@ -532,31 +543,31 @@ impl Triage {
         }
     }
 
-    /// What the database is missing of a hash that nobody has blocked.
-    fn route(&self, row: Option<&DhtTorrentTriageRow>) -> Route {
+    /// What the database is missing of a hash that nobody has blocked. `None`: nothing.
+    fn lacks(&self, row: Option<&DhtTorrentTriageRow>) -> Option<Lacks> {
         let Some(row) = row else {
-            return Route::New;
+            return Some(Lacks::Torrent);
         };
-        let is_small_now = (row.files_count)
-            .is_some_and(|count| keeps_file_list(count, self.config.save_files_threshold));
-        let lacks_files = row.files_status == FilesStatus::NoInfo
-            || (row.files_status != FilesStatus::Single && row.files_count.is_none())
-            || (row.files_status == FilesStatus::OverThreshold && is_small_now);
-        if lacks_files {
-            return Route::New;
+        match (row.files_status, row.files_count) {
+            (FilesStatus::NoInfo, _) => return Some(Lacks::Files),
+            (FilesStatus::Multi | FilesStatus::OverThreshold, None) => {
+                return Some(Lacks::NumberOfFiles)
+            }
+            (FilesStatus::OverThreshold, Some(count))
+                if keeps_file_list(count, self.config.save_files_threshold) =>
+            {
+                return Some(Lacks::SavedFiles)
+            }
+            (FilesStatus::Single | FilesStatus::Multi | FilesStatus::OverThreshold, _) => {}
         }
         if row.dht_seeders.is_none() || row.dht_leechers.is_none() {
-            return Route::Scraped;
+            return Some(Lacks::Counts);
         }
         let oldest = i128::from(self.clock.now_unix_micros())
             - duration_micros_i128(self.config.rescrape_threshold);
         let is_old = (row.dht_updated_at_unix_micros)
             .is_none_or(|updated_at| i128::from(updated_at) < oldest);
-        if is_old {
-            Route::Scraped
-        } else {
-            Route::Known
-        }
+        is_old.then_some(Lacks::NewCounts)
     }
 }
 
@@ -592,6 +603,7 @@ mod tests {
         DHT_GET_PEERS_ROUTE_CAPACITY, DHT_SCRAPE_ROUTE_CAPACITY,
     };
     use tokio::sync::Notify;
+    use tokio::task::JoinHandle;
 
     use super::*;
 
@@ -881,6 +893,67 @@ mod tests {
             system_time_unix_micros(UNIX_EPOCH - Duration::from_micros(7)),
             -7
         );
+    }
+
+    #[test]
+    fn a_hash_goes_on_for_what_the_database_lacks_of_it() {
+        // It is 1,000 now, and counts are good for 100. Up to 100 files are saved.
+        let (worker, _stats) = DhtInfoHashTriageWorker::with_config(
+            dht_info_hash_triage_channel(NonZeroUsize::MIN).1,
+            dht_get_peers_channel().0,
+            dht_scrape_channel().0,
+            ScriptFilter::new([]),
+            ScriptLookup::new([]),
+            FixedClock::new(1_000),
+            config(1),
+        );
+        let lacks = |row: DhtTorrentTriageRow| worker.triage.lacks(Some(&row));
+        let with_files = |status, count| row(1, status, count, Some(4), Some(5), 1_000);
+        let with_counts = |seeders, leechers, updated_at| {
+            row(
+                1,
+                FilesStatus::Multi,
+                Some(3),
+                seeders,
+                leechers,
+                updated_at,
+            )
+        };
+
+        assert_eq!(worker.triage.lacks(None), Some(Lacks::Torrent));
+        assert_eq!(
+            lacks(with_files(FilesStatus::NoInfo, Some(3))),
+            Some(Lacks::Files)
+        );
+        for status in [FilesStatus::Multi, FilesStatus::OverThreshold] {
+            assert_eq!(lacks(with_files(status, None)), Some(Lacks::NumberOfFiles));
+        }
+        let too_many = |count| with_files(FilesStatus::OverThreshold, Some(count));
+        assert_eq!(lacks(too_many(100)), Some(Lacks::SavedFiles));
+        assert_eq!(lacks(too_many(101)), None);
+        assert_eq!(lacks(with_files(FilesStatus::Single, None)), None);
+
+        assert_eq!(
+            lacks(with_counts(None, Some(5), 1_000)),
+            Some(Lacks::Counts)
+        );
+        assert_eq!(
+            lacks(with_counts(Some(4), None, 1_000)),
+            Some(Lacks::Counts)
+        );
+        assert_eq!(lacks(with_counts(Some(4), Some(5), 900)), None);
+        assert_eq!(
+            lacks(with_counts(Some(4), Some(5), 899)),
+            Some(Lacks::NewCounts)
+        );
+        let nobody_knows_when = DhtTorrentTriageRow {
+            dht_updated_at_unix_micros: None,
+            ..with_counts(Some(4), Some(5), 0)
+        };
+        assert_eq!(lacks(nobody_knows_when), Some(Lacks::NewCounts));
+
+        let lacks_both = row(1, FilesStatus::NoInfo, None, None, None, 0);
+        assert_eq!(lacks(lacks_both), Some(Lacks::Files), "peers know both");
     }
 
     #[tokio::test]
@@ -1596,6 +1669,88 @@ mod tests {
             [request(202, 202)],
             "there was always room for the second"
         );
+        assert_dequeued_is_conserved(stats.snapshot());
+    }
+
+    /// Six hashes in one batch: 201, 203 and 206 are known, 202 and 205 are new, and 204 only lacks
+    /// its seeders. There is no room for new ones, but for the other one.
+    async fn known_hashes_among_waiting_ones() -> (
+        JoinHandle<DhtInfoHashTriageWorkerExit>,
+        tokio::sync::oneshot::Sender<()>,
+        DhtInfoHashTriageStatsHandle,
+        bitmagnet_dht::DhtGetPeersReceiver,
+        bitmagnet_dht::DhtScrapeReceiver,
+    ) {
+        let (get_peers, get_peers_receiver) = dht_get_peers_channel();
+        for value in 0..DHT_GET_PEERS_ROUTE_CAPACITY {
+            get_peers.send(request(value as u8, 1)).await.unwrap();
+        }
+        let known = |hash| row(hash, FilesStatus::Single, None, Some(1), Some(2), 1_000);
+        let has_no_counts = row(204, FilesStatus::Single, None, None, None, 1_000);
+        let (input, receiver) = dht_info_hash_triage_channel(NonZeroUsize::new(6).unwrap());
+        let (scrape, scrape_receiver) = dht_scrape_channel();
+        let (worker, stats) = DhtInfoHashTriageWorker::with_config(
+            receiver,
+            get_peers,
+            scrape,
+            ScriptFilter::new([Step::Ok((201..=206).map(id).collect())]),
+            ScriptLookup::new([Step::Ok(vec![
+                known(201),
+                known(203),
+                has_no_counts,
+                known(206),
+            ])]),
+            FixedClock::new(1_000),
+            config(6),
+        );
+        for hash in 201..=206 {
+            input.send(request(hash, hash)).await.unwrap();
+        }
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let run = tokio::spawn(worker.run(async move {
+            let _ = stopped.await;
+        }));
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        (run, stop, stats, get_peers_receiver, scrape_receiver)
+    }
+
+    #[tokio::test]
+    async fn a_known_hash_leaves_at_once_and_the_others_keep_their_order() {
+        let (run, _stop, stats, mut get_peers, mut scrape) =
+            known_hashes_among_waiting_ones().await;
+        let counts = stats.snapshot();
+        assert_eq!(counts.known, 3, "nobody has to make room for these");
+        assert_eq!((counts.new, counts.scraped), (0, 0), "202 is the first");
+        assert!(drain_scrape(&mut scrape).is_empty(), "204 waits behind 202");
+
+        assert!(get_peers.recv().await.is_some());
+        yield_until(|| stats.snapshot().scraped == 1).await;
+        assert_eq!(stats.snapshot().new, 1, "205 waits for room of its own");
+        assert_eq!(drain_scrape(&mut scrape), [request(204, 204)]);
+
+        let new = drain_get_peers(&mut get_peers);
+        assert_eq!(new.last(), Some(&request(202, 202)));
+        yield_until(|| stats.snapshot().new == 2).await;
+        assert_eq!(drain_get_peers(&mut get_peers), [request(205, 205)]);
+        assert_eq!(run.await.unwrap(), DhtInfoHashTriageWorkerExit::InputClosed);
+        assert_eq!(stats.snapshot().known, 3);
+        assert_dequeued_is_conserved(stats.snapshot());
+    }
+
+    #[tokio::test]
+    async fn a_stop_drops_the_waiting_hashes_and_no_known_one() {
+        let (run, stop, stats, _get_peers, _scrape) = known_hashes_among_waiting_ones().await;
+        stop.send(()).unwrap();
+        assert_eq!(
+            run.await.unwrap(),
+            DhtInfoHashTriageWorkerExit::Shutdown {
+                queued_dropped: 0,
+                batch_dropped: 3,
+            }
+        );
+        assert_eq!(stats.snapshot().known, 3);
         assert_dequeued_is_conserved(stats.snapshot());
     }
 

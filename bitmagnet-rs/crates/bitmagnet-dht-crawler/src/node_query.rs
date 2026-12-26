@@ -19,7 +19,7 @@ use bitmagnet_dht::{
 use tokio::time::{sleep_until, Instant};
 
 use crate::search::Search;
-use crate::stage::{Counter, Held};
+use crate::stage::{Counter, Held, Stage};
 
 /// How long the nodes of one answer wait for room.
 pub(crate) const WAY_BACK_TIMEOUT: Duration = Duration::from_secs(1);
@@ -91,10 +91,10 @@ pub(crate) enum Asked<A> {
 }
 
 impl<A: NodeAnswer> NodeQuery<A> {
-    pub(crate) async fn ask<F>(
+    pub(crate) async fn ask<S: Stage>(
         &self,
         request: &DhtInfoHashTriageRequest,
-        held: &mut Held<F>,
+        held: &mut Held<S>,
     ) -> Asked<A> {
         self.counts.started.one();
         let addr = request.source_node_addr;
@@ -146,7 +146,7 @@ impl<A: NodeAnswer> NodeQuery<A> {
 
     /// Sends the nodes of an answer back to the maintenance. That is the last thing that a
     /// request waits for, before its result goes to the next stage. Its work is through.
-    pub(crate) async fn send_back<F>(&self, nodes: Vec<RoutingNode>, held: &mut Held<F>) {
+    pub(crate) async fn send_back<S: Stage>(&self, nodes: Vec<RoutingNode>, held: &mut Held<S>) {
         self.counts.nodes.add(nodes.len());
         if nodes.is_empty() {
             return;

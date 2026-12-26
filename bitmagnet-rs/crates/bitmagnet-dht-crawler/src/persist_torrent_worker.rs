@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use bitmagnet_dht::{DhtInfoHashTriageRequest, DhtScrapeInput, Id20};
 use bitmagnet_stage_ledger::HandedOn;
 
-use crate::batch_write::{self, DhtBatchWriter, Writes};
+use crate::batch_write::{self, Answer, DhtBatchWriter, Writes};
 use crate::budget::Budget;
 use crate::chunks::chunks;
 use crate::persist_torrent::{
@@ -25,8 +25,8 @@ use crate::persist_torrent_route::{DhtPersistTorrentReceiver, DhtPersistTorrentR
 use crate::questions::{DhtLookupError, Questions};
 use crate::save_filter::DhtSaveFilter;
 use crate::stage::{
-    self, as_usize, handed_on, Batch, Batches, Books, Counter, DhtCrawlerStagePlaces, Ended, Held,
-    Stage,
+    self, as_usize, handed_on, reasons, Batch, Batches, Books, Counter, DhtCrawlerStagePlaces,
+    Ended, Held, Rest, Stage,
 };
 
 /// Maximum raw requests in one production torrent-persistence batch.
@@ -90,13 +90,39 @@ impl Default for DhtPersistTorrentWorkerConfig {
     }
 }
 
+reasons! {
+    /// Why a torrent leaves this stage. Its scrape is a request of its own.
+    enum Why {
+        /// Somebody has blocked it, under this hash or its other one.
+        Blocked,
+        /// The database or the batch has it already, under its other hash.
+        V2Double,
+        /// The batch had it already.
+        Double,
+        CantBeSaved,
+        Saved,
+        Rejected,
+        TooSlow,
+        /// Saved or not.
+        Unknown,
+    }
+}
+
+impl From<Answer> for Why {
+    fn from(answer: Answer) -> Self {
+        match answer {
+            Answer::Saved => Self::Saved,
+            // The writer of torrents leaves none out. If it did, the torrent would not be saved either.
+            Answer::Rejected | Answer::WithoutTorrent => Self::Rejected,
+            Answer::TooSlow => Self::TooSlow,
+            Answer::Unknown => Self::Unknown,
+        }
+    }
+}
+
 /// What neither the books of the stage nor its writes have.
 #[derive(Default)]
 struct PlanCounts {
-    blocked: Counter,
-    v2_dropped: Counter,
-    primary_dropped: Counter,
-    projection_failed: Counter,
     blob_diagnostics: Counter,
     lookup_failures: Counter,
 }
@@ -104,7 +130,7 @@ struct PlanCounts {
 /// The stage's counters, to read them while it runs.
 #[derive(Clone)]
 pub struct DhtPersistTorrentWorkerStatsHandle {
-    items: Books,
+    items: Books<Why>,
     writes: Arc<Writes>,
     questions: Arc<Questions>,
     plans: Arc<PlanCounts>,
@@ -188,26 +214,26 @@ impl DhtPersistTorrentWorkerStatsHandle {
         let items = self.items.counts();
         DhtPersistTorrentWorkerStats {
             dequeued: items.taken,
-            blocked_dropped: plans.blocked.get(),
-            planner_v2_dropped: plans.v2_dropped.get(),
-            planner_primary_dropped: plans.primary_dropped.get(),
-            planner_projection_failed: plans.projection_failed.get(),
+            blocked_dropped: items.left(Why::Blocked),
+            planner_v2_dropped: items.left(Why::V2Double),
+            planner_primary_dropped: items.left(Why::Double),
+            planner_projection_failed: items.left(Why::CantBeSaved),
             planner_blob_diagnostics: plans.blob_diagnostics.get(),
             lookup_failures: plans.lookup_failures.get(),
             asked_again: questions.asked_again,
-            writer_calls: writes.sent.batches,
+            writer_calls: writes.sent,
             writer_halvings: writes.halved,
-            writer_successes: writes.saved.batches,
-            writer_rejections: writes.rejected.batches,
-            writer_too_slow: writes.too_slow.batches,
-            writer_outcomes_unknown: writes.unknown.batches,
+            writer_successes: writes.saved,
+            writer_rejections: writes.rejected,
+            writer_too_slow: writes.too_slow,
+            writer_outcomes_unknown: writes.unknown,
             writer_busy: writes.busy,
             not_saving_for: waits_since.map(|since| since.elapsed()),
             shutdown_writer_calls_abandoned: items.acts_dropped,
-            projected_persisted: writes.saved.items,
-            writer_rejected_projected: writes.rejected.items,
-            writer_too_slow_projected: writes.too_slow.items,
-            writer_outcome_unknown_projected: writes.unknown.items,
+            projected_persisted: items.left(Why::Saved),
+            writer_rejected_projected: items.left(Why::Rejected),
+            writer_too_slow_projected: items.left(Why::TooSlow),
+            writer_outcome_unknown_projected: items.left(Why::Unknown),
             shutdown_write_abandoned: items.unsure,
             scrape_sent: items.handed_on,
             scrape_send_failures: items.refused,
@@ -358,20 +384,22 @@ struct SaveTorrentStage {
 impl Stage for SaveTorrentStage {
     type Input = Batch<DhtPersistTorrentRequest>;
     type Found = DhtInfoHashTriageRequest;
+    type Reason = Why;
 
-    async fn work(&self, batch: Self::Input, held: &mut Held<Self::Found>) -> Option<()> {
+    async fn work(&self, batch: Self::Input, held: &mut Held<Self>) -> Rest<Why> {
         let taken = batch.len();
         let mut batch: Vec<_> = batch.into_iter().collect();
         let blocked = self
             .blocked
             .take_out(&mut batch, &self.questions, self.pause);
         blocked.await;
-        self.plans.blocked.add(taken - batch.len());
-        held.done(taken - batch.len());
+        held.leave(taken - batch.len(), Why::Blocked);
         let existing = self.existing_v2(&batch).await;
         let plan = self.planner.plan(&batch, &existing);
         self.note(&plan);
-        held.done(as_usize(plan.counts.left_out()));
+        held.leave(as_usize(plan.counts.v2_dropped), Why::V2Double);
+        held.leave(as_usize(plan.counts.primary_dropped), Why::Double);
+        held.leave(as_usize(plan.counts.projection_failed), Why::CantBeSaved);
         let mut scrapes = plan.scrapes;
         self.writes
             .run(held, plan.torrents, &*self.writer, |held, saved| {
@@ -379,8 +407,7 @@ impl Stage for SaveTorrentStage {
                     held.found(scrape);
                 }
             })
-            .await;
-        Some(())
+            .await
     }
 
     async fn hand_on(&self, found: Self::Found) -> HandedOn {
@@ -422,20 +449,11 @@ impl SaveTorrentStage {
     }
 
     fn note(&self, plan: &DhtTorrentPersistPlan) {
-        let counts = &plan.counts;
-        self.plans.v2_dropped.add(as_usize(counts.v2_dropped));
-        self.plans
-            .primary_dropped
-            .add(as_usize(counts.primary_dropped));
-        self.plans
-            .projection_failed
-            .add(as_usize(counts.projection_failed));
         for failure in &plan.projection_failures {
             tracing::warn!(
                 input_index = failure.input_index,
                 info_hash = %failure.info_hash,
-                error = %failure.error,
-                "DHT torrent projection failed; scrape remains eligible"
+                "the metadata is of another torrent; the scrape is still made"
             );
         }
         for diagnostic in &plan.diagnostics {
@@ -459,7 +477,7 @@ mod tests {
 
     use bitmagnet_db::SaveError;
     use bitmagnet_dht::dht_scrape_channel_with_capacity;
-    use bitmagnet_metainfo::{parse_info_bytes, ParsedInfo};
+    use bitmagnet_metainfo::{Admitted, CheckedInfo};
     use sha1::Sha1;
     use sha2::{Digest, Sha256};
     use tokio::sync::oneshot;
@@ -481,7 +499,7 @@ mod tests {
         DhtPersistTorrentRequest {
             info_hash: Id20::from_slice(&hash).unwrap(),
             source_node_addr: SocketAddr::from((Ipv4Addr::new(192, 0, 2, marker), 10_000)),
-            meta_info: Arc::new(parse_info_bytes(hash, raw).unwrap().into()),
+            meta_info: Arc::new(CheckedInfo::new(hash, raw).unwrap().admit().unwrap().into()),
         }
     }
 
@@ -498,7 +516,7 @@ mod tests {
         let name = format!("v2-{marker:06}");
         let mut raw = b"d9:file treed".to_vec();
         append_bytes(&mut raw, name.as_bytes());
-        raw.extend_from_slice(b"d0:d6:lengthi1e11:pieces root32:");
+        raw.extend_from_slice(b"d0:d6:lengthi1024e11:pieces root32:");
         raw.extend_from_slice(&[marker; 32]);
         raw.extend_from_slice(b"eee12:meta versioni2e4:name");
         append_bytes(&mut raw, name.as_bytes());
@@ -726,7 +744,7 @@ mod tests {
             let mut share = budget.share();
             share.resize(100, Instant::now()).await.unwrap();
             let mut request = v1_request(marker);
-            let info = ParsedInfo::clone(&request.meta_info);
+            let info = Admitted::clone(&request.meta_info);
             request.meta_info = Arc::new(DhtHeldInfo::new(info, share));
             input.send(request).await.unwrap();
         }
