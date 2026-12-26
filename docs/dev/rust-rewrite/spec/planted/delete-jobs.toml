@@ -70,7 +70,7 @@ edits = [
 """ },
 ]
 caught_by = [
-  { program = "job_parity", test = "controls::a_deletion_does_not_depend_on_its_neighbours", message = 'alone: the model refuses line 5: Fields({"blocked"})' },
+  { program = "job_parity", test = "controls::a_deletion_does_not_depend_on_its_neighbours", message = 'alone: [ Refusal { reason: "the model refuses it: Fields({\"blocked\"})"' },
   { program = "delete_jobs", driver = "a_second_run", ends = "diverges", at = "write" },
 ]
 

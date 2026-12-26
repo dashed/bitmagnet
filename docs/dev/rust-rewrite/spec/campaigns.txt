@@ -168,6 +168,8 @@ model crawler_save::bug_does_not_divide                                  invaria
 model crawler_save::bug_does_not_ask                                     invariant State::no_torrent_is_lost_while_nothing_can_be_saved
 model crawler_save::bug_asks_before_the_try                              invariant State::no_torrent_is_lost_while_nothing_can_be_saved
 model crawler_save::bug_gives_up_at_once                                 invariant State::no_torrent_is_lost_for_nothing
+model crawler_save::bug_goes_on_without_an_answer                        invariant State::nothing_is_saved_without_an_answer_about_it
+model crawler_save::bug_gives_up_without_an_answer                       invariant State::no_torrent_is_lost_for_nothing
 model crawler_save::driven                                               ok in only 1 states
 model crawler_save::driven_as_before                                     ok in only 1 states
 model crawler_save::driven_with_several_jobs                             ok in only 1 states
@@ -399,7 +401,11 @@ inductive stage_tuner::any_size~KeepsAnEqualSplit  refused Decision::keep satisf
 inductive stage_tuner::any_size~NoWarmUp           refused Decision::measure preserves Decision::what_it_knows_is_right#5
 
 model program_frame::program                                              ok
+model program_frame::once_it_works                                        ok
 model program_frame::cuts_a_client                                        ok in only 7 states
+model program_frame::waits_for_who_still_reads                            ok in only 8 states
+model program_frame::waits_for_who_already_reads                          ok in only 8 states
+model program_frame::fails_to_start                                       ok in only 5 states
 model program_frame::stops_during_the_start                               ok in only 5 states
 model program_frame::drops_the_work                                       ok in only 12 states
 model program_frame::loses_its_http_server                                ok in only 7 states
@@ -417,6 +423,8 @@ model program_frame::bug_leaves_no_time_to_count                          invari
 model program_frame::bug_waits_for_the_work                               invariant State::the_work_is_dropped_in_time
 model program_frame::bug_waits_for_clients                                invariant State::a_client_holds_nothing_up_for_long
 model program_frame::bug_cuts_clients_at_once                             step_property State::a_client_has_time
+model program_frame::bug_forgets_who_still_reads                          invariant State::closed_means_that_every_client_has_its_answer
+model program_frame::bug_says_clean_to_who_still_reads                    invariant State::a_clean_report_is_true
 model program_frame::bug_closes_http_first                                invariant State::http_answers_while_the_work_runs
 model program_frame::bug_closes_beside_the_work                           invariant State::nothing_closes_beside_the_work
 model program_frame::bug_closes_in_order                                  invariant State::what_was_opened_last_closes_first
@@ -969,13 +977,14 @@ driver batch_queue::bug_skips_running             waits  diverges
 driver batch_queue::bug_resets_active             works  refused_enabled
 driver batch_queue::bug_queues_nothing            works  diverges
 
-driver crawler_save::real_crawler                              works  ok in 60 runs, 13 of 13 actions
-driver crawler_save::real_crawler_with_several_jobs            works  ok in 20 runs, 13 of 13 actions
-driver crawler_save::the_crawler_as_before                     works  ok in 60 runs, 13 of 13 actions
+driver crawler_save::real_crawler                              works  ok in 60 runs, 15 of 15 actions
+driver crawler_save::real_crawler_with_several_jobs            works  ok in 20 runs, 15 of 15 actions
+driver crawler_save::the_crawler_as_before                     works  ok in 60 runs, 15 of 15 actions
 driver crawler_save::bug_real_crawler_fails_the_batch          works  diverges
 driver crawler_save::bug_real_crawler_saves_nothing            works  diverges
 driver crawler_save::bug_real_crawler_takes_silence_for_success  works  diverges
 driver crawler_save::bug_real_crawler_takes_success_for_silence  works  diverges
+driver crawler_save::bug_real_crawler_goes_on_without_an_answer  works  diverges
 
 driver torrent_two_names::real_crawler                                     works  ok in 60 runs, 6 of 6 actions
 driver torrent_two_names::real_crawler_with_a_wrong_filter                 works  ok in 200 runs, 7 of 7 actions
@@ -1024,15 +1033,21 @@ driver stage_ledger::bug_forgets_a_batch                          works  diverge
 driver stage_ledger::bug_has_a_higher_limit                       works  diverges at State::init in free
 driver stage_ledger::bug_has_a_lower_limit                        works  diverges at State::init in free
 
-driver program_frame::frame                                               works  ok in 150 runs, 13 of 13 actions
+driver program_frame::frame                                               works  ok in 150 runs, 13 of 14 actions
+    never State::client_reads: most of its runs end before the work begins, and `frame_once_it_works` gets there
+driver program_frame::frame_once_it_works                                 works  ok in 150 runs, 13 of 13 actions
 driver program_frame::frame_cuts_a_client                                 works  ok in 1 runs, 6 of 6 actions
+driver program_frame::frame_waits_for_who_still_reads                     works  ok in 1 runs, 7 of 7 actions
+driver program_frame::frame_waits_for_who_already_reads                   works  ok in 1 runs, 7 of 7 actions
+driver program_frame::frame_waits_for_who_already_reads_and_stays         works  ok in 1 runs, 7 of 7 actions
+driver program_frame::frame_fails_to_start                                works  ok in 1 runs, 4 of 4 actions
 driver program_frame::frame_stops_during_the_start                        works  ok in 1 runs, 4 of 4 actions
 driver program_frame::frame_drops_the_work                                works  ok in 1 runs, 7 of 7 actions
 driver program_frame::frame_loses_its_http_server                         works  ok in 1 runs, 6 of 6 actions
 driver program_frame::frame_leaves_the_metrics                            works  ok in 1 runs, 4 of 4 actions
-driver program_frame::frame_to_every_corner                               works  ok in 50 runs, 12 of 13 actions
+driver program_frame::frame_to_every_corner                               works  ok in 50 runs, 13 of 14 actions
     never State::dropped_work_goes: its runs do not get there, and those of `frame` do
-driver program_frame::clients_are_the_work_of_the_frame                   works  ok in 100 runs, 10 of 13 actions
+driver program_frame::clients_are_the_work_of_the_frame                   works  ok in 100 runs, 11 of 14 actions
     never State::dropped_work_goes, State::work_asks_for_a_stop, State::work_ends: this work ends as soon as there is a stop
 driver program_frame::bug_frame_misses_the_second_signal                  works  diverges
 driver program_frame::bug_frame_misses_a_signal_during_the_start          works  diverges
@@ -1335,6 +1350,7 @@ test bounded_pg::a_commit_that_fails_gives_out_the_error                        
 test bounded_pg::a_commit_that_is_answered_with_unknown_is_unknown                    ok
 test bounded_pg::without_a_commit_nothing_is_written                                  ok
 test bounded_pg::a_commit_without_an_answer_is_unknown                                ok
+test bounded_pg::a_client_that_falls_silent_does_not_keep_its_locks                   ok
 test bounded_pg::too_much_work_is_told_from_a_lock_and_from_silence                   ok
 test bounded_pg::nothing_is_saved_only_if_something_could_be                          ok
 test bounded_pg::work_is_there_as_a_whole_or_not_at_all                               ok

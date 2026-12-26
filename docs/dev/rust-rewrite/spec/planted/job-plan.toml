@@ -220,5 +220,5 @@ edits = [
 """ },
 ]
 caught_by = [
-  { program = "processor", test = "a_torrent_with_two_answers_is_an_error", message = "Ok([" },
+  { program = "processor", test = "writer_plan::tests::a_torrent_with_two_answers_is_an_error", message = "Ok([" },
 ]
