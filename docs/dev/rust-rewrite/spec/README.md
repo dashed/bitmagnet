@@ -451,6 +451,10 @@ the classifier first asks for content, so both can be in the middle of a job at 
 step can let the job end, let it fail, cut the claim's connection, or kill the Rust process with
 SIGKILL.
 
+After a kill the driver checks that the same job is free and unchanged, then removes only the
+killed claim's start so the job can run again at once. `lost_claims.spock` separately drives the
+pause that a real worker gives the job after a kill.
+
 After every step the database must match the model. The driver asks PostgreSQL which rows are locked,
 which torrents have their content row, and each job's status, retries and `run_after`. Only two
 things come from the workers: which of them settled a job, and which jobs the worker has refused.
