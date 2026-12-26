@@ -621,6 +621,20 @@ model lock_order::bug_the_claim_is_forgotten          invariant State::nobody_wa
 model lock_order::driven                              ok
 model lock_order::driven_by_three                     ok
 
+model two_statements::two_statements                          ok
+model two_statements::two_statements_with_two_connections     ok
+model two_statements::two_statements_with_one_connection      ok
+model two_statements::bug_only_if_one_is_free                 invariant State::whoever_is_late_gets_help
+model two_statements::bug_waits_in_front_of_others            invariant State::a_read_waits_only_for_reads
+model two_statements::bug_never_a_second                      invariant State::whoever_is_late_gets_help
+model two_statements::bug_a_second_at_once                    invariant State::a_second_has_a_reason
+model two_statements::bug_the_loser_goes_on                   invariant State::nothing_runs_for_nobody
+model two_statements::bug_an_error_of_the_first_ends_it       invariant State::an_error_has_a_reason
+model two_statements::bug_an_error_of_the_second_ends_it      invariant State::an_error_has_a_reason
+model two_statements::bug_keeps_the_place_of_a_failed_one     invariant State::whoever_is_late_gets_help
+model two_statements::bug_nothing_but_errors                  invariant State::an_error_has_a_reason
+model two_statements::bug_says_that_the_first_one_won         invariant State::what_is_counted_is_true
+
 model stable_filter::stable_filter                                        ok
 model stable_filter::known_limit_a_hash_that_was_added_is_forgotten       invariant State::a_hash_that_was_added_is_found
 model stable_filter::bug_a_writer_undoes_another                          invariant State::everyones_additions_are_there
@@ -1103,6 +1117,10 @@ driver lock_order::three_transactions_in_order             works  ok in 40 runs,
 driver lock_order::bug_real_statement_sorts_the_other_way  works  diverges
 driver lock_order::bug_real_claim_is_forgotten             works  diverges
 
+driver two_statements::the_racer                       works  ok in 40 runs, 5 of 5 actions
+driver two_statements::the_racer_with_one_connection   works  ok in 10 runs, 5 of 5 actions
+driver two_statements::the_racer_with_two_connections  works  ok in 10 runs, 5 of 5 actions
+
 driver lost_replies::real_worker                                  works  ok in 54 runs, 10 of 10 actions
 driver lost_replies::real_worker_after_a_deletion                     works  ok in 54 runs, 7 of 7 actions
 driver lost_replies::bug_real_worker_takes_silence_for_success    works  diverges
@@ -1328,6 +1346,13 @@ test reader_pg::a_snapshot_sees_one_moment                                      
 test reader_pg::the_limit_is_for_the_whole_snapshot                                   ok
 test reader_pg::a_read_cannot_write                                                   ok
 test reader_pg::a_commit_that_fails_is_an_error                                       ok
+
+# racer_pg is bitmagnet-db's too.
+test racer_pg::both_connections_come_back                         ok
+test racer_pg::both_statements_have_one_limit                     ok
+test racer_pg::a_loser_that_ignores_a_cancel_keeps_no_connection  ok
+test racer_pg::a_pool_of_one_connection_has_no_second_statement   ok
+test racer_pg::a_setting_is_off_for_one_read_only                 ok
 
 # prune_pg is bitmagnet-db's too.
 test prune_pg::a_prune_and_a_deletion_never_wait_in_a_circle  ok
@@ -1584,6 +1609,19 @@ test program_pg::a_stop_waits_for_a_request_that_takes_nearly_its_whole_limit  o
 
 # Go's crawler and ours, as whole programs, on the same made-up DHT.
 test whole_crawler::both_crawlers_save_the_same_torrents  ok
+generated whole_crawler  passed 1 tests, seed 20261225
+    reached a commit that is rolled back; a commit whose reply is lost; a hash from two nodes
+    reached a hybrid under both hashes; a node that answers late
+    reached a node that asks the crawler; a node that has left; a node that never answers
+    reached a node that says that something went wrong; a node that sends no message
+    reached a node without counts; a node without the peers of a hash that it named
+    reached a peer that breaks off; a peer that closes at once; a peer that lies
+    reached a peer that refuses; a peer that rejects; a peer that says nothing
+    reached a peer where nobody is; a peer with another torrent; a peer with too much
+    reached a slow database; a sudden load; a torrent of version 2
+    reached a torrent that appears later; a torrent that is blocked; a torrent that is known
+    reached a torrent that is unwelcome; a torrent with metadata in two parts
+    reached a torrent with old counts; a torrent with too many files
 
 [live-go-parity]
 
