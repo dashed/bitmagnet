@@ -34,7 +34,7 @@ const NOTE_LIMIT: Duration = Duration::from_secs(10);
 pub(crate) const LAST: Duration = Duration::from_millis(500);
 
 /// The claim chooses a set of calls once. Each worker role can call only the
-/// functions for its own queue. A custom queue needs direct table rights.
+/// functions for its own queue. For a custom queue see [`crate::Claim::Next`].
 pub(crate) struct Statements {
     start: &'static str,
     undo: &'static str,
