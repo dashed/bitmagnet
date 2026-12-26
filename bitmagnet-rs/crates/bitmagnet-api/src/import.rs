@@ -1,8 +1,10 @@
 //! An upload has two lifetimes. Dropping the answer ends intake. The server still owns the
 //! import until it has accounted for the accepted lines, also while a COMMIT is on its way.
 
+mod owner;
+
 use std::io;
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{ensure, Context as _};
@@ -16,8 +18,8 @@ use futures::future::{BoxFuture, Shared};
 use futures::{stream, FutureExt as _, StreamExt as _};
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot};
-use tokio::task::{JoinError, JoinSet};
 
+use self::owner::Owner;
 use crate::failure::{Code, Failure};
 use crate::measure::Measured;
 
@@ -105,20 +107,7 @@ pub(crate) struct Imports {
     gives_up_after: u64,
     asked: Notice,
     time_is_up: Notice,
-    owner: Arc<Mutex<Option<Owner>>>,
-}
-
-#[derive(Default)]
-struct Owner {
-    writers: JoinSet<()>,
-    /// A slow reader can retain one bounded answer, even after the writer is done.
-    reader: Weak<()>,
-}
-
-fn joined(result: Result<(), JoinError>) {
-    if let Err(error) = result {
-        tracing::error!(%error, "an import ended without its verdict");
-    }
+    owner: Arc<Owner>,
 }
 
 impl Imports {
@@ -161,7 +150,7 @@ impl Imports {
             gives_up_after,
             asked: asked.boxed().shared(),
             time_is_up: time_is_up.boxed().shared(),
-            owner: Arc::new(Mutex::new(Some(Owner::default()))),
+            owner: Arc::new(Owner::new()),
         };
         // Closers run in reverse order. Joining a writer must precede closing its pool.
         start.close_at_the_end("the imports", imports.clone().drain());
@@ -169,16 +158,7 @@ impl Imports {
     }
 
     async fn drain(self) {
-        let owner = self
-            .owner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(mut owner) = owner {
-            while let Some(ended) = owner.writers.join_next().await {
-                joined(ended);
-            }
-        }
+        self.owner.drain().await;
     }
 
     pub(crate) fn begin(
@@ -189,21 +169,6 @@ impl Imports {
         let mut settings = settings(request.headers())?;
         (settings.names, settings.gives_up_after) = (self.names, self.gives_up_after);
 
-        let busy = || Failure::from(bitmagnet_service::Error::Busy);
-        let mut lock = self.owner.lock().unwrap_or_else(PoisonError::into_inner);
-        let owner = lock.as_mut().ok_or_else(busy)?;
-        while let Some(ended) = owner.writers.try_join_next() {
-            joined(ended);
-        }
-        if !owner.writers.is_empty()
-            || owner.reader.upgrade().is_some()
-            || self.asked.clone().now_or_never().is_some()
-        {
-            return Err(busy());
-        }
-
-        let reader = Arc::new(());
-        owner.reader = Arc::downgrade(&reader);
         let (progress, lines) = mpsc::channel(PROGRESS);
         let (mut answer, last) = oneshot::channel();
         let (pool, asked, time_is_up) = (
@@ -212,7 +177,7 @@ impl Imports {
             self.time_is_up.clone(),
         );
         let upload = request.into_body().into_data_stream();
-        owner.writers.spawn(async move {
+        let writer = async move {
             let pieces = stream::unfold(upload, |mut upload| async move {
                 let piece = match tokio::time::timeout(wait, upload.next()).await {
                     Ok(Some(Ok(bytes))) => Ok(bytes),
@@ -244,7 +209,11 @@ impl Imports {
             };
             let verdict = import(pieces, stop, time_is_up, settings, &pool, say).await;
             let _ = answer.send((verdict, full.is_none()));
-        });
+        };
+        let reader = self
+            .owner
+            .admit(self.asked.clone(), writer)
+            .ok_or_else(|| Failure::from(bitmagnet_service::Error::Busy))?;
         Ok(Reply {
             lines,
             last,
@@ -306,7 +275,7 @@ mod tests {
             gives_up_after: Settings::GIVES_UP_AFTER,
             asked: std::future::pending().boxed().shared(),
             time_is_up: std::future::pending().boxed().shared(),
-            owner: Arc::new(Mutex::new(Some(Owner::default()))),
+            owner: Arc::new(Owner::new()),
         }
     }
 
