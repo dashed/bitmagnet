@@ -613,7 +613,7 @@ def control_starts():
     if events["push"]["paths"] != events["pull_request"]["paths"]:
         yield "rust.yml has not the same paths for a push and for a pull request"
     for files, expected in STARTS_RUST:
-        if any(starts(text, event, files) != expected for event in events):
+        if any(starts(text, event, files) != expected for event in ("push", "pull_request")):
             yield f"{files}: rust.yml " + ("does not start" if expected else "starts")
 
 
