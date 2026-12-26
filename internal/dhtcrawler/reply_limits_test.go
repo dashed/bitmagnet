@@ -15,7 +15,6 @@ import (
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol/dht/client"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol/dht/ktable"
-	"github.com/bitmagnet-io/bitmagnet/internal/protocol/dht/server"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol/metainfo"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol/metainfo/metainforequester"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol/outbound"
@@ -368,7 +367,7 @@ func TestNodeStaysIfItWasNotAsked(t *testing.T) {
 				}
 			}
 
-			c, table := replyCrawler(replies{err: server.ErrAddrBusy})
+			c, table := replyCrawler(replies{err: concurrency.ErrBusy})
 
 			go stage.run(ctx, c)
 			// There is one place, so the third is taken when the first is done.

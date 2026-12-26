@@ -32,6 +32,8 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | DHT messages | [After every change, what the map by address names is there, and a hash has at most 50 peers, the ones that were named last](#dht-table) | L1, L2, L3 | L5 | P1 |
 | DHT messages | [Each query ends exactly once: with the answer of the node that was asked, with its error, or with the timeout](#dht-transactions) | L1, L2, L3 | L5 | P1 |
 | DHT messages | [Queries and connections of our own go only to addresses that somebody on the public network can have. Whoever asks us gets a reply, wherever the query came from](#dht-addresses) | L1, L2, L3 | L5 | P1 |
+| DHT messages | [One address gets no more than its share of our answers and of our queries, and all addresses together have a limit for answers too. A query that is refused uses up nothing](#dht-limits) | L1, L2 | L5 | P2 |
+| DHT messages | [Requests that wait for a busy address leave the places of the workers to the others](#dht-busy-address) | L1, L2 | L3 | P2 |
 | DHT crawler | [Each hash gets through the stages, or leaves for a reason that is counted](#crawler-stages) | L1, L2, L3 | L5 | P0 |
 | DHT crawler | [Whatever budget and stages it is given, the split stays within the budget, each stage has at least one place and none more than its rate limit, and no other such split is faster](#stage-split) | L1, L5 | L5 | P2 |
 | DHT crawler | [If a budget is set, the crawler's three stages have the places that the split gives them, for the proportions 1 : 2 : 4](#stage-places) | none | L3 | P2 |
@@ -149,8 +151,8 @@ The routing tree is exactly the set of IDs that were admitted and not dropped, e
 - **Now:** L1, L5. CI checks theorems about the translated code, for every history, see [`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md). They rest on Charon and Aeneas for the translation, which nothing proves.
 - **Specification:** `bitmagnet-proofs/RoutingTree/Spec.lean`
 - **Evidence:** `proof bitmagnet_routing_tree.*`
-- **Proven:** After `new` and any calls of `put` and `drop`, none has panicked, each has answered like a set of IDs, and the tree stands for that set (`proof bitmagnet_routing_tree.every_history`); `contains` says whether the ID is in the set (`proof bitmagnet_routing_tree.contains_is_membership`); `put` adds exactly the ID that it admits, and changes nothing otherwise (`proof bitmagnet_routing_tree.put_adds_or_changes_nothing`); `drop` removes exactly this ID, and says whether it was there (`proof bitmagnet_routing_tree.drop_removes_exactly`); An ID is admitted if and only if it is not the origin, not there yet, and has room by the written rule (`proof bitmagnet_routing_tree.admission_rule`); `count` is the number of IDs in the set (`proof bitmagnet_routing_tree.count_is_true`); In every branch the two cached counts are those of its two children (`proof bitmagnet_routing_tree.branch_counts_are_true`); Each bucket counts the IDs that share so many first bits with the origin (`proof bitmagnet_routing_tree.bucket_counts_are_true`); `closest` gives distinct IDs of the set, as many as are asked for or as there are (`proof bitmagnet_routing_tree.closest_is_distinct_members`); `closest` gives the first ones in the written order (`proof bitmagnet_routing_tree.closest_is_the_first`); `all` gives every ID of the set, once (`proof bitmagnet_routing_tree.all_is_every_member`); `get` gives the value that was put in for this ID, and nothing if the ID is not there (`proof bitmagnet_routing_tree.get_is_the_value`); A change through `get_mut` changes the value of this ID and nothing else (`proof bitmagnet_routing_tree.get_mut_changes_one_value`)
-- **Refused:** 15 bugs planted in the code by [`planted/routing-tree.toml`](spec/planted/routing-tree.toml), when somebody starts them
+- **Proven:** After `new` and any calls of `put`, `get_mut` and `drop`, none has panicked, each has answered like a set of IDs, and the tree stands for that set (`proof bitmagnet_routing_tree.every_history`); `contains` says whether the ID is in the set (`proof bitmagnet_routing_tree.contains_is_membership`); `put` adds exactly the ID that it admits, and changes nothing otherwise (`proof bitmagnet_routing_tree.put_adds_or_changes_nothing`); `drop` removes exactly this ID, and says whether it was there (`proof bitmagnet_routing_tree.drop_removes_exactly`); An ID is admitted if and only if it is not the origin, not there yet, and has room by the written rule (`proof bitmagnet_routing_tree.admission_rule`); `count` is the number of IDs in the set (`proof bitmagnet_routing_tree.count_is_true`); In every branch the two cached counts are those of its two children. This is part of what `every_history` calls standing for a set (`proof bitmagnet_routing_tree.branch_counts_are_true`); Each bucket counts the IDs that share so many first bits with the origin. This is part of what `every_history` calls standing for a set (`proof bitmagnet_routing_tree.bucket_counts_are_true`); `closest` gives distinct IDs of the set, as many as are asked for or as there are (`proof bitmagnet_routing_tree.closest_is_distinct_members`); `closest` gives the first ones in the written order (`proof bitmagnet_routing_tree.closest_is_the_first`); `all` gives every ID of the set, once (`proof bitmagnet_routing_tree.all_is_every_member`); `get` gives the value that was put in for this ID, and nothing if the ID is not there (`proof bitmagnet_routing_tree.get_is_the_value`); A change through `get_mut` changes the value of this ID and nothing else (`proof bitmagnet_routing_tree.get_mut_changes_one_value`)
+- **Refused:** 17 bugs planted in the code by [`planted/routing-tree.toml`](spec/planted/routing-tree.toml), when somebody starts them
 - **About the controls:** CI plants bugs in the Rust code, translates it again, and Lean refuses the proofs. The one in `get` takes the proof of `get_is_the_value`. Each of the others takes that of `every_history` or of the theorems about `closest`. Most theorems keep their proof, because they speak of a tree that stands for a set, and after such a bug nothing says any more that the tree does.
 - **Bounds:** At most `usize::MAX` calls after `new`.
 - **Missing:** Outside of the proof: `bitmagnet-dht` converts its own type for an ID, which only tests cover, and the lock and the network around the table.
@@ -167,7 +169,7 @@ After every change, what the map by address names is there, and a hash has at mo
 - **Programs:** `bitmagnet-dht-crawler-app`
 - **Choke points:** Semguard's rule [`dht-table`](../../../bitmagnet-rs/.semguard/rules/dht-table.dl)
 - **Ways around it:** none known
-- **Now:** L1, L2, L3. Spock drives the real `KTableCore` through all of its changes. Recorded answers of Go beside that. Each tree keeps what belongs to its IDs, so there is no map beside it that could miss a node or a hash. The planted bugs have not run yet.
+- **Now:** L1, L2, L3. Spock drives the real `KTableCore` through all of its changes. Recorded answers of Go beside that. Each tree keeps what belongs to its IDs, so there is no map beside it that could miss a node or a hash. All 10 planted bugs were caught.
 - **Specification:** `docs/dev/rust-rewrite/spec/dht_table.spock`
 - **Evidence:** `model dht_table::*`, `driver dht_table::*`
 - **Refused:** L2: 6 in the same campaigns; L3: 6 in the same campaigns; 10 bugs planted in the code by [`planted/dht-table.toml`](spec/planted/dht-table.toml), when somebody starts them
@@ -206,7 +208,7 @@ Queries and connections of our own go only to addresses that somebody on the pub
 - **Programs:** `bitmagnet-dht-crawler-app`, `bitmagnet-dht-observe`
 - **Choke points:** Semguard's rule [`dht-addresses`](../../../bitmagnet-rs/.semguard/rules/dht-addresses.dl); `QueryWayOut::new\(` only in `bitmagnet-dht/src/dht_runtime.rs`; `Reach::Public\.connect\(` only in `bitmagnet-dht-crawler/src/peer_wire_meta_info_requester.rs`
 - **Ways around it:** none known
-- **Now:** L1, L2, L3. There are two ways out, both in one file: the sender for a query comes with the address that has passed, and connections are opened there. A Semguard rule finds whoever goes around them. Unit tests go through both edges of each range that isn't public, and compare the list with a recording of Go's. The planted bugs have not run yet.
+- **Now:** L1, L2, L3. There are two ways out, both in one file: the sender for a query comes with the address that has passed, and connections are opened there. A Semguard rule finds whoever goes around them. Unit tests go through both edges of each range that isn't public, and compare the list with a recording of Go's. The tests and the driver caught four planted bugs, and the compiler refused the fifth.
 - **Specification:** `docs/dev/rust-rewrite/spec/dht_addresses.spock`
 - **Evidence:** `model dht_addresses::*`, `driver dht_addresses::*`
 - **Refused:** L2: 7 in the same campaigns; L3: 5 in the same campaigns; 2 bugs planted in the code by [`planted/dht-addresses.toml`](spec/planted/dht-addresses.toml), when somebody starts them
@@ -215,6 +217,43 @@ Queries and connections of our own go only to addresses that somebody on the pub
 - **Architecture:** Done: `QueryWayOut` and `Reach::connect`.
 - **Way to L5:** Kani for `Reach::pass`: every address and port gets the answer of a definition that is written another way.
 - **Done when:** The harness runs in CI, and a range that ends one address too early is refused.
+- **Depends on:** [#329](https://github.com/dashed/bitmagnet/issues/329)
+
+### dht-limits
+
+One address gets no more than its share of our answers and of our queries, and all addresses together have a limit for answers too. A query that is refused uses up nothing.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-dht/src/rate_limit.rs`
+- **Programs:** `bitmagnet-dht-crawler-app`
+- **Choke points:** `DhtInboundRateLimiter::new\(` only in `bitmagnet-dht/src/dht_runtime.rs`; `DhtOutboundRateLimiter::new\(` only in `bitmagnet-dht/src/dht_runtime.rs`
+- **Ways around it:** none known
+- **Now:** L1, L2. Both limiters of the real node follow the model, and Go's limiter gives the same answers in a recorded run. No wait is given up in that run: the token is used up in Go then, and Rust gives it back if nobody has asked for a later one.
+- **Specification:** `docs/dev/rust-rewrite/spec/dht_limits.spock`
+- **Evidence:** `model dht_limits::*`, `driver dht_limits::*`
+- **Refused:** L2: 4 in the same campaigns; L3: 6 in the same campaigns
+- **Bounds:** 2 addresses, a few tokens each, and a paused clock. A share is for one address.
+- **Missing:** Anything about any number of addresses. Rust counts the queries that it did not send, but no metric shows them yet, so nobody would see that an address is refused all the time.
+- **Architecture:** None yet. Both limiters are one table of buckets with different numbers.
+- **Way to L5:** A proof about one bucket, for every rate and every moment. `spock prove` for every number of addresses.
+- **Done when:** Both run in CI, and a table that forgets a busy address and a refusal that costs something are refused.
+- **Depends on:** [#329](https://github.com/dashed/bitmagnet/issues/329)
+
+### dht-busy-address
+
+Requests that wait for a busy address leave the places of the workers to the others.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-dht/src/rate_limit.rs`
+- **Programs:** `bitmagnet-dht-crawler-app`
+- **Ways around it:** none known
+- **Now:** L1, L2. The longest wait belongs to the limiter, so no caller can leave it out.
+- **Specification:** `docs/dev/rust-rewrite/spec/dht_busy_address.spock`
+- **Evidence:** `model dht_busy_address::*`
+- **Refused:** L2: 3 in the same campaigns
+- **Bounds:** 7 places, 2 busy addresses, and one tick for each request. The limit is for each address.
+- **Missing:** The model doesn't drive the Rust requester.
+- **Architecture:** None yet.
+- **Way to L3:** Drive the requester with the model.
+- **Done when:** It runs in CI, and a limiter without a longest wait is refused.
 
 ## DHT crawler
 
@@ -330,7 +369,7 @@ One reply gives no more than 200 peers, and a sample no more than 20 new hashes,
 - **Evidence:** `driver crawler_stages::real_crawler*`
 - **Runs too, and counts for no level:** `generated peers_of_a_reply`, `generated turns_to_ask`
 - **Refused:** 2 bugs planted in the code by [`planted/crawler-limits.toml`](spec/planted/crawler-limits.toml), when somebody starts them
-- **Bounds:** 1,000 replies of up to 8,000 peers and 1,000 rows of up to 60 queries to one address within 20 seconds, each compared with Go. The five minutes run on Go's real clock, so they are only in the drivers and in tests of their own.
+- **Bounds:** 1,000 replies of up to 8,000 peers and 1,000 rows of up to 60 queries to one address within a minute, each compared with Go. The five minutes run on Go's real clock, so they are only in the drivers and in tests of their own.
 - **Missing:** For level 2, a model of the line for an address. For level 4, a query that can't be sent without a turn: inside of `bitmagnet-dht` the client can still be called directly.
 - **Architecture:** The client gives its queries out only through `admit`, so that no other code can send one.
 - **Way to L4:** None beyond this.
@@ -921,14 +960,14 @@ The parsers and the classifier answer as Go's do.
 
 A search index has every change up to its watermark, also after a power cut or once old deletions are pruned, and catches up with a backlog of any size.
 
-- **Owner:** `bitmagnet-rs/crates/bitmagnet-search/src/writer.rs`
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-search/src/writer.rs`, `bitmagnet-rs/crates/bitmagnet-search/src/follow.rs`
 - **Programs:** `bitmagnet-search`
 - **Ways around it:** none known
 - **Now:** L1, L2, L3. PostgreSQL remembers how far old deletions were pruned, whoever does it. An index that has missed one stops, and its log asks for a new index.
 - **Specification:** `docs/dev/rust-rewrite/spec/index_follow.spock`, `docs/dev/rust-rewrite/spec/index_follow/IndexFollow.tla`
 - **Evidence:** `model index_follow::*`, `chart index_follow/*`, `driver index_follow::*`
 - **Runs too, and counts for no level:** `generated index_follow_*`, `test follow_pg::*`
-- **Refused:** L2: 20 in the same campaigns; L3: 9 in the same campaigns
+- **Refused:** L2: 20 in the same campaigns; L3: 9 in the same campaigns; 2 bugs planted in the code by [`planted/pruned-deletions.toml`](spec/planted/pruned-deletions.toml), when somebody starts them
 - **Bounds:** Before migration 44, the follower can't tell whether it has missed a deletion. It goes on, and its log says so (`before_prunes_are_noticed`). No commit is later than the lag of 30 seconds (`known_limit_a_commit_later_than_the_lag`).
 - **Missing:** A design without the assumption about late commits, and a proof of the windows for every page size.
 - **Architecture:** The next window and page are chosen by a function without a database.
@@ -964,8 +1003,9 @@ What the manifest names is complete and on disk, whenever the power fails.
 - **Now:** L1, L2, L3, L4.
 - **Specification:** `docs/dev/rust-rewrite/spec/parquet_publish.spock`
 - **Evidence:** `model parquet_publish::*`, `driver parquet_publish::*`
-- **Runs too, and counts for no level:** `generated parquet_publish_histories`, `generated parquet_versions`, `test publish_pg::*`
-- **Refused:** L2: 12 in the same campaigns; L3: 4 in the same campaigns
+- **Evidence from elsewhere:** `test publish_pg::*`: They start the finished program, on a tree that loses what was not synced. Only this owner gives its files a name
+- **Runs too, and counts for no level:** `generated parquet_publish_histories`, `generated parquet_versions`
+- **Refused:** L2: 12 in the same campaigns; L3: 4 in the same campaigns; 10 bugs planted in the code by [`planted/parquet-publish.toml`](spec/planted/parquet-publish.toml), when somebody starts them
 - **Bounds:** The disk keeps what it says it has synced, and renames reach it one directory after another. A small merge takes the place of DuckDB's. CI runs clippy without the feature `duckdb-sort`, so in the code of that feature only the searches in the text apply, and `export.rs` may rename a file in a draft.
 - **Missing:** Damage between the first and the last bytes of a file is not noticed.
 - **Architecture:** None.
