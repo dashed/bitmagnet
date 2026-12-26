@@ -120,3 +120,23 @@ edits = [
 caught_by = [
   { program = "lookups", driver = "real_lookups", ends = "diverges", at = "asks" },
 ]
+
+[[bugs]]
+name = "a peer whose address is busy counts as a failed one"
+file = "crates/bitmagnet-dht-crawler/src/rate_limited_meta_info_requester.rs"
+edits = [
+  { old = "WouldExceedDeadline => Reason::Busy", new = "WouldExceedDeadline => Reason::Peer" },
+]
+caught_by = [
+  { program = "crawler", test = "rate_limited_meta_info_requester::tests::only_two_wait_for_a_busy_address", message = "left: (0, 6) right: (14, 6)" },
+]
+
+[[bugs]]
+name = "a peer that stayed busy is never counted as done"
+file = "crates/bitmagnet-dht-crawler/src/request_meta_info.rs"
+edits = [
+  { old = "observer.request_busy(asked.is_second_turn());", new = "observer.request_busy(false);" },
+]
+caught_by = [
+  { program = "crawler", test = "request_meta_info::tests::a_busy_peer_gets_one_more_turn_after_the_others", message = "left: 0 right: 1" },
+]

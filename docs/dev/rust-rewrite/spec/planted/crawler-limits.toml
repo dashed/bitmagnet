@@ -91,7 +91,7 @@ caught_by = [
 name = "a turn after exactly 20 seconds is refused"
 file = "crates/bitmagnet-dht/src/rate_limit.rs"
 edits = [
-  { old = "if time_to_act > deadline {", new = "if time_to_act >= deadline {" },
+  { old = "token.ready - now > self.longest_wait;", new = "token.ready - now >= self.longest_wait;" },
 ]
 caught_by = [
   { program = "dht", test = "rate_limit::tests::who_would_wait_longer_than_anybody_may_is_refused_at_once", message = "wait 23 left: (Err(DhtAddressBusy), 0) right: (Ok(()), 20)" },
@@ -102,18 +102,9 @@ name = "a refused turn takes a place in the line"
 file = "crates/bitmagnet-dht/src/rate_limit.rs"
 edits = [
   { old = """
-            if time_to_act > deadline {
-                return Err(DhtRateLimitWaitError::WouldExceedDeadline);
-            }
-            state.last = now;
-            state.tokens = tokens;
-""", new = """
-            state.last = now;
-            state.tokens = tokens;
-            if time_to_act > deadline {
-                return Err(DhtRateLimitWaitError::WouldExceedDeadline);
-            }
-""" },
+        let too_long =""", new = """
+        buckets.take(addr, token, now);
+        let too_long =""" },
 ]
 caught_by = [
   { program = "dht", test = "rate_limit::tests::a_refused_turn_costs_nobody_a_turn", message = "left: Err(DhtAddressBusy) right: Ok(())" },
@@ -123,7 +114,7 @@ caught_by = [
 name = "a caller's own deadline replaces the longest wait"
 file = "crates/bitmagnet-dht/src/rate_limit.rs"
 edits = [
-  { old = "deadline.map_or(longest, |deadline| deadline.min(longest))", new = "deadline.unwrap_or(longest)" },
+  { old = "let too_long = token.ready", new = "let too_long = deadline.is_none() && token.ready" },
 ]
 caught_by = [
   { program = "dht", test = "rate_limit::tests::a_later_deadline_does_not_make_the_longest_wait_longer", message = "left: Ok(()) right: Err(WouldExceedDeadline)" },
@@ -237,9 +228,8 @@ caught_by = [
 name = "the wait for a busy peer may take longer than the hash has left"
 file = "crates/bitmagnet-dht-crawler/src/rate_limited_meta_info_requester.rs"
 edits = [
-  { old = "self.limiter.wait_until(peer, until).await", new = "self.limiter.wait(peer).await" },
-  { old = "of_peer(too_late)", new = "of_peer(format!(\"{too_late:?}\"))" },
+  { old = "self.limiter.wait_until(peer, until).await", new = "self.limiter.wait(peer).await.map_err(|_| DhtRateLimitWaitError::Cancelled)" },
 ]
 caught_by = [
-  { program = "crawler", test = "rate_limited_meta_info_requester::tests::a_peer_whose_turn_would_come_too_late_fails_at_once", message = "assertion failed: error.cause::<bitmagnet_dht::DhtRateLimitWaitError>().is_some()" },
+  { program = "crawler", test = "rate_limited_meta_info_requester::tests::a_peer_whose_turn_would_come_too_late_fails_at_once", message = "left: Peer right: Busy" },
 ]
