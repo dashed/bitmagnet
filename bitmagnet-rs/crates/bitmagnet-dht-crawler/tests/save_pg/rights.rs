@@ -174,7 +174,7 @@ async fn needless(database: &Database, listed: usize) -> Vec<String> {
 }
 
 /// How many rights the file lists, without USAGE on the schema, which everybody has.
-const RIGHTS: usize = 38;
+const RIGHTS: usize = 42;
 
 /// The rights in `testdata/roles/dht_crawler.sql` are enough for all that the crawler asks, and each of
 /// them is needed.

@@ -11,9 +11,13 @@ GRANT USAGE ON SCHEMA public TO {runtime};
 -- The migration that the crawler checks when it starts.
 GRANT SELECT ON public.goose_db_version TO {runtime};
 
--- What it asks before it fetches a torrent, and what it saves. A torrent that exists only gets the
--- new name. That right is also what PostgreSQL wants for the lock of a scrape.
-GRANT SELECT, INSERT, UPDATE (name, updated_at) ON public.torrents TO {runtime};
+-- What it asks before it fetches a torrent, and what it saves. A torrent that exists gets the new name,
+-- and what is known of its files. UPDATE is also what PostgreSQL wants for the lock of a scrape.
+GRANT
+  SELECT,
+  INSERT,
+  UPDATE (name, files_status, files_count, files_data, file_extensions, updated_at)
+ON public.torrents TO {runtime};
 GRANT INSERT ON public.torrent_files, public.torrent_pieces TO {runtime};
 GRANT
   SELECT,
