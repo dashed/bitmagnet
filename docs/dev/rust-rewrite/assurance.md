@@ -72,6 +72,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Search and storage | [Folding layers of the file search never changes an answer, and a deleted torrent never comes back](#parquet-layers) | none | L3 | P1 |
 | Search and storage | [Each torrent search gets one answer in time, an error is never an empty page, and a path index that recovered is asked again](#search-answers) | L1, L2, L3 | L5 | P2 |
 | Search and storage | [The pages of a torrent search neither skip nor repeat a torrent while nothing changes](#search-pages) | none | L3 | P2 |
+| Search and storage | [A read with two statements gets the first answer that comes and leaves neither running, and slow reads don't take the connections from each other](#second-statement) | L1, L2, L3 | L5 | P2 |
 | Search and storage | [Equal candidates of the path index keep their order when it writes a torrent again or merges its files](#path-index-order) | L1, L3 | L5 | P2 |
 | Search and storage | [Each page of the Torznab feed is right or an error, and pages neither skip nor repeat a torrent while none is added or deleted](#torznab-pages) | none | L3 | P1 |
 | Search and storage | [How many files a torrent has is one answer for all: the number saved with it, else that of its summary, else the length of its list](#file-count) | L3 | L3 | P2 |
@@ -1016,6 +1017,24 @@ The pages of a torrent search neither skip nor repeat a torrent while nothing ch
 - **Architecture:** None.
 - **Way to L3:** Spock updates the database while a client reads the real server page by page.
 - **Done when:** An order without the last key is refused, for PostgreSQL and for the index.
+
+### second-statement
+
+A read with two statements gets the first answer that comes and leaves neither running, and slow reads don't take the connections from each other.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-db/src/racer.rs`
+- **Programs:** `bitmagnet-api`, `bitmagnet-graphql`
+- **Ways around it:** Whoever takes a connection of the same pool by other means. Then the kept one can be missing.
+- **Now:** L1, L2, L3. No program uses it yet. The search of `bitmagnet-service` is to be the first.
+- **Specification:** `docs/dev/rust-rewrite/spec/two_statements.spock`
+- **Evidence:** `model two_statements::*`, `driver two_statements::*`
+- **Runs too, and counts for no level:** `test racer_pg::*`
+- **Refused:** L2: 10 in the same campaigns; 8 bugs planted in the code by [`planted/two-statements.toml`](spec/planted/two-statements.toml), when somebody starts them
+- **Bounds:** Three reads and up to three connections. The statements of the driver wait for locks, so how long a real search takes is not a part of it. That both statements have the same answer is up to whoever writes them.
+- **Missing:** A proof about the real choice of what starts next.
+- **Architecture:** Who may start a statement is decided by a function without I/O, of the reads that wait and the places that are left.
+- **Way to L5:** Kani on that function, for any number of reads and connections.
+- **Done when:** The designs that the model refuses are refused by the proof as well.
 
 ### path-index-order
 

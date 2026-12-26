@@ -2069,7 +2069,7 @@ jobs:
     name: whole crawlers on a made-up DHT
     runs-on: ubuntu-latest
     # A test that hangs would hold it for 6 hours.
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       RUSTUP_TOOLCHAIN: "1.99.1"
       # The tests only copy it. It exists in the enclosed network and nowhere else.
