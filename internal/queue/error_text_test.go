@@ -43,5 +43,7 @@ func TestWithoutURLQueries(t *testing.T) {
 		{"at https://a.b/@c/d@e: refused", "at https://a.b/@c/d@e: refused"},
 	} {
 		require.Equal(t, tc.shown, WithoutURLQueries(tc.text))
+		require.Equal(t, tc.shown, StoredError(tc.text))
+		require.Equal(t, tc.shown, StoredError(tc.shown), "once more")
 	}
 }

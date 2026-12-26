@@ -6,8 +6,8 @@ import (
 )
 
 // WithoutURLQueries returns the text with `?…` in place of the query of each URL, and `…@` in place of a user and a
-// password. The error of a job is saved, logged and shown like that. Rust does the same (without_url_queries), and the
-// tests of both have the same cases.
+// password. StoredError begins with it. Rust does the same (without_url_queries), and the tests of both have the same
+// cases.
 //
 // A URL ends at a space. One that starts after a `"` ends at the next `"`, as it can have spaces if it is no valid one.
 // A bracket does not end it, because a query can have one.

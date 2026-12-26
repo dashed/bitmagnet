@@ -9,13 +9,13 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{bail, ensure, Context as _, Result};
-use ephyra::prelude::*;
-use ephyra::{gens, TestResult};
+use bitmagnet_campaign::prelude::gens;
+use bitmagnet_campaign::prelude::*;
+use bitmagnet_campaign::{assert_seen, Seen};
 use sqlx::postgres::PgConnectOptions;
 
 use super::cases::{COMPACT, DELTA, FOLD, MERGE_BASE, PRUNE, SEAL};
-use super::histories::{FOLD_NONE, FOLD_TWO};
-use super::seen::Seen;
+use super::histories::{refusal, FOLD_NONE, FOLD_TWO};
 use super::traced::{Stop, Traced};
 use super::tree;
 use super::world::{time_of, World};
@@ -146,7 +146,7 @@ impl Run<'_> {
                 }
                 self.run_both(jobs, turns)?;
                 self.last = None;
-                self.seen.count(AT_ONCE, true);
+                self.seen.mark(true, AT_ONCE);
                 // A delta of the version before can come too late, and be older than a segment.
                 self.now += 1;
                 self.run(Version::This, DELTA, None).await
@@ -185,12 +185,12 @@ impl Run<'_> {
             let is_way_back = (last, version) == (Version::This, Version::Before);
             let found = tree::manifest(self.world.root())?;
             let has_tiers = found.is_some_and(|it| it.segments.iter().any(|one| one.tier > 0));
-            self.seen.count(WAY_BACK, is_way_back);
-            self.seen.count(BACK_TO_TIERS, is_way_back && has_tiers);
+            self.seen.mark(is_way_back, WAY_BACK);
+            self.seen.mark(is_way_back && has_tiers, BACK_TO_TIERS);
             self.seen
-                .count(BACK_TO_A_COMPACTION, is_way_back && compacted);
+                .mark(is_way_back && compacted, BACK_TO_A_COMPACTION);
             self.seen
-                .count(UPGRADE, (last, version) == (Version::Before, Version::This));
+                .mark((last, version) == (Version::Before, Version::This), UPGRADE);
         }
         // This one does not know the manifest, and leaves an old one as it is.
         let manifest = self.world.root().join(tree::MANIFEST);
@@ -289,33 +289,26 @@ fn two_versions_can_take_turns() {
                 .enable_all()
                 .build()
                 .expect("a runtime");
-            let mut all = Seen::default();
-            let report = check(
+            bitmagnet_campaign::run(
                 &config,
                 history.with_shrink(shrink),
                 |(first, ops): (Version, Vec<Op>)| {
-                    let mut seen = Seen::default();
+                    let mut seen = Seen::nothing();
                     let ran = runtime.block_on(run(&database, first, &ops, &mut seen));
-                    all.add(&seen);
-                    match ran {
-                        Ok(()) => TestResult::Pass,
-                        Err(error) => TestResult::fail(format!("{error:#}")),
-                    }
+                    ran.map(|()| seen).map_err(refusal)
                 },
-            );
-            (report, all)
+            )
         })
         .await
         .context("the histories")
     }));
-    let (report, seen) = checked.expect("a database");
-    println!("{report}");
-    report.assert_passed();
-    seen.assert_all(&[
+    let labels = [
         UPGRADE,
         WAY_BACK,
         BACK_TO_TIERS,
         BACK_TO_A_COMPACTION,
         AT_ONCE,
-    ]);
+    ];
+    let report = checked.expect("a database");
+    assert_seen(&report, labels.map(|label| (label, 1)));
 }

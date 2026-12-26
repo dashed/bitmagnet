@@ -37,6 +37,9 @@ func New(params Params) Result {
 			buffer:        make(map[protocol.ID]struct{}, 1000),
 			maxBufferSize: 1000,
 			maxFlushWait:  time.Minute * 5,
+			// It must be longer than it ever takes to delete a full buffer of torrents. A flush that is too slow
+			// fails each time, and then nothing gets through the filter any more.
+			maxFlushTime: time.Minute * 10,
 		}, nil
 	})
 

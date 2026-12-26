@@ -330,7 +330,7 @@ func (h *serverHandler) handleJob(
 		job.RanAt = sql.NullTime{Time: time.Now(), Valid: true}
 
 		if jobErr != nil {
-			errorText := queue.WithoutURLQueries(jobErr.Error())
+			errorText := queue.StoredError(jobErr.Error())
 			h.logger.Errorw("job failed", "error", errorText)
 
 			// A deadline doesn't move, so an expired job would be too late on every later try as well.

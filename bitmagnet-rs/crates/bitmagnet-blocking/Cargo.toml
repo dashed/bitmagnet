@@ -11,15 +11,16 @@ description = "Deletes torrents and blocks their hashes, for bitmagnet."
 bitmagnet-bloom = { path = "../bitmagnet-bloom" }
 bitmagnet-db = { path = "../bitmagnet-db" }
 bitmagnet-model = { path = "../bitmagnet-model" }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 sqlx.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
+bitmagnet-campaign = { path = "../bitmagnet-campaign" }
 # Generates the histories of filter_pg, and those of src/versions/beside_lean.rs, for the code and its
 # Lean definition.
-ephyra = "=0.0.1"
 futures.workspace = true
 # Only for its URLs.
 reqwest.workspace = true
