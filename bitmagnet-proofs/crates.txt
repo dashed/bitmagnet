@@ -7,6 +7,8 @@ bitmagnet-job-plan          JobPlan
 bitmagnet-lock-order        LockOrder
 bitmagnet-query-ids         QueryIds
 bitmagnet-routing-tree      RoutingTree
+bitmagnet-save-plan         SavePlan
+bitmagnet-save-tries        SaveTries
 bitmagnet-stage-ledger      StageLedger    Ledger::new=with_limit
 bitmagnet-stage-places      StagePlaces
 bitmagnet-metadata-exchange MetadataExchange
