@@ -165,6 +165,22 @@ impl Network {
         self.played.began.elapsed()
     }
 
+    /// How long ago the crawler last did something about a torrent of this world. Nothing means never.
+    pub(crate) fn idle_for(&self) -> Option<Duration> {
+        let is_about_one = |event: &Event| match event {
+            Event::Asked(_, _, about) => about.is_some(),
+            Event::Answers(_) => false,
+            Event::Connects(..) | Event::Gave(..) => true,
+        };
+        let seen = self.played.seen.lock().unwrap();
+        let last = seen
+            .events
+            .iter()
+            .rev()
+            .find(|(_, event)| is_about_one(event));
+        last.map(|(at, _)| self.age().saturating_sub(*at))
+    }
+
     pub(crate) fn seen(&self) -> Seen {
         self.played.seen.lock().unwrap().clone()
     }

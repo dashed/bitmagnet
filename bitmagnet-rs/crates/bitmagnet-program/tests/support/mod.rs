@@ -57,15 +57,19 @@ impl Running {
     }
 
     pub(crate) fn terminate(&self) {
+        self.signal("TERM");
+    }
+
+    pub(crate) fn signal(&self, name: &str) {
         let kill = Command::new("kill")
-            .args(["-TERM", &self.child.id().to_string()])
+            .args(["-s", name, &self.child.id().to_string()])
             .status();
         assert!(kill.unwrap().success());
     }
 
     /// Waits for its end, and returns what it said. The comparison is in here, so that a wrong code
-    /// shows that.
-    pub(crate) fn ends_with(mut self, code: i32) -> String {
+    /// shows that. Nobody has a code who was killed.
+    pub(crate) fn ends_with(mut self, code: impl Into<Option<i32>>) -> String {
         let began = Instant::now();
         let status = loop {
             if let Some(status) = self.child.try_wait().unwrap() {
@@ -74,7 +78,7 @@ impl Running {
             assert!(began.elapsed() < PATIENCE, "it does not end");
             std::thread::sleep(Duration::from_millis(50));
         };
-        assert_eq!(status.code(), Some(code), "{status}");
+        assert_eq!(status.code(), code.into(), "{status}");
         self.said()
     }
 
@@ -108,8 +112,9 @@ pub(crate) fn ask(address: SocketAddr, method_and_path: &str, body: &str) -> Opt
         Err(error) => panic!("{error}"),
     };
     stream.set_read_timeout(Some(PATIENCE)).unwrap();
+    // An answer to HTTP/1.1 may come in chunks, and their lengths stand in the middle of its text.
     let request = format!(
-        "{method_and_path} HTTP/1.1\r\nhost: program\r\nconnection: close\r\n\
+        "{method_and_path} HTTP/1.0\r\nhost: program\r\nconnection: close\r\n\
          content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
         body.len()
     );

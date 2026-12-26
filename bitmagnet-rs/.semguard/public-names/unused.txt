@@ -9,18 +9,6 @@ bitmagnet-bloom StableBloomGeometry::encoded_bytes
 bitmagnet-bloom StableBloomGeometry::hash_functions
 bitmagnet-bloom StableBloomGeometry::max_cell_value
 bitmagnet-bloom StableBloomGeometry::packed_bytes
-bitmagnet-classifier Classification::attach_content
-bitmagnet-classifier Classification::content_attached
-bitmagnet-classifier Classifier::run_with_action_entries
-bitmagnet-classifier ContentType::proto_i32
-bitmagnet-classifier Date::is_valid
-bitmagnet-classifier FlowError
-bitmagnet-classifier FlowError::is_delete
-bitmagnet-classifier FlowError::is_unmatched
-bitmagnet-classifier FlowError::runtime
-bitmagnet-classifier Source::load_core
-bitmagnet-classifier Source::load_core_with_tape_evidence
-bitmagnet-classifier external_source
 bitmagnet-commit-trace Image::apply
 bitmagnet-common Config
 bitmagnet-common LIVENESS_PATH
@@ -62,8 +50,6 @@ bitmagnet-dht DhtDiscoveredNodeScheduler::sample_infohashes_input
 bitmagnet-dht DhtDiscoveredNodeScheduler::with_config
 bitmagnet-dht DhtInboundStats::new
 bitmagnet-dht DhtInboundStatsSnapshot::by_outcome
-bitmagnet-dht DhtInfoHashDeduper
-bitmagnet-dht DhtInfoHashDeduper::new
 bitmagnet-dht DhtOldestNodeFindProducer::new
 bitmagnet-dht DhtOldestNodePingProducer::new
 bitmagnet-dht DhtRuntime::local_id
@@ -72,7 +58,6 @@ bitmagnet-dht DhtRuntimeClient::get_peers_scrape_with_admission
 bitmagnet-dht DhtRuntimeClient::get_peers_with_admission
 bitmagnet-dht DhtRuntimeClient::ping_with_admission
 bitmagnet-dht DhtRuntimeClient::sample_infohashes_with_admission
-bitmagnet-dht DhtRuntimeControlledQueryError
 bitmagnet-dht DhtSampleInfoHashesProducer::new
 bitmagnet-dht DhtSampleInfoHashesWorker::new
 bitmagnet-dht DhtSampleInfoHashesWorker::with_config
@@ -148,7 +133,6 @@ bitmagnet-filesearch DEFAULT_PREVIEW_LIMIT
 bitmagnet-filesearch DEFAULT_SAMPLE_INFO_HASHES
 bitmagnet-filesearch Deadline::starting_now
 bitmagnet-filesearch EngineError
-bitmagnet-filesearch InMemoryEngine
 bitmagnet-filesearch InMemoryEngine::new
 bitmagnet-filesearch LayerSet::new
 bitmagnet-filesearch LayerSet::segment_count
@@ -180,9 +164,6 @@ bitmagnet-filesearch run_case_pair
 bitmagnet-fts MAX_LEXEME_BYTES
 bitmagnet-fts Tsvector::labels
 bitmagnet-fts TsvectorWeight::as_char
-bitmagnet-graphql MAX_QUEUE_JOBS_FILTER_VALUES
-bitmagnet-graphql MAX_QUEUE_JOBS_OFFSET
-bitmagnet-graphql MAX_QUEUE_NAME_CHARS
 bitmagnet-graphql MAX_TAG_MUTATION_INFO_HASHES
 bitmagnet-graphql MAX_TAG_MUTATION_ROWS
 bitmagnet-graphql MAX_TAG_MUTATION_TAG_NAMES
@@ -197,13 +178,9 @@ bitmagnet-graphql MetricsRuntimeData::new
 bitmagnet-graphql MetricsRuntimeData::pg
 bitmagnet-graphql PgMetricsRuntime
 bitmagnet-graphql PgMetricsRuntime::new
-bitmagnet-graphql PgQueueJobsRuntime
-bitmagnet-graphql PgQueueJobsRuntime::new
 bitmagnet-graphql PgQueueMutationsRuntime::fixed
 bitmagnet-graphql PgTorrentSourcesRuntime
 bitmagnet-graphql PgTorrentSourcesRuntime::new
-bitmagnet-graphql QueueJobsRuntimeData::disabled
-bitmagnet-graphql QueueJobsRuntimeData::pg
 bitmagnet-graphql QueueMetricsRecord
 bitmagnet-graphql QueueMetricsRequest
 bitmagnet-graphql QueueMutationsRuntimeData::new
@@ -227,12 +204,7 @@ bitmagnet-graphql Version
 bitmagnet-graphql build_runtime_search_schema_with_tag_mutations
 bitmagnet-graphql build_search_schema
 bitmagnet-live-parity ORACLE_ENV
-bitmagnet-metainfo FileTree
-bitmagnet-metainfo FileTree::file
-bitmagnet-metainfo FileTree::properties_present
-bitmagnet-metainfo FileTreeFile
-bitmagnet-metainfo Info::file_tree
-bitmagnet-metainfo Info::raw_meta_version
+bitmagnet-metadata-rules *  # 229
 bitmagnet-model Content::content_ref
 bitmagnet-model ContentRef
 bitmagnet-model FileType::from_path
@@ -282,7 +254,6 @@ bitmagnet-search normalize_segments
 bitmagnet-search run_facets
 bitmagnet-search tsquery_to_tantivy
 bitmagnet-search-query AggregationGroup::sorted_items
-bitmagnet-search-query Bind
 bitmagnet-search-query Criteria::content_collection
 bitmagnet-search-query Criteria::content_genre
 bitmagnet-search-query Criteria::file_extension_in
@@ -295,10 +266,8 @@ bitmagnet-search-query Criteria::video_codec_in
 bitmagnet-search-query Criteria::video_modifier_in
 bitmagnet-search-query Criteria::video_source_in
 bitmagnet-search-query OrderDirection::is_desc
-bitmagnet-search-query SearchQuery::binds
 bitmagnet-search-query SearchQuery::fetch_info_hashes
 bitmagnet-search-query SearchQuery::fetch_with
-bitmagnet-search-query SearchQuery::new
 bitmagnet-search-query build_search_query
 bitmagnet-search-serve ComposerConfig::resolved_max_concurrent_refines
 bitmagnet-search-serve DEFAULT_MAX_WATERMARK_LAG
@@ -340,11 +309,6 @@ bitmagnet-search-serve paginate
 bitmagnet-search-serve poll_once_with_metrics
 bitmagnet-search-serve spawn_health_poller
 bitmagnet-search-serve torrent_matches
-bitmagnet-shadow Bind
-bitmagnet-shadow PgQuery
-bitmagnet-shadow SortField
-bitmagnet-shadow build
-bitmagnet-shadow resolved_sort
 bitmagnet-tape GoFormatter
 bitmagnet-tape OUTCOME_ERROR
 bitmagnet-tape Session::subject

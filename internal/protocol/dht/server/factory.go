@@ -9,6 +9,7 @@ import (
 	"github.com/bitmagnet-io/bitmagnet/internal/concurrency"
 	"github.com/bitmagnet-io/bitmagnet/internal/lazy"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol/dht/responder"
+	"github.com/bitmagnet-io/bitmagnet/internal/protocol/outbound"
 	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/fx"
 	"go.uber.org/zap"
@@ -32,6 +33,8 @@ type Result struct {
 	QueryErrorTotal      prometheus.Collector                    `group:"prometheus_collectors"`
 	QueryConcurrency     prometheus.Collector                    `group:"prometheus_collectors"`
 	ResponseDroppedTotal prometheus.Collector                    `group:"prometheus_collectors"`
+	UnreadableTotal      prometheus.Collector                    `group:"prometheus_collectors"`
+	RefusedAddresses     prometheus.Collector                    `group:"prometheus_collectors"`
 }
 
 const (
@@ -42,6 +45,7 @@ const (
 func New(p Params) Result {
 	lastResponses := &concurrency.AtomicValue[LastResponses]{}
 	collector := newPrometheusCollector()
+	door := outbound.NewDoor(namespace, subsystem)
 	ls := lazy.New(func() (Server, error) {
 		s := queryLimiter{
 			server: prometheusServerWrapper{
@@ -59,7 +63,9 @@ func New(p Params) Result {
 						responder:        p.Responder,
 						responderTimeout: time.Second * 5,
 						idIssuer:         cryptoIDIssuer{},
+						pass:             door.Pass,
 						responseDropped:  collector.responseDroppedTotal,
+						unreadable:       collector.unreadableTotal,
 						logger:           p.Logger.Named(subsystem),
 					},
 					lastResponses: lastResponses,
@@ -91,5 +97,7 @@ func New(p Params) Result {
 		QueryErrorTotal:      collector.queryErrorTotal,
 		QueryConcurrency:     collector.queryConcurrency,
 		ResponseDroppedTotal: collector.responseDroppedTotal,
+		UnreadableTotal:      collector.unreadableTotal,
+		RefusedAddresses:     door.Collector(),
 	}
 }

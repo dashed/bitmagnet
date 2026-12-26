@@ -15,9 +15,10 @@ use bitmagnet_blocking::{
     delete_and_block, input_versions, BlockError, InputVersion, UnchangedTorrents,
 };
 use bitmagnet_bloom::{PartLayout, StableBloomGeometry};
+use bitmagnet_campaign::prelude::gens;
+use bitmagnet_campaign::prelude::*;
+use bitmagnet_campaign::{assert_seen, Refusal, Seen};
 use bitmagnet_model::InfoHash;
-use ephyra::prelude::*;
-use ephyra::{gens, TestResult};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 use tokio::task::JoinHandle;
@@ -251,7 +252,9 @@ async fn delete(
             .map(|()| BTreeSet::new()),
         Who::Job => {
             let held = UnchangedTorrents::begin(&pool, &BTreeMap::new(), &read).await?;
-            held.commit().await.map(|left| left.into_iter().collect())
+            held.commit()
+                .await
+                .map(|written| written.changed.into_iter().collect())
         }
     }
 }
@@ -375,6 +378,8 @@ async fn take(
 
     let mut wrong = Vec::new();
     let mut gone = BTreeSet::new();
+    // The torrents of the deletions that succeeded.
+    let mut deleted: Vec<BTreeSet<InfoHash>> = Vec::new();
     for (at, (deletion, ended)) in round.deletions.iter().zip(&ended).enumerate() {
         let (named, read) = &reads[at];
         let unique: BTreeSet<InfoHash> = named.iter().copied().collect();
@@ -382,12 +387,6 @@ async fn take(
             .filter(|(other, _)| *other != at)
             .flat_map(|(_, (named, _))| named.iter().copied())
             .collect();
-        if unique.len() < named.len() && deletion.who == Who::Anyone {
-            seen.insert("a hash twice in one list");
-        }
-        if unique.iter().any(|hash| by_others.contains(hash)) {
-            seen.insert("one torrent, two deletions");
-        }
         let left = match ended {
             Ok(left) => left,
             Err(error) => {
@@ -430,7 +429,18 @@ async fn take(
         if round.damaged && targets.iter().any(|hash| !left.contains(hash)) {
             wrong.push(format!("{at} blocked something in a damaged filter"));
         }
-        gone.extend(targets.difference(left).copied());
+        let went: BTreeSet<InfoHash> = targets.difference(left).copied().collect();
+        let by_it = || went.intersection(&there);
+        let times = |hash| named.iter().filter(|named| *named == hash).count();
+        if deletion.who == Who::Anyone && by_it().any(|hash| times(hash) > 1) {
+            seen.insert("a torrent that is twice in one list is deleted");
+        }
+        deleted.push(by_it().copied().collect());
+        gone.extend(went);
+    }
+    let of_two = |hash: &InfoHash| deleted.iter().filter(|some| some.contains(hash)).count() > 1;
+    if there.iter().any(of_two) {
+        seen.insert("two deletions of one torrent succeed");
     }
     blocked.extend(gone.iter().copied());
     let expected: BTreeSet<InfoHash> = there.difference(&gone).copied().collect();
@@ -463,38 +473,32 @@ async fn every_deletion_is_whole_or_has_not_happened() {
                 .no_regressions();
             let runs = AtomicUsize::new(0);
             let everything = Mutex::new((Vec::new(), BTreeSet::new()));
-            let report = check(&config, history, |rounds: Vec<Round>| {
+            let report = bitmagnet_campaign::run(&config, history, |rounds: Vec<Round>| {
                 // It has torrents of its own, also when it is run again.
                 let run = runs.fetch_add(1, Ordering::Relaxed);
                 let torrents = torrents_of_one_page(run);
                 let mut blocked = BTreeSet::new();
                 let mut seen = BTreeSet::new();
-                let wrong = runtime.block_on(async {
+                let done = runtime.block_on(async {
                     for torrent in &torrents {
                         world.write(torrent, Write::Save).await;
                     }
                     for (at, round) in rounds.iter().enumerate() {
                         let wrong = take(&world, &torrents, round, &mut blocked, &mut seen).await;
-                        if !wrong.is_empty() {
-                            return format!("round {at}: {wrong:#?}");
-                        }
+                        Refusal::of(wrong.iter().map(Refusal::from_message))
+                            .map_err(|why| why.with(format!("in round {at} of {rounds:#?}")))?;
                     }
-                    String::new()
+                    Ok::<_, Refusal>(())
                 });
-                for label in seen {
-                    classify(true, label);
-                }
                 let mut everything = everything.lock().expect("no panic");
                 everything.0.extend(torrents);
                 everything.1.extend(blocked);
-                TestResult::check(wrong.is_empty(), format!("{rounds:#?}\n{wrong}"))
+                done.map(|()| Seen::from_iter(seen))
             });
             (report, everything.into_inner().expect("no panic"))
         });
         let (report, (torrents, blocked)) = checked.await.expect("the check");
-        println!("{report}");
-        report.assert_passed();
-        for common in [
+        let labels = [
             "a blocked torrent came back",
             "killed while it waited",
             "killed in its commit",
@@ -502,12 +506,10 @@ async fn every_deletion_is_whole_or_has_not_happened() {
             "refused",
             "a damaged filter",
             "a job left a torrent alone",
-            "one torrent, two deletions",
-            "a hash twice in one list",
-        ] {
-            let seen = report.labels.get(common).copied().unwrap_or_default();
-            assert!(seen >= 5, "{common}: {seen} runs");
-        }
+            "two deletions of one torrent succeed",
+            "a torrent that is twice in one list is deleted",
+        ];
+        assert_seen(&report, labels.map(|label| (label, 5)));
         // Go decodes all of the filter. It finds the same.
         let filter = whole(&pool).await;
         for torrent in &torrents {

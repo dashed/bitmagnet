@@ -55,7 +55,7 @@ caught_by = [
 name = "files that are kept as rows are not found"
 file = "crates/bitmagnet-service/src/catalog/stored_files.rs"
 edits = [
-  { old = "torrent.too_large.is_none() && torrent.has_rows", new = "torrent.too_large.is_none() && torrent.has_rows && false" },
+  { old = 'if too_large.is_none() && torrent.try_get("has_rows")? {', new = 'if false && too_large.is_none() && torrent.try_get("has_rows")? {' },
 ]
 caught_by = [
   { program = "go_parity", test = "reads::both_know_the_same_about_a_torrent", message = "rows and list.items" },

@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, ensure, Context as _, Result};
 use bitmagnet_blocking::{blocked, delete_and_block};
 use bitmagnet_bloom::{RandomDecrementStartSource, StableBloomFilter, StableBloomGeometry};
+use bitmagnet_db::Reader;
 use bitmagnet_model::InfoHash;
 use drive::{Database, Drive};
 use serde_json::{json, Value};
@@ -94,6 +95,8 @@ async fn main() -> Result<()> {
 struct SharedFilter {
     /// Holds every process in its `COMMIT`, and reads the state.
     admin: PgConnection,
+    /// Asks the filter.
+    asks: PgPool,
     /// Someone else who writes torrents.
     writer: PgConnection,
     written: Option<u8>,
@@ -121,6 +124,9 @@ impl SharedFilter {
         }
         Ok(Self {
             admin,
+            asks: PgPoolOptions::new()
+                .max_connections(1)
+                .connect_lazy_with(options.clone()),
             writer: options.connect().await?,
             written: None,
             refused: None,
@@ -180,28 +186,34 @@ impl SharedFilter {
                 process.hear(Duration::ZERO).await?;
             }
             // Whoever gets a lock has it as soon as the other lets go. So who doesn't have it here
-            // does wait.
-            let waits: Vec<(String, String)> = sqlx::query_as(
-                "SELECT a.application_name, CASE WHEN l.locktype <> 'advisory' THEN 'ForATorrent' \
+            // does wait. But PostgreSQL tells a client of an error before it lets go of the locks of
+            // that transaction. So who has answered is only done when it has none left.
+            let locks: Vec<(String, Option<String>)> = sqlx::query_as(
+                "SELECT a.application_name, CASE WHEN l.granted THEN NULL \
+                 WHEN l.locktype <> 'advisory' THEN 'ForATorrent' \
                  WHEN l.objsubid = 2 THEN 'ToCommit' ELSE 'ForTheFilter' END \
                  FROM pg_locks l JOIN pg_stat_activity a USING (pid) \
-                 WHERE a.datname = current_database() AND NOT l.granted",
+                 WHERE a.datname = current_database()",
             )
             .fetch_all(&mut self.admin)
             .await?;
-            let waits: BTreeMap<String, String> = waits.into_iter().collect();
+            let has_locks: BTreeSet<&str> = locks.iter().map(|(name, _)| name.as_str()).collect();
+            let waits: BTreeMap<&str, &String> = locks
+                .iter()
+                .filter_map(|(name, wait)| Some((name.as_str(), wait.as_ref()?)))
+                .collect();
             let mut at = BTreeMap::new();
             for (name, process) in &self.processes {
-                match (process.asked.is_some(), waits.get(*name)) {
-                    (false, _) => at.insert(*name, "Idle".to_owned()),
-                    (true, Some(wait)) => at.insert(*name, wait.clone()),
-                    (true, None) => None,
+                match (process.asked.is_some(), waits.get(name)) {
+                    (false, _) if !has_locks.contains(name) => at.insert(*name, "Idle".to_owned()),
+                    (true, Some(wait)) => at.insert(*name, (*wait).clone()),
+                    _ => None,
                 };
             }
             if at.len() == self.processes.len() {
                 return Ok(at);
             }
-            ensure!(Instant::now() < deadline, "still busy: {waits:?}");
+            ensure!(Instant::now() < deadline, "still busy: {locks:?}");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
@@ -300,7 +312,8 @@ impl Drive for SharedFilter {
     async fn state(&mut self) -> Result<Value> {
         let at = self.settled().await?;
         let all: Vec<InfoHash> = (0..TORRENTS).map(hash).collect();
-        let filter = blocked(&mut self.admin, &all).await?;
+        let soon = tokio::time::Instant::now() + Duration::from_secs(60);
+        let filter = blocked(Reader::until(&self.asks, soon), &all).await?;
         // A row that is deleted, or written, names the transaction that did it. Such a transaction
         // holds a lock on its own number until it ends.
         let rows: Vec<(Vec<u8>, Option<String>)> = sqlx::query_as(

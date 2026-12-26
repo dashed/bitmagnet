@@ -14,7 +14,7 @@ use sqlx::{AssertSqlSafe, Connection as _, Executor as _};
 use super::database::Database;
 use super::door::Door;
 use super::enclosed::{Cut, Enclosed};
-use super::runtime;
+use super::{alone, runtime};
 
 /// A setting takes 20 to 25 seconds in this test.
 const WATCHED: Duration = Duration::from_secs(120);
@@ -133,6 +133,7 @@ async fn lose(enclosed: &Enclosed, options: PgConnectOptions, row: i32, case: &C
 #[test]
 #[ignore = "requires a network namespace and BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
 fn postgres_lets_go_of_a_lost_client() {
+    let _alone = alone();
     let (enclosed, runtime) = (Enclosed::check(), runtime());
     let database = runtime.block_on(Database::copy("lost_client"));
     let found = runtime.block_on(async {

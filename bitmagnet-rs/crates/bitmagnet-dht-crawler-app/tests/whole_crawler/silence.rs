@@ -20,12 +20,17 @@ use super::database::{Database, Saved};
 use super::door::Door;
 use super::enclosed::{connected_to, Enclosed};
 use super::network::{Event, Network};
+use super::restarts::given;
 use super::run::{complaints, is_a_save, names, SCALING_FACTOR};
-use super::{in_the_namespace, runtime, what_it_said};
+use super::{alone, in_the_namespace, runtime, what_it_said};
 
 const BETWEEN_LOOKS: Duration = Duration::from_millis(500);
-/// Our crawler gives the statements of a batch 300 seconds, and the answer 30 more.
+/// Our crawler gives the statements of a batch 300 seconds, and the answer 30 more. Go gives each question 600
+/// seconds.
 const SILENCE: Duration = Duration::from_secs(450);
+/// Go tells PostgreSQL to end a transaction in which it says nothing for 900 seconds. Until then nobody else can save
+/// the torrents of the save that was interrupted.
+const SAVES_WITHIN: Duration = Duration::from_secs(700);
 /// The kernel repeats 15 times what nobody acknowledges, and gives up after about 15 minutes.
 const GIVEN_UP: Duration = Duration::from_secs(1_300);
 /// After this time a crawler is connected to the database and waits for its next batch.
@@ -101,6 +106,9 @@ struct Outcome {
     noticed: Option<Duration>,
     /// How long after the end of the silence the database had more torrents.
     saved_again: Option<Duration>,
+    /// How many torrents peers had given it that were not saved when the silence began, and how many of them
+    /// were there at its first save after the silence, and in the end.
+    interrupted: (usize, usize, usize),
     /// How many batches it calls neither saved nor lost, how many torrents it has saved by its own account,
     /// and how many the database had just before. Go isn't asked.
     counts: Option<(u64, u64, u64)>,
@@ -118,7 +126,8 @@ impl Display for Outcome {
             "{:?}, {:?}: silent for {} s. Closed the connection after: {}. Saved again after: {}. \
              Batches with an unknown end, torrents saved by its own account, and torrents that were \
              there: {:?}. It had {} connections, and at most {} bytes were not acknowledged. It answered \
-             {} of {} pings.{}",
+             {} of {} pings. Of {} torrents that it had and that were not saved when the silence began, {} \
+             were there after its first save, and {} in the end.{}",
             self.program,
             self.silence,
             self.lasted.as_secs(),
@@ -129,6 +138,9 @@ impl Display for Outcome {
             self.unacknowledged,
             self.pings.1,
             self.pings.0,
+            self.interrupted.0,
+            self.interrupted.1,
+            self.interrupted.2,
             self.complaints,
         )
     }
@@ -142,6 +154,10 @@ impl Outcome {
         let (asked, answered) = self.pings;
         if asked == 0 || answered * 10 < asked * 9 {
             return Some("it doesn't answer other nodes while its database is silent");
+        }
+        // Go gives a batch up after three tries.
+        if self.program == Program::Rust && self.interrupted.2 < self.interrupted.0 {
+            return Some("the silence has cost it torrents");
         }
         // If it saves the batch again, and that works, it's saved. But what the database has must never
         // count as lost.
@@ -245,6 +261,19 @@ fn outlast(
         );
     };
 
+    let names = names(world);
+    let there = || runtime.block_on(database.everything(&names));
+    let before = there();
+    let interrupted: Vec<_> = given(&network, world, Duration::ZERO, Duration::ZERO)
+        .into_iter()
+        .filter(|torrent| !before.contains_key(torrent))
+        .collect();
+    let kept = || {
+        let now = there();
+        (interrupted.iter())
+            .filter(|torrent| now.contains_key(*torrent))
+            .count()
+    };
     let (began, silent_from) = (Instant::now(), network.age());
     let connections = connected_to(port).len();
     let (mut noticed, mut unacknowledged) = (None, 0);
@@ -269,13 +298,20 @@ fn outlast(
     drop(cut);
 
     let (back, lasted) = (Instant::now(), began.elapsed());
-    let mut saved_again = None;
-    while saved_again.is_none() && back.elapsed() < PATIENCE {
+    let (mut saved_again, mut kept_first) = (None, 0);
+    while saved_again.is_none() && back.elapsed() < SAVES_WITHIN {
         look();
         if runtime.block_on(database.torrents()) > had {
             saved_again = Some(back.elapsed());
+            kept_first = kept();
         }
     }
+    // What had not come into a batch yet comes with a later one.
+    let is_ours = program == Program::Rust;
+    while is_ours && kept() < interrupted.len() && back.elapsed() < SAVES_WITHIN {
+        look();
+    }
+    let kept_last = kept();
     let had = runtime.block_on(database.torrents()) as u64;
     // A batch counts only after its commit.
     look();
@@ -297,13 +333,14 @@ fn outlast(
     );
     let mut said = String::new();
     if silence.is_a_cut() && saved_again.is_some() {
-        crawler.running.terminate();
-        said = complaints(&crawler.running.ends_with(0));
+        // Whether it can stop in time while it still dials is no question for this test.
+        crawler.running.signal("KILL");
+        said = complaints(&crawler.running.ends_with(None));
     } else {
         // It may still wait for an answer that never comes.
         drop(crawler);
     }
-    let all = runtime.block_on(database.everything(&names(world)));
+    let all = there();
     for (name, saved) in &all {
         let is_right = Saved::is_there(saved) && saved.jobs.len() == 1;
         assert!(is_right, "{program:?} has {name} like this: {saved:?}");
@@ -319,6 +356,7 @@ fn outlast(
         pings,
         noticed,
         saved_again,
+        interrupted: (interrupted.len(), kept_first, kept_last),
         counts,
         complaints: said,
     };
@@ -330,14 +368,15 @@ fn outlast(
 #[test]
 #[ignore = "requires a network namespace, BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL and BITMAGNET_GO_PROGRAM"]
 fn both_crawlers_save_again_after_a_silence() {
+    let _alone = alone();
     let (enclosed, runtime) = (Enclosed::check(), runtime());
     // Some torrents are there at the start, and the others come one after the other. So there is
     // something new whenever the silence ends.
     let mut world = Shape {
         seed: 20_261_229,
-        nodes: 14,
-        torrents: 180,
-        appear_within: Duration::from_secs(1_800),
+        nodes: 70,
+        torrents: 240,
+        appear_within: Duration::from_secs(2_400),
         interval: Duration::from_secs(60),
         ..Shape::default()
     }

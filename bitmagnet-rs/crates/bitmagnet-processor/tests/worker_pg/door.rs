@@ -1,13 +1,19 @@
 //! The way to a server, which can be shut or fall silent. To a program that is a database that has gone,
 //! or one that no longer answers.
 
+use std::io::ErrorKind;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use tokio::io::{copy, sink, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{watch, Notify};
 use tokio::task::JoinSet;
+
+const KEPT: &str = "somebody keeps the door";
+/// So long may a program that is just starting hold a copy of what this one had open.
+const A_START_TAKES: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Way {
@@ -99,18 +105,18 @@ impl Door {
 
     /// Ends all connections, and refuses new ones.
     pub(crate) fn shut(&self) {
-        self.way.send_replace(Way::Shut);
+        self.way.send(Way::Shut).expect(KEPT);
     }
 
     /// Nothing comes through any more, not even that somebody has closed a connection. So the server keeps
     /// what a client had, such as a transaction and its locks, also if the client has given up. New
     /// connections are taken, and get no answer. All of them stay like this after the door has opened again.
     pub(crate) fn fall_silent(&self) {
-        self.way.send_replace(Way::Silent);
+        self.way.send(Way::Silent).expect(KEPT);
     }
 
     pub(crate) fn open(&self) {
-        self.way.send_replace(Way::Open);
+        self.way.send(Way::Open).expect(KEPT);
     }
 }
 
@@ -177,9 +183,7 @@ async fn keep(
                 }
                 drop(listener);
                 // Nobody else gets the port, and it refuses connections until somebody listens.
-                let place = TcpSocket::new_v4().expect("a socket");
-                place.set_reuseaddr(true).expect("take the port again");
-                place.bind(address).expect("the port that was ours");
+                let place = take_again(address).await;
                 passing.shutdown().await;
                 if way.wait_for(|way| *way != Way::Shut).await.is_err() {
                     return;
@@ -191,11 +195,29 @@ async fn keep(
     }
 }
 
+/// The port of a listener that was closed. A program that another thread starts at that moment has a copy
+/// of the listener, until it runs its own code.
+async fn take_again(address: SocketAddr) -> TcpSocket {
+    let began = Instant::now();
+    loop {
+        let place = TcpSocket::new_v4().expect("a socket");
+        place.set_reuseaddr(true).expect("take the port again");
+        match place.bind(address) {
+            Ok(()) => return place,
+            Err(error) if error.kind() == ErrorKind::AddrInUse => {
+                assert!(
+                    began.elapsed() < A_START_TAKES,
+                    "the port that was ours: {error}"
+                );
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            Err(error) => panic!("the port that was ours: {error}"),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::io::ErrorKind;
-    use std::time::Duration;
-
     use super::*;
 
     /// Whether a new connection gets an answer from the server.

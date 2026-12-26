@@ -14,7 +14,7 @@ const FIXTURE_TEXT: &str =
     include_str!("../../../../testdata/parity/dht/dht_crawler_ping_worker.jsonl");
 const FIXTURE_BYTES: &[u8] =
     include_bytes!("../../../../testdata/parity/dht/dht_crawler_ping_worker.jsonl");
-const FIXTURE_SHA256: &str = "99420e42819dac399b018c56c968df184884f33a6db7a10833daa7ce5addf338";
+const FIXTURE_SHA256: &str = "966cced72e28e2b4aa605f97cd28dd8421bf7cc040dfbb7bb19f583230d4e719";
 const FIXTURE_IDS: [&str; 9] = [
     "production_factory_and_source_contract",
     "dropped_node_short_circuits_everything",

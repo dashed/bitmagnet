@@ -18,7 +18,8 @@ impl Measures {
         self.0.send_replace(Some(gather));
     }
 
-    /// Drops what runs. It may use what the program closes next.
+    /// Tells what runs to end, as it may use what the program closes next. This doesn't wait until it
+    /// has let go of that. A pool that is closed waits itself for the connections that are in use.
     pub(crate) fn end(&self) {
         self.0.send_replace(None);
     }

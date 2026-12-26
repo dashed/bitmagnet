@@ -20,6 +20,8 @@ const INBOUND_PER_IP_BURST: u32 = 10;
 const INBOUND_GLOBAL_INTERVAL: Duration = Duration::from_millis(20);
 const INBOUND_GLOBAL_BURST: u32 = 20;
 const OUTBOUND_PER_IP_BURST: u32 = 4;
+/// How long a query waits at most for its turn. The answer to an older one is of little use.
+const OUTBOUND_LONGEST_WAIT: Duration = Duration::from_secs(20);
 const GO_MAX_RATE_DELAY: Duration = Duration::from_nanos(i64::MAX as u64);
 
 /// Production inbound DHT admission policy.
@@ -123,10 +125,20 @@ impl Default for DhtInboundRateLimiter {
 /// cache or bucket lock. Dropping a pending future cancels its reservation as
 /// far as later reservations permit, following `golang.org/x/time/rate` rather
 /// than blindly returning a token.
+///
+/// Nobody waits longer than the limiter's own limit. Who would have to is refused at once,
+/// and takes no place in the line.
 #[derive(Clone)]
 pub struct DhtOutboundRateLimiter {
     per_ip: KeyedBuckets,
+    longest_wait: Duration,
 }
+
+/// Too many wait already for their turn to ask this address. That says nothing about the node
+/// there, because it was not asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("too many wait for their turn to ask the same address")]
+pub struct DhtAddressBusy;
 
 /// A caller-controlled outbound DHT wait did not produce an admission.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -134,7 +146,8 @@ pub enum DhtRateLimitWaitError {
     /// The caller's cancellation future completed before admission.
     #[error("DHT rate-limit wait cancelled")]
     Cancelled,
-    /// The next admission would occur after the caller's deadline.
+    /// The next admission would occur after the caller's deadline, or later than the limiter
+    /// lets anybody wait.
     #[error("DHT rate-limit reservation would exceed deadline")]
     WouldExceedDeadline,
 }
@@ -162,18 +175,20 @@ impl DhtOutboundRateLimiter {
             OUTBOUND_PER_IP_BURST,
             KEY_CAPACITY,
             KEY_TTL,
+            OUTBOUND_LONGEST_WAIT,
         )
     }
 
     /// Construct the outbound keyed policy with a caller-selected refill
-    /// interval and the production burst-four, 1,000-key, 20-second-TTL
-    /// bounds.
+    /// interval and longest wait, and the production burst-four, 1,000-key,
+    /// 20-second-TTL bounds.
     ///
     /// This narrow seam supports protocols whose per-address rate is faster
     /// than the DHT query default without exposing cache bounds or
     /// slower/extreme timer policies as application knobs.
     pub fn try_with_interval(
         interval: Duration,
+        longest_wait: Duration,
     ) -> Result<Self, DhtOutboundRateLimiterConfigError> {
         if interval.is_zero() {
             return Err(DhtOutboundRateLimiterConfigError::ZeroInterval);
@@ -191,22 +206,25 @@ impl DhtOutboundRateLimiter {
             OUTBOUND_PER_IP_BURST,
             KEY_CAPACITY,
             KEY_TTL,
+            longest_wait,
         ))
     }
 
-    /// Wait until one outbound admission for `addr` is available.
+    /// Wait until one outbound admission for `addr` is available. If that would take longer
+    /// than anybody may wait, this is refused at once.
     ///
     /// Dropping this future cancels a pending reservation. An admission whose
     /// wait already completed remains consumed.
-    pub async fn wait(&self, addr: SocketAddr) {
-        match self.wait_with(addr, None, pending()).await {
-            Ok(()) => {}
-            Err(error) => unreachable!("an unbounded wait cannot fail: {error}"),
-        }
+    pub async fn wait(&self, addr: SocketAddr) -> Result<(), DhtAddressBusy> {
+        let turn = self.wait_with(addr, None, pending()).await;
+        turn.map_err(|error| match error {
+            DhtRateLimitWaitError::WouldExceedDeadline => DhtAddressBusy,
+            DhtRateLimitWaitError::Cancelled => unreachable!("nobody cancels this wait"),
+        })
     }
 
     /// Wait until one outbound admission is available, provided it is no later
-    /// than `deadline`.
+    /// than `deadline`, and within the limiter's longest wait.
     ///
     /// An already-expired deadline, or a reservation scheduled strictly after
     /// the deadline, is rejected without changing the token bucket. A
@@ -219,7 +237,7 @@ impl DhtOutboundRateLimiter {
         self.wait_with(addr, Some(deadline), pending()).await
     }
 
-    /// Wait with an optional deadline and caller-owned cancellation future.
+    /// Wait with an optional earlier deadline and caller-owned cancellation future.
     ///
     /// Cancellation is polled first, before any cache lookup or reservation,
     /// and wins when it becomes ready alongside admission. Dropping this wait,
@@ -246,6 +264,8 @@ impl DhtOutboundRateLimiter {
             return Err(DhtRateLimitWaitError::WouldExceedDeadline);
         }
 
+        let longest = now + self.longest_wait;
+        let deadline = deadline.map_or(longest, |deadline| deadline.min(longest));
         let bucket = self.per_ip.get_at(rate_limit_key(addr), now);
         let mut reservation = bucket.reserve_at(now, deadline)?;
         #[expect(clippy::disallowed_methods, reason = "a rate limit")]
@@ -260,9 +280,16 @@ impl DhtOutboundRateLimiter {
         }
     }
 
-    fn with_policy(interval: Duration, burst: u32, capacity: usize, ttl: Duration) -> Self {
+    fn with_policy(
+        interval: Duration,
+        burst: u32,
+        capacity: usize,
+        ttl: Duration,
+        longest_wait: Duration,
+    ) -> Self {
         Self {
             per_ip: KeyedBuckets::new(interval, burst, capacity, ttl),
+            longest_wait,
         }
     }
 }
@@ -411,7 +438,7 @@ impl TokenBucket {
     fn reserve_at(
         self: &Arc<Self>,
         now: Instant,
-        deadline: Option<Instant>,
+        deadline: Instant,
     ) -> Result<Reservation, DhtRateLimitWaitError> {
         let time_to_act = {
             let mut state = lock(&self.state);
@@ -422,7 +449,7 @@ impl TokenBucket {
                 Duration::ZERO
             };
             let time_to_act = now + wait;
-            if deadline.is_some_and(|deadline| time_to_act > deadline) {
+            if time_to_act > deadline {
                 return Err(DhtRateLimitWaitError::WouldExceedDeadline);
             }
             state.last = now;
@@ -717,6 +744,7 @@ mod tests {
             2,
             10,
             Duration::from_secs(20),
+            OUTBOUND_LONGEST_WAIT,
         );
         let now = Instant::now();
         limiter.wait_until(IPV4_A, now).await.unwrap();
@@ -732,11 +760,11 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn checked_interval_constructor_preserves_fixed_outbound_bounds() {
         assert!(matches!(
-            DhtOutboundRateLimiter::try_with_interval(Duration::ZERO),
+            DhtOutboundRateLimiter::try_with_interval(Duration::ZERO, OUTBOUND_LONGEST_WAIT),
             Err(DhtOutboundRateLimiterConfigError::ZeroInterval)
         ));
         assert!(matches!(
-            DhtOutboundRateLimiter::try_with_interval(Duration::MAX),
+            DhtOutboundRateLimiter::try_with_interval(Duration::MAX, OUTBOUND_LONGEST_WAIT),
             Err(
                 DhtOutboundRateLimiterConfigError::IntervalExceedsDhtDefault {
                     interval: Duration::MAX,
@@ -746,7 +774,8 @@ mod tests {
         ));
         assert!(matches!(
             DhtOutboundRateLimiter::try_with_interval(
-                PER_IP_INTERVAL + Duration::from_nanos(1)
+                PER_IP_INTERVAL + Duration::from_nanos(1),
+                OUTBOUND_LONGEST_WAIT,
             ),
             Err(
                 DhtOutboundRateLimiterConfigError::IntervalExceedsDhtDefault {
@@ -756,14 +785,18 @@ mod tests {
             ) if interval == PER_IP_INTERVAL + Duration::from_nanos(1)
         ));
         assert!(
-            DhtOutboundRateLimiter::try_with_interval(PER_IP_INTERVAL).is_ok(),
+            DhtOutboundRateLimiter::try_with_interval(PER_IP_INTERVAL, OUTBOUND_LONGEST_WAIT)
+                .is_ok(),
             "the existing DHT interval remains accepted"
         );
 
-        let limiter =
-            DhtOutboundRateLimiter::try_with_interval(Duration::from_millis(500)).unwrap();
+        let limiter = DhtOutboundRateLimiter::try_with_interval(
+            Duration::from_millis(500),
+            OUTBOUND_LONGEST_WAIT,
+        )
+        .unwrap();
         for _ in 0..4 {
-            limiter.wait(IPV4_A).await;
+            limiter.wait(IPV4_A).await.unwrap();
         }
 
         let fifth = tokio::spawn({
@@ -775,7 +808,80 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(!fifth.is_finished());
         tokio::time::advance(Duration::from_millis(1)).await;
-        fifth.await.unwrap();
+        fifth.await.unwrap().unwrap();
+    }
+
+    /// Four get their turn at once, then one a second. So the 24th waits for exactly 20 seconds.
+    #[tokio::test(start_paused = true)]
+    async fn who_would_wait_longer_than_anybody_may_is_refused_at_once() {
+        let limiter = DhtOutboundRateLimiter::new();
+        let started = Instant::now();
+        let mut waits = tokio::task::JoinSet::new();
+        for number in 0..30 {
+            let limiter = limiter.clone();
+            waits.spawn(async move {
+                let turn = limiter.wait(IPV4_A).await;
+                (number, turn, started.elapsed().as_secs())
+            });
+        }
+        let mut turns = waits.join_all().await;
+        turns.sort_unstable_by_key(|(number, ..)| *number);
+        for (number, turn, waited) in turns {
+            let expected = match number {
+                0..4 => (Ok(()), 0),
+                4..24 => (Ok(()), number - 3),
+                _ => (Err(DhtAddressBusy), 0),
+            };
+            assert_eq!((turn, waited), expected, "wait {number}");
+        }
+    }
+
+    /// One that was refused takes no place in the line, and other addresses don't notice.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_turn_costs_nobody_a_turn() {
+        let limiter = DhtOutboundRateLimiter::new();
+        let started = Instant::now();
+        let mut waits = tokio::task::JoinSet::new();
+        for _ in 0..24 {
+            let limiter = limiter.clone();
+            waits.spawn(async move { limiter.wait(IPV4_A).await });
+        }
+        tokio::task::yield_now().await;
+        for _ in 0..100 {
+            assert_eq!(limiter.wait(IPV4_A).await, Err(DhtAddressBusy));
+        }
+        assert_eq!(limiter.wait(IPV4_B).await, Ok(()));
+        let almost = Duration::from_millis(999);
+        tokio::time::advance(almost).await;
+        assert_eq!(limiter.wait(IPV4_A).await, Err(DhtAddressBusy));
+        tokio::time::advance(Duration::from_secs(1) - almost).await;
+        assert_eq!(limiter.wait(IPV4_A).await, Ok(()));
+        assert_eq!(started.elapsed(), Duration::from_secs(21));
+        assert!(waits.join_all().await.iter().all(Result::is_ok));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_later_deadline_does_not_make_the_longest_wait_longer() {
+        let limiter = DhtOutboundRateLimiter::with_policy(
+            Duration::from_secs(1),
+            1,
+            10,
+            Duration::from_secs(20),
+            Duration::from_secs(1),
+        );
+        limiter.wait(IPV4_A).await.unwrap();
+        let next = tokio::spawn({
+            let limiter = limiter.clone();
+            async move { limiter.wait(IPV4_A).await }
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(
+            limiter
+                .wait_until(IPV4_A, Instant::now() + Duration::from_secs(60))
+                .await,
+            Err(DhtRateLimitWaitError::WouldExceedDeadline)
+        );
+        assert_eq!(next.await.unwrap(), Ok(()));
     }
 
     #[tokio::test(start_paused = true)]
@@ -785,9 +891,10 @@ mod tests {
             1,
             10,
             Duration::from_secs(20),
+            OUTBOUND_LONGEST_WAIT,
         );
         let now = Instant::now();
-        limiter.wait(IPV4_A).await;
+        limiter.wait(IPV4_A).await.unwrap();
 
         let bucket = limiter
             .per_ip
@@ -829,8 +936,9 @@ mod tests {
             1,
             10,
             Duration::from_secs(20),
+            OUTBOUND_LONGEST_WAIT,
         );
-        limiter.wait(IPV4_A).await;
+        limiter.wait(IPV4_A).await.unwrap();
 
         let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
         let waiting = tokio::spawn({
@@ -858,7 +966,7 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(!replacement.is_finished());
         tokio::time::advance(Duration::from_secs(1)).await;
-        replacement.await.unwrap();
+        replacement.await.unwrap().unwrap();
     }
 
     #[tokio::test(start_paused = true)]
@@ -868,8 +976,9 @@ mod tests {
             1,
             10,
             Duration::from_secs(20),
+            OUTBOUND_LONGEST_WAIT,
         );
-        limiter.wait(IPV4_A).await;
+        limiter.wait(IPV4_A).await.unwrap();
 
         let pending = tokio::spawn({
             let limiter = limiter.clone();
@@ -887,7 +996,7 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(!replacement.is_finished());
         tokio::time::advance(Duration::from_secs(1)).await;
-        replacement.await.unwrap();
+        replacement.await.unwrap().unwrap();
     }
 
     #[tokio::test(start_paused = true)]
@@ -897,8 +1006,9 @@ mod tests {
             1,
             10,
             Duration::from_secs(20),
+            OUTBOUND_LONGEST_WAIT,
         );
-        limiter.wait(IPV4_A).await;
+        limiter.wait(IPV4_A).await.unwrap();
 
         let older = tokio::spawn({
             let limiter = limiter.clone();
@@ -917,7 +1027,7 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(!later.is_finished());
         tokio::time::advance(Duration::from_secs(1)).await;
-        later.await.unwrap();
+        later.await.unwrap().unwrap();
     }
 
     #[test]

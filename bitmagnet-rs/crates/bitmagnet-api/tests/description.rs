@@ -1,17 +1,48 @@
-//! The OpenAPI description: that the file in the repository is the current one, and that no request
-//! is without bounds.
+//! The OpenAPI description: that the file in the repository is the current one, that the program prints
+//! it, and that no request is without bounds.
+
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
+use std::process::{Command, Output, Stdio};
 
 use bitmagnet_api::Api;
 use serde_json::Value;
+
+fn describe(output: Stdio) -> Output {
+    let mut api = Command::new(env!("CARGO_BIN_EXE_bitmagnet-api"));
+    let api = api.arg("describe").stdout(output).stderr(Stdio::piped());
+    api.spawn().unwrap().wait_with_output().unwrap()
+}
+
+#[test]
+fn the_program_prints_the_description() {
+    let printed = describe(Stdio::piped());
+    assert!(printed.status.success(), "{printed:?}");
+    let printed: Value = serde_json::from_slice(&printed.stdout).unwrap();
+    assert!(&printed == Api::new().description());
+}
+
+/// Such as `describe | head`, or a full disk. The file is then not whole.
+#[test]
+fn a_description_that_nobody_gets_is_a_failure() {
+    let (output, gone) = UnixStream::pair().unwrap();
+    drop(gone);
+    let failed = describe(OwnedFd::from(output).into());
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+}
 
 #[test]
 fn the_file_is_up_to_date() {
     let file: Value = serde_json::from_str(include_str!("../openapi.json")).expect("JSON");
     let api = Api::new();
-    assert!(
-        &file == api.description(),
-        "write it again: cargo run -p bitmagnet-api -- describe > crates/bitmagnet-api/openapi.json"
-    );
+    if &file != api.description() {
+        // Whoever can't build it here takes it from the log of CI.
+        println!("{:#}", api.description());
+        panic!(
+            "write it again: \
+             cargo run -p bitmagnet-api -- describe > crates/bitmagnet-api/openapi.json"
+        );
+    }
 }
 
 /// Whoever adds an endpoint gets this for nothing: each list, text and number that a request can
