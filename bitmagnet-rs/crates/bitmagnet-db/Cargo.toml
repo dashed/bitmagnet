@@ -37,5 +37,10 @@ harness = false
 name = "racer_drive"
 harness = false
 
+# The same, see drive-silent-connections.sh.
+[[test]]
+name = "connections_drive"
+harness = false
+
 [lints]
 workspace = true

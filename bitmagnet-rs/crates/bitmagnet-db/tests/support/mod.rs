@@ -1,10 +1,12 @@
 //! What the tests with a live PostgreSQL share.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use sqlx::postgres::PgConnectOptions;
-use tokio::io::{copy, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, Semaphore};
 
@@ -17,6 +19,8 @@ pub(crate) struct Proxy {
     connections: AtomicUsize,
     /// As many of the first connections never hear anything again.
     silent: AtomicUsize,
+    /// The connections on which PostgreSQL still has to answer.
+    asked: Mutex<BTreeSet<usize>>,
 }
 
 impl Proxy {
@@ -32,29 +36,40 @@ impl Proxy {
             holds: Notify::new(),
             connections: AtomicUsize::new(0),
             silent: AtomicUsize::new(0),
+            asked: Mutex::new(BTreeSet::new()),
         });
         let accepting = Arc::clone(&proxy);
         tokio::spawn(async move {
             while let Ok((client, _)) = listener.accept().await {
                 let server = TcpStream::connect(server.clone()).await.expect("connect");
-                let (mut requests, client) = client.into_split();
-                let (server, mut to_server) = server.into_split();
-                tokio::spawn(async move {
-                    let _ = copy(&mut requests, &mut to_server).await;
-                });
                 let number = accepting.connections.fetch_add(1, Ordering::SeqCst);
-                tokio::spawn(Arc::clone(&accepting).answer(number, server, client));
+                let proxy = Arc::clone(&accepting);
+                tokio::spawn(async move {
+                    let (requests, client) = client.into_split();
+                    let (server, to_server) = server.into_split();
+                    // Whichever side leaves, the other one hears it.
+                    tokio::select! {
+                        () = proxy.ask(number, requests, to_server) => {}
+                        () = proxy.answer(number, server, client) => {}
+                    }
+                    proxy.asked.lock().expect("asked").remove(&number);
+                });
             }
         });
         (proxy, options.host("127.0.0.1").port(port))
     }
 
-    async fn answer(
-        self: Arc<Self>,
-        number: usize,
-        mut server: tokio::net::tcp::OwnedReadHalf,
-        mut client: tokio::net::tcp::OwnedWriteHalf,
-    ) {
+    async fn ask(&self, number: usize, mut client: OwnedReadHalf, mut server: OwnedWriteHalf) {
+        let mut request = vec![0; 64 * 1024];
+        while let Ok(length @ 1..) = client.read(&mut request).await {
+            self.asked.lock().expect("asked").insert(number);
+            if server.write_all(&request[..length]).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    async fn answer(&self, number: usize, mut server: OwnedReadHalf, mut client: OwnedWriteHalf) {
         let mut answer = vec![0; 64 * 1024];
         while let Ok(length @ 1..) = server.read(&mut answer).await {
             if self.answers.available_permits() == 0 {
@@ -62,9 +77,10 @@ impl Proxy {
             }
             self.answers.acquire().await.expect("open").forget();
             if number < self.silent.load(Ordering::SeqCst) {
-                // Nobody closes it, and nobody hears anything on it.
+                // The client hears nothing of it, and neither does it hear that the connection is over.
                 std::future::pending::<()>().await;
             }
+            self.asked.lock().expect("asked").remove(&number);
             if client.write_all(&answer[..length]).await.is_err() {
                 return;
             }
@@ -78,16 +94,29 @@ impl Proxy {
     }
 
     /// Whoever is connected now stays connected and never hears anything again. New connections work.
-    #[allow(dead_code)] // Only `connections_pg` needs it.
+    #[allow(dead_code)] // Not every test needs it, and nor the next ones.
     pub(crate) fn silence(&self) {
-        let connections = self.connections.load(Ordering::SeqCst);
-        self.silent.store(connections, Ordering::SeqCst);
+        self.silent.store(self.connections(), Ordering::SeqCst);
+    }
+
+    /// As [`Self::silence`], and the same for new connections until the next [`Self::silence`].
+    #[allow(dead_code)]
+    pub(crate) fn silence_all(&self) {
+        self.silent.store(usize::MAX, Ordering::SeqCst);
     }
 
     /// How many there have been.
-    #[allow(dead_code)] // As above.
+    #[allow(dead_code)]
     pub(crate) fn connections(&self) -> usize {
         self.connections.load(Ordering::SeqCst)
+    }
+
+    /// Whether an answer is under way that the client will hear.
+    #[allow(dead_code)]
+    pub(crate) fn is_busy(&self) -> bool {
+        let silent = self.silent.load(Ordering::SeqCst);
+        let asked = self.asked.lock().expect("asked");
+        asked.range(silent..).next().is_some()
     }
 
     pub(crate) fn open(&self) {
