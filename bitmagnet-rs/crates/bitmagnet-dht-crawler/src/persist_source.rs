@@ -157,7 +157,7 @@ impl DhtPersistSourceWorkerStatsHandle {
             not_saving_for: writes.not_saving_since.map(|since| since.elapsed()),
             writer_sources_submitted: writes.sent.items,
             sources_persisted: writes.saved.items,
-            sources_without_torrent: writes.without_torrent,
+            sources_without_torrent: writes.left_out,
             writer_rejected_sources: writes.rejected.items,
             writer_too_slow_sources: writes.too_slow.items,
             writer_outcome_unknown_sources: writes.unknown.items,

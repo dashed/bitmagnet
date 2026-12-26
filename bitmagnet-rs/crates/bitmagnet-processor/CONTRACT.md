@@ -1944,14 +1944,14 @@ torrent at once, but its hash waited in memory for a flush, for up to five minut
 - If the settle failed after the deletion, the job ran again, missed the torrent, and failed.
 
 **The rule.** The transaction that deletes a torrent also writes its hash into the filter. Both
-happen or neither. `block_and_commit` in `bitmagnet-blocking` is the only code that writes the filter.
-It takes the transaction, and commits it as its last act:
+happen or neither. `block` in `bitmagnet-blocking` is the only code that writes the filter. It is the
+last thing that a transaction does before it commits:
 
 1. It takes the advisory lock that Go's manager takes. The lock is the last one of the transaction,
    because Go deletes its torrents first too. The other way round, the two could wait for each other.
 2. In a later statement it reads the parts of the large object that the hashes touch. A statement that
    waits for the lock and reads as well would read the filter as it was before the wait.
-3. It writes them, and commits.
+3. It writes them.
 
 A filter is 25 MB, and a hash touches about six of its pages of 2 kB. The result is byte for byte what
 Go's `Add` makes of the whole filter, for the same random numbers. A first filter is created whole.

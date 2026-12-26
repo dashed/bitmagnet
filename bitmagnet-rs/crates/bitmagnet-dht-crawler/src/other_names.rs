@@ -1,0 +1,230 @@
+//! Torrents that the DHT knows under two info hashes.
+//!
+//! A torrent of versions 1 and 2 at once has two, and somebody deletes and blocks it under the one that it
+//! has here. The triage only knows the hash that it was asked about. That it is the same torrent shows once
+//! its metadata is there, so the writer asks about all [`names`]. How that goes is in
+//! `docs/dev/rust-rewrite/spec/torrent_two_names.spock`.
+
+use std::collections::HashSet;
+use std::error::Error;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bitmagnet_dht::Id20;
+
+use crate::questions::Questions;
+use crate::{DhtInfoHashBlocker, DhtPersistTorrentRequest, DhtTorrentTriageLookup};
+
+/// All info hashes that the DHT knows a torrent under, first the one that we have asked for.
+pub(crate) fn names(
+    asked: Id20,
+    v1: Option<Id20>,
+    v2: Option<[u8; 32]>,
+) -> impl Iterator<Item = Id20> {
+    let short_v2 = v2.and_then(|hash| hash.first_chunk().copied().map(Id20::from));
+    let others = [v1, short_v2].into_iter().flatten();
+    std::iter::once(asked).chain(others.filter(move |hash| *hash != asked))
+}
+
+fn names_of(torrent: &DhtPersistTorrentRequest) -> impl Iterator<Item = Id20> {
+    let info = &torrent.meta_info;
+    let v1 = info.info_hash_v1().map(Id20::from);
+    names(torrent.info_hash, v1, info.info_hash_v2())
+}
+
+/// Blocks the hash that we have asked for if a torrent is blocked under its other one, so that nobody is
+/// asked for it again.
+#[derive(Clone)]
+pub struct DhtOtherNameBlocker {
+    blocker: Arc<dyn DhtInfoHashBlocker>,
+    saved: Arc<dyn DhtTorrentTriageLookup>,
+}
+
+impl DhtOtherNameBlocker {
+    pub fn new(
+        blocker: Arc<dyn DhtInfoHashBlocker>,
+        saved: Arc<dyn DhtTorrentTriageLookup>,
+    ) -> Self {
+        Self { blocker, saved }
+    }
+
+    /// `left_out` are the torrents of the batch that aren't saved because somebody has blocked them.
+    ///
+    /// The filter takes about 1 of 1,000 hashes for a blocked one that isn't, and so a torrent with two
+    /// hashes is left out wrongly about twice as often as one with a single hash. We accept that. But
+    /// blocking also deletes the torrent, so that is not done if we have it.
+    pub(crate) async fn block(
+        &self,
+        left_out: &[Id20],
+        batch: &[DhtPersistTorrentRequest],
+        questions: &Questions,
+        pause: Duration,
+    ) {
+        // The batch can have the torrent under both.
+        let is_left_out = |torrent: &&DhtPersistTorrentRequest| {
+            names_of(torrent).any(|name| left_out.contains(&name))
+        };
+        let torrents: Vec<_> = batch.iter().filter(is_left_out).collect();
+        if torrents.is_empty() {
+            return;
+        }
+        let blocking = self.block_unless_saved(&torrents, questions, pause);
+        if let Err(error) = blocking.await {
+            tracing::warn!(%error, "the other hash of a blocked torrent could not be blocked");
+        }
+    }
+
+    async fn block_unless_saved(
+        &self,
+        torrents: &[&DhtPersistTorrentRequest],
+        questions: &Questions,
+        pause: Duration,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let all: Vec<_> = torrents.iter().copied().flat_map(names_of).collect();
+        let rows = questions.ask(pause, || self.saved.lookup(&all)).await?;
+        let saved: HashSet<_> = rows.into_iter().map(|row| row.info_hash).collect();
+        let to_block: Vec<_> = torrents
+            .iter()
+            .filter(|torrent| !names_of(torrent).any(|name| saved.contains(&name)))
+            .map(|torrent| torrent.info_hash)
+            .collect();
+        for info_hash in to_block {
+            self.blocker.block(info_hash).await?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::net::{Ipv4Addr, SocketAddr};
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+    use bitmagnet_metainfo::parse_info_bytes;
+    use bitmagnet_model::FilesStatus;
+    use sha1::Sha1;
+    use sha2::{Digest, Sha256};
+
+    use crate::{DhtLookupError, DhtTorrentTriageRow, RequestMetaInfoCollaboratorError};
+
+    use super::*;
+
+    /// For a stage whose test doesn't look at what it blocks.
+    pub(crate) fn blocker() -> DhtOtherNameBlocker {
+        let database = Arc::new(Database::default());
+        DhtOtherNameBlocker::new(database.clone(), database)
+    }
+
+    #[derive(Default)]
+    struct Database {
+        blocked: Mutex<Vec<Id20>>,
+        saved: Vec<Id20>,
+        fails: bool,
+    }
+
+    #[async_trait]
+    impl DhtInfoHashBlocker for Database {
+        async fn block(&self, info_hash: Id20) -> Result<(), RequestMetaInfoCollaboratorError> {
+            self.blocked.lock().unwrap().push(info_hash);
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl DhtTorrentTriageLookup for Database {
+        async fn lookup(
+            &self,
+            info_hashes: &[Id20],
+        ) -> Result<Vec<DhtTorrentTriageRow>, DhtLookupError> {
+            if self.fails {
+                return Err(DhtLookupError::unusable("no answer that helps"));
+            }
+            let saved = info_hashes.iter().filter(|hash| self.saved.contains(hash));
+            Ok(saved
+                .map(|hash| DhtTorrentTriageRow {
+                    info_hash: *hash,
+                    files_status: FilesStatus::Single,
+                    files_count: None,
+                    dht_seeders: None,
+                    dht_leechers: None,
+                    dht_updated_at_unix_micros: None,
+                })
+                .collect())
+        }
+
+        async fn saved_under_other_hash(
+            &self,
+            _: &[Id20],
+        ) -> Result<HashSet<Id20>, DhtLookupError> {
+            unreachable!("that is what the triage asks")
+        }
+    }
+
+    /// A torrent of both versions, and its two hashes.
+    fn hybrid(name: &str) -> (DhtPersistTorrentRequest, Id20, Id20) {
+        let length = name.len();
+        let mut raw = format!("d9:file treed{length}:{name}d0:d6:lengthi1e11:pieces root32:");
+        raw.push_str(&"r".repeat(32));
+        raw.push_str("eee6:lengthi1e12:meta versioni2e4:name");
+        raw.push_str(&format!("{length}:{name}12:piece lengthi16384e6:pieces20:"));
+        raw.push_str(&"p".repeat(20));
+        raw.push('e');
+        let v1: [u8; 20] = Sha1::digest(&raw).into();
+        let v2 = Sha256::digest(&raw);
+        let v2 = Id20::from_slice(&v2[..20]).unwrap();
+        let torrent = DhtPersistTorrentRequest {
+            info_hash: v1.into(),
+            source_node_addr: SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 6_881)),
+            meta_info: Arc::new(
+                parse_info_bytes(v1, raw.as_bytes())
+                    .expect("a hybrid")
+                    .into(),
+            ),
+        };
+        (torrent, v1.into(), v2)
+    }
+
+    #[tokio::test]
+    async fn what_is_left_out_is_blocked_under_the_hash_that_was_asked_for() {
+        let (torrent, v1, v2) = hybrid("a hybrid torrent");
+        let (other, ..) = hybrid("another torrent");
+        let under_v2 = DhtPersistTorrentRequest {
+            info_hash: v2,
+            ..torrent.clone()
+        };
+        assert_eq!(names_of(&torrent).collect::<Vec<_>>(), [v1, v2]);
+        assert_eq!(names_of(&under_v2).collect::<Vec<_>>(), [v2, v1]);
+
+        for (torrents, left_out, saved, fails, blocked) in [
+            (vec![&torrent], None, None, false, vec![]),
+            (vec![&torrent], Some(v1), None, false, vec![v1]),
+            (vec![&under_v2], Some(v2), None, false, vec![v2]),
+            // The writer has only got the first of them.
+            (
+                vec![&torrent, &under_v2],
+                Some(v1),
+                None,
+                false,
+                vec![v1, v2],
+            ),
+            // The filter is wrong, since a blocked torrent has no row.
+            (vec![&torrent], Some(v1), Some(v1), false, vec![]),
+            (vec![&under_v2], Some(v2), Some(v1), false, vec![]),
+            // Nobody knows whether we have it.
+            (vec![&torrent], Some(v1), None, true, vec![]),
+        ] {
+            let database = Arc::new(Database {
+                blocked: Mutex::default(),
+                saved: saved.into_iter().collect(),
+                fails,
+            });
+            let blocker = DhtOtherNameBlocker::new(database.clone(), database.clone());
+            let batch: Vec<_> = torrents.into_iter().chain([&other]).cloned().collect();
+            let questions = Questions::default();
+            let left_out: Vec<_> = left_out.into_iter().collect();
+            (blocker.block(&left_out, &batch, &questions, Duration::ZERO)).await;
+            assert_eq!(*database.blocked.lock().unwrap(), blocked);
+        }
+    }
+}

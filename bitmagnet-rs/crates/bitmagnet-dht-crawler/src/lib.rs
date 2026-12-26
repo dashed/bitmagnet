@@ -25,6 +25,7 @@ mod info_hash_triage;
 mod node_query;
 mod observe_info_hash;
 mod observe_only_supervisor;
+mod other_names;
 mod peer_wire_meta_info_requester;
 mod persist_source;
 mod persist_source_route;
@@ -41,7 +42,6 @@ mod questions;
 mod rate_limited_meta_info_requester;
 mod request_meta_info;
 mod request_meta_info_route;
-mod save_filter;
 mod scrape;
 mod search;
 mod stage;
@@ -85,6 +85,7 @@ pub use observe_only_supervisor::{
     DhtCrawlerObserveOnlyObservabilityHandle, DhtCrawlerObserveOnlyObservabilitySnapshot,
     DhtCrawlerObserveOnlySupervisor,
 };
+pub use other_names::DhtOtherNameBlocker;
 pub use persist_source::{
     DhtPersistSourceWorker, DhtPersistSourceWorkerExit, DhtPersistSourceWorkerStats,
     DhtSourceBatchWriter,
@@ -115,7 +116,6 @@ pub use pipeline_supervisor::{
     DhtCrawlerPipelineSupervisor,
 };
 pub use questions::DhtLookupError;
-pub use save_filter::DhtSaveFilter;
 pub use stage::DhtCrawlerStagePlaces;
 
 pub(crate) use app_config::DhtCrawlerAppProjectionError;

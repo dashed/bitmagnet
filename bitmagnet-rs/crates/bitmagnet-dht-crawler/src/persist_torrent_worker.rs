@@ -1,9 +1,9 @@
 //! The stage that saves the torrents that peers gave.
 //!
-//! It takes out what is blocked under another hash, asks which of a batch's v2 hashes the
-//! database has already, plans what to write, has that saved, and sends the torrents on to be
-//! scraped. The queue, the batches and the stop are the business of [`crate::stage`], and what
-//! the writer answers that of [`crate::batch_write`].
+//! It asks which of a batch's v2 hashes the database has already, plans what to write, has that
+//! saved, and sends the torrents on to be scraped. Those that the writer has left out are blocked
+//! under their other hash too. The queue, the batches and the stop are the business of
+//! [`crate::stage`], and what the writer answers that of [`crate::batch_write`].
 
 use std::future::Future;
 use std::num::NonZeroUsize;
@@ -17,13 +17,13 @@ use bitmagnet_stage_ledger::HandedOn;
 use crate::batch_write::{self, DhtBatchWriter, Writes};
 use crate::budget::Budget;
 use crate::chunks::chunks;
+use crate::other_names::DhtOtherNameBlocker;
 use crate::persist_torrent::{
     DhtResolvedExistingV2, DhtTorrentPersistPlan, DhtTorrentPlanConfig, DhtTorrentPlanDiagnostic,
     DhtTorrentPlanner, DhtTorrentWrite,
 };
 use crate::persist_torrent_route::{DhtPersistTorrentReceiver, DhtPersistTorrentRequest};
 use crate::questions::{DhtLookupError, Questions};
-use crate::save_filter::DhtSaveFilter;
 use crate::stage::{
     self, as_usize, handed_on, Batch, Batches, Books, Counter, DhtCrawlerStagePlaces, Ended, Held,
     Stage,
@@ -93,7 +93,6 @@ impl Default for DhtPersistTorrentWorkerConfig {
 /// What neither the books of the stage nor its writes have.
 #[derive(Default)]
 struct PlanCounts {
-    blocked: Counter,
     v2_dropped: Counter,
     primary_dropped: Counter,
     projection_failed: Counter,
@@ -183,12 +182,12 @@ impl DhtPersistTorrentWorkerStatsHandle {
         let plans = &self.plans;
         let writes = self.writes.counts();
         let questions = self.questions.counts();
-        // Its questions come before a batch is saved, so only one of them can be waiting.
+        // Its questions come before or after a batch is saved, so only one of them can be waiting.
         let waits_since = (questions.no_answer_since).or(writes.not_saving_since);
         let items = self.items.counts();
         DhtPersistTorrentWorkerStats {
             dequeued: items.taken,
-            blocked_dropped: plans.blocked.get(),
+            blocked_dropped: writes.left_out,
             planner_v2_dropped: plans.v2_dropped.get(),
             planner_primary_dropped: plans.primary_dropped.get(),
             planner_projection_failed: plans.projection_failed.get(),
@@ -254,14 +253,14 @@ impl DhtPersistTorrentWorker {
     pub fn new(
         input: DhtPersistTorrentReceiver,
         scrape: DhtScrapeInput,
-        blocked: DhtSaveFilter,
+        other_names: DhtOtherNameBlocker,
         lookup: Arc<dyn DhtTorrentV2Lookup>,
         writer: Arc<DhtTorrentBatchWriter>,
     ) -> (Self, DhtPersistTorrentWorkerStatsHandle) {
         Self::with_config(
             input,
             scrape,
-            blocked,
+            other_names,
             lookup,
             writer,
             DhtPersistTorrentWorkerConfig::default(),
@@ -274,7 +273,7 @@ impl DhtPersistTorrentWorker {
     pub fn with_config(
         input: DhtPersistTorrentReceiver,
         scrape: DhtScrapeInput,
-        blocked: DhtSaveFilter,
+        other_names: DhtOtherNameBlocker,
         lookup: Arc<dyn DhtTorrentV2Lookup>,
         writer: Arc<DhtTorrentBatchWriter>,
         config: DhtPersistTorrentWorkerConfig,
@@ -287,7 +286,7 @@ impl DhtPersistTorrentWorker {
         };
         let stage = SaveTorrentStage {
             scrape,
-            blocked,
+            other_names,
             lookup,
             lookup_chunk_limit: config.lookup_chunk_limit,
             planner: DhtTorrentPlanner::new(config.plan_config),
@@ -343,7 +342,7 @@ impl DhtPersistTorrentWorker {
 
 struct SaveTorrentStage {
     scrape: DhtScrapeInput,
-    blocked: DhtSaveFilter,
+    other_names: DhtOtherNameBlocker,
     lookup: Arc<dyn DhtTorrentV2Lookup>,
     lookup_chunk_limit: NonZeroUsize,
     planner: DhtTorrentPlanner,
@@ -360,25 +359,23 @@ impl Stage for SaveTorrentStage {
     type Found = DhtInfoHashTriageRequest;
 
     async fn work(&self, batch: Self::Input, held: &mut Held<Self::Found>) -> Option<()> {
-        let taken = batch.len();
-        let mut batch: Vec<_> = batch.into_iter().collect();
-        let blocked = self
-            .blocked
-            .take_out(&mut batch, &self.questions, self.pause);
-        blocked.await;
-        self.plans.blocked.add(taken - batch.len());
-        held.done(taken - batch.len());
+        let batch: Vec<_> = batch.into_iter().collect();
         let existing = self.existing_v2(&batch).await;
         let plan = self.planner.plan(&batch, &existing);
         self.note(&plan);
         held.done(as_usize(plan.counts.left_out()));
         let mut scrapes = plan.scrapes;
+        let mut left_out = Vec::new();
         self.writes
             .run(held, plan.torrents, &*self.writer, |held, saved| {
                 for scrape in scrapes.of(saved) {
                     held.found(scrape);
                 }
+                left_out.extend_from_slice(saved.left_out());
             })
+            .await;
+        self.other_names
+            .block(&left_out, &batch, &self.questions, self.pause)
             .await;
         Some(())
     }
@@ -466,8 +463,8 @@ mod tests {
     use tokio::time::Instant;
 
     use crate::budget::DhtHeldInfo;
+    use crate::other_names::tests::blocker;
     use crate::persist_torrent_route::dht_persist_torrent_channel;
-    use crate::save_filter::tests::blocked;
 
     use super::*;
 
@@ -601,11 +598,12 @@ mod tests {
     #[async_trait]
     impl DhtBatchWriter<DhtTorrentWrite> for Database {
         async fn write_batch(&self, torrents: &[DhtTorrentWrite]) -> Result<Vec<Id20>, SaveError> {
-            let torrents = torrents.iter().map(|torrent| torrent.info_hash);
-            self.written.lock().unwrap().push(torrents.collect());
+            let torrents: Vec<_> = torrents.iter().map(|torrent| torrent.info_hash).collect();
+            self.written.lock().unwrap().push(torrents.clone());
             let source = "no".into();
+            let is_blocked = |torrent: &Id20| self.blocked.contains(torrent);
             Err(match self.writes.next().await {
-                Gives(()) => return Ok(vec![]),
+                Gives(()) => return Ok(torrents.into_iter().filter(is_blocked).collect()),
                 Fails(why) => SaveError::Rejected(why.into()),
                 Busy => SaveError::Busy(source),
                 TooMuch => SaveError::TooMuch(source),
@@ -660,7 +658,7 @@ mod tests {
         let (worker, stats) = DhtPersistTorrentWorker::with_config(
             receiver,
             scrape,
-            blocked(&database.blocked),
+            blocker(),
             database.clone(),
             database.clone(),
             config,
@@ -735,7 +733,7 @@ mod tests {
         let (worker, stats) = DhtPersistTorrentWorker::with_config(
             receiver,
             scrape,
-            blocked(&[]),
+            blocker(),
             database.clone(),
             database.clone(),
             DhtPersistTorrentWorkerConfig {
@@ -807,9 +805,11 @@ mod tests {
             let requests = vec![one.clone(), other.clone()];
             let end = run(&database, requests, batch_limit, Some(2)).await;
             assert_eq!(end.exit, DhtPersistTorrentWorkerExit::InputClosed);
-            assert_eq!(database.written().concat(), [one.info_hash]);
+            assert_eq!(
+                database.written().concat(),
+                [one.info_hash, other.info_hash]
+            );
             assert_eq!(end.scrapes, [one.info_hash]);
-            assert!(database.looked_up().is_empty());
             assert_eq!(end.stats.blocked_dropped, 1);
             assert_eq!(end.stats.projected_persisted, 1);
             assert_each_is_counted_once(end.stats);
@@ -1162,7 +1162,7 @@ mod tests {
         let (worker, stats) = DhtPersistTorrentWorker::with_config(
             receiver,
             scrape,
-            blocked(&[]),
+            blocker(),
             database.clone(),
             database.clone(),
             DhtPersistTorrentWorkerConfig {

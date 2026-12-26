@@ -48,11 +48,11 @@ use crate::scrape::DhtScrapeWorkerCore;
 use crate::{
     dht_request_meta_info_channel_with_capacity, DhtGetPeersWorkerStatsHandle,
     DhtInfoHashBlockFilter, DhtInfoHashBlocker, DhtInfoHashTriageConfig, DhtInfoHashTriageWorker,
-    DhtLookupError, DhtMetaInfoBanningChecker, DhtMetaInfoRequester, DhtPersistSourceWorker,
-    DhtPersistSourceWorkerConfig, DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig,
-    DhtRequestMetaInfoWorker, DhtSaveFilter, DhtScrapeWorkerStatsHandle, DhtSourceWrite,
-    DhtTorrentTriageLookup, DhtTorrentTriageRow, DhtTorrentV2Lookup, DhtTorrentWrite,
-    SystemDhtInfoHashTriageClock,
+    DhtLookupError, DhtMetaInfoBanningChecker, DhtMetaInfoRequester, DhtOtherNameBlocker,
+    DhtPersistSourceWorker, DhtPersistSourceWorkerConfig, DhtPersistTorrentWorker,
+    DhtPersistTorrentWorkerConfig, DhtRequestMetaInfoWorker, DhtScrapeWorkerStatsHandle,
+    DhtSourceWrite, DhtTorrentTriageLookup, DhtTorrentTriageRow, DhtTorrentV2Lookup,
+    DhtTorrentWrite, SystemDhtInfoHashTriageClock,
 };
 
 #[path = "crawler_stages_histories.rs"]
@@ -559,7 +559,7 @@ impl Crawler {
         let (persist_torrent, torrent_stats) = DhtPersistTorrentWorker::with_config(
             torrent_receiver,
             scrape_input,
-            DhtSaveFilter::new(shared.clone(), shared.clone(), shared.clone()),
+            DhtOtherNameBlocker::new(shared.clone(), shared.clone()),
             shared.clone(),
             shared.clone(),
             DhtPersistTorrentWorkerConfig {

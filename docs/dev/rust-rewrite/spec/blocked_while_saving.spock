@@ -1,14 +1,18 @@
 // Whether a torrent can come back that somebody deletes and blocks while a crawler saves it (#230). A batch can wait
 // for the database for as long as that is away, so "while" can be long.
 //
-// It is about one hash, with the crawlers that save it and the deletions of it. The locks are PostgreSQL's: the row of
-// the torrent, which nobody else can write until the transaction ends, and the advisory lock of the filter. Each
-// statement sees what was committed before it (READ COMMITTED).
+// It is about one hash, with the crawlers that save it and the deletions of it. Each crawler has other torrents in the
+// same batch, which nobody deletes. The locks are PostgreSQL's: the row of the torrent, which nobody else can write until
+// the transaction ends, and the advisory lock of the filter, which saves share. Each statement sees what was committed
+// before it (READ COMMITTED).
 //
 // blocked_hashes.spock has how the hash gets to the filter, and torrent_two_names.spock a torrent with two hashes.
 // Left out: the filter that takes a hash for blocked that isn't, and one that forgets.
 //
-// Code: pg_torrent_batch_writer.rs of bitmagnet-dht-crawler, and delete_and_block in filter.rs of bitmagnet-blocking.
+// A deletion of several hashes can start anew once for each of them, since each time it finds what kept it the last time.
+// For one hash that is once, so the second round is the last (two_rounds_are_enough).
+//
+// Code: pg_save.rs and pg_torrent_batch_writer.rs of bitmagnet-dht-crawler, and filter.rs of bitmagnet-blocking.
 
 type Crawler;
 
@@ -30,6 +34,16 @@ type Locks =
     | Never
     | InOneGo
     | First
+    // Only for a deletion: it commits, and then looks.
+    | AfterItsCommit
+
+// What a deletion does if somebody has saved the torrent each time, and it may not start anew again.
+type GivesUp =
+    | HasDoneNothing
+    // It deletes and blocks all the same, and says that it is done.
+    | Commits
+    // It rolls back, and says that it is done.
+    | SaysThatItIsDone
 
 const ASKS: Asks;
 // For the question of a save. It keeps the lock until it ends. Several saves can have it, but none beside a deletion.
@@ -39,6 +53,11 @@ const SAVE_LOCKS: Locks;
 const LOOKS_AGAIN: Locks;
 // These are Go's, and never look again.
 const GO: Set<Deletion>;
+// How often a deletion may begin.
+const ROUNDS: Nat;
+const GIVES_UP: GivesUp;
+// A blocked torrent costs a batch the others.
+const LOSES_THE_OTHERS: Bool;
 // Saves nothing, and says that all is blocked.
 const REFUSES_EVERYTHING: Bool;
 // How often a try fails, and how often the answer to a commit gets lost.
@@ -52,8 +71,10 @@ type Save =
     | Open { wrote: Bool, locked: Bool, asked: Bool }
     // It waits for the lock, and has read the filter already.
     | AsksInOneGo { wrote: Bool, was_blocked: Bool }
+    // The others of the batch are saved with it.
     | Saved
-    | LeftOut
+    // What it has written is rolled back, and the others go again without this one.
+    | LeftOut { has_saved_others: Bool }
 
 type Delete =
     | NotYet
@@ -63,7 +84,11 @@ type Delete =
     | LooksInOneGo { found: Bool, was_there: Bool }
     | HasFilter { found: Bool }
     | Looked { found: Bool }
+    // It has committed, and hasn't looked yet.
+    | HasCommitted
     | Reported
+    // With an error that says that nothing is deleted or blocked.
+    | GaveUp
 
 struct State {
     // What is committed.
@@ -71,9 +96,13 @@ struct State {
     blocked: Bool,
     saves: Map<Crawler, Save>,
     deletions: Map<Deletion, Delete>,
+    // How often each deletion has started anew.
+    anew: Map<Deletion, Nat>,
     faults: Nat,
     // A deletion has said that it is done.
     #unwanted: Bool,
+    // These have committed something.
+    acted: Set<Deletion>,
 }
 
 impl State {
@@ -84,8 +113,10 @@ impl State {
                 blocked: false,
                 saves: {c -> Idle for c: Crawler},
                 deletions: {d -> NotYet for d: Deletion},
+                anew: {d -> 0 for d: Deletion},
                 faults: 0,
                 #unwanted: false,
+                acted: {},
             }
         }
     }
@@ -158,7 +189,14 @@ impl State {
 
     // What a save does with the answer. If the torrent is blocked, what it has written is rolled back.
     fn answered(self, c: Crawler, is_blocked: Bool, if_allowed: Save) -> State {
-        self.save(c, if is_blocked || REFUSES_EVERYTHING { LeftOut } else { if_allowed })
+        let left_out = LeftOut { has_saved_others: false };
+        self.save(c, if is_blocked || REFUSES_EVERYTHING { left_out } else { if_allowed })
+    }
+
+    // In a transaction of their own.
+    action saves_the_others(self, c: Crawler) -> State {
+        require self.saves[c] == LeftOut { has_saved_others: false } && !LOSES_THE_OTHERS;
+        self.save(c, LeftOut { has_saved_others: true })
     }
 
     // ---- A save
@@ -252,7 +290,25 @@ impl State {
 
     // It sees its own delete. If there is a row all the same, it rolls back and starts anew.
     fn looked(self, d: Deletion, found: Bool, is_there: Bool) -> State {
-        self.deletion(d, if is_there && !found { NotYet } else { Looked { found } })
+        if !is_there || found { self.deletion(d, Looked { found }) } else { self.starts_anew(d) }
+    }
+
+    fn starts_anew(self, d: Deletion) -> State {
+        if self.anew[d] + 1 < ROUNDS {
+            Self {
+                ..self.deletion(d, NotYet),
+                anew: self.anew.update(d, self.anew[d] + 1),
+            }
+        } else {
+            match GIVES_UP {
+                HasDoneNothing => self.deletion(d, GaveUp),
+                Commits => self.deletion(d, Looked { found: false }),
+                SaysThatItIsDone => Self {
+                    ..self.deletion(d, Reported),
+                    #unwanted: true,
+                },
+            }
+        }
     }
 
     fn looks(self, d: Deletion) -> Locks {
@@ -264,13 +320,32 @@ impl State {
         require self.looks(d) != InOneGo && self.filter_is_free();
         self.deletion(
             d,
-            if self.looks(d) == First { HasFilter { found } } else { Looked { found } }
+            if self.looks(d) == Never { Looked { found } } else { HasFilter { found } }
         )
     }
 
     action looks_again(self, d: Deletion) -> State {
         require let HasFilter { found } = self.deletions[d];
+        require self.looks(d) == First;
         self.looked(d, found, self.row)
+    }
+
+    action commits_before_it_looks(self, d: Deletion) -> State {
+        require let HasFilter { found } = self.deletions[d];
+        require self.looks(d) == AfterItsCommit;
+        self.has_committed(d, found, HasCommitted)
+    }
+
+    action looks_after_its_commit(self, d: Deletion) -> State {
+        require self.deletions[d] == HasCommitted;
+        if self.row {
+            self.starts_anew(d)
+        } else {
+            Self {
+                ..self.deletion(d, Reported),
+                #unwanted: true,
+            }
+        }
     }
 
     action waits_for_filter_and_looks(self, d: Deletion) -> State {
@@ -288,23 +363,38 @@ impl State {
     action reports(self, d: Deletion) -> State {
         require let Looked { found } = self.deletions[d];
         Self {
-            ..self.deletion(d, Reported),
+            ..self.has_committed(d, found, Reported),
+            #unwanted: true,
+        }
+    }
+
+    fn has_committed(self, d: Deletion, found: Bool, now: Delete) -> State {
+        Self {
+            ..self.deletion(d, now),
             row: self.row && !found,
             blocked: true,
-            #unwanted: true,
+            acted: self.acted | {d},
         }
     }
 
     // ---- All together
 
+    fn has_ended(self, c: Crawler) -> Bool {
+        match self.saves[c] {
+            Saved => true,
+            LeftOut { has_saved_others } => has_saved_others || LOSES_THE_OTHERS,
+            _ => false,
+        }
+    }
+
     fn all_ended(self) -> Bool {
         (
             all c: Crawler {
-                self.saves[c] in {Saved, LeftOut}
+                self.has_ended(c)
             }
         )
         && all d: Deletion {
-            self.deletions[d] == Reported
+            self.deletions[d] in {Reported, GaveUp}
         }
     }
 
@@ -326,11 +416,14 @@ impl State {
                     self.commits(c, is_heard)
                 },
                 self.fails(c),
+                self.saves_the_others(c),
             },
             any d: Deletion {
                 self.deletes(d),
                 self.takes_filter(d),
                 self.looks_again(d),
+                self.commits_before_it_looks(d),
+                self.looks_after_its_commit(d),
                 self.waits_for_filter_and_looks(d),
                 self.gets_filter_and_has_looked(d),
                 self.reports(d),
@@ -345,10 +438,37 @@ impl State {
         self.#unwanted ==> !self.row
     }
 
+    // Both are committed at once. So whoever sees the block, such as the triage, can't meet the torrent.
+    fn a_blocked_torrent_is_gone(self) -> Bool {
+        self.blocked ==> !self.row
+    }
+
     // A block stays, so it doesn't matter when the save has asked.
     fn only_a_blocked_one_is_left_out(self) -> Bool {
         all c: Crawler {
-            self.saves[c] == LeftOut ==> self.blocked
+            match self.saves[c] {
+                LeftOut { .. } => self.blocked,
+                _ => true,
+            }
+        }
+    }
+
+    fn a_blocked_torrent_costs_no_other(self) -> Bool {
+        all c: Crawler {
+            self.has_ended(c) ==> self.saves[c] in {Saved, LeftOut { has_saved_others: true }}
+        }
+    }
+
+    // Its error says that nothing is deleted or blocked.
+    fn who_gives_up_has_done_nothing(self) -> Bool {
+        all d: Deletion {
+            self.deletions[d] == GaveUp ==> !(d in self.acted)
+        }
+    }
+
+    fn no_deletion_gives_up(self) -> Bool {
+        all d: Deletion {
+            self.deletions[d] != GaveUp
         }
     }
 
@@ -382,13 +502,19 @@ model ours {
     const SAVE_LOCKS = First;
     const LOOKS_AGAIN = First;
     const GO = {};
+    const ROUNDS = 2;
+    const GIVES_UP = HasDoneNothing;
+    const LOSES_THE_OTHERS = false;
     const REFUSES_EVERYTHING = false;
     const FAULTS = 2;
     init = State::init;
     next = State::any_step;
     invariants = [
         State::what_is_deleted_stays_away,
+        State::a_blocked_torrent_is_gone,
         State::only_a_blocked_one_is_left_out,
+        State::a_blocked_torrent_costs_no_other,
+        State::who_gives_up_has_done_nothing,
         State::one_has_the_row,
     ];
     symmetry = [
@@ -408,6 +534,22 @@ model deletions_start_anew {
     ..ours;
     invariants = [State::no_deletion_starts_anew];
     expect = invariant(State::no_deletion_starts_anew);
+}
+
+model two_rounds_are_enough {
+    ..ours;
+    invariants = [State::no_deletion_gives_up];
+}
+
+model gives_up_after_one_round {
+    ..ours;
+    const ROUNDS = 1;
+}
+
+model deletions_give_up {
+    ..gives_up_after_one_round;
+    invariants = [State::no_deletion_gives_up];
+    expect = invariant(State::no_deletion_gives_up);
 }
 
 // What the code did.
@@ -462,6 +604,38 @@ model bug_the_deletion_locks_and_looks_in_one_go {
     ..ours;
     const LOOKS_AGAIN = InOneGo;
     expect = invariant(State::what_is_deleted_stays_away);
+}
+
+// For a moment it is blocked and there. If the deletion ends then, it stays like that.
+model bug_the_deletion_commits_before_it_looks {
+    ..ours;
+    const LOOKS_AGAIN = AfterItsCommit;
+    expect = invariant(State::a_blocked_torrent_is_gone);
+}
+
+model bug_gives_up_after_its_commit {
+    ..gives_up_after_one_round;
+    const LOOKS_AGAIN = AfterItsCommit;
+    invariants = [State::who_gives_up_has_done_nothing];
+    expect = invariant(State::who_gives_up_has_done_nothing);
+}
+
+model bug_gives_up_and_commits {
+    ..gives_up_after_one_round;
+    const GIVES_UP = Commits;
+    expect = invariant(State::what_is_deleted_stays_away);
+}
+
+model bug_gives_up_and_says_that_it_is_done {
+    ..gives_up_after_one_round;
+    const GIVES_UP = SaysThatItIsDone;
+    expect = invariant(State::what_is_deleted_stays_away);
+}
+
+model bug_a_blocked_torrent_costs_the_batch {
+    ..ours;
+    const LOSES_THE_OTHERS = true;
+    expect = invariant(State::a_blocked_torrent_costs_no_other);
 }
 
 model known_limit_go_does_not_look_again {

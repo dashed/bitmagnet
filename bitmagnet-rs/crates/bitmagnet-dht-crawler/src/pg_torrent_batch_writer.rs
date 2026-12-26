@@ -5,12 +5,13 @@ use std::collections::HashMap;
 use async_trait::async_trait;
 use bitmagnet_db::{PgPool, SaveError};
 use bitmagnet_dht::Id20;
+use bitmagnet_model::InfoHash;
 use bitmagnet_queue::{JobError, QueueJob};
 use sqlx::{Postgres, QueryBuilder};
 
 use crate::batch_write::DhtBatchWriter;
 use crate::persist_torrent::{classifier_jobs, DHT_TORRENT_SOURCE};
-use crate::pg_save::{inserts, Insert, PgSaveLimits, PgSaver};
+use crate::pg_save::{inserts, Insert, PgSaveLimits, PgSaver, Tried};
 use crate::{
     DhtTorrentFileSummaryWrite, DhtTorrentFileWrite, DhtTorrentPiecesWrite, DhtTorrentWrite,
 };
@@ -112,6 +113,9 @@ pub(crate) enum PgDhtTorrentBatchWriterError {
 /// - The rows and the jobs are made from the torrents of this batch, and from nothing else.
 /// - What PostgreSQL would refuse in the batch itself is an error before the transaction begins.
 /// - Each call is one try, with the limits of [`PgSaveLimits`]. Saving a batch again changes nothing.
+/// - A torrent that somebody has blocked under any of its names is left out. That is asked in the transaction
+///   itself, once it has written the torrents, so none that is deleted meanwhile comes back. If one is
+///   blocked, the others are written once more without it.
 /// - The torrents are written in the order of their info hashes. So two writers with the same torrents
 ///   wait for each other and don't deadlock.
 /// - The rows get the time of PostgreSQL, where Go sends its own. Only the time at which a job may run
@@ -142,10 +146,21 @@ impl PgDhtTorrentBatchWriter {
 #[async_trait]
 impl DhtBatchWriter<DhtTorrentWrite> for PgDhtTorrentBatchWriter {
     async fn write_batch(&self, torrents: &[DhtTorrentWrite]) -> Result<Vec<Id20>, SaveError> {
-        let prepared = Prepared::of(torrents).map_err(|error| SaveError::Rejected(error.into()))?;
-        self.saver.save(prepared.inserts(), &prepared.jobs).await?;
-        // It brings each torrent along.
-        Ok(vec![])
+        let mut left: Vec<_> = torrents.iter().collect();
+        let mut left_out = Vec::new();
+        loop {
+            let prepared = Prepared::of(left.iter().copied())
+                .map_err(|error| SaveError::Rejected(error.into()))?;
+            let names = left.iter().flat_map(|torrent| torrent.names());
+            let names = names.map(|name| InfoHash::new(*name.as_bytes())).collect();
+            let saves = self.saver.save(prepared.inserts(), names, &prepared.jobs);
+            let Tried::Blocked(blocked) = saves.await? else {
+                return Ok(left_out);
+            };
+            let is_blocked = |name: Id20| blocked.contains(&InfoHash::new(*name.as_bytes()));
+            let without = left.extract_if(.., |torrent| torrent.names().any(is_blocked));
+            left_out.extend(without.map(|torrent| torrent.info_hash));
+        }
     }
 
     async fn can_save(&self) -> bool {
@@ -165,13 +180,16 @@ struct Prepared<'a> {
 }
 
 impl<'a> Prepared<'a> {
-    fn of(torrents: &'a [DhtTorrentWrite]) -> Result<Self, PgDhtTorrentBatchWriterError> {
+    fn of(
+        torrents: impl IntoIterator<Item = &'a DhtTorrentWrite>,
+    ) -> Result<Self, PgDhtTorrentBatchWriterError> {
+        let torrents: Vec<_> = torrents.into_iter().collect();
         Ok(Self {
-            torrents: prepare_torrents(torrents)?,
-            files: prepare_files(torrents)?,
-            summaries: prepare_summaries(torrents)?,
-            pieces: prepare_pieces(torrents)?,
-            jobs: classifier_jobs(torrents)?,
+            torrents: prepare_torrents(&torrents)?,
+            files: prepare_files(&torrents)?,
+            summaries: prepare_summaries(&torrents)?,
+            pieces: prepare_pieces(&torrents)?,
+            jobs: classifier_jobs(&torrents)?,
         })
     }
 
@@ -224,13 +242,13 @@ struct PreparedPieces<'a> {
     row: &'a DhtTorrentPiecesWrite,
 }
 
-fn prepare_torrents(
-    rows: &[DhtTorrentWrite],
-) -> Result<Vec<PreparedTorrent<'_>>, PgDhtTorrentBatchWriterError> {
+fn prepare_torrents<'a>(
+    rows: &[&'a DhtTorrentWrite],
+) -> Result<Vec<PreparedTorrent<'a>>, PgDhtTorrentBatchWriterError> {
     let table = TORRENTS;
     let mut first_indexes = HashMap::with_capacity(rows.len());
     let mut prepared = Vec::with_capacity(rows.len());
-    for (row_index, row) in rows.iter().enumerate() {
+    for (row_index, row) in rows.iter().copied().enumerate() {
         if let Some(first_index) = first_indexes.insert(row.info_hash, row_index) {
             return Err(PgDhtTorrentBatchWriterError::DuplicateTorrentInfoHash {
                 info_hash: row.info_hash,
@@ -272,10 +290,10 @@ fn prepare_torrents(
 }
 
 /// The rows that the torrents have in another table, each with the info hash of its torrent.
-fn rows_of<'a, R: 'a, I: IntoIterator<Item = &'a R>>(
-    torrents: &'a [DhtTorrentWrite],
+fn rows_of<'t, 'a: 't, R: 'a, I: IntoIterator<Item = &'a R> + 't>(
+    torrents: &'t [&'a DhtTorrentWrite],
     of: fn(&'a DhtTorrentWrite) -> I,
-) -> impl Iterator<Item = (usize, Id20, &'a R)> {
+) -> impl Iterator<Item = (usize, Id20, &'a R)> + 't {
     let rows = torrents.iter().flat_map(move |torrent| {
         let rows = of(torrent).into_iter();
         rows.map(move |row| (torrent.info_hash, row))
@@ -284,9 +302,9 @@ fn rows_of<'a, R: 'a, I: IntoIterator<Item = &'a R>>(
         .map(|(index, (torrent, row))| (index, torrent, row))
 }
 
-fn prepare_files(
-    torrents: &[DhtTorrentWrite],
-) -> Result<Vec<PreparedFile<'_>>, PgDhtTorrentBatchWriterError> {
+fn prepare_files<'a>(
+    torrents: &[&'a DhtTorrentWrite],
+) -> Result<Vec<PreparedFile<'a>>, PgDhtTorrentBatchWriterError> {
     let table = FILES;
     rows_of(torrents, |torrent| &torrent.files)
         .map(|(row_index, torrent, row)| {
@@ -301,9 +319,9 @@ fn prepare_files(
         .collect()
 }
 
-fn prepare_summaries(
-    torrents: &[DhtTorrentWrite],
-) -> Result<Vec<PreparedSummary<'_>>, PgDhtTorrentBatchWriterError> {
+fn prepare_summaries<'a>(
+    torrents: &[&'a DhtTorrentWrite],
+) -> Result<Vec<PreparedSummary<'a>>, PgDhtTorrentBatchWriterError> {
     let table = SUMMARIES;
     rows_of(torrents, |torrent| &torrent.summary)
         .map(|(row_index, torrent, row)| {
@@ -323,9 +341,9 @@ fn prepare_summaries(
         .collect()
 }
 
-fn prepare_pieces(
-    torrents: &[DhtTorrentWrite],
-) -> Result<Vec<PreparedPieces<'_>>, PgDhtTorrentBatchWriterError> {
+fn prepare_pieces<'a>(
+    torrents: &[&'a DhtTorrentWrite],
+) -> Result<Vec<PreparedPieces<'a>>, PgDhtTorrentBatchWriterError> {
     rows_of(torrents, |torrent| &torrent.pieces)
         .map(|(row_index, torrent, row)| {
             require_not_negative(PIECES, row_index, "piece_length", row.piece_length)?;
