@@ -720,15 +720,9 @@ fn the_start(
             }
         }));
         loop {
-            match steps.recv().await.expect("the driver is there") {
-                StartStep::Open => {
-                    let mut seen = shared.see();
-                    let closer = seen.closers.len();
-                    seen.closers.push(CloserSeen::Waits);
-                    let ends = closer_ends.next().expect("a closer is left");
-                    start.close_at_the_end("a closer", close(shared.clone(), closer, ends));
-                }
-                StartStep::Fails => anyhow::bail!("on purpose"),
+            let acquired = match steps.recv().await.expect("the driver is there") {
+                StartStep::Open => Ok(shared.see().closers.len()),
+                StartStep::Fails => Err(anyhow::anyhow!("on purpose")),
                 StartStep::Works => {
                     shared.see().has_work = true;
                     if clients_are_the_work {
@@ -736,7 +730,12 @@ fn the_start(
                     }
                     return Ok(the_work(shared, router, work_steps, work_goes));
                 }
-            }
+            };
+            start.register_acquired("a closer", acquired, |closer| {
+                let ends = closer_ends.next().expect("a closer is left");
+                close(shared.clone(), closer, ends)
+            })?;
+            shared.see().closers.push(CloserSeen::Waits);
         }
     }
 }

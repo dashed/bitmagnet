@@ -5,6 +5,7 @@ package model
 import (
 	"fmt"
 	"math"
+	"runtime"
 	"syscall"
 	"testing"
 	"time"
@@ -41,6 +42,10 @@ func TestFileSearchStringsOfManyFiles(t *testing.T) {
 		least := time.Duration(math.MaxInt64)
 
 		for range 5 {
+			// Finish any collection triggered by building the input or the previous sample.
+			// The process CPU clock includes the collector's work on every thread.
+			runtime.GC()
+
 			start := processorTime(t)
 			strs := torrent.fileSearchStrings()
 			least = min(least, processorTime(t)-start)

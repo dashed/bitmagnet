@@ -2517,6 +2517,8 @@ harness bitmagnet_metainfo::proofs::the_metadata_that_was_compared_is_decoded   
 
 harness bitmagnet_metainfo::verified::proofs::metadata_is_taken_exactly_if_it_has_the_hash_that_was_asked_for  3 covers, any_sha1 for sha1, any_sha256 for sha256
 
+harness bitmagnet_program::acquisition::proofs::only_an_acquired_resource_gets_a_closer  2 covers
+
 harness bitmagnet_program::stop::proofs::a_second_signal_can_only_shorten_the_time_to_finish             2 covers
 harness bitmagnet_program::stop::proofs::a_stop_leaves_a_request_its_time_if_that_is_less_than_a_day     2 covers
 harness bitmagnet_program::stop::proofs::a_stop_takes_its_whole_limit_and_the_work_has_the_greater_part  3 covers

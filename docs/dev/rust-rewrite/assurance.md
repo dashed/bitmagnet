@@ -97,7 +97,8 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Search and storage | [A connection on which PostgreSQL no longer answers soon loses its place in the pool, and whoever waits for one gets on or hears in time that there is none](#silent-connections) | L1, L2, L3 | L4 | P1 |
 | Queue | [Whatever moment of a job PostgreSQL falls silent at, the poll ends, no connection is lost, the job is settled or free again, and the worker says that it is done only if it is](#silent-claims) | L1, L2, L3 | L5 | P2 |
 | Search and storage | [Equal torrents keep their order in the path index and in the main index when a torrent is written again or files are merged](#path-index-order) | L1, L3 | L5 | P2 |
-| Search and storage | [Each page of the Torznab feed is right or an error, and pages neither skip nor repeat a torrent while none is added or deleted](#torznab-pages) | none | L3 | P1 |
+| Search and storage | [Each Torznab page comes from one snapshot or ends in an error. For a fixed query and page size, consecutive pages neither skip nor repeat a matching row while the result set and its order stay the same](#torznab-pages) | L1, L2, L3 | L3 | P1 |
+| Search and storage | [Whatever text is in the database, the feed is XML that a strict parser reads, and it reads back every character that XML can have](#torznab-readable) | L3, L4 | L4 | P2 |
 | Search and storage | [How many files a torrent has is one answer for all: the number saved with it, else that of its summary, else the length of its list](#file-count) | L3 | L3 | P2 |
 | Search and storage | [If a search for words has more hits than are ranked, all its pages come from the same newest ones, and a page behind them is an error and not the end](#newest-hits) | L1, L2, L3 | L3 | P1 |
 | Importer | [The bytes of an import become the same lines wherever a piece of them ends, and no more than one line is held](#import-lines) | L1, L5 | L5 | P1 |
@@ -543,18 +544,18 @@ A stop from outside is a good end for the crawler's maintenance, in whatever ord
 
 A program hears every signal, closes what it opened in order, ends within its limit whatever its work or a client does, and says that all went well only if that is true. A stop leaves each request the time that it may take.
 
-- **Owner:** `bitmagnet-rs/crates/bitmagnet-program/src/frame.rs`, `bitmagnet-rs/crates/bitmagnet-program/src/order.rs`
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-program/src/acquisition.rs`, `bitmagnet-rs/crates/bitmagnet-program/src/frame.rs`, `bitmagnet-rs/crates/bitmagnet-program/src/order.rs`
 - **Programs:** `bitmagnet-api`, `bitmagnet-dht-crawler-app`, `bitmagnet-dht-observe`, `bitmagnet-filesearch`, `bitmagnet-importer`, `bitmagnet-processor`, `bitmagnet-search`, `bitmagnet-torznab`
 - **Choke points:** Semguard's rule [`program-end`](../../../bitmagnet-rs/.semguard/rules/program-end.dl); `SignalKind::terminate|signal::ctrl_c\(` only in `bitmagnet-common/src/signals.rs`; `hyper(_util)?::server|serve_connection\(` only in `bitmagnet-program/src/http.rs`; `\.accept\(\)|TcpListenerStream|UnixListenerStream|TcpIncoming|\.serve_with_shutdown\(` only in `bitmagnet-common/src/accept.rs`
-- **Ways around it:** All other programs, also the `process_torrent` worker of `bitmagnet-processor`. The metrics: their server ends last and waits for nobody, so whoever asks for them at that moment may get a closed connection. Work that blocks every thread of tokio, and a start that blocks its own thread, stop the clock. For such a start there is `Start::blocking`. A task that blocks its thread also holds up the one that it woke last, as tokio gives that to no other thread. The frame itself is not such a task.
+- **Ways around it:** The crawler passes the connection result straight to `Start::register_acquired` in `bitmagnet-dht-crawler-app/src/process.rs`. Cloning the pool must share it and the supplied closer must close it. Callers of `close_at_the_end` register their own resources. All other programs, also the `process_torrent` worker of `bitmagnet-processor`. The metrics: their server ends last and waits for nobody, so whoever asks for them at that moment may get a closed connection. Work that blocks every thread of tokio, and a start that blocks its own thread, stop the clock. For such a start there is `Start::blocking`. A task that blocks its thread also holds up the one that it woke last, as tokio gives that to no other thread. The frame itself is not such a task.
 - **Now:** L1, L2, L3, L5. Work can't be made without the stop, and `main` can only return an end that the frame has made. What comes after what is decided without tokio: each step can be answered once, and only its answer leads on. Kani proves those decisions for every answer. The frame carries them out.
 - **Specification:** `docs/dev/rust-rewrite/spec/program_frame.spock`
-- **Evidence:** `model program_frame::*`, `driver program_frame::*`, `harness bitmagnet_program::order::proofs::*`
-- **Proven:** What was opened last is closed first, and nothing is closed while the work, a part beside it or a request may still use it (`harness bitmagnet_program::order::proofs::nothing_is_closed_while_somebody_may_use_it`); After each closer comes the one that was opened before it, also after a panic. Once the time is over, no other one comes (`harness bitmagnet_program::order::proofs::each_closer_comes_after_the_one_that_was_registered_behind_it`); A start that fails closes what it had opened until then, in the same order (`harness bitmagnet_program::order::proofs::a_start_that_fails_closes_what_it_has_opened`); A program with up to 4 closers says that all went well if and only if a signal stopped it, its work ended well, nothing of it is left, no request was lost, and each closer and the metrics server ended (`harness bitmagnet_program::order::proofs::a_program_is_clean_exactly_if_nothing_was_lost`)
+- **Evidence:** `model program_frame::*`, `driver program_frame::*`, `harness bitmagnet_program::order::proofs::*`, `harness bitmagnet_program::acquisition::proofs::only_an_acquired_resource_gets_a_closer`
+- **Proven:** An acquisition error passes through without a closer. A successful acquisition gives its handle to one closer and a shared handle to the caller (`harness bitmagnet_program::acquisition::proofs::only_an_acquired_resource_gets_a_closer`); What was opened last is closed first, and nothing is closed while the work, a part beside it or a request may still use it (`harness bitmagnet_program::order::proofs::nothing_is_closed_while_somebody_may_use_it`); After each closer comes the one that was opened before it, also after a panic. Once the time is over, no other one comes (`harness bitmagnet_program::order::proofs::each_closer_comes_after_the_one_that_was_registered_behind_it`); A start that fails closes what it had opened until then, in the same order (`harness bitmagnet_program::order::proofs::a_start_that_fails_closes_what_it_has_opened`); A program with up to 4 closers says that all went well if and only if a signal stopped it, its work ended well, nothing of it is left, no request was lost, and each closer and the metrics server ended (`harness bitmagnet_program::order::proofs::a_program_is_clean_exactly_if_nothing_was_lost`)
 - **Not proven:** `bitmagnet-rs/crates/bitmagnet-program/src/frame.rs`: It hears the signals, runs the tasks and the clock, and answers each step of `order.rs`. That it answers with what really happened, and that it ends within its limit, is what the model and the driver of `program_frame.spock` cover.
-- **Refused:** L2: 26 in the same campaigns; L3: 3 in the same campaigns; 12 bugs planted in the code by [`kani_controls.py`](spec/kani_controls.py), in CI; 5 bugs planted in the code by [`planted/paths.toml`](spec/planted/paths.toml), when somebody starts them
-- **About the controls:** Bugs that plain tests notice are in the registry too: `planted/programs.toml`.
-- **Bounds:** The proof about whole programs has up to 4 closers, those about one step any number. The driver has: 3 signals, 2 closers and 2 stops that the work asks for, with a paused clock and real sockets for HTTP. One client at a time, whose answer is longer than what the kernel takes, so that it is still being written when the stop comes. That is not tried with gRPC, see [#336](https://github.com/dashed/bitmagnet/issues/336). The metrics server and the signals are played by the driver. Real signals have a few fixed cases, and so have the gRPC server and the comparison of a request's limit with the stop. `run_command`, for a command that ends by itself, has tests with real processes, and is neither in the model nor driven.
+- **Refused:** L2: 26 in the same campaigns; L3: 3 in the same campaigns; 15 bugs planted in the code by [`kani_controls.py`](spec/kani_controls.py), in CI; 5 bugs planted in the code by [`planted/paths.toml`](spec/planted/paths.toml), when somebody starts them
+- **About the controls:** The real frame test `the_frame_closes_only_the_resource_it_acquired` checks acquisition failure, later startup failure, a signal during startup and a clean run. It observes the handle closed. Bugs that plain tests notice are in the registry too: `planted/programs.toml`.
+- **Bounds:** The crawler registers one pool. Kani checks a single acquisition on an empty stack with arbitrary byte IDs for the handle and error, with an unwind bound of four. The proof about whole programs has up to 4 closers, those about one step any number. The driver has: 3 signals, 2 closers and 2 stops that the work asks for, with a paused clock and real sockets for HTTP. One client at a time, whose answer is longer than what the kernel takes, so that it is still being written when the stop comes. That is not tried with gRPC, see [#336](https://github.com/dashed/bitmagnet/issues/336). The metrics server and the signals are played by the driver. Real signals have a few fixed cases, and so have the gRPC server and the comparison of a request's limit with the stop. `run_command`, for a command that ends by itself, has tests with real processes, and is neither in the model nor driven.
 - **Missing:** A proof that the frame gives the right answers: what it waits for, and how it tells a panic from a drop, is only driven.
 - **Architecture:** Done for the decisions. The other programs move in one after the other.
 - **Way to L5:** Types for the ways around it, and Kani for the decisions. Real signals, sockets and Tokio's clock stay at level 3, with the driver.
@@ -1500,19 +1501,38 @@ Equal torrents keep their order in the path index and in the main index when a t
 
 ### torznab-pages
 
-Each page of the Torznab feed is right or an error, and pages neither skip nor repeat a torrent while none is added or deleted.
+Each Torznab page comes from one snapshot or ends in an error. For a fixed query and page size, consecutive pages neither skip nor repeat a matching row while the result set and its order stay the same.
 
-- **Owner:** `bitmagnet-rs/crates/bitmagnet-torznab/src/pg.rs`
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-torznab/src/pg.rs`, `bitmagnet-rs/crates/bitmagnet-torznab/src/service.rs`
 - **Programs:** `bitmagnet-torznab`
+- **Ways around it:** None known.
+- **Now:** L1, L2, L3.
+- **Specification:** `docs/dev/rust-rewrite/spec/torznab_feed.spock`
+- **Evidence:** `model torznab_feed::*`, `driver torznab_feed::*`
+- **Runs too, and counts for no level:** `generated feed_parity`
+- **Refused:** L2: 11 in the same campaigns; 1 bugs planted in the code by [`planted/torznab-feed.toml`](spec/planted/torznab-feed.toml), when somebody starts them
+- **Bounds:** One client, four torrents with two dates, pages of two, and up to three changes. 240 histories with the real server. 5,000 generated requests beside Go, on 700 torrents.
+- **Missing:** One torrent can have several matching content rows. An insert, deletion or reclassification can shift a row across a page boundary. Ranked searches have the limit described in newest-hits. The checks do not measure latency on a large database.
+- **Architecture:** None.
+- **Way to L3:** None beyond this.
+- **Done when:** It holds now: a server that always sends an empty feed is refused, and so is the old order.
+
+### torznab-readable
+
+Whatever text is in the database, the feed is XML that a strict parser reads, and it reads back every character that XML can have.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-torznab/src/xml/writer.rs`
+- **Programs:** `bitmagnet-torznab`
+- **Choke points:** `<\?xml version` only in `bitmagnet-torznab/src/xml/writer.rs`
 - **Ways around it:** none known
-- **Now:** none.
-- **Evidence:** none that gives a level
-- **Refused:** nothing yet
-- **Missing:** On the main line: the fix, and the driver of the real server.
-- **Architecture:** One snapshot for a page and its details, and an order without ties.
-- **Way to L3:** Spock drives the real server over HTTP. Generated requests are compared with Go.
-- **Done when:** A server that always sends an empty feed is refused, and so is the old order.
-- **Depends on:** [#37](https://github.com/dashed/bitmagnet/issues/37), [#90](https://github.com/dashed/bitmagnet/pull/90)
+- **Now:** L3, L4.
+- **Evidence:** `generated feed_text`, `test bitmagnet_torznab::xml::writer::tests::*`
+- **Refused:** 2 bugs planted in the code by [`planted/torznab-feed.toml`](spec/planted/torznab-feed.toml), when somebody starts them
+- **Bounds:** 5,000 generated feeds vary the text in each field. A separate test writes all 1,112,064 Unicode scalar values in element text and attributes. The writer escapes each character independently.
+- **Missing:** The exhaustive character test uses a fixed order. Only the generated feeds vary the text around each character.
+- **Architecture:** None.
+- **Way to L4:** None beyond this.
+- **Done when:** It holds now: without one of the escapes, or with a control character as it is, a test fails.
 
 ### file-count
 
