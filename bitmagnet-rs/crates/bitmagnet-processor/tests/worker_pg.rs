@@ -1961,6 +1961,10 @@ async fn a_failed_deletion_names_its_cause() {
         "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public \
          TO bitmagnet_blocking_probe",
         "GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO bitmagnet_blocking_probe",
+        "GRANT EXECUTE ON FUNCTION queue_job_start(text, uuid), \
+         queue_job_start_undone(text, uuid), queue_job_start_settled(text), \
+         queue_job_lost_claim(text), queue_job_pause(text, bigint) \
+         TO bitmagnet_blocking_probe",
     ];
     let probe = probe_role_pool(&pool, &grants).await;
     grant_the_filter(&pool).await;

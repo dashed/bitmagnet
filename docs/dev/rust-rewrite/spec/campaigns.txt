@@ -1111,7 +1111,7 @@ driver queue_worker::bug_process_torrent_refuses_everything         waits  refus
 driver lost_claims::process_torrent_workers  waits  ok in 12 runs, 11 of 11 actions
 driver lost_claims::bug_without_notes        waits  diverges at State::note in notes
 driver lost_claims::bug_keeps_its_notes      waits  diverges
-driver lost_claims::bug_refuses_everything   waits  diverges at State::note
+driver lost_claims::bug_refuses_everything   waits  diverges at State::note in at
 
 driver queue_cleanup::cleaners                                    works  ok in 40 runs, 14 of 14 actions
 driver queue_cleanup::cleaners_beside_jobs                        works  ok in 40 runs, 14 of 14 actions
