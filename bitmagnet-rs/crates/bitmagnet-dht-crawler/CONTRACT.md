@@ -1572,7 +1572,7 @@ It contains exactly seven ordered rows:
 The source row binds exact SHA-256 values for fifteen live Go files:
 
 - `internal/blocking/manager.go`:
-  `b8c884eb05b4e847f66dca73500623e63f06ae7f74be8c7b76d4b3bfeb988a73`;
+  `7a4a3fef444b6c7e18de4332b216b3966609752f989c8ed4d1f9f5f5a229e9bb`;
 - `internal/concurrency/batching_channel.go`:
   `1bef890c6494e6c91179ca9edbdc50c6a948da172add952eeb30f6080480be71`;
 - `internal/concurrency/buffered_concurrent_channel.go`:
