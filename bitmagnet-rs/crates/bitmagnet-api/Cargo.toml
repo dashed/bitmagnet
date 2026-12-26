@@ -35,7 +35,9 @@ tracing = { workspace = true }
 [dev-dependencies]
 bitmagnet-blocking = { path = "../bitmagnet-blocking" }
 bitmagnet-campaign = { path = "../bitmagnet-campaign" }
+bitmagnet-classifier = { path = "../bitmagnet-classifier" }
 bitmagnet-fts = { path = "../bitmagnet-fts" }
+bitmagnet-processor = { path = "../bitmagnet-processor" }
 # The indexes that tests/go_parity has for both servers.
 bitmagnet-proto = { path = "../bitmagnet-proto" }
 async-trait = { workspace = true }

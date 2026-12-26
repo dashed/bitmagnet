@@ -445,3 +445,119 @@ async fn two_servers_import_the_same_torrent_when_one_commit_reply_is_lost() -> 
     })
     .await
 }
+
+/// A running job may already have read the torrent. The import needs a job after its commit
+/// even if the worker might notice the change and put the torrent back itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL"]
+async fn an_import_changes_a_hint_beside_a_running_job() -> Result<()> {
+    use std::sync::Arc;
+
+    use bitmagnet_classifier::NullContentResolver;
+    use bitmagnet_processor::{Materializer, ProcessTorrentWorker, ProcessTorrentWorkerConfig};
+    use bitmagnet_queue::QueueStore;
+
+    async fn waiting(pool: &PgPool, hash: &str) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT id FROM queue_jobs WHERE queue = 'process_torrent' AND status = 'pending' \
+             AND priority = 20 AND payload -> 'InfoHashes' = $1 FOR UPDATE SKIP LOCKED",
+        )
+        .bind(json!([hash]))
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    isolated("api_import_worker", async |url, pool| {
+        let Server { mut api, http, .. } = start(url, url);
+        let hash = format!("{:040x}", 1);
+        another_upload(&mut api, http, &line(1));
+        effects(pool, &[1]).await;
+        let [first]: [String; 1] = waiting(pool, &hash).await.try_into().unwrap();
+        let core = Materializer::from_core_with_resolver(
+            Arc::new(NullContentResolver),
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap();
+        let worker = ProcessTorrentWorker::new(
+            QueueStore::new(pool.clone()),
+            core,
+            ProcessTorrentWorkerConfig {
+                sole: true,
+                ..ProcessTorrentWorkerConfig::default()
+            },
+        );
+
+        let mut hold = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE torrent_contents IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+        let change = async {
+            // Wait for this worker to reach the table held by this session.
+            timeout(WITHIN, async {
+                let blocked = "SELECT EXISTS (SELECT FROM pg_locks \
+                    WHERE relation = 'torrent_contents'::regclass AND NOT granted \
+                    AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))";
+                while !sqlx::query_scalar::<_, bool>(blocked)
+                    .fetch_one(&mut *hold)
+                    .await
+                    .unwrap()
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the worker reads the torrent of the claimed job");
+            assert!(waiting(pool, &hash).await.is_empty(), "the job is claimed");
+
+            let mut changed: Value = serde_json::from_str(&line(1)).unwrap();
+            changed["contentType"] = json!("music");
+            another_upload(&mut api, http, &changed.to_string());
+            let hint: String = sqlx::query_scalar(
+                "SELECT content_type::text FROM torrent_hints WHERE info_hash = decode($1, 'hex')",
+            )
+            .bind(&hash)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            assert_eq!(hint, "music");
+            let mut ready = waiting(pool, &hash).await;
+            assert_eq!(ready.len(), 1, "a running job cannot cover the new hint");
+            let next = ready.pop().unwrap();
+            assert_ne!(first, next);
+            hold.rollback().await.unwrap();
+            next
+        };
+        let (ran, next) = tokio::join!(timeout(WITHIN, worker.run_once()), change);
+        ran.expect("the first job ends").unwrap();
+        timeout(WITHIN, worker.run_once())
+            .await
+            .expect("the next job ends")
+            .unwrap();
+        api.terminate();
+        api.ends_with(0);
+        let jobs: Vec<(String, String)> =
+            sqlx::query_as("SELECT id, status::text FROM queue_jobs ORDER BY id = $1 DESC")
+                .bind(&first)
+                .fetch_all(pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            jobs,
+            [
+                (first, "processed".to_owned()),
+                (next, "processed".to_owned())
+            ]
+        );
+        let classified: Vec<String> = sqlx::query_scalar(
+            "SELECT content_type::text FROM torrent_contents WHERE info_hash = decode($1, 'hex')",
+        )
+        .bind(&hash)
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        assert_eq!(classified, ["music"]);
+    })
+    .await
+}
