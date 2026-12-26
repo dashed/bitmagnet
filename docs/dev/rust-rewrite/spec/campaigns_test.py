@@ -404,6 +404,74 @@ class Verdict(unittest.TestCase):
                     _, broken = campaigns.collect(campaigns.drivers())
                 self.assertEqual((sorted(seen), broken), (expected, []))
 
+    def test_only_user_changes_needs_its_final_reports(self):
+        names = ["search_route", "user_changes"]
+        listed = [{"spec": f"{name}.spock", "name": "a", "seeds": 300, "entry": f"drive-{name}.sh"}
+                  for name in names]
+        ways = ("Mutations", "Endpoints", "PutsBack")
+
+        def run(_, command, *args, **__):
+            if "--list" in args:
+                return json.dumps(listed)
+            name = Path(args[0]).stem
+            seen.append(name)
+            if name == "user_changes":
+                for way in ways:
+                    if way != missing or empty:
+                        report(way).write_text(" \n" if way == missing else "covered\n")
+            return json.dumps([json.loads(SPOCK_TEST)[0] | {"spec": args[0], "name": "a"}])
+
+        variants = [(None, False)] + [(way, blank) for way in ways for blank in (False, True)]
+        for asked, selected in (("", names), (" \t ", names), ("user_changes", ["user_changes"]),
+                                ("bitmagnet-api\tuser_changes", ["user_changes"]),
+                                ("search_route", ["search_route"]), ("bitmagnet-api", []),
+                                ("user_changes_more", [])):
+            for missing, empty in variants if "user_changes" in selected else [(None, False)]:
+                with self.subTest(asked=asked, missing=missing, empty=empty), tempfile.TemporaryDirectory() as scratch:
+                    here = Path(scratch)
+                    seen = []
+                    files = here / "campaigns.txt"
+                    files.write_text("[search-service-pg]\ntool spock  0.18.0\n")
+                    env = {"ONLY_FOR": asked, "GITHUB_JOB": "search-service-pg",
+                           "SPOCK_DRIVE_HAPPENED": str(here / "seen")}
+
+                    def report(way):
+                        return here / f"seen.{way}"
+
+                    if missing and not empty:
+                        report(missing).write_text("from an earlier run\n")
+                    with (mock.patch.dict(os.environ, env), contextlib.redirect_stdout(io.StringIO()),
+                          mock.patch.multiple(campaigns, SPEC=here, LIST=files, run=run, version=lambda _: ())):
+                        _, broken = campaigns.collect(campaigns.drivers())
+                    self.assertEqual(sorted(seen), selected)
+                    if missing:
+                        self.assertEqual(len(broken), 1)
+                        self.assertIn(report(missing).name, broken[0])
+                    else:
+                        self.assertEqual(broken, [])
+
+    def test_a_missing_model_cannot_waive_the_reports(self):
+        with tempfile.TemporaryDirectory() as scratch, contextlib.redirect_stdout(io.StringIO()):
+            here = Path(scratch)
+            files = here / "campaigns.txt"
+            files.write_text("[search-service-pg]\ntool spock  0.18.0\n")
+            for base, why in (("", "SPOCK_DRIVE_HAPPENED"), (str(here / "seen"), "seen.PutsBack")):
+                env = {"ONLY_FOR": "bitmagnet-api user_changes", "GITHUB_JOB": "search-service-pg",
+                       "SPOCK_DRIVE_HAPPENED": base}
+                with (self.subTest(base=base), mock.patch.dict(os.environ, env),
+                      mock.patch.multiple(campaigns, SPEC=here, LIST=files, run=lambda *_: "[]", version=lambda _: ())):
+                    _, broken = campaigns.collect(campaigns.drivers())
+                    self.assertEqual(len(broken), 1)
+                    self.assertIn(why, broken[0])
+
+    def test_the_service_workflow_leaves_the_report_check_to_the_driver_runner(self):
+        workflow = (campaigns.SPEC.parents[3] / ".github/workflows/rust.yml").read_text()
+        job = workflow.split("\n  search-service-pg:\n")[1]
+        step = job.split("SPOCK_DRIVE_HAPPENED: ", 1)[1].split("\n      - ", 1)[0]
+        commands = [line.strip() for line in step.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+        self.assertEqual(commands, [
+            "${{ runner.temp }}/changes-happened", "run: docs/dev/rust-rewrite/spec/campaigns.py drivers"])
+
     def test_a_missing_tool_is_no_verdict(self):
         results, broken = campaigns.collect(campaigns.version("/nonexistent/spock"))
         self.assertEqual((results, len(broken)), ([], 1))

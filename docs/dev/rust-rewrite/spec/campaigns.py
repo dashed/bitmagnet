@@ -660,9 +660,22 @@ def drivers():
     tests = json.loads(run(SPOCK, "test", "--list", "--json", str(SPEC)))
     started = {Path(test["entry"]).name for test in tests}
     ends = expected("driver")
-    others = ends.keys() - expected("driver", job=this_job()).keys()
-    only = only_for()
-    tests = [test for test in tests if driver(test) not in others and (not only or Path(test["spec"]).stem in only)]
+    job, only = this_job(), only_for()
+    others = ends.keys() - expected("driver", job=job).keys()
+
+    def selected(model):
+        return not only or model in only
+
+    tests = [test for test in tests if driver(test) not in others and selected(Path(test["spec"]).stem)]
+    # Spock can miss a driver's failure at shutdown. Require fresh reports whenever the model
+    # was requested, even if the driver itself is missing from the list that Spock returned.
+    changes = []
+    if job == "search-service-pg" and selected("user_changes"):
+        if not (base := os.environ.get("SPOCK_DRIVE_HAPPENED")):
+            raise NoVerdict("user_changes needs SPOCK_DRIVE_HAPPENED in search-service-pg")
+        changes = [Path(f"{base}.{way}") for way in ("Mutations", "Endpoints", "PutsBack")]
+        for report in changes:
+            report.unlink(missing_ok=True)
     broken = [f"no `test` block starts {script.name}"
               for script in sorted(SPEC.glob("drive-*.sh")) if script.name not in started]
     needed = {Path(test["entry"]).name for test in tests}
@@ -701,6 +714,11 @@ def drivers():
             yield from from_spock_test(*report or ["[]"])
         except NoVerdict as error:
             broken.append(str(error))
+    for report in changes:
+        if report.is_file() and (said := report.read_text().strip()):
+            print(said)
+        else:
+            broken.append(f"user_changes left no report in {report.name}")
     if broken:
         raise NoVerdict("; ".join(broken))
 
