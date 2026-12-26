@@ -72,6 +72,9 @@ pub struct Written {
     /// These were written since they were read, or somebody was writing them.
     /// Nothing was done with them, and they have to be classified again.
     pub changed: Vec<InfoHash>,
+    /// How many of `changed` were as they had been read, but were to be deleted while
+    /// somebody was writing one of their sources.
+    pub scraped: usize,
 }
 
 /// A transaction that writes classified torrents, as long as they are still what
@@ -113,6 +116,7 @@ impl UnchangedTorrents {
                 saved: saves.unchanged,
                 deleted: deletes.unchanged,
                 changed: [saves.changed, deletes.changed].concat(),
+                scraped: 0,
             })
         });
         Ok(Self(hold.await?))
@@ -148,6 +152,7 @@ where
                         .await
                         .map_err(BlockError::Hold)?;
                     held.deleted.retain(|info_hash| !busy.contains(info_hash));
+                    held.scraped = busy.len();
                     held.changed.extend(busy);
                 }
                 if !held.deleted.is_empty() {
@@ -167,7 +172,7 @@ where
             });
         let blocked = deleted.await?.step(Filter, async |mut transaction, held| {
             if !held.deleted.is_empty() {
-                sqlx::raw_sql(NO_STATEMENT_LIMIT_SQL)
+                sqlx::raw_sql(NO_LIMITS_SQL)
                     .execute(&mut *transaction)
                     .await
                     .map_err(BlockError::delete)?;
@@ -252,9 +257,11 @@ const LOCK_SOURCES_SQL: &str = "SELECT info_hash, source FROM public.torrents_to
 const OTHER_SOURCES_SQL: &str = "SELECT DISTINCT info_hash FROM public.torrents_torrent_sources \
      WHERE info_hash = ANY($1::bytea[]) \
      AND (info_hash, source) NOT IN (SELECT * FROM unnest($2::bytea[], $3::text[]))";
-/// [`Write`] gives a statement all the time that is left. That is too long for one that has the
-/// filter's lock. Without a limit, [`block`] sets its own.
-const NO_STATEMENT_LIMIT_SQL: &str = "SET LOCAL statement_timeout = 0";
+/// [`Write`] gives a statement, and the wait for the next one, all the time that is left. That is too
+/// long for whoever has the filter's lock. Without limits, [`block`] sets its own, also if the session
+/// has others.
+const NO_LIMITS_SQL: &str =
+    "SET LOCAL statement_timeout = 0; SET LOCAL idle_in_transaction_session_timeout = 0";
 
 /// The current version of each of these torrents that exists.
 pub async fn input_versions(

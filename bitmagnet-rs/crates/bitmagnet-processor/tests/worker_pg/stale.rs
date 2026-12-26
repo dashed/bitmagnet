@@ -313,12 +313,13 @@ async fn the_new_job_keeps_the_request() {
     let changed = [HASH_UNKNOWN, HASH_FOUND];
     assert_eq!(again, &queued(&again.id, &changed, 7, 5));
 
-    assert_eq!(put_back.get(), 2);
+    let counted = || ["changed", "scraped"].map(|why| put_back.with_label_values(&[why]).get());
+    assert_eq!(counted(), [2, 0]);
     assert_eq!(
         capture.lines_with("classifies them again"),
         [format!(
             "INFO bitmagnet_processor::worker: torrents changed while their process_torrent job \
-             was running; a new job classifies them again job_id={id} torrents=2"
+             was running; a new job classifies them again job_id={id} torrents=2 scraped=0"
         )]
     );
 
@@ -329,7 +330,7 @@ async fn the_new_job_keeps_the_request() {
         assert_eq!(job_status(&pool, &job.id).await, status);
     }
     assert_eq!(queue_job_count(&pool).await, 3);
-    assert_eq!(put_back.get(), 2);
+    assert_eq!(counted(), [2, 0]);
 }
 
 /// Someone writes a torrent and takes a while to commit. The worker does not ask
@@ -474,6 +475,7 @@ async fn only_what_is_written_is_locked_and_no_more_than_it_takes() {
             saved,
             deleted,
             changed: vec![changed],
+            scraped: 0,
         };
         assert_eq!(held.commit().await.expect("commit"), written);
         let left: Vec<_> = (input_versions(&mut connection, &[kept, changed]).await)

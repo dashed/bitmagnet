@@ -525,6 +525,77 @@ test same {
         _, broken = drive(ends | {"same": "diverges at State::commit"}, details)
         self.assertIn("the test same does not say `expect = diverges;`", broken[0])
 
+    def test_a_driver_says_itself_how_often_it_offers_what_its_path_refuses(self):
+        spec = """model whole {
+    init = State::init;
+    next = State::next;
+}
+
+model larger {
+    ..whole;
+    const SIZE = 3;
+}
+
+model to_the_end {
+    ..larger;
+    next = State::to_the_end;
+}
+
+model to_a_later_end {
+    ..to_the_end;
+    const SIZE = 4;
+}
+
+test worker {
+    model = whole;
+    mode = drive;
+    disabled_every = 10;
+}
+
+test larger_worker {
+    ..worker;
+    model = larger;
+}
+
+test ends {
+    ..larger_worker;
+    model = to_the_end;
+}
+
+test ends_later {
+    ..ends;
+    model = to_a_later_end;
+}
+"""
+        def wrong(before="", after=""):
+            self.assertIn(before, spec)
+            return [re.match(r"the test (\w+) takes `disabled_every = 10` over from worker,", line)[1]
+                    for line in campaigns.refused_elsewhere(spec.replace(before, after, 1))]
+
+        self.assertEqual(wrong(), ["ends", "ends_later"])
+        for number in 0, 10:
+            says = f"    model = to_the_end;\n    disabled_every = {number};\n"
+            self.assertEqual(wrong("    model = to_the_end;\n", says), [])
+            # What a comment says is no number.
+            self.assertEqual(wrong("    model = to_the_end;\n", says.replace("disabled", "// disabled")),
+                             ["ends", "ends_later"])
+        # No such step is offered if nobody asks for it, and only to a driver.
+        self.assertEqual(wrong("    disabled_every = 10;\n"), [])
+        self.assertEqual(wrong("mode = drive", "mode = dst"), [])
+        with self.assertRaisesRegex(campaigns.NoVerdict, "there is no `larger` that says `next`"):
+            wrong("model larger {", "model another {")
+
+        with tempfile.TemporaryDirectory() as scratch:
+            (Path(scratch) / "s.spock").write_text(spec)
+            with (mock.patch.multiple(campaigns, SPEC=Path(scratch), run=mock.DEFAULT) as fakes,
+                  self.assertRaisesRegex(campaigns.NoVerdict, "s: the test ends takes .* So say it in ends: 0 ")):
+                list(campaigns.drivers())
+        fakes["run"].assert_not_called()
+
+    def test_our_drivers_say_it(self):
+        self.assertEqual([why for file in sorted(campaigns.SPEC.glob("*.spock"))
+                          for why in campaigns.refused_elsewhere(file.read_text())], [])
+
     def test_a_driver_that_can_not_work_refuses_nothing(self):
         """With what spock 0.18.0 says of a driver without its database, of a script that ends at once, of
         one that ends at the first step, of a program that is not there, and of one that supports no step.
@@ -1346,7 +1417,7 @@ case "$(cat "$program" "$server")" in
 *three*) fails panicked a::b "it is 3" ;;
 *elsewhere*) fails elsewhere ;;
 *silent*) fails true ;;
-*hangs*) sleep 60 ;;
+*hangs*) exec sleep 60 ;;
 *aborts*) echo "it is 2" ;;
 *nameless*) printf 'test result: ok. 0 passed; 0 failed; 0 ignored\n' ;;
 *) printf 'test a::b ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored\n' ;;

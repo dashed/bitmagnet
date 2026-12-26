@@ -948,6 +948,7 @@ name = "bitmagnet-commit-trace"
 version = "0.1.0"
 dependencies = [
  "bitmagnet-blocking",
+ "bitmagnet-db",
  "bitmagnet-model",
  "serde_json",
  "spock_engine",
@@ -1023,6 +1024,8 @@ dependencies = [
  "bitmagnet-bloom",
  "bitmagnet-campaign",
  "bitmagnet-common",
+ "bitmagnet-hash-rest",
+ "bitmagnet-query-ids",
  "bitmagnet-routing-tree",
  "fastrand",
  "getrandom 0.3.4",
@@ -1048,7 +1051,6 @@ dependencies = [
  "bitmagnet-blocking",
  "bitmagnet-campaign",
  "bitmagnet-commit-trace",
- "bitmagnet-common",
  "bitmagnet-db",
  "bitmagnet-dht",
  "bitmagnet-metadata-exchange",
@@ -1079,6 +1081,7 @@ dependencies = [
  "axum",
  "bitmagnet-blocking",
  "bitmagnet-campaign",
+ "bitmagnet-commit-trace",
  "bitmagnet-common",
  "bitmagnet-crawler-network",
  "bitmagnet-db",
@@ -1199,6 +1202,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "bitmagnet-hash-rest"
+version = "0.1.0"
+
+[[package]]
 name = "bitmagnet-import-lines"
 version = "0.1.0"
 
@@ -1241,6 +1248,7 @@ dependencies = [
  "bitmagnet-classifier",
  "bitmagnet-commit-trace",
  "bitmagnet-content-search",
+ "bitmagnet-db",
  "bitmagnet-dht",
  "bitmagnet-fts",
  "bitmagnet-import-lines",
@@ -1390,6 +1398,10 @@ dependencies = [
  "tonic-prost",
  "tonic-prost-build",
 ]
+
+[[package]]
+name = "bitmagnet-query-ids"
+version = "0.1.0"
 
 [[package]]
 name = "bitmagnet-queue"
