@@ -7,7 +7,7 @@
 //! ```
 
 use bitmagnet_search_query::{
-    search, Criteria, HydrateOptions, InfoHash, Reader, SearchBuildConfig, SearchOptions,
+    search, Criteria, HydrateOptions, InfoHash, Racer, Reader, SearchBuildConfig, SearchOptions,
 };
 use sqlx::PgPool;
 use tokio::time::{Duration, Instant};
@@ -61,6 +61,7 @@ async fn found(pool: &PgPool, time_frame: &str) -> Vec<i32> {
     let ours = Criteria::torrent_content_info_hash_in((0..TORRENTS.len()).map(info_hash));
     let time = Criteria::PublishedAt(time_frame.to_owned());
     let result = search(
+        &Racer::new(pool.clone(), Duration::ZERO, |_| {}),
         Reader::until(pool, Instant::now() + Duration::from_secs(60)),
         &SearchOptions::new().with_filter(Criteria::And(vec![ours, time])),
         &SearchBuildConfig::default(),
