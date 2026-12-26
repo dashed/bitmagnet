@@ -986,6 +986,29 @@ class Proofs(unittest.TestCase):
                 self.assertIn(want, printed)
                 self.assertEqual(code, 2, printed)
 
+    def test_each_crate_is_read_by_itself(self):
+        """Lean can't read two translations at once that each have a type of the same name."""
+        def run(*command, cwd):
+            if command[-1] == "--short-version":
+                return "4.36.0"
+            modules = command[command.index("--run") + 2:]
+            if len({module.split(".")[0] for module in modules}) > 1:
+                raise campaigns.NoVerdict("environment already contains 'instDiscriminantNextIsize'")
+            return "".join(self.PROMISE.replace("Tree.Promises", module).replace("tree", module.split(".")[0])
+                           for module in modules if module.endswith(".Promises"))
+
+        with tempfile.TemporaryDirectory() as scratch:
+            proofs = Path(scratch)
+            (proofs / "crates.txt").write_text("# crate folder\nour-tree Tree\nour-list List\n")
+            for folder in ("Tree", "List"):
+                (proofs / folder).mkdir()
+                for name in ("Promises", "Spec", "Translated"):
+                    (proofs / folder / f"{name}.lean").touch()
+            with (mock.patch.multiple(campaigns, PROOFS=proofs, run=run),
+                  mock.patch.object(campaigns.subprocess, "run", return_value=mock.Mock(returncode=0))):
+                found = list(campaigns.proofs())
+        self.assertEqual([name for name, *_ in found], ["tool lean", "proof List.ends", "proof Tree.ends"])
+
 
 class Harnesses(unittest.TestCase):
     """Kani's report, against lines for the job that runs Kani."""
