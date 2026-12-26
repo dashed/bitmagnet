@@ -21,7 +21,7 @@ set_option maxRecDepth 2048
 namespace bitmagnet_memory_budget
 
 /-- [bitmagnet_memory_budget::Limits]
-    Source: 'src/lib.rs', lines 15:0-24:1
+    Source: 'crates/bitmagnet-memory-budget/src/lib.rs', lines 15:0-24:1
     Visibility: public -/
 structure Limits where
   all : Std.U64
@@ -30,26 +30,26 @@ structure Limits where
   small : Std.U64
 
 /-- [bitmagnet_memory_budget::{impl core::clone::Clone for bitmagnet_memory_budget::Limits}::clone]:
-    Source: 'src/lib.rs', lines 14:9-14:14
+    Source: 'crates/bitmagnet-memory-budget/src/lib.rs', lines 14:9-14:14
     Visibility: public -/
 def Limits.Insts.CoreCloneClone.clone (self : Limits) : Result Limits := do
   ok self
 
 /-- [bitmagnet_memory_budget::Part]
-    Source: 'src/lib.rs', lines 29:0-32:1
+    Source: 'crates/bitmagnet-memory-budget/src/lib.rs', lines 29:0-32:1
     Visibility: public -/
 structure Part where
   number : Std.U64
   has : Std.U64
 
 /-- [bitmagnet_memory_budget::{bitmagnet_memory_budget::Part}::has]:
-    Source: 'src/lib.rs', lines 36:4-38:5
+    Source: 'crates/bitmagnet-memory-budget/src/lib.rs', lines 36:4-38:5
     Visibility: public -/
 def Part.impl.has (self : Part) : Result Std.U64 := do
   ok self.has
 
 /-- [bitmagnet_memory_budget::Answer]
-    Source: 'src/lib.rs', lines 43:0-52:1
+    Source: 'crates/bitmagnet-memory-budget/src/lib.rs', lines 43:0-52:1
     Visibility: public -/
 @[discriminant isize]
 inductive Answer where
@@ -59,13 +59,13 @@ inductive Answer where
 | NeverFits : Answer
 
 /-- [bitmagnet_memory_budget::{impl core::clone::Clone for bitmagnet_memory_budget::Answer}::clone]:
-    Source: 'src/lib.rs', lines 42:9-42:14
+    Source: 'crates/bitmagnet-memory-budget/src/lib.rs', lines 42:9-42:14
     Visibility: public -/
 def Answer.Insts.CoreCloneClone.clone (self : Answer) : Result Answer := do
   ok self
 
 /-- [bitmagnet_memory_budget::{impl core::cmp::PartialEq<bitmagnet_memory_budget::Answer> for bitmagnet_memory_budget::Answer}::eq]:
-    Source: 'src/lib.rs', lines 42:33-42:42
+    Source: 'crates/bitmagnet-memory-budget/src/lib.rs', lines 42:33-42:42
     Visibility: public -/
 def Answer.Insts.CoreCmpPartialEqAnswer.eq
   (self : Answer) (other : Answer) : Result Bool := do
@@ -74,7 +74,7 @@ def Answer.Insts.CoreCmpPartialEqAnswer.eq
   ok (self1 = other1)
 
 /-- [bitmagnet_memory_budget::Books]
-    Source: 'src/lib.rs', lines 57:0-63:1
+    Source: 'crates/bitmagnet-memory-budget/src/lib.rs', lines 57:0-63:1
     Visibility: public -/
 structure Books where
   limits : Limits
@@ -84,7 +84,7 @@ structure Books where
   large_waits : Std.U64
 
 /-- [bitmagnet_memory_budget::{bitmagnet_memory_budget::Books}::new]:
-    Source: 'src/lib.rs', lines 67:4-75:5
+    Source: 'crates/bitmagnet-memory-budget/src/lib.rs', lines 67:4-75:5
     Visibility: public -/
 def Books.new (limits : Limits) : Result Books := do
   ok
@@ -97,20 +97,20 @@ def Books.new (limits : Limits) : Result Books := do
     }
 
 /-- [bitmagnet_memory_budget::{bitmagnet_memory_budget::Books}::has]:
-    Source: 'src/lib.rs', lines 79:4-81:5
+    Source: 'crates/bitmagnet-memory-budget/src/lib.rs', lines 79:4-81:5
     Visibility: public -/
 def Books.impl.has (self : Books) : Result Std.U64 := do
   ok self.has
 
 /-- [bitmagnet_memory_budget::{bitmagnet_memory_budget::Books}::part]:
-    Source: 'src/lib.rs', lines 85:4-91:5
+    Source: 'crates/bitmagnet-memory-budget/src/lib.rs', lines 85:4-91:5
     Visibility: public -/
 def Books.part (self : Books) : Result (Part × Books) := do
   let i ← self.parts + 1#u64
   ok ({ number := i, has := 0#u64 }, { self with parts := i })
 
 /-- [bitmagnet_memory_budget::{bitmagnet_memory_budget::Books}::stops_waiting]:
-    Source: 'src/lib.rs', lines 135:4-142:5
+    Source: 'crates/bitmagnet-memory-budget/src/lib.rs', lines 135:4-142:5
     Visibility: public -/
 def Books.stops_waiting (self : Books) (part : Part) : Result Books := do
   let i ←
@@ -122,7 +122,7 @@ def Books.stops_waiting (self : Books) (part : Part) : Result Books := do
   else ok { self with small_waits := i }
 
 /-- [bitmagnet_memory_budget::{bitmagnet_memory_budget::Books}::now_has]:
-    Source: 'src/lib.rs', lines 144:4-148:5 -/
+    Source: 'crates/bitmagnet-memory-budget/src/lib.rs', lines 144:4-148:5 -/
 def Books.now_has
   (self : Books) (part : Part) (size : Std.U64) : Result (Books × Part) := do
   let i ← self.has - part.has
@@ -132,7 +132,7 @@ def Books.now_has
   ok (self1, { part with has := size })
 
 /-- [bitmagnet_memory_budget::{bitmagnet_memory_budget::Books}::take]:
-    Source: 'src/lib.rs', lines 94:4-132:5
+    Source: 'crates/bitmagnet-memory-budget/src/lib.rs', lines 94:4-132:5
     Visibility: public -/
 def Books.take
   (self : Books) (part : Part) (size : Std.U64) :
