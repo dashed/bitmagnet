@@ -1,84 +1,76 @@
-name: Compile by hand
+name: Exercise both cleanup implementations
 
-# Format, Clippy and the tests that need no database, for a branch that isn't ready for its full run:
-#
-#   gh workflow run compile.yml --ref BRANCH
-#   gh workflow run compile.yml --ref BRANCH -f crates="bitmagnet-queue bitmagnet-processor"
-#
-# The branch needs this file, so it has to contain the main line from the day when this came. It is evidence for
-# nothing: verified.py takes no run that somebody has started by hand.
-on:
-  workflow_dispatch:
-    inputs:
-      crates:
-        description: Names of crates, with spaces between them. None means all.
-        default: ""
+on: workflow_dispatch
 
 permissions:
   contents: read
 
-concurrency:
-  group: compile-${{ github.ref }}
-  cancel-in-progress: true
-
-defaults:
-  run:
-    working-directory: bitmagnet-rs
-
-# The names, the toolchain and the actions of both jobs are those of the same jobs in rust.yml, because the key of
-# the cache is made from them. So each finds the main line's dependencies compiled, if GitHub still has them, and
-# saves nothing itself. verified_controls.py compares them.
 jobs:
-  clippy:
-    name: "by hand: clippy and rustfmt"
+  cleanup:
+    name: Holds and releases on PostgreSQL
     runs-on: ubuntu-latest
-    timeout-minutes: 15 # not measured
+    timeout-minutes: 70 # the longest took 33.1
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: bitmagnet
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
     env:
       RUSTUP_TOOLCHAIN: "1.99.1"
-      CRATES: ${{ inputs.crates }}
+      POSTGRES_DSN: postgres://postgres:postgres@localhost:5432/bitmagnet?sslmode=disable
+      # The drivers only copy these.
+      BITMAGNET_QUEUE_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_processor_writer_load_test?sslmode=disable
+      BITMAGNET_PROCESSOR_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_processor_writer_load_test?sslmode=disable
+      BITMAGNET_SEARCH_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_search_follow_test?sslmode=disable
+      BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_processor_writer_load_test?sslmode=disable
+      BITMAGNET_PARQUET_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_processor_writer_load_test?sslmode=disable
+      BITMAGNET_IMPORTER_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_processor_writer_load_test?sslmode=disable
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: actions/setup-go@v5
         with:
-          components: clippy, rustfmt
-      - uses: ./.github/actions/protoc
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: bitmagnet-rs
-          save-if: false
-      - run: cargo fmt --all --check
-      # Each step runs even if one before it is red, so that one run shows everything.
-      - if: ${{ !cancelled() }}
+          go-version: "1.23.6"
+      - uses: ./.github/actions/postgres-without-disk
+      - name: Apply goose migrations (the Go schema is the source of truth)
+        working-directory: ${{ github.workspace }}
         run: |
-          read -ra crates <<< "$CRATES"
-          cargo clippy --locked "${crates[@]/#/--package=}" --all-targets --keep-going -- -D warnings
-      # Libraries and programs say why they wait, see clippy.toml.
-      - if: ${{ !cancelled() }}
-        run: |
-          read -ra crates <<< "$CRATES"
-          cargo clippy --locked "${crates[@]/#/--package=}" --lib --bins --keep-going -- \
-            -D warnings -D clippy::disallowed_methods
-
-  test:
-    name: "by hand: tests without a database"
-    runs-on: ubuntu-latest
-    timeout-minutes: 35 # not measured
-    env:
-      RUSTUP_TOOLCHAIN: "1.99.1"
-      CRATES: ${{ inputs.crates }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
+          go install github.com/pressly/goose/v3/cmd/goose@v3.24.1
+          psql -X "$POSTGRES_DSN" -v ON_ERROR_STOP=1 \
+            -c 'CREATE DATABASE bitmagnet_processor_writer_load_test' \
+            -c 'CREATE DATABASE bitmagnet_search_follow_test'
+          for database in "$POSTGRES_DSN" "$BITMAGNET_PROCESSOR_TEST_DATABASE_URL" "$BITMAGNET_SEARCH_TEST_DATABASE_URL"; do
+            "$(go env GOPATH)/bin/goose" -dir migrations postgres "$database" up
+          done
       - uses: dtolnay/rust-toolchain@1.99.1
       - uses: ./.github/actions/protoc
       - uses: ./.github/actions/optimised-dependencies
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: bitmagnet-rs
+          shared-key: drive-pg
           save-if: false
-      - run: |
-          read -ra crates <<< "$CRATES"
-          cargo test --locked "${crates[@]/#/--package=}" --no-fail-fast
+      - name: Observe a held sweep without the activity sample
+        run: |
+          go test -tags integration -count=1 -v -run '^TestCleanupSeesAHeldSweepWithoutAWaitEvent$' ./internal/queue/server | tee "$RUNNER_TEMP/held"
+          grep -q '^--- PASS: TestCleanupSeesAHeldSweepWithoutAWaitEvent' "$RUNNER_TEMP/held"
+        shell: bash
+      - name: Drive the Go and Rust cleaners through the seven histories
+        run: |
+          npm install --global spock-cli@0.18.0
+          spock test docs/dev/rust-rewrite/spec/queue_cleanup.spock --json > "$RUNNER_TEMP/results"
+          jq -c '.[] | [.name, .passed, .actual, .seeds_run, .actions_covered, .actions_total, .fields_covered, .fields_total]' "$RUNNER_TEMP/results"
+          jq -e 'length == 7 and all(.[]; .passed and .seeds_run > 0) and
+              ([.[] | select(.actual == "ok" and .seeds_run == 40 and .actions_covered == 14)] | length == 3) and
+              ([.[] | select(.actual == "diverges")] | length == 4)' "$RUNNER_TEMP/results"
+        shell: bash
