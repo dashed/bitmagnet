@@ -114,7 +114,6 @@ func TestAFlushWithoutAConnectionEnds(t *testing.T) {
 
 // The filter is large. It is read at each interval, because others add to it, and written only if a hash is to be saved.
 func TestNothingIsWrittenIfNothingWasBlocked(t *testing.T) {
-	ctx := context.Background()
 	pool := newTestPool(t)
 	mine, others, waits := testHash(1), testHash(2), testHash(3)
 	all := []protocol.ID{mine, others, waits}
@@ -127,24 +126,24 @@ func TestNothingIsWrittenIfNothingWasBlocked(t *testing.T) {
 	requireAllowed(t, m, all, all)
 	require.Equal(t, "0 pages by ", filterPages(t, pool), "a filter without a hash was saved")
 
-	require.NoError(t, m.Block(ctx, []protocol.ID{mine}, true))
+	require.NoError(t, m.Block(context.Background(), []protocol.ID{mine}, true))
 	requireAllowed(t, m, all, []protocol.ID{others, waits})
-	require.NoError(t, newTestManager(pool).Block(ctx, []protocol.ID{others}, true))
+	require.NoError(t, newTestManager(pool).Block(context.Background(), []protocol.ID{others}, true))
 
 	saved := filterPages(t, pool)
 
 	t.Run("it reads what others have blocked", func(t *testing.T) {
 		requireAllowed(t, m, all, []protocol.ID{waits})
-		require.NoError(t, m.Block(ctx, nil, false))
-		require.NoError(t, m.Block(ctx, nil, true))
+		require.NoError(t, m.Block(context.Background(), nil, false))
+		require.NoError(t, m.Block(context.Background(), nil, true))
 		require.Equal(t, saved, filterPages(t, pool))
 	})
 
 	t.Run("a write that failed is made up for", func(t *testing.T) {
 		refuseDeletion(t, pool, waits)
-		require.ErrorContains(t, m.Block(ctx, []protocol.ID{waits}, false), "refused")
+		require.ErrorContains(t, m.Block(context.Background(), []protocol.ID{waits}, false), "refused")
 
-		_, err := m.Filter(ctx, all)
+		_, err := m.Filter(context.Background(), all)
 		require.ErrorContains(t, err, "refused")
 		require.Equal(t, saved, filterPages(t, pool))
 

@@ -133,7 +133,11 @@ impl State {
     action begin(self, p: Process, torrents: Set<Nat>) -> State {
         require self.at[p] == Idle && torrents != {};
         require !(p in GO) || torrents.len() == 1;
-        self.deletes(p, torrents)
+        require self.can_delete(p, torrents);
+        Self {
+            ..self.deletes(p, torrents),
+            failed: self.failed.update(p, self.failed[p] - torrents),
+        }.all_run()
     }
 
     // Someone brings a hash that can wait, and goes on. It may have been told before that this failed.
@@ -151,25 +155,37 @@ impl State {
     // The interval is over. Whoever owes nothing only reads the filter, and writes nothing.
     action interval_ends(self, p: Process) -> State {
         require self.at[p] == Idle;
-        if self.owed[p] == {} || p in self.skips { self } else { self.deletes(p, {}) }
+        if self.owed[p] == {} || p in self.skips {
+            self
+        } else {
+            require self.can_delete(p, {});
+            self.deletes(p, {}).all_run()
+        }
     }
 
-    action deletes(self, p: Process, torrents: Set<Nat>) -> State {
-        let kept = if p in KEEPS_WHAT_FAILED { self.failed[p] } else { {} };
-        let wants = torrents | self.owed[p] | kept;
-        // Go deletes with one statement, whose order of rows PostgreSQL chooses. So here it has one
-        // torrent, or gets all of them at once.
-        require !(p in GO)
+    // What it deletes if it is told to delete these.
+    fn with_these(self, p: Process, torrents: Set<Nat>) -> Set<Nat> {
+        torrents | self.owed[p] | if p in KEEPS_WHAT_FAILED { self.failed[p] } else { {} }
+    }
+
+    // Go deletes with one statement, whose order of rows PostgreSQL chooses. So here it has one
+    // torrent, or gets all of them at once.
+    fn can_delete(self, p: Process, torrents: Set<Nat>) -> Bool {
+        let wants = self.with_these(p, torrents);
+        !(p in GO)
         || wants.len() == 1
         || all t in wants {
             self.is_free(p, t)
-        };
+        }
+    }
+
+    // No action, or else spock would give its name to the two steps that start with it.
+    fn deletes(self, p: Process, torrents: Set<Nat>) -> State {
         Self {
             ..self,
             at: self.at.update(p, ForATorrent),
-            wants: self.wants.update(p, wants),
-            failed: self.failed.update(p, self.failed[p] - torrents),
-        }.all_run()
+            wants: self.wants.update(p, self.with_these(p, torrents)),
+        }
     }
 
     fn stops(self, p: Process) -> State {
@@ -428,6 +444,8 @@ test two_of_ours {
     ..ours_and_go;
     model = shared_by_two_of_ours;
     args = ["rust2"];
+    // Ours has nothing that can wait.
+    coverage = partial;
 }
 
 // Broken on purpose, so the tests must fail. Whoever has waited for the lock writes the filter as it
