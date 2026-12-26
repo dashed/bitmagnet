@@ -164,7 +164,11 @@ fn a_node_tells_what_it_knows() {
                 hashes.insert(hash);
             }
         }
-        assert_eq!(asked.len(), network.played.world.nodes.len());
+        let own_nodes = small::world().0.nodes.len();
+        assert_eq!(asked.len(), own_nodes + network::COMPANY);
+        // Only what the nodes of the world were asked is written down.
+        let samples = |event: &Event| matches!(event, Event::Asked(Asks::Sample, ..));
+        assert_eq!(network.seen().count(samples), own_nodes);
         let all = (network.played.world.torrents.iter()).flat_map(|torrent| torrent.info.hashes());
         assert_eq!(hashes, all.collect());
 
