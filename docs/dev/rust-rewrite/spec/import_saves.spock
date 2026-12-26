@@ -704,6 +704,12 @@ test real_importer {
     coverage = partial;
 }
 
+// The client stops waiting for its answer with a partial line still in the importer.
+test real_importer_when_client_leaves {
+    ..real_importer;
+    args = ["faults=4", "lines=6", "client-leaves"];
+}
+
 // Broken on purpose, so the tests must fail.
 test bug_real_importer_refuses_everything {
     ..real_importer;

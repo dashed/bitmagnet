@@ -24,28 +24,32 @@ const IMPORTERS: [&str; 2] = ["one", "two"];
 /// The model's torrents. The last byte of a hash is the place in this list.
 const TORRENTS: [&str; 2] = ["a", "b"];
 
-/// What a test in the spec passes: `lines=N faults=N [bug]`.
+/// What a test in the spec passes: `lines=N faults=N [client-leaves] [bug]`.
 struct Bounds {
     /// The importer has none, so the driver refuses what goes past them.
     lines: usize,
     faults: u64,
+    client_leaves: bool,
     bug: Option<String>,
 }
 
 impl Bounds {
     fn read(settings: &str) -> Result<Self> {
         let (mut lines, mut faults, mut bug) = (None, None, None);
+        let mut client_leaves = false;
         for setting in settings.split_whitespace() {
             match setting.split_once('=') {
                 Some(("lines", most)) => lines = Some(most.parse()?),
                 Some(("faults", most)) => faults = Some(most.parse()?),
                 Some(_) => bail!("unknown setting {setting}"),
+                None if setting == "client-leaves" => client_leaves = true,
                 None => bug = Some(setting.to_owned()),
             }
         }
         Ok(Self {
             lines: lines.context("lines=N not given")?,
             faults: faults.context("faults=N not given")?,
+            client_leaves,
             bug,
         })
     }
@@ -195,8 +199,17 @@ impl Drive {
                 // Without its end this would be a good line.
                 let whole = json!({ "Good": { "torrent": "a", "hint": "None" } });
                 driven.importer.send(Ok(line(name, &whole)?));
-                let error = io::Error::from(io::ErrorKind::ConnectionReset);
-                driven.importer.send(Err(error));
+                if self.bounds.client_leaves {
+                    // Let the importer take the partial line before the client goes away.
+                    ensure!(
+                        driven.importer.go_on(&self.database).await == Stop::Reads,
+                        "waiting for the rest of the line"
+                    );
+                    driven.importer.leave();
+                } else {
+                    let error = io::Error::from(io::ErrorKind::ConnectionReset);
+                    driven.importer.send(Err(error));
+                }
             }
             "commit" => return self.commit(name, Fate::Acknowledged).await,
             "commit_fails" => return self.commit(name, Fate::RolledBack).await,

@@ -111,6 +111,7 @@ edits = [
   { old = "Commit::Unknown(error) => Err(CommitError::Unknown(error).into()),", new = "Commit::Unknown(_) => Ok(())," },
 ]
 caught_by = [
+  { program = "pg", test = "cases::a_client_leaves_during_a_commit", message = "the owner needs the commit outcome: ReplyLost left: Ended(Verdict { saved: 1, refused: 0, unknown: 0, goes_on_from: Some(2) })" },
   { program = "pg", test = "cases::a_commit_without_an_answer_is_unknown_and_not_tried_again", message = "failed: ReplyLost left: Verdict { saved: 2, refused: 0, unknown: 0, goes_on_from: None }" },
 ]
 
@@ -122,6 +123,7 @@ edits = [
   { old = "const TWICE_IS_THE_SAME: bool = false;", new = "const TWICE_IS_THE_SAME: bool = true;" },
 ]
 caught_by = [
+  { program = "pg", test = "cases::a_client_leaves_during_a_commit", message = "another commit after the client left: ReplyLost left: Commits" },
   { program = "pg", test = "cases::a_commit_without_an_answer_is_unknown_and_not_tried_again", message = "failed: ReplyLost left: Verdict { saved: 2, refused: 0, unknown: 0, goes_on_from: None }" },
 ]
 
@@ -153,7 +155,28 @@ edits = [
   { old = "if !self.goes_on() || stop.as_mut().now_or_never().is_some() {", new = "if !self.goes_on() {" },
 ]
 caught_by = [
+  { program = "pg", test = "cases::a_client_leaves_during_a_commit", message = "another commit after the client left: Acknowledged left: Commits" },
   { program = "pg", test = "cases::a_stop_is_heard_after_each_group_of_a_piece", message = "left: Commits right: Ended(Verdict { saved: 2, refused: 0, unknown: 0, goes_on_from: Some(3) })" },
+]
+
+[[bugs]]
+name = "a cut upload loses the complete lines waiting to be saved"
+file = "crates/bitmagnet-importer/src/import.rs"
+edits = [
+  { old = "if !self.group.is_empty() && !self.has_given_up {", new = "if all_have_come && !self.group.is_empty() && !self.has_given_up {" },
+]
+caught_by = [
+  { program = "pg", test = "cases::a_client_leaves_with_an_unfinished_line", message = "save the complete line after the client leaves left: Ended(Verdict { saved: 0, refused: 0, unknown: 0, goes_on_from: Some(1) })" },
+]
+
+[[bugs]]
+name = "a cut upload treats its last bytes as a complete line"
+file = "crates/bitmagnet-importer/src/import.rs"
+edits = [
+  { old = "if all_have_come && self.goes_on() {", new = "if self.goes_on() {" },
+]
+caught_by = [
+  { program = "pg", test = "cases::a_client_leaves_with_an_unfinished_line", message = "a cut upload must leave out the unfinished line left: Ended(Verdict { saved: 2, refused: 0, unknown: 0, goes_on_from: Some(3) })" },
 ]
 
 [[bugs]]
