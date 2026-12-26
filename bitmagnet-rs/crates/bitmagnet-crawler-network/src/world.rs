@@ -211,6 +211,13 @@ impl Range {
         let ip = self.first.to_bits().checked_add(number);
         SocketAddrV4::new(Ipv4Addr::from_bits(ip.expect("an address")), self.port)
     }
+
+    /// The other way round: whose address it would be. How many there are, the range doesn't know.
+    #[must_use]
+    pub fn number(&self, address: SocketAddrV4) -> Option<usize> {
+        let number = address.ip().to_bits().checked_sub(self.first.to_bits())?;
+        (address.port() == self.port).then_some(number as usize)
+    }
 }
 
 /// What a world has, found by its hash.
@@ -265,6 +272,18 @@ impl Directory {
     #[must_use]
     pub fn peer(&self, torrent: usize, peer: usize) -> usize {
         self.first_peers[torrent] + peer
+    }
+
+    /// The other way round: the torrent and the peer with this number. After the last one, it goes on
+    /// with peers that the last torrent doesn't have.
+    ///
+    /// # Panics
+    ///
+    /// If the world has no torrents.
+    #[must_use]
+    pub fn whose(&self, number: usize) -> (usize, usize) {
+        let torrents = self.first_peers.partition_point(|first| *first <= number);
+        (torrents - 1, number - self.first_peers[torrents - 1])
     }
 
     /// The nodes that are closest to an ID, or nearly so: of a few around it in the order of the IDs.
@@ -353,13 +372,20 @@ impl Default for Shape {
 
 /// The kinds of things that draw. Each has its own numbers.
 #[derive(Clone, Copy)]
-enum Draws {
+pub enum Draws {
     Node = 1,
     Torrent,
     Peer,
+    /// These are for whoever plays the world.
+    Answer,
+    Connection,
+    Database,
+    Crawler,
 }
 
-fn draw(seed: u64, who: Draws, number: usize) -> fastrand::Rng {
+/// What chance has for this one. It depends on nothing else, and so not on who draws first.
+#[must_use]
+pub fn draw(seed: u64, who: Draws, number: usize) -> fastrand::Rng {
     let mut mixed = seed ^ (who as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     for part in [number as u64, 0x1b87_3593] {
         mixed = (mixed ^ part).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -380,7 +406,8 @@ fn one_of<T: Copy>(random: &mut fastrand::Rng, shares: &[(Share, T)], otherwise:
     otherwise
 }
 
-fn is_one_of(random: &mut fastrand::Rng, share: Share) -> bool {
+/// Whether it is one of those that have this share.
+pub fn is_one_of(random: &mut fastrand::Rng, share: Share) -> bool {
     one_of(random, &[(share, true)], false)
 }
 
@@ -616,6 +643,14 @@ mod tests {
         }
         assert_eq!(directory.find(&[0; 20]), None);
         assert_eq!(directory.peer(2, 1), 7);
+        for (torrent, is) in world.torrents.iter().enumerate() {
+            for peer in 0..is.peers.len() {
+                assert_eq!(
+                    directory.whose(directory.peer(torrent, peer)),
+                    (torrent, peer)
+                );
+            }
+        }
         for (number, node) in world.nodes.iter().enumerate() {
             assert_eq!(directory.closest(&node.id, 1), [number]);
         }
@@ -630,5 +665,11 @@ mod tests {
         };
         assert_eq!(range.address(0), "45.1.0.250:6881".parse().unwrap());
         assert_eq!(range.address(300), "45.1.2.38:6881".parse().unwrap());
+        for number in [0, 300] {
+            assert_eq!(range.number(range.address(number)), Some(number));
+        }
+        for other in ["45.1.0.249:6881", "45.1.0.250:6882"] {
+            assert_eq!(range.number(other.parse().unwrap()), None);
+        }
     }
 }

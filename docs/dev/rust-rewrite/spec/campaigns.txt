@@ -848,6 +848,11 @@ chart import_close/bug_patched_sender_close_without_drain       invariant Succes
 chart import_close/owner                                        ok
 chart import_close/owner_without_faults                         ok
 
+chart crawler_flow/CrawlerFlow                                  ok
+chart crawler_flow/two_places                                   ok
+chart crawler_flow/bug_frees_its_place_early                    invariant EachPlaceIsOneOfThree
+chart crawler_flow/bug_waits_for_the_way_back                   liveness EachHashGetsThrough
+
 chart index_follow/IndexFollow                                  ok
 chart index_follow/bug_goes_on_after_an_error                   invariant WatermarkIsTrue
 chart index_follow/bug_never_cleans_up                          liveness Drains
@@ -1480,6 +1485,13 @@ generated crawler_histories::drops-the-crawler               failed 0 tests, see
     because the model refuses "cut", Fields({"over"})
 generated crawler_histories::only-a-signal-starts-the-clock  failed 2 tests, seed 20261224
     because the model refuses "stop", Fields({"clock_runs"})
+# The whole crawler in networks that are made up.
+generated crawler_networks                                   passed 1000 tests, seed 20261225
+    reached a new torrent is saved; ten new torrents are saved
+    reached a stop while a stage works; a stop while a stage waits for the next one
+    reached a stop while a stage is held back; a stop that runs out of time
+    reached a batch of torrents that is not saved; a torrent that the database has under its other hash
+
 generated metadata_exchange                                  passed 1000 tests, seed 20261225
     reached Extensions; Got; ItsLength; ItsNumber; ItsSize; NoSuchPiece; OtherSize; Protocol
     reached Rejected; TimeIsUp; Torrent; Twice; Waits; WrongHash; given up

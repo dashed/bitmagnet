@@ -11,13 +11,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bitmagnet_crawler_network::{
-    filter_of, Directory, Hash, HashOf, PeerDoes, Range, Speaks, Value, World,
+    filter_of, serve, Directory, Hash, HashOf, PeerDoes, Range, Served, Speaks, Value, World,
 };
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::task::JoinSet;
 use tokio::time::{sleep, Instant};
-
-use super::peer;
 
 /// How many hashes a node names at once.
 const SAMPLES: usize = 20;
@@ -183,12 +181,12 @@ async fn listen(played: Arc<Played>, torrent: usize, number: usize, listener: Tc
         let played = played.clone();
         open.spawn(async move {
             // A crawler may close a connection whenever it likes.
-            match peer::serve(&played.world.torrents[torrent], number, stream).await {
-                Ok(peer::Served::All) => played.note(Event::Gave(torrent, number)),
-                Ok(peer::Served::Strange(what)) => {
+            match serve(&played.world.torrents[torrent], number, stream).await {
+                Ok(Served::All) => played.note(Event::Gave(torrent, number)),
+                Ok(Served::Strange(what)) => {
                     played.strange(format!("to peer {number} of torrent {torrent}: {what}"));
                 }
-                Ok(peer::Served::Less) | Err(_) => {}
+                Ok(Served::Less) | Err(_) => {}
             }
         });
     }

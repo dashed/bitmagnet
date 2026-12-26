@@ -78,7 +78,9 @@ pub use dht_crawler_maintenance_supervisor::{
     DhtCrawlerMaintenanceStatsHandle, DhtCrawlerMaintenanceSupervisor,
     DhtCrawlerMaintenanceSupervisorExit, DhtCrawlerMaintenanceWithConfigError,
 };
-pub use dht_crawler_target::{DhtCrawlerTarget, DhtCrawlerTargetError, DhtCrawlerTargetRotator};
+pub use dht_crawler_target::{
+    DhtCrawlerTarget, DhtCrawlerTargetError, DhtCrawlerTargetRotator, DhtCrawlerTargetSource,
+};
 pub use dht_discovered_node_find_worker::{
     DhtDiscoveredNodeFindStats, DhtDiscoveredNodeFindStatsHandle, DhtDiscoveredNodeFindWorker,
     DhtDiscoveredNodeFindWorkerConfig, DhtDiscoveredNodeFindWorkerExit,
@@ -172,8 +174,8 @@ pub use reply::DhtReply;
 pub use routing_tree::{RoutingPutResult, RoutingTree, ROUTING_ID_BITS};
 pub use scrape::{ScrapeBloomError, ScrapeBloomFilter, SCRAPE_BLOOM_BYTES};
 pub use tokio_ipv4_udp::{
-    TokioIpv4UdpError, TokioIpv4UdpReceiver, TokioIpv4UdpSender, TokioIpv4UdpTransport,
-    TokioIpv4UdpWeakSendError, TokioIpv4UdpWeakSender,
+    Ipv4UdpSocket, TokioIpv4UdpError, TokioIpv4UdpReceiver, TokioIpv4UdpSender,
+    TokioIpv4UdpTransport, TokioIpv4UdpWeakSendError, TokioIpv4UdpWeakSender,
 };
 pub use transaction::{
     CryptoTransactionIdIssuer, DeliveryOutcome, PendingTransaction, RegisterError,

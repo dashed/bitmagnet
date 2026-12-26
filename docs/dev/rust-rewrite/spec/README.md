@@ -1816,6 +1816,49 @@ spock test docs/dev/rust-rewrite/spec/crawler_stages.spock     # needs no databa
 cd bitmagnet-rs && cargo test --release -p bitmagnet-dht-crawler --lib histories -- --include-ignored --nocapture
 ```
 
+### The whole crawler in a network that is made up
+
+`crawler_stages.spock` puts the stages together by itself, and answers each of their questions with a step.
+`simulation.rs` runs the crawler as the program puts it together: the DHT client, the routing table, the
+maintenance, all stages, the requests to peers, and the stop. Only four things are made up:
+
+- **the network**: nodes that get and send real datagrams, and peers that speak the real protocol over a stream
+- **the database**, in memory
+- **the time**: the clock runs only while everybody waits, so an hour takes seconds
+- **chance**: the ID of the crawler and its targets follow from the seed
+
+Ephyra picks the network: how many nodes are silent, late or gone, which hashes they name again and again, which
+peers are dead, close, lie or keep silent, which torrents are hybrids, known, blocked or banned, and how often the
+database fails. It also picks how many places and how much room each stage has, and when the crawler is stopped.
+
+**The judge is the network.** It knows what it was asked and what it gave, so no counter of the crawler can prove
+itself right. After each run:
+
+- each hash that a node has named got through, or left for a reason that has a counter
+- what the network and the database have seen is what the crawler counts
+- nobody was asked about a hash that is blocked, or that no node has named
+- only a torrent that a peer gave is saved, and none that is banned
+
+And after each second of it:
+
+- no place of a stage is lost
+- no stage stands still while it has work and a free place
+- no stage only hands on while all stages after it have room, unless it gives nodes back to the maintenance
+
+A stop ends within its 15 seconds, and nobody is asked after it.
+
+**What this can't show:** how fast a real network, a system or PostgreSQL is, what the program does around the
+crawler, and anything that needs two threads.
+
+```sh
+cd bitmagnet-rs
+cargo test --release -p bitmagnet-dht-crawler --lib simulation -- --include-ignored --nocapture
+```
+
+`crawler_flow/` is the chart of the same flow, by numbers only: places, and queues that are full at some size. It
+says that each hash gets through, and that a stage which only hands on has a busy stage behind it. That is why the
+simulation may ask for it.
+
 ### The books of one stage
 
 What a stage takes, holds, hands on and drops is counted in one place, the crate

@@ -2,9 +2,9 @@
 
 use std::io;
 
-use bitmagnet_crawler_network::{PeerDoes, Torrent, Value};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+
+use crate::{PeerDoes, Torrent, Value};
 
 const PROTOCOL: &[u8; 20] = b"\x13BitTorrent protocol";
 /// The bit that says that a peer speaks BEP 10, in the sixth of its eight bytes.
@@ -19,17 +19,28 @@ const LONGEST_MESSAGE: usize = 1024;
 /// The first size that a crawler doesn't take.
 const TOO_LARGE: usize = 10 * 1024 * 1024;
 
-pub(crate) enum Served {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Served {
     /// The crawler was sent all of the metadata.
     All,
     Less,
+    /// What the crawler has sent, and no crawler may send.
     Strange(&'static str),
 }
 
-pub(crate) async fn serve(
+/// Does what this peer of the torrent does, on its side of a stream, until the crawler has gone.
+///
+/// # Errors
+///
+/// If the crawler goes in the middle of something, which it may do whenever it likes.
+///
+/// # Panics
+///
+/// If the torrent has no such peer.
+pub async fn serve(
     torrent: &Torrent,
     number: usize,
-    mut stream: TcpStream,
+    mut stream: impl AsyncRead + AsyncWrite + Unpin,
 ) -> io::Result<Served> {
     let does = torrent.peers[number];
     if does == PeerDoes::Closes {
@@ -138,7 +149,7 @@ pub(crate) async fn serve(
 }
 
 /// A crawler ends its connections hard, so an error is an end too.
-async fn until_it_goes(mut stream: TcpStream) -> io::Result<Served> {
+async fn until_it_goes(mut stream: impl AsyncRead + Unpin) -> io::Result<Served> {
     let mut rest = [0; 1024];
     while stream.read(&mut rest).await.is_ok_and(|read| read > 0) {}
     Ok(Served::Less)

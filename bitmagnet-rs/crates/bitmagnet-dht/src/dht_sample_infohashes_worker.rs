@@ -282,7 +282,7 @@ impl DhtSampleInfoHashesWorker {
                     async move { client.sample_infohashes(remote, target).await }
                 },
                 move |info_hash, sender| tried.goes_on(info_hash, sender),
-                Instant::now,
+                || tokio::time::Instant::now().into_std(),
                 || tokio::time::Instant::now() + RECURSIVE_FANOUT_TIMEOUT,
                 |_, _| {},
                 |_, _| {},

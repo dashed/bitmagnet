@@ -66,7 +66,12 @@ pub enum DhtCrawlerTargetError {
 #[must_use = "the rotator must be run for the shared target to change"]
 pub struct DhtCrawlerTargetRotator {
     target: DhtCrawlerTarget,
+    fill: DhtCrawlerTargetSource,
 }
+
+/// Where the next target comes from.
+pub(crate) type DhtCrawlerTargetSource =
+    Box<dyn FnMut(&mut [u8; 20]) -> Result<(), getrandom::Error> + Send>;
 
 impl DhtCrawlerTargetRotator {
     /// Generate an initial raw 20-byte target and return it with its unique
@@ -75,7 +80,17 @@ impl DhtCrawlerTargetRotator {
     /// If entropy fails, neither component is returned and any partially
     /// filled local byte buffer is discarded.
     pub fn new() -> Result<(DhtCrawlerTarget, Self), DhtCrawlerTargetError> {
-        Self::new_with_fill(fill_random).map_err(DhtCrawlerTargetError::Entropy)
+        Self::from_source(random_targets())
+    }
+
+    /// [`Self::new`] with targets from outside, for the simulated crawler: with the same ones it does
+    /// the same again.
+    pub fn from_source(
+        mut fill: DhtCrawlerTargetSource,
+    ) -> Result<(DhtCrawlerTarget, Self), DhtCrawlerTargetError> {
+        let (target, rotator) =
+            Self::new_with_fill(&mut fill).map_err(DhtCrawlerTargetError::Entropy)?;
+        Ok((target, Self { fill, ..rotator }))
     }
 
     /// Rotate every ten seconds until caller shutdown.
@@ -86,11 +101,12 @@ impl DhtCrawlerTargetRotator {
     /// obtained synchronously and the whole ID is replaced; an entropy failure
     /// returns without changing the last published target.
     #[expect(clippy::disallowed_methods, reason = "the same interval each time")]
-    pub async fn run<F>(self, shutdown: F) -> Result<(), DhtCrawlerTargetError>
+    pub async fn run<F>(mut self, shutdown: F) -> Result<(), DhtCrawlerTargetError>
     where
         F: Future<Output = ()>,
     {
-        self.run_with(shutdown, fill_random, tokio::time::sleep)
+        let fill = std::mem::replace(&mut self.fill, random_targets());
+        self.run_with(shutdown, fill, tokio::time::sleep)
             .await
             .map_err(DhtCrawlerTargetError::Entropy)
     }
@@ -103,6 +119,7 @@ impl DhtCrawlerTargetRotator {
         let target = DhtCrawlerTarget::new(initial);
         let rotator = Self {
             target: target.clone(),
+            fill: random_targets(),
         };
         Ok((target, rotator))
     }
@@ -143,6 +160,11 @@ where
     let mut bytes = [0; TARGET_BYTES];
     fill(&mut bytes)?;
     Ok(Id20::from_slice(&bytes).expect("a 20-byte node ID always has valid length"))
+}
+
+/// The real source: every target is as likely as every other.
+pub(crate) fn random_targets() -> DhtCrawlerTargetSource {
+    Box::new(fill_random)
 }
 
 fn fill_random(bytes: &mut [u8; TARGET_BYTES]) -> Result<(), getrandom::Error> {

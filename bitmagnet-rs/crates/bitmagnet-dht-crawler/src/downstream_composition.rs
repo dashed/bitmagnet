@@ -308,6 +308,49 @@ impl DhtCrawlerDownstreamStatsHandle {
     }
 }
 
+/// All that the stages reach besides the DHT: the database, and who asks a peer for its metadata.
+///
+/// The program has the real ones. The simulated crawler has its own, and everything that is put
+/// together from them is the same.
+pub(crate) struct DhtCrawlerOutside {
+    pub(crate) block_filter: Arc<dyn DhtInfoHashBlockFilter>,
+    pub(crate) blocker: Arc<dyn DhtInfoHashBlocker>,
+    pub(crate) triage_lookup: Arc<dyn DhtTorrentTriageLookup>,
+    pub(crate) torrent_lookup: Arc<dyn DhtTorrentV2Lookup>,
+    pub(crate) torrent_writer: Arc<DhtTorrentBatchWriter>,
+    pub(crate) source_writer: Arc<DhtSourceBatchWriter>,
+    /// Without the limit for each address. That belongs to the crawler.
+    pub(crate) requester: Arc<dyn DhtMetaInfoRequester>,
+    /// What the requester takes its memory from. A batch is saved early if little of it is left.
+    pub(crate) budget: Budget,
+}
+
+impl DhtCrawlerOutside {
+    /// PostgreSQL, and peers by TCP. It connects to nobody yet.
+    pub(crate) fn real(
+        pool: &PgPool,
+        metainfo_peer_id: Id20,
+        requester: DhtPeerWireMetaInfoRequesterConfig,
+    ) -> Self {
+        let blocked = Arc::new(PgBlockedTorrents::new(pool.clone()));
+        let budget = Budget::new(HELD_LIMIT);
+        Self {
+            block_filter: blocked.clone(),
+            blocker: blocked,
+            triage_lookup: Arc::new(PgDhtTorrentTriageLookup::new(pool.clone())),
+            torrent_lookup: Arc::new(PgDhtTorrentV2Lookup::new(pool.clone())),
+            torrent_writer: Arc::new(PgDhtTorrentBatchWriter::new(pool.clone())),
+            source_writer: Arc::new(PgDhtSourceBatchWriter::new(pool.clone())),
+            requester: Arc::new(DhtPeerWireMetaInfoRequester::with_config(
+                metainfo_peer_id,
+                budget.clone(),
+                requester,
+            )),
+            budget,
+        }
+    }
+}
+
 /// Taskless concrete downstream construction result.
 ///
 /// No route input is retained outside [`DhtCrawlerDownstreamWorkers`].
@@ -337,22 +380,16 @@ impl DhtCrawlerDownstreamComposition {
         pool: &PgPool,
         metainfo_peer_id: Id20,
     ) -> Self {
-        Self::compose(
-            triage_receiver,
-            discovery,
-            client,
-            table,
-            pool,
-            metainfo_peer_id,
-            DhtCrawlerDownstreamConfig::default(),
-        )
+        let config = DhtCrawlerDownstreamConfig::default();
+        let outside = DhtCrawlerOutside::real(pool, metainfo_peer_id, config.metainfo_requester);
+        Self::compose(triage_receiver, discovery, client, table, outside, config)
     }
 
     /// Construct the root route and all six downstream workers atomically with
     /// explicit downstream policy.
     ///
-    /// Validation precedes every queue, capability clone, PostgreSQL adapter,
-    /// and peer-wire requester construction. Success returns the unique input
+    /// Validation precedes every queue and capability clone, and nothing of
+    /// `outside` is used before it. Success returns the unique input
     /// for the configured root route with the composition that owns its
     /// receiver. Failure returns the discovery sender and exact config intact.
     #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
@@ -360,8 +397,7 @@ impl DhtCrawlerDownstreamComposition {
         discovery: DhtDiscoverySender,
         client: &DhtRuntimeClient,
         table: &KTable,
-        pool: &PgPool,
-        metainfo_peer_id: Id20,
+        outside: DhtCrawlerOutside,
         config: DhtCrawlerDownstreamConfig,
     ) -> Result<(DhtInfoHashTriageInput, Self), DhtCrawlerDownstreamWithConfigError> {
         if let Err(source) = config.validate() {
@@ -373,15 +409,7 @@ impl DhtCrawlerDownstreamComposition {
         }
         let (triage_input, triage_receiver) =
             dht_info_hash_triage_channel(config.root_triage_capacity);
-        let composition = Self::compose(
-            triage_receiver,
-            discovery,
-            client,
-            table,
-            pool,
-            metainfo_peer_id,
-            config,
-        );
+        let composition = Self::compose(triage_receiver, discovery, client, table, outside, config);
         Ok((triage_input, composition))
     }
 
@@ -391,8 +419,7 @@ impl DhtCrawlerDownstreamComposition {
         discovery: DhtDiscoverySender,
         client: &DhtRuntimeClient,
         table: &KTable,
-        pool: &PgPool,
-        metainfo_peer_id: Id20,
+        outside: DhtCrawlerOutside,
         config: DhtCrawlerDownstreamConfig,
     ) -> Self {
         let DhtCrawlerDownstreamRoutes {
@@ -411,26 +438,17 @@ impl DhtCrawlerDownstreamComposition {
 
         let scrape_discovery = discovery.clone();
 
-        let blocked = Arc::new(PgBlockedTorrents::new(pool.clone()));
-        let block_filter: Arc<dyn DhtInfoHashBlockFilter> = blocked.clone();
-        let blocker: Arc<dyn DhtInfoHashBlocker> = blocked;
-
-        let triage_lookup: Arc<dyn DhtTorrentTriageLookup> =
-            Arc::new(PgDhtTorrentTriageLookup::new(pool.clone()));
-        let source_writer: Arc<DhtSourceBatchWriter> =
-            Arc::new(PgDhtSourceBatchWriter::new(pool.clone()));
-        let torrent_lookup: Arc<dyn DhtTorrentV2Lookup> =
-            Arc::new(PgDhtTorrentV2Lookup::new(pool.clone()));
-        let torrent_writer: Arc<DhtTorrentBatchWriter> =
-            Arc::new(PgDhtTorrentBatchWriter::new(pool.clone()));
-        let budget = Budget::new(HELD_LIMIT);
-        let requester: Arc<dyn DhtMetaInfoRequester> = Arc::new(
-            DhtRateLimitedMetaInfoRequester::new(DhtPeerWireMetaInfoRequester::with_config(
-                metainfo_peer_id,
-                budget.clone(),
-                config.metainfo_requester,
-            )),
-        );
+        let DhtCrawlerOutside {
+            block_filter,
+            blocker,
+            triage_lookup,
+            torrent_lookup,
+            torrent_writer,
+            source_writer,
+            requester,
+            budget,
+        } = outside;
+        let requester = Arc::new(DhtRateLimitedMetaInfoRequester::new(requester));
         let checker: Arc<dyn DhtMetaInfoBanningChecker> =
             Arc::new(DefaultDhtMetaInfoBanningChecker);
 
@@ -862,8 +880,7 @@ mod tests {
             discovery,
             &client,
             &table,
-            &pool,
-            peer_id(),
+            DhtCrawlerOutside::real(&pool, peer_id(), config.metainfo_requester),
             config,
         )
         .unwrap();
@@ -990,8 +1007,7 @@ mod tests {
                 discovery,
                 &client,
                 runtime.table(),
-                &pool,
-                peer_id(),
+                DhtCrawlerOutside::real(&pool, peer_id(), config.metainfo_requester),
                 config,
             ) {
                 Ok(_) => panic!("invalid downstream route must fail before construction"),

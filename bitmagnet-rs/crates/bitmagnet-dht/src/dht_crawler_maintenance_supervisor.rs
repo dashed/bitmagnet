@@ -522,6 +522,20 @@ impl DhtCrawlerMaintenanceSupervisor {
         config: DhtCrawlerMaintenanceConfig,
     ) -> Result<(Self, DhtCrawlerMaintenanceStatsHandle), DhtCrawlerMaintenanceWithConfigError>
     {
+        let targets = crate::dht_crawler_target::random_targets();
+        Self::with_config_and_targets(discovery, client, table, triage, config, targets)
+    }
+
+    /// [`Self::with_config`] with targets from outside, for the simulated crawler.
+    pub fn with_config_and_targets(
+        discovery: DhtDiscoveryReceiver,
+        client: &DhtRuntimeClient,
+        table: &KTable,
+        triage: &DhtInfoHashTriageInput,
+        config: DhtCrawlerMaintenanceConfig,
+        targets: crate::dht_crawler_target::DhtCrawlerTargetSource,
+    ) -> Result<(Self, DhtCrawlerMaintenanceStatsHandle), DhtCrawlerMaintenanceWithConfigError>
+    {
         if let Err(source) = config.validate() {
             return Err(DhtCrawlerMaintenanceWithConfigError::Config {
                 discovery,
@@ -538,7 +552,7 @@ impl DhtCrawlerMaintenanceSupervisor {
             table,
             triage,
             lane_config,
-            DhtCrawlerTargetRotator::new,
+            move || DhtCrawlerTargetRotator::from_source(targets),
             move |input| {
                 DhtBootstrapPingProducer::with_config(input, bootstrap_ping)
                     .expect("the bootstrap config was validated before composition")

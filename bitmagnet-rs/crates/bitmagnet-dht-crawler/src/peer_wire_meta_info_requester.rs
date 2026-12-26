@@ -222,7 +222,7 @@ impl DhtPeerWireMetaInfoRequester {
         }
     }
 
-    async fn request_ipv4_with_connector<C, S>(
+    pub(crate) async fn request_ipv4_with_connector<C, S>(
         &self,
         info_hash: Id20,
         peer: SocketAddrV4,

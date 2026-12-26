@@ -527,6 +527,22 @@ impl DhtRuntime {
     pub async fn start(config: DhtRuntimeConfig) -> Result<Self, DhtRuntimeStartError> {
         assert_dht_channel_capacity(config.discovery_capacity);
         let local_id = random_local_id().map_err(DhtRuntimeStartError::LocalId)?;
+        let bound = TokioIpv4UdpTransport::bind(config.bind_addr);
+        Self::start_as(local_id, config, bound).await
+    }
+
+    /// [`Self::start`] with a transport and a node ID from outside. The simulated crawler starts here:
+    /// its network is behind the transport, and with the same ID it does the same again.
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`DhtRuntimeConfig::discovery_capacity`] exceeds
+    /// [`crate::DHT_CHANNEL_MAX_CAPACITY`].
+    pub async fn start_as(
+        local_id: Id20,
+        config: DhtRuntimeConfig,
+        bound: impl Future<Output = Result<TokioIpv4UdpTransport, TokioIpv4UdpError>>,
+    ) -> Result<Self, DhtRuntimeStartError> {
         let table = KTable::new(local_id);
         let registry = TransactionRegistry::default();
         let responder = DhtResponder::new(&table, config.sample_infohashes_interval)
@@ -535,9 +551,7 @@ impl DhtRuntime {
         let discovery_stats = discovery.stats_handle();
         let dispatcher = DhtDispatcher::from_responder(responder).with_discovery(discovery);
 
-        let transport = TokioIpv4UdpTransport::bind(config.bind_addr)
-            .await
-            .map_err(DhtRuntimeStartError::Transport)?;
+        let transport = bound.await.map_err(DhtRuntimeStartError::Transport)?;
         let local_addr = transport.local_addr();
         let (receiver, sender) = transport.into_parts();
         let client = DhtRuntimeClient::new(

@@ -1,3 +1,4 @@
+use std::fmt;
 use std::future::Future;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -48,6 +49,32 @@ pub enum TokioIpv4UdpWeakSendError {
     Transport(#[source] TokioIpv4UdpError),
 }
 
+type Io<'a, T> = Pin<Box<dyn Future<Output = io::Result<T>> + Send + 'a>>;
+
+/// What the transport needs of a bound socket. The simulated crawler puts a network of its own in
+/// its place, so that everything above it is the real one.
+///
+/// Whoever stops waiting for one of the two loses no datagram and sends no part of one.
+pub trait Ipv4UdpSocket: fmt::Debug + Send + Sync {
+    fn local_addr(&self) -> io::Result<SocketAddr>;
+    fn recv_from<'a>(&'a self, buffer: &'a mut [u8]) -> Io<'a, (usize, SocketAddr)>;
+    fn send_to<'a>(&'a self, datagram: &'a [u8], destination: SocketAddrV4) -> Io<'a, usize>;
+}
+
+impl Ipv4UdpSocket for UdpSocket {
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        UdpSocket::local_addr(self)
+    }
+
+    fn recv_from<'a>(&'a self, buffer: &'a mut [u8]) -> Io<'a, (usize, SocketAddr)> {
+        Box::pin(UdpSocket::recv_from(self, buffer))
+    }
+
+    fn send_to<'a>(&'a self, datagram: &'a [u8], destination: SocketAddrV4) -> Io<'a, usize> {
+        Box::pin(UdpSocket::send_to(self, datagram, destination))
+    }
+}
+
 /// An unopened ownership split over one bound IPv4-only UDP socket.
 ///
 /// Consuming this value produces one non-cloneable receive owner and a
@@ -56,21 +83,21 @@ pub enum TokioIpv4UdpWeakSendError {
 /// the finite supervisor's receiver and sender admission contract.
 #[derive(Debug)]
 pub struct TokioIpv4UdpTransport {
-    socket: Arc<UdpSocket>,
+    socket: Arc<dyn Ipv4UdpSocket>,
     local_addr: SocketAddrV4,
 }
 
 /// The unique receive owner for one bound IPv4 UDP socket.
 #[derive(Debug)]
 pub struct TokioIpv4UdpReceiver {
-    socket: Arc<UdpSocket>,
+    socket: Arc<dyn Ipv4UdpSocket>,
     local_addr: SocketAddrV4,
 }
 
 /// A cloneable send handle sharing the receiver's bound IPv4 UDP socket.
 #[derive(Clone, Debug)]
 pub struct TokioIpv4UdpSender {
-    socket: Arc<UdpSocket>,
+    socket: Arc<dyn Ipv4UdpSocket>,
     local_addr: SocketAddrV4,
 }
 
@@ -81,7 +108,7 @@ pub struct TokioIpv4UdpSender {
 /// clone this handle without extending the transport's bound-port lifetime.
 #[derive(Clone, Debug)]
 pub struct TokioIpv4UdpWeakSender {
-    socket: Weak<UdpSocket>,
+    socket: Weak<dyn Ipv4UdpSocket>,
     local_addr: SocketAddrV4,
 }
 
@@ -91,14 +118,16 @@ impl TokioIpv4UdpTransport {
         let socket = UdpSocket::bind(local_addr)
             .await
             .map_err(TokioIpv4UdpError::Bind)?;
+        Self::on(Arc::new(socket))
+    }
+
+    /// The transport over a socket that is bound already.
+    pub fn on(socket: Arc<dyn Ipv4UdpSocket>) -> Result<Self, TokioIpv4UdpError> {
         let bound = socket.local_addr().map_err(TokioIpv4UdpError::LocalAddr)?;
         let SocketAddr::V4(local_addr) = bound else {
             return Err(TokioIpv4UdpError::UnexpectedLocalFamily(bound));
         };
-        Ok(Self {
-            socket: Arc::new(socket),
-            local_addr,
-        })
+        Ok(Self { socket, local_addr })
     }
 
     /// The cached actual IPv4 bind address, including an OS-assigned port.
@@ -208,7 +237,7 @@ impl DatagramSender for TokioIpv4UdpSender {
         destination: SocketAddr,
         datagram: &'a [u8],
     ) -> Pin<Box<dyn Future<Output = Result<(), Self::Error>> + Send + 'a>> {
-        Box::pin(async move { send_datagram(&self.socket, destination, datagram).await })
+        Box::pin(async move { send_datagram(self.socket.as_ref(), destination, datagram).await })
     }
 }
 
@@ -225,7 +254,7 @@ impl DatagramSender for TokioIpv4UdpWeakSender {
                 .socket
                 .upgrade()
                 .ok_or(TokioIpv4UdpWeakSendError::Stopped)?;
-            send_datagram(&socket, destination, datagram)
+            send_datagram(socket.as_ref(), destination, datagram)
                 .await
                 .map_err(TokioIpv4UdpWeakSendError::Transport)
         })
@@ -233,7 +262,7 @@ impl DatagramSender for TokioIpv4UdpWeakSender {
 }
 
 async fn send_datagram(
-    socket: &UdpSocket,
+    socket: &dyn Ipv4UdpSocket,
     destination: SocketAddr,
     datagram: &[u8],
 ) -> Result<(), TokioIpv4UdpError> {

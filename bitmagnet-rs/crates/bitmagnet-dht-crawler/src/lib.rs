@@ -48,6 +48,9 @@ mod stage_places;
 mod time_left;
 
 #[cfg(test)]
+mod simulation;
+
+#[cfg(test)]
 mod composition_parity;
 
 #[cfg(test)]
@@ -121,6 +124,7 @@ pub(crate) use app_config::DhtCrawlerAppProjectionError;
 pub(crate) use downstream_composition::{
     DhtCrawlerDownstreamComposition, DhtCrawlerDownstreamConfig, DhtCrawlerDownstreamConfigError,
     DhtCrawlerDownstreamLaneConfig, DhtCrawlerDownstreamStatsHandle, DhtCrawlerDownstreamWorkers,
+    DhtCrawlerOutside,
 };
 pub(crate) use get_peers::{
     DhtGetPeersWorker, DhtGetPeersWorkerExit, DhtGetPeersWorkerStats, DhtGetPeersWorkerStatsHandle,

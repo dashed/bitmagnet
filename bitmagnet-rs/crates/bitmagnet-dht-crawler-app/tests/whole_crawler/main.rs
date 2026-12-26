@@ -15,7 +15,6 @@ mod database;
 mod enclosed;
 mod generated;
 mod network;
-mod peer;
 mod run;
 mod small;
 #[allow(dead_code)] // Other programs' tests ask over HTTP.

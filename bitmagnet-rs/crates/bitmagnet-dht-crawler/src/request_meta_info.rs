@@ -75,6 +75,27 @@ pub trait DhtMetaInfoRequester: Send + Sync {
     }
 }
 
+#[async_trait]
+impl DhtMetaInfoRequester for Arc<dyn DhtMetaInfoRequester> {
+    async fn request(
+        &self,
+        info_hash: Id20,
+        peer: SocketAddr,
+    ) -> Result<ParsedInfo, RequestMetaInfoCollaboratorError> {
+        self.as_ref().request(info_hash, peer).await
+    }
+
+    #[cfg(test)]
+    fn peer_wire_config_for_test(&self) -> Option<crate::DhtPeerWireMetaInfoRequesterConfig> {
+        self.as_ref().peer_wire_config_for_test()
+    }
+
+    #[cfg(test)]
+    fn is_rate_limited_for_test(&self) -> bool {
+        self.as_ref().is_rate_limited_for_test()
+    }
+}
+
 /// Side-effect-free policy check applied to verified metainfo.
 pub trait DhtMetaInfoBanningChecker: Send + Sync {
     /// Return `Err` when the metainfo must be banned.

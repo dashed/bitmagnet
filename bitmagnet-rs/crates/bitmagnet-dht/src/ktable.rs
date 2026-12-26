@@ -25,13 +25,14 @@ pub trait KTableClock: Send + Sync {
 }
 
 /// The production monotonic clock, which satisfies [`KTableClock`]'s safety
-/// contract.
+/// contract. It is Tokio's, like that of every other part of the crawler. Outside of a runtime with a
+/// paused clock, that is the clock of the system.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SystemKTableClock;
 
 impl KTableClock for SystemKTableClock {
     fn now(&self) -> Instant {
-        Instant::now()
+        tokio::time::Instant::now().into_std()
     }
 }
 
@@ -608,6 +609,38 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    /// Tokio's clock is the one of the system, as long as no test has paused it.
+    #[test]
+    fn the_real_clock_is_the_one_of_the_system() {
+        let is_the_same = || {
+            for _ in 0..1_000 {
+                let before = Instant::now();
+                let now = SystemKTableClock.now();
+                assert!(before <= now && now <= Instant::now());
+            }
+        };
+        // Without a runtime, and in one like that of the program.
+        is_the_same();
+        let mut runtime = tokio::runtime::Builder::new_multi_thread();
+        let runtime = runtime.enable_all().build().unwrap();
+        runtime.block_on(async {
+            is_the_same();
+            let before = SystemKTableClock.now();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            is_the_same();
+            assert!(SystemKTableClock.now() - before >= Duration::from_millis(20));
+        });
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_clock_stands_still_where_a_test_has_paused_it() {
+        let before = SystemKTableClock.now();
+        thread::sleep(Duration::from_millis(5));
+        assert_eq!(SystemKTableClock.now(), before);
+        tokio::time::sleep(Duration::from_secs(300)).await;
+        assert_eq!(SystemKTableClock.now() - before, Duration::from_secs(300));
+    }
 
     struct ScriptedClock {
         values: Mutex<VecDeque<Instant>>,

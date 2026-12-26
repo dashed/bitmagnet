@@ -37,8 +37,10 @@ tracing.workspace = true
 bitmagnet-campaign = { path = "../bitmagnet-campaign" }
 anyhow.workspace = true
 bitmagnet-commit-trace = { path = "../bitmagnet-commit-trace" }
+bitmagnet-crawler-network = { path = "../bitmagnet-crawler-network" }
 bitmagnet-dht-crawler = { path = "../bitmagnet-dht-crawler", features = ["test-support"] }
 bitmagnet-program = { path = "../bitmagnet-program", features = ["test-support"] }
+fastrand.workspace = true
 futures.workspace = true
 serde.workspace = true
 serde_json.workspace = true

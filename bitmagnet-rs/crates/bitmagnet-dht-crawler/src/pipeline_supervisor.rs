@@ -55,12 +55,12 @@ use crate::search::{Search, SearchEnd};
 use crate::time_left::{Deadline, TimeLeft};
 use crate::{
     random_metainfo_peer_id, DhtBudgetStats, DhtCrawlerAppProjection, DhtCrawlerAppProjectionError,
-    DhtCrawlerDownstreamComposition, DhtCrawlerDownstreamStatsHandle, DhtCrawlerDownstreamWorkers,
-    DhtCrawlerStageItems, DhtCrawlerStagePlaces, DhtGetPeersWorkerExit, DhtGetPeersWorkerStats,
-    DhtInfoHashTriageStats, DhtInfoHashTriageWorkerExit, DhtPersistSourceWorkerExit,
-    DhtPersistSourceWorkerStats, DhtPersistTorrentWorkerExit, DhtPersistTorrentWorkerStats,
-    DhtRequestMetaInfoWorkerExit, DhtRequestMetaInfoWorkerStats, DhtScrapeWorkerExit,
-    DhtScrapeWorkerStats,
+    DhtCrawlerDownstreamComposition, DhtCrawlerDownstreamConfig, DhtCrawlerDownstreamStatsHandle,
+    DhtCrawlerDownstreamWorkers, DhtCrawlerOutside, DhtCrawlerStageItems, DhtCrawlerStagePlaces,
+    DhtGetPeersWorkerExit, DhtGetPeersWorkerStats, DhtInfoHashTriageStats,
+    DhtInfoHashTriageWorkerExit, DhtPersistSourceWorkerExit, DhtPersistSourceWorkerStats,
+    DhtPersistTorrentWorkerExit, DhtPersistTorrentWorkerStats, DhtRequestMetaInfoWorkerExit,
+    DhtRequestMetaInfoWorkerStats, DhtScrapeWorkerExit, DhtScrapeWorkerStats,
 };
 
 use DhtCrawlerPipelineDownstreamChild as Stage;
@@ -659,9 +659,44 @@ impl DhtCrawlerPipelineSupervisor {
             maintenance,
             downstream,
         } = projection;
-        let mut runtime = DhtRuntime::start(runtime)
+        let outside =
+            DhtCrawlerOutside::real(pool, metainfo_peer_id, downstream.metainfo_requester);
+        let runtime = DhtRuntime::start(runtime)
             .await
             .map_err(|source| DhtCrawlerPipelineStartError::Runtime(Box::new(source)))?;
+        Self::assemble(
+            runtime,
+            outside,
+            maintenance_factory,
+            maintenance,
+            downstream,
+        )
+        .await
+    }
+
+    /// The whole crawler over a DHT that runs already. `maintenance` and `downstream` are checked.
+    pub(crate) async fn assemble<M>(
+        mut runtime: DhtRuntime,
+        outside: DhtCrawlerOutside,
+        maintenance_factory: M,
+        maintenance: DhtCrawlerMaintenanceConfig,
+        downstream: DhtCrawlerDownstreamConfig,
+    ) -> Result<(Self, DhtCrawlerPipelineHandles), DhtCrawlerPipelineStartError>
+    where
+        M: FnOnce(
+            DhtDiscoveryReceiver,
+            &DhtRuntimeClient,
+            &KTable,
+            &DhtInfoHashTriageInput,
+            DhtCrawlerMaintenanceConfig,
+        ) -> Result<
+            (
+                DhtCrawlerMaintenanceSupervisor,
+                DhtCrawlerMaintenanceStatsHandle,
+            ),
+            DhtCrawlerMaintenanceWithConfigError,
+        >,
+    {
         let local_addr = runtime.local_addr();
         let discovery_receiver = runtime
             .take_discovered_nodes()
@@ -678,12 +713,7 @@ impl DhtCrawlerPipelineSupervisor {
         let client = runtime.client();
         let table = runtime.table().clone();
         let (root_triage_input, downstream) = DhtCrawlerDownstreamComposition::with_config(
-            discovery,
-            &client,
-            &table,
-            pool,
-            metainfo_peer_id,
-            downstream,
+            discovery, &client, &table, outside, downstream,
         )
         .expect("the downstream projection was revalidated before runtime bind");
         let (maintenance, _) = match maintenance_factory(
@@ -2959,13 +2989,10 @@ mod tests {
             }
 
             let root_capacity = downstream.root_triage_capacity.get();
+            let peer_id = Id20::from_slice(b"-BM0001-composition0").unwrap();
+            let outside = DhtCrawlerOutside::real(&pool, peer_id, downstream.metainfo_requester);
             let (triage_input, downstream) = DhtCrawlerDownstreamComposition::with_config(
-                discovery,
-                &client,
-                &table,
-                &pool,
-                Id20::from_slice(b"-BM0001-composition0").unwrap(),
-                downstream,
+                discovery, &client, &table, outside, downstream,
             )
             .unwrap();
             for value in 0..root_capacity {
