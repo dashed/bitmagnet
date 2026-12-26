@@ -16,6 +16,7 @@ compare them with the code. `BatchPlan` uses one of those definitions as its spe
 | `bitmagnet-metadata-rules`    | A torrent is saved exactly if it keeps the rules, and each peer is asked once, until one has the metadata  | [`MetadataRules`](MetadataRules) ([below](#which-metadata-is-saved))       |
 | `bitmagnet-query-ids`         | An ID belongs to one open query at a time, and only the first answer to it counts                          | [`QueryIds`](QueryIds) ([below](#the-ids-of-the-open-queries))             |
 | `bitmagnet-routing-tree`      | The tree is the set of the IDs that were admitted and not dropped, and answers like that set               | [`RoutingTree`](RoutingTree) ([below](#the-routing-tree))                  |
+| `bitmagnet-save-plan`         | Which finds of a batch are saved: each torrent once, under its own name, and none is lost                  | [`SavePlan`](SavePlan) ([below](#which-finds-of-a-batch-are-saved))        |
 | `bitmagnet-stage-ledger`      | The books of a crawler stage show what became of each item and each result                                 | [`StageLedger`](StageLedger) ([below](#the-books-of-a-crawler-stage))      |
 | `bitmagnet-stage-places`      | The places of the crawler's stages stay within a budget, and no split of it is faster                      | [`StagePlaces`](StagePlaces) ([below](#the-places-of-the-crawlers-stages)) |
 
@@ -249,14 +250,30 @@ each with a newline after it, and then a rest without one. The code gets the tex
 | 3. No more bytes are held than the limit of a line, even while a longer one comes in.                                                    | `no_more_is_held_than_the_limit`                            |
 | 4. Where a piece of the text ends makes no difference.                                                                                   | `where_a_piece_ends_does_not_matter`                        |
 
+`Spec/Fates.lean` has what can become of a line: nothing to save, waits, saved, refused or unknown. The code keeps
+only counts, the numbers of the lines that wait, and the first unknown one. A history reads lines, and ends the first
+ones of those that wait.
+
+| Promise                                                                                              | Theorems                            |
+| ---------------------------------------------------------------------------------------------------- | ----------------------------------- |
+| 5. The counts of saved, refused and unknown lines are those of the lines, and so is the next number. | `the_counts_are_those_of_the_lines` |
+| 6. Whoever goes on from the line that the books name leaves none out: each one before it has ended.  | `going_on_leaves_no_line_out`       |
+| 7. That line is as late as it can be: it waits, is unknown, or has not been read.                    | `going_on_begins_as_late_as_it_can` |
+
 **Left out of the translation:** the derived `Debug`.
 
 **Bounds and assumptions:**
 
 - None for the text, for its lines or for the limit.
+- A history has at most `usize::MAX - 2` steps. No more lines end than wait, which the importer has to see to: it ends
+  only what it has read as waiting, in the order in which it read it.
 - `pushAll` and `cutAll`, the loop over the bytes, are written by hand in Lean. In Rust that loop is around the
   crate, with the read of the next piece in it. A test starts the real command for that.
 - The `Vec` may take more memory than it holds bytes: up to twice as much, as it grows.
+
+**Planted bugs:** three in how lines are cut, in [`import-check.toml`](../docs/dev/rust-rewrite/spec/planted/import-check.toml),
+and two in the books, in [`import-saves.toml`](../docs/dev/rust-rewrite/spec/planted/import-saves.toml). Promise 4 is about
+the loop in Lean, and holds for any code that takes one byte at a time. So no bug in the crate breaks it.
 
 ## What becomes of a job
 
@@ -508,6 +525,66 @@ overflows, and each gets a right reply. From that follow the others:
 - How long an ID rests is up to the registry, and how long an answer takes is up to the network. An answer that comes
   after the rest can still meet the next query with that ID, if that asks the same node.
 - The lock, the channels and the timeout around all this are not translated. `dht_transactions.spock` drives them.
+
+## The tries of a batch
+
+`SavesInParts::save` in `bitmagnet-db` has the database save a batch, in parts if it must. `Trying` in
+`bitmagnet-save-tries` tells it after each try what follows: the same part again, half of it, or the end. `Spec.lean`
+has each item by itself, and for each part all tries that its items went through. The code has only the number of items
+of each part, whether it may be saved, and two counts. `it_follows_the_rule` ties them together, for a batch of any
+size below 2<sup>64</sup> and any tries.
+
+| Promise                                                                                                   | Theorems                                                         |
+| --------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
+| 1. Each item has ended once, or is in a part that will be tried.                                          | `each_item_is_there_once`                                        |
+| 2. An item that a try has saved ends as saved or as unknown, never as given up.                           | `what_it_says_is_true`, `what_it_says_agrees_with_the_answers`   |
+| 3. An item that is not saved was tried alone, and was refused, or the database could save something else. | `who_is_not_saved_was_tried_alone`                               |
+| 4. So one bad item costs no other, also after a lost reply, if saving twice makes no difference.          | `one_refused_item_costs_no_other`, `a_lost_reply_costs_no_other` |
+| 5. If it does make a difference, no item is saved twice.                                                  | `nothing_is_saved_twice`, `it_is_not_tried_again`                |
+| 6. After at most 3 × (2 _n_ − 1) tries that count, a batch of _n_ items has ended.                        | `it_ends`                                                        |
+| 7. An item that no try has saved, or may have, is given up in the end.                                    | `what_no_try_saves_is_given_up`                                  |
+| 8. No call panics, and each try is made and answered once.                                                | `nothing_panics`, `the_log_has_every_try`                        |
+
+**Bounds and assumptions:**
+
+- **The database's answers are true.** `Honest` in `Promises.lean` says what that means, and promises 2 and 5 have it as
+  a condition: the answer is "saved" only if the try has saved its items, and if it has, the answer is "saved" or
+  "unknown". What an error means is decided in `save_error.rs`, which tests check, not Lean.
+- **The loop around it is written by hand**, in `Writing.lean`, whose head says what is assumed of the real one. The
+  tests of `save_in_parts.rs` run that one.
+- **A database that is busy, or can't save anything, for ever holds the batch for ever.** Such tries don't count in
+  promise 6. That is on purpose: giving up would lose every batch until somebody looks.
+- Both writers of the crawler use this loop. What their database does with a batch is not proven, see `crawler-save` in
+  the matrix.
+
+## Which finds of a batch are saved
+
+`Batch::find` in `bitmagnet-save-plan` gets one find after the other and says what becomes of it. It has the names so
+far, and each hash of version 2 with its name. `Spec.lean` looks at all finds before instead. `chunk` says which rows go
+into the next statement.
+
+| Promise                                                                                        | Theorems                                           |
+| ---------------------------------------------------------------------------------------------- | -------------------------------------------------- |
+| 1. Each find gets one verdict, which is that of the rule.                                      | `each_find_has_one_verdict`, `it_follows_the_rule` |
+| 2. No torrent is saved twice, neither under one name nor under two.                            | `no_torrent_is_saved_twice`                        |
+| 3. What is saved has the metadata of its name, and the database has it under no other name.    | `what_is_saved_is_right`                           |
+| 4. If all metadata is right, no find is lost: it is saved, or something that stands for it is. | `nothing_is_lost`                                  |
+| 5. Each row is in one chunk, in its place, and no chunk is empty or larger than the limit.     | `each_row_is_in_one_chunk`                         |
+
+**Bounds and assumptions:**
+
+- **The two loops are written by hand**, `verdicts` and `rowsFrom` in `Batch.lean`. In Rust they are where the metadata
+  and the rows are.
+- **What the database has under another name is only as true as the question before.** Someone else can save the
+  same torrent under its other name between that question and the save. The database has no rule against it, see
+  `torrent-two-names` in the matrix.
+- The first 20 bytes of two hashes of version 2 can be the same. Then both have the same name, and the one that came
+  first is saved.
+- "Metadata of its name" compares hashes. That the hash was computed from the metadata is `crawler-metadata`.
+- `Names` alone also keeps the sources of a batch apart, in `persist_source.rs`. That use has no promise here.
+
+The planted bugs are those of [`save-plan.toml`](../docs/dev/rust-rewrite/spec/planted/save-plan.toml), see
+[above](#planted-bugs).
 
 ## The books of a crawler stage
 

@@ -1,0 +1,56 @@
+# What the process_torrent worker does with a job that PostgreSQL doesn't let it settle.
+
+[programs.worker_pg]
+cargo = "-p bitmagnet-processor --test worker_pg"
+databases = { BITMAGNET_PROCESSOR_TEST_DATABASE_URL = "bitmagnet_processor_writer_load_test" }
+
+[programs.refused_settles]
+spec = "refused_settles"
+databases = { BITMAGNET_PROCESSOR_TEST_DATABASE_URL = "bitmagnet_refused_settles" }
+
+[[bugs]]
+name = "the worker forgets the job at once"
+file = "crates/bitmagnet-queue/src/worker.rs"
+edits = [
+  { old = "refuses.then_some(RefusedBy::PostgreSql)", new = "None::<RefusedBy>.filter(|_| refuses)" },
+]
+caught_by = [
+  { program = "worker_pg", test = "refused_settles::a_job_that_cannot_be_settled_lets_the_others_pass", message = "timed out waiting for the other job" },
+  { program = "refused_settles", driver = "process_torrent_worker", ends = "diverges", at = "polls" },
+]
+
+[[bugs]]
+name = "the worker leaves the job alone for ever"
+file = "crates/bitmagnet-processor/src/worker.rs"
+edits = [
+  { old = """
+                // Nobody else would do the job.
+                false
+""", new = """
+                true
+""" },
+]
+caught_by = [
+  { program = "worker_pg", test = "refused_settles::a_job_that_could_not_be_settled_is_done_after_the_repair", message = 'left: ("pending", 0) right: ("processed", 0)' },
+  { program = "refused_settles", driver = "process_torrent_worker", ends = "diverges", at = "polls" },
+]
+
+[[bugs]]
+name = "a full disk puts one job after the other aside"
+file = "crates/bitmagnet-queue/src/worker.rs"
+edits = [
+  { old = "    let lacks_something = sqlstate.starts_with(\"53\") && sqlstate != \"53400\";\n", new = "    let lacks_something = sqlstate.starts_with(\"no code\");\n" },
+]
+caught_by = [
+  { program = "worker_pg", test = "refused_settles::a_server_in_trouble_puts_no_job_aside", message = "left: [1, 0] right: [0, 1]" },
+]
+
+[[bugs]]
+name = "a job that runs as often as it may holds up the others"
+file = "crates/bitmagnet-queue/src/worker.rs"
+edits = [
+  { old = " && sqlstate != \"53400\"", new = "" },
+]
+caught_by = [
+  { program = "worker_pg", test = "refused_settles::a_job_that_cannot_be_settled_lets_the_others_pass", message = "timed out waiting for the other job" },
+]

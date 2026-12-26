@@ -1215,16 +1215,23 @@ name = "bitmagnet-importer"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bitmagnet-db",
  "bitmagnet-import-lines",
  "bitmagnet-model",
  "bitmagnet-processor",
+ "bitmagnet-program",
+ "bitmagnet-queue",
  "bitmagnet-release",
  "chrono",
  "clap",
+ "futures",
  "hex",
  "serde",
  "serde_json",
+ "sqlx",
  "thiserror 2.0.18",
+ "tokio",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -1340,6 +1347,7 @@ dependencies = [
  "bitmagnet-content-search",
  "bitmagnet-db",
  "bitmagnet-fts",
+ "bitmagnet-job-plan",
  "bitmagnet-model",
  "bitmagnet-program",
  "bitmagnet-queue",
@@ -1406,6 +1414,7 @@ dependencies = [
  "bitmagnet-batch-plan",
  "bitmagnet-campaign",
  "bitmagnet-db",
+ "bitmagnet-job-plan",
  "chrono",
  "fastrand",
  "futures",
