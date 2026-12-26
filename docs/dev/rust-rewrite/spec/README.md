@@ -1224,6 +1224,13 @@ holds each `BEGIN` and `COMMIT` until a step decides what becomes of it. What is
 connections. Three `bug_` tests must fail: an importer that saves nothing, and one each that takes a
 missing reply for success and success for a missing reply.
 
+The `breaks` step cuts the input in the middle of a line. In `real_importer` a read fails. In
+`real_importer_when_client_leaves` the client drops the receiver of the answer and leaves the input
+open. The owner still joins the import. Complete lines waiting for a save count. The unfinished line
+counts only on a clean end. Separate cases in `import_pg/` let a client leave during a commit and
+check what the owner learns both with and without a reply from PostgreSQL. These clients are in the
+test program. No HTTP connection is involved.
+
 A line that PostgreSQL refuses is one that a trigger of the test refuses, since the importer checks before
 what it can. A pause of the sender, larger groups, several lines of one torrent, a file that goes on from a
 line, a database out of reach, a commit on its way when the import gives up, and each column are cases in
@@ -1238,8 +1245,8 @@ spock test docs/dev/rust-rewrite/spec/import_saves.spock
 ## An import stream
 
 `POST /import` reads items and saves them in groups of 100, each with one job. This part exists only
-in Go, and [#40](https://github.com/dashed/bitmagnet/issues/40) decides whether it is ported. The
-models and the driver are meant to serve a Rust version too.
+in Go. [#40](https://github.com/dashed/bitmagnet/issues/40) tracks the Rust importer and its HTTP
+endpoint.
 
 `import_stream.spock` has what a group writes and what the caller is told. Its broken variant
 `bug_notes_before_the_commit` is the code before
