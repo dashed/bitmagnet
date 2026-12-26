@@ -1,0 +1,92 @@
+# Connections to PostgreSQL that fall silent, see silent_connections.spock.
+
+[programs.pool]
+spec = "silent_connections"
+databases = { BITMAGNET_SEARCH_TEST_DATABASE_URL = "connections" }
+
+[programs.silence]
+cargo = "-p bitmagnet-db --test connections_pg"
+databases = { BITMAGNET_POSTGRES_DSN = "connections" }
+
+[programs.bounded]
+cargo = "-p bitmagnet-db --test bounded_pg"
+databases = { BITMAGNET_POSTGRES_DSN = "bitmagnet_bounded_test" }
+
+[[bugs]]
+name = "a connection that comes back is asked for as long as it takes"
+file = "crates/bitmagnet-db/src/connection.rs"
+edits = [
+  { old = "if timeout(ANSWERS_WITHIN, goes_back)", new = "if timeout(ANSWERS_WITHIN * 1000, goes_back)" },
+]
+caught_by = [
+  { program = "pool", driver = "the_pool", ends = "diverges", at = "a_while_passes" },
+  { program = "silence", test = "a_connection_that_falls_silent_on_its_way_back_keeps_no_place", message = "a new connection works: NoConnection" },
+]
+
+[[bugs]]
+name = "a connection is asked for as long as it takes before it is used"
+file = "crates/bitmagnet-db/src/connection.rs"
+edits = [
+  { old = "match timeout(ANSWERS_WITHIN, asked.ping())", new = "match timeout(ANSWERS_WITHIN * 1000, asked.ping())" },
+]
+caught_by = [
+  { program = "pool", driver = "the_pool_after_a_silence", ends = "diverges", at = "a_while_passes" },
+  { program = "silence", test = "one_caller_gets_past_ten_silent_connections", message = "a new connection works: NoConnection" },
+]
+
+[[bugs]]
+name = "silent connections are asked one after the other"
+file = "crates/bitmagnet-db/src/connection.rs"
+edits = [
+  { old = "for at_once in [1, usize::MAX] {", new = "for at_once in [1; 100] {" },
+]
+caught_by = [
+  { program = "pool", driver = "the_pool_after_a_silence", ends = "diverges", at = "a_while_passes" },
+  { program = "silence", test = "one_caller_gets_past_ten_silent_connections", message = "a new connection works: NoConnection" },
+]
+
+[[bugs]]
+name = "a connection that somebody has used goes back without a word from them"
+file = "crates/bitmagnet-db/src/connection.rs"
+edits = [
+  { old = '''
+        self.is_in_order = false;
+''', new = "" },
+]
+caught_by = [
+  { program = "bounded", test = "without_a_commit_nothing_is_written", message = "no transaction is left" },
+]
+
+[[bugs]]
+name = "a connection that works is closed if its caller has left"
+file = "crates/bitmagnet-db/src/connection.rs"
+edits = [
+  { old = '''
+                    asked.is_in_order = true;
+''', new = "" },
+]
+caught_by = [
+  { program = "silence", test = "a_caller_that_leaves_takes_no_connection_with_it", message = "left: 2" },
+]
+
+[[bugs]]
+name = "a silent connection is not counted"
+file = "crates/bitmagnet-db/src/connection.rs"
+edits = [
+  { old = '''
+    SILENT.inc();
+''', new = "" },
+]
+caught_by = [
+  { program = "pool", driver = "the_pool", ends = "diverges", at = "a_while_passes" },
+]
+
+[[bugs]]
+name = "whoever gets no connection hears that PostgreSQL took too long"
+file = "crates/bitmagnet-db/src/bounded.rs"
+edits = [
+  { old = "connection::NoConnection::InTime => Self::NoConnection,", new = "connection::NoConnection::InTime => Self::TimedOut," },
+]
+caught_by = [
+  { program = "silence", test = "a_caller_hears_in_time_that_there_is_no_connection", message = "the only one is in use: Err(TimedOut)" },
+]

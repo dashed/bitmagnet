@@ -418,7 +418,10 @@ async fn nothing_is_saved_only_if_something_could_be() {
     table.proxy.hold_after(0);
     let silent = save_nothing(&table.pool, Instant::now() + Duration::from_secs(1)).await;
     table.proxy.open();
-    assert!(matches!(silent, Err(BoundedError::TimedOut)), "{silent:?}");
+    assert!(
+        matches!(silent, Err(BoundedError::NoConnection)),
+        "{silent:?}"
+    );
     save_nothing(&table.pool, Instant::now() + SOON)
         .await
         .expect("PostgreSQL works again");

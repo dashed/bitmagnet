@@ -1592,6 +1592,28 @@ priority = "P2"
 target = 5
 
 [[guarantee]]
+id = "silent-connections"
+part = "Search and storage"
+promise = "A connection on which PostgreSQL no longer answers soon loses its place in the pool, and whoever waits for one gets on or hears in time that there is none"
+owner = ["bitmagnet-rs/crates/bitmagnet-db/src/connection.rs"]
+spec = ["docs/dev/rust-rewrite/spec/silent_connections.spock"]
+programs = ["bitmagnet-api", "bitmagnet-dht-crawler-app", "bitmagnet-processor", "bitmagnet-queue", "bitmagnet-search-serve", "bitmagnet-torznab"]
+levels = [1, 2, 3]
+evidence = ["model silent_connections::*", "driver silent_connections::*", "test connections_pg::*"]
+planted = ["planted/silent-connections.toml"]
+bounds = "Up to three connections and three callers, and ten connections in a test. A connection counts as silent after two seconds."
+bypasses = "Whoever takes a connection from sqlx's pool itself: sqlx asks it without a limit when it comes back, and its place can be lost for good. **The `process_torrent` worker does that for each job**, so this doesn't hold for it yet: its claim in `claim.rs` of `bitmagnet-queue`, its jobs in `producer_pg.rs`, its loads in `load.rs`, `writer_load.rs` and `shadow.rs` of `bitmagnet-processor`, `finish_blocked` in `worker.rs`, and what its classifier asks in `pg.rs` of `bitmagnet-content-search`. Of the worker, only what it saves and deletes goes through the owner, and of the queue the cleanup."
+missing = "All waits for PostgreSQL that don't go through this crate."
+change = "A type `Pool` that alone gives out connections, so that a program can't take one from sqlx."
+technique = "The compiler: sqlx takes no `Pool` in place of its own."
+accept = "Outside of `bitmagnet-db` no program names `PgPool`."
+priority = "P1"
+target = 4
+needs = ["[#304](https://github.com/dashed/bitmagnet/issues/304)"]
+[guarantee.only_in]
+'\breturn_to_pool\(' = ["bitmagnet-db/src/connection.rs"]
+
+[[guarantee]]
 id = "path-index-order"
 rules = ["path-index-order"]
 part = "Search and storage"
