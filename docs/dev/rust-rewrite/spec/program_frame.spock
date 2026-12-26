@@ -1225,13 +1225,16 @@ test frame {
 
 // Three of four runs of the last one never get to the work, as the start fails or a signal comes. These all do.
 // So here every step has to come, and `frame_fails_to_start` has the one that can't.
+//
+// This model and those below refuse some steps only to keep to their path, and the real frame is right to take them.
+// So nobody tries whether it refuses them too. `frame` does that.
 test frame_once_it_works {
     ..frame;
     model = once_it_works;
     coverage = strict;
+    disabled_every = 0;
 }
 
-// These refuse other steps only to keep to their path, and the real frame is right to take them.
 test frame_cuts_a_client {
     ..frame;
     model = cuts_a_client;

@@ -1017,7 +1017,8 @@ driver stage_ledger::bug_forgets_a_batch                          works  diverge
 driver stage_ledger::bug_has_a_higher_limit                       works  diverges at State::init in free
 driver stage_ledger::bug_has_a_lower_limit                        works  diverges at State::init in free
 
-driver program_frame::frame                                               works  ok in 150 runs, ? of 14 actions
+driver program_frame::frame                                               works  ok in 150 runs, 13 of 14 actions
+    never State::client_reads: most of its runs end before the work begins, and `frame_once_it_works` gets there
 driver program_frame::frame_once_it_works                                 works  ok in 150 runs, 13 of 13 actions
 driver program_frame::frame_cuts_a_client                                 works  ok in 1 runs, 6 of 6 actions
 driver program_frame::frame_waits_for_who_still_reads                     works  ok in 1 runs, 7 of 7 actions
@@ -1028,8 +1029,10 @@ driver program_frame::frame_stops_during_the_start                        works 
 driver program_frame::frame_drops_the_work                                works  ok in 1 runs, 7 of 7 actions
 driver program_frame::frame_loses_its_http_server                         works  ok in 1 runs, 6 of 6 actions
 driver program_frame::frame_leaves_the_metrics                            works  ok in 1 runs, 4 of 4 actions
-driver program_frame::frame_to_every_corner                               works  ok in 50 runs, ? of 14 actions
-driver program_frame::clients_are_the_work_of_the_frame                   works  ok in 100 runs, ? of 14 actions
+driver program_frame::frame_to_every_corner                               works  ok in 50 runs, 13 of 14 actions
+    never State::dropped_work_goes: its runs do not get there, and those of `frame` do
+driver program_frame::clients_are_the_work_of_the_frame                   works  ok in 100 runs, 11 of 14 actions
+    never State::dropped_work_goes, State::work_asks_for_a_stop, State::work_ends: this work ends as soon as there is a stop
 driver program_frame::bug_frame_misses_the_second_signal                  works  diverges
 driver program_frame::bug_frame_misses_a_signal_during_the_start          works  diverges
 driver program_frame::bug_frame_refuses_everything                        works  refused_enabled at State::signal
