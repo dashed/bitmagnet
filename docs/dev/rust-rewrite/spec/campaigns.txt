@@ -2052,6 +2052,26 @@ proof bitmagnet_routing_tree.gets_in_while_there_is_room  Classical.choice, Quot
 proof bitmagnet_routing_tree.origin_never_gets_in         Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.put_adds_or_changes_nothing  Classical.choice, Quot.sound, propext
 
+proof bitmagnet_save_plan.each_find_has_one_verdict  Classical.choice, Quot.sound, propext
+proof bitmagnet_save_plan.each_row_is_in_one_chunk   Classical.choice, Quot.sound, propext
+proof bitmagnet_save_plan.it_follows_the_rule        Classical.choice, Quot.sound, propext
+proof bitmagnet_save_plan.no_torrent_is_saved_twice  Classical.choice, Quot.sound, propext
+proof bitmagnet_save_plan.nothing_is_lost            Classical.choice, Quot.sound, propext
+proof bitmagnet_save_plan.what_is_saved_is_right     Classical.choice, Quot.sound, propext
+proof bitmagnet_save_tries.a_lost_reply_costs_no_other           Classical.choice, Quot.sound, propext
+proof bitmagnet_save_tries.each_item_is_there_once               Classical.choice, Quot.sound, propext
+proof bitmagnet_save_tries.it_ends                               Classical.choice, Quot.sound, propext
+proof bitmagnet_save_tries.it_follows_the_rule                   Classical.choice, Quot.sound, propext
+proof bitmagnet_save_tries.it_is_not_tried_again                 Classical.choice, Quot.sound, propext
+proof bitmagnet_save_tries.nothing_is_saved_twice                Classical.choice, Quot.sound, propext
+proof bitmagnet_save_tries.nothing_panics                        Classical.choice, Quot.sound, propext
+proof bitmagnet_save_tries.one_refused_item_costs_no_other       Classical.choice, Quot.sound, propext
+proof bitmagnet_save_tries.the_log_has_every_try                 Classical.choice, Quot.sound, propext
+proof bitmagnet_save_tries.what_it_says_agrees_with_the_answers  Classical.choice, Quot.sound, propext
+proof bitmagnet_save_tries.what_it_says_is_true                  Classical.choice, Quot.sound, propext
+proof bitmagnet_save_tries.what_no_try_saves_is_given_up         Classical.choice, Quot.sound, propext
+proof bitmagnet_save_tries.who_is_not_saved_was_tried_alone      Classical.choice, Quot.sound, propext
+
 proof bitmagnet_stage_ledger.each_place_does_one_thing    Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_ledger.every_history                 Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_ledger.every_place_is_free           propext

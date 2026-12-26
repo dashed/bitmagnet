@@ -47,6 +47,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | DHT crawler | [A program hears every signal, closes what it opened in order, ends within its limit whatever its work or a client does, and says that all went well only if that is true. A stop leaves each request the time that it may take](#program-end) | L1, L2, L3 | L5 | P1 |
 | DHT crawler | [A stop takes no longer than its limit, the work has its share of it, and a pod is asked for a grace period that is enough](#stop-times) | L5 | L5 | P1 |
 | DHT crawler | [A torrent is saved together with a job that will read it, or not at all, and one that can't be saved costs no other](#crawler-save) | L1, L2, L3 | L5 | P0 |
+| DHT crawler | [Of the finds of a batch, those are saved whose metadata is right and whose torrent is not saved under another name, each torrent once, and none is lost without a reason](#crawler-finds) | L1, L5 | L5 | P1 |
 | DHT crawler | [Metadata from a peer is put together completely and in order, or not at all, and it is compared with the hash that this peer was asked for](#metadata-exchange) | L2, L3, L4, L5 | L5 | P1 |
 | DHT crawler | [A torrent with two info hashes is saved once, is not asked for again, and does not come back under one hash after it was blocked under the other](#torrent-two-names) | L1, L2, L3 | L3 | P1 |
 | DHT crawler | [Metadata is taken only if it has the hash that was asked for](#crawler-metadata) | L4, L5 | L5 | P1 |
@@ -520,6 +521,27 @@ A torrent is saved together with a job that will read it, or not at all, and one
 - **Way to L5:** The answers are: saved, busy, refused, too much at once, failed for another reason, and unknown. The function says whether to try again, to halve the batch, to give up or that it is done. Aeneas translates it, and Lean proves it. **What PostgreSQL does stays at level 3**: Spock drives the real writer beside jobs that wait and run, and Ephyra compares it with Go.
 - **Done when:** Theorems for batches of every size and answers in every order: a torrent counts as saved only after an answer that says so, one whose commit was not heard is never reported as not saved, none is forgotten when a batch is halved, and it comes to an end. The writer decides nothing by itself. `INSERT INTO queue_jobs` is left in one file of the workspace.
 - **Depends on:** [#230](https://github.com/dashed/bitmagnet/issues/230), [#231](https://github.com/dashed/bitmagnet/issues/231), queue-covers-change, [#39](https://github.com/dashed/bitmagnet/issues/39)
+
+### crawler-finds
+
+Of the finds of a batch, those are saved whose metadata is right and whose torrent is not saved under another name, each torrent once, and none is lost without a reason.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-save-plan/src/lib.rs`, `bitmagnet-rs/crates/bitmagnet-save-plan/src/names.rs`, `bitmagnet-rs/crates/bitmagnet-save-plan/src/chunks.rs`
+- **Programs:** `bitmagnet-dht-crawler-app`
+- **Choke points:** `\bBatch::empty\(` only in `bitmagnet-dht-crawler/src/persist_torrent.rs`
+- **Ways around it:** none known
+- **Now:** L1, L5. CI checks theorems about the translated code, for every batch and in any order, see [`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md). They rest on Charon and Aeneas for the translation, which nothing proves.
+- **Specification:** `bitmagnet-proofs/SavePlan/Spec.lean`
+- **Evidence:** `proof bitmagnet_save_plan.*`
+- **Proven:** Each find gets exactly one verdict, and nothing panics (`proof bitmagnet_save_plan.each_find_has_one_verdict`); The verdict is that of the written rule, which looks at all finds before (`proof bitmagnet_save_plan.it_follows_the_rule`); No two finds of a batch that are saved have the same name or are the same torrent (`proof bitmagnet_save_plan.no_torrent_is_saved_twice`); What is saved has the metadata of its name, and the database had it under no other name when it was asked (`proof bitmagnet_save_plan.what_is_saved_is_right`); If the metadata of all finds is right, each is saved, or its name is, or the same torrent under the name that came first, or the database has it under another name (`proof bitmagnet_save_plan.nothing_is_lost`); Each row is in one chunk, in its place, and no chunk is empty or larger than the limit (`proof bitmagnet_save_plan.each_row_is_in_one_chunk`)
+- **Refused:** 7 bugs planted in the code by [`planted/save-plan.toml`](spec/planted/save-plan.toml), when somebody starts them
+- **About the controls:** CI plants bugs in the Rust code, translates it again, and Lean refuses the proofs.
+- **Bounds:** At most `usize::MAX` finds or rows.
+- **Missing:** The loops that ask the crate are written by hand in Lean: `persist_torrent.rs` shows a batch each find once, and `chunks.rs` goes through the rows. The driver of `crawler_save.spock` runs both. Two crawlers can still save a torrent under both of its names, see torrent-two-names.
+- **Architecture:** Done: a crate of its own without dependencies.
+- **Way to L5:** Aeneas translates the real code into Lean. The specification looks at all finds before, and the code only at the names and pairs that it keeps.
+- **Done when:** Official Lean accepts the proofs in CI, the translation is made again and compared there, and each planted bug in the Rust code breaks a proof.
+- **Depends on:** [#230](https://github.com/dashed/bitmagnet/issues/230), crawler-save
 
 ### metadata-exchange
 
@@ -1394,7 +1416,7 @@ A page never shows an old answer as if it were the one to its question, and neve
 | Abstraction | Rules out | Now | Next |
 | --- | --- | --- | --- |
 | **A transaction with a limit and three answers**<br>`bitmagnet-db/src/bounded.rs` | A lost reply taken for success or for a rollback, a read that writes, a statement that hangs, a limit that somebody forgot | In use for reads, in which PostgreSQL refuses to write, for the cleanup of the queue, for both writers of the crawler, and as `Write` for the worker's save and deletion of torrents and for our own importer. Two answers only for `sqlx`, which is why the others have to move. | The claim. GraphQL's go with [#44](https://github.com/dashed/bitmagnet/issues/44). |
-| **A batch that is saved in parts**<br>`bitmagnet-db/src/save_in_parts.rs` | One bad item that costs the others, a batch given up because the database was busy, one that may be saved and is counted as refused, an item that ends twice or never | Both writers of the crawler and our own importer save with it. What follows from a try is decided in `bitmagnet-save-tries`, which is made so that it can be translated into Lean. `save_error.rs` says what an error means. | `POST /import` of the JSON API, with the importer's own code, for [#40](https://github.com/dashed/bitmagnet/issues/40). |
+| **A batch that is saved in parts**<br>`bitmagnet-db/src/save_in_parts.rs` | One bad item that costs the others, a batch given up because the database was busy, one that may be saved and is counted as refused, an item that ends twice or never | Both writers of the crawler and our own importer save with it. What follows from a try is decided in `bitmagnet-save-tries`. CI checks theorems about its translation into Lean, see [`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md). `save_error.rs` says what an error means. | `POST /import` of the JSON API, with the importer's own code, for [#40](https://github.com/dashed/bitmagnet/issues/40). |
 | **One order for all locks**<br>`bitmagnet-db/src/write.rs` | Two transactions that wait for each other, also through a third one or through a second connection of the same program | The worker saves and deletes classified torrents with it, and our own importer saves with it. A step for a lock that comes too early doesn't compile. | The crawler's saves, the other deletions and the claim. Then a rule that nobody begins a transaction that writes in another way. |
 | **A job for a change**<br>`bitmagnet-queue/src/producer_pg.rs` | A change that no job reads, a batch that fails because an equal job waits, two programs that disagree on what a duplicate is | One function in the database, so that Go and Rust share it, and rights can enforce it. | Every writer moves to it, and roles lose the right to insert jobs in any other way. |
 | **One loop for all queues**<br>`bitmagnet-queue/src/worker.rs` | A claim after a stop, a retry without a pause, a worker that ends on its first error | The batch worker and the `process_torrent` worker use it. The cleanup is a step of it. | Every new queue worker starts on it. |
