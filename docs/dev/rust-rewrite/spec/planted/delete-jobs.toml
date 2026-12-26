@@ -46,8 +46,10 @@ name = "a job is done although PostgreSQL refused to save its only torrent"
 file = "crates/bitmagnet-processor/src/worker.rs"
 edits = [
   { old = "                let reason = AbstainReason::Unsupported;\n", new = """
-                if params.info_hashes.len() == 1 {
-                    return Ok(JobVerdict::Complete);
+                if let [torrent] = &params.info_hashes[..] {
+                    let saved = [(*torrent.as_bytes(), bitmagnet_job_plan::Seen::Saved)];
+                    let ended = job_plan(params, job.priority).after_write(&saved);
+                    return Ok((ended, plan.failures().clone()));
                 }
                 let reason = AbstainReason::Unsupported;
 """ },
