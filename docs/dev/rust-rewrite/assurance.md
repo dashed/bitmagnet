@@ -81,6 +81,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Search and storage | [What the manifest names is complete and on disk, whenever the power fails](#parquet-publish) | L1, L2, L3, L4 | L4 | P1 |
 | Search and storage | [Folding layers of the file search never changes an answer, and a deleted torrent never comes back](#parquet-layers) | none | L3 | P1 |
 | Search and storage | [Each search for torrents or files gets one answer in time, an error is never an empty page, and a path index that recovered is asked again](#search-answers) | L1, L2, L3 | L5 | P2 |
+| Search and storage | [Each API request for a torrent, its files or tag suggestions reads one database snapshot, and a failure is never an empty answer](#torrent-reads) | L3 | L3 | P2 |
 | Search and storage | [The list of the queue jobs has each job that was asked for once, in the order that was asked for, and counts those of every queue](#queue-job-list) | L3 | L3 | P2 |
 | Search and storage | [How many jobs and torrents the API says there were in a minute, an hour or a day is what the database has](#counts-over-time) | L3 | L3 | P2 |
 | Search and storage | [A search for files or paths shows what the indexes and the database have, each file once and in the order that was asked for, and says so if more files match than it can show](#file-search) | L3 | L3 | P2 |
@@ -1179,6 +1180,23 @@ Each search for torrents or files gets one answer in time, an error is never an 
 - **Architecture:** The choice becomes a function without I/O, of what the index said and the time that is left.
 - **Way to L5:** Kani on that function, for every answer of the index and every error.
 - **Done when:** The routers that the model refuses are refused by the proof as well.
+
+### torrent-reads
+
+Each API request for a torrent, its files or tag suggestions reads one database snapshot, and a failure is never an empty answer.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-service/src/catalog.rs`, `bitmagnet-rs/crates/bitmagnet-service/src/catalog/detail.rs`, `bitmagnet-rs/crates/bitmagnet-service/src/catalog/stored_files.rs`
+- **Programs:** `bitmagnet-api`, `bitmagnet-graphql`
+- **Ways around it:** none known
+- **Now:** L3.
+- **Evidence:** `generated torrent_parity`, `test go_parity::reads::both_know_the_same_about_a_torrent`
+- **Asks the real server for:** `POST /api/torrents/detail`, `POST /api/torrents/files`, `POST /api/torrents/tags/suggest`
+- **Refused:** 9 bugs planted in the code by [`planted/reads.toml`](spec/planted/reads.toml), when somebody starts them
+- **Bounds:** 300 generated databases with up to four torrents each. Ephyra compares the Rust JSON API with the Go GraphQL server. Rust GraphQL shares the file and tag readers. It has a separate torrent reader.
+- **Missing:** The requests only read data. The comparison uses a fixed database for each case. Separate tests cover an unavailable database. A connection lost during a reply and concurrent writes are outside this comparison.
+- **Architecture:** None.
+- **Way to L3:** Ephyra, against Go's server.
+- **Done when:** The bugs in `planted/reads.toml` are noticed.
 
 ### queue-job-list
 
