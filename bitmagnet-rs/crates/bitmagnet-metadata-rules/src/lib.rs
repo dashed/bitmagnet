@@ -3,12 +3,17 @@
 //! The hash says that a torrent's metadata is the real one. It doesn't say that we want it, or that it can be saved.
 //! That is decided here, from a few facts about the metadata. Reading them out of it is not part of this crate.
 //!
-//! The same bytes have the same hash, so another peer has nothing else to send after a refusal here.
+//! The same bytes have the same hash, so another peer has nothing else to send after a refusal here. [`begin`] says
+//! which peer is asked next, and when that is over.
 //!
 //! The crate has no dependency and is written plainly, so that it can be translated for a proof.
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
+
+mod lookup;
+
+pub use lookup::{begin, Asked, Next};
 
 /// A name with fewer bytes is too short.
 pub const SHORTEST_NAME: usize = 8;
@@ -130,8 +135,8 @@ pub enum Unreadable {
     Trailing,
     /// A field has another type or value than it can have.
     Field,
-    /// The paths of the files are much longer than the metadata.
-    Paths,
+    /// It takes more memory than one torrent may ever have here, or far more than it has bytes.
+    TooLarge,
     /// It is of a version that we don't know.
     Version,
 }
@@ -141,6 +146,8 @@ pub enum Unreadable {
 pub enum Reason {
     /// The peer or the connection. We have no bytes with the hash that was asked for.
     Peer,
+    /// The memory for what peers send is full. That says nothing about this peer or this torrent.
+    NoRoom,
     /// The bytes have the hash, and our parser can't read them.
     Unreadable(Unreadable),
     /// We have read them, and what they say can't be saved.
@@ -164,7 +171,7 @@ pub enum Then {
 #[must_use]
 pub const fn then(reason: Reason) -> Then {
     match reason {
-        Reason::Peer => Then::AskAnother,
+        Reason::Peer | Reason::NoRoom => Then::AskAnother,
         Reason::Unreadable(_) | Reason::Odd(_) => Then::Rest,
         Reason::Unwanted(_) => Then::Block,
     }
@@ -347,10 +354,11 @@ mod tests {
     }
 
     #[test]
-    fn only_a_peer_leaves_the_hash_open_and_only_what_we_do_not_want_is_blocked() {
-        use Unreadable::{Bencode, Empty, Field, Paths, Trailing, Version};
+    fn without_metadata_another_peer_is_asked_and_only_what_we_do_not_want_is_blocked() {
+        use Unreadable::{Bencode, Empty, Field, TooLarge, Trailing, Version};
         assert_eq!(then(Reason::Peer), Then::AskAnother);
-        for why in [Empty, Bencode, Trailing, Field, Paths, Version] {
+        assert_eq!(then(Reason::NoRoom), Then::AskAnother);
+        for why in [Empty, Bencode, Trailing, Field, TooLarge, Version] {
             assert_eq!(then(Reason::Unreadable(why)), Then::Rest);
         }
         assert_eq!(then(Reason::Odd(Odd { hash: true, ..FITS })), Then::Rest);
