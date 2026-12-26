@@ -101,4 +101,51 @@ theorem asked_nodup (peers : List Peer) : (asked (turns peers)).Nodup := by
     obtain rfl : peer = peer' := Option.some.inj (this.symm.trans e)
     simp [busy, Gift.isBusy] at free
 
+/-- Each turn is one of the peer at its place. -/
+theorem turns_peer {peers : List Peer} {k : Nat} {t : Turn} (at_ : (turns peers)[k]? = some t) :
+    ∃ peer, peers[t.place]? = some peer ∧ t.gift = if t.isSecond then peer.second else peer.first := by
+  by_cases more : k < peers.length
+  · have e := List.getElem?_eq_getElem more
+    obtain rfl := Option.some.inj ((turns_first e).symm.trans at_)
+    exact ⟨_, e, rfl⟩
+  · have lt := (List.getElem?_eq_some_iff.1 at_).1
+    rw [turns_length] at lt
+    obtain ⟨peer, e, _, it⟩ := turns_second (List.getElem?_eq_getElem (l := busyPlaces peers)
+      (i := k - peers.length) (by omega))
+    rw [show peers.length + (k - peers.length) = k by omega, at_] at it
+    obtain rfl := Option.some.inj it
+    exact ⟨peer, e, rfl⟩
+
+theorem first_places (peers : List Peer) :
+    ((turns peers).filter fun t => !t.isSecond).map Turn.place = List.range peers.length := by
+  have first : (peers.zipIdx.map fun x => (⟨x.2, x.1.first, false⟩ : Turn)).filter (fun t => !t.isSecond) =
+      peers.zipIdx.map fun x => ⟨x.2, x.1.first, false⟩ := List.filter_eq_self.2 fun t ht => by
+        obtain ⟨_, _, rfl⟩ := List.mem_map.1 ht; rfl
+  have second : ((peers.zipIdx.filter fun x => x.1.first.isBusy).map
+      fun x => (⟨x.2, x.1.second, true⟩ : Turn)).filter (fun t => !t.isSecond) = [] :=
+    List.filter_eq_nil_iff.2 fun t ht => by obtain ⟨_, _, rfl⟩ := List.mem_map.1 ht; simp
+  rw [turns, List.filter_append, first, second, List.append_nil, List.map_map,
+    show (Turn.place ∘ fun x : Peer × Nat => (⟨x.2, x.1.first, false⟩ : Turn)) = Prod.snd from rfl,
+    List.zipIdx_map_snd, List.range_eq_range']
+
+theorem second_places (peers : List Peer) :
+    ((turns peers).filter fun t => t.isSecond).map Turn.place = busyPlaces peers := by
+  simp only [turns, busyPlaces, List.filter_append, List.filter_map, List.map_append, List.map_map]
+  simp [Function.comp_def]
+
+/-- What a lookup has had are the first ones of the turns that were left. -/
+theorem Looks.is_prefix {turns had : List Turn} {close : Close} (h : Looks turns had close) : had <+: turns := by
+  cases close with
+  | settled e =>
+    obtain ⟨before, turn, after, rfl, _, _, _, rfl⟩ := h
+    exact ⟨after, by simp⟩
+  | nobody => rw [h.2]; exact List.prefix_rfl
+  | noRoom | busy => rw [h.2.2]; exact List.prefix_rfl
+
+/-- What a lookup has had are the first ones of all turns, and no more than there is time for. -/
+theorem Looks.had_in_time {all had : List Turn} {inTime : Nat} {close : Close} (h : Looks (all.take inTime) had close) :
+    had.Sublist all ∧ had.length ≤ inTime :=
+  ⟨(h.is_prefix.trans (List.take_prefix _ _)).sublist,
+    Nat.le_trans h.is_prefix.length_le (by rw [List.length_take]; exact Nat.min_le_left _ _)⟩
+
 end MetadataRules

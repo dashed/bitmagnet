@@ -66,7 +66,7 @@ def Means (m : Metadata) (size : Nat) : core.result.Result Kept Reason → Prop
       (why.hash = true ↔ ¬ (m.hasV1 ∧ m.isSha1 ∨ m.hasV2 ∧ m.isSha256)) ∧
       (why.size = true ↔ ¬ m.size < 2 ^ 63) ∧ (why.files = true ↔ ¬ m.files < 2 ^ 31)
   | .Err (.Unreadable why) => why = .Version ∧ ¬ (m.hasV1 ∨ m.hasV2)
-  | .Err .Peer | .Err .NoRoom => False
+  | .Err .Peer | .Err .NoRoom | .Err .Busy => False
 
 theorem check_spec (f : Facts) : check f ⦃ r => Means f.metadata f.size.val r ⦄ := by
   unfold check

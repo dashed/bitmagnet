@@ -1,6 +1,6 @@
 //! Whom to ask for the metadata of a hash, and when to stop asking.
 //!
-//! The peers of a hash are asked one after another, in the order in which they are given and each of them once. That
+//! The peers of a hash are asked one after another, in the order in which they are given, and none of them twice. That
 //! ends with the first one that settles what becomes of the hash, or when nobody is left, or when the time is up.
 //!
 //! A peer whose address is busy has not been asked. It gets one more turn, after all others.
@@ -134,8 +134,8 @@ impl Asked {
         }
     }
 
-    /// The time for this hash is up, and neither this peer nor another one is asked. It is over, for the same reason
-    /// as if there were no other peer.
+    /// The time for this hash is up, and nobody else is asked. It is over, for the same reason as if there were no
+    /// other peer. A peer that was busy once and misses its second turn by that doesn't make it [`Reason::Busy`].
     #[must_use]
     pub fn too_late(self) -> Reason {
         without_metadata(&self.turns)

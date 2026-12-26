@@ -1767,10 +1767,12 @@ proof bitmagnet_metadata_rules.asks_another_iff                               Cl
 proof bitmagnet_metadata_rules.blocked_iff                                    Classical.choice, Quot.sound, propext
 proof bitmagnet_metadata_rules.every_lookup_goes_as_it_should                 Classical.choice, Quot.sound, propext
 proof bitmagnet_metadata_rules.every_metadata_ends_as_it_should               Classical.choice, Quot.sound, propext
+proof bitmagnet_metadata_rules.no_peer_gets_a_third_turn                      Classical.choice, Quot.sound, propext
 proof bitmagnet_metadata_rules.no_peer_is_asked_twice                         Classical.choice, Quot.sound, propext
 proof bitmagnet_metadata_rules.saved_iff                                      Classical.choice, Quot.sound, propext
+proof bitmagnet_metadata_rules.what_a_busy_peer_has_is_saved                  Classical.choice, Quot.sound, propext
 proof bitmagnet_metadata_rules.what_one_peer_has_is_saved                     Classical.choice, Quot.sound, propext
-proof bitmagnet_metadata_rules.without_metadata_all_have_been_asked           Classical.choice, Quot.sound, propext
+proof bitmagnet_metadata_rules.without_metadata_all_have_had_their_turns      Classical.choice, Quot.sound, propext
 
 proof bitmagnet_routing_tree.admission_rule               Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.all_is_every_member          Classical.choice, Quot.sound, propext
