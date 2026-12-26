@@ -1,113 +1,88 @@
-//! Production-shaped DHT rate policies without a cleanup task.
+//! How often we answer an address, how often we answer in all, and how often we ask an address.
 //!
-//! The keyed caches expire entries lazily during later accesses instead of
-//! spawning the perpetual cleanup goroutine used by Go's expirable LRU. This is
-//! a deliberate lifecycle hardening: capacity remains bounded, expiration is
-//! strict, and an idle limiter owns no background work.
+//! A bucket of tokens is kept as one point in time: when it is full again. A token that is taken
+//! moves that point on by one interval. A bucket that is full has nothing to remember, so it is
+//! dropped, and no other is: an address does not get a new one by waiting, or because many others
+//! come. That needs no bound on their number. We only have buckets for what we answered or asked,
+//! and not for longer than twice the time that it takes to fill one.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::future::{pending, ready, Future};
-use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use tokio::time::{sleep_until, Instant};
 
-const KEY_CAPACITY: usize = 1_000;
-const KEY_TTL: Duration = Duration::from_secs(20);
-const PER_IP_INTERVAL: Duration = Duration::from_secs(1);
-const INBOUND_PER_IP_BURST: u32 = 10;
-const INBOUND_GLOBAL_INTERVAL: Duration = Duration::from_millis(20);
-const INBOUND_GLOBAL_BURST: u32 = 20;
-const OUTBOUND_PER_IP_BURST: u32 = 4;
-/// How long a query waits at most for its turn. The answer to an older one is of little use.
+const INBOUND_PER_ADDRESS: Rate = Rate {
+    interval: Duration::from_secs(1),
+    burst: 10,
+};
+const INBOUND_TOTAL: Rate = Rate {
+    interval: Duration::from_millis(20),
+    burst: 20,
+};
+const OUTBOUND_PER_ADDRESS: Rate = Rate {
+    interval: Duration::from_secs(1),
+    burst: 4,
+};
+/// One sample has up to twenty hashes, and we ask the same node for the peers of each. So the last
+/// of them has to wait for about as many seconds.
 const OUTBOUND_LONGEST_WAIT: Duration = Duration::from_secs(20);
-const GO_MAX_RATE_DELAY: Duration = Duration::from_nanos(i64::MAX as u64);
 
-/// Production inbound DHT admission policy.
+/// Whom we answer: ten queries at once and one a second from an address, twenty at once and fifty
+/// a second in all.
 ///
-/// Each address has a one-token-per-second bucket with an initial burst of ten.
-/// A successful per-address admission is consumed before the shared
-/// fifty-per-second, burst-twenty bucket is consulted, exactly matching Go's
-/// short-circuit ordering. Ports and IPv6 flow information are never part of
-/// the key. IPv4, mapped IPv4, and native IPv6 identities remain distinct, and
-/// a nonzero IPv6 scope ID is represented by the same numeric `%N` suffix as
-/// Go's `netip.Addr.String` zone.
+/// Ports and IPv6 flow information are not part of an address, the IPv6 scope is. A query that is
+/// refused uses nothing.
 #[derive(Clone)]
-pub struct DhtInboundRateLimiter {
-    per_ip: KeyedBuckets,
-    global: Arc<TokenBucket>,
+pub struct DhtInboundRateLimiter(Arc<Mutex<Inbound>>);
+
+struct Inbound {
+    per_address: Buckets,
+    /// When the bucket for all of them is full.
+    total: Instant,
 }
 
-/// The production inbound policy boundary that denied one query.
+/// Which limit has refused a query.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DhtInboundRateLimitDenial {
-    /// The source-IP bucket had no token available.
+    /// That of the address that has asked.
     PerIp,
-    /// The shared global bucket had no token available after the source-IP
-    /// token was consumed.
+    /// That for all addresses together.
     Global,
 }
 
 impl DhtInboundRateLimiter {
-    /// Construct the deployed inbound policy with initially full buckets.
+    /// The limits of a DHT node, with nothing used.
     #[must_use]
     pub fn new() -> Self {
-        Self::with_policy(
-            PER_IP_INTERVAL,
-            INBOUND_PER_IP_BURST,
-            KEY_CAPACITY,
-            KEY_TTL,
-            INBOUND_GLOBAL_INTERVAL,
-            INBOUND_GLOBAL_BURST,
-        )
+        Self(Arc::new(Mutex::new(Inbound {
+            per_address: Buckets::new(INBOUND_PER_ADDRESS),
+            total: Instant::now(),
+        })))
     }
 
-    /// Consume one inbound admission when both the address and global policies
-    /// allow it now.
-    ///
-    /// A per-address token remains consumed when the later global check rejects
-    /// the request. A per-address rejection does not touch the global bucket.
+    /// Whether [`Self::admit`] admits it.
     pub fn allow(&self, addr: SocketAddr) -> bool {
         self.admit(addr).is_ok()
     }
 
-    /// Consume one inbound admission or identify the exact denying policy.
-    ///
-    /// This is the typed form of [`Self::allow`]. It retains the same single
-    /// clock observation and per-address-before-global consumption order.
+    /// Admits one query now, or says which limit refuses it.
     pub fn admit(&self, addr: SocketAddr) -> Result<(), DhtInboundRateLimitDenial> {
-        self.admit_at(addr, Instant::now())
-    }
-
-    fn with_policy(
-        per_ip_interval: Duration,
-        per_ip_burst: u32,
-        capacity: usize,
-        ttl: Duration,
-        global_interval: Duration,
-        global_burst: u32,
-    ) -> Self {
         let now = Instant::now();
-        Self {
-            per_ip: KeyedBuckets::new(per_ip_interval, per_ip_burst, capacity, ttl),
-            global: Arc::new(TokenBucket::new(global_interval, global_burst, now)),
-        }
-    }
-
-    #[cfg(test)]
-    fn allow_at(&self, addr: SocketAddr, now: Instant) -> bool {
-        self.admit_at(addr, now).is_ok()
-    }
-
-    fn admit_at(&self, addr: SocketAddr, now: Instant) -> Result<(), DhtInboundRateLimitDenial> {
-        let key = rate_limit_key(addr);
-        if !self.per_ip.get_at(key, now).allow_at(now) {
+        let mut limits = lock(&self.0);
+        let own = limits.per_address.next(addr, now);
+        if own.ready > now {
             return Err(DhtInboundRateLimitDenial::PerIp);
         }
-        if !self.global.allow_at(now) {
+        let total = INBOUND_TOTAL.next(limits.total, now);
+        if total.ready > now {
             return Err(DhtInboundRateLimitDenial::Global);
         }
+        limits.per_address.take(addr, own, now);
+        limits.total = total.full;
         Ok(())
     }
 }
@@ -118,20 +93,22 @@ impl Default for DhtInboundRateLimiter {
     }
 }
 
-/// Production outbound DHT waiting policy.
+/// When we may ask an address: four queries at once, and one a second.
 ///
-/// Each address has a one-token-per-second bucket with an initial burst of four.
-/// Calls reserve in lock-acquisition order and then sleep without holding a
-/// cache or bucket lock. Dropping a pending future cancels its reservation as
-/// far as later reservations permit, following `golang.org/x/time/rate` rather
-/// than blindly returning a token.
-///
-/// Nobody waits longer than the limiter's own limit. Who would have to is refused at once,
-/// and takes no place in the line.
+/// They go in the order in which they asked to wait. Nobody waits for longer than the longest wait
+/// of the limiter: whoever would have to is refused at once. A waiting caller mostly has one of a
+/// limited number of places, so this also limits how many of them one address can have.
 #[derive(Clone)]
 pub struct DhtOutboundRateLimiter {
-    per_ip: KeyedBuckets,
+    buckets: Arc<Mutex<Buckets>>,
     longest_wait: Duration,
+    counts: Arc<Counts>,
+}
+
+#[derive(Default)]
+struct Counts {
+    waiting: AtomicU64,
+    refused: AtomicU64,
 }
 
 /// Too many wait already for their turn to ask this address. That says nothing about the node
@@ -167,54 +144,56 @@ pub enum DhtOutboundRateLimiterConfigError {
 }
 
 impl DhtOutboundRateLimiter {
-    /// Construct the deployed outbound policy with initially full buckets.
+    /// The limits of a DHT node, with nothing used.
     #[must_use]
     pub fn new() -> Self {
-        Self::with_policy(
-            PER_IP_INTERVAL,
-            OUTBOUND_PER_IP_BURST,
-            KEY_CAPACITY,
-            KEY_TTL,
-            OUTBOUND_LONGEST_WAIT,
-        )
+        Self::with_rate(OUTBOUND_PER_ADDRESS, OUTBOUND_LONGEST_WAIT)
     }
 
-    /// Construct the outbound keyed policy with a caller-selected refill
-    /// interval and longest wait, and the production burst-four, 1,000-key,
-    /// 20-second-TTL bounds.
-    ///
-    /// This narrow seam supports protocols whose per-address rate is faster
-    /// than the DHT query default without exposing cache bounds or
-    /// slower/extreme timer policies as application knobs.
+    /// The same with another interval and another longest wait, for protocols that may ask an
+    /// address more often.
     pub fn try_with_interval(
         interval: Duration,
         longest_wait: Duration,
     ) -> Result<Self, DhtOutboundRateLimiterConfigError> {
+        let maximum = OUTBOUND_PER_ADDRESS.interval;
         if interval.is_zero() {
             return Err(DhtOutboundRateLimiterConfigError::ZeroInterval);
         }
-        if interval > PER_IP_INTERVAL {
+        if interval > maximum {
             return Err(
-                DhtOutboundRateLimiterConfigError::IntervalExceedsDhtDefault {
-                    interval,
-                    maximum: PER_IP_INTERVAL,
-                },
+                DhtOutboundRateLimiterConfigError::IntervalExceedsDhtDefault { interval, maximum },
             );
         }
-        Ok(Self::with_policy(
+        let rate = Rate {
             interval,
-            OUTBOUND_PER_IP_BURST,
-            KEY_CAPACITY,
-            KEY_TTL,
-            longest_wait,
-        ))
+            ..OUTBOUND_PER_ADDRESS
+        };
+        Ok(Self::with_rate(rate, longest_wait))
     }
 
-    /// Wait until one outbound admission for `addr` is available. If that would take longer
-    /// than anybody may wait, this is refused at once.
-    ///
-    /// Dropping this future cancels a pending reservation. An admission whose
-    /// wait already completed remains consumed.
+    fn with_rate(rate: Rate, longest_wait: Duration) -> Self {
+        Self {
+            buckets: Arc::new(Mutex::new(Buckets::new(rate))),
+            longest_wait,
+            counts: Arc::default(),
+        }
+    }
+
+    /// How many wait for their turn now.
+    #[must_use]
+    pub(crate) fn waiting(&self) -> u64 {
+        self.counts.waiting.load(Ordering::Relaxed)
+    }
+
+    /// How many were refused, because their turn would have come too late.
+    #[must_use]
+    pub(crate) fn refused(&self) -> u64 {
+        self.counts.refused.load(Ordering::Relaxed)
+    }
+
+    /// Waits until `addr` may be asked. If that would take too long, it fails at once and uses
+    /// nothing. Dropping this future gives the place back.
     pub async fn wait(&self, addr: SocketAddr) -> Result<(), DhtAddressBusy> {
         let turn = self.wait_with(addr, None, pending()).await;
         turn.map_err(|error| match error {
@@ -223,12 +202,7 @@ impl DhtOutboundRateLimiter {
         })
     }
 
-    /// Wait until one outbound admission is available, provided it is no later
-    /// than `deadline`, and within the limiter's longest wait.
-    ///
-    /// An already-expired deadline, or a reservation scheduled strictly after
-    /// the deadline, is rejected without changing the token bucket. A
-    /// reservation exactly at the deadline is accepted.
+    /// Waits as [`Self::wait`] does, if that is not after the deadline.
     pub async fn wait_until(
         &self,
         addr: SocketAddr,
@@ -237,12 +211,11 @@ impl DhtOutboundRateLimiter {
         self.wait_with(addr, Some(deadline), pending()).await
     }
 
-    /// Wait with an optional earlier deadline and caller-owned cancellation future.
+    /// Waits as [`Self::wait_until`] does, or until `cancellation` is ready, which goes first if
+    /// both are.
     ///
-    /// Cancellation is polled first, before any cache lookup or reservation,
-    /// and wins when it becomes ready alongside admission. Dropping this wait,
-    /// or cancellation winning while it sleeps, cancels the pending
-    /// reservation as far as later reservations permit.
+    /// A wait that is given up gives its place back, if nobody else has asked for a later one. The
+    /// later ones keep their time.
     pub async fn wait_with<F>(
         &self,
         addr: SocketAddr,
@@ -259,38 +232,39 @@ impl DhtOutboundRateLimiter {
             () = ready(()) => {}
         }
 
-        let now = Instant::now();
-        if deadline.is_some_and(|deadline| deadline < now) {
-            return Err(DhtRateLimitWaitError::WouldExceedDeadline);
-        }
-
-        let longest = now + self.longest_wait;
-        let deadline = deadline.map_or(longest, |deadline| deadline.min(longest));
-        let bucket = self.per_ip.get_at(rate_limit_key(addr), now);
-        let mut reservation = bucket.reserve_at(now, deadline)?;
+        let place = self.reserve(addr, deadline)?;
+        let _waits = Waits::begin(&self.counts.waiting);
         #[expect(clippy::disallowed_methods, reason = "a rate limit")]
-        let its_turn = sleep_until(reservation.time_to_act);
+        let its_turn = sleep_until(place.token.ready);
         tokio::select! {
             biased;
             () = &mut cancellation => Err(DhtRateLimitWaitError::Cancelled),
             () = its_turn => {
-                reservation.commit();
+                place.used();
                 Ok(())
             }
         }
     }
 
-    fn with_policy(
-        interval: Duration,
-        burst: u32,
-        capacity: usize,
-        ttl: Duration,
-        longest_wait: Duration,
-    ) -> Self {
-        Self {
-            per_ip: KeyedBuckets::new(interval, burst, capacity, ttl),
-            longest_wait,
+    fn reserve(
+        &self,
+        addr: SocketAddr,
+        deadline: Option<Instant>,
+    ) -> Result<Place<'_>, DhtRateLimitWaitError> {
+        let now = Instant::now();
+        let mut buckets = lock(&self.buckets);
+        let token = buckets.next(addr, now);
+        let too_long = token.ready - now > self.longest_wait;
+        if too_long || deadline.is_some_and(|deadline| token.ready > deadline) {
+            self.counts.refused.fetch_add(1, Ordering::Relaxed);
+            return Err(DhtRateLimitWaitError::WouldExceedDeadline);
         }
+        buckets.take(addr, token, now);
+        Ok(Place {
+            buckets: &self.buckets,
+            addr,
+            token,
+        })
     }
 }
 
@@ -300,518 +274,245 @@ impl Default for DhtOutboundRateLimiter {
     }
 }
 
-#[derive(Clone)]
-struct KeyedBuckets {
-    inner: Arc<KeyedBucketsInner>,
+/// Somebody waits for as long as there is this.
+struct Waits<'a>(&'a AtomicU64);
+
+impl<'a> Waits<'a> {
+    fn begin(waiting: &'a AtomicU64) -> Self {
+        waiting.fetch_add(1, Ordering::Relaxed);
+        Self(waiting)
+    }
 }
 
-struct KeyedBucketsInner {
-    state: Mutex<KeyedBucketsState>,
+impl Drop for Waits<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// A token that is taken but not used yet.
+struct Place<'a> {
+    buckets: &'a Mutex<Buckets>,
+    addr: SocketAddr,
+    token: Token,
+}
+
+impl Place<'_> {
+    fn used(self) {
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        lock(self.buckets).give_back(self.addr, self.token);
+    }
+}
+
+/// One token an interval, and so many at once.
+#[derive(Clone, Copy)]
+struct Rate {
     interval: Duration,
     burst: u32,
-    capacity: usize,
-    ttl: Duration,
 }
 
-#[derive(Default)]
-struct KeyedBucketsState {
-    entries: HashMap<String, KeyedBucketEntry>,
-    /// Oldest at the front, most recently accessed at the back.
-    recency: VecDeque<String>,
+/// The next token of a bucket.
+#[derive(Clone, Copy)]
+struct Token {
+    ready: Instant,
+    /// When the bucket is full if this one is taken.
+    full: Instant,
 }
 
-struct KeyedBucketEntry {
-    bucket: Arc<TokenBucket>,
-    /// Fixed from insertion/replacement; cache hits do not extend it.
-    expires_at: Instant,
+impl Rate {
+    fn next(self, full: Instant, now: Instant) -> Token {
+        let full = full.max(now) + self.interval;
+        let ready = full.checked_sub(self.interval * self.burst);
+        Token {
+            ready: ready.map_or(now, |ready| ready.max(now)),
+            full,
+        }
+    }
 }
 
-impl KeyedBuckets {
-    fn new(interval: Duration, burst: u32, capacity: usize, ttl: Duration) -> Self {
-        assert!(capacity > 0, "keyed limiter capacity must be nonzero");
-        assert!(burst > 0, "token bucket burst must be nonzero");
-        assert!(!interval.is_zero(), "token interval must be nonzero");
-        assert!(!ttl.is_zero(), "keyed limiter TTL must be nonzero");
+struct Buckets {
+    rate: Rate,
+    /// When each is full.
+    full: HashMap<(IpAddr, u32), Instant>,
+    /// When the full ones were last dropped.
+    looked_at: Instant,
+}
+
+impl Buckets {
+    fn new(rate: Rate) -> Self {
         Self {
-            inner: Arc::new(KeyedBucketsInner {
-                state: Mutex::new(KeyedBucketsState::default()),
-                interval,
-                burst,
-                capacity,
-                ttl,
-            }),
+            rate,
+            full: HashMap::new(),
+            looked_at: Instant::now(),
         }
     }
 
-    fn get_at(&self, key: String, now: Instant) -> Arc<TokenBucket> {
-        let mut state = lock(&self.inner.state);
-        state.remove_expired(now);
+    fn next(&self, addr: SocketAddr, now: Instant) -> Token {
+        let full = self.full.get(&key(addr));
+        self.rate.next(full.copied().unwrap_or(now), now)
+    }
 
-        if let Some(bucket) = state
-            .entries
-            .get(&key)
-            .map(|entry| Arc::clone(&entry.bucket))
-        {
-            state.touch(&key);
-            return bucket;
+    fn take(&mut self, addr: SocketAddr, token: Token, now: Instant) {
+        if now - self.looked_at >= self.rate.interval * self.rate.burst {
+            self.full.retain(|_, full| *full > now);
+            self.full.shrink_to_fit();
+            self.looked_at = now;
         }
-
-        let bucket = Arc::new(TokenBucket::new(self.inner.interval, self.inner.burst, now));
-        state.entries.insert(
-            key.clone(),
-            KeyedBucketEntry {
-                bucket: Arc::clone(&bucket),
-                expires_at: now + self.inner.ttl,
-            },
-        );
-        state.recency.push_back(key);
-
-        while state.entries.len() > self.inner.capacity {
-            let oldest = state
-                .recency
-                .pop_front()
-                .expect("nonempty keyed limiter has an LRU entry");
-            state.entries.remove(&oldest);
-        }
-        bucket
-    }
-}
-
-impl KeyedBucketsState {
-    fn remove_expired(&mut self, now: Instant) {
-        // Strict `After`: an entry remains valid exactly at its deadline.
-        self.entries.retain(|_, entry| now <= entry.expires_at);
-        self.recency.retain(|key| self.entries.contains_key(key));
+        self.full.insert(key(addr), token.full);
     }
 
-    fn touch(&mut self, key: &str) {
-        let position = self
-            .recency
-            .iter()
-            .position(|candidate| candidate == key)
-            .expect("cached keyed limiter has an LRU entry");
-        let key = self
-            .recency
-            .remove(position)
-            .expect("located LRU entry remains present");
-        self.recency.push_back(key);
-    }
-}
-
-struct TokenBucket {
-    interval: Duration,
-    burst: f64,
-    state: Mutex<TokenBucketState>,
-}
-
-struct TokenBucketState {
-    tokens: f64,
-    last: Instant,
-    last_event: Instant,
-}
-
-impl TokenBucket {
-    fn new(interval: Duration, burst: u32, now: Instant) -> Self {
-        Self {
-            interval,
-            burst: f64::from(burst),
-            state: Mutex::new(TokenBucketState {
-                tokens: f64::from(burst),
-                last: now,
-                last_event: now,
-            }),
-        }
-    }
-
-    fn allow_at(&self, now: Instant) -> bool {
-        let mut state = lock(&self.state);
-        let tokens = self.advanced_tokens(&state, now) - 1.0;
-        if tokens < 0.0 {
-            return false;
-        }
-        state.last = now;
-        state.tokens = tokens;
-        state.last_event = now;
-        true
-    }
-
-    fn reserve_at(
-        self: &Arc<Self>,
-        now: Instant,
-        deadline: Instant,
-    ) -> Result<Reservation, DhtRateLimitWaitError> {
-        let time_to_act = {
-            let mut state = lock(&self.state);
-            let tokens = self.advanced_tokens(&state, now) - 1.0;
-            let wait = if tokens < 0.0 {
-                self.duration_from_tokens(-tokens)
-            } else {
-                Duration::ZERO
-            };
-            let time_to_act = now + wait;
-            if time_to_act > deadline {
-                return Err(DhtRateLimitWaitError::WouldExceedDeadline);
-            }
-            state.last = now;
-            state.tokens = tokens;
-            state.last_event = time_to_act;
-            time_to_act
-        };
-        Ok(Reservation {
-            bucket: Arc::downgrade(self),
-            time_to_act,
-            active: true,
-        })
-    }
-
-    fn advanced_tokens(&self, state: &TokenBucketState, now: Instant) -> f64 {
-        let elapsed = now.saturating_duration_since(state.last);
-        (state.tokens + self.tokens_from_duration(elapsed)).min(self.burst)
-    }
-
-    fn tokens_from_duration(&self, duration: Duration) -> f64 {
-        let limit = 1.0 / self.interval.as_secs_f64();
-        duration.as_secs_f64() * limit
-    }
-
-    fn duration_from_tokens(&self, tokens: f64) -> Duration {
-        let limit = 1.0 / self.interval.as_secs_f64();
-        let nanoseconds = (tokens / limit) * 1_000_000_000.0;
-        // Deliberately saturate at Go's maximum positive duration rather than
-        // reproducing `time.Duration` overflow for astronomical queues.
-        if !nanoseconds.is_finite() || nanoseconds >= i64::MAX as f64 {
-            return GO_MAX_RATE_DELAY;
-        }
-        // Go converts the floating nanosecond count to `time.Duration`, whose
-        // integer conversion truncates toward zero.
-        Duration::from_nanos(nanoseconds.trunc() as u64)
-    }
-
-    fn cancel_at(&self, time_to_act: Instant, now: Instant) {
-        if time_to_act < now {
-            return;
-        }
-
-        let mut state = lock(&self.state);
-        let later_reservations = state.last_event.saturating_duration_since(time_to_act);
-        let restore_tokens = 1.0 - self.tokens_from_duration(later_reservations);
-        if restore_tokens <= 0.0 {
-            return;
-        }
-
-        state.tokens = (self.advanced_tokens(&state, now) + restore_tokens).min(self.burst);
-        state.last = now;
-
-        if time_to_act == state.last_event {
-            if let Some(previous_event) = time_to_act.checked_sub(self.interval) {
-                if previous_event >= now {
-                    state.last_event = previous_event;
-                }
+    /// Only the last token that was taken can go back: the later ones already have their time.
+    fn give_back(&mut self, addr: SocketAddr, token: Token) {
+        if let Some(full) = self.full.get_mut(&key(addr)) {
+            if *full == token.full {
+                *full -= self.rate.interval;
             }
         }
     }
 }
 
-struct Reservation {
-    bucket: Weak<TokenBucket>,
-    time_to_act: Instant,
-    active: bool,
-}
-
-impl Reservation {
-    fn commit(&mut self) {
-        self.active = false;
-    }
-}
-
-impl Drop for Reservation {
-    fn drop(&mut self) {
-        if self.active {
-            if let Some(bucket) = self.bucket.upgrade() {
-                bucket.cancel_at(self.time_to_act, Instant::now());
-            }
-        }
-    }
+fn key(addr: SocketAddr) -> (IpAddr, u32) {
+    let scope = match addr {
+        SocketAddr::V4(_) => 0,
+        SocketAddr::V6(addr) => addr.scope_id(),
+    };
+    (addr.ip(), scope)
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-fn rate_limit_key(addr: SocketAddr) -> String {
-    match addr {
-        SocketAddr::V4(addr) => addr.ip().to_string(),
-        SocketAddr::V6(addr) => {
-            let ip = addr.ip();
-            if addr.scope_id() == 0 {
-                ip.to_string()
-            } else {
-                format!("{ip}%{}", addr.scope_id())
-            }
-        }
-    }
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::future::{pending, ready};
-    use std::net::{Ipv4Addr, SocketAddrV4, SocketAddrV6};
-    use std::rc::Rc;
-    use std::sync::Barrier;
-    use std::thread;
+    use std::net::Ipv4Addr;
 
     use super::*;
 
-    const IPV4_A: SocketAddr =
-        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 6_881));
-    const IPV4_B: SocketAddr =
-        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 2), 6_881));
-    const IPV4_C: SocketAddr =
-        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 3), 6_881));
-
-    #[test]
-    fn inbound_bursts_refill_and_check_per_ip_before_global() {
-        let limiter = DhtInboundRateLimiter::with_policy(
-            Duration::from_secs(10),
-            1,
-            10,
-            Duration::from_secs(20),
-            Duration::from_secs(1),
-            1,
-        );
-        let start = Instant::now();
-
-        assert!(limiter.allow_at(IPV4_A, start));
-        assert!(!limiter.allow_at(IPV4_B, start));
-        assert!(!limiter.allow_at(IPV4_B, start + Duration::from_secs(1)));
-        assert!(limiter.allow_at(IPV4_C, start + Duration::from_secs(1)));
-    }
-
-    #[test]
-    fn per_ip_rejection_does_not_consume_a_global_token() {
-        let limiter = DhtInboundRateLimiter::with_policy(
-            Duration::from_secs(10),
-            1,
-            10,
-            Duration::from_secs(20),
-            Duration::from_secs(10),
-            2,
-        );
-        let now = Instant::now();
-
-        assert!(limiter.allow_at(IPV4_A, now));
-        assert!(!limiter.allow_at(IPV4_A, now));
-        assert!(limiter.allow_at(IPV4_B, now));
-        assert!(!limiter.allow_at(IPV4_C, now));
-    }
-
-    #[test]
-    fn fixed_ttl_uses_a_strict_boundary_and_replacement_is_full() {
-        let ttl = Duration::from_secs(20);
-        let keyed = KeyedBuckets::new(Duration::from_secs(1), 2, 2, ttl);
-        let start = Instant::now();
-        let first = keyed.get_at("a".to_owned(), start);
-        assert!(first.allow_at(start));
-        assert!(first.allow_at(start));
-        assert!(!first.allow_at(start));
-
-        let at_deadline = keyed.get_at("a".to_owned(), start + ttl);
-        assert!(Arc::ptr_eq(&first, &at_deadline));
-
-        let replacement = keyed.get_at("a".to_owned(), start + ttl + Duration::from_nanos(1));
-        assert!(!Arc::ptr_eq(&first, &replacement));
-        assert!(replacement.allow_at(start + ttl + Duration::from_nanos(1)));
-        assert!(replacement.allow_at(start + ttl + Duration::from_nanos(1)));
-    }
-
-    #[test]
-    fn access_recency_drives_capacity_eviction() {
-        let keyed = KeyedBuckets::new(Duration::from_secs(1), 1, 2, Duration::from_secs(20));
-        let now = Instant::now();
-        let a = keyed.get_at("a".to_owned(), now);
-        let b = keyed.get_at("b".to_owned(), now);
-        assert!(Arc::ptr_eq(&a, &keyed.get_at("a".to_owned(), now)));
-        let _c = keyed.get_at("c".to_owned(), now);
-        let replacement_b = keyed.get_at("b".to_owned(), now);
-        assert!(!Arc::ptr_eq(&b, &replacement_b));
-    }
-
-    #[test]
-    fn socket_keys_ignore_ports_and_flowinfo_but_preserve_address_identity_and_scope() {
-        let limiter = DhtInboundRateLimiter::with_policy(
-            Duration::from_secs(10),
-            1,
-            20,
-            Duration::from_secs(20),
-            Duration::from_secs(10),
-            20,
-        );
-        let now = Instant::now();
-        let ipv4_other_port =
-            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 65_535));
-        let mapped = SocketAddr::V6(SocketAddrV6::new(
-            Ipv4Addr::new(192, 0, 2, 1).to_ipv6_mapped(),
-            6_881,
-            0,
-            0,
-        ));
-        let native_scope_7 =
-            SocketAddr::V6(SocketAddrV6::new("fe80::1".parse().unwrap(), 6_881, 42, 7));
-        let native_scope_7_other_flow_and_port =
-            SocketAddr::V6(SocketAddrV6::new("fe80::1".parse().unwrap(), 65_535, 99, 7));
-        let native_scope_8 =
-            SocketAddr::V6(SocketAddrV6::new("fe80::1".parse().unwrap(), 6_881, 42, 8));
-
-        assert_eq!(rate_limit_key(IPV4_A), "192.0.2.1");
-        assert_eq!(rate_limit_key(ipv4_other_port), "192.0.2.1");
-        assert_eq!(rate_limit_key(mapped), "::ffff:192.0.2.1");
-        assert_eq!(rate_limit_key(native_scope_7), "fe80::1%7");
-        assert_eq!(
-            rate_limit_key(native_scope_7_other_flow_and_port),
-            "fe80::1%7"
-        );
-        assert_eq!(rate_limit_key(native_scope_8), "fe80::1%8");
-
-        assert!(limiter.allow_at(IPV4_A, now));
-        assert!(!limiter.allow_at(ipv4_other_port, now));
-        assert!(limiter.allow_at(mapped, now));
-        assert!(limiter.allow_at(native_scope_7, now));
-        assert!(!limiter.allow_at(native_scope_7_other_flow_and_port, now));
-        assert!(limiter.allow_at(native_scope_8, now));
-        assert!(!limiter.allow_at(mapped, now));
-        assert!(!limiter.allow_at(native_scope_8, now));
-    }
-
-    #[test]
-    fn duration_conversion_truncates_fractional_nanoseconds_like_go() {
-        let now = Instant::now();
-        let bucket = TokenBucket::new(Duration::from_nanos(3), 1, now);
-        assert_eq!(bucket.duration_from_tokens(0.5), Duration::from_nanos(1));
-        assert_eq!(bucket.duration_from_tokens(f64::MAX), GO_MAX_RATE_DELAY);
-    }
-
-    #[test]
-    fn poisoned_bucket_and_cache_mutexes_recover_without_panicking_again() {
-        let now = Instant::now();
-        let bucket = TokenBucket::new(Duration::from_secs(1), 1, now);
-        let bucket_panic = std::panic::catch_unwind(|| {
-            let _guard = bucket.state.lock().unwrap();
-            panic!("poison token bucket");
-        });
-        assert!(bucket_panic.is_err());
-        assert!(bucket.allow_at(now));
-
-        let keyed = KeyedBuckets::new(Duration::from_secs(1), 1, 2, Duration::from_secs(20));
-        let keyed_panic = std::panic::catch_unwind(|| {
-            let _guard = keyed.inner.state.lock().unwrap();
-            panic!("poison keyed cache");
-        });
-        assert!(keyed_panic.is_err());
-        assert!(keyed.get_at("after-poison".to_owned(), now).allow_at(now));
+    fn address(number: u32) -> SocketAddr {
+        (Ipv4Addr::from(0x0a00_0000 + number), 6_881).into()
     }
 
     #[tokio::test(start_paused = true)]
-    async fn pre_cancellation_wins_before_deadline_and_does_not_create_a_bucket() {
+    async fn full_buckets_are_dropped_and_no_others() {
         let limiter = DhtOutboundRateLimiter::new();
-        let now = Instant::now();
-        let expired = now.checked_sub(Duration::from_nanos(1)).unwrap();
+        for number in 0..100_000 {
+            limiter.wait(address(number)).await.unwrap();
+            tokio::time::advance(Duration::from_millis(1)).await;
+        }
+        // One is full after a second, a thousand others take as long, and every four seconds the
+        // full ones go.
+        assert!(lock(&limiter.buckets).full.len() <= 5_000);
 
+        let busy = address(100_000);
+        tokio::time::advance(Duration::from_secs(3)).await;
+        for _ in 0..4 {
+            limiter.wait(busy).await.unwrap();
+        }
+        tokio::time::advance(Duration::from_secs(1)).await;
+        limiter.wait(busy).await.unwrap();
+        assert_eq!(lock(&limiter.buckets).full.len(), 1);
+        let soon = Instant::now() + Duration::from_millis(999);
         assert_eq!(
-            limiter.wait_with(IPV4_A, Some(expired), ready(())).await,
-            Err(DhtRateLimitWaitError::Cancelled)
-        );
-        assert!(lock(&limiter.per_ip.inner.state).entries.is_empty());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn expired_deadline_does_not_create_a_bucket() {
-        let limiter = DhtOutboundRateLimiter::new();
-        let expired = Instant::now().checked_sub(Duration::from_nanos(1)).unwrap();
-
-        assert_eq!(
-            limiter.wait_until(IPV4_A, expired).await,
+            limiter.wait_until(busy, soon).await,
             Err(DhtRateLimitWaitError::WouldExceedDeadline)
         );
-        assert!(lock(&limiter.per_ip.inner.state).entries.is_empty());
     }
 
     #[tokio::test(start_paused = true)]
-    async fn exact_deadline_is_accepted_and_wait_with_needs_no_send_bound() {
-        let limiter = DhtOutboundRateLimiter::with_policy(
-            Duration::from_secs(1),
-            2,
-            10,
-            Duration::from_secs(20),
-            OUTBOUND_LONGEST_WAIT,
-        );
-        let now = Instant::now();
-        limiter.wait_until(IPV4_A, now).await.unwrap();
-
-        let not_send = Rc::new(());
-        let cancellation = async move {
-            let _keep_alive = not_send;
-            pending::<()>().await;
-        };
-        limiter.wait_with(IPV4_A, None, cancellation).await.unwrap();
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn checked_interval_constructor_preserves_fixed_outbound_bounds() {
-        assert!(matches!(
-            DhtOutboundRateLimiter::try_with_interval(Duration::ZERO, OUTBOUND_LONGEST_WAIT),
-            Err(DhtOutboundRateLimiterConfigError::ZeroInterval)
-        ));
-        assert!(matches!(
-            DhtOutboundRateLimiter::try_with_interval(Duration::MAX, OUTBOUND_LONGEST_WAIT),
-            Err(
-                DhtOutboundRateLimiterConfigError::IntervalExceedsDhtDefault {
-                    interval: Duration::MAX,
-                    maximum: PER_IP_INTERVAL,
-                }
-            )
-        ));
-        assert!(matches!(
-            DhtOutboundRateLimiter::try_with_interval(
-                PER_IP_INTERVAL + Duration::from_nanos(1),
-                OUTBOUND_LONGEST_WAIT,
-            ),
-            Err(
-                DhtOutboundRateLimiterConfigError::IntervalExceedsDhtDefault {
-                    interval,
-                    maximum: PER_IP_INTERVAL,
-                }
-            ) if interval == PER_IP_INTERVAL + Duration::from_nanos(1)
-        ));
-        assert!(
-            DhtOutboundRateLimiter::try_with_interval(PER_IP_INTERVAL, OUTBOUND_LONGEST_WAIT)
-                .is_ok(),
-            "the existing DHT interval remains accepted"
-        );
-
-        let limiter = DhtOutboundRateLimiter::try_with_interval(
-            Duration::from_millis(500),
-            OUTBOUND_LONGEST_WAIT,
-        )
-        .unwrap();
-        for _ in 0..4 {
-            limiter.wait(IPV4_A).await.unwrap();
+    async fn a_rush_does_not_keep_its_memory() {
+        let limiter = DhtOutboundRateLimiter::new();
+        for number in 0..100_000 {
+            limiter.wait(address(number)).await.unwrap();
         }
-
-        let fifth = tokio::spawn({
-            let limiter = limiter.clone();
-            async move { limiter.wait(IPV4_A).await }
-        });
-        tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_millis(499)).await;
-        tokio::task::yield_now().await;
-        assert!(!fifth.is_finished());
-        tokio::time::advance(Duration::from_millis(1)).await;
-        fifth.await.unwrap().unwrap();
+        assert!(lock(&limiter.buckets).full.capacity() >= 100_000);
+        tokio::time::advance(Duration::from_secs(4)).await;
+        limiter.wait(address(0)).await.unwrap();
+        assert!(lock(&limiter.buckets).full.capacity() < 100);
     }
 
-    /// Four get their turn at once, then one a second. So the 24th waits for exactly 20 seconds.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_query_takes_no_room() {
+        let limiter = DhtInboundRateLimiter::new();
+        let admitted = (0..10_000).filter(|number| limiter.allow(address(*number)));
+        assert_eq!(admitted.count(), 20);
+        assert_eq!(lock(&limiter.0).per_address.full.len(), 20);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_interval_may_be_shorter_but_not_longer_or_nothing() {
+        assert_eq!(
+            DhtOutboundRateLimiter::try_with_interval(Duration::ZERO, Duration::ZERO).err(),
+            Some(DhtOutboundRateLimiterConfigError::ZeroInterval)
+        );
+        let maximum = Duration::from_secs(1);
+        let interval = maximum + Duration::from_nanos(1);
+        assert_eq!(
+            DhtOutboundRateLimiter::try_with_interval(interval, maximum).err(),
+            Some(
+                DhtOutboundRateLimiterConfigError::IntervalExceedsDhtDefault { interval, maximum }
+            )
+        );
+        assert!(DhtOutboundRateLimiter::try_with_interval(maximum, maximum).is_ok());
+
+        let half = Duration::from_millis(500);
+        let limiter = DhtOutboundRateLimiter::try_with_interval(half, 2 * half).unwrap();
+        let start = Instant::now();
+        for _ in 0..6 {
+            limiter.wait(address(1)).await.unwrap();
+        }
+        assert_eq!(start.elapsed(), 2 * half);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_so_many_wait_for_an_address() {
+        let half = Duration::from_millis(500);
+        let limiter = DhtOutboundRateLimiter::try_with_interval(half, 2 * half).unwrap();
+        let start = Instant::now();
+        let mut refused = 0;
+        let mut waiting = Vec::new();
+        for _ in 0..100 {
+            let mut wait = Box::pin(limiter.wait(address(1)));
+            match now(&mut wait).await {
+                None => waiting.push(wait),
+                Some(answer) => refused += usize::from(answer == Err(DhtAddressBusy)),
+            }
+        }
+        assert_eq!((refused, waiting.len()), (94, 2));
+        assert_eq!((limiter.refused(), limiter.waiting()), (94, 2));
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        // The others are not affected, and once it is less busy, neither is this one.
+        assert_eq!(limiter.wait(address(2)).await, Ok(()));
+        for wait in waiting {
+            assert_eq!(wait.await, Ok(()));
+        }
+        assert_eq!(start.elapsed(), 2 * half);
+        assert_eq!(limiter.wait(address(1)).await, Ok(()));
+        assert_eq!((limiter.refused(), limiter.waiting()), (94, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn who_gives_up_does_not_wait_any_more_and_was_not_refused() {
+        let limiter = DhtOutboundRateLimiter::new();
+        for _ in 0..4 {
+            limiter.wait(address(1)).await.unwrap();
+        }
+        let mut wait = Box::pin(limiter.wait(address(1)));
+        assert_eq!(now(&mut wait).await, None);
+        assert_eq!(limiter.clone().waiting(), 1);
+        drop(wait);
+        assert_eq!((limiter.waiting(), limiter.refused()), (0, 0));
+        // This one is refused because of its own deadline.
+        let too_soon = limiter.wait_until(address(1), Instant::now()).await;
+        assert_eq!(too_soon, Err(DhtRateLimitWaitError::WouldExceedDeadline));
+        assert_eq!((limiter.waiting(), limiter.refused()), (0, 1));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn who_would_wait_longer_than_anybody_may_is_refused_at_once() {
         let limiter = DhtOutboundRateLimiter::new();
@@ -820,7 +521,7 @@ mod tests {
         for number in 0..30 {
             let limiter = limiter.clone();
             waits.spawn(async move {
-                let turn = limiter.wait(IPV4_A).await;
+                let turn = limiter.wait(address(1)).await;
                 (number, turn, started.elapsed().as_secs())
             });
         }
@@ -836,7 +537,6 @@ mod tests {
         }
     }
 
-    /// One that was refused takes no place in the line, and other addresses don't notice.
     #[tokio::test(start_paused = true)]
     async fn a_refused_turn_costs_nobody_a_turn() {
         let limiter = DhtOutboundRateLimiter::new();
@@ -844,211 +544,87 @@ mod tests {
         let mut waits = tokio::task::JoinSet::new();
         for _ in 0..24 {
             let limiter = limiter.clone();
-            waits.spawn(async move { limiter.wait(IPV4_A).await });
+            waits.spawn(async move { limiter.wait(address(1)).await });
         }
         tokio::task::yield_now().await;
         for _ in 0..100 {
-            assert_eq!(limiter.wait(IPV4_A).await, Err(DhtAddressBusy));
+            assert_eq!(limiter.wait(address(1)).await, Err(DhtAddressBusy));
         }
-        assert_eq!(limiter.wait(IPV4_B).await, Ok(()));
+        assert_eq!(limiter.wait(address(2)).await, Ok(()));
         let almost = Duration::from_millis(999);
         tokio::time::advance(almost).await;
-        assert_eq!(limiter.wait(IPV4_A).await, Err(DhtAddressBusy));
+        assert_eq!(limiter.wait(address(1)).await, Err(DhtAddressBusy));
         tokio::time::advance(Duration::from_secs(1) - almost).await;
-        assert_eq!(limiter.wait(IPV4_A).await, Ok(()));
+        assert_eq!(limiter.wait(address(1)).await, Ok(()));
         assert_eq!(started.elapsed(), Duration::from_secs(21));
         assert!(waits.join_all().await.iter().all(Result::is_ok));
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_later_deadline_does_not_make_the_longest_wait_longer() {
-        let limiter = DhtOutboundRateLimiter::with_policy(
-            Duration::from_secs(1),
-            1,
-            10,
-            Duration::from_secs(20),
-            Duration::from_secs(1),
-        );
-        limiter.wait(IPV4_A).await.unwrap();
+        let second = Duration::from_secs(1);
+        let limiter = DhtOutboundRateLimiter::try_with_interval(second, second).unwrap();
+        for _ in 0..4 {
+            limiter.wait(address(1)).await.unwrap();
+        }
         let next = tokio::spawn({
             let limiter = limiter.clone();
-            async move { limiter.wait(IPV4_A).await }
+            async move { limiter.wait(address(1)).await }
         });
         tokio::task::yield_now().await;
+        let much_later = Instant::now() + 60 * second;
         assert_eq!(
-            limiter
-                .wait_until(IPV4_A, Instant::now() + Duration::from_secs(60))
-                .await,
+            limiter.wait_until(address(1), much_later).await,
             Err(DhtRateLimitWaitError::WouldExceedDeadline)
         );
         assert_eq!(next.await.unwrap(), Ok(()));
     }
 
+    /// Only the last place in the line can go back, because the later ones have their time already.
+    /// So if the first of two gives up before the second, its token is lost. That allows less than
+    /// the rate, and never more.
     #[tokio::test(start_paused = true)]
-    async fn insufficient_deadline_does_not_mutate_bucket_and_exact_schedule_remains_available() {
-        let limiter = DhtOutboundRateLimiter::with_policy(
-            Duration::from_secs(1),
-            1,
-            10,
-            Duration::from_secs(20),
-            OUTBOUND_LONGEST_WAIT,
-        );
-        let now = Instant::now();
-        limiter.wait(IPV4_A).await.unwrap();
+    async fn a_place_goes_back_only_from_the_end_of_the_line() {
+        for (last_goes_first, next_turn) in [(true, 1), (false, 2)] {
+            let limiter = DhtOutboundRateLimiter::new();
+            for _ in 0..4 {
+                limiter.wait(address(1)).await.unwrap();
+            }
+            let start = Instant::now();
+            let mut first = Box::pin(limiter.wait(address(1)));
+            let mut last = Box::pin(limiter.wait(address(1)));
+            assert_eq!(now(&mut first).await, None);
+            assert_eq!(now(&mut last).await, None);
+            if last_goes_first {
+                drop(last);
+                drop(first);
+            } else {
+                drop(first);
+                drop(last);
+            }
+            limiter.wait(address(1)).await.unwrap();
+            assert_eq!(start.elapsed(), Duration::from_secs(next_turn));
+        }
+    }
 
-        let bucket = limiter
-            .per_ip
-            .get_at(rate_limit_key(IPV4_A), Instant::now());
-        let before = {
-            let state = lock(&bucket.state);
-            (state.tokens, state.last, state.last_event)
+    /// What it says now, if it does.
+    async fn now<F: Future + Unpin>(future: &mut F) -> Option<F::Output> {
+        tokio::select! {
+            biased;
+            output = future => Some(output),
+            () = ready(()) => None,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_needs_no_send_bound_on_its_cancellation() {
+        let limiter = DhtOutboundRateLimiter::new();
+        let here = std::rc::Rc::new(());
+        let cancellation = async move {
+            let _here = here;
+            pending::<()>().await;
         };
-
-        assert_eq!(
-            limiter
-                .wait_until(IPV4_A, now + Duration::from_millis(999))
-                .await,
-            Err(DhtRateLimitWaitError::WouldExceedDeadline)
-        );
-        {
-            let state = lock(&bucket.state);
-            assert_eq!((state.tokens, state.last, state.last_event), before);
-        }
-
-        let exact = tokio::spawn({
-            let limiter = limiter.clone();
-            async move {
-                limiter
-                    .wait_until(IPV4_A, now + Duration::from_secs(1))
-                    .await
-            }
-        });
-        tokio::task::yield_now().await;
-        assert!(!exact.is_finished());
-        tokio::time::advance(Duration::from_secs(1)).await;
-        assert_eq!(exact.await.unwrap(), Ok(()));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn typed_cancellation_while_sleeping_rolls_back_the_reservation() {
-        let limiter = DhtOutboundRateLimiter::with_policy(
-            Duration::from_secs(1),
-            1,
-            10,
-            Duration::from_secs(20),
-            OUTBOUND_LONGEST_WAIT,
-        );
-        limiter.wait(IPV4_A).await.unwrap();
-
-        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
-        let waiting = tokio::spawn({
-            let limiter = limiter.clone();
-            async move {
-                limiter
-                    .wait_with(IPV4_A, None, async move {
-                        let _ = cancel_rx.await;
-                    })
-                    .await
-            }
-        });
-        tokio::task::yield_now().await;
-        assert!(!waiting.is_finished());
-        cancel_tx.send(()).unwrap();
-        assert_eq!(
-            waiting.await.unwrap(),
-            Err(DhtRateLimitWaitError::Cancelled)
-        );
-
-        let replacement = tokio::spawn({
-            let limiter = limiter.clone();
-            async move { limiter.wait(IPV4_A).await }
-        });
-        tokio::task::yield_now().await;
-        assert!(!replacement.is_finished());
-        tokio::time::advance(Duration::from_secs(1)).await;
-        replacement.await.unwrap().unwrap();
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn dropping_latest_wait_removes_only_its_scheduled_delay() {
-        let limiter = DhtOutboundRateLimiter::with_policy(
-            Duration::from_secs(1),
-            1,
-            10,
-            Duration::from_secs(20),
-            OUTBOUND_LONGEST_WAIT,
-        );
-        limiter.wait(IPV4_A).await.unwrap();
-
-        let pending = tokio::spawn({
-            let limiter = limiter.clone();
-            async move { limiter.wait(IPV4_A).await }
-        });
-        tokio::task::yield_now().await;
-        assert!(!pending.is_finished());
-        pending.abort();
-        assert!(pending.await.unwrap_err().is_cancelled());
-
-        let replacement = tokio::spawn({
-            let limiter = limiter.clone();
-            async move { limiter.wait(IPV4_A).await }
-        });
-        tokio::task::yield_now().await;
-        assert!(!replacement.is_finished());
-        tokio::time::advance(Duration::from_secs(1)).await;
-        replacement.await.unwrap().unwrap();
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn canceling_an_older_wait_does_not_over_restore_a_later_one() {
-        let limiter = DhtOutboundRateLimiter::with_policy(
-            Duration::from_secs(1),
-            1,
-            10,
-            Duration::from_secs(20),
-            OUTBOUND_LONGEST_WAIT,
-        );
-        limiter.wait(IPV4_A).await.unwrap();
-
-        let older = tokio::spawn({
-            let limiter = limiter.clone();
-            async move { limiter.wait(IPV4_A).await }
-        });
-        tokio::task::yield_now().await;
-        let later = tokio::spawn({
-            let limiter = limiter.clone();
-            async move { limiter.wait(IPV4_A).await }
-        });
-        tokio::task::yield_now().await;
-        older.abort();
-        assert!(older.await.unwrap_err().is_cancelled());
-
-        tokio::time::advance(Duration::from_secs(1)).await;
-        tokio::task::yield_now().await;
-        assert!(!later.is_finished());
-        tokio::time::advance(Duration::from_secs(1)).await;
-        later.await.unwrap().unwrap();
-    }
-
-    #[test]
-    fn cloned_inbound_limiter_serializes_concurrent_burst_consumption() {
-        let limiter = DhtInboundRateLimiter::new();
-        let barrier = Arc::new(Barrier::new(33));
-        let mut threads = Vec::new();
-        for _ in 0..32 {
-            let limiter = limiter.clone();
-            let barrier = Arc::clone(&barrier);
-            threads.push(thread::spawn(move || {
-                barrier.wait();
-                limiter.allow(IPV4_A)
-            }));
-        }
-        barrier.wait();
-        let admitted = threads
-            .into_iter()
-            .map(|thread| thread.join().unwrap())
-            .filter(|admitted| *admitted)
-            .count();
-        assert_eq!(admitted, 10);
+        let wait = limiter.wait_with(address(1), None, cancellation);
+        assert_eq!(wait.await, Ok(()));
     }
 }

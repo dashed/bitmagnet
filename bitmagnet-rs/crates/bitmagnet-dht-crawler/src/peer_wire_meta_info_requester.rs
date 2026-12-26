@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bendy::decoding::{Decoder, Object};
-use bitmagnet_dht::{ConnectError, Id20, Reach};
+use bitmagnet_dht::{Door, Id20, NotPublic};
 use bitmagnet_metadata_exchange::{
     Asked, Assembly, Complete, Greeted, Header, Next, Refused, HELLO_SIZE, TOO_LARGE,
 };
@@ -119,8 +119,8 @@ impl fmt::Display for DhtPeerWireMetaInfoRequesterStage {
 /// Typed failure returned by [`DhtPeerWireMetaInfoRequester`]. What a peer has sent is only in it as a [`ShortText`].
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum DhtPeerWireMetaInfoRequesterError {
-    #[error("peer-wire metainfo requester supports IPv4 peers only, got {0}")]
-    UnsupportedAddressFamily(SocketAddr),
+    #[error("no connection was opened: {0}")]
+    Refused(#[from] NotPublic),
     #[error("peer-wire metainfo request for {peer} timed out after {timeout:?}")]
     RequestTimeout {
         peer: SocketAddrV4,
@@ -135,7 +135,7 @@ pub(crate) enum DhtPeerWireMetaInfoRequesterError {
     Connect {
         peer: SocketAddrV4,
         #[source]
-        source: ConnectError,
+        source: io::Error,
     },
     #[error("{stage} for {peer} failed: {source}")]
     Io {
@@ -206,11 +206,12 @@ pub(crate) struct DhtPeerWireMetaInfoRequester {
     peer_id: Id20,
     budget: Budget,
     config: DhtPeerWireMetaInfoRequesterConfig,
+    door: Door,
 }
 
 impl DhtPeerWireMetaInfoRequester {
     #[must_use]
-    pub(crate) const fn with_config(
+    pub(crate) fn with_config(
         peer_id: Id20,
         budget: Budget,
         config: DhtPeerWireMetaInfoRequesterConfig,
@@ -219,7 +220,12 @@ impl DhtPeerWireMetaInfoRequester {
             peer_id,
             budget,
             config,
+            door: Door::default(),
         }
+    }
+
+    pub(crate) const fn door(&self) -> &Door {
+        &self.door
     }
 
     async fn request_ipv4_with_connector<C, S>(
@@ -272,18 +278,18 @@ impl DhtMetaInfoRequester for DhtPeerWireMetaInfoRequester {
         info_hash: Id20,
         peer: SocketAddr,
     ) -> Result<DhtHeldInfo, RequestMetaInfoCollaboratorError> {
-        let SocketAddr::V4(peer) = peer else {
-            return Err(Box::new(
-                DhtPeerWireMetaInfoRequesterError::UnsupportedAddressFamily(peer),
-            ));
+        let answer = async {
+            let to = self.door.pass(peer)?;
+            let peer = to.addr();
+            let opened = to.connect();
+            let connection = async {
+                let opened = opened.await;
+                opened.map_err(|source| DhtPeerWireMetaInfoRequesterError::Connect { peer, source })
+            };
+            self.request_ipv4_with_connector(info_hash, peer, connection)
+                .await
         };
-        let connection = async {
-            let opened = Reach::Public.connect(peer.into()).await;
-            opened.map_err(|source| DhtPeerWireMetaInfoRequesterError::Connect { peer, source })
-        };
-        self.request_ipv4_with_connector(info_hash, peer, connection)
-            .await
-            .map_err(|error| Box::new(error) as RequestMetaInfoCollaboratorError)
+        answer.await.map_err(|error| Box::new(error) as _)
     }
 }
 
@@ -772,10 +778,7 @@ mod tests {
             .expect_err("IPv6 must be rejected");
         assert!(error
             .downcast_ref::<DhtPeerWireMetaInfoRequesterError>()
-            .is_some_and(|error| matches!(
-                error,
-                DhtPeerWireMetaInfoRequesterError::UnsupportedAddressFamily(_)
-            )));
+            .is_some_and(|error| matches!(error, DhtPeerWireMetaInfoRequesterError::Refused(_))));
     }
 
     /// This machine stands for all addresses that nobody on the public network has.
@@ -792,14 +795,9 @@ mod tests {
             .expect_err("this machine must be refused");
         assert!(error
             .downcast_ref::<DhtPeerWireMetaInfoRequesterError>()
-            .is_some_and(|error| matches!(
-                error,
-                DhtPeerWireMetaInfoRequesterError::Connect {
-                    source: ConnectError::Refused(_),
-                    ..
-                }
-            )));
+            .is_some_and(|error| matches!(error, DhtPeerWireMetaInfoRequesterError::Refused(_))));
         assert_eq!(here.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(requester.door().refused(), 1);
     }
 
     /// Answers each request with the same bytes, and notes how much memory is held when it comes.

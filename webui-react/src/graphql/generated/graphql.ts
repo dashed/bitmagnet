@@ -1181,6 +1181,7 @@ export type TorrentContentSearchQuery = {
         publishedAt: string;
         torrent: {
           __typename?: "Torrent";
+          createdAt: string;
           fileExtensions: Array<string>;
           filesCount?: number | null;
           magnetUri: string;
@@ -1304,6 +1305,7 @@ export type TorrentDetailQuery = {
         episodes?: { __typename?: "Episodes"; label: string } | null;
         torrent: {
           __typename?: "Torrent";
+          createdAt: string;
           name: string;
           size: number;
           filesStatus: FilesStatus;
@@ -1629,6 +1631,7 @@ export const TorrentContentSearchDocument = new TypedDocumentString(`
         dhtLastSeenAt
         publishedAt
         torrent {
+          createdAt
           fileExtensions
           filesCount
           magnetUri
@@ -1739,6 +1742,7 @@ export const TorrentDetailDocument = new TypedDocumentString(`
           label
         }
         torrent {
+          createdAt
           name
           size
           filesStatus

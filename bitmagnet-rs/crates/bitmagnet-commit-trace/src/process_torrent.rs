@@ -197,7 +197,7 @@ impl Recorder {
     }
 
     async fn record_with(
-        mut observer: Observer,
+        observer: Observer,
         run: &str,
         torrents: Vec<Torrent>,
     ) -> Result<Self, RecordError> {
@@ -208,7 +208,7 @@ impl Recorder {
                 .iter()
                 .map(|torrent| Ok((torrent.label.clone(), filed_under(&image, torrent)?)))
                 .collect::<Result<_, RecordError>>()?,
-            blocked: in_filter(&mut observer, &torrents).await?,
+            blocked: in_filter(&observer, &torrents).await?,
         };
         let mut recorder = Self {
             observer,
@@ -397,7 +397,7 @@ impl Recorder {
     /// blocked before the run counts only once the run has deleted it.
     async fn blocked(&mut self, state: &Map<String, Value>) -> Result<Vec<String>, RecordError> {
         let deleted = state["deleted"].as_array().expect("a set");
-        let mut blocked = in_filter(&mut self.observer, &self.torrents).await?;
+        let mut blocked = in_filter(&self.observer, &self.torrents).await?;
         blocked.retain(|label| {
             !self.before.blocked.contains(label) || deleted.contains(&json!(label))
         });
@@ -486,13 +486,13 @@ fn trace_of(run: &str, dir: Option<OsString>) -> Result<Trace, RecordError> {
 
 /// Those of `torrents` whose hash is blocked now, by label.
 async fn in_filter(
-    observer: &mut Observer,
+    observer: &Observer,
     torrents: &[Torrent],
 ) -> Result<BTreeSet<String>, RecordError> {
     let hashes: Vec<InfoHash> = (torrents.iter())
         .map(|torrent| torrent.info_hash.parse().expect("an info hash"))
         .collect();
-    let blocked = blocked(observer.connection(), &hashes).await?;
+    let blocked = blocked(observer.reader(), &hashes).await?;
     let torrents = torrents.iter().zip(&hashes);
     Ok(torrents
         .filter(|(_, hash)| blocked.contains(hash))

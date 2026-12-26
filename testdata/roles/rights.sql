@@ -1,12 +1,11 @@
--- The rights on tables, columns and functions of the public schema that the roles named like $1 have:
--- what each is, as GRANT and REVOKE write it, and whose. The tables that a test makes for itself, named
--- `test_`, are left out. So is USAGE on the schema and on types: everybody has it, unless a deployment
--- takes it away.
+-- Rights granted to the roles in $1, in the form GRANT and REVOKE take. A test can pass a pattern
+-- in $2 to leave out its fixture tables. This inventory covers tables, columns and functions.
+-- It omits USAGE on schemas and types.
 SELECT rights.what, quote_ident(roles.rolname) AS whose
 FROM (
   SELECT format('%s ON %s', acl.privilege_type, class.oid::regclass) AS what, acl.grantee
   FROM pg_class AS class, aclexplode(class.relacl) AS acl
-  WHERE class.relname NOT LIKE 'test\_%'
+  WHERE $2::text IS NULL OR class.relname NOT LIKE $2
   UNION ALL
   SELECT
     format('%s (%I) ON %s', acl.privilege_type, attribute.attname, attribute.attrelid::regclass),
@@ -18,5 +17,5 @@ FROM (
   WHERE acl.grantee <> function.proowner
 ) AS rights
 JOIN pg_roles AS roles ON roles.oid = rights.grantee
-WHERE roles.rolname LIKE $1
+WHERE roles.rolname = ANY($1)
 ORDER BY rights.what, whose

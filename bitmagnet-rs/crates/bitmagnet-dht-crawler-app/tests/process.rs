@@ -72,8 +72,8 @@ fn a_signal_ends_the_crawler_well() {
     crawler.ends_with(0);
 }
 
-/// The filter of blocked torrents belongs to the role that made it. A crawler that can't read it would
-/// say that it is ready, drop each hash that it finds, and save nothing.
+/// The filter of blocked torrents belongs to the role that made it. A crawler that cannot read
+/// the filter must fail before it reports readiness.
 #[tokio::test]
 #[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL pointing at a disposable, fully migrated PostgreSQL"]
 async fn a_crawler_starts_only_with_its_rights_on_the_filter() {

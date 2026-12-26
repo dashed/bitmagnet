@@ -19,6 +19,7 @@ fn a_failure_is_unknown_if_and_only_if_the_batch_can_have_been_committed() {
     let (timed_out, time_is_up) = (kani::any(), kani::any());
     let stage = kani::any_where(|&stage: &u8| stage < 4);
     let error = match stage {
+        0 if timed_out && kani::any() => BatchError::NotRun(BoundedError::NoConnection),
         0 => BatchError::NotRun(any_bounded(timed_out)),
         1 => BatchError::NotCommitted(CommitError::RolledBack(any_bounded(timed_out))),
         2 => BatchError::NotCommitted(CommitError::Unknown(any_bounded(timed_out))),

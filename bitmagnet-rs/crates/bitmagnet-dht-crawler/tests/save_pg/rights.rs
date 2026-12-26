@@ -140,7 +140,8 @@ async fn everything(
 async fn needless(database: &Database, listed: usize) -> Vec<String> {
     let rights: Vec<(String, String)> =
         sqlx::query_as(include_str!("../../../../../testdata/roles/rights.sql"))
-            .bind(database.crawler_options.get_username())
+            .bind(vec![database.crawler_options.get_username()])
+            .bind(r"test\_%")
             .fetch_all(&database.pool)
             .await
             .expect("read the rights");
