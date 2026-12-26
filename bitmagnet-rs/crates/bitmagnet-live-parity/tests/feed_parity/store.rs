@@ -1,9 +1,9 @@
 //! The torrents that both servers read. They are made from a fixed seed, so a request that fails
 //! once fails again.
 
+use bitmagnet_campaign::prelude::*;
 use bitmagnet_live_parity::names::{free_text, release_name, Pieces};
 use bitmagnet_model::{file_extension_from_path, serialize_files, BlobFile};
-use ephyra::prelude::*;
 use sqlx::PgPool;
 
 const SEEDED: &str = "2024-01-02 03:04:05.123456+00";

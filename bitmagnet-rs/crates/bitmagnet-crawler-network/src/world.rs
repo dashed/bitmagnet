@@ -122,11 +122,24 @@ pub enum Fate {
     Either,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct World {
     /// The first one is the one that a crawler is told about.
     pub nodes: Vec<Node>,
     pub torrents: Vec<Torrent>,
+    /// How long each node wants to be left alone after it has named its hashes, in whole seconds.
+    pub interval: Duration,
+}
+
+impl Default for World {
+    /// Nobody is there.
+    fn default() -> Self {
+        Self {
+            nodes: Vec::new(),
+            torrents: Vec::new(),
+            interval: Duration::from_secs(10),
+        }
+    }
 }
 
 impl World {
@@ -304,6 +317,8 @@ pub struct Shape {
     pub banned_torrents: Share,
     /// They appear one after the other in this time, and nodes leave in it.
     pub appear_within: Duration,
+    /// See [`World::interval`].
+    pub interval: Duration,
 }
 
 impl Default for Shape {
@@ -331,6 +346,7 @@ impl Default for Shape {
             blocked_torrents: 0,
             banned_torrents: 0,
             appear_within: Duration::ZERO,
+            interval: World::default().interval,
         }
     }
 }
@@ -374,6 +390,7 @@ impl Shape {
         let mut world = World {
             nodes: (0..self.nodes).map(|number| self.node(number)).collect(),
             torrents: (0..self.torrents).map(|n| self.torrent(n)).collect(),
+            interval: self.interval,
         };
         world.spread(self.copies);
         world
@@ -471,6 +488,7 @@ mod tests {
             let world = World {
                 nodes: nodes.to_vec(),
                 torrents: vec![torrent(peers)],
+                ..World::default()
             };
             world.fate_of(0)
         };
@@ -496,6 +514,7 @@ mod tests {
         let mut world = World {
             nodes: vec![node.clone()],
             torrents: vec![torrent(&[PeerDoes::Gives])],
+            ..World::default()
         };
         assert_eq!(world.fate_of(0), Fate::Found);
         assert_eq!(world.fate_of_counts(0), Fate::Lost);

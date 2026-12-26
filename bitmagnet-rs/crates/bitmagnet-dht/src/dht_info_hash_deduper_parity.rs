@@ -13,7 +13,7 @@ const FIXTURE_BYTES: &[u8] =
     include_bytes!("../../../../testdata/parity/dht/dht_crawler_ignore_hashes.jsonl");
 const GO_MOD: &str = include_str!("../../../../go.mod");
 const GO_SUM: &str = include_str!("../../../../go.sum");
-const FIXTURE_SHA256: &str = "04611d86655bc844bd41fb9fb9ff4e514008af06416a5cf0cb598b68a5ce7ed7";
+const FIXTURE_SHA256: &str = "13f5eec7e3749d79732f8d2181d65b36ec3b8ebff486240e3aca8e84ad8610b7";
 const FIXTURE_IDS: [&str; 2] = [
     "production_source_filter_and_probabilistic_scope_contract",
     "fresh_production_filter_adjacent_duplicates",
@@ -60,11 +60,11 @@ const SOURCE_DIGESTS: [(&str, &str); 7] = [
     ),
     (
         "internal/dhtcrawler/crawler.go",
-        "4165213d40d4cf8fe84c20b763fff8d271781229ff7270e57a6056aacbe446e7",
+        "cdbe9ec768c909309834ba30e2329980169d0058086e10d988d0f8b8cbd88360",
     ),
     (
         "internal/dhtcrawler/factory.go",
-        "7cae22f53c257ab06dc34ea22a02917c2bee881be7d00a13d0006cb56f51d4ef",
+        "c21d0f76eacb3b5e8bac15bbcd8ca4d790d3c239da06b0668ca6f0c3da763d65",
     ),
     (
         "internal/dhtcrawler/sample_infohashes.go",
@@ -72,7 +72,7 @@ const SOURCE_DIGESTS: [(&str, &str); 7] = [
     ),
     (
         "internal/protocol/id.go",
-        "e1947e2b4af4cc008f5bb8cf5000ebfe784a82e119cb0418c2a74c3ed5f8c26f",
+        "2258d8a0ef4ba12175248d5845227cdc957da969038d3a5d2d26aa3354d13ce3",
     ),
 ];
 
