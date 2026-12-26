@@ -70,7 +70,7 @@ pub struct DhtCrawlerTargetRotator {
 }
 
 /// Where the next target comes from.
-pub(crate) type DhtCrawlerTargetSource =
+pub type DhtCrawlerTargetSource =
     Box<dyn FnMut(&mut [u8; 20]) -> Result<(), getrandom::Error> + Send>;
 
 impl DhtCrawlerTargetRotator {

@@ -357,18 +357,19 @@ mod tests {
 
     #[tokio::test]
     async fn a_peer_that_refuses_a_datagram_does_not_fail_the_next_receive() {
-        let transport = TokioIpv4UdpTransport::bind_loopback().await.unwrap();
+        let socket = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
+        let transport = TokioIpv4UdpTransport::on(Arc::clone(&socket) as _).unwrap();
         let local_addr = transport.local_addr();
         let (mut receiver, _sender) = transport.into_parts();
         let peer = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let peer_addr = peer.local_addr().unwrap();
         drop(peer);
         // With one fixed peer, Linux reports the refusal too.
-        receiver.socket.connect(peer_addr).await.unwrap();
-        receiver.socket.send(b"nobody listens").await.unwrap();
+        socket.connect(peer_addr).await.unwrap();
+        socket.send(b"nobody listens").await.unwrap();
         let refusal = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
-                if let Some(refusal) = receiver.socket.take_error().unwrap() {
+                if let Some(refusal) = socket.take_error().unwrap() {
                     break refusal;
                 }
                 tokio::task::yield_now().await;
@@ -378,7 +379,7 @@ mod tests {
         assert!(is_about_one_peer(&refusal), "{refusal}");
 
         // This one waits in front of the datagram.
-        receiver.socket.send(b"nobody listens").await.unwrap();
+        socket.send(b"nobody listens").await.unwrap();
         let peer = std::net::UdpSocket::bind(peer_addr).unwrap();
         peer.send_to(b"here", local_addr).unwrap();
         let mut buffer = vec![0; MAX_INBOUND_DATAGRAM_BYTES];
