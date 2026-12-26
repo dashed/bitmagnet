@@ -33,8 +33,8 @@ import old_list
 ROOT = Path(__file__).resolve().parent.parent
 LIST = Path(__file__).with_suffix(".txt")
 EXAMPLE = "pool_calls"
-# The one place that puts a limit on what it does with a pool.
-LIMITED = ("bitmagnet-db", "bounded::")
+# The one file that puts a limit on what it does with a pool.
+LIMITED = "crates/bitmagnet-db/src/bounded.rs:"
 POOL = r"(?:\w+::)*Pool<(?:\w+::)*Postgres>"
 # What a pool can do without asking PostgreSQL. A program that ends closes it, and has a limit for that.
 HARMLESS = {"clone", "close", "close_event", "connect_options", "is_closed", "num_idle", "options", "size"}
@@ -139,7 +139,7 @@ def ask():
         for inside, called, place in calls(text):
             if kind == "example":
                 example.add(f"{inside} {called}")
-            elif not (package == LIMITED[0] and inside.startswith(LIMITED[1])):
+            elif not place.startswith(LIMITED):
                 found[package][f"{target}::{inside} {called}" if kind == "bin" else f"{inside} {called}"].add(place)
     return found, example
 
