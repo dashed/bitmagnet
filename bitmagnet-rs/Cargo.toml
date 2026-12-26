@@ -119,7 +119,6 @@ url = "2"
 # Layered config provider-stack selected in
 # docs/dev/rust-rewrite/03-ecosystem-mapping.md §7 (defaults < file < env).
 # The explicit strcase env-key mapping, not Figment, is the compatibility contract.
-figment = { version = "0.10", features = ["yaml", "env"] }
 
 # Database. NOTE: sqlx 0.7+ split the combined `runtime-tokio-rustls` feature
 # into separate `runtime-*` and `tls-*` features. Before 0.9.1, a `BEGIN` that was
