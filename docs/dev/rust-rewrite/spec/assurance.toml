@@ -1315,6 +1315,26 @@ priority = "P2"
 target = 3
 
 [[guarantee]]
+id = "second-statement"
+part = "Search and storage"
+promise = "A read with two statements gets the first answer that comes and leaves neither running, and slow reads don't take the connections from each other"
+owner = ["bitmagnet-rs/crates/bitmagnet-db/src/racer.rs"]
+spec = ["docs/dev/rust-rewrite/spec/two_statements.spock"]
+programs = ["bitmagnet-api", "bitmagnet-graphql"]
+levels = [1, 2, 3]
+state = "No program uses it yet. The search of `bitmagnet-service` is to be the first."
+evidence = ["model two_statements::*", "driver two_statements::*", "test racer_pg::*"]
+planted = ["planted/two-statements.toml"]
+bounds = "Three reads and up to three connections. The statements of the driver wait for locks, so how long a real search takes is not a part of it. That both statements have the same answer is up to whoever writes them."
+bypasses = "Whoever takes a connection of the same pool by other means. Then the kept one can be missing."
+missing = "A proof about the real choice of what starts next."
+change = "Who may start a statement is decided by a function without I/O, of the reads that wait and the places that are left."
+technique = "Kani on that function, for any number of reads and connections."
+accept = "The designs that the model refuses are refused by the proof as well."
+priority = "P2"
+target = 5
+
+[[guarantee]]
 id = "path-index-order"
 rules = ["path-index-order"]
 part = "Search and storage"
