@@ -58,7 +58,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | DHT crawler | [What all peers together have sent stays within one limit of memory until it is saved, and the requests never all wait for each other](#peer-memory) | L1, L2 | L5 | P1 |
 | DHT crawler | [The ID of a node is never taken for the hash of a torrent, nor the other way round](#identities) | none | L4 | P2 |
 | Queue | [Each job settles once, whoever fails, disconnects or dies, with Go beside it, through the handoff and back. A job past its deadline fails for good](#queue-one-owner) | L1, L2, L3 | L4 | P1 |
-| Queue | [After a change of a torrent whose transaction calls `ensure_process_torrent_jobs`, a job reads it](#queue-covers-change) | L1, L2, L3 | L3 | P0 |
+| Queue | [At commit, each payload requested by `ensure_process_torrent_jobs` has a waiting job. A worker that processes it reads after the commit](#queue-covers-change) | L1, L2, L3 | L3 | P0 |
 | Queue | [Every program that changes a torrent calls `ensure_process_torrent_jobs` in the same transaction](#every-change-asks) | none | L4 | P0 |
 | Queue | [Splitting, a retry, a crash or a lost reply never loses a torrent of a job](#worker-keeps-torrents) | L1, L2, L3 | L5 | P1 |
 | Queue | [Each torrent of a job is saved, deleted, gone or in exactly one job that follows, or the job itself stays in the queue or has failed. Splitting a job ends](#job-plan) | L4, L5 | L5 | P0 |
@@ -762,20 +762,19 @@ Each job settles once, whoever fails, disconnects or dies, with Go beside it, th
 
 ### queue-covers-change
 
-After a change of a torrent whose transaction calls `ensure_process_torrent_jobs`, a job reads it.
+At commit, each payload requested by `ensure_process_torrent_jobs` has a waiting job. A worker that processes it reads after the commit.
 
 - **Owner:** `migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql`, `bitmagnet-rs/crates/bitmagnet-queue/src/producer_pg.rs`
 - **Programs:** `bitmagnet-api`, `bitmagnet-dht-crawler-app`, `bitmagnet-importer`, `bitmagnet-processor`
-- **Choke points:** `ensure_process_torrent_jobs\(` only in `bitmagnet-queue/src/producer_pg.rs`; `ensure_jobs_beside_claim\(` only in `bitmagnet-queue/src/claim.rs`; `ensure_jobs_due_now\(` only in `bitmagnet-queue/src/producer_pg.rs`, `bitmagnet-service/src/changes/reprocess.rs`
+- **Choke points:** `ensure_process_torrent_jobs\(` only in `bitmagnet-queue/src/producer_pg.rs`; `ensure_jobs_beside_claim\(` only in `bitmagnet-queue/src/claim.rs`; `ensure_jobs_due_now\(` only in `bitmagnet-queue/src/producer_pg.rs`, `bitmagnet-service/src/changes/reprocess.rs`; `(?i)insert\s+into\s+(public\.)?queue_jobs` only in `bitmagnet-queue/src/producer_pg.rs`
 - **Ways around it:** none known
-- **Now:** L1, L2, L3. The crawlers and importers of Go and Rust call it when they save torrents. The batch job calls it too. When the `process_torrent` worker splits a job it passes the fingerprint of the job it holds, so a child with the same fingerprint gets its own job ([#356](https://github.com/dashed/bitmagnet/pull/356)). Only the JSON API asks for `due_now`, when a user reprocesses individual torrents ([#36](https://github.com/dashed/bitmagnet/issues/36)). The jobs are then due at the commit. The list of writers is in `every-change-asks`.
+- **Now:** L1, L2, L3. The crawlers and importers of Go and Rust call it when they save torrents. The batch job calls it too. When the `process_torrent` worker splits a job it passes the fingerprint of the job it holds, so a child with the same fingerprint gets a different waiting job ([#356](https://github.com/dashed/bitmagnet/pull/356)). Only the JSON API asks for `due_now`, when a user reprocesses individual torrents ([#36](https://github.com/dashed/bitmagnet/issues/36)). Each job is then pending with its tries restored and due by the requested time. The list of writers is in `every-change-asks`.
 - **Specification:** `docs/dev/rust-rewrite/spec/ensure_job.spock`, `docs/dev/rust-rewrite/spec/job_splits.spock`, `docs/dev/rust-rewrite/spec/job_due_now.spock`, `bitmagnet-lean/Bitmagnet/Queue/EnsureJob.lean`
-- **Evidence:** `model ensure_job::*`, `driver ensure_job::*`, `model job_splits::*`, `driver job_splits::*`, `model job_due_now::*`, `driver job_due_now::*`, `theorem Bitmagnet.Queue.EnsureJob.*`
-- **Runs too, and counts for no level:** `generated ensure_job`
-- **Refused:** L2: 14 in the same campaigns; L3: 11 in the same campaigns
-- **Bounds:** None for the theorems. Two torrents and three transactions in the model, 60 runs of the driver in each of three setups, and 3,000 generated calls that nobody disturbs. For a job that is replaced by others, 80, 40 and 4 runs of two real workers, the first ones beside the call of the crawler, with up to three jobs. The program no longer has the order of statements from before migration 45, so a copy of them in the test takes it. For a job that is due now, one torrent, two users and the crawler.
-- **Missing:** A proof about the function itself. It is written in PL/pgSQL, and the theorems are about a definition in Lean.
-- **Architecture:** None. One function in the database adds a job, or holds one that waits.
+- **Evidence:** `model ensure_job::*`, `driver ensure_job::*`, `model job_splits::*`, `driver job_splits::*`, `model job_due_now::*`, `driver job_due_now::*`, `theorem Bitmagnet.Queue.EnsureJob.*`, `generated ensure_job`
+- **Refused:** L2: 14 in the same campaigns; L3: 11 in the same campaigns; 19 bugs planted in the code by [`planted/ensure-job.toml`](spec/planted/ensure-job.toml), when somebody starts them; 2 bugs planted in the code by [`planted/job-due-now.toml`](spec/planted/job-due-now.toml), when somebody starts them
+- **Bounds:** The safety theorems cover arbitrary finite runs. The progress model has two torrents, two callers, three calls, one give-back, one rollback and one worker failure, with weakly fair caller and worker steps. The driver takes 60 runs in each of five setups. The comparison generates 3,000 isolated calls. For a job that is replaced by others, 80, 40 and 4 runs of two real workers, the first ones beside the call of the crawler, with up to three jobs. The program no longer has the order of statements from before migration 45, so a copy of them in the test takes it. For a job that is due now, one torrent, two users and the crawler.
+- **Missing:** The proof covers a Lean definition. PostgreSQL runs the PL/pgSQL function. The theorems assume jobs have no deadline. At commit the rule supplies a waiting job. An eventual read also needs worker progress and a job that avoids permanent failure. The generated comparison uses distinct due times within each payload.
+- **Architecture:** Keep the choice in SQL. The insert with ON CONFLICT and the look with SKIP LOCKED depend on locks held until commit. Moving each choice of another copy to Rust adds a round trip and leaves Go callers needing the same rule.
 - **Way to L3:** Spock drives the real function. Lean proves the rule for any number of jobs, workers and changes, about a definition that is compared with the function.
 - **Done when:** Each planted bug in the function is refused by the driver, the comparison or a test.
 

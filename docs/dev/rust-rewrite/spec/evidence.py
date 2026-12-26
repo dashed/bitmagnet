@@ -380,7 +380,7 @@ def bugs_for_tests(name):
         for catch in bug.unproven:
             folder = proof_controls.folder_of(bug)
             lines |= {f"proof {proof_controls.promises(folder)[name]}" for name in catch.loses}
-        # A role is beside the workspace.
+        # Roles and migrations are beside the workspace.
         yield posixpath.normpath(f"bitmagnet-rs/{bug.file}"), lines
 
 

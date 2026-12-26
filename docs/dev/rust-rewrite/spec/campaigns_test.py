@@ -1400,7 +1400,7 @@ class KaniControls(unittest.TestCase):
 
 class PlantedBugs(unittest.TestCase):
     """With stand-ins for cargo, Spock, go and psql. The code that they get says how the only test ends, and
-    the only driver."""
+    the only driver. A function in the database can say it too."""
 
     CARGO = r"""#!/bin/sh
 program="$CARGO_TARGET_DIR/program" server="$CARGO_TARGET_DIR/server"
@@ -1436,7 +1436,7 @@ fails() {
   exit 101
 }
 elsewhere() { panicked worker "it is 2"; panicked a::b "it is 3"; }
-case "$(cat "$program" "$server")" in
+case "$(cat "$program" "$server" "$CARGO_TARGET_DIR/function" 2>/dev/null)" in
 *two*) fails panicked a::b "it is 2, not 1" ;;
 *sides*) fails panicked a::b "the sides differ
   left: 2
@@ -1503,7 +1503,16 @@ cd "$(dirname "$0")/../../bitmagnet-rs"
 driver="$(cargo test -p one --no-run)"
 cat crates/one/src/lib.rs
 """
-    def plant(self, *bugs, code="fine", also="", command="run", catch=None, program="", first=None):
+    PSQL = """#!/bin/sh
+echo "$*" >> "$CARGO_TARGET_DIR/../sql"
+case "$*" in
+*"CREATE DATABASE"*) rm -f "$CARGO_TARGET_DIR/function" ;;
+*) echo "$*" > "$CARGO_TARGET_DIR/function" ;;
+esac
+"""
+
+    def plant(self, *bugs, code="fine", also="", command="run", catch=None, program="", first=None,
+              file="crates/one/src/lib.rs", migrations=()):
         """The exit code, what was printed, the results, and the databases."""
         listed = (f'{also if also.startswith("bugs_on") else ""}[programs.p]\ncargo = "-p one"\nlimit = 2\n'
                   f'databases = {{ DATABASE = "some_test" }}\n{program}\n[programs.d]\nspec = "some"\nlimit = 2\n'
@@ -1511,19 +1520,21 @@ cat crates/one/src/lib.rs
         for bug in bugs:
             message = "left: 2 right: 1" if bug == "sides" else "it is 2"
             catches = catch or f'program = "p", test = "a::b", message = "{message}"'
-            listed += (f'[[bugs]]\nname = "{bug}"\nfile = "crates/one/src/lib.rs"\n'
+            listed += (f'[[bugs]]\nname = "{bug}"\nfile = "{file}"\n'
                        f'edits = [{{ old = "fine", new = "{bug}" }}]\ncaught_by = [{{ {catches} }}]\n')
         with tempfile.TemporaryDirectory() as scratch:
             scratch = Path(scratch)
             source = scratch / "repository/bitmagnet-rs/crates/one/src/lib.rs"
             spec = scratch / "repository/docs/spec"
-            for folder in (scratch / "bin", scratch / "target", source.parent, spec):
+            for folder in (scratch / "bin", scratch / "target", source.parent, spec, scratch / "repository/migrations"):
                 folder.mkdir(parents=True)
+            for name, text in dict(migrations).items():
+                (scratch / "repository/migrations" / name).write_text(text)
             source.write_text(code)
             (scratch / "some.toml").write_text(listed)
             for file, does in ((scratch / "bin/cargo", self.CARGO), (scratch / "bin/spock", self.SPOCK),
                                (spec / "drive-one.sh", self.SCRIPT),
-                               (scratch / "bin/psql", f'#!/bin/sh\necho "$*" >> {scratch}/sql\n')):
+                               (scratch / "bin/psql", self.PSQL)):
                 file.write_text(does)
                 file.chmod(0o755)
             around = {"PATH": f"{scratch}/bin:{os.environ['PATH']}", "CARGO_TARGET_DIR": str(scratch / "target"),
@@ -1547,6 +1558,9 @@ cat crates/one/src/lib.rs
                 except SystemExit as error:
                     ended = str(error.code)
             self.assertEqual(source.read_text(), code)
+
+            for name, text in dict(migrations).items():
+                self.assertEqual((scratch / "repository/migrations" / name).read_text(), text)
 
             def kept(name):
                 return (scratch / name).read_text() if (scratch / name).exists() else ""
@@ -1643,6 +1657,43 @@ cat crates/one/src/lib.rs
             "broken": (False, "the compiler says something else: error: it is broken"),
             "killed": (False, "the compiler says something else: it does not build: cargo says no more"),
             "two": (False, "the compiler takes it")}))
+
+    def test_only_a_numbered_migration_can_replace_a_function_in_a_test_database(self):
+        for file in ("../migrations/f.sql", "../migrations/2_f.txt", "../other/2_f.sql",
+                     "../migrations/sub/2_f.sql", "../migrations/../other/2_f.sql"):
+            with self.subTest(file=file):
+                ended, _, rows, _, sql = self.plant("two", file=file)
+                self.assertEqual(ended, "some.toml: two: expected a workspace file, a role or a numbered SQL migration")
+                self.assertEqual((rows, sql), ([], ""))
+        ended, _, rows, _, sql = self.plant(
+            "two", file="../migrations/2_f.sql", catch='program = "d", driver = "t", ends = "diverges", at = "up"')
+        self.assertEqual(ended, "some.toml: two: a migration needs a test database for each check")
+        self.assertEqual((rows, sql), ([], ""))
+
+    def test_a_bug_in_a_function_of_the_database(self):
+        def creates(*functions, down="", body="fine"):
+            return "-- +goose Up\n" + "".join(
+                f"CREATE FUNCTION public.{name}(\n) RETURNS bigint\nAS $function$\n{body}\n$function$;\n"
+                for name in functions) + f"-- +goose Down\nCREATE FUNCTION public.old(\n) {body}\n{down}"
+
+        def plant(*bugs, **migrations):
+            return self.plant(*bugs, file="../migrations/2_f.sql",
+                              migrations={f"{name[1:]}.sql": text for name, text in migrations.items()})
+
+        ended, _, rows, databases, sql = plant("two", "three", "well", _2_f=creates("f"))
+        self.assertEqual((ended, {row["bug"]: row["said"] for row in rows}), (1, {
+            "two": "it is 2, not 1", "three": "the test says something else: it is 3", "well": "the test passes"}))
+        # Each has its own database, and the first run has the function as it is.
+        changed = [part.split("\nAS $function$\n")[1].split("\n")[0]
+                   for part in sql.split("CREATE OR REPLACE FUNCTION public.f(")[1:]]
+        self.assertEqual((databases.count("some_test"), sql.count("CREATE DATABASE"), changed),
+                         (4, 4, ["two", "three", "well"]))
+        # A later one that has the function only on its way back doesn't matter.
+        self.assertEqual(plant("two", _2_f=creates("f"), _1_f=creates("f"), _3_g=creates("g", down="public.f("))[0], 0)
+        self.assertEqual(plant("two", _2_f=creates("f"), _3_new=creates("f"))[0],
+                         "two: public.f is another one since 3_new.sql")
+        self.assertEqual(plant("two", _2_f=creates("f", "g"))[0], "2_f.sql creates 2 functions, and a bug needs one")
+        self.assertIn("`fine` is 0 times in the code", plant("two", _2_f=creates("f", body="other"))[0])
 
     def test_helpers(self):
         builds = r'printf "#!/bin/sh\necho \"$PWD${CI-, no CI}\"" > "$OUT"'

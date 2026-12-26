@@ -13,7 +13,7 @@ code does the same on the inputs that it tried. Where nothing compares the two, 
 | Rule                                     | Definitions and theorems                                                                                     | Code                                                                                                   | Comparison                                                                                                                    |
 | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------- |
 | The batch planner                        | [`BatchPlan.lean`](Bitmagnet/Queue/BatchPlan.lean), [`BatchPlanner.lean`](Bitmagnet/Queue/BatchPlanner.lean) | `bitmagnet-batch-plan`. In `bitmagnet-queue`: `batch.rs`, parts of `batch_handler.rs`, `message.rs`    | [`Conformance/BatchPlanner.lean`](Conformance/BatchPlanner.lean) beside `tests/lean_batch_planner.rs`                         |
-| A job reads each change                  | [`Bitmagnet/Queue/EnsureJob.lean`](Bitmagnet/Queue/EnsureJob.lean)                                           | `ensure_process_torrent_jobs` of migration 38, and what `claim.rs` and Go's queue server do with a job | [`Conformance/EnsureJob.lean`](Conformance/EnsureJob.lean) beside `tests/lean_ensure_job.rs`, for a call that nobody disturbs |
+| A job reads each change                  | [`Bitmagnet/Queue/EnsureJob.lean`](Bitmagnet/Queue/EnsureJob.lean)                                           | `ensure_process_torrent_jobs` of migration 45, and what `claim.rs` and Go's queue server do with a job | [`Conformance/EnsureJob.lean`](Conformance/EnsureJob.lean) beside `tests/lean_ensure_job.rs`, for a call that nobody disturbs |
 | A torrent is written only as it was read | [`Bitmagnet/Blocking/Versions.lean`](Bitmagnet/Blocking/Versions.lean)                                       | `hold_unchanged` in `versions.rs` of `bitmagnet-blocking`, beside any other transactions               | [`Conformance/Versions.lean`](Conformance/Versions.lean) beside `versions/beside_lean.rs`, step by step                       |
 
 ## Running it
@@ -107,9 +107,9 @@ copy of the handler's, because the real one asks PostgreSQL. `drive-batch-worker
 
 ## A job reads each change
 
-Whoever changes a torrent calls `ensure_process_torrent_jobs` in the same transaction. The promise is that once
-this transaction has committed, a job reads the change. Workers and other callers go on all the time, so the
-definition has two parts:
+Whoever changes a torrent calls `ensure_process_torrent_jobs` in the same transaction. When it commits, a job
+for each requested payload must be waiting. A worker can claim that job only after the commit. The model
+covers a call both on its own and alongside other transactions.
 
 - `Step` is one statement of any transaction, or a part of one: a call, a worker, or the cleanup. A `Run` is any
   number of steps, by any number of transactions, in any order that the rules of PostgreSQL allow.
@@ -120,9 +120,17 @@ definition has two parts:
 
 - **`a_job_reads_what_was_committed`.** When a call has committed, each payload that it asked for has a job that
   waits. At any later moment, that job still waits, or a worker has claimed it since, or its worker has ended it:
-  as `processed`, after a read that saw this transaction, or as `failed`.
-- **It isn't empty.** `a_call_adds_the_job`, `a_call_locks_a_job_that_waits` and `a_call_adds_a_copy` each show a
-  call that commits.
+  as `processed`, after a read that saw this transaction, or as `failed`. If the call asked with `due_now`, the job
+  has at the commit what a new one would have: it is pending with all its tries, and due no later and with no
+  worse priority than the call said. That stays so until a worker claims it. If the call names the job that its own
+  worker has claimed, the one that waits is another.
+- **`only_a_retry_or_due_now_moves_a_job`.** In this model, a worker that returns a claimed job or
+  a call with `due_now` may change an existing turn. The return is `retry` in Lean. It supplies the next
+  turn, which can include a delay with the same status and retry count. A call without `due_now` leaves
+  the turn as the worker set it. A call with it never makes a waiting job later.
+- **It isn't empty.** `a_call_adds_the_job`, `a_call_locks_a_job_that_waits`, `a_call_pulls_a_job_that_waits` and
+  `a_call_adds_a_copy` each show a call that commits. In `a_worker_names_its_job_and_adds_a_copy` a worker puts its
+  own job back: it adds number 2, and then ends the one that it has claimed.
 - **Each rule is needed.** Without it there is a run that loses a change: a call commits, in the end no job is
   active and none has failed, and whoever has read the torrents did so before the commit.
 
@@ -132,17 +140,22 @@ definition has two parts:
   | `without_a_lock_a_change_is_lost`                 | the look locks the job that waits                    |
   | `without_the_lock_until_the_end_a_change_is_lost` | the lock stays until the commit                      |
   | `without_a_claim_first_a_change_is_lost`          | a worker claims the job before it reads the torrents |
+  | `without_the_name_a_change_is_lost`               | a worker that has not settled its job names it       |
 
 - **`a_copy_is_added_beside_jobs_that_run`.** A call adds a second job only after a look that saw all lower
   numbers active, and that passed over every job it saw. It passes over a job only while another transaction runs
-  it, or when it has ended.
-- **`a_call_alone`.** A call that nobody disturbs adds what `alone` says, or raises the error that it says.
+  it or gives it another turn, or when it has ended, or if the call names it. With `due_now`, also while another call
+  holds it.
+- **`a_call_alone`.** Suppose only this call takes steps. No open transaction has added a job or changed a turn.
+  The caller has either claimed no job or named its one unsettled claim. With `due_now`, no other transaction
+  holds a job `FOR SHARE`. If the call returns or raises an error, `alone` predicts the jobs it adds or the error
+  it raises. The comparison also checks the turns.
 
 **Not true**, each shown by a `known_limit_` theorem:
 
 - The number of a copy doesn't say how many jobs run. A call can reach the limit of copies though no two jobs
   have ever run at the same time: it is enough that a worker claims each job just when the look comes to it, and
-  gives it back.
+  gives it back. `due_now` doesn't change that.
 - Number 1 is added without a look, also if a copy waits. Then two jobs read the same torrents.
 
 **A read isn't yet a result.** The theorem ends where a worker has read the change. If another worker has read the
@@ -151,8 +164,9 @@ it runs beside the job that was there. `known_limit_the_older_answer_can_win` in
 [`same_torrent.spock`](../docs/dev/rust-rewrite/spec/same_torrent.spock) shows it, and #48 is about the fix.
 One worker that runs one job at a time doesn't have the problem.
 
-**What it says about time: nothing.** No theorem says that a worker ever claims the job. One that has failed may
-wait for hours, and one that has used up its tries ends as `failed`.
+**When a job is due.** The bound with `due_now` is the requested `run_after`. The job is due by the commit
+if that time has passed on the database clock. No theorem says that a worker ever claims or reads the job.
+Without `due_now`, a job that has failed may wait for hours. One that has used up its tries ends as `failed`.
 
 ### What it assumes
 
@@ -164,30 +178,34 @@ wait for hours, and one that has used up its tries ends as `failed`.
 | A transaction commits all that it did at one moment, or nothing                                                                                                              | [3.4, Transactions](https://www.postgresql.org/docs/16/tutorial-transactions.html)                    |
 
 The third one decides whether a look can hold a job that has ended. So it was tried with the function of migration
-38 on PostgreSQL 16.16, with a stop between the snapshot of the look and its locks. A worker runs the job when the
+43 on PostgreSQL 16.16, with a stop between the snapshot of the look and its locks. A worker runs the job when the
 look begins, and then:
 
-| The job meanwhile                    | The look       | The call     |
-| ------------------------------------ | -------------- | ------------ |
-| ends as `processed`, committed       | passes it over | adds a job   |
-| goes to `retry`, committed           | locks it       | adds nothing |
-| is given back by a rollback          | locks it       | adds nothing |
-| is marked `processed`, not committed | passes it over | adds a copy  |
-| still runs                           | passes it over | adds a copy  |
+| The job meanwhile                    | The look       | The call     | With `due_now`                                   |
+| ------------------------------------ | -------------- | ------------ | ------------------------------------------------ |
+| ends as `processed`, committed       | passes it over | adds a job   | the same                                         |
+| goes to `retry`, committed           | locks it       | adds nothing | it is pending and due, as the worker has left it |
+| is given back by a rollback          | locks it       | adds nothing | it is pending and due                            |
+| is marked `processed`, not committed | passes it over | adds a copy  | the same                                         |
+| still runs                           | passes it over | adds a copy  | the same                                         |
+
+"As the worker has left it" means that the update starts from the newest version of the row: a better priority that
+came with the `retry` stays. `a_job_that_fails_during_the_look_becomes_due` in `tests/ensure_job/due_now.rs` tests the
+second line.
 
 In the first case PostgreSQL keeps the lock on the ended row until the call commits. The model has no such lock.
 Only the cleanup could meet it, and it skips rows that are locked.
 
 Of our code. No theorem covers any of it:
 
-| Of our code                                                                                               | Checked by                                                                                                                                                                                                                                                                                                                                                      |
-| --------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| A worker claims a job before it reads the torrents                                                        | Two tests with each real worker: `claims_first.rs` in `bitmagnet-processor`, and `claims_first_integration_test.go` in `internal/queue/server`. One stops the worker at its first read of a torrent, and by then the job must be locked. In the other a torrent changes while the worker waits to claim the job, and what it writes must follow from the change |
-| Only the worker that has claimed a job ends it                                                            | The driver of [`both_workers.spock`](../docs/dev/rust-rewrite/spec/both_workers.spock), with Go's queue server and the Rust worker on one queue. After each step, the state of each job must be as in the model, in which only the worker that holds a job ends it                                                                                              |
-| The cleanup deletes only jobs that have ended, and skips locked rows                                      | `TestCleanupDeletesOverdueJobs` and `TestCleanupLeavesALockedJob`, for Go's cleanup                                                                                                                                                                                                                                                                             |
-| A caller claims no job after a call, and has settled its own job before it asks for the same one          | Read. Go's crawler and importer claim no job at all. The batch job has claimed one of another queue, and calls it in a transaction of its own. The Rust worker calls it to split the job that it has claimed. There the type `Held` gives out the transaction only once the job is marked as ended                                                              |
-| A caller rolls back after an error of the function, and doesn't go back to a savepoint from before a call | Read, for all four                                                                                                                                                                                                                                                                                                                                              |
-| A fingerprint belongs to one payload and one number                                                       | Taken for granted. It is a SHA-256 of the payload, and of `#` and the number for a copy. A payload is JSON, so it never ends like that                                                                                                                                                                                                                          |
+| Of our code                                                                                                                    | Checked by                                                                                                                                                                                                                                                                                                                                                                                      |
+| ------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A worker claims a job before it reads the torrents                                                                             | Two tests with each real worker: `claims_first.rs` in `bitmagnet-processor`, and `claims_first_integration_test.go` in `internal/queue/server`. One stops the worker at its first read of a torrent, and by then the job must be locked. In the other a torrent changes while the worker waits to claim the job, and what it writes must follow from the change                                 |
+| Only the worker that has claimed a job ends it                                                                                 | The driver of [`both_workers.spock`](../docs/dev/rust-rewrite/spec/both_workers.spock), with Go's queue server and the Rust worker on one queue. After each step, the state of each job must be as in the model, in which only the worker that holds a job ends it                                                                                                                              |
+| The cleanup deletes only jobs that have ended, and skips locked rows                                                           | `TestCleanupDeletesOverdueJobs` and `TestCleanupLeavesALockedJob`, for Go's cleanup                                                                                                                                                                                                                                                                                                             |
+| A caller claims no job after a call. Of the jobs that it asks for, it has settled each one that it has claimed, or it names it | Read. Go's crawler and importer claim no job at all. The batch job has claimed one of another queue, and calls it in a transaction of its own. The Rust worker calls it to split the job that it has claimed. Only the type `Held` has that transaction. It names the job in the one call that it makes, and settles it after that. `cases::a_job_that_puts_itself_back_waits_again` tests that |
+| A caller rolls back after an error of the function, and doesn't go back to a savepoint from before a call                      | Read, for all four                                                                                                                                                                                                                                                                                                                                                                              |
+| A fingerprint belongs to one payload and one number                                                                            | Taken for granted. It is a SHA-256 of the payload, and of `#` and the number for a copy. A payload is JSON, so it never ends like that                                                                                                                                                                                                                                                          |
 
 A purge, and a reprocess that empties the queue first, delete jobs that wait as well. That is what they are for,
 and then the change is not read. A caller may call as often as it likes.
@@ -206,7 +224,7 @@ the same steps, and its driver takes them with the real function on PostgreSQL:
 | `adds_a_copy`                             | `seesNone`, and the insert                                                                                        |
 | `commit`, `roll_back`                     | `commits`, `rollsBack`                                                                                            |
 | `claim`                                   | `claims`, `reads`                                                                                                 |
-| `finish`                                  | `marks` as `processed`, `commits`. If it puts torrents back, the steps of a call come before the commit           |
+| `finish`                                  | `marks` as `processed`, `commits`. If it puts torrents back, the steps of a call that names the job come first    |
 | `fail`                                    | `marks` as `retry` and `commits`, or `rollsBack`                                                                  |
 
 The gaps:
@@ -214,25 +232,43 @@ The gaps:
 - **The parts of one look** are steps in both models, but the driver takes a look as a whole. Two tests in
   `tests/ensure_job/cases.rs` stop the real function in between.
 - **The end as `failed`, and the cleanup** are only in Lean.
-- That the two models have the same steps is from reading them.
+- **`pulls`**, the step that makes a waiting job due, isn't in `ensure_job.spock`. In
+  [`job_due_now.spock`](../docs/dev/rust-rewrite/spec/job_due_now.spock) it is the part of `looks` with `due_now`, and
+  its driver takes that with the real function too.
+- That the models have the same steps is from reading them.
 
 ### Left out
 
 - **Deadlocks.** An insert also waits for a worker that has settled the same job and not committed yet. So a call
-  for jobs A and B, and a worker that has settled B and asks for A, can wait for each other. PostgreSQL then ends
+  for jobs A and B, and a worker that has settled B and then asks for A, can wait for each other. PostgreSQL then ends
   one of the two with `40P01`. That was tried. No change is saved without a job, as that transaction is rolled
-  back as a whole. In Lean, a step that would wait can't be taken, and no theorem says that a call comes to its
-  end.
-- **Which of several jobs that wait is locked.** The function takes the one that is due first, and the model any.
-- **Rights, the delay, the priority and the number of tries** of a job, and the count that the function returns.
+  back as a whole. The Rust worker names its job and settles it last, and
+  [`job_splits.spock`](../docs/dev/rust-rewrite/spec/job_splits.spock) is about that. In Lean, a step that would wait
+  can't be taken, and no theorem says that a call comes to its end.
+- **Which of several jobs that wait is taken.** The function takes the one that is due first. In `Step` it is any of
+  them. The comparison gives copies of a payload distinct times. On a tie for first place, `pull` in `alone`
+  updates every tied job and PostgreSQL updates just one.
+  The PostgreSQL test `a_user_makes_one_of_two_tied_copies_due` accepts either winner and
+  requires exactly one reset after commit.
+- **Rights, the most tries that a job may have**, and the count that the function returns.
+- **A deadline.** A job that is past its own ends as `failed` when a worker claims it, and `due_now` doesn't move a
+  deadline. No producer sets one, so the theorems are about jobs without. The comparison checks that the function sets
+  none, and `only_in` in the matrix keeps other Rust code from adding jobs.
 - **An insert that is dropped without an error**, such as by a trigger. The limit of 1,000 rounds is for that.
 - **Stricter isolation levels.** There, a job that has changed since the snapshot is an error.
 
 **The comparison** makes 3,000 queues with Ephyra: up to five copies of four payloads, some of them waiting, some
-claimed by another session, some in `retry`, some ended, and now and then the full hundred. In most of them the
-two limits in the function are lower, which is the only change to it. After each call these must be as in Lean:
-the jobs that it added or the error, and the queue after the end. Each payload must also have a job that no other
-session can claim before the commit.
+claimed by a worker, some held by another caller, some in `retry`, some ended, and now and then the full hundred.
+Half of the calls ask with `due_now`, and some name a job that their own transaction has claimed. For such a call,
+the comparison locks the active row and passes its fingerprint. Among active rows the fingerprint identifies
+one row. The caller keeps its lock and settles the job only after the call. The comparison also tries
+`due_now` while a different caller holds a job `FOR SHARE`, outside the assumptions of `a_call_alone`.
+In both cases the program is told that the look passes over the job.
+
+Most cases lower the two limits in the function, its only change. The comparison checks the added jobs or
+the error, then the state, tries, time in hours and priority of each job after commit or rollback. Before a
+successful commit it also checks that each requested payload has a newly added job or one held against
+another session's claim.
 
 ## A torrent is written only as it was read
 
@@ -331,9 +367,6 @@ A transaction that writes an association, a hint or a source twice locks the tor
 although the key is the same: the version of the row is its own then, and PostgreSQL checks the foreign key again.
 `World.step` has a write and a lock as two steps, and the program takes both for such a write. The theorems hold for
 both, in any order.
-
-The definition also has `deleteOnceFree`, a call that waits for whoever holds a torrent. The worker deleted like that in
-its timed flush, which is gone. No code does it any more, so nothing compares it.
 
 - **1,500 generated histories**, with three torrents and up to three open transactions beside ours. Each kind of step
   and each answer has to come up in at least one of a hundred, or the test fails. In four of ten, others may add
