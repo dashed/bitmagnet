@@ -1,0 +1,203 @@
+# The IDs of the open queries of the DHT. The proofs in bitmagnet-proofs/QueryIds have to stop at each of these bugs,
+# and so does the test with generated histories. What the registry makes of the crate is in dht-transactions.toml.
+
+[programs.ids]
+cargo = "-p bitmagnet-query-ids --test specification"
+
+[[bugs]]
+name = "an ID that is in use is given out"
+file = "crates/bitmagnet-query-ids/src/lib.rs"
+edits = [
+  { old = '''
+            Slot::Free => false,
+            Slot::Waiting { .. } | Slot::Answered { .. } => true,
+            Slot::Resting { until, .. } => now < *until,''', new = '''
+            Slot::Free | Slot::Waiting { .. } | Slot::Answered { .. } => false,
+            Slot::Resting { until, .. } => now < *until,''' },
+]
+caught_by = [
+  { proof = "has_taken_spec", loses = ["every_history", "an_id_is_given_out_again_only_after_its_rest", "no_query_is_answered_twice", "a_query_is_refused_only_if_each_id_is_taken", "an_id_is_free_after_its_rest"] },
+  { program = "ids", test = "each_answer_is_that_of_the_specification", message = "taken left: false right: true" },
+]
+
+[[bugs]]
+name = "an ID that rests is given out"
+file = "crates/bitmagnet-query-ids/src/lib.rs"
+edits = [
+  { old = "            Slot::Resting { until, .. } => now < *until,", new = "            Slot::Resting { .. } => false," },
+]
+caught_by = [
+  { proof = "has_taken_spec", loses = ["every_history", "an_id_is_given_out_again_only_after_its_rest", "no_query_is_answered_twice", "a_query_is_refused_only_if_each_id_is_taken", "an_id_is_free_after_its_rest"] },
+  { program = "ids", test = "each_answer_is_that_of_the_specification", message = "taken left: false right: true" },
+]
+
+[[bugs]]
+name = "an ID rests a moment too long"
+file = "crates/bitmagnet-query-ids/src/lib.rs"
+edits = [
+  { old = "            Slot::Resting { until, .. } => now < *until,", new = "            Slot::Resting { until, .. } => now <= *until," },
+]
+caught_by = [
+  { proof = "has_taken_spec", loses = ["every_history", "an_id_is_given_out_again_only_after_its_rest", "no_query_is_answered_twice", "a_query_is_refused_only_if_each_id_is_taken", "an_id_is_free_after_its_rest"] },
+  { program = "ids", test = "each_answer_is_that_of_the_specification", message = "taken left: true right: false" },
+]
+
+[[bugs]]
+name = "only half of the IDs are looked at"
+file = "crates/bitmagnet-query-ids/src/lib.rs"
+edits = [
+  { old = "let mut left = places;", new = "let mut left = places / 2;" },
+]
+caught_by = [
+  { proof = "untaken_spec", loses = ["every_history", "an_id_is_given_out_again_only_after_its_rest", "no_query_is_answered_twice", "a_query_is_refused_only_if_each_id_is_taken"] },
+  { program = "ids", test = "each_answer_is_that_of_the_specification", message = "refused although an ID is free" },
+]
+
+[[bugs]]
+name = "the search begins at 0"
+file = "crates/bitmagnet-query-ids/src/lib.rs"
+edits = [
+  { old = "let mut place = if first < places { first } else { 0 };", new = "let mut place = 0;" },
+]
+caught_by = [
+  { proof = "untaken_spec", loses = ["every_history", "an_id_is_given_out_again_only_after_its_rest", "no_query_is_answered_twice", "a_query_is_refused_only_if_each_id_is_taken"] },
+  { program = "ids", test = "each_answer_is_that_of_the_specification", message = "the ID that it would like to have" },
+]
+
+[[bugs]]
+name = "another node's answer counts"
+file = "crates/bitmagnet-query-ids/src/lib.rs"
+edits = [
+  { old = '''
+            Slot::Waiting { asked, way } => {
+                if asked == from {''', new = '''
+            Slot::Waiting { asked, way } => {
+                if asked == from || now > 0 {''' },
+]
+caught_by = [
+  { proof = "answer_spec", loses = ["every_history", "an_id_is_given_out_again_only_after_its_rest", "no_query_is_answered_twice", "the_first_answer_reaches_its_own_query"] },
+  { program = "ids", test = "each_answer_is_that_of_the_specification", message = "First(0), not a mismatch" },
+]
+
+[[bugs]]
+name = "a second answer is called late"
+file = "crates/bitmagnet-query-ids/src/lib.rs"
+edits = [
+  { old = '''
+                if asked == from {
+                    Answer::Second''', new = '''
+                if asked == from {
+                    Answer::Late''' },
+]
+caught_by = [
+  { proof = "answer_spec", loses = ["every_history", "an_id_is_given_out_again_only_after_its_rest", "no_query_is_answered_twice", "the_first_answer_reaches_its_own_query"] },
+  { program = "ids", test = "each_answer_is_that_of_the_specification", message = "Late, not the second" },
+]
+
+[[bugs]]
+name = "an answer is late however long its ID has rested"
+file = "crates/bitmagnet-query-ids/src/lib.rs"
+edits = [
+  { old = "if now < until && asked == from {", new = "if asked == from {" },
+]
+caught_by = [
+  { proof = "answer_spec", loses = ["every_history", "an_id_is_given_out_again_only_after_its_rest", "no_query_is_answered_twice", "the_first_answer_reaches_its_own_query"] },
+  { program = "ids", test = "each_answer_is_that_of_the_specification", message = "Late, not unknown" },
+]
+
+[[bugs]]
+name = "another node's answer ends the query"
+file = "crates/bitmagnet-query-ids/src/lib.rs"
+edits = [
+  { old = '''
+                    self.slots[place] = Slot::Waiting { asked, way };
+                    Answer::Mismatch { asked }''', new = '''
+                    let _ = way;
+                    Answer::Mismatch { asked }''' },
+]
+caught_by = [
+  { proof = "answer_spec", loses = ["every_history", "an_id_is_given_out_again_only_after_its_rest", "no_query_is_answered_twice", "the_first_answer_reaches_its_own_query"] },
+  { program = "ids", test = "each_answer_is_that_of_the_specification", message = "open left: false right: true" },
+]
+
+[[bugs]]
+name = "the ID of a query that has ended is free at once"
+file = "crates/bitmagnet-query-ids/src/lib.rs"
+edits = [
+  { old = "Some(until) => Slot::Resting { asked, until },", new = '''
+Some(until) => {
+                    let _ = (asked, until);
+                    Slot::Free
+                }''' },
+]
+caught_by = [
+  { proof = "end_spec", loses = ["every_history", "an_id_is_given_out_again_only_after_its_rest", "no_query_is_answered_twice", "an_id_is_free_after_its_rest"] },
+  { program = "ids", test = "each_answer_is_that_of_the_specification", message = "taken left: false right: true" },
+]
+
+[[bugs]]
+name = "the ID of a query that was never sent rests"
+file = "crates/bitmagnet-query-ids/src/lib.rs"
+edits = [
+  { old = "None => Slot::Free,", new = "None => Slot::Resting { asked, until: 1000 }," },
+]
+caught_by = [
+  { proof = "end_spec", loses = ["every_history", "an_id_is_given_out_again_only_after_its_rest", "no_query_is_answered_twice", "an_id_is_free_after_its_rest"] },
+  { program = "ids", test = "each_answer_is_that_of_the_specification", message = "taken left: true right: false" },
+]
+
+[[bugs]]
+name = "a query stays open after its end"
+file = "crates/bitmagnet-query-ids/src/lib.rs"
+edits = [
+  { old = '''
+            Slot::Waiting { asked, .. } | Slot::Answered { asked } => match until {
+                Some(until) => Slot::Resting { asked, until },
+                None => Slot::Free,
+            },''', new = '''
+            Slot::Waiting { asked, .. } | Slot::Answered { asked } => {
+                let _ = until;
+                Slot::Answered { asked }
+            }''' },
+]
+caught_by = [
+  { proof = "end_spec", loses = ["every_history", "an_id_is_given_out_again_only_after_its_rest", "no_query_is_answered_twice", "an_id_is_free_after_its_rest"] },
+  { program = "ids", test = "each_answer_is_that_of_the_specification", message = "open left: true right: false" },
+]
+
+[[bugs]]
+name = "an ID that rests counts as open"
+file = "crates/bitmagnet-query-ids/src/lib.rs"
+edits = [
+  { old = '''
+            Slot::Free | Slot::Resting { .. } => false,
+            Slot::Waiting''', new = '''
+            Slot::Free => false,
+            Slot::Resting { .. } | Slot::Waiting''' },
+]
+caught_by = [
+  { proof = "has_open_spec", loses = ["count_open_is_true", "is_open_is_true"] },
+  { program = "ids", test = "each_answer_is_that_of_the_specification", message = "open left: true right: false" },
+]
+
+[[bugs]]
+name = "the last ID is never given out"
+file = "crates/bitmagnet-query-ids/src/lib.rs"
+edits = [
+  { old = "let ids = last as usize + 1;", new = "let ids = last as usize;" },
+]
+caught_by = [
+  { proof = "new_spec", loses = ["every_history", "an_id_is_given_out_again_only_after_its_rest", "no_query_is_answered_twice"] },
+  { program = "ids", test = "each_answer_is_that_of_the_specification", message = "refused although an ID is free" },
+]
+
+[[bugs]]
+name = "the last place isn't counted"
+file = "crates/bitmagnet-query-ids/src/lib.rs"
+edits = [
+  { old = "        while place < self.slots.len() {", new = "        while place + 1 < self.slots.len() {" },
+]
+caught_by = [
+  { proof = "count_open_spec", loses = ["count_open_is_true"] },
+  { program = "ids", test = "each_answer_is_that_of_the_specification", message = "how many are open" },
+]

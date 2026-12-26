@@ -186,6 +186,8 @@ const en = {
     filesLoading: "Loading files",
     filesMatchCount: "{{count}} of {{total}} files match",
     filesNoInfo: "No file information is available for this torrent.",
+    filesNotKept: "This torrent has {{total}} file, and it isn't listed here.",
+    filesNotKept_other: "This torrent has {{total}} files, too many to list them here.",
     fileSortAscending: "Asc",
     fileSortDescending: "Desc",
     filesPage: "Page {{page}} of {{totalPages}}",
@@ -222,6 +224,7 @@ const en = {
     loading: "Loading...",
     notFound: "Not found",
     retry: "Retry",
+    temporary: "Not possible right now. Try again in a moment.",
     title: "Something went wrong",
   },
   facets: {
