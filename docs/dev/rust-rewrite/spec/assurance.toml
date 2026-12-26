@@ -603,18 +603,31 @@ promise = "Metadata from a peer is put together completely and in order, or not 
 owner = ["bitmagnet-rs/crates/bitmagnet-metadata-exchange/src/lib.rs"]
 spec = ["docs/dev/rust-rewrite/spec/metadata_exchange.spock", "bitmagnet-proofs/MetadataExchange/Spec.lean"]
 programs = ["bitmagnet-dht-crawler-app"]
-levels = [2, 3, 4]
+levels = [2, 3, 4, 5]
 evidence = ["model metadata_exchange::*", "driver metadata_exchange::*", "generated metadata_exchange", "proof bitmagnet_metadata_exchange.*"]
+planted = ["planted/metadata-exchange.toml"]
+controls = "CI plants bugs in the Rust code, translates it again, and Lean refuses the proofs. A test of the crate gives a wrong answer for each of them. Among them: a piece behind the ones that come after it, a rejection that is passed over, a limit that is off by one, a hash that isn't compared, and every peer refused."
 state = "All decisions between the first bytes to a peer and the comparison are in one crate without I/O. There are theorems about its translated code, for every size, every message and every order: no panic, no more bytes than the metadata has, each piece in its place, and a peer that sends each piece once is heard. They rest on Charon and Aeneas for the translation, which nothing proves. Recorded answers of Go run through the crate too."
 by_construction = "Each step takes the one before it: the greeting, the offer, the assembly, the complete pieces, the metadata. So nothing goes on after a refusal, only a complete assembly can be joined, and the hash goes with it from the first step to the last. Nobody outside the crate can make one of these but the first."
 bounds = "The theorems have none for the crate. Sockets, time limits, bencode and the length of a message are outside of it, and only driven: metadata with one to three pieces and up to six messages in the model, up to four pieces in the histories."
-missing = "Level 5 is not claimed yet. Lean and the tests of the crate have refused 24 bugs that were planted in it, but only once, and CI does not plant them yet. How many peers are asked for one hash is still decided in `request_meta_info.rs`."
+missing = "Outside of the proof: the socket, the time limits, bencode and the length of a message. How many peers are asked for one hash is still decided in `request_meta_info.rs`."
 change = "The crate is new."
 technique = "Aeneas translates the real code into Lean. Spock drives the real requester with a peer that lies, and Ephyra cuts what the peer sends anywhere."
 accept = "Official Lean accepts the proofs in CI, the translation is made again and compared there, and each planted bug in the Rust code breaks a proof."
 priority = "P1"
 target = 5
 needs = ["[#228](https://github.com/dashed/bitmagnet/issues/228)"]
+
+[guarantee.states]
+"proof bitmagnet_metadata_exchange.every_exchange" = "Whatever a peer sends, no step panics or overflows, and metadata comes out exactly if the specification has some, and then the same"
+"proof bitmagnet_metadata_exchange.metadata_is_for_the_hash_that_was_asked_for" = "Metadata comes only from a peer that answered about the hash that it was asked for, and it goes to the comparison with that hash"
+"proof bitmagnet_metadata_exchange.metadata_is_the_pieces_in_order" = "The metadata is as long as the peer has offered, and each piece of it is what a message brought under that number"
+"proof bitmagnet_metadata_exchange.a_peer_that_has_the_metadata_is_heard" = "A peer that sends each piece once, in any order and with other messages between them, is heard, and exactly its metadata comes out"
+"proof bitmagnet_metadata_exchange.every_message" = "In any state that can be reached, a message is taken exactly if the specification takes it"
+"proof bitmagnet_metadata_exchange.an_offer_begins_with_nothing" = "An offer is taken exactly if its size and its number are allowed, and then nothing has arrived yet"
+"proof bitmagnet_metadata_exchange.never_more_than_the_metadata" = "The pieces that are kept never have more bytes than the metadata, which has less than 10 MiB"
+"proof bitmagnet_metadata_exchange.it_waits_only_while_a_piece_is_missing" = "It waits only while a piece is missing, so it ends at the latest with as many pieces as there are"
+"proof bitmagnet_metadata_exchange.we_greet_as_the_protocol_says" = "Our greeting is the one of the protocol, with the hash that we want"
 
 [[guarantee]]
 id = "torrent-two-names"
