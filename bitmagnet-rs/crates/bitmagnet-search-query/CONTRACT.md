@@ -110,6 +110,11 @@ valid, else `AddSeason(season)`. Maps to [`Criteria::Episodes`] →
 - season+episode(s): `torrent_contents.episodes #> '{<season>}' @> '{"<ep>":{}}'::jsonb`
 - multiple seasons AND-combined.
 
+No index holds `episodes`. With a name or an id beside it, that finds the torrents and the seasons only
+filter them. Without either, PostgreSQL walks back along the dates until it has a page, and for a rare
+episode it reaches the time limit, which is an error and never a shorter feed. Go sends the same SQL and
+has no limit. Sonarr always sends a name or an id with a season.
+
 ### 2.5 IDs `imdbid=` / `tmdbid=`
 
 Content type for the id predicate: `Movie` unless `t=tvsearch` (then `TvShow`);

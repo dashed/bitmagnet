@@ -1408,15 +1408,42 @@ target = 5
 id = "torznab-pages"
 part = "Search and storage"
 promise = "Each page of the Torznab feed is right or an error, and pages neither skip nor repeat a torrent while none is added or deleted"
-owner = ["bitmagnet-rs/crates/bitmagnet-torznab/src/pg.rs"]
+owner = ["bitmagnet-rs/crates/bitmagnet-torznab/src/pg.rs", "bitmagnet-rs/crates/bitmagnet-torznab/src/service.rs"]
+spec = ["docs/dev/rust-rewrite/spec/torznab_feed.spock"]
 programs = ["bitmagnet-torznab"]
-missing = "On the main line: the fix, and the driver of the real server."
-change = "One snapshot for a page and its details, and an order without ties."
-technique = "Spock drives the real server over HTTP. Generated requests are compared with Go."
-accept = "A server that always sends an empty feed is refused, and so is the old order."
+levels = [1, 2, 3]
+evidence = ["model torznab_feed::*", "driver torznab_feed::*", "generated feed_parity"]
+planted = ["planted/torznab-feed.toml"]
+bounds = "One client, four torrents with two dates, pages of two, and two or three changes. 240 histories with the real server. 5,000 generated requests beside Go, on 700 torrents."
+bypasses = "None known."
+missing = "An offset moves if a torrent is added or deleted in front of it, so a client can then see one twice or not at all. Torznab has no other way to ask for the next page. How long a search takes in a large database is in no check."
+change = "None."
+technique = "None beyond this."
+accept = "It holds now: a server that always sends an empty feed is refused, and so is the old order."
 priority = "P1"
 target = 3
-needs = ["[#37](https://github.com/dashed/bitmagnet/issues/37)", "[#90](https://github.com/dashed/bitmagnet/pull/90)"]
+
+[[guarantee]]
+id = "torznab-readable"
+part = "Search and storage"
+promise = "Whatever text is in the database, the feed is XML that a strict parser reads, and it reads back every character that XML can have"
+owner = ["bitmagnet-rs/crates/bitmagnet-torznab/src/xml/writer.rs"]
+programs = ["bitmagnet-torznab"]
+levels = [3, 4]
+evidence = ["generated feed_text", "test bitmagnet_torznab::xml::writer::tests::*"]
+planted = ["planted/torznab-feed.toml"]
+by_construction = "Only the writer puts text into the feed, and it escapes all of it."
+bounds = "5,000 generated feeds with a text in each place that can have one, and a test with every character that Rust has. Each character is written without regard to those beside it, so longer texts add nothing."
+missing = "Nothing that is known. A proof about the function that escapes would say no more than the test with every character."
+change = "None."
+technique = "None beyond this."
+accept = "It holds now: without one of the escapes, or with a control character as it is, a test fails."
+priority = "P2"
+target = 4
+[guarantee.only_in]
+'<\?xml version' = ["bitmagnet-torznab/src/xml/writer.rs"]
+[guarantee.runs]
+"generated feed_text" = "XmlWriter"
 
 [[guarantee]]
 id = "file-count"
