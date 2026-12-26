@@ -4,9 +4,9 @@
 //! from its keyword lists. The `banned` list is not generated: the recorded
 //! corpus covers it.
 
+use bitmagnet_campaign::prelude::*;
+use bitmagnet_campaign::prelude::{gens, BoxGen};
 use bitmagnet_classifier::{ContentType, FlagValue, Flags};
-use ephyra::prelude::*;
-use ephyra::{gens, BoxGen};
 use serde_json::{json, Map, Value};
 
 use crate::names::{extension, release_name_with, Pieces};

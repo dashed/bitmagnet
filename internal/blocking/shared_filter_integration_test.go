@@ -37,6 +37,7 @@ func TestSharedFilterProcess(t *testing.T) {
 		buffer:        make(map[protocol.ID]struct{}),
 		maxBufferSize: 1000,
 		maxFlushWait:  time.Hour,
+		maxFlushTime:  time.Minute,
 	}
 
 	for in := bufio.NewScanner(os.Stdin); in.Scan(); {
