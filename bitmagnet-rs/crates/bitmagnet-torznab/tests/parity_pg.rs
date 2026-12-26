@@ -23,7 +23,7 @@ use axum::body::{to_bytes, Body};
 use axum::http::{header, Request, StatusCode};
 use axum::Router;
 use bitmagnet_db::{admit_pg, GooseHeadMismatch, PgAdmissionError, PgPool};
-use bitmagnet_torznab::{pg_router, Config};
+use bitmagnet_torznab::{pg_router, Config, SearchLimits};
 use sqlx::postgres::PgPoolOptions;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
@@ -103,7 +103,7 @@ async fn real_pg_router_matches_go_goldens_without_mutation() {
     let app = pg_router(
         Config::default().merge_defaults(),
         pool.clone(),
-        Duration::from_secs(20),
+        SearchLimits::within(Duration::from_secs(20)),
     );
     let dir = goldens_dir();
     let corpus = load_corpus(&dir.join("corpus.jsonl"));
@@ -219,7 +219,7 @@ async fn a_torrent_is_in_one_of_the_categories_that_are_asked_for() {
     let app = pg_router(
         Config::default().merge_defaults(),
         pool.clone(),
-        Duration::from_secs(20),
+        SearchLimits::within(Duration::from_secs(20)),
     );
 
     let caps = answer(&app, "t=caps").await;
