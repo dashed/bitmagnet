@@ -958,9 +958,9 @@ driver batch_queue::bug_skips_running             waits  diverges
 driver batch_queue::bug_resets_active             works  refused_enabled
 driver batch_queue::bug_queues_nothing            works  diverges
 
-driver crawler_save::real_crawler                              works  ok in 60 runs, 13 of 13 actions
-driver crawler_save::real_crawler_with_several_jobs            works  ok in 20 runs, 13 of 13 actions
-driver crawler_save::the_crawler_as_before                     works  ok in 60 runs, 13 of 13 actions
+driver crawler_save::real_crawler                              works  ok in 60 runs, 15 of 15 actions
+driver crawler_save::real_crawler_with_several_jobs            works  ok in 20 runs, 15 of 15 actions
+driver crawler_save::the_crawler_as_before                     works  ok in 60 runs, 15 of 15 actions
 driver crawler_save::bug_real_crawler_fails_the_batch          works  diverges
 driver crawler_save::bug_real_crawler_saves_nothing            works  diverges
 driver crawler_save::bug_real_crawler_takes_silence_for_success  works  diverges

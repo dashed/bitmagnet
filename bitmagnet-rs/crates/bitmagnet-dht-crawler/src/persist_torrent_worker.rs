@@ -22,6 +22,7 @@ use crate::persist_torrent::{
     DhtTorrentPlanner, DhtTorrentWrite,
 };
 use crate::persist_torrent_route::{DhtPersistTorrentReceiver, DhtPersistTorrentRequest};
+use crate::questions::{DhtLookupError, Questions};
 use crate::save_filter::DhtSaveFilter;
 use crate::stage::{
     self, as_usize, handed_on, Batch, Batches, Books, Counter, DhtCrawlerStagePlaces, Ended, Held,
