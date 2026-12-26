@@ -1149,7 +1149,8 @@ impl Crawler {
                 ["NotLookedUp", triage.lookup_failure_dropped],
                 ["NoNode", get_peers.queries_failed + get_peers.queries_not_sent],
                 ["NoPeers", get_peers.responses_without_peers],
-                ["NoInfo", meta_info.all_peers_failed + meta_info.out_of_time],
+                ["NoInfo", meta_info.all_peers_failed],
+                ["OutOfTime", meta_info.out_of_time],
                 ["IsBanned", meta_info.banned],
                 ["TorrentRefused", torrent.writer_rejected_projected],
                 ["TorrentUnheard", torrent.writer_outcome_unknown_projected],
@@ -1213,8 +1214,7 @@ fn by_name(pairs: &Value, stage: &str) -> Value {
     pairs.iter().find(|pair| pair[0] == stage).unwrap()[1].clone()
 }
 
-/// Two hashes, with room for two. A peer has given the torrent of the first.
-fn crawler_with_one_torrent_in_a_batch_of_two() -> Crawler {
+fn crawler_asking_about_two_hashes() -> Crawler {
     let mut crawler = Crawler::start(Setup::parse(
         "items=2 queue=2 back=2 inflight=2 batch=2 peers=1",
     ));
@@ -1225,6 +1225,32 @@ fn crawler_with_one_torrent_in_a_batch_of_two() -> Crawler {
         crawler.takes("answered", json!(["GetPeers", item, true, false]));
     }
     assert_eq!(crawler.asks("MetaInfo"), json!([0, 1]));
+    crawler
+}
+
+#[test]
+fn a_lookup_that_runs_out_of_time_has_its_own_count() {
+    let mut crawler = crawler_asking_about_two_hashes();
+    crawler.takes("peer_failed", json!([0]));
+    assert_eq!(crawler.asks("MetaInfo"), json!([1]));
+    let state = crawler.state();
+    assert_eq!(by_name(&state["ended"], "NoInfo"), 1);
+    assert_eq!(by_name(&state["ended"], "OutOfTime"), 0);
+
+    crawler.takes("five_minutes_pass", json!([]));
+    assert_eq!(crawler.asks("MetaInfo"), json!([]));
+    let state = crawler.state();
+    assert_eq!(
+        by_name(&state["ended"], "OutOfTime"),
+        1,
+        "the second hash ran out of time"
+    );
+    assert_eq!(by_name(&state["ended"], "NoInfo"), 1);
+}
+
+/// Two hashes, with room for two. A peer has given the torrent of the first.
+fn crawler_with_one_torrent_in_a_batch_of_two() -> Crawler {
+    let mut crawler = crawler_asking_about_two_hashes();
     crawler.takes("got_torrent", json!([0, false]));
     assert_eq!(by_name(&crawler.state()["taken"], "SaveTorrent"), 1);
     assert_eq!(

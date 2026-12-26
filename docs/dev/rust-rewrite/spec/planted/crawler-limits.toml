@@ -225,6 +225,7 @@ edits = [
 ]
 caught_by = [
   { program = "crawler", test = "request_meta_info::tests::no_hash_takes_longer_than_its_time", message = "left: 0 right: 1" },
+  { program = "crawler", test = "pipeline_supervisor::crawler_stages_drive::a_lookup_that_runs_out_of_time_has_its_own_count", message = "the second hash ran out of time" },
   { program = "drivers", driver = "real_crawler_out_of_time", ends = "diverges", at = "five_minutes_pass" },
 ]
 
