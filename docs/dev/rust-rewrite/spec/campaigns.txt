@@ -100,6 +100,8 @@ model cleanup_owner::bug_tries_again_at_once                              invari
 model job_splits::job_splits                                              ok
 model job_splits::two_workers_and_three_jobs                              ok
 model job_splits::the_settle_first_loses_nothing                          ok
+model job_splits::a_job_in_its_own_place                                  ok in only 19 states
+model job_splits::before_two_wait_for_each_other                          invariant State::nobody_waits_in_a_circle
 model job_splits::bug_the_settle_comes_first                              invariant State::nobody_waits_in_a_circle
 model job_splits::bug_the_worker_does_not_name_its_job                    invariant State::all_that_is_asked_for_is_there
 
@@ -1053,6 +1055,16 @@ driver job_due_now::bug_real_pull_before_the_look          works  diverges at St
 driver job_due_now::bug_real_pull_after_the_look           works  diverges at State::looks in caller
 driver job_due_now::bug_real_call_without_due_now          works  diverges at State::looks in caller
 driver job_due_now::bug_real_refuses_everything            works  refused_enabled at State::looks
+
+driver job_splits::real_splits                                 works  ok in 80 runs, 6 of 6 actions
+driver job_splits::real_splits_of_three_jobs                   works  ok in 40 runs, 5 of 6 actions
+    never State::saves: the model has no crawler
+driver job_splits::a_real_split_into_the_same_job              works  ok in 4 runs, 4 of 4 actions
+driver job_splits::before_with_the_settle_first                works  ok in 80 runs, 6 of 6 actions
+driver job_splits::before_two_wait_for_each_other_for_real     works  invariant(State::nobody_waits_in_a_circle)
+driver job_splits::bug_real_split_settles_first                works  refused_enabled at State::asks
+driver job_splits::bug_real_split_does_not_name_its_job        works  diverges at State::asks in tx
+driver job_splits::bug_real_split_refuses_everything           works  refused_enabled at State::claims
 
 driver queue_worker::batch_worker                                   waits  ok in 4 runs, 14 of 16 actions
     never State::lose_answer, State::roll_back_late: too few runs, and the tests with errors and with hanging commits get there
