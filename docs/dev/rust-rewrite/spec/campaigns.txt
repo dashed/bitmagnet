@@ -664,7 +664,7 @@ model two_statements::bug_says_that_the_first_one_won         invariant State::w
 model silent_connections::connections                           ok
 model silent_connections::connections_of_which_there_are_few    ok
 model silent_connections::connections_for_more_callers          ok
-model silent_connections::one_asks_after_a_silence              ok
+model silent_connections::one_asks_after_a_silence              ok in only 41 states
 model silent_connections::bug_waits_before_the_use              invariant State::a_silent_one_soon_loses_its_place
 model silent_connections::bug_waits_on_the_way_back             invariant State::a_silent_one_soon_loses_its_place
 model silent_connections::bug_asks_one_after_the_other          invariant State::whoever_waits_waits_for_others
@@ -1188,7 +1188,7 @@ driver silent_connections::the_pool                       works  ok in 20 runs, 
 driver silent_connections::the_pool_with_one_place        works  ok in 10 runs, 8 of 8 actions
 driver silent_connections::the_pool_with_more_callers     works  ok in 20 runs, 8 of 8 actions
 driver silent_connections::the_pool_after_a_silence       works  ok in 1 runs, 4 of 4 actions
-driver silent_connections::bug_the_pool_gives_nobody_any  works  diverges
+driver silent_connections::bug_the_pool_gives_nobody_any  works  diverges at State::asks in has
 
 driver lost_replies::real_worker                                  works  ok in 54 runs, 10 of 10 actions
 driver lost_replies::real_worker_after_a_deletion                     works  ok in 54 runs, 7 of 7 actions
