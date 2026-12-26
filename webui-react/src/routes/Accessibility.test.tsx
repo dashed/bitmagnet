@@ -14,6 +14,7 @@ import {
   queueJobsAnswer,
   queueMetricsAnswer,
   searchAnswer,
+  torrentCountAnswer,
   torrentDetailAnswer,
   torrentFilesAnswer,
   torrentMetricsAnswer,
@@ -65,6 +66,7 @@ describe("page accessibility", () => {
       HealthCheck: healthAnswer,
       QueueJobs: queueJobsAnswer,
       QueueMetrics: queueMetricsAnswer,
+      TorrentContentCount: torrentCountAnswer,
       TorrentContentSearch: () => torrentSearchResponse,
       TorrentDetail: torrentDetailAnswer,
       TorrentFiles: torrentFilesAnswer,
@@ -164,6 +166,7 @@ describe("page accessibility", () => {
     expect(await screen.findByRole("heading", { level: 1, name: "Dashboard" })).toBeTruthy();
     expect(await screen.findByRole("heading", { name: "Queue throughput" })).toBeTruthy();
     expect(await screen.findByRole("heading", { name: "Torrent throughput" })).toBeTruthy();
+    expect(await screen.findByText("731")).toBeTruthy();
 
     await expectNoSeriousOrCriticalViolations();
   });

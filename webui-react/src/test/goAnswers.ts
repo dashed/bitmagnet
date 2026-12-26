@@ -4,6 +4,7 @@ import type {
   HealthCheckQuery,
   QueueJobsQuery,
   QueueMetricsQuery,
+  TorrentContentCountQuery,
   TorrentContentSearchQuery,
   TorrentDetailQuery,
   TorrentFilesQuery,
@@ -95,6 +96,12 @@ export const queueMetricsAnswer = {
     },
   },
 } satisfies QueueMetricsQuery;
+
+export const torrentCountAnswer = {
+  torrentContent: {
+    search: { totalCount: 731, totalCountIsEstimate: false },
+  },
+} satisfies TorrentContentCountQuery;
 
 export const searchAnswer = {
   torrentContent: {
