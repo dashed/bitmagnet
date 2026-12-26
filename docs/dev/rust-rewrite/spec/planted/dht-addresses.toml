@@ -53,5 +53,5 @@ edits = [
   { old = "let (sender, remote) = self.client.way_out.to(self.remote)?;", new = "let (sender, remote) = (self.client.way_out.sender.clone(), self.remote);" },
 ]
 caught_by = [
-  { program = "dht", refused = "field `sender` of struct `QueryWayOut` is private" },
+  { program = "dht", refused = "field `sender` of struct `outbound::QueryWayOut` is private" },
 ]
