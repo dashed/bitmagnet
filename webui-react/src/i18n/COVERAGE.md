@@ -16,6 +16,8 @@ catalog to map from.
 
 `changes.*`, `outdated.*`, `health.neverChecked` and `search.moreMatch` are en-only too. They came with the client in `src/api`.
 
+The queue's page limit message (`queue.jobs.pageLimit`) also uses the English fallback.
+
 ## Mapping Summary
 
 | Confidence                                    | Keys |
