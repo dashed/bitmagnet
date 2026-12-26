@@ -12,9 +12,14 @@ use super::start::{start, PATIENCE};
 use super::*;
 
 /// What the worker calls, where PostgreSQL needs the caller's rights for more than the statement
-/// itself: the trigger on `torrents` that records a deletion, and the function that adds a job.
+/// itself. Include the calls for a pause and a stop, which the jobs below need not reach.
 const CALLS: &[&str] = &[
     "DELETE FROM torrents",
+    "SELECT public.queue_job_start('worker-rights', gen_random_uuid())",
+    "SELECT public.queue_job_lost_claim('worker-rights')",
+    "SELECT public.queue_job_pause('worker-rights', 600)",
+    "SELECT public.queue_job_start_undone('worker-rights', gen_random_uuid())",
+    "SELECT public.queue_job_start_settled('worker-rights')",
     "SELECT public.ensure_process_torrent_jobs(\
        ARRAY['{\"InfoHashes\": [\"01\"]}'], ARRAY[now()], ARRAY[0], ARRAY[2], now())",
 ];
@@ -132,6 +137,16 @@ async fn the_worker_needs_all_its_rights_and_no_more() {
     });
 
     let mut transaction = admin.begin().await.expect("begin");
+    sqlx::query(
+        "INSERT INTO public.queue_jobs \
+         (id, fingerprint, queue, status, payload, retries, max_retries, run_after, \
+          archival_duration, created_at, priority) \
+         VALUES ('worker-rights', 'worker-rights', 'process_torrent', 'pending', '{}', 0, 2, \
+                 now(), interval '1 day', now(), 0)",
+    )
+    .execute(&mut *transaction)
+    .await
+    .expect("a job for the note calls");
     asks(&mut transaction, &role, &statements)
         .await
         .expect("the rights are enough");

@@ -12,14 +12,15 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use bitmagnet_dht::queue::{GivesNodesBack, WayBack, WentBack};
 use bitmagnet_dht::{
-    DhtAddressBusy, DhtAsked, DhtDiscoveryOffer, DhtDiscoverySender, DhtInfoHashTriageRequest,
-    Id20, KTable, KTableCommand, KTableNodeOption, RoutingNode,
+    DhtAddressBusy, DhtAsked, DhtInfoHashTriageRequest, Id20, KTable, KTableCommand,
+    KTableNodeOption, RoutingNode,
 };
 use tokio::time::{sleep_until, Instant};
 
 use crate::search::Search;
-use crate::stage::{Counter, Held};
+use crate::stage::{Counter, Held, Stage};
 
 /// How long the nodes of one answer wait for room.
 pub(crate) const WAY_BACK_TIMEOUT: Duration = Duration::from_secs(1);
@@ -72,11 +73,12 @@ pub(crate) struct Probes {
 type ToldTable = Box<dyn Fn(&KTableCommand) + Send + Sync>;
 type BeforeWayBack = Box<dyn Fn(usize, RoutingNode) -> BoxFuture<()> + Send + Sync>;
 
-pub(crate) struct NodeQuery<A> {
+/// `From` is the stage that asks.
+pub(crate) struct NodeQuery<From, A> {
     pub(crate) question: Question<A>,
     pub(crate) search: Search,
     pub(crate) table: KTable,
-    pub(crate) way_back: DhtDiscoverySender,
+    pub(crate) way_back: WayBack<From>,
     pub(crate) counts: Arc<NodeQueryCounts>,
     pub(crate) probes: Probes,
 }
@@ -90,11 +92,11 @@ pub(crate) enum Asked<A> {
     Stopped,
 }
 
-impl<A: NodeAnswer> NodeQuery<A> {
-    pub(crate) async fn ask<F>(
+impl<From: GivesNodesBack, A: NodeAnswer> NodeQuery<From, A> {
+    pub(crate) async fn ask<S: Stage<At = From>>(
         &self,
         request: &DhtInfoHashTriageRequest,
-        held: &mut Held<F>,
+        held: &mut Held<S>,
     ) -> Asked<A> {
         self.counts.started.one();
         let addr = request.source_node_addr;
@@ -146,7 +148,11 @@ impl<A: NodeAnswer> NodeQuery<A> {
 
     /// Sends the nodes of an answer back to the maintenance. That is the last thing that a
     /// request waits for, before its result goes to the next stage. Its work is through.
-    pub(crate) async fn send_back<F>(&self, nodes: Vec<RoutingNode>, held: &mut Held<F>) {
+    pub(crate) async fn send_back<S: Stage<At = From>>(
+        &self,
+        nodes: Vec<RoutingNode>,
+        held: &mut Held<S>,
+    ) {
         self.counts.nodes.add(nodes.len());
         if nodes.is_empty() {
             return;
@@ -161,28 +167,22 @@ impl<A: NodeAnswer> NodeQuery<A> {
             None => Instant::now() + WAY_BACK_TIMEOUT,
         };
         for (index, node) in nodes.into_iter().enumerate() {
-            let room = async {
-                if let Some(before) = &self.probes.before_way_back {
-                    before(index, node).await;
+            if let Some(before) = &self.probes.before_way_back {
+                #[expect(clippy::disallowed_methods, reason = "a time limit")]
+                let time_is_up = sleep_until(deadline);
+                tokio::select! {
+                    biased;
+                    () = time_is_up => {}
+                    () = async { before(index, node).await } => {}
                 }
-                self.way_back.reserve().await
-            };
-            #[expect(clippy::disallowed_methods, reason = "a time limit")]
-            let time_is_up = sleep_until(deadline);
-            let room = tokio::select! {
-                biased;
-                () = time_is_up => return left.are(&self.counts.nodes_timed_out),
-                room = room => room,
-            };
-            match room.map(|room| room.deliver(node)) {
-                Ok(DhtDiscoveryOffer::Queued) => {
+            }
+            match self.way_back.offer(node, deadline).await {
+                WentBack::Queued => {
                     left.count -= 1;
                     self.counts.nodes_queued.one();
                 }
-                Ok(DhtDiscoveryOffer::ReceiverClosed) | Err(_) => {
-                    return left.are(&self.counts.nodes_closed_dropped);
-                }
-                Ok(DhtDiscoveryOffer::FullDropped) => unreachable!("there was room for the node"),
+                WentBack::TooLate => return left.are(&self.counts.nodes_timed_out),
+                WentBack::Closed => return left.are(&self.counts.nodes_closed_dropped),
             }
         }
     }

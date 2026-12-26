@@ -19,8 +19,10 @@ const EDITS = {
   "falls-back-to-graphql": [
     "client.ts",
     "      throw new ApiError(failure);\n",
-    "      choice = { ...choice, [name]: choice.changeTags };\n      throw new ApiError(failure);\n",
+    "      choice = { ...choice, [name]: choice.version };\n      throw new ApiError(failure);\n",
   ],
+  "forgets-the-first-part": ["client.ts", "if (left < Infinity)", "if (left < 0)"],
+  "goes-on-forever": ["client.ts", "if (nowLeft >= left)", "if (nowLeft < 0)"],
   "has-no-time-limit": ["client.ts", "}, backend.timeLimitMs);", "}, 2 ** 31 - 1);"],
   "keeps-the-old-request": [
     "hooks.ts",
@@ -30,10 +32,10 @@ const EDITS = {
   "last-answer-wins": ["client.ts", "      stop.signal.throwIfAborted();\n", ""],
   "sends-a-lost-change-the-other-way": [
     "client.ts",
-    '          return "unknown";\n',
-    `          await send("/api/torrents/tags/add", { body: "{}", method: "POST" }).catch(() => null);
+    '            return "unknown";\n',
+    `            await send("/api/queue/purge", { body: "{}", method: "POST" }).catch(() => null);
 
-          return "unknown";
+            return "unknown";
 `,
   ],
   "takes-silence-for-a-no": ["client.ts", "!IS_A_NO[error.reason]", "error.reason === null"],

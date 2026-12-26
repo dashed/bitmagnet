@@ -38,6 +38,7 @@ impl SaveError {
     /// What it means that a statement before the `COMMIT` has failed like this.
     pub fn of_statement(error: &BoundedError) -> Means {
         match error {
+            BoundedError::NoConnection => Self::Busy,
             BoundedError::TooLong => Self::TooMuch,
             BoundedError::Database(sqlx::Error::Database(error)) => {
                 let failed: Means = Self::Failed;
@@ -151,6 +152,7 @@ mod tests {
     fn only_a_commit_without_a_reply_is_unknown() {
         for (error, answer) in [
             (io(), Answer::Failed),
+            (BoundedError::NoConnection, Answer::Busy),
             (BoundedError::TimedOut, Answer::Failed),
             (BoundedError::TooLong, Answer::TooMuch),
         ] {

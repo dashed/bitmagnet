@@ -1,5 +1,5 @@
-# What a line of an import becomes. The bugs in how lines are cut are here too, for the test of the crate. The
-# proofs about it have their own, in bitmagnet-proofs/README.md.
+# What a line of an import becomes, and how its bytes are cut into lines. For the cutting, Lean has to refuse the
+# proofs too.
 
 [programs.lines]
 cargo = "-p bitmagnet-import-lines --lib"
@@ -21,6 +21,7 @@ edits = [
   { old = "if self.is_too_long || !self.held.is_empty() {", new = "if self.is_too_long {" },
 ]
 caught_by = [
+  { proof = "Cutter.end_spec", loses = ["the_lines_are_those_of_the_text"] },
   { program = "lines", test = "tests::every_short_text_is_cut_by_the_rules", message = "[97] with 1 left: [] right: [Whole([97])]" },
 ]
 
@@ -31,6 +32,7 @@ edits = [
   { old = "let next = Self::new(self.longest);", new = "let next = Self { is_too_long: self.is_too_long, ..Self::new(self.longest) };" },
 ]
 caught_by = [
+  { proof = "push_spec", loses = ["the_lines_are_those_of_the_text", "a_line_comes_out_with_its_newline", "no_more_is_held_than_the_limit"] },
   { program = "lines", test = "tests::every_short_text_is_cut_by_the_rules", message = "[97, 10] with 0 left: [TooLong, TooLong] right: [TooLong]" },
 ]
 
@@ -41,6 +43,7 @@ edits = [
   { old = "if self.held.len() < self.longest {", new = "if self.held.len() <= self.longest {" },
 ]
 caught_by = [
+  { proof = "push_spec", loses = ["the_lines_are_those_of_the_text", "a_line_comes_out_with_its_newline", "no_more_is_held_than_the_limit"] },
   { program = "lines", test = "tests::every_short_text_is_cut_by_the_rules", message = "[97] with 0" },
 ]
 
@@ -81,7 +84,7 @@ edits = [
   { old = "(time != no_time()).then_some(time)", new = "Some(time)" },
 ]
 caught_by = [
-  { program = "go", test = "a_line_becomes_the_same_torrent", message = "published_at: Some(0001-01-01T00:00:00Z)" },
+  { program = "go", test = "a_line_becomes_the_same_torrent", property = "import_line", message = "published_at: Some(0001-01-01T00:00:00Z)" },
 ]
 
 [[bugs]]
@@ -91,7 +94,7 @@ edits = [
   { old = "draft.finish().map(Some)", new = "draft.finish().and(Err(Refusal::NoInfoHash))" },
 ]
 caught_by = [
-  { program = "go", test = "a_line_becomes_the_same_torrent", message = "rust: Err(NoInfoHash)" },
+  { program = "go", test = "a_line_becomes_the_same_torrent", property = "import_line", message = "rust: Err(NoInfoHash)" },
 ]
 
 [[bugs]]
@@ -118,7 +121,7 @@ caught_by = [
 name = "a file with refused lines ends like a good one"
 file = "crates/bitmagnet-importer/src/main.rs"
 edits = [
-  { old = "Ok(if checked.refused == 0 {", new = "Ok(if checked.refused < u64::MAX {" },
+  { old = "            checked.refused == 0\n", new = "            checked.refused < u64::MAX\n" },
 ]
 caught_by = [
   { program = "check", test = "every_bad_line_is_named_and_costs_no_other", message = "left: Some(0) right: Some(3)" },

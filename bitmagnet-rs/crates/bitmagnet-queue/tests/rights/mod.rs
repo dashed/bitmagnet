@@ -12,33 +12,23 @@ pub(crate) async fn needless_rights(
     roles: &[&str],
     mut work: impl AsyncFnMut(&mut PgConnection) -> Result<(), sqlx::Error>,
 ) -> (usize, Vec<String>) {
-    let rights: Vec<String> = sqlx::query_scalar(
-        "SELECT format('%s ON %s FROM %I', acl.privilege_type, c.oid::regclass, r.rolname) \
-         FROM pg_class AS c, aclexplode(c.relacl) AS acl, pg_roles AS r \
-         WHERE r.oid = acl.grantee AND r.rolname = ANY($1) \
-         UNION ALL \
-         SELECT format('%s (%I) ON %s FROM %I', \
-                       acl.privilege_type, a.attname, a.attrelid::regclass, r.rolname) \
-         FROM pg_attribute AS a, aclexplode(a.attacl) AS acl, pg_roles AS r \
-         WHERE r.oid = acl.grantee AND r.rolname = ANY($1) \
-         UNION ALL \
-         SELECT format('EXECUTE ON FUNCTION %s FROM %I', p.oid::regprocedure, r.rolname) \
-         FROM pg_proc AS p, aclexplode(p.proacl) AS acl, pg_roles AS r \
-         WHERE r.oid = acl.grantee AND r.rolname = ANY($1) AND acl.grantee <> p.proowner",
-    )
-    .bind(roles)
-    .fetch_all(&mut *connection)
-    .await
-    .unwrap();
+    let rights: Vec<(String, String)> =
+        sqlx::query_as(include_str!("../../../../../testdata/roles/rights.sql"))
+            .bind(roles)
+            .bind(None::<&str>)
+            .fetch_all(&mut *connection)
+            .await
+            .unwrap();
     let mut needless = Vec::new();
-    for right in &rights {
+    for (right, role) in &rights {
+        let right = format!("{right} FROM {role}");
         let revoke = format!("SAVEPOINT revoked; REVOKE {right}");
         sqlx::raw_sql(AssertSqlSafe(revoke))
             .execute(&mut *connection)
             .await
             .unwrap();
         match work(&mut *connection).await {
-            Ok(()) => needless.push(right.clone()),
+            Ok(()) => needless.push(right),
             Err(error) => {
                 let code = error.as_database_error().and_then(|error| error.code());
                 assert_eq!(code.as_deref(), Some("42501"), "without {right}: {error}");

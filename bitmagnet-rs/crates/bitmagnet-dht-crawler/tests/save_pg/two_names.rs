@@ -27,7 +27,7 @@ use bitmagnet_dht_crawler::{
     DhtTorrentTriageLookup, DhtTorrentTriageRow, DhtTorrentWrite, PgBlockedTorrents,
     PgDhtTorrentBatchWriter, PgDhtTorrentTriageLookup, PgDhtTorrentV2Lookup,
 };
-use bitmagnet_metainfo::parse_info_bytes;
+use bitmagnet_metainfo::CheckedInfo;
 use bitmagnet_model::InfoHash;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -68,36 +68,54 @@ enum Mistake {
 }
 
 /// The real writer, but it hears of the other hashes only after the save. So it doesn't ask about them.
-struct AsksAboutOneName(PgPool);
+struct AsksAboutOneName {
+    crawler: PgPool,
+    /// Only the planted mistake changes a saved identity.
+    fixture: PgPool,
+}
 
 #[async_trait]
 impl DhtBatchWriter<DhtTorrentWrite> for AsksAboutOneName {
     async fn write_batch(&self, torrents: &[DhtTorrentWrite]) -> Result<Vec<Id20>, SaveError> {
-        let with_one_name = |torrent: &DhtTorrentWrite| DhtTorrentWrite {
-            info_hash_v1: None,
-            info_hash_v2: None,
-            ..torrent.clone()
+        // Use the valid single-version identity of the primary hash. Without one the writer
+        // would refuse the torrent before it asked the filter, a different failure.
+        let with_one_name = |torrent: &DhtTorrentWrite| {
+            let mut single = torrent.clone();
+            if single.info_hash_v1 == Some(single.info_hash) {
+                single.meta_version = 1;
+                single.info_hash_v2 = None;
+            } else {
+                single.info_hash_v1 = None;
+            }
+            single
         };
         let batch: Vec<_> = torrents.iter().map(with_one_name).collect();
-        let left_out = PgDhtTorrentBatchWriter::new(self.0.clone())
+        let left_out = PgDhtTorrentBatchWriter::new(self.crawler.clone())
             .write_batch(&batch)
-            .await?;
+            .await
+            .expect("save under the primary hash alone");
         for torrent in torrents {
-            let sql = "UPDATE torrents SET info_hash_v1 = $2, info_hash_v2 = $3 \
+            if left_out.contains(&torrent.info_hash) {
+                continue;
+            }
+            let sql =
+                "UPDATE torrents SET info_hash_v1 = $2, info_hash_v2 = $3, meta_version = $4 \
                        WHERE info_hash = $1";
-            sqlx::query(sql)
+            let restored = sqlx::query(sql)
                 .bind(torrent.info_hash.as_bytes().as_slice())
                 .bind(torrent.info_hash_v1.map(|hash| hash.as_bytes().to_vec()))
                 .bind(torrent.info_hash_v2.map(|hash| hash.to_vec()))
-                .execute(&self.0)
+                .bind(i16::try_from(torrent.meta_version).expect("a version"))
+                .execute(&self.fixture)
                 .await
                 .expect("say the other hashes");
+            assert_eq!(restored.rows_affected(), 1);
         }
         Ok(left_out)
     }
 
     async fn can_save(&self) -> bool {
-        PgDhtTorrentBatchWriter::new(self.0.clone())
+        PgDhtTorrentBatchWriter::new(self.crawler.clone())
             .can_save()
             .await
     }
@@ -159,11 +177,11 @@ async fn the_triage_finds_the_other_hash_with_the_indexes() {
     // One connection, since each counts for itself what it has read until it says so.
     let options = PgPoolOptions::new().max_connections(1);
     let pool = options
-        .connect_with(database.options.clone())
+        .connect_with(database.crawler_options.clone())
         .await
         .expect("connect");
     sqlx::raw_sql("ANALYZE torrents")
-        .execute(&pool)
+        .execute(&database.pool)
         .await
         .expect("look at the table");
     let reads = || async {
@@ -254,7 +272,7 @@ async fn drive() {
 impl Drive {
     async fn start(mistake: Mistake) -> Self {
         let database = Database::copy("two_names").await;
-        let gone = PgPool::connect_lazy_with(database.options.clone());
+        let gone = PgPool::connect_lazy_with(database.crawler_options.clone());
         gone.close().await;
         let empty = match mistake {
             Mistake::BlocksAlthoughThereIsARow => Some(Database::copy("two_names_empty").await),
@@ -341,7 +359,11 @@ impl Drive {
         )
         .execute(pool)
         .await?;
-        delete_and_block(pool, Doomed::Banned(&[model_hash(hash)])).await?;
+        delete_and_block(
+            &self.database.crawler_pool,
+            Doomed::CrawlerBlock(&[model_hash(hash)]),
+        )
+        .await?;
         sqlx::raw_sql(
             "BEGIN; DROP TABLE public.torrents; \
              ALTER TABLE public.torrents_hidden RENAME TO torrents; COMMIT",
@@ -356,12 +378,12 @@ impl Drive {
         if self.waiting.contains(&hash) {
             return Ok(false);
         }
-        let pool = &self.database.pool;
+        let crawler = &self.database.crawler_pool;
         let (input, requests) = dht_info_hash_triage_channel(1.try_into()?);
         let (get_peers, mut asked_for) = dht_get_peers_channel();
         let (scrape, _scrapes) = dht_scrape_channel();
-        let filter = Arc::new(PgBlockedTorrents::new(pool.clone()));
-        let lookup = PgDhtTorrentTriageLookup::new(pool.clone());
+        let filter = Arc::new(PgBlockedTorrents::new(crawler.clone()));
+        let lookup = PgDhtTorrentTriageLookup::new(crawler.clone());
         let lookup: Arc<dyn DhtTorrentTriageLookup> = match self.mistake {
             Mistake::TriageKnowsOneName => Arc::new(KnowsOneName(lookup)),
             _ => Arc::new(lookup),
@@ -400,7 +422,7 @@ impl Drive {
 
     /// The save gets one batch, and ends.
     async fn save(&self, batch: Vec<DhtPersistTorrentRequest>) -> Result<()> {
-        let (worker, _) = self.worker(&self.database.pool, batch).await?;
+        let (worker, _) = self.worker(&self.database.crawler_pool, batch).await?;
         let exit = tokio::time::timeout(TIMEOUT, worker.run(std::future::pending())).await?;
         ensure!(exit == DhtPersistTorrentWorkerExit::InputClosed, "{exit:?}");
         Ok(())
@@ -429,13 +451,19 @@ impl Drive {
         pool: &PgPool,
         batch: Vec<DhtPersistTorrentRequest>,
     ) -> Result<(DhtPersistTorrentWorker, DhtPersistTorrentWorkerStatsHandle)> {
-        let saved_in = self.empty.as_ref().map_or(pool, |empty| &empty.pool);
+        let saved_in = self
+            .empty
+            .as_ref()
+            .map_or(pool, |empty| &empty.crawler_pool);
         let other_names = DhtOtherNameBlocker::new(
             Arc::new(PgBlockedTorrents::new(pool.clone())),
             Arc::new(PgDhtTorrentTriageLookup::new(saved_in.clone())),
         );
         let writer: Arc<dyn DhtBatchWriter<DhtTorrentWrite>> = match self.mistake {
-            Mistake::SaveAsksAboutOneName => Arc::new(AsksAboutOneName(pool.clone())),
+            Mistake::SaveAsksAboutOneName => Arc::new(AsksAboutOneName {
+                crawler: pool.clone(),
+                fixture: self.database.pool.clone(),
+            }),
             _ => Arc::new(PgDhtTorrentBatchWriter::new(pool.clone())),
         };
         let (input, requests) = dht_persist_torrent_channel();
@@ -471,7 +499,8 @@ impl Drive {
             return Ok(true);
         }
         let hashes: Vec<_> = rows.iter().map(|row| model_hash(self.id(row))).collect();
-        delete_and_block(&self.database.pool, Doomed::Banned(&hashes)).await?;
+        // As the crawler, since the filter belongs to whoever makes it.
+        delete_and_block(&self.database.crawler_pool, Doomed::CrawlerBlock(&hashes)).await?;
         Ok(true)
     }
 
@@ -527,11 +556,11 @@ impl Drive {
 
     fn torrent(&self, hash: &Hash) -> DhtPersistTorrentRequest {
         let (info_hash, raw) = (self.id(hash), self.info(&hash.torrent));
-        let info = parse_info_bytes(*info_hash.as_bytes(), raw.as_bytes());
+        let info = CheckedInfo::new(*info_hash.as_bytes(), raw.as_bytes());
         DhtPersistTorrentRequest {
             info_hash,
             source_node_addr: SocketAddr::from(SOURCE),
-            meta_info: Arc::new(info.expect("a hybrid").into()),
+            meta_info: Arc::new(info.and_then(CheckedInfo::admit).expect("a hybrid").into()),
         }
     }
 
@@ -544,7 +573,7 @@ impl Drive {
             "p".repeat(20),
         );
         format!(
-            "d9:file treed{name}d0:d6:lengthi1e11:pieces root32:{root}eee6:lengthi1e\
+            "d9:file treed{name}d0:d6:lengthi1024e11:pieces root32:{root}eee6:lengthi1024e\
              12:meta versioni2e4:name{name}12:piece lengthi16384e6:pieces20:{piece}e"
         )
     }

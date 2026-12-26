@@ -12,9 +12,10 @@ Contract: [`docs/dev/rust-rewrite/phase3-contracts.md`](../../../docs/dev/rust-r
 
 ## Rights in the database
 
-The worker needs these rights and no others. The drivers of `docs/dev/rust-rewrite/spec/` run it
-with a role that has exactly them, from `testdata/roles/process_torrent.sql`, so a statement that
-needs one more fails there. Whoever deploys the worker can take the list from here or from that
+The worker needs these rights and no others. When it starts, it compares its role with
+`testdata/roles/process_torrent.sql` (`bitmagnet_db::check_rights`). If one is missing, it takes no job,
+and ends with a list of all that are. The drivers of `docs/dev/rust-rewrite/spec/` run it
+with a role that has exactly them, from the same file, so a statement that needs one more fails there. Whoever deploys the worker can take the list from here or from that
 file.
 
 | Table | Rights | For |
@@ -31,8 +32,9 @@ file.
 | `bloom_filters` | `SELECT (key, oid)`; and `INSERT`, `UPDATE (oid, updated_at)` if there is no filter yet | the filter of deleted torrents |
 
 It also needs `USAGE` on the schema `public`. The filter is a large object and belongs to the role
-that made it. If that was another role, the worker needs `SELECT` and `UPDATE` on that object too. It
-asks for them when it starts, and ends with the reason if one is missing.
+that made it. If that was another role, the worker needs `SELECT` and `UPDATE` on that object too, and
+the check at the start covers them. Once there is a filter, the worker writes no row of `bloom_filters`,
+and may lack `INSERT` and `UPDATE` there.
 The built-in classifier adds no tags. One that does would need `INSERT` on `torrent_tags`.
 
 Two tests hold this list: `worker_pg/rights.rs` fails if the real worker lacks a right of the file, or
@@ -364,7 +366,9 @@ A database error while claiming or settling (an unreachable server, an
 exhausted pool) never stops the worker. As in Go's `serverHandler`, it is
 logged as `error handling process_torrent job`, the claim transaction rolls
 back, and the worker polls again after one check interval. Each such attempt
-increments `bitmagnet_process_torrent_worker_jobs_total{outcome="error"}`.
+increments `bitmagnet_process_torrent_worker_jobs_total{outcome="error"}`. If
+PostgreSQL has refused the settle, the worker doesn't wait, and leaves that job
+alone for a while (**Abstention reasons**).
 
 The pool keeps `--postgres-min-connections` (`BITMAGNET_POSTGRES_MIN_CONNECTIONS`,
 default 1, at most `--postgres-max-connections`) open while idle. sqlx 0.9
@@ -825,7 +829,8 @@ example because a right is missing, and empty otherwise. The job is left alone f
 the cause. Each time its handler runs again, and only this counter and the log show it.
 The list has 1,024 places. If it is full, the worker pauses and takes the same job again,
 so more such jobs than that hold up those behind them. So do fewer if running them all
-takes longer than the cool-off. The batch worker has no such list.
+takes longer than the cool-off. The batch worker has no such list. Both series of
+`outcome="error"` are there from the start.
 
 Under organic admission `payload` should stay at 0, because SQL rejects those
 shapes before any claim. A non-zero count there means the SQL predicate and
@@ -1979,11 +1984,10 @@ torrent at once, but its hash waited in memory for a flush, for up to five minut
 - If the settle failed after the deletion, the job ran again, missed the torrent, and failed.
 
 **The rule.** The transaction that deletes a torrent also writes its hash into the filter. Both
-happen or neither. `block` in `bitmagnet-blocking` is the only code that writes the filter. It is the
-last write of its transaction:
+happen or neither. `block` in `bitmagnet-blocking` owns the filter update.
 
-1. It takes the advisory lock that Go's manager takes. The lock is the last one of the transaction,
-   because Go deletes its torrents first too. The other way round, the two could wait for each other.
+1. It takes the advisory lock that Go's manager takes, after deleting the torrents.
+   Taking the locks in the other order could make the two wait for each other.
 2. In a later statement it reads the parts of the large object that the hashes touch. A statement that
    waits for the lock and reads as well would read the filter as it was before the wait.
 3. It writes them.
@@ -2036,7 +2040,9 @@ wait longer for it. The `op` of a flush that ran out of time, which was `other`,
 
 - The filter forgets. It has a fixed size, and each new hash lowers a few cells of others. Go's has the
   same parameters, and both have to agree on them.
-- A torrent that is saved in the moment in which its hash is blocked stays, though it is blocked.
+- The Rust crawler checks the filter again after writing the torrents. A direct Rust deletion
+  also checks for a concurrent save under the lock. Go and other writers can still restore a blocked
+  row. See `blocked_while_saving.spock`.
 - Go still keeps hashes in memory. What Go deletes can still be lost.
 
 **How it is checked.**

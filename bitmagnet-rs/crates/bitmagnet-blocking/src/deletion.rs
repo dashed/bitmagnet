@@ -20,7 +20,7 @@ const IS_THERE_SQL: &str =
 /// then it finds that one. So it takes a new one each time to get further than the second.
 const ROUNDS: usize = 4;
 
-/// Torrents that are to go whatever they are by now, and why that doesn't matter.
+/// A direct request to block hashes and remove any matching torrents.
 ///
 /// A classifier's decision is not among these. It is about what the classifier has read, so it
 /// needs the version of that, and [`UnchangedTorrents`](crate::UnchangedTorrents) asks for it. Hashes
@@ -35,14 +35,15 @@ const ROUNDS: usize = 4;
 pub enum Doomed<'a> {
     /// A user has named these hashes.
     AskedFor(&'a [InfoHash]),
-    /// Their metadata is banned. It never changes, since the info hash is made from it.
-    Banned(&'a [InfoHash]),
+    /// The crawler has requested a block. This covers both a metadata decision
+    /// and a second hash of a torrent the crawler has already filtered out.
+    CrawlerBlock(&'a [InfoHash]),
 }
 
 impl Doomed<'_> {
     /// Each once, and sorted.
     fn info_hashes(self) -> BTreeSet<InfoHash> {
-        let (Self::AskedFor(info_hashes) | Self::Banned(info_hashes)) = self;
+        let (Self::AskedFor(info_hashes) | Self::CrawlerBlock(info_hashes)) = self;
         info_hashes.iter().copied().collect()
     }
 }
@@ -103,7 +104,7 @@ fn bytes<'a>(info_hashes: impl IntoIterator<Item = &'a InfoHash>) -> Vec<&'a [u8
 
 /// Deletes these torrents. If there are several, the transaction must hold them all.
 ///
-/// Whoever calls this blocks their hashes in the same transaction.
+/// Its callers block the hashes before committing the same transaction.
 pub(crate) async fn delete(
     transaction: &mut PgConnection,
     info_hashes: &[InfoHash],

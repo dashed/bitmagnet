@@ -3,7 +3,6 @@
 package gqlmodel
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"database/sql"
@@ -158,7 +157,7 @@ func TestGenerateGraphQLMetricsParityPg(t *testing.T) {
 		}
 	}
 
-	reconcileGraphQLMetricsCorpus(t, cases)
+	reconcileCorpus(t, filepath.Join(graphqlMetricsParityDir(t), "corpus.jsonl"), *updateGraphQLMetricsParity, cases)
 }
 
 func graphqlMetricsOracleCases() []graphqlMetricsOracleCase {
@@ -216,7 +215,7 @@ func graphqlMetricsOracleCases() []graphqlMetricsOracleCase {
 		{
 			ID:      "torrent-enum-order-hour",
 			Surface: "torrent",
-			Input:   json.RawMessage(`{"bucketDuration":"hour","sources":["graphql_metrics_a","graphql_metrics_b"]}`),
+			Input:   json.RawMessage(`{"bucketDuration":"hour","sources":["graphql_metrics_a","graphql_metrics_b"],"startTime":"2099-06-01T00:00:00Z"}`),
 		},
 		{
 			ID:      "torrent-omitted-sources-minute",
@@ -231,7 +230,7 @@ func graphqlMetricsOracleCases() []graphqlMetricsOracleCase {
 		{
 			ID:      "torrent-empty-sources-day",
 			Surface: "torrent",
-			Input:   json.RawMessage(`{"bucketDuration":"day","sources":[]}`),
+			Input:   json.RawMessage(`{"bucketDuration":"day","sources":[],"startTime":"2099-06-01T00:00:00Z"}`),
 		},
 		{
 			ID:      "torrent-inclusive-boundaries-minute",
@@ -241,7 +240,7 @@ func graphqlMetricsOracleCases() []graphqlMetricsOracleCase {
 		{
 			ID:      "torrent-source-filter-day",
 			Surface: "torrent",
-			Input:   json.RawMessage(`{"bucketDuration":"day","sources":["graphql_metrics_b"]}`),
+			Input:   json.RawMessage(`{"bucketDuration":"day","sources":["graphql_metrics_b"],"startTime":"2099-06-01T00:00:00Z"}`),
 		},
 	}
 }
@@ -419,37 +418,6 @@ func parseGraphQLMetricsTime(t *testing.T, raw string) time.Time {
 	value, err := time.Parse(time.RFC3339Nano, raw)
 	require.NoError(t, err)
 	return value
-}
-
-func reconcileGraphQLMetricsCorpus(t *testing.T, cases []graphqlMetricsOracleCase) {
-	t.Helper()
-	var actual bytes.Buffer
-	for _, oracle := range cases {
-		require.NoError(t, json.NewEncoder(&actual).Encode(oracle))
-	}
-	path := filepath.Join(graphqlMetricsParityDir(t), "corpus.jsonl")
-	if *updateGraphQLMetricsParity {
-		require.NoError(t, os.WriteFile(path, actual.Bytes(), 0o644))
-		return
-	}
-	expected, err := os.ReadFile(path)
-	require.NoError(t, err, "run with -update-graphql-metrics-parity to regenerate")
-	if bytes.Equal(expected, actual.Bytes()) {
-		return
-	}
-	wantScanner := bufio.NewScanner(bytes.NewReader(expected))
-	gotScanner := bufio.NewScanner(bytes.NewReader(actual.Bytes()))
-	for line := 1; wantScanner.Scan() || gotScanner.Scan(); line++ {
-		if !bytes.Equal(wantScanner.Bytes(), gotScanner.Bytes()) {
-			t.Fatalf(
-				"GraphQL metrics oracle differs at line %d\nwant: %s\n got: %s",
-				line,
-				wantScanner.Bytes(),
-				gotScanner.Bytes(),
-			)
-		}
-	}
-	t.Fatal("GraphQL metrics oracle differs")
 }
 
 func graphqlMetricsParityDir(t *testing.T) string {

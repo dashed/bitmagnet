@@ -277,6 +277,42 @@ fn a_torrent_appears_at_its_time() {
     });
 }
 
+/// A crawler takes 20 new hashes from one answer, and asks a node for its neighbours in between.
+#[test]
+fn a_node_with_many_torrents_names_all_of_them_in_a_few_answers() {
+    runtime().block_on(async {
+        let many = 50;
+        let torrent = |n| Info::new(&format!("torrent {n}"), Version::One, Content::Single(1));
+        let world = World {
+            nodes: vec![Node::good([1; 20], (0..many).map(HashOf::first).collect())],
+            torrents: (0..many).map(|n| small::torrent(torrent(n))).collect(),
+            ..World::default()
+        };
+        let network = Network::start(world, on_loopback(16_885)).await.unwrap();
+        let target = [("target", Value::bytes([5; 20]))];
+        let mut named = BTreeSet::new();
+        for number in 1..=3 {
+            let answer = client::ask(network.first_node(), "sample_infohashes", &target).await;
+            let answer = answer.unwrap().get("r").unwrap().get("samples").cloned();
+            let samples = answer
+                .unwrap()
+                .as_bytes()
+                .unwrap()
+                .as_chunks::<20>()
+                .0
+                .to_vec();
+            assert_eq!(samples.len(), 20);
+            named.extend(samples);
+            let rumours = named.iter().filter(|hash| network::is_a_rumour(hash));
+            assert_eq!(rumours.count(), number, "each answer has something new");
+            for _ in 0..number {
+                (client::ask(network.first_node(), "find_node", &target).await).unwrap();
+            }
+        }
+        assert_eq!(named.len(), many + 3);
+    });
+}
+
 #[test]
 fn a_peer_does_what_its_world_says() {
     runtime().block_on(async {

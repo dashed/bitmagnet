@@ -81,10 +81,12 @@ impl Table {
             .expect("read the table")
     }
 
+    async fn try_begin(&self, limit: Duration) -> Result<BoundedTransaction, BoundedError> {
+        BoundedTransaction::begin(&self.pool, Instant::now() + limit).await
+    }
+
     async fn begin(&self, limit: Duration) -> BoundedTransaction {
-        BoundedTransaction::begin(&self.pool, Instant::now() + limit)
-            .await
-            .expect("begin")
+        self.try_begin(limit).await.expect("begin")
     }
 
     async fn drop(self) {
@@ -257,6 +259,87 @@ async fn without_a_commit_nothing_is_written() {
     table.drop().await;
 }
 
+/// While its caller works, PostgreSQL would otherwise end it at the limit of its last step.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]
+async fn a_transaction_rests_for_longer_than_a_step_may_take() {
+    let table = Table::new("bounded_rest").await;
+    let limit = Duration::from_secs(2);
+    let insert = table.sql("INSERT INTO NAME VALUES (1) RETURNING number");
+    let written = table.begin(limit).await.fetch_all(sqlx::query(insert));
+    let (rows, resting) = written.await.expect("insert").rest().await.expect("rest");
+    assert_eq!(rows.len(), 1);
+    tokio::time::sleep(limit + Duration::from_millis(500)).await;
+
+    // It has a limit again.
+    let goes_on = resting.go_on(Instant::now() + limit).await;
+    let (setting, transaction) = goes_on
+        .expect("it is still open")
+        .fetch_all(sqlx::query(
+            "SELECT setting::int FROM pg_settings \
+             WHERE name IN ('statement_timeout', 'idle_in_transaction_session_timeout')",
+        ))
+        .await
+        .expect("read its limits")
+        .rest()
+        .await
+        .expect("rest");
+    let limits: Vec<i32> = setting.iter().map(|row| row.get(0)).collect();
+    assert!(
+        limits.len() == 2 && limits.iter().all(|limit| (1..=2_000).contains(limit)),
+        "{limits:?}"
+    );
+    let goes_on = transaction.go_on(Instant::now() + SOON).await;
+    goes_on.expect("go on").commit().await.expect("commit");
+    assert_eq!(table.numbers().await, [1]);
+
+    // Too late for a step, and not for the connection.
+    let (_, resting) = table.begin(SOON).await.rest().await.expect("rest");
+    let late = resting.go_on(Instant::now()).await;
+    assert!(matches!(late, Err(BoundedError::TimedOut)), "{late:?}");
+    table.begin(SOON).await.commit().await.expect("commit");
+    table.drop().await;
+}
+
+/// Its caller leaves, or rolls it back. PostgreSQL answers, or it doesn't.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]
+async fn a_rest_leaves_no_lock_and_no_silent_connection() {
+    let table = Table::new("bounded_rest_ends").await;
+    for (is_dropped, answers) in [(true, true), (false, true), (true, false), (false, false)] {
+        let case = format!("dropped: {is_dropped}, PostgreSQL answers: {answers}");
+        let insert = sqlx::query(table.sql("INSERT INTO NAME VALUES (1)"));
+        let written = table.begin(SOON).await.fetch_all(insert).await;
+        let (_, resting) = written.expect("insert").rest().await.expect("rest");
+        let before = table.proxy.connections();
+        if !answers {
+            table.proxy.silence();
+        }
+        if is_dropped {
+            drop(resting);
+        } else {
+            let rolled_back = resting.roll_back().await;
+            assert_eq!(rolled_back.is_ok(), answers, "{case}: {rolled_back:?}");
+        }
+
+        let lock = "SET lock_timeout = '10s'; LOCK TABLE NAME IN ACCESS EXCLUSIVE MODE";
+        sqlx::raw_sql(table.sql(&format!("BEGIN; {lock}; COMMIT")))
+            .execute(&table.admin)
+            .await
+            .unwrap_or_else(|error| panic!("{case}: its lock is still there: {error}"));
+        // A ROLLBACK whose reply went missing frees the lock. The one pool slot must be free too.
+        let next = table
+            .try_begin(SOON)
+            .await
+            .unwrap_or_else(|error| panic!("{case}: cannot begin after rollback: {error:?}"));
+        next.commit().await.expect("commit");
+        let opened = table.proxy.connections() - before;
+        assert_eq!(opened, usize::from(!answers), "{case}");
+    }
+    assert!(table.numbers().await.is_empty());
+    table.drop().await;
+}
+
 /// The caller cannot tell these two apart, and must hear that.
 #[tokio::test]
 #[ignore = "requires a live PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]
@@ -343,6 +426,102 @@ async fn a_client_that_falls_silent_does_not_keep_its_locks() {
     table.drop().await;
 }
 
+/// A cancellation has the same meaning on the transaction, in a callback
+/// and in the innermost of two savepoints. Only the last one can keep the
+/// rest of the writes after rolling back that part.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]
+async fn a_savepoint_inherits_the_statement_limit() {
+    const CANCEL: &str = "DO $$ BEGIN RAISE query_canceled; END $$";
+    const SLOW: &str = "SELECT pg_sleep(60)";
+    let table = Table::new("bounded_parts").await;
+    let insert = |n: i32| sqlx::query(table.sql("INSERT INTO NAME VALUES ($1)")).bind(n);
+    let mut expected = Vec::new();
+    for (number, limited, statement) in [
+        (10, false, CANCEL),
+        (20, true, CANCEL),
+        (30, false, SLOW),
+        (40, true, SLOW),
+    ] {
+        let start = async || {
+            let tx = table.begin(SOON).await;
+            if limited {
+                tx.with_limits(Duration::from_millis(300), SOON)
+                    .await
+                    .expect("limits")
+            } else {
+                tx.execute(sqlx::query("SET LOCAL statement_timeout = 300"))
+                    .await
+                    .expect("server limit")
+            }
+        };
+        let check = |error: BoundedError| {
+            assert!(
+                matches!(
+                    (&error, limited),
+                    (BoundedError::TimedOut, false) | (BoundedError::TooLong, true)
+                ),
+                "limited = {limited}, {statement}: {error:?}"
+            );
+        };
+
+        let direct = start().await.execute(insert(-1)).await.expect("insert");
+        check(
+            direct
+                .execute(sqlx::query(statement))
+                .await
+                .expect_err("cancel"),
+        );
+        let callback = start().await.execute(insert(-2)).await.expect("insert");
+        let canceled = callback
+            .work(move |mut open| {
+                Box::pin(async move { open.execute(sqlx::query(statement)).await })
+            })
+            .await;
+        check(canceled.expect_err("cancel"));
+        assert_eq!(table.numbers().await, expected);
+
+        let transaction = start().await.execute(insert(number)).await.expect("insert");
+        let (lost, kept) = (insert(number + 1), insert(number + 2));
+        let done = transaction
+            .work(move |mut open| {
+                Box::pin(async move {
+                    let mut outer = open.begin().await?;
+                    let mut inner = outer.begin().await?;
+                    inner.execute(lost).await?;
+                    let error = inner
+                        .execute(sqlx::query(statement))
+                        .await
+                        .expect_err("cancel");
+                    inner.rollback().await?;
+                    outer.execute(kept).await?;
+                    outer.commit().await?;
+                    Ok::<_, BoundedError>(error)
+                })
+            })
+            .await
+            .expect("only the inner part was lost");
+        assert_eq!(table.numbers().await, expected);
+        check(done.commit().await.expect("commit"));
+        expected.extend([number, number + 2]);
+        assert_eq!(table.numbers().await, expected);
+    }
+
+    // A caller without a policy still gets the original SQLSTATE.
+    let mut tx = table.pool.begin().await.expect("begin");
+    let raw = OpenTransaction::from(&mut tx)
+        .execute(sqlx::query(CANCEL))
+        .await;
+    let Err(BoundedError::Database(error)) = raw else {
+        panic!("{raw:?}");
+    };
+    let answer = error.into_database_error().expect("PostgreSQL's answer");
+    assert_eq!(answer.code().as_deref(), Some("57014"));
+    tx.rollback().await.expect("roll back");
+    assert_eq!(table.numbers().await, expected);
+    table.drop().await;
+}
+
 /// Each of these asks the caller for something else, so it must hear which one it was.
 #[tokio::test]
 #[ignore = "requires a live PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]
@@ -418,7 +597,10 @@ async fn nothing_is_saved_only_if_something_could_be() {
     table.proxy.hold_after(0);
     let silent = save_nothing(&table.pool, Instant::now() + Duration::from_secs(1)).await;
     table.proxy.open();
-    assert!(matches!(silent, Err(BoundedError::TimedOut)), "{silent:?}");
+    assert!(
+        matches!(silent, Err(BoundedError::NoConnection)),
+        "{silent:?}"
+    );
     save_nothing(&table.pool, Instant::now() + SOON)
         .await
         .expect("PostgreSQL works again");
@@ -442,7 +624,7 @@ async fn a_write_says_what_became_of_it() {
         };
         Write::begin(&table.pool, Instant::now() + Duration::from_secs(2))
             .await?
-            .step(Torrents, async |transaction, ()| {
+            .without_a_job(Torrents, async |transaction, ()| {
                 insert(transaction, first).await
             })
             .await?
@@ -494,7 +676,7 @@ async fn a_part_of_a_step_can_be_taken_back() {
     let committed = Write::begin(&table.pool, Instant::now() + SOON)
         .await
         .expect("begin")
-        .step(Torrents, async |mut transaction, ()| {
+        .without_a_job(Torrents, async |mut transaction, ()| {
             for (number, stays) in [(1, true), (2, false), (3, true)] {
                 let mut part = transaction.begin().await?;
                 sqlx::query(table.sql("INSERT INTO NAME VALUES ($1)"))
@@ -526,7 +708,7 @@ async fn a_part_can_have_parts_of_its_own() {
     let committed = Write::begin(&table.pool, Instant::now() + SOON)
         .await
         .expect("begin")
-        .step(Torrents, async |mut transaction, ()| {
+        .without_a_job(Torrents, async |mut transaction, ()| {
             for (number, outer_stays, inner_stays) in [
                 (10, true, true),
                 (20, true, false),

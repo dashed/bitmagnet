@@ -5,13 +5,13 @@
 //!
 //! Go and Rust take the same advisory lock before they read the filter to change
 //! it. Go rewrites all of it, so whoever does not hold the lock can lose hashes to
-//! it. The lock comes last in a transaction: Go deletes its torrents first, and the
-//! other way round the two could wait for each other. That is why
-//! [`block`] takes the transaction, and whoever has begun it only ends it.
+//! it. The filter lock comes after the torrents since Go deletes its torrents
+//! first. Taking these locks in the other order could make the two wait for each
+//! other. The Rust crawler writes the jobs after checking the filter.
 //!
 //! **A torrent that is deleted and blocked must not come back**, also if somebody saves it at that
-//! moment. `docs/dev/rust-rewrite/spec/blocked_while_saving.spock` has what that takes: whoever saves
-//! torrents asks [`blocked_until_the_end`] once they are written, and
+//! moment. In `docs/dev/rust-rewrite/spec/blocked_while_saving.spock` the Rust crawler
+//! asks [`blocked_until_the_end`] once the torrents are written, and
 //! [`delete_and_block`](crate::delete_and_block) looks for the torrents once more when it has the lock.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,7 +25,7 @@ use bitmagnet_model::InfoHash;
 use sqlx::postgres::types::Oid;
 use sqlx::postgres::{PgArguments, PgRow};
 use sqlx::query::Query;
-use sqlx::{PgConnection, PgPool, Postgres, Row};
+use sqlx::{PgConnection, Postgres, Row};
 use thiserror::Error;
 
 const KEY: &str = "blocked_torrents";
@@ -55,10 +55,6 @@ const READ_SQL: &str = "SELECT f.oid, p.part, \
      pg_catalog.lo_get(f.oid, p.part * $2::bigint, $2::integer) AS bytes \
      FROM public.bloom_filters f CROSS JOIN unnest($3::bigint[]) AS p(part) \
      WHERE f.key = $1::text";
-/// To open an object to write (`INV_WRITE`) takes the rights to read and to write it. It is
-/// closed again when the statement is over.
-const OPEN_SQL: &str = "SELECT pg_catalog.lo_open(f.oid, 131072) FROM public.bloom_filters f \
-     WHERE f.key = $1::text AND f.oid IS NOT NULL";
 const CREATE_SQL: &str = "SELECT pg_catalog.lo_create(0::oid)";
 const WRITE_SQL: &str = "SELECT pg_catalog.lo_put($1::oid, p.part * $2::bigint, p.bytes) \
      FROM unnest($3::bigint[], $4::bytea[]) AS p(part, bytes)";
@@ -259,18 +255,7 @@ impl<'a> Question<'a> {
     }
 }
 
-/// Whether we may read and write the filter, if there is one. It belongs to the role that
-/// made it. This changes nothing.
-pub async fn check_rights(pool: &PgPool) -> Result<(), BlockError> {
-    sqlx::query(OPEN_SQL)
-        .bind(KEY)
-        .execute(pool)
-        .await
-        .map(drop)
-        .map_err(BlockError::filter("open"))
-}
-
-/// Blocks these hashes, as the last thing that `transaction` does. Nothing else writes the filter.
+/// Blocks these hashes in the transaction that deletes them. Nothing else here writes the filter.
 ///
 /// The transaction must be `READ COMMITTED`.
 pub(crate) async fn block(

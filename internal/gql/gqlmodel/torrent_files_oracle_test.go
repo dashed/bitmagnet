@@ -1,8 +1,6 @@
 package gqlmodel
 
 import (
-	"bufio"
-	"bytes"
 	"encoding/json"
 	"flag"
 	"os"
@@ -168,7 +166,7 @@ func TestTorrentFilesGoOracle(t *testing.T) {
 		))
 	}
 
-	reconcileTorrentFilesCorpus(t, cases)
+	reconcileCorpus(t, filepath.Join(torrentFilesParityDir(t), "corpus.jsonl"), *updateTorrentFilesParity, cases)
 }
 
 func filterTorrentFiles(files []model.TorrentFile, hashes []string) []model.TorrentFile {
@@ -260,32 +258,6 @@ func loadTorrentFilesFixtures(t *testing.T) []torrentFilesFixture {
 	require.NoError(t, json.Unmarshal(raw, &fixtures))
 	require.NotEmpty(t, fixtures)
 	return fixtures
-}
-
-func reconcileTorrentFilesCorpus(t *testing.T, cases []torrentFilesOracleCase) {
-	t.Helper()
-	var actual bytes.Buffer
-	for _, fixture := range cases {
-		require.NoError(t, json.NewEncoder(&actual).Encode(fixture))
-	}
-	path := filepath.Join(torrentFilesParityDir(t), "corpus.jsonl")
-	if *updateTorrentFilesParity {
-		require.NoError(t, os.WriteFile(path, actual.Bytes(), 0o644))
-		return
-	}
-	expected, err := os.ReadFile(path)
-	require.NoError(t, err, "run with -update-torrent-files-parity to regenerate")
-	if bytes.Equal(expected, actual.Bytes()) {
-		return
-	}
-	wantScanner := bufio.NewScanner(bytes.NewReader(expected))
-	gotScanner := bufio.NewScanner(bytes.NewReader(actual.Bytes()))
-	for line := 1; wantScanner.Scan() || gotScanner.Scan(); line++ {
-		if !bytes.Equal(wantScanner.Bytes(), gotScanner.Bytes()) {
-			t.Fatalf("torrent.files oracle differs at line %d\nwant: %s\n got: %s", line, wantScanner.Bytes(), gotScanner.Bytes())
-		}
-	}
-	t.Fatal("torrent.files oracle differs")
 }
 
 func torrentFilesParityDir(t *testing.T) string {

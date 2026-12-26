@@ -332,7 +332,7 @@ impl Stage {
 
     /// Somebody deletes and blocks them, each under one of its hashes.
     async fn block(&self, history: &History) {
-        self.database.nothing_is_blocked().await;
+        self.database.forget_the_filter(false).await;
         let hashes = (history.blocked.iter()).map(|(group, place, under_other)| {
             let torrent = &self.torrents[*group][*place];
             let v2 = torrent.meta_info.info_hash_v2().expect("a hybrid");
@@ -343,7 +343,8 @@ impl Stage {
         });
         let hashes: Vec<_> = hashes.collect();
         if !hashes.is_empty() {
-            let deletion = delete_and_block(&self.database.pool, Doomed::Banned(&hashes));
+            let deletion =
+                delete_and_block(&self.database.crawler_pool, Doomed::CrawlerBlock(&hashes));
             deletion.await.expect("block them");
         }
     }

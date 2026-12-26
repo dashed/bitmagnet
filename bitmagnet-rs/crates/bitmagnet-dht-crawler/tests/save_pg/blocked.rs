@@ -209,7 +209,11 @@ async fn what_is_blocked_while_its_batch_waits_is_left_out() -> Result<()> {
     let database = with_long_waits("blocked_first").await?;
     let batch: Vec<_> = (0..6).map(|n| torrent(&format!("waits {n}"))).collect();
     let stays = batch[5].info_hash;
-    delete_and_block(&database.pool, Doomed::AskedFor(&[model_hash(stays)])).await?;
+    delete_and_block(
+        &database.crawler_pool,
+        Doomed::AskedFor(&[model_hash(stays)]),
+    )
+    .await?;
     save_row(&database.pool, stays).await?;
     let version = database.torrents().await[&hex(stays)].version;
     let mut crawler = Crawler::start(&database, "one", batch.len()).await;
@@ -218,7 +222,7 @@ async fn what_is_blocked_while_its_batch_waits_is_left_out() -> Result<()> {
     let v2 = batch[3].meta_info.info_hash_v2().context("a hybrid")?;
     let v2 = Id20::from_slice(&v2[..20]).context("20 bytes")?;
     let gone = [model_hash(batch[1].info_hash), model_hash(v2)];
-    delete_and_block(&database.pool, Doomed::AskedFor(&gone)).await?;
+    delete_and_block(&database.crawler_pool, Doomed::AskedFor(&gone)).await?;
 
     // The first try writes all of them, and is rolled back.
     assert_eq!(crawler.again(&database).await, Stop::Rests);
@@ -346,7 +350,11 @@ async fn what_is_blocked_after_a_commit_without_a_reply_is_gone() -> Result<()> 
     assert_eq!(database.torrents().await.len(), batch.len());
 
     let gone = batch[1].info_hash;
-    delete_and_block(&database.pool, Doomed::AskedFor(&[model_hash(gone)])).await?;
+    delete_and_block(
+        &database.crawler_pool,
+        Doomed::AskedFor(&[model_hash(gone)]),
+    )
+    .await?;
     assert_eq!(crawler.again(&database).await, Stop::Rests);
     assert_eq!(crawler.again(&database).await, Stop::Commits);
     assert_eq!(

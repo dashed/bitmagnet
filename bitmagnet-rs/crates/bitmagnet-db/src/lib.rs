@@ -17,6 +17,7 @@
 //! * [`read_changed_torrent_keys`] — which torrents changed in a window of time,
 //!   for the followers of the search indexes. [`stream_torrents_for_index_info_hashes`]
 //!   and [`read_torrents_with_files`] then read what they are now.
+//! * [`check_rights`] — whether the program's role may do what the program needs.
 //! * [`Reader`] and [`BoundedTransaction`] — reads and writes with a time limit that
 //!   PostgreSQL keeps too.
 //! * [`Racer`] — reads with a second statement, for when the first one takes long.
@@ -32,8 +33,10 @@
 
 mod agg;
 mod bounded;
+mod changed;
 mod changes;
 mod config;
+mod connection;
 mod deleted;
 mod error;
 mod goose;
@@ -41,6 +44,7 @@ mod pauses;
 mod pool;
 mod racer;
 mod reader;
+mod rights;
 mod save_error;
 mod save_in_parts;
 mod stream;
@@ -48,21 +52,23 @@ mod write;
 
 pub use agg::{batch_torrent_files_ext_agg, FileExtAgg};
 pub use bounded::{
-    save_nothing, BoundedError, BoundedTransaction, CommitError, OpenTransaction, Savepoint,
-    Working,
+    save_nothing, BoundedError, BoundedTransaction, CommitError, OpenTransaction, Resting,
+    Savepoint, Working,
 };
+pub use changed::Changed;
 pub use changes::{read_changed_torrent_keys, ChangeSource, ChangedTorrentKey};
 pub use config::DbConfig;
 pub use deleted::{deletions_after, prune_deleted_torrents, read_deleted_torrents, DeletionsAfter};
 pub use error::{DbError, Result};
 pub use goose::{
     admit_pg, assert_goose_applied_head, read_goose_applied_head, GooseAppliedHead,
-    GooseHeadMismatch, PgAdmissionError, GOOSE_VERSION_HISTORY_SQL, NEWEST_MIGRATION,
+    GooseHeadMismatch, PgAdmissionError, NEWEST_MIGRATION,
 };
 pub use pauses::Pauses;
 pub use pool::{connect, ping};
-pub use racer::{Racer, Second, Statement};
+pub use racer::{Racer, Second, SecondEnds, Statement};
 pub use reader::{Reader, Snapshot};
+pub use rights::{check_rights, RightsError};
 pub use save_error::{Means, SaveError};
 pub use save_in_parts::{CanSave, Ended, InTheWay, SaveInParts, SavesInParts};
 pub use stream::{
@@ -71,7 +77,7 @@ pub use stream::{
     TorrentForIndexPage, TorrentWithBlob,
 };
 
-pub use write::{place, Commit, Write};
+pub use write::{debt, place, Commit, Cover, Write};
 
 /// Re-exported so callers can name the pool type without depending on `sqlx`
 /// directly.

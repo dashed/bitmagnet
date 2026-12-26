@@ -3,7 +3,10 @@
 
 use std::collections::BTreeMap;
 
-use bitmagnet_db::BoundedTransaction;
+use bitmagnet_db::{
+    place::{Jobs, Torrents},
+    Write,
+};
 use bitmagnet_model::ContentType;
 use bitmagnet_model::InfoHash;
 use bitmagnet_queue::{
@@ -14,7 +17,7 @@ use bitmagnet_queue::{
 use chrono::Utc;
 use serde_json::Value;
 
-use super::{lock, Change, ChangeError, IfGone, Lock};
+use super::{lock, IfGone, Lock, Steps, Stopped};
 
 /// How a torrent is classified.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,17 +75,23 @@ pub struct ReprocessTorrents {
     pub how: Classify,
 }
 
-impl Change for ReprocessTorrents {
-    type Answer = usize;
+impl Steps for ReprocessTorrents {
+    type Told = usize;
+    type End = Jobs;
 
-    async fn take(
-        &self,
-        transaction: BoundedTransaction,
-    ) -> Result<BoundedTransaction<usize>, ChangeError> {
-        let (transaction, torrents) =
-            lock(transaction, &self.torrents, Lock::Stays, IfGone::Refuse).await?;
+    async fn take(&self, write: Write) -> Result<Write<Jobs, usize>, Stopped> {
+        let locked = write.without_a_job(Torrents, async |mut transaction, ()| {
+            lock(
+                &mut transaction,
+                &self.torrents,
+                Lock::Stays,
+                IfGone::Refuse,
+            )
+            .await
+        });
+        let locked = locked.await?;
         // In the order of the request, as their jobs are due like that.
-        let jobs: Vec<_> = (torrents.iter())
+        let jobs: Vec<_> = (self.torrents.iter())
             .map(|torrent| {
                 let params = ProcessTorrentParams {
                     classify_mode: self.how.mode(),
@@ -95,8 +104,11 @@ impl Change for ReprocessTorrents {
             })
             .collect();
         let statement = ensure_jobs_due_now(&jobs).expect("a job as the queue makes it");
-        let queued = transaction.fetch_all(statement).await?;
-        queued.check(|_| Ok(jobs.len())).await
+        let queued = locked.step(Jobs, async |mut transaction, _| {
+            statement.execute(&mut *transaction).await?;
+            Ok::<_, Stopped>(jobs.len())
+        });
+        queued.await
     }
 }
 
@@ -123,13 +135,11 @@ pub enum Which {
     Types(Vec<Option<ContentType>>),
 }
 
-impl Change for ReprocessMany {
-    type Answer = bool;
+impl Steps for ReprocessMany {
+    type Told = bool;
+    type End = Jobs;
 
-    async fn take(
-        &self,
-        transaction: BoundedTransaction,
-    ) -> Result<BoundedTransaction<bool>, ChangeError> {
+    async fn take(&self, write: Write) -> Result<Write<Jobs, bool>, Stopped> {
         let types = match &self.torrents {
             Which::All | Which::Orphans => &[][..],
             Which::Types(types) => types,
@@ -148,7 +158,10 @@ impl Change for ReprocessMany {
         let job = process_torrent_batch_job(&params, QueueJobOptions::default());
         let job = job.expect("it is JSON");
         let statement = insert_job_once(&self.id, &job).expect("a job as the queue makes it");
-        let queued = transaction.fetch_all(statement).await?;
-        queued.check(|rows| Ok(!rows.is_empty())).await
+        let queued = write.step(Jobs, async |mut transaction, ()| {
+            let added = statement.fetch_optional(&mut *transaction).await?;
+            Ok::<_, Stopped>(added.is_some())
+        });
+        queued.await
     }
 }

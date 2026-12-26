@@ -19,7 +19,7 @@ use bitmagnet_dht_crawler::{
     DhtPersistTorrentWorkerStats, DhtPersistTorrentWorkerStatsHandle, DhtTorrentBatchWriter,
     DhtTorrentPlanConfig, PgDhtTorrentBatchWriter, PgDhtTorrentV2Lookup, PgSaveLimits,
 };
-use bitmagnet_metainfo::parse_info_bytes;
+use bitmagnet_metainfo::CheckedInfo;
 use sha1::{Digest as _, Sha1};
 use sqlx::postgres::{PgPoolOptions, PgSslMode};
 use tokio::sync::oneshot;
@@ -149,12 +149,16 @@ impl Crawler {
         goes_on: bool,
         set: impl FnOnce(PgDhtTorrentBatchWriter) -> PgDhtTorrentBatchWriter,
     ) -> Self {
-        let (questions, options) = Proxy::start(database.options.clone()).await;
+        let (questions, options) = Proxy::start(database.crawler_options.clone()).await;
         let asks = PgPoolOptions::new()
             .max_connections(2)
             .connect_lazy_with(options);
         // That is what its question finds out too, on a connection that never falls silent.
-        let asks = if goes_on { database.pool.clone() } else { asks };
+        let asks = if goes_on {
+            database.crawler_pool.clone()
+        } else {
+            asks
+        };
         let lookup = PgDhtTorrentV2Lookup::new(asks).with_answer_within(ANSWER_WITHIN);
         let proxy = CommitProxy::before_transactions(server(database).await).await;
         let name = format!("crawler {name}");
@@ -379,7 +383,7 @@ pub(super) async fn save_directly(
     database: &Database,
     batch: &[DhtPersistTorrentRequest],
 ) -> DhtPersistTorrentWorkerStats {
-    let writer = PgDhtTorrentBatchWriter::new(database.pool.clone());
+    let writer = PgDhtTorrentBatchWriter::new(database.crawler_pool.clone());
     save_directly_with(database, batch, Arc::new(writer)).await
 }
 
@@ -394,7 +398,7 @@ pub(super) async fn save_directly_with(
         requests,
         scrape,
         database.other_names(),
-        Arc::new(PgDhtTorrentV2Lookup::new(database.pool.clone())),
+        Arc::new(PgDhtTorrentV2Lookup::new(database.crawler_pool.clone())),
         writer,
     );
     for request in batch {
@@ -419,7 +423,7 @@ pub(super) async fn server(database: &Database) -> SocketAddr {
 
 /// Connections of a crawler with this name, all through the proxy.
 pub(super) fn pool_through(proxy: &CommitProxy, database: &Database, name: &str) -> PgPool {
-    let options = (database.options.clone())
+    let options = (database.crawler_options.clone())
         .host(&proxy.address.ip().to_string())
         .port(proxy.address.port())
         .ssl_mode(PgSslMode::Disable)
@@ -466,8 +470,9 @@ pub(super) fn request_as(hash: [u8; 20], raw_info: &[u8]) -> DhtPersistTorrentRe
         info_hash: Id20::from_slice(&hash).expect("20 bytes"),
         source_node_addr: SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 6_881)),
         meta_info: Arc::new(
-            parse_info_bytes(hash, raw_info)
-                .expect("valid metainfo")
+            CheckedInfo::new(hash, raw_info)
+                .and_then(CheckedInfo::admit)
+                .expect("a torrent that may be saved")
                 .into(),
         ),
     }

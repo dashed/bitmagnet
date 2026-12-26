@@ -8,6 +8,10 @@ databases = { BITMAGNET_PROCESSOR_TEST_DATABASE_URL = "bitmagnet_processor_write
 cargo = "-p bitmagnet-queue --test queue_pg"
 databases = { BITMAGNET_QUEUE_TEST_DATABASE_URL = "bitmagnet_queue_test" }
 
+[programs.silent]
+spec = "silent_claims"
+databases = { BITMAGNET_PROCESSOR_TEST_DATABASE_URL = "bitmagnet_processor_writer_load_test" }
+
 [[bugs]]
 name = "the claim does not exclude the refused jobs"
 file = "crates/bitmagnet-processor/src/worker.rs"
@@ -37,17 +41,17 @@ edits = [
   { old = "                liveness.arm_job(&job.id, config.job_timeout);\n", new = "" },
 ]
 caught_by = [
-  { program = "worker_pg", test = "the_liveness_check_spans_a_stalled_job_and_catches_a_wedged_claim", message = "timed out waiting for the job to be claimed" },
+  { program = "worker_pg", test = "the_liveness_check_spans_a_stalled_job_and_a_claim_that_waits", message = "timed out waiting for the job to be claimed" },
 ]
 
 [[bugs]]
 name = "a claim may take as long as a job"
-file = "crates/bitmagnet-processor/src/worker.rs"
+file = "crates/bitmagnet-queue/src/worker.rs"
 edits = [
-  { old = "let wait = self.worker.store.pool().options().get_acquire_timeout();", new = "let wait = config.job_timeout;" },
+  { old = "let until = Instant::now() + STEP;", new = "let until = Instant::now() + self.pace.job_timeout;" },
 ]
 caught_by = [
-  { program = "worker_pg", test = "the_liveness_check_spans_a_stalled_job_and_catches_a_wedged_claim", message = "timed out waiting for a wedged claim to go stale" },
+  { program = "silent", driver = "three_silences_at_the_claim", ends = "diverges", at = "polls" },
 ]
 
 [[bugs]]
