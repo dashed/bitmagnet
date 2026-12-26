@@ -68,7 +68,7 @@ edits = [
   { old = "asking.answered(database.can_save().await)", new = "asking.answered(true)" },
 ]
 caught_by = [
-  { program = "db", test = "save_in_parts::tests::a_database_that_cannot_save_costs_nothing_but_time", message = "left: [[0, 1, 2], [0, 1, 2], [0, 1, 2], [0, 1, 2]] right:" },
+  { program = "db", test = "save_in_parts::tests::a_database_that_cannot_save_costs_nothing_but_time", message = "left: [[0, 1, 2], [0, 1, 2], [0, 1, 2], [0, 1, 2], [0], [1, 2]] right:" },
 ]
 
 [[bugs]]
