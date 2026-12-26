@@ -80,25 +80,40 @@ fn waiting(hash: &str) -> Value {
     ])
 }
 
+#[derive(Clone, Copy)]
+struct Saved {
+    go: usize,
+    rust: usize,
+}
+
+impl Saved {
+    fn both(count: usize) -> Self {
+        Self {
+            go: count,
+            rust: count,
+        }
+    }
+}
+
 fn compare(
     sides: &Sides,
-    count: usize,
+    counts: Saved,
     upload: impl AsyncFn(Side, SocketAddr, &PgPool) -> Result<&'static str>,
 ) -> Result<Seen> {
     let (go, rust) = sides.servers().addresses();
     let pool = &sides.pool;
     sides.runtime.block_on(async {
-        let mut rows = Vec::new();
-        let mut jobs = Vec::new();
-        for n in 1..=count {
-            let hash = format!("{n:040x}");
-            let title = format!("torrent {n}");
-            rows.push(json!([hash, title, 42, false, "s", "file", null, true]));
-            jobs.push(waiting(&hash));
-        }
-        let wanted = [rows, jobs];
         let mut seen = Seen::nothing();
-        for (side, address) in [(Side::Go, go), (Side::Rust, rust)] {
+        for (side, address, count) in [(Side::Go, go, counts.go), (Side::Rust, rust, counts.rust)] {
+            let mut rows = Vec::new();
+            let mut jobs = Vec::new();
+            for n in 1..=count {
+                let hash = format!("{n:040x}");
+                let title = format!("torrent {n}");
+                rows.push(json!([hash, title, 42, false, "s", "file", null, true]));
+                jobs.push(waiting(&hash));
+            }
+            let wanted = [rows, jobs];
             let (reply, observed) = timeout(Duration::from_secs(20), async {
                 clear(pool).await?;
                 let reply = upload(side, address, pool).await?;
@@ -133,21 +148,25 @@ async fn post(address: SocketAddr, input: String) -> Result<(StatusCode, String)
     Ok((response.status(), response.text().await?))
 }
 
-/// `TestImport` in `httpserver_integration_test.go` crosses the group boundary at 100.
-#[test]
-#[ignore = "needs BITMAGNET_GO_SERVER and BITMAGNET_SEARCH_TEST_DATABASE_URL"]
-fn both_import_the_whole_file() -> Result<()> {
-    let sides = Sides::start_with("import_full", Access::Import, |_| Ok(Vec::new()))?;
-    compare(&sides, 101, async |side, address, _| {
-        let (status, answer) = post(address, lines(101)).await?;
+fn compare_whole(sides: &Sides, input: &str, count: usize) -> Result<()> {
+    compare(sides, Saved::both(count), async |side, address, _| {
+        let (status, answer) = post(address, input.to_owned()).await?;
         assert_eq!(status, StatusCode::OK);
         match side {
-            Side::Go => assert_eq!(answer, "101 items imported\nimport complete\n"),
+            Side::Go => assert_eq!(answer, format!("{count} items imported\nimport complete\n")),
             Side::Rust => assert_eq!(answer, "import complete\n"),
         }
         Ok("complete file")
     })?;
     Ok(())
+}
+
+/// `TestImport` in `httpserver_integration_test.go` crosses the group boundary at 100.
+#[test]
+#[ignore = "needs BITMAGNET_GO_SERVER and BITMAGNET_SEARCH_TEST_DATABASE_URL"]
+fn both_import_the_whole_file() -> Result<()> {
+    let sides = Sides::start_with("import_full", Access::Import, |_| Ok(Vec::new()))?;
+    compare_whole(&sides, &lines(101), 101)
 }
 
 /// `TestAnImportThatIsCutOffIsNotComplete` in `long_import_integration_test.go` announces three lines
@@ -161,16 +180,51 @@ fn both_keep_the_prefix_of_a_cut_upload() -> Result<()> {
     Ok(())
 }
 
+/// Send the same three objects ending at the last closing brace. Only the second upload
+/// promises one more byte. Go decodes the final object before reporting the read error.
+/// Rust finishes an unterminated line only when all the promised bytes arrive.
+#[test]
+#[ignore = "needs BITMAGNET_GO_SERVER and BITMAGNET_SEARCH_TEST_DATABASE_URL"]
+fn a_last_object_without_a_newline_at_eof_and_on_a_cut() -> Result<()> {
+    let sides = Sides::start_with("import_last", Access::Import, |_| Ok(Vec::new()))?;
+    let file = lines(3);
+    let input = file.strip_suffix('\n').context("missing final newline")?;
+    compare_whole(&sides, input, 3)?;
+    compare_short(
+        &sides,
+        input,
+        &file,
+        Saved { go: 3, rust: 2 },
+        "unexpected EOF",
+    )?;
+    Ok(())
+}
+
 /// Stop at a line boundary or inside the next record, well before its closing brace.
 /// The generated fixture uses ASCII and starts each record with the same keys.
 fn compare_cut(sides: &Sides, count: usize, missing: usize, next_bytes: usize) -> Result<Seen> {
     let promised = lines(count + missing);
     let prefix = &promised[..lines(count).len() + next_bytes];
+    let message = if next_bytes == 0 {
+        "unexpected EOF"
+    } else {
+        "unexpected end of JSON input"
+    };
+    compare_short(sides, prefix, &promised, Saved::both(count), message)
+}
+
+fn compare_short(
+    sides: &Sides,
+    prefix: &str,
+    promised: &str,
+    counts: Saved,
+    message: &'static str,
+) -> Result<Seen> {
     ensure!(
-        prefix.len() < promised.len(),
+        promised.starts_with(prefix) && prefix.len() < promised.len(),
         "a cut needs an unsent suffix"
     );
-    compare(sides, count, async |side, address, pool| {
+    compare(sides, counts, async |side, address, pool| {
         let mut gate = pool.begin().await?;
         if matches!(side, Side::Rust) {
             sqlx::query("LOCK TABLE queue_jobs IN SHARE MODE")
@@ -222,12 +276,6 @@ fn compare_cut(sides: &Sides, count: usize, missing: usize, next_bytes: usize) -
                     "Go cut status\n{text}"
                 );
                 let (_, body) = text.split_once("\r\n\r\n").context("no response headers")?;
-                // Go decodes the trailing fragment before consulting the scanner error.
-                let message = if next_bytes == 0 {
-                    "unexpected EOF"
-                } else {
-                    "unexpected end of JSON input"
-                };
                 ensure!(
                     body == message,
                     "Go cut response\n{body:?} instead of {message:?}"
@@ -251,6 +299,7 @@ fn compare_cut(sides: &Sides, count: usize, missing: usize, next_bytes: usize) -
                         "Rust cut status\n{head}"
                     );
                     if !body.is_empty() {
+                        let count = counts.rust;
                         let expected = format!(
                             "could not read: the upload was cut off\n\
                              import incomplete: {count} saved, 0 refused, 0 unknown; go on from line {}\n",

@@ -2021,6 +2021,7 @@ generated torrent_parity  passed 300 tests, seed 20261225
 test go_parity::both_find_the_same_torrents  ok
 test go_parity::files::both_find_the_same_files  ok
 test go_parity::health::it_passes_on_what_go_says  ok
+test go_parity::imports::a_last_object_without_a_newline_at_eof_and_on_a_cut  ok
 test go_parity::imports::both_import_the_whole_file  ok
 test go_parity::imports::both_keep_the_prefix_of_a_cut_upload  ok
 test go_parity::imports::cuts::both_endpoints_keep_only_complete_lines_on_a_cut  ok
