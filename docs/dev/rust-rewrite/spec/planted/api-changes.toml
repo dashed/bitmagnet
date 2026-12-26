@@ -24,7 +24,7 @@ edits = [
 ]
 caught_by = [
   { program = "pg", test = "tags_change_on_all_torrents_or_on_none", message = "left: 2 right: 0" },
-  { program = "model", driver = "real_endpoints", ends = "diverges", at = "commit" },
+  { program = "model", driver = "a_tag_is_saved", ends = "diverges", at = "commit" },
 ]
 
 [[bugs]]
@@ -35,7 +35,7 @@ edits = [
 ]
 caught_by = [
   { program = "pg", test = "a_reprocess_leaves_a_job_that_is_due_for_each_torrent", message = "retry 10 2 later" },
-  { program = "model", driver = "real_endpoints", ends = "diverges", at = "commit" },
+  { program = "model", driver = "a_failed_job_is_due_again", ends = "diverges", at = "commit" },
 ]
 
 [[bugs]]
@@ -77,7 +77,7 @@ edits = [
 ]
 caught_by = [
   { program = "pg", test = "a_reprocess_leaves_a_job_that_is_due_for_each_torrent", message = "left: 200 right: 404" },
-  { program = "model", driver = "real_endpoints", ends = "diverges", at = "commit" },
+  { program = "model", driver = "no_job_for_a_missing_torrent", ends = "diverges", at = "commit" },
 ]
 
 [[bugs]]
@@ -98,7 +98,7 @@ edits = [
   { old = "            let there = lock(&mut transaction, &self.torrents, Lock::Alone, if_gone).await?;", new = "            let there = match if_gone {\n                IfGone::LeaveOut => self.torrents.clone(),\n                IfGone::Refuse => lock(&mut transaction, &self.torrents, Lock::Alone, if_gone).await?,\n            };" },
 ]
 caught_by = [
-  { program = "pg", test = "a_tag_is_taken_away_beside_a_deletion", message = "the deletion was ended" },
+  { program = "pg", test = "a_tag_is_taken_away_beside_a_deletion", message = "left: [\"torrent_tags\"]" },
 ]
 
 [[bugs]]
@@ -129,7 +129,7 @@ edits = [
 ]
 caught_by = [
   { program = "pg", test = "tags_change_on_all_torrents_or_on_none", message = "torrents_not_found" },
-  { program = "model", driver = "real_endpoints", ends = "diverges", at = "commit" },
+  { program = "model", driver = "no_tag_on_a_missing_torrent", ends = "diverges", at = "commit" },
 ]
 
 [[bugs]]
@@ -149,7 +149,7 @@ edits = [
   { old = "ContentSearch::Local => &[\"apis_enabled\"],", new = "ContentSearch::Local => &[]," },
 ]
 caught_by = [
-  { program = "pg", test = "a_job_says_where_to_look", message = "left: Object {\"ClassifierFlags\": Object {}" },
+  { program = "pg", test = "a_job_says_where_to_look", message = "left: Object {\"InfoHashes\": Array [String(\"0000000000000000000000000000000000000002\")]}" },
 ]
 
 [[bugs]]
@@ -181,7 +181,7 @@ edits = [
 ]
 caught_by = [
   { program = "pg", test = "a_deletion_takes_the_torrents_that_were_seen_and_blocks_them", message = "left: 200 right: 409" },
-  { program = "model", driver = "real_endpoints", ends = "diverges", at = "commit" },
+  { program = "model", driver = "an_import_survives_a_repeated_deletion", ends = "diverges", at = "commit" },
 ]
 
 [[bugs]]

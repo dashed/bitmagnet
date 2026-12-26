@@ -725,6 +725,11 @@ model user_changes::driven                                       ok
 model user_changes::driven_as_before                             ok
 model user_changes::endpoints                                    ok
 model user_changes::an_import_meets_a_job                        ok
+model user_changes::a_tag_is_saved                               ok
+model user_changes::a_failed_job_is_due_again                    ok
+model user_changes::no_job_for_a_missing_torrent                 ok
+model user_changes::no_tag_on_a_missing_torrent                  ok
+model user_changes::an_import_survives_a_repeated_deletion       ok
 model user_changes::purge_skips                                  ok
 model user_changes::reprocess_queues                             ok
 model user_changes::bug_a_worker_writes_blindly                  invariant State::a_deleted_torrent_stays_away
@@ -1604,6 +1609,11 @@ driver user_changes::real_endpoints       works  ok in 30 runs, 12 of 15 actions
     never State::ask_again, State::find, State::save: there is no crawler here, and a purge leaves nothing below 10,000 jobs, see changes_pg::a_purge_deletes_what_matches_and_nobody_has
 driver user_changes::the_endpoints_beside_an_import  works  ok in 5 runs, 7 of 9 actions
     never State::ask_again, State::save: there is no crawler here, and nobody purges
+driver user_changes::a_tag_is_saved                          works  ok in 5 runs, 3 of 3 actions
+driver user_changes::a_failed_job_is_due_again               works  ok in 5 runs, 5 of 5 actions
+driver user_changes::no_job_for_a_missing_torrent            works  ok in 5 runs, 3 of 3 actions
+driver user_changes::no_tag_on_a_missing_torrent             works  ok in 5 runs, 3 of 3 actions
+driver user_changes::an_import_survives_a_repeated_deletion  works  ok in 5 runs, 5 of 5 actions
 driver user_changes::bug_real_endpoints_only_read  works  diverges at State::send in requests
 
 # What a search that is over leaves behind in PostgreSQL.

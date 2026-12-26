@@ -504,9 +504,8 @@ async fn a_change_that_loses_a_deadlock_starts_again() -> Result<()> {
 #[ignore = "requires a live PostgreSQL (set BITMAGNET_PROCESSOR_TEST_DATABASE_URL)"]
 async fn a_tag_is_taken_away_beside_a_deletion() -> Result<()> {
     with_a_database("api_untag_and_delete", async |world| {
-        // A deletion has the torrents, and takes their tags one after the other. The tags lie the other
-        // way round on disk. So a statement that starts with them has that of torrent 2 when it meets the
-        // deletion at torrent 1. PostgreSQL ends whoever looks first, and here that is the deletion.
+        // A deletion holds two torrents. Give the tags the reverse order so a remove that
+        // starts with tags may also block the deletion, depending on the scan plan.
         world
             .sql(
                 "INSERT INTO torrent_tags (info_hash, name, created_at, updated_at) \
@@ -525,6 +524,18 @@ async fn a_tag_is_taken_away_beside_a_deletion() -> Result<()> {
         .expect("a deletion");
         let deletes = async {
             world.waits(1).await;
+            // Look at the waiting request before unblocking it. Even an index scan that
+            // encounters torrent 1 first must take the torrent locks before writing tags.
+            let tables = world
+                .rows(
+                    "SELECT c.relname::text FROM pg_stat_activity AS a \
+                     JOIN pg_locks AS l USING (pid) JOIN pg_class AS c ON c.oid = l.relation \
+                     WHERE a.datname = current_database() AND a.wait_event_type = 'Lock' \
+                       AND l.granted AND c.relname IN ('torrents', 'torrent_tags') \
+                       AND l.mode IN ('RowShareLock', 'RowExclusiveLock') ORDER BY c.relname",
+                )
+                .await;
+            assert_eq!(tables, ["torrents"]);
             let second = sqlx::raw_sql("DELETE FROM torrents WHERE name = 'torrent 2'")
                 .execute(&mut *deletion)
                 .await;
