@@ -189,13 +189,13 @@ caught_by = [
 ]
 
 [[bugs]]
-name = "one more peer is asked when the time is up"
+name = "the rest of the peers are asked when the time is up"
 file = "crates/bitmagnet-dht-crawler/src/request_meta_info.rs"
 edits = [
   { old = "let time_is_up = || Instant::now() >= until;", new = "let time_is_up = || Instant::now() > until;" },
 ]
 caught_by = [
-  { program = "crawler", test = "request_meta_info::tests::no_hash_takes_longer_than_its_time", message = "200 peers of 15 seconds left: 21 right: 20" },
+  { program = "crawler", test = "request_meta_info::tests::no_hash_takes_longer_than_its_time", message = "200 peers of 15 seconds left: 200 right: 20" },
 ]
 
 [[bugs]]
@@ -214,7 +214,7 @@ edits = [
 ]
 caught_by = [
   { program = "crawler", test = "request_meta_info::tests::no_hash_takes_longer_than_its_time", message = "200 peers of 15 seconds left: 3000 right: 300" },
-  { program = "drivers", driver = "real_crawler_with_room_for_two", ends = "diverges", at = "five_minutes_pass" },
+  { program = "drivers", driver = "real_crawler_out_of_time", ends = "diverges", at = "five_minutes_pass" },
 ]
 
 [[bugs]]
@@ -236,7 +236,7 @@ edits = [
 ]
 caught_by = [
   { program = "crawler", test = "request_meta_info::tests::no_hash_takes_longer_than_its_time", message = "left: 1 right: 0" },
-  { program = "drivers", driver = "real_crawler", ends = "diverges", at = "five_minutes_pass" },
+  { program = "drivers", driver = "real_crawler_out_of_time", ends = "diverges", at = "five_minutes_pass" },
 ]
 
 [[bugs]]

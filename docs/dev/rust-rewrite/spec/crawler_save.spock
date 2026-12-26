@@ -703,6 +703,22 @@ impl State {
         }
     }
 
+    // For a crawler of which only the commits are seen. It looks for a batch only when it can save one,
+    // because there are thousands.
+    action saves(self, c: Crawler) -> State {
+        require self.crawler[c] == Idle;
+        any batch in {t for t: Torrent}.subsets() {
+            self.save(c, batch)
+        }
+    }
+
+    action next_commit(self) -> State {
+        any c: Crawler {
+            self.saves(c),
+            self.commit(c),
+        }
+    }
+
     // Its crawler is about to add the job.
     fn owes(self, c: Crawler, t: Torrent) -> Bool {
         match self.crawler[c] {
@@ -1087,4 +1103,23 @@ test bug_real_crawler_takes_success_for_silence {
     ..real_crawler;
     args = ["saves=4", "requests=1", "faults=6", "failures=1", "takes-success-for-silence"];
     expect = diverges;
+}
+
+// What a whole crawler commits, from its first life to its last (bitmagnet-dht-crawler-app,
+// tests/whole_crawler/commits.rs). Each torrent here stands for all those that were written by the
+// same commits and are named by the jobs of the same commits. A trace has a line for each commit.
+// Nobody else asks for jobs, and no worker runs.
+model whole_crawler {
+    ..crawler_save;
+    type Torrent = {g1, g2, g3, g4, g5, g6, g7, g8, g9, g10, g11, g12};
+    const FIRST = g1;
+    type Crawler = {one};
+    const SAVES = 24;
+    const REQUESTS = 0;
+    const FAULTS = 0;
+    const FAILURES = 0;
+    next = State::next_commit;
+    hidden = [State::save];
+    symmetry = [];
+    view = State::is_only_for_tests;
 }

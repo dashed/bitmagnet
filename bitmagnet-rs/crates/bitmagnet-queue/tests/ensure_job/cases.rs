@@ -132,6 +132,12 @@ async fn a_job_that_runs_gets_a_copy_and_the_next_caller_finds_it() {
     .await
     .unwrap();
     assert_eq!(same, 1, "the copy differs in more than its fingerprint");
+    // Go's worker can't read an interval that has days. For `=`, 7 days are 168 hours.
+    let kept: Vec<String> = sqlx::query_scalar("SELECT archival_duration::text FROM queue_jobs")
+        .fetch_all(&database.pool)
+        .await
+        .unwrap();
+    assert_eq!(kept, ["168:00:00", "168:00:00"]);
 
     let stops = ask(&database, "three", &[A, B]).await;
     assert_eq!(stops, [inserted(&job, 1, Insert::Refused), Stop::Commits]);

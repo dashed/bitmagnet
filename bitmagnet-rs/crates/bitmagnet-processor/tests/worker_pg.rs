@@ -53,6 +53,10 @@ mod consume;
 mod deletes;
 #[path = "worker_pg/lost_replies.rs"]
 mod lost_replies;
+#[path = "worker_pg/rights.rs"]
+mod rights;
+#[path = "../../bitmagnet-queue/tests/rights/mod.rs"]
+mod rights_of;
 #[path = "drive/roles.rs"]
 mod roles;
 #[path = "worker_pg/stale.rs"]

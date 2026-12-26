@@ -21,7 +21,7 @@ databases = { BITMAGNET_POSTGRES_DSN = "bitmagnet_db_test" }
 name = "a batch that may be saved or not is saved"
 file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
 edits = [
-  { old = "(true, _) => End::Unknown,", new = "(true, _) => End::Saved," },
+  { old = "(true, _) => End::Unknown,", new = "(true, _) => End::Saved(Vec::new())," },
 ]
 caught_by = [
   { program = "crate", test = "persist_torrent_worker::tests::whatever_becomes_of_a_batch_each_request_is_counted_once", message = "failed: saved or not" },
@@ -198,7 +198,7 @@ edits = [
   { old = "            tokio::task::yield_now().await;\n", new = "" },
 ]
 caught_by = [
-  { program = "crate", test = "persist_torrent_worker::tests::also_without_a_pause_between_the_tries_the_stage_ends_when_its_time_is_up", message = "left: InputClosed right: Shutdown { queued_dropped: 0, preplan_dropped: 1," },
+  { program = "crate", test = "persist_torrent_worker::tests::also_without_a_pause_between_the_tries_the_stage_ends_when_its_time_is_up", message = "left: Shutdown { queued_dropped: 0, preplan_dropped: 0, write_abandoned: 0, scrape_abandoned: 0 } right: Shutdown { queued_dropped: 0, preplan_dropped: 1," },
 ]
 
 [[bugs]]
@@ -264,7 +264,7 @@ edits = [
   { old = "const MAY_BE_SAVED_TWICE: bool = false;", new = "const MAY_BE_SAVED_TWICE: bool = true;" },
 ]
 caught_by = [
-  { program = "crate", test = "persist_source::tests::writer_unknown_outcome_classifies_only_that_atomic_batch_and_continues", message = "assertion `left == right` failed" },
+  { program = "crate", test = "persist_source::tests::writer_unknown_outcome_classifies_only_that_atomic_batch_and_continues", message = "scripted writer step" },
 ]
 
 [[bugs]]
@@ -309,7 +309,7 @@ edits = [
 """ },
 ]
 caught_by = [
-  { program = "crate", test = "pipeline_supervisor::crawler_stages_drive::a_stop_with_full_queues_and_a_slow_database_ends_in_time", message = "failed: GetPeers left: 0 right: 100" },
+  { program = "crate", test = "pipeline_supervisor::crawler_stages_drive::a_stop_with_full_queues_and_a_slow_database_ends_in_time", message = "failed: persist_torrent: DhtCrawlerStagePlaces { free: 2, working: 0," },
 ]
 
 [[bugs]]
@@ -508,7 +508,7 @@ edits = [
   { old = "chunks(rows, at_most).map(", new = "chunks(rows, at_most).take(1).map(" },
 ]
 caught_by = [
-  { program = "save_pg", test = "cases::a_job_that_waits_is_enough", message = "assertion failed: worker::claim(&database, &job).await.is_none()" },
+  { program = "save_pg", test = "cases::a_job_that_waits_is_enough", message = "left: Rests right: Commits" },
 ]
 
 [[bugs]]
@@ -581,7 +581,7 @@ edits = [
   { old = "            millis(lock)\n", new = "            millis(lock) * 0\n" },
 ]
 caught_by = [
-  { program = "bounded_pg", test = "too_much_work_is_told_from_a_lock_and_from_silence", message = "Err(TooLong)" },
+  { program = "bounded_pg", test = "too_much_work_is_told_from_a_lock_and_from_silence", message = "Err(TimedOut)" },
 ]
 
 [[bugs]]
@@ -646,8 +646,8 @@ edits = [
 ''' },
 ]
 caught_by = [
-  { program = "save_pg", test = "cases::a_job_that_waits_is_enough", message = "assertion failed: worker::claim(&database, &job).await.is_none()" },
-  { program = "save_pg", test = "cases::a_job_that_runs_gets_a_copy", message = "left: Commits right: Ended" },
+  { program = "save_pg", test = "cases::a_job_that_waits_is_enough", message = "left: Rests right: Commits" },
+  { program = "save_pg", test = "cases::a_job_that_runs_gets_a_copy", message = "left: Rests right: Commits" },
 ]
 
 [[bugs]]
@@ -682,7 +682,7 @@ edits = [
   { old = "ensure_jobs_statement(jobs)", new = "ensure_jobs_statement(&[])" },
 ]
 caught_by = [
-  { program = "save_pg", test = "cases::a_commit_without_a_reply_costs_nothing", message = "left: 0 right: 1" },
+  { program = "save_pg", test = "cases::a_commit_without_a_reply_costs_nothing", message = "failed: ReplyLost left: 0 right: 1" },
 ]
 
 [[bugs]]
@@ -706,11 +706,11 @@ edits = [
 """, new = """
         transaction.commit().await?;
         let jobs = ensure_jobs_statement(jobs).map_err(PgSaveError::InvalidJob)?;
-        let second = BoundedTransaction::begin(&self.pool, until).await.map_err(PgSaveError::Begin)?;
+        let second = BoundedTransaction::begin(&self.pool, Instant::now() + work).await.map_err(PgSaveError::Begin)?;
         let second = second.execute(jobs).await.map_err(PgSaveError::Jobs)?;
         Ok(second.commit().await?)
 """ },
 ]
 caught_by = [
-  { program = "save_pg", test = "cases::a_commit_without_a_reply_costs_nothing", message = "left: Rests right: Ended" },
+  { program = "save_pg", test = "cases::a_commit_without_a_reply_costs_nothing", message = "failed: ReplyLost left: 0 right: 1" },
 ]
