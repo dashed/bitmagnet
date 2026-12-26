@@ -604,8 +604,8 @@ impl RequestMetaInfoAttemptObserver for Attempts<'_> {
         self.is_running = false;
         self.counts.busy_attempts.one();
         if is_over {
-            self.was_busy = true;
             self.left -= 1;
+            self.was_busy = true;
             self.counts.busy.one();
         }
     }
@@ -1357,6 +1357,9 @@ mod tests {
 
     /// Every two things that can go wrong with the peers of a hash. All ten pairs can happen together, and
     /// the reason is the one that is higher up here. Before the test looks at it, both were noticed.
+    ///
+    /// Metadata that nobody can read has no counter of its own. There this sees only that the peer has
+    /// failed, and that it gives the hash its reason is what the case with this peer alone shows.
     #[tokio::test(start_paused = true)]
     async fn of_two_reasons_it_gives_the_first() {
         use bitmagnet_dht::DhtWhichHashesRest;

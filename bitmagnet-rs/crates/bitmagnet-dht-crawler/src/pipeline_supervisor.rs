@@ -40,7 +40,7 @@ use bitmagnet_dht::{
     DhtOldestNodeFindProducerStats, DhtOldestNodePingProducerStats, DhtRuntime, DhtRuntimeClient,
     DhtRuntimeExit, DhtRuntimeHealthHandle, DhtRuntimeHealthSnapshot, DhtRuntimeHealthStatus,
     DhtRuntimeStartError, DhtSampleInfoHashesProducerStats, DhtSampleInfoHashesWorkerStats,
-    DhtTriedInfoHashesCounts, KTable,
+    DhtTriedInfoHashesCounts, KTable, NotAsked, NotAskedSnapshot,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::task::{AbortHandle, Id, JoinError, JoinSet};
@@ -293,6 +293,7 @@ impl DhtCrawlerPipelineLifecycleHandle {
 pub struct DhtCrawlerPipelineRuntimeObservabilitySnapshot {
     pub health: DhtRuntimeHealthSnapshot,
     pub inbound: DhtInboundStatsSnapshot,
+    pub not_asked: NotAskedSnapshot,
     pub discovery: DhtDiscoveryStats,
 }
 
@@ -322,6 +323,8 @@ pub struct DhtCrawlerPipelineDownstreamObservabilitySnapshot {
     pub persist_source: DhtPersistSourceWorkerStats,
     /// The memory for what peers have sent.
     pub budget: DhtBudgetStats,
+    /// The peers that were not asked for metadata.
+    pub peers_not_asked: NotAskedSnapshot,
     pub places: DhtCrawlerPipelinePlaces,
 }
 
@@ -435,6 +438,7 @@ pub struct DhtCrawlerPipelineObservabilityHandle {
     lifecycle: DhtCrawlerPipelineLifecycleHandle,
     runtime_health: DhtRuntimeHealthHandle,
     runtime_inbound: DhtInboundStats,
+    nodes_not_asked: NotAsked,
     discovery: DhtDiscoveryStatsHandle,
     maintenance: DhtCrawlerMaintenanceStatsHandle,
     downstream: DhtCrawlerDownstreamStatsHandle,
@@ -449,6 +453,7 @@ impl DhtCrawlerPipelineObservabilityHandle {
             runtime: DhtCrawlerPipelineRuntimeObservabilitySnapshot {
                 health: self.runtime_health.snapshot(),
                 inbound: self.runtime_inbound.snapshot(),
+                not_asked: self.nodes_not_asked.snapshot(),
                 discovery: self.discovery.snapshot(),
             },
             maintenance: DhtCrawlerPipelineMaintenanceObservabilitySnapshot {
@@ -470,6 +475,7 @@ impl DhtCrawlerPipelineObservabilityHandle {
                 scrape: self.downstream.scrape.snapshot(),
                 persist_source: self.downstream.persist_source.snapshot(),
                 budget: self.downstream.budget.stats(),
+                peers_not_asked: self.downstream.peers_not_asked.snapshot(),
                 places: self.downstream.places(),
             },
         }
@@ -731,6 +737,7 @@ impl DhtCrawlerPipelineSupervisor {
             lifecycle: lifecycle_handle.clone(),
             runtime_health: runtime.health(),
             runtime_inbound: runtime.inbound_stats(),
+            nodes_not_asked: runtime.not_asked(),
             discovery: runtime.discovery_stats(),
             maintenance: maintenance.stats_handle(),
             downstream: stats.clone(),
@@ -3009,6 +3016,7 @@ mod tests {
             );
             assert_eq!(initial.runtime.health.status(), DhtRuntimeHealthStatus::Up);
             assert_eq!(initial.runtime.inbound, DhtInboundStatsSnapshot::default());
+            assert_eq!(initial.runtime.not_asked, NotAskedSnapshot::default());
             assert_eq!(initial.runtime.discovery, expected_discovery_stats);
             assert_eq!(
                 initial.maintenance,
@@ -3034,6 +3042,7 @@ mod tests {
                     scrape: DhtScrapeWorkerStats::default(),
                     persist_source: DhtPersistSourceWorkerStats::default(),
                     budget: DhtBudgetStats::default(),
+                    peers_not_asked: NotAskedSnapshot::default(),
                     places: initial.downstream.places,
                 }
             );

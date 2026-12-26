@@ -72,6 +72,7 @@ const en = {
     version: "v0.0.0",
   },
   changes: {
+    partly: "Only a part of it is done for sure. Look at what is left, and try again.",
     unknown: "No answer came back. The server may have done it, or may still do it.",
   },
   contentTypes: {
@@ -443,9 +444,6 @@ const en = {
       reprocessLocalSearch: "Match content by local search",
       reprocessOrphansOnly: "Process orphaned torrents only",
       reprocessPending: "Enqueuing jobs",
-      reprocessPurge: "Purge queue jobs",
-      reprocessPurgeWarning:
-        "This empties the whole queue first: all jobs of every kind, also those that are running.",
       reprocessSuccess: "Torrent processing batch enqueued",
       statusScope: "Status scope",
       title: "Admin",

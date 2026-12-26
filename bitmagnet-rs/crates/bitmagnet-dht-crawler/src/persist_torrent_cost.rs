@@ -178,6 +178,6 @@ fn the_cost_is_above_the_memory() {
             cost - peak
         );
         assert!(peak < cost + SLACK, "{name}");
-        assert_eq!(plan.transaction.torrents.len(), 1, "{name}");
+        assert_eq!(plan.torrents.len(), 1, "{name}");
     }
 }

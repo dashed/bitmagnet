@@ -379,6 +379,13 @@ impl<S: Stage> Held<S> {
         result
     }
 
+    /// Whether a side effect that has ended, such as a `COMMIT` without a reply, may have taken place all
+    /// the same. Until that is taken back or something else [`Self::act`]s, the items that are still at
+    /// work are `unsure` if they are dropped.
+    pub(crate) fn may_have_acted(&mut self, may: bool) {
+        self.step(|_, entry| if may { entry.act() } else { entry.has_acted() });
+    }
+
     /// Takes it out of the stage. Its place is free then.
     pub(super) fn end(&mut self, rest: Rest<S::Reason>) {
         match rest {
