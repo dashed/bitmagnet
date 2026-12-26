@@ -122,7 +122,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use bitmagnet_blocking::{blocked, BlockError, BlockStep};
 use bitmagnet_job_plan::{Consumer, Plan, Refusal, Stop, Verdict, Why};
-use bitmagnet_queue::worker::{poll_once, work, Event, Pace, QueueWork, Refused, WorkerCounts};
+use bitmagnet_queue::worker::{
+    poll_once, work, Event, Pace, QueueWork, Refused, RefusedBy, WorkerCounts,
+};
 use bitmagnet_queue::{
     verdict_of, AdmittedConsumeOutcome, Claim, ConsumeOutcome, DequeuedJob, JobVerdict,
     ProcessTorrentAdmission, ProcessTorrentParams, ProtocolId, QueuePgError, QueueStore,
@@ -388,10 +390,10 @@ impl Stopped {
 const DEFAULT_JOB_TIMEOUT: Duration = Duration::from_secs(600);
 /// Go's `handler.New` default `CheckInterval`.
 const DEFAULT_CHECK_INTERVAL: Duration = Duration::from_secs(30);
-/// How long an abstained job stays excluded from this worker's claims, unless its
-/// reason [lasts](AbstainReason::lasts).
+/// How long a job that went back as it was stays excluded from this worker's claims,
+/// unless its reason [lasts](AbstainReason::lasts).
 const DEFAULT_ABSTAIN_COOLOFF: Duration = Duration::from_secs(600);
-/// Upper bound on remembered abstentions.
+/// Upper bound on the jobs that are excluded.
 const DEFAULT_MAX_EXCLUDED: usize = 1_024;
 /// How long an in-flight job may keep running after shutdown is requested.
 const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(20);
@@ -409,6 +411,9 @@ const JOB_DURATION_BUCKETS: [f64; 17] = [
 
 const GO_HANDLER_ERROR_PREFIX: &str = "job failed to process: ";
 
+/// The `reason` of `outcome="error"` if PostgreSQL refused to settle the job.
+const SETTLE_REFUSED: &str = "settle_refused";
+
 /// The sole-failure `class` of a payload outside what the worker serves.
 const SOLE_UNSUPPORTED: &str = "unsupported";
 /// The sole-failure `class` of a job a retry would refuse again.
@@ -419,8 +424,10 @@ struct JobNotes {
     polled: Instant,
     /// When the job was claimed, if its handler ran.
     claimed: OnceLock<Instant>,
-    /// Why the job was refused, if it was.
+    /// Why the handler refused the job, if it did.
     refused: OnceLock<AbstainReason>,
+    /// PostgreSQL refused to settle the job.
+    settle_refused: OnceLock<()>,
     /// How many torrents go into a new job, if there are any.
     put_back: OnceLock<PutBack>,
     /// The job's torrents could not be deleted, or their hashes not be blocked.
@@ -441,6 +448,7 @@ impl JobNotes {
             polled: Instant::now(),
             claimed: OnceLock::new(),
             refused: OnceLock::new(),
+            settle_refused: OnceLock::new(),
             put_back: OnceLock::new(),
             deletion_failed: OnceLock::new(),
         })
@@ -866,19 +874,18 @@ impl ProcessTorrentWorker {
             .collect()
     }
 
-    /// Exclude the abstained `job` from this worker's claims, and whether it
-    /// was. A full list forgets no entry: a forgotten row is the first one the
+    /// Exclude a job that went back as it was from this worker's claims, and whether
+    /// it was. A full list forgets no entry: a forgotten row is the first one the
     /// next claim would take, so the claims would cycle over the backlog
     /// without end. It leaves the job unexcluded instead, and warns the first
     /// time it is full.
-    fn exclude(&self, job: &DequeuedJob, reason: AbstainReason) -> bool {
+    fn exclude(&self, job_id: &str, for_good: bool) -> bool {
         let mut excluded = self.excluded.lock().expect("exclusion list lock");
         let recorded = excluded.len() < self.config.max_excluded;
         if recorded {
             excluded.push(Exclusion {
-                job_id: job.id.clone(),
-                until: (!reason.lasts(self.is_sole()))
-                    .then(|| Instant::now() + self.config.abstain_cooloff),
+                job_id: job_id.to_owned(),
+                until: (!for_good).then(|| Instant::now() + self.config.abstain_cooloff),
             });
         }
         if excluded.len() >= self.config.max_excluded
@@ -886,7 +893,7 @@ impl ProcessTorrentWorker {
         {
             tracing::warn!(
                 max_excluded = self.config.max_excluded,
-                "process_torrent exclusion list is full; each further abstention is followed by a check interval's sleep"
+                "process_torrent exclusion list is full; each further abstention or refused settle is followed by a check interval's sleep"
             );
         }
         recorded
@@ -901,7 +908,11 @@ impl ProcessTorrentWorker {
         match outcome {
             Ok(outcome) => self.observe_job(outcome, notes),
             // The loop has logged it.
-            Err(_) => self.count("error", ""),
+            Err(_) => {
+                let refused = notes.settle_refused.get();
+                let reason = refused.map_or("", |()| SETTLE_REFUSED);
+                self.count("error", reason);
+            }
         }
         if let Some(progress) = &self.progress {
             // A job past its deadline settles without running its handler:
@@ -1026,10 +1037,22 @@ impl QueueWork for Polls<'_> {
         )
     }
 
-    fn refused(&self, job: &DequeuedJob) -> Refused {
-        // The handler has just noted why, for this job and no other.
-        let reason = self.notes().refused.get().copied();
-        if (self.worker).exclude(job, reason.unwrap_or(AbstainReason::Unsupported)) {
+    fn refused(&self, job_id: &str, by: RefusedBy) -> Refused {
+        let notes = self.notes();
+        let for_good = match by {
+            RefusedBy::Handler => {
+                // It has just noted why, for this job and no other.
+                let reason = notes.refused.get().copied();
+                let reason = reason.unwrap_or(AbstainReason::Unsupported);
+                reason.lasts(self.worker.is_sole())
+            }
+            RefusedBy::PostgreSql => {
+                let _ = notes.settle_refused.set(());
+                // Nobody else would do the job.
+                false
+            }
+        };
+        if self.worker.exclude(job_id, for_good) {
             Refused::Remembered
         } else {
             Refused::NotRemembered
@@ -1071,7 +1094,7 @@ pub fn register_worker_metrics(
     let counter = IntCounterVec::new(
         prometheus::Opts::new(
             "bitmagnet_process_torrent_worker_jobs_total",
-            "process_torrent jobs claimed by the Rust worker, by outcome, and abstained ones by reason (payload, hint, ambiguous, resolver, conflict, unsupported, filter = the filter of blocked torrents stays locked); a retry or a failure has the reason `deletion` if torrents could not be deleted and blocked; `error` counts attempts that failed with a database error",
+            "process_torrent jobs claimed by the Rust worker, by outcome, and abstained ones by reason (payload, hint, ambiguous, resolver, conflict, unsupported, filter = the filter of blocked torrents stays locked); a retry or a failure has the reason `deletion` if torrents could not be deleted and blocked; `error` counts attempts that failed with a database error, with the reason `settle_refused` if PostgreSQL refused to settle the job, which is then left alone for a while",
         ),
         &["outcome", "reason"],
     )?;
@@ -2074,15 +2097,19 @@ mod tests {
             );
             worker.materializer = Arc::new(live.expect("a live materializer"));
             assert_eq!(worker.is_sole(), sole);
-            assert!(worker.exclude(&a_job("refused key"), AbstainReason::Resolver));
-            assert!(worker.exclude(&a_job("locked filter"), AbstainReason::Filter));
+            for (job, reason) in [
+                ("refused key", AbstainReason::Resolver),
+                ("locked filter", AbstainReason::Filter),
+            ] {
+                assert!(worker.exclude(job, reason.lasts(sole)));
+            }
             worker.excluded_ids()
         };
         assert_eq!(excluded_after_the_cooloff(true), ["refused key"]);
         assert!(excluded_after_the_cooloff(false).is_empty());
 
         let worker = idle_worker(Duration::from_secs(1));
-        assert!(worker.exclude(&a_job("locked filter"), AbstainReason::Filter));
+        assert!(worker.exclude("locked filter", AbstainReason::Filter.lasts(false)));
         assert_eq!(worker.excluded_ids(), ["locked filter"]);
     }
 
