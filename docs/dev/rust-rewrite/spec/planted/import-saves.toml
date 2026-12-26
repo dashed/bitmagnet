@@ -142,3 +142,23 @@ edits = [
 caught_by = [
   { program = "pg", test = "cases::a_commit_on_its_way_when_a_stop_is_over_is_unknown", message = "the importer does not go on" },
 ]
+
+[[bugs]]
+name = "a stop is not heard before the end of a piece"
+file = "crates/bitmagnet-importer/src/import.rs"
+edits = [
+  { old = "if !self.goes_on() || stop.as_mut().now_or_never().is_some() {", new = "if !self.goes_on() {" },
+]
+caught_by = [
+  { program = "pg", test = "cases::a_stop_is_heard_after_each_group_of_a_piece", message = "left: Commits right: Ended(Verdict { saved: 2, refused: 0, unknown: 0, goes_on_from: Some(3) })" },
+]
+
+[[bugs]]
+name = "a good line that took too long is called refused"
+file = "crates/bitmagnet-importer/src/import.rs"
+edits = [
+  { old = "let is_its_fault = matches!(error, SaveError::Rejected(_));", new = "let is_its_fault = true;" },
+]
+caught_by = [
+  { program = "pg", test = "cases::a_line_whose_torrent_somebody_else_holds_can_be_sent_again", message = 'left: ["line 2 refused: the time limit was reached, or the query was canceled"]' },
+]

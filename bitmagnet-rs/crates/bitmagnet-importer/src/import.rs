@@ -4,15 +4,17 @@
 //! torrents in groups, and says line by line what becomes of them. Whoever calls it brings the bytes and
 //! takes what it says.
 
+use std::error::Error as _;
 use std::fmt;
 use std::future::Future;
 use std::io;
+use std::ops::ControlFlow;
 use std::pin::{pin, Pin};
 use std::time::Duration;
 
 use bitmagnet_db::{Ended, SaveError, SavesInParts};
 use bitmagnet_import_lines::{Books, Cutter, End, Line, Read};
-use futures::{Stream, StreamExt as _};
+use futures::{FutureExt as _, Stream, StreamExt as _};
 use sqlx::PgPool;
 use tokio::time::sleep;
 
@@ -41,6 +43,8 @@ pub struct Settings {
     pub group: usize,
     /// If the sender pauses for longer than this, a group is saved that is not full.
     pub pause: Duration,
+    /// One try to save a group ends after this.
+    pub limit: Duration,
     /// How long the import waits for a database that can't save.
     pub patience: Duration,
 }
@@ -61,6 +65,7 @@ impl Settings {
             gives_up_after: Self::GIVES_UP_AFTER,
             group: 100,
             pause: Duration::from_millis(500),
+            limit: Duration::from_secs(30),
             patience: Duration::from_secs(60),
         }
     }
@@ -108,8 +113,9 @@ impl fmt::Display for Verdict {
 
 /// Imports what comes in `pieces`, and calls `say` with each line of the answer but the last one.
 ///
-/// It ends when the pieces do, at their first error, or once `stop` is done. The group at that time is
-/// still saved, unless `time_is_up` comes first. That one may only come after `stop`.
+/// It ends when the pieces do, at their first error, or once `stop` is done, and it looks for that after
+/// each line. The group at that time is still saved, unless `time_is_up` comes first. That one may only
+/// come after `stop`.
 pub async fn import(
     pieces: impl Stream<Item = io::Result<impl AsRef<[u8]>>>,
     stop: impl Future<Output = ()>,
@@ -140,7 +146,11 @@ pub async fn import(
             }
         };
         match piece {
-            Some(Ok(piece)) => import.take(piece.as_ref()).await,
+            Some(Ok(piece)) => {
+                if import.take(piece.as_ref(), stop.as_mut()).await.is_break() {
+                    break;
+                }
+            }
             Some(Err(error)) => {
                 import.answer.say(format!("could not read: {error}"));
                 break;
@@ -191,15 +201,21 @@ impl<'a, U: Future<Output = ()>, F: FnMut(String) + Send> Import<'a, U, F> {
         !self.has_given_up && (has_a_good_one || books.refused() < self.settings.gives_up_after)
     }
 
-    async fn take(&mut self, piece: &[u8]) {
+    /// Takes the lines up to the end of the import. A piece can have those of many groups.
+    async fn take(
+        &mut self,
+        piece: &[u8],
+        mut stop: Pin<&mut impl Future<Output = ()>>,
+    ) -> ControlFlow<()> {
         for byte in piece {
             if let Some(line) = self.cutter.push(*byte) {
                 self.line(&line).await;
-                if !self.goes_on() {
-                    return;
+                if !self.goes_on() || stop.as_mut().now_or_never().is_some() {
+                    return ControlFlow::Break(());
                 }
             }
         }
+        ControlFlow::Continue(())
     }
 
     async fn line(&mut self, line: &Line) {
@@ -233,13 +249,18 @@ impl<'a, U: Future<Output = ()>, F: FnMut(String) + Send> Import<'a, U, F> {
 
     async fn save(&mut self) {
         let items = std::mem::take(&mut self.group);
-        let mut group = Group::new(self.pool, &self.settings.id, |lines, end| {
+        let Settings {
+            id,
+            limit,
+            patience,
+            ..
+        } = &self.settings;
+        let mut group = Group::new(self.pool, id, *limit, |lines, end| {
             self.answer.ended(lines, end);
         });
-        let patience = self.settings.patience;
         let gives_up = tokio::select! {
             () = self.saves.save(&mut group, items, self.pool) => None,
-            () = waits_too_long(&self.saves, patience) => {
+            () = waits_too_long(&self.saves, *patience) => {
                 Some(format!("the database could save nothing for {patience:?}"))
             }
             () = self.time_is_up.as_mut() => Some("there was no time left to save more".to_owned()),
@@ -331,12 +352,19 @@ impl<F: FnMut(String)> Answer<F> {
             }
             Ended::Refused(error) | Ended::TooSlow(error) => {
                 self.books.end(lines.len(), End::Refused);
-                let why = match error {
-                    SaveError::Rejected(why) => why.to_string(),
-                    other => other.to_string(),
-                };
+                let why = error
+                    .source()
+                    .map_or_else(|| error.to_string(), ToString::to_string);
+                let is_its_fault = matches!(error, SaveError::Rejected(_));
                 for Numbered { line, .. } in lines {
-                    self.name(format!("line {line} refused: {why}"));
+                    if is_its_fault {
+                        self.name(format!("line {line} refused: {why}"));
+                    } else {
+                        // Such as if somebody else holds its torrent. Each takes seconds, so they are few.
+                        self.say(format!(
+                            "line {line} not saved: {why}; it can be sent again"
+                        ));
+                    }
                 }
             }
             Ended::Unknown(_) => self.unknown(&numbers(lines)),
