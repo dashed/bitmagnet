@@ -1,0 +1,283 @@
+# The crate `bitmagnet-metadata-exchange`. Lean has to refuse the proofs about each of these, and a test of the crate
+# gives the wrong answer. `loses` names the promises that are false for the bug, and only those.
+
+[programs.crate]
+cargo = "-p bitmagnet-metadata-exchange --lib"
+
+[[bugs]]
+name = "a piece that comes before others goes behind them"
+file = "crates/bitmagnet-metadata-exchange/src/lib.rs"
+edits = [
+  { old = 'pieces.insert(place, piece);', new = 'pieces.push(piece);' },
+]
+caught_by = [
+  { proof = "insert_spec", loses = ["every_message", "every_exchange", "metadata_is_the_pieces_in_order", "a_peer_that_has_the_metadata_is_heard"] },
+  { program = "crate", test = "tests::pieces_in_any_order_become_the_metadata", message = '16385 bytes from piece 0 on' },
+]
+
+[[bugs]]
+name = "the pieces are joined from the last one on"
+file = "crates/bitmagnet-metadata-exchange/src/lib.rs"
+edits = [
+  { old = '&self.pieces[index].bytes', new = '&self.pieces[self.pieces.len() - 1 - index].bytes' },
+]
+caught_by = [
+  { proof = "join_spec", loses = ["every_exchange", "metadata_is_the_pieces_in_order", "a_peer_that_has_the_metadata_is_heard"] },
+  { program = "crate", test = "tests::pieces_in_any_order_become_the_metadata", message = '16385 bytes from piece 0 on' },
+]
+
+[[bugs]]
+name = "a rejection is passed over"
+file = "crates/bitmagnet-metadata-exchange/src/lib.rs"
+edits = [
+  { old = 'if header.kind == REJECTED {', new = 'if header.kind == REJECTED && header.piece < 0 {' },
+]
+caught_by = [
+  { proof = "take_spec", loses = ["every_message", "every_exchange"] },
+  { program = "crate", test = "tests::what_is_not_the_piece_it_says_ends_the_request", message = 'right: Some(Rejected(1))' },
+]
+
+[[bugs]]
+name = "a piece that comes twice is passed over"
+file = "crates/bitmagnet-metadata-exchange/src/lib.rs"
+edits = [
+  { old = 'return Err(Refused::Twice(number));', new = 'return Ok(Next::More(self));' },
+]
+caught_by = [
+  { proof = "take_spec", loses = ["every_message", "every_exchange", "it_waits_only_while_a_piece_is_missing"] },
+  { program = "crate", test = "tests::what_is_not_the_piece_it_says_ends_the_request", message = 'right: Some(Twice(1))' },
+]
+
+[[bugs]]
+name = "a piece that comes twice is taken twice"
+file = "crates/bitmagnet-metadata-exchange/src/lib.rs"
+edits = [
+  { old = '''
+            return None;
+        }
+        if before < number''', new = '''
+            return Some(place);
+        }
+        if before < number''' },
+]
+caught_by = [
+  { proof = "place_for_spec", loses = ["every_message", "every_exchange", "metadata_is_the_pieces_in_order"] },
+  { program = "crate", test = "tests::what_is_not_the_piece_it_says_ends_the_request", message = 'right: Some(Twice(1))' },
+]
+
+[[bugs]]
+name = "the short piece is taken only as the last one"
+file = "crates/bitmagnet-metadata-exchange/src/lib.rs"
+edits = [
+  { old = 'if bytes.len() != expected {', new = 'if bytes.len() != expected || (expected < PIECE_SIZE && self.pieces.len() + 1 < count_of(self.size)) {' },
+]
+caught_by = [
+  { proof = "take_spec", loses = ["every_message", "every_exchange", "a_peer_that_has_the_metadata_is_heard"] },
+  { program = "crate", test = "tests::pieces_in_any_order_become_the_metadata", message = 'Length { piece: 1, actual: 1, expected: 1 }' },
+]
+
+[[bugs]]
+name = "a piece may have one byte too many"
+file = "crates/bitmagnet-metadata-exchange/src/lib.rs"
+edits = [
+  { old = 'if bytes.len() != expected {', new = 'if bytes.len() < expected || bytes.len() > expected + 1 {' },
+]
+caught_by = [
+  { proof = "take_spec", loses = ["every_message", "every_exchange", "metadata_is_the_pieces_in_order"] },
+  { program = "crate", test = "tests::what_is_not_the_piece_it_says_ends_the_request", message = 'right: Some(Length { piece: 2, actual: 7233, expected: 7232 })' },
+]
+
+[[bugs]]
+name = "a piece may be too short"
+file = "crates/bitmagnet-metadata-exchange/src/lib.rs"
+edits = [
+  { old = 'if bytes.len() != expected {', new = 'if bytes.len() > expected {' },
+]
+caught_by = [
+  { proof = "take_spec", loses = ["every_message", "every_exchange", "metadata_is_the_pieces_in_order"] },
+  { program = "crate", test = "tests::what_is_not_the_piece_it_says_ends_the_request", message = 'right: Some(Length { piece: 0, actual: 16383, expected: 16384 })' },
+]
+
+[[bugs]]
+name = "every piece is refused"
+file = "crates/bitmagnet-metadata-exchange/src/lib.rs"
+edits = [
+  { old = 'if bytes.len() != expected {', new = 'if bytes.len() != expected || expected > 0 {' },
+]
+caught_by = [
+  { proof = "take_spec", loses = ["every_message", "every_exchange", "a_peer_that_has_the_metadata_is_heard"] },
+  { program = "crate", test = "tests::pieces_in_any_order_become_the_metadata", message = 'Length { piece: 0, actual: 1, expected: 1 }' },
+]
+
+[[bugs]]
+name = "it is complete with one piece missing"
+file = "crates/bitmagnet-metadata-exchange/src/lib.rs"
+edits = [
+  { old = 'if pieces.len() < count_of(self.size) {', new = 'if pieces.len() + 1 < count_of(self.size) {' },
+]
+caught_by = [
+  { proof = "take_spec", loses = ["every_message", "every_exchange", "metadata_is_the_pieces_in_order", "a_peer_that_has_the_metadata_is_heard"] },
+  { program = "crate", test = "tests::pieces_in_any_order_become_the_metadata", message = 'complete without piece 1' },
+]
+
+[[bugs]]
+name = "it waits for one piece more than there is"
+file = "crates/bitmagnet-metadata-exchange/src/lib.rs"
+edits = [
+  { old = 'if pieces.len() < count_of(self.size) {', new = 'if pieces.len() <= count_of(self.size) {' },
+]
+caught_by = [
+  { proof = "take_spec", loses = ["every_message", "every_exchange", "a_peer_that_has_the_metadata_is_heard", "it_waits_only_while_a_piece_is_missing"] },
+  { program = "crate", test = "tests::pieces_in_any_order_become_the_metadata", message = '1 pieces are not all' },
+]
+
+[[bugs]]
+name = "metadata of whole pieces has one more"
+file = "crates/bitmagnet-metadata-exchange/src/lib.rs"
+edits = [
+  { old = '''
+        whole
+    } else {''', new = '''
+        whole + 1
+    } else {''' },
+]
+caught_by = [
+  { proof = "count_of_spec", loses = ["every_message", "every_exchange", "a_peer_that_has_the_metadata_is_heard", "it_waits_only_while_a_piece_is_missing"] },
+  { program = "crate", test = "tests::pieces_in_any_order_become_the_metadata", message = 'left: 2' },
+]
+
+[[bugs]]
+name = "the number after the last one is a piece"
+file = "crates/bitmagnet-metadata-exchange/src/lib.rs"
+edits = [
+  { old = 'header.piece >= count as i64', new = 'header.piece > count as i64' },
+]
+caught_by = [
+  { proof = "number_of_spec", loses = ["every_message", "every_exchange"] },
+  { program = "crate", test = "tests::what_is_not_the_piece_it_says_ends_the_request", message = 'attempt to subtract with overflow' },
+]
+
+[[bugs]]
+name = "a piece with a negative number is looked for"
+file = "crates/bitmagnet-metadata-exchange/src/lib.rs"
+edits = [
+  { old = 'header.piece < 0 || header.piece >= count as i64', new = 'header.piece >= count as i64' },
+]
+caught_by = [
+  { proof = "number_of_spec", loses = ["every_message", "every_exchange"] },
+  { program = "crate", test = "tests::what_is_not_the_piece_it_says_ends_the_request", message = 'attempt to multiply with overflow' },
+]
+
+[[bugs]]
+name = "a smaller size than before is passed over"
+file = "crates/bitmagnet-metadata-exchange/src/lib.rs"
+edits = [
+  { old = 'if said != size as i64 {', new = 'if said > size as i64 {' },
+]
+caught_by = [
+  { proof = "number_of_spec", loses = ["every_message", "every_exchange"] },
+  { program = "crate", test = "tests::what_is_not_the_piece_it_says_ends_the_request", message = 'right: Some(OtherSize { said: 39999, before: 40000 })' },
+]
+
+[[bugs]]
+name = "metadata of 10 MiB is taken"
+file = "crates/bitmagnet-metadata-exchange/src/lib.rs"
+edits = [
+  { old = 'size >= TOO_LARGE as i64', new = 'size > TOO_LARGE as i64' },
+]
+caught_by = [
+  { proof = "offered_spec", loses = ["an_offer_begins_with_nothing", "every_exchange", "metadata_is_the_pieces_in_order"] },
+  { program = "crate", test = "tests::an_offer_has_a_size_and_a_number", message = 'right: Some(Size(10485760))' },
+]
+
+[[bugs]]
+name = "the largest metadata is refused"
+file = "crates/bitmagnet-metadata-exchange/src/lib.rs"
+edits = [
+  { old = 'size >= TOO_LARGE as i64', new = 'size >= TOO_LARGE as i64 - 1' },
+]
+caught_by = [
+  { proof = "offered_spec", loses = ["an_offer_begins_with_nothing", "every_exchange", "a_peer_that_has_the_metadata_is_heard"] },
+  { program = "crate", test = "tests::an_offer_has_a_size_and_a_number", message = 'left: Some(Size(10485759))' },
+]
+
+[[bugs]]
+name = "metadata of no bytes is asked for"
+file = "crates/bitmagnet-metadata-exchange/src/lib.rs"
+edits = [
+  { old = 'if size < 1 ||', new = 'if size < 0 ||' },
+]
+caught_by = [
+  { proof = "offered_spec", loses = ["an_offer_begins_with_nothing"] },
+  { program = "crate", test = "tests::an_offer_has_a_size_and_a_number", message = 'right: Some(Size(0))' },
+]
+
+[[bugs]]
+name = "a peer may give out the number 255"
+file = "crates/bitmagnet-metadata-exchange/src/lib.rs"
+edits = [
+  { old = 'Some(id @ 1..=254)', new = 'Some(id @ 1..=255)' },
+]
+caught_by = [
+  { proof = "offered_spec", loses = ["an_offer_begins_with_nothing", "every_exchange", "metadata_is_the_pieces_in_order"] },
+  { program = "crate", test = "tests::an_offer_has_a_size_and_a_number", message = 'right: Some(Id(255))' },
+]
+
+[[bugs]]
+name = "the hash of the answer is not compared"
+file = "crates/bitmagnet-metadata-exchange/src/lib.rs"
+edits = [
+  { old = 'if !has(hello, HASH_AT, &self.hash) {', new = 'if !has(hello, 0, &PROTOCOL) {' },
+]
+caught_by = [
+  { proof = "answered_spec", loses = ["every_exchange", "metadata_is_for_the_hash_that_was_asked_for"] },
+  { program = "crate", test = "tests::a_hello_is_about_one_torrent", message = 'right: Some(OtherHash)' },
+]
+
+[[bugs]]
+name = "the last byte of a hash is not compared"
+file = "crates/bitmagnet-metadata-exchange/src/lib.rs"
+edits = [
+  { old = '''
+while index < 20 {
+        if hello''', new = '''
+while index < 19 {
+        if hello''' },
+]
+caught_by = [
+  { proof = "has_spec", loses = ["every_exchange", "metadata_is_for_the_hash_that_was_asked_for"] },
+  { program = "crate", test = "tests::a_hello_is_about_one_torrent", message = 'right: Some(OtherProtocol)' },
+]
+
+[[bugs]]
+name = "every peer is refused"
+file = "crates/bitmagnet-metadata-exchange/src/lib.rs"
+edits = [
+  { old = '& EXTENSIONS == 0 {', new = '& EXTENSIONS < 0x20 {' },
+]
+caught_by = [
+  { proof = "answered_spec", loses = ["every_exchange", "a_peer_that_has_the_metadata_is_heard"] },
+  { program = "crate", test = "tests::a_hello_is_about_one_torrent", message = 'left: Some(NoExtensions)' },
+]
+
+[[bugs]]
+name = "our greeting has the hash one byte too late"
+file = "crates/bitmagnet-metadata-exchange/src/lib.rs"
+edits = [
+  { old = 'const HASH_AT: usize = 28;', new = 'const HASH_AT: usize = 29;' },
+]
+caught_by = [
+  { proof = "hash_at", loses = ["we_greet_as_the_protocol_says", "metadata_is_for_the_hash_that_was_asked_for"] },
+  { program = "crate", test = "tests::a_hello_is_about_one_torrent", message = 'left: [19, 66, 105' },
+]
+
+[[bugs]]
+name = "our greeting names another extension than the DHT"
+file = "crates/bitmagnet-metadata-exchange/src/lib.rs"
+edits = [
+  { old = 'const DHT: u8 = 0x01;', new = 'const DHT: u8 = 0x02;' },
+]
+caught_by = [
+  { proof = "hello_spec", loses = ["we_greet_as_the_protocol_says"] },
+  { program = "crate", test = "tests::a_hello_is_about_one_torrent", message = 'left: [19, 66, 105' },
+]
