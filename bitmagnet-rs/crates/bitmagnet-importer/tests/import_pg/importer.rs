@@ -7,7 +7,7 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -37,10 +37,51 @@ pub(super) enum Stop {
     Ended(Verdict),
 }
 
-/// The lines, and whether the importer is waiting for the next one.
+/// A request for piece N can reach the driver after it has sent piece N, for instance when an
+/// error follows a partial line. Only a request beyond everything sent means the importer is idle.
+struct Input {
+    pieces: mpsc::UnboundedSender<Piece>,
+    sent: usize,
+    requested: Arc<AtomicUsize>,
+}
+
 struct Feed {
     pieces: mpsc::UnboundedReceiver<Piece>,
-    is_hungry: Arc<AtomicBool>,
+    received: usize,
+    requested: Arc<AtomicUsize>,
+}
+
+impl Input {
+    fn channel() -> (Self, Feed) {
+        let (pieces, received) = mpsc::unbounded_channel();
+        let requested = Arc::new(AtomicUsize::new(0));
+        let feed = Feed {
+            pieces: received,
+            received: 0,
+            requested: Arc::clone(&requested),
+        };
+        let input = Self {
+            pieces,
+            sent: 0,
+            requested,
+        };
+        (input, feed)
+    }
+
+    fn send(&mut self, piece: Piece) {
+        self.pieces.send(piece).expect("the importer reads");
+        self.sent += 1;
+    }
+
+    fn is_reading(&self) -> bool {
+        self.requested.load(Ordering::SeqCst) > self.sent
+    }
+}
+
+impl Feed {
+    fn request_next(&self) {
+        self.requested.store(self.received + 1, Ordering::SeqCst);
+    }
 }
 
 impl Stream for Feed {
@@ -48,11 +89,36 @@ impl Stream for Feed {
 
     fn poll_next(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Piece>> {
         let next = self.pieces.poll_recv(context);
-        if next.is_pending() {
-            self.is_hungry.store(true, Ordering::SeqCst);
+        match &next {
+            Poll::Ready(Some(_)) => self.received += 1,
+            Poll::Ready(None) => {}
+            Poll::Pending => self.request_next(),
         }
         next
     }
+}
+
+#[test]
+fn a_late_request_for_a_piece_already_sent_does_not_stop_the_driver() {
+    let (mut input, mut feed) = Input::channel();
+    let mut context = Context::from_waker(futures::task::noop_waker_ref());
+    let mut feed = Pin::new(&mut feed);
+    assert!(feed.as_mut().poll_next(&mut context).is_pending());
+    assert!(input.is_reading());
+    input.send(Ok(b"partial".to_vec()));
+    assert!(!input.is_reading());
+    let next = feed.as_mut().poll_next(&mut context);
+    assert!(matches!(next, Poll::Ready(Some(Ok(_)))));
+    assert!(feed.as_mut().poll_next(&mut context).is_pending());
+    assert!(input.is_reading());
+
+    // Pause poll_next between seeing an empty channel and reporting the request.
+    assert!(feed.pieces.poll_recv(&mut context).is_pending());
+    input.send(Err(io::ErrorKind::ConnectionReset.into()));
+    feed.request_next();
+    assert!(!input.is_reading());
+    let next = feed.as_mut().poll_next(&mut context);
+    assert!(matches!(next, Poll::Ready(Some(Err(_)))));
 }
 
 /// Done once somebody says so, and never if nobody can any more.
@@ -71,8 +137,7 @@ pub(super) struct Importer {
     pub(super) name: String,
     proxy: CommitProxy,
     held: Option<Held>,
-    pieces: Option<mpsc::UnboundedSender<Piece>>,
-    is_hungry: Arc<AtomicBool>,
+    input: Option<Input>,
     stop: Option<oneshot::Sender<()>>,
     time_is_up: Option<oneshot::Sender<()>>,
     said: Arc<Mutex<Vec<String>>>,
@@ -98,12 +163,7 @@ impl Importer {
                 .ssl_mode(PgSslMode::Disable)
                 .application_name(&name),
         );
-        let (pieces, received) = mpsc::unbounded_channel();
-        let is_hungry = Arc::new(AtomicBool::new(false));
-        let feed = Feed {
-            pieces: received,
-            is_hungry: Arc::clone(&is_hungry),
-        };
+        let (input, feed) = Input::channel();
         let (stop, stopped) = when_told();
         let (time_is_up, no_time_is_left) = when_told();
         let said = Arc::new(Mutex::new(Vec::new()));
@@ -116,8 +176,7 @@ impl Importer {
             name,
             proxy,
             held: None,
-            pieces: Some(pieces),
-            is_hungry,
+            input: Some(input),
             stop: Some(stop),
             time_is_up: Some(time_is_up),
             said,
@@ -128,19 +187,16 @@ impl Importer {
 
     /// Sends it some bytes, or an error in their place.
     pub(super) fn send(&mut self, piece: Piece) {
-        self.is_hungry.store(false, Ordering::SeqCst);
-        let pieces = self.pieces.as_ref().expect("the lines are not over");
-        pieces.send(piece).expect("the importer reads");
+        let input = self.input.as_mut().expect("the lines are not over");
+        input.send(piece);
     }
 
     /// The lines are over.
     pub(super) fn end(&mut self) {
-        self.is_hungry.store(false, Ordering::SeqCst);
-        self.pieces = None;
+        self.input = None;
     }
 
     pub(super) fn stop(&mut self) {
-        self.is_hungry.store(false, Ordering::SeqCst);
         let stop = self.stop.take().expect("it was not stopped before");
         stop.send(()).expect("the importer runs");
     }
@@ -173,7 +229,7 @@ impl Importer {
                 self.verdict = Some(verdict);
                 return Stop::Ended(verdict);
             }
-            if self.is_hungry.load(Ordering::SeqCst) {
+            if self.stop.is_some() && self.input.as_ref().is_some_and(Input::is_reading) {
                 return Stop::Reads;
             }
             if database.waits_for_another(&self.name).await {
