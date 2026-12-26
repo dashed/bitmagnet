@@ -306,7 +306,7 @@ The stages never wait for each other in a circle, and a node on its way back wai
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-dht/src/queue.rs`, `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`
-- **Choke points:** Semguard's rule [`crawler-queues`](../../../bitmagnet-rs/.semguard/rules/crawler-queues.dl); `\bmpsc::channel\(` only in `bitmagnet-dht/src/queue.rs`, `bitmagnet-dht/src/dht_discovery.rs`, `bitmagnet-dht/src/dht_discovered_node_scheduler.rs`, `bitmagnet-dht/src/dht_concurrent_supervisor.rs`, `bitmagnet-filesearch/src/engine/duck.rs`, `bitmagnet-importer/src/main.rs`; `\bHandedOn::Refused\b` only in `bitmagnet-dht-crawler/src/stage.rs`, `bitmagnet-stage-ledger/src/lib.rs`
+- **Choke points:** Semguard's rule [`crawler-queues`](../../../bitmagnet-rs/.semguard/rules/crawler-queues.dl); `\bmpsc::channel\(` only in `bitmagnet-dht/src/queue.rs`, `bitmagnet-dht/src/dht_discovery.rs`, `bitmagnet-dht/src/dht_discovered_node_scheduler.rs`, `bitmagnet-dht/src/dht_concurrent_supervisor.rs`, `bitmagnet-filesearch/src/engine/duck.rs`, `bitmagnet-importer/src/main.rs`, `bitmagnet-api/src/import.rs`; `\bHandedOn::Refused\b` only in `bitmagnet-dht-crawler/src/stage.rs`, `bitmagnet-stage-ledger/src/lib.rs`
 - **Ways around it:** none known
 - **Now:** L1, L2, L3, L4. One list has all queues between the stages, and one all ways back. The model and the driver have both, with queues for one or two hashes.
 - **Specification:** `docs/dev/rust-rewrite/spec/crawler_stages.spock`

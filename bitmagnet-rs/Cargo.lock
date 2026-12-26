@@ -847,6 +847,7 @@ dependencies = [
  "bitmagnet-common",
  "bitmagnet-db",
  "bitmagnet-fts",
+ "bitmagnet-importer",
  "bitmagnet-model",
  "bitmagnet-program",
  "bitmagnet-proto",
