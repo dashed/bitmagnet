@@ -75,11 +75,9 @@ partial def State.goesOn (s : State) : State :=
     let isThere := r ∉ s.unseen ∧ (s.world.rows r).isSome
     match (if isThere then s.step .gets else none) with
     | some s => { s with got := s.got + 1 }.goesOn
-    | none =>
-      if isThere ∧ s.world.mine.call.any (·.code.waits) then s
-      else match s.step .passes with
-        | some s => s.goesOn
-        | none => s
+    | none => match s.step .passes with
+      | some s => s.goesOn
+      | none => s
   | none => s
 
 def State.snapshot (s : State) : Option State :=
