@@ -84,11 +84,13 @@ caught_by = [
 - **Each bug needs a test too, and that test has to notice it.** A proof also stops at right code that is written in
   another way, because its steps no longer fit there. So a stop shows that a change doesn't get past the proofs. It
   doesn't show that the change is a bug: only a wrong answer does. Without this rule, a list of harmless changes would
-  look like a list of bugs that were caught. `planted-bugs.yml` runs the tests.
+  look like a list of bugs that were caught. `planted-bugs.yml` runs the tests. If no test notices a bug yet, the list
+  says why with `no_test_yet`, and then no file with such a bug has level 5 in the matrix.
 - **Only a refused proof counts.** These don't: no translation, the same translation as without the bug, a translation
-  that Lean itself refuses, a name that is gone, and a proof that runs out of time or memory. If a planted bug makes a
-  function disappear, plant it in another way.
+  that Lean itself refuses, a name that is gone, and a proof that runs out of time or memory, in the kernel too. If a
+  planted bug makes a function disappear, plant it in another way.
 - **More promises lose their proof than are false.** They rest on the same lemmas and fall together.
+- **If two theorems have the same name,** the list says which one, such as `TrieNode.get_spec`.
 
 CI does this for the crates whose code, proofs or list has changed, and for all of them if the tools have.
 
@@ -417,23 +419,25 @@ These are the bugs of [`routing-tree.toml`](../docs/dev/rust-rewrite/spec/plante
 [above](#planted-bugs). Their test is `tests/specification.rs` of the crate: random histories against `Spec.lean`,
 written out in Rust. The last column has the first wrong answer.
 
-| Bug in the Rust code                                             | Proof that stops, at the changed step | Promises without a proof      | First wrong answer                    |
-| ---------------------------------------------------------------- | ------------------------------------- | ----------------------------- | ------------------------------------- |
-| A drop leaves the cached count of a branch as it was             | `remove_spec`                         | drop                          | the count is wrong                    |
-| A branch whose last member is in the second child stays a branch | `remove_spec`                         | drop                          | the rule of admission                 |
-| A drop leaves the count of the bucket as it was                  | `drop_spec`                           | drop                          | an ID with room is refused            |
-| `put` doesn't look whether the ID is a member                    | `put_spec`                            | put                           | it is not called a member, or a panic |
-| The origin is not refused, and goes into the last bucket         | `put_spec`                            | put                           | the origin gets in                    |
-| A bucket takes one more than its capacity                        | `put_spec`                            | put                           | the rule of admission                 |
-| A refused ID still raises the count of its bucket                | `put_spec`                            | put                           | an ID with room is refused            |
-| `put` refuses every ID that is not a member                      | `put_spec`                            | put                           | an ID with room is refused            |
-| A leaf counts by its distance, and not by the rule of Go         | `leaf_closer_spec`                    | put                           | the rule of admission                 |
-| The comparison with a leaf starts one bit too late               | `closer_spec`                         | put                           | the rule of admission                 |
-| `contains` stays one level behind after the first branch         | `contains_spec`                       | put, `contains_is_membership` | a member is not found                 |
-| `closest` asks the second child for the whole limit              | `closest_spec`                        | `closest`                     | more than the limit                   |
-| `closest` starts with the branch away from the target            | `closest_spec`                        | `closest`                     | not the first ones                    |
-| `get` gives the value of whatever leaf it ends at                | `get_spec`                            | `get_is_the_value`            | the value of another ID               |
-| `closest` gives the distance to the origin in place of the ID    | `closest_spec`                        | `closest`                     | an ID that is no member               |
+| Bug in the Rust code                                             | Proof that stops, at the changed step | Promises without a proof                     | First wrong answer         |
+| ---------------------------------------------------------------- | ------------------------------------- | -------------------------------------------- | -------------------------- |
+| A drop leaves the cached count of a branch as it was             | `remove_spec`                         | drop                                         | the count is wrong         |
+| A branch whose last member is in the second child stays a branch | `remove_spec`                         | drop                                         | a member is not found      |
+| A drop leaves the count of the bucket as it was                  | `drop_spec`                           | drop                                         | an ID with room is refused |
+| `put` doesn't look whether the ID is a member                    | `put_spec`                            | put                                          | a panic                    |
+| The origin is not refused, and goes into the last bucket         | `put_spec`                            | put                                          | the origin gets in         |
+| A bucket takes one more than its capacity                        | `put_spec`                            | put                                          | the rule of admission      |
+| A refused ID still raises the count of its bucket                | `put_spec`                            | put                                          | an ID with room is refused |
+| `put` refuses every ID that is not a member                      | `put_spec`                            | put                                          | an ID with room is refused |
+| A leaf counts by its distance, and not by the rule of Go         | `leaf_closer_spec`                    | put                                          | the rule of admission      |
+| The comparison with a leaf starts one bit too late               | `closer_spec`                         | put                                          | the rule of admission      |
+| `contains` stays one level behind after the first branch         | `contains_spec`                       | put, `contains_is_membership`                | a member is not found      |
+| `closest` asks the second child for the whole limit              | `closest_spec`                        | `closest`                                    | more than the limit        |
+| `closest` starts with the branch away from the target            | `closest_spec`                        | `closest`                                    | not the first ones         |
+| `get` gives the value of whatever leaf it ends at                | `get_spec`                            | `get_is_the_value`                           | the value of another ID    |
+| `closest` gives the distance to the origin in place of the ID    | `closest_spec`                        | `closest`                                    | an ID that is no member    |
+| `get_mut` gives the value of whatever leaf it ends at            | `get_mut_spec`                        | `every_history`, `get_mut_changes_one_value` | the value of another ID    |
+| The count of a branch is that of its second child, twice         | `count_spec`                          | put, drop, `count_is_true`                   | the count is wrong         |
 
 - **put** stands for `every_history`, `put_adds_or_changes_nothing`, `admission_rule`, `origin_never_gets_in` and
   `gets_in_while_there_is_room`. All five rest on one lemma, `put_spec`, and fall together. Only the histories
@@ -443,6 +447,10 @@ written out in Rust. The last column has the first wrong answer.
   that the tree does.
 - **`closest`** stands for `closest_is_distinct_members` and `closest_is_the_first`, and for
   `all_is_every_member` where the answer names a wrong ID.
+- **No bug takes the proof of `branch_counts_are_true`, `bucket_counts_are_true` or `at_most_160_levels`.** They say
+  what is part of the definition of a tree that stands for a set. What shows that the code keeps to it is
+  `every_history`, which falls with each planted bug that leaves a wrong count.
+- **No bug can take the proof of `each_id_has_its_bytes`.** It is about the specification alone.
 
 Two mistakes in `Spec.lean`, with the right code, stop `put_spec` too: a bucket that never has room, and one with
 room for one more than its capacity. CI doesn't run these two.
