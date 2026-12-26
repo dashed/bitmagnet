@@ -1095,7 +1095,7 @@ A search for files or paths shows what the indexes and the database have, each f
 - **Now:** none. **No level yet**: neither this comparison nor the list `planted/files.toml` has run.
 - **Evidence:** `generated file_search_parity`, `test go_parity::files::both_find_the_same_files`
 - **Asks the real server for:** `POST /api/files/search`, `POST /api/files/paths/search`, `POST /api/files/paths/suggest`
-- **Refused:** 8 bugs planted in the code by [`planted/files.toml`](spec/planted/files.toml), when somebody starts them
+- **Refused:** 9 bugs planted in the code by [`planted/files.toml`](spec/planted/files.toml), when somebody starts them
 - **Bounds:** 300 generated databases with up to four torrents, some more that only the indexes still know, and four searches each, on the real servers, beside Go's. The two indexes are stand-ins that have the generated files. A search can show 500 files, and eight in this comparison.
 - **Missing:** No model, because this only reads. What happens when an index is slow or away belongs to `search-answers`. What the real indexes find is not compared here.
 - **Architecture:** None.
