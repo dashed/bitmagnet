@@ -1174,8 +1174,7 @@ test main_follower_prunes {
     ];
 }
 
-// No step that the model refuses is tried here. It lets no time pass while a window is left only to keep to
-// its path, and the real follower is right to go on. main_follower_prunes tries refused steps.
+// Refused steps are not tried: this model refuses to let time pass only to keep to its path, and the follower may.
 test main_follower_prunes_what_it_read_last {
     ..main_follower_prunes;
     model = driven_last_read;
