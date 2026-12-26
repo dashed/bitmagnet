@@ -532,10 +532,20 @@ async fn a_batch_makes_no_job_with_more_than_100_torrents() {
         "ChunkSize": 10_000,
         "BatchSize": 250
     });
-    let report = QueueStore::new(pool.clone())
-        .handle_process_torrent_batch_payload(&payload.to_string())
+    seed_batch(&pool, "batch", &payload.to_string()).await;
+    let outcome = run_batch(&QueueStore::new(pool.clone()), Utc::now)
         .await
-        .expect("handle the batch");
+        .expect("run the batch job");
+    let AdmittedConsumeOutcome::Enqueued {
+        report,
+        already_active,
+        ..
+    } = outcome
+    else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(report.child_jobs, 3);
+    assert_eq!(already_active, 0);
     let payloads = sqlx::query_scalar::<_, String>(
         "SELECT payload::text FROM queue_jobs WHERE queue = 'process_torrent' \
          ORDER BY payload->'InfoHashes'->>0",
