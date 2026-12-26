@@ -7,7 +7,6 @@
 //! that have every torrent, and somebody who deletes torrents.
 
 use std::collections::BTreeMap;
-use std::error::Error;
 use std::io::{BufRead as _, Write as _};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
@@ -16,13 +15,13 @@ use std::time::Duration;
 use anyhow::{bail, ensure, Context as _, Result};
 use async_trait::async_trait;
 use bitmagnet_blocking::{delete_and_block, Doomed};
-use bitmagnet_db::PgPool;
+use bitmagnet_db::{PgPool, Reader};
 use bitmagnet_dht::{
     dht_get_peers_channel, dht_info_hash_triage_channel, dht_scrape_channel,
     DhtInfoHashTriageRequest, Id20,
 };
 use bitmagnet_dht_crawler::{
-    dht_persist_torrent_channel, DhtInfoHashBlockFilter, DhtInfoHashTriageWorker,
+    dht_persist_torrent_channel, DhtInfoHashBlockFilter, DhtInfoHashTriageWorker, DhtLookupError,
     DhtPersistTorrentRequest, DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig,
     DhtPersistTorrentWorkerExit, DhtPersistTorrentWorkerStatsHandle, DhtSaveFilter,
     DhtTorrentTriageLookup, PgBlockedTorrents, PgDhtTorrentBatchWriter, PgDhtTorrentTriageLookup,
@@ -79,10 +78,7 @@ struct Filter {
 
 #[async_trait]
 impl DhtInfoHashBlockFilter for Filter {
-    async fn filter(
-        &self,
-        info_hashes: &[Id20],
-    ) -> Result<Vec<Id20>, Box<dyn Error + Send + Sync>> {
+    async fn filter(&self, info_hashes: &[Id20]) -> Result<Vec<Id20>, DhtLookupError> {
         let blocked = PgBlockedTorrents::new(self.pool.clone());
         let mut allowed = blocked.filter(info_hashes).await?;
         allowed.retain(|hash| !self.wrong_about.lock().unwrap().contains(hash));
@@ -92,7 +88,10 @@ impl DhtInfoHashBlockFilter for Filter {
                 for (asked_for, all) in &self.asked_for {
                     if !all.iter().all(|hash| allowed.contains(hash)) {
                         delete_and_block(&self.pool, Doomed::Banned(&[model_hash(*asked_for)]))
-                            .await?;
+                            .await
+                            .map_err(|error| DhtLookupError::Unusable {
+                                source: error.into(),
+                            })?;
                     }
                 }
             }
@@ -498,8 +497,9 @@ impl Drive {
     /// The hashes that are blocked for every process.
     async fn blocked(&self) -> Result<Vec<Hash>> {
         let hashes: Vec<_> = all().map(|hash| model_hash(self.id(&hash))).collect();
-        let mut connection = self.database.pool.acquire().await?;
-        let blocked = bitmagnet_blocking::blocked(&mut connection, &hashes).await?;
+        let soon = tokio::time::Instant::now() + Duration::from_secs(60);
+        let reader = Reader::until(&self.database.pool, soon);
+        let blocked = bitmagnet_blocking::blocked(reader, &hashes).await?;
         Ok(all()
             .filter(|hash| blocked.contains(&model_hash(self.id(hash))))
             .collect())

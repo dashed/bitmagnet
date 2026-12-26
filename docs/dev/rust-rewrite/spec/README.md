@@ -177,6 +177,10 @@ Rust code or a list, so whoever changes the line of a planted bug changes its li
 one that nothing catches any more: only a run of its list says that. So after you have given a bug its new line, start
 one.
 
+After it is merged, a list runs by itself in its turn, but not more than once a week: `planted-nightly.yml` starts a
+sixth of all lists each evening, those whose last run is the longest ago. `planted_runs.py late` says how each one
+stands. A list without a good run in 14 days makes that workflow red, and the matrix's job warns in each pull request.
+
 In a crate that Aeneas translates, a bug can also name the proof that has to stop. `proof_controls.py` plants those
 in the job for the Lean proofs, see [`bitmagnet-proofs`](../../../../bitmagnet-proofs/README.md#planted-bugs). The
 same bug still needs a test that notices it: a proof also stops at right code that is written in another way.
@@ -685,6 +689,11 @@ A torrent that is not refused is given up only if PostgreSQL can save something 
 a commit got no reply, the batch may be saved. Then it is not halved, and counts as unknown if no later
 try succeeds.
 
+Before it saves, it asks which torrents of the batch are blocked, and which are there under another hash.
+A question has a minute for its answer. Without one it asks again, for as long as it takes, as nobody can
+say whether the batch may be saved. The triage asks in the same way before it drops a hash or asks peers
+for its torrent. Go drops the whole batch there.
+
 `crawler_save.spock` has two crawlers whose batches overlap, and jobs that wait, run and fail. A
 statement can fail for each of these reasons, PostgreSQL can be unable to save anything for a while, a
 commit can fail, its reply can get lost, and a crawler can be killed. The rules:
@@ -695,19 +704,21 @@ commit can fail, its reply can get lost, and a crawler can be killed. The rules:
 - An active job costs no torrent, and neither does one error that may pass.
 - No torrent is lost because of another one in its batch.
 - No torrent is given up while PostgreSQL can save nothing.
+- Nothing is saved as long as the question about it has no answer.
 
 `as_before` is what Go and Rust did, and loses a batch to an active job. The `bug_` models show why a job
 can't be skipped if one is active, or added after the commit: a job that runs may have read the torrents
 before they changed, and a crawler can be killed in between. Three more are about the last two rules: a
 crawler that doesn't halve, one that doesn't ask whether anything can be saved, and one that asks before
-the try and not after it.
+the try and not after it. And without an answer a crawler can neither go on nor give up.
 
 `drive-crawler-save.sh` has the real worker and the real writer take each step on PostgreSQL. All their
 connections go through a proxy that holds each `BEGIN` and `COMMIT` until a step decides what becomes of
-it. The jobs are claimed and settled by the Rust queue, with a handler that only reads the torrents.
-What is saved is read over other connections. Four `bug_` tests must fail: a crawler that loses its batch
-to an active job, one that saves nothing, and one each that takes a missing reply for success and success
-for a missing reply.
+it. What it asks goes through another one, which can hold every answer. The jobs are claimed and settled
+by the Rust queue, with a handler that only reads the torrents. What is saved is read over other
+connections. Five `bug_` tests must fail: a crawler that loses its batch to an active job, one that saves
+nothing, one each that takes a missing reply for success and success for a missing reply, and one that
+saves without an answer.
 
 Two generated campaigns are beside it. In `crawler_saves` two crawlers, two workers and others who ask
 for jobs run at once on real batches of up to 180 torrents, with failing statements, lost replies, kills,
@@ -2279,8 +2290,8 @@ the order in which all of that ends. The copies had drifted apart. Now `bitmagne
 and a program brings only its start, its work and what has to be closed.
 
 `program_frame.spock` is the model of that crate. A step is something that happens to the program: time
-passes, a signal comes, the start or the work ends, a client begins a request. After each step the frame
-does all it can. These hold in all of the 227,952 states of `program`, with 3 signals, 2 closers and
+passes, a signal comes, the start or the work ends, a client asks or reads. After each step the frame
+does all it can. These hold in all of the 243,279 states of `program`, with 3 signals, 2 closers and
 2 stops that the work asks for:
 
 - The first reason to stop starts the only clock. Nothing starts it again, and a second signal ends the
@@ -2288,6 +2299,8 @@ does all it can. These hold in all of the 227,952 states of `program`, with 3 si
 - The work hears that its time is up before it is dropped, and has time in between to count what it leaves.
 - The HTTP server answers as long as the work runs. A client that does not end its request is dropped after
   a part of the time, and that alone is no failure.
+- A client also counts while its answer is still being written. If the server says that it was closed in
+  time, every client that it had taken has its whole answer.
 - Nothing is closed while the work or a request still uses it. What was opened last is closed first, and
   the metrics server ends after everything else.
 - What is left open is left because the time was over. Nothing else is an excuse, also not a handler that
@@ -2310,11 +2323,14 @@ loss. Beside it a follower keeps the index up to date. When such a part ends, th
 For the model it is the same as work that asks for a stop, and the driver does both: at an even time the
 work asks, and at an odd time the part ends.
 
-Chance finds some ends seldom or never. So the driver has a path of its own to each of these five:
+Chance finds some ends seldom or never. So the driver has a path of its own to each of these:
 
 | Test | The end |
 | --- | --- |
 | `frame_cuts_a_client` | A client that only asks how the work is gets cut, and all else is good. That is a good end |
+| `frame_waits_for_who_still_reads` | The handler is done during the stop, and its client reads only after that. It gets the whole answer, and that is a good end |
+| `frame_waits_for_who_already_reads` | The same, but the handler was done before the stop. `…_and_stays` has a client that would like to ask again |
+| `frame_fails_to_start` | The start fails after something was opened, and that is closed |
 | `frame_stops_during_the_start` | A signal comes before the work begins, and what was opened is closed. That is a good end |
 | `frame_drops_the_work` | The time is up, and the work is dropped. Two closers wait until it has gone |
 | `frame_loses_its_http_server` | A handler panics. What was opened is closed all the same |
@@ -2329,6 +2345,20 @@ panic of a handler it took the HTTP server for one that still runs, and closed n
 The `test` blocks run the real frame (`bitmagnet-program/src/drive.rs`). Its HTTP server has real sockets
 and clients. The clock stands still until a step moves it. What the driver plays is the rest: the start, the
 work, the closers and the metrics server do what a step says, and say when the frame calls or drops them.
+
+A short answer is with the kernel as soon as its handler is done. With only such answers nobody would see a
+server that waits for its handlers and not for its clients. So the answer of the driver is longer than all that
+the kernel takes for a connection, and the server can't get rid of it before the client reads.
+
+The first run with that found a fault. If a client had asked for `connection: close` and still read when the stop
+came, the server closed the connection at once. The end of the answer was missing, and the program said that all
+went well. That was hyper before 1.11, which forgot what was still in its own buffer (hyperium/hyper#4018).
+
+Three of four runs by chance end before the work has begun, because the start fails or a signal comes. So
+`frame_once_it_works` has a start that succeeds, and it has to take every step that is left.
+
+The metrics server is the exception. It ends last and waits for nobody, so whoever asks for the metrics at
+that moment may get a closed connection.
 
 Two things are not in here. If the work blocks every thread of the process, no signal is heard and no time
 passes. And a start that blocks its own thread cannot be given up.

@@ -310,15 +310,24 @@ caught_by = [
 # Those that lose what was asked for.
 
 [[bugs]]
-name = "the new job forgets the mode, the workflow and the flags"
+name = "a new job forgets the mode and the flags"
 file = "crates/bitmagnet-processor/src/writer_plan.rs"
 edits = [
   { old = "classify_mode: request.classify_mode,", new = "classify_mode: 0," },
-  { old = "Workflow::AsNamed => request.classifier_workflow.clone(),", new = "Workflow::AsNamed => String::new()," },
   { old = "classifier_flags: request.classifier_flags.clone(),", new = "classifier_flags: Default::default()," },
 ]
 caught_by = [
-  { program = "worker_pg", test = "stale::the_new_job_keeps_the_request", message = 'payload: Object {"InfoHashes": Array [String("d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4"), String("e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5")]}, status: "pending"' },
+  { program = "worker_pg", test = "stale::the_new_job_keeps_the_request", message = 'payload: Object {"ClassifierWorkflow": String("default"), "InfoHashes": Array [String("f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0")]}, status: "pending"' },
+]
+
+[[bugs]]
+name = "the job for what has changed forgets the workflow"
+file = "crates/bitmagnet-processor/src/writer_plan.rs"
+edits = [
+  { old = "Workflow::AsNamed => request.classifier_workflow.clone(),", new = "Workflow::AsNamed => String::new()," },
+]
+caught_by = [
+  { program = "worker_pg", test = "stale::the_new_job_keeps_the_request", message = '"tmdb_enabled": Bool(true)}, "ClassifyMode": Number(1), "InfoHashes": Array [String("d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4"), String("e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5")]}, status: "pending"' },
 ]
 
 [[bugs]]
