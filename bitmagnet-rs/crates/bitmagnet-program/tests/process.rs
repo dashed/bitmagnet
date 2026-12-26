@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use bitmagnet_program::{run, run_command, Ended, Program, StopLimit, Work};
+use bitmagnet_program::{run, Ended, Program, StopLimit, Work};
 
 const KIND: &str = "BITMAGNET_TEST_PROGRAM";
 const HTTP: &str = "BITMAGNET_TEST_PROGRAM_HTTP";
@@ -42,26 +42,6 @@ fn main() -> anyhow::Result<Ended> {
             "without_its_address_a_program_starts_nothing",
             without_its_address_a_program_starts_nothing,
         ),
-        (
-            "a_command_ends_by_itself_or_at_a_signal",
-            a_command_ends_by_itself_or_at_a_signal,
-        ),
-        (
-            "a_second_signal_leaves_a_command_a_moment",
-            a_second_signal_leaves_a_command_a_moment,
-        ),
-        (
-            "a_second_signal_ends_a_command_that_blocks",
-            a_second_signal_ends_a_command_that_blocks,
-        ),
-        (
-            "one_signal_ends_a_command_at_its_limit",
-            one_signal_ends_a_command_at_its_limit,
-        ),
-        (
-            "a_command_that_fails_or_panics_has_no_result",
-            a_command_that_fails_or_panics_has_no_result,
-        ),
     ] {
         test();
         println!("test {name} ... ok");
@@ -71,9 +51,6 @@ fn main() -> anyhow::Result<Ended> {
 }
 
 fn program(kind: &str) -> anyhow::Result<Ended> {
-    if let Some(kind) = kind.strip_prefix("command-") {
-        return command(kind.to_owned());
-    }
     let program = Program {
         name: "a program",
         http: std::env::var(HTTP)?.parse::<SocketAddr>()?,
@@ -101,28 +78,6 @@ fn program(kind: &str) -> anyhow::Result<Ended> {
             |_| Ok(()),
         ))
     }))
-}
-
-/// Its last line is its result.
-fn command(kind: String) -> anyhow::Result<Ended> {
-    let limit = match &*kind {
-        "ignores-its-stop" => Duration::from_secs(4),
-        _ => LIMIT,
-    };
-    let result = run_command(StopLimit::Whole(limit), |stop| async move {
-        println!("working");
-        match &*kind {
-            "waits" => stop.asked().await,
-            "counts-what-is-left" => stop.time_is_up().await,
-            "ignores-its-stop" => std::future::pending().await,
-            "blocks" => std::thread::sleep(2 * LIMIT),
-            "fails" => anyhow::bail!("on purpose"),
-            "panics" => panic!("on purpose"),
-            _ => {}
-        }
-        Ok(7)
-    })?;
-    Ok(Ended::after_printing(&result.to_string()))
 }
 
 struct Running {
@@ -158,15 +113,6 @@ impl Running {
         assert!(kill.unwrap().success());
     }
 
-    fn signal_twice(&mut self) {
-        self.signal();
-        // Two that come at once may count as one.
-        std::thread::sleep(Duration::from_secs(1));
-        let status = self.child.try_wait().unwrap();
-        assert!(status.is_none(), "one is not enough");
-        self.signal();
-    }
-
     fn exit_code(mut self) -> Option<i32> {
         assert!(self.said.next().is_none(), "it says nothing else");
         self.child.wait().unwrap().code()
@@ -186,7 +132,14 @@ fn a_second_signal_ends_work_that_ignores_the_first() {
     program.says("starting");
     program.says("working");
     let began = Instant::now();
-    program.signal_twice();
+    program.signal();
+    // Two that come at once may count as one.
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(
+        program.child.try_wait().unwrap().is_none(),
+        "one is not enough"
+    );
+    program.signal();
     assert_eq!(program.exit_code(), Some(1));
     assert!(began.elapsed() < LIMIT / 2, "{:?}", began.elapsed());
 }
@@ -216,56 +169,4 @@ fn without_its_address_a_program_starts_nothing() {
     let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let program = Running::start_on("work-waits", taken.local_addr().unwrap());
     assert_eq!(program.exit_code(), Some(1));
-}
-
-fn a_command_ends_by_itself_or_at_a_signal() {
-    let mut command = Running::start("command-ends");
-    command.says("working");
-    command.says("7");
-    assert_eq!(command.exit_code(), Some(0));
-
-    let mut command = Running::start("command-waits");
-    command.says("working");
-    command.signal();
-    command.says("7");
-    assert_eq!(command.exit_code(), Some(0));
-}
-
-fn a_second_signal_leaves_a_command_a_moment() {
-    let mut command = Running::start("command-counts-what-is-left");
-    command.says("working");
-    let began = Instant::now();
-    command.signal_twice();
-    command.says("7");
-    assert_eq!(command.exit_code(), Some(0));
-    assert!(began.elapsed() < LIMIT / 2, "{:?}", began.elapsed());
-}
-
-/// Even if it blocks its thread.
-fn a_second_signal_ends_a_command_that_blocks() {
-    let mut command = Running::start("command-blocks");
-    command.says("working");
-    let began = Instant::now();
-    command.signal_twice();
-    assert_eq!(command.exit_code(), Some(1));
-    assert!(began.elapsed() < LIMIT / 2, "{:?}", began.elapsed());
-}
-
-fn one_signal_ends_a_command_at_its_limit() {
-    let mut command = Running::start("command-ignores-its-stop");
-    command.says("working");
-    let began = Instant::now();
-    command.signal();
-    assert_eq!(command.exit_code(), Some(1));
-    let took = began.elapsed();
-    let limit = Duration::from_secs(3)..LIMIT / 2;
-    assert!(limit.contains(&took), "{took:?}");
-}
-
-fn a_command_that_fails_or_panics_has_no_result() {
-    for kind in ["command-fails", "command-panics"] {
-        let mut command = Running::start(kind);
-        command.says("working");
-        assert_eq!(command.exit_code(), Some(1), "{kind}");
-    }
 }

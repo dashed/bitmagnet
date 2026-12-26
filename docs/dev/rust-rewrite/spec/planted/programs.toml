@@ -3,6 +3,9 @@
 [programs.frame]
 cargo = "-p bitmagnet-program --lib"
 
+[programs.command]
+cargo = "-p bitmagnet-program --test command"
+
 [programs.api]
 cargo = "-p bitmagnet-api --test process"
 
@@ -218,4 +221,44 @@ edits = [
 ]
 caught_by = [
   { program = "frame", test = "tests::a_client_that_is_cut_does_not_hide_a_part_that_is_still_there", message = "work: Dropped" },
+]
+
+[[bugs]]
+name = "a second signal changes nothing"
+file = "crates/bitmagnet-program/src/stop.rs"
+edits = [
+  { old = "let is_second = asked.signals == 2;", new = "let is_second = asked.signals == 3;" },
+]
+caught_by = [
+  { program = "command", test = "a_second_signal_leaves_it_a_moment", message = 'left: None right: Some("done")' },
+]
+
+[[bugs]]
+name = "a command goes on after its limit"
+file = "crates/bitmagnet-program/src/lib.rs"
+edits = [
+  { old = "work.ends_before(stop.time_to_drop()).await", new = "work.ends_before(std::future::pending()).await" },
+]
+caught_by = [
+  { program = "command", test = "it_is_dropped_at_its_limit", message = 'left: None right: Some("the command did not end in time' },
+]
+
+[[bugs]]
+name = "a command hears signals only once its work has begun"
+file = "crates/bitmagnet-program/src/lib.rs"
+edits = [
+  { old = """
+        let signals = Signals::install().context("could not install the signal handlers")?;
+        let stop = Stop::new(Times::new(Duration::ZERO, limit));
+        let _hears_signals = frame::hear(signals, &stop);
+        let mut work = Task::spawn(work(stop.clone()));
+""", new = """
+        let stop = Stop::new(Times::new(Duration::ZERO, limit));
+        let mut work = Task::spawn(work(stop.clone()));
+        let signals = Signals::install().context("could not install the signal handlers")?;
+        let _hears_signals = frame::hear(signals, &stop);
+""" },
+]
+caught_by = [
+  { program = "command", test = "it_hears_a_signal_that_comes_before_the_work_has_begun", message = 'left: None right: Some("done")' },
 ]
