@@ -262,3 +262,33 @@ edits = [
 caught_by = [
   { program = "frame", test = "tests::a_client_that_is_cut_does_not_hide_a_part_that_is_still_there", message = "work_is_gone: true" },
 ]
+
+[[bugs]]
+name = "a failed acquisition registers a closer"
+file = "crates/bitmagnet-program/src/acquisition.rs"
+edits = [
+  { old = "    let owned = acquired?;\n", new = "    if acquired.is_err() {\n        add(closers, what, std::future::ready(()));\n    }\n    let owned = acquired?;\n" },
+]
+caught_by = [
+  { program = "frame", test = "tests::the_frame_closes_only_the_resource_it_acquired", message = "no closer after a failed acquisition" },
+]
+
+[[bugs]]
+name = "an acquisition registers two closers"
+file = "crates/bitmagnet-program/src/acquisition.rs"
+edits = [
+  { old = "    add(closers, what, close(owned));\n", new = "    add(closers, what, close(owned));\n    add(closers, what, std::future::ready(()));\n" },
+]
+caught_by = [
+  { program = "frame", test = "tests::the_frame_closes_only_the_resource_it_acquired", message = "an acquired resource gets just one closer" },
+]
+
+[[bugs]]
+name = "the acquired handle has no closer"
+file = "crates/bitmagnet-program/src/acquisition.rs"
+edits = [
+  { old = "    add(closers, what, close(owned));\n", new = "    drop((what, close(owned)));\n" },
+]
+caught_by = [
+  { program = "frame", test = "tests::the_frame_closes_only_the_resource_it_acquired", message = "an acquired resource needs a closer" },
+]
