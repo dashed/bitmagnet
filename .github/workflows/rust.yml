@@ -1634,6 +1634,7 @@ jobs:
           cargo test --no-run -p bitmagnet-commit-trace --test reader --test observer_pg --test recorded
           cargo test --no-run -p bitmagnet-live-parity --test job_parity --test cleanup_parity --test feed_parity
           cargo test --no-run -p bitmagnet-torznab --lib --test parity_pg --test stop_pg
+          cargo test --no-run -p bitmagnet-search-query --test files_pg
           cargo test --no-run -p bitmagnet-graphql --test torrent_files_pg --test queue_jobs_pg --test torrent_tag_mutations_pg --test queue_mutations_pg --test torrent_delete_mutations_pg --test torrent_reprocess_mutations_pg --test metrics_pg --test full_reader_pg
           cd ..
           CGO_ENABLED=0 go test -tags integration -c -o "$RUNNER_TEMP/joboracle" ./internal/processor/processortest
@@ -1705,7 +1706,8 @@ jobs:
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         run: |
           BITMAGNET_FEED_ORACLE="$RUNNER_TEMP/feedoracle" \
-            cargo test -p bitmagnet-live-parity --test feed_parity -- --ignored --nocapture
+            cargo test -p bitmagnet-live-parity --test feed_parity -- --include-ignored --nocapture
+          cargo test -p bitmagnet-search-query --test files_pg -- --ignored
           cargo test -p bitmagnet-torznab --lib xml:: -- --nocapture
       - name: Check the Spock models
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}

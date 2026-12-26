@@ -77,6 +77,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Search and storage | [A read with two statements gets the first answer that comes and leaves neither running, and slow reads don't take the connections from each other](#second-statement) | L1, L2, L3 | L5 | P2 |
 | Search and storage | [Equal candidates of the path index keep their order when it writes a torrent again or merges its files](#path-index-order) | L1, L3 | L5 | P2 |
 | Search and storage | [Each page of the Torznab feed is right or an error, and pages neither skip nor repeat a torrent while none is added or deleted](#torznab-pages) | none | L3 | P1 |
+| Search and storage | [How many files a torrent has is one answer for all: the number saved with it, else that of its summary, else the length of its list](#file-count) | L3 | L3 | P2 |
 | Importer | [The bytes of an import become the same lines wherever a piece of them ends, and no more than one line is held](#import-lines) | none | L5 | P1 |
 | Importer | [A line of an import becomes the torrent that Go makes of it, or is refused with a reason that names the field](#import-record) | none | L3 | P1 |
 | Web app | [A page never shows an old answer as if it were the one to its question, and never waits forever](#webui-answers) | L1, L2, L3 | L3 | P2 |
@@ -1074,6 +1075,23 @@ Each page of the Torznab feed is right or an error, and pages neither skip nor r
 - **Way to L3:** Spock drives the real server over HTTP. Generated requests are compared with Go.
 - **Done when:** A server that always sends an empty feed is refused, and so is the old order.
 - **Depends on:** [#37](https://github.com/dashed/bitmagnet/issues/37), [#90](https://github.com/dashed/bitmagnet/pull/90)
+
+### file-count
+
+How many files a torrent has is one answer for all: the number saved with it, else that of its summary, else the length of its list.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-search-query/src/files.rs`
+- **Programs:** `bitmagnet-torznab`
+- **Ways around it:** none known
+- **Now:** L3. **A deliberate difference from Go**, whose feed shows the length of the list, and nothing without one. An older list can lack files, and a torrent with too many files has a number and no list. The comparison with Go allows a different number only where ours is what this rule says and Go's is the length of the list.
+- **Evidence:** `test files_pg::*`
+- **Evidence from elsewhere:** `generated feed_parity`: The feed as a whole, beside Go's. Each item has the number of files that this owner gave it
+- **Refused:** 2 bugs planted in the code by [`planted/file-count.toml`](spec/planted/file-count.toml), when somebody starts them
+- **Bounds:** Every combination of a saved number, a summary and a list, each of them also empty, 0 or damaged. The feeds are compared for 5,000 generated requests about 701 torrents.
+- **Missing:** A client that sees a list and a number that differ gets no hint why. The JSON API and GraphQL still decide this by themselves.
+- **Architecture:** The JSON API takes the number from here.
+- **Way to L3:** None beyond this.
+- **Done when:** No other place chooses between the three numbers.
 
 ## Importer
 
