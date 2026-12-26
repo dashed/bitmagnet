@@ -43,6 +43,13 @@ struct Answer {
 }
 
 impl Answer {
+    fn page(&self) -> Option<Vec<files::Row<'_>>> {
+        if self.status != "200" {
+            return None;
+        }
+        files::page(std::str::from_utf8(&self.body).ok()?)
+    }
+
     fn failed(&self) -> bool {
         self.status == "500" && self.body.starts_with(b"failed to search: ")
     }
@@ -197,8 +204,64 @@ fn get(address: &str, target: &str) -> Answer {
     }
 }
 
+/// Diagnose changes in membership and order independently of text escaping and file counts.
+/// The ordinary byte comparison of these answers still follows.
+fn check_pages([page, second, untyped]: &[(Answer, Answer); 3]) {
+    let (go, rust) = page;
+    let first = go.page().expect("Go's first page");
+    let ours = rust.page().expect("Rust's first page");
+    assert_eq!(first.len(), 100);
+    // The newest date in this fixture is a whole second. Its group fits on one page.
+    let date = first[0].date;
+    let mut tied: Vec<_> = first.iter().take_while(|row| row.date == date).collect();
+    let mut returned: Vec<_> = ours.iter().take_while(|row| row.date == date).collect();
+    assert!((2..100).contains(&tied.len()));
+    if tied != returned {
+        tied.sort_unstable();
+        returned.sort_unstable();
+        if tied == returned {
+            panic!("Rust reordered the same torrents on the newest date");
+        }
+    }
+
+    let (go, rust) = second;
+    let next = go.page().expect("Go's second page");
+    assert_eq!(next.len(), 100);
+    assert!(first != next);
+    if ours == first && rust.page().expect("Rust's second page") == ours {
+        panic!("Rust repeated the entire first page for {SECOND}");
+    }
+
+    let (go, rust) = untyped;
+    let unknown = go.page().expect("Go's Other category");
+    assert_eq!(unknown.len(), 5);
+    assert!(unknown.iter().all(|row| row.category == "8000"));
+    if !ours.is_empty() && rust.page().expect("Rust's Other category").is_empty() {
+        panic!("Rust dropped every untyped torrent for {UNTYPED}");
+    }
+}
+
+/// A generated request can have several cat parameters. Remove just the last one, keeping
+/// the profile, function and pagination. The ordered rows must agree again without it.
+fn ignored_category(
+    servers: &Servers,
+    target: &str,
+    go: &Answer,
+    rust: &Answer,
+) -> Option<&'static str> {
+    let (earlier, last) = target.rsplit_once("&cat=")?;
+    if !earlier.contains("&cat=") {
+        return None;
+    }
+    let rest = last.find('&').map_or("", |start| &last[start..]);
+    let (without_go, without_rust) = servers.ask(&format!("{earlier}{rest}"));
+    let reduced = without_go.page()?;
+    (go.page()? != reduced && rust.page()? == reduced && without_rust.page()? == reduced)
+        .then_some("an extra cat parameter changes only the Go page")
+}
+
 /// What the answers to `target` are, if they may be these.
-fn judge(target: &str, files_of: &FilesOf, go: Answer, rust: Answer) -> Result<Seen, Refusal> {
+fn judge(target: &str, servers: &Servers, go: Answer, rust: Answer) -> Result<Seen, Refusal> {
     let mut seen = describe(&rust);
     let texts = (
         std::str::from_utf8(&go.body),
@@ -206,7 +269,7 @@ fn judge(target: &str, files_of: &FilesOf, go: Answer, rust: Answer) -> Result<S
     );
     let (go, rust) = match texts {
         (Ok(of_go), Ok(of_rust)) if go.status == "200" && rust.status == "200" => {
-            let compared = without_differences(of_go, of_rust, files_of, &mut seen);
+            let compared = without_differences(of_go, of_rust, &servers.files_of, &mut seen);
             let (of_go, of_rust) = compared.map_err(|refusal| refusal.with(target))?;
             let with = |answer: Answer, body: String| Answer {
                 body: body.into_bytes(),
@@ -223,6 +286,8 @@ fn judge(target: &str, files_of: &FilesOf, go: Answer, rust: Answer) -> Result<S
         format!("Go answers {}, and Rust {}", go.status, rust.status)
     } else if go.content_type != rust.content_type {
         "another content type".to_owned()
+    } else if let Some(reason) = ignored_category(servers, target, &go, &rust) {
+        reason.to_owned()
     } else {
         let items = |answer: &Answer| {
             String::from_utf8_lossy(&answer.body)
@@ -293,7 +358,11 @@ const REACHED: &[&str] = &[
     "another number of files than the list has",
 ];
 
-/// The smallest requests that Go and Rust once answered differently.
+const FIRST: &str = "/torznab/api?t=search&limit=100";
+const SECOND: &str = "/torznab/api?t=search&limit=100&offset=100";
+const UNTYPED: &str = "/torznab/api?t=search&cat=8000&limit=5";
+
+/// Fixed requests, including the smallest ones that Go and Rust once answered differently.
 const DIFFERED: &[&str] = &[
     // Rust knew the path only with its slash.
     "/torznab?t=caps",
@@ -316,9 +385,6 @@ const DIFFERED: &[&str] = &[
     // A profile whose name needs escaping was not found. This one is ſmall.
     "/torznab/sm%61ll/api?t=caps",
     "/torznab/%C5%BFmall?t=caps",
-    // Names with a control character were in the XML as they are, so that no client could read it.
-    "/torznab/api?t=search&limit=100",
-    "/torznab/api?t=search&limit=100&offset=100",
     // Rust found nothing for a text without a word. Go leaves it out, and still orders by relevance.
     "/torznab/api?t=search&q=*",
     "/torznab/api?t=search&q=%22%22&limit=3&offset=2",
@@ -329,9 +395,13 @@ const DIFFERED: &[&str] = &[
 #[ignore = "needs BITMAGNET_FEED_ORACLE and POSTGRES_DSN"]
 fn go_and_rust_answer_the_same() {
     let servers = Servers::start();
-    for target in DIFFERED {
-        let (go, rust) = servers.ask(target);
-        if let Err(refusal) = judge(target, &servers.files_of, go, rust) {
+    // The full pages also have names whose control characters once broke the XML.
+    let pages = [FIRST, SECOND, UNTYPED];
+    let answers = pages.map(|target| servers.ask(target));
+    check_pages(&answers);
+    let fixed = DIFFERED.iter().map(|&target| (target, servers.ask(target)));
+    for (target, (go, rust)) in fixed.chain(pages.into_iter().zip(answers)) {
+        if let Err(refusal) = judge(target, &servers, go, rust) {
             panic!("{refusal}");
         }
     }
@@ -343,7 +413,7 @@ fn go_and_rust_answer_the_same() {
     let report = run(&config, request(), |request: Request| {
         let target = target(&request);
         let (go, rust) = servers.ask(&target);
-        judge(&target, &servers.files_of, go, rust)
+        judge(&target, &servers, go, rust)
     });
     let one_percent = report.tests.div_ceil(100);
     assert_seen(&report, REACHED.iter().map(|label| (label, one_percent)));
