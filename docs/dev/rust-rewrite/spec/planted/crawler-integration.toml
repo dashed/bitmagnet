@@ -1,0 +1,133 @@
+# Changed controls of the crawler lists on this branch.
+
+[programs.crate]
+cargo = "-p bitmagnet-dht-crawler --lib"
+
+[programs.crawler]
+cargo = "-p bitmagnet-dht-crawler --lib"
+
+[programs.drivers]
+spec = "crawler_stages"
+
+[[bugs]]
+name = "a batch that may be saved or not is counted as saved"
+file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
+edits = [
+  { old = "Ended::Unknown(error) => (&mut counts.unknown, Answer::Unknown, Some(error)),", new = "Ended::Unknown(error) => (&mut counts.saved, Answer::Saved, Some(error))," },
+]
+caught_by = [
+  { program = "crate", test = "persist_torrent_worker::tests::whatever_becomes_of_a_batch_each_request_is_counted_once", message = "failed: saved or not" },
+]
+
+[[bugs]]
+name = "once a part of a batch in doubt is saved, the rest of it counts as not saved"
+file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
+edits = [
+  { old = "self.maybe_saved = self.maybe_saved.saturating_sub(items);", new = "self.maybe_saved = 0;" },
+]
+caught_by = [
+  { program = "crate", test = "persist_torrent_worker::tests::while_the_database_can_save_nothing_the_batch_waits_and_the_counters_say_so", message = "left: Shutdown { queued_dropped: 0, preplan_dropped: 2, write_abandoned: 0, scrape_abandoned: 1 }" },
+]
+
+[[bugs]]
+name = "the torrents of a batch that is not saved are scraped"
+file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
+edits = [
+  { old = """
+        self.leave(items.len(), answer);
+""", new = """
+        self.leave(items.len(), answer);
+        (self.on_saved)(self.held, &Saved(items.iter().map(T::torrent).collect()));
+""" },
+]
+caught_by = [
+  { program = "crate", test = "persist_torrent_worker::tests::whatever_becomes_of_a_batch_each_request_is_counted_once", message = "failed: refused" },
+]
+
+[[bugs]]
+name = "a part is counted as saved before there is an answer"
+file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
+edits = [
+  { old = "        let tried = self.held.act(", new = """
+        self.writes.lock().saved += 1;
+        let tried = self.held.act(""" },
+  { old = "Ended::Saved => (&mut counts.saved, Answer::Saved, None),", new = "Ended::Saved => return (Answer::Saved, None)," },
+]
+caught_by = [
+  { program = "crate", test = "persist_torrent_worker::tests::whatever_becomes_of_a_batch_each_request_is_counted_once", message = "failed: refused" },
+]
+
+[[bugs]]
+name = "a saved torrent that waits for its scrape counts as dropped"
+file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
+edits = [
+  { old = "            self.leave(saved.len(), answer);\n", new = "" },
+]
+caught_by = [
+  { program = "crate", test = "persist_torrent_worker::tests::a_saved_torrent_that_waits_for_its_scrape_is_not_counted_as_dropped", message = "left: Shutdown { queued_dropped: 0, preplan_dropped: 3, write_abandoned: 0, scrape_abandoned: 3 }" },
+]
+
+[[bugs]]
+name = "a torrent that the plan leaves out counts as written"
+file = "crates/bitmagnet-dht-crawler/src/persist_torrent_worker.rs"
+edits = [
+  { old = """
+        held.leave(as_usize(plan.counts.v2_dropped), Why::V2Double);
+        held.leave(as_usize(plan.counts.primary_dropped), Why::Double);
+        held.leave(as_usize(plan.counts.projection_failed), Why::CantBeSaved);
+""", new = "" },
+]
+caught_by = [
+  { program = "crate", test = "persist_torrent_worker::tests::whatever_becomes_of_a_batch_each_request_is_counted_once", message = "left: 3 right: 6" },
+]
+
+[[bugs]]
+name = "a hash whose time is up counts as one whose peers all failed"
+file = "crates/bitmagnet-dht-crawler/src/request_meta_info.rs"
+edits = [
+  { old = "            Why::OutOfTime\n", new = "            Why::AllFailed\n" },
+]
+caught_by = [
+  { program = "crawler", test = "request_meta_info::tests::no_hash_takes_longer_than_its_time", message = "left: 0 right: 1" },
+  { program = "drivers", driver = "real_crawler_out_of_time", ends = "diverges", at = "five_minutes_pass" },
+]
+
+[[bugs]]
+name = "a node that doesn't answer counts as a failed lookup"
+file = "crates/bitmagnet-dht-crawler/src/get_peers.rs"
+edits = [
+  { old = "Self::NoAnswer => Some(DhtLookupEnd::NoAnswer),", new = "Self::NoAnswer => Some(DhtLookupEnd::Failed)," },
+]
+caught_by = [
+  { program = "crawler", test = "get_peers::tests::it_says_how_each_lookup_ends_that_ends_here", message = "left: [([\"as_before\", \"0\", \"failed\"], 1)] right: [([\"as_before\", \"0\", \"no_answer\"], 1)]" },
+]
+
+[[bugs]]
+name = "a lookup without peers says nothing of its end"
+file = "crates/bitmagnet-dht-crawler/src/get_peers.rs"
+edits = [
+  { old = "Self::NoPeers => Some(DhtLookupEnd::Failed),", new = "Self::NoPeers => None," },
+]
+caught_by = [
+  { program = "crawler", test = "get_peers::tests::it_says_how_each_lookup_ends_that_ends_here", message = "left: [] right: [([\"as_before\", \"0\", \"failed\"], 1)]" },
+]
+
+[[bugs]]
+name = "a hash whose peers were too busy has failed"
+file = "crates/bitmagnet-dht-crawler/src/request_meta_info.rs"
+edits = [
+  { old = "Self::Busy => DhtLookupEnd::Busy,", new = "Self::Busy => DhtLookupEnd::Failed," },
+]
+caught_by = [
+  { program = "crawler", test = "request_meta_info::tests::it_says_how_each_lookup_ends", message = "[1, 6] left: [([\"as_before\", \"0\", \"failed\"], 1)] right: [([\"as_before\", \"0\", \"busy\"], 1)]" },
+]
+
+[[bugs]]
+name = "a blocked torrent is not counted"
+file = "crates/bitmagnet-dht-crawler/src/persist_torrent_worker.rs"
+edits = [
+  { old = "        held.leave(taken - batch.len(), Why::Blocked);\n", new = "" },
+]
+caught_by = [
+  { program = "crawler", test = "persist_torrent_worker::tests::a_blocked_torrent_is_not_saved_and_not_scraped", message = "left: 0 right: 1" },
+]
