@@ -15,6 +15,9 @@ impl Roles {
     /// superuser. Also returns the URL that the program connects with.
     pub(crate) async fn make(url: &str, file: &str) -> Result<(Self, String)> {
         let mut sql = match file {
+            "api_changes.sql" => {
+                include_str!("../../../../../testdata/roles/api_changes.sql")
+            }
             "process_torrent.sql" => {
                 include_str!("../../../../../testdata/roles/process_torrent.sql")
             }
